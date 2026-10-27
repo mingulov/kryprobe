@@ -39,14 +39,15 @@ def regular_files(path, top, *, allowed_files=None, allowed_prefixes=(),
         raise ArchiveError("invalid archive allowlist prefix")
     try:
         with tarfile.open(Path(path), "r:gz") as tar:
-            members = tar.getmembers()
-            if len(members) > max_members:
-                raise ArchiveError("too many archive members")
             seen = set()
             files = []
             directories = set()
             total = 0
-            for member in members:
+            count = 0
+            for member in tar:
+                count += 1
+                if count > max_members:
+                    raise ArchiveError("too many archive members")
                 raw = member.name
                 name = raw.rstrip("/")
                 parts = name.split("/")
