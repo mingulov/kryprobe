@@ -5,7 +5,19 @@ All notable user-facing changes to the KryProbe thin spine. The
 `kryprobe.event/v0` session schema is frozen and never appears here;
 any schema change requires an ADR plus a version bump.
 
-## 0.1.0 — first public release (prepared, not yet tagged)
+## 0.2.0 — in development, unreleased
+
+- Workload-level kernel-crypto views, policy evaluation and coverage
+  reporting are being qualified on the final source and installed
+  artifacts. The supported performance/detail envelope is pending the
+  owner-accepted GO rule and new measurements.
+- Staged installation now carries the matching workload helper, records
+  four measured payloads, supports bounded receipt-based uninstall and
+  reports incomplete live installation with exit 3.
+- Duration, policy verdict, evidence-exit and privilege boundaries have
+  scoped host regressions; final live and release gates remain open.
+
+## 0.1.0 — first public release
 
 - Kernel-only observation with the default api-returns profile on Linux
   6.12+ and request-lifecycle on capable 7.x kernels, with typed refusals

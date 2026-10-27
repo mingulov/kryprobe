@@ -967,14 +967,14 @@ fn stack_symbol_smoke() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: honest negative — no caps + no token anywhere → exit 4 naming
-// `token mint`. Refuses pre-load (never attaches): runs in every lane,
-// as `nobody` under root, directly when already unprivileged.
+// Test 4: explicit missing token is authoritative even without caps:
+// exit 4 names that path, never a fallback. Refuses pre-load (never
+// attaches): runs as `nobody` under root or directly unprivileged.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn no_mechanism_honest() {
-    const TEST: &str = "no_mechanism_honest";
+fn explicit_missing_token_honest() {
+    const TEST: &str = "explicit_missing_token_honest";
     let object = kcrypto_object_path();
     if !object.is_file() {
         println!("SKIP: {TEST} requires the prebuilt BPF object");
@@ -992,7 +992,7 @@ fn no_mechanism_honest() {
     );
 
     // Real object in env (so the refusal is at the authority stage, not
-    // the artifact stage), token nowhere.
+    // the artifact stage), while the selected token path is absent.
     let args = [
         "watch",
         "--system",
@@ -1023,8 +1023,11 @@ fn no_mechanism_honest() {
         "{TEST}: exit={:?} stdout={stdout:?} stderr={stderr:?}",
         output.status.code()
     );
-    assert_eq!(output.status.code(), Some(4), "no mechanism exits 4");
-    assert!(stderr.contains("token mint"), "stderr names `token mint`");
+    assert_eq!(output.status.code(), Some(4), "unusable token exits 4");
+    assert!(
+        stderr.contains("--token /nonexistent unusable"),
+        "stderr names the selected token"
+    );
 
     remove_and_check(dir.path(), TEST);
 }

@@ -3,8 +3,9 @@
 ## Product releases
 
 The product version is `[workspace.package].version` in `Cargo.toml`.
-The first public release is `0.1.0`; its intended Git tag is `v0.1.0`.
-Preparation of release notes does not create a tag or publish a release.
+The published first release is `0.1.0` at Git tag `v0.1.0`.
+Version `0.2.0` in this development tree is a candidate, not a published
+release. Preparation of release notes does not create a tag or publish it.
 Published tags identify immutable commits and are never moved to replace
 released bytes. Source and binary assets record their source revision and
 checksums. A product release does not imply a bump of the internal markers

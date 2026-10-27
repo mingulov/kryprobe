@@ -29,7 +29,7 @@ commands:
   verify generated
                schema-freeze + fixture-validation report tests
   verify supply
-               cargo-deny + cargo audit (exit 4 when scanners absent)
+               cargo-deny + audit all three locks (exit 4 when scanners absent)
   bench [--json]
                receipt suites: attach/drain/elf/e2e (exit 4 when denied)
 ";
@@ -115,11 +115,11 @@ fn check() -> i32 {
 }
 
 /// Supply-chain lane (4B-H3): `cargo deny` (licenses + bans +
-/// advisories per `deny.toml`) then `cargo audit` (RUSTSEC per
-/// `audit.toml`). Both need their scanners installed and (for fresh
-/// advisories) network — absent scanners exit 4 with the install
-/// line, never a silent pass. CI runs this on every push/PR plus a
-/// nightly schedule.
+/// advisories per `deny.toml`) then `cargo audit` for the host and
+/// both excluded BPF lockfiles (RUSTSEC per `audit.toml`). Both need
+/// their scanners installed and (for fresh advisories) network —
+/// absent scanners exit 4 with the install line, never a silent pass.
+/// CI runs this on every push/PR plus a nightly schedule.
 fn verify_supply() -> i32 {
     for tool in ["cargo-deny", "cargo-audit"] {
         let probe = Command::new(tool).arg("--version").output();
@@ -133,7 +133,22 @@ fn verify_supply() -> i32 {
     if deny != 0 {
         return deny;
     }
-    run_child("cargo", &["audit", "--deny", "warnings"])
+    for (lock, offline) in [
+        ("Cargo.lock", false),
+        ("crates/bpf-kcrypto/Cargo.lock", true),
+        ("crates/bpf-spine/Cargo.lock", true),
+    ] {
+        let mut args = vec!["audit", "--deny", "warnings"];
+        if offline {
+            args.push("--no-fetch");
+        }
+        args.extend(["--file", lock]);
+        let code = run_child("cargo", &args);
+        if code != 0 {
+            return code;
+        }
+    }
+    0
 }
 
 /// Fail fast when the active `rustc` is not the pinned toolchain.

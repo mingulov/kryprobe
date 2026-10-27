@@ -6,13 +6,14 @@ transform selection, submitter attribution) on a supported Linux
 kernel. This page goes from a release bundle to a first verified
 capture in five steps; `docs/deployment.md` is the full privilege
 runbook and `docs/kcrypto-support.md` is the support table with
-the release's measured limits. Section 6 adds the M1 workload
-views (grouped reports, cgroup filters, metadata binding) as
-three recipes.
+the release's measured limits. Section 6 describes M1 workload
+views being prepared for v0.2.0; those recipes are not part of the
+published v0.1.0 support claim.
 
 The [first-release notes](releases/v0.1.0.md) state the owner-approved
 scope and remaining qualification gaps. Full R1 performance qualification
-is incomplete.
+is incomplete. For the new stage and workload flow, use the
+[v0.2.0 candidate quick start](kcrypto-quickstart-v0.2.0.md).
 
 ## 1. Install the release bundle
 

@@ -6,6 +6,7 @@ use kryprobe_report::{
     validate_and_render_file, validate_and_render_reader, validate_file, validate_reader,
     validate_str,
 };
+use proptest::prelude::*;
 use std::io::BufReader;
 
 fn schema_bytes() -> &'static [u8] {
@@ -18,6 +19,21 @@ fn render_streaming(text: &str) -> String {
 
 fn validate_streaming(text: &str) -> Vec<ValidationFinding> {
     validate_reader(BufReader::new(text.as_bytes()), schema_bytes())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // Imported JSONL is user controlled. The two public paths must agree
+    // even on arbitrary valid UTF-8, blank lines and malformed JSON.
+    #[test]
+    fn arbitrary_import_matches_streaming_and_batch(
+        lines in prop::collection::vec(any::<String>(), 0..12),
+    ) {
+        let text = lines.join("\n");
+        prop_assert_eq!(validate_streaming(&text), validate_str(&text, schema_bytes()));
+        prop_assert_eq!(render_streaming(&text), render_summary(&text));
+    }
 }
 
 fn envelope(kind: &str, clock: &str, payload: serde_json::Value) -> String {
