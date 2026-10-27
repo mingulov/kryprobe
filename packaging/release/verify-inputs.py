@@ -18,8 +18,11 @@ import hashlib
 import json
 import subprocess
 import sys
-import tarfile
 from pathlib import Path
+from archive_guard import (
+    ArchiveError, V01_BINARY_FILES, V01_BINARY_TOP, V01_SOURCE_TOP,
+    regular_files,
+)
 
 
 def digest(path):
@@ -44,8 +47,8 @@ def main():
 
     expected = {"kryprobe-v0.1.0-linux-x86_64.tar.gz", "kryprobe-v0.1.0-source.tar.gz"}
     rebuilt = {"RELEASE-MANIFEST.json", "RELEASE-NOTES.md", "SHA256SUMS"}
-    have = {p.name for p in staging.iterdir() if p.is_file()}
-    nonfiles = sorted(p.name for p in staging.iterdir() if not p.is_file())
+    have = {p.name for p in staging.iterdir() if p.is_file() and not p.is_symlink()}
+    nonfiles = sorted(p.name for p in staging.iterdir() if not p.is_file() or p.is_symlink())
     if nonfiles:
         return fail(f"refusing non-regular staging entries: {nonfiles}")
     if not expected <= have:
@@ -61,13 +64,13 @@ def main():
 
     # Staging binary archive: payload members must equal pins, and the
     # staged binary must self-report the same identities with pins enforced.
-    with tarfile.open(staging / "kryprobe-v0.1.0-linux-x86_64.tar.gz", "r:gz") as tar:
-        blobs = {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
-    roots = {n.split("/")[0] for n in blobs}
-    if len(roots) != 1:
-        failures.append("binary archive: expected single top dir")
-        return fail("; ".join(failures))
-    top = roots.pop()
+    try:
+        blobs = regular_files(staging / "kryprobe-v0.1.0-linux-x86_64.tar.gz", V01_BINARY_TOP,
+                              allowed_files=V01_BINARY_FILES,
+                              allowed_prefixes=("LICENSES/",), max_members=5000)
+    except ArchiveError as exc:
+        return fail(f"binary archive: {exc}")
+    top = V01_BINARY_TOP
     want_payload = {"bin/kryprobe": pins["payload"]["cli"],
                     "bin/kryprobe-bpf/kcrypto.bpf.o": pins["payload"]["bpf_api"],
                     "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o": pins["payload"]["bpf_lifecycle"]}
@@ -87,14 +90,18 @@ def main():
         failures.append("binary archive: manifest.json identities differ from pins")
     if failures:
         return fail("; ".join(failures))
-    # The doctor resolves BPF identities from its stage layout, so run it
-    # from a full extraction (removed afterwards), not a lone binary.
+    # The doctor resolves BPF identities from its stage layout. Materialize
+    # only the three digest-pinned regular files, with fresh safe modes;
+    # never let tar metadata create a link or replace the executable.
     import shutil
     import tempfile
     tmp = Path(tempfile.mkdtemp(prefix="verify-bin-"))
     try:
-        with tarfile.open(staging / "kryprobe-v0.1.0-linux-x86_64.tar.gz", "r:gz") as tar:
-            tar.extractall(tmp, filter="data")
+        for rel in want_payload:
+            target = tmp / top / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(blobs[f"{top}/{rel}"])
+            target.chmod(0o755 if rel == "bin/kryprobe" else 0o644)
         cli = tmp / top / "bin" / "kryprobe"
         proc = subprocess.run([str(cli), "doctor", "--versions", "--json"],
                               capture_output=True, text=True, timeout=60)
@@ -117,12 +124,12 @@ def main():
     print("verify-inputs: staged payload self-report OK")
 
     # Staging source archive: vendor/ + LICENSES/dependencies/ tree pin.
-    with tarfile.open(staging / "kryprobe-v0.1.0-source.tar.gz", "r:gz") as tar:
-        src_blobs = {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
-    src_roots = {n.split("/")[0] for n in src_blobs}
-    if len(src_roots) != 1:
-        return fail("source archive: expected single top dir")
-    src_top = src_roots.pop()
+    try:
+        src_blobs = regular_files(staging / "kryprobe-v0.1.0-source.tar.gz", V01_SOURCE_TOP,
+                                  max_members=10_000)
+    except ArchiveError as exc:
+        return fail(f"source archive: {exc}")
+    src_top = V01_SOURCE_TOP
     entries = []
     for name, data in src_blobs.items():
         rel = name[len(src_top) + 1:]
