@@ -160,7 +160,19 @@ fn check_len(text: &str, what: &str) -> Result<(), PolicyError> {
 /// Parses one rule fragment: exact shape, unknown keys rejected.
 pub fn parse_rule(text: &str) -> Result<Rule, PolicyError> {
     check_len(text, "rule")?;
-    serde_saphyr::from_str(text).map_err(|err| PolicyError::new(format!("invalid rule: {err}")))
+    let rule: Rule = serde_saphyr::from_str(text)
+        .map_err(|err| PolicyError::new(format!("invalid rule: {err}")))?;
+    validate_rule_id(&rule)?;
+    Ok(rule)
+}
+
+fn validate_rule_id(rule: &Rule) -> Result<(), PolicyError> {
+    if rule.id.trim().is_empty() {
+        return Err(PolicyError::new(
+            "invalid policy: rule id is empty".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parses policy YAML: exact shape, unknown keys rejected, only
@@ -169,15 +181,15 @@ pub fn parse_rule(text: &str) -> Result<Rule, PolicyError> {
 /// # Example
 ///
 /// Parse the guide's worked example, then evaluate it over an empty
-/// capture with complete coverage: no in-source observations makes
-/// the rule inapplicable, so the verdict is `Clean`.
+/// kernel-crypto capture with complete coverage. Explicitly declaring
+/// the source makes the supported empty capture `Clean`.
 ///
 /// ```
-/// use kryprobe_core::enums::CoverageStatus;
+/// use kryprobe_core::enums::{BackendId, CoverageStatus};
 /// use kryprobe_core::evidence::{
 ///     CoverageSummary, DimensionCoverage, ValidityInterval,
 /// };
-/// use kryprobe_policy::{PolicyVerdict, evaluate, parse_policy};
+/// use kryprobe_policy::{PolicyVerdict, evaluate_for_source, parse_policy};
 ///
 /// let policy = parse_policy(
 ///     "version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n",
@@ -202,7 +214,7 @@ pub fn parse_rule(text: &str) -> Result<Rule, PolicyError> {
 ///     completion: dim,
 /// };
 /// assert!(matches!(
-///     evaluate(&policy, &[], &coverage),
+///     evaluate_for_source(&policy, &[], &coverage, BackendId::KCrypto),
 ///     PolicyVerdict::Clean
 /// ));
 /// ```
@@ -215,6 +227,16 @@ pub fn parse_policy(text: &str) -> Result<Policy, PolicyError> {
             "unsupported policy version: {} (only 1)",
             policy.version
         )));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for rule in &policy.rules {
+        validate_rule_id(rule)?;
+        if !ids.insert(rule.id.as_str()) {
+            return Err(PolicyError::new(format!(
+                "invalid policy: duplicate rule id '{}'",
+                rule.id
+            )));
+        }
     }
     Ok(policy)
 }

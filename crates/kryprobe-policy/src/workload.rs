@@ -13,6 +13,7 @@
 //! attribution is a separately labeled population, never a match and
 //! never a lost-event count.
 
+use kryprobe_core::enums::BackendId;
 use kryprobe_core::evidence::NativeObservation;
 use kryprobe_core::evidence::payload_keys as K;
 use kryprobe_core::ids::ObservationId;
@@ -27,7 +28,7 @@ use kryprobe_core::workload::{
 // rule. This module reexports the selector surface unchanged.
 pub use kryprobe_core::workload::{SelectorError, WorkloadSelector};
 
-use crate::eval::{rule_matches, rule_specified};
+use crate::eval::{policy_scope_uncheckable, rule_matches, rule_specified};
 use crate::rule::{Decision, Policy};
 
 /// One weighted observed row: the policy-crate projection of a common
@@ -177,18 +178,19 @@ pub enum ScopedVerdict<'a> {
     },
     /// No deny matched and the matching population is complete:
     /// every observed call is definitely classified, capture has no
-    /// gaps, and every in-scope deny rule was evaluable.
+    /// gaps, and every deny rule was checkable for the captured sources.
     Clean {
         /// The exact scoped partition behind the verdict.
         partition: ScopePartition,
     },
     /// No deny matched but the selected conclusion is unproven:
     /// unknown weight that could belong to the workload, capture
-    /// gaps that could hide its calls, or an in-scope deny rule no
-    /// fully-specified matching row could answer.
+    /// gaps that could hide its calls, an in-scope deny rule no
+    /// fully-specified matching row could answer, or a deny that the
+    /// captured sources cannot evaluate.
     Inconclusive {
         /// Weaker dimensions in fixed order
-        /// (`capture-gap`, `unknown-match`, `evidence-shape`).
+        /// (`capture-gap`, `unknown-match`, `evidence-shape`, `policy-scope`).
         missing: Vec<String>,
         /// The exact scoped partition behind the verdict.
         partition: ScopePartition,
@@ -276,8 +278,11 @@ pub fn scope_rows(
 /// Fail-closed (H-SEC-02, scoped): matches count only on
 /// fully-specified rows, and a deny rule with in-scope in-source rows
 /// but no fully-specified one makes the check `Inconclusive`
-/// (`evidence-shape`) instead of `Clean`. A deny rule with no
-/// in-scope in-source rows at all is inapplicable, not unevaluable.
+/// (`evidence-shape`) instead of `Clean`. A deny rule outside the
+/// captured sources or using an unsupported field contributes
+/// `policy-scope`. Source is inferred from all supplied rows, including
+/// rows outside the selection; empty input needs
+/// [`evaluate_scoped_for_source`] to declare the captured backend.
 ///
 /// Order mirrors `check`: invalid input refuses (2) before capture
 /// state is consulted; unusable capture refuses (4) before any
@@ -287,6 +292,28 @@ pub fn evaluate_scoped<'a>(
     selector: &WorkloadSelector,
     rows: &[ScopedRow<'a>],
     integrity: CaptureIntegrity,
+) -> Result<ScopedVerdict<'a>, ScopedError> {
+    evaluate_scoped_inner(policy, selector, rows, integrity, None)
+}
+
+/// Evaluate a workload selection with an explicitly known capture backend,
+/// including when the captured workload produced no rows.
+pub fn evaluate_scoped_for_source<'a>(
+    policy: &Policy,
+    selector: &WorkloadSelector,
+    rows: &[ScopedRow<'a>],
+    integrity: CaptureIntegrity,
+    source: BackendId,
+) -> Result<ScopedVerdict<'a>, ScopedError> {
+    evaluate_scoped_inner(policy, selector, rows, integrity, Some(source))
+}
+
+fn evaluate_scoped_inner<'a>(
+    policy: &Policy,
+    selector: &WorkloadSelector,
+    rows: &[ScopedRow<'a>],
+    integrity: CaptureIntegrity,
+    source: Option<BackendId>,
 ) -> Result<ScopedVerdict<'a>, ScopedError> {
     let scoped = scope_rows(selector, rows)?;
     if integrity == CaptureIntegrity::Unusable {
@@ -302,6 +329,9 @@ pub fn evaluate_scoped<'a>(
 
     for rule in &policy.rules {
         if rule.decision != Decision::Deny {
+            continue;
+        }
+        if source.is_some_and(|backend| rule.source != crate::eval::source_name(backend)) {
             continue;
         }
         let matched: Vec<&NativeObservation> = matched_obs
@@ -354,6 +384,13 @@ pub fn evaluate_scoped<'a>(
     }
     if unevaluable {
         missing.push("evidence-shape".to_string());
+    }
+    if policy_scope_uncheckable(
+        policy,
+        rows.iter().map(|row| row.observation.backend),
+        source,
+    ) {
+        missing.push("policy-scope".to_string());
     }
     if missing.is_empty() {
         Ok(ScopedVerdict::Clean {

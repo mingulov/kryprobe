@@ -12,8 +12,10 @@ use crate::live::{DEFAULT_TICK_MS, LiveConfig, LiveError, LiveOutcome, run_live_
 use crate::workload::{
     WorkloadFinishOpts, finish_workload_report, observations_for_rows, precheck_metadata_file,
 };
-use kryprobe_policy::workload::{CaptureIntegrity, ScopedRow, ScopedVerdict, evaluate_scoped};
-use kryprobe_policy::{Policy, evaluate, parse_policy};
+use kryprobe_policy::workload::{
+    CaptureIntegrity, ScopedRow, ScopedVerdict, evaluate_scoped_for_source,
+};
+use kryprobe_policy::{Policy, evaluate_for_source, parse_policy};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_report::workload::GroupBy;
 use std::io::{Read, Write};
@@ -72,7 +74,12 @@ fn finish_check(
         }
     };
     let rendered = crate::verdict::render_check_verdict(
-        evaluate(policy, &outcome.observations, &outcome.coverage),
+        evaluate_for_source(
+            policy,
+            &outcome.observations,
+            &outcome.coverage,
+            outcome.summary.backend,
+        ),
         &outcome.coverage,
     );
     let _ = write!(stdout, "{}", rendered.stdout);
@@ -224,7 +231,13 @@ fn finish_check_scoped(
             observation,
         })
         .collect();
-    let verdict = match evaluate_scoped(policy, &selector, &scoped, integrity) {
+    let verdict = match evaluate_scoped_for_source(
+        policy,
+        &selector,
+        &scoped,
+        integrity,
+        outcome.summary.backend,
+    ) {
         Ok(verdict) => verdict,
         Err(err) => {
             let _ = writeln!(stderr, "check: {err}");
@@ -369,6 +382,40 @@ mod tests {
     fn check_window_defaults_to_60s() {
         assert_eq!(check_window_secs(None), 60);
         assert_eq!(check_window_secs(Some(2)), 2);
+    }
+
+    #[test]
+    fn known_complete_empty_capture_can_check_a_supported_policy() {
+        let outcome = outcome_with(Vec::new(), healthy_coverage(0));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_check(Ok(outcome), &clean_policy(), &mut stdout, &mut stderr);
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(stdout).unwrap(), "CLEAN\n");
+    }
+
+    #[test]
+    fn known_empty_workload_capture_keeps_the_real_capture_gap_reason() {
+        let mut outcome = outcome_with(Vec::new(), healthy_coverage(0));
+        outcome.workload_capture = Some(workload_capture(Vec::new(), 0));
+        outcome.workload_preflight = Some(workload_preflight_unavailable(
+            kryprobe_core::workload::MetadataUnavailable::NoPrincipal,
+        ));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_check_scoped(
+            Ok(outcome),
+            &clean_policy(),
+            42,
+            &scoped_opts(42),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "INCONCLUSIVE missing=capture-gap\n"
+        );
     }
 
     #[test]
