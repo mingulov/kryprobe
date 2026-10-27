@@ -264,7 +264,7 @@ def build_once(src, head, tree, pins, pins_bytes, payload, vendor, work):
     return binary, source, abi
 
 
-def pack(root, path):
+def pack(root, path, asset_name):
     """Create a stable gzip/tar and compare every archived file to the tree."""
     files = {f"{root.name}/{p.relative_to(root)}": sha(p.read_bytes())
              for p in sorted(root.rglob("*")) if p.is_file()}
@@ -287,7 +287,7 @@ def pack(root, path):
     packed = regular_files(path, top, max_members=10_000, max_bytes=256 << 20)
     if {name: sha(data) for name, data in packed.items()} != files:
         raise ReleaseError("packed archive differs from assembled tree")
-    return {"asset": path.name, "sha256": sha(path.read_bytes()),
+    return {"asset": asset_name, "sha256": sha(path.read_bytes()),
             "bytes": path.stat().st_size, "files": len(files)}
 
 
@@ -347,8 +347,8 @@ def assemble(src, staging, pins, pins_bytes, work, out):
         (source_a, source_b, "kryprobe-v0.2.0-source.tar.gz"),
     ):
         pa, pb = work / ("a-" + name), work / ("b-" + name)
-        seal = pack(a, pa)
-        pack(b, pb)
+        seal = pack(a, pa, name)
+        pack(b, pb, name)
         if pa.read_bytes() != pb.read_bytes():
             raise ReleaseError("release archive is not deterministic")
         shutil.copyfile(pa, out / name)
@@ -366,6 +366,11 @@ def assemble(src, staging, pins, pins_bytes, work, out):
              "kryprobe-v0.2.0-linux-x86_64.tar.gz", "kryprobe-v0.2.0-source.tar.gz")
     (out / "SHA256SUMS").write_text("".join(
         f"{sha((out / name).read_bytes())}  {name}\n" for name in names))
+    for entry in assets:
+        delivered = out / entry["asset"]
+        if (not delivered.is_file() or sha(delivered.read_bytes()) != entry["sha256"]
+                or delivered.stat().st_size != entry["bytes"]):
+            raise ReleaseError("release manifest asset differs from delivered bytes")
     if {p.name for p in out.iterdir()} != set(names) | {"SHA256SUMS"}:
         raise ReleaseError("release output differs from five-asset allowlist")
     return assets
