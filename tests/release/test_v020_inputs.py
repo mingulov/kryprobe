@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Finite contracts for the v0.2.0 draft archive inputs."""
+
+import hashlib
+import importlib.util
+import io
+import json
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RELEASE_DIR = ROOT / "packaging/release"
+sys.path.insert(0, str(RELEASE_DIR))
+SPEC = importlib.util.spec_from_file_location("v020_release", RELEASE_DIR / "v020.py")
+V020 = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(V020)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_tar(path, top, files, later=None):
+    with tarfile.open(path, "w:gz") as tar:
+        for rel, data in files.items():
+            member = tarfile.TarInfo(f"{top}/{rel}")
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+        if later:
+            tar.addfile(later)
+
+
+class V020Inputs(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="v020-inputs-")
+        self.addCleanup(self.scratch.cleanup)
+        self.staging = Path(self.scratch.name)
+        self.payload = {rel: rel.encode() for rel in (
+            "bin/kryprobe", "bin/kryprobe-workload-helper",
+            "bin/kryprobe-bpf/kcrypto.bpf.o",
+            "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
+        )}
+        digests = {rel: sha(data) for rel, data in self.payload.items()}
+        manifest = {
+            "kryprobe_release_manifest": 3,
+            "binary": {"path": "bin/kryprobe", "sha256": digests["bin/kryprobe"]},
+            "helper": {"path": "bin/kryprobe-workload-helper",
+                       "sha256": digests["bin/kryprobe-workload-helper"]},
+            "objects": [
+                {"name": "kcrypto.bpf.o", "path": "bin/kryprobe-bpf/kcrypto.bpf.o",
+                 "sha256": digests["bin/kryprobe-bpf/kcrypto.bpf.o"]},
+                {"name": "kcrypto-lifecycle.bpf.o",
+                 "path": "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
+                 "sha256": digests["bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"]},
+            ],
+            "pins_enforced": True,
+            "profile_pins_enforced": True,
+            "pin_digests": [digests["bin/kryprobe-bpf/kcrypto.bpf.o"],
+                            digests["bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"]],
+        }
+        self.binary = dict(self.payload)
+        self.binary["manifest.json"] = (json.dumps(manifest, separators=(",", ":")) + "\n").encode()
+        self.binary["sha256sums.txt"] = "".join(
+            f"{digests[rel]}  {rel}\n" for rel in (
+                "bin/kryprobe", "bin/kryprobe-bpf/kcrypto.bpf.o",
+                "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
+                "bin/kryprobe-workload-helper",
+            )).encode()
+        self.vendor = {"vendor/one/src/lib.rs": b"one",
+                       "LICENSES/dependencies/one.txt": b"MIT"}
+        listing = "".join(f"{sha(data)}  {rel}\n" for rel, data in sorted(self.vendor.items()))
+        self.pins = {"$schema": "kryprobe/release-pins-2", "release": "0.2.0",
+                     "source_commit": "a" * 40, "source_tree": "b" * 40,
+                     "payload": digests,
+                     "vendor_tree_sha256": sha(listing.encode()),
+                     "vendor_tree_files": len(self.vendor)}
+        self.write_inputs()
+
+    def write_inputs(self):
+        write_tar(self.staging / V020.BINARY_STAGE, V020.BINARY_STAGE.removesuffix(".tar.gz"),
+                  self.binary)
+        write_tar(self.staging / V020.SOURCE_STAGE, V020.SOURCE_STAGE.removesuffix(".tar.gz"),
+                  self.vendor)
+
+    def test_exact_inputs_accept(self):
+        binary, vendor = V020.verify_staging(self.staging, self.pins)
+        self.assertEqual(binary, self.binary)
+        self.assertEqual(vendor, self.vendor)
+
+    def test_missing_helper_and_unexpected_member_refuse(self):
+        self.binary.pop("bin/kryprobe-workload-helper")
+        self.write_inputs()
+        with self.assertRaises(V020.ReleaseError):
+            V020.verify_staging(self.staging, self.pins)
+        self.binary["bin/kryprobe-workload-helper"] = self.payload["bin/kryprobe-workload-helper"]
+        self.vendor["evidence/raw.csv"] = b"private"
+        self.write_inputs()
+        with self.assertRaises(V020.ReleaseError):
+            V020.verify_staging(self.staging, self.pins)
+
+    def test_unpinned_or_wrong_source_refuses(self):
+        self.pins["source_commit"] = None
+        with self.assertRaises(V020.ReleaseError):
+            V020.verify_staging(self.staging, self.pins)
+        self.pins["source_commit"] = "a" * 40
+        self.pins["payload"]["bin/kryprobe-workload-helper"] = "c" * 64
+        with self.assertRaises(V020.ReleaseError):
+            V020.verify_staging(self.staging, self.pins)
+
+    def test_later_link_refused_before_payload_use(self):
+        link = tarfile.TarInfo(V020.BINARY_STAGE.removesuffix(".tar.gz") + "/bin/kryprobe")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../README.txt"
+        write_tar(self.staging / V020.BINARY_STAGE,
+                  V020.BINARY_STAGE.removesuffix(".tar.gz"), self.binary, link)
+        with self.assertRaises(V020.ReleaseError):
+            V020.verify_staging(self.staging, self.pins)
+
+
+if __name__ == "__main__":
+    unittest.main()
