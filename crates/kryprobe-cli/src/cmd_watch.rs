@@ -7,8 +7,8 @@
 //! observation per full row key and sums across result classes and
 //! contexts. `report --system` (human) renders these same tables via
 //! [`render_watch_tables`](kryprobe_report::live_render::render_watch_tables);
-//! only the exit code differs (watch exits 0 on any completed capture,
-//! report exits 0/3 on the verdict). The tables themselves live in
+//! both return 0 for complete evidence and 3 for a partial capture.
+//! The tables themselves live in
 //! `kryprobe-report` (1B-H2/1B-M8); this module is dispatch + runtime
 //! facts + test fixtures.
 
@@ -21,14 +21,16 @@ use crate::request_filter::{
 };
 use crate::workload::{
     WorkloadFinishOpts, finish_workload_report, precheck_metadata_file, render_workload_text,
+    workload_exit_code,
 };
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_report::workload::GroupBy;
 use std::io::Write;
 use std::path::Path;
 
-/// Finishes a capture: tables to stdout (exit 0, or 3 when the window
-/// was SIGINT-cut) or the named failure to stderr (`Unusable` → 4,
+/// Finishes a capture: tables to stdout (exit 0 when complete, or 3
+/// when evidence is partial or the window was SIGINT-cut) or the named
+/// failure to stderr (`Unusable` → 4,
 /// `Internal` → 1 via [`LiveError::exit_code`]). An active CLI filter
 /// applies post-ingestion first (P6-N3): filtered-out rows hide,
 /// tallies ride coverage + the FILTER line. `workload` carries the
@@ -79,6 +81,8 @@ fn finish_watch(
             // tables above as the preserved evidence.
             let code = if outcome.interrupted {
                 let _ = writeln!(stderr, "watch: interrupted by SIGINT — partial window");
+                3
+            } else if !kryprobe_report::live_render::trailer_dims(&outcome.coverage).is_empty() {
                 3
             } else {
                 0
@@ -150,9 +154,8 @@ pub fn run_watch(
 }
 
 /// Finishes a workload-mode capture: serve metadata (bounded,
-/// post-capture), assemble the typed report, render its text. Exit
-/// keeps the historical watch rule (0 completed, 3 interrupted) —
-/// gaps ride the report text, which names them.
+/// post-capture), assemble the typed report, render its text, and return
+/// the report's complete/partial exit.
 fn finish_watch_workload(
     outcome: &LiveOutcome,
     opts: &WorkloadFinishOpts,
@@ -168,12 +171,10 @@ fn finish_watch_workload(
         }
     };
     let text = render_workload_text(outcome, &finished);
-    let code = if outcome.interrupted {
+    if outcome.interrupted {
         let _ = writeln!(stderr, "watch: interrupted by SIGINT — partial window");
-        3
-    } else {
-        0
-    };
+    }
+    let code = workload_exit_code(&finished.report, outcome.interrupted);
     let code = emit_stdout_text(stdout, stderr, "watch", &text, code);
     crate::live::emit_stop_line(outcome, t_render, stderr);
     code
@@ -950,10 +951,10 @@ mod tests {
     fn finish_with_pid_filter_hides_mismatch_and_tallies() {
         // P6-N3: the production watch path applies the submitter
         // filter post-ingestion — the mismatched who row hides, the
-        // FILTER line tallies exactly. Fixture tids: 4243 (python3)
-        // and 13 (bash).
+        // FILTER line tallies exactly. Fixture process IDs: 4242
+        // (python3) and 12 (bash).
         let filter = FilterArgs {
-            pid: Some(4243),
+            pid: Some(4242),
             uid: None,
             comm: None,
         };
@@ -968,8 +969,38 @@ mod tests {
         );
         assert!(text.contains("python3"), "admitted row renders:\n{text}");
         assert!(
+            text.contains("system-wide, unfiltered"),
+            "aggregate totals must be labeled:\n{text}"
+        );
+        assert!(
             !text.contains("bash"),
             "filtered-out row hides (comm + pcomm):\n{text}"
+        );
+    }
+
+    #[test]
+    fn filtered_watch_labels_system_totals_and_selects_process_id() {
+        let filter = FilterArgs {
+            pid: Some(4242),
+            uid: None,
+            comm: None,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_watch(Ok(watch_fixture()), &filter, None, &mut stdout, &mut stderr);
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("python3"),
+            "process's who row must remain: {text}"
+        );
+        assert!(
+            !text.contains("bash"),
+            "other process must be hidden: {text}"
+        );
+        assert!(
+            text.contains("system-wide, unfiltered"),
+            "aggregate totals must be labeled: {text}"
         );
     }
 
@@ -997,6 +1028,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn partial_watch_captures_do_not_exit_success() {
+        let mut failures = Vec::new();
+        for (name, outcome, opts) in [
+            ("system", partial_fixture(), None),
+            ("workload", workload_outcome(), Some(workload_opts())),
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = finish_watch(
+                Ok(outcome),
+                &FilterArgs::default(),
+                opts.as_ref(),
+                &mut stdout,
+                &mut stderr,
+            );
+            if code != 3 {
+                failures.push(format!("{name}: exit={code}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "partial captures must be inconclusive: {failures:?}"
+        );
+    }
+
     fn workload_opts() -> WorkloadFinishOpts {
         WorkloadFinishOpts {
             group_by: GroupBy::Cgroup,
@@ -1007,11 +1064,10 @@ mod tests {
     }
 
     #[test]
-    fn workload_watch_renders_typed_report_and_keeps_watch_exits() {
+    fn workload_watch_renders_typed_report_and_exits_on_coverage() {
         // M1: workload mode renders the common typed report (raw-ID
         // rows + typed unavailability here — no helper serves) and
-        // keeps the historical watch exit rule (0 completed, 3
-        // interrupted — gaps ride the text, which names them).
+        // is inconclusive for the fixture's unreconciled ledger.
         for interrupted in [false, true] {
             let mut outcome = workload_outcome();
             outcome.interrupted = interrupted;
@@ -1024,7 +1080,7 @@ mod tests {
                 &mut stdout,
                 &mut stderr,
             );
-            assert_eq!(code, if interrupted { 3 } else { 0 });
+            assert_eq!(code, 3);
             let text = String::from_utf8(stdout).expect("utf-8");
             assert!(
                 text.contains("workload-report v2 session"),

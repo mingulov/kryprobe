@@ -611,6 +611,9 @@ pub fn render_watch_tables_filtered(
     }
     let mut text = String::from(HEADER);
     text.push('\n');
+    if filter.is_some() {
+        text.push_str("Aggregate rows and TOTAL: system-wide, unfiltered\n");
+    }
     for (key, acc) in &rows {
         text.push_str(&format!(
             "{} {} {} {} {} {} {} {} {}\n",

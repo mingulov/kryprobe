@@ -152,7 +152,6 @@ fn btf_gate_predicate_case() {
 #[test]
 fn doctor_human_markers_case() {
     let output = run(&["doctor"]);
-    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
     let stdout = stdout_of(&output);
     for name in PROBE_NAMES {
         assert!(
@@ -195,8 +194,9 @@ fn doctor_human_markers_case() {
         .find(|line| line.starts_with("verdict: "))
         .expect("missing verdict line");
     if verdict == "verdict: ready" {
-        // Exact ready render.
+        assert_eq!(output.status.code(), Some(0));
     } else {
+        assert_eq!(output.status.code(), Some(3));
         let pieces = verdict
             .strip_prefix("verdict: degraded: ")
             .expect("bad verdict render");
@@ -213,7 +213,6 @@ fn doctor_human_markers_case() {
 #[test]
 fn doctor_json_shape_case() {
     let output = run(&["doctor", "--json"]);
-    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
     let json: serde_json::Value = serde_json::from_str(&stdout_of(&output)).expect("doctor json");
     let probes = json["probes"].as_array().expect("probes array");
     assert_eq!(probes.len(), 20);
@@ -246,6 +245,10 @@ fn doctor_json_shape_case() {
     assert_eq!(json["coverage_profile"], "kernel-crypto-v1");
     let verdict = &json["verdict"];
     let status = verdict["status"].as_str().expect("verdict status");
+    assert_eq!(
+        output.status.code(),
+        Some(if status == "ready" { 0 } else { 3 })
+    );
     assert!(
         ["ready", "degraded"].contains(&status),
         "bad status {status}"
@@ -267,22 +270,23 @@ fn doctor_json_shape_case() {
 
 #[test]
 fn token_status_case() {
-    // K5: read-only, unprivileged, exit 0 on any box; the built binary
-    // carries no file caps and no pin exists here.
+    // K5: read-only and unprivileged; the built binary carries no
+    // file caps, and the pin line determines the exit on this host.
     let output = run(&["token", "status"]);
-    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
     let stdout = stdout_of(&output);
     assert!(
         stdout.contains("caps: none not-effective"),
         "caps line: {stdout:?}"
     );
-    assert!(
-        stdout.contains("pin: absent unreadable"),
-        "pin line: {stdout:?}"
-    );
-    // Missing target reports with a reason, still exit 0.
+    let pin_usable = match stdout.lines().find(|line| line.starts_with("pin: ")) {
+        Some("pin: present readable") => true,
+        Some("pin: present unreadable" | "pin: absent unreadable") => false,
+        other => panic!("unexpected pin line {other:?}: {stdout:?}"),
+    };
+    assert_eq!(output.status.code(), Some(if pin_usable { 0 } else { 3 }));
+    // Missing target reports with a reason and inconclusive status.
     let output = run(&["token", "status", "--bin", "/nonexistent-k5-zzz"]);
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(3));
     assert!(stdout_of(&output).contains("caps: unreadable ("));
     // Mint grammar errors are usage errors (exit 2), never panics.
     let output = run(&["token"]);
@@ -1198,8 +1202,8 @@ fn watch_live_proves_traffic_case() {
     traffic.join().expect("traffic joins");
     assert_eq!(
         output.status.code(),
-        Some(0),
-        "uninterrupted watch completes with exit 0; stderr: {}",
+        Some(3),
+        "the partial watch exits 3; stderr: {}",
         stderr_of(&output)
     );
     let stdout = stdout_of(&output);

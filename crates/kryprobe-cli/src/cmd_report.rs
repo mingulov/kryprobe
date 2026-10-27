@@ -706,6 +706,21 @@ pub fn run_report_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_jsonl_report_is_invalid_input() {
+        let scratch = kryprobe_testkit::TempDir::named("empty-jsonl-report").expect("temp dir");
+        for (name, content) in [("zero.jsonl", ""), ("blank.jsonl", " \n\t\r\n")] {
+            let file = scratch.path().join(name);
+            std::fs::write(&file, content).expect("write empty report");
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run(&file, &mut stdout, &mut stderr);
+            assert_eq!(code, 2, "{name} is invalid input");
+            assert!(stdout.is_empty(), "invalid input must not render a report");
+            assert!(String::from_utf8(stderr).unwrap().contains("empty"));
+        }
+    }
     use crate::cmd_watch::fixtures::*;
     use kryprobe_testkit::assert_golden;
     use std::path::PathBuf;

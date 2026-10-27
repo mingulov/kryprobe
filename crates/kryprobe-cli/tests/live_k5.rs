@@ -493,7 +493,17 @@ fn setcap_roundtrip_unpriv() {
     let stdout = String::from_utf8(output.stdout).expect("watch stdout utf-8");
     let stderr = String::from_utf8(output.stderr).expect("watch stderr utf-8");
     println!("{TEST}: watch stdout:\n{stdout}\n{TEST}: watch stderr:\n{stderr}");
-    assert_eq!(output.status.code(), Some(0), "unpriv watch exits 0");
+    let expected = if stdout.lines().any(|line| line.starts_with("PARTIAL:")) {
+        3
+    } else {
+        assert!(stdout.lines().any(|line| line == "COMPLETE"));
+        0
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "watch exit follows coverage"
+    );
     let total = parse_total_calls(&stdout).expect("TOTAL line parses");
     assert!(total > 0, "TOTAL calls > 0, got {total}");
 

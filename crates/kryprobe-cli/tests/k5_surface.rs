@@ -466,7 +466,8 @@ fn k5_live_no_mechanism_names_mint() {
 #[test]
 fn k5_doctor_reports_token_delegated() {
     let (code, stdout, _) = run_cli(&["kryprobe", "doctor"]);
-    assert_eq!(code, 0);
+    let ready = stdout.lines().any(|line| line == "verdict: ready");
+    assert_eq!(code, if ready { 0 } else { 3 });
     let line = stdout
         .lines()
         .find(|line| line.starts_with("probe token_delegated:"))
@@ -480,8 +481,15 @@ fn k5_doctor_reports_token_delegated() {
 #[test]
 fn k5_doctor_json_includes_token_delegated() {
     let (code, stdout, _) = run_cli(&["kryprobe", "doctor", "--json"]);
-    assert_eq!(code, 0);
     let doc: serde_json::Value = serde_json::from_str(&stdout).expect("doctor json parses");
+    assert_eq!(
+        code,
+        if doc["verdict"]["status"] == "ready" {
+            0
+        } else {
+            3
+        }
+    );
     let probes = doc["probes"].as_array().expect("probes array");
     let probe = probes
         .iter()
@@ -539,14 +547,18 @@ fn k5_doctor_token_delegated_matrix() {
 
 #[test]
 fn k5_token_status_reports_caps_and_pin() {
-    // The test binary carries no file caps and no pin exists on this
-    // box: both lines render their honest negative, exit 0.
+    // The test binary carries no file caps; the host may or may not
+    // have a default pin, so the exit must agree with the pin line.
     let (code, stdout, _) = run_cli(&["kryprobe", "token", "status"]);
-    assert_eq!(code, 0);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 2, "caps + pin lines: {stdout:?}");
     assert_eq!(lines[0], "caps: none not-effective");
-    assert_eq!(lines[1], "pin: absent unreadable");
+    let pin_usable = match lines[1] {
+        "pin: present readable" => true,
+        "pin: present unreadable" | "pin: absent unreadable" => false,
+        other => panic!("unexpected pin status: {other}"),
+    };
+    assert_eq!(code, if pin_usable { 0 } else { 3 });
 }
 
 #[test]
@@ -554,7 +566,7 @@ fn k5_token_status_default_bin_is_current_exe() {
     // `--bin` pointing at our own exe renders byte-identical output to
     // the default (pins the default-target rule without privilege).
     let exe = std::env::current_exe().expect("current exe");
-    let (_, default_out, _) = run_cli(&["kryprobe", "token", "status"]);
+    let (default_code, default_out, _) = run_cli(&["kryprobe", "token", "status"]);
     let (code, explicit_out, _) = run_cli(&[
         "kryprobe",
         "token",
@@ -562,7 +574,7 @@ fn k5_token_status_default_bin_is_current_exe() {
         "--bin",
         exe.to_str().expect("utf-8 exe"),
     ]);
-    assert_eq!(code, 0);
+    assert_eq!(code, default_code);
     assert_eq!(explicit_out, default_out);
 }
 
@@ -575,7 +587,7 @@ fn k5_token_status_missing_bin_reports_unreadable() {
         "--bin",
         "/nonexistent-k5-zzz",
     ]);
-    assert_eq!(code, 0, "missing xattr/file reports, never crashes");
+    assert_eq!(code, 3, "missing xattr/file reports, never crashes");
     assert!(
         stdout.contains("caps: unreadable ("),
         "reason carried: {stdout:?}"

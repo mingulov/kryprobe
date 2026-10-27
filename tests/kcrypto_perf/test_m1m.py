@@ -1414,6 +1414,43 @@ class LabOracleTests(unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod
 
+    def test_watch_journey_records_the_partial_capture(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        a25 = self._a25()
+        args = SimpleNamespace(out=Path("unused"))
+        traffic = SimpleNamespace(pid=123)
+        partial = SimpleNamespace(
+            returncode=3,
+            stdout="TOTAL - - - 7 70 7 0 0\n"
+                   "PARTIAL: capture-integrity,completion\n",
+        )
+        usage = SimpleNamespace(returncode=2, stdout="")
+        with mock.patch.object(a25, "a25_preflight", return_value={}), \
+                mock.patch.object(a25, "need_driver", return_value=Path("driver")), \
+                mock.patch.object(a25, "start_traffic", return_value=(traffic, Path("ledger"))), \
+                mock.patch.object(a25.lab, "proc_exited", return_value=False), \
+                mock.patch.object(a25, "reap_traffic", return_value={"ops_total": 7}), \
+                mock.patch.object(a25.time, "sleep"), \
+                mock.patch.object(a25, "run", side_effect=[partial, usage]) as run, \
+                mock.patch.object(a25, "write_receipt") as receipt:
+            self.assertEqual(a25.journey_watch(args), 0)
+            for code, text in [
+                (0, partial.stdout),
+                (3, "TOTAL - - - 7 70 7 0 0\nCOMPLETE\n"),
+                (3, "TOTAL - - - 7 70 7 0 0\nPARTIAL: attachment\n"),
+                (3, "TOTAL - - - 0 0 0 0 0\nPARTIAL: capture-integrity,completion\n"),
+            ]:
+                run.side_effect = [SimpleNamespace(returncode=code, stdout=text)]
+                with self.assertRaises(a25.LabError):
+                    a25.journey_watch(args)
+        result = receipt.call_args.args[2]
+        self.assertEqual(result["capture_exit"], 3)
+        self.assertEqual(result["capture_verdict"], "PARTIAL")
+        self.assertEqual(result["capture_missing"], ["capture-integrity", "completion"])
+        self.assertEqual(result["complete_capture"], "NOT_RUN")
+
     def test_inventory_diff_clean(self):
         common = self._common()
         before = {"containers": ["db"], "networks": ["bridge"]}

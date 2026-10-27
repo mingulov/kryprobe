@@ -82,17 +82,17 @@ fn finish_check(
         ),
         &outcome.coverage,
     );
-    let _ = write!(stdout, "{}", rendered.stdout);
-    let _ = write!(stderr, "{}", rendered.stderr);
     // 4B-M5: an interrupted window is partial evidence — exit 3 —
     // unless the verdict already fired (10 wins: a violation on a
     // cut-short window is still a violation).
     if outcome.interrupted && rendered.code == 0 {
+        let _ = writeln!(stdout, "INCONCLUSIVE missing=interrupted-window");
         let _ = writeln!(stderr, "check: interrupted by SIGINT — partial window");
-        3
-    } else {
-        rendered.code
+        return 3;
     }
+    let _ = write!(stdout, "{}", rendered.stdout);
+    let _ = write!(stderr, "{}", rendered.stderr);
+    rendered.code
 }
 
 /// Runs `check --system`: parse the policy (exit 2 on any rejection),
@@ -486,6 +486,61 @@ mod tests {
     }
 
     #[test]
+    fn check_finish_names_inapplicable_policy_and_missing_evidence() {
+        let observation = agg_obs(
+            1, "skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process", 3, 300, 3, 0, 0,
+        );
+        let mut failures = Vec::new();
+        for (policy_text, missing) in [
+            (
+                "version: 1\nrules:\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+                "policy-scope",
+            ),
+            (
+                "version: 1\nrules:\n  - id: uid\n    source: kernel-crypto\n    match: {uid: 1000}\n    decision: deny\n",
+                "evidence-shape",
+            ),
+        ] {
+            let policy = parse_policy(policy_text).expect("policy parses");
+            let outcome = outcome_with(vec![observation.clone()], healthy_coverage(1));
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = finish_check(Ok(outcome), &policy, &mut stdout, &mut stderr);
+            let stdout = String::from_utf8(stdout).unwrap();
+            let stderr = String::from_utf8(stderr).unwrap();
+            if code != 3
+                || stdout != format!("INCONCLUSIVE missing={missing}\n")
+                || !stderr.contains(missing)
+            {
+                failures.push(format!(
+                    "{missing}: exit={code} stdout={stdout:?} stderr={stderr:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "missing policy reasons: {failures:?}");
+    }
+
+    #[test]
+    fn check_finish_preserves_coverage_and_policy_reasons_together() {
+        let policy = parse_policy(
+            "version: 1\nrules:\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+        )
+        .unwrap();
+        let mut outcome = md5_outcome();
+        outcome.coverage = gapped_coverage();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            finish_check(Ok(outcome), &policy, &mut stdout, &mut stderr),
+            3
+        );
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "INCONCLUSIVE missing=attach,capture-integrity,policy-scope\n"
+        );
+    }
+
+    #[test]
     fn check_finish_violation_stands_over_gaps() {
         // Findings stand: a deny match exits 10 even when other
         // coverage is partial (engine verdict, CLI mapping).
@@ -507,6 +562,10 @@ mod tests {
         let mut stderr = Vec::new();
         let code = finish_check(Ok(clean), &clean_policy(), &mut stdout, &mut stderr);
         assert_eq!(code, 3);
+        assert_eq!(
+            String::from_utf8(stdout).expect("utf-8"),
+            "INCONCLUSIVE missing=interrupted-window\n"
+        );
         assert!(
             String::from_utf8(stderr)
                 .expect("utf-8")
@@ -519,6 +578,7 @@ mod tests {
         let mut stderr = Vec::new();
         let code = finish_check(Ok(violated), &deny_md5(), &mut stdout, &mut stderr);
         assert_eq!(code, 10);
+        assert!(String::from_utf8(stdout).unwrap().starts_with("VIOLATION "));
     }
 
     #[test]

@@ -233,8 +233,8 @@ def run_with_closed_stdout(cmd: list, timeout_s: float):
 DRY_RUN_STEPS = {
     "watch": [
         "installed watch --system over M1-driver traffic",
-        "oracle: rc 0 + rows observed + driver ops > 0; "
-        "bare watch refuses 2",
+        "oracle: rc 3 + named PARTIAL coverage + observed calls + "
+        "driver ops > 0; bare watch refuses 2; COMPLETE is NOT_RUN",
     ],
     "report": [
         "installed workload-json as root (no_principal) and as "
@@ -477,10 +477,20 @@ def journey_watch(args) -> int:
     finally:
         summary = reap_traffic(traffic, ledger, "watch-traffic",
                                60)
-    if proc.returncode != EXPECTED_EXITS["complete"]:
-        raise LabError(f"watch rc={proc.returncode}, want 0")
-    if not proc.stdout.strip():
-        raise LabError("watch observed no rows under traffic")
+    if proc.returncode != EXPECTED_EXITS["cannot-establish"]:
+        raise LabError(f"watch rc={proc.returncode}, want 3 (partial capture)")
+    trailers = [line for line in proc.stdout.splitlines()
+                if line.startswith("PARTIAL: ")]
+    if len(trailers) != 1:
+        raise LabError("watch missing a single PARTIAL trailer")
+    missing = trailers[0][len("PARTIAL: "):].split(",")
+    if not set(EXPECTED_CLEAN_MISSING).issubset(missing):
+        raise LabError(f"watch missing expected coverage gaps: {missing}")
+    totals = [line.split() for line in proc.stdout.splitlines()
+              if line.startswith("TOTAL ")]
+    if len(totals) != 1 or len(totals[0]) != 9 or \
+            not totals[0][4].isdigit() or int(totals[0][4]) <= 0:
+        raise LabError("watch observed no calls under traffic")
     if summary["ops_total"] <= 0:
         raise LabError("traffic proof empty (no driver ops)")
     neg = run(["kryprobe", "watch"], 30)
@@ -489,11 +499,16 @@ def journey_watch(args) -> int:
     write_receipt(args.out, "a25-watch",
                   {"started_utc": utcnow(), "caps": caps,
                    "watch_bytes": len(proc.stdout),
+                   "capture_exit": proc.returncode,
+                   "capture_verdict": "PARTIAL",
+                   "capture_missing": missing,
+                   "complete_capture": "NOT_RUN",
                    "driver_ops": summary["ops_total"],
                    "bare_watch_rc": neg.returncode,
-                   "verdict": "PASS"})
-    print(f"watch PASS: {len(proc.stdout)} bytes over "
-          f"{summary['ops_total']} driver ops")
+                   "journey_check": "PASS", "verdict": "PARTIAL"})
+    print(f"watch partial-capture check PASS: {len(proc.stdout)} bytes over "
+          f"{summary['ops_total']} driver ops; missing={','.join(missing)}; "
+          "COMPLETE capture NOT_RUN")
     return 0
 
 

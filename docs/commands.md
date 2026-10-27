@@ -40,7 +40,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 ```
 
 - `doctor` prints the capability probe matrix (`Pass`/`Denied`/
-  `Skipped`, every denial naming stage + errno) plus backend rows.
+  `Skipped`, every denial naming stage + errno) plus backend rows;
+  it exits 0 when ready and 3 when degraded.
   `doctor --versions [--json]` prints artifact versions instead:
   binary + kcrypto/spine object paths + sha256 + the
   `pins_enforced` bit (see `docs/json.md`).
@@ -83,7 +84,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   (validated event-v0 JSONL: session envelope records, same
   coverage verdict as the human trailer) to stdout or `--out`
   (exit 0 complete, 3 partial); `watch` renders the same
-  tables and exits 0 on any completed capture. `check` requires
+  tables and uses the same coverage exits. `check` requires
   `--policy` (no default policy; bad policy is exit 2, parsed before
   capture) and evaluates one capture against the explicit-rules
   policy: exit 10 prints `VIOLATION rule=…` plus stderr detail naming
@@ -92,6 +93,11 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   three. Legacy workload selectors (`--pid`, `--tree`, `--cgroup`,
   `--unit`) stay deferred past v0.1 and are rejected naming the
   deferral; `--comm` filters are unchanged.
+- `--filter-pid` selects the observed submitter's process ID (TGID),
+  not a single thread ID. These filters apply to attribution rows;
+  aggregate rows and TOTAL remain system-wide and are labeled as such
+  in human output. JSON and JSONL aggregate observations likewise remain
+  system-wide.
 - M1 workload views (`watch`/`report --system`, `check --system`):
   `--group-by cgroup|container` renders the common typed workload
   report (per-workload crypto call counts joined to kernel
@@ -158,9 +164,10 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   kryprobe binary without `--force`, or on receipt-overwrite without
   `--force`. See `docs/deployment.md` for the deploy runbook
   (install → `mint` → verify, re-mint after every binary swap).
-- `token status` reports file caps + token-pin usability for `--bin`
-  (default: the running binary). Never privileged; exit 0 always
-  (findings ride the output, not the exit code).
+- `token status` reports file caps + default token-pin usability for `--bin`
+  (default: the running binary). Never privileged; exit 0 when a
+  reported mechanism is available and 3 otherwise. A configured file
+  capability is not proof that the kernel will permit attachment.
 - `watch`/`report --system`/`check --system` accept `--token PATH`
   to point BPF token-FD delegation at an explicit bpffs pin (see the
   env table: `--token` beats `KRYPROBE_TOKEN` beats default-pin
@@ -174,7 +181,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 | `KRYPROBE_BPF_OBJ` | `selftest bpf`, benches | Spine object path (default: `target/kryprobe-bpf/spine.bpf.o`). Ignored when elevated. |
 | `KRYPROBE_FIXTURE` | `selftest bpf`, benches | `spine_fixture` binary path (dev-only override). Ignored when elevated — an elevated selftest never executes an env-steered helper. |
 | `KRYPROBE_TOKEN_WORKER` | lane tests | `token_worker` binary path (dev-only override, same elevated rule). |
-| `KRYPROBE_TOKEN` | `watch`/`report`/`check`, `token status` | BPF token bpffs pin path (a path, not a credential): `--token` > env > default-pin discovery. |
+| `KRYPROBE_TOKEN` | `watch`/`report`/`check` | BPF token bpffs pin path (a path, not a credential): `--token` > env > default-pin discovery. |
 | `KRYPROBE_SMOKE_WORKER` | `token_worker` | Internal spawn marker (`=1` only; set by the spawner, not operators). |
 | `KRYPROBE_UPDATE_GOLDENS` | testkit golden tests | When `=1`, a golden mismatch rewrites the file instead of failing (tests only, never product). |
 | `KRYPROBE_PIN_DIGESTS` | `kryprobe-privilege` build | Comma-separated sha256 pins for release BPF objects (build-time; see below). |

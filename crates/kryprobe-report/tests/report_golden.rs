@@ -543,7 +543,7 @@ fn atomic_write_roundtrip_case() {
     let second = JsonlWriter::new("session:second");
     second.write_file_atomic(&path).expect("rewrite");
     assert_eq!(std::fs::read_to_string(&path).expect("read back"), "");
-    assert!(validate_file(&path).is_empty());
+    assert_eq!(validate_file(&path), vec![ValidationFinding::EmptyStream]);
 }
 
 #[test]

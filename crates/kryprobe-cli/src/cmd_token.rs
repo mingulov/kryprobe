@@ -23,6 +23,9 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+/// Linux capability number for the legacy BPF authority.
+const CAP_SYS_ADMIN: u32 = 21;
+
 /// Mint target: `--bin` or the current exe (`/proc/self/exe` via
 /// [`std::env::current_exe`]), always canonicalized (L-SEC-03):
 /// symlinks resolve to the real binary (never the link), and
@@ -202,17 +205,27 @@ fn read_caps(target: &Path) -> Result<Vec<u8>, i32> {
     kryprobe_privilege::filecaps::get_capability_xattr(target)
 }
 
-/// The `caps:` line for one target (missing xattr reads as no caps;
-/// every other failure carries its reason — never a crash).
-fn caps_line(target: &Path) -> String {
+/// The `caps:` line and whether its configured effective file-cap set
+/// contains a supported BPF authority. This does not prove attachment;
+/// missing and unreadable attributes never count as a grant.
+fn caps_line(target: &Path) -> (String, bool) {
     let bytes = match read_caps(target) {
         Ok(bytes) => bytes,
         Err(errno) if priv_host::errno_is_absent_xattr(errno) => {
-            return String::from("caps: none not-effective");
+            return (String::from("caps: none not-effective"), false);
         }
-        Err(errno) => return format!("caps: unreadable ({})", os_error_text(errno)),
+        Err(errno) => {
+            return (
+                format!("caps: unreadable ({})", os_error_text(errno)),
+                false,
+            );
+        }
     };
-    match decode_capability_xattr(&bytes) {
+    caps_from_xattr(&bytes)
+}
+
+fn caps_from_xattr(bytes: &[u8]) -> (String, bool) {
+    match decode_capability_xattr(bytes) {
         Some((caps, effective)) => {
             let csv = if caps.is_empty() {
                 String::from("none")
@@ -222,46 +235,105 @@ fn caps_line(target: &Path) -> String {
                     .collect::<Vec<_>>()
                     .join(",")
             };
-            format!(
+            let line = format!(
                 "caps: {csv} {}",
                 if effective {
                     "effective"
                 } else {
                     "not-effective"
                 }
-            )
+            );
+            // CAP_SYS_ADMIN remains a supported BPF authority; the
+            // narrower file-cap path needs both BPF and PERFMON.
+            let usable = effective
+                && (caps.contains(&CAP_SYS_ADMIN)
+                    || (caps.contains(&CAP_BPF) && caps.contains(&CAP_PERFMON)));
+            (line, usable)
         }
-        None => format!(
-            "caps: unreadable (bad security.capability: {} bytes)",
-            bytes.len()
+        None => (
+            format!(
+                "caps: unreadable (bad security.capability: {} bytes)",
+                bytes.len()
+            ),
+            false,
         ),
     }
 }
 
-/// Runs `token status`: file caps + default-pin usability. Never
-/// requires privilege; unreadable inputs report with reasons, exit 0.
+/// Runs `token status`: file caps + default-pin usability. Exit 3 when
+/// neither reported mechanism is available or the target is unreadable.
 pub fn run_status(bin: Option<&Path>, stdout: &mut dyn Write) -> i32 {
-    let target = match mint_target(bin) {
-        Ok(target) => target,
-        Err(reason) => {
-            let _ = writeln!(stdout, "caps: unreadable ({reason})");
-            let _ = writeln!(stdout, "pin: absent unreadable");
-            return 0;
+    run_status_with_pin(bin, Path::new(DEFAULT_TOKEN_PIN), stdout)
+}
+
+fn run_status_with_pin(bin: Option<&Path>, pin_path: &Path, stdout: &mut dyn Write) -> i32 {
+    let (caps, caps_usable, target_valid) = match mint_target(bin) {
+        Ok(target) => {
+            let (line, usable) = caps_line(&target);
+            (line, usable, true)
         }
+        Err(reason) => (format!("caps: unreadable ({reason})"), false, false),
     };
-    let _ = writeln!(stdout, "{}", caps_line(&target));
-    let pin = match probe_pin(Path::new(DEFAULT_TOKEN_PIN)) {
+    let _ = writeln!(stdout, "{caps}");
+    let pin_state = probe_pin(pin_path);
+    let pin_usable = matches!(&pin_state, PinState::Usable);
+    let pin = match pin_state {
         PinState::Usable => "pin: present readable",
         PinState::PresentUnusable { .. } => "pin: present unreadable",
         PinState::Absent => "pin: absent unreadable",
     };
     let _ = writeln!(stdout, "{pin}");
-    0
+    if target_valid && (caps_usable || pin_usable) {
+        0
+    } else {
+        3
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unusable_token_status_is_inconclusive() {
+        let scratch = kryprobe_testkit::TempDir::named("missing-token-target").expect("temp dir");
+        let missing = scratch.path().join("does-not-exist");
+        let mut stdout = Vec::new();
+        assert_eq!(run_status(Some(&missing), &mut stdout), 3);
+        assert!(String::from_utf8(stdout).unwrap().contains("unreadable"));
+    }
+
+    #[test]
+    fn missing_binary_does_not_hide_a_present_unusable_pin() {
+        let scratch = scratch_dir("missing-bin-present-pin");
+        let pin = scratch.path().join("not-a-bpf-object");
+        std::fs::write(&pin, b"not a BPF object").unwrap();
+        let missing = scratch.path().join("missing-binary");
+        let mut stdout = Vec::new();
+        assert_eq!(run_status_with_pin(Some(&missing), &pin, &mut stdout), 3);
+        let text = String::from_utf8(stdout).unwrap();
+        assert!(text.contains("caps: unreadable"), "{text}");
+        assert!(text.contains("pin: present unreadable"), "{text}");
+    }
+
+    #[test]
+    fn file_cap_status_requires_effective_bpf_and_perfmon_or_sys_admin() {
+        for (caps, expected) in [
+            (vec![CAP_BPF, CAP_PERFMON], true),
+            (vec![CAP_SYS_ADMIN], true),
+            (vec![CAP_BPF], false),
+            (vec![CAP_PERFMON], false),
+            (vec![13], false),
+            (vec![], false),
+        ] {
+            let encoded = encode_capability_xattr(&caps);
+            assert_eq!(caps_from_xattr(&encoded).1, expected, "caps={caps:?}");
+            let mut not_effective = encoded;
+            not_effective[0] &= !1;
+            assert!(!caps_from_xattr(&not_effective).1, "caps={caps:?}");
+        }
+        assert!(!caps_from_xattr(&[0; 7]).1);
+    }
 
     fn scratch_dir(tag: &str) -> kryprobe_testkit::TempDir {
         kryprobe_testkit::TempDir::named(&format!("k5-token-{tag}")).expect("scratch dir")
