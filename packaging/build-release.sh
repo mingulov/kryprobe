@@ -21,12 +21,13 @@
 #   1. cargo xtask build --bpf
 #   2. digest kcrypto.bpf.o and kcrypto-lifecycle.bpf.o
 #   3. KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_OBJECTS=<name=digest,...>
-#        cargo build --locked --release -p kryprobe-cli
-#   4. stage binary + both objects atomically, manifest v2 + sha256sums
+#        cargo build --locked --release -p kryprobe-cli -p kryprobe-workload-helper
+#   4. stage binary + helper + both objects atomically, manifest v3 + sha256sums
 #   5. verify staged doctor --versions: profile pins + both identities
 #
 # Stage layout (installed verbatim by install.sh --stage):
 #   $DEST/bin/kryprobe
+#   $DEST/bin/kryprobe-workload-helper
 #   $DEST/bin/kryprobe-bpf/kcrypto.bpf.o
 #   $DEST/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
 #   $DEST/manifest.json
@@ -150,39 +151,50 @@ else
     HOST_TARGET_DIR="$ROOT/target"
 fi
 BIN_SRC="$HOST_TARGET_DIR/release/kryprobe"
+HELPER_SRC="$HOST_TARGET_DIR/release/kryprobe-workload-helper"
 echo "+ host target dir: $HOST_TARGET_DIR"
-KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_DIGESTS= \
+KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_DIGESTS='' \
     KRYPROBE_PIN_OBJECTS="kcrypto.bpf.o=$DIGEST,kcrypto-lifecycle.bpf.o=$LIFECYCLE_DIGEST" \
-    "$CARGO_BIN" build --locked --release -p kryprobe-cli
+    "$CARGO_BIN" build --locked --release -p kryprobe-cli -p kryprobe-workload-helper
 
 if [ ! -f "$BIN_SRC" ]; then
     echo "build-release.sh: missing $BIN_SRC after release build" >&2
     exit 1
 fi
+if [ ! -f "$HELPER_SRC" ]; then
+    echo "build-release.sh: missing $HELPER_SRC after release build" >&2
+    exit 1
+fi
+HELPER_SOURCE_DIGEST=$(sha256sum "$HELPER_SRC")
+HELPER_SOURCE_DIGEST=${HELPER_SOURCE_DIGEST%% *}
 
 echo "+ staging into $DEST"
 STAGE_TMP=$(mktemp -d "${DEST}.tmp.XXXXXX")
 trap 'rm -rf "$STAGE_TMP"' EXIT INT TERM
 mkdir -p "$STAGE_TMP/bin/kryprobe-bpf"
 cp -f "$BIN_SRC" "$STAGE_TMP/bin/kryprobe"
+cp -f "$HELPER_SRC" "$STAGE_TMP/bin/kryprobe-workload-helper"
 cp -f "$OBJ_SRC" "$STAGE_TMP/bin/kryprobe-bpf/kcrypto.bpf.o"
 cp -f "$LIFECYCLE_SRC" "$STAGE_TMP/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
 chmod 0755 "$STAGE_TMP/bin/kryprobe"
+chmod 0755 "$STAGE_TMP/bin/kryprobe-workload-helper"
 chmod 0644 "$STAGE_TMP/bin/kryprobe-bpf/kcrypto.bpf.o"
 chmod 0644 "$STAGE_TMP/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
 BIN_DIGEST=$(sha256sum "$STAGE_TMP/bin/kryprobe")
 BIN_DIGEST=${BIN_DIGEST%% *}
+HELPER_DIGEST=$(sha256sum "$STAGE_TMP/bin/kryprobe-workload-helper")
+HELPER_DIGEST=${HELPER_DIGEST%% *}
 OBJ_DIGEST=$(sha256sum "$STAGE_TMP/bin/kryprobe-bpf/kcrypto.bpf.o")
 OBJ_DIGEST=${OBJ_DIGEST%% *}
 STAGED_LIFECYCLE_DIGEST=$(sha256sum "$STAGE_TMP/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o")
 STAGED_LIFECYCLE_DIGEST=${STAGED_LIFECYCLE_DIGEST%% *}
-if [ "$OBJ_DIGEST" != "$DIGEST" ] || [ "$STAGED_LIFECYCLE_DIGEST" != "$LIFECYCLE_DIGEST" ]; then
-    echo "build-release.sh: staged object digest drifted" >&2
+if [ "$OBJ_DIGEST" != "$DIGEST" ] || [ "$STAGED_LIFECYCLE_DIGEST" != "$LIFECYCLE_DIGEST" ] || [ "$HELPER_DIGEST" != "$HELPER_SOURCE_DIGEST" ]; then
+    echo "build-release.sh: staged payload digest drifted" >&2
     exit 1
 fi
-(cd "$STAGE_TMP" && sha256sum bin/kryprobe bin/kryprobe-bpf/kcrypto.bpf.o bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o > sha256sums.txt)
+(cd "$STAGE_TMP" && sha256sum bin/kryprobe bin/kryprobe-bpf/kcrypto.bpf.o bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o bin/kryprobe-workload-helper > sha256sums.txt)
 cat > "$STAGE_TMP/manifest.json" <<EOF
-{"kryprobe_release_manifest":2,"binary":{"path":"bin/kryprobe","sha256":"$BIN_DIGEST"},"objects":[{"name":"kcrypto.bpf.o","path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"$OBJ_DIGEST"},{"name":"kcrypto-lifecycle.bpf.o","path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o","sha256":"$LIFECYCLE_DIGEST"}],"pins_enforced":true,"profile_pins_enforced":true,"pin_digests":["$DIGEST","$LIFECYCLE_DIGEST"]}
+{"kryprobe_release_manifest":3,"binary":{"path":"bin/kryprobe","sha256":"$BIN_DIGEST"},"helper":{"path":"bin/kryprobe-workload-helper","sha256":"$HELPER_DIGEST"},"objects":[{"name":"kcrypto.bpf.o","path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"$OBJ_DIGEST"},{"name":"kcrypto-lifecycle.bpf.o","path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o","sha256":"$LIFECYCLE_DIGEST"}],"pins_enforced":true,"profile_pins_enforced":true,"pin_digests":["$DIGEST","$LIFECYCLE_DIGEST"]}
 EOF
 chmod 0644 "$STAGE_TMP/manifest.json" "$STAGE_TMP/sha256sums.txt"
 
