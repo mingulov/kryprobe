@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 from pathlib import Path
 
 from archive_guard import ArchiveError, regular_files
@@ -123,6 +124,19 @@ def verify_staging(staging, pins):
     if (not any(rel.startswith(SOURCE_PREFIXES[0]) for rel in vendor)
             or not any(rel.startswith(SOURCE_PREFIXES[1]) for rel in vendor)):
         raise ReleaseError("source stage lacks vendor files or dependency notices")
+    crates = {rel.split("/")[1] for rel in vendor if rel.startswith("vendor/")}
+    for crate_dir in crates:
+        cargo_toml = vendor.get(f"vendor/{crate_dir}/Cargo.toml")
+        checksum = vendor.get(f"vendor/{crate_dir}/.cargo-checksum.json")
+        if cargo_toml is None or checksum is None:
+            raise ReleaseError("vendored crate lacks Cargo metadata or checksum")
+        try:
+            package = tomllib.loads(cargo_toml.decode())["package"]
+            notice_dir = f"LICENSES/dependencies/{package['name']}-{package['version']}/"
+        except (ValueError, KeyError, UnicodeDecodeError, TypeError) as exc:
+            raise ReleaseError("vendored crate metadata is unreadable") from exc
+        if not any(rel.startswith(notice_dir) for rel in vendor):
+            raise ReleaseError("vendored crate lacks a corresponding license notice")
     listing = "".join(f"{sha(data)}  {rel}\n" for rel, data in sorted(vendor.items()))
     if (len(vendor) != pins["vendor_tree_files"]
             or sha(listing.encode()) != pins["vendor_tree_sha256"]):
@@ -165,7 +179,7 @@ def check_doctor(binary, digests):
             raise ReleaseError("CLI object identity differs from pinned stage")
 
 
-def build_once(src, head, tree, pins, payload, vendor, work):
+def build_once(src, head, tree, pins, pins_bytes, payload, vendor, work):
     binary = work / "kryprobe-v0.2.0-linux-x86_64"
     source = work / "kryprobe-v0.2.0-source"
     (binary / "bin/kryprobe-bpf").mkdir(parents=True)
@@ -215,6 +229,7 @@ def build_once(src, head, tree, pins, payload, vendor, work):
         "product": "KryProbe", "version": VERSION,
         "source_commit": head, "source_tree": tree,
         "payload_sha256": pins["payload"],
+        "pins_file_sha256": sha(pins_bytes),
         "vendor_tree_sha256": pins["vendor_tree_sha256"],
         "vendor_tree_files": pins["vendor_tree_files"],
         "abi": abi, "source_archive": "kryprobe-v0.2.0-source.tar.gz",
@@ -230,6 +245,7 @@ def build_once(src, head, tree, pins, payload, vendor, work):
         "exact source/payload identities and ABI needs. See RELEASE-NOTES.md\n"
         "for qualified scope and limits.\n")
     (source / "RELEASE-PROVENANCE.json").write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n")
+    (source / "RELEASE-PINS.json").write_bytes(pins_bytes)
     (source / "vendor-config.toml").write_text(
         '# Append to .cargo/config.toml for an offline source build.\n'
         '[source.crates-io]\nreplace-with = "vendored-sources"\n'
@@ -239,7 +255,9 @@ def build_once(src, head, tree, pins, payload, vendor, work):
         f"Source tree: {tree}\n\n"
         "The Git tree is unchanged. Bundle additions are vendor/, dependency\n"
         "notices, LICENSES/GPL-2.0-only.txt, vendor-config.toml,\n"
-        "BUILD-RELEASE.txt and RELEASE-PROVENANCE.json.\n"
+        "BUILD-RELEASE.txt, RELEASE-PROVENANCE.json and RELEASE-PINS.json.\n"
+        "The tracked packaging/release-pins-v020.json is a bootstrap placeholder;\n"
+        "RELEASE-PINS.json contains the reviewed post-source pin commit values.\n"
         "Use the toolchains in docs/dependencies/pins.md and an owned empty stage.\n"
         "A rebuilt payload may differ in bytes; the archive payload is the\n"
         "separately pinned candidate named in RELEASE-PROVENANCE.json.\n")
@@ -305,7 +323,7 @@ def consumer_checks(binary, work, digests):
         raise ReleaseError("installed consumer uninstall left a payload")
 
 
-def assemble(src, staging, pins, work, out):
+def assemble(src, staging, pins, pins_bytes, work, out):
     verified_pins(pins)
     src, work, out = Path(src).resolve(), Path(work).resolve(), Path(out).resolve()
     head, tree = git_identity(src, pins)
@@ -316,9 +334,11 @@ def assemble(src, staging, pins, work, out):
         target.mkdir(parents=True, exist_ok=True)
     first = work / "a"
     second = work / "b"
-    binary_a, source_a, abi_a = build_once(src, head, tree, pins, payload, vendor, first)
+    binary_a, source_a, abi_a = build_once(src, head, tree, pins, pins_bytes,
+                                          payload, vendor, first)
     consumer_checks(binary_a, first, pins["payload"])
-    binary_b, source_b, abi_b = build_once(src, head, tree, pins, payload, vendor, second)
+    binary_b, source_b, abi_b = build_once(src, head, tree, pins, pins_bytes,
+                                          payload, vendor, second)
     if abi_a != abi_b:
         raise ReleaseError("ABI inspection differs between assemblies")
     assets = []
@@ -338,6 +358,7 @@ def assemble(src, staging, pins, work, out):
         "product": "KryProbe", "version": VERSION,
         "source_commit": head, "source_tree": tree,
         "payload_sha256": pins["payload"],
+        "pins_file_sha256": sha(pins_bytes),
         "vendor_tree_sha256": pins["vendor_tree_sha256"],
         "abi": abi_a, "assets": assets, "evidence_included": False,
     }, indent=2, sort_keys=True) + "\n")
@@ -363,8 +384,9 @@ def main():
         print("v020: REFUSED: only v0.2.0 is supported", file=sys.stderr)
         return 1
     try:
-        pins = json.loads(Path(args.pins).read_text())
-        assets = assemble(args.src, args.staging, pins, args.work, args.out)
+        pins_bytes = Path(args.pins).read_bytes()
+        pins = json.loads(pins_bytes)
+        assets = assemble(args.src, args.staging, pins, pins_bytes, args.work, args.out)
     except (ReleaseError, OSError, ValueError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired, tarfile.TarError) as exc:
         print(f"v020: REFUSED: {exc}", file=sys.stderr)

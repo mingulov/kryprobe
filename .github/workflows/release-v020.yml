@@ -11,6 +11,9 @@ on:
         description: Existing owner-approved v0.2.0 tag
         required: true
         default: v0.2.0
+      pins_sha:
+        description: Full commit SHA containing reviewed pins only, on top of the tag
+        required: true
 
 permissions: {}
 
@@ -87,6 +90,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       PEEL: ${{ needs.require-green.outputs.peel }}
+      PINS_SHA: ${{ inputs.pins_sha }}
     steps:
       - name: checkout exact tag commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -94,10 +98,25 @@ jobs:
           ref: ${{ env.PEEL }}
           path: src
           fetch-depth: 1
+      - name: checkout reviewed pins commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.pins_sha }}
+          path: tools
+          fetch-depth: 0
+      - name: require pins-only descendant
+        run: |
+          set -euo pipefail
+          printf '%s' "$PINS_SHA" | grep -Eq '^[0-9a-f]{40}$'
+          test "$(git -C src rev-parse HEAD)" = "$PEEL"
+          test "$(git -C tools rev-parse HEAD)" = "$PINS_SHA"
+          git -C tools merge-base --is-ancestor "$PEEL" "$PINS_SHA"
+          test "$(git -C tools diff --name-only "$PEEL" "$PINS_SHA")" = \
+            packaging/release-pins-v020.json || \
+            { echo 'pins commit changes source or tooling' >&2; exit 1; }
       - name: download reviewed staging draft
         run: |
           set -euo pipefail
-          test "$(git -C src rev-parse HEAD)" = "$PEEL"
           test "$(gh release view v0.2.0 --repo "${{ github.repository }}" \
             --json isDraft --jq .isDraft)" = true || \
             { echo 'owner staging draft is absent' >&2; exit 1; }
@@ -107,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 src/packaging/release/v020.py --tag v0.2.0 --src src \
-            --staging staging --pins src/packaging/release-pins-v020.json \
+            --staging staging --pins tools/packaging/release-pins-v020.json \
             --work work --out dist
           (cd dist && sha256sum -c SHA256SUMS)
           printf '%s\n' RELEASE-MANIFEST.json RELEASE-NOTES.md SHA256SUMS \
@@ -127,6 +146,7 @@ jobs:
           {
             echo '## KryProbe v0.2.0 candidate, unpublished'
             echo "- source commit: $PEEL"
+            echo "- pins commit: $PINS_SHA"
             echo "- exact-commit CI run: ${{ needs.require-green.outputs.ci_run }}"
             echo "- outer seal: $(sha256sum dist/SHA256SUMS | cut -d' ' -f1)"
           } >> "$GITHUB_STEP_SUMMARY"
