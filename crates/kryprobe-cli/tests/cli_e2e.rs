@@ -279,8 +279,15 @@ fn token_status_case() {
         "caps line: {stdout:?}"
     );
     let pin_usable = match stdout.lines().find(|line| line.starts_with("pin: ")) {
-        Some("pin: present readable") => true,
-        Some("pin: present unreadable" | "pin: absent unreadable") => false,
+        Some(line) if line.starts_with("pin: present token-verified") => true,
+        Some(line)
+            if line.starts_with("pin: present unreadable")
+                || line.starts_with("pin: present unverified")
+                || line.starts_with("pin: absent unreadable")
+                || line.starts_with("pin: unknown") =>
+        {
+            false
+        }
         other => panic!("unexpected pin line {other:?}: {stdout:?}"),
     };
     assert_eq!(output.status.code(), Some(if pin_usable { 0 } else { 3 }));
@@ -292,6 +299,39 @@ fn token_status_case() {
     let output = run(&["token"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr_of(&output).contains("usage:"));
+}
+
+#[test]
+fn token_diagnostics_name_the_environment_candidate() {
+    let scratch = kryprobe_testkit::TempDir::named("token-env-diagnostics").unwrap();
+    let pin = scratch.path().join("not-a-token");
+    std::fs::write(&pin, b"not a token").unwrap();
+    let status = Command::new(kryprobe())
+        .args(["token", "status"])
+        .env("KRYPROBE_TOKEN", &pin)
+        .output()
+        .unwrap();
+    let status_text = stdout_of(&status);
+    assert!(
+        status_text.contains(&pin.display().to_string()),
+        "{status_text}"
+    );
+    let doctor = Command::new(kryprobe())
+        .args(["doctor", "--json"])
+        .env("KRYPROBE_TOKEN", &pin)
+        .output()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let row = doc["probes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "token_delegated")
+        .unwrap();
+    assert!(
+        row.to_string().contains(&pin.display().to_string()),
+        "{row}"
+    );
 }
 
 #[test]

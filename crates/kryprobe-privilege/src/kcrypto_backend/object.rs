@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 include!(concat!(env!("OUT_DIR"), "/pinned_digests.rs"));
 
 /// kcrypto object file name (tier-1 dir join + tier-2 bundled path).
-const OBJECT_FILE_NAME: &str = "kcrypto.bpf.o";
+pub(crate) const OBJECT_FILE_NAME: &str = "kcrypto.bpf.o";
 /// Lifecycle sensor object file name (T06 twin).
-const LIFECYCLE_OBJECT_FILE_NAME: &str = "kcrypto-lifecycle.bpf.o";
+pub(crate) const LIFECYCLE_OBJECT_FILE_NAME: &str = "kcrypto-lifecycle.bpf.o";
 
 /// Dev-object fallback, CWD-relative (tier 3; the K2 doctor spelling, kept
 /// verbatim so dev runs from the workspace root keep working).
@@ -162,6 +162,10 @@ pub(crate) fn pin_skip_warning(pins_empty: bool) -> Option<&'static str> {
 /// Once-per-process guard for the pin-skip warning.
 static PIN_SKIP_WARNED: AtomicBool = AtomicBool::new(false);
 
+fn dev_unpinned_opt_in(debug_build: bool, value: Option<&str>) -> bool {
+    debug_build && value == Some("1")
+}
+
 /// Pin check (H-SEC-01): empty pins (dev build) skip verification;
 /// otherwise the object sha256 must be pinned. Pure over inputs for
 /// unit tests; production passes [`PINNED_DIGESTS`].
@@ -204,6 +208,42 @@ fn verify_object_for_profile(
     }
 }
 
+fn verify_object_with_policy(
+    name: &str,
+    bytes: &[u8],
+    objects: &[(&str, &str)],
+    legacy: &[&str],
+    elevated: bool,
+    allow_unpinned: bool,
+) -> Result<(), String> {
+    if elevated && objects.is_empty() && legacy.is_empty() && !allow_unpinned {
+        return Err(String::from(
+            "unpinned BPF object refused while elevated or delegated; debug builds may opt in with KRYPROBE_ALLOW_UNPINNED=1",
+        ));
+    }
+    verify_object_for_profile(name, bytes, objects, legacy)
+}
+
+/// Check the same profile policy at the loader boundary, including
+/// delegated loads whose process has no effective BPF capabilities.
+pub(crate) fn verify_runtime_object(
+    name: &str,
+    bytes: &[u8],
+    delegated: bool,
+) -> Result<(), String> {
+    verify_object_with_policy(
+        name,
+        bytes,
+        PINNED_OBJECTS,
+        PINNED_DIGESTS,
+        delegated || crate::elevate::process_is_elevated(),
+        dev_unpinned_opt_in(
+            cfg!(debug_assertions),
+            std::env::var("KRYPROBE_ALLOW_UNPINNED").ok().as_deref(),
+        ),
+    )
+}
+
 /// D2 consolidated locator, single-read form (replaces the probe/use
 /// double-read, L-SEC-06): first readable AND pin-trusted candidate
 /// wins; bytes return with the path so callers never re-open.
@@ -220,9 +260,13 @@ pub(crate) fn locate_object_bytes_for(
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let env_tier = if elevated { None } else { env.as_deref() };
-    // G6: the empty-pin skip is fail-open by design (dev builds), so
-    // it warns once per process instead of loading silently unpinned.
-    if let Some(warning) = pin_skip_warning(!pins_enforced())
+    let allow_unpinned = dev_unpinned_opt_in(
+        cfg!(debug_assertions),
+        std::env::var("KRYPROBE_ALLOW_UNPINNED").ok().as_deref(),
+    );
+    // Warn only when an unpinned dev object is permitted. Elevated
+    // callers without the explicit opt-in refuse instead of skipping.
+    if let Some(warning) = pin_skip_warning(!pins_enforced() && (!elevated || allow_unpinned))
         && !PIN_SKIP_WARNED.swap(true, Ordering::Relaxed)
     {
         eprintln!("{warning}");
@@ -239,9 +283,14 @@ pub(crate) fn locate_object_bytes_for(
                 continue;
             }
         };
-        if let Err(detail) =
-            verify_object_for_profile(file_name, &bytes, PINNED_OBJECTS, PINNED_DIGESTS)
-        {
+        if let Err(detail) = verify_object_with_policy(
+            file_name,
+            &bytes,
+            PINNED_OBJECTS,
+            PINNED_DIGESTS,
+            elevated,
+            allow_unpinned,
+        ) {
             misses.push(LocateMiss {
                 candidate,
                 error: detail,
@@ -322,6 +371,27 @@ pub(crate) fn lifecycle_object_bytes() -> Result<Vec<u8>, BackendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privileged_unpinned_objects_require_explicit_dev_opt_out() {
+        let name = OBJECT_FILE_NAME;
+        let bytes = b"object";
+        assert!(verify_object_with_policy(name, bytes, &[], &[], true, false).is_err());
+        assert!(verify_object_with_policy(name, bytes, &[], &[], true, true).is_ok());
+        assert!(verify_object_with_policy(name, bytes, &[], &[], false, false).is_ok());
+        let digest = sha256_hex(bytes);
+        let pinned = [(name, digest.as_str())];
+        assert!(verify_object_with_policy(name, bytes, &pinned, &[], true, false).is_ok());
+        assert!(verify_object_with_policy(name, b"changed", &pinned, &[], true, true).is_err());
+    }
+
+    #[test]
+    fn unpinned_override_is_limited_to_explicit_debug_builds() {
+        assert!(!dev_unpinned_opt_in(false, Some("1")));
+        assert!(!dev_unpinned_opt_in(true, None));
+        assert!(!dev_unpinned_opt_in(true, Some("true")));
+        assert!(dev_unpinned_opt_in(true, Some("1")));
+    }
 
     #[test]
     fn lifecycle_candidates_carry_lifecycle_filename_in_tier_order() {

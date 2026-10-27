@@ -1908,8 +1908,11 @@ def execute(out, lock_path, parent_mount_ns, calls, manifest_sha256=None):
         bind_readonly(runtime / "stage", runtime / "stage", mounts)
         (runtime / "tmp").mkdir(mode=0o1777)
         (runtime / "tmp").chmod(0o1777)
+        (runtime / "mint-tests").mkdir(mode=0o755)
+        (runtime / "mint-tests").chmod(0o755)
         dump(out / "runtime.json", {"root_owned_copy": str(runtime), "bytes": byte_count,
-                                   "sha256": manifest["sha256"]})
+                                   "sha256": manifest["sha256"],
+                                   "debug_allow_unpinned": True})
         root = Path(manifest["root"])
         for target in dict.fromkeys([Path(manifest["host_debug"]), root / "target/debug"]):
             bind_readonly(runtime / "stage/debug", target, mounts)
@@ -1918,7 +1921,8 @@ def execute(out, lock_path, parent_mount_ns, calls, manifest_sha256=None):
             bind_readonly(runtime / "stage/kryprobe-bpf", target, mounts)
         env = dict(os.environ, TMPDIR=str(runtime / "tmp"),
                    KRYPROBE_TEST_TRAFFIC_GENERATOR=str(runtime / "stage/kcrypto_gen.py"),
-                   KRYPROBE_BPF_CALLS=str(calls))
+                   KRYPROBE_BPF_CALLS=str(calls), KRYPROBE_ALLOW_UNPINNED="1",
+                   KRYPROBE_TEST_MINT_ROOT=str(runtime / "mint-tests"))
         cli = runtime / "stage/debug/kryprobe"
         logs = out / "logs"
         observed = {}

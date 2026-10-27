@@ -2,7 +2,7 @@
 //! Token mechanism (1B-M8): discovery, pin probing, xattr codec, receipt.
 //!
 //! Shared by `live` + `doctor` + the `token` command: token discovery
-//! ([`token_candidates`], [`usable_token`]), pin probing
+//! ([`token_candidates`], [`usable_token`]), pin diagnostics
 //! ([`probe_pin`]), the exit-4 reason ([`no_mechanism_reason`]), the
 //! xattr codec ([`encode_capability_xattr`],
 //! [`decode_capability_xattr`]), receipt assembly
@@ -11,7 +11,8 @@
 //! [`crate::runtime_facts`]; the `mint`/`status` dispatch in
 //! [`crate::cmd_token`].
 
-use kryprobe_privilege::token::obj_get;
+use kryprobe_privilege::token::{TokenError, obj_get, read_token_axes};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// BPF token pin path consumed by default (last in the
@@ -145,6 +146,10 @@ pub fn utc_now_string() -> String {
 /// `--receipt` when given).
 #[must_use]
 pub fn mint_receipt_json(binary: &str, kernel: &str, time: &str) -> String {
+    mint_receipt_value(binary, kernel, time).to_string()
+}
+
+fn mint_receipt_value(binary: &str, kernel: &str, time: &str) -> serde_json::Value {
     serde_json::json!({
         "mechanism": "setcap",
         "binary": binary,
@@ -153,18 +158,25 @@ pub fn mint_receipt_json(binary: &str, kernel: &str, time: &str) -> String {
         "kernel": kernel,
         "time": time,
     })
-    .to_string()
 }
 
-/// Token discovery order, pure over its inputs: explicit `--token` >
-/// `KRYPROBE_TOKEN` (already read by the caller) > default pin. Empty
-/// env values are ignored (unset and empty behave alike).
+/// In-progress receipt: the grant's final state is not yet known.
+pub(crate) fn mint_pending_json(binary: &str, kernel: &str, time: &str) -> String {
+    let mut value = mint_receipt_value(binary, kernel, time);
+    value["effective"] = serde_json::Value::Null;
+    value["status"] = serde_json::Value::String("pending".to_owned());
+    value.to_string()
+}
+
+/// Token discovery order, pure over its inputs. An explicit `--token`
+/// is authoritative. Otherwise try `KRYPROBE_TOKEN` (when nonempty),
+/// then the default pin.
 #[must_use]
 pub fn token_candidates(explicit: Option<&Path>, env: Option<&str>) -> Vec<PathBuf> {
-    let mut out = Vec::with_capacity(3);
     if let Some(path) = explicit {
-        out.push(path.to_owned());
+        return vec![path.to_owned()];
     }
+    let mut out = Vec::with_capacity(2);
     if let Some(value) = env.filter(|value| !value.is_empty()) {
         out.push(PathBuf::from(value));
     }
@@ -180,14 +192,12 @@ pub fn resolve_token_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     token_candidates(explicit, env.as_deref())
 }
 
-/// Pinned-token usability: `Usable` (retrievable now), `PresentUnusable`
-/// (a path exists but `BPF_OBJ_GET` refuses it — corrupt pin, wrong
-/// object, or permissions — with the kernel reason AND the real kernel
-/// errno, never a fabricated one), `Absent` (nothing provable at the
-/// path, including stat-denied parents).
+/// Pin diagnostics: distinguish missing paths, real kernel refusals,
+/// unverified objects and paths whose existence cannot be established.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinState {
-    /// `BPF_OBJ_GET` succeeds on the path.
+    /// A qualified token pin; the current path never produces this
+    /// state because its transport/profile has not been qualified.
     Usable,
     /// The path exists but retrieval fails (1B-M7: the real errno).
     PresentUnusable {
@@ -196,35 +206,162 @@ pub enum PinState {
         /// Real kernel errno (never fabricated).
         errno: i32,
     },
-    /// No path stat (missing, or an unreadable parent like mode-700 bpffs).
+    /// The object was retrieved but its token identity or transport is
+    /// not qualified. This is not a fabricated kernel errno.
+    PresentUnverified {
+        /// Why the retrieved object cannot be used as a token.
+        reason: String,
+    },
+    /// Path existence could not be determined.
+    Unknown {
+        /// Stat failure detail, without a fabricated kernel errno.
+        reason: String,
+    },
+    /// The path is absent.
     Absent,
 }
 
-/// Probes one pin path (retrieval first, existence second — an
-/// unprovable path reports `Absent`, never a fabricated `present`).
+/// Probes one pin path (retrieval first, existence second).
 /// Retrieval runs behind the privilege boundary
 /// ([`kryprobe_privilege::token::obj_get`]).
 #[must_use]
 pub fn probe_pin(path: &Path) -> PinState {
-    match obj_get(path) {
-        Ok(_) => PinState::Usable,
+    pin_state_from_get(path, obj_get(path))
+}
+
+fn pin_state_from_get(path: &Path, result: Result<std::fs::File, i32>) -> PinState {
+    match result {
+        Ok(file) => match token_pin_failure(&file) {
+            PinFailure::Kernel { stage, errno } => PinState::PresentUnusable {
+                reason: format!("{stage}: {}", os_error_text(errno)),
+                errno,
+            },
+            PinFailure::Unverified(reason) => PinState::PresentUnverified { reason },
+        },
         Err(errno) => match std::fs::symlink_metadata(path) {
             Ok(_) => PinState::PresentUnusable {
                 reason: os_error_text(errno),
                 errno,
             },
-            Err(_) => PinState::Absent,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => PinState::Absent,
+            Err(err) => PinState::Unknown {
+                reason: format!("cannot inspect path: {err}"),
+            },
         },
     }
 }
 
-/// First usable token in discovery order (`None` when no candidate
-/// retrieves — the caller reports [`no_mechanism_reason`]).
+fn select_pin_with(
+    env: Option<&str>,
+    mut probe: impl FnMut(&Path) -> PinState,
+) -> (PathBuf, PinState) {
+    let mut first = None;
+    for path in token_candidates(None, env) {
+        let state = probe(&path);
+        if matches!(state, PinState::Usable) {
+            return (path, state);
+        }
+        if first.is_none() {
+            first = Some((path, state));
+        }
+    }
+    first.expect("the default pin is always a candidate")
+}
+
+pub(crate) fn probe_selected_pin() -> (PathBuf, PinState) {
+    let env = std::env::var(TOKEN_ENV_VAR).ok();
+    select_pin_with(env.as_deref(), probe_pin)
+}
+
+enum PinFailure {
+    Kernel { stage: &'static str, errno: i32 },
+    Unverified(String),
+}
+
+impl std::fmt::Display for PinFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Kernel { stage, errno } => write!(f, "{stage}: {}", os_error_text(*errno)),
+            Self::Unverified(reason) => f.write_str(reason),
+        }
+    }
+}
+
+fn token_authority_with(
+    explicit: Option<&Path>,
+    env: Option<&str>,
+    has_caps: bool,
+    mut open: impl FnMut(&Path) -> Result<std::fs::File, PinFailure>,
+) -> Result<Option<std::fs::File>, String> {
+    let mut first_failure = None;
+    for path in token_candidates(explicit, env) {
+        match open(&path) {
+            Ok(file) => return Ok(Some(file)),
+            Err(err) if explicit.is_some() => {
+                return Err(format!("--token {} unusable ({err})", path.display()));
+            }
+            Err(err) if first_failure.is_none() => {
+                let name = if env
+                    .filter(|value| !value.is_empty())
+                    .is_some_and(|value| path == Path::new(value))
+                {
+                    format!("KRYPROBE_TOKEN={}", path.display())
+                } else {
+                    format!("default pin {}", path.display())
+                };
+                first_failure = Some(format!("{name}: {err}"));
+            }
+            Err(_) => {}
+        }
+    }
+    if has_caps {
+        return Ok(None);
+    }
+    Err(format!(
+        "no BPF capability: run 'kryprobe token mint' once as root ({})",
+        first_failure.unwrap_or_else(|| "no token candidate".to_owned())
+    ))
+}
+
+/// Token identity is checked on the retrieved fd itself. Upstream
+/// supported kernels do not provide token pins, and no kcrypto token
+/// pin/profile combination has been qualified, so even a future
+/// identity-valid result is refused rather than claimed usable.
+fn token_pin_failure(file: &std::fs::File) -> PinFailure {
+    match read_token_axes(file.as_raw_fd()) {
+        Ok(_) => PinFailure::Unverified(
+            "token identity verified, but pin transport and kcrypto profile are unqualified"
+                .to_owned(),
+        ),
+        Err(TokenError::Denied { stage, errno }) => PinFailure::Kernel { stage, errno },
+        Err(err) => {
+            PinFailure::Unverified(format!("retrieved object is not a verified token: {err}"))
+        }
+    }
+}
+
+fn open_qualified_pin(path: &Path) -> Result<std::fs::File, PinFailure> {
+    let file = obj_get(path).map_err(|errno| PinFailure::Kernel {
+        stage: "BPF_OBJ_GET",
+        errno,
+    })?;
+    Err(token_pin_failure(&file))
+}
+
+/// First qualified token in discovery order. An explicit selection
+/// that fails returns `None` and must not be replaced by other authority.
 #[must_use]
 pub fn usable_token(explicit: Option<&Path>) -> Option<std::fs::File> {
-    resolve_token_candidates(explicit)
-        .iter()
-        .find_map(|candidate| obj_get(candidate).ok())
+    resolve_token_authority(explicit, true).ok().flatten()
+}
+
+/// Resolves capture authority once, preserving explicit-selection errors.
+pub(crate) fn resolve_token_authority(
+    explicit: Option<&Path>,
+    has_caps: bool,
+) -> Result<Option<std::fs::File>, String> {
+    let env = std::env::var(TOKEN_ENV_VAR).ok();
+    token_authority_with(explicit, env.as_deref(), has_caps, open_qualified_pin)
 }
 
 /// Render for a raw errno (`No such file or directory (os error 2)` —
@@ -239,30 +376,102 @@ pub(crate) fn os_error_text(errno: i32) -> String {
 /// user looks at the first one first).
 #[must_use]
 pub fn no_mechanism_reason(explicit: Option<&Path>) -> String {
-    const HINT: &str =
-        "no BPF capability: run 'kryprobe token mint' once as root, or supply --token";
-    let env = std::env::var(TOKEN_ENV_VAR).ok().filter(|v| !v.is_empty());
-    let detail = if let Some(path) = explicit {
-        match obj_get(path) {
-            // Racy but harmless: usable NOW (something pinned it between
-            // the pre-flight probe and this message) — still name it.
-            Ok(_) => format!("--token {} became usable; retry", path.display()),
-            Err(errno) => format!(
-                "--token {} unusable ({})",
-                path.display(),
-                os_error_text(errno)
-            ),
-        }
-    } else if let Some(value) = env {
-        match obj_get(Path::new(&value)) {
-            Ok(_) => format!("KRYPROBE_TOKEN={value} became usable; retry"),
-            Err(errno) => format!("KRYPROBE_TOKEN={value} unusable ({})", os_error_text(errno)),
-        }
-    } else {
-        match std::fs::symlink_metadata(DEFAULT_TOKEN_PIN) {
-            Ok(_) => format!("default pin {DEFAULT_TOKEN_PIN} present but unreadable"),
-            Err(_) => format!("default pin {DEFAULT_TOKEN_PIN} absent"),
-        }
-    };
-    format!("{HINT} ({detail})")
+    resolve_token_authority(explicit, false)
+        .err()
+        .unwrap_or_else(|| "token became available; retry".to_owned())
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    #[test]
+    fn a_retrieved_non_token_fd_is_never_reported_usable() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let state = pin_state_from_get(Path::new("/dev/null"), Ok(file));
+        assert!(
+            matches!(state, PinState::PresentUnverified { .. }),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_failure_never_tries_environment_or_capabilities() {
+        let mut tried = Vec::new();
+        let result = token_authority_with(
+            Some(Path::new("explicit")),
+            Some("env-token"),
+            true,
+            |path| {
+                tried.push(path.to_owned());
+                if path == Path::new("env-token") {
+                    Ok(std::fs::File::open("/dev/null").unwrap())
+                } else {
+                    Err(PinFailure::Unverified("unusable".to_owned()))
+                }
+            },
+        );
+        let reason = result.expect_err("explicit failure must not use another mechanism");
+        assert!(reason.contains("explicit"), "{reason}");
+        assert_eq!(tried, vec![PathBuf::from("explicit")]);
+    }
+
+    #[test]
+    fn unspecified_token_tries_env_then_default_and_preserves_first_error() {
+        let mut tried = Vec::new();
+        let result = token_authority_with(None, Some("env-token"), false, |path| {
+            tried.push(path.to_owned());
+            Err(PinFailure::Kernel {
+                stage: "BPF_OBJ_GET",
+                errno: 13,
+            })
+        });
+        let reason = result.expect_err("both candidates fail");
+        assert!(
+            reason.contains("env-token") && reason.contains("os error 13"),
+            "{reason}"
+        );
+        assert_eq!(
+            tried,
+            vec![PathBuf::from("env-token"), PathBuf::from(DEFAULT_TOKEN_PIN)]
+        );
+
+        let mut tried = Vec::new();
+        let result = token_authority_with(None, Some("env-token"), true, |path| {
+            tried.push(path.to_owned());
+            if path == Path::new(DEFAULT_TOKEN_PIN) {
+                Ok(std::fs::File::open("/dev/null").unwrap())
+            } else {
+                Err(PinFailure::Unverified("not qualified".to_owned()))
+            }
+        });
+        assert!(result.unwrap().is_some());
+        assert_eq!(
+            tried,
+            vec![PathBuf::from("env-token"), PathBuf::from(DEFAULT_TOKEN_PIN)]
+        );
+    }
+
+    #[test]
+    fn selected_pin_reports_env_failure_or_qualified_fallback() {
+        let (path, state) = select_pin_with(Some("env-token"), |_| PinState::Absent);
+        assert_eq!(path, PathBuf::from("env-token"));
+        assert_eq!(state, PinState::Absent);
+        let (path, state) = select_pin_with(Some("env-token"), |path| {
+            if path == Path::new(DEFAULT_TOKEN_PIN) {
+                PinState::Usable
+            } else {
+                PinState::Absent
+            }
+        });
+        assert_eq!(path, PathBuf::from(DEFAULT_TOKEN_PIN));
+        assert_eq!(state, PinState::Usable);
+    }
+
+    #[test]
+    fn an_uninspectable_pin_is_unknown_not_absent() {
+        let path = Path::new("bad\0path");
+        let state = pin_state_from_get(path, Err(22));
+        assert!(matches!(state, PinState::Unknown { .. }), "{state:?}");
+    }
 }

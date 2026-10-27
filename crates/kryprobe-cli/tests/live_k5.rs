@@ -91,6 +91,36 @@ fn scratch(name: &str) -> kryprobe_testkit::TempDir {
     kryprobe_testkit::TempDir::named(&format!("k5-t6-{name}")).expect("scratch dir")
 }
 
+/// The privileged lane supplies a root-owned, non-writable directory
+/// outside the shared TMPDIR for its one cap-granting copy.
+struct MintScratch(PathBuf);
+
+impl MintScratch {
+    fn new() -> Self {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = PathBuf::from(
+            std::env::var_os("KRYPROBE_TEST_MINT_ROOT")
+                .expect("the owned privileged lane must supply KRYPROBE_TEST_MINT_ROOT"),
+        );
+        let metadata = std::fs::metadata(&root).expect("mint test root");
+        assert!(metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0);
+        let path = root.join(format!("setcap-roundtrip-{}", std::process::id()));
+        std::fs::create_dir(&path).expect("fresh mint test directory");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for MintScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Remove now (success path) and prove it is gone.
 fn remove_and_check(dir: &std::path::Path, test: &str) {
     std::fs::remove_dir_all(dir).ok();
@@ -402,7 +432,7 @@ fn setcap_roundtrip_unpriv() {
 
     // Hermetic mint target: a pid-scoped copy — never the worktree
     // binary itself (mutating build output other tasks use is forbidden).
-    let dir = scratch("roundtrip");
+    let dir = MintScratch::new();
     let copy = dir.path().join("kryprobe-setcap");
     std::fs::copy(kryprobe(), &copy).expect("copy binary");
     chmod_755(&copy);

@@ -158,20 +158,29 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 - `token mint` is the root one-shot file-cap grant (the spec §3.3
   `setcap` fallback): it writes a `security.capability` xattr
   granting `cap_bpf,cap_perfmon+ep` on `--bin` (default: the running
-  binary, resolved; symlink targets are refused) plus a JSON receipt
+  binary, resolved) plus a JSON receipt
   to stdout or `--receipt`. Exit 0 on success; exit 4 without root;
   exit 2 on a bad `--bin` path, on a target that is not the running
   kryprobe binary without `--force`, or on receipt-overwrite without
-  `--force`. See `docs/deployment.md` for the deploy runbook
+  `--force`. The binary must be executable and, along with its directory
+  chain, root-owned and not group- or world-writable; `--force` does not
+  bypass those checks.
+  Receipt paths need the same secure directory chain and cannot alias
+  the binary. An interrupted receipt may say `status: pending` and
+  must be checked with `token status`. See `docs/deployment.md` for the deploy runbook
   (install → `mint` → verify, re-mint after every binary swap).
-- `token status` reports file caps + default token-pin usability for `--bin`
+- `token status` reports file caps + selected token-pin diagnostics for `--bin`
   (default: the running binary). Never privileged; exit 0 when a
   reported mechanism is available and 3 otherwise. A configured file
   capability is not proof that the kernel will permit attachment.
-- `watch`/`report --system`/`check --system` accept `--token PATH`
-  to point BPF token-FD delegation at an explicit bpffs pin (see the
-  env table: `--token` beats `KRYPROBE_TOKEN` beats default-pin
-  discovery).
+- `watch`/`report --system`/`check --system` recognize `--token PATH`,
+  but pinned-token capture is unqualified: upstream Linux's object-pin
+  lookup does not retrieve token FDs. An explicit token therefore fails
+  closed instead of silently using file capabilities. Omit the flag and
+  use the file-capability deployment for this release. The separate
+  `selftest token-smoke` experiment passes an FD within a user namespace.
+- Report and selftest files written with `--out` are private (at most
+  mode `0600`); replacing a regular file retains stricter owner permissions.
 
 ## Environment overrides
 
@@ -181,7 +190,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 | `KRYPROBE_BPF_OBJ` | `selftest bpf`, benches | Spine object path (default: `target/kryprobe-bpf/spine.bpf.o`). Ignored when elevated. |
 | `KRYPROBE_FIXTURE` | `selftest bpf`, benches | `spine_fixture` binary path (dev-only override). Ignored when elevated — an elevated selftest never executes an env-steered helper. |
 | `KRYPROBE_TOKEN_WORKER` | lane tests | `token_worker` binary path (dev-only override, same elevated rule). |
-| `KRYPROBE_TOKEN` | `watch`/`report`/`check` | BPF token bpffs pin path (a path, not a credential): `--token` > env > default-pin discovery. |
+| `KRYPROBE_TOKEN` | `watch`/`report`/`check`, `doctor`, `token status` | Preferred token-pin diagnostic path; pinned-token capture is unqualified. Without an explicit `--token`, an unusable candidate can fall back to file capabilities. |
+| `KRYPROBE_ALLOW_UNPINNED` | debug-assertion builds | `1` explicitly permits elevated or delegated kcrypto-profile dev loads without baked object pins. Release builds ignore this opt-out. |
 | `KRYPROBE_SMOKE_WORKER` | `token_worker` | Internal spawn marker (`=1` only; set by the spawner, not operators). |
 | `KRYPROBE_UPDATE_GOLDENS` | testkit golden tests | When `=1`, a golden mismatch rewrites the file instead of failing (tests only, never product). |
 | `KRYPROBE_PIN_DIGESTS` | `kryprobe-privilege` build | Comma-separated sha256 pins for release BPF objects (build-time; see below). |
@@ -197,8 +207,10 @@ exe-bundled tier — so a hand-rolled deploy fails closed (exit 4,
 `kcrypto_object_unreadable`) instead of loading a stray object — and
 pinned builds (non-empty `KRYPROBE_PIN_DIGESTS` baked at compile
 time) additionally refuse any object whose sha256 is not in the pin
-set. Unpinned builds skip the check with a once-per-process stderr
-warning and report `pins_enforced: false` in `doctor --versions`;
+set. Elevated or delegated kcrypto-profile loads with empty pins refuse unless a debug
+build explicitly sets `KRYPROBE_ALLOW_UNPINNED=1`; unprivileged dev
+loads can proceed with a warning. `doctor --versions` reports
+`pins_enforced: false` when the build has no pins;
 release packaging must set `KRYPROBE_REQUIRE_PINS=1` so a missing
 pin set fails the build instead of shipping unpinned. `doctor`
 prints the resolved object path (`kcrypto_object` row) so the

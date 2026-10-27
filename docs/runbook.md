@@ -50,7 +50,7 @@ kryprobe token status                                  # confirm effective caps
 kryprobe doctor                                        # verdict back to ready
 ```
 
-`--bin` canonicalizes (symlink targets are refused); granting to
+`--bin` is resolved and the opened target is checked; granting to
 anything but the running kryprobe binary needs `--force`.
 **Re-mint after every binary swap. No exceptions.**
 
@@ -88,10 +88,11 @@ is unpinned on a pinned build:
 
 ## Token recovery
 
-`token status` reports pin usability without privilege. If the
-default pin is gone (bpffs unmounted, pin removed), either
-recreate the pin per `docs/deployment.md` or pass an explicit
-`--token PATH` (`--token` > `KRYPROBE_TOKEN` > default pin).
+`token status` reports the selected pin candidate without privilege.
+Pinned-token capture is unqualified on the supported upstream kernels;
+omit `--token` and use the documented file-capability deployment. An
+unusable `KRYPROBE_TOKEN` candidate is shown in diagnostics and may
+fall back to file capabilities.
 
 ## Rollback unit (4B-M1)
 

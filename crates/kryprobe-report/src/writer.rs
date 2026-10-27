@@ -526,7 +526,9 @@ impl SessionWriter {
 }
 
 /// Atomically commits `text` to `path`: temp file + fsync + rename +
-/// dir fsync. The one commit site: [`JsonlWriter::write_file_atomic`]
+/// dir fsync. New files are private (at most `0600`); replacement of
+/// an existing regular file preserves any stricter owner permissions.
+/// The one commit site: [`JsonlWriter::write_file_atomic`]
 /// and the selftest `--out` paths share it, so no plain `fs::write`
 /// can leave a torn file behind.
 ///
@@ -535,6 +537,7 @@ impl SessionWriter {
 pub fn write_str_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
@@ -543,6 +546,12 @@ pub fn write_str_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("atomic write needs a file name"))?;
+    let mode = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata.permissions().mode() & 0o600,
+        Ok(_) => 0o600,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o600,
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+    };
     let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
         ".{}.{}.{}.tmp",
@@ -554,6 +563,7 @@ pub fn write_str_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(mode)
             .open(&tmp)
             .with_context(|| format!("create temp {}", tmp.display()))?;
         file.write_all(text.as_bytes())

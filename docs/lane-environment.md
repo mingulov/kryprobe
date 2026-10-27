@@ -12,8 +12,7 @@ deviations in the lane evidence.
 - Linux x86-64, kernel 6.12+ with BTF (`/sys/kernel/btf/vmlinux`);
   7.0+ for the lifecycle sensor lanes (fsession attach).
 - Privilege: root, or `cap_bpf,cap_perfmon+ep` on the kryprobe
-  binary (`token mint` + `token status` to verify) plus a bpffs
-  token pin when delegating.
+  binary (`token mint` + `token status` to verify).
 - Exclusive: no concurrent BPF activity (the BPF lane lock
   serializes; ambient map/program churn fails leak comparisons
   honestly rather than silently).

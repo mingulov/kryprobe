@@ -61,8 +61,10 @@ of loading a stray file. Release builds additionally require the
 name-bound sha256 baked into the binary. Legacy manual builds using
 `KRYPROBE_PIN_DIGESTS` retain a flat allowlist and report
 `profile_pins_enforced: false`; they are not accepted by the release
-installer. The two pin variables cannot be combined. Unpinned builds skip
-the check with a once-per-process stderr warning. Release packaging
+installer. The two pin variables cannot be combined. Elevated or delegated
+kcrypto-profile loads without pins are refused. A build with debug assertions can opt in
+to unpinned development loads with `KRYPROBE_ALLOW_UNPINNED=1`; release
+builds ignore that opt-out. Permitted unpinned loads warn once. Release packaging
 must set `KRYPROBE_REQUIRE_PINS=1` so a missing pin set fails the
 build instead of shipping an unpinned binary, and must record the
 baked digests in the release evidence. `doctor` prints the resolved
@@ -79,9 +81,11 @@ a deployment is a finding, not a configuration.
   Day-to-day `watch`/`report`/`check` run as a normal user.
 - Root runs are supported but unnecessary past install; env-capsule
   hygiene still applies (see below).
-- Token-FD delegation (`--token` > `KRYPROBE_TOKEN` > default-pin
-  discovery) covers bring-up variants; `token status` reports
-  cap + pin usability without privilege.
+- Token-pin capture is not qualified: upstream Linux's BPF object-pin
+  lookup does not retrieve token FDs. `--token` fails closed, even when
+  file capabilities are available. `token status` and `doctor` report
+  the selected pin candidate for diagnosis, without claiming it works.
+  The user-namespace `selftest token-smoke` is separate from live capture.
 
 ## Deploy / upgrade runbook
 
@@ -104,10 +108,22 @@ together:
 5. Rollback is the previous bundle + re-mint + `doctor` re-verify
    (binary + object + caps move as a unit in both directions).
 
-`token mint` guardrails: `--bin` canonicalizes (symlink targets are
-refused); granting caps to anything but the running kryprobe binary
-needs explicit `--force`; the receipt (`--receipt`, stdout by
-default) records what was granted where.
+`token mint` resolves `--bin`, checks the opened regular file and its
+directory chain are root-owned and not group- or world-writable, and
+grants caps through that same open file descriptor. Granting to anything
+but the running binary needs `--force`; this does not bypass safety
+checks. Concurrent KryProbe mints sharing `/run` are refused using a
+private root-owned advisory lock there; retry after the other mint finishes.
+Other tools and separate `/run` mounts do not participate in this lock.
+A `--receipt` path must have a secure root-owned directory chain and cannot
+alias the binary or mint lock. A pending receipt means the grant was not
+confirmed: run `token status` on the target before treating it as complete.
+Receipt and xattr writes cannot be crash-atomic. If a final receipt write
+fails, KryProbe attempts to restore a pending receipt and the old xattr,
+and reports either failure. A failed pending rewrite can leave a success
+receipt visible even if the xattr was rolled back; inspect both after an
+error. If stdout itself fails, the grant may already have happened; the
+error directs the operator to inspect it.
 
 ## Kernel requirements
 
@@ -139,6 +155,11 @@ Copies appear at compiled-in fixture paths, including a custom Cargo
 target directory. It holds `flock` with an ownership receipt and runs
 each of the 34 lane bodies separately, with a 180-second deadline:
 33 as root and the privilege-refusal proof under a recorded non-root UID.
+The lane uses its sealed, root-owned debug build with the explicit
+`KRYPROBE_ALLOW_UNPINNED=1` opt-in, recorded in `runtime.json`. It is
+not a substitute for testing the pinned release build. The setcap
+roundtrip uses a separate root-owned lane directory, never the shared
+world-writable temporary directory or a mutable worktree executable.
 An empty test result, timeout, unexplained `SKIP`, missing body or
 changed artifact fails. The guest-ledger body is recorded as
 `OTHER_LANE` and remains the responsibility of `scripts/kcrypto-lab.py`.
@@ -180,8 +201,7 @@ past v0.1 and rejected when passed. Supervise kryprobe like any
 batch job (a timer or a supervised one-shot); it needs no
 cgroup placement of its own. BPF links and maps live exactly as long
 as the kryprobe process — killing it detaches everything, so there
-is no stale-pin cleanup beyond the operator-owned bpffs token pin
-(`token status` shows whether that pin is usable).
+is no stale-pin cleanup for operator-owned bpffs objects.
 
 ## Elevated-mode hygiene
 
@@ -189,7 +209,7 @@ is no stale-pin cleanup beyond the operator-owned bpffs token pin
   `KRYPROBE_BPF_OBJ`, `KRYPROBE_FIXTURE`, and `KRYPROBE_TOKEN_WORKER`
   are dev-only overrides and are ignored when elevated, but prefer a
   clean env and a neutral CWD for root runs anyway. `KRYPROBE_TOKEN`
-  is a bpffs pin path (not a credential) and stays honored — point it
-  at a pin the deployment owns.
+  selects a diagnostic pin candidate; it does not establish a supported
+  token transport.
 - `selftest token-smoke` is a root-only serial lane (no concurrent
   BPF activity on the host); see `docs/commands.md`.

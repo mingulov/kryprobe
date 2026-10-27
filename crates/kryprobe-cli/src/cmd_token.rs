@@ -7,20 +7,19 @@
 //! granting `cap_bpf,cap_perfmon+ep` on the kryprobe binary, and later
 //! `watch`/`report`/`check` run unprivileged against the file
 //! capabilities (the kernel's designed path for exactly this goal).
-//! Token-FD loader paths (`--token` / `KRYPROBE_TOKEN` / default pin)
-//! stay for the userns use-case; `token status` and the doctor
-//! `token_delegated` probe report both mechanisms.
+//! Token-pin diagnostics remain available, but this transport is not
+//! qualified for live kcrypto capture. The smoke test's token FD is a
+//! separate user-namespace experiment.
 //!
 //! Thin dispatch (1B-M8): the mechanism lives in [`crate::token`],
 //! runtime facts in [`crate::runtime_facts`].
 
 use crate::token::{
-    CAP_BPF, CAP_PERFMON, DEFAULT_TOKEN_PIN, PinState, decode_capability_xattr,
-    encode_capability_xattr, mint_receipt_json, os_error_text, probe_pin, utc_now_string,
+    CAP_BPF, CAP_PERFMON, PinState, decode_capability_xattr, encode_capability_xattr,
+    mint_pending_json, mint_receipt_json, os_error_text, probe_selected_pin, utc_now_string,
 };
 use kryprobe_privilege::host as priv_host;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Linux capability number for the legacy BPF authority.
@@ -55,6 +54,97 @@ fn check_mint_identity(target: &Path, current: Option<&Path>, force: bool) -> Re
             target.display()
         )),
     }
+}
+
+fn checked_receipt_path(
+    path: &Path,
+    target_identity: (u64, u64),
+    lock_identity: (u64, u64),
+    force: bool,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "receipt needs a file name".to_owned())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = kryprobe_privilege::filecaps::checked_mint_directory(parent)
+        .map_err(|err| format!("unsafe receipt directory {}: {err}", parent.display()))?;
+    let resolved = parent.join(name);
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(metadata) => {
+            if (metadata.dev(), metadata.ino()) == target_identity {
+                return Err("receipt must not alias the target binary".to_owned());
+            }
+            if (metadata.dev(), metadata.ino()) == lock_identity {
+                return Err("receipt must not alias the mint lock".to_owned());
+            }
+            if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "receipt {} must be a root-owned regular file that is not group- or world-writable",
+                    resolved.display()
+                ));
+            }
+            if !force {
+                return Err(format!(
+                    "receipt {} exists (pass --force to overwrite)",
+                    resolved.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect receipt {}: {err}",
+                resolved.display()
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+#[derive(Debug)]
+enum MintTransactionError {
+    ReceiptPrepare(String),
+    Grant(i32),
+    ReceiptCommit {
+        detail: String,
+        pending_restore: Result<(), String>,
+        rollback: Result<(), i32>,
+    },
+}
+
+fn mint_transaction_with(
+    receipt: Option<&Path>,
+    pending: &str,
+    success: &str,
+    mut write_receipt: impl FnMut(&Path, &str) -> Result<(), String>,
+    grant: impl FnOnce() -> Result<(), i32>,
+    rollback: impl FnOnce() -> Result<(), i32>,
+) -> Result<(), MintTransactionError> {
+    if let Some(path) = receipt {
+        write_receipt(path, pending).map_err(MintTransactionError::ReceiptPrepare)?;
+    }
+    grant().map_err(MintTransactionError::Grant)?;
+    if let Some(path) = receipt
+        && let Err(detail) = write_receipt(path, success)
+    {
+        // The failed atomic write may already have renamed the success
+        // receipt before a directory-fsync error. Restore a durable
+        // pending state before rolling the grant back. Even if the
+        // pending rewrite fails, attempt to undo the new grant; in
+        // that case the visible receipt may need operator inspection.
+        let pending_restore = write_receipt(path, pending);
+        let rollback = rollback();
+        return Err(MintTransactionError::ReceiptCommit {
+            detail,
+            pending_restore,
+            rollback,
+        });
+    }
+    Ok(())
 }
 
 /// Runs `token mint`: root one-shot file-cap grant + receipt.
@@ -102,38 +192,176 @@ pub fn run_mint(
         let _ = writeln!(stderr, "token mint: {reason}");
         return 2;
     }
-    if let Some(path) = receipt
-        && !force
-        && std::fs::symlink_metadata(path).is_ok()
-    {
-        let _ = writeln!(
-            stderr,
-            "token mint: receipt {} exists (pass --force to overwrite)",
-            path.display()
-        );
-        return 2;
+    let opened = match kryprobe_privilege::filecaps::open_mint_target(&target) {
+        Ok(opened) => opened,
+        Err(err) => {
+            let code = match &err {
+                kryprobe_privilege::filecaps::MintTargetError::Unsafe(_) => 2,
+                kryprobe_privilege::filecaps::MintTargetError::Io(io) => match io.raw_os_error() {
+                    Some(errno) if priv_host::errno_is_missing(errno) => 2,
+                    Some(errno) if priv_host::errno_is_refused(errno) => 4,
+                    _ => 1,
+                },
+            };
+            let _ = writeln!(
+                stderr,
+                "token mint: cannot use target {}: {err}",
+                target.display()
+            );
+            return code;
+        }
+    };
+    if !force {
+        use std::os::unix::fs::MetadataExt;
+        let self_identity = std::fs::metadata("/proc/self/exe")
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()));
+        if self_identity != Some(opened.identity()) {
+            let _ = writeln!(
+                stderr,
+                "token mint: target changed or is not the running binary; pass --force only for an intended target"
+            );
+            return 2;
+        }
     }
+    let _mint_lock = match kryprobe_privilege::filecaps::acquire_mint_lock() {
+        Ok(lock) => lock,
+        Err(err) => {
+            if matches!(
+                &err,
+                kryprobe_privilege::filecaps::MintTargetError::Io(io)
+                    if io.kind() == std::io::ErrorKind::WouldBlock
+            ) {
+                let _ = writeln!(
+                    stderr,
+                    "token mint: another mint is active; retry when it finishes"
+                );
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "token mint: cannot acquire private mint lock: {err}"
+                );
+            }
+            return 1;
+        }
+    };
+    let receipt = match receipt {
+        Some(path) => {
+            use std::os::unix::fs::MetadataExt;
+            let lock_identity = match _mint_lock.metadata() {
+                Ok(metadata) => (metadata.dev(), metadata.ino()),
+                Err(err) => {
+                    let _ = writeln!(stderr, "token mint: cannot inspect mint lock: {err}");
+                    return 1;
+                }
+            };
+            match checked_receipt_path(path, opened.identity(), lock_identity, force) {
+                Ok(path) => Some(path),
+                Err(reason) => {
+                    let _ = writeln!(stderr, "token mint: {reason}");
+                    return 2;
+                }
+            }
+        }
+        None => None,
+    };
+    let previous = if receipt.is_some() {
+        match opened.previous_caps() {
+            Ok(previous) => previous,
+            Err(errno) => {
+                let _ = writeln!(
+                    stderr,
+                    "token mint: cannot read existing caps on {}: {}",
+                    target.display(),
+                    os_error_text(errno)
+                );
+                return if priv_host::errno_is_refused(errno) {
+                    4
+                } else {
+                    1
+                };
+            }
+        }
+    } else {
+        None
+    };
     let granted = encode_capability_xattr(&[CAP_PERFMON, CAP_BPF]);
-    if let Err(code) = write_caps(&target, &granted, stderr) {
-        return code;
-    }
-    let text = format!(
-        "{}\n",
-        mint_receipt_json(
-            &target.to_string_lossy(),
-            &crate::runtime_facts::os_release(),
-            &utc_now_string()
-        )
+    let kernel = crate::runtime_facts::os_release();
+    let time = utc_now_string();
+    let binary = target.to_string_lossy();
+    let text = format!("{}\n", mint_receipt_json(&binary, &kernel, &time));
+    let pending = format!("{}\n", mint_pending_json(&binary, &kernel, &time));
+    let transaction = mint_transaction_with(
+        receipt.as_deref(),
+        &pending,
+        &text,
+        |path, content| {
+            kryprobe_report::write_str_atomic(path, content).map_err(|err| format!("{err:#}"))
+        },
+        || opened.set_caps(&granted),
+        || opened.restore_caps(previous.as_deref()),
     );
-    let _ = write!(stdout, "{text}");
-    if let Some(path) = receipt
-        && let Err(err) = kryprobe_report::write_str_atomic(path, &text)
+    match transaction {
+        Ok(()) => {}
+        Err(MintTransactionError::ReceiptPrepare(detail)) => {
+            let _ = writeln!(
+                stderr,
+                "token mint: cannot prepare receipt: {detail}; no grant attempted"
+            );
+            return 1;
+        }
+        Err(MintTransactionError::Grant(errno)) => {
+            if receipt.is_some() {
+                let _ = writeln!(
+                    stderr,
+                    "token mint: receipt remains pending; verify the target state"
+                );
+            }
+            return write_caps_exit(&target, errno, stderr);
+        }
+        Err(MintTransactionError::ReceiptCommit {
+            detail,
+            pending_restore,
+            rollback,
+        }) => {
+            match (pending_restore, rollback) {
+                (Ok(()), Ok(())) => {
+                    let _ = writeln!(
+                        stderr,
+                        "token mint: cannot commit receipt: {detail}; previous caps restored, receipt remains pending"
+                    );
+                }
+                (Ok(()), Err(errno)) => {
+                    let _ = writeln!(
+                        stderr,
+                        "token mint: cannot commit receipt: {detail}; capability rollback failed ({}); inspect target",
+                        os_error_text(errno)
+                    );
+                }
+                (Err(err), Ok(())) => {
+                    let _ = writeln!(
+                        stderr,
+                        "token mint: cannot commit receipt: {detail}; previous caps restored, but cannot restore pending receipt: {err}; receipt may show success, inspect it"
+                    );
+                }
+                (Err(err), Err(errno)) => {
+                    let _ = writeln!(
+                        stderr,
+                        "token mint: cannot commit receipt: {detail}; cannot restore pending receipt: {err}; capability rollback failed ({}); inspect target and receipt",
+                        os_error_text(errno)
+                    );
+                }
+            }
+            return 1;
+        }
+    }
+    if let Err(err) = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
     {
         let _ = writeln!(
             stderr,
-            "token mint: granted caps on {} but cannot write receipt {}: {err:#}",
-            target.display(),
-            path.display()
+            "token mint: caps were granted but receipt stdout failed: {err}; inspect target"
         );
         return 1;
     }
@@ -143,29 +371,6 @@ pub fn run_mint(
         target.display()
     );
     0
-}
-
-/// Writes the `security.capability` xattr through the privilege seam
-/// ([`kryprobe_privilege::filecaps`], no shell — ADR-0002 Rule B
-/// forbids the raw call here). A `NUL` path or `ENOENT` (bad `--bin`)
-/// is invalid input (exit 2); unsupported filesystems are
-/// environmental (exit 4); the rest is internal (1).
-fn write_caps(target: &Path, granted: &[u8; 20], stderr: &mut dyn Write) -> Result<(), i32> {
-    // NUL attribution happens HERE (a seam-level `EINVAL` could also
-    // be a kernel value rejection — unreachable with our constant
-    // bytes, but the message must not claim a NUL it never saw).
-    if target.as_os_str().as_bytes().contains(&0) {
-        let _ = writeln!(
-            stderr,
-            "token mint: invalid --bin {}: NUL byte in path",
-            target.display()
-        );
-        return Err(2);
-    }
-    if let Err(errno) = kryprobe_privilege::filecaps::set_capability_xattr(target, granted) {
-        return Err(write_caps_exit(target, errno, stderr));
-    }
-    Ok(())
 }
 
 fn write_caps_exit(target: &Path, errno: i32, stderr: &mut dyn Write) -> i32 {
@@ -260,13 +465,24 @@ fn caps_from_xattr(bytes: &[u8]) -> (String, bool) {
     }
 }
 
-/// Runs `token status`: file caps + default-pin usability. Exit 3 when
+/// Runs `token status`: file caps + selected-pin diagnostics. Exit 3 when
 /// neither reported mechanism is available or the target is unreadable.
 pub fn run_status(bin: Option<&Path>, stdout: &mut dyn Write) -> i32 {
-    run_status_with_pin(bin, Path::new(DEFAULT_TOKEN_PIN), stdout)
+    let (path, state) = probe_selected_pin();
+    run_status_with_state(bin, &path, state, stdout)
 }
 
+#[cfg(test)]
 fn run_status_with_pin(bin: Option<&Path>, pin_path: &Path, stdout: &mut dyn Write) -> i32 {
+    run_status_with_state(bin, pin_path, crate::token::probe_pin(pin_path), stdout)
+}
+
+fn run_status_with_state(
+    bin: Option<&Path>,
+    pin_path: &Path,
+    pin_state: PinState,
+    stdout: &mut dyn Write,
+) -> i32 {
     let (caps, caps_usable, target_valid) = match mint_target(bin) {
         Ok(target) => {
             let (line, usable) = caps_line(&target);
@@ -275,14 +491,15 @@ fn run_status_with_pin(bin: Option<&Path>, pin_path: &Path, stdout: &mut dyn Wri
         Err(reason) => (format!("caps: unreadable ({reason})"), false, false),
     };
     let _ = writeln!(stdout, "{caps}");
-    let pin_state = probe_pin(pin_path);
     let pin_usable = matches!(&pin_state, PinState::Usable);
     let pin = match pin_state {
-        PinState::Usable => "pin: present readable",
-        PinState::PresentUnusable { .. } => "pin: present unreadable",
-        PinState::Absent => "pin: absent unreadable",
+        PinState::Usable => "present token-verified; load unproven".to_owned(),
+        PinState::PresentUnusable { reason, .. } => format!("present unreadable ({reason})"),
+        PinState::PresentUnverified { reason } => format!("present unverified ({reason})"),
+        PinState::Unknown { reason } => format!("unknown ({reason})"),
+        PinState::Absent => "absent unreadable".to_owned(),
     };
-    let _ = writeln!(stdout, "{pin}");
+    let _ = writeln!(stdout, "pin: {pin} path={}", pin_path.display());
     if target_valid && (caps_usable || pin_usable) {
         0
     } else {
@@ -293,6 +510,148 @@ fn run_status_with_pin(bin: Option<&Path>, pin_path: &Path, stdout: &mut dyn Wri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_cannot_alias_the_binary_or_use_an_untrusted_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let binary_path = std::fs::canonicalize("/bin/true").unwrap();
+        let binary = std::fs::metadata(&binary_path).unwrap();
+        let identity = (binary.dev(), binary.ino());
+        let alias = checked_receipt_path(&binary_path, identity, (0, 0), true);
+        assert!(
+            alias.unwrap_err().contains("alias"),
+            "a receipt must never replace the binary"
+        );
+        let scratch = scratch_dir("unsafe-receipt-parent");
+        let path = scratch.path().join("receipt.json");
+        assert!(checked_receipt_path(&path, identity, (0, 0), false).is_err());
+    }
+
+    #[test]
+    fn receipt_cannot_alias_the_held_mint_lock() {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::canonicalize("/bin/true").unwrap();
+        let metadata = std::fs::metadata(&file).unwrap();
+        let lock_identity = (metadata.dev(), metadata.ino());
+        let err = checked_receipt_path(&file, (0, 0), lock_identity, true).unwrap_err();
+        assert!(err.contains("lock"), "lock alias must be refused: {err}");
+    }
+
+    #[test]
+    fn mint_receipt_failure_prevents_or_rolls_back_the_grant() {
+        use std::cell::Cell;
+        let granted = Cell::new(false);
+        let result = mint_transaction_with(
+            Some(Path::new("receipt")),
+            "pending",
+            "success",
+            |_, _| Err("disk full".to_owned()),
+            || {
+                granted.set(true);
+                Ok(())
+            },
+            || Ok(()),
+        );
+        assert!(matches!(
+            result,
+            Err(MintTransactionError::ReceiptPrepare(_))
+        ));
+        assert!(
+            !granted.get(),
+            "failure to prepare the receipt must precede the grant"
+        );
+
+        let writes = Cell::new(0);
+        let restored = Cell::new(false);
+        let result = mint_transaction_with(
+            Some(Path::new("receipt")),
+            "pending",
+            "success",
+            |_, _| {
+                writes.set(writes.get() + 1);
+                if writes.get() == 2 {
+                    Err("disk full".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok(()),
+            || {
+                restored.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(MintTransactionError::ReceiptCommit {
+                rollback: Ok(()),
+                ..
+            })
+        ));
+        assert!(
+            restored.get(),
+            "failed final receipt must restore the old xattr"
+        );
+
+        let writes = Cell::new(0);
+        let restored = Cell::new(false);
+        let result = mint_transaction_with(
+            Some(Path::new("receipt")),
+            "pending",
+            "success",
+            |_, _| {
+                writes.set(writes.get() + 1);
+                if writes.get() == 1 {
+                    Ok(())
+                } else {
+                    Err("disk full".to_owned())
+                }
+            },
+            || Ok(()),
+            || {
+                restored.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(MintTransactionError::ReceiptCommit {
+                pending_restore: Err(_),
+                rollback: Ok(()),
+                ..
+            })
+        ));
+        assert!(
+            restored.get(),
+            "failure to rewrite a pending receipt must not suppress rollback"
+        );
+    }
+
+    #[test]
+    fn failed_grant_leaves_only_a_pending_receipt() {
+        let writes = std::cell::RefCell::new(Vec::new());
+        let result = mint_transaction_with(
+            Some(Path::new("receipt")),
+            "pending",
+            "success",
+            |_, text| {
+                writes.borrow_mut().push(text.to_owned());
+                Ok(())
+            },
+            || Err(1),
+            || panic!("grant never succeeded"),
+        );
+        assert!(matches!(result, Err(MintTransactionError::Grant(1))));
+        assert_eq!(*writes.borrow(), vec!["pending"]);
+        let pending: serde_json::Value = serde_json::from_str(&mint_pending_json(
+            "/bin/kryprobe",
+            "test-kernel",
+            "2026-01-01T00:00:00Z",
+        ))
+        .unwrap();
+        assert_eq!(pending["status"], "pending");
+        assert!(pending["effective"].is_null());
+    }
 
     #[test]
     fn unusable_token_status_is_inconclusive() {
