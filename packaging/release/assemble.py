@@ -23,6 +23,10 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
+from archive_guard import (
+    ArchiveError, V01_BINARY_FILES, V01_BINARY_TOP, V01_SOURCE_TOP,
+    regular_files,
+)
 
 BUILD_INPUTS = ["crates", "xtask", "packaging", "Cargo.toml", "Cargo.lock",
                 "rust-toolchain.toml", ".cargo"]
@@ -234,9 +238,13 @@ def main():
         return fail(f"runtime build inputs differ from measured T14: {delta}")
     print("assemble: zero build-input delta vs measured T14")
 
-    with tarfile.open(staging / "kryprobe-v0.1.0-linux-x86_64.tar.gz", "r:gz") as tar:
-        stage_bin = {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
-    bin_top = next(iter({n.split('/')[0] for n in stage_bin}))
+    try:
+        stage_bin = regular_files(staging / "kryprobe-v0.1.0-linux-x86_64.tar.gz",
+                                  V01_BINARY_TOP, allowed_files=V01_BINARY_FILES,
+                                  allowed_prefixes=("LICENSES/",), max_members=5000)
+    except ArchiveError as exc:
+        return fail(f"binary archive: {exc}")
+    bin_top = V01_BINARY_TOP
     payload = {}
     for rel, want in [("bin/kryprobe", pins["payload"]["cli"]),
                       ("bin/kryprobe-bpf/kcrypto.bpf.o", pins["payload"]["bpf_api"]),
@@ -263,9 +271,12 @@ def main():
             sorted([pins["payload"]["bpf_api"], pins["payload"]["bpf_lifecycle"]]):
         return fail("staging manifest.json identities differ from pins")
 
-    with tarfile.open(staging / "kryprobe-v0.1.0-source.tar.gz", "r:gz") as tar:
-        stage_src = {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
-    src_top = next(iter({n.split('/')[0] for n in stage_src}))
+    try:
+        stage_src = regular_files(staging / "kryprobe-v0.1.0-source.tar.gz",
+                                  V01_SOURCE_TOP, max_members=10_000)
+    except ArchiveError as exc:
+        return fail(f"source archive: {exc}")
+    src_top = V01_SOURCE_TOP
     vendor_files, notices_files, entries = {}, {}, []
     for name, data in stage_src.items():
         rel = name[len(src_top) + 1:]

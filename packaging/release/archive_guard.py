@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read regular release tar members only after checking the entire member list.
+
+The caller may run a digest-pinned executable extracted from the result.
+Tar metadata is untrusted: a later duplicate/link can replace a member
+that an earlier regular-file-only hash pass accepted.
+"""
+
+import posixpath
+import tarfile
+from pathlib import Path
+
+V01_BINARY_TOP = "kryprobe-v0.1.0-linux-x86_64"
+V01_SOURCE_TOP = "kryprobe-v0.1.0-source"
+V01_BINARY_FILES = {
+    "bin/kryprobe", "bin/kryprobe-bpf/kcrypto.bpf.o",
+    "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o", "manifest.json",
+    "sha256sums.txt", "packaging/install.sh", "LICENSE",
+    "RELEASE-NOTES.md", "README.txt", "PROVENANCE.json",
+}
+
+
+class ArchiveError(ValueError):
+    """A release tar has an unsafe or unexpected member."""
+
+
+def regular_files(path, top, *, allowed_files=None, allowed_prefixes=(),
+                  max_members=20_000, max_bytes=1 << 28):
+    """Return {full member name: bytes}; reject every unsafe header first.
+
+    `allowed_files` is a set of relative names. Prefixes, when supplied,
+    end in `/` and permit only ordinary files under that directory. A
+    caller with a reviewed whole-tree digest can omit both allowlists.
+    """
+    if not top or "/" in top or top in (".", ".."):
+        raise ArchiveError("invalid expected archive root")
+    allowed = None if allowed_files is None else set(allowed_files)
+    if any(not prefix.endswith("/") for prefix in allowed_prefixes):
+        raise ArchiveError("invalid archive allowlist prefix")
+    try:
+        with tarfile.open(Path(path), "r:gz") as tar:
+            members = tar.getmembers()
+            if len(members) > max_members:
+                raise ArchiveError("too many archive members")
+            seen = set()
+            files = []
+            directories = set()
+            total = 0
+            for member in members:
+                raw = member.name
+                name = raw.rstrip("/")
+                parts = name.split("/")
+                if (not name or raw.startswith("/") or "\\" in raw
+                        or any(ord(c) < 32 or ord(c) == 127 for c in raw)
+                        or any(part in ("", ".", "..") for part in parts)
+                        or posixpath.normpath(name) != name
+                        or (raw != name and (not member.isdir() or raw != name + "/"))):
+                    raise ArchiveError("noncanonical or escaping archive path")
+                if name in seen:
+                    raise ArchiveError("duplicate archive member")
+                seen.add(name)
+                if name != top and not name.startswith(top + "/"):
+                    raise ArchiveError("archive member outside expected root")
+                if member.isdir() and member.type == tarfile.DIRTYPE:
+                    directories.add(name)
+                    continue
+                if name == top or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
+                    raise ArchiveError("archive link or special member refused")
+                rel = name[len(top) + 1:]
+                if allowed is not None and rel not in allowed and not any(
+                        rel.startswith(prefix) for prefix in allowed_prefixes):
+                    raise ArchiveError("unexpected archive member")
+                if member.mode & 0o7000:
+                    raise ArchiveError("archive file has special mode bits")
+                total += member.size
+                if member.size < 0 or total > max_bytes:
+                    raise ArchiveError("archive expanded size exceeds limit")
+                files.append(member)
+            if not files:
+                raise ArchiveError("archive has no regular files")
+            implied = {top}
+            for member in files:
+                parts = member.name.split("/")
+                implied.update("/".join(parts[:i]) for i in range(2, len(parts)))
+            if not directories <= implied:
+                raise ArchiveError("unexpected empty archive directory")
+            blobs = {}
+            for member in files:
+                stream = tar.extractfile(member)
+                if stream is None:
+                    raise ArchiveError("archive regular file is unreadable")
+                with stream:
+                    data = stream.read()
+                if len(data) != member.size:
+                    raise ArchiveError("archive regular file is truncated")
+                blobs[member.name] = data
+            return blobs
+    except (OSError, tarfile.TarError) as exc:
+        raise ArchiveError("archive is unreadable or malformed") from exc
