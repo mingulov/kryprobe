@@ -69,8 +69,12 @@ class V020Inputs(unittest.TestCase):
                 "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
                 "bin/kryprobe-workload-helper",
             )).encode()
-        self.vendor = {"vendor/one/src/lib.rs": b"one",
-                       "LICENSES/dependencies/one.txt": b"MIT"}
+        self.vendor = {
+            "vendor/one/Cargo.toml": b'[package]\nname = "one"\nversion = "1.0.0"\n',
+            "vendor/one/.cargo-checksum.json": b'{}',
+            "vendor/one/src/lib.rs": b"one",
+            "LICENSES/dependencies/one-1.0.0/LICENSE": b"MIT",
+        }
         listing = "".join(f"{sha(data)}  {rel}\n" for rel, data in sorted(self.vendor.items()))
         self.pins = {"$schema": "kryprobe/release-pins-2", "release": "0.2.0",
                      "source_commit": "a" * 40, "source_tree": "b" * 40,
@@ -116,6 +120,16 @@ class V020Inputs(unittest.TestCase):
         link.linkname = "../README.txt"
         write_tar(self.staging / V020.BINARY_STAGE,
                   V020.BINARY_STAGE.removesuffix(".tar.gz"), self.binary, link)
+        with self.assertRaises(V020.ReleaseError):
+            V020.verify_staging(self.staging, self.pins)
+
+    def test_missing_dependency_notice_refuses(self):
+        self.vendor.pop("LICENSES/dependencies/one-1.0.0/LICENSE")
+        self.vendor["LICENSES/dependencies/unrelated/LICENSE"] = b"wrong"
+        self.pins["vendor_tree_files"] = len(self.vendor)
+        listing = "".join(f"{sha(data)}  {rel}\n" for rel, data in sorted(self.vendor.items()))
+        self.pins["vendor_tree_sha256"] = sha(listing.encode())
+        self.write_inputs()
         with self.assertRaises(V020.ReleaseError):
             V020.verify_staging(self.staging, self.pins)
 
