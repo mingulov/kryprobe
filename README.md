@@ -21,11 +21,13 @@ policy checks (`check --system`), and token-delegated privileged
 bring-up (`token mint|status`). `docs/commands.md` is the command
 reference; this file is the overview.
 
-The first public release is being prepared as **v0.1.0**. Read the
-[release scope and measured limits](docs/releases/v0.1.0.md) before
-deploying or publishing performance numbers. Kernel-crypto functionality
-has live evidence; full performance qualification remains incomplete.
-The [quick start](docs/kcrypto-quickstart.md) covers installation and capture.
+The published [v0.1.0 release](docs/releases/v0.1.0.md) has its own
+measured scope and limits. This tree is preparing **v0.2.0**; its new
+workload views and install path still require final-source live
+qualification before release. The [v0.1.0 quick start](docs/kcrypto-quickstart.md)
+covers installation and capture for the published version. The
+[v0.2.0 candidate quick start](docs/kcrypto-quickstart-v0.2.0.md) and
+[draft release notes](docs/releases/v0.2.0.md) track the new path.
 
 ## Backends
 

@@ -15,19 +15,23 @@ on:
     # Nightly supply-chain watch: advisories can land any day.
     - cron: "17 3 * * *"
 
+permissions: {}
+
 jobs:
   check:
     name: host gate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           # `cargo xtask check` runs `cargo fmt --check` and `cargo clippy`
           # first; the action's default profile omits both components.
           toolchain: "1.98.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: BPF nightly (release-consumer test prerequisite)
         run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
       - name: pinned linker
@@ -53,16 +57,18 @@ jobs:
     name: BPF lane (unprivileged)
     runs-on: ubuntu-latest
     needs: check
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: "1.98.0"
       - name: BPF nightly
         run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
       - name: pinned linker
         run: cargo install bpf-linker --version 0.10.4 --locked
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: build objects
         run: cargo xtask build --bpf
       - name: pipeline lane
@@ -75,16 +81,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: check
     timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: "1.98.0"
       - name: BPF nightly
         run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
       - name: pinned linker
         run: cargo install bpf-linker --version 0.10.4 --locked
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: build objects
         run: cargo xtask build --bpf
       - name: enable AEAD traffic frontend
@@ -118,8 +126,8 @@ jobs:
       - name: privileged lane (reviewed runner)
         # Invoked unprivileged: the runner builds as the runner user
         # and elevates internally (sudo -n + private mount namespace).
-        # 33 bodies as root, 1 privilege-refusal proof as non-root,
-        # 4 guest bodies recorded OTHER_LANE (lab/vng lanes own them).
+        # The reviewed EXPECTED inventory runs one privilege-refusal
+        # body as non-root and routes lab/vng guest bodies OTHER_LANE.
         # Exit 4 with zero FAIL is the lane's documented qualified
         # pass (hosted 6.17 < 7.0 fsession floor: the 3 lifecycle
         # bodies + their support probe refuse typed). But exit 4
@@ -142,13 +150,13 @@ jobs:
           EOF
       - name: lane summary receipt
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: sudo-lane-summary
           path: ${{ runner.temp }}/sudo-lane/summary.json
       - name: full lane evidence on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: sudo-lane-evidence
           path: ${{ runner.temp }}/sudo-lane/
@@ -156,14 +164,21 @@ jobs:
   supply:
     name: supply chain
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: "1.98.0"
       - name: scanners
-        run: cargo install cargo-deny cargo-audit --locked
+        run: |
+          cargo install cargo-deny --version 0.20.2 --locked
+          cargo install cargo-audit --version 0.22.2 --locked
       - name: deny (licenses + bans + advisories)
         run: cargo deny --locked check
       - name: audit (RUSTSEC advisories)
-        run: cargo audit --deny warnings
+        run: |
+          cargo audit --deny warnings --file Cargo.lock
+          cargo audit --deny warnings --no-fetch --file crates/bpf-kcrypto/Cargo.lock
+          cargo audit --deny warnings --no-fetch --file crates/bpf-spine/Cargo.lock

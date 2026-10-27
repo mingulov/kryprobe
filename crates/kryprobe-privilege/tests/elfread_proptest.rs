@@ -39,6 +39,19 @@ fn subset_holds(bytes: &[u8]) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+#[test]
+fn crafted_elf_with_wrapping_program_header_offset_refuses() {
+    let mut bytes = [0u8; 64];
+    bytes[..4].copy_from_slice(b"\x7fELF");
+    bytes[4] = 2; // ELF64
+    bytes[5] = 1; // little-endian
+    bytes[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
+    bytes[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+    bytes[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());
+    assert!(minimal::dynamic_symbols(&bytes).is_err());
+    assert!(goblin_parser::dynamic_symbols(&bytes).is_err());
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 

@@ -2,28 +2,11 @@
 //! Lane-addressability guard (3A-L-T1): every `#[ignore]`d test names
 //! the BPF lane that runs it, and every test addressable via
 //! `cargo xtask test bpf` lives in a suite the lane actually runs —
-//! ignored tests rot silently otherwise. The pinned total fails the
-//! gate on accidental ignore add/remove (bump deliberately with the
-//! new test's lane reason).
+//! ignored tests rot silently otherwise. The sudo runner's reviewed
+//! EXPECTED inventory owns the exact body count; this test checks only
+//! the Rust attributes and addressability it can directly see.
 
 use std::path::{Path, PathBuf};
-
-/// Pinned ignored-test total: bump only when a lane test is added or
-/// removed, with its `BPF lane:` reason in place (37 at P3r:
-/// +`guest_sync_meta_matches_fixture_truth`,
-/// +`guest_below_floor_refuses_typed`,
-/// +`guest_enokey_leaves_provider_unentered` — all vng-lane,
-/// staged-guest only; the sudo-lane EXPECTED inventory enrolls the
-/// suite with OTHER_LANE routing under its explicit lane decision;
-/// 42 at M1 Stage 3: +5 `kcrypto_ctx` privileged exactness oracles
-/// (`same_process_cgroup_migration_splits_counts`,
-/// `fence_close_freezes_our_ctx_rows`, `ctx_map_full_refuse_new_is_exact`,
-/// `ctx_first_over_capacity_is_exact`, `second_observer_sees_same_ctx_rows`)
-/// from the Stage 1 merge — all `BPF lane: run with
-/// `cargo xtask test bpf``, suite enrolled in the lane table, root+BTF
-/// gated with honest skips; every source branch already carried them
-/// against the stale 37 pin).
-const PINNED_IGNORED: usize = 42;
 
 /// Reason prefix every ignored test must carry.
 const LANE_PREFIX: &str = "BPF lane: ";
@@ -111,7 +94,6 @@ fn every_ignored_test_is_lane_addressable() {
         std::fs::read_to_string(root.join("xtask/src/bpf/mod.rs")).expect("lane source reads");
     let suites = lane_suites(&lane_src);
     assert!(!suites.is_empty(), "lane table must parse non-empty");
-    let mut total = 0usize;
     let mut failures = Vec::new();
     for krate in [
         "kryprobe-abi",
@@ -140,7 +122,6 @@ fn every_ignored_test_is_lane_addressable() {
                 let Some(reason) = ignore_reason(line) else {
                     continue;
                 };
-                total += 1;
                 let what = format!("{}:{}: {}", path.display(), index + 1, line.trim());
                 match reason {
                     None => failures.push(format!("bare #[ignore] without lane reason: {what}")),
@@ -163,9 +144,5 @@ fn every_ignored_test_is_lane_addressable() {
         failures.is_empty(),
         "lane-addressability failures:\n{}",
         failures.join("\n")
-    );
-    assert_eq!(
-        total, PINNED_IGNORED,
-        "ignored-test total drifted (accidental #[ignore] add/remove?)"
     );
 }

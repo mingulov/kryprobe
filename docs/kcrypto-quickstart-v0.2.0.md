@@ -1,0 +1,69 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# KryProbe v0.2.0 candidate quick start
+
+**Development candidate, not a published release.** These commands
+are for an owned Linux x86-64 test host with the pinned toolchains and
+a kernel that passes the live capability probes. Read the
+[draft release limits](releases/v0.2.0.md) before using results.
+
+## Build and inspect a stage
+
+From a clean candidate checkout, choose an absent or empty owned stage:
+
+```sh
+mkdir -p .artifacts
+stage="$PWD/.artifacts/v020-stage"
+mise exec -- packaging/build-release.sh --dest "$stage"
+(cd "$stage" && sha256sum -c sha256sums.txt)
+"$stage/bin/kryprobe" doctor --versions
+```
+
+The stage has manifest v3 and exactly four measured payloads: the CLI,
+workload helper and two BPF objects. `doctor --versions` must show
+enforced named pins for both objects. The helper carries no file caps.
+
+## Install and check the live host
+
+Install the verified stage as root from the same checkout:
+
+```sh
+sudo sh packaging/install.sh --stage "$stage"
+/usr/local/bin/kryprobe doctor --versions
+/usr/local/bin/kryprobe token status
+/usr/local/bin/kryprobe doctor
+```
+
+Use a privately owned test host and the [deployment runbook](deployment.md)
+for the capability and token checks. `--destdir` copies a package without
+live minting; `--no-mint` or a non-root live install exits 3 and reports
+`INCOMPLETE`. Neither proves a usable live observer.
+
+## Capture, replay and check policy
+
+On a host where `doctor` passes, produce a bounded workload report:
+
+```sh
+/usr/local/bin/kryprobe report --system --duration 5 --group-by cgroup --format workload-json --out workload.json
+/usr/local/bin/kryprobe report workload.json
+```
+
+The first command needs a live BPF-capable host; the second replays
+stored evidence offline. Coverage and metadata gaps produce exit 3
+with an explicit reason. A replay does not ask the host for labels.
+For a policy check, write a policy with a `kernel-crypto` deny rule and
+run `kryprobe check --system --policy policy.yaml --duration 5`.
+Exit 10 means observed violation, 3 means inconclusive, and 0 means
+clean within the declared and complete observation boundary. An
+unmatched or mistyped source cannot silently become `CLEAN`.
+
+Remove only an installation with a matching receipt:
+
+```sh
+sudo sh packaging/install.sh --uninstall
+```
+
+The rootless stage smoke (`bash scripts/first-run-smoke.sh`) checks
+install, synthetic report and uninstall on a private prefix. It exits
+3 to mark capability mint, live capture, policy and helper lookup as
+not run. The separate privileged first-run receipt is still required
+before v0.2.0 can be called qualified.

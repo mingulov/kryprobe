@@ -175,8 +175,10 @@ bundle into an owned tmpfs under `/run`, verifies every required file,
 and makes that root-owned copy read-only in a private mount namespace.
 Copies appear at compiled-in fixture paths, including a custom Cargo
 target directory. It holds `flock` with an ownership receipt and runs
-each of the 34 lane bodies separately, with a 180-second deadline:
-33 as root and the privilege-refusal proof under a recorded non-root UID.
+each of the 40 lane bodies in its reviewed `EXPECTED` inventory separately,
+with a 180-second deadline: 39 as root and the privilege-refusal proof
+under a recorded non-root UID. Four further bodies are inventoried as
+`OTHER_LANE` for the lab and vng guest runs.
 The lane uses its sealed, root-owned debug build with the explicit
 `KRYPROBE_ALLOW_UNPINNED=1` opt-in, recorded in `runtime.json`. It is
 not a substitute for testing the pinned release build. The setcap
