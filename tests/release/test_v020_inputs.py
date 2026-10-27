@@ -133,6 +133,15 @@ class V020Inputs(unittest.TestCase):
         with self.assertRaises(V020.ReleaseError):
             V020.verify_staging(self.staging, self.pins)
 
+    def test_archive_seal_names_delivered_asset(self):
+        root = self.staging / "bundle"
+        root.mkdir()
+        (root / "file.txt").write_text("content")
+        temporary = self.staging / "a-bundle.tar.gz"
+        seal = V020.pack(root, temporary, "bundle.tar.gz")
+        self.assertEqual(seal["asset"], "bundle.tar.gz")
+        self.assertEqual(seal["sha256"], sha(temporary.read_bytes()))
+
 
 if __name__ == "__main__":
     unittest.main()
