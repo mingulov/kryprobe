@@ -10,10 +10,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const PAYLOAD: [&str; 3] = [
+const PAYLOAD: [&str; 4] = [
     "bin/kryprobe",
     "bin/kryprobe-bpf/kcrypto.bpf.o",
     "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
+    "bin/kryprobe-workload-helper",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -95,7 +96,11 @@ fn build_pinned_stage(scratch: &Path, name: &str) -> (PathBuf, String) {
     .expect("manifest json");
     assert_eq!(manifest["pins_enforced"], true);
     assert_eq!(manifest["profile_pins_enforced"], true);
-    assert_eq!(manifest["kryprobe_release_manifest"], 2);
+    assert_eq!(manifest["kryprobe_release_manifest"], 3);
+    assert_eq!(
+        manifest["helper"]["sha256"],
+        sha256_file(&stage.join(PAYLOAD[3]))
+    );
     assert_eq!(manifest["objects"].as_array().expect("objects").len(), 2);
     let pin = manifest["pin_digests"][0]
         .as_str()
@@ -133,8 +138,9 @@ fn rewrite_manifest(stage: &Path) {
     let bin = sha256_file(&stage.join("bin/kryprobe"));
     let obj = sha256_file(&stage.join("bin/kryprobe-bpf/kcrypto.bpf.o"));
     let lifecycle = sha256_file(&stage.join("bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"));
+    let helper = sha256_file(&stage.join("bin/kryprobe-workload-helper"));
     let manifest = format!(
-        "{{\"kryprobe_release_manifest\":2,\"binary\":{{\"path\":\"bin/kryprobe\",\"sha256\":\"{bin}\"}},\"objects\":[{{\"name\":\"kcrypto.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto.bpf.o\",\"sha256\":\"{obj}\"}},{{\"name\":\"kcrypto-lifecycle.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\",\"sha256\":\"{lifecycle}\"}}],\"pins_enforced\":true,\"profile_pins_enforced\":true,\"pin_digests\":[\"{obj}\",\"{lifecycle}\"]}}\n"
+        "{{\"kryprobe_release_manifest\":3,\"binary\":{{\"path\":\"bin/kryprobe\",\"sha256\":\"{bin}\"}},\"helper\":{{\"path\":\"bin/kryprobe-workload-helper\",\"sha256\":\"{helper}\"}},\"objects\":[{{\"name\":\"kcrypto.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto.bpf.o\",\"sha256\":\"{obj}\"}},{{\"name\":\"kcrypto-lifecycle.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\",\"sha256\":\"{lifecycle}\"}}],\"pins_enforced\":true,\"profile_pins_enforced\":true,\"pin_digests\":[\"{obj}\",\"{lifecycle}\"]}}\n"
     );
     std::fs::write(stage.join("manifest.json"), manifest).expect("manifest");
 }
@@ -152,6 +158,7 @@ fn install_doctor_fixture(doctor: &[u8], status: u8, skip: Option<&str>) -> std:
     let stage = scratch.path().join("stage");
     copy_file_assert_bytes(&stage.join(PAYLOAD[1]), b"aggregate protocol fixture\n");
     copy_file_assert_bytes(&stage.join(PAYLOAD[2]), b"lifecycle protocol fixture\n");
+    copy_file_assert_bytes(&stage.join(PAYLOAD[3]), b"helper protocol fixture\n");
     let binary = stage.join(PAYLOAD[0]);
     std::fs::write(
         &binary,
@@ -180,9 +187,14 @@ fi
     rewrite_manifest(&stage);
     let tools = scratch.path().join("tools");
     let id = tools.join("id");
+    let fixture_uid = if skip == Some("non-root") {
+        "1000"
+    } else {
+        "0"
+    };
     copy_file_assert_bytes(
         &id,
-        b"#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = -u ] || exit 97\nprintf '%s\\n' 0\n",
+        format!("#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = -u ] || exit 97\nprintf '%s\\n' {fixture_uid}\n").as_bytes(),
     );
     std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o755)).expect("chmod id");
     let doctor_file = scratch.path().join("doctor.stdout");
@@ -210,6 +222,7 @@ fi
         Some("destdir") => {
             cmd.arg("--destdir").arg(scratch.path().join("destdir"));
         }
+        Some("non-root") => {}
         None => {}
         Some(_) => panic!("unknown skip fixture"),
     }
@@ -330,13 +343,20 @@ fn installer_requires_one_well_formed_row_per_selected_predicate() {
 
 #[test]
 fn installer_skipped_verification_never_claims_capture_verified() {
-    for skip in ["no-mint", "destdir"] {
+    for skip in ["no-mint", "non-root", "destdir"] {
         let out = install_doctor_fixture(b"doctor must not run\n", 7, Some(skip));
-        assert!(
-            out.status.success(),
+        let want = if skip == "destdir" { 0 } else { 3 };
+        assert_eq!(
+            out.status.code(),
+            Some(want),
             "{skip}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        if skip != "destdir" {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("INCOMPLETE: BPF load unavailable")
+            );
+        }
         assert!(!String::from_utf8_lossy(&out.stdout).contains("+ install verified"));
         assert!(!String::from_utf8_lossy(&out.stderr).contains("doctor diagnostic on stderr"));
     }
@@ -344,7 +364,7 @@ fn installer_skipped_verification_never_claims_capture_verified() {
 
 /// Seed every destination file with sentinel bytes so
 /// the test can prove a refused install changed nothing.
-fn seed_destination(destdir: &Path) -> [Vec<u8>; 3] {
+fn seed_destination(destdir: &Path) -> [Vec<u8>; 4] {
     PAYLOAD.map(|path| {
         let marker = format!("sentinel-{path}-not-overwritten").into_bytes();
         copy_file_assert_bytes(&destdir.join("usr/local").join(path), &marker);
@@ -359,7 +379,7 @@ fn copy_file_assert_bytes(dst: &Path, bytes: &[u8]) {
     std::fs::write(dst, bytes).expect("write");
 }
 
-fn assert_destination_unchanged(destdir: &Path, markers: &[Vec<u8>; 3]) {
+fn assert_destination_unchanged(destdir: &Path, markers: &[Vec<u8>; 4]) {
     for (path, marker) in PAYLOAD.iter().zip(markers) {
         let bytes = std::fs::read(destdir.join("usr/local").join(path)).expect("seeded file");
         assert_eq!(&bytes, marker, "refused install leaves {path} alone");
@@ -382,6 +402,7 @@ fn installer_accepts_valid_pinned_stage() {
     let bin = destdir.join("usr/local/bin/kryprobe");
     let obj = destdir.join("usr/local/bin/kryprobe-bpf/kcrypto.bpf.o");
     let lifecycle = destdir.join("usr/local/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o");
+    let helper = destdir.join("usr/local/bin/kryprobe-workload-helper");
     assert!(
         lifecycle.is_file(),
         "installed package must contain the request-lifecycle object"
@@ -400,6 +421,11 @@ fn installer_accepts_valid_pinned_stage() {
         sha256_file(&lifecycle),
         sha256_file(&stage.join("bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o")),
         "installed lifecycle object is the staged object"
+    );
+    assert_eq!(
+        sha256_file(&helper),
+        sha256_file(&stage.join(PAYLOAD[3])),
+        "installed helper is the staged helper"
     );
     let neutral = scratch.path().join("neutral");
     std::fs::create_dir_all(&neutral).expect("neutral cwd");
@@ -464,7 +490,7 @@ fn installer_refuses_lifecycle_damage_and_profile_swaps() {
         ("modified", "does not trust the staged lifecycle object"),
         ("swapped", "does not trust the staged object"),
         ("omitted-checksum", "do not match the payload files"),
-        ("manifest-nul", "is not manifest v2"),
+        ("manifest-nul", "is not manifest v3"),
     ] {
         let stage = scratch.path().join(variant);
         std::fs::create_dir_all(stage.join("bin/kryprobe-bpf")).expect("mkdir");
@@ -600,7 +626,7 @@ fn installer_refuses_invalid_manifest() {
         "invalid manifest must be refused, stderr: {stderr}"
     );
     assert!(
-        stderr.contains("is not manifest v2"),
+        stderr.contains("is not manifest v3"),
         "refusal comes from manifest validation: {stderr}"
     );
     assert_destination_unchanged(&destdir, &markers);
@@ -630,7 +656,7 @@ fn installer_refuses_manifest_digest_mismatch() {
         "manifest digest mismatch must be refused, stderr: {stderr}"
     );
     assert!(
-        stderr.contains("is not manifest v2"),
+        stderr.contains("is not manifest v3"),
         "refusal comes from manifest validation: {stderr}"
     );
     assert_destination_unchanged(&destdir, &markers);

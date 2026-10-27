@@ -71,7 +71,8 @@ fn s05_staged_package_binds_binary_to_object() {
     )
     .expect("manifest json");
     assert_eq!(manifest["pins_enforced"], true);
-    assert_eq!(manifest["kryprobe_release_manifest"], 2);
+    assert_eq!(manifest["kryprobe_release_manifest"], 3);
+    assert!(stage.join("bin/kryprobe-workload-helper").is_file());
     assert_eq!(manifest["profile_pins_enforced"], true);
     assert_eq!(manifest["objects"].as_array().expect("objects").len(), 2);
     let pin = manifest["pin_digests"][0]

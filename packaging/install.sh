@@ -2,22 +2,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Install kryprobe: binary + both BPF profiles + file-cap grant + verify.
 #
-# Usage: packaging/install.sh [--prefix PREFIX] [--destdir DIR] [--no-mint] [--stage DIR]
+# Usage: packaging/install.sh [--prefix PREFIX] [--destdir DIR] [--no-mint] [--stage DIR] [--uninstall]
 #   --prefix PREFIX  install root (default: /usr/local)
 #   --destdir DIR    staging root prepended to all paths (packaging)
 #   --no-mint        skip the root `token mint` cap grant (verify skipped too)
 #   --stage DIR      install from a `build-release.sh` stage, verified
 #                    first and refused before copying when inconsistent:
-#                    byte-exact manifest v2 for the measured file
+#                    byte-exact manifest v3 for the measured file
 #                    digests, checksum list covering exactly the
 #                    payload, staged binary enforcing the staged
 #                    objects' named pins, installed files re-hashed after copy.
 #                    Default sources are the worktree target dirs (dev
 #                    flow, explicitly unverified — never a release).
-#   Stage helper rule: --stage copies no helper. A fresh install
-#     ships none (metadata lookups then refuse HelperRefused); over
-#     an installed sibling that file is preserved byte-identical
-#     (its revision keeps serving; Stage 6 owns the archive layout).
+#                    The matching workload helper is included in the
+#                    manifest, checksums, and installation.
+#   --uninstall      remove only the four receipt-verified payload files;
+#                    no source stage or build tree is needed.
 #
 # Tools: POSIX sh, coreutils (sha256sum, cmp), grep — no jq/python.
 # The manifest template is owned by build-release.sh; format drift
@@ -26,8 +26,8 @@
 # Layout (the H-SEC-01 trusted path — the ONLY tier an elevated
 # kryprobe loads from):
 #   $PREFIX/bin/kryprobe
-#   $PREFIX/bin/kryprobe-workload-helper   (metadata reader, copied
-#     by the dev flow only — NO file caps: the launcher confines
+#   $PREFIX/bin/kryprobe-workload-helper   (metadata reader, shipped
+#     without file caps: the launcher confines
 #     it itself, so caps would only add ambient authority)
 #   $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o
 #   $PREFIX/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
@@ -41,6 +41,7 @@ PREFIX=/usr/local
 DESTDIR=
 MINT=1
 STAGE=
+UNINSTALL=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -55,6 +56,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --no-mint) MINT=0; shift ;;
+        --uninstall) UNINSTALL=1; shift ;;
         -h|--help)
             sed -n '2,33p' "$0"
             exit 0
@@ -72,6 +74,158 @@ if ! command -v cmp >/dev/null 2>&1; then
     exit 1
 fi
 
+fail() { echo "install.sh: $*" >&2; exit 1; }
+validate_path() {
+    case "$1" in /*) ;; *) fail "path must be absolute: $1" ;; esac
+    case "$1" in *//*|*/./*|*/../*|*/.|*/..)
+        fail "path has an unsafe component: $1" ;;
+    esac
+    case "$1" in *'
+'*) fail "path contains a newline" ;; esac
+}
+while [ "$PREFIX" != / ] && [ "${PREFIX%/}" != "$PREFIX" ]; do
+    PREFIX=${PREFIX%/}
+done
+validate_path "$PREFIX"
+if [ -n "$DESTDIR" ]; then
+    case "$DESTDIR" in
+        /*) ;;
+        .) DESTDIR=$(pwd -P) || fail "cannot resolve --destdir" ;;
+        ./*) DESTDIR="$(pwd -P)/${DESTDIR#./}" || fail "cannot resolve --destdir" ;;
+        *) DESTDIR="$(pwd -P)/$DESTDIR" || fail "cannot resolve --destdir" ;;
+    esac
+    validate_path "$DESTDIR"
+    [ "$DESTDIR" != / ] || fail "--destdir / is a live root, not a staging root"
+    while [ "${DESTDIR%/}" != "$DESTDIR" ]; do DESTDIR=${DESTDIR%/}; done
+fi
+PREFIX_ROOT=${PREFIX%/}
+BIN_DIR="$DESTDIR$PREFIX_ROOT/bin"
+BIN_DST="$BIN_DIR/kryprobe"
+HELPER_DST="$BIN_DIR/kryprobe-workload-helper"
+OBJ_DIR="$BIN_DIR/kryprobe-bpf"
+OBJ_DST="$OBJ_DIR/kcrypto.bpf.o"
+LIFECYCLE_DST="$OBJ_DIR/kcrypto-lifecycle.bpf.o"
+RECEIPT_DIR="$DESTDIR$PREFIX_ROOT/share/kryprobe"
+RECEIPT="$RECEIPT_DIR/install-receipt.v1"
+
+# Check each existing ancestor, including the staging root, before
+# following it. A live removal also requires root-owned, non-writable
+# ancestors; staging has no privilege boundary but still refuses links.
+check_directory_chain() {
+    chain_path=$1
+    chain_rest=${chain_path#/}
+    chain_current=
+    chain_live=${REQUIRE_SECURE_ROOT:-0}
+    while :; do
+        if [ -z "$chain_current" ]; then chain_check=/; else chain_check=$chain_current; fi
+        [ ! -L "$chain_check" ] || fail "symlink directory refused: $chain_check"
+        if [ -e "$chain_check" ]; then
+            [ -d "$chain_check" ] || fail "not a directory: $chain_check"
+            if [ "$chain_live" -eq 1 ]; then
+                chain_owner=$(stat -c %u "$chain_check") || fail "cannot stat $chain_check"
+                chain_mode=$(stat -c %a "$chain_check") || fail "cannot stat $chain_check"
+                case "$chain_mode" in ''|*[!0-7]*) fail "invalid mode: $chain_check" ;; esac
+                if [ "$chain_owner" -ne 0 ] || [ $((0$chain_mode & 022)) -ne 0 ]; then
+                    fail "live directory is not root-owned and non-writable: $chain_check"
+                fi
+            fi
+        fi
+        [ -n "$chain_rest" ] || break
+        chain_part=${chain_rest%%/*}
+        chain_current=$chain_current/$chain_part
+        if [ "$chain_rest" = "$chain_part" ]; then chain_rest=;
+        else chain_rest=${chain_rest#*/}; fi
+    done
+}
+
+receipt_digest() {
+    receipt_line=$1
+    receipt_name=$2
+    receipt_hash=${receipt_line%% *}
+    case "$receipt_hash" in ''|*[!0-9a-f]*) fail "malformed install receipt digest" ;; esac
+    [ "${#receipt_hash}" -eq 64 ] || fail "malformed install receipt digest"
+    [ "$receipt_line" = "$receipt_hash  $receipt_name" ] || fail "malformed install receipt path"
+    printf '%s' "$receipt_hash"
+}
+
+preflight_payload() {
+    payload_path=$1
+    payload_hash=$2
+    if [ ! -e "$payload_path" ] && [ ! -L "$payload_path" ]; then return; fi
+    [ ! -L "$payload_path" ] && [ -f "$payload_path" ] || fail "not a regular installed file: $payload_path"
+    payload_links=$(stat -c %h "$payload_path") || fail "cannot stat $payload_path"
+    [ "$payload_links" -eq 1 ] || fail "multiply linked installed file: $payload_path"
+    if [ -z "$DESTDIR" ]; then
+        payload_owner=$(stat -c %u "$payload_path") || fail "cannot stat $payload_path"
+        [ "$payload_owner" -eq 0 ] || fail "live installed file is not root-owned: $payload_path"
+    fi
+    payload_actual=$(sha256sum "$payload_path") || fail "cannot hash $payload_path"
+    [ "${payload_actual%% *}" = "$payload_hash" ] || fail "installed file differs from receipt: $payload_path"
+}
+
+if [ "$UNINSTALL" -eq 1 ]; then
+    [ -z "$STAGE" ] && [ "$MINT" -eq 1 ] || fail "--uninstall cannot combine with --stage or --no-mint"
+    if [ -z "$DESTDIR" ]; then REQUIRE_SECURE_ROOT=1; fi
+    for path in "$BIN_DIR" "$OBJ_DIR" "$RECEIPT_DIR"; do check_directory_chain "$path"; done
+    if [ ! -e "$RECEIPT" ] && [ ! -L "$RECEIPT" ]; then
+        for path in "$BIN_DST" "$OBJ_DST" "$LIFECYCLE_DST" "$HELPER_DST"; do
+            if [ -e "$path" ] || [ -L "$path" ]; then fail "payload exists without install receipt: $path"; fi
+        done
+        echo "install.sh: no installation receipt or payload; already absent"
+        exit 0
+    fi
+    [ ! -L "$RECEIPT" ] && [ -f "$RECEIPT" ] || fail "not a regular install receipt"
+    receipt_links=$(stat -c %h "$RECEIPT") || fail "cannot stat receipt"
+    [ "$receipt_links" -eq 1 ] || fail "multiply linked install receipt"
+    if [ -z "$DESTDIR" ]; then
+        [ "$(id -u)" -eq 0 ] || fail "live uninstall requires root"
+        [ "$(stat -c %u "$RECEIPT")" -eq 0 ] || fail "live receipt is not root-owned"
+        command -v getcap >/dev/null 2>&1 || fail "live uninstall requires getcap"
+        command -v setcap >/dev/null 2>&1 || fail "live uninstall requires setcap"
+    fi
+    exec 3< "$RECEIPT"
+    IFS= read -r receipt_version <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_prefix <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_bin <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_obj <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_lifecycle <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_helper <&3 || fail "truncated install receipt"
+    exec 3<&-
+    [ "$receipt_version" = kryprobe-install-receipt-v1 ] \
+        && [ "$receipt_prefix" = "prefix=$PREFIX" ] || fail "install receipt prefix/version mismatch"
+    expected_bin=$(receipt_digest "$receipt_bin" bin/kryprobe)
+    expected_obj=$(receipt_digest "$receipt_obj" bin/kryprobe-bpf/kcrypto.bpf.o)
+    expected_lifecycle=$(receipt_digest "$receipt_lifecycle" bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o)
+    expected_helper=$(receipt_digest "$receipt_helper" bin/kryprobe-workload-helper)
+    printf 'kryprobe-install-receipt-v1\nprefix=%s\n%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n' \
+        "$PREFIX" "$expected_bin" "$expected_obj" "$expected_lifecycle" "$expected_helper" \
+        | cmp -s - "$RECEIPT" || fail "install receipt has extra or malformed bytes"
+    # Preflight all survivors before removing any: mismatched or linked
+    # files make removal ambiguous. Missing files allow retry after a
+    # prior interrupted uninstall, while the receipt still exists.
+    preflight_payload "$BIN_DST" "$expected_bin"
+    preflight_payload "$OBJ_DST" "$expected_obj"
+    preflight_payload "$LIFECYCLE_DST" "$expected_lifecycle"
+    preflight_payload "$HELPER_DST" "$expected_helper"
+    for path in "$BIN_DST" "$OBJ_DST" "$LIFECYCLE_DST" "$HELPER_DST"; do
+        [ -e "$path" ] || continue
+        if [ -z "$DESTDIR" ] && { [ "$path" = "$BIN_DST" ] || [ "$path" = "$HELPER_DST" ]; }; then
+            caps=$(getcap "$path") || fail "cannot inspect file capabilities: $path"
+            if [ -n "$caps" ]; then
+                setcap -r "$path" || fail "cannot remove file capabilities: $path"
+                caps=$(getcap "$path") || fail "cannot recheck file capabilities: $path"
+                [ -z "$caps" ] || fail "file capabilities remain: $path"
+            fi
+        fi
+        rm -- "$path" || fail "could not remove $path; receipt retained"
+        echo "- removed $path"
+    done
+    rm -- "$RECEIPT" || fail "could not remove receipt"
+    rmdir "$OBJ_DIR" "$RECEIPT_DIR" 2>/dev/null || :
+    echo "+ uninstall verified"
+    exit 0
+fi
+
 if [ -n "$STAGE" ]; then
     STAGE_ABS=$(CDPATH='' cd "$STAGE" && pwd) || {
         echo "install.sh: stage is not a directory: $STAGE" >&2
@@ -79,18 +233,12 @@ if [ -n "$STAGE" ]; then
     }
     STAGE="$STAGE_ABS"
     BIN_SRC="$STAGE/bin/kryprobe"
+    HELPER_SRC="$STAGE/bin/kryprobe-workload-helper"
     OBJ_SRC="$STAGE/bin/kryprobe-bpf/kcrypto.bpf.o"
     LIFECYCLE_SRC="$STAGE/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
-    # The release stage does not carry the helper yet (the Stage-6
-    # release-archive layout owns it): a stage install copies no
-    # helper. A fresh install therefore ships none (metadata lookups
-    # refuse typed HelperRefused); over an installed sibling that
-    # file is preserved byte-identical — never truncated, replaced,
-    # or re-hashed — and its revision keeps serving until Stage 6.
-    HELPER_SRC=""
     MANIFEST="$STAGE/manifest.json"
     SUMS="$STAGE/sha256sums.txt"
-    for f in "$MANIFEST" "$SUMS" "$BIN_SRC" "$OBJ_SRC" "$LIFECYCLE_SRC"; do
+    for f in "$MANIFEST" "$SUMS" "$BIN_SRC" "$OBJ_SRC" "$LIFECYCLE_SRC" "$HELPER_SRC"; do
         if [ ! -f "$f" ]; then
             echo "install.sh: stage lacks $f" >&2
             exit 1
@@ -102,24 +250,26 @@ if [ -n "$STAGE" ]; then
     # copied, so a refused stage leaves the destination untouched.
     BIN_DIGEST=$(sha256sum "$BIN_SRC")
     BIN_DIGEST=${BIN_DIGEST%% *}
+    HELPER_DIGEST=$(sha256sum "$HELPER_SRC")
+    HELPER_DIGEST=${HELPER_DIGEST%% *}
     OBJ_DIGEST=$(sha256sum "$OBJ_SRC")
     OBJ_DIGEST=${OBJ_DIGEST%% *}
     LIFECYCLE_DIGEST=$(sha256sum "$LIFECYCLE_SRC")
     LIFECYCLE_DIGEST=${LIFECYCLE_DIGEST%% *}
-    # The versioned manifest must be byte-exact manifest v2 for these
+    # The versioned manifest must be byte-exact manifest v3 for these
     # measured digests: no JSON parser, no fragment grep — any format
     # drift fails closed. Template owned by build-release.sh; keep
     # the two in lockstep. Compared with cmp (byte-exact, NUL-safe):
     # shell string comparison would normalize trailing newlines and
     # strip NULs.
-    MANIFEST_EXPECTED=$(printf '{"kryprobe_release_manifest":2,"binary":{"path":"bin/kryprobe","sha256":"%s"},"objects":[{"name":"kcrypto.bpf.o","path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"%s"},{"name":"kcrypto-lifecycle.bpf.o","path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o","sha256":"%s"}],"pins_enforced":true,"profile_pins_enforced":true,"pin_digests":["%s","%s"]}' "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST")
+    MANIFEST_EXPECTED=$(printf '{"kryprobe_release_manifest":3,"binary":{"path":"bin/kryprobe","sha256":"%s"},"helper":{"path":"bin/kryprobe-workload-helper","sha256":"%s"},"objects":[{"name":"kcrypto.bpf.o","path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"%s"},{"name":"kcrypto-lifecycle.bpf.o","path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o","sha256":"%s"}],"pins_enforced":true,"profile_pins_enforced":true,"pin_digests":["%s","%s"]}' "$BIN_DIGEST" "$HELPER_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST")
     printf '%s\n' "$MANIFEST_EXPECTED" | cmp -s - "$MANIFEST" || {
-        echo "install.sh: stage manifest is not manifest v2 for these files" >&2
+        echo "install.sh: stage manifest is not manifest v3 for these files" >&2
         exit 1
     }
     # The checksum list must cover exactly the shipped payload.
-    printf '%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n' \
-        "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" | cmp -s - "$SUMS" || {
+    printf '%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n' \
+        "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$HELPER_DIGEST" | cmp -s - "$SUMS" || {
         echo "install.sh: stage checksums do not match the payload files" >&2
         exit 1
     }
@@ -180,70 +330,77 @@ for source in "$OBJ_SRC" "$LIFECYCLE_SRC"; do
         exit 1
     fi
 done
-# The dev flow ships the helper sibling (`cargo xtask build` emits
-# it); the stage flow leaves HELPER_SRC empty (see above) and skips
-# this — but when a source IS named it must exist, never silently.
-if [ -n "$HELPER_SRC" ] && [ ! -f "$HELPER_SRC" ]; then
+# Both flows require the helper sibling.
+if [ ! -f "$HELPER_SRC" ]; then
     echo "install.sh: missing $HELPER_SRC (run \`cargo xtask build\` first)" >&2
     exit 1
 fi
 
-BIN_DST="$DESTDIR$PREFIX/bin/kryprobe"
-HELPER_DST="$DESTDIR$PREFIX/bin/kryprobe-workload-helper"
-OBJ_DIR="$DESTDIR$PREFIX/bin/kryprobe-bpf"
-OBJ_DST="$OBJ_DIR/kcrypto.bpf.o"
-LIFECYCLE_DST="$OBJ_DIR/kcrypto-lifecycle.bpf.o"
+if [ -z "$STAGE" ]; then
+    BIN_DIGEST=$(sha256sum "$BIN_SRC"); BIN_DIGEST=${BIN_DIGEST%% *}
+    HELPER_DIGEST=$(sha256sum "$HELPER_SRC"); HELPER_DIGEST=${HELPER_DIGEST%% *}
+    OBJ_DIGEST=$(sha256sum "$OBJ_SRC"); OBJ_DIGEST=${OBJ_DIGEST%% *}
+    LIFECYCLE_DIGEST=$(sha256sum "$LIFECYCLE_SRC"); LIFECYCLE_DIGEST=${LIFECYCLE_DIGEST%% *}
+fi
 
-mkdir -p "$(dirname -- "$BIN_DST")" "$OBJ_DIR"
-cp -f "$BIN_SRC" "$BIN_DST"
-cp -f "$OBJ_SRC" "$OBJ_DST"
-cp -f "$LIFECYCLE_SRC" "$LIFECYCLE_DST"
+for path in "$BIN_DIR" "$OBJ_DIR" "$RECEIPT_DIR"; do check_directory_chain "$path"; done
+umask 022
+mkdir -p "$BIN_DIR" "$OBJ_DIR" "$RECEIPT_DIR"
+for path in "$BIN_DIR" "$OBJ_DIR" "$RECEIPT_DIR"; do check_directory_chain "$path"; done
+# Replace destination inodes so an old hardlink or file capability is
+# not carried over into the new installation.
+cp --remove-destination "$BIN_SRC" "$BIN_DST"
+cp --remove-destination "$OBJ_SRC" "$OBJ_DST"
+cp --remove-destination "$LIFECYCLE_SRC" "$LIFECYCLE_DST"
 chmod 0755 "$BIN_DST"
 chmod 0644 "$OBJ_DST" "$LIFECYCLE_DST"
 # The helper ships WITHOUT file caps and is never `token mint`ed:
 # the launcher drops every capability in the child itself, so caps
 # here would only add ambient authority the helper must not have.
-if [ -n "$HELPER_SRC" ]; then
-    cp -f "$HELPER_SRC" "$HELPER_DST"
-    chmod 0755 "$HELPER_DST"
-fi
+cp --remove-destination "$HELPER_SRC" "$HELPER_DST"
+chmod 0755 "$HELPER_DST"
 echo "+ installed $BIN_DST"
 echo "+ installed $OBJ_DST"
 echo "+ installed $LIFECYCLE_DST"
-if [ -n "$HELPER_SRC" ]; then
-    echo "+ installed $HELPER_DST (no caps)"
+echo "+ installed $HELPER_DST (no caps)"
+# Confirm copied bytes before recording ownership. On mismatch the
+# destination may be partial; the old receipt, if any, is retained.
+INST_BIN_DIGEST=$(sha256sum "$BIN_DST"); INST_BIN_DIGEST=${INST_BIN_DIGEST%% *}
+INST_HELPER_DIGEST=$(sha256sum "$HELPER_DST"); INST_HELPER_DIGEST=${INST_HELPER_DIGEST%% *}
+INST_OBJ_DIGEST=$(sha256sum "$OBJ_DST"); INST_OBJ_DIGEST=${INST_OBJ_DIGEST%% *}
+INST_LIFECYCLE_DIGEST=$(sha256sum "$LIFECYCLE_DST"); INST_LIFECYCLE_DIGEST=${INST_LIFECYCLE_DIGEST%% *}
+if [ "$INST_BIN_DIGEST" != "$BIN_DIGEST" ] || [ "$INST_OBJ_DIGEST" != "$OBJ_DIGEST" ] || [ "$INST_LIFECYCLE_DIGEST" != "$LIFECYCLE_DIGEST" ] || [ "$INST_HELPER_DIGEST" != "$HELPER_DIGEST" ]; then
+    fail "installed files do not match measured sources"
 fi
-if [ -n "$STAGE" ]; then
-    # Confirm all destination files match the verified stage before
-    # declaring success (F04). On mismatch the destination may hold
-    # a corrupt pair: re-run from a valid stage (no auto-recovery).
-    INST_BIN_DIGEST=$(sha256sum "$BIN_DST")
-    INST_BIN_DIGEST=${INST_BIN_DIGEST%% *}
-    INST_OBJ_DIGEST=$(sha256sum "$OBJ_DST")
-    INST_OBJ_DIGEST=${INST_OBJ_DIGEST%% *}
-    INST_LIFECYCLE_DIGEST=$(sha256sum "$LIFECYCLE_DST")
-    INST_LIFECYCLE_DIGEST=${INST_LIFECYCLE_DIGEST%% *}
-    if [ "$INST_BIN_DIGEST" != "$BIN_DIGEST" ] || [ "$INST_OBJ_DIGEST" != "$OBJ_DIGEST" ] || [ "$INST_LIFECYCLE_DIGEST" != "$LIFECYCLE_DIGEST" ]; then
-        echo "install.sh: installed files do not match the verified stage" >&2
-        exit 1
-    fi
-    echo "+ verified $BIN_DST"
-    echo "+ verified $OBJ_DST"
-    echo "+ verified $LIFECYCLE_DST"
-fi
+echo "+ verified $BIN_DST"
+echo "+ verified $OBJ_DST"
+echo "+ verified $LIFECYCLE_DST"
+echo "+ verified $HELPER_DST"
 
-if [ "$MINT" -eq 0 ]; then
-    echo "install.sh: --no-mint, skipping cap grant + verify" >&2
-    exit 0
-fi
+# A fixed-path, versioned receipt makes a later uninstall independent
+# of the source stage. Rename a private temporary file in the same
+# directory only after every payload has been rehashed.
+RECEIPT_TMP=$(mktemp "$RECEIPT_DIR/.install-receipt.v1.XXXXXXXXXX")
+trap 'rm -f -- "$RECEIPT_TMP"' 0
+printf 'kryprobe-install-receipt-v1\nprefix=%s\n%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n' \
+    "$PREFIX" "$INST_BIN_DIGEST" "$INST_OBJ_DIGEST" "$INST_LIFECYCLE_DIGEST" "$INST_HELPER_DIGEST" > "$RECEIPT_TMP"
+chmod 0644 "$RECEIPT_TMP"
+mv -T -- "$RECEIPT_TMP" "$RECEIPT"
+trap - 0
+echo "+ recorded $RECEIPT"
+
 if [ -n "$DESTDIR" ]; then
     echo "install.sh: DESTDIR staging, skipping live cap grant + verify" >&2
     exit 0
 fi
+if [ "$MINT" -eq 0 ]; then
+    echo "install.sh: INCOMPLETE: BPF load unavailable (--no-mint; cap grant + verify skipped)" >&2
+    exit 3
+fi
 if [ "$(id -u)" -ne 0 ]; then
-    echo "install.sh: not root, skipping \`token mint\`; run as root:" >&2
+    echo "install.sh: INCOMPLETE: BPF load unavailable (not root; run mint as root):" >&2
     echo "  $BIN_DST token mint --bin $BIN_DST" >&2
-    exit 0
+    exit 3
 fi
 
 "$BIN_DST" token mint --bin "$BIN_DST" \

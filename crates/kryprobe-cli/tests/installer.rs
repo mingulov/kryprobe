@@ -92,7 +92,7 @@ impl FakeTree {
 
     /// Build a fake release stage under `root/name`: stub objects, a
     /// stub `kryprobe` answering `doctor --versions --json` with the
-    /// measured pins, byte-exact manifest v2, and the checksum list.
+    /// measured pins, byte-exact manifest v3, and the checksum list.
     /// Returns the stage directory.
     fn stage(&self, name: &str) -> PathBuf {
         let stage = self.root.join(name);
@@ -118,13 +118,18 @@ impl FakeTree {
         std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' '{doctor}'\n")).expect("stage bin");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let bin_digest = sha256_of(&bin);
-        // Byte-exact manifest v2 + trailing newline (template owned
+        let helper = stage.join("bin/kryprobe-workload-helper");
+        std::fs::write(&helper, b"staged-helper-revision-2\n").expect("stage helper");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let helper_digest = sha256_of(&helper);
+        // Byte-exact manifest v3 + trailing newline (template owned
         // by build-release.sh; mirrored here).
         std::fs::write(
             stage.join("manifest.json"),
             format!(
-                "{{\"kryprobe_release_manifest\":2,\
+                "{{\"kryprobe_release_manifest\":3,\
                  \"binary\":{{\"path\":\"bin/kryprobe\",\"sha256\":\"{bin_digest}\"}},\
+                 \"helper\":{{\"path\":\"bin/kryprobe-workload-helper\",\"sha256\":\"{helper_digest}\"}},\
                  \"objects\":[{{\"name\":\"kcrypto.bpf.o\",\
                  \"path\":\"bin/kryprobe-bpf/kcrypto.bpf.o\",\
                  \"sha256\":\"{obj_digest}\"}},\
@@ -141,7 +146,8 @@ impl FakeTree {
             format!(
                 "{bin_digest}  bin/kryprobe\n\
                  {obj_digest}  bin/kryprobe-bpf/kcrypto.bpf.o\n\
-                 {lifecycle_digest}  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n"
+                 {lifecycle_digest}  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n\
+                 {helper_digest}  bin/kryprobe-workload-helper\n"
             ),
         )
         .expect("stage sums");
@@ -163,6 +169,18 @@ impl FakeTree {
             .arg(stage)
             .output()
             .expect("runs")
+    }
+
+    fn uninstall(&self) -> std::process::Output {
+        Command::new("sh")
+            .arg(self.script())
+            .arg("--uninstall")
+            .arg("--destdir")
+            .arg(self.root.join("dest"))
+            .arg("--prefix")
+            .arg("/t")
+            .output()
+            .expect("uninstall runs")
     }
 }
 
@@ -330,10 +348,9 @@ fn script_mints_only_the_kryprobe_binary() {
     );
 }
 
-/// M2: a fresh `--stage` install copies no helper (pinned actual
-/// behavior — metadata lookups then refuse `HelperRefused`).
+/// A fresh stage installs the helper matched to the package.
 #[test]
-fn stage_fresh_install_ships_no_helper() {
+fn stage_fresh_install_ships_matching_helper() {
     let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
     let stage = tree.stage("stage");
     let out = tree.install_stage(&stage);
@@ -348,16 +365,39 @@ fn stage_fresh_install_ships_no_helper() {
         dest.join("bin/kryprobe-bpf/kcrypto.bpf.o").is_file(),
         "objects install"
     );
-    assert!(
-        !dest.join("bin/kryprobe-workload-helper").exists(),
-        "fresh stage ships no helper"
+    assert_eq!(
+        std::fs::read(dest.join("bin/kryprobe-workload-helper")).unwrap(),
+        b"staged-helper-revision-2\n"
     );
+    assert_eq!(mode_of(&dest.join("bin/kryprobe-workload-helper")), 0o755);
 }
 
-/// M2: `--stage` over an installed sibling preserves it
-/// byte-identical — its revision keeps serving (NOT a refusal).
 #[test]
-fn stage_upgrade_preserves_sibling_byte_identical() {
+fn stage_install_keeps_relative_destdir_support() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    let stage = tree.stage("stage");
+    let out = Command::new("sh")
+        .arg(tree.script())
+        .arg("--stage")
+        .arg(&stage)
+        .arg("--destdir")
+        .arg("package-root")
+        .arg("--prefix")
+        .arg("/t")
+        .current_dir(&tree.root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(tree.root.join("package-root/t/bin/kryprobe").is_file());
+}
+
+/// Upgrades replace stale helpers with the matching staged revision.
+#[test]
+fn stage_upgrade_replaces_stale_helper() {
     let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
     let stage = tree.stage("stage");
     let sibling = tree.dest().join("bin/kryprobe-workload-helper");
@@ -374,17 +414,51 @@ fn stage_upgrade_preserves_sibling_byte_identical() {
     assert!(dest.join("bin/kryprobe").is_file(), "binary updates");
     assert_eq!(
         std::fs::read(&sibling).expect("sibling reads"),
-        b"old-helper-revision-1\n",
-        "sibling preserved byte-identical"
+        b"staged-helper-revision-2\n",
+        "sibling matches the new stage"
     );
-    assert_eq!(mode_of(&sibling), 0o755, "sibling mode preserved");
+    assert_eq!(mode_of(&sibling), 0o755, "helper executable");
 }
 
-/// M2: the installer help pins fresh-vs-upgrade helper behavior
-/// (the old text claimed `HelperRefused` unconditionally, which is
-/// false over an installed sibling).
 #[test]
-fn stage_help_pins_fresh_vs_upgrade_helper_behavior() {
+fn stage_upgrade_does_not_modify_hardlinked_old_payloads() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    let stage = tree.stage("stage");
+    let paths = [
+        "bin/kryprobe",
+        "bin/kryprobe-bpf/kcrypto.bpf.o",
+        "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
+        "bin/kryprobe-workload-helper",
+    ];
+    for (index, path) in paths.iter().enumerate() {
+        let outside = tree.root.join(format!("old-payload-{index}"));
+        std::fs::write(&outside, format!("old-{index}\n")).unwrap();
+        let installed = tree.dest().join(path);
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::hard_link(&outside, &installed).unwrap();
+    }
+    let out = tree.install_stage(&stage);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (index, path) in paths.iter().enumerate() {
+        let outside = tree.root.join(format!("old-payload-{index}"));
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            format!("old-{index}\n").as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(tree.dest().join(path)).unwrap(),
+            std::fs::read(stage.join(path)).unwrap()
+        );
+    }
+}
+
+/// The installer explains that the helper is part of the stage.
+#[test]
+fn stage_help_names_the_helper() {
     let out = Command::new("sh")
         .arg(script_source())
         .arg("--help")
@@ -393,11 +467,193 @@ fn stage_help_pins_fresh_vs_upgrade_helper_behavior() {
     assert!(out.status.success(), "help exits 0");
     let help = String::from_utf8(out.stdout).expect("utf-8 help");
     assert!(
-        help.contains("fresh install") && help.contains("no helper"),
-        "fresh wording:\n{help}"
+        help.contains("helper") && help.contains("manifest v3"),
+        "stage helper and manifest wording:\n{help}"
+    );
+}
+
+#[test]
+fn stage_with_missing_or_tampered_helper_refuses_before_copy() {
+    for missing in [true, false] {
+        let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+        let stage = tree.stage("stage");
+        let helper = stage.join("bin/kryprobe-workload-helper");
+        if missing {
+            std::fs::remove_file(&helper).unwrap();
+        } else {
+            std::fs::write(&helper, b"tampered helper\n").unwrap();
+        }
+        let out = tree.install_stage(&stage);
+        assert!(!out.status.success(), "damaged helper must refuse");
+        assert!(
+            !tree.dest().join("bin/kryprobe").exists(),
+            "no partial copy"
+        );
+    }
+}
+
+/// A package owner can remove a verified installation after the source stage
+/// is gone, without touching any unrelated files beside the payload.
+#[test]
+fn uninstall_uses_receipt_and_preserves_unrelated_files() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    let stage = tree.stage("stage");
+    let out = tree.install_stage(&stage);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt = tree.dest().join("share/kryprobe/install-receipt.v1");
+    assert!(receipt.is_file(), "successful install must leave a receipt");
+    let unrelated = tree.dest().join("bin/keep-me");
+    std::fs::write(&unrelated, b"unrelated\n").expect("sentinel");
+    std::fs::remove_dir_all(stage).expect("discard source stage");
+
+    let out = tree.uninstall();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for rel in [
+        "bin/kryprobe",
+        "bin/kryprobe-bpf/kcrypto.bpf.o",
+        "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
+        "bin/kryprobe-workload-helper",
+        "share/kryprobe/install-receipt.v1",
+    ] {
+        assert!(!tree.dest().join(rel).exists(), "removed {rel}");
+    }
+    assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated\n");
+}
+
+#[test]
+fn uninstall_refuses_changed_payload_before_removing_anything() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    let stage = tree.stage("stage");
+    assert!(tree.install_stage(&stage).status.success());
+    let obj = tree.dest().join("bin/kryprobe-bpf/kcrypto.bpf.o");
+    std::fs::write(&obj, b"changed after installation\n").unwrap();
+
+    let out = tree.uninstall();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("differs from receipt"));
+    assert!(
+        tree.dest().join("bin/kryprobe").is_file(),
+        "no partial removal"
     );
     assert!(
-        help.contains("preserved") && help.contains("byte-identical"),
-        "upgrade wording:\n{help}"
+        tree.dest()
+            .join("share/kryprobe/install-receipt.v1")
+            .is_file()
+    );
+}
+
+#[test]
+fn uninstall_refuses_foreign_path_in_receipt() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    let stage = tree.stage("stage");
+    assert!(tree.install_stage(&stage).status.success());
+    let receipt = tree.dest().join("share/kryprobe/install-receipt.v1");
+    let text = std::fs::read_to_string(&receipt).unwrap();
+    assert!(text.contains("bin/kryprobe-workload-helper"));
+    std::fs::write(
+        &receipt,
+        text.replace("bin/kryprobe-workload-helper", "../outside"),
+    )
+    .unwrap();
+    let outside = tree.root.join("outside");
+    std::fs::write(&outside, b"keep\n").unwrap();
+
+    let out = tree.uninstall();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(outside).unwrap(), b"keep\n");
+    assert!(
+        tree.dest().join("bin/kryprobe").is_file(),
+        "no partial removal"
+    );
+}
+
+#[test]
+fn uninstall_refuses_hardlinked_payload_before_removing_anything() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    let stage = tree.stage("stage");
+    assert!(tree.install_stage(&stage).status.success());
+    let helper = tree.dest().join("bin/kryprobe-workload-helper");
+    let outside = tree.root.join("linked-helper");
+    std::fs::hard_link(&helper, &outside).unwrap();
+
+    let out = tree.uninstall();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("multiply linked"));
+    assert!(
+        tree.dest().join("bin/kryprobe").is_file(),
+        "no partial removal"
+    );
+    assert_eq!(
+        std::fs::read(outside).unwrap(),
+        b"staged-helper-revision-2\n"
+    );
+}
+
+#[test]
+fn uninstall_refuses_symlinked_payload_directory() {
+    use std::os::unix::fs::symlink;
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    let stage = tree.stage("stage");
+    assert!(tree.install_stage(&stage).status.success());
+    let obj_dir = tree.dest().join("bin/kryprobe-bpf");
+    let moved = tree.root.join("moved-objects");
+    std::fs::rename(&obj_dir, &moved).unwrap();
+    symlink(&moved, &obj_dir).unwrap();
+
+    let out = tree.uninstall();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("symlink directory"));
+    assert!(
+        tree.dest().join("bin/kryprobe").is_file(),
+        "no partial removal"
+    );
+    assert!(moved.join("kcrypto.bpf.o").is_file(), "outside untouched");
+}
+
+#[test]
+fn uninstall_retries_after_a_payload_was_already_removed() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    let stage = tree.stage("stage");
+    assert!(tree.install_stage(&stage).status.success());
+    std::fs::remove_file(tree.dest().join("bin/kryprobe")).unwrap();
+
+    let out = tree.uninstall();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !tree
+            .dest()
+            .join("share/kryprobe/install-receipt.v1")
+            .exists()
+    );
+    assert!(!tree.dest().join("bin/kryprobe-workload-helper").exists());
+}
+
+#[test]
+fn uninstall_leaves_shared_bin_directory_even_when_empty() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    let stage = tree.stage("stage");
+    assert!(tree.install_stage(&stage).status.success());
+
+    let out = tree.uninstall();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        tree.dest().join("bin").is_dir(),
+        "bin is shared by other packages"
     );
 }
