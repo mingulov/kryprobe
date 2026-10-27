@@ -78,7 +78,7 @@ pub enum ReportFormat {
 /// requests count `unknown`, never admitted-by-default).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterArgs {
-    /// Constrain submitter pid (exact match).
+    /// Constrain submitter process ID / thread-group ID (exact match).
     pub pid: Option<u32>,
     /// Constrain submitter uid (exact match).
     pub uid: Option<u32>,
@@ -365,7 +365,8 @@ usage: kryprobe doctor [--json] [--versions]
 
 Probe matrix + backend rows (--versions: artifact versions instead).
 
-exits: 0 ok; 1 internal failure; 2 usage/invalid input.
+exits: 0 ready (or versions shown); 1 internal failure; 2 usage/invalid input;
+  3 degraded.
 ";
 
 const BACKENDS_HELP: &str = "\
@@ -406,7 +407,8 @@ setup:
   install:    sudo packaging/install.sh   # mint is a step inside
   privilege:  kryprobe token status       # verify effective caps
 
-exits: 0 ok; 1 internal failure; 2 usage/invalid input.
+exits: 0 ok; 1 internal failure; 2 usage/invalid input;
+  3 status unavailable; 4 environment-unusable.
 ";
 
 const WATCH_HELP: &str = "\
@@ -421,7 +423,7 @@ flags:
   --duration N           capture window in seconds (1..=86400; default: until stdin closes)
   --token PATH           explicit BPF token path (overrides env + default pin)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
-  --filter-pid N         admit only submitter pid N (exact; post-ingestion)
+  --filter-pid N         admit only submitter process ID N (TGID; post-ingestion)
   --filter-uid N         admit only submitter uid N (exact; post-ingestion)
   --filter-comm S        admit only submitter comm S (exact decoded display name; post-ingestion)
   --group-by G           workload grouping: none (default, historical tables) | cgroup | container
@@ -468,10 +470,9 @@ examples:
   kryprobe watch --system --kcrypto-profile frobnicate
       # exit 2: unsupported profile (names api-returns|request-lifecycle)
 
-exits: 0 session complete (read the coverage trailer: exit 0 is NOT
-  proof of complete coverage); 1 internal failure; 2 usage/invalid
-  input; 3 PARTIAL (SIGINT-cut window - tables are the preserved
-  evidence); 4 environment-unusable.
+exits: 0 complete coverage; 1 internal failure; 2 usage/invalid
+  input; 3 PARTIAL (coverage gaps or SIGINT-cut window - tables are
+  the preserved evidence); 4 environment-unusable.
 ";
 
 const REPORT_HELP: &str = "\
@@ -490,7 +491,7 @@ flags (live mode):
   --source S             only 'kernel-crypto' in v0.1
   --token PATH           explicit BPF token path (overrides env + default pin)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
-  --filter-pid N         admit only submitter pid N (exact; post-ingestion)
+  --filter-pid N         admit only submitter process ID N (TGID; post-ingestion)
   --filter-uid N         admit only submitter uid N (exact; post-ingestion)
   --filter-comm S        admit only submitter comm S (exact decoded display name; post-ingestion)
   --group-by G           workload grouping: none (default, historical render) | cgroup | container
@@ -1654,8 +1655,8 @@ mod tests {
         }
         let watch = subcommand_help("watch").expect("watch help");
         assert!(
-            watch.contains("is NOT") && watch.contains("proof of complete coverage"),
-            "watch exit 0 is never coverage proof: {watch}"
+            watch.contains("0 complete coverage") && watch.contains("3 PARTIAL"),
+            "watch exits name the coverage result: {watch}"
         );
     }
 

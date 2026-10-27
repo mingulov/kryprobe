@@ -7,7 +7,7 @@
 //! kp2 §8 gap dims (same trailer vocabulary as the report PARTIAL
 //! trailer).
 
-use kryprobe_core::evidence::CoverageSummary;
+use kryprobe_core::evidence::{CoverageDimension, CoverageSummary};
 use kryprobe_policy::PolicyVerdict;
 
 /// Rendered verdict: stdout line, stderr detail, exit code.
@@ -72,13 +72,27 @@ pub fn render_check_verdict(verdict: PolicyVerdict<'_>, coverage: &CoverageSumma
             stderr: String::new(),
             code: 0,
         },
-        PolicyVerdict::Inconclusive { .. } => {
-            // kp2 §8 tokens via the shared trailer (same dims as the
-            // report PARTIAL trailer — one gap vocabulary).
-            let dims = kryprobe_report::live_render::trailer_dims(coverage).join(",");
+        PolicyVerdict::Inconclusive { missing_dims } => {
+            // Keep the established coverage trailer names and add policy
+            // reasons that do not come from coverage (for example,
+            // `evidence-shape` or `policy-scope`).
+            let mut dims: Vec<String> = kryprobe_report::live_render::trailer_dims(coverage)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            for missing in &missing_dims {
+                let token = CoverageDimension::ALL
+                    .iter()
+                    .find(|dim| dim.as_core_str() == missing)
+                    .map_or(missing.as_str(), |dim| dim.as_kp2_str());
+                if !dims.iter().any(|dim| dim == token) {
+                    dims.push(token.to_owned());
+                }
+            }
+            let dims = dims.join(",");
             CheckRender {
                 stdout: format!("INCONCLUSIVE missing={dims}\n"),
-                stderr: format!("check: inconclusive: coverage gaps on {dims}\n"),
+                stderr: format!("check: inconclusive: {dims}\n"),
                 code: 3,
             }
         }

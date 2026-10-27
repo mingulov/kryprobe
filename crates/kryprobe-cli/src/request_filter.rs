@@ -339,12 +339,12 @@ mod tests {
 
     #[test]
     fn who_rows_admit_and_filter_exactly() {
-        // Matching pid admits, mismatched hides, tally exact.
+        // Matching process ID admits, mismatched process hides, tally exact.
         let obs = [
             who_obs(101, 100, "bash", 1000),
-            who_obs(102, 100, "bash", 1000),
+            who_obs(102, 200, "bash", 1000),
         ];
-        let view = apply_request_filter(&obs, &pid_filter(101), "evidence:v1", "rule:v1");
+        let view = apply_request_filter(&obs, &pid_filter(100), "evidence:v1", "rule:v1");
         assert_eq!(view.observations.len(), 1);
         assert_eq!(
             view.observations[0].backend_payload["tid"],
@@ -359,6 +359,32 @@ mod tests {
             }
         );
         assert_eq!(view.unknown_union, 0);
+    }
+
+    #[test]
+    fn pid_filter_selects_the_process_across_its_threads() {
+        let mut second = who_obs(102, 100, "thread-b", 1000);
+        second.backend_payload["key_hash"] = serde_json::json!(195);
+        let obs = [
+            who_obs(101, 100, "thread-a", 1000),
+            second,
+            who_obs(201, 200, "other", 1000),
+        ];
+        let view = apply_request_filter(&obs, &pid_filter(100), "evidence:v1", "rule:v1");
+        assert_eq!(view.tally.admitted, 2);
+        assert_eq!(view.tally.filtered_out, 1);
+        assert_eq!(view.observations.len(), 2);
+        assert!(
+            view.observations
+                .iter()
+                .all(|row| row.backend_payload["tgid"] == 100)
+        );
+
+        let thread_id = apply_request_filter(&obs, &pid_filter(101), "evidence:v1", "rule:v1");
+        assert_eq!(
+            thread_id.tally.admitted, 0,
+            "a thread id is not the process id"
+        );
     }
 
     #[test]

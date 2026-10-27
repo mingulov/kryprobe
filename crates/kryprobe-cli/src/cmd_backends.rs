@@ -50,7 +50,7 @@ pub struct LiveKcrypto {
 /// The two backend rows: synthetic static, kcrypto live. A kcrypto
 /// gating defect (impossible by construction — detect+plan are total
 /// over the system instance) renders as `unavailable` with the defect
-/// as its note, never a panic (`doctor` always renders exit 0).
+/// as its note, never a panic (`doctor` reports its own readiness exit).
 pub fn backend_rows() -> [BackendRow; 2] {
     let live = live_kcrypto_gates().unwrap_or_else(|defect| LiveKcrypto {
         state: "unavailable",

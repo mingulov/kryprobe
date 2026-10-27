@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Operations runbook (4B-M3)
 
-Triage on any exit-4/outage page. The tools are `doctor`
-(always exit 0, safe mid-incident) and `token status`
-(unprivileged). Start every page with:
+Triage on any exit-4/outage page. The tools are `doctor` and
+`token status` (unprivileged). Both return exit 3 when their
+result is degraded or unavailable. Start every page with:
 
 ```sh
 kryprobe doctor --json   # verdict.status + verdict.missing drive this page

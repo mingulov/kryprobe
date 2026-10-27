@@ -27,6 +27,8 @@ use std::path::Path;
 /// One validation defect; empty means the stream validates clean.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationFinding {
+    /// The input contains no non-blank records.
+    EmptyStream,
     /// Structural defect from the stream checks.
     Stream(StreamFinding),
     /// Record `schema` is present but not the frozen const.
@@ -63,6 +65,7 @@ pub enum ValidationFinding {
 impl std::fmt::Display for ValidationFinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::EmptyStream => write!(f, "empty stream: no records to validate"),
             Self::Stream(finding) => write!(f, "{finding}"),
             Self::SchemaMismatch { line, found } => {
                 write!(
@@ -217,6 +220,7 @@ fn validate_file_with_schema(
 /// survive. Memory is O(cap) in the worst case; clean streams stay flat.
 struct LineValidator<'kinds> {
     checker: StreamChecker<'kinds>,
+    seen_record: bool,
     mismatches: Vec<ValidationFinding>,
     mismatch_dropped: u64,
     max_findings: usize,
@@ -232,6 +236,7 @@ impl LineValidator<'_> {
     fn with_max_findings(max_findings: usize) -> Self {
         Self {
             checker: StreamChecker::with_max_findings(KIND_TABLE, max_findings),
+            seen_record: false,
             mismatches: Vec::new(),
             mismatch_dropped: 0,
             max_findings,
@@ -243,6 +248,7 @@ impl LineValidator<'_> {
         if line.trim().is_empty() {
             return;
         }
+        self.seen_record = true;
         if let Ok(record) = serde_json::from_str::<Value>(line)
             && let Some(found) = record.get("schema").and_then(Value::as_str)
             && found != EVENT_SCHEMA_V0
@@ -266,6 +272,9 @@ impl LineValidator<'_> {
             .into_iter()
             .map(ValidationFinding::Stream)
             .collect();
+        if !self.seen_record {
+            findings.push(ValidationFinding::EmptyStream);
+        }
         findings.extend(self.mismatches);
         if self.mismatch_dropped > 0 {
             findings.push(ValidationFinding::Truncated {
@@ -484,6 +493,37 @@ mod tests {
 
     fn fixture_path() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/session-v0.jsonl")
+    }
+
+    #[test]
+    fn empty_jsonl_is_rejected_but_a_valid_single_record_is_accepted() {
+        let mut failures = Vec::new();
+        for input in ["", " \t\n\r\n"] {
+            let findings = validate_str(input, EMBEDDED_SCHEMA.as_bytes());
+            let (stream_findings, _) = validate_and_render_reader(
+                std::io::Cursor::new(input.as_bytes()),
+                EMBEDDED_SCHEMA.as_bytes(),
+            );
+            if findings.is_empty() || stream_findings.is_empty() {
+                failures.push(format!(
+                    "{input:?}: text={findings:?}, reader={stream_findings:?}"
+                ));
+            }
+            assert!(
+                validate_str_with_max_findings(input, EMBEDDED_SCHEMA.as_bytes(), 0)
+                    .contains(&ValidationFinding::EmptyStream)
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "empty imports must have findings: {failures:?}"
+        );
+        let fixture = std::fs::read_to_string(fixture_path()).expect("fixture readable");
+        let first_record = fixture
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap();
+        assert!(validate_str(first_record, EMBEDDED_SCHEMA.as_bytes()).is_empty());
     }
 
     #[test]

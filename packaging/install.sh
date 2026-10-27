@@ -250,8 +250,7 @@ fi
     || { echo "install.sh: token mint failed" >&2; exit 1; }
 echo "+ file caps granted; verifying"
 "$BIN_DST" token status --bin "$BIN_DST"
-# Doctor deliberately exits zero for degraded probes. Preserve its process
-# status separately, then require exactly one passing row per mandatory
+# Preserve doctor's process status, then require exactly one passing row per mandatory
 # aggregate predicate. Unselected probes (including lifecycle support) are
 # informational here. Keep stdout byte-exact until validation: a shell
 # variable could strip NULs and turn malformed output into a passing row.

@@ -372,7 +372,7 @@ fn coverage_verdict(
     (status, missing)
 }
 
-/// Runs `doctor`; always exit 0 (degraded rows are data, not failure).
+/// Runs `doctor`: exit 0 when ready and 3 when the verdict is degraded.
 pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
     if versions {
         return run_versions(json, stdout);
@@ -428,7 +428,7 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
                 "verdict": {"status": status, "missing": missing},
             })
         );
-        return 0;
+        return if status == "ready" { 0 } else { 3 };
     }
     for row in &matrix.rows {
         let _ = writeln!(
@@ -447,13 +447,27 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
     } else {
         let _ = writeln!(stdout, "verdict: degraded: {}", missing.join(","));
     }
-    0
+    if status == "ready" { 0 } else { 3 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn degraded_doctor_exit_matches_the_rendered_verdict() {
+        let mut stdout = Vec::new();
+        let code = run(true, false, &mut stdout);
+        let json: serde_json::Value = serde_json::from_slice(&stdout).expect("doctor json");
+        let status = json["verdict"]["status"].as_str().expect("verdict status");
+        let expected = match status {
+            "ready" => 0,
+            "degraded" => 3,
+            other => panic!("unknown doctor verdict {other}"),
+        };
+        assert_eq!(code, expected, "doctor's exit must reflect {status}");
+    }
 
     #[test]
     fn failed_outcome_renders_without_errno() {

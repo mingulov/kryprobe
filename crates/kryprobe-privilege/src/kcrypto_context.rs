@@ -465,7 +465,7 @@ pub enum UnknownPolicy {
 /// admitted completion follows its request.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContextFilter {
-    /// Constrain submitter pid (exact match).
+    /// Constrain submitter process ID (thread-group ID, exact match).
     pub submitter_pid: Option<u32>,
     /// Constrain submitter uid (exact match).
     pub submitter_uid: Option<u32>,
@@ -505,7 +505,7 @@ pub fn apply_filter(req: &RequestContext, filter: &ContextFilter) -> FilterVerdi
     if let Some(want) = filter.submitter_pid {
         match req.submitter.as_ref() {
             None => saw_unknown = true,
-            Some(sub) if sub.lifetime.pid != want => return FilterVerdict::FilteredOut,
+            Some(sub) if sub.lifetime.tgid != want => return FilterVerdict::FilteredOut,
             Some(_) => {}
         }
     }
@@ -827,7 +827,7 @@ mod tests {
         // — a known comm mismatch still filters out.
         let req = filtered_request();
         let filter = ContextFilter {
-            submitter_pid: Some(101),
+            submitter_pid: Some(100),
             submitter_uid: Some(1000),
             submitter_comm: Some("wanted".to_owned()),
             unknown_policy: UnknownPolicy::Include,
@@ -841,7 +841,7 @@ mod tests {
         // refuse — but the verdict is FilteredOut, never Unknown).
         let req = filtered_request();
         let filter = ContextFilter {
-            submitter_pid: Some(101),
+            submitter_pid: Some(100),
             submitter_uid: Some(1000),
             submitter_comm: Some("wanted".to_owned()),
             unknown_policy: UnknownPolicy::Exclude,
@@ -855,7 +855,7 @@ mod tests {
         // policy (Include admits, Exclude counts unknown).
         let req = filtered_request();
         let include = ContextFilter {
-            submitter_pid: Some(101),
+            submitter_pid: Some(100),
             submitter_uid: Some(1000),
             submitter_comm: Some("different".to_owned()),
             unknown_policy: UnknownPolicy::Include,

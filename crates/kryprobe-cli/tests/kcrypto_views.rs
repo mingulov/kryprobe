@@ -455,12 +455,11 @@ fn check_help_names_own_exits() {
 }
 
 #[test]
-fn watch_exit_zero_is_never_coverage_proof() {
-    // The completed-watch contract, pinned in help text: exit 0 ends
-    // the session, the coverage trailer judges completeness.
+fn watch_exit_follows_coverage() {
+    // The coverage trailer and exit code agree on complete vs partial.
     let (_, stdout, _) = run(&["watch", "--help"]);
     assert!(
-        stdout.contains("0 session complete") && stdout.contains("exit 0 is NOT"),
+        stdout.contains("0 complete coverage") && stdout.contains("3 PARTIAL"),
         "watch help states the contract: {stdout}"
     );
     // Report owns its own exits: 0 verdict clean/complete, 3 gaps.
