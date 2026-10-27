@@ -722,14 +722,16 @@ fn batch_vs_live_aggregate_agree() {
     let mut controller = attached_controller();
     let cfg = LiveConfig {
         source: "kernel-crypto".to_owned(),
-        duration_secs: Some(0),
+        duration_secs: Some(1),
         tick_ms: 1,
         token: None,
         json_audit: false,
         profile: LifecycleProfile::ApiReturns,
         workload: false,
     };
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    // A pre-stopped session preserves the terminal-only behavior formerly
+    // obtained with an invalid zero-duration window.
+    let stop = std::sync::atomic::AtomicBool::new(true);
     let mut sensor = ConformanceSensor { script: vec![tick] };
     let live_backend = ConformanceAggBackend::new();
     let live = drive_session(

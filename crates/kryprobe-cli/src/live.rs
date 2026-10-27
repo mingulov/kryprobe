@@ -116,7 +116,8 @@ pub struct LiveConfig {
     /// Window length; `None` runs until SIGINT or closed stdin. SIGINT
     /// is caught (4B-M5): the session finalizes, renders the partial
     /// window, and exits 3. Closed stdin stops gracefully through a
-    /// watcher thread sharing the session stop flag.
+    /// watcher thread sharing the session stop flag. A finite window
+    /// must be nonzero and representable by the monotonic clock.
     pub duration_secs: Option<u64>,
     /// Tick cadence in milliseconds.
     pub tick_ms: u64,
@@ -555,6 +556,20 @@ impl LiveError {
             Self::Unusable(_) => 4,
             Self::Internal(_) => 1,
         }
+    }
+}
+
+/// Validate a finite capture window without panicking on clock overflow.
+fn capture_deadline(start: Instant, seconds: Option<u64>) -> Result<Option<Instant>, LiveError> {
+    match seconds {
+        None => Ok(None),
+        Some(0) => Err(LiveError::Internal(
+            "capture duration must be at least one second".to_owned(),
+        )),
+        Some(seconds) => start
+            .checked_add(Duration::from_secs(seconds))
+            .map(Some)
+            .ok_or_else(|| LiveError::Internal("capture duration overflows clock".to_owned())),
     }
 }
 
@@ -1822,9 +1837,7 @@ fn drive_session_inner(
     };
     let tick_ms = cfg.tick_ms.max(1);
     let start_wall = Instant::now();
-    let deadline = cfg
-        .duration_secs
-        .map(|secs| start_wall + Duration::from_secs(secs));
+    let deadline = capture_deadline(start_wall, cfg.duration_secs)?;
     let mut observations = Vec::new();
     let mut latest = HashMap::new();
     let mut overflow_identities = 0u64;
@@ -1832,7 +1845,7 @@ fn drive_session_inner(
     let mut barrier_id = 0u64;
     let mut interrupted = false;
     // Cancellation is checked before admitting another full running tick.
-    // Even a pre-stopped/zero-duration session receives the terminal sample.
+    // Even a pre-stopped session receives the terminal sample.
     loop {
         interrupted |= SIGINT_SEEN.load(Ordering::Relaxed);
         if stop.load(Ordering::Relaxed)
@@ -2156,9 +2169,19 @@ fn drive_lifecycle_session_inner(
     let baseline = IntegritySummary::default();
     let tick_ms = cfg.tick_ms.max(1);
     let start_wall = Instant::now();
-    let deadline = cfg
-        .duration_secs
-        .map(|secs| start_wall + Duration::from_secs(secs));
+    let deadline = match capture_deadline(start_wall, cfg.duration_secs) {
+        Ok(deadline) => deadline,
+        Err(primary) => {
+            // Direct callers may already own an attached sensor. Refuse
+            // the bad window only after attempting to disarm and detach.
+            return match sensor.close_input() {
+                Ok(()) => Err(primary),
+                Err(cleanup) => Err(LiveError::Internal(format!(
+                    "{primary}; lifecycle close also failed: {cleanup}"
+                ))),
+            };
+        }
+    };
     let mut observations: Vec<NativeObservation> = Vec::new();
     let mut first_wall = 0u64;
     let mut first_tick = true;
@@ -2476,6 +2499,7 @@ pub fn run_live_capture(
     cfg: &LiveConfig,
     runtime: &RuntimeCapabilities,
 ) -> Result<LiveOutcome, LiveError> {
+    capture_deadline(Instant::now(), cfg.duration_secs)?;
     let mut registry = BackendRegistry::new();
     let profiled = register_kcrypto_profile(&mut registry, cfg.profile)
         .map_err(|err| LiveError::Internal(format!("kcrypto registration: {err}")))?;
@@ -2502,6 +2526,7 @@ pub fn run_live_capture_with_registry(
     runtime: &RuntimeCapabilities,
     registry: &BackendRegistry,
 ) -> Result<LiveOutcome, LiveError> {
+    capture_deadline(Instant::now(), cfg.duration_secs)?;
     match cfg.profile {
         LifecycleProfile::ApiReturns => run_live_session(cfg, runtime, registry, None),
         LifecycleProfile::RequestLifecycle => Err(LiveError::Unusable(

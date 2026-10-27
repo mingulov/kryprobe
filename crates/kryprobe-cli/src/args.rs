@@ -418,7 +418,7 @@ aggregated human tables. --system is required (system scope only).
 flags:
   --system               select-all scope (required)
   --source S             only 'kernel-crypto' in v0.1
-  --duration N           capture window in seconds (>= 1; default: until stdin closes)
+  --duration N           capture window in seconds (1..=86400; default: until stdin closes)
   --token PATH           explicit BPF token path (overrides env + default pin)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --filter-pid N         admit only submitter pid N (exact; post-ingestion)
@@ -484,7 +484,7 @@ default window 60s).
 
 flags (live mode):
   --system               select-all scope (required for live capture)
-  --duration N           capture window in seconds (>= 1)
+  --duration N           capture window in seconds (1..=86400)
   --format F             human (default) | json | jsonl | workload-json
   --out F                output file (default: stdout)
   --source S             only 'kernel-crypto' in v0.1
@@ -556,7 +556,7 @@ the policy (--policy required: v0.1 has no default policy).
 flags:
   --system               select-all scope (required)
   --policy F             policy file (required)
-  --duration N           capture window in seconds (>= 1)
+  --duration N           capture window in seconds (1..=86400)
   --source S             only 'kernel-crypto' in v0.1
   --token PATH           explicit BPF token path (overrides env + default pin)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
@@ -802,6 +802,37 @@ mod tests {
                 matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
                 "args {bad:?} must be a usage error"
             );
+        }
+    }
+
+    #[test]
+    fn parse_duration_enforces_cli_bounds_for_all_live_commands() {
+        for command in ["watch", "report", "check"] {
+            for duration in ["0", "86401", "18446744073709551615"] {
+                let mut args = vec![command, "--system", "--duration", duration];
+                if command == "check" {
+                    args.extend(["--policy", "policy.yaml"]);
+                }
+                assert!(
+                    matches!(parse(&argv(&args)), Err(ArgsError::Usage(_))),
+                    "{command} must reject duration {duration} as invalid input"
+                );
+            }
+
+            for (duration, expected) in [("1", 1), ("86400", 86400)] {
+                let mut args = vec![command, "--system", "--duration", duration];
+                if command == "check" {
+                    args.extend(["--policy", "policy.yaml"]);
+                }
+                let parsed = parse(&argv(&args)).expect("boundary duration must be valid");
+                let parsed_duration = match parsed.command {
+                    Command::Watch { duration, .. }
+                    | Command::ReportLive { duration, .. }
+                    | Command::Check { duration, .. } => duration,
+                    other => panic!("unexpected parsed command: {other:?}"),
+                };
+                assert_eq!(parsed_duration, Some(expected), "{command}");
+            }
         }
     }
 

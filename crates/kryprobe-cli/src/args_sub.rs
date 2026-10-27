@@ -13,6 +13,9 @@ const DEFAULT_CALLS: u64 = 200;
 /// other source is accepted).
 const KERNEL_CRYPTO_SOURCE: &str = "kernel-crypto";
 
+/// The maximum user-requested capture window is 24 hours.
+const MAX_DURATION_SECS: u64 = 86_400;
+
 /// Parses `inspect --pid N [--json]` (requires exactly one pid).
 pub(crate) fn parse_inspect(args: &[String], json: bool) -> Result<Command, ArgsError> {
     let mut pid: Option<u32> = None;
@@ -197,13 +200,15 @@ fn parse_source(value: &str, what: &str) -> Result<String, ArgsError> {
     }
 }
 
-/// Capture window in seconds; zero or unparseable is a usage error.
+/// Capture window in seconds; values outside 1..=86400 are usage errors.
 fn parse_duration(value: &str, what: &str) -> Result<u64, ArgsError> {
     let seconds: u64 = value
         .parse()
         .map_err(|_| usage(format!("{what}: invalid --duration")))?;
-    if seconds == 0 {
-        return Err(usage(format!("{what}: --duration must be >= 1")));
+    if !(1..=MAX_DURATION_SECS).contains(&seconds) {
+        return Err(usage(format!(
+            "{what}: --duration must be 1..={MAX_DURATION_SECS} seconds"
+        )));
     }
     Ok(seconds)
 }

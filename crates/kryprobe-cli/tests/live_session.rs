@@ -150,7 +150,7 @@ fn live_gate_fail_names_gate() {
     kryprobe_privilege::kcrypto_backend::register_kcrypto(&mut registry).expect("register");
     let cfg = kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
-        duration_secs: Some(0),
+        duration_secs: Some(1),
         tick_ms: 1000,
         token: None,
         json_audit: false,
@@ -276,6 +276,37 @@ fn fake_registry(instances: usize) -> kryprobe_core::backend::BackendRegistry {
     registry
 }
 
+#[test]
+fn invalid_live_duration_is_rejected_before_bringup() {
+    use kryprobe_cli::live::{LiveConfig, LiveError};
+    use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
+
+    let (_, mut runtime) = open_session();
+    runtime.btf_present = false; // A broken input must be refused even before this gate.
+    let registry = fake_registry(0);
+    for profile in [
+        LifecycleProfile::ApiReturns,
+        LifecycleProfile::RequestLifecycle,
+    ] {
+        for seconds in [0, u64::MAX] {
+            let cfg = LiveConfig {
+                duration_secs: Some(seconds),
+                profile,
+                ..LiveConfig::default()
+            };
+            for result in [
+                kryprobe_cli::live::run_live_capture(&cfg, &runtime),
+                kryprobe_cli::live::run_live_capture_with_registry(&cfg, &runtime, &registry),
+            ] {
+                assert!(
+                    matches!(&result, Err(LiveError::Internal(message)) if message.contains("duration")),
+                    "{profile:?} duration {seconds} must fail before bring-up: {result:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Open-gates session inputs (all caps present; the fake stops the run
 /// before any attach regardless).
 fn open_session() -> (
@@ -285,7 +316,7 @@ fn open_session() -> (
     (
         kryprobe_cli::live::LiveConfig {
             source: "kernel-crypto".to_owned(),
-            duration_secs: Some(0),
+            duration_secs: Some(1),
             tick_ms: 1000,
             token: None,
             json_audit: false,
@@ -921,7 +952,7 @@ fn live_capture_proves_session() {
         "T02: reconciled session still leaves delivery/completion unknown"
     );
 
-    // Zero window: exactly the opening tick (ids still sequence).
+    // A zero window is rejected before another capture is attached.
     let cfg0 = kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(0),
@@ -931,25 +962,12 @@ fn live_capture_proves_session() {
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
     };
-    let outcome0 = kryprobe_cli::live::run_live_capture(&cfg0, &lane_runtime())
-        .unwrap_or_else(|err| panic!("zero-window capture failed: {err}"));
-    assert_eq!(
-        outcome0
-            .observations
-            .iter()
-            .filter(|o| row_kind(o) == "totals")
-            .count(),
-        1,
-        "Some(0) takes exactly the opening tick"
-    );
-    for (i, obs) in outcome0.observations.iter().enumerate() {
-        assert_eq!(obs.id.get(), i as u64 + 1, "zero-window ids sequence");
-    }
-    assert_eq!(
-        outcome0.summary.observations,
-        outcome0.observations.len() as u64,
-        "zero-window finalize==decoded"
-    );
+    let err = kryprobe_cli::live::run_live_capture(&cfg0, &lane_runtime())
+        .expect_err("zero-window capture must fail before attach");
+    assert!(matches!(
+        err,
+        kryprobe_cli::live::LiveError::Internal(ref reason) if reason.contains("duration")
+    ));
 
     match prior {
         Some(value) => set_bpf_dir(&value),
@@ -1302,6 +1320,54 @@ impl kryprobe_cli::live::SessionSensor for TerminalSensor {
         } else {
             Ok(None)
         }
+    }
+}
+
+#[test]
+fn invalid_duration_in_attached_aggregate_driver_cleans_up_without_panicking() {
+    use kryprobe_cli::live::{LiveConfig, LiveError, drive_session};
+    use kryprobe_core::ids::{IdIssuer, PlanGeneration, SessionId};
+
+    let _suite = suite_guard();
+    for seconds in [u64::MAX, 0] {
+        let mut controller = attached_controller();
+        let backend = kryprobe_privilege::kcrypto_backend::KCryptoBackend::new();
+        let mut sensor = TerminalSensor {
+            cleanups: 0,
+            finishes: 0,
+            ticks: 0,
+            cleanup_error: false,
+        };
+        let cfg = LiveConfig {
+            duration_secs: Some(seconds),
+            ..LiveConfig::default()
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drive_session(
+                &cfg,
+                &backend,
+                &mut sensor,
+                &stop,
+                9,
+                SessionId::new(1),
+                PlanGeneration::new(1),
+                &IdIssuer::default(),
+                None,
+                &mut controller,
+                None,
+            )
+        }))
+        .expect("invalid duration must never panic");
+        assert!(
+            matches!(result, Err(LiveError::Internal(ref message)) if message.contains("duration")),
+            "duration {seconds} must be rejected: {result:?}"
+        );
+        assert_eq!((sensor.cleanups, sensor.finishes, sensor.ticks), (1, 0, 0));
+        assert_eq!(
+            controller.state(),
+            kryprobe_core::session::SessionState::FailedPartial
+        );
     }
 }
 
@@ -2827,6 +2893,65 @@ fn lifecycle_live_config() -> kryprobe_cli::live::LiveConfig {
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::RequestLifecycle,
         workload: false,
+    }
+}
+
+#[test]
+fn invalid_duration_in_attached_lifecycle_driver_detaches_without_panicking() {
+    use kryprobe_cli::live::{LiveError, drive_lifecycle_session};
+    use kryprobe_core::ids::{IdIssuer, PlanGeneration, SessionId};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let _suite = suite_guard();
+    for seconds in [u64::MAX, 0] {
+        let mut controller = attached_controller();
+        let stop = AtomicBool::new(false);
+        let mut sensor = ScriptedLifecycleSensor {
+            ticks: vec![Vec::new()],
+            finish_records: Vec::new(),
+            finish_staged: false,
+            ledger: lifecycle_test_ledger(0, 0, 0),
+            now: 555,
+            drains: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            quiets: AtomicU64::new(0),
+            quiet_backlog: 0,
+            stop: &stop,
+        };
+        let backend = kryprobe_privilege::kcrypto_lifecycle::backend::LifecycleBackend::new();
+        let cfg = kryprobe_cli::live::LiveConfig {
+            duration_secs: Some(seconds),
+            ..lifecycle_live_config()
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drive_lifecycle_session(
+                &cfg,
+                &backend,
+                &mut sensor,
+                &stop,
+                9,
+                SessionId::new(1),
+                PlanGeneration::new(1),
+                &IdIssuer::default(),
+                &mut controller,
+                None,
+            )
+        }))
+        .expect("invalid duration must never panic");
+        assert!(
+            matches!(result, Err(LiveError::Internal(ref message)) if message.contains("duration")),
+            "duration {seconds} must be rejected: {result:?}"
+        );
+        assert!(
+            sensor.closed.load(Ordering::Relaxed),
+            "must detach on error"
+        );
+        assert_eq!(sensor.drains.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            controller.state(),
+            kryprobe_core::session::SessionState::FailedPartial
+        );
     }
 }
 

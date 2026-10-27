@@ -430,7 +430,7 @@ fn k5_live_no_mechanism_names_mint() {
     let (bpf_prior, token_prior, scratch) = k5_preflight_env(None);
     let cfg = kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
-        duration_secs: Some(0),
+        duration_secs: Some(1),
         tick_ms: 1000,
         token: None,
         json_audit: false,
@@ -802,7 +802,7 @@ fn k5_live_explicit_token_named_when_unusable() {
     let (bpf_prior, token_prior, scratch) = k5_preflight_env(None);
     let cfg = kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
-        duration_secs: Some(0),
+        duration_secs: Some(1),
         tick_ms: 1000,
         token: Some(std::path::PathBuf::from("/nonexistent-k5-token-zzz")),
         json_audit: false,
@@ -835,7 +835,7 @@ fn k5_live_env_token_consulted() {
     let (bpf_prior, token_prior, scratch) = k5_preflight_env(Some("/nonexistent-k5-env-token"));
     let cfg = kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
-        duration_secs: Some(0),
+        duration_secs: Some(1),
         tick_ms: 1000,
         token: None,
         json_audit: false,

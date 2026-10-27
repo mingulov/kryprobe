@@ -76,7 +76,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 - `watch --system`, `report --system`, and `check --system` are the
   system-wide kcrypto commands (kp2 §2–§3): `--system` select-all is
   the only v0.1 scope, so fork/exec, new containers, and module loads
-  need no new probes. `--duration` is a window in seconds (`>= 1`,
+  need no new probes. `--duration` is a window in seconds (`1..=86400`,
   60s default for `report`/`check`); `--source` accepts only
   `kernel-crypto` (kernel-only scope, ADR-0004); live
   `report` renders `--format human` (default), `json`, or `jsonl`
