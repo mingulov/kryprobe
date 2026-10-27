@@ -121,9 +121,8 @@ pub struct LiveConfig {
     pub duration_secs: Option<u64>,
     /// Tick cadence in milliseconds.
     pub tick_ms: u64,
-    /// Explicit BPF token path (K5: first in the `--token` >
-    /// `KRYPROBE_TOKEN` > default-pin discovery order; `None` consults
-    /// env + default only).
+    /// Explicit token pin path. This choice is authoritative, but
+    /// pinned-token capture is currently unqualified and fails closed.
     pub token: Option<PathBuf>,
     /// JSON-mode audit trail (4B-M4): one structured stderr line per
     /// privileged operation (object load, attach). Human mode stays
@@ -706,6 +705,13 @@ fn gate_check(
             missing.join(", ")
         )))
     }
+}
+
+fn capture_token_authority(
+    explicit: Option<&std::path::Path>,
+    has_caps: bool,
+) -> Result<Option<std::fs::File>, LiveError> {
+    crate::token::resolve_token_authority(explicit, has_caps).map_err(LiveError::Unusable)
 }
 
 /// Backend errors to live errors (1B-M2): every world condition —
@@ -2627,15 +2633,12 @@ fn run_lifecycle_session_inner(
             &audit_object_line(&object_path.display().to_string(), &digest),
         );
     }
-    // K5 bring-up authority (the aggregate pre-flight, unchanged): the
-    // first usable token in discovery order, refused AFTER the object
-    // resolves but BEFORE `configure` loads anything.
-    let token = crate::token::usable_token(cfg.token.as_deref());
-    if token.is_none() && !crate::runtime_facts::process_has_bpf_caps() {
-        return Err(LiveError::Unusable(crate::token::no_mechanism_reason(
-            cfg.token.as_deref(),
-        )));
-    }
+    // Resolve authority after the object, before `configure` loads
+    // anything. An explicit unqualified token never falls back to caps.
+    let token = capture_token_authority(
+        cfg.token.as_deref(),
+        crate::runtime_facts::process_has_bpf_caps(),
+    )?;
     concrete.stage_session_inputs(object_bytes, token);
     // Discovering -> Attaching: the plan is validated and inputs are
     // staged; `configure` loads and attaches the single sensor.
@@ -2791,19 +2794,13 @@ fn run_live_session_inner(
             &audit_object_line(&object_path.display().to_string(), &digest),
         );
     }
-    // K5 bring-up authority: the first usable token in discovery order
-    // (`--token` > `KRYPROBE_TOKEN` > default pin), staged into the
-    // backend so the single sensor loads through it. No usable token
-    // and no process caps is the honest exit-4 naming `token mint` —
-    // refused AFTER the object resolves (a missing object is its own
-    // exit-4 with its own name) but BEFORE `configure` loads anything
-    // (a doomed unprivileged run must not start the load either).
-    let token = crate::token::usable_token(cfg.token.as_deref());
-    if token.is_none() && !crate::runtime_facts::process_has_bpf_caps() {
-        return Err(LiveError::Unusable(crate::token::no_mechanism_reason(
-            cfg.token.as_deref(),
-        )));
-    }
+    // Resolve authority after the object, before `configure` loads
+    // anything. An explicit unqualified token never falls back to caps;
+    // without one, a usable file-capability grant may supply authority.
+    let token = capture_token_authority(
+        cfg.token.as_deref(),
+        crate::runtime_facts::process_has_bpf_caps(),
+    )?;
     if let Some(concrete) = concrete {
         concrete.stage_session_inputs(object_bytes, token);
     }
@@ -3190,6 +3187,22 @@ mod tests {
         assert!(gate_check("session", &need_btf, &runtime_with(true)).is_ok());
         assert_eq!(LiveError::Unusable("x".to_owned()).exit_code(), 4);
         assert_eq!(LiveError::Internal("x".to_owned()).exit_code(), 1);
+    }
+
+    #[test]
+    fn missing_explicit_token_refuses_even_with_process_capabilities() {
+        let path = std::path::Path::new("/nonexistent-kryprobe-explicit-token");
+        let err = capture_token_authority(Some(path), true).expect_err("must not use caps");
+        match err {
+            LiveError::Unusable(reason) => {
+                assert!(
+                    reason.contains("/nonexistent-kryprobe-explicit-token"),
+                    "{reason}"
+                );
+                assert!(!reason.contains("no BPF capability"), "{reason}");
+            }
+            other => panic!("expected explicit-token refusal, got {other:?}"),
+        }
     }
 
     #[test]

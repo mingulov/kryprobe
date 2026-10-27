@@ -111,4 +111,8 @@ other stderr line is human-only/unstable.
 
 `time` is UTC (`YYYY-MM-DDTHH:MM:SSZ`); `kernel` is the release
 string. The receipt records what was granted where — it is
-evidence, not a credential.
+evidence, not a credential. A receipt file left during an interrupted
+mint can instead have `"status": "pending"` and `"effective": null`.
+A receipt may also remain visible after a failed mint. Neither form
+establishes the current capability state; inspect the target with
+`token status` after an error or interruption.

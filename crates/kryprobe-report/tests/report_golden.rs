@@ -547,6 +547,35 @@ fn atomic_write_roundtrip_case() {
 }
 
 #[test]
+fn atomic_report_files_are_private_and_preserve_stricter_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = kryprobe_testkit::TempDir::named("private-report").expect("temp dir");
+    std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = scratch.path().join("report.jsonl");
+    write_str_atomic(&path, "first\n").expect("new report");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode & 0o077, 0, "new report is not private: {mode:o}");
+
+    for old_mode in [0o644, 0o400] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(old_mode)).unwrap();
+        write_str_atomic(&path, "replacement\n").expect("replace report");
+        let new_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            new_mode & !(old_mode & 0o600),
+            0,
+            "old={old_mode:o} new={new_mode:o}"
+        );
+        // A restrictive umask may also remove owner-read permission.
+        // Make the owned fixture readable only after checking its mode.
+        if new_mode & 0o400 == 0 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement\n");
+    }
+}
+
+#[test]
 fn failed_atomic_commit_leaves_no_tmp_litter() {
     let scratch = kryprobe_testkit::TempDir::named("report-fail").expect("temp dir");
     let dir = scratch.path();

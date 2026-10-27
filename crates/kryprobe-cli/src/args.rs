@@ -421,7 +421,7 @@ flags:
   --system               select-all scope (required)
   --source S             only 'kernel-crypto' in v0.1
   --duration N           capture window in seconds (1..=86400; default: until stdin closes)
-  --token PATH           explicit BPF token path (overrides env + default pin)
+  --token PATH           explicit token pin (unqualified; fails closed)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --filter-pid N         admit only submitter process ID N (TGID; post-ingestion)
   --filter-uid N         admit only submitter uid N (exact; post-ingestion)
@@ -489,7 +489,7 @@ flags (live mode):
   --format F             human (default) | json | jsonl | workload-json
   --out F                output file (default: stdout)
   --source S             only 'kernel-crypto' in v0.1
-  --token PATH           explicit BPF token path (overrides env + default pin)
+  --token PATH           explicit token pin (unqualified; fails closed)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --filter-pid N         admit only submitter process ID N (TGID; post-ingestion)
   --filter-uid N         admit only submitter uid N (exact; post-ingestion)
@@ -559,7 +559,7 @@ flags:
   --policy F             policy file (required)
   --duration N           capture window in seconds (1..=86400)
   --source S             only 'kernel-crypto' in v0.1
-  --token PATH           explicit BPF token path (overrides env + default pin)
+  --token PATH           explicit token pin (unqualified; fails closed)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --filter-cgroup-id ID  cgroup-scoped check: exact cgroup-id scope (selectors are views, never confinement)
   --workload-metadata F  optional metadata file feeding the unprivileged helper (scoped checks only)

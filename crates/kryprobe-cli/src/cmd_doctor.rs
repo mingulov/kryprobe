@@ -6,11 +6,11 @@
 //! (appended after, never reordered) as a library consumer: symbols via
 //! [`resolve_btf_ids`], attach via a real [`load_kcrypto_configured`]
 //! load+attach+RAII drop, lockdown via a file parse, `token_delegated`
-//! via the default-pin probe + CapEff. Lockdown and `token_delegated`
+//! via selected-pin diagnostics + CapEff. Lockdown and `token_delegated`
 //! are informational and never block the verdict.
 
 use crate::cmd_backends::{backend_rows, human_row};
-use crate::token::{DEFAULT_TOKEN_PIN, PinState, probe_pin};
+use crate::token::{DEFAULT_TOKEN_PIN, PinState, probe_selected_pin};
 use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredPoint, KCRYPTO_SYMBOLS, load_kcrypto_configured,
@@ -68,38 +68,58 @@ fn is_privileged(caps: &[String]) -> bool {
 }
 
 /// K5 delegation probe over its inputs (pin state + effective caps):
-/// `pass` when a usable token pin exists OR the process holds
-/// effective `CAP_BPF` (the ruling's literal condition — file caps
-/// granted by `token mint` always include it); `denied` when a pin
-/// exists but retrieves corrupt (reason carried); `skipped` when
-/// neither mechanism is present. Never feeds the coverage verdict.
+/// `pass` when a qualified pin or an effective BPF capability is
+/// present; an unverified pin is a semantic failure rather than a
+/// fabricated kernel errno. Never feeds the coverage verdict.
 #[must_use]
 pub fn token_delegated_outcome(pin: &PinState, caps: &[String]) -> ProbeOutcome {
+    token_delegated_outcome_at(pin, caps, std::path::Path::new(DEFAULT_TOKEN_PIN))
+}
+
+fn token_delegated_outcome_at(
+    pin: &PinState,
+    caps: &[String],
+    path: &std::path::Path,
+) -> ProbeOutcome {
     if matches!(pin, PinState::Usable) {
-        return ProbeOutcome::pass(format!("token pin {DEFAULT_TOKEN_PIN} usable"));
+        return ProbeOutcome::pass(format!(
+            "token pin {} verified; load unproven",
+            path.display()
+        ));
     }
-    if crate::runtime_facts::caps_have_bpf(caps) {
-        return ProbeOutcome::pass("effective CAP_BPF (setcap grant or privilege)".to_owned());
+    if crate::runtime_facts::caps_allow_bpf_bringup(caps) {
+        return ProbeOutcome::pass(format!(
+            "effective BPF capability; token candidate {} is not qualified",
+            path.display()
+        ));
     }
     match pin {
         // 1B-M7: the REAL retrieval errno rides the pin state — the
         // fabricated EIO is gone.
         PinState::PresentUnusable { reason, errno } => ProbeOutcome::denied(
-            format!("token pin {DEFAULT_TOKEN_PIN} unusable: {reason}"),
+            format!("token pin {} unusable: {reason}", path.display()),
             *errno,
         ),
+        PinState::PresentUnverified { reason } => {
+            ProbeOutcome::failed(format!("token pin {} unverified: {reason}", path.display()))
+        }
+        PinState::Unknown { reason } => {
+            ProbeOutcome::failed(format!("token pin {} unknown: {reason}", path.display()))
+        }
         PinState::Usable | PinState::Absent => ProbeOutcome::skipped(format!(
-            "no token pin at {DEFAULT_TOKEN_PIN}; no effective CAP_BPF"
+            "no token pin at {}; no effective BPF capability",
+            path.display()
         )),
     }
 }
 
 /// `token_delegated` row over one pin path (the hermetic seam: tests
 /// feed fixture paths; production passes the default pin).
+#[cfg(test)]
 fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeRow {
     ProbeRow {
         name: "token_delegated",
-        outcome: token_delegated_outcome(&probe_pin(pin_path), caps),
+        outcome: token_delegated_outcome_at(&crate::token::probe_pin(pin_path), caps, pin_path),
     }
 }
 
@@ -393,10 +413,11 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
     matrix.rows.push(kcrypto_object_row());
     matrix.rows.push(attach.row);
     matrix.rows.push(lockdown);
-    matrix.rows.push(token_delegated_row_at(
-        std::path::Path::new(DEFAULT_TOKEN_PIN),
-        &caps,
-    ));
+    let (pin_path, pin_state) = probe_selected_pin();
+    matrix.rows.push(ProbeRow {
+        name: "token_delegated",
+        outcome: token_delegated_outcome_at(&pin_state, &caps, &pin_path),
+    });
     let (status, missing) = coverage_verdict(
         symbols_ok,
         btf_ok,

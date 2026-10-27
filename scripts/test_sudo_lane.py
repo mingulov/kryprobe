@@ -2547,6 +2547,26 @@ class ExecuteWiring(unittest.TestCase):
             finally:
                 lane._CANCELLATION_REPAIR = None
 
+    def test_debug_unpinned_opt_in_is_passed_and_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out, lock = self._prepared_out(root)
+            seen = []
+
+            def routed(command, log, *args, **kwargs):
+                env = kwargs["env"]
+                seen.append((env.get("KRYPROBE_ALLOW_UNPINNED"),
+                             env.get("KRYPROBE_TEST_MINT_ROOT")))
+                return (4, False, b"")
+
+            outcome, _, _, _ = self._drive(root, out, lock, run_logged=routed)
+            self.assertEqual(outcome, "returned")
+            self.assertTrue(seen)
+            self.assertTrue(all(value == "1" and path.endswith("/mint-tests")
+                                for value, path in seen))
+            runtime = json.loads((out / "runtime.json").read_text())
+            self.assertIs(runtime["debug_allow_unpinned"], True)
+
     def test_failed_publish_keeps_cleanup_and_root_cause(self):
         # mid-run publish failures (ENOSPC-style) at both evidence
         # names: unmounts, ownership attempt, and lock close still

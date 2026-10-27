@@ -164,6 +164,12 @@ pub fn load_kcrypto(
     attach_ids: &[(String, u32)],
     token_fd: Option<RawFd>,
 ) -> Result<(LoadedKcrypto, Vec<PointStatus>), LoaderError> {
+    crate::kcrypto_backend::object::verify_runtime_object(
+        crate::kcrypto_backend::object::OBJECT_FILE_NAME,
+        bytes,
+        token_fd.is_some(),
+    )
+    .map_err(|reason| LoaderError::BadObject { reason })?;
     let parsed = parse_kcrypto_object(bytes)?;
     let mut fds: Vec<(String, OwnedFd)> = Vec::with_capacity(parsed.maps.len());
     for map in &parsed.maps {
@@ -341,6 +347,12 @@ pub fn load_lifecycle(
     callbacks: &[CallbackLoad],
     token_fd: Option<RawFd>,
 ) -> Result<(LoadedLifecycle, Vec<PointStatus>), LoaderError> {
+    crate::kcrypto_backend::object::verify_runtime_object(
+        crate::kcrypto_backend::object::LIFECYCLE_OBJECT_FILE_NAME,
+        bytes,
+        token_fd.is_some(),
+    )
+    .map_err(|reason| LoaderError::BadObject { reason })?;
     let parsed = parse_lifecycle_object(bytes)?;
     let mut fds: Vec<(String, OwnedFd)> = Vec::with_capacity(parsed.maps.len());
     for map in &parsed.maps {
@@ -747,8 +759,46 @@ fn log_tail(log: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_pin_name, fsession_einval_hint};
+    use super::{check_pin_name, fsession_einval_hint, load_kcrypto, load_lifecycle};
     use crate::bpfloader::LoaderError;
+
+    #[test]
+    fn delegated_profile_loads_check_pins_before_parsing_or_syscalls() {
+        const CHILD: &str = "KRYPROBE_TEST_PROFILE_PIN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bpfloader::instantiate::tests::delegated_profile_loads_check_pins_before_parsing_or_syscalls",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("KRYPROBE_ALLOW_UNPINNED")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        for err in [
+            load_kcrypto(b"not an ELF", &[], Some(-1)).err().unwrap(),
+            load_lifecycle(b"not an ELF", &[], &[], Some(-1))
+                .err()
+                .unwrap(),
+        ] {
+            match err {
+                LoaderError::BadObject { reason } => assert!(
+                    reason.contains("unpinned") || reason.contains("untrusted object"),
+                    "pin policy must refuse before parsing: {reason}"
+                ),
+                other => panic!("pin policy must refuse first: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn einval_hint_fires_only_on_einval() {

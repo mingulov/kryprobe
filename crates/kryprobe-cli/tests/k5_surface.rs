@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! K5 Task 5: CLI surface integration tests (WHO block, policy keys,
 //! token verb, doctor probe). Hermetic and unprivileged unless noted;
-//! the one root-only mint leg uses a `--bin` temp copy (never the
-//! default exe target) plus a temp `--receipt`.
+//! the root-only mint check refuses an unsafe temporary target. The
+//! positive capability roundtrip is in the privileged live lane.
 
 use kryprobe_core::enums::{BackendId, CallKind, CoverageStatus, EvidencePhase, OperationClass};
 use kryprobe_core::evidence::{
@@ -473,7 +473,10 @@ fn k5_doctor_reports_token_delegated() {
         .find(|line| line.starts_with("probe token_delegated:"))
         .expect("token_delegated row");
     assert!(
-        line.contains("pass:") || line.contains("skipped:") || line.contains("denied:"),
+        line.contains("pass:")
+            || line.contains("skipped:")
+            || line.contains("denied:")
+            || line.contains("failed:"),
         "probe outcome shape: {line}"
     );
 }
@@ -497,7 +500,7 @@ fn k5_doctor_json_includes_token_delegated() {
         .expect("token_delegated probe");
     let outcome = probe["outcome"].as_str().expect("outcome str");
     assert!(
-        ["pass", "skipped", "denied"].contains(&outcome),
+        ["pass", "skipped", "denied", "failed"].contains(&outcome),
         "bad outcome {outcome}"
     );
 }
@@ -554,8 +557,14 @@ fn k5_token_status_reports_caps_and_pin() {
     assert_eq!(lines.len(), 2, "caps + pin lines: {stdout:?}");
     assert_eq!(lines[0], "caps: none not-effective");
     let pin_usable = match lines[1] {
-        "pin: present readable" => true,
-        "pin: present unreadable" | "pin: absent unreadable" => false,
+        line if line.starts_with("pin: present token-verified") => true,
+        line if line.starts_with("pin: present unreadable")
+            || line.starts_with("pin: present unverified")
+            || line.starts_with("pin: absent unreadable")
+            || line.starts_with("pin: unknown") =>
+        {
+            false
+        }
         other => panic!("unexpected pin status: {other}"),
     };
     assert_eq!(code, if pin_usable { 0 } else { 3 });
@@ -657,85 +666,31 @@ fn k5_token_mint_unpriv_refuses_exit4() {
 }
 
 #[test]
-fn k5_token_mint_roundtrip_as_root() {
+fn k5_token_mint_refuses_unsafe_target_as_root() {
     if !is_root() {
-        println!("SKIP: k5_token_mint_roundtrip_as_root needs root");
+        println!("SKIP: k5_token_mint_refuses_unsafe_target_as_root needs root");
         return;
     }
-    let scratch = kryprobe_testkit::TempDir::named("k5-mint").expect("scratch dir");
-    let dir = scratch.path();
-    let bin = dir.join("mint-copy");
+    let scratch = kryprobe_testkit::TempDir::named("k5-mint-refusal").expect("scratch dir");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let bin = scratch.path().join("mint-copy");
     std::fs::copy("/bin/true", &bin).expect("copy scratch binary");
-    let receipt = dir.join("receipt.json");
-    let bin_str = bin.to_str().expect("utf-8 bin").to_owned();
-    let receipt_str = receipt.to_str().expect("utf-8 receipt").to_owned();
-
-    // Mint: exit 0, stdout is exactly one JSON object, nothing else.
+    let before = kryprobe_privilege::filecaps::get_capability_xattr(&bin);
     let (code, stdout, stderr) = run_cli(&[
         "kryprobe",
         "token",
         "mint",
         "--bin",
-        &bin_str,
-        "--receipt",
-        &receipt_str,
-    ]);
-    assert_eq!(code, 0, "stderr: {stderr:?}");
-    assert_eq!(stdout.lines().count(), 1, "one JSON object: {stdout:?}");
-    assert!(!stderr.is_empty(), "human hints ride stderr");
-    let doc: serde_json::Value = serde_json::from_str(stdout.trim_end()).expect("receipt parses");
-    assert_eq!(doc["mechanism"], "setcap");
-    assert_eq!(doc["binary"], bin_str);
-    assert_eq!(doc["caps"], serde_json::json!(["cap_bpf", "cap_perfmon"]));
-    assert_eq!(doc["effective"], true);
-    assert!(!doc["kernel"].as_str().unwrap_or("").is_empty());
-    assert!(doc["time"].as_str().unwrap_or("").ends_with('Z'));
-    // The file copy is byte-identical to stdout.
-    assert_eq!(
-        std::fs::read_to_string(&receipt).expect("read receipt"),
-        stdout
-    );
-    // `status` on the minted copy sees the grant.
-    let (code, stdout, _) = run_cli(&["kryprobe", "token", "status", "--bin", &bin_str]);
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("caps: cap_perfmon,cap_bpf effective"),
-        "grant visible: {stdout:?}"
-    );
-    // Re-mint over the existing receipt without `--force` refuses (exit 2).
-    let (code, _, stderr) = run_cli(&[
-        "kryprobe",
-        "token",
-        "mint",
-        "--bin",
-        &bin_str,
-        "--receipt",
-        &receipt_str,
-    ]);
-    assert_eq!(code, 2);
-    assert!(stderr.contains("--force"), "names the override: {stderr:?}");
-    // `--force` overwrites.
-    let (code, _, _) = run_cli(&[
-        "kryprobe",
-        "token",
-        "mint",
-        "--bin",
-        &bin_str,
-        "--receipt",
-        &receipt_str,
+        bin.to_str().unwrap(),
         "--force",
     ]);
-    assert_eq!(code, 0);
-    // Missing `--bin` target is invalid input (exit 2), not a crash.
-    let missing = dir.join("nope");
-    let (code, _, _) = run_cli(&[
-        "kryprobe",
-        "token",
-        "mint",
-        "--bin",
-        missing.to_str().expect("utf-8"),
-    ]);
-    assert_eq!(code, 2);
+    assert_eq!(code, 2, "unsafe scratch directory must refuse: {stderr}");
+    assert!(stdout.is_empty());
+    assert_eq!(
+        kryprobe_privilege::filecaps::get_capability_xattr(&bin),
+        before
+    );
 }
 
 #[test]
@@ -772,12 +727,17 @@ fn k5_token_candidates_order() {
     let pin = PathBuf::from("/sys/fs/bpf/kryprobe/token");
     assert_eq!(
         token_candidates(Some(PathBuf::from("e").as_path()), Some("v")),
-        vec![PathBuf::from("e"), PathBuf::from("v"), pin.clone()]
+        vec![PathBuf::from("e")],
+        "an explicit token must not fall through to the environment or pin"
     );
     assert_eq!(token_candidates(None, None), vec![pin.clone()]);
     assert_eq!(
         token_candidates(Some(PathBuf::from("e").as_path()), None),
-        vec![PathBuf::from("e"), pin.clone()]
+        vec![PathBuf::from("e")]
+    );
+    assert_eq!(
+        token_candidates(None, Some("v")),
+        vec![PathBuf::from("v"), pin]
     );
 }
 
@@ -789,9 +749,7 @@ fn k5_no_mechanism_reason_names_mint() {
     let _guard = k5_env_guard();
     let bare = no_mechanism_reason(None);
     assert!(
-        bare.contains(
-            "no BPF capability: run 'kryprobe token mint' once as root, or supply --token"
-        ),
+        bare.contains("no BPF capability: run 'kryprobe token mint' once as root"),
         "ruling sentence: {bare}"
     );
     assert!(bare.contains("/sys/fs/bpf/kryprobe/token"), "{bare}");
@@ -830,8 +788,8 @@ fn k5_live_explicit_token_named_when_unusable() {
     k5_restore_env(bpf_prior, token_prior, scratch.path());
     match err {
         kryprobe_cli::live::LiveError::Unusable(reason) => {
-            assert!(reason.contains("kryprobe token mint"), "{reason}");
             assert!(reason.contains("/nonexistent-k5-token-zzz"), "{reason}");
+            assert!(!reason.contains("no BPF capability"), "{reason}");
         }
         other => panic!("expected Unusable, got {other:?}"),
     }
