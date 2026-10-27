@@ -5,9 +5,9 @@
 //! Fail-closed rule (H-SEC-02): a deny rule is evaluated only against
 //! observations carrying every key it constrains; a deny rule with
 //! in-source observations but none fully specified makes the capture
-//! `Inconclusive` (dimension `evidence-shape`), never `Clean`. A rule
-//! with no in-source observations at all is inapplicable, not
-//! unevaluable.
+//! `Inconclusive` (dimension `evidence-shape`), never `Clean`. A deny
+//! rule outside the captured source or requiring an unsupported field
+//! also prevents `Clean` (dimension `policy-scope`).
 
 use crate::glob;
 use crate::rule::{Decision, Policy, Rule, Stage};
@@ -40,9 +40,9 @@ pub enum PolicyVerdict<'a> {
     /// No deny matched and rule-dimension coverage is COMPLETE.
     Clean,
     /// No deny matched but the capture cannot prove absence:
-    /// coverage has gaps on rule dimensions, or a deny rule's
-    /// constrained keys are absent from every in-source observation
-    /// (`evidence-shape` dimension, H-SEC-02).
+    /// coverage has gaps on rule dimensions, a deny rule's constrained
+    /// keys are absent from every in-source observation (`evidence-shape`),
+    /// or a deny cannot be checked for the captured sources (`policy-scope`).
     Inconclusive {
         /// Weaker coverage dimensions in core order.
         missing_dims: Vec<String>,
@@ -63,6 +63,37 @@ pub(crate) fn source_name(backend: BackendId) -> &'static str {
         BackendId::OpenSsl => "openssl",
         BackendId::Synthetic => "synthetic",
     }
+}
+
+/// Whether any deny rule falls outside the sources and fields that can
+/// be checked. Report-only and empty policies cannot establish a pass.
+pub(crate) fn policy_scope_uncheckable(
+    policy: &Policy,
+    observed: impl IntoIterator<Item = BackendId>,
+    declared: Option<BackendId>,
+) -> bool {
+    let observed: std::collections::HashSet<BackendId> = observed.into_iter().collect();
+    if declared.is_some_and(|source| observed.iter().any(|backend| *backend != source)) {
+        return true;
+    }
+    let mut sources: std::collections::HashSet<&str> =
+        observed.into_iter().map(source_name).collect();
+    if let Some(source) = declared {
+        sources.insert(source_name(source));
+    }
+    let mut has_deny = false;
+    for rule in &policy.rules {
+        if rule.decision != Decision::Deny {
+            continue;
+        }
+        has_deny = true;
+        if !sources.contains(rule.source.as_str())
+            || (rule.source == "kernel-crypto" && rule.match_spec.module.is_some())
+        {
+            return true;
+        }
+    }
+    !has_deny
 }
 
 /// Every payload key policy reads (1B-H3: keep in sync with
@@ -249,14 +280,37 @@ pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
 /// observations, and a deny rule that has in-source observations but
 /// no fully-specified one makes the capture `Inconclusive` (with an
 /// `evidence-shape` dimension) instead of `Clean` — absence of
-/// evidence is not evidence of absence. A deny rule with no
-/// in-source observations at all is inapplicable and contributes
-/// nothing.
+/// evidence is not evidence of absence. If any deny cannot be checked
+/// against the captured sources, `policy-scope` prevents a clean verdict.
+/// Source is inferred from observations; an empty capture needs
+/// [`evaluate_for_source`] to declare which backend was captured.
 #[must_use]
 pub fn evaluate<'a>(
     policy: &Policy,
     obs: &'a [NativeObservation],
     coverage: &CoverageSummary,
+) -> PolicyVerdict<'a> {
+    evaluate_inner(policy, obs, coverage, None)
+}
+
+/// Evaluate a capture with an explicitly known backend, including when
+/// no observations were emitted. An observation from a different backend
+/// makes the capture scope inconclusive unless an in-source violation wins.
+#[must_use]
+pub fn evaluate_for_source<'a>(
+    policy: &Policy,
+    obs: &'a [NativeObservation],
+    coverage: &CoverageSummary,
+    source: BackendId,
+) -> PolicyVerdict<'a> {
+    evaluate_inner(policy, obs, coverage, Some(source))
+}
+
+fn evaluate_inner<'a>(
+    policy: &Policy,
+    obs: &'a [NativeObservation],
+    coverage: &CoverageSummary,
+    source: Option<BackendId>,
 ) -> PolicyVerdict<'a> {
     // M6: partition by source once — every rule scans only its own
     // source slice (no per-(rule, obs) source check over foreign
@@ -271,6 +325,9 @@ pub fn evaluate<'a>(
     }
     for rule in &policy.rules {
         if rule.decision != Decision::Deny {
+            continue;
+        }
+        if source.is_some_and(|backend| rule.source != source_name(backend)) {
             continue;
         }
         let in_source: &[&NativeObservation] = by_source
@@ -315,7 +372,11 @@ pub fn evaluate<'a>(
         }
         !in_source.is_empty() && !any_specified
     });
-    if !unevaluable && coverage.overall() == CoverageStatus::CompleteForDeclaredBoundary {
+    let scope_gap = policy_scope_uncheckable(policy, obs.iter().map(|ob| ob.backend), source);
+    if !unevaluable
+        && !scope_gap
+        && coverage.overall() == CoverageStatus::CompleteForDeclaredBoundary
+    {
         PolicyVerdict::Clean
     } else {
         let mut missing_dims: Vec<String> = coverage
@@ -325,6 +386,9 @@ pub fn evaluate<'a>(
             .collect();
         if unevaluable {
             missing_dims.push("evidence-shape".to_owned());
+        }
+        if scope_gap {
+            missing_dims.push("policy-scope".to_owned());
         }
         PolicyVerdict::Inconclusive { missing_dims }
     }

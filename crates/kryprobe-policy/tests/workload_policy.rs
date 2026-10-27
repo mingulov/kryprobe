@@ -132,6 +132,134 @@ fn intent(verdict: &ScopedVerdict<'_>) -> i32 {
     verdict.exit_intent()
 }
 
+#[test]
+fn scoped_uncheckable_policy_is_inconclusive_even_with_complete_capture() {
+    let obs = agg_obs(1, "cbc(aes)", "aesni", "ok");
+    let rows = [row(20, 43812, WorkloadIdentity::none(), unresolved(), &obs)];
+    let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
+    let mut failures = Vec::new();
+    for (name, text) in [
+        ("empty", "version: 1\nrules: []\n"),
+        (
+            "foreign",
+            "version: 1\nrules:\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+        ),
+        (
+            "module",
+            "version: 1\nrules:\n  - id: module\n    source: kernel-crypto\n    match: {module: aesni_intel, algorithm: md5}\n    decision: deny\n",
+        ),
+        (
+            "report",
+            "version: 1\nrules:\n  - id: report\n    source: kernel-crypto\n    match: {algorithm: md5}\n    decision: report\n",
+        ),
+        (
+            "mixed",
+            "version: 1\nrules:\n  - id: valid\n    source: kernel-crypto\n    match: {algorithm: md5}\n    decision: deny\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+        ),
+    ] {
+        let policy = parse_policy(text).expect("policy parses");
+        let verdict = evaluate_scoped(&policy, &selector, &rows, CaptureIntegrity::Complete)
+            .expect("scoped evaluation succeeds");
+        match verdict {
+            ScopedVerdict::Inconclusive { missing, .. }
+                if missing.iter().any(|dim| dim == "policy-scope") => {}
+            other => failures.push(format!("{name}: {other:?}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "uncheckable policies must be inconclusive: {failures:?}"
+    );
+}
+
+#[test]
+fn empty_scoped_capture_without_a_declared_source_is_inconclusive() {
+    let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
+    let verdict = evaluate_scoped(
+        &deny_algorithm("md5"),
+        &selector,
+        &[],
+        CaptureIntegrity::Complete,
+    )
+    .expect("scoped evaluation succeeds");
+    assert!(matches!(
+        verdict,
+        ScopedVerdict::Inconclusive { ref missing, .. }
+            if missing.iter().any(|dim| dim == "policy-scope")
+    ));
+}
+
+#[test]
+fn declared_source_allows_complete_empty_scoped_capture() {
+    let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
+    let verdict = kryprobe_policy::workload::evaluate_scoped_for_source(
+        &deny_algorithm("md5"),
+        &selector,
+        &[],
+        CaptureIntegrity::Complete,
+        BackendId::KCrypto,
+    )
+    .expect("scoped evaluation succeeds");
+    assert!(matches!(verdict, ScopedVerdict::Clean { .. }));
+}
+
+#[test]
+fn declared_scoped_source_refuses_contradictory_observation_backends() {
+    let mut obs = agg_obs(1, "cbc(aes)", "aesni", "ok");
+    obs.backend = BackendId::Synthetic;
+    obs.native_result = NativeResult::Synthetic { code: 0 };
+    let rows = [row(20, 43812, WorkloadIdentity::none(), unresolved(), &obs)];
+    let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
+    let verdict = kryprobe_policy::workload::evaluate_scoped_for_source(
+        &deny_algorithm("md5"),
+        &selector,
+        &rows,
+        CaptureIntegrity::Complete,
+        BackendId::KCrypto,
+    )
+    .expect("scoped evaluation succeeds");
+    assert!(matches!(
+        verdict,
+        ScopedVerdict::Inconclusive { ref missing, .. }
+            if missing.iter().any(|dim| dim == "policy-scope")
+    ));
+}
+
+#[test]
+fn declared_scoped_violation_survives_foreign_observations() {
+    let kernel = agg_obs(1, "md5", "md5-generic", "ok");
+    let mut foreign = agg_obs(2, "md5", "other", "ok");
+    foreign.backend = BackendId::Synthetic;
+    foreign.native_result = NativeResult::Synthetic { code: 0 };
+    let rows = [
+        row(10, 43812, WorkloadIdentity::none(), unresolved(), &foreign),
+        row(20, 43812, WorkloadIdentity::none(), unresolved(), &kernel),
+    ];
+    let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
+    let verdict = kryprobe_policy::workload::evaluate_scoped_for_source(
+        &deny_algorithm("md5"),
+        &selector,
+        &rows,
+        CaptureIntegrity::Complete,
+        BackendId::KCrypto,
+    )
+    .expect("scoped evaluation succeeds");
+    match verdict {
+        ScopedVerdict::Violation {
+            rule,
+            obs_ids,
+            evidence,
+            ..
+        } => {
+            assert_eq!(rule, "no-bad-alg");
+            assert_eq!(obs_ids, vec![ObservationId::new(1)]);
+            assert_eq!(evidence.len(), 1);
+            assert_eq!(evidence[0].backend, BackendId::KCrypto);
+        }
+        other => panic!("a supported scoped violation must stand: {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Required truth-table tests
 // ---------------------------------------------------------------------------
@@ -815,7 +943,7 @@ fn report_rules_never_violate_in_scope() {
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
     let verdict =
         evaluate_scoped(&policy, &selector, &rows, CaptureIntegrity::Complete).expect("evaluates");
-    assert_eq!(intent(&verdict), 0);
+    assert_eq!(intent(&verdict), 3, "F-02: report-only checks no deny");
 }
 
 #[test]

@@ -10,9 +10,9 @@ pub mod glob;
 pub mod rule;
 pub mod workload;
 
-pub use eval::{PolicyVerdict, evaluate};
+pub use eval::{PolicyVerdict, evaluate, evaluate_for_source};
 pub use rule::{Decision, MatchSpec, Policy, PolicyError, Rule, Stage, parse_policy, parse_rule};
 pub use workload::{
     CaptureIntegrity, ScopeOutcome, ScopedError, ScopedRow, ScopedVerdict, SelectorError,
-    WorkloadSelector, evaluate_scoped, scope_rows,
+    WorkloadSelector, evaluate_scoped, evaluate_scoped_for_source, scope_rows,
 };

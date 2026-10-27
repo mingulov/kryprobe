@@ -26,10 +26,11 @@ rules:
 
 Rules evaluate in order; the first matching `deny` wins and the
 verdict names its `id`. `source` scopes the rule to a capture
-source (`kernel-crypto` in v0.1 — any other spelling parses but
-never matches kcrypto data). `decision: report` never raises a
-violation (v0.1 records nothing; the verdict only distinguishes
-deny-vs-report).
+source (`kernel-crypto` for the live capture). Other spellings parse,
+but a deny rule for a source that was not captured makes the verdict
+inconclusive. Rule IDs must be nonblank and unique. `decision: report`
+never raises a violation; a policy containing only report rules cannot
+establish a clean deny verdict.
 
 ## Match keys
 
@@ -42,7 +43,7 @@ are wildcards, `{}` matches everything in the rule's source.
 | `algorithm` | Kernel algorithm name, exact or glob (`md5`, `cbc(*)`) |
 | `driver` | Kernel driver name, exact or glob |
 | `driver_not` | Matches when the `driver` glob does NOT match |
-| `module` | Kernel module — **never matches kcrypto v0.1 data** (D4); import-shaped observations match their payload module |
+| `module` | Kernel module — not captured by kernel-crypto; a deny using it is inconclusive (D4). Import-shaped observations can match their payload module. |
 | `family` | Crypto family (`skcipher`, `aead`, `ahash`, `shash`, …) |
 | `operation` | Operation (`alloc`, `encrypt`, `decrypt`, `digest`, `finup`, …) — reads the payload `op` spelling |
 | `result` | Immediate result class (`ok`, `error`, `queued`, …) |
@@ -55,8 +56,9 @@ are wildcards, `{}` matches everything in the rule's source.
 String keys are D5 globs: `*` spans any run (including empty),
 `?` spans exactly one byte; everything else is literal —
 brackets, backslashes, and braces never carry meaning. Matching
-is byte-wise over the whole value. A missing payload key reads
-as `""`, so a glob never matches absent data by accident.
+is byte-wise over the whole value. A deny rule is not matched against
+an observation missing a constrained key, even if a wildcard would match
+an empty string.
 
 ## Verdicts
 
@@ -65,8 +67,8 @@ as `""`, so a glob never matches absent data by accident.
 | Verdict | Exit | Meaning |
 |---------|------|---------|
 | `VIOLATION rule=…` | 10 | A `deny` rule matched. The finding stands even when other coverage is partial — a real observation is evidence. Stderr names algorithm/driver/context/evidence. |
-| `CLEAN` | 0 | No `deny` matched **and** rule-dimension coverage is COMPLETE: absence is proven, not assumed. |
-| `INCONCLUSIVE missing=…` | 3 | No `deny` matched but the capture cannot prove absence: coverage has gaps on rule dimensions (`missing` names them in core order). |
+| `CLEAN` | 0 | At least one applicable `deny` was checked, all deny rules can be checked, none matched, and rule-dimension coverage is COMPLETE. |
+| `INCONCLUSIVE missing=…` | 3 | No `deny` matched but the capture or policy cannot prove absence. `policy-scope` includes missing sources, unsupported deny fields and policies with no deny rules. |
 
 ## Fail-closed rule (unevaluable rules)
 
@@ -75,5 +77,12 @@ key it constrains. A `deny` rule with in-source observations but
 none fully specified makes the capture `Inconclusive` (dimension
 `evidence-shape`) — never `Clean`. Failing closed here is load-bearing:
 a `Clean` verdict must mean "checked and absent", not "could not
-evaluate". A rule with no in-source observations at all is
-inapplicable, not unevaluable, and does not affect the verdict.
+evaluate". An unsupported deny or a deny for a source outside the
+capture makes the verdict inconclusive even when another deny can be
+checked. A confirmed matching violation still takes precedence.
+
+An empty workload selection can be clean when the capture source is
+known, the applicable deny rules are supported, and coverage is complete.
+Library callers evaluating an empty capture must supply the known backend
+with `evaluate_for_source` or `evaluate_scoped_for_source`; empty input
+alone does not establish which source was captured.

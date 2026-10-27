@@ -163,6 +163,254 @@ fn deny_rule(id: &str, source: &str, matches: &str, decision: &str) -> String {
     format!("  - id: {id}\n    source: {source}\n    match:\n{matches}    decision: {decision}\n")
 }
 
+#[test]
+fn policy_with_uncheckable_deny_rules_never_reports_clean() {
+    let observed = [agg_obs(
+        1,
+        EvidencePhase::Returned,
+        "skcipher",
+        "encrypt",
+        "ok",
+        "cbc(aes)",
+        "aesni",
+        "process",
+    )];
+    let applicable = deny_rule(
+        "supported",
+        "kernel-crypto",
+        "      algorithm: md5\n",
+        "deny",
+    );
+    let foreign = deny_rule("foreign", "kernl-crypto", "      algorithm: md5\n", "deny");
+    let module = deny_rule(
+        "module",
+        "kernel-crypto",
+        "      module: aesni_intel\n",
+        "deny",
+    );
+    let combined = deny_rule(
+        "combined",
+        "kernel-crypto",
+        "      module: aesni_intel\n      algorithm: md5\n",
+        "deny",
+    );
+    let report = deny_rule(
+        "report",
+        "kernel-crypto",
+        "      algorithm: md5\n",
+        "report",
+    );
+    let mut failures = Vec::new();
+    for (name, text) in [
+        ("empty", "version: 1\nrules: []\n".to_owned()),
+        ("foreign", policy_yaml(&foreign)),
+        ("module", policy_yaml(&module)),
+        ("combined module", policy_yaml(&combined)),
+        ("report only", policy_yaml(&report)),
+        (
+            "mixed supported and foreign",
+            policy_yaml(&format!("{applicable}{foreign}")),
+        ),
+        (
+            "mixed supported and module",
+            policy_yaml(&format!("{applicable}{module}")),
+        ),
+    ] {
+        let policy = parse_policy(&text).expect("policy parses");
+        match evaluate(&policy, &observed, &complete_coverage()) {
+            PolicyVerdict::Inconclusive { missing_dims }
+                if missing_dims.iter().any(|dim| dim == "policy-scope") => {}
+            verdict => failures.push(format!("{name}: {verdict:?}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "uncheckable policies must be inconclusive: {failures:?}"
+    );
+}
+
+#[test]
+fn policy_rejects_empty_whitespace_and_duplicate_rule_ids() {
+    let mut accepted = Vec::new();
+    for id in ["''", "'   '"] {
+        let text = policy_yaml(&deny_rule(
+            id,
+            "kernel-crypto",
+            "      algorithm: md5\n",
+            "deny",
+        ));
+        if parse_policy(&text).is_ok() {
+            accepted.push(id);
+        }
+    }
+    let repeated = deny_rule("same", "kernel-crypto", "      algorithm: md5\n", "deny");
+    if parse_policy(&policy_yaml(&format!("{repeated}{repeated}"))).is_ok() {
+        accepted.push("duplicate");
+    }
+    assert!(
+        accepted.is_empty(),
+        "invalid rule IDs must be rejected: {accepted:?}"
+    );
+    for id in ["''", "'   '"] {
+        let single = format!("id: {id}\nsource: kernel-crypto\nmatch: {{}}\ndecision: deny\n");
+        assert!(kryprobe_policy::parse_rule(&single).is_err());
+    }
+}
+
+#[test]
+fn confirmed_violation_wins_over_another_uncheckable_rule() {
+    let observed = [agg_obs(
+        1,
+        EvidencePhase::Returned,
+        "skcipher",
+        "encrypt",
+        "ok",
+        "cbc(aes)",
+        "aesni",
+        "process",
+    )];
+    let matched = deny_rule(
+        "matched",
+        "kernel-crypto",
+        "      algorithm: cbc(aes)\n",
+        "deny",
+    );
+    let foreign = deny_rule("typo", "kernl-crypto", "      algorithm: md5\n", "deny");
+    let policy = parse_policy(&policy_yaml(&format!("{foreign}{matched}"))).expect("policy parses");
+    assert!(matches!(
+        evaluate(&policy, &observed, &complete_coverage()),
+        PolicyVerdict::Violation { rule, .. } if rule == "matched"
+    ));
+}
+
+#[test]
+fn empty_capture_without_a_declared_source_is_inconclusive() {
+    let text = policy_yaml(&deny_rule(
+        "no-md5",
+        "kernel-crypto",
+        "      algorithm: md5\n",
+        "deny",
+    ));
+    let policy = parse_policy(&text).expect("policy parses");
+    assert!(matches!(
+        evaluate(&policy, &[], &complete_coverage()),
+        PolicyVerdict::Inconclusive { ref missing_dims }
+            if missing_dims.iter().any(|dim| dim == "policy-scope")
+    ));
+}
+
+#[test]
+fn declared_source_allows_a_complete_empty_capture_to_be_clean() {
+    let text = policy_yaml(&deny_rule(
+        "no-md5",
+        "kernel-crypto",
+        "      algorithm: md5\n",
+        "deny",
+    ));
+    let policy = parse_policy(&text).expect("policy parses");
+    assert!(matches!(
+        kryprobe_policy::evaluate_for_source(
+            &policy,
+            &[],
+            &complete_coverage(),
+            BackendId::KCrypto
+        ),
+        PolicyVerdict::Clean
+    ));
+    assert!(matches!(
+        kryprobe_policy::evaluate_for_source(
+            &policy,
+            &[],
+            &complete_coverage(),
+            BackendId::Synthetic
+        ),
+        PolicyVerdict::Inconclusive { .. }
+    ));
+}
+
+#[test]
+fn declared_source_refuses_contradictory_observation_backends() {
+    let mut observed = [obs(
+        1,
+        BackendId::Synthetic,
+        EvidencePhase::Returned,
+        agg_payload("skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process"),
+    )];
+    observed[0].native_result = NativeResult::Synthetic { code: 0 };
+    let mut failures = Vec::new();
+    for (source, algorithm) in [("kernel-crypto", "md5"), ("synthetic", "cbc(aes)")] {
+        let text = policy_yaml(&deny_rule(
+            "r",
+            source,
+            &format!("      algorithm: {algorithm}\n"),
+            "deny",
+        ));
+        let policy = parse_policy(&text).expect("policy parses");
+        let verdict = kryprobe_policy::evaluate_for_source(
+            &policy,
+            &observed,
+            &complete_coverage(),
+            BackendId::KCrypto,
+        );
+        if !matches!(verdict, PolicyVerdict::Inconclusive { ref missing_dims } if missing_dims.iter().any(|dim| dim == "policy-scope"))
+        {
+            failures.push(format!("{source}: {verdict:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "declared kernel capture must not accept foreign observations: {failures:?}"
+    );
+}
+
+#[test]
+fn declared_source_violation_survives_foreign_observations() {
+    let kernel = agg_obs(
+        1,
+        EvidencePhase::Returned,
+        "shash",
+        "digest",
+        "ok",
+        "md5",
+        "md5-generic",
+        "process",
+    );
+    let mut foreign = obs(
+        2,
+        BackendId::Synthetic,
+        EvidencePhase::Returned,
+        agg_payload("shash", "digest", "ok", "md5", "other", "process"),
+    );
+    foreign.native_result = NativeResult::Synthetic { code: 0 };
+    let policy = parse_policy(&policy_yaml(&deny_rule(
+        "no-md5",
+        "kernel-crypto",
+        "      algorithm: md5\n",
+        "deny",
+    )))
+    .expect("policy parses");
+    let observations = [foreign, kernel];
+    match kryprobe_policy::evaluate_for_source(
+        &policy,
+        &observations,
+        &complete_coverage(),
+        BackendId::KCrypto,
+    ) {
+        PolicyVerdict::Violation {
+            rule,
+            obs_ids,
+            evidence,
+            ..
+        } => {
+            assert_eq!(rule, "no-md5");
+            assert_eq!(obs_ids, vec![ObservationId::new(1)]);
+            assert_eq!(evidence.len(), 1);
+            assert_eq!(evidence[0].backend, BackendId::KCrypto);
+        }
+        other => panic!("a supported observed violation must stand: {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // YAML shape
 // ---------------------------------------------------------------------------
@@ -633,9 +881,9 @@ fn rule_source_must_match_observation_source() {
     assert!(
         matches!(
             evaluate(&policy, &[ob], &complete_coverage()),
-            PolicyVerdict::Clean
+            PolicyVerdict::Inconclusive { .. }
         ),
-        "other-source rule never matches kcrypto data"
+        "F-02: a foreign-source deny cannot certify a kcrypto capture"
     );
 }
 
@@ -781,9 +1029,9 @@ fn report_match_never_violates() {
     assert!(
         matches!(
             evaluate(&policy, &observations, &complete_coverage()),
-            PolicyVerdict::Clean
+            PolicyVerdict::Inconclusive { .. }
         ),
-        "report match is not a violation"
+        "F-02: report-only is not a violation or a checked deny"
     );
 }
 
@@ -810,11 +1058,11 @@ fn no_match_with_complete_coverage_is_clean() {
         evaluate(&policy, &observations, &complete_coverage()),
         PolicyVerdict::Clean
     ));
-    // Empty policy over a healthy capture is clean too.
+    // F-02: an empty policy checks no deny, even over a healthy capture.
     let empty = parse_policy("version: 1\nrules: []\n").expect("parses");
     assert!(matches!(
         evaluate(&empty, &observations, &complete_coverage()),
-        PolicyVerdict::Clean
+        PolicyVerdict::Inconclusive { .. }
     ));
 }
 
