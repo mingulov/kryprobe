@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Release pipeline: the ONLY supported path to a published KryProbe release.
+# Historical v0.1.0 publication pipeline. The v0.2.0 candidate path is
+# release-v020.yml and does not publish without a separate owner decision.
 #
 # Trust model: the pipeline never trusts staging bytes. It downloads the
 # staging draft, verifies every byte against packaging/release-pins.json
@@ -10,8 +11,7 @@
 #
 # v0.1.0 bootstrap: the tag predates this workflow, so v0.1.0 runs via
 # workflow_dispatch with tools_ref set to the main commit that carries the
-# release tooling. The run logs both SHAs. Later releases trigger on tag
-# push directly (workflow and tools come from the tag itself).
+# release tooling. The run logs both SHAs. This workflow is v0.1.0-only.
 name: release
 
 on:
@@ -27,7 +27,7 @@ on:
         default: ''
   push:
     tags:
-      - 'v*'
+      - 'v0.1.0'
 
 permissions: {}
 
@@ -53,9 +53,11 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          TAG="$RELEASE_TAG"
+          test "$TAG" = v0.1.0 || { echo 'this workflow supports only v0.1.0' >&2; exit 1; }
           PEEL="$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '/\^\{\}$/{print $1}')"
           test -n "$PEEL" || { echo "tag $TAG has no peeled commit" >&2; exit 1; }
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -65,9 +67,10 @@ jobs:
         id: tooling
         env:
           GH_TOKEN: ${{ github.token }}
+          TOOLS_REF_INPUT: ${{ inputs.tools_ref || steps.resolve.outputs.tag }}
         run: |
           set -euo pipefail
-          TOOLS_REF="${{ inputs.tools_ref || steps.resolve.outputs.tag }}"
+          TOOLS_REF="$TOOLS_REF_INPUT"
           if printf '%s' "$TOOLS_REF" | grep -Eq '^[0-9a-f]{40}$'; then
             TOOLING_SHA="$TOOLS_REF"
           elif printf '%s' "$TOOLS_REF" | grep -Eq '^refs/'; then
