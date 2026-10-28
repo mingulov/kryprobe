@@ -740,6 +740,12 @@ fn attribution_golden_python() {
             Some("who")
                 if payload.get("comm").and_then(serde_json::Value::as_str) == Some("python3") =>
             {
+                for frame in payload["stack"]["frames"].as_array().expect("who frames") {
+                    assert!(
+                        frame["ip"].is_null(),
+                        "default live JSON must redact sampled stack IPs: {frame}"
+                    );
+                }
                 let key = (
                     payload["key_hash"].as_u64().expect("who key_hash"),
                     payload["tgid"].as_u64().expect("who tgid"),
@@ -883,7 +889,15 @@ fn stack_symbol_smoke() {
     let guard = ChildGuard::new(
         TEST,
         Command::new(kryprobe())
-            .args(["report", "--system", "--duration", "20", "--format", "json"])
+            .args([
+                "report",
+                "--system",
+                "--duration",
+                "20",
+                "--format",
+                "json",
+                "--expose-stack-ips",
+            ])
             .env("KRYPROBE_BPF_DIR", &object)
             .env_remove("KRYPROBE_TOKEN")
             .stdin(Stdio::null())

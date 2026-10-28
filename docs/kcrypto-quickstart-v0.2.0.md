@@ -50,6 +50,14 @@ On a host where `doctor` passes, produce a bounded workload report:
 The first command needs a live BPF-capable host; the second replays
 stored evidence offline. Coverage and metadata gaps produce exit 3
 with an explicit reason. A replay does not ask the host for labels.
+For a JSON report with sampled stack frames,
+`report --system --format json` writes `ip: null` by default. Add
+`--expose-stack-ips` only when numeric kernel addresses are needed
+for local diagnosis. The resulting report is sensitive host data.
+Historical JSON files remain
+unchanged and may still contain raw addresses. `report FILE` accepts
+stored JSONL and workload reports, not one-shot JSON documents.
+
 For a policy check, write a policy with a `kernel-crypto` deny rule and
 run `kryprobe check --system --policy policy.yaml --duration 5`.
 Exit 10 means observed violation, 3 means inconclusive, and 0 means

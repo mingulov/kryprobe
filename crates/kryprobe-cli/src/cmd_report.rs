@@ -185,7 +185,16 @@ fn run_report_file_legacy(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn 
 /// turn a clean report (exit 0) into exit 101. Unreachable today
 /// (the graph holds no floats or exotic map keys and `Vec` writes
 /// never fail); the branches exist so the contract holds tomorrow.
+/// Public calls redact sampled kernel stack IPs; only the private
+/// explicit-opt-in path can render them.
 pub fn render_report_json(outcome: &LiveOutcome) -> Result<String, String> {
+    render_report_json_with_privacy(outcome, false)
+}
+
+fn render_report_json_with_privacy(
+    outcome: &LiveOutcome,
+    expose_stack_ips: bool,
+) -> Result<String, String> {
     let missing = kryprobe_report::live_render::trailer_dims(&outcome.coverage);
     let status = if !outcome.interrupted && missing.is_empty() {
         "complete"
@@ -196,6 +205,9 @@ pub fn render_report_json(outcome: &LiveOutcome) -> Result<String, String> {
     // (validated, fail-closed): the report carries exactly the six
     // schema keys, never the live dispatch envelope.
     let mut observations = outcome.observations.clone();
+    if !expose_stack_ips {
+        crate::privacy::redact_stack_ips(&mut observations);
+    }
     for obs in &mut observations {
         if let Some(projected) = kryprobe_report::lifecycle_v1_payload(obs) {
             obs.backend_payload = projected?;
@@ -458,6 +470,20 @@ fn finish_report_live(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    finish_report_live_with_privacy(result, format, out, filter, workload, false, stdout, stderr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_report_live_with_privacy(
+    result: Result<LiveOutcome, LiveError>,
+    format: ReportFormat,
+    out: Option<&Path>,
+    filter: &FilterArgs,
+    workload: Option<&WorkloadFinishOpts>,
+    expose_stack_ips: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -517,7 +543,7 @@ fn finish_report_live(
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
             text
         }
-        ReportFormat::Json => match render_report_json(&outcome) {
+        ReportFormat::Json => match render_report_json_with_privacy(&outcome, expose_stack_ips) {
             Ok(text) => text,
             Err(err) => {
                 let _ = writeln!(stderr, "report: cannot render JSON: {err}");
@@ -620,6 +646,7 @@ pub fn run_report_live(
     out: Option<&Path>,
     token: Option<&Path>,
     profile: LifecycleProfile,
+    expose_stack_ips: bool,
     filter: &FilterArgs,
     group_by: GroupBy,
     filter_cgroup_id: Option<u64>,
@@ -692,12 +719,13 @@ pub fn run_report_live(
         metadata_file: workload_metadata.map(Path::to_owned),
         profile: profile.as_str().to_owned(),
     };
-    finish_report_live(
+    finish_report_live_with_privacy(
         run_live_capture(&cfg, &crate::runtime_facts::live_runtime()),
         format,
         out,
         filter,
         workload_mode.then_some(&opts),
+        expose_stack_ips,
         stdout,
         stderr,
     )
@@ -738,6 +766,83 @@ mod tests {
             render_report_json(&json_fixture())
                 .expect("fixture renders")
                 .as_bytes(),
+        );
+    }
+
+    #[test]
+    fn public_json_renderer_redacts_stack_ip_by_default() {
+        let text = render_report_json(&json_fixture()).expect("JSON report");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("JSON document");
+        let who = doc["observations"]
+            .as_array()
+            .expect("observations")
+            .iter()
+            .find(|obs| obs["backend_payload"]["row"] == "who")
+            .expect("who row");
+        assert!(who["backend_payload"]["stack"]["frames"][0]["ip"].is_null());
+        assert_eq!(
+            who["backend_payload"]["stack"]["frames"][0]["sym"],
+            "hash_sendmsg"
+        );
+        assert_eq!(who["backend_payload"]["calls"], 7);
+    }
+
+    #[test]
+    fn live_json_redacts_stack_ip_but_keeps_frame_and_symbol() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(json_fixture()),
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("JSON report");
+        let who = doc["observations"]
+            .as_array()
+            .expect("observations")
+            .iter()
+            .find(|obs| obs["backend_payload"]["row"] == "who")
+            .expect("who row");
+        let stack = &who["backend_payload"]["stack"];
+        assert_eq!(stack["id"], 3);
+        assert_eq!(stack["frames"].as_array().expect("frames").len(), 1);
+        assert!(
+            stack["frames"][0]["ip"].is_null(),
+            "raw address must not leave by default"
+        );
+        assert_eq!(stack["frames"][0]["sym"], "hash_sendmsg");
+    }
+
+    #[test]
+    fn live_json_explicit_opt_in_keeps_numeric_stack_ip() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live_with_privacy(
+            Ok(json_fixture()),
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            true,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("JSON report");
+        let who = doc["observations"]
+            .as_array()
+            .expect("observations")
+            .iter()
+            .find(|obs| obs["backend_payload"]["row"] == "who")
+            .expect("who row");
+        assert_eq!(
+            who["backend_payload"]["stack"]["frames"][0]["ip"],
+            0xffffffff81001500u64
         );
     }
 
@@ -1004,6 +1109,7 @@ mod tests {
             None,
             None,
             LifecycleProfile::RequestLifecycle,
+            false,
             &FilterArgs::default(),
             kryprobe_report::workload::GroupBy::None,
             None,
@@ -1408,6 +1514,86 @@ mod tests {
     }
 
     #[test]
+    fn live_jsonl_out_contains_no_stack_ip_and_replays() {
+        let scratch = kryprobe_testkit::TempDir::named("report-stack-privacy").expect("temp dir");
+        let path = scratch.path().join("report.jsonl");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(json_fixture()),
+            ReportFormat::Jsonl,
+            Some(&path),
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        assert!(stdout.is_empty());
+        let bytes = std::fs::read(&path).expect("stored JSONL");
+        let text = String::from_utf8(bytes).expect("utf-8 JSONL");
+        for line in text.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).expect("JSONL record");
+            assert!(
+                record.get("backend_payload").is_none(),
+                "JSONL exports summary rows without stack frames"
+            );
+        }
+        assert!(
+            !text.contains("18446744071578850560"),
+            "sampled kernel address must not appear in stored stream"
+        );
+
+        let mut replay_stdout = Vec::new();
+        let mut replay_stderr = Vec::new();
+        assert_eq!(
+            run(&path, &mut replay_stdout, &mut replay_stderr),
+            0,
+            "{}",
+            String::from_utf8_lossy(&replay_stderr)
+        );
+        assert!(!replay_stdout.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("sealed input"),
+            text,
+            "replay must not rewrite evidence"
+        );
+    }
+
+    #[test]
+    fn live_json_out_stores_redacted_frame() {
+        let scratch = kryprobe_testkit::TempDir::named("report-stack-json").expect("temp dir");
+        let path = scratch.path().join("report.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(json_fixture()),
+            ReportFormat::Json,
+            Some(&path),
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        assert!(stdout.is_empty());
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).expect("stored JSON report"))
+                .expect("JSON document");
+        let who = doc["observations"]
+            .as_array()
+            .expect("observations")
+            .iter()
+            .find(|obs| obs["backend_payload"]["row"] == "who")
+            .expect("who row");
+        assert!(who["backend_payload"]["stack"]["frames"][0]["ip"].is_null());
+        assert_eq!(
+            who["backend_payload"]["stack"]["frames"][0]["sym"],
+            "hash_sendmsg"
+        );
+    }
+
+    #[test]
     fn finish_json_with_filter_carries_tallies_and_hides() {
         // P6-N3: the JSON report carries the filtered view — the
         // mismatched who row hides from observations, exact tallies
@@ -1533,6 +1719,7 @@ mod tests {
             Some(&missing),
             None,
             LifecycleProfile::RequestLifecycle,
+            false,
             &FilterArgs::default(),
             kryprobe_report::workload::GroupBy::None,
             None,
@@ -1615,6 +1802,7 @@ mod tests {
             Some(&good),
             None,
             LifecycleProfile::RequestLifecycle,
+            false,
             &FilterArgs::default(),
             kryprobe_report::workload::GroupBy::None,
             None,

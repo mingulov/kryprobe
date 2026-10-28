@@ -408,6 +408,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
     let mut out = None;
     let mut token = None;
     let mut profile = LifecycleProfile::default();
+    let mut expose_stack_ips = false;
     let mut filter = FilterArgs::default();
     let mut group_by = kryprobe_report::workload::GroupBy::None;
     let mut filter_cgroup_id = None;
@@ -458,6 +459,10 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
                 let (value, next) = take_value(tail, "--kcrypto-profile", "report")?;
                 profile = parse_profile(value, "report")?;
                 rest = next;
+            }
+            "--expose-stack-ips" => {
+                expose_stack_ips = true;
+                rest = tail;
             }
             "--filter-pid" => {
                 let (value, next) = take_value(tail, "--filter-pid", "report")?;
@@ -514,6 +519,12 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             "report: --group-by/--filter-cgroup-id/--workload-metadata need --format human or --format workload-json".to_string(),
         ));
     }
+    if expose_stack_ips && (format != ReportFormat::Json || profile != LifecycleProfile::ApiReturns)
+    {
+        return Err(usage(
+            "report: --expose-stack-ips needs --format json and api-returns profile".to_string(),
+        ));
+    }
     Ok(Command::ReportLive {
         source,
         duration,
@@ -521,6 +532,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
         out,
         token,
         profile,
+        expose_stack_ips,
         filter,
         group_by,
         filter_cgroup_id,
