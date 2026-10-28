@@ -94,6 +94,29 @@ class ArchiveInputs(unittest.TestCase):
                         regular_files(path, TOP, allowed_files=allowed,
                                       max_bytes=3 if shape == "oversize" else 1024)
 
+    def test_pax_metadata_cannot_bypass_expanded_size_limit(self):
+        with tempfile.TemporaryDirectory(prefix="release-archive-") as scratch:
+            path = Path(scratch) / "pax.tar.gz"
+            with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+                member = tarfile.TarInfo(f"{TOP}/bin/kryprobe")
+                member.size = 1
+                member.pax_headers = {"comment": "x" * (4 << 20)}
+                tar.addfile(member, io.BytesIO(b"x"))
+            with self.assertRaisesRegex(ArchiveError, "expanded size"):
+                regular_files(path, TOP, allowed_files={"bin/kryprobe"},
+                              max_members=1, max_bytes=1)
+
+    def test_tar_record_padding_does_not_spend_file_byte_budget(self):
+        with tempfile.TemporaryDirectory(prefix="release-archive-") as scratch:
+            path = Path(scratch) / "padded.tar.gz"
+            payload = b"x" * 10_000
+            with tarfile.open(path, "w:gz") as tar:
+                add_file(tar, f"{TOP}/bin/kryprobe", payload)
+            self.assertEqual(
+                regular_files(path, TOP, allowed_files={"bin/kryprobe"},
+                              max_members=1, max_bytes=len(payload)),
+                {f"{TOP}/bin/kryprobe": payload})
+
     def test_later_symlink_cannot_replace_verified_cli_before_execution(self):
         with tempfile.TemporaryDirectory(prefix="release-archive-") as scratch:
             root = Path(scratch)
