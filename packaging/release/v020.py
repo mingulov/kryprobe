@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -155,6 +156,25 @@ def git_identity(src, pins):
     return head, tree
 
 
+def portable_notes(source, head):
+    """Point delivered note links at files in the pinned source commit."""
+    notes = (source / "docs/releases/v0.2.0.md").read_text()
+
+    def portable_link(match):
+        target = match.group(1)
+        if "://" in target or target.startswith("#"):
+            return match.group(0)
+        path, marker, fragment = target.partition("#")
+        resolved = posixpath.normpath(posixpath.join("docs/releases", path))
+        if (resolved in (".", "..") or resolved.startswith(("../", "/"))
+                or not (source / resolved).is_file()):
+            raise ReleaseError("release notes link missing from pinned source")
+        suffix = marker + fragment if marker else ""
+        return "](https://github.com/mingulov/kryprobe/blob/" + head + "/" + resolved + suffix + ")"
+
+    return re.sub(r"\]\(([^)\s]+)\)", portable_link, notes)
+
+
 def abi_requirements(executable):
     versions = subprocess.check_output(["readelf", "--version-info", str(executable)],
                                        text=True)
@@ -221,8 +241,7 @@ def build_once(src, head, tree, pins, pins_bytes, payload, vendor, work):
     shutil.copyfile(source / "packaging/install.sh", binary / "packaging/install.sh")
     shutil.copyfile(source / "LICENSE", binary / "LICENSE")
     shutil.copytree(source / "LICENSES", binary / "LICENSES")
-    notes = (source / "docs/releases/v0.2.0.md").read_bytes()
-    (binary / "RELEASE-NOTES.md").write_bytes(notes)
+    (binary / "RELEASE-NOTES.md").write_text(portable_notes(source, head))
     abi = {"cli": abi_requirements(binary / "bin/kryprobe"),
            "workload_helper": abi_requirements(binary / "bin/kryprobe-workload-helper")}
     provenance = {

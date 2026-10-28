@@ -5,11 +5,13 @@ import hashlib
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE_DIR = ROOT / "packaging/release"
@@ -141,6 +143,33 @@ class V020Inputs(unittest.TestCase):
         seal = V020.pack(root, temporary, "bundle.tar.gz")
         self.assertEqual(seal["asset"], "bundle.tar.gz")
         self.assertEqual(seal["sha256"], sha(temporary.read_bytes()))
+
+    def test_delivered_notes_link_to_pinned_source_files(self):
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"],
+                                       cwd=ROOT, text=True).strip()
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"],
+                                       cwd=ROOT, text=True).strip()
+        self.pins["source_commit"] = head
+        self.pins["source_tree"] = tree
+        with mock.patch.object(V020, "check_doctor"), mock.patch.object(
+            V020, "abi_requirements", return_value={}
+        ):
+            binary, _, _ = V020.build_once(
+                ROOT, head, tree, self.pins, b"{}", self.binary, self.vendor,
+                self.staging / "work")
+        notes = (binary / "RELEASE-NOTES.md").read_text()
+        for target in ("docs/kcrypto-quickstart-v0.2.0.md",
+                       "docs/deployment.md", "docs/releases/v0.1.0.md"):
+            self.assertIn(
+                f"https://github.com/mingulov/kryprobe/blob/{head}/{target}", notes)
+
+    def test_delivered_notes_refuse_absolute_host_link(self):
+        source = self.staging / "source"
+        notes = source / "docs/releases/v0.2.0.md"
+        notes.parent.mkdir(parents=True)
+        notes.write_text("[host](/etc/passwd)\n")
+        with self.assertRaisesRegex(V020.ReleaseError, "release notes link"):
+            V020.portable_notes(source, "a" * 40)
 
 
 if __name__ == "__main__":

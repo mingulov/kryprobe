@@ -86,9 +86,11 @@ jobs:
     needs: require-green
     timeout-minutes: 75
     permissions:
-      contents: read
+      # Draft releases are visible only to identities with push access.
+      # This manual candidate job reads the owner-created draft; it has
+      # no release upload or publication command.
+      contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       PEEL: ${{ needs.require-green.outputs.peel }}
       PINS_SHA: ${{ inputs.pins_sha }}
     steps:
@@ -98,12 +100,14 @@ jobs:
           ref: ${{ env.PEEL }}
           path: src
           fetch-depth: 1
+          persist-credentials: false
       - name: checkout reviewed pins commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ inputs.pins_sha }}
           path: tools
           fetch-depth: 0
+          persist-credentials: false
       - name: require pins-only descendant
         run: |
           set -euo pipefail
@@ -115,6 +119,8 @@ jobs:
             packaging/release-pins-v020.json || \
             { echo 'pins commit changes source or tooling' >&2; exit 1; }
       - name: download reviewed staging draft
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(gh release view v0.2.0 --repo "${{ github.repository }}" \
