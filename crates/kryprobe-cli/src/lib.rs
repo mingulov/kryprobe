@@ -19,6 +19,7 @@ pub mod cmd_stub;
 pub mod cmd_token;
 pub mod cmd_watch;
 pub mod live;
+mod privacy;
 pub mod request_filter;
 pub mod runtime_facts;
 pub mod selftest_bpf;
@@ -102,6 +103,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             out,
             token,
             profile,
+            expose_stack_ips,
             filter,
             group_by,
             filter_cgroup_id,
@@ -113,6 +115,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             out.as_deref(),
             token.as_deref(),
             profile,
+            expose_stack_ips,
             &filter,
             group_by,
             filter_cgroup_id,

@@ -21,7 +21,7 @@ commands:
   token status [--bin PATH]     file caps + token-pin usability (never privileged)
   watch --system [--source S] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                continuous system-wide observe (live kcrypto)
-  report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
+  report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                bounded system-wide capture + render (live kcrypto)
   report FILE                  validate + render a JSONL stream or workload report
   check --system --policy F [--duration N] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
@@ -189,6 +189,8 @@ pub enum Command {
         token: Option<PathBuf>,
         /// Capture profile (`api-returns` default, `request-lifecycle`).
         profile: LifecycleProfile,
+        /// Explicitly expose sampled kernel stack IPs in live api-returns JSON.
+        expose_stack_ips: bool,
         /// Post-ingestion submitter filter (all-`None` disables).
         filter: FilterArgs,
         /// Workload row grouping (`None` keeps the historical render).
@@ -477,7 +479,7 @@ exits: 0 complete coverage; 1 internal failure; 2 usage/invalid
 
 const REPORT_HELP: &str = "\
 usage: kryprobe report FILE
-       kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
+       kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
 Validate + render a stream or stored workload report (FILE), or
 bounded system-wide capture + render (live mode needs --system;
@@ -491,6 +493,7 @@ flags (live mode):
   --source S             only 'kernel-crypto' in v0.1
   --token PATH           explicit token pin (unqualified; fails closed)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
+  --expose-stack-ips    include numeric stack IPs (sensitive; requires --format json, api-returns)
   --filter-pid N         admit only submitter process ID N (TGID; post-ingestion)
   --filter-uid N         admit only submitter uid N (exact; post-ingestion)
   --filter-comm S        admit only submitter comm S (exact decoded display name; post-ingestion)
@@ -520,6 +523,12 @@ replays stored `workload-report-v2` bytes identically with no host
 queries (replay works after workloads disappear); legacy v1 reports
 render their stored partition plus limitations.
 
+privacy: live JSON api-returns who frames use ip:null by default.
+The explicit --expose-stack-ips option keeps numeric IPs for local
+diagnosis. Human, JSONL and workload reports carry no stack IPs.
+Historical JSON files remain unchanged and may contain raw IPs.
+`report FILE` continues to accept JSONL and workload reports.
+
 capture profiles (--kcrypto-profile):
   api-returns        per-API return tallies + caller contexts (default;
                      kernel 6.12+ with BTF, bpf(), ringbuf)
@@ -538,6 +547,7 @@ examples:
   kryprobe report session.jsonl
   kryprobe report stored-workload.json
   kryprobe report --system --duration 10 --format json
+  kryprobe report --system --duration 10 --format json --expose-stack-ips
   kryprobe report --system --duration 10 --format workload-json --out stored-workload.json
   kryprobe report --system --duration 10 --group-by cgroup --filter-cgroup-id 123
   kryprobe report --system --duration 10 --format json --kcrypto-profile frobnicate
@@ -838,6 +848,70 @@ mod tests {
     }
 
     #[test]
+    fn stack_ip_opt_in_is_accepted_only_for_live_report() {
+        let parsed = parse(&argv(&[
+            "report",
+            "--system",
+            "--format",
+            "json",
+            "--expose-stack-ips",
+        ]))
+        .expect("live JSON report opt-in parses");
+        assert!(matches!(
+            parsed.command,
+            Command::ReportLive {
+                expose_stack_ips: true,
+                ..
+            }
+        ));
+        assert!(parse(&argv(&["report", "--system", "--expose-stack-ips"])).is_err());
+        assert!(
+            parse(&argv(&[
+                "report",
+                "--system",
+                "--format",
+                "jsonl",
+                "--expose-stack-ips"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(&argv(&[
+                "report",
+                "--system",
+                "--format",
+                "workload-json",
+                "--expose-stack-ips"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(&argv(&[
+                "report",
+                "--system",
+                "--format",
+                "json",
+                "--kcrypto-profile",
+                "request-lifecycle",
+                "--expose-stack-ips"
+            ]))
+            .is_err()
+        );
+        assert!(parse(&argv(&["watch", "--system", "--expose-stack-ips"])).is_err());
+        assert!(parse(&argv(&["report", "stored.jsonl", "--expose-stack-ips"])).is_err());
+        assert!(
+            parse(&argv(&[
+                "check",
+                "--system",
+                "--policy",
+                "p.yaml",
+                "--expose-stack-ips"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn report_live_needs_system_scope() {
         // `report FILE` still renders a file; any `--flag` selects the
         // live grammar, which requires `--system`.
@@ -854,6 +928,7 @@ mod tests {
                 out: None,
                 token: None,
                 profile: LifecycleProfile::ApiReturns,
+                expose_stack_ips: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -880,6 +955,7 @@ mod tests {
                 out: Some(PathBuf::from("o.json")),
                 token: None,
                 profile: LifecycleProfile::ApiReturns,
+                expose_stack_ips: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -897,6 +973,7 @@ mod tests {
                 out: None,
                 token: None,
                 profile: LifecycleProfile::ApiReturns,
+                expose_stack_ips: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -1097,6 +1174,7 @@ mod tests {
                 out: None,
                 token: None,
                 profile: LifecycleProfile::ApiReturns,
+                expose_stack_ips: false,
                 filter: FilterArgs::default(),
                 group_by: GroupBy::Cgroup,
                 filter_cgroup_id: None,
@@ -1482,6 +1560,7 @@ mod tests {
                 out: None,
                 token: None,
                 profile: LifecycleProfile::RequestLifecycle,
+                expose_stack_ips: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -1557,6 +1636,7 @@ mod tests {
                 out: None,
                 token: Some(PathBuf::from("t")),
                 profile: LifecycleProfile::ApiReturns,
+                expose_stack_ips: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,

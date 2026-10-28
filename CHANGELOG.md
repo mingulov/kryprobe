@@ -9,13 +9,16 @@ any schema change requires an ADR plus a version bump.
 
 - Workload-level kernel-crypto views, policy evaluation and coverage
   reporting are being qualified on the final source and installed
-  artifacts. The supported performance/detail envelope is pending the
-  owner-accepted GO rule and new measurements.
+  artifacts. The supported performance/detail envelope is pending
+  fresh measurements under the owner-accepted GO rule.
 - Staged installation now carries the matching workload helper, records
   four measured payloads, supports bounded receipt-based uninstall and
   reports incomplete live installation with exit 3.
 - Duration, policy verdict, evidence-exit and privilege boundaries have
   scoped host regressions; final live and release gates remain open.
+- New live JSON reports redact sampled kernel stack IPs by default;
+  `--expose-stack-ips` explicitly includes them for local diagnosis.
+  Historical stored files retain their original bytes.
 
 ## 0.1.0 — first public release
 

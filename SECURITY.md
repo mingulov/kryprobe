@@ -31,7 +31,11 @@ attest the host, kernel or collector. Observed API returns do not prove
 provider-body execution or asynchronous completion. Missing coverage
 is reported explicitly and must not be read as a clean observation.
 
-Kernel stack instruction addresses can be present in api-returns
-reports under the existing default. Treat such reports as sensitive
-host data and review them before sharing. The v0.2.0 release notes
-will state the final owner-approved privacy and support boundaries.
+New v0.2.0 live JSON api-returns reports set sampled kernel stack
+`frames[].ip` to `null` by default. The explicit
+`report --system --format json --expose-stack-ips` command retains
+numeric IPs for local diagnosis.
+Human, JSONL and workload reports do not carry those frames. This
+presentation rule does not erase IPs from internal capture maps or
+historical files: older sealed reports and explicit opt-in reports
+may contain kernel addresses. Review local reports before sharing.
