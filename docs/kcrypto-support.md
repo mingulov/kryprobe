@@ -246,9 +246,12 @@ Three guest cells on the D1-sealed tree (`bc864ec`): each cell
 is doctor-ready, then one attach-gated `report --system`
 capture driving 300 single-shot sha256 digests + 300 cbc(aes)
 encrypts + 300 decrypts (`scripts/afalg-hash.py` /
-`scripts/afalg-cipher.py` — same bytes and choreography as
-the testkit `alg_fixture`), with an ftrace function-tracer
-window over the identical workload as the kernel reference.
+`scripts/afalg-cipher.py` — same per-op bytes as the testkit
+`alg_fixture`; the cipher driver accepts per op and runs the
+dec leg as a second process off the first run's ciphertext,
+so socket lifetimes differ while kernel-visible ops stay
+identical), with an ftrace function-tracer window over the
+identical workload as the kernel reference.
 The check is sensor == kernel per (family, op, algorithm) agg
 row, the same filter the `kcrypto_canary` lane applies
 in-process. Drops, misses, and reconcile gaps are zero in
@@ -279,9 +282,10 @@ Cell notes:
   a test-only evidence path. The static musl artifact (D5)
   removes the shim.
 - AEAD was not driven in the D2 cells (no AEAD workload);
-  alloc/destroy attribution (`cbc(aes)` 2 bind-allocs,
-  `sha256` 1) and `python3` who-attribution held in every
-  cell. `crypto_ahash_update` is out-of-line (BTF FUNC)
+  alloc attribution (`cbc(aes)` 2 bind-allocs, `sha256` 1,
+  plus the nested `cryptd(__cbc-aes-aesni)` 2 on el9/el10)
+  and `python3` who rows held in every cell.
+  `crypto_ahash_update` is out-of-line (BTF FUNC)
   on el10/7.4 but stays unhooked until the D3 hook batch.
 - 7.4 final gets its own cell when released; the rc6 pins
   do not admit it (see `PINNED_ROUTE_RELEASES`).

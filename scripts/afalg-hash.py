@@ -2,6 +2,7 @@
 
 One op socket, N x (send 64B 0xAA + read digest). Ground truth comes
 from ftrace on the same guest, not from this script's count.
+Usage: afalg-hash.py <alg> <n> (a lone <n> means sha256).
 """
 import socket
 import sys
