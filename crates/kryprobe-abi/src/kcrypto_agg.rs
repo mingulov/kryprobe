@@ -200,11 +200,13 @@ pub const KWHO_IDENTITY_PRESENT: u32 = 1;
 // Structs (twinned in kcrypto.rs; sizes pinned by kcrypto_layout.rs)
 // ---------------------------------------------------------------------------
 
-/// `KCFG` value: the 9 loader-resolved offsets + kthread flag + pad
-/// (44B, K1) + the 7 K5 attribution offsets + `parent_ok`/`params_ok`
-/// flags + pad (76B) + the ctx-v1 lifetime offset + `start_ok` + pad
-/// (84B) + the ctx-v1 group-leader offset + `gl_ok` + pad (92B) +
-/// the R4-M1 name-scan bounds (100B total).
+/// `KCFG` value: the 10 loader-resolved offsets, kthread flag
+/// and akcipher base link (44B, K1); the 7 K5 attribution offsets
+/// with `parent_ok`/`params_ok` flags and pad (76B); the ctx-v1
+/// lifetime offset with `start_ok` and pad (84B); the ctx-v1
+/// group-leader offset with `gl_ok` and pad (92B); the R4-M1
+/// name-scan bounds and the `crypto_type.tfmsize` member offset
+/// (104B total).
 ///
 /// Append-only: the K1/K5/ctx-v1 field offsets are unchanged. Twin:
 /// `KConfig` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
@@ -286,6 +288,12 @@ pub struct KConfig {
     /// to 128 (same R5-M1 read bound + R4-M1 scan backstop for the
     /// driver copy).
     pub alg_drv_len: u32,
+    /// `crypto_type.tfmsize` member offset (bytes; D3 alloc-chase
+    /// fix — `crypto_alloc_tfm_node` returns the frontend-tfm
+    /// start, and the `crypto_tfm` sits `tfmsize` bytes past it,
+    /// so the alloc chase reads the frontend's `tfmsize` at this
+    /// offset before the tfm→alg step).
+    pub type_tfmsize_off: u32,
 }
 
 impl KConfig {
@@ -324,12 +332,13 @@ impl KConfig {
         "_pad4",
         "alg_name_len",
         "alg_drv_len",
+        "type_tfmsize_off",
     ];
 
     /// Little-endian wire bytes for the `KCFG` map update (x86-64 target).
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 100] {
-        let mut out = [0u8; 100];
+    pub fn to_bytes(&self) -> [u8; 104] {
+        let mut out = [0u8; 104];
         out[0..4].copy_from_slice(&self.sk_req_base.to_le_bytes());
         out[4..8].copy_from_slice(&self.async_tfm.to_le_bytes());
         out[8..12].copy_from_slice(&self.tfm_alg.to_le_bytes());
@@ -359,6 +368,7 @@ impl KConfig {
         out[89..92].copy_from_slice(&self._pad4);
         out[92..96].copy_from_slice(&self.alg_name_len.to_le_bytes());
         out[96..100].copy_from_slice(&self.alg_drv_len.to_le_bytes());
+        out[100..104].copy_from_slice(&self.type_tfmsize_off.to_le_bytes());
         out
     }
 }
@@ -1445,12 +1455,13 @@ mod tests {
     }
 
     #[test]
-    fn kconfig_wire_is_100_with_scan_bounds_tail() {
+    fn kconfig_wire_is_104_with_scan_bounds_tail() {
         // K1 head bytes unchanged (append-only extension); the K5 tail
         // carries the new offsets + flags, the ctx-v1 tail carries
         // the start-time offset + flag (ADR-0008 wire §wire), the F5
-        // tail carries the group-leader offset + flag, and the R4-M1
-        // tail carries the name-scan bounds.
+        // tail carries the group-leader offset + flag, the R4-M1
+        // tail carries the name-scan bounds, and the D3 tail word
+        // carries the `crypto_type.tfmsize` member offset.
         let cfg = KConfig {
             sk_req_base: 32,
             task_real_parent: 1232,
@@ -1468,10 +1479,11 @@ mod tests {
             gl_ok: 1,
             alg_name_len: 128,
             alg_drv_len: 64,
+            type_tfmsize_off: 68,
             ..KConfig::default()
         };
         let wire = cfg.to_bytes();
-        assert_eq!(wire.len(), 100);
+        assert_eq!(wire.len(), 104);
         assert_eq!(u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]), 32);
         assert_eq!(
             u32::from_le_bytes([wire[44], wire[45], wire[46], wire[47]]),
@@ -1503,6 +1515,10 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes([wire[96], wire[97], wire[98], wire[99]]),
             64
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[100], wire[101], wire[102], wire[103]]),
+            68
         );
     }
 

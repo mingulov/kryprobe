@@ -22,9 +22,10 @@ fn kconfig_size_align_and_offsets_pinned() {
     // brief C2 + the K4-fix3 shash resolution) + 7 x u32 K5 offsets + 2 flag
     // bytes + 2 pad bytes (76B) + ctx-v1 u32 start offset + flag byte +
     // 3 pad bytes (84B) + ctx-v1 u32 group-leader offset + flag byte +
-    // 3 pad bytes = 92B + 2 x u32 R4-M1 scan bounds = 100B.
+    // 3 pad bytes = 92B + 2 x u32 R4-M1 scan bounds + the D3
+    // `type_tfmsize_off` word (alloc-chase fix) = 104B.
     // Append-only: every K1/K5/ctx-v1 offset below is unchanged.
-    assert_eq!(std::mem::size_of::<KConfig>(), 100);
+    assert_eq!(std::mem::size_of::<KConfig>(), 104);
     assert_eq!(std::mem::align_of::<KConfig>(), 4);
     assert_eq!(std::mem::offset_of!(KConfig, sk_req_base), 0);
     assert_eq!(std::mem::offset_of!(KConfig, async_tfm), 4);
@@ -55,6 +56,7 @@ fn kconfig_size_align_and_offsets_pinned() {
     assert_eq!(std::mem::offset_of!(KConfig, _pad4), 89);
     assert_eq!(std::mem::offset_of!(KConfig, alg_name_len), 92);
     assert_eq!(std::mem::offset_of!(KConfig, alg_drv_len), 96);
+    assert_eq!(std::mem::offset_of!(KConfig, type_tfmsize_off), 100);
 }
 
 #[test]

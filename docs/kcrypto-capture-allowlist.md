@@ -68,6 +68,7 @@ the BPF cannot chase request→tfm→algorithm.
 | `_pad4` | 3B | zero | reserved, always 0 |
 | `alg_name_len` | u32 | BTF `crypto_alg.cra_name` array extent, clamped to 128 (R5-M1) | kernel layout metadata (read bound + scan backstop, not an observation) |
 | `alg_drv_len` | u32 | BTF `crypto_alg.cra_driver_name` array extent, clamped to 128 (R5-M1) | kernel layout metadata (read bound + scan backstop, not an observation) |
+| `type_tfmsize_off` | u32 | BTF `crypto_type.tfmsize` member offset | kernel layout metadata (alloc-chase fix: the alloc return is `tfmsize` bytes before the `crypto_tfm`) |
 
 ## `KAGG` key: attribution head + identity (260B `KAgg`)
 

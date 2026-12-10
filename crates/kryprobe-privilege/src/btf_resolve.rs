@@ -3,7 +3,7 @@
 //!
 //! [`resolve_btf_ids`] finds the 9 P0 kcrypto attach symbols
 //! (`evidence/k0/P0-btf-ids.txt`); [`resolve_aggregate_offsets`]
-//! returns the 10 explicit-offset reads the aggregate BPF needs (K0 P2
+//! returns the 11 explicit-offset reads the aggregate BPF needs (K0 P2
 //! chain + `task_struct.flags` for the kthread classifier + the C2
 //! AEAD/ahash length reads + the `crypto_shash.base` link (6.12 moved
 //! it to byte 8 — G6 option (a): loader-side resolution, no CO-RE
@@ -19,8 +19,8 @@
 //! (`Documentation/bpf/btf.rst`, UAPI `linux/btf.h`).
 //!
 //! K1 Task 3 adds the CONFIG injection: [`kconfig_from_offsets`] (pure
-//! 10-offsets + K5 attribution offsets + ctx-v1 pairs + R4-M1 scan
-//! bounds → 100B projection) and
+//! 11-offsets + K5 attribution offsets + ctx-v1 pairs + R4-M1 scan
+//! bounds → 104B projection) and
 //! [`load_kcrypto_configured`] (the single resolve → load → write-KCFG
 //! → attach entry; F03 splits it into [`load_kcrypto_staged`] +
 //! [`attach_kcrypto_staged`] so K2 reads the miss baseline between
@@ -401,6 +401,10 @@ pub struct AggregateOffsets {
     /// `crypto_akcipher.base` (akcipher tfm link; @8 on 7.3 —
     /// CONFIG-resolved like the shash link, never hardcoded).
     pub akcipher_base: u32,
+    /// `crypto_type.tfmsize` member offset (the alloc chase reads
+    /// the frontend's `tfmsize` at this offset: the returned
+    /// pointer is `tfmsize` bytes before the `crypto_tfm`).
+    pub type_tfmsize_off: u32,
 }
 
 /// Explicit-offset reads for the lifecycle BPF (all u32 byte
@@ -749,9 +753,8 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
 }
 
 /// Pure CONFIG projection (K1 Task 3 head, K5 Task 3 tail, ctx-v1
-/// lifetime pairs, R4-M1 name-scan bounds): the 10 resolved offsets
-/// (the former zero pad word is `akcipher_base` now) plus
-/// [`PF_KTHREAD`] project to the 100B [`KConfig`] in
+/// lifetime pairs, R4-M1 name-scan bounds): the 11 resolved offsets
+/// plus [`PF_KTHREAD`] project to the 104B [`KConfig`] in
 /// C2 word order, with the 7 K5 attribution offsets plus flags
 /// (`parent_ok`/`params_ok` nonzero iff the group resolved — a false
 /// flag pairs with group zeros by [`resolve_kcrypto_offsets`]), the
@@ -793,6 +796,7 @@ pub fn kconfig_from_offsets(off: AggregateOffsets, k5: KcryptoOffsets) -> KConfi
         _pad4: [0, 0, 0],
         alg_name_len: off.alg_name_len.min(128),
         alg_drv_len: off.alg_drv_len.min(128),
+        type_tfmsize_off: off.type_tfmsize_off,
     }
 }
 
@@ -1553,6 +1557,11 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
         akcipher_tfm_id,
         "crypto_akcipher.base",
     )?;
+    // Frontend tfm size (the alloc chase adds the VALUE read here
+    // to the returned pointer before the tfm→alg step — the
+    // member is an exact u32 scalar like the other length reads).
+    let ctype_entry = btf.find_struct("crypto_type")?;
+    let type_tfmsize_off = btf.member_counter_in(ctype_entry, "crypto_type", "tfmsize")?;
     let out = AggregateOffsets {
         sk_req_base,
         async_tfm,
@@ -1566,6 +1575,7 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
         ahash_nbytes_off,
         shash_base,
         akcipher_base,
+        type_tfmsize_off,
     };
     // C3 first-member links: literal offset 0 (the BPF hardcodes 0)
     // AND the member shape the BPF reads there (R3-M1: offset-only
@@ -2124,7 +2134,7 @@ mod tests {
         crypto_fixture_inner(moved.map(|(s, m)| (s, m, 8)), None, &[])
     }
 
-    /// Typed aggregate fixture (R3-M1): the ten aggregate structs
+    /// Typed aggregate fixture (R3-M1): the eleven aggregate structs
     /// with REAL member shapes (the resolver proves shapes now, so
     /// shared-INT typing no longer resolves). Ids in emission order:
     /// [1] INT u32, [2] INT char, [3] ARRAY char[64],
@@ -2141,7 +2151,8 @@ mod tests {
     /// [21] STRUCT `crypto_alg` rival (empty, size 512 — another
     /// layout under the same name), [22] PTR→[21] (rival-link spare),
     /// [23] STRUCT `crypto_akcipher` (`base`→[7] @ 8, mirroring the
-    /// live layout where `reqsize` + pad lead).
+    /// live layout where `reqsize` + pad lead), [24] STRUCT
+    /// `crypto_type` (`tfmsize` u32 @ 68, live offset).
     /// The 64/64 name arrays pin the minimum boundary exactly
     /// (`cra_name`@60 + 64 == `cra_driver_name`@124, combined 128).
     /// `moved` displaces one member to a given byte (C3 links + the
@@ -2287,6 +2298,16 @@ mod tests {
             "crypto_akcipher",
             &[("base", 7, 8)],
             128,
+        );
+        // [24] STRUCT crypto_type (80B: `tfmsize` u32 @ 68 — the
+        // live member offset).
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_type",
+            &[("tfmsize", 1, 68)],
+            80,
         );
         b.finish()
     }
@@ -2902,8 +2923,8 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_aggregate_offsets_resolve_nine_exact() {
-        // D3: aggregate bring-up resolves its OWN 10 members — the
+    fn synthetic_aggregate_offsets_resolve_eleven_exact() {
+        // D3: aggregate bring-up resolves its OWN 11 members — the
         // T07 `sk_base` prerequisite it never used is gone.
         // R3-M1: the fixture carries real member shapes now (the
         // resolver proves them), and the name arrays sit adjacent
@@ -2925,6 +2946,7 @@ mod tests {
                 ahash_nbytes_off: 48,
                 shash_base: 0,
                 akcipher_base: 8,
+                type_tfmsize_off: 68,
             }
         );
     }
@@ -3053,9 +3075,9 @@ mod tests {
     #[test]
     fn kconfig_from_offsets_lays_out_c2_words() {
         // Pure CONFIG projection (K1 Task 3 head + K5 Task 3 tail +
-        // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 10 resolved
-        // offsets (pad word claimed by `akcipher_base`) + PF_KTHREAD
-        // → the 100B KCFG wire layout in C2 word order, with the K5
+        // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 11 resolved
+        // offsets + PF_KTHREAD → the 104B KCFG wire layout in C2 word
+        // order, with the K5
         // attribution offsets + flags
         // verbatim in the tail (a false flag pairs with group zeros
         // — here the params group is off, so its words are 0; the
@@ -3075,6 +3097,7 @@ mod tests {
             ahash_nbytes_off: 48,
             shash_base: 8,
             akcipher_base: 8,
+            type_tfmsize_off: 68,
         };
         let k5 = KcryptoOffsets {
             task_real_parent: 1432,
@@ -3092,7 +3115,7 @@ mod tests {
             gl_ok: true,
         };
         let cfg = kconfig_from_offsets(off, k5);
-        let mut want = [0u8; 100];
+        let mut want = [0u8; 104];
         for (i, word) in [
             32u32, 32, 32, 60, 188, 44, PF_KTHREAD, 52, 48, 8, 8, 1432, 1424, 1648, 0, 0, 0, 0,
         ]
@@ -3109,6 +3132,7 @@ mod tests {
         want[88] = 1;
         want[92..96].copy_from_slice(&128u32.to_le_bytes());
         want[96..100].copy_from_slice(&64u32.to_le_bytes());
+        want[100..104].copy_from_slice(&68u32.to_le_bytes());
         assert_eq!(cfg.to_bytes(), want);
     }
 
@@ -3432,6 +3456,15 @@ mod tests {
             &[("base", 17, 8)],
             4096,
         );
+        // [29] crypto_type carrier (`tfmsize` u32 @ 68, live offset).
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_type",
+            &[("tfmsize", 1, 68)],
+            4096,
+        );
         b.finish()
     }
 
@@ -3480,6 +3513,7 @@ mod tests {
                 ahash_nbytes_off: 48,
                 shash_base: 0,
                 akcipher_base: 8,
+                type_tfmsize_off: 68,
             }
         );
         assert!(k5.parent_ok && k5.params_ok);

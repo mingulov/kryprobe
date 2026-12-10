@@ -44,6 +44,7 @@ const KCONFIG_WANT: &[&str] = &[
     "_pad4",
     "alg_name_len",
     "alg_drv_len",
+    "type_tfmsize_off",
 ];
 const KAGG_WANT: &[&str] = &["fam", "op", "res", "ctx", "alg", "drv"];
 const VAGG_WANT: &[&str] = &[
@@ -220,6 +221,7 @@ fn field_lists_match_declarations() {
         _pad4,
         alg_name_len,
         alg_drv_len,
+        type_tfmsize_off,
     } = KConfig::default();
     let _ = (
         sk_req_base,
@@ -251,6 +253,7 @@ fn field_lists_match_declarations() {
         _pad4,
         alg_name_len,
         alg_drv_len,
+        type_tfmsize_off,
     );
     let KAgg {
         fam,
