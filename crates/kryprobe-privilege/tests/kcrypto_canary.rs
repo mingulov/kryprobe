@@ -335,7 +335,7 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn kconfig_bytes_match_live_resolver() {
     // Unprivileged (BTF read only): the KCFG bytes the configured
-    // entry writes equal the 11 live-resolved aggregate offsets +
+    // entry writes equal the 9 live-resolved aggregate offsets +
     // the route-scoped akcipher link + `PF_KTHREAD`
     // in C2 word order (the former zero pad word is `akcipher_base`
     // now), plus the 8 K5 attribution offsets + flags verbatim in

@@ -202,7 +202,7 @@ const MAX_ERRNO: u64 = 4095;
 // ---------------------------------------------------------------------------
 
 /// `KCFG` value: the K1 offsets, kthread flag, and the
-/// akcipher base link (44B head, offsets unchanged), the 7 K5
+/// akcipher base link (44B head, offsets unchanged), the 8 K5
 /// attribution offsets with
 /// `parent_ok`/`params_ok` and pad (76B), the ctx-v1 lifetime offset
 /// with `start_ok` and pad (84B), the ctx-v1 group-leader offset
