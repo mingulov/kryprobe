@@ -75,8 +75,11 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
 
 /// The 5 route hash symbols: alternate hash entry points whose
 /// out-of-line presence varies by kernel (e.g. `crypto_ahash_final`
-/// exists on 5.14/6.12 but not 7.3; `crypto_ahash_init` exists on
-/// 6.12/7.3 but not 5.14). Resolved best-effort by
+/// exists on 5.14/6.12 but not 7.3/7.4; `crypto_ahash_init` exists
+/// on 6.12/7.3/7.4 but not 5.14; `crypto_shash_update`/
+/// `crypto_shash_final` exist on 5.14/6.12 but not 7.3/7.4 —
+/// D2 guest matrix: el9 4/5, el10 5/5, 7.4-rc6 2/5, all zero
+/// incompatible). Resolved best-effort by
 /// [`resolve_route_btf_ids`]: a missing one skips its program
 /// (`Missing`, never gating) and is named in coverage; a present
 /// one must also prove its prototype (M6) or it lands in
