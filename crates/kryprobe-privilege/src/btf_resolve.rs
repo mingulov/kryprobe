@@ -1497,7 +1497,6 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     let (shash_base, shash_tfm_id) =
         btf.member_embedded_target_in(shash_entry, "crypto_shash", "base", "crypto_tfm")?;
     require_proto_root("crypto_tfm", tfm_entry, shash_tfm_id, "crypto_shash.base")?;
-    let desc_entry = btf.find_struct("shash_desc")?;
     let out = AggregateOffsets {
         sk_req_base,
         async_tfm,
@@ -1543,6 +1542,11 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
                 require_proto_root("crypto_async_request", areq_entry, id, "ahash_request.base")?;
             }
             ("shash_desc", "tfm") => {
+                // Bound HERE (not hoisted): pre-shape code first
+                // touches `shash_desc` at C3 turn 3, so a hoisted
+                // bind would let desc-missing beat an aead/ahash
+                // defect that consultation order says wins.
+                let desc_entry = btf.find_struct("shash_desc")?;
                 let (_off, id) =
                     btf.member_ptr_target_in(desc_entry, "shash_desc", "tfm", "crypto_shash")?;
                 require_proto_root("crypto_shash", shash_entry, id, "shash_desc.tfm")?;

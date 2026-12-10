@@ -436,7 +436,10 @@ const PINNED_ROUTE_RELEASES: &[&str] = &["7.3."];
 /// runner sets it). Unprivileged (pure BTF read).
 #[test]
 fn route_hooks_validate_clean_on_pinned_kernels() {
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    // Fail-closed pin: an unreadable release or BTF on this host
+    // fails — only a NON-pinned release skips (nothing to prove).
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .expect("pinned route pin cannot read kernel release");
     if !PINNED_ROUTE_RELEASES
         .iter()
         .any(|prefix| release.starts_with(prefix))
@@ -447,10 +450,11 @@ fn route_hooks_validate_clean_on_pinned_kernels() {
         );
         return;
     }
-    if !btf_available() {
-        println!("SKIP: pinned route pin needs /sys/kernel/btf/vmlinux on this host");
-        return;
-    }
+    assert!(
+        btf_available(),
+        "pinned route pin on {}: /sys/kernel/btf/vmlinux unreadable — cannot prove clean",
+        release.trim()
+    );
     let route = resolve_route_btf_ids().expect("route resolve reads BTF");
     assert!(
         route.incompatible.is_empty(),
