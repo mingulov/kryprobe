@@ -2847,8 +2847,9 @@ def judge_m1_diag(diag_id: str, entry: dict, cell_verdict: dict) -> dict:
     6.12-floor subject shape never satisfy ``check_leg_agg``), so the
     frozen legs-valid gate cannot adjudicate it. The PASS bar is: one
     B-side aggregation leg, a clean boot-quiet, a clean driver run, a
-    clean capture (rc in {0, 3}), full attach (9/9 per the frozen
-    attach audit, overridable per leg via expected_hooks), POSITIVE
+    clean capture (rc in {0, 3}), full attach (attach pin per the
+    bound manifest entry's expected_hooks, 9 sealed/legacy default),
+    POSITIVE
     observation on the driver and both sensor
     ledgers with a bounded system/ops ratio, and the A2 ctx exactness
     rules. Driver/capture fields are re-derived from the judged leg —
@@ -2893,10 +2894,16 @@ def judge_m1_diag(diag_id: str, entry: dict, cell_verdict: dict) -> dict:
             reasons.append(f"diag {key}: {diag[key]}")
     attach = diag.get("attach") or {}
     out["attach"] = diag.get("attach")
-    # Sealed legs pin 9/9 (no expected_hooks key); new route-aware
-    # runs declare their own hook count per leg.
-    want_hooks = leg.get("expected_hooks", 9)
-    if attach.get("attached") != want_hooks or attach.get("expected") != want_hooks:
+    # R2-m2: sealed entries pin 9/9 (no expected_hooks key);
+    # route-aware diagnostics declare their hook count on the bound
+    # manifest entry (never on the leg — neither the TSV parser nor
+    # judge_leg populates it there, so a leg key would silently
+    # default back to 9 and reject a valid 13/13 or 14/14 run).
+    want_hooks = entry.get("expected_hooks", 9)
+    if type(want_hooks) is not int or want_hooks <= 0:
+        reasons.append(f"manifest entry expected_hooks={want_hooks!r} "
+                       f"(want a positive int)")
+    elif attach.get("attached") != want_hooks or attach.get("expected") != want_hooks:
         reasons.append(f"attach {attach.get('attached')}/"
                        f"{attach.get('expected')} (want {want_hooks}/{want_hooks})")
     out["ctx"] = diag.get("ctx")

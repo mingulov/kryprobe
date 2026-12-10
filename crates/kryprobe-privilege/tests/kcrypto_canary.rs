@@ -25,14 +25,15 @@
 use kryprobe_abi::kcrypto_agg::{
     KConfig, KFAM_SK, KOP_DEC, KOP_ENC, KRES_OK, VAgg, fold_vagg, kagg_from_bytes, vagg_from_bytes,
 };
-use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, pin_fd};
+use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, parse_kcrypto_object, pin_fd};
 use kryprobe_privilege::btf_resolve::{
-    AttachOutcome, ConfiguredKcrypto, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, kconfig_from_offsets,
-    load_kcrypto_configured, resolve_aggregate_offsets, resolve_kcrypto_offsets,
-    resolve_route_btf_ids, route_symbol_for_program,
+    AttachOutcome, ConfiguredKcrypto, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
+    KCRYPTO_SYMBOLS, kconfig_from_offsets, load_kcrypto_configured, resolve_aggregate_offsets,
+    resolve_kcrypto_offsets, resolve_route_btf_ids, route_symbol_for_program,
 };
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// Byte-scan needle: every canary fixture buffer starts with this.
@@ -438,7 +439,43 @@ fn configured_entry_writes_kcfg_from_resolver() {
         KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
         "the matrix is 9 core + 5 route points"
     );
+    // R2-m3: exact identity sets BEFORE outcome checks — duplicates
+    // rejected first (a duplicate must never substitute for an
+    // omitted point), the route set pinned to the program table, and
+    // the core set pinned to the real object's programs (an
+    // unrecognized program never counts as core).
+    let names: Vec<&str> = points.iter().map(|point| point.name.as_str()).collect();
+    let unique: HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        points.len(),
+        "no duplicate point may substitute for an omitted one"
+    );
+    let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
+    let object_programs: HashSet<&str> = parsed
+        .programs
+        .iter()
+        .map(|prog| prog.name.as_str())
+        .collect();
+    let route_names: HashSet<&str> = unique
+        .iter()
+        .copied()
+        .filter(|name| route_symbol_for_program(name).is_some())
+        .collect();
+    let want_route: HashSet<&str> = KCRYPTO_ROUTE_PROGRAMS.iter().copied().collect();
+    assert_eq!(route_names, want_route, "exact route identity set");
+    let core_names: HashSet<&str> = unique.difference(&route_names).copied().collect();
+    let want_core: HashSet<&str> = object_programs.difference(&want_route).copied().collect();
+    assert_eq!(core_names, want_core, "exact core identity set");
+    assert_eq!(core_names.len(), KCRYPTO_SYMBOLS.len(), "9 core points");
     let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    // R2-m4: the BPF lane runs on pinned kernels (CI plus the guest
+    // matrix) — a drifted hook on a lane kernel fails loud here.
+    assert!(
+        route.incompatible.is_empty(),
+        "lane kernels validate clean: {:?}",
+        route.incompatible
+    );
     let mut core = 0;
     for point in &points {
         match route_symbol_for_program(&point.name) {

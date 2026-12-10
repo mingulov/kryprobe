@@ -1870,7 +1870,10 @@ fn kcrypto_shash_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SHASH, KDROPS_FRET);
         return 0;
     };
-    let len: u64 = ctx.arg(2);
+    // Low 32 bits are the `unsigned int` len whatever the caller
+    // extension did (R2-M2: the full 64-bit slot would let upper
+    // register bits pollute byte totals).
+    let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let shash = read_u64(desc);
     if shash == 0 {
         drop_inc(KPROG_SHASH, KDROPS_CHASE);
@@ -1922,7 +1925,8 @@ fn kcrypto_finup_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_FINUP, KDROPS_FRET);
         return 0;
     };
-    let len: u64 = ctx.arg(2);
+    // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
+    let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let shash = read_u64(desc);
     if shash == 0 {
         drop_inc(KPROG_FINUP, KDROPS_CHASE);
@@ -2119,7 +2123,8 @@ fn kcrypto_shashupdate_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SHASHUPDATE, KDROPS_FRET);
         return 0;
     };
-    let len: u64 = ctx.arg(2);
+    // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
+    let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let shash = read_u64(desc);
     if shash == 0 {
         drop_inc(KPROG_SHASHUPDATE, KDROPS_CHASE);

@@ -164,8 +164,12 @@ pub(super) fn assert_report(doc: &Value) {
                         (Some("skcipher" | "aead"), Some("encrypt" | "decrypt"))
                             | (
                                 Some("ahash" | "shash"),
-                                Some("digest" | "finup" | "final" | "update")
+                                Some("digest" | "finup" | "final")
                             )
+                            // R2-m5: `update` exists only on shash —
+                            // D1 hooks no `ahash/update` (its leg is
+                            // unobservable until the D3 hook lands).
+                            | (Some("shash"), Some("update"))
                             | (Some("ahash"), Some("init"))
                     ),
                     "supported operation: {row}"
