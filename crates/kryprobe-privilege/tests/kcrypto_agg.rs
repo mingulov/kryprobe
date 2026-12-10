@@ -22,10 +22,10 @@
 
 use kryprobe_abi::kcrypto_agg::{
     KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT, KCTL_OVERFLOW, KCTX_PROC, KCTX_SOFTIRQ,
-    KConfig, KCtl, KFAM_AEAD, KFAM_AHASH, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KOP_ALLOC,
-    KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINUP, KRES_ERR, KRES_OK, KTOT_SLOTS, VAgg, fold_vagg,
-    kagg_from_bytes, kcrypto_ident_hash, kctl_from_bytes, kctl_pack_head, kctl_pack_lens,
-    vagg_from_bytes,
+    KConfig, KCtl, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
+    KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_UPDATE, KRES_ERR, KRES_OK, KRES_QUEUED,
+    KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash, kctl_from_bytes,
+    kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
 };
 use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
 use kryprobe_core::authority::AttachAuthority;
@@ -38,8 +38,8 @@ use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
-    resolve_aggregate_offsets, resolve_btf_ids, resolve_member_offset, resolve_route_btf_ids,
-    resolve_route_func_presence,
+    resolve_aggregate_offsets, resolve_akcipher_base, resolve_btf_ids, resolve_member_offset,
+    resolve_route_btf_ids, resolve_route_func_presence,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::mapops::{
@@ -151,7 +151,9 @@ impl Sensor {
             aead_cryptlen_off: off.aead_cryptlen_off,
             ahash_nbytes_off: off.ahash_nbytes_off,
             shash_base: off.shash_base,
-            akcipher_base: off.akcipher_base,
+            // Route-scoped link (tier-2 MAJOR#2): the aggregate no
+            // longer carries it — resolve separately.
+            akcipher_base: resolve_akcipher_base().expect("akcipher link must resolve"),
             type_tfmsize_off: off.type_tfmsize_off,
             // K5 attribution tail, zeroed (Task 3 wires resolution).
             task_real_parent: 0,
@@ -1337,7 +1339,9 @@ fn kcfg_roundtrip_matches_resolver() {
         aead_cryptlen_off: off.aead_cryptlen_off,
         ahash_nbytes_off: off.ahash_nbytes_off,
         shash_base: off.shash_base,
-        akcipher_base: off.akcipher_base,
+        // Route-scoped link (tier-2 MAJOR#2): the aggregate no
+        // longer carries it — resolve separately.
+        akcipher_base: resolve_akcipher_base().expect("akcipher link must resolve"),
         // K5 attribution tail, zeroed (Task 3 wires resolution).
         task_real_parent: 0,
         task_tgid: 0,
@@ -1412,4 +1416,309 @@ fn c3_first_member_links_reverified() {
             "C3 first-member link {type_name}.{member} moved to byte {offset} (BPF hardcodes 0)"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tier-2 oracles: sync-akcipher terminal errors (MAJOR#4) and queued
+// length honesty (MAJOR#3), live through real kernel traffic.
+// ---------------------------------------------------------------------------
+
+/// Fresh RSA key material for the akcipher oracle: a 2048-bit keypair
+/// + self-signed cert, generated per test (no committed secrets —
+/// the sensor keys on the kernel alg name, never the subject).
+struct RsaKeymat {
+    dir: PathBuf,
+    cert_der: PathBuf,
+    priv_der: PathBuf,
+    pdata: PathBuf,
+}
+
+/// 15B plaintext (odd size — the sensor must report `slen` exactly).
+const ORACLE_PDATA: &[u8] = b"0123456789abcde";
+
+fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
+    let dir = std::env::temp_dir().join(format!(
+        "kprobe-akcipher-oracle-{test}-{}",
+        std::process::id()
+    ));
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        println!("SKIP: cannot create {dir:?}: {err}");
+        return None;
+    }
+    let run = |prog: &str, args: &[&str]| -> Option<()> {
+        let out = std::process::Command::new(prog)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return Some(());
+        }
+        println!(
+            "SKIP: {prog} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        None
+    };
+    run(
+        "openssl",
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.der",
+            "-outform",
+            "DER",
+            "-days",
+            "2",
+            "-nodes",
+            "-subj",
+            "/CN=kryprobe-oracle",
+        ],
+    )?;
+    run(
+        "openssl",
+        &[
+            "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem", "-outform", "DER", "-out", "priv.der",
+        ],
+    )?;
+    let pdata = dir.join("pdata.bin");
+    if std::fs::write(&pdata, ORACLE_PDATA).is_err() {
+        println!("SKIP: cannot write pdata");
+        return None;
+    }
+    Some(RsaKeymat {
+        cert_der: dir.join("cert.der"),
+        priv_der: dir.join("priv.der"),
+        pdata,
+        dir,
+    })
+}
+
+/// keyctl pkey traffic in a FRESH session keyring (auto-cleaned on
+/// exit): padd the cert, query, encrypt the pdata; padd the private
+/// blob, encrypt again, attempt decrypt. Returns
+/// (encrypts_ok, decrypt_keyctl_rc). Honest SKIP (`None`) when
+/// keyctl is missing or a padd fails (restricted keyring / the
+/// `pkcs8_key_parser` module is absent — the decrypt leg needs a
+/// private key the kernel can parse).
+///
+/// The keyctl exit codes are DIAGNOSTIC ONLY (printed, never
+/// asserted — tool behavior is not the oracle): the sensor rows
+/// below are.
+fn keyctl_pkey_traffic(km: &RsaKeymat) -> Option<(u32, Option<i32>)> {
+    let ct = km.dir.join("ct.bin");
+    let script = format!(
+        "K=$(keyctl padd asymmetric kq @s < {}) || exit 11; \
+         keyctl pkey_query $K 0 >/dev/null || exit 12; \
+         keyctl pkey_encrypt $K 0 {} enc=pkcs1 > {} || exit 13; \
+         P=$(keyctl padd asymmetric kp @s < {}) || exit 14; \
+         keyctl pkey_encrypt $P 0 {} enc=pkcs1 > {}-priv || exit 15; \
+         keyctl pkey_decrypt $P 0 {}-priv enc=pkcs1 > {}/pt.bin; echo DEC_RC=$?",
+        km.cert_der.display(),
+        km.pdata.display(),
+        ct.display(),
+        km.priv_der.display(),
+        km.pdata.display(),
+        ct.display(),
+        ct.display(),
+        km.dir.display(),
+    );
+    let out = std::process::Command::new("keyctl")
+        .args(["session", "-", "sh", "-c", &script])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    println!(
+        "keyctl traffic rc={} stdout={stdout:?} stderr={stderr:?}",
+        out.status
+    );
+    match out.status.code() {
+        Some(11) => {
+            println!("SKIP: cert padd failed (restricted keyring?)");
+            None
+        }
+        Some(12) | Some(13) => {
+            panic!(
+                "keyctl cert-leg traffic failed unexpectedly: rc={}",
+                out.status
+            )
+        }
+        Some(14) => {
+            println!("SKIP: private padd failed (needs pkcs8_key_parser)");
+            None
+        }
+        Some(15) => {
+            panic!("keyctl priv-leg encrypt failed unexpectedly");
+        }
+        _ => {
+            let dec_rc = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("DEC_RC=").and_then(|rc| rc.parse().ok()));
+            Some((2, dec_rc))
+        }
+    }
+}
+
+/// Dump every `KERR` entry (kh → first error). `KERR` is a plain
+/// `HashMap<u64, i32>` (not percpu): 8B key, 4B value.
+fn dump_kerr(sensor: &Sensor) -> Vec<(u64, i32)> {
+    let mut out = Vec::new();
+    let mut key: Option<Vec<u8>> = None;
+    loop {
+        // SAFETY: KERR keys are 8 bytes (u64 kh).
+        let next = unsafe {
+            map_get_next_key(
+                &sensor.loaded.maps.err,
+                key.as_deref(),
+                8,
+                "akcipher/kerr-key",
+            )
+        }
+        .expect("kerr keys");
+        let Some(k) = next else { break };
+        let kh = u64::from_le_bytes(k[..8].try_into().expect("8B kh"));
+        // SAFETY: KERR values are 4 bytes (i32 errno).
+        let raw =
+            unsafe { map_lookup_bytes(&sensor.loaded.maps.err, &k, 4, "akcipher/kerr-value") }
+                .expect("kerr value");
+        out.push((
+            kh,
+            i32::from_le_bytes(raw[..4].try_into().expect("4B errno")),
+        ));
+        key = Some(k);
+    }
+    out
+}
+
+#[test]
+#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+fn akcipher_sync_terminal_error_is_err_with_first_errno() {
+    let _guard = suite_guard();
+    if !lane_ready("akcipher_sync_terminal_error_is_err_with_first_errno") {
+        return;
+    }
+    let Some(km) = rsa_keymat("terminal-error") else {
+        return;
+    };
+    let sensor = Sensor::attach();
+    let Some((enc_n, dec_rc)) = keyctl_pkey_traffic(&km) else {
+        return;
+    };
+    println!("decrypt keyctl rc={dec_rc:?} (diagnostic only)");
+    let rows = dump_kagg(&sensor);
+    let ring = drain_ring(&sensor);
+    assert_no_overflow(&sensor, &ring, "akcipher-terminal-error");
+    // Both encrypts ok (cert + private keys), slen-exact bytes: the
+    // by-sign classifier keeps 0 → OK.
+    assert_eq!(enc_n, 2, "two pkey_encrypt ran");
+    let enc = sum_rows(&rows, KFAM_AKCIPHER, KOP_ENC, KRES_OK, "pkcs1pad(rsa)");
+    assert_eq!(enc.calls, 2, "two encrypts observed");
+    assert_eq!(
+        enc.bytes,
+        2 * ORACLE_PDATA.len() as u64,
+        "encrypt slen-exact bytes"
+    );
+    assert_eq!(enc.ok, 2, "encrypts ok");
+    assert_eq!((enc.errors, enc.queued), (0, 0));
+    // The decrypt leg: reached the kernel (ENOSYS from the default
+    // op on hosts without the decrypt wiring — a terminal negative
+    // either way) and classified ERRORS, never queued: the sync
+    // wrappers wait away `-EINPROGRESS`/`-EBUSY` via
+    // `crypto_wait_req`, so no sync return is "still queued".
+    let dec_err = sum_rows(&rows, KFAM_AKCIPHER, KOP_DEC, KRES_ERR, "pkcs1pad(rsa)");
+    assert!(dec_err.calls >= 1, "decrypt reached the kernel");
+    assert_eq!(dec_err.errors, dec_err.calls, "every decrypt errors");
+    assert_eq!(dec_err.ok, 0, "no decrypt ok");
+    assert_eq!(dec_err.queued, 0, "no decrypt queued on the ERR row");
+    assert_eq!(
+        dec_err.bytes,
+        dec_err.calls * 256,
+        "decrypt slen-exact bytes (256B RSA ct)"
+    );
+    let dec_queued = sum_rows(&rows, KFAM_AKCIPHER, KOP_DEC, KRES_QUEUED, "pkcs1pad(rsa)");
+    assert_eq!(dec_queued.calls, 0, "no QUEUED decrypt row exists at all");
+    // First-error retention: the ERR row's kh carries the terminal
+    // negative errno in KERR (the `observe` gate records ERR
+    // verdicts only), which the render rule surfaces (pinned by
+    // `k5_who_row_first_errno_rule`).
+    let kerr = dump_kerr(&sensor);
+    let mut joined = 0u32;
+    for row in rows.iter().filter(|r| {
+        r.fam == KFAM_AKCIPHER && r.op == KOP_DEC && r.res == KRES_ERR && r.alg == "pkcs1pad(rsa)"
+    }) {
+        let kh = kh_of(
+            row.fam,
+            row.op,
+            row.res,
+            row.ctx,
+            &row.alg_words,
+            &row.drv_words,
+        );
+        let errno = kerr
+            .iter()
+            .find_map(|(k, e)| (*k == kh).then_some(*e))
+            .unwrap_or_else(|| panic!("KERR holds the decrypt ERR kh {kh}"));
+        assert!(
+            errno < 0,
+            "KERR holds the terminal negative errno, got {errno}"
+        );
+        joined += 1;
+    }
+    assert!(joined >= 1, "at least one decrypt ERR row joined KERR");
+    assert_conservation(&rows, "akcipher-terminal-error");
+    assert_totals_conservation(&rows, &dump_ktot(&sensor), "akcipher-terminal-error");
+    assert_honest_zeros(&rows, &ring, "akcipher-terminal-error");
+    assert_ident_join(&rows, &ring, "akcipher-terminal-error");
+}
+
+#[test]
+#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+fn queued_lengths_and_kerr_stay_honest() {
+    let _guard = suite_guard();
+    if !lane_ready("queued_lengths_and_kerr_stay_honest") {
+        return;
+    }
+    let sensor = Sensor::attach();
+    // Broad sync traffic (no queued rows expected on sync-driver
+    // hosts — the invariant binds whenever any appear, e.g. on
+    // async-driver hosts, where a direct trigger is infeasible:
+    // AF_ALG confines hash names to its allowlist
+    // (`crypto.af_alg_restrict=1`), so no async `cryptd(...)`
+    // instance is reachable, and lowering that sysctl is a global
+    // security-policy change the suite must not make).
+    let dig = alg_fixture::hash_digest("sha256", 5).expect("hash traffic");
+    assert_eq!(dig.digests, 5);
+    let rows = dump_kagg(&sensor);
+    assert!(!rows.is_empty(), "traffic produced rows to scan");
+    // MAJOR#3: a QUEUED update/finup row charges 0 bytes — on the
+    // queued path the kernel returns WITHOUT the `*_finish` nbytes
+    // restore, so the field holds the buffered-adjusted value, not
+    // the caller's input length (`crypto/ahash.c`).
+    let mut queued_scanned = 0u32;
+    for row in rows.iter().filter(|r| {
+        r.fam == KFAM_AHASH && (r.op == KOP_UPDATE || r.op == KOP_FINUP) && r.res == KRES_QUEUED
+    }) {
+        assert_eq!(
+            row.val.bytes, 0,
+            "queued ahash update/finup charges no bytes (length unavailable)"
+        );
+        assert!(row.val.calls >= 1, "the queued call still counts");
+        queued_scanned += 1;
+    }
+    println!("queued update/finup rows scanned: {queued_scanned} (0 on sync-driver hosts)");
+    // MAJOR#4 KERR gate: every retained first-error is negative — a
+    // positive return (decrypt's output length) or a queued return
+    // is not an errno and never consumes a KERR entry.
+    let kerr = dump_kerr(&sensor);
+    for (kh, errno) in &kerr {
+        assert!(*errno < 0, "KERR[{kh}] holds non-error {errno}");
+    }
+    println!("KERR entries scanned: {} (all negative)", kerr.len());
 }

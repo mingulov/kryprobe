@@ -29,7 +29,8 @@ use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, parse_kcrypto_obj
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredKcrypto, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
     KCRYPTO_SYMBOLS, kconfig_from_offsets, load_kcrypto_configured, resolve_aggregate_offsets,
-    resolve_kcrypto_offsets, resolve_route_btf_ids, route_symbol_for_program,
+    resolve_akcipher_base, resolve_kcrypto_offsets, resolve_route_btf_ids,
+    route_symbol_for_program,
 };
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
@@ -312,7 +313,8 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn kconfig_bytes_match_live_resolver() {
     // Unprivileged (BTF read only): the KCFG bytes the configured
-    // entry writes equal the 10 live-resolved offsets + `PF_KTHREAD`
+    // entry writes equal the 10 live-resolved aggregate offsets +
+    // the route-scoped akcipher link + `PF_KTHREAD`
     // in C2 word order (the former zero pad word is `akcipher_base`
     // now), plus the 7 K5 attribution offsets + flags verbatim in
     // the tail, plus the ctx-v1 start-time offset + flag (ADR-0008).
@@ -322,7 +324,8 @@ fn kconfig_bytes_match_live_resolver() {
     }
     let off = resolve_aggregate_offsets().expect("offsets must resolve");
     let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
-    let bytes = kconfig_from_offsets(off, k5).to_bytes();
+    let akcipher_base = resolve_akcipher_base().expect("akcipher link must resolve");
+    let bytes = kconfig_from_offsets(off, k5, akcipher_base).to_bytes();
     assert_eq!(
         bytes.len(),
         104,
@@ -344,7 +347,7 @@ fn kconfig_bytes_match_live_resolver() {
     assert_eq!(word(28), off.aead_cryptlen_off, "word 7: aead_cryptlen_off");
     assert_eq!(word(32), off.ahash_nbytes_off, "word 8: ahash_nbytes_off");
     assert_eq!(word(36), off.shash_base, "word 9: shash_base");
-    assert_eq!(word(40), off.akcipher_base, "word 10: akcipher_base");
+    assert_eq!(word(40), akcipher_base, "word 10: akcipher_base");
     // K5 tail (K5 Task 3): offsets verbatim + flags as 0/1 + zero pad.
     assert_eq!(word(44), k5.task_real_parent, "word 11: task_real_parent");
     assert_eq!(word(48), k5.task_tgid, "word 12: task_tgid");
@@ -718,6 +721,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
     let want = kconfig_from_offsets(
         resolve_aggregate_offsets().expect("offsets must resolve"),
         resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft"),
+        resolve_akcipher_base().expect("akcipher link must resolve"),
     )
     .to_bytes();
     // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (104B:

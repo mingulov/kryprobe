@@ -26,7 +26,9 @@ api-returns (fexit, `KCRYPTO_SYMBOLS` in
 api-returns route hooks (fexit, attach-if-present,
 `KCRYPTO_ROUTE_SYMBOLS` in the same file — a symbol absent from the
 running kernel's BTF skips its program as `Missing`, never gating,
-and coverage names it):
+and coverage names it; a present-but-drifted symbol lands
+`incompatible` instead — loud, never attached — while the shared
+low-level loader status for both is program-`Missing`):
 
 - `crypto_ahash_final`, `crypto_ahash_finup`, `crypto_ahash_init`,
   `crypto_ahash_update`
@@ -43,9 +45,14 @@ eighth route hooks (D3 M4): out-of-line on 6.12+ (BTF FUNC —
 driven live by `keyctl pkey_encrypt`/`pkey_decrypt` via
 `software_key_eds_op`), absent on 5.14 where they stay
 `Missing`. Their fexit programs read `nbytes` from the `slen`
-input word and chase the alg through the loader-resolved
-`crypto_akcipher.base` link (`akcipher_base`: @8 on 7.3 —
-NOT a first member, resolved like `shash_base`).
+input word and chase the alg through the `crypto_akcipher.base`
+link (`akcipher_base`: @8 on 7.3 — NOT a first member), which
+the loader proves per hook as a route prerequisite (an unproven
+link darkens exactly these two hooks as `incompatible`, never
+the session). Sync returns classify by sign: any negative is a
+terminal error (the wrappers wait away `-EINPROGRESS`/`-EBUSY`
+via `crypto_wait_req`), zero/positive (decrypt's output length)
+is ok.
 
 request-lifecycle (fsession required + fentry callbacks,
 `LIFECYCLE_REQUIRED`/`LIFECYCLE_CALLBACKS` in
@@ -73,9 +80,9 @@ a static inline).
 |---|---|---|---|---|---|---|
 | skcipher | API returns per (op, result, context); caller contexts (who rows); params + first failure | Selected driver observed per row; provider-body entry unproven (F03); `-EINPROGRESS`/`-EBUSY` read `queued`, never completion | supported | supported | supported | `kcrypto_agg` (`skcipher_exactness`), `kcrypto_canary`, `kcrypto_who` |
 | AEAD | Same return/context boundary as skcipher | Same provider limits as skcipher; bad-tag decrypt proven live as `errors` | supported | supported | supported | `kcrypto_agg` (`aead_exactness_and_bad_tag_errors`), `kcrypto_canary` |
-| akcipher | `sync_encrypt`/`sync_decrypt` returns (D3 M4 route hooks: optional after BTF validation; absent on 5.14 where they skip as `Missing`) | Same provider limits as skcipher; bytes sum the `slen` input word; live-verify via `keyctl pkey_encrypt`/`pkey_decrypt` (AF_ALG carries no akcipher type, so no fixture traffic exists) | route (attach-if-present) | route (attach-if-present) | route (attach-if-present) | `kcrypto_agg` (partition), `kcrypto_attach`, `kcrypto_canary` |
-| ahash | `digest` (core: BTF-missing refuses startup via the resolve gate; loaded-but-unattachable runs the session with partial coverage when another point attaches — only zero-attached refuses) + `finup` + `final` + `init` + `update` returns (route hooks: optional after BTF validation; absent/drifted symbols skip as `Missing`) | Same provider limits; `finup`/`update` bytes sum observed `req->nbytes`; `final`/`init` bytes 0 (no length exists — never guessed) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
-| shash | `digest` + `finup` (core: same gate as ahash — BTF-missing refuses startup, attach-failed runs partial when another point attaches) + `update` + `final` returns (route hooks: optional after BTF validation; absent/drifted symbols skip as `Missing`) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
+| akcipher | `sync_encrypt`/`sync_decrypt` returns (D3 M4 route hooks: optional after BTF validation + the `crypto_akcipher.base` link proof; absent on 5.14 where they skip as `Missing`, unproven-link drift lands `incompatible`) | Same provider limits as skcipher; bytes sum the `slen` input word; sync returns classify by sign (any negative terminal-error incl. `-EBUSY`, positive decrypt length ok); live-verify via `keyctl pkey_encrypt`/`pkey_decrypt` (AF_ALG carries no akcipher type, so no fixture traffic exists) | route (attach-if-present) | route (attach-if-present) | route (attach-if-present) | `kcrypto_agg` (partition), `kcrypto_attach`, `kcrypto_canary` |
+| ahash | `digest` (core: BTF-missing refuses startup via the resolve gate; loaded-but-unattachable runs the session with partial coverage when another point attaches — only zero-attached refuses) + `finup` + `final` + `init` + `update` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `finup`/`update` bytes sum observed `req->nbytes`, except queued returns charge 0 (input length unavailable — the kernel skips the `*_finish` restore on the queued path); `final`/`init` bytes 0 (no length exists — never guessed) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
+| shash | `digest` + `finup` (core: same gate as ahash — BTF-missing refuses startup, attach-failed runs partial when another point attaches) + `update` + `final` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
 | alloc | Transform selection + requested names; destroy counted as skip only (no exit-edge read — C7) | Failed setup (incl. early ENOKEY) claims no provider entry, no work | supported | supported | supported | `kcrypto_agg`, `kcrypto_canary` |
 
 Route note 1 (6.12.111, SUPERSEDED by the route hooks —
@@ -373,9 +380,12 @@ profiles above.
     the guest akcipher observation proof runs on non-FIPS
     7.4-rc6 instead: `pkey_encrypt` → 256B ct + 1 ok row
     `pkcs1pad(rsa)`/`pkcs1pad(rsa-generic)`.)
-  - RNG `generate`/`seed`: static inline on all four kernels
-    (only `crypto_rng_reset` is out-of-line, and it carries no
-    data). Not hooked.
+  - RNG `generate`/`seed`: static inline on all four kernels.
+    `crypto_rng_reset(tfm, seed, slen)` is the out-of-line setup
+    boundary (seed pointer + unsigned seed length, both passed to
+    the `seed` callback — length metadata exists, but seed bytes
+    stay in the never-capture list above). Kept outside D3 (no RNG
+    verdict this release). Not hooked.
   - `givencrypt`: no such symbols on any surveyed kernel (dead
     API). Not hooked.
   - `setkey` (`crypto_skcipher_setkey`, `crypto_aead_setkey`,

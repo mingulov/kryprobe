@@ -307,13 +307,16 @@ fn k5_who_row_omit_key_set_when_unresolved() {
 
 #[test]
 fn k5_who_row_first_errno_rule() {
-    // Task 2 review M-1: render ONLY when < 0 and not -EINPROGRESS/-EBUSY.
+    // Tier-2 MAJOR#4 (retires Task 2 review M-1): the BPF gates KERR
+    // on ERR verdicts, so EVERY negative renders — including
+    // -EINPROGRESS (-115) and -EBUSY (-16), which now reach KERR
+    // only as terminal sync-leg errors, never as queued returns.
     for (input, expected) in [
         (None, None),
         (Some(0), None),
         (Some(5), None),
-        (Some(-115), None),
-        (Some(-16), None),
+        (Some(-115), Some(-115)),
+        (Some(-16), Some(-16)),
         (Some(-5), Some(-5)),
         (Some(-22), Some(-22)),
     ] {

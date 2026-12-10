@@ -560,6 +560,22 @@ fn classify_ret(ret: i32) -> u8 {
     }
 }
 
+/// Classify a SYNC akcipher wrapper return by sign (tier-2
+/// MAJOR#4): `crypto_akcipher_sync_encrypt/decrypt` run the op
+/// through `crypto_wait_req` — which waits away BOTH
+/// `-EINPROGRESS` and `-EBUSY` (`include/linux/crypto.h`) — and
+/// free the request before returning, so NO return is "still
+/// queued": any negative (including a terminal `-EBUSY` from the
+/// completion callback) is a terminal error, while zero (encrypt
+/// ok) and positive (decrypt's output length, `?: data.dlen` in
+/// `crypto/akcipher.c`) are ok. The shared `classify_ret` MUST
+/// NOT serve these two legs: it would count terminal `-EBUSY` as
+/// queued and hide it from `first_errno`.
+#[inline(always)]
+fn classify_sync_ret(ret: i32) -> u8 {
+    if ret < 0 { KRES_ERR } else { KRES_OK }
+}
+
 /// Classify the alloc path: `ERR_PTR` (`IS_ERR_VALUE`, `linux/err.h`) →
 /// errors, else ok.
 #[inline(always)]
@@ -1326,7 +1342,10 @@ unsafe fn record_params(prog: u32, scratch: *mut u8, kh: u64, alg: u64) {
     }
 }
 
-/// First nonzero return per kh, insert-if-absent only (1A-M8).
+/// First error per kh, insert-if-absent only (1A-M8): callers pass
+/// the raw return only on ERR verdicts (the `observe` gate — a
+/// positive or queued return is not an errno), so every retained
+/// value is a terminal negative errno; the `!= 0` check backstops it.
 #[inline(always)]
 fn record_kerr(prog: u32, kh: u64, kerr: i32) {
     if kerr != 0 && KERR.get_ptr(kh).is_none() {
@@ -1576,6 +1595,14 @@ fn observe(
     }
     // Caller attribution, after the agg update + first-seen gate (never
     // disturbs them: who-path loss counts `who_drops` only).
+    // KERR holds first ERRORS only (tier-2 MAJOR#4 — the same gate
+    // the alloc leg already applies at its call site): a positive
+    // return (decrypt's output length) or a queued return is not an
+    // errno, so recording it would both waste the insert-if-absent
+    // slot and disagree with the verdict (which counts it ok or
+    // queued, never errors). Only ERR returns reach `record_kerr`,
+    // on every leg.
+    let kerr = if res == KRES_ERR { kerr } else { 0 };
     // SAFETY: `aux` spans 120 exclusive stack bytes, 8-aligned; the
     // `VAgg` zero above is dead (copied into the map by the insert, or
     // never built on the hit path).
@@ -1688,14 +1715,16 @@ fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
     // `chase_tfm(ret)` read 0x0 there). A null/unreadable frontend
     // reads `tfmsize` 0 and degrades to the old chase (fail-soft,
     // never a fault: probe reads).
-    // Trust basis (accepted core-hook pattern): core symbols
-    // resolve by plain FUNC id with no M6 prototype proof, so
-    // `arg1`-as-`crypto_type.frontend` is assumed from the stable
-    // `crypto_alloc_tfm_node` API shape, not proven per-kernel.
-    // Drift fails soft (garbage `tfmsize` -> alg chase miss ->
-    // params zero, the alloc row still emitted), and the 4-kernel
-    // live sensor rows (5.14/6.12/7.3/7.4, exact alg attribution)
-    // are the standing proof.
+    // Trust basis: the row identity never depends on this chase
+    // (the alloc row keys on the requested arg0 name, `drv_src ==
+    // 0`); the chase feeds ONLY the miss-only params row, which
+    // `record_params` gates on `params_ok` — and `params_ok` now
+    // conjoins the proven `crypto_alloc_tfm_node` shape (arg1 at
+    // THE `crypto_type`, pointer mem-base return; tier-2 BLOCKER).
+    // Drift fails soft (unproven shape -> params omitted, the alloc
+    // row still emitted), and the 4-kernel live sensor rows
+    // (5.14/6.12/7.3/7.4, exact alg attribution) are the standing
+    // proof.
     let alg = if res == KRES_ERR {
         0
     } else {
@@ -2174,7 +2203,19 @@ fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHFINUP, KDROPS_FRET);
         return 0;
     };
-    let nbytes = read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64;
+    let res = classify_ret(ret as i32);
+    // Queued input length is unavailable (tier-2 MAJOR#3 — same rule
+    // as the update leg): on the `-EINPROGRESS`/`-EBUSY` path
+    // `crypto_ahash_finup` returns WITHOUT the `ahash_finup_finish`
+    // restore (`-= blen`), so `req->nbytes` holds the
+    // buffered-adjusted value, not the caller's input length
+    // (`crypto/ahash.c`, 7.4 tree). The call still counts (calls +
+    // queued via `res`), but charges 0 bytes — never a lie.
+    let nbytes = if res == KRES_QUEUED {
+        0
+    } else {
+        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
+    };
     let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
     if alg == 0 {
         drop_inc(KPROG_AHASHFINUP, KDROPS_CHASE);
@@ -2184,7 +2225,7 @@ fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
         KPROG_AHASHFINUP,
         KFAM_AHASH,
         KOP_FINUP,
-        classify_ret(ret as i32),
+        res,
         nbytes,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2375,7 +2416,21 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHUPDATE, KDROPS_FRET);
         return 0;
     };
-    let nbytes = read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64;
+    let res = classify_ret(ret as i32);
+    // Queued input length is unavailable (tier-2 MAJOR#3): on the
+    // `-EINPROGRESS`/`-EBUSY` path `crypto_ahash_update` returns
+    // WITHOUT the `ahash_update_finish` restore, so `req->nbytes`
+    // holds the buffered-adjusted value (`+= blen`, `-= nonzero`
+    // pre-dispatch), not the caller's input length
+    // (`crypto/ahash.c`, 7.4 tree). The call still counts (calls +
+    // queued via `res`), but charges 0 bytes — never a lie. (The
+    // digest leg needs no rule: its wrapper never adjusts
+    // `nbytes`; final/init charge 0 unconditionally.)
+    let nbytes = if res == KRES_QUEUED {
+        0
+    } else {
+        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
+    };
     let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
     if alg == 0 {
         drop_inc(KPROG_AHASHUPDATE, KDROPS_CHASE);
@@ -2385,7 +2440,7 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
         KPROG_AHASHUPDATE,
         KFAM_AHASH,
         KOP_UPDATE,
-        classify_ret(ret as i32),
+        res,
         nbytes,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2438,7 +2493,7 @@ fn kcrypto_akcipherenc_inner(ctx: FExitContext) -> i32 {
         KPROG_AKCIPHERENC,
         KFAM_AKCIPHER,
         KOP_ENC,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         slen,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2487,7 +2542,7 @@ fn kcrypto_akcipherdec_inner(ctx: FExitContext) -> i32 {
         KPROG_AKCIPHERDEC,
         KFAM_AKCIPHER,
         KOP_DEC,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         slen,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
