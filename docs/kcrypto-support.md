@@ -23,6 +23,19 @@ api-returns (fexit, `KCRYPTO_SYMBOLS` in
 - `crypto_aead_encrypt`, `crypto_aead_decrypt`
 - `crypto_ahash_digest`, `crypto_shash_digest`, `crypto_shash_finup`
 
+api-returns route hooks (fexit, attach-if-present,
+`KCRYPTO_ROUTE_SYMBOLS` in the same file — a symbol absent from the
+running kernel's BTF skips its program as `Missing`, never gating,
+and coverage names it):
+
+- `crypto_ahash_final`, `crypto_ahash_finup`, `crypto_ahash_init`
+- `crypto_shash_update`, `crypto_shash_final`
+
+`crypto_ahash_update` is deliberately not a hook: it is a static
+inline on every kernel checked, so no fexit can attach to it (its
+shash-backed leg lands on `crypto_shash_update`; a non-shash-backed
+update leg is unobservable and the report says so).
+
 request-lifecycle (fsession required + fentry callbacks,
 `LIFECYCLE_REQUIRED`/`LIFECYCLE_CALLBACKS` in
 `crates/kryprobe-privilege/src/kcrypto_lifecycle/profile.rs`):
@@ -37,8 +50,9 @@ request-lifecycle (fsession required + fentry callbacks,
   `cryptd_skcipher_complete` (module `cryptd`),
   `kxc_complete` (module `kcrypto_fixture`)
 
-No hash hooks exist under request-lifecycle. No update/final hash
-hooks exist under either profile.
+No hash hooks exist under request-lifecycle. Under api-returns,
+hash update/final/finup/init are covered by the route hooks above
+wherever the running kernel provides them out-of-line.
 
 ## api-returns
 
@@ -46,14 +60,17 @@ hooks exist under either profile.
 |---|---|---|---|---|---|---|
 | skcipher | API returns per (op, result, context); caller contexts (who rows); params + first failure | Selected driver observed per row; provider-body entry unproven (F03); `-EINPROGRESS`/`-EBUSY` read `queued`, never completion | supported | supported | supported | `kcrypto_agg` (`skcipher_exactness`), `kcrypto_canary`, `kcrypto_who` |
 | AEAD | Same return/context boundary as skcipher | Same provider limits as skcipher; bad-tag decrypt proven live as `errors` | supported | supported | supported | `kcrypto_agg` (`aead_exactness_and_bad_tag_errors`), `kcrypto_canary` |
-| ahash | `digest` returns only | Same provider limits; native ahash routes outside the shash finup expectation | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
-| shash | `digest` + `finup` returns only (no update/final) | Same provider limits; finup bytes sum observed `len` only | supported, route note 1 | supported | supported, route note 2 | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
+| ahash | `digest` + `finup` + `final` + `init` returns (route hooks; absent symbols skip as `Missing`) | Same provider limits; `final`/`finup` bytes sum observed `req->nbytes` only; `init` bytes 0 | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
+| shash | `digest` + `finup` + `update` + `final` returns (route hooks; absent symbols skip as `Missing`) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
 | alloc | Transform selection + requested names; destroy counted as skip only (no exit-edge read — C7) | Failed setup (incl. early ENOKEY) claims no provider entry, no work | supported | supported | supported | `kcrypto_agg`, `kcrypto_canary` |
 
-Route note 1 (6.12.111): multipart messages ending with an empty send
-use the unhooked update/final APIs — zero finup proves nothing there.
-Route note 2 (7.2.6): shash update/final wrappers route through finup
-instead. See `docs/kcrypto-evidence.md`.
+Route note 1 (6.12.111, SUPERSEDED by the route hooks —
+multipart update/final/finup now hook where the kernel provides
+them; retained for history): multipart messages ending with an
+empty send used the then-unhooked update/final APIs — zero finup
+proved nothing there. Route note 2 (7.2.6, SUPERSEDED likewise):
+shash update/final wrappers route through finup instead. See
+`docs/kcrypto-evidence.md`.
 
 ## request-lifecycle
 

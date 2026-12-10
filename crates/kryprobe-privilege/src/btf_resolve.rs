@@ -72,6 +72,47 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
     "crypto_shash_finup",
 ];
 
+/// The 5 route hash symbols: alternate hash entry points whose
+/// out-of-line presence varies by kernel (e.g. `crypto_ahash_final`
+/// exists on 5.14/6.12 but not 7.3; `crypto_ahash_init` exists on
+/// 6.12/7.3 but not 5.14). Resolved best-effort by
+/// [`resolve_route_btf_ids`]: a missing one skips its program
+/// (`Missing`, never gating) and is named in coverage.
+/// `crypto_ahash_update` is deliberately absent: it is a static
+/// inline on every kernel checked, so no fexit can ever attach to
+/// it (its shash-backed leg lands on `crypto_shash_update`).
+pub const KCRYPTO_ROUTE_SYMBOLS: &[&str] = &[
+    "crypto_ahash_final",
+    "crypto_ahash_finup",
+    "crypto_ahash_init",
+    "crypto_shash_update",
+    "crypto_shash_final",
+];
+
+/// Program-name side of the route mapping, index-parallel to
+/// [`KCRYPTO_ROUTE_SYMBOLS`]: [`ConfiguredPoint::name`] carries the
+/// BPF program name, never the kernel symbol, so point-side route
+/// classification keys off this table (comparing point names to the
+/// symbol table matches nothing). Pinned to the real object's
+/// `fexit/<route-symbol>` sections by `route_programs_pin_sections`.
+pub const KCRYPTO_ROUTE_PROGRAMS: &[&str] = &[
+    "kcrypto_ahashfinal",
+    "kcrypto_ahashfinup",
+    "kcrypto_ahashinit",
+    "kcrypto_shashupdate",
+    "kcrypto_shashfinal",
+];
+
+/// Route symbol for a route program name (`None` for core/other
+/// programs): index-parallel lookup over [`KCRYPTO_ROUTE_PROGRAMS`]
+/// into [`KCRYPTO_ROUTE_SYMBOLS`].
+pub fn route_symbol_for_program(program: &str) -> Option<&'static str> {
+    KCRYPTO_ROUTE_PROGRAMS
+        .iter()
+        .position(|name| *name == program)
+        .map(|index| KCRYPTO_ROUTE_SYMBOLS[index])
+}
+
 /// BTF resolution failure: I/O, malformed image, a missing record,
 /// or a moved first-member link (C3 — the BPF hardcodes 0).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,6 +436,32 @@ pub fn resolve_btf_ids() -> Result<HashMap<String, u32>, BtfError> {
     resolve_btf_ids_from(bytes)
 }
 
+/// Resolve the [`KCRYPTO_ROUTE_SYMBOLS`] best-effort: returns the ids
+/// that exist plus the names that do not, in list order. Unprivileged.
+/// Only BTF I/O/parse failures are `Err`; a missing symbol is data
+/// (its program loads as `Missing`, never gating the session).
+pub fn resolve_route_btf_ids() -> Result<(HashMap<String, u32>, Vec<String>), BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    Ok(btf_route_ids_from_btf(&btf))
+}
+
+/// Best-effort FUNC-id resolution over an already-parsed image for
+/// the route symbols: `(resolved ids, missing names)`.
+fn btf_route_ids_from_btf(btf: &Btf) -> (HashMap<String, u32>, Vec<String>) {
+    let mut ids = HashMap::with_capacity(KCRYPTO_ROUTE_SYMBOLS.len());
+    let mut missing = Vec::new();
+    for name in KCRYPTO_ROUTE_SYMBOLS {
+        match btf.func_id(name) {
+            Ok(Some(id)) => {
+                ids.insert((*name).to_owned(), id);
+            }
+            _ => missing.push((*name).to_owned()),
+        }
+    }
+    (ids, missing)
+}
+
 /// Session-kfunc FUNC names (T06 W8): the two kfuncs the fsession BPF
 /// calls through loader-rewritten stubs. Guest-proven present even
 /// on 6.12.111 — kfunc presence is NOT the floor discriminator (the
@@ -462,13 +529,21 @@ pub fn resolve_kcrypto_offsets() -> Result<KcryptoOffsets, ResolveError> {
     resolve_kcrypto_offsets_from(bytes)
 }
 
-/// All three bringup resolutions over one BTF image with ONE parse
-/// (H1(a)): func ids + crypto offsets (fail-closed) + K5 groups
-/// (fail-soft inside the struct, never `Err`). Only the parse and the
-/// two fail-closed resolutions can fail, as [`BtfError`].
-fn resolve_kcrypto_bringup_from(
-    bytes: &[u8],
-) -> Result<(HashMap<String, u32>, AggregateOffsets, KcryptoOffsets), BtfError> {
+/// Bring-up resolutions over one BTF image: core func ids
+/// (fail-closed), crypto offsets (fail-closed), K5 groups (fail-soft
+/// inside the struct), route func ids (fail-soft per symbol:
+/// `(resolved ids, missing names)`).
+struct KcryptoBringup {
+    ids: HashMap<String, u32>,
+    off: AggregateOffsets,
+    k5: KcryptoOffsets,
+    route: (HashMap<String, u32>, Vec<String>),
+}
+
+/// All bringup resolutions over one BTF image with ONE parse
+/// (H1(a)). Only the parse and the two fail-closed resolutions can
+/// fail, as [`BtfError`].
+fn resolve_kcrypto_bringup_from(bytes: &[u8]) -> Result<KcryptoBringup, BtfError> {
     let btf = Btf::parse(bytes)?;
     let ids = btf_ids_from_btf(&btf)?;
     let off = aggregate_offsets_from_btf(&btf)?;
@@ -476,7 +551,13 @@ fn resolve_kcrypto_bringup_from(
     // BTF image that vanished mid-bring-up fails here (fail-closed: the
     // two resolutions above already trusted that same image).
     let k5 = kcrypto_offsets_from_btf(&btf);
-    Ok((ids, off, k5))
+    let route = btf_route_ids_from_btf(&btf);
+    Ok(KcryptoBringup {
+        ids,
+        off,
+        k5,
+        route,
+    })
 }
 
 /// [`resolve_kcrypto_offsets`] over an injected BTF image (test seam).
@@ -758,11 +839,25 @@ pub fn load_kcrypto_staged(
     // session with detect).
     let bytes =
         vmlinux_btf_bytes().map_err(|detail| ConfiguredError::Resolve(BtfError::Io { detail }))?;
-    let (ids, off, k5) = resolve_kcrypto_bringup_from(bytes).map_err(ConfiguredError::Resolve)?;
-    let entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
+    let bringup = resolve_kcrypto_bringup_from(bytes).map_err(ConfiguredError::Resolve)?;
+    let KcryptoBringup {
+        ids,
+        off,
+        k5,
+        route: (route_ids, _route_missing),
+    } = bringup;
+    let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
         .iter()
         .map(|name| ((*name).to_owned(), ids[*name]))
         .collect();
+    // Route hooks ride the same entries table; a symbol absent from
+    // this kernel simply supplies no entry, so its program loads as
+    // `Missing` (never gating) and coverage names it.
+    for name in KCRYPTO_ROUTE_SYMBOLS {
+        if let Some(id) = route_ids.get(*name) {
+            entries.push(((*name).to_owned(), *id));
+        }
+    }
     let (loaded, statuses) =
         load_kcrypto(object_bytes, &entries, token_fd).map_err(ConfiguredError::Load)?;
     let cfg = kconfig_from_offsets(off, k5);
@@ -2674,8 +2769,18 @@ mod tests {
         // H1(a): one parse serves all three bringup resolutions —
         // identical results to the three separate resolvers.
         let bytes = bringup_fixture();
-        let (ids, off, k5) = resolve_kcrypto_bringup_from(&bytes).expect("combo resolves");
+        let bringup = resolve_kcrypto_bringup_from(&bytes).expect("combo resolves");
+        let KcryptoBringup {
+            ids,
+            off,
+            k5,
+            route: (route_ids, route_missing),
+        } = bringup;
         assert_eq!(ids, resolve_btf_ids_from(&bytes).expect("ids resolve"));
+        // The combo fixture carries no route FUNCs: all five resolve
+        // soft-missing without failing the bringup.
+        assert!(route_ids.is_empty());
+        assert_eq!(route_missing.len(), KCRYPTO_ROUTE_SYMBOLS.len());
         assert_eq!(
             off,
             resolve_aggregate_offsets_from(&bytes).expect("offsets resolve")

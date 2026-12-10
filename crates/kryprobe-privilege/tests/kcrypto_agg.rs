@@ -37,8 +37,8 @@ use kryprobe_privilege::LocalPrivilegedAuthority;
 use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
-    FIRST_MEMBER_LINKS, KCRYPTO_SYMBOLS, PF_KTHREAD, resolve_aggregate_offsets, resolve_btf_ids,
-    resolve_member_offset,
+    FIRST_MEMBER_LINKS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
+    resolve_aggregate_offsets, resolve_btf_ids, resolve_member_offset, resolve_route_btf_ids,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::mapops::{
@@ -109,24 +109,34 @@ struct Sensor {
 }
 
 impl Sensor {
-    /// Load once with all 9 ids, init `KCFG` from the live resolver,
-    /// attach all 9. Panics (with stage context) on any failure.
+    /// Load once with the core ids plus the route ids that resolve
+    /// here, init `KCFG` from the live resolver, attach everything
+    /// loaded. Panics (with stage context) on any failure.
     fn attach() -> Self {
         let bytes = kcrypto_bytes();
         let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-        let entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
+        let (route_ids, _) = resolve_route_btf_ids().expect("route resolve reads BTF");
+        let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
             .iter()
             .map(|name| ((*name).to_owned(), ids[*name]))
             .collect();
-        let (loaded, statuses) = load_kcrypto(&bytes, &entries, None).expect("9-prog load");
-        assert_eq!(statuses.len(), 9);
+        for name in KCRYPTO_ROUTE_SYMBOLS {
+            if let Some(id) = route_ids.get(*name) {
+                entries.push(((*name).to_owned(), *id));
+            }
+        }
+        let want = entries.len();
+        let (loaded, statuses) = load_kcrypto(&bytes, &entries, None).expect("sensor load");
+        assert_eq!(statuses.len(), 14);
         assert!(
-            statuses
-                .iter()
-                .all(|s| matches!(s, kryprobe_privilege::bpfloader::PointStatus::Loaded { .. })),
-            "all 9 must load: {statuses:?}"
+            statuses.iter().all(|s| matches!(
+                s,
+                kryprobe_privilege::bpfloader::PointStatus::Loaded { .. }
+                    | kryprobe_privilege::bpfloader::PointStatus::Missing { .. }
+            )),
+            "every section loads or skips missing, never unsupported: {statuses:?}"
         );
-        assert_eq!(loaded.progs.len(), 9);
+        assert_eq!(loaded.progs.len(), want);
         let off = resolve_aggregate_offsets().expect("offsets must resolve");
         let cfg = KConfig {
             sk_req_base: off.sk_req_base,
@@ -168,7 +178,7 @@ impl Sensor {
         )
         .expect("KCFG init");
         let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
-        let mut links = Vec::with_capacity(9);
+        let mut links = Vec::with_capacity(want);
         for (name, prog) in &loaded.progs {
             let range = alloc.allocate(1).expect("group range fits");
             let group = LinkGroup::from_range(
@@ -186,7 +196,7 @@ impl Sensor {
                 .unwrap_or_else(|err| panic!("attach {name}: {err}"));
             links.push(link);
         }
-        assert_eq!(links.len(), 9);
+        assert_eq!(links.len(), want);
         Self { loaded, links }
     }
 }
@@ -292,7 +302,7 @@ fn dump_ktot(sensor: &Sensor) -> VAgg {
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 9,
+        KTOT_SLOTS, 14,
         "KTOT per-program slot count drifted; update dump_ktot"
     );
 }

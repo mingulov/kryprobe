@@ -39,8 +39,16 @@ pub const KOP_ENC: u8 = 3;
 pub const KOP_DEC: u8 = 4;
 /// Operation: ahash/shash digest.
 pub const KOP_DIGEST: u8 = 5;
-/// Operation: shash finup.
+/// Operation: ahash/shash finup.
 pub const KOP_FINUP: u8 = 6;
+/// Operation: shash update (`crypto_shash_update`; the ahash
+/// counterpart is a static inline and unhookable — its shash-backed
+/// leg lands here).
+pub const KOP_UPDATE: u8 = 7;
+/// Operation: ahash/shash final.
+pub const KOP_FINAL: u8 = 8;
+/// Operation: ahash init (`crypto_ahash_init`; per-request setup).
+pub const KOP_INIT: u8 = 9;
 
 /// Result `KAgg.res`: return 0 (or a valid pointer on the alloc path).
 pub const KRES_OK: u8 = 0;
@@ -96,8 +104,19 @@ pub const KPROG_AHASH: u32 = 6;
 pub const KPROG_SHASH: u32 = 7;
 /// `crypto_shash_finup` exit.
 pub const KPROG_FINUP: u32 = 8;
+/// `crypto_ahash_final` exit (route hook: attach-if-present, since
+/// the out-of-line function is absent on some kernels).
+pub const KPROG_AHASHFINAL: u32 = 9;
+/// `crypto_ahash_finup` exit (route hook).
+pub const KPROG_AHASHFINUP: u32 = 10;
+/// `crypto_ahash_init` exit (route hook).
+pub const KPROG_AHASHINIT: u32 = 11;
+/// `crypto_shash_update` exit (route hook).
+pub const KPROG_SHASHUPDATE: u32 = 12;
+/// `crypto_shash_final` exit (route hook).
+pub const KPROG_SHASHFINAL: u32 = 13;
 /// Program count: sizes every per-program lane map.
-pub const N_KPROGS: u32 = 9;
+pub const N_KPROGS: u32 = 14;
 
 /// `KTOT` slots: one [`VAgg`] lane per program (was 1 shared slot —
 /// cross-program interleavings on one CPU lost increments).

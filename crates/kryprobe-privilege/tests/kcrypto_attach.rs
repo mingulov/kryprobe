@@ -22,7 +22,8 @@ use kryprobe_privilege::bpfloader::{
     parse_spine_object, pin_fd,
 };
 use kryprobe_privilege::btf_resolve::{
-    KCRYPTO_SYMBOLS, resolve_aggregate_offsets, resolve_btf_ids, resolve_lifecycle_offsets,
+    KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, resolve_aggregate_offsets,
+    resolve_btf_ids, resolve_lifecycle_offsets, resolve_route_btf_ids, route_symbol_for_program,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -91,12 +92,14 @@ fn parse_reports_kcrypto_dims() {
 }
 
 #[test]
-fn parse_finds_nine_fexit_programs() {
+fn parse_finds_fourteen_fexit_programs() {
     let bytes = kcrypto_bytes();
     let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
-    // The Task-2 sensor: 9 fexit programs, one per P0 symbol.
-    assert_eq!(parsed.programs.len(), 9);
-    let mut suffixes: Vec<&str> = Vec::with_capacity(9);
+    // The sensor: 9 core fexit programs + 5 route hash programs, one
+    // per symbol (route programs load as Missing where the kernel
+    // lacks the out-of-line function).
+    assert_eq!(parsed.programs.len(), 14);
+    let mut suffixes: Vec<&str> = Vec::with_capacity(14);
     for prog in &parsed.programs {
         let suffix = prog.section.strip_prefix("fexit/").unwrap_or_else(|| {
             panic!("section must be fexit/*, got {}", prog.section);
@@ -107,8 +110,52 @@ fn parse_finds_nine_fexit_programs() {
     }
     suffixes.sort_unstable();
     let mut want: Vec<&str> = KCRYPTO_SYMBOLS.to_vec();
+    want.extend(KCRYPTO_ROUTE_SYMBOLS.iter());
     want.sort_unstable();
-    assert_eq!(suffixes, want, "fexit sections must cover the 9 P0 symbols");
+    assert_eq!(
+        suffixes, want,
+        "fexit sections must cover the 9 core + 5 route symbols"
+    );
+}
+
+#[test]
+fn route_programs_pin_sections() {
+    // The program-name side of the route mapping must match the real
+    // object: each route program carries its route symbol's fexit
+    // section, index-parallel with KCRYPTO_ROUTE_SYMBOLS (doctor
+    // classifies points by program name — the symbol table would match
+    // nothing there).
+    let parsed = parse_kcrypto_object(&kcrypto_bytes()).expect("real object must parse");
+    assert_eq!(
+        KCRYPTO_ROUTE_PROGRAMS.len(),
+        KCRYPTO_ROUTE_SYMBOLS.len(),
+        "program/symbol tables must stay index-parallel"
+    );
+    for (program, symbol) in KCRYPTO_ROUTE_PROGRAMS
+        .iter()
+        .zip(KCRYPTO_ROUTE_SYMBOLS.iter())
+    {
+        let found = parsed
+            .programs
+            .iter()
+            .find(|p| p.name == *program)
+            .unwrap_or_else(|| panic!("route program {program} missing from object"));
+        assert_eq!(
+            found.section,
+            format!("fexit/{symbol}"),
+            "route program {program} must carry its own symbol section"
+        );
+        assert_eq!(
+            route_symbol_for_program(program),
+            Some(*symbol),
+            "lookup must map {program} back to {symbol}"
+        );
+    }
+    assert_eq!(
+        route_symbol_for_program("kcrypto_skenc"),
+        None,
+        "core programs map to no route symbol"
+    );
 }
 
 #[test]
@@ -315,8 +362,11 @@ fn guard(generation: u32) -> GenerationGuard {
 
 /// All 9 attach ids, keyed by section suffix (the honest `load_kcrypto`
 /// shape: every program binds its own symbol's BTF id).
-fn all_attach_ids(ids: &std::collections::HashMap<String, u32>) -> Vec<(String, u32)> {
-    KCRYPTO_SYMBOLS
+fn all_attach_ids(
+    ids: &std::collections::HashMap<String, u32>,
+    route_ids: &std::collections::HashMap<String, u32>,
+) -> Vec<(String, u32)> {
+    let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
         .iter()
         .map(|name| {
             let id = ids
@@ -324,7 +374,13 @@ fn all_attach_ids(ids: &std::collections::HashMap<String, u32>) -> Vec<(String, 
                 .unwrap_or_else(|| panic!("{name} missing from resolver output"));
             ((*name).to_owned(), *id)
         })
-        .collect()
+        .collect();
+    for name in KCRYPTO_ROUTE_SYMBOLS {
+        if let Some(id) = route_ids.get(*name) {
+            entries.push(((*name).to_owned(), *id));
+        }
+    }
+    entries
 }
 
 /// Kernel-side fd liveness via fcntl (no bpftool oracle).
@@ -362,19 +418,26 @@ fn attach_all_points() {
     }
     let bytes = kcrypto_bytes();
     let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-    // ONE load of the true 9-prog object with all 9 attach ids; every
-    // program binds its own section suffix.
-    let (loaded, statuses) = load_kcrypto(&bytes, &all_attach_ids(&ids), None)
-        .unwrap_or_else(|err| panic!("9-prog load failed: {err}"));
-    assert_eq!(statuses.len(), 9);
+    let (route_ids, _) = resolve_route_btf_ids().expect("route resolve reads BTF");
+    // ONE load of the true 14-prog object with the core ids plus the
+    // route ids that resolve here; every program binds its own
+    // section suffix, unresolvable route sections skip as Missing.
+    let entries = all_attach_ids(&ids, &route_ids);
+    let want = entries.len();
+    let (loaded, statuses) = load_kcrypto(&bytes, &entries, None)
+        .unwrap_or_else(|err| panic!("sensor load failed: {err}"));
+    assert_eq!(statuses.len(), 14);
     for status in &statuses {
         assert!(
-            matches!(status, PointStatus::Loaded { .. }),
-            "expected Loaded, got {status:?}"
+            matches!(
+                status,
+                PointStatus::Loaded { .. } | PointStatus::Missing { .. }
+            ),
+            "expected Loaded or Missing, got {status:?}"
         );
     }
-    assert_eq!(loaded.progs.len(), 9);
-    // Attach all 9, in load order (deterministic, not HashMap order).
+    assert_eq!(loaded.progs.len(), want);
+    // Attach everything loaded, in load order (deterministic, not HashMap order).
     let mut links = Vec::new();
     for (name, prog) in &loaded.progs {
         let link = LocalPrivilegedAuthority
@@ -388,8 +451,8 @@ fn attach_all_points() {
             .unwrap_or_else(|err| panic!("attach for {name} failed: {err}"));
         links.push((name.clone(), link));
     }
-    assert_eq!(links.len(), 9, "the matrix is 9 points");
-    // 9 live links, self-consistent: distinct fds, each fcntl-alive
+    assert_eq!(links.len(), want, "the matrix is every loaded point");
+    // Live links, self-consistent: distinct fds, each fcntl-alive
     // and a kernel bpf-link; plus one prog + one map kind check.
     let mut fds = HashSet::new();
     for (name, link) in &links {
@@ -446,7 +509,8 @@ fn pin_roundtrip_proves_r2_and_cleanup() {
     }
     let bytes = kcrypto_bytes();
     let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-    let (loaded, _) = load_kcrypto(&bytes, &all_attach_ids(&ids), None)
+    let (route_ids, _) = resolve_route_btf_ids().expect("route resolve reads BTF");
+    let (loaded, _) = load_kcrypto(&bytes, &all_attach_ids(&ids, &route_ids), None)
         .unwrap_or_else(|err| panic!("load for pin roundtrip failed: {err}"));
     // Dotted names reject typed even as root (no syscall attempted).
     assert!(

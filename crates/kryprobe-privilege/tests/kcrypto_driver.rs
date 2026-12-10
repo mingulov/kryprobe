@@ -20,8 +20,9 @@
 use kryprobe_abi::kcrypto_agg::{
     KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KFAM_AEAD,
     KFAM_AHASH, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KOP_ALLOC, KOP_DEC, KOP_DESTROY,
-    KOP_DIGEST, KOP_ENC, KOP_FINUP, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, VAgg,
-    kcrypto_ident_hash, kctl_from_bytes, kctl_pack_head, kctl_pack_lens,
+    KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_ERR, KRES_OK,
+    KRES_QUEUED, KRES_UNOBSERVED, VAgg, kcrypto_ident_hash, kctl_from_bytes, kctl_pack_head,
+    kctl_pack_lens,
 };
 use kryprobe_core::backend::{
     Backend, BackendDriver, BackendRegistry, ConfigureContext, DecodeContext, DetectContext,
@@ -264,6 +265,11 @@ fn expected_symbol(fam: u8, op: u8) -> Option<&'static str> {
         KOP_DIGEST if fam == KFAM_AHASH => Some("crypto_ahash_digest"),
         KOP_DIGEST if fam == KFAM_SHASH => Some("crypto_shash_digest"),
         KOP_FINUP if fam == KFAM_SHASH => Some("crypto_shash_finup"),
+        KOP_FINUP if fam == KFAM_AHASH => Some("crypto_ahash_finup"),
+        KOP_FINAL if fam == KFAM_AHASH => Some("crypto_ahash_final"),
+        KOP_FINAL if fam == KFAM_SHASH => Some("crypto_shash_final"),
+        KOP_UPDATE if fam == KFAM_SHASH => Some("crypto_shash_update"),
+        KOP_INIT if fam == KFAM_AHASH => Some("crypto_ahash_init"),
         _ => None,
     }
 }
@@ -279,8 +285,9 @@ fn expected_call_phase(op: u8, res: u8, inventory: bool) -> (CallKind, EvidenceP
     };
     let (call, phase) = match op {
         KOP_ALLOC => (CallKind::Initialization, EvidencePhase::Selected),
-        KOP_ENC | KOP_DEC | KOP_DIGEST => (CallKind::Operation, exec_phase),
-        KOP_FINUP => (CallKind::Finalization, exec_phase),
+        KOP_INIT => (CallKind::Initialization, exec_phase),
+        KOP_ENC | KOP_DEC | KOP_DIGEST | KOP_UPDATE => (CallKind::Operation, exec_phase),
+        KOP_FINUP | KOP_FINAL => (CallKind::Finalization, exec_phase),
         KOP_DESTROY => (CallKind::Unknown, EvidencePhase::Returned),
         _ => (CallKind::Unknown, EvidencePhase::Entered),
     };
@@ -332,7 +339,7 @@ fn expected_class(op: u8) -> OperationClass {
     match op {
         KOP_ENC => OperationClass::Encrypt,
         KOP_DEC => OperationClass::Decrypt,
-        KOP_DIGEST | KOP_FINUP => OperationClass::Digest,
+        KOP_DIGEST | KOP_FINUP | KOP_UPDATE | KOP_FINAL | KOP_INIT => OperationClass::Digest,
         KOP_ALLOC | KOP_DESTROY => OperationClass::KeyManagement,
         _ => OperationClass::Unknown,
     }
@@ -571,10 +578,10 @@ fn decode_spot_cases_pin_d8_tables() {
     assert!(obs.backend_payload.get("execution").is_none());
 }
 
-/// Exhaustive FAM(5) x OP(6) x RES(4) x CTX(4) = 480 combos: every head
+/// Exhaustive FAM(5) x OP(9) x RES(4) x CTX(4) = 720 combos: every head
 /// decodes (total function, never crash) with the D8-exact mapping.
 #[test]
-fn decode_cartesian_480_pins_full_contract() {
+fn decode_cartesian_720_pins_full_contract() {
     let fams = [KFAM_ANY, KFAM_SK, KFAM_AEAD, KFAM_AHASH, KFAM_SHASH];
     let ops = [
         KOP_ALLOC,
@@ -583,6 +590,9 @@ fn decode_cartesian_480_pins_full_contract() {
         KOP_DEC,
         KOP_DIGEST,
         KOP_FINUP,
+        KOP_UPDATE,
+        KOP_FINAL,
+        KOP_INIT,
     ];
     let ress = [KRES_OK, KRES_ERR, KRES_QUEUED, KRES_UNOBSERVED];
     let ctxs = [KCTX_PROC, KCTX_KTHREAD, KCTX_SOFTIRQ, KCTX_UNKNOWN];
@@ -672,7 +682,7 @@ fn decode_cartesian_480_pins_full_contract() {
             }
         }
     }
-    assert_eq!(count, 480, "5 x 6 x 4 x 4 combos");
+    assert_eq!(count, 720, "5 x 9 x 4 x 4 combos");
     // The backend counted every decode.
     let coverage = coverage_all(CoverageStatus::NotRun);
     let fin_ctx = FinalizeContext {
@@ -683,7 +693,7 @@ fn decode_cartesian_480_pins_full_contract() {
     let summary = backend
         .finalize(&fin_ctx)
         .expect("unconfigured finalize ok");
-    assert_eq!(summary.observations, 480, "finalize echoes decoded");
+    assert_eq!(summary.observations, 720, "finalize echoes decoded");
 }
 
 #[test]

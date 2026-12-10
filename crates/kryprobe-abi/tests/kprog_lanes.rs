@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! M1 Task 06: per-program lane pins (ADR-0013).
 //!
-//! The 9 fexit programs own disjoint lanes in the formerly shared
+//! The 14 fexit programs own disjoint lanes in the formerly shared
 //! per-CPU slots (`KTOT`, `KCTLCOUNT`, `KDROPS`, `KCTX_DROPS`,
 //! `KATTRLOSS`), which restores exactness without BPF atomic RMW: the
 //! trampoline guard serializes each program against itself per CPU,
@@ -13,7 +13,8 @@
 
 use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_SLOTS, KDROPS_SITES_PER_PROG, KDROPS_SLOTS, KPROG_AEADDEC, KPROG_AEADENC,
-    KPROG_AHASH, KPROG_ALLOC, KPROG_DESTROY, KPROG_FINUP, KPROG_SHASH, KPROG_SKDEC, KPROG_SKENC,
+    KPROG_AHASH, KPROG_AHASHFINAL, KPROG_AHASHFINUP, KPROG_AHASHINIT, KPROG_ALLOC, KPROG_DESTROY,
+    KPROG_FINUP, KPROG_SHASH, KPROG_SHASHFINAL, KPROG_SHASHUPDATE, KPROG_SKDEC, KPROG_SKENC,
     KTOT_SLOTS, N_KPROGS,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS};
@@ -29,7 +30,12 @@ fn program_ordinals_pinned_in_declaration_order() {
     assert_eq!(KPROG_AHASH, 6);
     assert_eq!(KPROG_SHASH, 7);
     assert_eq!(KPROG_FINUP, 8);
-    assert_eq!(N_KPROGS, 9);
+    assert_eq!(KPROG_AHASHFINAL, 9);
+    assert_eq!(KPROG_AHASHFINUP, 10);
+    assert_eq!(KPROG_AHASHINIT, 11);
+    assert_eq!(KPROG_SHASHUPDATE, 12);
+    assert_eq!(KPROG_SHASHFINAL, 13);
+    assert_eq!(N_KPROGS, 14);
 }
 
 #[test]
@@ -40,7 +46,7 @@ fn per_program_slot_counts_pinned() {
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
     assert_eq!(KDROPS_SITES_PER_PROG, 8);
     assert_eq!(KDROPS_SLOTS, N_KPROGS * KDROPS_SITES_PER_PROG);
-    assert_eq!(KDROPS_SLOTS, 72);
+    assert_eq!(KDROPS_SLOTS, 112);
 }
 
 /// BPF twin backstop: the sensor source must declare the same
@@ -59,7 +65,12 @@ fn bpf_twin_matches_abi_consts() {
         ("KPROG_AHASH", 6),
         ("KPROG_SHASH", 7),
         ("KPROG_FINUP", 8),
-        ("N_KPROGS", 9),
+        ("KPROG_AHASHFINAL", 9),
+        ("KPROG_AHASHFINUP", 10),
+        ("KPROG_AHASHINIT", 11),
+        ("KPROG_SHASHUPDATE", 12),
+        ("KPROG_SHASHFINAL", 13),
+        ("N_KPROGS", 14),
     ] {
         let decl = format!("const {name}: u32 = {val};");
         assert!(src.contains(&decl), "BPF twin missing `{decl}`");

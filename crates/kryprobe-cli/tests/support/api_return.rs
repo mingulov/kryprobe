@@ -59,9 +59,15 @@ pub(super) fn assert_report(doc: &Value) {
             .map(|counter| (counter.name.as_str(), counter.value))
             .collect();
         assert_eq!(counters.len(), dim.counters.len(), "unique counters");
+        // Attachment counts vary by kernel (9 core + the route hooks
+        // that resolve here): pin equality + the core floor, never an
+        // exact total.
+        let mut attached = None;
+        let mut expected = None;
         for (&name, &value) in &counters {
             match name {
-                "probes_attached" | "probes_expected" => assert_eq!(value, 9),
+                "probes_attached" => attached = Some(value),
+                "probes_expected" => expected = Some(value),
                 // F-C2: post-ADR-0013 the miss terminal reads, so the
                 // measured `kernel_misses` counter replaces the
                 // `unmeasured` reason in `aggregate_counts`. Exact zero
@@ -80,8 +86,18 @@ pub(super) fn assert_report(doc: &Value) {
                 _ => assert_eq!(value, 0, "unexpected counter {name} in {kind:?}"),
             }
         }
+        if kind == CoverageDimension::Attachment {
+            assert_eq!(
+                attached, expected,
+                "quiet fixture attaches everything it expects"
+            );
+            assert!(
+                expected.is_some_and(|n| n >= 9),
+                "attachment covers the 9 core hooks"
+            );
+        }
         let required: &[(&str, u64)] = match kind {
-            CoverageDimension::Attachment => &[("probes_attached", 9), ("probes_expected", 9)],
+            CoverageDimension::Attachment => &[],
             CoverageDimension::AggregateCounts => &[
                 ("snapshot_agg_calls", agg_calls),
                 ("snapshot_totals_calls", totals_calls),

@@ -46,7 +46,7 @@ use kryprobe_core::ids::{IdIssuer, PlanGeneration, SessionId};
 use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
-use kryprobe_privilege::btf_resolve::KCRYPTO_SYMBOLS;
+use kryprobe_privilege::btf_resolve::{KCRYPTO_SYMBOLS, resolve_route_btf_ids};
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
 use kryprobe_privilege::kcrypto_backend::{
@@ -105,6 +105,59 @@ pub type TickProgress = dyn Fn(u64, u64, u64);
 fn emit_audit(json_audit: bool, line: &str) {
     if json_audit {
         eprintln!("{line}");
+    }
+}
+
+/// Expected api-returns attach points on this kernel: the 9 core
+/// symbols (fail-closed, always present) plus the route symbols
+/// that resolve here (attach-if-present). A BTF failure degrades to
+/// the core count — bring-up already failed closed by then, so this
+/// only feeds counters, never a gate.
+fn expected_kcrypto_points() -> usize {
+    KCRYPTO_SYMBOLS.len()
+        + resolve_route_btf_ids()
+            .map(|(ids, _)| ids.len())
+            .unwrap_or(0)
+}
+
+/// Route symbols absent from this kernel's BTF (their programs load
+/// as `Missing`, never gating). Empty when all resolve or when BTF
+/// itself is unreadable (bring-up fails closed separately).
+fn missing_route_hooks() -> Vec<String> {
+    resolve_route_btf_ids()
+        .map(|(_, missing)| missing)
+        .unwrap_or_default()
+}
+
+/// Warns (stderr, human channel) when transform setup was captured
+/// but zero operation rows completed: either idle transforms, or
+/// traffic on paths kryprobe cannot hook (`crypto_ahash_update` is
+/// a static inline on every kernel — its non-shash-backed leg is
+/// unobservable). The route-hook names missing here ride along so
+/// a silent zero always names its coverage.
+fn note_setup_without_ops(observations: &[NativeObservation]) {
+    use kryprobe_core::enums::CallKind;
+    let mut setup = false;
+    let mut ops = false;
+    for obs in observations {
+        match obs.call_kind {
+            CallKind::Initialization => setup = true,
+            CallKind::Operation | CallKind::Finalization => ops = true,
+            _ => {}
+        }
+    }
+    if setup && !ops {
+        let missing = missing_route_hooks();
+        let route = if missing.is_empty() {
+            String::from("none")
+        } else {
+            missing.join(", ")
+        };
+        eprintln!(
+            "kryprobe: note: transform setup captured but zero operation rows — \
+             idle transforms, or traffic on unhookable paths \
+             (`crypto_ahash_update` is inline-only; route hooks missing here: {route})"
+        );
     }
 }
 
@@ -1590,6 +1643,7 @@ pub fn drive_session(
     sensor: &mut dyn SessionSensor,
     stop: &AtomicBool,
     attached_points: usize,
+    expected_points: usize,
     session: SessionId,
     generation: PlanGeneration,
     issuer: &IdIssuer,
@@ -1605,6 +1659,7 @@ pub fn drive_session(
             sensor,
             stop,
             attached_points,
+            expected_points,
             session,
             generation,
             issuer,
@@ -1827,6 +1882,7 @@ fn drive_session_inner(
     sensor: &mut dyn SessionSensor,
     stop: &AtomicBool,
     attached_points: usize,
+    expected_points: usize,
     session: SessionId,
     generation: PlanGeneration,
     issuer: &IdIssuer,
@@ -1998,7 +2054,7 @@ fn drive_session_inner(
     };
     let coverage = session_coverage(&SessionMeasurements {
         attached_points,
-        expected_points: KCRYPTO_SYMBOLS.len(),
+        expected_points,
         totals_present: terminal.snapshot.totals.is_some(),
         ktot_gap: gap,
         agg_calls: closing_agg_calls
@@ -2020,6 +2076,10 @@ fn drive_session_inner(
             end_ns: Some(terminal.snapshot.monotonic_ns),
         },
     });
+    // Unhooked-route diagnostic (human stderr only): setup rows
+    // without operation rows mean idle transforms or unhookable
+    // traffic — either way the zero must not stand unexplained.
+    note_setup_without_ops(report.observations());
     hop(controller, SessionState::Finalized, "session finalize")?;
     let assemble_us = us_since(t_assemble);
     Ok(LiveOutcome {
@@ -2825,8 +2885,18 @@ fn run_live_session_inner(
         let attached_points = production.open()?;
         emit_audit(
             cfg.json_audit,
-            &audit_attach_line(attached_points, KCRYPTO_SYMBOLS.len()),
+            &audit_attach_line(attached_points, expected_kcrypto_points()),
         );
+        // Route-hook coverage rides the human stderr channel (never
+        // the frozen envelopes): a kernel without some route BTF is
+        // ordinary variation, but a silent zero must name it.
+        let missing_route = missing_route_hooks();
+        if !missing_route.is_empty() {
+            eprintln!(
+                "kryprobe: note: route hooks unavailable on this kernel (no BTF): {}",
+                missing_route.join(", ")
+            );
+        }
         kryprobe_privilege::host::install_sigint_flag()
             .map_err(|err| LiveError::Internal(format!("live SIGINT handler: {err}")))?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -2842,6 +2912,7 @@ fn run_live_session_inner(
             &mut production,
             &stop,
             attached_points,
+            expected_kcrypto_points(),
             session,
             generation,
             &issuer,

@@ -11,8 +11,8 @@ use crate::kallsyms::{SymTable, symbolize_with};
 use kryprobe_abi::kcrypto_agg::{
     KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KCtl,
     KFAM_AEAD, KFAM_AHASH, KFAM_ANY, KFAM_SHASH, KFAM_SK, KOP_ALLOC, KOP_DEC, KOP_DESTROY,
-    KOP_DIGEST, KOP_ENC, KOP_FINUP, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, VAgg,
-    kctl_unpack_lens, kh_of,
+    KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_ERR, KRES_OK,
+    KRES_QUEUED, KRES_UNOBSERVED, VAgg, kctl_unpack_lens, kh_of,
 };
 use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
 use kryprobe_core::evidence::{
@@ -26,7 +26,7 @@ use serde_json::json;
 // D8 decode tables (exact).
 // ---------------------------------------------------------------------------
 
-/// `(fam, op) → symbol`: the 9 D8 rows; `None` is honest-unknown (ANY+exec
+/// `(fam, op) → symbol`: the 14 D8 rows; `None` is honest-unknown (ANY+exec
 /// and other live-impossible combos carry no symbol — the inventory marker
 /// keeps them visible, never silent).
 pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
@@ -40,6 +40,11 @@ pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
         KOP_DIGEST if fam == KFAM_AHASH => Some("crypto_ahash_digest"),
         KOP_DIGEST if fam == KFAM_SHASH => Some("crypto_shash_digest"),
         KOP_FINUP if fam == KFAM_SHASH => Some("crypto_shash_finup"),
+        KOP_FINUP if fam == KFAM_AHASH => Some("crypto_ahash_finup"),
+        KOP_FINAL if fam == KFAM_AHASH => Some("crypto_ahash_final"),
+        KOP_FINAL if fam == KFAM_SHASH => Some("crypto_shash_final"),
+        KOP_UPDATE if fam == KFAM_SHASH => Some("crypto_shash_update"),
+        KOP_INIT if fam == KFAM_AHASH => Some("crypto_ahash_init"),
         _ => None,
     }
 }
@@ -51,7 +56,7 @@ pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
 /// Completed). An exec op with an unobserved result stays Entered
 /// (no return observed, no return claimed). DESTROY is the mapped
 /// unreachable arm (unknown, Returned). Out-of-range ops degrade to
-/// (unknown, Entered) — live-impossible (the BPF writes 1–6), never
+/// (unknown, Entered) — live-impossible (the BPF writes 1–9), never
 /// crash.
 fn op_call_phase(op: u8, res: u8) -> (CallKind, EvidencePhase) {
     let observed_return = res == KRES_OK || res == KRES_ERR || res == KRES_QUEUED;
@@ -62,8 +67,9 @@ fn op_call_phase(op: u8, res: u8) -> (CallKind, EvidencePhase) {
     };
     match op {
         KOP_ALLOC => (CallKind::Initialization, EvidencePhase::Selected),
-        KOP_ENC | KOP_DEC | KOP_DIGEST => (CallKind::Operation, exec_phase),
-        KOP_FINUP => (CallKind::Finalization, exec_phase),
+        KOP_INIT => (CallKind::Initialization, exec_phase),
+        KOP_ENC | KOP_DEC | KOP_DIGEST | KOP_UPDATE => (CallKind::Operation, exec_phase),
+        KOP_FINUP | KOP_FINAL => (CallKind::Finalization, exec_phase),
         KOP_DESTROY => (CallKind::Unknown, EvidencePhase::Returned),
         _ => (CallKind::Unknown, EvidencePhase::Entered),
     }
@@ -80,14 +86,14 @@ fn status_for_res(res: u8) -> i32 {
     }
 }
 
-/// `op → operation class`: the frozen-schema 13-variant mapping for the six
+/// `op → operation class`: the frozen-schema 13-variant mapping for the nine
 /// kcrypto ops (transform lifecycle is key management; anything else is
 /// unknown, never guessed).
 fn class_for_op(op: u8) -> OperationClass {
     match op {
         KOP_ENC => OperationClass::Encrypt,
         KOP_DEC => OperationClass::Decrypt,
-        KOP_DIGEST | KOP_FINUP => OperationClass::Digest,
+        KOP_DIGEST | KOP_FINUP | KOP_UPDATE | KOP_FINAL | KOP_INIT => OperationClass::Digest,
         KOP_ALLOC | KOP_DESTROY => OperationClass::KeyManagement,
         _ => OperationClass::Unknown,
     }
@@ -112,6 +118,9 @@ fn op_name(op: u8) -> &'static str {
         KOP_DEC => "decrypt",
         KOP_DIGEST => "digest",
         KOP_FINUP => "finup",
+        KOP_UPDATE => "update",
+        KOP_FINAL => "final",
+        KOP_INIT => "init",
         _ => "unknown",
     }
 }
