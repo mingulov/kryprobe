@@ -1350,6 +1350,7 @@ fn invalid_duration_in_attached_aggregate_driver_cleans_up_without_panicking() {
                 &mut sensor,
                 &stop,
                 9,
+                9,
                 SessionId::new(1),
                 PlanGeneration::new(1),
                 &IdIssuer::default(),
