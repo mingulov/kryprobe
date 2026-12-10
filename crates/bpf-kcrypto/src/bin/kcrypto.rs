@@ -201,8 +201,9 @@ const MAX_ERRNO: u64 = 4095;
 /// attribution offsets with
 /// `parent_ok`/`params_ok` and pad (76B), the ctx-v1 lifetime offset
 /// with `start_ok` and pad (84B), the ctx-v1 group-leader offset
-/// with `gl_ok` and pad (92B), and the R4-M1 name-scan bounds (100B
-/// total). Append-only: every earlier offset is unchanged.
+/// with `gl_ok` and pad (92B), the R4-M1 name-scan bounds, and the
+/// `crypto_type.tfmsize` member offset (104B total). Append-only:
+/// every earlier offset is unchanged.
 #[repr(C)]
 pub struct KConfig {
     pub sk_req_base: u32,
@@ -251,6 +252,11 @@ pub struct KConfig {
     /// to 128): the R5-M1 read bound + R4-M1 scan backstop for the
     /// driver copy.
     pub alg_drv_len: u32,
+    /// `crypto_type.tfmsize` member offset (bytes; the alloc chase
+    /// reads the frontend's `tfmsize` here — the returned pointer
+    /// is the frontend-tfm start, `tfmsize` bytes before the
+    /// `crypto_tfm`).
+    pub type_tfmsize_off: u32,
 }
 
 /// `KAGG` key: attribution head + 128B alg + 128B drv, 260B packed.
@@ -361,7 +367,7 @@ pub struct VCtx {
 
 // SAME numbers as the ABI mirrors + loader KCRYPTO_MAPS (duplication
 // deliberate + cited: a dims drift must fail here AND at load).
-const _: () = assert!(size_of::<KConfig>() == 100);
+const _: () = assert!(size_of::<KConfig>() == 104);
 const _: () = assert!(size_of::<KAgg>() == 260);
 const _: () = assert!(size_of::<VAgg>() == 120);
 const _: () = assert!(size_of::<KCtl>() == 48);
@@ -1581,7 +1587,7 @@ fn observe(
 /// read by a second miss-only `KCFG` lookup in `who_record`, so the
 /// per-event `Cfg` stays small and the 512B frame fits; the ctx-v1
 /// lifetime pair rides along — every hook needs it per event).
-/// Per-event hot config (48B): the K1 offsets + the R4-M1 scan
+/// Per-event hot config (56B): the K1 offsets + the R4-M1 scan
 /// bounds only. The ctx-v1 lifetime offsets are NOT copied here —
 /// `ctx_record` reads them from `KCFG` itself (one array lookup per
 /// event; the frame budget has no room for a wider `Cfg`).
@@ -1599,6 +1605,7 @@ struct Cfg {
     akcipher_base: u32,
     alg_name_len: u32,
     alg_drv_len: u32,
+    type_tfmsize_off: u32,
 }
 
 /// Load the `KCFG` row into stack scalars (`None` = skipped observation;
@@ -1625,6 +1632,7 @@ fn load_cfg() -> Option<Cfg> {
                 akcipher_base: cfg.akcipher_base,
                 alg_name_len: cfg.alg_name_len,
                 alg_drv_len: cfg.alg_drv_len,
+                type_tfmsize_off: cfg.type_tfmsize_off,
             })
         }
         None => None,
@@ -1673,10 +1681,19 @@ fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
     } else {
         0
     };
+    // `crypto_alloc_tfm_node` returns the frontend-tfm start (`mem`
+    // in `crypto_create_tfm_node`), NOT the `crypto_tfm`: the tfm
+    // sits `frontend->tfmsize` bytes past it (live-proven: destroy
+    // receives `(mem, tfm)` 8 apart on skcipher, and the old
+    // `chase_tfm(ret)` read 0x0 there). A null/unreadable frontend
+    // reads `tfmsize` 0 and degrades to the old chase (fail-soft,
+    // never a fault: probe reads).
     let alg = if res == KRES_ERR {
         0
     } else {
-        chase_tfm(ret, cfg.tfm_alg)
+        let frontend: u64 = ctx.arg(1);
+        let tfmsize = read_u32(frontend.wrapping_add(cfg.type_tfmsize_off as u64)) as u64;
+        chase_tfm(ret.wrapping_add(tfmsize), cfg.tfm_alg)
     };
     observe(
         KPROG_ALLOC,

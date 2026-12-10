@@ -152,6 +152,7 @@ impl Sensor {
             ahash_nbytes_off: off.ahash_nbytes_off,
             shash_base: off.shash_base,
             akcipher_base: off.akcipher_base,
+            type_tfmsize_off: off.type_tfmsize_off,
             // K5 attribution tail, zeroed (Task 3 wires resolution).
             task_real_parent: 0,
             task_tgid: 0,
@@ -1315,7 +1316,7 @@ fn kcfg_roundtrip_matches_resolver() {
     if !lane_ready("kcfg_roundtrip_matches_resolver") {
         return;
     }
-    // Load only (no attach, no traffic): the 100B KCFG row the loader
+    // Load only (no attach, no traffic): the 104B KCFG row the loader
     // path writes must read back byte-identical (pin + codec + dims).
     let bytes = kcrypto_bytes();
     let ids = resolve_btf_ids().expect("P0 symbols must resolve");
@@ -1360,12 +1361,13 @@ fn kcfg_roundtrip_matches_resolver() {
         // zero would zero every name in the BPF scan).
         alg_name_len: off.alg_name_len.min(128),
         alg_drv_len: off.alg_drv_len.min(128),
+        type_tfmsize_off: off.type_tfmsize_off,
     };
     let want = cfg.to_bytes();
     assert_eq!(
         want.len(),
-        100,
-        "KCFG wire is 100B (C2 + shash_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds)"
+        104,
+        "KCFG wire is 104B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds + type_tfmsize_off)"
     );
     map_update_bytes(
         &loaded.maps.config,
@@ -1374,12 +1376,12 @@ fn kcfg_roundtrip_matches_resolver() {
         "kcfg/roundtrip",
     )
     .expect("KCFG write");
-    // SAFETY: KCFG wire is exactly 100B (asserted above).
+    // SAFETY: KCFG wire is exactly 104B (asserted above).
     let got = unsafe {
         map_lookup_bytes(
             &loaded.maps.config,
             &0u32.to_le_bytes(),
-            100,
+            104,
             "kcfg/roundtrip",
         )
     }

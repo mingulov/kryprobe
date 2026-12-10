@@ -6,7 +6,7 @@
 //! pad per C2 plus the K5 attribution tail, from live BTF).
 //! `configured_entry_writes_kcfg_from_
 //! resolver` is the privileged half: `load_kcrypto_configured` writes
-//! the 100B KCFG row the live resolver dictates, attaches all 9 core
+//! the 104B KCFG row the live resolver dictates, attaches all 9 core
 //! points plus each validated route hook (missing/incompatible route
 //! hooks skip as `Missing`), and the row reads back byte-identical
 //! (from the map fd, then again after a real bpffs pin).
@@ -229,9 +229,9 @@ fn drain_ring_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
 fn dump_all_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
     let ncpu = possible_cpus().expect("trusted possible CPU topology") as usize;
     let mut out = Vec::new();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (100B:
-    // BPF `size_of::<KConfig>() == 100` static assert + loader
-    // `KCRYPTO_MAPS` KCFG `value_size` 100 + host `to_bytes` `[u8; 100]`;
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (104B:
+    // BPF `size_of::<KConfig>() == 104` static assert + loader
+    // `KCRYPTO_MAPS` KCFG `value_size` 104 + host `to_bytes` `[u8; 104]`;
     // pinned by `kcfg_read_size_matches_wire`).
     out.extend_from_slice(
         &unsafe {
@@ -325,8 +325,8 @@ fn kconfig_bytes_match_live_resolver() {
     let bytes = kconfig_from_offsets(off, k5).to_bytes();
     assert_eq!(
         bytes.len(),
-        100,
-        "KCFG wire is 100B (C2 + shash_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds)"
+        104,
+        "KCFG wire is 104B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off)"
     );
     let word =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
@@ -372,12 +372,13 @@ fn kconfig_bytes_match_live_resolver() {
     // frozen 128B `KAGG` lanes).
     assert_eq!(word(92), off.alg_name_len.min(128), "word 23: alg_name_len");
     assert_eq!(word(96), off.alg_drv_len.min(128), "word 24: alg_drv_len");
+    assert_eq!(word(100), off.type_tfmsize_off, "word 25: type_tfmsize_off");
 }
 
 /// F-B2 regression pin: the KCFG test reads size their kernel
-/// buffer from `size_of::<KConfig>()`, which must equal the 100B wire
-/// (BPF `size_of::<KConfig>() == 100` static assert + host `to_bytes`
-/// `[u8; 100]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
+/// buffer from `size_of::<KConfig>()`, which must equal the 104B wire
+/// (BPF `size_of::<KConfig>() == 104` static assert + host `to_bytes`
+/// `[u8; 104]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
 /// kernel instantiates. Any drift between the type and the manifest
 /// fails here, unprivileged, before a short buffer can reach the
 /// kernel (the stale literal 76 was an L-SEC-02 heap overwrite that
@@ -386,8 +387,8 @@ fn kconfig_bytes_match_live_resolver() {
 fn kcfg_read_size_matches_wire() {
     assert_eq!(
         std::mem::size_of::<KConfig>(),
-        100,
-        "KCFG wire is 100B (C2 + shash_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds)"
+        104,
+        "KCFG wire is 104B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off)"
     );
     assert_eq!(
         KConfig::default().to_bytes().len(),
@@ -710,9 +711,9 @@ fn configured_entry_writes_kcfg_from_resolver() {
         resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft"),
     )
     .to_bytes();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (100B:
-    // BPF static assert + loader `KCRYPTO_MAPS` `value_size` 100 + host
-    // `to_bytes` `[u8; 100]`; pinned by `kcfg_read_size_matches_wire`).
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (104B:
+    // BPF static assert + loader `KCRYPTO_MAPS` `value_size` 104 + host
+    // `to_bytes` `[u8; 104]`; pinned by `kcfg_read_size_matches_wire`).
     let got = unsafe {
         map_lookup_bytes(
             &sensor.loaded.maps.config,
@@ -742,7 +743,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
         pin_fd(&sensor.loaded.maps.config, &dir, "KCFG")
             .unwrap_or_else(|err| panic!("pin KCFG failed: {err}"));
         assert!(dir.join("KCFG").exists(), "pin file must exist after pin");
-        // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (100B:
+        // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (104B:
         // same provenance as the fd read-back above).
         let pinned = unsafe {
             map_lookup_bytes(
