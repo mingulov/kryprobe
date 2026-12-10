@@ -2398,6 +2398,40 @@ mod tests {
     }
 
     #[test]
+    fn route_dispatch_ahash_update_accepts_1arg() {
+        // `update(req)` takes only the request (D3 6th hook, same
+        // 1-arg shape as init/final/finup).
+        let bytes = shash_route_image(
+            "crypto_ahash_update",
+            1,
+            "ahash_request",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.route_proto_id("crypto_ahash_update")
+            .expect("1-arg ahash_update dispatches to the 1-arg check");
+    }
+
+    #[test]
+    fn route_dispatch_ahash_update_refuses_3arg() {
+        // Per-symbol dispatch, not blanket acceptance: a 3-arg
+        // `ahash_update` is drift (want exactly 1).
+        let bytes = shash_route_image(
+            "crypto_ahash_update",
+            3,
+            "ahash_request",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_ahash_update"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
     fn route_dispatch_shash_pair_accepts() {
         for (name, arity) in [("crypto_shash_update", 3), ("crypto_shash_final", 2)] {
             let bytes = shash_route_image(name, arity, "shash_desc", "int", ("unsigned int", 4));
@@ -2411,26 +2445,37 @@ mod tests {
     /// dlen)` with `arg0` a PTR at STRUCT `crypto_akcipher`,
     /// buffer PTRs, u32 length words, and a signed int return.
     fn akcipher_sync_image(name: &str) -> Vec<u8> {
+        akcipher_sync_image_shaped(name, ("unsigned int", 4), true)
+    }
+
+    /// Akcipher sync image with a swappable length word (`len`) and
+    /// swappable buffer shape (`buffers_ptr`: PTR pair vs bare INTs)
+    /// for the refusal fixtures below.
+    fn akcipher_sync_image_shaped(name: &str, len: (&str, u32), buffers_ptr: bool) -> Vec<u8> {
         let mut img = Img::new();
         let anon = img.anon();
         let tfm_name = img.str("crypto_akcipher");
-        img.rec(tfm_name, KIND_STRUCT, 0, 128, &[]); // [1] entry
-        let tfm_ptr = img.rec(anon, KIND_PTR, 0, 1, &[]); // [2]
-        let u8_id = img.int("unsigned char", 1); // [3]
-        let src_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]); // [4]
-        let len_id = img.int("unsigned int", 4); // [5]
-        let dst_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]); // [6]
-        let ret_id = img.int("int", 4); // [7]
-        let aux = proto_aux(&[
-            (0, tfm_ptr),
-            (0, src_ptr),
-            (0, len_id),
-            (0, dst_ptr),
-            (0, len_id),
-        ]);
-        img.rec(anon, KIND_FUNC_PROTO, 5, ret_id, &aux); // [8]
+        img.rec(tfm_name, KIND_STRUCT, 0, 128, &[]);
+        let tfm_ptr = img.rec(anon, KIND_PTR, 0, 1, &[]);
+        let u8_id = img.int("unsigned char", 1);
+        let src = if buffers_ptr {
+            img.rec(anon, KIND_PTR, 0, u8_id, &[])
+        } else {
+            u8_id
+        };
+        let len_id = img.int(len.0, len.1);
+        let dst = if buffers_ptr {
+            img.rec(anon, KIND_PTR, 0, u8_id, &[])
+        } else {
+            u8_id
+        };
+        let ret_id = img.int("int", 4);
+        let aux = proto_aux(&[(0, tfm_ptr), (0, src), (0, len_id), (0, dst), (0, len_id)]);
+        // The FUNC_PROTO/FUNC ids shift with the buffer shape, so
+        // capture them instead of assuming positions.
+        let proto = img.rec(anon, KIND_FUNC_PROTO, 5, ret_id, &aux);
         let func = img.str(name);
-        img.rec(func, KIND_FUNC, 0, 8, &[]); // [9]
+        img.rec(func, KIND_FUNC, 0, proto, &[]);
         img.image()
     }
 
@@ -2445,6 +2490,31 @@ mod tests {
             btf.route_proto_id(name)
                 .expect("akcipher route hook dispatches to its 5-arg check");
         }
+    }
+
+    #[test]
+    fn route_dispatch_akcipher_refuses_u64_len() {
+        // The BPF reads `slen`/`dlen` as 32-bit words (masked
+        // `& 0xffff_ffff`): a 64-bit length word is drift.
+        let bytes =
+            akcipher_sync_image_shaped("crypto_akcipher_sync_encrypt", ("unsigned long", 8), true);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_akcipher_sync_encrypt"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_akcipher_refuses_nonpointer_buf() {
+        // `src`/`dst` must be pointers: bare INT buffers are drift.
+        let bytes =
+            akcipher_sync_image_shaped("crypto_akcipher_sync_decrypt", ("unsigned int", 4), false);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_akcipher_sync_decrypt"),
+            Err(BtfError::BadPrototype { .. })
+        ));
     }
 
     #[test]

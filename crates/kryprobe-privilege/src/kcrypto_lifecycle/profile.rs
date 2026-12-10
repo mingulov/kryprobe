@@ -391,11 +391,12 @@ pub fn manifest(profile: LifecycleProfile) -> ProfileManifest {
 
 /// Program limit derived from the profile's own manifest: one program
 /// per required site plus one per callback site (P5: 10 fsession +
-/// 2 fentry = 12; `ApiReturns` keeps its frozen 16).
+/// 2 fentry = 12; `ApiReturns` tracks the 17-program kcrypto object:
+/// 9 core + 8 route, same cap as the loader's `KCRYPTO_PROG_MAX`).
 #[must_use]
 pub fn max_programs(manifest: &ProfileManifest) -> usize {
     if manifest.required.is_empty() {
-        return 16;
+        return 17;
     }
     manifest.required.len() + manifest.callbacks.len()
 }
