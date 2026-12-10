@@ -275,7 +275,10 @@ attribution (grouped per-(family, op, algorithm), the same
 grouping the `kcrypto_canary` lane uses in-process). Drops, misses,
 and reconcile gaps are zero in all three cells
 (`kernel_misses` 0, `ring_drops` 0, `ktot_gap` 0, all-tick
-`drops=0`).
+`drops=0`). Route fractions below are against the D2
+5-route set; the D3 re-run (8 routes: +`ahash_update` +
+both akcipher sync wrappers) validates el9 4/8, el10 8/8,
+7.4-rc6 5/8 — see workspace `evidence/kcrypto-v030-d3/SMOKE.md`.
 
 | Build | Doctor route (0 incompatible) | Hash: sensor counts (ftrace rate) | Cipher: sensor counts (ftrace rate) |
 |---|---|---|---|

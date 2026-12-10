@@ -103,7 +103,11 @@ clean ring implies complete kernel delivery.
 ## Hash API routing differs between kernels
 
 The hash hooks are `crypto_ahash_digest`, `crypto_shash_digest`, and
-`crypto_shash_finup`. Separate update/final APIs are not hooked.
+`crypto_shash_finup`. Separate update/final APIs are hooked only as
+kernel-dependent route coverage (D3: `ahash_init`/`ahash_update`/
+`ahash_finup`/`ahash_final` + `shash_update`/`shash_final` attach
+where the kernel provides them out-of-line — e.g. all six on
+6.12, none of `ahash_final`/`shash_update`/`shash_final` on 7.x).
 On the observed 6.12.111 SHA-256/SHA-512 AF_ALG route, a multipart
 message ending with an empty send uses those separate update/final
 APIs and produces no finup observation. On 7.2.6, shash update/final

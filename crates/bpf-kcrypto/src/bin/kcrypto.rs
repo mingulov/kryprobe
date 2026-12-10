@@ -1688,6 +1688,14 @@ fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
     // `chase_tfm(ret)` read 0x0 there). A null/unreadable frontend
     // reads `tfmsize` 0 and degrades to the old chase (fail-soft,
     // never a fault: probe reads).
+    // Trust basis (accepted core-hook pattern): core symbols
+    // resolve by plain FUNC id with no M6 prototype proof, so
+    // `arg1`-as-`crypto_type.frontend` is assumed from the stable
+    // `crypto_alloc_tfm_node` API shape, not proven per-kernel.
+    // Drift fails soft (garbage `tfmsize` -> alg chase miss ->
+    // params zero, the alloc row still emitted), and the 4-kernel
+    // live sensor rows (5.14/6.12/7.3/7.4, exact alg attribution)
+    // are the standing proof.
     let alg = if res == KRES_ERR {
         0
     } else {

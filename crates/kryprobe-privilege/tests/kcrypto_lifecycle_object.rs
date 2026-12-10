@@ -79,12 +79,13 @@ fn h01_lifecycle_manifest_requires_both_sites() {
 #[test]
 fn h01_program_limit_derives_from_manifest_not_global_cap() {
     // One fsession program per required site (10) plus one fentry
-    // program per callback site (2) = 12; the api-returns 16-program
-    // cap is a different profile's limit and must not leak across.
+    // program per callback site (2) = 12; the api-returns 17-program
+    // cap (9 core + 8 route) is a different profile's limit and must
+    // not leak across.
     let lc = manifest(LifecycleProfile::RequestLifecycle);
     assert_eq!(max_programs(&lc), 12);
     let api = manifest(LifecycleProfile::ApiReturns);
-    assert_eq!(max_programs(&api), 16);
+    assert_eq!(max_programs(&api), 17);
     assert_ne!(max_programs(&lc), max_programs(&api));
 }
 
