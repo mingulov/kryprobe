@@ -1474,10 +1474,9 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     // name array ends (consecutive char arrays admit no padding —
     // an overlap would mislabel `cra_name` tail bytes as driver
     // bytes); and the combined extent covers the 128B alg lane
-    // (exact on 64/64 kernels, slack on 128/128 ones). The 128B
-    // driver window must sit inside `crypto_alg` (defense-in-depth
-    // over the bounded copy, which stays inside the field by
-    // construction).
+    // (exact on 64/64 kernels, slack on 128/128 ones). The bounded
+    // driver read must sit inside `crypto_alg` (R6-m1: the exact
+    // copy window, not the historical fixed 128B).
     //
     // R4-m2: the name floor check runs IMMEDIATELY after the name
     // lookup (before the driver lookup) — consultation order says
@@ -1506,7 +1505,14 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     // The 64/64 floors above plus adjacency already imply 128B
     // alg-lane coverage (name_len + drv_len >= 128 with no gap),
     // so no separate check: it could never fire.
-    btf.check_contained_in(alg_entry, "crypto_alg", alg_drv, 128)?;
+    // R6-m1: the containment width is the ACTUAL bounded driver
+    // read (`min` with the 128B lane, mirroring `read_name`) — the
+    // historical fixed 128B width refused layouts the bounded copy
+    // never escapes. (Name-side containment still follows
+    // transitively: adjacency pins the driver at `name + name_len`,
+    // so the driver window inside the parent keeps the name field
+    // inside too.)
+    btf.check_contained_in(alg_entry, "crypto_alg", alg_drv, drv_len.min(128))?;
     // Scalars the BPF reads with `read_u32` (exact 4-byte counter
     // width — a narrowed/shifted/wider value misreads).
     let task_entry = btf.find_struct("task_struct")?;
@@ -2088,7 +2094,7 @@ mod tests {
     /// the CONFIG-resolved `crypto_shash.base`). `drop` omits one member
     /// entirely (missing-member fail-closed proof).
     fn crypto_fixture(moved: Option<(&str, &str)>) -> Vec<u8> {
-        crypto_fixture_inner(moved.map(|(s, m)| (s, m, 8)), None, None)
+        crypto_fixture_inner(moved.map(|(s, m)| (s, m, 8)), None, &[])
     }
 
     /// Typed aggregate fixture (R3-M1): the nine aggregate structs
@@ -2111,12 +2117,13 @@ mod tests {
     /// (`cra_name`@60 + 64 == `cra_driver_name`@124, combined 128).
     /// `moved` displaces one member to a given byte (C3 links + the
     /// 6.12 shash base go to 8 via the wrapper; negatives choose);
-    /// `drop` omits one member (absence probes); `patch` forces one
-    /// member's type id (negative shapes).
+    /// `drop` omits one member (absence probes); `patch` forces
+    /// member type ids (negative shapes — a slice, since R6-m1
+    /// containment negatives patch two members at once).
     fn crypto_fixture_inner(
         moved: Option<(&str, &str, u32)>,
         drop: Option<(&str, &str)>,
-        patch: Option<(&str, &str, u32)>,
+        patch: &[(&str, &str, u32)],
     ) -> Vec<u8> {
         let mut b = BtfBuild::new();
         // [1] INT u32, [2] INT char (array index + element).
@@ -2135,10 +2142,8 @@ mod tests {
             if drop == Some((s, m)) {
                 return None;
             }
-            if let Some((ps, pm, pty)) = patch
-                && (ps, pm) == (s, m)
-            {
-                return Some(pty);
+            if let Some((_, _, pty)) = patch.iter().find(|(ps, pm, _)| *ps == s && *pm == m) {
+                return Some(*pty);
             }
             Some(ty)
         };
@@ -2889,7 +2894,7 @@ mod tests {
         // R3-M1: correct STRUCT roots throughout, but `cra_name`
         // patched to a u32 (not a char ARRAY) — the name-window
         // proof refuses instead of copying 128B from a 4-byte word.
-        let bytes = crypto_fixture_inner(None, None, Some(("crypto_alg", "cra_name", 1)));
+        let bytes = crypto_fixture_inner(None, None, &[("crypto_alg", "cra_name", 1)]);
         let err = resolve_aggregate_offsets_from(&bytes).expect_err("misshapen member must fail");
         assert!(
             matches!(err, BtfError::BadBtf { ref reason } if reason.contains("cra_name")),
@@ -2897,7 +2902,7 @@ mod tests {
         );
         // Same for a narrowed scalar: `nbytes` patched to the u16
         // spare refuses the exact-width counter proof.
-        let bytes = crypto_fixture_inner(None, None, Some(("ahash_request", "nbytes", 18)));
+        let bytes = crypto_fixture_inner(None, None, &[("ahash_request", "nbytes", 18)]);
         let err = resolve_aggregate_offsets_from(&bytes).expect_err("narrowed scalar must fail");
         assert!(
             matches!(err, BtfError::BadBtf { ref reason } if reason.contains("nbytes")),
@@ -2909,7 +2914,7 @@ mod tests {
     fn aggregate_name_window_branches_refuse() {
         // Floor: `cra_name` as char[32] holds less than the 64-byte
         // historical minimum.
-        let bytes = crypto_fixture_inner(None, None, Some(("crypto_alg", "cra_name", 19)));
+        let bytes = crypto_fixture_inner(None, None, &[("crypto_alg", "cra_name", 19)]);
         let err = resolve_aggregate_offsets_from(&bytes).expect_err("short name must fail");
         assert!(
             matches!(err, BtfError::BadBtf { ref reason } if reason.contains("fewer than 64")),
@@ -2917,28 +2922,29 @@ mod tests {
         );
         // Adjacency: `cra_driver_name` displaced to 8 breaks the
         // name+64 adjacency the 128B alg copy needs.
-        let bytes = crypto_fixture_inner(Some(("crypto_alg", "cra_driver_name", 8)), None, None);
+        let bytes = crypto_fixture_inner(Some(("crypto_alg", "cra_driver_name", 8)), None, &[]);
         let err = resolve_aggregate_offsets_from(&bytes).expect_err("gap must fail");
         assert!(
             matches!(err, BtfError::BadBtf { ref reason } if reason.contains("adjacency")),
             "names adjacency: {err:?}"
         );
-        // Containment: char[128] name + driver at 188 (adjacent and
-        // covering) still refuses — the 128B driver window [188..316)
-        // escapes the 256B fixture parent.
+        // R6-m1: char[128] name + 64B driver at 188 (adjacent and
+        // covering) now ACCEPTS — the bounded driver read [188..252)
+        // sits inside the 256B fixture parent (the historical fixed
+        // 128B window [188..316) refused this layout).
         let bytes = crypto_fixture_inner(
             Some(("crypto_alg", "cra_driver_name", 188)),
             None,
-            Some(("crypto_alg", "cra_name", 20)),
+            &[("crypto_alg", "cra_name", 20)],
         );
-        let err = resolve_aggregate_offsets_from(&bytes).expect_err("escape must fail");
-        assert!(
-            matches!(err, BtfError::BadBtf { ref reason } if reason.contains("escapes")),
-            "names the escape: {err:?}"
-        );
+        let off = resolve_aggregate_offsets_from(&bytes).expect("bounded read fits");
+        assert_eq!(off.alg_name, 60);
+        assert_eq!(off.alg_drv, 188);
+        assert_eq!(off.alg_name_len, 128);
+        assert_eq!(off.alg_drv_len, 64);
         // C3 stranger at offset 0: `aead_request.base` as a u32 is
         // at the right offset with the wrong shape.
-        let bytes = crypto_fixture_inner(None, None, Some(("aead_request", "base", 1)));
+        let bytes = crypto_fixture_inner(None, None, &[("aead_request", "base", 1)]);
         let err = resolve_aggregate_offsets_from(&bytes).expect_err("stranger must fail");
         assert!(
             matches!(err, BtfError::BadBtf { ref reason } if reason.contains("aead_request.base")),
@@ -2947,7 +2953,7 @@ mod tests {
         // Rival root: `__crt_alg` linked through the spare PTR to
         // the second `crypto_alg` def refuses — the bound entry is
         // the first.
-        let bytes = crypto_fixture_inner(None, None, Some(("crypto_tfm", "__crt_alg", 22)));
+        let bytes = crypto_fixture_inner(None, None, &[("crypto_tfm", "__crt_alg", 22)]);
         let err = resolve_aggregate_offsets_from(&bytes).expect_err("rival root must fail");
         assert!(
             matches!(
@@ -2971,13 +2977,36 @@ mod tests {
         let bytes = crypto_fixture_inner(
             None,
             Some(("crypto_alg", "cra_driver_name")),
-            Some(("crypto_alg", "cra_name", 19)),
+            &[("crypto_alg", "cra_name", 19)],
         );
         let err = resolve_aggregate_offsets_from(&bytes).expect_err("paired defect must fail");
         assert!(
             matches!(err, BtfError::BadBtf { ref reason } if reason.contains("cra_name")
                 && reason.contains("fewer than 64")),
             "the name defect wins, not the missing driver: {err:?}"
+        );
+    }
+
+    #[test]
+    fn aggregate_bounded_driver_escape_still_refuses() {
+        // R6-m1: containment stays fail-closed — char[128] name +
+        // char[128] driver at 188 (adjacent, covering) refuses: the
+        // BOUNDED driver read [188..316) genuinely escapes the 256B
+        // fixture parent. (The 64B-driver sibling of this layout now
+        // accepts — see the R6-m1 block in
+        // `aggregate_name_window_branches_refuse`.)
+        let bytes = crypto_fixture_inner(
+            Some(("crypto_alg", "cra_driver_name", 188)),
+            None,
+            &[
+                ("crypto_alg", "cra_name", 20),
+                ("crypto_alg", "cra_driver_name", 20),
+            ],
+        );
+        let err = resolve_aggregate_offsets_from(&bytes).expect_err("genuine escape must fail");
+        assert!(
+            matches!(err, BtfError::BadBtf { ref reason } if reason.contains("escapes")),
+            "names the escape: {err:?}"
         );
     }
 
@@ -3196,7 +3225,7 @@ mod tests {
         // fail closed with `MissingMember` (same exit-4 honesty as the
         // retired C3 refusal — a kernel that drops the member refuses
         // here, never mis-chases in BPF).
-        let bytes = crypto_fixture_inner(None, Some(("crypto_shash", "base")), None);
+        let bytes = crypto_fixture_inner(None, Some(("crypto_shash", "base")), &[]);
         let err = resolve_aggregate_offsets_from(&bytes).expect_err("missing shash.base must fail");
         assert_eq!(
             err,
