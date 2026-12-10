@@ -58,7 +58,7 @@ the BPF cannot chase request→tfm→algorithm.
 | `cra_min_keysize` | u32 | BTF per-family min-keysize member (K5) | kernel layout metadata |
 | `cra_max_keysize` | u32 | BTF per-family max-keysize member (K5) | kernel layout metadata |
 | `parent_ok` | u8 | nonzero iff the parent offsets resolved (K5) | resolution flag, not an observation |
-| `params_ok` | u8 | nonzero iff the params offsets resolved (K5) | resolution flag, not an observation |
+| `params_ok` | u8 | nonzero iff the params members + `tfmsize` layout resolved AND the `crypto_alloc_tfm_node` shape is proven (arg1 at THE `crypto_type`, `void *` return — K5 alloc provenance) | resolution flag, not an observation; also pre-gates the BPF alloc chase |
 | `_pad2` | 2B | zero | reserved, always 0 |
 | `task_start_off` | u32 | BTF `task_struct.start_time` (ctx-v1) | kernel layout metadata |
 | `start_ok` | u8 | nonzero iff the start offset resolved (ctx-v1) | resolution flag, not an observation |
@@ -190,11 +190,13 @@ as observed identity.
 (first-seen per key only, never per event). Symbolized userspace-side
 against `/proc/kallsyms` (best-effort; unreadable → raw IPs kept).
 
-## `KERR`: first nonzero return per `kh` (K5)
+## `KERR`: first ERR return per `kh` (K5)
 
 Plain hash `u64 → i32`, 256 entries, insert-if-absent only: the raw
-`i32` return of the first nonzero-return event for that `kh` (alloc
-path: the decoded negative errno of an `ERR_PTR`; void destroy never
+`i32` return of the first ERR-verdict event for that `kh` (ERR-only
+gate — a positive return such as decrypt's output length, or a
+queued return, is not an errno and records 0, never consuming the
+slot; alloc path: the decoded negative errno of an `ERR_PTR`; void destroy never
 records). Return/error class (kp2 §9; kp2 §5).
 
 ## `KPARAMS`: per-`kh` crypto parameters (16B `VParams`, K5)

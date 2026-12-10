@@ -28,9 +28,9 @@ use kryprobe_abi::kcrypto_agg::{
 use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, parse_kcrypto_object, pin_fd};
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredKcrypto, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
-    KCRYPTO_SYMBOLS, kconfig_from_offsets, load_kcrypto_configured, resolve_aggregate_offsets,
-    resolve_akcipher_base, resolve_kcrypto_offsets, resolve_route_btf_ids,
-    route_symbol_for_program,
+    KCRYPTO_SYMBOLS, RouteResolution, kconfig_from_offsets, load_kcrypto_configured,
+    resolve_aggregate_offsets, resolve_akcipher_base, resolve_kcrypto_offsets,
+    resolve_route_btf_ids, route_symbol_for_program,
 };
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
@@ -67,6 +67,28 @@ fn is_root() -> bool {
 
 fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
+}
+
+/// Canary akcipher-link word (tier-2 C2): mirrors production's
+/// optional resolution (staged bring-up writes zero when the proof
+/// fails — the suite must not fail on the layout absence/drift
+/// production handles). On proof failure additionally pins the
+/// pairing: the route gate darkened both akcipher hooks, so no
+/// akcipher program attaches and the zero word stays unread.
+fn akcipher_base_for_canary(route: &RouteResolution) -> u32 {
+    let link = resolve_akcipher_base();
+    if link.is_err() {
+        for name in KCRYPTO_ROUTE_SYMBOLS
+            .iter()
+            .filter(|n| n.contains("akcipher"))
+        {
+            assert!(
+                !route.ids.contains_key(*name),
+                "link proof failed but {name} still validated (the route gate must darken it)"
+            );
+        }
+    }
+    link.unwrap_or(0)
 }
 
 /// Privileged-gate: true when this test must run (root + BTF).
@@ -313,10 +335,10 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn kconfig_bytes_match_live_resolver() {
     // Unprivileged (BTF read only): the KCFG bytes the configured
-    // entry writes equal the 10 live-resolved aggregate offsets +
+    // entry writes equal the 11 live-resolved aggregate offsets +
     // the route-scoped akcipher link + `PF_KTHREAD`
     // in C2 word order (the former zero pad word is `akcipher_base`
-    // now), plus the 7 K5 attribution offsets + flags verbatim in
+    // now), plus the 8 K5 attribution offsets + flags verbatim in
     // the tail, plus the ctx-v1 start-time offset + flag (ADR-0008).
     if !btf_available() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
@@ -324,7 +346,8 @@ fn kconfig_bytes_match_live_resolver() {
     }
     let off = resolve_aggregate_offsets().expect("offsets must resolve");
     let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
-    let akcipher_base = resolve_akcipher_base().expect("akcipher link must resolve");
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    let akcipher_base = akcipher_base_for_canary(&route);
     let bytes = kconfig_from_offsets(off, k5, akcipher_base).to_bytes();
     assert_eq!(
         bytes.len(),
@@ -375,7 +398,7 @@ fn kconfig_bytes_match_live_resolver() {
     // frozen 128B `KAGG` lanes).
     assert_eq!(word(92), off.alg_name_len.min(128), "word 23: alg_name_len");
     assert_eq!(word(96), off.alg_drv_len.min(128), "word 24: alg_drv_len");
-    assert_eq!(word(100), off.type_tfmsize_off, "word 25: type_tfmsize_off");
+    assert_eq!(word(100), k5.type_tfmsize_off, "word 25: type_tfmsize_off");
 }
 
 /// F-B2 regression pin: the KCFG test reads size their kernel
@@ -718,10 +741,14 @@ fn configured_entry_writes_kcfg_from_resolver() {
         "core progs plus one per validated route hook"
     );
     // The KCFG row reads back byte-identical to the resolver's bytes.
+    // (The link word mirrors production's optional resolution —
+    // tier-2 C2 helper — so the suite survives the layout
+    // absence/drift the configured entry handles; the per-point
+    // loop above already pins no-attach for unvalidated hooks.)
     let want = kconfig_from_offsets(
         resolve_aggregate_offsets().expect("offsets must resolve"),
         resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft"),
-        resolve_akcipher_base().expect("akcipher link must resolve"),
+        akcipher_base_for_canary(&route),
     )
     .to_bytes();
     // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (104B:

@@ -64,6 +64,63 @@ pub const KRES_QUEUED: u8 = 2;
 /// (there is no return value to classify).
 pub const KRES_UNOBSERVED: u8 = 3;
 
+// ---------------------------------------------------------------------------
+// Shared verdict decisions (SINGLE SOURCE, not twinned)
+// ---------------------------------------------------------------------------
+
+/// Classify a SYNC akcipher wrapper return by sign: the
+/// `crypto_akcipher_sync_*` wrappers run the op through
+/// `crypto_wait_req` — which waits away BOTH `-EINPROGRESS` and
+/// `-EBUSY` (`include/linux/crypto.h`) — and free the request
+/// before returning, so NO return is "still queued": any negative
+/// (including a terminal `-EBUSY` from the completion callback) is
+/// a terminal error, while zero (encrypt ok) and positive
+/// (decrypt's output length, `?: data.dlen` in `crypto/akcipher.c`)
+/// are ok.
+///
+/// SINGLE SOURCE (tier-2 C2): the BPF sync legs call this
+/// function — it is NOT twinned like the identity hash, because
+/// twinning is only verifiable when live traffic exercises both
+/// sides identically, and the sync/terminal paths lack live
+/// triggers (decrypt fails below the wrapper on available hosts).
+/// Host truth-table tests below pin these decisions deterministically.
+#[inline(always)]
+#[must_use]
+pub fn classify_sync_ret(ret: i32) -> u8 {
+    if ret < 0 { KRES_ERR } else { KRES_OK }
+}
+
+/// Byte charge for a classified verdict given the observed length:
+/// a QUEUED ahash update/finup charges 0 — on the queued path the
+/// kernel returns WITHOUT the `*_finish` `nbytes` restore, so the
+/// field holds the buffered-adjusted value, not the caller's input
+/// length (`crypto/ahash.c`); the call still counts via `res`, but
+/// charges no bytes, never a lie. All other verdicts charge the
+/// observed length verbatim.
+///
+/// SINGLE SOURCE (tier-2 C2): the BPF update/finup legs call this
+/// function (same non-twinning rationale as
+/// [`classify_sync_ret`]: no live queued trigger exists).
+#[inline(always)]
+#[must_use]
+pub fn nbytes_for_res(res: u8, observed: u64) -> u64 {
+    if res == KRES_QUEUED { 0 } else { observed }
+}
+
+/// `KERR` input for a classified verdict given the raw return: only
+/// ERR verdicts record — a positive return (decrypt's output
+/// length) or a queued return is not an errno, so recording it
+/// would both waste the insert-if-absent slot and disagree with
+/// the verdict (which counts it ok or queued, never errors).
+///
+/// SINGLE SOURCE (tier-2 C2): `observe()` calls this function
+/// (same non-twinning rationale as [`classify_sync_ret`]).
+#[inline(always)]
+#[must_use]
+pub fn kerr_for_res(res: u8, ret: i32) -> i32 {
+    if res == KRES_ERR { ret } else { 0 }
+}
+
 /// Context `KAgg.ctx`: process context (no `PF_KTHREAD` on current).
 pub const KCTX_PROC: u8 = 0;
 /// Context: kernel thread (`task_struct.flags & PF_KTHREAD`).
@@ -1529,5 +1586,52 @@ mod tests {
         assert_eq!(kctl_pack_lens(8, 13), 0x0000_000d_0000_0008);
         assert_eq!(kctl_unpack_lens(0x0000_000d_0000_0008), (8, 13));
         assert_eq!(kctl_unpack_lens(kctl_pack_lens(0, 128)), (0, 128));
+    }
+
+    #[test]
+    fn sync_classifier_is_by_sign() {
+        // Tier-2 C2 deterministic pin of the BPF sync-akcipher
+        // decision (same source the object calls): no return is
+        // queued — negatives are terminal errors (a pre-fix shared
+        // classifier returned QUEUED for -16/-115), zero and
+        // positive (decrypt's output length) are ok.
+        for ret in [0, 1, 250, i32::MAX] {
+            assert_eq!(classify_sync_ret(ret), KRES_OK, "ret {ret}");
+        }
+        for ret in [-1, -5, -16, -38, -115, i32::MIN] {
+            assert_eq!(classify_sync_ret(ret), KRES_ERR, "ret {ret}");
+        }
+    }
+
+    #[test]
+    fn queued_verdict_charges_no_bytes() {
+        // Tier-2 C2 deterministic pin of the BPF update/finup rule
+        // (same source the object calls): QUEUED charges 0 for any
+        // observed length (a pre-fix leg charged the observed
+        // buffered-adjusted value); every other verdict charges it
+        // verbatim, including a 0 observation.
+        for observed in [0, 1, 300, u64::from(u32::MAX)] {
+            assert_eq!(nbytes_for_res(KRES_QUEUED, observed), 0);
+            assert_eq!(nbytes_for_res(KRES_OK, observed), observed);
+            assert_eq!(nbytes_for_res(KRES_ERR, observed), observed);
+            assert_eq!(nbytes_for_res(KRES_UNOBSERVED, observed), observed);
+            assert_eq!(nbytes_for_res(9, observed), observed);
+        }
+    }
+
+    #[test]
+    fn kerr_records_errors_only() {
+        // Tier-2 C2 deterministic pin of the BPF KERR gate (same
+        // source the object calls): only ERR verdicts record the
+        // raw return; ok/queued verdicts record 0 even for nonzero
+        // returns (a pre-fix gate recorded any nonzero value, so a
+        // positive decrypt length consumed the insert-if-absent
+        // slot).
+        for ret in [0, 1, 250, -5, -16, -115] {
+            assert_eq!(kerr_for_res(KRES_ERR, ret), ret, "ret {ret}");
+            assert_eq!(kerr_for_res(KRES_OK, ret), 0, "ret {ret}");
+            assert_eq!(kerr_for_res(KRES_QUEUED, ret), 0, "ret {ret}");
+            assert_eq!(kerr_for_res(KRES_UNOBSERVED, ret), 0, "ret {ret}");
+        }
     }
 }
