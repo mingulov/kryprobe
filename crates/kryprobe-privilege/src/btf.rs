@@ -1244,10 +1244,9 @@ impl<'a> Btf<'a> {
     /// The parent extent comes from the bound `root` id (T07-R3-09),
     /// never a re-looked-up name.
     /// Prove the `[off, off + width)` read window sits inside the
-    /// already-bound STRUCT/UNION `root` (R3-M1: the aggregate
-    /// driver-name copy window needs this directly — its 128B read
-    /// starts at `cra_driver_name` but the member itself may hold
-    /// only 64).
+    /// already-bound STRUCT/UNION `root` (R6-m1: the aggregate
+    /// driver-name copy window needs this directly — its bounded
+    /// `min(drv_len, 128)` read starts at `cra_driver_name`).
     pub(crate) fn check_contained_in(
         &self,
         root: u32,

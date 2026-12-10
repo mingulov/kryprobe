@@ -235,8 +235,10 @@ mod tests {
         // Out-of-range jump.
         let stream = vec![insn(0x05, 0, 9, 0), EXIT];
         assert!(check_reachable("t", &stream, &[("t".to_owned(), 0)]).is_err());
-        // Unknown jump opcode (0xe0 is unassigned in the JMP class).
-        let stream = vec![insn(0xe5, 0, 0, 0), EXIT];
+        // Unknown jump opcode (0xf0 is unassigned in the JMP
+        // class — 0xe0 would be BPF_JCOND/may_goto, merely
+        // unmodeled, not unknown).
+        let stream = vec![insn(0xf5, 0, 0, 0), EXIT];
         assert!(check_reachable("t", &stream, &[("t".to_owned(), 0)]).is_err());
         // Falls off the end.
         let stream = vec![insn(0xb7, 0, 0, 0)];
