@@ -1139,8 +1139,8 @@ fn confine_child(keep: RawFd, child_soft_limit: Option<u64>) -> std::io::Result<
     }
     // Pre-5.9 kernels lack close_range: best-effort close by number
     // up to the current ceiling (a high fd above a lowered soft
-    // limit survives here — the M1 floor is 6.12+, where the range
-    // path above always runs, so this never executes supported).
+    // limit survives here — where `close_range` exists (5.9+) the range
+    // path above always runs, so this executes only on older kernels).
     // SAFETY: sysconf+close by number only.
     let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
     let max_fd = if max_fd > 0 { max_fd as i32 } else { 1024 };

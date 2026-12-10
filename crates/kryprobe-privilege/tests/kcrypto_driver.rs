@@ -417,7 +417,7 @@ fn register_kcrypto_detects_system_instance() {
     assert_eq!(instances[0].backend, BackendId::KCrypto);
     assert_eq!(instances[0].object, None);
     assert_eq!(
-        instances[0].detail, "system kcrypto sensor (9 fexit points)",
+        instances[0].detail, "system kcrypto sensor (9 core + route fexit points)",
         "D4 detail verbatim"
     );
 }
@@ -466,7 +466,7 @@ fn plan_proposes_nine_ordinal_probes() {
 }
 
 // ---------------------------------------------------------------------------
-// Decode: hand-worked spot cases (truth pins) + the exhaustive 480 table.
+// Decode: hand-worked spot cases (truth pins) + the exhaustive 720 table.
 // ---------------------------------------------------------------------------
 
 #[test]

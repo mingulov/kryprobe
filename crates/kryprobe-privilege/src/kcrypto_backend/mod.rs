@@ -450,7 +450,7 @@ impl Backend for KCryptoBackend {
         Ok(vec![DetectedInstance {
             backend: BackendId::KCrypto,
             object: None,
-            detail: "system kcrypto sensor (9 fexit points)".to_owned(),
+            detail: "system kcrypto sensor (9 core + route fexit points)".to_owned(),
         }])
     }
 
@@ -462,6 +462,8 @@ impl Backend for KCryptoBackend {
     ) -> Result<BackendPlan, BackendError> {
         Ok(BackendPlan {
             backend: BackendId::KCrypto,
+            // Core ordinals only by design: route hooks attach
+            // opportunistically at configure() time and never gate.
             probes: KCRYPTO_SYMBOLS
                 .iter()
                 .enumerate()

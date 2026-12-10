@@ -5,10 +5,10 @@
 //! Pure tests (parse, pin gate, resolver) run everywhere, including
 //! `cargo xtask check`. The two `#[ignore]`d lane tests need root +
 //! objects (`cargo xtask test bpf`) and skip honestly otherwise
-//! (`token_plumbing` idiom). The attach matrix loads the true 9-prog
-//! fexit object ONCE with all 9 `attach_btf_id`s (each program binds
-//! its own section suffix) and asserts 9 live links through the
-//! loader's own handles plus procfs fd kinds (no bpftool oracle).
+//! (`token_plumbing` idiom). The attach matrix loads the true 14-prog
+//! fexit object ONCE (each program binds its own section suffix) and
+//! asserts a live link for every loaded point through the loader's
+//! own handles plus procfs fd kinds (no bpftool oracle).
 
 use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
 use kryprobe_core::authority::AttachAuthority;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! K1 Task 2: kcrypto sensor exactness — privileged P4-method proof.
 //!
-//! Each test loads the true 9-prog fexit object, inits `KCFG` from the
-//! live resolver, attaches all 9, runs committed fixture traffic
+//! Each test loads the true 14-prog fexit object, inits `KCFG` from the
+//! live resolver, attaches, runs committed fixture traffic
 //! ([`kryprobe_testkit::alg_fixture`]), and compares sensor deltas
 //! against fixture-reported truth (never against requested inputs).
 //! Map reads are independent (raw `BPF_MAP_*` via the loader's own map

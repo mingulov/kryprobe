@@ -1511,7 +1511,7 @@ fn load_cfg() -> Option<Cfg> {
 }
 
 // ---------------------------------------------------------------------------
-// Programs (9 fexit points; section suffix = attach symbol)
+// Programs (14 fexit points: 9 core + 5 route; section suffix = attach symbol)
 // ---------------------------------------------------------------------------
 
 /// `crypto_alloc_tfm_node(alg_name, ...)` exit: requested-name identity
