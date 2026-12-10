@@ -421,17 +421,30 @@ impl Drop for UnpinGuard {
     }
 }
 
-/// R3-m2: zero-incompatible pin for PINNED kernels only. The
-/// generic canary below accepts per-route skip outcomes on ANY
+/// Kernel release prefixes whose route validation this tree has
+/// PROVEN clean (R3-m2 pin set). Extend a prefix only with fresh
+/// matrix evidence — a doctor route row showing zero incompatible
+/// on that release (D2 owns the guest-matrix extensions).
+const PINNED_ROUTE_RELEASES: &[&str] = &["7.3."];
+
+/// R3-m2: zero-incompatible pin for PINNED kernel releases only.
+/// The generic canary below accepts per-route skip outcomes on ANY
 /// root+BTF host (supported skip must stay green there); this test
-/// asserts the matrix kernels validate every present hook. It runs
-/// only where the harness declares the kernel pinned
-/// (`KRYPROBE_PINNED_KERNEL=1`, set by the guest-matrix runs), and
-/// skips loudly elsewhere. Unprivileged (pure BTF read).
+/// asserts every present hook validates — but only where the
+/// running release is in [`PINNED_ROUTE_RELEASES`], skipping
+/// loudly elsewhere (an env-var gate would be dead in tree: no
+/// runner sets it). Unprivileged (pure BTF read).
 #[test]
 fn route_hooks_validate_clean_on_pinned_kernels() {
-    if std::env::var("KRYPROBE_PINNED_KERNEL").as_deref() != Ok("1") {
-        println!("SKIP: pinned-kernel route pin needs KRYPROBE_PINNED_KERNEL=1");
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    if !PINNED_ROUTE_RELEASES
+        .iter()
+        .any(|prefix| release.starts_with(prefix))
+    {
+        println!(
+            "SKIP: pinned route pin covers {PINNED_ROUTE_RELEASES:?}, host runs {}",
+            release.trim()
+        );
         return;
     }
     if !btf_available() {

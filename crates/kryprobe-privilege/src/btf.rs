@@ -999,22 +999,13 @@ impl<'a> Btf<'a> {
         Ok((off, inner_id))
     }
 
-    /// Offset of `member` of the already-bound STRUCT/UNION `root`
-    /// (T07-R3-09: ids thread from a single [`Btf::find_struct`] bind
-    /// per entry name — `type_name` rides along for error context
-    /// only), proven to be a byte array of at least `min_len` bytes
-    /// (ARRAY of 1-byte INT, `nelems` covering the BPF copy bound):
-    /// the bounded string copy may fill `min_len` bytes from it.
-    /// Shorter arrays refuse — copying past the member would read the
-    /// next field as name bytes. The copied extent must also sit
-    /// inside the parent (R4 containment).
     /// Offset AND element count of `member` of the already-bound
     /// STRUCT/UNION `root`, proven to be an ARRAY of 8-bit
     /// zero-offset chars (R3-M1: the aggregate name-window proofs
     /// need the exact array extents — a min-bytes bound alone
     /// cannot prove adjacency or window coverage (measured 128/128
     /// on 5.14/6.12/7.3/7.4; the floor still accepts a 64/64
-    /// layout, which covers the window exactly).
+    /// layout, which covers the window exactly)).
     pub(crate) fn member_array_len_in(
         &self,
         root: u32,
@@ -1034,6 +1025,15 @@ impl<'a> Btf<'a> {
         Ok((off, nelems))
     }
 
+    /// Offset of `member` of the already-bound STRUCT/UNION `root`
+    /// (T07-R3-09: ids thread from a single [`Btf::find_struct`] bind
+    /// per entry name — `type_name` rides along for error context
+    /// only), proven to be a byte array of at least `min_len` bytes
+    /// (ARRAY of 1-byte INT, `nelems` covering the BPF copy bound):
+    /// the bounded string copy may fill `min_len` bytes from it.
+    /// Shorter arrays refuse — copying past the member would read the
+    /// next field as name bytes. The copied extent must also sit
+    /// inside the parent (R4 containment).
     pub(crate) fn member_bytes_in(
         &self,
         root: u32,
