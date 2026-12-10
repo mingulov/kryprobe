@@ -240,6 +240,52 @@ workload latency comes only from the independent driver
 ledger. P7 E08 on 7.2.6 stays NOT_RUN (accepted P7 residual);
 X01–X03/D01–D08 remain the separate P10 demo scope.
 
+## Guest matrix D2 (0.3.0)
+
+Three guest cells on the D1-sealed tree (`bc864ec`): each cell
+is doctor-ready, then one attach-gated `report --system`
+capture driving 300 single-shot sha256 digests + 300 cbc(aes)
+encrypts + 300 decrypts (`scripts/afalg-hash.py` /
+`scripts/afalg-cipher.py` — same bytes and choreography as
+the testkit `alg_fixture`), with an ftrace function-tracer
+window over the identical workload as the kernel reference.
+The check is sensor == kernel per (family, op, algorithm) agg
+row, the same filter the `kcrypto_canary` lane applies
+in-process. Drops, misses, and reconcile gaps are zero in
+all three cells (`kernel_misses` 0, `ring_drops` 0,
+`ktot_gap` 0, all-tick `drops=0`).
+
+| Build | Doctor route (0 incompatible) | Hash, sensor == ftrace | Cipher, sensor == ftrace |
+|---|---|---|---|
+| 5.14.0-741.22.1.el9_9.x86_64 (Rocky 9, QEMU) | 4/5: final, finup, shash-update, shash-final; `ahash_init` has no BTF | Single-shot takes update→final: 300/300 `ahash_final` (`ahash_update` is a static inline on 5.14 — unobservable even in principle) | Nested 2/op: 300 outer `cbc(aes)` + 300 inner `__cbc(aes)` per direction, 600/600 |
+| 6.12.0-264.16.1.el10_3.x86_64 (Rocky 10, QEMU) | 5/5 | Single-shot digest: 300/300 `ahash_digest` + nested 300/300 `shash_digest` | Nested 2/op with the same outer/inner split, 600/600 |
+| 7.4.0-rc6-virtme (vng) | 2/5: finup + init (same shape as host 7.3.8); `ahash_final`, `shash_update`, `shash_final` have no BTF | Same digest nesting as el10, 300+300 | Flat 1/op per direction, 300/300 |
+
+Cell notes:
+
+- The cipher nesting split matches the standing shapes (P8
+  floor / P9: 6.12 nested 1:1 outer+inner, 7.x flat 1/op):
+  el9 and el10 nest through `__cbc(aes)`, 7.4 does not.
+- The el9 single-shot hash path differs from 6.12+:
+  update→final there, `ahash_digest` on el10/7.4 for the
+  identical userspace bytes. The taken path is kernel
+  behavior; the sensor reports whichever hooked functions
+  fire, and the ftrace reference binds the leg.
+- 7.4 resolves `-lib` drivers (`sha256-lib`,
+  `cbc-aes-lib`); el9/el10 resolve `-avx2`/`-aesni`
+  drivers. Names ride the rows; nothing is pinned to them.
+- el9 runs the dev-mode binary through a host-libc loader
+  shim (its glibc is too old for the host-linked binary) —
+  a test-only evidence path. The static musl artifact (D5)
+  removes the shim.
+- AEAD was not driven in the D2 cells (no AEAD workload);
+  alloc/destroy attribution (`cbc(aes)` 2 bind-allocs,
+  `sha256` 1) and `python3` who-attribution held in every
+  cell. `crypto_ahash_update` is out-of-line (BTF FUNC)
+  on el10/7.4 but stays unhooked until the D3 hook batch.
+- 7.4 final gets its own cell when released; the rc6 pins
+  do not admit it (see `PINNED_ROUTE_RELEASES`).
+
 ## M1 workload attribution
 
 Workload views (`--group-by`, `--filter-cgroup-id`,

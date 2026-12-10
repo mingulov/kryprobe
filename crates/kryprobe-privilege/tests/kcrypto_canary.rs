@@ -428,25 +428,68 @@ impl Drop for UnpinGuard {
 /// Kernel release prefixes whose route validation this tree has
 /// PROVEN clean (R3-m2 pin set). Extend a prefix only with fresh
 /// matrix evidence — a doctor route row showing zero incompatible
-/// on that release (D2 owns the guest-matrix extensions).
-const PINNED_ROUTE_RELEASES: &[&str] = &["7.3."];
+/// on that release.
+///
+/// D2 guest-matrix extensions (0.3.0): the el9/el10 z-stream
+/// lines plus 7.4 rc6 builds, each proven by a doctor route row
+/// with zero incompatible on the exact build in
+/// [`PINNED_VALIDATED_BY_BUILD`]. The prefixes admit the line to
+/// the drift alarm (a new z-stream build with a drifted prototype
+/// fails loudly — that is the pin's job); the positive hook set
+/// stays per exact build below. 7.4 final is NOT admitted (only
+/// `7.4.0-rc6-`): the rc6 cell does not prove the final release.
+const PINNED_ROUTE_RELEASES: &[&str] = &["7.3.", "5.14.0-741.", "6.12.0-264.", "7.4.0-rc6-"];
 
-/// Route hooks PROVEN validated on the pinned releases (R4-m1):
-/// independent BTF inspection found `crypto_ahash_finup` and
-/// `crypto_ahash_init` on the pinned 7.3 host, so the pin below
-/// requires them validated — an empty-`incompatible` check alone
-/// would pass with every route `missing` (zero hooks proven).
-/// Extend only with fresh matrix evidence (D2 owns the guest
-/// extensions).
-const PINNED_ROUTE_VALIDATED: &[&str] = &["crypto_ahash_finup", "crypto_ahash_init"];
-
-/// Exact releases whose validated route set is PROVEN (R5-m2): the
-/// prefix above admits any 7.3 kernel to the zero-incompatible
-/// check, but the positive hook set is build-specific — a different
-/// 7.3 build may legitimately omit a FUNC from BTF. Only proven
-/// builds assert [`PINNED_ROUTE_VALIDATED`]; other 7.3 builds skip
-/// that leg loudly until D2 proves them.
-const PINNED_VALIDATED_BUILDS: &[&str] = &["7.3.8-300.fc45.x86_64"];
+/// Validated route sets PROVEN per exact build (R4-m1/R5-m2): an
+/// empty-`incompatible` check alone would pass with every route
+/// `missing` (zero hooks proven), so each proven build asserts
+/// its own positive hook set — and the set is build-specific (a
+/// different build may legitimately omit a FUNC from BTF). Only
+/// builds in this table assert; other releases on a pinned
+/// prefix skip that leg loudly until fresh matrix evidence
+/// proves them. Extend only with fresh matrix evidence.
+///
+/// Provenance (D2 guest matrix, doctor route rows + attach
+/// outcomes, all zero incompatible):
+///
+/// - `7.3.8-300.fc45.x86_64`: host; `finup` + `init` validated.
+/// - `5.14.0-741.22.1.el9_9.x86_64`: el9 guest; every route
+///   hook except `crypto_ahash_init` validates (`init` has no
+///   BTF there — out-of-line absence, not drift).
+/// - `6.12.0-264.16.1.el10_3.x86_64`: el10 guest; all five
+///   route hooks validated.
+/// - `7.4.0-rc6-virtme`: 7.4-rc6 guest; `finup` + `init`
+///   validated (`ahash_final`, `shash_update`, `shash_final`
+///   have no BTF on 7.4 — inlined, not drift).
+const PINNED_VALIDATED_BY_BUILD: &[(&str, &[&str])] = &[
+    (
+        "7.3.8-300.fc45.x86_64",
+        &["crypto_ahash_finup", "crypto_ahash_init"],
+    ),
+    (
+        "5.14.0-741.22.1.el9_9.x86_64",
+        &[
+            "crypto_ahash_final",
+            "crypto_ahash_finup",
+            "crypto_shash_update",
+            "crypto_shash_final",
+        ],
+    ),
+    (
+        "6.12.0-264.16.1.el10_3.x86_64",
+        &[
+            "crypto_ahash_final",
+            "crypto_ahash_finup",
+            "crypto_ahash_init",
+            "crypto_shash_update",
+            "crypto_shash_final",
+        ],
+    ),
+    (
+        "7.4.0-rc6-virtme",
+        &["crypto_ahash_finup", "crypto_ahash_init"],
+    ),
+];
 
 /// R3-m2: zero-incompatible pin for PINNED kernel releases only.
 /// The generic canary below accepts per-route skip outcomes on ANY
@@ -485,21 +528,32 @@ fn route_hooks_validate_clean_on_pinned_kernels() {
     // R4-m1: the proven hooks must actually be validated (not
     // merely non-incompatible) — the pin proves live coverage,
     // not just the absence of drift. R5-m2: only on proven builds
-    // (exact release match) — other 7.3 builds skip this leg.
-    if PINNED_VALIDATED_BUILDS.contains(&release.trim()) {
-        for hook in PINNED_ROUTE_VALIDATED {
-            assert!(
-                route.ids.contains_key(*hook),
-                "pinned kernels validate {hook}: ids={:?} missing={:?}",
-                route.ids.keys().collect::<Vec<_>>(),
-                route.missing
+    // (exact release match against the per-build table) — other
+    // builds on a pinned prefix skip this leg loudly.
+    match PINNED_VALIDATED_BY_BUILD
+        .iter()
+        .find(|(build, _)| *build == release.trim())
+    {
+        Some((_, hooks)) => {
+            for hook in *hooks {
+                assert!(
+                    route.ids.contains_key(*hook),
+                    "pinned kernels validate {hook}: ids={:?} missing={:?}",
+                    route.ids.keys().collect::<Vec<_>>(),
+                    route.missing
+                );
+            }
+        }
+        None => {
+            println!(
+                "SKIP: validated hook sets proven on {:?}, host runs {}",
+                PINNED_VALIDATED_BY_BUILD
+                    .iter()
+                    .map(|(build, _)| *build)
+                    .collect::<Vec<_>>(),
+                release.trim()
             );
         }
-    } else {
-        println!(
-            "SKIP: validated hook set proven on {PINNED_VALIDATED_BUILDS:?}, host runs {}",
-            release.trim()
-        );
     }
 }
 
