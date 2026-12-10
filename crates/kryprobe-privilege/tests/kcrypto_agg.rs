@@ -1423,9 +1423,10 @@ fn c3_first_member_links_reverified() {
 // length honesty (MAJOR#3), live through real kernel traffic.
 // ---------------------------------------------------------------------------
 
-/// Fresh RSA key material for the akcipher oracle: a 2048-bit keypair
-/// + self-signed cert, generated per test (no committed secrets —
-/// the sensor keys on the kernel alg name, never the subject).
+/// Fresh RSA key material for the akcipher oracle: a 2048-bit
+/// keypair plus a self-signed cert, generated per test (no
+/// committed secrets — the sensor keys on the kernel alg name,
+/// never the subject).
 struct RsaKeymat {
     dir: PathBuf,
     cert_der: PathBuf,

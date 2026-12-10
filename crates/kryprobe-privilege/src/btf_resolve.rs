@@ -679,7 +679,7 @@ pub fn resolve_kfunc_ids() -> Result<HashMap<String, u32>, BtfError> {
     btf_ids_from_btf_for(&btf, KFUNC_SYMBOLS)
 }
 
-/// Resolve the 9 [`AggregateOffsets`] from vmlinux BTF. Unprivileged.
+/// Resolve the [`AggregateOffsets`] from vmlinux BTF. Unprivileged.
 ///
 /// Fail-closed on the C3 first-member links: the BPF hardcodes 0 for
 /// the four [`FIRST_MEMBER_LINKS`] below, so any nonzero live offset is
