@@ -2,6 +2,8 @@
 
 key 16B 0x42, IV 16B 0x11, pt 32B 0xAA, accept per op.
 Usage: afalg-cipher.py <enc|dec> <alg> <n>
+The dec leg decrypts /tmp/afalg-ct.bin (first enc op's
+ciphertext), so an enc run must come first.
 """
 import socket
 import struct
