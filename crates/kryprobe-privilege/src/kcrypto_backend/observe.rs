@@ -26,7 +26,7 @@ use serde_json::json;
 // D8 decode tables (exact).
 // ---------------------------------------------------------------------------
 
-/// `(fam, op) → symbol`: the 14 D8 rows; `None` is honest-unknown (ANY+exec
+/// `(fam, op) → symbol`: the 15 D8 rows; `None` is honest-unknown (ANY+exec
 /// and other live-impossible combos carry no symbol — the inventory marker
 /// keeps them visible, never silent).
 pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
@@ -44,6 +44,7 @@ pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
         KOP_FINAL if fam == KFAM_AHASH => Some("crypto_ahash_final"),
         KOP_FINAL if fam == KFAM_SHASH => Some("crypto_shash_final"),
         KOP_UPDATE if fam == KFAM_SHASH => Some("crypto_shash_update"),
+        KOP_UPDATE if fam == KFAM_AHASH => Some("crypto_ahash_update"),
         KOP_INIT if fam == KFAM_AHASH => Some("crypto_ahash_init"),
         _ => None,
     }

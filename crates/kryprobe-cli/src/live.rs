@@ -125,11 +125,11 @@ fn route_coverage() -> (usize, RouteResolution) {
 
 /// Warns (stderr, human channel) when transform setup was captured
 /// but zero operation rows completed: either idle transforms, or
-/// traffic on paths kryprobe cannot hook yet (`crypto_ahash_update`
-/// is out-of-line on 6.12+ but inline-only on 5.14 — its leg is
-/// unobservable until the sixth route hook lands). The route-hook
-/// names missing here ride along so a silent zero always names its
-/// coverage.
+/// traffic on paths kryprobe cannot hook here (e.g. the
+/// `crypto_ahash_update` leg on 5.14, where it is a static inline —
+/// hooked wherever out-of-line since the D3 sixth route hook).
+/// The route-hook names missing here ride along so a silent zero
+/// always names its coverage.
 /// Pure predicate behind the setup-without-ops note: transform
 /// allocation present with zero operation rows. Setup means alloc
 /// rows (`Initialization` + `KeyManagement`) — per-request init is
@@ -176,8 +176,7 @@ fn note_setup_without_ops(observations: &[NativeObservation]) {
         eprintln!(
             "kryprobe: note: transform setup captured but zero operation rows — \
              idle transforms, or traffic on unhookable paths \
-             (ahash_update leg unhooked; route hooks missing here: {route}; \
-             incompatible here: {drift})"
+             (route hooks missing here: {route}; incompatible here: {drift})"
         );
     }
 }

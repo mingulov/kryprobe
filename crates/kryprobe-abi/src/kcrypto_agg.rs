@@ -115,8 +115,11 @@ pub const KPROG_AHASHINIT: u32 = 11;
 pub const KPROG_SHASHUPDATE: u32 = 12;
 /// `crypto_shash_final` exit (route hook).
 pub const KPROG_SHASHFINAL: u32 = 13;
+/// `crypto_ahash_update` exit (route hook: out-of-line on 6.12+,
+/// static inline on 5.14 where it stays `Missing`).
+pub const KPROG_AHASHUPDATE: u32 = 14;
 /// Program count: sizes every per-program lane map.
-pub const N_KPROGS: u32 = 14;
+pub const N_KPROGS: u32 = 15;
 
 /// `KTOT` slots: one [`VAgg`] lane per program (was 1 shared slot —
 /// cross-program interleavings on one CPU lost increments).

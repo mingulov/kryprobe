@@ -165,7 +165,8 @@ const KPROG_AHASHFINUP: u32 = 10;
 const KPROG_AHASHINIT: u32 = 11;
 const KPROG_SHASHUPDATE: u32 = 12;
 const KPROG_SHASHFINAL: u32 = 13;
-const N_KPROGS: u32 = 14;
+const KPROG_AHASHUPDATE: u32 = 14;
+const N_KPROGS: u32 = 15;
 
 /// `BPF_NOEXIST` (`enum bpf_map_update_elem_flags`, UAPI `linux/bpf.h`).
 const BPF_NOEXIST: u64 = 1;
@@ -1625,7 +1626,7 @@ fn load_cfg() -> Option<Cfg> {
 }
 
 // ---------------------------------------------------------------------------
-// Programs (14 fexit points: 9 core + 5 route; section suffix = attach symbol)
+// Programs (15 fexit points: 9 core + 6 route; section suffix = attach symbol)
 // ---------------------------------------------------------------------------
 
 /// `crypto_alloc_tfm_node(alg_name, ...)` exit: requested-name identity
@@ -2307,6 +2308,54 @@ fn kcrypto_shashfinal_inner(ctx: FExitContext) -> i32 {
         KOP_FINAL,
         classify_ret(ret as i32),
         0,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        &ctx,
+    )
+}
+
+/// `crypto_ahash_update(req)` exit: same chase as finup; `nbytes`
+/// from the request (the update length lives in `req->nbytes`).
+#[fexit(function = "crypto_ahash_update")]
+pub fn kcrypto_ahashupdate(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_AHASHUPDATE) {
+        return 0;
+    }
+    let rc = kcrypto_ahashupdate_inner(ctx);
+    fence_release(KPROG_AHASHUPDATE);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_AHASHUPDATE, KDROPS_CFG);
+        return 0;
+    };
+    let req: u64 = ctx.arg(0);
+    if req == 0 {
+        drop_inc(KPROG_AHASHUPDATE, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_AHASHUPDATE, KDROPS_FRET);
+        return 0;
+    };
+    let nbytes = read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64;
+    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_AHASHUPDATE, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_AHASHUPDATE,
+        KFAM_AHASH,
+        KOP_UPDATE,
+        classify_ret(ret as i32),
+        nbytes,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
         &cfg,

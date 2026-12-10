@@ -579,12 +579,13 @@ impl<'a> Btf<'a> {
     }
 
     /// FUNC id of the route hook `name` proven against the shape its
-    /// fexit program reads (M6): each of the five route symbols
+    /// fexit program reads (M6): each of the six route symbols
     /// dispatches to the validator matching its TRUE kernel
-    /// prototype — all three ahash hooks are 1-argument (`int (struct
+    /// prototype — all four ahash hooks are 1-argument (`int (struct
     /// ahash_request *)`, via [`Btf::lifecycle_proto_id`]: `finup`
     /// finalizes from the request's own scatterlist, it never took
-    /// `(data, len)` — the host-BTF partition test pins this),
+    /// `(data, len)` — the host-BTF partition test pins this;
+    /// `update` likewise takes only the request),
     /// `shash_update` is 3-argument (`(desc, data, len)`) and
     /// `shash_final` 2-argument (`(desc, out)`) via
     /// [`Btf::shash_route_proto_id`]. A name outside the route table
@@ -596,7 +597,10 @@ impl<'a> Btf<'a> {
     /// [`BtfError::IncompatibleDefinitions`] on a rival root.
     pub(crate) fn route_proto_id(&self, name: &str) -> Result<u32, BtfError> {
         let (id, pointee, request) = match name {
-            "crypto_ahash_init" | "crypto_ahash_final" | "crypto_ahash_finup" => {
+            "crypto_ahash_init"
+            | "crypto_ahash_final"
+            | "crypto_ahash_finup"
+            | "crypto_ahash_update" => {
                 let (id, pointee) = self.lifecycle_proto_id(name, "ahash_request")?;
                 (id, pointee, "ahash_request")
             }

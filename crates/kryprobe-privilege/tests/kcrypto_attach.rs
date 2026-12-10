@@ -5,7 +5,7 @@
 //! Pure tests (parse, pin gate, resolver) run everywhere, including
 //! `cargo xtask check`. The two `#[ignore]`d lane tests need root +
 //! objects (`cargo xtask test bpf`) and skip honestly otherwise
-//! (`token_plumbing` idiom). The attach matrix loads the true 14-prog
+//! (`token_plumbing` idiom). The attach matrix loads the true 15-prog
 //! fexit object ONCE (each program binds its own section suffix) and
 //! asserts a live link for every loaded point through the loader's
 //! own handles plus procfs fd kinds (no bpftool oracle).
@@ -92,14 +92,14 @@ fn parse_reports_kcrypto_dims() {
 }
 
 #[test]
-fn parse_finds_fourteen_fexit_programs() {
+fn parse_finds_fifteen_fexit_programs() {
     let bytes = kcrypto_bytes();
     let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
-    // The sensor: 9 core fexit programs + 5 route hash programs, one
+    // The sensor: 9 core fexit programs + 6 route hash programs, one
     // per symbol (route programs load as Missing where the kernel
     // lacks the out-of-line function).
-    assert_eq!(parsed.programs.len(), 14);
-    let mut suffixes: Vec<&str> = Vec::with_capacity(14);
+    assert_eq!(parsed.programs.len(), 15);
+    let mut suffixes: Vec<&str> = Vec::with_capacity(15);
     for prog in &parsed.programs {
         let suffix = prog.section.strip_prefix("fexit/").unwrap_or_else(|| {
             panic!("section must be fexit/*, got {}", prog.section);
@@ -114,7 +114,7 @@ fn parse_finds_fourteen_fexit_programs() {
     want.sort_unstable();
     assert_eq!(
         suffixes, want,
-        "fexit sections must cover the 9 core + 5 route symbols"
+        "fexit sections must cover the 9 core + 6 route symbols"
     );
 }
 
@@ -420,14 +420,14 @@ fn attach_all_points() {
     let ids = resolve_btf_ids().expect("P0 symbols must resolve");
     let route = resolve_route_btf_ids().expect("route resolve reads BTF");
     let route_ids = &route.ids;
-    // ONE load of the true 14-prog object with the core ids plus the
+    // ONE load of the true 15-prog object with the core ids plus the
     // route ids that resolve here; every program binds its own
     // section suffix, unresolvable route sections skip as Missing.
     let entries = all_attach_ids(&ids, route_ids);
     let want = entries.len();
     let (loaded, statuses) = load_kcrypto(&bytes, &entries, None)
         .unwrap_or_else(|err| panic!("sensor load failed: {err}"));
-    assert_eq!(statuses.len(), 14);
+    assert_eq!(statuses.len(), 15);
     for status in &statuses {
         assert!(
             matches!(

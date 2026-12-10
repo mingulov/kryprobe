@@ -269,6 +269,7 @@ fn expected_symbol(fam: u8, op: u8) -> Option<&'static str> {
         KOP_FINAL if fam == KFAM_AHASH => Some("crypto_ahash_final"),
         KOP_FINAL if fam == KFAM_SHASH => Some("crypto_shash_final"),
         KOP_UPDATE if fam == KFAM_SHASH => Some("crypto_shash_update"),
+        KOP_UPDATE if fam == KFAM_AHASH => Some("crypto_ahash_update"),
         KOP_INIT if fam == KFAM_AHASH => Some("crypto_ahash_init"),
         _ => None,
     }

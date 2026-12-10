@@ -461,19 +461,27 @@ const PINNED_ROUTE_RELEASES: &[&str] = &[
 /// Provenance (D2 guest matrix, doctor route rows + attach
 /// outcomes, all zero incompatible):
 ///
-/// - `7.3.8-300.fc45.x86_64`: host; `finup` + `init` validated.
-/// - `5.14.0-741.22.1.el9_9.x86_64`: el9 guest; every route
-///   hook except `crypto_ahash_init` validates (`init` has no
-///   BTF there — out-of-line absence, not drift).
-/// - `6.12.0-264.16.1.el10_3.x86_64`: el10 guest; all five
-///   route hooks validated.
+/// - `7.3.8-300.fc45.x86_64`: host; `finup` + `init` + `update`
+///   validated (D3 sixth hook: doctor 3/6 + attach 3/3 live).
+/// - `5.14.0-741.22.1.el9_9.x86_64`: el9 guest; the other four
+///   route hooks validate (`init` and `update` have no BTF
+///   there — out-of-line absence, not drift).
+/// - `6.12.0-264.16.1.el10_3.x86_64`: el10 guest; the five D2
+///   route hooks validated (`update` validation pending the D3
+///   guest re-run — out-of-line per D2 ftrace, not yet resolved
+///   with the six-hook tree).
 /// - `7.4.0-rc6-virtme`: 7.4-rc6 guest; `finup` + `init`
 ///   validated (`ahash_final`, `shash_update`, `shash_final`
-///   have no BTF on 7.4 — inlined, not drift).
+///   have no BTF on 7.4 — inlined, not drift; `update`
+///   validation pending the D3 guest re-run, same as el10).
 const PINNED_VALIDATED_BY_BUILD: &[(&str, &[&str])] = &[
     (
         "7.3.8-300.fc45.x86_64",
-        &["crypto_ahash_finup", "crypto_ahash_init"],
+        &[
+            "crypto_ahash_finup",
+            "crypto_ahash_init",
+            "crypto_ahash_update",
+        ],
     ),
     (
         "5.14.0-741.22.1.el9_9.x86_64",
@@ -585,14 +593,14 @@ fn configured_entry_writes_kcfg_from_resolver() {
     let bytes = kcrypto_bytes();
     let (sensor, points) = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
-    // M1: the 14-prog object carries 9 core points (always loaded +
-    // attached) and 5 route points, each checked independently
+    // M1: the 15-prog object carries 9 core points (always loaded +
+    // attached) and 6 route points, each checked independently
     // against live BTF: validated hooks attach, missing and
     // incompatible ones skip as `Missing` (never attached).
     assert_eq!(
         points.len(),
         KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
-        "the matrix is 9 core + 5 route points"
+        "the matrix is 9 core + 6 route points"
     );
     // R2-m3: exact identity sets BEFORE outcome checks — duplicates
     // rejected first (a duplicate must never substitute for an
