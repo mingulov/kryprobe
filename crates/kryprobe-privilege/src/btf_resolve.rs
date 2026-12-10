@@ -372,13 +372,12 @@ pub struct AggregateOffsets {
     pub alg_name: u32,
     /// `crypto_alg.cra_driver_name`.
     pub alg_drv: u32,
-    /// `crypto_alg.cra_name` array extent in bytes (R4-M1: the BPF
-    /// bounds its 128B alg scan at this length — on 64/64 kernels
-    /// the copy window extends past the field, and the scan bound
-    /// keeps stranger bytes out of the `KAGG` key).
+    /// `crypto_alg.cra_name` array extent in bytes (R5-M1: the BPF
+    /// stops its alg probe read at this length, so the copy window
+    /// never crosses the field; the R4-M1 scan bound backstops it).
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` array extent in bytes (same
-    /// R4-M1 scan bound for the 128B driver copy).
+    /// R5-M1 read bound + R4-M1 scan backstop for the driver copy).
     pub alg_drv_len: u32,
     /// `task_struct.flags`.
     pub task_flags: u32,

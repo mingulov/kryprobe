@@ -66,8 +66,8 @@ the BPF cannot chase request→tfm→algorithm.
 | `task_group_leader_off` | u32 | BTF `task_struct.group_leader` (ctx-v1, F5) | kernel layout metadata |
 | `gl_ok` | u8 | nonzero iff the group-leader offset resolved (ctx-v1, F5) | resolution flag, not an observation |
 | `_pad4` | 3B | zero | reserved, always 0 |
-| `alg_name_len` | u32 | BTF `crypto_alg.cra_name` array extent, clamped to 128 (R4-M1) | kernel layout metadata (scan bound, not an observation) |
-| `alg_drv_len` | u32 | BTF `crypto_alg.cra_driver_name` array extent, clamped to 128 (R4-M1) | kernel layout metadata (scan bound, not an observation) |
+| `alg_name_len` | u32 | BTF `crypto_alg.cra_name` array extent, clamped to 128 (R5-M1) | kernel layout metadata (read bound + scan backstop, not an observation) |
+| `alg_drv_len` | u32 | BTF `crypto_alg.cra_driver_name` array extent, clamped to 128 (R5-M1) | kernel layout metadata (read bound + scan backstop, not an observation) |
 
 ## `KAGG` key: attribution head + identity (260B `KAgg`)
 
