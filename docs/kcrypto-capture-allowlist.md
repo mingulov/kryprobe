@@ -49,7 +49,7 @@ the BPF cannot chase request→tfm→algorithm.
 | `aead_cryptlen_off` | u32 | BTF `aead_request.cryptlen` | kernel layout metadata |
 | `ahash_nbytes_off` | u32 | BTF `ahash_request.nbytes` | kernel layout metadata |
 | `shash_base` | u32 | BTF `crypto_shash.base` | kernel layout metadata (replaces the retired C3 hardcoded-0 link: @0 on 7.0, @8 on 6.12) |
-| `_pad` | u32 | zero | reserved, always 0 |
+| `akcipher_base` | u32 | BTF `crypto_akcipher.base` | kernel layout metadata (@8 on 7.3 — loader-resolved like `shash_base`, never hardcoded) |
 | `task_real_parent` | u32 | BTF `task_struct.real_parent` (K5) | kernel layout metadata |
 | `task_tgid` | u32 | BTF `task_struct.tgid` (K5) | kernel layout metadata |
 | `task_comm` | u32 | BTF `task_struct.comm` (K5) | kernel layout metadata |

@@ -76,6 +76,7 @@ const KFAM_SK: u8 = 1;
 const KFAM_AEAD: u8 = 2;
 const KFAM_AHASH: u8 = 3;
 const KFAM_SHASH: u8 = 4;
+const KFAM_AKCIPHER: u8 = 5;
 
 const KOP_ALLOC: u8 = 1;
 // Op 2 (destroy) stays reserved: its exit cannot establish a live transform.
@@ -166,7 +167,9 @@ const KPROG_AHASHINIT: u32 = 11;
 const KPROG_SHASHUPDATE: u32 = 12;
 const KPROG_SHASHFINAL: u32 = 13;
 const KPROG_AHASHUPDATE: u32 = 14;
-const N_KPROGS: u32 = 15;
+const KPROG_AKCIPHERENC: u32 = 15;
+const KPROG_AKCIPHERDEC: u32 = 16;
+const N_KPROGS: u32 = 17;
 
 /// `BPF_NOEXIST` (`enum bpf_map_update_elem_flags`, UAPI `linux/bpf.h`).
 const BPF_NOEXIST: u64 = 1;
@@ -193,8 +196,9 @@ const MAX_ERRNO: u64 = 4095;
 // Twinned structs (mirror: kryprobe-abi/src/kcrypto_agg.rs)
 // ---------------------------------------------------------------------------
 
-/// `KCFG` value: the K1 offsets, kthread flag, and pad (44B
-/// head, offsets unchanged), the 7 K5 attribution offsets with
+/// `KCFG` value: the K1 offsets, kthread flag, and the
+/// akcipher base link (44B head, offsets unchanged), the 7 K5
+/// attribution offsets with
 /// `parent_ok`/`params_ok` and pad (76B), the ctx-v1 lifetime offset
 /// with `start_ok` and pad (84B), the ctx-v1 group-leader offset
 /// with `gl_ok` and pad (92B), and the R4-M1 name-scan bounds (100B
@@ -211,7 +215,7 @@ pub struct KConfig {
     pub aead_cryptlen_off: u32,
     pub ahash_nbytes_off: u32,
     pub shash_base: u32,
-    pub _pad: u32,
+    pub akcipher_base: u32,
     pub task_real_parent: u32,
     pub task_tgid: u32,
     pub task_comm: u32,
@@ -1592,6 +1596,7 @@ struct Cfg {
     aead_cryptlen_off: u32,
     ahash_nbytes_off: u32,
     shash_base: u32,
+    akcipher_base: u32,
     alg_name_len: u32,
     alg_drv_len: u32,
 }
@@ -1617,6 +1622,7 @@ fn load_cfg() -> Option<Cfg> {
                 aead_cryptlen_off: cfg.aead_cryptlen_off,
                 ahash_nbytes_off: cfg.ahash_nbytes_off,
                 shash_base: cfg.shash_base,
+                akcipher_base: cfg.akcipher_base,
                 alg_name_len: cfg.alg_name_len,
                 alg_drv_len: cfg.alg_drv_len,
             })
@@ -1626,7 +1632,7 @@ fn load_cfg() -> Option<Cfg> {
 }
 
 // ---------------------------------------------------------------------------
-// Programs (15 fexit points: 9 core + 6 route; section suffix = attach symbol)
+// Programs (17 fexit points: 9 core + 8 route; section suffix = attach symbol)
 // ---------------------------------------------------------------------------
 
 /// `crypto_alloc_tfm_node(alg_name, ...)` exit: requested-name identity
@@ -2356,6 +2362,108 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
         KOP_UPDATE,
         classify_ret(ret as i32),
         nbytes,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        &ctx,
+    )
+}
+
+/// `crypto_akcipher_sync_encrypt(tfm, src, slen, dst, dlen)` exit:
+/// `nbytes` is the `slen` input word (low 32 bits, R2-M2 — same
+/// u32-arg rule as the shash update leg); the alg chase adds the
+/// KCFG `akcipher_base` first (`crypto_akcipher.base` is @ 8 on
+/// 7.3 — `reqsize` + alignment pad lead — NOT a first member;
+/// loader-resolved like `shash_base`).
+#[fexit(function = "crypto_akcipher_sync_encrypt")]
+pub fn kcrypto_akcipherenc(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_AKCIPHERENC) {
+        return 0;
+    }
+    let rc = kcrypto_akcipherenc_inner(ctx);
+    fence_release(KPROG_AKCIPHERENC);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_akcipherenc_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_AKCIPHERENC, KDROPS_CFG);
+        return 0;
+    };
+    let tfm: u64 = ctx.arg(0);
+    if tfm == 0 {
+        drop_inc(KPROG_AKCIPHERENC, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_AKCIPHERENC, KDROPS_FRET);
+        return 0;
+    };
+    // Low 32 bits are the `unsigned int` slen (R2-M2).
+    let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
+    let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_AKCIPHERENC, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_AKCIPHERENC,
+        KFAM_AKCIPHER,
+        KOP_ENC,
+        classify_ret(ret as i32),
+        slen,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        &ctx,
+    )
+}
+
+/// `crypto_akcipher_sync_decrypt(tfm, src, slen, dst, dlen)` exit:
+/// same shape as the encrypt twin (`nbytes` = `slen`).
+#[fexit(function = "crypto_akcipher_sync_decrypt")]
+pub fn kcrypto_akcipherdec(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_AKCIPHERDEC) {
+        return 0;
+    }
+    let rc = kcrypto_akcipherdec_inner(ctx);
+    fence_release(KPROG_AKCIPHERDEC);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_akcipherdec_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_AKCIPHERDEC, KDROPS_CFG);
+        return 0;
+    };
+    let tfm: u64 = ctx.arg(0);
+    if tfm == 0 {
+        drop_inc(KPROG_AKCIPHERDEC, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_AKCIPHERDEC, KDROPS_FRET);
+        return 0;
+    };
+    // Low 32 bits are the `unsigned int` slen (R2-M2).
+    let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
+    let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_AKCIPHERDEC, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_AKCIPHERDEC,
+        KFAM_AKCIPHER,
+        KOP_DEC,
+        classify_ret(ret as i32),
+        slen,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
         &cfg,

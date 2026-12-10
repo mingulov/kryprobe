@@ -578,8 +578,104 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
+    /// FUNC id of an akcipher sync route hook proven against the
+    /// shape its fexit program reads: exactly 5 arguments —
+    /// `(tfm, src, slen, dst, dlen)` — with `arg0` a pointer at
+    /// STRUCT `crypto_akcipher` (the chase root; the R2-M1 bound
+    /// check in [`Btf::route_proto_id`] compares this pointee
+    /// against the entry def), `arg1`/`arg3` pointers (the BPF
+    /// never dereferences the buffers, so their targets stay
+    /// unpinned), `arg2`/`arg4` exact 32-bit length words at bit
+    /// offset 0 (the BPF masks the low 32 bits — R2-M2), and a
+    /// signed 32-bit int return ([`Btf::int_return_exact`]).
+    /// The `crypto_akcipher.base` link offset is NOT proven here:
+    /// it resolves in the aggregate pass (`akcipher_base`,
+    /// loader-side like `shash_base`) and therefore cannot gate a
+    /// per-route validator.
+    pub(crate) fn akcipher_sync_proto_id(&self, name: &str) -> Result<(u32, u32), BtfError> {
+        let bad_proto = |reason: String| BtfError::BadPrototype {
+            name: name.to_owned(),
+            reason,
+        };
+        let id = self.func_id(name)?.ok_or_else(|| BtfError::MissingFunc {
+            name: name.to_owned(),
+        })?;
+        let target = self.rec(id)?.size_or_type;
+        let proto = self.rec(target)?;
+        if proto.kind != KIND_FUNC_PROTO {
+            return Err(bad_proto(format!(
+                "FUNC target id {target} is kind {}, not FUNC_PROTO",
+                proto.kind
+            )));
+        }
+        if proto.vlen != 5 {
+            return Err(bad_proto(format!(
+                "prototype takes {} arguments, want exactly 5",
+                proto.vlen
+            )));
+        }
+        let arg0 = read_u32(self.bytes, proto.aux_at + 4, "proto arg0 type")?;
+        let tfm = self.rec(self.chase_wrappers(arg0)?)?;
+        if tfm.kind != KIND_PTR {
+            return Err(bad_proto("arg0 is not a pointer".to_owned()));
+        }
+        let pointee_id = self.chase_wrappers(tfm.size_or_type)?;
+        let pointee = self.rec(pointee_id)?;
+        if pointee.kind != KIND_STRUCT {
+            return Err(bad_proto(format!(
+                "arg0 points at kind {}, not STRUCT crypto_akcipher",
+                pointee.kind
+            )));
+        }
+        if !self.name_is(pointee, "crypto_akcipher")? {
+            return Err(bad_proto(
+                "arg0 points at the wrong STRUCT, not crypto_akcipher".to_owned(),
+            ));
+        }
+        for (idx, what) in [(1u32, "arg1 src"), (3u32, "arg3 dst")] {
+            let arg = read_u32(
+                self.bytes,
+                proto.aux_at + (idx as usize) * 8 + 4,
+                "proto buffer arg type",
+            )?;
+            let buf = self.rec(self.chase_wrappers(arg)?)?;
+            if buf.kind != KIND_PTR {
+                return Err(bad_proto(format!("{what} is not a pointer")));
+            }
+        }
+        for (idx, what) in [(2u32, "arg2 slen"), (4u32, "arg4 dlen")] {
+            let arg = read_u32(
+                self.bytes,
+                proto.aux_at + (idx as usize) * 8 + 4,
+                "proto length arg type",
+            )?;
+            let len = self.rec(self.chase_wrappers(arg)?)?;
+            if len.kind != KIND_INT {
+                return Err(bad_proto(format!("{what} is kind {}, not INT", len.kind)));
+            }
+            if len.size_or_type != 4 {
+                return Err(bad_proto(format!(
+                    "{what} INT is {} bytes, not 4",
+                    len.size_or_type
+                )));
+            }
+            let data = read_u32(self.bytes, len.aux_at, "int data")?;
+            let (bits, offset) = (data & 0xff, (data >> 16) & 0xff);
+            if bits != 32 {
+                return Err(bad_proto(format!("{what} INT is {bits} bits, not 32")));
+            }
+            if offset != 0 {
+                return Err(bad_proto(format!(
+                    "{what} INT has bit offset {offset}, not 0"
+                )));
+            }
+        }
+        self.int_return_exact(proto.size_or_type, name)?;
+        Ok((id, pointee_id))
+    }
+
     /// FUNC id of the route hook `name` proven against the shape its
-    /// fexit program reads (M6): each of the six route symbols
+    /// fexit program reads (M6): each of the eight route symbols
     /// dispatches to the validator matching its TRUE kernel
     /// prototype — all four ahash hooks are 1-argument (`int (struct
     /// ahash_request *)`, via [`Btf::lifecycle_proto_id`]: `finup`
@@ -588,7 +684,9 @@ impl<'a> Btf<'a> {
     /// `update` likewise takes only the request),
     /// `shash_update` is 3-argument (`(desc, data, len)`) and
     /// `shash_final` 2-argument (`(desc, out)`) via
-    /// [`Btf::shash_route_proto_id`]. A name outside the route table
+    /// [`Btf::shash_route_proto_id`], and the two akcipher sync
+    /// hooks are 5-argument (`(tfm, src, slen, dst, dlen)`) via
+    /// [`Btf::akcipher_sync_proto_id`]. A name outside the route table
     /// is a programming error ([`BtfError::BadBtf`]); a
     /// present-but-drifted prototype is [`BtfError::BadPrototype`],
     /// which the route resolver surfaces distinctly from missing
@@ -611,6 +709,10 @@ impl<'a> Btf<'a> {
             "crypto_shash_final" => {
                 let (id, pointee) = self.shash_route_proto_id(name, 2)?;
                 (id, pointee, "shash_desc")
+            }
+            "crypto_akcipher_sync_encrypt" | "crypto_akcipher_sync_decrypt" => {
+                let (id, pointee) = self.akcipher_sync_proto_id(name)?;
+                (id, pointee, "crypto_akcipher")
             }
             _ => {
                 return Err(bad(format!(
@@ -2303,6 +2405,150 @@ mod tests {
             btf.route_proto_id(name)
                 .expect("shash route hook dispatches to its arity check");
         }
+    }
+
+    /// Exact 5-arg akcipher sync image: `(tfm, src, slen, dst,
+    /// dlen)` with `arg0` a PTR at STRUCT `crypto_akcipher`,
+    /// buffer PTRs, u32 length words, and a signed int return.
+    fn akcipher_sync_image(name: &str) -> Vec<u8> {
+        let mut img = Img::new();
+        let anon = img.anon();
+        let tfm_name = img.str("crypto_akcipher");
+        img.rec(tfm_name, KIND_STRUCT, 0, 128, &[]); // [1] entry
+        let tfm_ptr = img.rec(anon, KIND_PTR, 0, 1, &[]); // [2]
+        let u8_id = img.int("unsigned char", 1); // [3]
+        let src_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]); // [4]
+        let len_id = img.int("unsigned int", 4); // [5]
+        let dst_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]); // [6]
+        let ret_id = img.int("int", 4); // [7]
+        let aux = proto_aux(&[
+            (0, tfm_ptr),
+            (0, src_ptr),
+            (0, len_id),
+            (0, dst_ptr),
+            (0, len_id),
+        ]);
+        img.rec(anon, KIND_FUNC_PROTO, 5, ret_id, &aux); // [8]
+        let func = img.str(name);
+        img.rec(func, KIND_FUNC, 0, 8, &[]); // [9]
+        img.image()
+    }
+
+    #[test]
+    fn route_dispatch_akcipher_pair_accepts() {
+        for name in [
+            "crypto_akcipher_sync_encrypt",
+            "crypto_akcipher_sync_decrypt",
+        ] {
+            let bytes = akcipher_sync_image(name);
+            let btf = Btf::parse(&bytes).expect("fixture parses");
+            btf.route_proto_id(name)
+                .expect("akcipher route hook dispatches to its 5-arg check");
+        }
+    }
+
+    #[test]
+    fn route_dispatch_akcipher_refuses_4arg() {
+        // Per-symbol dispatch, not blanket acceptance: a 4-arg
+        // sync prototype is drift (want exactly 5).
+        let mut img = Img::new();
+        let anon = img.anon();
+        let tfm_name = img.str("crypto_akcipher");
+        img.rec(tfm_name, KIND_STRUCT, 0, 128, &[]);
+        let tfm_ptr = img.rec(anon, KIND_PTR, 0, 1, &[]);
+        let u8_id = img.int("unsigned char", 1);
+        let src_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]);
+        let len_id = img.int("unsigned int", 4);
+        let ret_id = img.int("int", 4);
+        let aux = proto_aux(&[(0, tfm_ptr), (0, src_ptr), (0, len_id), (0, len_id)]);
+        img.rec(anon, KIND_FUNC_PROTO, 4, ret_id, &aux);
+        let func = img.str("crypto_akcipher_sync_encrypt");
+        img.rec(func, KIND_FUNC, 0, 8, &[]);
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_akcipher_sync_encrypt"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_akcipher_refuses_wrong_pointee() {
+        // `arg0` at STRUCT `crypto_tfm` (not `crypto_akcipher`)
+        // is drift: the chase root would mis-add `akcipher_base`.
+        let mut img = Img::new();
+        let anon = img.anon();
+        let tfm_name = img.str("crypto_tfm");
+        img.rec(tfm_name, KIND_STRUCT, 0, 64, &[]);
+        let tfm_ptr = img.rec(anon, KIND_PTR, 0, 1, &[]);
+        let u8_id = img.int("unsigned char", 1);
+        let src_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]);
+        let len_id = img.int("unsigned int", 4);
+        let dst_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]);
+        let ret_id = img.int("int", 4);
+        let aux = proto_aux(&[
+            (0, tfm_ptr),
+            (0, src_ptr),
+            (0, len_id),
+            (0, dst_ptr),
+            (0, len_id),
+        ]);
+        img.rec(anon, KIND_FUNC_PROTO, 5, ret_id, &aux);
+        let func = img.str("crypto_akcipher_sync_decrypt");
+        img.rec(func, KIND_FUNC, 0, 8, &[]);
+        let entry_name = img.str("crypto_akcipher");
+        img.rec(entry_name, KIND_STRUCT, 0, 128, &[]);
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_akcipher_sync_decrypt"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_rival_akcipher_def_refuses() {
+        // R2-M1 mirror of the ahash/shash rival tests: the
+        // prototype's `crypto_akcipher` root is the SECOND
+        // same-named STRUCT, so the bound first entry refuses.
+        let mut img = Img::new();
+        let anon = img.anon();
+        let entry_name = img.str("crypto_akcipher");
+        img.rec(entry_name, KIND_STRUCT, 0, 128, &[]); // [1] entry
+        let rival_name = img.str("crypto_akcipher");
+        img.rec(rival_name, KIND_STRUCT, 0, 64, &[]); // [2] rival
+        let tfm_ptr = img.rec(anon, KIND_PTR, 0, 2, &[]); // [3] PTR -> rival
+        let u8_id = img.int("unsigned char", 1); // [4]
+        let src_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]); // [5]
+        let len_id = img.int("unsigned int", 4); // [6]
+        let dst_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]); // [7]
+        let ret_id = img.int("int", 4); // [8]
+        let aux = proto_aux(&[
+            (0, tfm_ptr),
+            (0, src_ptr),
+            (0, len_id),
+            (0, dst_ptr),
+            (0, len_id),
+        ]);
+        img.rec(anon, KIND_FUNC_PROTO, 5, ret_id, &aux); // [9]
+        let func = img.str("crypto_akcipher_sync_encrypt");
+        img.rec(func, KIND_FUNC, 0, 9, &[]); // [10]
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .route_proto_id("crypto_akcipher_sync_encrypt")
+            .expect_err("rival root must refuse");
+        assert!(
+            matches!(
+                err,
+                BtfError::IncompatibleDefinitions {
+                    entry_id: 1,
+                    linked_id: 2,
+                    ..
+                }
+            ),
+            "names entry vs rival: {err:?}"
+        );
     }
 
     #[test]

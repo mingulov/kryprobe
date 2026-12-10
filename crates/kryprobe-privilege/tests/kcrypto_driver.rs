@@ -19,10 +19,10 @@
 
 use kryprobe_abi::kcrypto_agg::{
     KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KFAM_AEAD,
-    KFAM_AHASH, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KOP_ALLOC, KOP_DEC, KOP_DESTROY,
-    KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_ERR, KRES_OK,
-    KRES_QUEUED, KRES_UNOBSERVED, VAgg, kcrypto_ident_hash, kctl_from_bytes, kctl_pack_head,
-    kctl_pack_lens,
+    KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KOP_ALLOC, KOP_DEC,
+    KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_ERR,
+    KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, VAgg, kcrypto_ident_hash, kctl_from_bytes,
+    kctl_pack_head, kctl_pack_lens,
 };
 use kryprobe_core::backend::{
     Backend, BackendDriver, BackendRegistry, ConfigureContext, DecodeContext, DetectContext,
@@ -262,6 +262,8 @@ fn expected_symbol(fam: u8, op: u8) -> Option<&'static str> {
         KOP_DEC if fam == KFAM_SK => Some("crypto_skcipher_decrypt"),
         KOP_ENC if fam == KFAM_AEAD => Some("crypto_aead_encrypt"),
         KOP_DEC if fam == KFAM_AEAD => Some("crypto_aead_decrypt"),
+        KOP_ENC if fam == KFAM_AKCIPHER => Some("crypto_akcipher_sync_encrypt"),
+        KOP_DEC if fam == KFAM_AKCIPHER => Some("crypto_akcipher_sync_decrypt"),
         KOP_DIGEST if fam == KFAM_AHASH => Some("crypto_ahash_digest"),
         KOP_DIGEST if fam == KFAM_SHASH => Some("crypto_shash_digest"),
         KOP_FINUP if fam == KFAM_SHASH => Some("crypto_shash_finup"),

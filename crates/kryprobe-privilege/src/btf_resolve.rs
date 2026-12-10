@@ -3,7 +3,7 @@
 //!
 //! [`resolve_btf_ids`] finds the 9 P0 kcrypto attach symbols
 //! (`evidence/k0/P0-btf-ids.txt`); [`resolve_aggregate_offsets`]
-//! returns the 9 explicit-offset reads the aggregate BPF needs (K0 P2
+//! returns the 10 explicit-offset reads the aggregate BPF needs (K0 P2
 //! chain + `task_struct.flags` for the kthread classifier + the C2
 //! AEAD/ahash length reads + the `crypto_shash.base` link (6.12 moved
 //! it to byte 8 — G6 option (a): loader-side resolution, no CO-RE
@@ -19,7 +19,7 @@
 //! (`Documentation/bpf/btf.rst`, UAPI `linux/btf.h`).
 //!
 //! K1 Task 3 adds the CONFIG injection: [`kconfig_from_offsets`] (pure
-//! 9-offsets + K5 attribution offsets + ctx-v1 pairs + R4-M1 scan
+//! 10-offsets + K5 attribution offsets + ctx-v1 pairs + R4-M1 scan
 //! bounds → 100B projection) and
 //! [`load_kcrypto_configured`] (the single resolve → load → write-KCFG
 //! → attach entry; F03 splits it into [`load_kcrypto_staged`] +
@@ -73,15 +73,17 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
     "crypto_shash_finup",
 ];
 
-/// The 6 route hash symbols: alternate hash entry points whose
+/// The 8 route symbols: alternate entry points whose
 /// out-of-line presence varies by kernel (e.g. `crypto_ahash_final`
 /// exists on 5.14/6.12 but not 7.3/7.4; `crypto_ahash_init` exists
 /// on 6.12/7.3/7.4 but not 5.14; `crypto_shash_update`/
 /// `crypto_shash_final` exist on 5.14/6.12 but not 7.3/7.4;
 /// `crypto_ahash_update` exists on 6.12+ but is a static inline
-/// on 5.14, where no fexit can attach (D3 sixth hook: host 7.3.8
-/// validates 3/6 with zero incompatible; el9 stays 4/6 with
-/// `update` missing; el10/7.4 `update` validation pending the
+/// on 5.14, where no fexit can attach; the two
+/// `crypto_akcipher_sync_*` wrappers are out-of-line on 6.12+ but
+/// absent on 5.14 (D3 M4 hooks: host 7.3.8 validates 5/8 with zero
+/// incompatible; el9 stays 4/8 with `init`, `update` and both
+/// sync wrappers missing; el10/7.4 sync validation pending the
 /// D3 guest re-run). Resolved best-effort by
 /// [`resolve_route_btf_ids`]: a missing one skips its program
 /// (`Missing`, never gating) and is named in coverage; a present
@@ -94,6 +96,8 @@ pub const KCRYPTO_ROUTE_SYMBOLS: &[&str] = &[
     "crypto_shash_update",
     "crypto_shash_final",
     "crypto_ahash_update",
+    "crypto_akcipher_sync_encrypt",
+    "crypto_akcipher_sync_decrypt",
 ];
 
 /// Program-name side of the route mapping, index-parallel to
@@ -109,6 +113,8 @@ pub const KCRYPTO_ROUTE_PROGRAMS: &[&str] = &[
     "kcrypto_shashupdate",
     "kcrypto_shashfinal",
     "kcrypto_ahashupdate",
+    "kcrypto_akcipherenc",
+    "kcrypto_akcipherdec",
 ];
 
 /// Route symbol for a route program name (`None` for core/other
@@ -392,6 +398,9 @@ pub struct AggregateOffsets {
     /// `crypto_shash.base` (shash tfm link; @0 on 7.0, @8 on 6.12 —
     /// CONFIG-resolved so the reorder resolves instead of refusing).
     pub shash_base: u32,
+    /// `crypto_akcipher.base` (akcipher tfm link; @8 on 7.3 —
+    /// CONFIG-resolved like the shash link, never hardcoded).
+    pub akcipher_base: u32,
 }
 
 /// Explicit-offset reads for the lifecycle BPF (all u32 byte
@@ -740,8 +749,9 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
 }
 
 /// Pure CONFIG projection (K1 Task 3 head, K5 Task 3 tail, ctx-v1
-/// lifetime pairs, R4-M1 name-scan bounds): the 9 resolved offsets,
-/// [`PF_KTHREAD`], and zero pad project to the 100B [`KConfig`] in
+/// lifetime pairs, R4-M1 name-scan bounds): the 10 resolved offsets
+/// (the former zero pad word is `akcipher_base` now) plus
+/// [`PF_KTHREAD`] project to the 100B [`KConfig`] in
 /// C2 word order, with the 7 K5 attribution offsets plus flags
 /// (`parent_ok`/`params_ok` nonzero iff the group resolved — a false
 /// flag pairs with group zeros by [`resolve_kcrypto_offsets`]), the
@@ -764,7 +774,7 @@ pub fn kconfig_from_offsets(off: AggregateOffsets, k5: KcryptoOffsets) -> KConfi
         aead_cryptlen_off: off.aead_cryptlen_off,
         ahash_nbytes_off: off.ahash_nbytes_off,
         shash_base: off.shash_base,
-        _pad: 0,
+        akcipher_base: off.akcipher_base,
         task_real_parent: k5.task_real_parent,
         task_tgid: k5.task_tgid,
         task_comm: k5.task_comm,
@@ -1531,6 +1541,18 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     let (shash_base, shash_tfm_id) =
         btf.member_embedded_target_in(shash_entry, "crypto_shash", "base", "crypto_tfm")?;
     require_proto_root("crypto_tfm", tfm_entry, shash_tfm_id, "crypto_shash.base")?;
+    // Akcipher frontend base (the BPF adds this to the sync
+    // `tfm` argument before the tfm→alg chase — @8 on 7.3, so
+    // NOT a C3 first-member link; resolved like the shash link).
+    let akcipher_entry = btf.find_struct("crypto_akcipher")?;
+    let (akcipher_base, akcipher_tfm_id) =
+        btf.member_embedded_target_in(akcipher_entry, "crypto_akcipher", "base", "crypto_tfm")?;
+    require_proto_root(
+        "crypto_tfm",
+        tfm_entry,
+        akcipher_tfm_id,
+        "crypto_akcipher.base",
+    )?;
     let out = AggregateOffsets {
         sk_req_base,
         async_tfm,
@@ -1543,6 +1565,7 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
         aead_cryptlen_off,
         ahash_nbytes_off,
         shash_base,
+        akcipher_base,
     };
     // C3 first-member links: literal offset 0 (the BPF hardcodes 0)
     // AND the member shape the BPF reads there (R3-M1: offset-only
@@ -2101,7 +2124,7 @@ mod tests {
         crypto_fixture_inner(moved.map(|(s, m)| (s, m, 8)), None, &[])
     }
 
-    /// Typed aggregate fixture (R3-M1): the nine aggregate structs
+    /// Typed aggregate fixture (R3-M1): the ten aggregate structs
     /// with REAL member shapes (the resolver proves shapes now, so
     /// shared-INT typing no longer resolves). Ids in emission order:
     /// [1] INT u32, [2] INT char, [3] ARRAY char[64],
@@ -2116,7 +2139,9 @@ mod tests {
     /// [19] ARRAY char[32] (name-floor spare),
     /// [20] ARRAY char[128] (name-window spare),
     /// [21] STRUCT `crypto_alg` rival (empty, size 512 — another
-    /// layout under the same name), [22] PTR→[21] (rival-link spare).
+    /// layout under the same name), [22] PTR→[21] (rival-link spare),
+    /// [23] STRUCT `crypto_akcipher` (`base`→[7] @ 8, mirroring the
+    /// live layout where `reqsize` + pad lead).
     /// The 64/64 name arrays pin the minimum boundary exactly
     /// (`cra_name`@60 + 64 == `cra_driver_name`@124, combined 128).
     /// `moved` displaces one member to a given byte (C3 links + the
@@ -2253,6 +2278,16 @@ mod tests {
         let o_rival = b.str("crypto_alg");
         b.rec(o_rival, KIND_STRUCT, 0, false, 512);
         b.rec(0, KIND_PTR, 0, false, 21);
+        // [23] STRUCT crypto_akcipher (128B: `base`→[7] @ 8 —
+        // the live `reqsize` + pad layout).
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_akcipher",
+            &[("base", 7, 8)],
+            128,
+        );
         b.finish()
     }
 
@@ -2868,7 +2903,7 @@ mod tests {
 
     #[test]
     fn synthetic_aggregate_offsets_resolve_nine_exact() {
-        // D3: aggregate bring-up resolves its OWN 9 members — the
+        // D3: aggregate bring-up resolves its OWN 10 members — the
         // T07 `sk_base` prerequisite it never used is gone.
         // R3-M1: the fixture carries real member shapes now (the
         // resolver proves them), and the name arrays sit adjacent
@@ -2889,6 +2924,7 @@ mod tests {
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,
                 shash_base: 0,
+                akcipher_base: 8,
             }
         );
     }
@@ -3017,9 +3053,10 @@ mod tests {
     #[test]
     fn kconfig_from_offsets_lays_out_c2_words() {
         // Pure CONFIG projection (K1 Task 3 head + K5 Task 3 tail +
-        // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 9 resolved
-        // offsets + PF_KTHREAD + zero pad → the 100B KCFG wire layout
-        // in C2 word order, with the K5 attribution offsets + flags
+        // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 10 resolved
+        // offsets (pad word claimed by `akcipher_base`) + PF_KTHREAD
+        // → the 100B KCFG wire layout in C2 word order, with the K5
+        // attribution offsets + flags
         // verbatim in the tail (a false flag pairs with group zeros
         // — here the params group is off, so its words are 0; the
         // ctx-v1 start pair is on, the F5 group-leader pair is on).
@@ -3037,6 +3074,7 @@ mod tests {
             aead_cryptlen_off: 52,
             ahash_nbytes_off: 48,
             shash_base: 8,
+            akcipher_base: 8,
         };
         let k5 = KcryptoOffsets {
             task_real_parent: 1432,
@@ -3056,7 +3094,7 @@ mod tests {
         let cfg = kconfig_from_offsets(off, k5);
         let mut want = [0u8; 100];
         for (i, word) in [
-            32u32, 32, 32, 60, 188, 44, PF_KTHREAD, 52, 48, 8, 0, 1432, 1424, 1648, 0, 0, 0, 0,
+            32u32, 32, 32, 60, 188, 44, PF_KTHREAD, 52, 48, 8, 8, 1432, 1424, 1648, 0, 0, 0, 0,
         ]
         .iter()
         .enumerate()
@@ -3385,6 +3423,15 @@ mod tests {
             &[("base", 17, 8)],
             4096,
         );
+        // [28] akcipher frontend (base→[17] @ 8, live layout).
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_akcipher",
+            &[("base", 17, 8)],
+            4096,
+        );
         b.finish()
     }
 
@@ -3401,7 +3448,7 @@ mod tests {
             route,
         } = bringup;
         assert_eq!(ids, resolve_btf_ids_from(&bytes).expect("ids resolve"));
-        // The combo fixture carries no route FUNCs: all five resolve
+        // The combo fixture carries no route FUNCs: all eight resolve
         // soft-missing without failing the bringup, none drifted.
         assert!(route.ids.is_empty());
         assert_eq!(route.missing.len(), KCRYPTO_ROUTE_SYMBOLS.len());
@@ -3432,6 +3479,7 @@ mod tests {
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,
                 shash_base: 0,
+                akcipher_base: 8,
             }
         );
         assert!(k5.parent_ok && k5.params_ok);

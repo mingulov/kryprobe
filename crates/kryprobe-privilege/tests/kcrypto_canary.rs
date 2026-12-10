@@ -312,10 +312,10 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn kconfig_bytes_match_live_resolver() {
     // Unprivileged (BTF read only): the KCFG bytes the configured
-    // entry writes equal the 9 live-resolved offsets + `PF_KTHREAD` +
-    // zero pad in C2 word order, plus the 7 K5 attribution offsets +
-    // flags verbatim in the tail, plus the ctx-v1 start-time offset
-    // + flag (ADR-0008).
+    // entry writes equal the 10 live-resolved offsets + `PF_KTHREAD`
+    // in C2 word order (the former zero pad word is `akcipher_base`
+    // now), plus the 7 K5 attribution offsets + flags verbatim in
+    // the tail, plus the ctx-v1 start-time offset + flag (ADR-0008).
     if !btf_available() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
@@ -344,7 +344,7 @@ fn kconfig_bytes_match_live_resolver() {
     assert_eq!(word(28), off.aead_cryptlen_off, "word 7: aead_cryptlen_off");
     assert_eq!(word(32), off.ahash_nbytes_off, "word 8: ahash_nbytes_off");
     assert_eq!(word(36), off.shash_base, "word 9: shash_base");
-    assert_eq!(word(40), 0, "word 10: zero pad");
+    assert_eq!(word(40), off.akcipher_base, "word 10: akcipher_base");
     // K5 tail (K5 Task 3): offsets verbatim + flags as 0/1 + zero pad.
     assert_eq!(word(44), k5.task_real_parent, "word 11: task_real_parent");
     assert_eq!(word(48), k5.task_tgid, "word 12: task_tgid");
@@ -462,17 +462,18 @@ const PINNED_ROUTE_RELEASES: &[&str] = &[
 /// outcomes, all zero incompatible):
 ///
 /// - `7.3.8-300.fc45.x86_64`: host; `finup` + `init` + `update`
-///   validated (D3 sixth hook: doctor 3/6 + attach 3/3 live).
+///   plus both akcipher sync wrappers (D3 batch, 5/8 live).
 /// - `5.14.0-741.22.1.el9_9.x86_64`: el9 guest; the other four
-///   route hooks validate (`init` and `update` have no BTF
-///   there — out-of-line absence, not drift).
+///   route hooks validate (`init`, `update` and both sync
+///   wrappers have no BTF there — out-of-line absence, not
+///   drift).
 /// - `6.12.0-264.16.1.el10_3.x86_64`: el10 guest; the five D2
-///   route hooks validated (`update` validation pending the D3
-///   guest re-run — out-of-line per D2 ftrace, not yet resolved
-///   with the six-hook tree).
+///   route hooks validated (`update` + sync validation pending
+///   the D3 guest re-run — out-of-line per D2 ftrace, not yet
+///   resolved with the eight-hook tree).
 /// - `7.4.0-rc6-virtme`: 7.4-rc6 guest; `finup` + `init`
 ///   validated (`ahash_final`, `shash_update`, `shash_final`
-///   have no BTF on 7.4 — inlined, not drift; `update`
+///   have no BTF on 7.4 — inlined, not drift; `update` + sync
 ///   validation pending the D3 guest re-run, same as el10).
 const PINNED_VALIDATED_BY_BUILD: &[(&str, &[&str])] = &[
     (
@@ -481,6 +482,8 @@ const PINNED_VALIDATED_BY_BUILD: &[(&str, &[&str])] = &[
             "crypto_ahash_finup",
             "crypto_ahash_init",
             "crypto_ahash_update",
+            "crypto_akcipher_sync_encrypt",
+            "crypto_akcipher_sync_decrypt",
         ],
     ),
     (
@@ -593,14 +596,14 @@ fn configured_entry_writes_kcfg_from_resolver() {
     let bytes = kcrypto_bytes();
     let (sensor, points) = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
-    // M1: the 15-prog object carries 9 core points (always loaded +
-    // attached) and 6 route points, each checked independently
+    // M1: the 17-prog object carries 9 core points (always loaded +
+    // attached) and 8 route points, each checked independently
     // against live BTF: validated hooks attach, missing and
     // incompatible ones skip as `Missing` (never attached).
     assert_eq!(
         points.len(),
         KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
-        "the matrix is 9 core + 6 route points"
+        "the matrix is 9 core + 8 route points"
     );
     // R2-m3: exact identity sets BEFORE outcome checks — duplicates
     // rejected first (a duplicate must never substitute for an

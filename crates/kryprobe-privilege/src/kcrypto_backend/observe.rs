@@ -10,9 +10,9 @@ const UNOBSERVED_NOTE: &str = "unobserved: void return carries no result class (
 use crate::kallsyms::{SymTable, symbolize_with};
 use kryprobe_abi::kcrypto_agg::{
     KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KCtl,
-    KFAM_AEAD, KFAM_AHASH, KFAM_ANY, KFAM_SHASH, KFAM_SK, KOP_ALLOC, KOP_DEC, KOP_DESTROY,
-    KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_ERR, KRES_OK,
-    KRES_QUEUED, KRES_UNOBSERVED, VAgg, kctl_unpack_lens, kh_of,
+    KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KOP_ALLOC, KOP_DEC,
+    KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_ERR,
+    KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, VAgg, kctl_unpack_lens, kh_of,
 };
 use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
 use kryprobe_core::evidence::{
@@ -26,7 +26,7 @@ use serde_json::json;
 // D8 decode tables (exact).
 // ---------------------------------------------------------------------------
 
-/// `(fam, op) → symbol`: the 15 D8 rows; `None` is honest-unknown (ANY+exec
+/// `(fam, op) → symbol`: the 17 D8 rows; `None` is honest-unknown (ANY+exec
 /// and other live-impossible combos carry no symbol — the inventory marker
 /// keeps them visible, never silent).
 pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
@@ -37,6 +37,8 @@ pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
         KOP_DEC if fam == KFAM_SK => Some("crypto_skcipher_decrypt"),
         KOP_ENC if fam == KFAM_AEAD => Some("crypto_aead_encrypt"),
         KOP_DEC if fam == KFAM_AEAD => Some("crypto_aead_decrypt"),
+        KOP_ENC if fam == KFAM_AKCIPHER => Some("crypto_akcipher_sync_encrypt"),
+        KOP_DEC if fam == KFAM_AKCIPHER => Some("crypto_akcipher_sync_decrypt"),
         KOP_DIGEST if fam == KFAM_AHASH => Some("crypto_ahash_digest"),
         KOP_DIGEST if fam == KFAM_SHASH => Some("crypto_shash_digest"),
         KOP_FINUP if fam == KFAM_SHASH => Some("crypto_shash_finup"),
@@ -107,6 +109,7 @@ fn family_name(fam: u8) -> &'static str {
         KFAM_AEAD => "aead",
         KFAM_AHASH => "ahash",
         KFAM_SHASH => "shash",
+        KFAM_AKCIPHER => "akcipher",
         _ => "unknown",
     }
 }

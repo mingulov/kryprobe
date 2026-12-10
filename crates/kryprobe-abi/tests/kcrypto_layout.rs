@@ -9,16 +9,17 @@
 use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_CAP, KATTRLOSS_SLOTS, KAgg, KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT,
     KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KConfig, KCtl, KFAM_AEAD,
-    KFAM_AHASH, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KOP_ALLOC, KOP_DEC, KOP_DESTROY,
-    KOP_DIGEST, KOP_ENC, KOP_FINUP, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED,
+    KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KOP_ALLOC, KOP_DEC,
+    KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED,
     KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VAgg, VParams, VWho, kattrloss_fold,
 };
 
 #[test]
 fn kconfig_size_align_and_offsets_pinned() {
     // 11 x u32 (44B K1 head: the 6 P2/task offsets + pf_kthread + the
-    // AEAD/ahash length offsets + shash_base + _pad as 11th word; brief
-    // C2 + the K4-fix3 shash resolution) + 7 x u32 K5 offsets + 2 flag
+    // AEAD/ahash length offsets + shash_base + akcipher_base as 11th
+    // word (D3 M4 claims the former zero pad — wire bytes unchanged);
+    // brief C2 + the K4-fix3 shash resolution) + 7 x u32 K5 offsets + 2 flag
     // bytes + 2 pad bytes (76B) + ctx-v1 u32 start offset + flag byte +
     // 3 pad bytes (84B) + ctx-v1 u32 group-leader offset + flag byte +
     // 3 pad bytes = 92B + 2 x u32 R4-M1 scan bounds = 100B.
@@ -35,7 +36,7 @@ fn kconfig_size_align_and_offsets_pinned() {
     assert_eq!(std::mem::offset_of!(KConfig, aead_cryptlen_off), 28);
     assert_eq!(std::mem::offset_of!(KConfig, ahash_nbytes_off), 32);
     assert_eq!(std::mem::offset_of!(KConfig, shash_base), 36);
-    assert_eq!(std::mem::offset_of!(KConfig, _pad), 40);
+    assert_eq!(std::mem::offset_of!(KConfig, akcipher_base), 40);
     assert_eq!(std::mem::offset_of!(KConfig, task_real_parent), 44);
     assert_eq!(std::mem::offset_of!(KConfig, task_tgid), 48);
     assert_eq!(std::mem::offset_of!(KConfig, task_comm), 52);
@@ -149,7 +150,7 @@ fn kattrloss_flag_pins() {
     // lost-call count. The fold units below pin the cap contract the
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
-    assert_eq!(KATTRLOSS_SLOTS, 15);
+    assert_eq!(KATTRLOSS_SLOTS, 17);
     assert_eq!(KATTRLOSS_CAP, 255);
     assert_eq!(kattrloss_fold(&[]), 0);
     assert_eq!(kattrloss_fold(&[0, 0, 0]), 0);
@@ -171,6 +172,7 @@ fn kcrypto_enum_values_pinned() {
     assert_eq!(KFAM_AEAD, 2);
     assert_eq!(KFAM_AHASH, 3);
     assert_eq!(KFAM_SHASH, 4);
+    assert_eq!(KFAM_AKCIPHER, 5);
     // Ops: one per attach point, digest shared by ahash/shash.
     assert_eq!(KOP_ALLOC, 1);
     assert_eq!(KOP_DESTROY, 2);

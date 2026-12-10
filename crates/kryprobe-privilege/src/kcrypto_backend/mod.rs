@@ -79,9 +79,9 @@ use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row};
 use crate::mapops::MapOpsError;
 #[cfg(test)]
 use kryprobe_abi::kcrypto_agg::{
-    KCTX_PROC, KFAM_AEAD, KFAM_AHASH, KFAM_ANY, KFAM_SHASH, KFAM_SK, KOP_ALLOC, KOP_DEC,
-    KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_OK, VParams,
-    VWho,
+    KCTX_PROC, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KOP_ALLOC,
+    KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_OK,
+    VParams, VWho,
 };
 use kryprobe_core::backend::{
     Backend, BackendCapabilities, BackendPlan, BackendRegistry, BackendSummary, ConfigureContext,
@@ -773,12 +773,14 @@ mod tests {
     }
 
     #[test]
-    fn symbol_table_pins_fifteen_rows() {
+    fn symbol_table_pins_seventeen_rows() {
         let rows = [
             ((KFAM_SK, KOP_ENC), "crypto_skcipher_encrypt"),
             ((KFAM_SK, KOP_DEC), "crypto_skcipher_decrypt"),
             ((KFAM_AEAD, KOP_ENC), "crypto_aead_encrypt"),
             ((KFAM_AEAD, KOP_DEC), "crypto_aead_decrypt"),
+            ((KFAM_AKCIPHER, KOP_ENC), "crypto_akcipher_sync_encrypt"),
+            ((KFAM_AKCIPHER, KOP_DEC), "crypto_akcipher_sync_decrypt"),
             ((KFAM_AHASH, KOP_DIGEST), "crypto_ahash_digest"),
             ((KFAM_SHASH, KOP_DIGEST), "crypto_shash_digest"),
             ((KFAM_SHASH, KOP_FINUP), "crypto_shash_finup"),
@@ -795,7 +797,14 @@ mod tests {
             assert_eq!(symbol_for(fam, op), Some(symbol));
         }
         // Alloc/destroy name under every family; unknown pairs name nothing.
-        for fam in [KFAM_ANY, KFAM_SK, KFAM_AEAD, KFAM_AHASH, KFAM_SHASH] {
+        for fam in [
+            KFAM_ANY,
+            KFAM_SK,
+            KFAM_AEAD,
+            KFAM_AHASH,
+            KFAM_SHASH,
+            KFAM_AKCIPHER,
+        ] {
             assert_eq!(symbol_for(fam, KOP_ALLOC), Some("crypto_alloc_tfm_node"));
             assert_eq!(symbol_for(fam, KOP_DESTROY), Some("crypto_destroy_tfm"));
         }
@@ -805,6 +814,8 @@ mod tests {
         assert_eq!(symbol_for(KFAM_SK, KOP_UPDATE), None);
         assert_eq!(symbol_for(KFAM_SK, KOP_FINAL), None);
         assert_eq!(symbol_for(KFAM_SHASH, KOP_INIT), None);
+        assert_eq!(symbol_for(KFAM_AKCIPHER, KOP_DIGEST), None);
+        assert_eq!(symbol_for(KFAM_AKCIPHER, KOP_UPDATE), None);
     }
 
     /// One `VWho` lane: first `comm` byte, `tid`, `(uid, stack)`
