@@ -591,20 +591,44 @@ impl<'a> Btf<'a> {
     /// is a programming error ([`BtfError::BadBtf`]); a
     /// present-but-drifted prototype is [`BtfError::BadPrototype`],
     /// which the route resolver surfaces distinctly from missing
-    /// (never silently skipped, never attached).
+    /// (never silently skipped, never attached). The validated
+    /// pointee must also be the bound entry def (R2-M1):
+    /// [`BtfError::IncompatibleDefinitions`] on a rival root.
     pub(crate) fn route_proto_id(&self, name: &str) -> Result<u32, BtfError> {
-        let (id, _) = match name {
+        let (id, pointee, request) = match name {
             "crypto_ahash_init" | "crypto_ahash_final" | "crypto_ahash_finup" => {
-                self.lifecycle_proto_id(name, "ahash_request")?
+                let (id, pointee) = self.lifecycle_proto_id(name, "ahash_request")?;
+                (id, pointee, "ahash_request")
             }
-            "crypto_shash_update" => self.shash_route_proto_id(name, 3)?,
-            "crypto_shash_final" => self.shash_route_proto_id(name, 2)?,
+            "crypto_shash_update" => {
+                let (id, pointee) = self.shash_route_proto_id(name, 3)?;
+                (id, pointee, "shash_desc")
+            }
+            "crypto_shash_final" => {
+                let (id, pointee) = self.shash_route_proto_id(name, 2)?;
+                (id, pointee, "shash_desc")
+            }
             _ => {
                 return Err(bad(format!(
                     "route validator programmed with non-route symbol {name}"
                 )));
             }
         };
+        // R2-M1 (T07-R4-N2 for routes): the pointee id is NOT
+        // discarded — the prototype's STRUCT root must be the SAME
+        // bound entry id the KCFG offsets resolver binds (a
+        // same-named rival def with another layout refuses as
+        // `IncompatibleDefinitions`, which the route resolver lands
+        // in `incompatible`, never `missing`).
+        let entry = self.find_struct(request)?;
+        if pointee != entry {
+            return Err(BtfError::IncompatibleDefinitions {
+                type_name: request.to_owned(),
+                entry_id: entry,
+                linked_id: pointee,
+                via: format!("{name}.arg0"),
+            });
+        }
         Ok(id)
     }
 
@@ -2245,6 +2269,42 @@ mod tests {
             btf.route_proto_id(name)
                 .expect("shash route hook dispatches to its arity check");
         }
+    }
+
+    #[test]
+    fn route_dispatch_rival_request_def_refuses() {
+        // R2-M1: the prototype's `ahash_request` root is the SECOND
+        // same-named STRUCT (rival layout) — the bound entry is the
+        // first, so the hook refuses instead of joining on one def
+        // while KCFG reads at another's offsets.
+        let mut img = Img::new();
+        let anon = img.anon();
+        let entry_name = img.str("ahash_request");
+        img.rec(entry_name, KIND_STRUCT, 0, 64, &[]); // [1] entry
+        let rival_name = img.str("ahash_request");
+        img.rec(rival_name, KIND_STRUCT, 0, 128, &[]); // [2] rival
+        img.rec(anon, KIND_PTR, 0, 2, &[]); // [3] PTR -> rival
+        let ret = img.int("int", 4); // [4]
+        let aux = proto_aux(&[(0, 3)]);
+        img.rec(anon, KIND_FUNC_PROTO, 1, ret, &aux); // [5]
+        let func = img.str("crypto_ahash_init");
+        img.rec(func, KIND_FUNC, 0, 5, &[]); // [6]
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .route_proto_id("crypto_ahash_init")
+            .expect_err("rival root must refuse");
+        assert!(
+            matches!(
+                err,
+                BtfError::IncompatibleDefinitions {
+                    entry_id: 1,
+                    linked_id: 2,
+                    ..
+                }
+            ),
+            "names entry vs rival: {err:?}"
+        );
     }
 
     #[test]

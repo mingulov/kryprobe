@@ -942,6 +942,34 @@ class DiagVerdictTests(unittest.TestCase):
                                    self._cell([leg]))
         self.assertEqual(judged["verdict"], "INVALID")
 
+    def test_diag_attach_pin_from_manifest_entry(self):
+        # R2-m2: the bound entry's expected_hooks judges the run —
+        # a valid 14/14 route-aware diagnostic passes, a 9/9 run
+        # against a 14 pin fails; entries without the key keep the
+        # sealed 9 default (covered by the legacy tests below).
+        entry14 = dict(self.entry, expected_hooks=14)
+        leg = self._leg()
+        leg["diag"] = {"attach": {"attached": 14, "expected": 14},
+                       "ctx": leg["diag"]["ctx"],
+                       "totals_calls": 4907528, "exactness": []}
+        judged = CLI.judge_m1_diag("m1-diag-612-ctx", entry14,
+                                   self._cell([leg]))
+        self.assertEqual(judged["verdict"], "PASS")
+        judged = CLI.judge_m1_diag("m1-diag-612-ctx", entry14,
+                                   self._cell([self._leg()]))
+        self.assertEqual(judged["verdict"], "INVALID")
+        self.assertTrue(any("want 14/14" in reason
+                            for reason in judged["reasons"]))
+
+    def test_diag_rejects_bad_manifest_pin(self):
+        for bad in (0, -3, "14", None):
+            entry = dict(self.entry, expected_hooks=bad)
+            judged = CLI.judge_m1_diag("m1-diag-612-ctx", entry,
+                                       self._cell([self._leg()]))
+            self.assertEqual(judged["verdict"], "INVALID")
+            self.assertTrue(any("expected_hooks" in reason
+                                for reason in judged["reasons"]))
+
     def test_diag_requires_attach_9_9(self):
         leg = self._leg()
         leg["diag"] = {"attach": {"attached": 8, "expected": 9},

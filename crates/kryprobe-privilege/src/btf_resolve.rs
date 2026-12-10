@@ -125,8 +125,9 @@ pub fn route_symbol_for_program(program: &str) -> Option<&'static str> {
 pub struct RouteDrift {
     /// The route symbol whose prototype drifted.
     pub symbol: String,
-    /// Why the prototype refuses (the [`BtfError::BadPrototype`]
-    /// reason: expected vs actual shape).
+    /// Why the prototype refuses: the [`BtfError::BadPrototype`]
+    /// reason (expected vs actual shape), a rival-root refusal
+    /// (R2-M1), or an unreadable-prototype note (R2-m1).
     pub reason: String,
 }
 
@@ -498,7 +499,9 @@ fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
                 ids.insert((*name).to_owned(), id);
             }
             // Absent from this kernel's BTF: ordinary per-kernel
-            // variation (its program loads as `Missing`).
+            // variation (its program loads as `Missing`). R2-m1:
+            // NOTHING else lands here — only a genuinely absent
+            // FUNC record is `missing`.
             Err(BtfError::MissingFunc { .. }) => missing.push((*name).to_owned()),
             // Present but drifted: NEVER attached, and named
             // distinctly from missing (drift is loud).
@@ -508,9 +511,33 @@ fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
                     reason,
                 });
             }
-            // Corrupt refs inside an otherwise parsed image:
-            // unresolvable here, same bucket as before.
-            Err(_) => missing.push((*name).to_owned()),
+            // R2-M1: prototype rooted in a rival same-named def —
+            // present, so never `missing`; unbindable, so never
+            // attached.
+            Err(BtfError::IncompatibleDefinitions {
+                type_name,
+                entry_id,
+                linked_id,
+                via,
+            }) => incompatible.push(RouteDrift {
+                symbol: (*name).to_owned(),
+                reason: format!(
+                    "{via} roots rival {type_name} def {linked_id}, want entry {entry_id}"
+                ),
+            }),
+            // R2-m1: corrupt refs inside an otherwise parsed image
+            // are unreadable, not absent — loud, never attached.
+            Err(BtfError::BadBtf { reason }) => incompatible.push(RouteDrift {
+                symbol: (*name).to_owned(),
+                reason: format!("unreadable prototype: {reason}"),
+            }),
+            // Defensive: the route path raises no other variant
+            // today (no I/O, no member reads); an unknown failure
+            // still must not attach, and must not claim absence.
+            Err(other) => incompatible.push(RouteDrift {
+                symbol: (*name).to_owned(),
+                reason: format!("unresolvable: {other}"),
+            }),
         }
     }
     RouteResolution {
@@ -2867,6 +2894,38 @@ mod tests {
             }
         );
         assert!(k5.parent_ok && k5.params_ok);
+    }
+
+    #[test]
+    fn route_rival_root_lands_incompatible() {
+        // R2-M1 at the resolver: a route hook rooted in a rival
+        // same-named def is present-but-unbindable — it lands in
+        // `incompatible` (never attached, never `missing`); the
+        // other four symbols stay `missing` on this bare image.
+        let mut b = BtfBuild::new();
+        b.int_enc("int", 4, 32, 0, 1); // [1] s32 ret
+        let o_req = b.str("ahash_request");
+        b.rec(o_req, KIND_STRUCT, 0, false, 64); // [2] entry
+        b.rec(o_req, KIND_STRUCT, 0, false, 128); // [3] rival
+        b.rec(0, KIND_PTR, 0, false, 3); // [4] PTR -> rival
+        b.rec(0, KIND_FUNC_PROTO, 1, false, 1); // [5]
+        b.word(0);
+        b.word(4);
+        let o_init = b.str("crypto_ahash_init");
+        b.rec(o_init, KIND_FUNC, 1, false, 5); // [6]
+        let bytes = b.finish();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert!(route.ids.is_empty());
+        assert_eq!(route.missing.len(), KCRYPTO_ROUTE_SYMBOLS.len() - 1);
+        assert!(!route.missing.contains(&"crypto_ahash_init".to_owned()));
+        assert_eq!(route.incompatible.len(), 1);
+        assert_eq!(route.incompatible[0].symbol, "crypto_ahash_init");
+        assert!(
+            route.incompatible[0].reason.contains("rival"),
+            "reason names the rival root: {}",
+            route.incompatible[0].reason
+        );
     }
 
     /// T07-R4-N1 fixture: full lifecycle image whose

@@ -14,8 +14,8 @@ use crate::token::{DEFAULT_TOKEN_PIN, PinState, probe_selected_pin};
 use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredPoint, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
-    KCRYPTO_SYMBOLS, load_kcrypto_configured, resolve_btf_ids, resolve_route_btf_ids,
-    route_symbol_for_program,
+    KCRYPTO_SYMBOLS, RouteResolution, load_kcrypto_configured, resolve_btf_ids,
+    resolve_route_btf_ids, route_symbol_for_program,
 };
 use kryprobe_privilege::probe::{ProbeOutcome, ProbeRow};
 use kryprobe_privilege::run_probe_matrix;
@@ -294,12 +294,12 @@ fn attach_stage(points: &[ConfiguredPoint]) -> String {
 
 /// Pass detail for a full core attach: `9/9 attached` plus the route
 /// hook fraction over the route points this kernel can load, with
-/// the no-BTF names spelled out (attach-if-present: missing route
-/// hooks never fail the row).
-fn attach_pass_detail(points: &[ConfiguredPoint]) -> String {
+/// every skipped route hook's reason spelled out (attach-if-present:
+/// skipped route hooks never fail the row).
+fn attach_pass_detail(points: &[ConfiguredPoint], route: Option<&RouteResolution>) -> String {
     // Point names are BPF program names, so route classification keys
-    // off the program table; only the missing display maps back to
-    // kernel symbols (what BTF lacks).
+    // off the program table; only the skip display maps back to
+    // kernel symbols.
     let is_route = |point: &&ConfiguredPoint| KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str());
     let route_seen = points
         .iter()
@@ -309,7 +309,7 @@ fn attach_pass_detail(points: &[ConfiguredPoint]) -> String {
         .iter()
         .filter(|point| is_route(point) && matches!(point.attach, Some(AttachOutcome::Attached)))
         .count();
-    let missing: Vec<&str> = points
+    let skipped: Vec<&str> = points
         .iter()
         .filter(|point| is_route(point) && matches!(point.load, PointStatus::Missing { .. }))
         .filter_map(|point| route_symbol_for_program(&point.name))
@@ -319,11 +319,41 @@ fn attach_pass_detail(points: &[ConfiguredPoint]) -> String {
         KCRYPTO_SYMBOLS.len(),
         KCRYPTO_SYMBOLS.len(),
     );
-    if missing.is_empty() {
+    if skipped.is_empty() {
         detail.push_str("; no route hook missing");
-    } else {
-        detail.push_str(&format!("; no BTF for: {}", missing.join(", ")));
+        return detail;
     }
+    // R2-m1: skip reasons render from the route resolution (the same
+    // buckets the loader built its entries from) — an incompatible
+    // hook says so with its reason, never "no BTF".
+    let Some(route) = route else {
+        detail.push_str(&format!(
+            "; route skip reasons unavailable (BTF re-read failed): {}",
+            skipped.join(", ")
+        ));
+        return detail;
+    };
+    let mut gaps = Vec::new();
+    let mut no_btf = Vec::new();
+    for symbol in skipped {
+        if route.missing.iter().any(|name| name == symbol) {
+            no_btf.push(symbol);
+        } else if let Some(drift) = route
+            .incompatible
+            .iter()
+            .find(|drift| drift.symbol == symbol)
+        {
+            gaps.push(format!("incompatible: {symbol} ({})", drift.reason));
+        } else {
+            // Live-impossible (BTF is boot-pinned: the loader's
+            // buckets equal this re-read's), but loud, never a lie.
+            gaps.push(format!("skipped despite validating: {symbol}"));
+        }
+    }
+    if !no_btf.is_empty() {
+        gaps.push(format!("no BTF for: {}", no_btf.join(", ")));
+    }
+    detail.push_str(&format!("; {}", gaps.join("; ")));
     detail
 }
 
@@ -395,7 +425,10 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
                 .count();
             drop(sensor);
             if core_attached == KCRYPTO_SYMBOLS.len() {
-                ProbeOutcome::pass(attach_pass_detail(&points))
+                // Bring-up just resolved this same image, so the
+                // re-read succeeds; `None` still renders honestly.
+                let route = resolve_route_btf_ids().ok();
+                ProbeOutcome::pass(attach_pass_detail(&points, route.as_ref()))
             } else {
                 // 1B-M7: partial attach is counted — `Failed`, never a
                 // fabricated errno.
@@ -554,6 +587,7 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kryprobe_privilege::btf_resolve::RouteDrift;
     use std::path::PathBuf;
 
     #[test]
@@ -641,11 +675,35 @@ mod tests {
     fn attach_detail_classifies_by_program_name() {
         // Point names are BPF program names: route classification must
         // key off the program table (the symbol table matches nothing
-        // here), and the missing display maps back to symbols.
+        // here), and the skip display maps back to symbols with
+        // reasons from the resolution (R2-m1).
         let points = el9_points();
+        let route = RouteResolution {
+            missing: vec!["crypto_ahash_init".to_owned()],
+            ..RouteResolution::default()
+        };
         assert_eq!(
-            attach_pass_detail(&points),
+            attach_pass_detail(&points, Some(&route)),
             "9/9 attached (+route 4/4); no BTF for: crypto_ahash_init"
+        );
+        // An incompatible hook never renders as "no BTF".
+        let drifted = RouteResolution {
+            incompatible: vec![RouteDrift {
+                symbol: "crypto_ahash_init".to_owned(),
+                reason: "prototype takes 3 arguments, want exactly 1".to_owned(),
+            }],
+            ..RouteResolution::default()
+        };
+        assert_eq!(
+            attach_pass_detail(&points, Some(&drifted)),
+            "9/9 attached (+route 4/4); incompatible: crypto_ahash_init \
+             (prototype takes 3 arguments, want exactly 1)"
+        );
+        // An unreadable re-read still names the skipped hook honestly.
+        assert_eq!(
+            attach_pass_detail(&points, None),
+            "9/9 attached (+route 4/4); route skip reasons unavailable \
+             (BTF re-read failed): crypto_ahash_init"
         );
         let stage = attach_stage(&points);
         assert!(

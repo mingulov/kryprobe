@@ -298,9 +298,15 @@ fn dump_ktot(sensor: &Sensor) -> VAgg {
 }
 
 /// M6 host-BTF proof: on a real kernel image every route symbol
-/// lands in exactly one bucket, no present hook validates against a
-/// drifted prototype, and every validated id is a real FUNC id.
-/// Unprivileged (pure BTF read); skips honestly without vmlinux BTF.
+/// lands in exactly one bucket, and every validated id is a real
+/// FUNC id. Unprivileged (pure BTF read); skips honestly without
+/// vmlinux BTF.
+/// R2-m4: buckets crosscheck against independently observed FUNC
+/// presence (kallsyms names — a different source than BTF): a
+/// present symbol validates or drifts, an absent one is missing.
+/// The zero-incompatible pin lives in the BPF-lane canary, which
+/// runs on pinned kernels — this unprivileged test must not fail
+/// on an unknown kernel where production correctly skips drift.
 #[test]
 fn route_resolution_partitions_live_btf() {
     if !btf_available() {
@@ -313,11 +319,51 @@ fn route_resolution_partitions_live_btf() {
         KCRYPTO_ROUTE_SYMBOLS.len(),
         "every route symbol lands in exactly one bucket"
     );
-    assert!(
-        route.incompatible.is_empty(),
-        "live route hooks validate clean: {:?}",
-        route.incompatible
-    );
+    // Names, not addresses: kptr_restrict hides addresses from
+    // unprivileged readers, but names stay visible.
+    let kallsyms = kryprobe_privilege::kallsyms::read_kallsyms();
+    if !kallsyms.lines().any(|line| {
+        line.split_whitespace()
+            .nth(2)
+            .is_some_and(|name| name == "crypto_alloc_tfm_node")
+    }) {
+        println!("SKIP: route partition needs readable /proc/kallsyms names");
+        return;
+    }
+    let present = |symbol: &str| {
+        kallsyms.lines().any(|line| {
+            line.split_whitespace()
+                .nth(2)
+                .is_some_and(|name| name == symbol)
+        })
+    };
+    for symbol in KCRYPTO_ROUTE_SYMBOLS {
+        let in_ids = route.ids.contains_key(*symbol);
+        let drifted = route
+            .incompatible
+            .iter()
+            .any(|drift| drift.symbol == *symbol);
+        let missing = route.missing.iter().any(|name| name == symbol);
+        assert_eq!(
+            [in_ids, drifted, missing]
+                .iter()
+                .filter(|bucket| **bucket)
+                .count(),
+            1,
+            "{symbol} lands in exactly one bucket"
+        );
+        if present(symbol) {
+            assert!(
+                in_ids || drifted,
+                "{symbol} is out-of-line (kallsyms) so it validates or drifts, never missing"
+            );
+        } else {
+            assert!(
+                missing,
+                "{symbol} is absent (no kallsyms entry) so it is missing, never validated"
+            );
+        }
+    }
     for (symbol, id) in &route.ids {
         assert_ne!(*id, 0, "{symbol} validated id is a real FUNC id");
     }
