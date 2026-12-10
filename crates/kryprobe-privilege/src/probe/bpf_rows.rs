@@ -7,10 +7,12 @@ use super::bpf_sys::{
 };
 use super::decoders::parse_kernel_release;
 use crate::fd::OwnedFd;
-use crate::probe::{KERNEL_FLOOR, ProbeOutcome};
+use crate::probe::ProbeOutcome;
 use core::ffi::c_void;
 
-/// Pure compare of the running kernel against the 6.12 floor.
+/// Report the running kernel release (informational only: the
+/// capability probes below decide support, never this number —
+/// api-returns runs wherever BTF + fexit + ringbuf exist).
 pub fn kernel_release() -> ProbeOutcome {
     let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
     if unsafe { libc::uname(&mut uts) } != 0 {
@@ -24,13 +26,10 @@ pub fn kernel_release() -> ProbeOutcome {
         .collect::<Vec<u8>>();
     let text = String::from_utf8_lossy(&raw);
     match parse_kernel_release(&text) {
-        Some(v) if v >= KERNEL_FLOOR => {
-            ProbeOutcome::pass(format!("kernel {}.{} >= 6.12 floor", v.0, v.1))
-        }
-        Some(v) => ProbeOutcome::denied(
-            format!("kernel_release {}.{} below 6.12 floor", v.0, v.1),
-            0,
-        ),
+        Some(v) => ProbeOutcome::pass(format!(
+            "kernel {}.{} (informational; capability probes decide)",
+            v.0, v.1
+        )),
         None => ProbeOutcome::skipped(format!("unparseable release '{text}'")),
     }
 }

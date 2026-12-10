@@ -20,11 +20,16 @@ const TIMED_ITERS: usize = 9;
 
 fn fixtures() -> Vec<(&'static str, PathBuf)> {
     let small = std::env::current_exe().expect("defect: current_exe must exist");
-    let libc = ["/usr/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/libc.so.6"]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        .expect("defect: system libc fixture missing");
+    let libc = [
+        "/usr/lib/x86_64-linux-gnu/libc.so.6",
+        "/usr/lib/libc.so.6",
+        "/usr/lib64/libc.so.6",
+        "/lib64/libc.so.6",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.exists())
+    .expect("defect: system libc fixture missing");
     let mut biggest: Option<(u64, PathBuf)> = None;
     let mut stack = vec![PathBuf::from("/usr/lib")];
     while let Some(dir) = stack.pop() {

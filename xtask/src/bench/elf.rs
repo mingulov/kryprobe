@@ -25,7 +25,12 @@ const CELLS: [&str; 4] = [
 /// Recorded T6b winner cell.
 const WINNER: &str = "mmap+minimal";
 /// System libc candidates (mirrors the oracle test).
-const LIBC_CANDIDATES: [&str; 2] = ["/usr/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/libc.so.6"];
+const LIBC_CANDIDATES: [&str; 4] = [
+    "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "/usr/lib/libc.so.6",
+    "/usr/lib64/libc.so.6",
+    "/lib64/libc.so.6",
+];
 
 fn denied(stage: impl Into<String>) -> SuiteResult {
     SuiteResult {

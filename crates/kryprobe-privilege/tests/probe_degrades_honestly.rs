@@ -37,6 +37,6 @@ fn probe_degrades_honestly() {
     let release = &matrix.rows[0];
     assert!(
         matches!(release.outcome, ProbeOutcome::Pass { .. }),
-        "kernel_release must Pass on this host (7.0 >= 6.12)"
+        "kernel_release must Pass on every host (informational; never gated)"
     );
 }

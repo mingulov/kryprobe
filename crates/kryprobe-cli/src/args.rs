@@ -452,7 +452,7 @@ metadata, correlation.
 
 capture profiles (--kcrypto-profile):
   api-returns        per-API return tallies + caller contexts (default;
-                     kernel 6.12+ with BTF, bpf(), ringbuf)
+                     needs BTF, bpf(), ringbuf; release never gates)
   request-lifecycle  per-request submit/terminal lifecycles (needs
                      kernel 7.0+ fsession attach, type 58; pre-7.0
                      kernels refuse it typed, never a silent no-op)
@@ -531,7 +531,7 @@ Historical JSON files remain unchanged and may contain raw IPs.
 
 capture profiles (--kcrypto-profile):
   api-returns        per-API return tallies + caller contexts (default;
-                     kernel 6.12+ with BTF, bpf(), ringbuf)
+                     needs BTF, bpf(), ringbuf; release never gates)
   request-lifecycle  per-request submit/terminal lifecycles (needs
                      kernel 7.0+ fsession attach, type 58; pre-7.0
                      kernels refuse it typed, never a silent no-op)
@@ -586,7 +586,7 @@ dimensions: capture, attribution, metadata, correlation.
 
 capture profiles (--kcrypto-profile):
   api-returns        per-API return tallies + caller contexts (default;
-                     kernel 6.12+ with BTF, bpf(), ringbuf)
+                     needs BTF, bpf(), ringbuf; release never gates)
   request-lifecycle  per-request submit/terminal lifecycles (needs
                      kernel 7.0+ fsession attach, type 58; pre-7.0
                      kernels refuse it typed, never a silent no-op)

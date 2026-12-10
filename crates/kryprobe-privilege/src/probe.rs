@@ -21,9 +21,6 @@ pub use host_rows::{
     userns_create, yama_scope,
 };
 
-/// Minimum supported kernel: Linux 6.12 (thin-spine policy).
-pub const KERNEL_FLOOR: (u32, u32) = (6, 12);
-
 /// Honest outcome of one probe row.
 #[derive(Debug)]
 pub enum ProbeOutcome {

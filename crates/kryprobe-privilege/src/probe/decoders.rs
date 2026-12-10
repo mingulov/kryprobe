@@ -84,27 +84,25 @@ pub fn yama_verdict(scope: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::KERNEL_FLOOR;
 
     #[test]
-    fn release_compare_table() {
+    fn release_parse_table() {
+        // Parse-only: the release is informational, never a gate, so
+        // every well-formed input parses and no floor is compared.
         let cases = [
-            ("7.0.0-x", Some((7, 0)), true),
-            ("6.12.32", Some((6, 12)), true),
-            ("6.12", Some((6, 12)), true),
-            ("6.11.9", Some((6, 11)), false),
-            ("5.15.0-generic", Some((5, 15)), false),
-            ("6", Some((6, 0)), false),
-            ("not-a-release", None, false),
-            ("", None, false),
+            ("7.0.0-x", Some((7, 0))),
+            ("6.12.32", Some((6, 12))),
+            ("6.12", Some((6, 12))),
+            ("6.11.9", Some((6, 11))),
+            ("6.12.0-264.16.1.el10_3.x86_64", Some((6, 12))),
+            ("5.15.0-generic", Some((5, 15))),
+            ("5.14.0-741.22.1.el9_9.x86_64", Some((5, 14))),
+            ("6", Some((6, 0))),
+            ("not-a-release", None),
+            ("", None),
         ];
-        for (text, parsed, meets) in cases {
+        for (text, parsed) in cases {
             assert_eq!(parse_kernel_release(text), parsed, "input {text:?}");
-            assert_eq!(
-                parsed.is_some_and(|v| v >= KERNEL_FLOOR),
-                meets,
-                "floor {text:?}"
-            );
         }
     }
 
