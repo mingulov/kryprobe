@@ -421,6 +421,31 @@ impl Drop for UnpinGuard {
     }
 }
 
+/// R3-m2: zero-incompatible pin for PINNED kernels only. The
+/// generic canary below accepts per-route skip outcomes on ANY
+/// root+BTF host (supported skip must stay green there); this test
+/// asserts the matrix kernels validate every present hook. It runs
+/// only where the harness declares the kernel pinned
+/// (`KRYPROBE_PINNED_KERNEL=1`, set by the guest-matrix runs), and
+/// skips loudly elsewhere. Unprivileged (pure BTF read).
+#[test]
+fn route_hooks_validate_clean_on_pinned_kernels() {
+    if std::env::var("KRYPROBE_PINNED_KERNEL").as_deref() != Ok("1") {
+        println!("SKIP: pinned-kernel route pin needs KRYPROBE_PINNED_KERNEL=1");
+        return;
+    }
+    if !btf_available() {
+        println!("SKIP: pinned route pin needs /sys/kernel/btf/vmlinux on this host");
+        return;
+    }
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    assert!(
+        route.incompatible.is_empty(),
+        "pinned kernels validate clean: {:?}",
+        route.incompatible
+    );
+}
+
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn configured_entry_writes_kcfg_from_resolver() {
@@ -469,13 +494,6 @@ fn configured_entry_writes_kcfg_from_resolver() {
     assert_eq!(core_names, want_core, "exact core identity set");
     assert_eq!(core_names.len(), KCRYPTO_SYMBOLS.len(), "9 core points");
     let route = resolve_route_btf_ids().expect("route resolve reads BTF");
-    // R2-m4: the BPF lane runs on pinned kernels (CI plus the guest
-    // matrix) — a drifted hook on a lane kernel fails loud here.
-    assert!(
-        route.incompatible.is_empty(),
-        "lane kernels validate clean: {:?}",
-        route.incompatible
-    );
     let mut core = 0;
     for point in &points {
         match route_symbol_for_program(&point.name) {

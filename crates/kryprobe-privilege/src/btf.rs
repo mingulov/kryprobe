@@ -1008,6 +1008,32 @@ impl<'a> Btf<'a> {
     /// Shorter arrays refuse — copying past the member would read the
     /// next field as name bytes. The copied extent must also sit
     /// inside the parent (R4 containment).
+    /// Offset AND element count of `member` of the already-bound
+    /// STRUCT/UNION `root`, proven to be an ARRAY of 8-bit
+    /// zero-offset chars (R3-M1: the aggregate name-window proofs
+    /// need the exact array extents — a min-bytes bound alone
+    /// cannot prove adjacency or window coverage (measured 128/128
+    /// on 5.14/6.12/7.3/7.4; the floor still accepts a 64/64
+    /// layout, which covers the window exactly).
+    pub(crate) fn member_array_len_in(
+        &self,
+        root: u32,
+        type_name: &str,
+        member: &str,
+    ) -> Result<(u32, u32), BtfError> {
+        let (off, mtype) = self.member_typed_in(root, type_name, member)?;
+        let arr = self.rec(self.chase_wrappers(mtype)?)?;
+        if arr.kind != KIND_ARRAY {
+            return Err(bad(format!(
+                "{type_name}.{member} is kind {}, not a byte ARRAY",
+                arr.kind
+            )));
+        }
+        let (elem, nelems) = self.array_shape(arr)?;
+        self.int_value_bits(elem, 8, &format!("{type_name}.{member} array element"))?;
+        Ok((off, nelems))
+    }
+
     pub(crate) fn member_bytes_in(
         &self,
         root: u32,
@@ -1217,7 +1243,12 @@ impl<'a> Btf<'a> {
     /// refuses instead of reading the next object as the member).
     /// The parent extent comes from the bound `root` id (T07-R3-09),
     /// never a re-looked-up name.
-    fn check_contained_in(
+    /// Prove the `[off, off + width)` read window sits inside the
+    /// already-bound STRUCT/UNION `root` (R3-M1: the aggregate
+    /// driver-name copy window needs this directly — its 128B read
+    /// starts at `cra_driver_name` but the member itself may hold
+    /// only 64).
+    pub(crate) fn check_contained_in(
         &self,
         root: u32,
         type_name: &str,

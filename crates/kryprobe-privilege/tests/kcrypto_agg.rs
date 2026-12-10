@@ -39,6 +39,7 @@ use kryprobe_privilege::bpfloader::{LoadedKcrypto, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
     resolve_aggregate_offsets, resolve_btf_ids, resolve_member_offset, resolve_route_btf_ids,
+    resolve_route_func_presence,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::mapops::{
@@ -301,12 +302,15 @@ fn dump_ktot(sensor: &Sensor) -> VAgg {
 /// lands in exactly one bucket, and every validated id is a real
 /// FUNC id. Unprivileged (pure BTF read); skips honestly without
 /// vmlinux BTF.
-/// R2-m4: buckets crosscheck against independently observed FUNC
-/// presence (kallsyms names — a different source than BTF): a
-/// present symbol validates or drifts, an absent one is missing.
-/// The zero-incompatible pin lives in the BPF-lane canary, which
-/// runs on pinned kernels — this unprivileged test must not fail
-/// on an unknown kernel where production correctly skips drift.
+/// R3-m1: buckets crosscheck against RAW vmlinux BTF FUNC presence
+/// (no validation — the baseline the bucketing must match): raw
+/// present ⟺ ids|incompatible, raw absent ⟺ missing. kallsyms
+/// rides along as diagnostic context only (built-in kallsyms
+/// presence does not prove BTF presence — builds can omit
+/// functions from BTF). The zero-incompatible pin lives in the
+/// pinned-kernel test, which runs where the matrix declares the
+/// kernel pinned — this test must not fail on an unknown kernel
+/// where production correctly skips drift.
 #[test]
 fn route_resolution_partitions_live_btf() {
     if !btf_available() {
@@ -319,23 +323,17 @@ fn route_resolution_partitions_live_btf() {
         KCRYPTO_ROUTE_SYMBOLS.len(),
         "every route symbol lands in exactly one bucket"
     );
-    // Names, not addresses: kptr_restrict hides addresses from
-    // unprivileged readers, but names stay visible.
+    let raw = resolve_route_func_presence().expect("raw FUNC presence reads BTF");
+    // Diagnostic context only (T1E-m1 rule kept: `[module]`-suffixed
+    // lines never count — modular is never in vmlinux BTF).
     let kallsyms = kryprobe_privilege::kallsyms::read_kallsyms();
-    // T1E-m1: a `[module]`-suffixed line is modular, never in
-    // vmlinux BTF (the resolver reads vmlinux only) — it must not
-    // count as present, or modular-crypto hosts false-fail.
-    let present = |symbol: &str| {
+    let kallsyms_present = |symbol: &str| {
         kallsyms.lines().any(|line| {
             let mut fields = line.split_whitespace();
             fields.nth(2).is_some_and(|name| name == symbol)
                 && fields.next().is_none_or(|fourth| !fourth.starts_with('['))
         })
     };
-    if !present("crypto_alloc_tfm_node") {
-        println!("SKIP: route partition needs readable /proc/kallsyms names");
-        return;
-    }
     for symbol in KCRYPTO_ROUTE_SYMBOLS {
         let in_ids = route.ids.contains_key(*symbol);
         let drifted = route
@@ -351,15 +349,16 @@ fn route_resolution_partitions_live_btf() {
             1,
             "{symbol} lands in exactly one bucket"
         );
-        if present(symbol) {
+        let context = format!("kallsyms_present={}", kallsyms_present(symbol));
+        if raw[*symbol] {
             assert!(
                 in_ids || drifted,
-                "{symbol} is out-of-line (kallsyms) so it validates or drifts, never missing"
+                "{symbol} has a raw BTF FUNC so it validates or drifts, never missing ({context})"
             );
         } else {
             assert!(
                 missing,
-                "{symbol} is absent (no kallsyms entry) so it is missing, never validated"
+                "{symbol} has no raw BTF FUNC so it is missing, never validated ({context})"
             );
         }
     }
