@@ -580,9 +580,11 @@ impl<'a> Btf<'a> {
     /// `tfm` read to — a same-named function over another request
     /// type would misread), arg1 any pointer (data/out buffer — the
     /// BPF never chases it), the arity-3 length word a full 32-bit
-    /// INT value at bit offset 0 (width pins, signedness does not —
-    /// the BPF copies the raw u32), and the return EXACTLY a signed
-    /// 32-bit int ([`Btf::int_return_exact`]).
+    /// UNSIGNED INT value at bit offset 0 (the BPF adds the low
+    /// word as an unsigned byte count — same rule as the akcipher
+    /// `slen`/`dlen` words — so a signed word is drift), and the
+    /// return EXACTLY a signed 32-bit int
+    /// ([`Btf::int_return_exact`]).
     pub(crate) fn shash_route_proto_id(
         &self,
         name: &str,
@@ -660,6 +662,16 @@ impl<'a> Btf<'a> {
             if offset != 0 {
                 return Err(bad_proto(format!(
                     "arg2 length INT has bit offset {offset}, not 0"
+                )));
+            }
+            // Twin of the akcipher `slen` rule (tier-2 MINOR): the
+            // kernel word is `unsigned int` and the BPF adds the low
+            // word as an unsigned byte count — a SIGNED word would
+            // charge a negative length as ~4G bytes.
+            let encoding = (data >> 24) & 0x0f;
+            if encoding != 0 {
+                return Err(bad_proto(format!(
+                    "arg2 length INT encoding is {encoding:#x}, not exactly UNSIGNED"
                 )));
             }
         }
@@ -2383,6 +2395,25 @@ mod tests {
             btf.shash_route_proto_id("crypto_shash_update", 3),
             Err(BtfError::BadPrototype { .. })
         ));
+    }
+
+    #[test]
+    fn route_update_refuses_signed_len() {
+        // Twin of the akcipher `slen` rule (tier-2 MINOR): the
+        // length word must be UNSIGNED — the BPF adds the low word
+        // as an unsigned byte count, so a signed `int` word is
+        // drift even at the right width.
+        let bytes =
+            shash_route_image("crypto_shash_update", 3, "shash_desc", "int", ("int", 4));
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .shash_route_proto_id("crypto_shash_update", 3)
+            .expect_err("signed length word must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not exactly UNSIGNED")),
+            "encoding-specific refusal: {err:?}"
+        );
     }
 
     #[test]
