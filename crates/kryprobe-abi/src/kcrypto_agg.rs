@@ -28,14 +28,17 @@ pub const KFAM_AEAD: u8 = 2;
 pub const KFAM_AHASH: u8 = 3;
 /// Algorithm family: sync hash (`crypto_shash_digest`/`crypto_shash_finup`).
 pub const KFAM_SHASH: u8 = 4;
+/// Algorithm family: asymmetric cipher (`crypto_akcipher_sync_*`;
+/// D3 M4 route hooks, attach-if-present).
+pub const KFAM_AKCIPHER: u8 = 5;
 
 /// Operation `KAgg.op`: `crypto_alloc_tfm_node`.
 pub const KOP_ALLOC: u8 = 1;
 /// Operation: `crypto_destroy_tfm`.
 pub const KOP_DESTROY: u8 = 2;
-/// Operation: skcipher/AEAD encrypt.
+/// Operation: skcipher/AEAD/akcipher encrypt.
 pub const KOP_ENC: u8 = 3;
-/// Operation: skcipher/AEAD decrypt.
+/// Operation: skcipher/AEAD/akcipher decrypt.
 pub const KOP_DEC: u8 = 4;
 /// Operation: ahash/shash digest.
 pub const KOP_DIGEST: u8 = 5;
@@ -118,8 +121,14 @@ pub const KPROG_SHASHFINAL: u32 = 13;
 /// `crypto_ahash_update` exit (route hook: out-of-line on 6.12+,
 /// static inline on 5.14 where it stays `Missing`).
 pub const KPROG_AHASHUPDATE: u32 = 14;
+/// `crypto_akcipher_sync_encrypt` exit (route hook: out-of-line on
+/// 6.12+, absent on 5.14 where it stays `Missing`).
+pub const KPROG_AKCIPHERENC: u32 = 15;
+/// `crypto_akcipher_sync_decrypt` exit (route hook: same
+/// presence as its encrypt twin).
+pub const KPROG_AKCIPHERDEC: u32 = 16;
 /// Program count: sizes every per-program lane map.
-pub const N_KPROGS: u32 = 15;
+pub const N_KPROGS: u32 = 17;
 
 /// `KTOT` slots: one [`VAgg`] lane per program (was 1 shared slot —
 /// cross-program interleavings on one CPU lost increments).
@@ -223,8 +232,11 @@ pub struct KConfig {
     /// `crypto_shash.base` (bytes; the shash tfm link — @0 on 7.0, @8
     /// on 6.12; resolved, not hardcoded).
     pub shash_base: u32,
-    /// Reserved, zero.
-    pub _pad: u32,
+    /// `crypto_akcipher.base` (bytes; the akcipher tfm link — @8 on
+    /// 7.3 (`reqsize` + alignment pad lead); resolved, not
+    /// hardcoded — the shash precedent proves family-base offsets
+    /// move across kernels).
+    pub akcipher_base: u32,
     /// `task_struct.real_parent` (bytes; K5 parent chase).
     pub task_real_parent: u32,
     /// `task_struct.tgid` (bytes; K5 parent chase).
@@ -293,7 +305,7 @@ impl KConfig {
         "aead_cryptlen_off",
         "ahash_nbytes_off",
         "shash_base",
-        "_pad",
+        "akcipher_base",
         "task_real_parent",
         "task_tgid",
         "task_comm",
@@ -328,7 +340,7 @@ impl KConfig {
         out[28..32].copy_from_slice(&self.aead_cryptlen_off.to_le_bytes());
         out[32..36].copy_from_slice(&self.ahash_nbytes_off.to_le_bytes());
         out[36..40].copy_from_slice(&self.shash_base.to_le_bytes());
-        out[40..44].copy_from_slice(&self._pad.to_le_bytes());
+        out[40..44].copy_from_slice(&self.akcipher_base.to_le_bytes());
         out[44..48].copy_from_slice(&self.task_real_parent.to_le_bytes());
         out[48..52].copy_from_slice(&self.task_tgid.to_le_bytes());
         out[52..56].copy_from_slice(&self.task_comm.to_le_bytes());

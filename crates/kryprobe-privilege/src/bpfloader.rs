@@ -14,7 +14,7 @@
 //!
 //! K1 adds a second, independent load path for fexit/kcrypto objects
 //! ([`parse_kcrypto_object`], [`load_kcrypto`]): `fexit/*` sections,
-//! 1..=16 programs, optional `.text`, the frozen [`KCRYPTO_MAPS`] dims,
+//! 1..=17 programs, optional `.text`, the frozen [`KCRYPTO_MAPS`] dims,
 //! `TRACING`/`FEXIT` loads with per-prog `attach_btf_id` (R1), and a
 //! dot-free pin gate (R3). The spine path above is byte-identical.
 

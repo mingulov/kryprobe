@@ -31,11 +31,21 @@ and coverage names it):
 - `crypto_ahash_final`, `crypto_ahash_finup`, `crypto_ahash_init`,
   `crypto_ahash_update`
 - `crypto_shash_update`, `crypto_shash_final`
+- `crypto_akcipher_sync_encrypt`, `crypto_akcipher_sync_decrypt`
 
 `crypto_ahash_update` is the sixth route hook (D3): out-of-line
 on 6.12+ (BTF FUNC) but a static inline on 5.14, where it stays
 `Missing` (no fexit can attach there). Earlier notes called
 it inline-only everywhere; 6.12 BTF proved otherwise.
+
+The two `crypto_akcipher_sync_*` wrappers are the seventh and
+eighth route hooks (D3 M4): out-of-line on 6.12+ (BTF FUNC —
+driven live by `keyctl pkey_encrypt`/`pkey_decrypt` via
+`software_key_eds_op`), absent on 5.14 where they stay
+`Missing`. Their fexit programs read `nbytes` from the `slen`
+input word and chase the alg through the loader-resolved
+`crypto_akcipher.base` link (`akcipher_base`: @8 on 7.3 —
+NOT a first member, resolved like `shash_base`).
 
 request-lifecycle (fsession required + fentry callbacks,
 `LIFECYCLE_REQUIRED`/`LIFECYCLE_CALLBACKS` in
@@ -63,6 +73,7 @@ a static inline).
 |---|---|---|---|---|---|---|
 | skcipher | API returns per (op, result, context); caller contexts (who rows); params + first failure | Selected driver observed per row; provider-body entry unproven (F03); `-EINPROGRESS`/`-EBUSY` read `queued`, never completion | supported | supported | supported | `kcrypto_agg` (`skcipher_exactness`), `kcrypto_canary`, `kcrypto_who` |
 | AEAD | Same return/context boundary as skcipher | Same provider limits as skcipher; bad-tag decrypt proven live as `errors` | supported | supported | supported | `kcrypto_agg` (`aead_exactness_and_bad_tag_errors`), `kcrypto_canary` |
+| akcipher | `sync_encrypt`/`sync_decrypt` returns (D3 M4 route hooks: optional after BTF validation; absent on 5.14 where they skip as `Missing`) | Same provider limits as skcipher; bytes sum the `slen` input word; live-verify via `keyctl pkey_encrypt`/`pkey_decrypt` (AF_ALG carries no akcipher type, so no fixture traffic exists) | route (attach-if-present) | route (attach-if-present) | route (attach-if-present) | `kcrypto_agg` (partition), `kcrypto_attach`, `kcrypto_canary` |
 | ahash | `digest` (core: BTF-missing refuses startup via the resolve gate; loaded-but-unattachable runs the session with partial coverage when another point attaches — only zero-attached refuses) + `finup` + `final` + `init` + `update` returns (route hooks: optional after BTF validation; absent/drifted symbols skip as `Missing`) | Same provider limits; `finup`/`update` bytes sum observed `req->nbytes`; `final`/`init` bytes 0 (no length exists — never guessed) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
 | shash | `digest` + `finup` (core: same gate as ahash — BTF-missing refuses startup, attach-failed runs partial when another point attaches) + `update` + `final` returns (route hooks: optional after BTF validation; absent/drifted symbols skip as `Missing`) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
 | alloc | Transform selection + requested names; destroy counted as skip only (no exit-edge read — C7) | Failed setup (incl. early ENOKEY) claims no provider entry, no work | supported | supported | supported | `kcrypto_agg`, `kcrypto_canary` |

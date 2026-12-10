@@ -672,8 +672,9 @@ mod tests {
     }
 
     /// El9-shaped bring-up: 9 core programs attached, 4 route programs
-    /// attached, 2 route programs missing (no BTF for their symbols:
-    /// `ahash_init` and `ahash_update` are inline on 5.14).
+    /// attached, 4 route programs missing (no BTF for their symbols:
+    /// `ahash_init` and `ahash_update` are inline on 5.14 and the
+    /// akcipher sync wrappers are absent there).
     fn el9_points() -> Vec<ConfiguredPoint> {
         let mut points = vec![
             "kcrypto_alloc",
@@ -699,6 +700,8 @@ mod tests {
         }
         points.push(missing_point("kcrypto_ahashinit"));
         points.push(missing_point("kcrypto_ahashupdate"));
+        points.push(missing_point("kcrypto_akcipherenc"));
+        points.push(missing_point("kcrypto_akcipherdec"));
         points
     }
 
@@ -713,16 +716,23 @@ mod tests {
             missing: vec![
                 "crypto_ahash_init".to_owned(),
                 "crypto_ahash_update".to_owned(),
+                "crypto_akcipher_sync_encrypt".to_owned(),
+                "crypto_akcipher_sync_decrypt".to_owned(),
             ],
             ..RouteResolution::default()
         };
         assert_eq!(
             attach_pass_detail(&points, Some(&route)),
-            "9/9 attached (+route 4/4); no BTF for: crypto_ahash_init, crypto_ahash_update"
+            "9/9 attached (+route 4/4); no BTF for: crypto_ahash_init, crypto_ahash_update, \
+             crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt"
         );
         // An incompatible hook never renders as "no BTF".
         let drifted = RouteResolution {
-            missing: vec!["crypto_ahash_update".to_owned()],
+            missing: vec![
+                "crypto_ahash_update".to_owned(),
+                "crypto_akcipher_sync_encrypt".to_owned(),
+                "crypto_akcipher_sync_decrypt".to_owned(),
+            ],
             incompatible: vec![RouteDrift {
                 symbol: "crypto_ahash_init".to_owned(),
                 reason: "prototype takes 3 arguments, want exactly 1".to_owned(),
@@ -732,13 +742,15 @@ mod tests {
         assert_eq!(
             attach_pass_detail(&points, Some(&drifted)),
             "9/9 attached (+route 4/4); incompatible: crypto_ahash_init \
-             (prototype takes 3 arguments, want exactly 1); no BTF for: crypto_ahash_update"
+             (prototype takes 3 arguments, want exactly 1); no BTF for: crypto_ahash_update, \
+             crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt"
         );
         // An unreadable re-read still names the skipped hooks honestly.
         assert_eq!(
             attach_pass_detail(&points, None),
             "9/9 attached (+route 4/4); route skip reasons unavailable \
-             (BTF re-read failed): crypto_ahash_init, crypto_ahash_update"
+             (BTF re-read failed): crypto_ahash_init, crypto_ahash_update, \
+             crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt"
         );
         // T1E-m2: a route point refused at load is not `Missing`,
         // but the row must not claim nothing is missing.
@@ -750,7 +762,8 @@ mod tests {
         refused[pos] = unsupported_point("kcrypto_ahashinit");
         assert_eq!(
             attach_pass_detail(&refused, Some(&route)),
-            "9/9 attached (+route 4/5); no BTF for: crypto_ahash_update; \
+            "9/9 attached (+route 4/5); no BTF for: crypto_ahash_update, \
+             crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt; \
              kcrypto_ahashinit=unsupported:verifier refuse"
         );
         let stage = attach_stage(&points);

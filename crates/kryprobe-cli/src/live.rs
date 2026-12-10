@@ -126,8 +126,9 @@ fn route_coverage() -> (usize, RouteResolution) {
 /// Warns (stderr, human channel) when transform setup was captured
 /// but zero operation rows completed: either idle transforms, or
 /// traffic on paths kryprobe cannot hook here (e.g. the
-/// `crypto_ahash_update` leg on 5.14, where it is a static inline —
-/// hooked wherever out-of-line since the D3 sixth route hook).
+/// `crypto_ahash_update` leg or the akcipher sync legs on 5.14,
+/// where the functions are inline/absent — each hooked wherever
+/// out-of-line since the D3 route-hook batch).
 /// The route-hook names missing here ride along so a silent zero
 /// always names its coverage.
 /// Pure predicate behind the setup-without-ops note: transform

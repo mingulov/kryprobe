@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! K1 Task 2: kcrypto sensor exactness — privileged P4-method proof.
 //!
-//! Each test loads the true 15-prog fexit object, inits `KCFG` from the
+//! Each test loads the true 17-prog fexit object, inits `KCFG` from the
 //! live resolver, attaches, runs committed fixture traffic
 //! ([`kryprobe_testkit::alg_fixture`]), and compares sensor deltas
 //! against fixture-reported truth (never against requested inputs).
@@ -129,7 +129,7 @@ impl Sensor {
         }
         let want = entries.len();
         let (loaded, statuses) = load_kcrypto(&bytes, &entries, None).expect("sensor load");
-        assert_eq!(statuses.len(), 15);
+        assert_eq!(statuses.len(), 17);
         assert!(
             statuses.iter().all(|s| matches!(
                 s,
@@ -151,7 +151,7 @@ impl Sensor {
             aead_cryptlen_off: off.aead_cryptlen_off,
             ahash_nbytes_off: off.ahash_nbytes_off,
             shash_base: off.shash_base,
-            _pad: 0,
+            akcipher_base: off.akcipher_base,
             // K5 attribution tail, zeroed (Task 3 wires resolution).
             task_real_parent: 0,
             task_tgid: 0,
@@ -377,7 +377,7 @@ fn route_resolution_partitions_live_btf() {
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 15,
+        KTOT_SLOTS, 17,
         "KTOT per-program slot count drifted; update dump_ktot"
     );
 }
@@ -1336,7 +1336,7 @@ fn kcfg_roundtrip_matches_resolver() {
         aead_cryptlen_off: off.aead_cryptlen_off,
         ahash_nbytes_off: off.ahash_nbytes_off,
         shash_base: off.shash_base,
-        _pad: 0,
+        akcipher_base: off.akcipher_base,
         // K5 attribution tail, zeroed (Task 3 wires resolution).
         task_real_parent: 0,
         task_tgid: 0,
