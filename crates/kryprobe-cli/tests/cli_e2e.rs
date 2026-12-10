@@ -1176,9 +1176,10 @@ fn link_parser_foreign_only_case() {
 
 #[test]
 fn link_parser_full_session_case() {
-    // One fully attached session holds 9 trace_fexit links (single sensor,
-    // H1(b); was 18 across the session + backend twins); the `n >= 9` gates below pin
-    // that unit. Foreign links interleaved must not inflate the count.
+    // A fully attached session holds the 9 core trace_fexit links (single sensor,
+    // H1(b); was 18 across the session + backend twins), plus resolved route
+    // hooks; the `n >= 9` gates below pin the core unit (the synthetic sample
+    // models those 9). Foreign links interleaved must not inflate the count.
     let mut sample = String::from("15407: raw_tracepoint  prog 18717\n");
     for id in 15125..15125 + 9 {
         sample.push_str(&format!(

@@ -26,7 +26,8 @@ const FSCONFIG_CMD_CREATE: c_long = 6;
 const FSMOUNT_CLOEXEC: c_long = 1;
 /// `linux/mount.h`: close-on-exec fs-context fd (the sole `fsopen`
 /// flag; unknown flags are `EINVAL`). Present since `fsopen` itself
-/// (5.1), so safe on every kernel this product supports (6.12+).
+/// (5.1), so safe on every kernel this product supports (no release
+/// floor; support is capability-probed).
 const FSOPEN_CLOEXEC: c_long = 1;
 
 /// Smoke-lane delegation: trailing atoms use the kernel's lowercase

@@ -108,25 +108,25 @@ fn emit_audit(json_audit: bool, line: &str) {
     }
 }
 
-/// Expected api-returns attach points on this kernel: the 9 core
-/// symbols (fail-closed, always present) plus the route symbols
-/// that resolve here (attach-if-present). A BTF failure degrades to
-/// the core count — bring-up already failed closed by then, so this
-/// only feeds counters, never a gate.
-fn expected_kcrypto_points() -> usize {
-    KCRYPTO_SYMBOLS.len()
-        + resolve_route_btf_ids()
-            .map(|(ids, _)| ids.len())
-            .unwrap_or(0)
-}
-
 /// Route symbols absent from this kernel's BTF (their programs load
 /// as `Missing`, never gating). Empty when all resolve or when BTF
 /// itself is unreadable (bring-up fails closed separately).
 fn missing_route_hooks() -> Vec<String> {
-    resolve_route_btf_ids()
-        .map(|(_, missing)| missing)
-        .unwrap_or_default()
+    route_coverage().1
+}
+
+/// Expected api-returns attach points plus the missing list from a
+/// single BTF resolution: the 9 core symbols (fail-closed, always
+/// present) plus the route symbols that resolve here
+/// (attach-if-present). A BTF failure degrades to the core count —
+/// bring-up already failed closed by then, so this only feeds
+/// counters, never a gate. Session start calls this once and passes
+/// the pieces down; the end-of-session note re-reads deliberately —
+/// freshness after capture costs one parse against a minutes-long
+/// session.
+fn route_coverage() -> (usize, Vec<String>) {
+    let (ids, missing) = resolve_route_btf_ids().unwrap_or_default();
+    (KCRYPTO_SYMBOLS.len() + ids.len(), missing)
 }
 
 /// Warns (stderr, human channel) when transform setup was captured
@@ -2883,14 +2883,15 @@ fn run_live_session_inner(
     let mut production = RealSensor::new(concrete, generation);
     let result = (|| {
         let attached_points = production.open()?;
+        // One BTF parse feeds all three start-of-session counters.
+        let (expected_points, missing_route) = route_coverage();
         emit_audit(
             cfg.json_audit,
-            &audit_attach_line(attached_points, expected_kcrypto_points()),
+            &audit_attach_line(attached_points, expected_points),
         );
         // Route-hook coverage rides the human stderr channel (never
         // the frozen envelopes): a kernel without some route BTF is
         // ordinary variation, but a silent zero must name it.
-        let missing_route = missing_route_hooks();
         if !missing_route.is_empty() {
             eprintln!(
                 "kryprobe: note: route hooks unavailable on this kernel (no BTF): {}",
@@ -2912,7 +2913,7 @@ fn run_live_session_inner(
             &mut production,
             &stop,
             attached_points,
-            expected_kcrypto_points(),
+            expected_points,
             session,
             generation,
             &issuer,

@@ -9,8 +9,10 @@ deviations in the lane evidence.
 
 ## Host
 
-- Linux x86-64, kernel 6.12+ with BTF (`/sys/kernel/btf/vmlinux`);
-  7.0+ for the lifecycle sensor lanes (fsession attach).
+- Linux x86-64, kernel with BTF (`/sys/kernel/btf/vmlinux`); the sealed
+  lane cells run on 6.12+, 7.0+ for the lifecycle sensor lanes
+  (fsession attach). (The product itself probes capabilities and sets
+  no release floor; this is the lane-host spec, not a support claim.)
 - Privilege: root, or `cap_bpf,cap_perfmon+ep` on the kryprobe
   binary (`token mint` + `token status` to verify).
 - Exclusive: no concurrent BPF activity (the BPF lane lock
