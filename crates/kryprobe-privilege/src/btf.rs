@@ -2403,8 +2403,7 @@ mod tests {
         // length word must be UNSIGNED — the BPF adds the low word
         // as an unsigned byte count, so a signed `int` word is
         // drift even at the right width.
-        let bytes =
-            shash_route_image("crypto_shash_update", 3, "shash_desc", "int", ("int", 4));
+        let bytes = shash_route_image("crypto_shash_update", 3, "shash_desc", "int", ("int", 4));
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
             .shash_route_proto_id("crypto_shash_update", 3)
