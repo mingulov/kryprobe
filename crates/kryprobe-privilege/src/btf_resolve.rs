@@ -484,6 +484,23 @@ pub fn resolve_route_btf_ids() -> Result<RouteResolution, BtfError> {
     Ok(btf_route_ids_from_btf(&btf))
 }
 
+/// Raw FUNC presence for the route symbols (R3-m1): presence
+/// WITHOUT prototype validation — the crosscheck baseline the
+/// partition test compares buckets against (present ⟺
+/// ids|incompatible, absent ⟺ missing). kallsyms presence does NOT
+/// imply BTF presence (builds can omit functions from BTF), so the
+/// test asserts on this map, with kallsyms names as diagnostic
+/// context only. Unprivileged.
+pub fn resolve_route_func_presence() -> Result<HashMap<String, bool>, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    let mut out = HashMap::with_capacity(KCRYPTO_ROUTE_SYMBOLS.len());
+    for name in KCRYPTO_ROUTE_SYMBOLS {
+        out.insert((*name).to_owned(), btf.func_id(name)?.is_some());
+    }
+    Ok(out)
+}
+
 /// Best-effort validated resolution over an already-parsed image
 /// for the route symbols (M6): a present symbol still has to prove
 /// the shape its fexit reads — a drifted prototype is
@@ -1387,18 +1404,118 @@ fn resolve_aggregate_offsets_from(bytes: &[u8]) -> Result<AggregateOffsets, BtfE
 }
 
 /// Aggregate resolution over an already-parsed image (H1(a) combo core).
+///
+/// R3-M1: shape-proving, not offset-only (the lifecycle resolver's
+/// discipline, extended to the KCFG the api-returns BPF reads).
+/// Every field proves the shape its BPF read needs: chase links
+/// prove pointer targets and embedded layouts with bound roots
+/// (rival-def refusal), scalars prove exact 4-byte counter width,
+/// and the two name arrays prove extents covering the BPF's 128B
+/// copies (measured 128/128 on 5.14/6.12/7.3/7.4 — but the proof
+/// measures per kernel and accepts a 64/64 floor, never assumes).
 fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
+    // Single-definition threading (T07-R3-09, as in the lifecycle
+    // resolver): each entry binds ONCE; every chain through the
+    // name must land on that SAME id.
+    let sreq_entry = btf.find_struct("skcipher_request")?;
+    let areq_entry = btf.find_struct("crypto_async_request")?;
+    let tfm_entry = btf.find_struct("crypto_tfm")?;
+    let alg_entry = btf.find_struct("crypto_alg")?;
+    let task_entry = btf.find_struct("task_struct")?;
+    let adreq_entry = btf.find_struct("aead_request")?;
+    let ahreq_entry = btf.find_struct("ahash_request")?;
+    let desc_entry = btf.find_struct("shash_desc")?;
+    let shash_entry = btf.find_struct("crypto_shash")?;
+    // Request→async→tfm→alg chase roots (the BPF adds these offsets
+    // then dereferences — the target proves the pointee).
+    let (sk_req_base, sk_areq_id) = btf.member_embedded_target_in(
+        sreq_entry,
+        "skcipher_request",
+        "base",
+        "crypto_async_request",
+    )?;
+    require_proto_root(
+        "crypto_async_request",
+        areq_entry,
+        sk_areq_id,
+        "skcipher_request.base",
+    )?;
+    let (async_tfm, areq_tfm_id) =
+        btf.member_ptr_target_in(areq_entry, "crypto_async_request", "tfm", "crypto_tfm")?;
+    require_proto_root(
+        "crypto_tfm",
+        tfm_entry,
+        areq_tfm_id,
+        "crypto_async_request.tfm",
+    )?;
+    let (tfm_alg, tfm_alg_id) =
+        btf.member_ptr_target_in(tfm_entry, "crypto_tfm", "__crt_alg", "crypto_alg")?;
+    require_proto_root("crypto_alg", alg_entry, tfm_alg_id, "crypto_tfm.__crt_alg")?;
+    // Name windows: the BPF copies 128B at each offset (`read_name`
+    // — the frozen KAGG key layout). Each array holds at least one
+    // historical extent (64); the driver array starts where the
+    // name array ends (consecutive char arrays admit no padding —
+    // a gap or overlap would feed the alg copy stranger bytes);
+    // and the combined extent covers the 128B alg window (exact on
+    // 64/64 kernels, slack on 128/128 ones). The 128B driver copy
+    // window must sit inside `crypto_alg` (on 64/64 kernels it
+    // extends past `cra_driver_name` — the wire contract reads
+    // those bytes, so the object must hold them).
+    let (alg_name, name_len) = btf.member_array_len_in(alg_entry, "crypto_alg", "cra_name")?;
+    let (alg_drv, drv_len) = btf.member_array_len_in(alg_entry, "crypto_alg", "cra_driver_name")?;
+    if name_len < 64 {
+        return Err(BtfError::BadBtf {
+            reason: format!("crypto_alg.cra_name holds {name_len} bytes, fewer than 64"),
+        });
+    }
+    if drv_len < 64 {
+        return Err(BtfError::BadBtf {
+            reason: format!("crypto_alg.cra_driver_name holds {drv_len} bytes, fewer than 64"),
+        });
+    }
+    if alg_drv as u64 != alg_name as u64 + name_len as u64 {
+        return Err(BtfError::BadBtf {
+            reason: format!(
+                "crypto_alg.cra_driver_name at {alg_drv}, want adjacency at {}",
+                alg_name as u64 + name_len as u64
+            ),
+        });
+    }
+    if (name_len as u64) + (drv_len as u64) < 128 {
+        return Err(BtfError::BadBtf {
+            reason: format!(
+                "crypto_alg name arrays hold {} bytes combined, fewer than the 128B alg copy",
+                name_len as u64 + drv_len as u64
+            ),
+        });
+    }
+    btf.check_contained_in(alg_entry, "crypto_alg", alg_drv, 128)?;
+    // Scalars the BPF reads with `read_u32` (exact 4-byte counter
+    // width — a narrowed/shifted/wider value misreads).
+    let task_flags = btf.member_counter_in(task_entry, "task_struct", "flags")?;
+    let aead_cryptlen_off = btf.member_counter_in(adreq_entry, "aead_request", "cryptlen")?;
+    let ahash_nbytes_off = btf.member_counter_in(ahreq_entry, "ahash_request", "nbytes")?;
+    // Shash frontend base (the BPF adds this to `shash_desc.tfm`
+    // before the tfm→alg chase).
+    let (shash_base, shash_tfm_id) =
+        btf.member_embedded_target_in(shash_entry, "crypto_shash", "base", "crypto_tfm")?;
+    require_proto_root("crypto_tfm", tfm_entry, shash_tfm_id, "crypto_shash.base")?;
     let out = AggregateOffsets {
-        sk_req_base: btf.member_offset("skcipher_request", "base")?,
-        async_tfm: btf.member_offset("crypto_async_request", "tfm")?,
-        tfm_alg: btf.member_offset("crypto_tfm", "__crt_alg")?,
-        alg_name: btf.member_offset("crypto_alg", "cra_name")?,
-        alg_drv: btf.member_offset("crypto_alg", "cra_driver_name")?,
-        task_flags: btf.member_offset("task_struct", "flags")?,
-        aead_cryptlen_off: btf.member_offset("aead_request", "cryptlen")?,
-        ahash_nbytes_off: btf.member_offset("ahash_request", "nbytes")?,
-        shash_base: btf.member_offset("crypto_shash", "base")?,
+        sk_req_base,
+        async_tfm,
+        tfm_alg,
+        alg_name,
+        alg_drv,
+        task_flags,
+        aead_cryptlen_off,
+        ahash_nbytes_off,
+        shash_base,
     };
+    // C3 first-member links: literal offset 0 (the BPF hardcodes 0)
+    // AND the member shape the BPF reads there (R3-M1: offset-only
+    // would admit a same-named stranger at 0). The offset gate runs
+    // FIRST so a moved link still reports `FirstMemberMoved` (not a
+    // shape/containment refusal for the displaced member).
     for (type_name, member) in FIRST_MEMBER_LINKS {
         let offset = btf.member_offset(type_name, member)?;
         if offset != 0 {
@@ -1407,6 +1524,37 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
                 member: (*member).to_owned(),
                 offset,
             });
+        }
+        match (*type_name, *member) {
+            ("aead_request", "base") => {
+                let (_off, id) = btf.member_embedded_target_in(
+                    adreq_entry,
+                    "aead_request",
+                    "base",
+                    "crypto_async_request",
+                )?;
+                require_proto_root("crypto_async_request", areq_entry, id, "aead_request.base")?;
+            }
+            ("ahash_request", "base") => {
+                let (_off, id) = btf.member_embedded_target_in(
+                    ahreq_entry,
+                    "ahash_request",
+                    "base",
+                    "crypto_async_request",
+                )?;
+                require_proto_root("crypto_async_request", areq_entry, id, "ahash_request.base")?;
+            }
+            ("shash_desc", "tfm") => {
+                let (_off, id) =
+                    btf.member_ptr_target_in(desc_entry, "shash_desc", "tfm", "crypto_shash")?;
+                require_proto_root("crypto_shash", shash_entry, id, "shash_desc.tfm")?;
+            }
+            ("skcipher_request", "cryptlen") => {
+                btf.member_counter_in(sreq_entry, "skcipher_request", "cryptlen")?;
+            }
+            // Defensive: the table is fixed, but a future link keeps
+            // resolving (its offset gate above already ran).
+            _ => {}
         }
     }
     Ok(out)
@@ -1560,7 +1708,8 @@ fn lifecycle_offsets_from_btf(btf: &Btf) -> Result<LifecycleOffsets, BtfError> {
 mod tests {
     use super::*;
     use crate::btf::{
-        BTF_MAGIC, BTF_VERSION, Btf, KIND_FUNC, KIND_FUNC_PROTO, KIND_INT, KIND_PTR, KIND_STRUCT,
+        BTF_MAGIC, BTF_VERSION, Btf, KIND_ARRAY, KIND_FUNC, KIND_FUNC_PROTO, KIND_INT, KIND_PTR,
+        KIND_STRUCT,
     };
 
     #[test]
@@ -1911,43 +2060,163 @@ mod tests {
     /// the CONFIG-resolved `crypto_shash.base`). `drop` omits one member
     /// entirely (missing-member fail-closed proof).
     fn crypto_fixture(moved: Option<(&str, &str)>) -> Vec<u8> {
-        crypto_fixture_inner(moved, None)
+        crypto_fixture_inner(moved, None, None)
     }
 
-    fn crypto_fixture_inner(moved: Option<(&str, &str)>, drop: Option<(&str, &str)>) -> Vec<u8> {
+    /// Typed aggregate fixture (R3-M1): the nine aggregate structs
+    /// with REAL member shapes (the resolver proves shapes now, so
+    /// shared-INT typing no longer resolves). Ids in emission order:
+    /// [1] INT u32, [2] INT char, [3] ARRAY char[64],
+    /// [4] ARRAY char[64], [5] STRUCT `crypto_alg`,
+    /// [6] PTR→alg, [7] STRUCT `crypto_tfm`, [8] PTR→tfm,
+    /// [9] STRUCT `crypto_async_request`,
+    /// [10] STRUCT `skcipher_request`, [11] STRUCT `crypto_shash`,
+    /// [12] PTR→shash, [13] STRUCT `shash_desc`,
+    /// [14] STRUCT `aead_request`, [15] STRUCT `ahash_request`,
+    /// [16] STRUCT `task_struct`, [17] STRUCT `crypto_skcipher`,
+    /// [18] INT u16 (negative-shape spare).
+    /// The 64/64 name arrays pin the minimum boundary exactly
+    /// (`cra_name`@60 + 64 == `cra_driver_name`@124, combined 128).
+    /// `moved` displaces one member to byte 8 (C3 links + the 6.12
+    /// shash base); `drop` omits one member (absence probes);
+    /// `patch` forces one member's type id (negative shapes).
+    fn crypto_fixture_inner(
+        moved: Option<(&str, &str)>,
+        drop: Option<(&str, &str)>,
+        patch: Option<(&str, &str, u32)>,
+    ) -> Vec<u8> {
         let mut b = BtfBuild::new();
-        // [1] INT (shared member type).
+        // [1] INT u32, [2] INT char (array index + element).
         b.rec(0, KIND_INT, 0, false, 4);
         b.word(0x0100_0020);
-        let mut named = |name: &str, members: &[(&str, u32)]| {
-            let kept: Vec<(&str, u32)> = members
-                .iter()
-                .copied()
-                .filter(|(member, _)| drop != Some((name, *member)))
-                .collect();
-            let o_name = b.str(name);
-            b.rec(o_name, KIND_STRUCT, kept.len() as u32, false, 256);
-            for (member, byte) in kept {
-                let at = if moved == Some((name, member)) {
-                    8
-                } else {
-                    byte
-                };
-                let o_member = b.str(member);
-                b.member(o_member, 1, at * 8);
+        b.rec(0, KIND_INT, 0, false, 1);
+        b.word(0x0100_0008);
+        // [3] ARRAY char[64], [4] ARRAY char[64] (elem [2], idx [1]).
+        for _ in 0..2 {
+            b.rec(0, KIND_ARRAY, 0, false, 0);
+            b.word(2);
+            b.word(1);
+            b.word(64);
+        }
+        let shape = |s: &str, m: &str, ty: u32| -> Option<u32> {
+            if drop == Some((s, m)) {
+                return None;
             }
+            if let Some((ps, pm, pty)) = patch
+                && (ps, pm) == (s, m)
+            {
+                return Some(pty);
+            }
+            Some(ty)
         };
-        named("skcipher_request", &[("cryptlen", 0), ("base", 32)]);
-        named("crypto_async_request", &[("tfm", 32)]);
-        named("crypto_tfm", &[("__crt_alg", 32)]);
-        named("crypto_alg", &[("cra_name", 60), ("cra_driver_name", 188)]);
-        named("task_struct", &[("flags", 44)]);
-        named("aead_request", &[("base", 0), ("cryptlen", 52)]);
-        named("ahash_request", &[("base", 0), ("nbytes", 48)]);
-        named("shash_desc", &[("tfm", 0)]);
-        named("crypto_shash", &[("base", 0)]);
-        named("crypto_skcipher", &[("base", 8)]);
+        let at =
+            |s: &str, m: &str, byte: u32| -> u32 { if moved == Some((s, m)) { 8 } else { byte } };
+        // Manual emission (ids positional — see header comment).
+        // [5] STRUCT crypto_alg.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_alg",
+            &[("cra_name", 3, 60), ("cra_driver_name", 4, 124)],
+            256,
+        );
+        // [6] PTR -> [5].
+        b.rec(0, KIND_PTR, 0, false, 5);
+        // [7] STRUCT crypto_tfm.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_tfm",
+            &[("__crt_alg", 6, 32)],
+            64,
+        );
+        // [8] PTR -> [7].
+        b.rec(0, KIND_PTR, 0, false, 7);
+        // [9] STRUCT crypto_async_request.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_async_request",
+            &[("tfm", 8, 32)],
+            64,
+        );
+        // [10] STRUCT skcipher_request.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "skcipher_request",
+            &[("cryptlen", 1, 0), ("base", 9, 32)],
+            128,
+        );
+        // [11] STRUCT crypto_shash.
+        emit_struct(&mut b, &shape, &at, "crypto_shash", &[("base", 7, 0)], 128);
+        // [12] PTR -> [11].
+        b.rec(0, KIND_PTR, 0, false, 11);
+        // [13] STRUCT shash_desc (16B: a moved `tfm`@8 still fits,
+        // so the C3 gate reports `FirstMemberMoved`, not escape).
+        emit_struct(&mut b, &shape, &at, "shash_desc", &[("tfm", 12, 0)], 16);
+        // [14] STRUCT aead_request (128B: same displaced-fit rule).
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "aead_request",
+            &[("base", 9, 0), ("cryptlen", 1, 52)],
+            128,
+        );
+        // [15] STRUCT ahash_request (128B: same displaced-fit rule).
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "ahash_request",
+            &[("base", 9, 0), ("nbytes", 1, 48)],
+            128,
+        );
+        // [16] STRUCT task_struct.
+        emit_struct(&mut b, &shape, &at, "task_struct", &[("flags", 1, 44)], 64);
+        // [17] STRUCT crypto_skcipher.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_skcipher",
+            &[("base", 7, 8)],
+            128,
+        );
+        // [18] INT u16 (negative-shape spare: scalar narrowing).
+        b.rec(0, KIND_INT, 0, false, 2);
+        b.word(0x0100_0010);
         b.finish()
+    }
+
+    /// Emit one fixture STRUCT honoring drop/patch/move closures
+    /// (keeps the typed fixtures' positional-id emission readable —
+    /// one call per struct id).
+    fn emit_struct(
+        b: &mut BtfBuild,
+        shape: &impl Fn(&str, &str, u32) -> Option<u32>,
+        at: &impl Fn(&str, &str, u32) -> u32,
+        name: &str,
+        members: &[(&str, u32, u32)],
+        size: u32,
+    ) {
+        let mut kept = Vec::new();
+        for (member, ty, byte) in members {
+            if let Some(ty) = shape(name, member, *ty) {
+                kept.push((member, ty, at(name, member, *byte) * 8));
+            }
+        }
+        let o_name = b.str(name);
+        b.rec(o_name, KIND_STRUCT, kept.len() as u32, false, size);
+        for (member, ty, bits) in kept {
+            let o_member = b.str(member);
+            b.member(o_member, ty, bits);
+        }
     }
 
     /// Typed lifecycle fixture (D3): the five lifecycle structs with
@@ -2539,6 +2808,9 @@ mod tests {
     fn synthetic_aggregate_offsets_resolve_nine_exact() {
         // D3: aggregate bring-up resolves its OWN 9 members — the
         // T07 `sk_base` prerequisite it never used is gone.
+        // R3-M1: the fixture carries real member shapes now (the
+        // resolver proves them), and the name arrays sit adjacent
+        // (`cra_driver_name`@124 == 60 + 64).
         let bytes = crypto_fixture(None);
         let off = resolve_aggregate_offsets_from(&bytes).expect("crypto fixture resolves");
         assert_eq!(
@@ -2548,12 +2820,33 @@ mod tests {
                 async_tfm: 32,
                 tfm_alg: 32,
                 alg_name: 60,
-                alg_drv: 188,
+                alg_drv: 124,
                 task_flags: 44,
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,
                 shash_base: 0,
             }
+        );
+    }
+
+    #[test]
+    fn aggregate_incompatible_member_refuses_despite_root() {
+        // R3-M1: correct STRUCT roots throughout, but `cra_name`
+        // patched to a u32 (not a char ARRAY) — the name-window
+        // proof refuses instead of copying 128B from a 4-byte word.
+        let bytes = crypto_fixture_inner(None, None, Some(("crypto_alg", "cra_name", 1)));
+        let err = resolve_aggregate_offsets_from(&bytes).expect_err("misshapen member must fail");
+        assert!(
+            matches!(err, BtfError::BadBtf { ref reason } if reason.contains("cra_name")),
+            "names the misshapen member: {err:?}"
+        );
+        // Same for a narrowed scalar: `nbytes` patched to the u16
+        // spare refuses the exact-width counter proof.
+        let bytes = crypto_fixture_inner(None, None, Some(("ahash_request", "nbytes", 18)));
+        let err = resolve_aggregate_offsets_from(&bytes).expect_err("narrowed scalar must fail");
+        assert!(
+            matches!(err, BtfError::BadBtf { ref reason } if reason.contains("nbytes")),
+            "names the narrowed member: {err:?}"
         );
     }
 
@@ -2766,7 +3059,7 @@ mod tests {
         // fail closed with `MissingMember` (same exit-4 honesty as the
         // retired C3 refusal — a kernel that drops the member refuses
         // here, never mis-chases in BPF).
-        let bytes = crypto_fixture_inner(None, Some(("crypto_shash", "base")));
+        let bytes = crypto_fixture_inner(None, Some(("crypto_shash", "base")), None);
         let err = resolve_aggregate_offsets_from(&bytes).expect_err("missing shash.base must fail");
         assert_eq!(
             err,
@@ -2801,7 +3094,7 @@ mod tests {
     /// plus all 9 [`KCRYPTO_SYMBOLS`] as FUNCs sharing one FUNC_PROTO.
     fn bringup_fixture() -> Vec<u8> {
         let mut b = BtfBuild::new();
-        // [1] INT (shared member type), [2] FUNC_PROTO (shared).
+        // [1] INT u32 (shared scalar type), [2] FUNC_PROTO (shared).
         b.rec(0, KIND_INT, 0, false, 4);
         b.word(0x0100_0020);
         b.rec(0, KIND_FUNC_PROTO, 0, false, 1);
@@ -2810,42 +3103,115 @@ mod tests {
             let o_name = b.str(name);
             b.rec(o_name, KIND_FUNC, 1, false, 2);
         }
-        let mut named = |name: &str, members: &[(&str, u32)]| {
-            let o_name = b.str(name);
-            b.rec(o_name, KIND_STRUCT, members.len() as u32, false, 4096);
-            for (member, byte) in members {
-                let o_member = b.str(member);
-                b.member(o_member, 1, byte * 8);
-            }
-        };
-        named("skcipher_request", &[("cryptlen", 0), ("base", 32)]);
-        named("crypto_async_request", &[("tfm", 32)]);
-        named("crypto_tfm", &[("__crt_alg", 32)]);
-        named(
+        // [12] INT char, [13]/[14] ARRAY char[64] (elem [12], idx [1]).
+        b.rec(0, KIND_INT, 0, false, 1);
+        b.word(0x0100_0008);
+        for _ in 0..2 {
+            b.rec(0, KIND_ARRAY, 0, false, 0);
+            b.word(12);
+            b.word(1);
+            b.word(64);
+        }
+        // R3-M1: crypto members carry REAL shapes (the aggregate
+        // resolver proves them); k5 members stay u32 (offset-only,
+        // fail-soft). All structs size 4096: containment is trivial,
+        // offsets stay the pins below (except the now-adjacent
+        // `cra_driver_name`@124 == 60 + 64).
+        let shape = |_: &str, _: &str, ty: u32| -> Option<u32> { Some(ty) };
+        let at = |_: &str, _: &str, byte: u32| -> u32 { byte };
+        // [15] alg (names + k5 params), [16] PTR->alg.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
             "crypto_alg",
             &[
-                ("cra_name", 60),
-                ("cra_driver_name", 188),
-                ("cra_blocksize", 36),
-                ("cra_ivsize", 400),
-                ("cra_min_keysize", 404),
-                ("cra_max_keysize", 408),
+                ("cra_name", 13, 60),
+                ("cra_driver_name", 14, 124),
+                ("cra_blocksize", 1, 36),
+                ("cra_ivsize", 1, 400),
+                ("cra_min_keysize", 1, 404),
+                ("cra_max_keysize", 1, 408),
             ],
+            4096,
         );
-        named(
+        b.rec(0, KIND_PTR, 0, false, 15);
+        // [17] tfm, [18] PTR->tfm, [19] async-request.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_tfm",
+            &[("__crt_alg", 16, 32)],
+            64,
+        );
+        b.rec(0, KIND_PTR, 0, false, 17);
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_async_request",
+            &[("tfm", 18, 32)],
+            64,
+        );
+        // [20] skcipher-request, [21] shash, [22] PTR->shash, [23] desc.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "skcipher_request",
+            &[("cryptlen", 1, 0), ("base", 19, 32)],
+            4096,
+        );
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_shash",
+            &[("base", 17, 0)],
+            4096,
+        );
+        b.rec(0, KIND_PTR, 0, false, 21);
+        emit_struct(&mut b, &shape, &at, "shash_desc", &[("tfm", 22, 0)], 4096);
+        // [24] aead-request, [25] ahash-request.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "aead_request",
+            &[("base", 19, 0), ("cryptlen", 1, 52)],
+            4096,
+        );
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "ahash_request",
+            &[("base", 19, 0), ("nbytes", 1, 48)],
+            4096,
+        );
+        // [26] task (flags + k5 group), [27] skcipher frontend.
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
             "task_struct",
             &[
-                ("flags", 44),
-                ("real_parent", 1432),
-                ("tgid", 1424),
-                ("comm", 1648),
+                ("flags", 1, 44),
+                ("real_parent", 1, 1432),
+                ("tgid", 1, 1424),
+                ("comm", 1, 1648),
             ],
+            4096,
         );
-        named("aead_request", &[("base", 0), ("cryptlen", 52)]);
-        named("ahash_request", &[("base", 0), ("nbytes", 48)]);
-        named("shash_desc", &[("tfm", 0)]);
-        named("crypto_shash", &[("base", 0)]);
-        named("crypto_skcipher", &[("base", 8)]);
+        emit_struct(
+            &mut b,
+            &shape,
+            &at,
+            "crypto_skcipher",
+            &[("base", 17, 8)],
+            4096,
+        );
         b.finish()
     }
 
@@ -2886,7 +3252,7 @@ mod tests {
                 async_tfm: 32,
                 tfm_alg: 32,
                 alg_name: 60,
-                alg_drv: 188,
+                alg_drv: 124,
                 task_flags: 44,
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,
