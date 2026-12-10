@@ -1464,21 +1464,21 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
         btf.member_ptr_target_in(tfm_entry, "crypto_tfm", "__crt_alg", "crypto_alg")?;
     let alg_entry = btf.find_struct("crypto_alg")?;
     require_proto_root("crypto_alg", alg_entry, tfm_alg_id, "crypto_tfm.__crt_alg")?;
-    // Name windows: the BPF copies 128B at each offset (`read_name`
-    // — the frozen KAGG key layout) but scans each copy only to
-    // its resolved field extent (R4-M1: on 64/64 kernels the copy
-    // windows extend past their fields, so an unbounded scan could
-    // key stranger bytes when a field holds no in-bounds NUL; the
-    // `alg_name_len`/`alg_drv_len` scan bounds below close that).
-    // Each array holds at least one historical extent (64); the
-    // driver array starts where the name array ends (consecutive
-    // char arrays admit no padding — a gap or overlap would feed
-    // the alg copy stranger bytes); and the combined extent covers
-    // the 128B alg window (exact on 64/64 kernels, slack on
-    // 128/128 ones). The 128B driver copy window must sit inside
-    // `crypto_alg` (on 64/64 kernels it extends past
-    // `cra_driver_name` — the wire contract reads those bytes, so
-    // the object must hold them).
+    // Name windows: the BPF copies at most the resolved extent
+    // at each offset (`read_name` with the `alg_name_len`/
+    // `alg_drv_len` bounds — R5-M1: the copy window never crosses
+    // the field, so bytes past the bound stay unread, not merely
+    // zeroed after the fact; the frozen 128B KAGG lanes stay
+    // zero-padded past the copy) and scans each copy only to the
+    // same bound (R4-M1 backstop). Each array holds at least one
+    // historical extent (64); the driver array starts where the
+    // name array ends (consecutive char arrays admit no padding —
+    // an overlap would mislabel `cra_name` tail bytes as driver
+    // bytes); and the combined extent covers the 128B alg lane
+    // (exact on 64/64 kernels, slack on 128/128 ones). The 128B
+    // driver window must sit inside `crypto_alg` (defense-in-depth
+    // over the bounded copy, which stays inside the field by
+    // construction).
     //
     // R4-m2: the name floor check runs IMMEDIATELY after the name
     // lookup (before the driver lookup) — consultation order says
@@ -1505,7 +1505,7 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
         });
     }
     // The 64/64 floors above plus adjacency already imply 128B
-    // alg-window coverage (name_len + drv_len >= 128 with no gap),
+    // alg-lane coverage (name_len + drv_len >= 128 with no gap),
     // so no separate check: it could never fire.
     btf.check_contained_in(alg_entry, "crypto_alg", alg_drv, 128)?;
     // Scalars the BPF reads with `read_u32` (exact 4-byte counter

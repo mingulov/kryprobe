@@ -437,9 +437,16 @@ const PINNED_ROUTE_RELEASES: &[&str] = &["7.3."];
 /// requires them validated — an empty-`incompatible` check alone
 /// would pass with every route `missing` (zero hooks proven).
 /// Extend only with fresh matrix evidence (D2 owns the guest
-/// extensions); a pinned release whose build drops one of these
-/// hooks fails here until the pin set is re-proven.
+/// extensions).
 const PINNED_ROUTE_VALIDATED: &[&str] = &["crypto_ahash_finup", "crypto_ahash_init"];
+
+/// Exact releases whose validated route set is PROVEN (R5-m2): the
+/// prefix above admits any 7.3 kernel to the zero-incompatible
+/// check, but the positive hook set is build-specific — a different
+/// 7.3 build may legitimately omit a FUNC from BTF. Only proven
+/// builds assert [`PINNED_ROUTE_VALIDATED`]; other 7.3 builds skip
+/// that leg loudly until D2 proves them.
+const PINNED_VALIDATED_BUILDS: &[&str] = &["7.3.8-300.fc45.x86_64"];
 
 /// R3-m2: zero-incompatible pin for PINNED kernel releases only.
 /// The generic canary below accepts per-route skip outcomes on ANY
@@ -477,13 +484,21 @@ fn route_hooks_validate_clean_on_pinned_kernels() {
     );
     // R4-m1: the proven hooks must actually be validated (not
     // merely non-incompatible) — the pin proves live coverage,
-    // not just the absence of drift.
-    for hook in PINNED_ROUTE_VALIDATED {
-        assert!(
-            route.ids.contains_key(*hook),
-            "pinned kernels validate {hook}: ids={:?} missing={:?}",
-            route.ids.keys().collect::<Vec<_>>(),
-            route.missing
+    // not just the absence of drift. R5-m2: only on proven builds
+    // (exact release match) — other 7.3 builds skip this leg.
+    if PINNED_VALIDATED_BUILDS.contains(&release.trim()) {
+        for hook in PINNED_ROUTE_VALIDATED {
+            assert!(
+                route.ids.contains_key(*hook),
+                "pinned kernels validate {hook}: ids={:?} missing={:?}",
+                route.ids.keys().collect::<Vec<_>>(),
+                route.missing
+            );
+        }
+    } else {
+        println!(
+            "SKIP: validated hook set proven on {PINNED_VALIDATED_BUILDS:?}, host runs {}",
+            release.trim()
         );
     }
 }
@@ -686,25 +701,66 @@ fn canary_kcrypto() {
     let bytes = kcrypto_bytes();
     let (sensor, points) = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
-    // Route hooks skip as Missing where the host BTF lacks them, so
-    // the canary requires every LOADED point attached (a live sensor)
-    // — never a Failed attach or an Unsupported load.
+    // Route-aware point contract (same as the configured-entry
+    // test above): core points must load + attach; a validated
+    // route hook must load + attach; only a route the resolver
+    // marked absent or incompatible may skip as Missing (R5-m3: a
+    // blanket Missing allowance would let a core or validated
+    // program vanish while the skcipher positive control below
+    // still passes).
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
     for point in &points {
-        match &point.load {
-            PointStatus::Loaded { .. } => assert_eq!(
-                point.attach,
-                Some(AttachOutcome::Attached),
-                "{}: loaded point must attach, got {:?}",
-                point.name,
-                point.attach
-            ),
-            PointStatus::Missing { .. } => assert_eq!(
-                point.attach, None,
-                "{}: skipped point must not attach, got {:?}",
-                point.name, point.attach
-            ),
-            PointStatus::Unsupported { detail, .. } => {
-                panic!("{}: load refused in canary lane: {detail}", point.name)
+        match route_symbol_for_program(&point.name) {
+            Some(symbol) if route.ids.contains_key(symbol) => {
+                assert!(
+                    matches!(point.load, PointStatus::Loaded { .. }),
+                    "{}: validated route hook must load, got {:?}",
+                    point.name,
+                    point.load
+                );
+                assert_eq!(
+                    point.attach,
+                    Some(AttachOutcome::Attached),
+                    "{}: validated route hook must attach, got {:?}",
+                    point.name,
+                    point.attach
+                );
+            }
+            Some(symbol) => {
+                assert!(
+                    matches!(point.load, PointStatus::Missing { .. }),
+                    "{}: unvalidated route hook must skip, got {:?}",
+                    point.name,
+                    point.load
+                );
+                assert_eq!(
+                    point.attach, None,
+                    "{}: skipped route hook must not attach, got {:?}",
+                    point.name, point.attach
+                );
+                assert!(
+                    route.missing.contains(&symbol.to_owned())
+                        || route
+                            .incompatible
+                            .iter()
+                            .any(|drift| drift.symbol == symbol),
+                    "{symbol}: skipped hook is missing or incompatible in live BTF"
+                );
+            }
+            None => {
+                assert!(
+                    matches!(point.load, PointStatus::Loaded { .. }),
+                    "{}: core point must load, got {:?}",
+                    point.name,
+                    point.load
+                );
+                assert_eq!(
+                    point.attach,
+                    Some(AttachOutcome::Attached),
+                    "{}: core point must attach, got {:?}",
+                    point.name,
+                    point.attach
+                );
             }
         }
     }
