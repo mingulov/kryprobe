@@ -66,6 +66,7 @@ use std::os::fd::AsRawFd;
 // 1A-M10: the unit tests stayed in this file, so their imports live
 // here behind cfg(test); production names moved to the phases.
 use crate::bpfloader::PointStatus;
+use crate::bpfloader::KCRYPTO_MAPS;
 use crate::btf_resolve::{
     AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, KCRYPTO_SYMBOLS,
     StagedKcrypto, attach_kcrypto_staged, load_kcrypto_staged, resolve_btf_ids,
@@ -112,12 +113,18 @@ pub const KCRYPTO_CAPABILITIES: BackendCapabilities = BackendCapabilities {
     },
 };
 
-/// kcrypto BPF maps held per configured sensor: `KAGG`, `KTOT`, `KIDN`,
+/// kcrypto BPF maps held per configured sensor, in
+/// [`KCRYPTO_MAPS`] creation order: `KAGG`, `KTOT`, `KIDN`,
 /// `KRING`, `KCFG` (K1 five) + `KWHO`/`KSTACK`/`KERR`/`KPARAMS` (K5
-/// attribution four) + `KDROPS` (fix-wave pre-`KTOT` site counters) —
-/// the `StateEntries` charge on first configure (the message contract
-/// is maps-count, so the charge tracks the loaded map count).
-const KCRYPTO_MAP_COUNT: u64 = 10;
+/// attribution four) + `KDROPS` (fix-wave pre-`KTOT` site counters) +
+/// `KCTX`/`KCTX_DROPS`/`KCTLCLOSED`/`KCTXOVF`/`KCTLCOUNT` (ctx-v1
+/// five) + `KATTRLOSS` (F02 WHO-loss flag). The `StateEntries`
+/// charge on first configure derives from the manifest length
+/// (the message contract is maps-count, so the charge tracks
+/// the loaded map count — never a stale literal).
+fn kcrypto_map_count() -> u64 {
+    KCRYPTO_MAPS.len() as u64
+}
 
 /// Kernel-crypto backend: a system-wide fexit sensor owned by `configure`
 /// plus a decode counter. `Send + Sync` via the mutex + atomics (the sensor
@@ -545,7 +552,7 @@ impl Backend for KCryptoBackend {
         // nothing); the sensor stashes only after the charges land, so a
         // refused charge drops the fresh sensor and leaves state unconfigured.
         charge(ctx, BudgetKind::Links, sensor.links.len() as u64)?;
-        charge(ctx, BudgetKind::StateEntries, KCRYPTO_MAP_COUNT)?;
+        charge(ctx, BudgetKind::StateEntries, kcrypto_map_count())?;
         *state = Some(ConfiguredSession::new(
             ctx.generation,
             sensor,
