@@ -54,9 +54,15 @@ pub(crate) fn check_reachable(
             stack.push(i + 2);
             continue;
         }
+        // Conditional jumps share one edge shape (fallthrough +
+        // off-target), so the whole family rides one arm per class:
+        // JEQ/JGT/JGE/JSET/JNE/JSGT/JSGE (0x10–0x70) plus
+        // JLT/JLE/JSLT/JSLE (0xa0–0xd0 — R6-M1: aya's `_str`
+        // bounds check emits JSLT_X, which LLVM never emitted for
+        // this codebase before).
         match (insn.code & 0x07, insn.code & 0xf0) {
             (0x05, 0x00) => push_target(name, &mut stack, n, i, i64::from(insn.off))?,
-            (0x05, 0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x60 | 0x70) => {
+            (0x05, 0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x60 | 0x70 | 0xa0 | 0xb0 | 0xc0 | 0xd0) => {
                 push_fallthrough(name, &mut stack, n, i)?;
                 push_target(name, &mut stack, n, i, i64::from(insn.off))?;
             }
@@ -101,7 +107,7 @@ pub(crate) fn check_reachable(
                 }
                 push_target(name, &mut stack, n, i, i64::from(insn.imm))?;
             }
-            (0x06, 0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x60 | 0x70) => {
+            (0x06, 0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x60 | 0x70 | 0xa0 | 0xb0 | 0xc0 | 0xd0) => {
                 push_fallthrough(name, &mut stack, n, i)?;
                 push_target(name, &mut stack, n, i, i64::from(insn.off))?;
             }
@@ -229,13 +235,35 @@ mod tests {
         // Out-of-range jump.
         let stream = vec![insn(0x05, 0, 9, 0), EXIT];
         assert!(check_reachable("t", &stream, &[("t".to_owned(), 0)]).is_err());
-        // Unknown jump opcode.
-        let stream = vec![insn(0xa5, 0, 0, 0), EXIT];
+        // Unknown jump opcode (0xe0 is unassigned in the JMP class).
+        let stream = vec![insn(0xe5, 0, 0, 0), EXIT];
         assert!(check_reachable("t", &stream, &[("t".to_owned(), 0)]).is_err());
         // Falls off the end.
         let stream = vec![insn(0xb7, 0, 0, 0)];
         assert!(check_reachable("t", &stream, &[("t".to_owned(), 0)]).is_err());
         // Empty stream.
         assert!(check_reachable("t", &[], &[]).is_err());
+    }
+
+    #[test]
+    fn full_conditional_family_is_reachable() {
+        // R6-M1: JLT/JLE/JSLT/JSLE (0xa0–0xd0) share the
+        // fallthrough + off-target edge shape (aya's `_str`
+        // bounds check emits JSLT_X: 0xcd).
+        for code in [0xa5u8, 0xb5, 0xc5, 0xd5, 0xad, 0xbd, 0xcd, 0xdd] {
+            let stream = vec![insn(code, 0, 1, 0), insn(0xb7, 0, 0, 0), EXIT];
+            assert!(
+                check_reachable("t", &stream, &[("t".to_owned(), 0)]).is_ok(),
+                "opcode {code:#x} must parse"
+            );
+        }
+        // 32-bit class likewise (0xa6 JLT32 through 0xd6 JSLE32).
+        for code in [0xa6u8, 0xb6, 0xc6, 0xd6, 0xae, 0xbe, 0xce, 0xde] {
+            let stream = vec![insn(code, 0, 1, 0), insn(0xb7, 0, 0, 0), EXIT];
+            assert!(
+                check_reachable("t", &stream, &[("t".to_owned(), 0)]).is_ok(),
+                "opcode {code:#x} must parse"
+            );
+        }
     }
 }

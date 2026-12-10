@@ -54,7 +54,7 @@ use aya_ebpf::{
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_current_pid_tgid, bpf_get_current_task,
         bpf_get_current_uid_gid, bpf_get_func_ret, bpf_get_stackid, bpf_ktime_get_ns,
-        bpf_probe_read_kernel, bpf_probe_read_kernel_buf,
+        bpf_probe_read_kernel, bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
     },
     macros::{fexit, map},
     maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf, StackTrace},
@@ -442,6 +442,24 @@ fn read_name(src: u64, dst: *mut u8, bound: u32) -> bool {
     let slice = unsafe { core::slice::from_raw_parts_mut(dst, len) };
     // SAFETY: probe-read faults safely into Err.
     unsafe { bpf_probe_read_kernel_buf(src as *const u8, slice) }.is_ok()
+}
+
+/// Probe-read a NUL-terminated caller string (the alloc requested
+/// name) into `dst` (a 128B stack range), stopping at the first NUL
+/// (R6-M1: a fixed-width raw read would over-read past a short
+/// string's terminator; the `_str` helper copies only the string
+/// itself; the caller pre-zeroed the lane so the tail past the copy
+/// stays zero-padded). `false` = unreadable source, fail-closed by
+/// the caller.
+#[inline(always)]
+fn read_cstr(src: u64, dst: *mut u8) -> bool {
+    if src == 0 {
+        return false;
+    }
+    // SAFETY: `dst` spans 128 exclusive stack bytes (caller contract).
+    let slice = unsafe { core::slice::from_raw_parts_mut(dst, 128) };
+    // SAFETY: probe-read faults safely into Err.
+    unsafe { bpf_probe_read_kernel_str_bytes(src as *const u8, slice) }.is_ok()
 }
 
 /// Probe-read a 16B `comm` (`TASK_COMM_LEN`) into `dst` (a 16B stack
@@ -1370,9 +1388,11 @@ fn who_record(
 /// `cra_src` = 128B name source (`cra_name`, or the requested alloc
 /// name); `drv_src` = `cra_driver_name` source, or 0 on the alloc path
 /// (driver unknown yet — the pre-zeroed bytes stay). `drv_src == 0`
-/// is the alloc-path signal: the requested name is a caller string,
-/// not a `cra_name` read, so it keeps the full 128B lane (R5-m1)
-/// while `cra_name` reads stop at the resolved extent (R5-M1).
+/// is the alloc-path signal: the requested name is a caller C
+/// string, not a `cra_name` read, so it is copied with the
+/// NUL-stopping helper over the full 128B lane (R6-M1; R5-m1 kept
+/// the full lane but still raw-copied it) while `cra_name` reads
+/// stop at the resolved extent (R5-M1).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn observe(
@@ -1399,12 +1419,20 @@ fn observe(
         p = unsafe { p.add(1) };
         i += 1;
     }
-    // R5-m1: the alloc path's requested name is NOT a `cra_name`
-    // read — clamping it to the `cra_name` extent would merge
-    // requests that differ only past the bound, so it keeps the
-    // full lane (the historical behavior for caller strings).
-    let alg_bound = if drv_src == 0 { 128 } else { cfg.alg_name_len };
-    if !read_name(cra_src, unsafe { base.add(4) }, alg_bound) {
+    // R5-m1/R6-M1: the alloc path's requested name is NOT a
+    // `cra_name` read — clamping it to the `cra_name` extent would
+    // merge requests that differ only past the bound, so it keeps
+    // the full lane; and as a caller C string it is copied with
+    // the NUL-stopping helper (a fixed-width raw copy would
+    // over-read past a short string's terminator).
+    let alloc = drv_src == 0;
+    let alg_bound = if alloc { 128 } else { cfg.alg_name_len };
+    let alg_ok = if alloc {
+        read_cstr(cra_src, unsafe { base.add(4) })
+    } else {
+        read_name(cra_src, unsafe { base.add(4) }, alg_bound)
+    };
+    if !alg_ok {
         drop_inc(prog, KDROPS_NAME);
         return 0;
     }
