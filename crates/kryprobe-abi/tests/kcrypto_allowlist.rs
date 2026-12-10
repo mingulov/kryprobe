@@ -42,6 +42,8 @@ const KCONFIG_WANT: &[&str] = &[
     "task_group_leader_off",
     "gl_ok",
     "_pad4",
+    "alg_name_len",
+    "alg_drv_len",
 ];
 const KAGG_WANT: &[&str] = &["fam", "op", "res", "ctx", "alg", "drv"];
 const VAGG_WANT: &[&str] = &[
@@ -216,6 +218,8 @@ fn field_lists_match_declarations() {
         task_group_leader_off,
         gl_ok,
         _pad4,
+        alg_name_len,
+        alg_drv_len,
     } = KConfig::default();
     let _ = (
         sk_req_base,
@@ -245,6 +249,8 @@ fn field_lists_match_declarations() {
         task_group_leader_off,
         gl_ok,
         _pad4,
+        alg_name_len,
+        alg_drv_len,
     );
     let KAgg {
         fam,

@@ -6,7 +6,7 @@
 //! pad per C2 plus the K5 attribution tail, from live BTF).
 //! `configured_entry_writes_kcfg_from_
 //! resolver` is the privileged half: `load_kcrypto_configured` writes
-//! the 92B KCFG row the live resolver dictates, attaches all 9 core
+//! the 100B KCFG row the live resolver dictates, attaches all 9 core
 //! points plus each validated route hook (missing/incompatible route
 //! hooks skip as `Missing`), and the row reads back byte-identical
 //! (from the map fd, then again after a real bpffs pin).
@@ -229,9 +229,9 @@ fn drain_ring_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
 fn dump_all_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
     let ncpu = possible_cpus().expect("trusted possible CPU topology") as usize;
     let mut out = Vec::new();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (92B:
-    // BPF `size_of::<KConfig>() == 92` static assert + loader
-    // `KCRYPTO_MAPS` KCFG `value_size` 92 + host `to_bytes` `[u8; 92]`;
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (100B:
+    // BPF `size_of::<KConfig>() == 100` static assert + loader
+    // `KCRYPTO_MAPS` KCFG `value_size` 100 + host `to_bytes` `[u8; 100]`;
     // pinned by `kcfg_read_size_matches_wire`).
     out.extend_from_slice(
         &unsafe {
@@ -325,8 +325,8 @@ fn kconfig_bytes_match_live_resolver() {
     let bytes = kconfig_from_offsets(off, k5).to_bytes();
     assert_eq!(
         bytes.len(),
-        92,
-        "KCFG wire is 92B (C2 + shash_base + K5 tail + ctx-v1 tail + F5 tail)"
+        100,
+        "KCFG wire is 100B (C2 + shash_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds)"
     );
     let word =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
@@ -368,12 +368,16 @@ fn kconfig_bytes_match_live_resolver() {
     );
     assert_eq!(bytes[88], u8::from(k5.gl_ok), "gl_ok flag");
     assert_eq!(&bytes[89..92], &[0, 0, 0], "F5 tail zero pad");
+    // R4-M1 tail: name-scan bounds verbatim (loader-clamped to the
+    // frozen 128B `KAGG` lanes).
+    assert_eq!(word(92), off.alg_name_len.min(128), "word 23: alg_name_len");
+    assert_eq!(word(96), off.alg_drv_len.min(128), "word 24: alg_drv_len");
 }
 
 /// F-B2 regression pin: the KCFG test reads size their kernel
-/// buffer from `size_of::<KConfig>()`, which must equal the 92B wire
-/// (BPF `size_of::<KConfig>() == 92` static assert + host `to_bytes`
-/// `[u8; 92]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
+/// buffer from `size_of::<KConfig>()`, which must equal the 100B wire
+/// (BPF `size_of::<KConfig>() == 100` static assert + host `to_bytes`
+/// `[u8; 100]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
 /// kernel instantiates. Any drift between the type and the manifest
 /// fails here, unprivileged, before a short buffer can reach the
 /// kernel (the stale literal 76 was an L-SEC-02 heap overwrite that
@@ -382,8 +386,8 @@ fn kconfig_bytes_match_live_resolver() {
 fn kcfg_read_size_matches_wire() {
     assert_eq!(
         std::mem::size_of::<KConfig>(),
-        92,
-        "KCFG wire is 92B (C2 + shash_base + K5 tail + ctx-v1 tail + F5 tail)"
+        100,
+        "KCFG wire is 100B (C2 + shash_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds)"
     );
     assert_eq!(
         KConfig::default().to_bytes().len(),
@@ -427,6 +431,16 @@ impl Drop for UnpinGuard {
 /// on that release (D2 owns the guest-matrix extensions).
 const PINNED_ROUTE_RELEASES: &[&str] = &["7.3."];
 
+/// Route hooks PROVEN validated on the pinned releases (R4-m1):
+/// independent BTF inspection found `crypto_ahash_finup` and
+/// `crypto_ahash_init` on the pinned 7.3 host, so the pin below
+/// requires them validated — an empty-`incompatible` check alone
+/// would pass with every route `missing` (zero hooks proven).
+/// Extend only with fresh matrix evidence (D2 owns the guest
+/// extensions); a pinned release whose build drops one of these
+/// hooks fails here until the pin set is re-proven.
+const PINNED_ROUTE_VALIDATED: &[&str] = &["crypto_ahash_finup", "crypto_ahash_init"];
+
 /// R3-m2: zero-incompatible pin for PINNED kernel releases only.
 /// The generic canary below accepts per-route skip outcomes on ANY
 /// root+BTF host (supported skip must stay green there); this test
@@ -461,6 +475,17 @@ fn route_hooks_validate_clean_on_pinned_kernels() {
         "pinned kernels validate clean: {:?}",
         route.incompatible
     );
+    // R4-m1: the proven hooks must actually be validated (not
+    // merely non-incompatible) — the pin proves live coverage,
+    // not just the absence of drift.
+    for hook in PINNED_ROUTE_VALIDATED {
+        assert!(
+            route.ids.contains_key(*hook),
+            "pinned kernels validate {hook}: ids={:?} missing={:?}",
+            route.ids.keys().collect::<Vec<_>>(),
+            route.missing
+        );
+    }
 }
 
 #[test]
@@ -586,9 +611,9 @@ fn configured_entry_writes_kcfg_from_resolver() {
         resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft"),
     )
     .to_bytes();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (92B:
-    // BPF static assert + loader `KCRYPTO_MAPS` `value_size` 92 + host
-    // `to_bytes` `[u8; 92]`; pinned by `kcfg_read_size_matches_wire`).
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (100B:
+    // BPF static assert + loader `KCRYPTO_MAPS` `value_size` 100 + host
+    // `to_bytes` `[u8; 100]`; pinned by `kcfg_read_size_matches_wire`).
     let got = unsafe {
         map_lookup_bytes(
             &sensor.loaded.maps.config,
@@ -618,7 +643,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
         pin_fd(&sensor.loaded.maps.config, &dir, "KCFG")
             .unwrap_or_else(|err| panic!("pin KCFG failed: {err}"));
         assert!(dir.join("KCFG").exists(), "pin file must exist after pin");
-        // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (92B:
+        // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (100B:
         // same provenance as the fd read-back above).
         let pinned = unsafe {
             map_lookup_bytes(
@@ -661,12 +686,28 @@ fn canary_kcrypto() {
     let bytes = kcrypto_bytes();
     let (sensor, points) = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
-    assert!(
-        points
-            .iter()
-            .all(|p| p.attach == Some(AttachOutcome::Attached)),
-        "all 9 must attach: {points:?}"
-    );
+    // Route hooks skip as Missing where the host BTF lacks them, so
+    // the canary requires every LOADED point attached (a live sensor)
+    // — never a Failed attach or an Unsupported load.
+    for point in &points {
+        match &point.load {
+            PointStatus::Loaded { .. } => assert_eq!(
+                point.attach,
+                Some(AttachOutcome::Attached),
+                "{}: loaded point must attach, got {:?}",
+                point.name,
+                point.attach
+            ),
+            PointStatus::Missing { .. } => assert_eq!(
+                point.attach, None,
+                "{}: skipped point must not attach, got {:?}",
+                point.name, point.attach
+            ),
+            PointStatus::Unsupported { detail, .. } => {
+                panic!("{}: load refused in canary lane: {detail}", point.name)
+            }
+        }
+    }
     let counts = alg_fixture::skcipher_canary_roundtrip("cbc(aes)", 20).expect("canary traffic");
     assert_eq!((counts.enc, counts.dec), (20, 20));
     // Positive control: the sensor SAW the canary ops (an unconfigured

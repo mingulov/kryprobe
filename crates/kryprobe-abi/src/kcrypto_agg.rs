@@ -191,7 +191,8 @@ pub const KWHO_IDENTITY_PRESENT: u32 = 1;
 /// `KCFG` value: the 9 loader-resolved offsets + kthread flag + pad
 /// (44B, K1) + the 7 K5 attribution offsets + `parent_ok`/`params_ok`
 /// flags + pad (76B) + the ctx-v1 lifetime offset + `start_ok` + pad
-/// (84B) + the ctx-v1 group-leader offset + `gl_ok` + pad (92B total).
+/// (84B) + the ctx-v1 group-leader offset + `gl_ok` + pad (92B) +
+/// the R4-M1 name-scan bounds (100B total).
 ///
 /// Append-only: the K1/K5/ctx-v1 field offsets are unchanged. Twin:
 /// `KConfig` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
@@ -262,6 +263,13 @@ pub struct KConfig {
     pub gl_ok: u8,
     /// Reserved, zero.
     pub _pad4: [u8; 3],
+    /// `crypto_alg.cra_name` array extent in bytes, clamped to 128
+    /// (R4-M1: the BPF bounds its 128B alg scan at this length so
+    /// copy bytes past the field zero out instead of keying).
+    pub alg_name_len: u32,
+    /// `crypto_alg.cra_driver_name` array extent in bytes, clamped
+    /// to 128 (same R4-M1 scan bound for the driver copy).
+    pub alg_drv_len: u32,
 }
 
 impl KConfig {
@@ -298,12 +306,14 @@ impl KConfig {
         "task_group_leader_off",
         "gl_ok",
         "_pad4",
+        "alg_name_len",
+        "alg_drv_len",
     ];
 
     /// Little-endian wire bytes for the `KCFG` map update (x86-64 target).
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 92] {
-        let mut out = [0u8; 92];
+    pub fn to_bytes(&self) -> [u8; 100] {
+        let mut out = [0u8; 100];
         out[0..4].copy_from_slice(&self.sk_req_base.to_le_bytes());
         out[4..8].copy_from_slice(&self.async_tfm.to_le_bytes());
         out[8..12].copy_from_slice(&self.tfm_alg.to_le_bytes());
@@ -331,6 +341,8 @@ impl KConfig {
         out[84..88].copy_from_slice(&self.task_group_leader_off.to_le_bytes());
         out[88] = self.gl_ok;
         out[89..92].copy_from_slice(&self._pad4);
+        out[92..96].copy_from_slice(&self.alg_name_len.to_le_bytes());
+        out[96..100].copy_from_slice(&self.alg_drv_len.to_le_bytes());
         out
     }
 }
@@ -1417,11 +1429,12 @@ mod tests {
     }
 
     #[test]
-    fn kconfig_wire_is_92_with_ctx_tail() {
+    fn kconfig_wire_is_100_with_scan_bounds_tail() {
         // K1 head bytes unchanged (append-only extension); the K5 tail
         // carries the new offsets + flags, the ctx-v1 tail carries
-        // the start-time offset + flag (ADR-0008 wire §wire), and the
-        // F5 tail carries the group-leader offset + flag.
+        // the start-time offset + flag (ADR-0008 wire §wire), the F5
+        // tail carries the group-leader offset + flag, and the R4-M1
+        // tail carries the name-scan bounds.
         let cfg = KConfig {
             sk_req_base: 32,
             task_real_parent: 1232,
@@ -1437,10 +1450,12 @@ mod tests {
             start_ok: 1,
             task_group_leader_off: 1392,
             gl_ok: 1,
+            alg_name_len: 128,
+            alg_drv_len: 64,
             ..KConfig::default()
         };
         let wire = cfg.to_bytes();
-        assert_eq!(wire.len(), 92);
+        assert_eq!(wire.len(), 100);
         assert_eq!(u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]), 32);
         assert_eq!(
             u32::from_le_bytes([wire[44], wire[45], wire[46], wire[47]]),
@@ -1465,6 +1480,14 @@ mod tests {
         );
         assert_eq!(wire[88], 1);
         assert_eq!(&wire[89..92], &[0, 0, 0]);
+        assert_eq!(
+            u32::from_le_bytes([wire[92], wire[93], wire[94], wire[95]]),
+            128
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[96], wire[97], wire[98], wire[99]]),
+            64
+        );
     }
 
     #[test]
