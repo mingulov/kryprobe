@@ -432,8 +432,9 @@ impl Drop for UnpinGuard {
 ///
 /// D2 guest-matrix extensions (0.3.0): exact builds only. Each
 /// D2 cell proves ONE kernel build (doctor route row with zero
-/// incompatible), so each D2 entry admits exactly that build —
-/// a full release string as the prefix. A same-line but untested
+/// incompatible), so each D2 entry is the full release string
+/// and matches with `==` (see the admission check below).
+/// A same-line but untested
 /// build (another z-stream spin, another rc6 build) skips both
 /// legs loudly: route hooks are optional by product design, so
 /// failing the gate on an untested build's drift would punish
@@ -512,10 +513,17 @@ fn route_hooks_validate_clean_on_pinned_kernels() {
     // fails — only a NON-pinned release skips (nothing to prove).
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .expect("pinned route pin cannot read kernel release");
-    if !PINNED_ROUTE_RELEASES
-        .iter()
-        .any(|prefix| release.starts_with(prefix))
-    {
+    // Full-string entries match exactly (a suffix-extended
+    // release must not ride a pinned build's leg); the `7.3.`
+    // entry keeps its D1 prefix form.
+    let admitted = PINNED_ROUTE_RELEASES.iter().any(|prefix| {
+        if prefix.ends_with('.') {
+            release.starts_with(prefix)
+        } else {
+            release.trim() == *prefix
+        }
+    });
+    if !admitted {
         println!(
             "SKIP: pinned route pin covers {PINNED_ROUTE_RELEASES:?}, host runs {}",
             release.trim()

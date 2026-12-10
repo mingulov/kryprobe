@@ -35,6 +35,8 @@ if which == "enc":
 else:
     if len(sys.argv) <= 4:
         raise SystemExit("dec needs the enc run's <ctdir>")
+    if not os.path.isdir(sys.argv[4]):
+        raise SystemExit(f"not a directory: {sys.argv[4]}")
     ctpath = os.path.join(sys.argv[4], "ct.bin")
     with open(ctpath, "rb") as f:
         ct = f.read()
