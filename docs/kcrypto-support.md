@@ -255,10 +255,13 @@ function-tracer window running the identical workload at
 N=50 per leg: it counts hooked-function entries only (ftrace
 does not attribute algorithms), so the verdict is agreement
 on workload-normalized rates — sensor counts equal 300 ×
-the ftrace per-op rate on every traced function — while the
+the ftrace per-op rate on every traced function attributable
+to the workload (background traffic, e.g. the shash rows
+from other processes on the Rocky guests, is excluded via
+the no-workload baseline, not counted) — while the
 algorithm labels and outer/inner splits are sensor-side
-attribution (the same per-(family, op, algorithm) filter the
-`kcrypto_canary` lane applies in-process). Drops, misses,
+attribution (grouped per-(family, op, algorithm), the same
+grouping the `kcrypto_canary` lane uses in-process). Drops, misses,
 and reconcile gaps are zero in all three cells
 (`kernel_misses` 0, `ring_drops` 0, `ktot_gap` 0, all-tick
 `drops=0`).
