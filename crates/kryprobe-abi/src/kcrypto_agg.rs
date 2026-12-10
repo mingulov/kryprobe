@@ -1592,9 +1592,13 @@ mod tests {
     fn sync_classifier_is_by_sign() {
         // Tier-2 C2 deterministic pin of the BPF sync-akcipher
         // decision (same source the object calls): no return is
-        // queued — negatives are terminal errors (a pre-fix shared
-        // classifier returned QUEUED for -16/-115), zero and
-        // positive (decrypt's output length) are ok.
+        // queued — negatives are terminal errors (-16/-115
+        // included: the sync wrappers wait those away, so any
+        // negative here is terminal), zero and positive
+        // (decrypt's output length) are ok. Pre-fix this logic
+        // lived only in BPF (a behaviorally-correct but
+        // host-untestable twin); the pin locks the shipped code
+        // itself against future drift.
         for ret in [0, 1, 250, i32::MAX] {
             assert_eq!(classify_sync_ret(ret), KRES_OK, "ret {ret}");
         }
@@ -1607,9 +1611,11 @@ mod tests {
     fn queued_verdict_charges_no_bytes() {
         // Tier-2 C2 deterministic pin of the BPF update/finup rule
         // (same source the object calls): QUEUED charges 0 for any
-        // observed length (a pre-fix leg charged the observed
-        // buffered-adjusted value); every other verdict charges it
-        // verbatim, including a 0 observation.
+        // observed length (the field holds the buffered-adjusted
+        // value then, never the caller's input length); every
+        // other verdict charges it verbatim, including a 0
+        // observation. Pre-fix this rule lived only in BPF inline
+        // legs; the pin locks the shipped code itself.
         for observed in [0, 1, 300, u64::from(u32::MAX)] {
             assert_eq!(nbytes_for_res(KRES_QUEUED, observed), 0);
             assert_eq!(nbytes_for_res(KRES_OK, observed), observed);
@@ -1624,9 +1630,10 @@ mod tests {
         // Tier-2 C2 deterministic pin of the BPF KERR gate (same
         // source the object calls): only ERR verdicts record the
         // raw return; ok/queued verdicts record 0 even for nonzero
-        // returns (a pre-fix gate recorded any nonzero value, so a
-        // positive decrypt length consumed the insert-if-absent
-        // slot).
+        // returns (a positive decrypt length must never consume
+        // the insert-if-absent slot). Pre-fix this gate lived only
+        // in BPF (`observe`); the pin locks the shipped code
+        // itself.
         for ret in [0, 1, 250, -5, -16, -115] {
             assert_eq!(kerr_for_res(KRES_ERR, ret), ret, "ret {ret}");
             assert_eq!(kerr_for_res(KRES_OK, ret), 0, "ret {ret}");

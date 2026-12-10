@@ -1508,10 +1508,21 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
         println!("SKIP: scratch dir namespace exhausted (16 stale dirs?)");
         return None;
     };
+    // Construct the keymat BEFORE the fallible steps (tier-1
+    // re-review): every `?`/`None` return below then drops it, and
+    // the `Drop` impl removes the scratch dir — constructing it
+    // last leaked the dir (with key material) on openssl/pdata
+    // failures.
+    let km = RsaKeymat {
+        cert_der: dir.join("cert.der"),
+        priv_der: dir.join("priv.der"),
+        pdata: dir.join("pdata.bin"),
+        dir,
+    };
     let run = |prog: &str, args: &[&str]| -> Option<()> {
         let out = std::process::Command::new(prog)
             .args(args)
-            .current_dir(&dir)
+            .current_dir(&km.dir)
             .output()
             .ok()?;
         if out.status.success() {
@@ -1550,17 +1561,11 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
             "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem", "-outform", "DER", "-out", "priv.der",
         ],
     )?;
-    let pdata = dir.join("pdata.bin");
-    if std::fs::write(&pdata, ORACLE_PDATA).is_err() {
+    if std::fs::write(&km.pdata, ORACLE_PDATA).is_err() {
         println!("SKIP: cannot write pdata");
         return None;
     }
-    Some(RsaKeymat {
-        cert_der: dir.join("cert.der"),
-        priv_der: dir.join("priv.der"),
-        pdata,
-        dir,
-    })
+    Some(km)
 }
 
 /// keyctl pkey traffic in a FRESH session keyring (auto-cleaned on
