@@ -2848,7 +2848,8 @@ def judge_m1_diag(diag_id: str, entry: dict, cell_verdict: dict) -> dict:
     frozen legs-valid gate cannot adjudicate it. The PASS bar is: one
     B-side aggregation leg, a clean boot-quiet, a clean driver run, a
     clean capture (rc in {0, 3}), full attach (9/9 per the frozen
-    attach audit), POSITIVE observation on the driver and both sensor
+    attach audit, overridable per leg via expected_hooks), POSITIVE
+    observation on the driver and both sensor
     ledgers with a bounded system/ops ratio, and the A2 ctx exactness
     rules. Driver/capture fields are re-derived from the judged leg —
     every early ``judge_leg`` exit (unreadable summary, driver
@@ -2892,9 +2893,12 @@ def judge_m1_diag(diag_id: str, entry: dict, cell_verdict: dict) -> dict:
             reasons.append(f"diag {key}: {diag[key]}")
     attach = diag.get("attach") or {}
     out["attach"] = diag.get("attach")
-    if attach.get("attached") != 9 or attach.get("expected") != 9:
+    # Sealed legs pin 9/9 (no expected_hooks key); new route-aware
+    # runs declare their own hook count per leg.
+    want_hooks = leg.get("expected_hooks", 9)
+    if attach.get("attached") != want_hooks or attach.get("expected") != want_hooks:
         reasons.append(f"attach {attach.get('attached')}/"
-                       f"{attach.get('expected')} (want 9/9)")
+                       f"{attach.get('expected')} (want {want_hooks}/{want_hooks})")
     out["ctx"] = diag.get("ctx")
     out["totals_calls"] = diag.get("totals_calls")
     # N2 (A3 review): the frozen driver<->sensor per-op reconciliation

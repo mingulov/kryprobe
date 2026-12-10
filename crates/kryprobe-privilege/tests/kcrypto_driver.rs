@@ -1370,6 +1370,9 @@ fn op_spelling(op: u8) -> &'static str {
         KOP_DEC => "decrypt",
         KOP_DIGEST => "digest",
         KOP_FINUP => "finup",
+        KOP_UPDATE => "update",
+        KOP_FINAL => "final",
+        KOP_INIT => "init",
         _ => "unknown",
     }
 }
@@ -1403,7 +1406,31 @@ fn op_num(op: &str) -> u8 {
         "decrypt" => KOP_DEC,
         "digest" => KOP_DIGEST,
         "finup" => KOP_FINUP,
+        "update" => KOP_UPDATE,
+        "final" => KOP_FINAL,
+        "init" => KOP_INIT,
         other => panic!("unknown op {other:?}"),
+    }
+}
+
+#[test]
+fn oracle_spelling_covers_all_nine_ops() {
+    // The live oracle tables must mirror the product spellings
+    // exactly (`observe.rs`), including the three route opcodes —
+    // a live update/final/init row otherwise panics the e2e run.
+    for (op, want) in [
+        (KOP_ALLOC, "alloc"),
+        (KOP_DESTROY, "destroy"),
+        (KOP_ENC, "encrypt"),
+        (KOP_DEC, "decrypt"),
+        (KOP_DIGEST, "digest"),
+        (KOP_FINUP, "finup"),
+        (KOP_UPDATE, "update"),
+        (KOP_FINAL, "final"),
+        (KOP_INIT, "init"),
+    ] {
+        assert_eq!(op_spelling(op), want, "spelling for op {op}");
+        assert_eq!(op_num(want), op, "round-trip for {want}");
     }
 }
 

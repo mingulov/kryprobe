@@ -157,12 +157,16 @@ pub(super) fn assert_report(doc: &Value) {
                 }
             } else {
                 assert_eq!(row["phase"], "returned", "API return is not completion");
+                let op = payload["op"].as_str();
                 assert!(
                     matches!(
-                        (payload["family"].as_str(), payload["op"].as_str()),
+                        (payload["family"].as_str(), op),
                         (Some("skcipher" | "aead"), Some("encrypt" | "decrypt"))
-                            | (Some("ahash" | "shash"), Some("digest"))
-                            | (Some("shash"), Some("finup"))
+                            | (
+                                Some("ahash" | "shash"),
+                                Some("digest" | "finup" | "final" | "update")
+                            )
+                            | (Some("ahash"), Some("init"))
                     ),
                     "supported operation: {row}"
                 );
@@ -174,7 +178,12 @@ pub(super) fn assert_report(doc: &Value) {
                     payload.get("execution").is_none(),
                     "operation is not unsupported inventory"
                 );
-                operations += calls;
+                // Per-request init is admitted (it is a real hooked
+                // call) but carries no crypto work, so it must not
+                // satisfy the positive-evidence count alone.
+                if op != Some("init") {
+                    operations += calls;
+                }
             }
         }
     }

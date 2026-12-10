@@ -115,7 +115,8 @@ impl Sensor {
     fn attach() -> Self {
         let bytes = kcrypto_bytes();
         let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-        let (route_ids, _) = resolve_route_btf_ids().expect("route resolve reads BTF");
+        let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+        let route_ids = &route.ids;
         let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
             .iter()
             .map(|name| ((*name).to_owned(), ids[*name]))
@@ -294,6 +295,32 @@ fn dump_ktot(sensor: &Sensor) -> VAgg {
         }
     }
     fold_vagg(&lanes)
+}
+
+/// M6 host-BTF proof: on a real kernel image every route symbol
+/// lands in exactly one bucket, no present hook validates against a
+/// drifted prototype, and every validated id is a real FUNC id.
+/// Unprivileged (pure BTF read); skips honestly without vmlinux BTF.
+#[test]
+fn route_resolution_partitions_live_btf() {
+    if !btf_available() {
+        println!("SKIP: route partition needs /sys/kernel/btf/vmlinux on this host");
+        return;
+    }
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    assert_eq!(
+        route.ids.len() + route.missing.len() + route.incompatible.len(),
+        KCRYPTO_ROUTE_SYMBOLS.len(),
+        "every route symbol lands in exactly one bucket"
+    );
+    assert!(
+        route.incompatible.is_empty(),
+        "live route hooks validate clean: {:?}",
+        route.incompatible
+    );
+    for (symbol, id) in &route.ids {
+        assert_ne!(*id, 0, "{symbol} validated id is a real FUNC id");
+    }
 }
 
 /// F-B1 regression pin: `KTOT` holds one slot per program (ADR-0013);

@@ -77,10 +77,13 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
 /// exists on 5.14/6.12 but not 7.3; `crypto_ahash_init` exists on
 /// 6.12/7.3 but not 5.14). Resolved best-effort by
 /// [`resolve_route_btf_ids`]: a missing one skips its program
-/// (`Missing`, never gating) and is named in coverage.
-/// `crypto_ahash_update` is deliberately absent: it is a static
-/// inline on every kernel checked, so no fexit can ever attach to
-/// it (its shash-backed leg lands on `crypto_shash_update`).
+/// (`Missing`, never gating) and is named in coverage; a present
+/// one must also prove its prototype (M6) or it lands in
+/// [`RouteResolution::incompatible`] instead of attaching.
+/// `crypto_ahash_update` is not in this table yet: it is out-of-line
+/// on 6.12+ (BTF FUNC — a sixth route hook covers it in the 0.3.0
+/// hook batch) but a static inline on 5.14, where no fexit can attach
+/// (its shash-backed leg lands on `crypto_shash_update` there).
 pub const KCRYPTO_ROUTE_SYMBOLS: &[&str] = &[
     "crypto_ahash_final",
     "crypto_ahash_finup",
@@ -111,6 +114,38 @@ pub fn route_symbol_for_program(program: &str) -> Option<&'static str> {
         .iter()
         .position(|name| *name == program)
         .map(|index| KCRYPTO_ROUTE_SYMBOLS[index])
+}
+
+/// One route hook present in this kernel's BTF but with a drifted
+/// prototype (M6): its program must NOT attach (the fexit would
+/// misread registers), and it surfaces distinctly from
+/// [`RouteResolution::missing`] — absence is ordinary per-kernel
+/// variation, drift is loud.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteDrift {
+    /// The route symbol whose prototype drifted.
+    pub symbol: String,
+    /// Why the prototype refuses (the [`BtfError::BadPrototype`]
+    /// reason: expected vs actual shape).
+    pub reason: String,
+}
+
+/// Best-effort route-hook resolution (M6): every
+/// [`KCRYPTO_ROUTE_SYMBOLS`] entry lands in exactly one of the three
+/// buckets, in list order. Only a validated hook attaches; a missing
+/// one skips quietly (`Missing`, never gating) while a drifted one
+/// skips loudly (named with its reason in `doctor` and the live
+/// session note).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RouteResolution {
+    /// Shape-validated hooks: symbol → vmlinux BTF FUNC id. The
+    /// loader attaches exactly these.
+    pub ids: HashMap<String, u32>,
+    /// Symbols with no BTF FUNC on this kernel (ordinary
+    /// per-kernel variation: inline-only or absent).
+    pub missing: Vec<String>,
+    /// Symbols present but prototype-drifted (never attached).
+    pub incompatible: Vec<RouteDrift>,
 }
 
 /// BTF resolution failure: I/O, malformed image, a missing record,
@@ -436,30 +471,53 @@ pub fn resolve_btf_ids() -> Result<HashMap<String, u32>, BtfError> {
     resolve_btf_ids_from(bytes)
 }
 
-/// Resolve the [`KCRYPTO_ROUTE_SYMBOLS`] best-effort: returns the ids
-/// that exist plus the names that do not, in list order. Unprivileged.
-/// Only BTF I/O/parse failures are `Err`; a missing symbol is data
-/// (its program loads as `Missing`, never gating the session).
-pub fn resolve_route_btf_ids() -> Result<(HashMap<String, u32>, Vec<String>), BtfError> {
+/// Resolve the [`KCRYPTO_ROUTE_SYMBOLS`] best-effort with
+/// prototype validation (M6): every symbol lands in exactly one
+/// [`RouteResolution`] bucket. Unprivileged. Only BTF I/O/parse
+/// failures are `Err`; missing and incompatible symbols are data
+/// (their programs load as `Missing`, never gating the session —
+/// but only validated hooks attach).
+pub fn resolve_route_btf_ids() -> Result<RouteResolution, BtfError> {
     let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
     let btf = Btf::parse(bytes)?;
     Ok(btf_route_ids_from_btf(&btf))
 }
 
-/// Best-effort FUNC-id resolution over an already-parsed image for
-/// the route symbols: `(resolved ids, missing names)`.
-fn btf_route_ids_from_btf(btf: &Btf) -> (HashMap<String, u32>, Vec<String>) {
+/// Best-effort validated resolution over an already-parsed image
+/// for the route symbols (M6): a present symbol still has to prove
+/// the shape its fexit reads — a drifted prototype is
+/// [`RouteResolution::incompatible`] (never attached, never silently
+/// skipped), not [`RouteResolution::missing`].
+fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
     let mut ids = HashMap::with_capacity(KCRYPTO_ROUTE_SYMBOLS.len());
     let mut missing = Vec::new();
+    let mut incompatible = Vec::new();
     for name in KCRYPTO_ROUTE_SYMBOLS {
-        match btf.func_id(name) {
-            Ok(Some(id)) => {
+        match btf.route_proto_id(name) {
+            Ok(id) => {
                 ids.insert((*name).to_owned(), id);
             }
-            _ => missing.push((*name).to_owned()),
+            // Absent from this kernel's BTF: ordinary per-kernel
+            // variation (its program loads as `Missing`).
+            Err(BtfError::MissingFunc { .. }) => missing.push((*name).to_owned()),
+            // Present but drifted: NEVER attached, and named
+            // distinctly from missing (drift is loud).
+            Err(BtfError::BadPrototype { reason, .. }) => {
+                incompatible.push(RouteDrift {
+                    symbol: (*name).to_owned(),
+                    reason,
+                });
+            }
+            // Corrupt refs inside an otherwise parsed image:
+            // unresolvable here, same bucket as before.
+            Err(_) => missing.push((*name).to_owned()),
         }
     }
-    (ids, missing)
+    RouteResolution {
+        ids,
+        missing,
+        incompatible,
+    }
 }
 
 /// Session-kfunc FUNC names (T06 W8): the two kfuncs the fsession BPF
@@ -531,13 +589,13 @@ pub fn resolve_kcrypto_offsets() -> Result<KcryptoOffsets, ResolveError> {
 
 /// Bring-up resolutions over one BTF image: core func ids
 /// (fail-closed), crypto offsets (fail-closed), K5 groups (fail-soft
-/// inside the struct), route func ids (fail-soft per symbol:
-/// `(resolved ids, missing names)`).
+/// inside the struct), route hooks ([`RouteResolution`]: validated
+/// ids attach, missing and incompatible skip per symbol).
 struct KcryptoBringup {
     ids: HashMap<String, u32>,
     off: AggregateOffsets,
     k5: KcryptoOffsets,
-    route: (HashMap<String, u32>, Vec<String>),
+    route: RouteResolution,
 }
 
 /// All bringup resolutions over one BTF image with ONE parse
@@ -844,7 +902,7 @@ pub fn load_kcrypto_staged(
         ids,
         off,
         k5,
-        route: (route_ids, _route_missing),
+        route: RouteResolution { ids: route_ids, .. },
     } = bringup;
     let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
         .iter()
@@ -2774,13 +2832,14 @@ mod tests {
             ids,
             off,
             k5,
-            route: (route_ids, route_missing),
+            route,
         } = bringup;
         assert_eq!(ids, resolve_btf_ids_from(&bytes).expect("ids resolve"));
         // The combo fixture carries no route FUNCs: all five resolve
-        // soft-missing without failing the bringup.
-        assert!(route_ids.is_empty());
-        assert_eq!(route_missing.len(), KCRYPTO_ROUTE_SYMBOLS.len());
+        // soft-missing without failing the bringup, none drifted.
+        assert!(route.ids.is_empty());
+        assert_eq!(route.missing.len(), KCRYPTO_ROUTE_SYMBOLS.len());
+        assert!(route.incompatible.is_empty());
         assert_eq!(
             off,
             resolve_aggregate_offsets_from(&bytes).expect("offsets resolve")

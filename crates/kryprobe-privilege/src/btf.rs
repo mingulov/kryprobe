@@ -483,6 +483,131 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
+    /// FUNC id of `name` proven to be a shash route shape
+    /// `int (struct shash_desc *, u8 *, [unsigned int])`, plus the
+    /// chased STRUCT pointee id: exactly `arity` arguments (2 for
+    /// `shash_final`, 3 for `shash_update`), arg0 a pointer at STRUCT
+    /// `shash_desc` (the SAME name [`Btf::member_offset`] binds the
+    /// `tfm` read to — a same-named function over another request
+    /// type would misread), arg1 any pointer (data/out buffer — the
+    /// BPF never chases it), the arity-3 length word a full 32-bit
+    /// INT value at bit offset 0 (width pins, signedness does not —
+    /// the BPF copies the raw u32), and the return EXACTLY a signed
+    /// 32-bit int ([`Btf::int_return_exact`]).
+    pub(crate) fn shash_route_proto_id(
+        &self,
+        name: &str,
+        arity: u32,
+    ) -> Result<(u32, u32), BtfError> {
+        let bad_proto = |reason: String| BtfError::BadPrototype {
+            name: name.to_owned(),
+            reason,
+        };
+        if arity != 2 && arity != 3 {
+            return Err(bad_proto(format!(
+                "route validator programmed with arity {arity}, want 2 or 3"
+            )));
+        }
+        let id = self.func_id(name)?.ok_or_else(|| BtfError::MissingFunc {
+            name: name.to_owned(),
+        })?;
+        let target = self.rec(id)?.size_or_type;
+        let proto = self.rec(target)?;
+        if proto.kind != KIND_FUNC_PROTO {
+            return Err(bad_proto(format!(
+                "FUNC target id {target} is kind {}, not FUNC_PROTO",
+                proto.kind
+            )));
+        }
+        if proto.vlen != arity {
+            return Err(bad_proto(format!(
+                "prototype takes {} arguments, want exactly {arity}",
+                proto.vlen
+            )));
+        }
+        let arg0 = read_u32(self.bytes, proto.aux_at + 4, "proto arg0 type")?;
+        let desc = self.rec(self.chase_wrappers(arg0)?)?;
+        if desc.kind != KIND_PTR {
+            return Err(bad_proto("arg0 is not a pointer".to_owned()));
+        }
+        let pointee_id = self.chase_wrappers(desc.size_or_type)?;
+        let pointee = self.rec(pointee_id)?;
+        if pointee.kind != KIND_STRUCT {
+            return Err(bad_proto(format!(
+                "arg0 points at kind {}, not STRUCT shash_desc",
+                pointee.kind
+            )));
+        }
+        if !self.name_is(pointee, "shash_desc")? {
+            return Err(bad_proto(
+                "arg0 points at the wrong STRUCT, not shash_desc".to_owned(),
+            ));
+        }
+        let arg1 = read_u32(self.bytes, proto.aux_at + 12, "proto arg1 type")?;
+        let buf = self.rec(self.chase_wrappers(arg1)?)?;
+        if buf.kind != KIND_PTR {
+            return Err(bad_proto("arg1 is not a pointer".to_owned()));
+        }
+        if arity == 3 {
+            let arg2 = read_u32(self.bytes, proto.aux_at + 20, "proto arg2 type")?;
+            let len = self.rec(self.chase_wrappers(arg2)?)?;
+            if len.kind != KIND_INT {
+                return Err(bad_proto(format!(
+                    "arg2 length is kind {}, not INT",
+                    len.kind
+                )));
+            }
+            if len.size_or_type != 4 {
+                return Err(bad_proto(format!(
+                    "arg2 length INT is {} bytes, not 4",
+                    len.size_or_type
+                )));
+            }
+            let data = read_u32(self.bytes, len.aux_at, "int data")?;
+            let (bits, offset) = (data & 0xff, (data >> 16) & 0xff);
+            if bits != 32 {
+                return Err(bad_proto(format!("arg2 length INT is {bits} bits, not 32")));
+            }
+            if offset != 0 {
+                return Err(bad_proto(format!(
+                    "arg2 length INT has bit offset {offset}, not 0"
+                )));
+            }
+        }
+        self.int_return_exact(proto.size_or_type, name)?;
+        Ok((id, pointee_id))
+    }
+
+    /// FUNC id of the route hook `name` proven against the shape its
+    /// fexit program reads (M6): each of the five route symbols
+    /// dispatches to the validator matching its TRUE kernel
+    /// prototype — all three ahash hooks are 1-argument (`int (struct
+    /// ahash_request *)`, via [`Btf::lifecycle_proto_id`]: `finup`
+    /// finalizes from the request's own scatterlist, it never took
+    /// `(data, len)` — the host-BTF partition test pins this),
+    /// `shash_update` is 3-argument (`(desc, data, len)`) and
+    /// `shash_final` 2-argument (`(desc, out)`) via
+    /// [`Btf::shash_route_proto_id`]. A name outside the route table
+    /// is a programming error ([`BtfError::BadBtf`]); a
+    /// present-but-drifted prototype is [`BtfError::BadPrototype`],
+    /// which the route resolver surfaces distinctly from missing
+    /// (never silently skipped, never attached).
+    pub(crate) fn route_proto_id(&self, name: &str) -> Result<u32, BtfError> {
+        let (id, _) = match name {
+            "crypto_ahash_init" | "crypto_ahash_final" | "crypto_ahash_finup" => {
+                self.lifecycle_proto_id(name, "ahash_request")?
+            }
+            "crypto_shash_update" => self.shash_route_proto_id(name, 3)?,
+            "crypto_shash_final" => self.shash_route_proto_id(name, 2)?,
+            _ => {
+                return Err(bad(format!(
+                    "route validator programmed with non-route symbol {name}"
+                )));
+            }
+        };
+        Ok(id)
+    }
+
     /// Prove the FUNC_PROTO return at `ret` is EXACTLY a SIGNED
     /// 32-bit INT (the T07.4 errno gate): nonzero type id, INT
     /// kind, 4 bytes, 32 bits, zero bit offset, and encoding
@@ -1919,6 +2044,223 @@ mod tests {
     /// fixtures carry a single def per name, so the bind is trivial).
     fn bind(btf: &Btf, name: &str) -> u32 {
         btf.find_struct(name).expect("fixture binds")
+    }
+
+    /// FUNC `name` with the exact shash-route shape
+    /// `int (struct shash_desc *, u8 *, [unsigned int])`: `params`
+    /// selects the arity (2 = final, 3 = update); `pointee` renames
+    /// the arg0 STRUCT, `ret` selects the return (`int`, `void` as
+    /// id 0, ...), `len` renames/resizes the arity-3 length word.
+    fn shash_route_image(
+        name: &str,
+        params: u32,
+        pointee: &str,
+        ret: &str,
+        len: (&str, u32),
+    ) -> Vec<u8> {
+        let mut img = Img::new();
+        let pointee_off = img.str(pointee);
+        let desc_id = img.rec(pointee_off, KIND_STRUCT, 0, 8, b"");
+        let desc_ptr = img.rec(0, KIND_PTR, 0, desc_id, b"");
+        let u8_id = img.int("unsigned char", 1);
+        let data_ptr = img.rec(0, KIND_PTR, 0, u8_id, b"");
+        let len_id = img.int(len.0, len.1);
+        let ret_id = if ret == "void" { 0 } else { img.int(ret, 4) };
+        let mut aux = Vec::new();
+        for ty in [desc_ptr, data_ptr, len_id].iter().take(params as usize) {
+            // struct btf_param is { name_off, type }.
+            aux.extend_from_slice(&0u32.to_le_bytes());
+            aux.extend_from_slice(&ty.to_le_bytes());
+        }
+        let proto = img.rec(0, KIND_FUNC_PROTO, params, ret_id, &aux);
+        let name_off = img.str(name);
+        img.rec(name_off, KIND_FUNC, 0, proto, b"");
+        img.image()
+    }
+
+    #[test]
+    fn route_update_exact_shape_accepts() {
+        let bytes = shash_route_image(
+            "crypto_shash_update",
+            3,
+            "shash_desc",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let (id, pointee) = btf
+            .shash_route_proto_id("crypto_shash_update", 3)
+            .expect("exact update shape validates");
+        assert!(id > 0 && pointee > 0);
+    }
+
+    #[test]
+    fn route_final_exact_shape_accepts() {
+        let bytes = shash_route_image(
+            "crypto_shash_final",
+            2,
+            "shash_desc",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.shash_route_proto_id("crypto_shash_final", 2)
+            .expect("exact final shape validates");
+    }
+
+    #[test]
+    fn route_wrong_arity_refuses() {
+        let bytes = shash_route_image(
+            "crypto_shash_update",
+            2,
+            "shash_desc",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.shash_route_proto_id("crypto_shash_update", 3),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_wrong_pointee_refuses() {
+        let bytes = shash_route_image(
+            "crypto_shash_update",
+            3,
+            "other_desc",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.shash_route_proto_id("crypto_shash_update", 3),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_void_return_refuses() {
+        let bytes = shash_route_image(
+            "crypto_shash_update",
+            3,
+            "shash_desc",
+            "void",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.shash_route_proto_id("crypto_shash_update", 3),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_narrow_len_refuses() {
+        let bytes = shash_route_image(
+            "crypto_shash_update",
+            3,
+            "shash_desc",
+            "int",
+            ("unsigned short", 2),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.shash_route_proto_id("crypto_shash_update", 3),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_ahash_init_accepts_1arg() {
+        let bytes = shash_route_image(
+            "crypto_ahash_init",
+            1,
+            "ahash_request",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.route_proto_id("crypto_ahash_init")
+            .expect("1-arg ahash_init dispatches to the 1-arg check");
+    }
+
+    #[test]
+    fn route_dispatch_ahash_init_refuses_3arg() {
+        // Per-symbol dispatch, not blanket acceptance: a 3-arg
+        // `ahash_init` is drift (want exactly 1).
+        let bytes = shash_route_image(
+            "crypto_ahash_init",
+            3,
+            "ahash_request",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_ahash_init"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_ahash_finup_accepts_1arg() {
+        // `finup(req)` finalizes from the request's own scatterlist
+        // (1-arg, like init/final) — the host-BTF partition test
+        // caught an earlier 3-arg dispatch here.
+        let bytes = shash_route_image(
+            "crypto_ahash_finup",
+            1,
+            "ahash_request",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.route_proto_id("crypto_ahash_finup")
+            .expect("1-arg ahash_finup dispatches to the 1-arg check");
+    }
+
+    #[test]
+    fn route_dispatch_ahash_finup_refuses_3arg() {
+        let bytes = shash_route_image(
+            "crypto_ahash_finup",
+            3,
+            "ahash_request",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_ahash_finup"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_shash_pair_accepts() {
+        for (name, arity) in [("crypto_shash_update", 3), ("crypto_shash_final", 2)] {
+            let bytes = shash_route_image(name, arity, "shash_desc", "int", ("unsigned int", 4));
+            let btf = Btf::parse(&bytes).expect("fixture parses");
+            btf.route_proto_id(name)
+                .expect("shash route hook dispatches to its arity check");
+        }
+    }
+
+    #[test]
+    fn route_dispatch_unknown_symbol_is_programmer_error() {
+        let bytes = shash_route_image(
+            "crypto_shash_digest",
+            3,
+            "shash_desc",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_shash_digest"),
+            Err(BtfError::BadBtf { .. })
+        ));
     }
 
     /// `crypto_tfm` (size 8) with a plain-u32 `refcnt` at byte 4
