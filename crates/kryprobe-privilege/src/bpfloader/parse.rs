@@ -373,7 +373,7 @@ const SHT_NULL: u32 = 0;
 /// Unlike the api-returns path (per-point independence), a missing
 /// REQUIRED site refuses the whole object: lifecycle startup needs
 /// every edge to pair submit with result. The program limit derives
-/// from the profile manifest, not the api-returns 16-cap. `.text`
+/// from the profile manifest, not the api-returns 17-cap. `.text`
 /// stays optional (R4 strip rule, shared with the kcrypto path).
 /// Program names come from the first function symbol in each section.
 pub fn parse_lifecycle_object(bytes: &[u8]) -> Result<ParsedKcrypto, LoaderError> {

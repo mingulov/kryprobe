@@ -16,8 +16,9 @@ pub use crate::bpfloader::parse::parse_lifecycle_object;
 /// Named capture profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LifecycleProfile {
-    /// Frozen aggregate sensor: fexit-only object, 16-program cap
-    /// (the default: selecting nothing keeps current behavior).
+    /// Frozen aggregate sensor: fexit-only object, 17-program cap
+    /// (9 core + 8 route; the default: selecting nothing keeps
+    /// current behavior).
     #[default]
     ApiReturns,
     /// Edge-pairing sensor: one fsession program (paired
