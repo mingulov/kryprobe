@@ -14,7 +14,12 @@ use kryprobe_privilege::elfread::{goblin_parser, minimal};
 use proptest::prelude::*;
 use std::collections::HashSet;
 
-const LIBC_CANDIDATES: [&str; 2] = ["/usr/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/libc.so.6"];
+const LIBC_CANDIDATES: [&str; 4] = [
+    "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "/usr/lib/libc.so.6",
+    "/usr/lib64/libc.so.6",
+    "/lib64/libc.so.6",
+];
 
 /// Stable mutation base (the test binary's own bytes shift on every edit).
 fn base_elf() -> Vec<u8> {

@@ -149,14 +149,22 @@ error directs the operator to inspect it.
 
 ## Kernel requirements
 
-Kernel 6.12+ with BTF (`/sys/kernel/btf/vmlinux`), `bpf()`,
-per-task tracing links, and ringbuf. The request-lifecycle sensor
-needs kernel 7.0+ (fsession attach, type 58 — see ADR-0006);
-pre-7.0 kernels refuse it typed (`Unsupported`, never a silent
-no-op). The authoritative gate is the runtime probe matrix
-(`doctor`), not the release string — deploy on what `doctor`
-passes, not on what `uname` prints. The full profile × family ×
-boundary × provider × kernel table is `docs/kcrypto-support.md`.
+Any kernel with BTF (`/sys/kernel/btf/vmlinux`), `bpf()`,
+fentry/fexit tracing, and ringbuf. There is no release-number
+floor: the `doctor` capability probes decide support, never
+`uname`. The request-lifecycle sensor needs fsession attach
+(type 58 — see ADR-0006); kernels without it refuse typed
+(`Unsupported`, never a silent no-op). The full profile × family
+× boundary × provider × kernel table is `docs/kcrypto-support.md`.
+
+R&D runs so far (api-returns, `doctor` ready, rows flow under
+dm-crypt load): Rocky 9.9 (`5.14.0-741.22.1.el9_9`), Rocky 10.3
+(`6.12.0-264.16.1.el10_3`), each also with FIPS mode enabled
+(`fips_enabled=1`, non-approved algorithms refused by the kernel
+as expected). On both, request-lifecycle refuses typed (no
+fsession below 7.0). FIPS operators: switching the crypto policy
+reloads sshd and drops `ssh-ed25519` client keys — stage an RSA
+key before enabling FIPS on a remote host.
 
 ## Privileged qualification
 

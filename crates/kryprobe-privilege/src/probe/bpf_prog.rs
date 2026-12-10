@@ -127,6 +127,8 @@ fn libc_path() -> Option<String> {
     for known in [
         "/usr/lib/x86_64-linux-gnu/libc.so.6",
         "/lib/x86_64-linux-gnu/libc.so.6",
+        "/usr/lib64/libc.so.6",
+        "/lib64/libc.so.6",
     ] {
         if std::path::Path::new(known).exists() {
             return Some(known.to_string());

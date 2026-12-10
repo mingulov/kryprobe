@@ -4,7 +4,12 @@
 use kryprobe_privilege::elfread::{ElfBytes, FullRead, MmapGuard, goblin_parser, minimal};
 use std::path::PathBuf;
 
-const LIBC_CANDIDATES: [&str; 2] = ["/usr/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/libc.so.6"];
+const LIBC_CANDIDATES: [&str; 4] = [
+    "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "/usr/lib/libc.so.6",
+    "/usr/lib64/libc.so.6",
+    "/lib64/libc.so.6",
+];
 
 fn own_binary() -> PathBuf {
     std::env::current_exe().unwrap()
@@ -33,12 +38,7 @@ fn system_libc() -> PathBuf {
         .iter()
         .map(PathBuf::from)
         .find(|p| p.exists())
-        .unwrap_or_else(|| {
-            panic!(
-                "system libc missing: tried {} and {}",
-                LIBC_CANDIDATES[0], LIBC_CANDIDATES[1]
-            )
-        })
+        .unwrap_or_else(|| panic!("system libc missing: tried {}", LIBC_CANDIDATES.join(", ")))
 }
 
 fn fixtures() -> Vec<PathBuf> {

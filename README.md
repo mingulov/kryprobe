@@ -83,7 +83,7 @@ capture (human, `json`, or validated event-v0 `jsonl`); `check`
 evaluates one capture against an explicit policy file.
 `--token PATH` overrides token discovery on all three
 (see `docs/commands.md` and `docs/deployment.md`).
-`--kcrypto-profile` selects `api-returns` (default, kernel 6.12+)
+`--kcrypto-profile` selects `api-returns` (default, needs BTF + fexit + ringbuf)
 or `request-lifecycle` (per-request lifecycles, needs kernel 7.0+);
 the profile × family × boundary × provider × kernel table lives in
 `docs/kcrypto-support.md`.
@@ -136,8 +136,9 @@ toolchain and prints the install command.
 - Rust 1.98.0 stable, managed by rustup. `rust-toolchain.toml` pins
   the exact version; running any `cargo` command installs it
   automatically when missing. Crates use edition 2024.
-- Linux 6.12 or newer on x86-64. Capability probes are authoritative;
-  kernel release alone never decides support.
+- Linux on x86-64 with BTF, `bpf()`, fentry/fexit tracing and
+  ringbuf. Capability probes are authoritative; kernel release
+  alone never decides support.
 - BPF lane (spine object build, `selftest bpf`, token smoke): the
   pinned nightly toolchain and `bpf-linker` (no clang needed: there
   are no C BPF sources). Exact pins live in
