@@ -248,21 +248,26 @@ capture driving 300 single-shot sha256 digests + 300 cbc(aes)
 encrypts + 300 decrypts (`scripts/afalg-hash.py` /
 `scripts/afalg-cipher.py` — same per-op bytes as the testkit
 `alg_fixture`; the cipher driver accepts per op and runs the
-dec leg as a second process off the first run's ciphertext,
-so socket lifetimes differ while kernel-visible ops stay
-identical), with an ftrace function-tracer window over the
-identical workload as the kernel reference.
-The check is sensor == kernel per (family, op, algorithm) agg
-row, the same filter the `kcrypto_canary` lane applies
-in-process. Drops, misses, and reconcile gaps are zero in
-all three cells (`kernel_misses` 0, `ring_drops` 0,
-`ktot_gap` 0, all-tick `drops=0`).
+dec leg as a second process off the first run's ciphertext
+(handed over via a private ct dir), so socket lifetimes
+differ while kernel-visible ops stay identical). The kernel reference is a separate ftrace
+function-tracer window running the identical workload at
+N=50 per leg: it counts hooked-function entries only (ftrace
+does not attribute algorithms), so the verdict is agreement
+on workload-normalized rates — sensor counts equal 300 ×
+the ftrace per-op rate on every traced function — while the
+algorithm labels and outer/inner splits are sensor-side
+attribution (the same per-(family, op, algorithm) filter the
+`kcrypto_canary` lane applies in-process). Drops, misses,
+and reconcile gaps are zero in all three cells
+(`kernel_misses` 0, `ring_drops` 0, `ktot_gap` 0, all-tick
+`drops=0`).
 
-| Build | Doctor route (0 incompatible) | Hash, sensor == ftrace | Cipher, sensor == ftrace |
+| Build | Doctor route (0 incompatible) | Hash: sensor counts (ftrace rate) | Cipher: sensor counts (ftrace rate) |
 |---|---|---|---|
-| 5.14.0-741.22.1.el9_9.x86_64 (Rocky 9, QEMU) | 4/5: final, finup, shash-update, shash-final; `ahash_init` has no BTF | Single-shot takes update→final: 300/300 `ahash_final` (`ahash_update` is a static inline on 5.14 — unobservable even in principle) | Nested 2/op: 300 outer `cbc(aes)` + 300 inner `__cbc(aes)` per direction, 600/600 |
-| 6.12.0-264.16.1.el10_3.x86_64 (Rocky 10, QEMU) | 5/5 | Single-shot digest: 300/300 `ahash_digest` + nested 300/300 `shash_digest` | Nested 2/op with the same outer/inner split, 600/600 |
-| 7.4.0-rc6-virtme (vng) | 2/5: finup + init (same shape as host 7.3.8); `ahash_final`, `shash_update`, `shash_final` have no BTF | Same digest nesting as el10, 300+300 | Flat 1/op per direction, 300/300 |
+| 5.14.0-741.22.1.el9_9.x86_64 (Rocky 9, QEMU) | 4/5: final, finup, shash-update, shash-final; `ahash_init` has no BTF | Single-shot takes update→final: 300/300 `ahash_final` (ftrace: 1/op; the tested guest has no out-of-line `ahash_update` BTF target, so no fexit can attach to that leg there) | 600/600 per direction: 300 outer `cbc(aes)` + 300 inner `__cbc(aes)` (ftrace: 2/op) |
+| 6.12.0-264.16.1.el10_3.x86_64 (Rocky 10, QEMU) | 5/5 | Single-shot digest: 300 `ahash_digest` + nested 300 `shash_digest` (ftrace: 1+1/op) | Same outer/inner split as el9, 600/600 per direction (ftrace: 2/op) |
+| 7.4.0-rc6-virtme (vng) | 2/5: finup + init (same shape as host 7.3.8); `ahash_final`, `shash_update`, `shash_final` have no BTF | Same digest nesting as el10, 300+300 (ftrace: 1+1/op) | Flat 300/300 per direction (ftrace: 1/op) |
 
 Cell notes:
 

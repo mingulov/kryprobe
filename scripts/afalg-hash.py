@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """AF_ALG hash workload mirroring kryprobe-testkit hash_digest (single-shot).
 
 One op socket, N x (send 64B 0xAA + read digest). Ground truth comes

@@ -430,15 +430,23 @@ impl Drop for UnpinGuard {
 /// matrix evidence — a doctor route row showing zero incompatible
 /// on that release.
 ///
-/// D2 guest-matrix extensions (0.3.0): the el9/el10 z-stream
-/// lines plus 7.4 rc6 builds, each proven by a doctor route row
-/// with zero incompatible on the exact build in
-/// [`PINNED_VALIDATED_BY_BUILD`]. The prefixes admit the line to
-/// the drift alarm (a new z-stream build with a drifted prototype
-/// fails loudly — that is the pin's job); the positive hook set
-/// stays per exact build below. 7.4 final is NOT admitted (only
-/// `7.4.0-rc6-`): the rc6 cell does not prove the final release.
-const PINNED_ROUTE_RELEASES: &[&str] = &["7.3.", "5.14.0-741.", "6.12.0-264.", "7.4.0-rc6-"];
+/// D2 guest-matrix extensions (0.3.0): exact builds only. Each
+/// D2 cell proves ONE kernel build (doctor route row with zero
+/// incompatible), so each D2 entry admits exactly that build —
+/// a full release string as the prefix. A same-line but untested
+/// build (another z-stream spin, another rc6 build) skips both
+/// legs loudly: route hooks are optional by product design, so
+/// failing the gate on an untested build's drift would punish
+/// correctly-skipped behavior. Extend an entry only with fresh
+/// matrix evidence for that exact build. 7.4 final is NOT
+/// admitted: the rc6 cell does not prove the final release.
+/// (`7.3.` predates this rule and stays as D1 sealed it.)
+const PINNED_ROUTE_RELEASES: &[&str] = &[
+    "7.3.",
+    "5.14.0-741.22.1.el9_9.x86_64",
+    "6.12.0-264.16.1.el10_3.x86_64",
+    "7.4.0-rc6-virtme",
+];
 
 /// Validated route sets PROVEN per exact build (R4-m1/R5-m2): an
 /// empty-`incompatible` check alone would pass with every route
@@ -529,7 +537,10 @@ fn route_hooks_validate_clean_on_pinned_kernels() {
     // merely non-incompatible) — the pin proves live coverage,
     // not just the absence of drift. R5-m2: only on proven builds
     // (exact release match against the per-build table) — other
-    // builds on a pinned prefix skip this leg loudly.
+    // builds on a pinned prefix skip this leg loudly. The release
+    // string is only the trigger: the assertion reads live BTF,
+    // so a same-string local rebuild either re-proves the hooks
+    // or fails loudly — no build-ID binding needed.
     match PINNED_VALIDATED_BY_BUILD
         .iter()
         .find(|(build, _)| *build == release.trim())
