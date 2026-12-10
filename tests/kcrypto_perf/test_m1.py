@@ -962,7 +962,9 @@ class DiagVerdictTests(unittest.TestCase):
                             for reason in judged["reasons"]))
 
     def test_diag_rejects_bad_manifest_pin(self):
-        for bad in (0, -3, "14", None):
+        # True/False pin the `type() is not int` arm: bool is an int
+        # subclass, so `isinstance` would wrongly admit it.
+        for bad in (0, -3, "14", None, True, False):
             entry = dict(self.entry, expected_hooks=bad)
             judged = CLI.judge_m1_diag("m1-diag-612-ctx", entry,
                                        self._cell([self._leg()]))

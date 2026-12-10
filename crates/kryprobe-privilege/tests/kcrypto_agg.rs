@@ -322,21 +322,20 @@ fn route_resolution_partitions_live_btf() {
     // Names, not addresses: kptr_restrict hides addresses from
     // unprivileged readers, but names stay visible.
     let kallsyms = kryprobe_privilege::kallsyms::read_kallsyms();
-    if !kallsyms.lines().any(|line| {
-        line.split_whitespace()
-            .nth(2)
-            .is_some_and(|name| name == "crypto_alloc_tfm_node")
-    }) {
+    // T1E-m1: a `[module]`-suffixed line is modular, never in
+    // vmlinux BTF (the resolver reads vmlinux only) — it must not
+    // count as present, or modular-crypto hosts false-fail.
+    let present = |symbol: &str| {
+        kallsyms.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.nth(2).is_some_and(|name| name == symbol)
+                && fields.next().is_none_or(|fourth| !fourth.starts_with('['))
+        })
+    };
+    if !present("crypto_alloc_tfm_node") {
         println!("SKIP: route partition needs readable /proc/kallsyms names");
         return;
     }
-    let present = |symbol: &str| {
-        kallsyms.lines().any(|line| {
-            line.split_whitespace()
-                .nth(2)
-                .is_some_and(|name| name == symbol)
-        })
-    };
     for symbol in KCRYPTO_ROUTE_SYMBOLS {
         let in_ids = route.ids.contains_key(*symbol);
         let drifted = route
