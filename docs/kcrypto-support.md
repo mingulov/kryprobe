@@ -353,3 +353,23 @@ profiles above.
 - Per-request caller identity under request-lifecycle (BPF frozen
   without task fields — contexts stay explicit-unknown).
 - Hash request lifecycles (no hooks, no plans in this scope).
+- D3 M4 asymmetric/kpp/rng verdicts (surveyed 5.14/6.12/7.3/7.4):
+  - kpp ops (`generate_public_key`, `compute_shared_secret`,
+    `set_secret`): a live vehicle exists (`keyctl dh_compute`
+    reaches `dh_compute_value`, 14.3ms on 7.3.8) but every API
+    wrapper is a static inline on all four kernels — no stable
+    fexit point, and per-alg op pointers are not a stable API
+    surface. Not hooked; revisit if out-of-line wrappers appear.
+    (`dh_compute` itself fails on FIPS guests: `dh-generic`
+    carries `FIPS_INTERNAL`, so normal lookup returns ENOENT —
+    correct FIPS behavior, not a sensor gap.)
+  - RNG `generate`/`seed`: static inline on all four kernels
+    (only `crypto_rng_reset` is out-of-line, and it carries no
+    data). Not hooked.
+  - `givencrypt`: no such symbols on any surveyed kernel (dead
+    API). Not hooked.
+  - `setkey` (`crypto_skcipher_setkey`, `crypto_aead_setkey`,
+    `crypto_shash_setkey`): FEASIBLE — out-of-line on all
+    surveyed kernels — but deferred to the M5 length-hook batch.
+    When hooked: key-length metadata only; key bytes stay in the
+    never-capture list above.
