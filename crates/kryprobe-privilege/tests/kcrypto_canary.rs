@@ -468,14 +468,14 @@ const PINNED_ROUTE_RELEASES: &[&str] = &[
 ///   route hooks validate (`init`, `update` and both sync
 ///   wrappers have no BTF there — out-of-line absence, not
 ///   drift).
-/// - `6.12.0-264.16.1.el10_3.x86_64`: el10 guest; the five D2
-///   route hooks validated (`update` + sync validation pending
-///   the D3 guest re-run — out-of-line per D2 ftrace, not yet
-///   resolved with the eight-hook tree).
-/// - `7.4.0-rc6-virtme`: 7.4-rc6 guest; `finup` + `init`
-///   validated (`ahash_final`, `shash_update`, `shash_final`
-///   have no BTF on 7.4 — inlined, not drift; `update` + sync
-///   validation pending the D3 guest re-run, same as el10).
+/// - `6.12.0-264.16.1.el10_3.x86_64`: el10 guest; all eight
+///   route hooks validated (D3 re-run: doctor 8/8 + attach 8/8
+///   live).
+/// - `7.4.0-rc6-virtme`: 7.4-rc6 guest; `finup` + `init` +
+///   `update` plus both sync wrappers (D3 re-run: doctor 5/8 +
+///   attach 5/5 live, sync fired via `keyctl pkey_encrypt`;
+///   `ahash_final`, `shash_update`, `shash_final` have no BTF
+///   on 7.4 — inlined, not drift).
 const PINNED_VALIDATED_BY_BUILD: &[(&str, &[&str])] = &[
     (
         "7.3.8-300.fc45.x86_64",
@@ -504,11 +504,20 @@ const PINNED_VALIDATED_BY_BUILD: &[(&str, &[&str])] = &[
             "crypto_ahash_init",
             "crypto_shash_update",
             "crypto_shash_final",
+            "crypto_ahash_update",
+            "crypto_akcipher_sync_encrypt",
+            "crypto_akcipher_sync_decrypt",
         ],
     ),
     (
         "7.4.0-rc6-virtme",
-        &["crypto_ahash_finup", "crypto_ahash_init"],
+        &[
+            "crypto_ahash_finup",
+            "crypto_ahash_init",
+            "crypto_ahash_update",
+            "crypto_akcipher_sync_encrypt",
+            "crypto_akcipher_sync_decrypt",
+        ],
     ),
 ];
 
