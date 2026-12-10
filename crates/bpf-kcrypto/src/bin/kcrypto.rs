@@ -192,11 +192,12 @@ const MAX_ERRNO: u64 = 4095;
 // Twinned structs (mirror: kryprobe-abi/src/kcrypto_agg.rs)
 // ---------------------------------------------------------------------------
 
-/// `KCFG` value: the K1 offsets + kthread flag + pad (44B head,
-/// offsets unchanged) + the 7 K5 attribution offsets +
-/// `parent_ok`/`params_ok` + pad (76B) + the ctx-v1 lifetime offset +
-/// `start_ok` + pad (84B) + the ctx-v1 group-leader offset + `gl_ok`
-/// + pad (92B total). Append-only: every earlier offset is unchanged.
+/// `KCFG` value: the K1 offsets, kthread flag, and pad (44B
+/// head, offsets unchanged), the 7 K5 attribution offsets with
+/// `parent_ok`/`params_ok` and pad (76B), the ctx-v1 lifetime offset
+/// with `start_ok` and pad (84B), the ctx-v1 group-leader offset
+/// with `gl_ok` and pad (92B), and the R4-M1 name-scan bounds (100B
+/// total). Append-only: every earlier offset is unchanged.
 #[repr(C)]
 pub struct KConfig {
     pub sk_req_base: u32,
@@ -238,6 +239,12 @@ pub struct KConfig {
     pub gl_ok: u8,
     /// Reserved, zero.
     pub _pad4: [u8; 3],
+    /// `crypto_alg.cra_name` extent (bytes, loader-clamped to 128):
+    /// the R4-M1 scan bound for the 128B alg copy.
+    pub alg_name_len: u32,
+    /// `crypto_alg.cra_driver_name` extent (bytes, loader-clamped
+    /// to 128): the R4-M1 scan bound for the driver copy.
+    pub alg_drv_len: u32,
 }
 
 /// `KAGG` key: attribution head + 128B alg + 128B drv, 260B packed.
@@ -348,7 +355,7 @@ pub struct VCtx {
 
 // SAME numbers as the ABI mirrors + loader KCRYPTO_MAPS (duplication
 // deliberate + cited: a dims drift must fail here AND at load).
-const _: () = assert!(size_of::<KConfig>() == 92);
+const _: () = assert!(size_of::<KConfig>() == 100);
 const _: () = assert!(size_of::<KAgg>() == 260);
 const _: () = assert!(size_of::<VAgg>() == 120);
 const _: () = assert!(size_of::<KCtl>() == 48);
@@ -690,15 +697,32 @@ fn kh_of(key: &KAgg) -> u64 {
 /// defeating verifier state-merging (observed E2BIG); opaque, it
 /// emits one straight-line AND. Register scalars only — no new stack
 /// slots (the 512B frame binds).
+/// R4-M1 `bound`: the resolved field extent (loader-clamped to
+/// 128). The 128B copy may extend past the field (64/64 kernels),
+/// so a SECOND pass zeroes `[bound, 128)` and the length clamps to
+/// `min(len0, bound)`: copy bytes at/after the bound never count,
+/// even when the field holds no in-bounds NUL (a stranger byte
+/// there would otherwise join the key). The bound lives ONLY in
+/// the second pass — folding it into the pass-1 latch (comparison,
+/// u32 arithmetic, or u64 borrow alike) breaks program load
+/// (observed: the verifier grinds, then refuses every `observe()`
+/// program with ENOSPC); the second pass is a plain bounded
+/// zeroing loop whose only runtime input is its START (`j =
+/// bound`), with no per-iteration bound dataflow. Volatile stores:
+/// plain zero chains fuse into `memset` calls and break R4 (same
+/// hazard as the key-zeroing loop in `observe`). Correct for ANY
+/// u32 bound; a bound above 128 degrades to the historical full
+/// scan (the second loop exits immediately — but the loader never
+/// emits one).
 #[inline(always)]
-fn canon_len(name: *mut u8) -> u32 {
-    let mut len = 0u32;
+fn canon_len(name: *mut u8, bound: u32) -> u32 {
+    let mut len0 = 0u32;
     let mut nz = 1u32;
     let mut i = 0u32;
     while i < 128 {
         let byte = unsafe { *name.add(i as usize) };
         nz &= u32::from(byte != 0);
-        len += nz;
+        len0 += nz;
         // `nz` (post-update) is 1 iff byte `i` is still inside the
         // leading-nonzero prefix — it already encodes keep/drop.
         let keep = core::hint::black_box((nz * 0xFF) as u8);
@@ -707,7 +731,14 @@ fn canon_len(name: *mut u8) -> u32 {
         }
         i += 1;
     }
-    len
+    let mut j = bound;
+    while j < 128 {
+        unsafe {
+            name.add(j as usize).write_volatile(0);
+        }
+        j += 1;
+    }
+    if len0 < bound { len0 } else { bound }
 }
 
 /// Emit one control event (`val0` = packed head, `val1` = packed name
@@ -1364,9 +1395,9 @@ fn observe(
     // pre-zeroed, so its length is 0 without a wasted scan. Runs before
     // the `key_ref` borrow below (no shared borrow live across the
     // mutation).
-    let alg_len = canon_len(unsafe { base.add(4) });
+    let alg_len = canon_len(unsafe { base.add(4) }, cfg.alg_name_len);
     let drv_len = if drv_src != 0 {
-        canon_len(unsafe { base.add(132) })
+        canon_len(unsafe { base.add(132) }, cfg.alg_drv_len)
     } else {
         0
     };
@@ -1466,10 +1497,10 @@ fn observe(
 /// read by a second miss-only `KCFG` lookup in `who_record`, so the
 /// per-event `Cfg` stays small and the 512B frame fits; the ctx-v1
 /// lifetime pair rides along — every hook needs it per event).
-/// Per-event hot config (40B): the K1 offsets only. The ctx-v1
-/// lifetime offsets are NOT copied here — `ctx_record` reads them
-/// from `KCFG` itself (one array lookup per event; the frame budget
-/// has no room for a wider `Cfg`).
+/// Per-event hot config (48B): the K1 offsets + the R4-M1 scan
+/// bounds only. The ctx-v1 lifetime offsets are NOT copied here —
+/// `ctx_record` reads them from `KCFG` itself (one array lookup per
+/// event; the frame budget has no room for a wider `Cfg`).
 struct Cfg {
     sk_req_base: u32,
     async_tfm: u32,
@@ -1481,6 +1512,8 @@ struct Cfg {
     aead_cryptlen_off: u32,
     ahash_nbytes_off: u32,
     shash_base: u32,
+    alg_name_len: u32,
+    alg_drv_len: u32,
 }
 
 /// Load the `KCFG` row into stack scalars (`None` = skipped observation;
@@ -1504,6 +1537,8 @@ fn load_cfg() -> Option<Cfg> {
                 aead_cryptlen_off: cfg.aead_cryptlen_off,
                 ahash_nbytes_off: cfg.ahash_nbytes_off,
                 shash_base: cfg.shash_base,
+                alg_name_len: cfg.alg_name_len,
+                alg_drv_len: cfg.alg_drv_len,
             })
         }
         None => None,

@@ -19,7 +19,8 @@
 //! (`Documentation/bpf/btf.rst`, UAPI `linux/btf.h`).
 //!
 //! K1 Task 3 adds the CONFIG injection: [`kconfig_from_offsets`] (pure
-//! 9-offsets + K5 attribution offsets + ctx-v1 pairs → 92B projection) and
+//! 9-offsets + K5 attribution offsets + ctx-v1 pairs + R4-M1 scan
+//! bounds → 100B projection) and
 //! [`load_kcrypto_configured`] (the single resolve → load → write-KCFG
 //! → attach entry; F03 splits it into [`load_kcrypto_staged`] +
 //! [`attach_kcrypto_staged`] so K2 reads the miss baseline between
@@ -371,6 +372,14 @@ pub struct AggregateOffsets {
     pub alg_name: u32,
     /// `crypto_alg.cra_driver_name`.
     pub alg_drv: u32,
+    /// `crypto_alg.cra_name` array extent in bytes (R4-M1: the BPF
+    /// bounds its 128B alg scan at this length — on 64/64 kernels
+    /// the copy window extends past the field, and the scan bound
+    /// keeps stranger bytes out of the `KAGG` key).
+    pub alg_name_len: u32,
+    /// `crypto_alg.cra_driver_name` array extent in bytes (same
+    /// R4-M1 scan bound for the 128B driver copy).
+    pub alg_drv_len: u32,
     /// `task_struct.flags`.
     pub task_flags: u32,
     /// `aead_request.cryptlen` (C2: AEAD bytes).
@@ -727,14 +736,18 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
     }
 }
 
-/// Pure CONFIG projection (K1 Task 3 head + K5 Task 3 tail + ctx-v1
-/// lifetime pairs): the 9 resolved offsets + [`PF_KTHREAD`] + zero pad
-/// → the 92B [`KConfig`] in C2 word order, with the 7 K5 attribution
-/// offsets + flags (`parent_ok`/`params_ok` nonzero iff the group
-/// resolved — a false flag pairs with group zeros by
-/// [`resolve_kcrypto_offsets`]) plus the ctx-v1 start-time offset +
-/// `start_ok` plus the ctx-v1 group-leader offset + `gl_ok` (F5).
-/// Total (no failure mode: every input word is copied verbatim).
+/// Pure CONFIG projection (K1 Task 3 head, K5 Task 3 tail, ctx-v1
+/// lifetime pairs, R4-M1 name-scan bounds): the 9 resolved offsets,
+/// [`PF_KTHREAD`], and zero pad project to the 100B [`KConfig`] in
+/// C2 word order, with the 7 K5 attribution offsets plus flags
+/// (`parent_ok`/`params_ok` nonzero iff the group resolved — a false
+/// flag pairs with group zeros by [`resolve_kcrypto_offsets`]), the
+/// ctx-v1 start-time offset plus `start_ok`, the ctx-v1
+/// group-leader offset plus `gl_ok` (F5), and the R4-M1 name-scan
+/// bounds. Total, with no failure mode: every input word is copied
+/// verbatim, except the scan bounds, which clamp to the frozen 128B
+/// `KAGG` lanes (a wider future field truncates canonically in the
+/// BPF).
 #[must_use]
 pub fn kconfig_from_offsets(off: AggregateOffsets, k5: KcryptoOffsets) -> KConfig {
     KConfig {
@@ -765,6 +778,8 @@ pub fn kconfig_from_offsets(off: AggregateOffsets, k5: KcryptoOffsets) -> KConfi
         task_group_leader_off: k5.task_group_leader_off,
         gl_ok: u8::from(k5.gl_ok),
         _pad4: [0, 0, 0],
+        alg_name_len: off.alg_name_len.min(128),
+        alg_drv_len: off.alg_drv_len.min(128),
     }
 }
 
@@ -1450,22 +1465,32 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     let alg_entry = btf.find_struct("crypto_alg")?;
     require_proto_root("crypto_alg", alg_entry, tfm_alg_id, "crypto_tfm.__crt_alg")?;
     // Name windows: the BPF copies 128B at each offset (`read_name`
-    // — the frozen KAGG key layout). Each array holds at least one
-    // historical extent (64); the driver array starts where the
-    // name array ends (consecutive char arrays admit no padding —
-    // a gap or overlap would feed the alg copy stranger bytes);
-    // and the combined extent covers the 128B alg window (exact on
-    // 64/64 kernels, slack on 128/128 ones). The 128B driver copy
-    // window must sit inside `crypto_alg` (on 64/64 kernels it
-    // extends past `cra_driver_name` — the wire contract reads
-    // those bytes, so the object must hold them).
+    // — the frozen KAGG key layout) but scans each copy only to
+    // its resolved field extent (R4-M1: on 64/64 kernels the copy
+    // windows extend past their fields, so an unbounded scan could
+    // key stranger bytes when a field holds no in-bounds NUL; the
+    // `alg_name_len`/`alg_drv_len` scan bounds below close that).
+    // Each array holds at least one historical extent (64); the
+    // driver array starts where the name array ends (consecutive
+    // char arrays admit no padding — a gap or overlap would feed
+    // the alg copy stranger bytes); and the combined extent covers
+    // the 128B alg window (exact on 64/64 kernels, slack on
+    // 128/128 ones). The 128B driver copy window must sit inside
+    // `crypto_alg` (on 64/64 kernels it extends past
+    // `cra_driver_name` — the wire contract reads those bytes, so
+    // the object must hold them).
+    //
+    // R4-m2: the name floor check runs IMMEDIATELY after the name
+    // lookup (before the driver lookup) — consultation order says
+    // a `cra_name` defect wins over a later driver defect, and a
+    // shared lookup-then-check block would report the driver's.
     let (alg_name, name_len) = btf.member_array_len_in(alg_entry, "crypto_alg", "cra_name")?;
-    let (alg_drv, drv_len) = btf.member_array_len_in(alg_entry, "crypto_alg", "cra_driver_name")?;
     if name_len < 64 {
         return Err(BtfError::BadBtf {
             reason: format!("crypto_alg.cra_name holds {name_len} bytes, fewer than 64"),
         });
     }
+    let (alg_drv, drv_len) = btf.member_array_len_in(alg_entry, "crypto_alg", "cra_driver_name")?;
     if drv_len < 64 {
         return Err(BtfError::BadBtf {
             reason: format!("crypto_alg.cra_driver_name holds {drv_len} bytes, fewer than 64"),
@@ -1503,6 +1528,8 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
         tfm_alg,
         alg_name,
         alg_drv,
+        alg_name_len: name_len,
+        alg_drv_len: drv_len,
         task_flags,
         aead_cryptlen_off,
         ahash_nbytes_off,
@@ -2848,6 +2875,8 @@ mod tests {
                 tfm_alg: 32,
                 alg_name: 60,
                 alg_drv: 124,
+                alg_name_len: 64,
+                alg_drv_len: 64,
                 task_flags: 44,
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,
@@ -2935,20 +2964,43 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_name_defect_beats_later_driver_defect() {
+        // R4-m2: `cra_name` as char[32] (below the 64 floor) paired
+        // with a MISSING `cra_driver_name` reports the NAME defect
+        // — consultation order says the earlier member wins, so the
+        // name floor check runs before the driver lookup.
+        let bytes = crypto_fixture_inner(
+            None,
+            Some(("crypto_alg", "cra_driver_name")),
+            Some(("crypto_alg", "cra_name", 19)),
+        );
+        let err = resolve_aggregate_offsets_from(&bytes).expect_err("paired defect must fail");
+        assert!(
+            matches!(err, BtfError::BadBtf { ref reason } if reason.contains("cra_name")
+                && reason.contains("fewer than 64")),
+            "the name defect wins, not the missing driver: {err:?}"
+        );
+    }
+
+    #[test]
     fn kconfig_from_offsets_lays_out_c2_words() {
         // Pure CONFIG projection (K1 Task 3 head + K5 Task 3 tail +
-        // ctx-v1 lifetime pairs): the 9 resolved offsets + PF_KTHREAD +
-        // zero pad → the 92B KCFG wire layout in C2 word order, with the
-        // K5 attribution offsets + flags verbatim in the tail (a false
-        // flag pairs with group zeros — here the params group is off,
-        // so its words are 0; the ctx-v1 start pair is on, the F5
-        // group-leader pair is on).
+        // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 9 resolved
+        // offsets + PF_KTHREAD + zero pad → the 100B KCFG wire layout
+        // in C2 word order, with the K5 attribution offsets + flags
+        // verbatim in the tail (a false flag pairs with group zeros
+        // — here the params group is off, so its words are 0; the
+        // ctx-v1 start pair is on, the F5 group-leader pair is on).
+        // The 256-byte name extent pins the 128 clamp (wider future
+        // fields truncate to the frozen `KAGG` lanes).
         let off = AggregateOffsets {
             sk_req_base: 32,
             async_tfm: 32,
             tfm_alg: 32,
             alg_name: 60,
             alg_drv: 188,
+            alg_name_len: 256,
+            alg_drv_len: 64,
             task_flags: 44,
             aead_cryptlen_off: 52,
             ahash_nbytes_off: 48,
@@ -2970,7 +3022,7 @@ mod tests {
             gl_ok: true,
         };
         let cfg = kconfig_from_offsets(off, k5);
-        let mut want = [0u8; 92];
+        let mut want = [0u8; 100];
         for (i, word) in [
             32u32, 32, 32, 60, 188, 44, PF_KTHREAD, 52, 48, 8, 0, 1432, 1424, 1648, 0, 0, 0, 0,
         ]
@@ -2985,6 +3037,8 @@ mod tests {
         want[80] = 1;
         want[84..88].copy_from_slice(&1392u32.to_le_bytes());
         want[88] = 1;
+        want[92..96].copy_from_slice(&128u32.to_le_bytes());
+        want[96..100].copy_from_slice(&64u32.to_le_bytes());
         assert_eq!(cfg.to_bytes(), want);
     }
 
@@ -3340,6 +3394,8 @@ mod tests {
                 tfm_alg: 32,
                 alg_name: 60,
                 alg_drv: 124,
+                alg_name_len: 64,
+                alg_drv_len: 64,
                 task_flags: 44,
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,

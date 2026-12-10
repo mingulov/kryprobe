@@ -171,6 +171,10 @@ impl Sensor {
             task_group_leader_off: 0,
             gl_ok: 0,
             _pad4: [0, 0, 0],
+            // R4-M1 scan bounds (same clamp as `kconfig_from_offsets`;
+            // zero would zero every name in the BPF scan).
+            alg_name_len: off.alg_name_len.min(128),
+            alg_drv_len: off.alg_drv_len.min(128),
         };
         map_update_bytes(
             &loaded.maps.config,
@@ -1311,7 +1315,7 @@ fn kcfg_roundtrip_matches_resolver() {
     if !lane_ready("kcfg_roundtrip_matches_resolver") {
         return;
     }
-    // Load only (no attach, no traffic): the 92B KCFG row the loader
+    // Load only (no attach, no traffic): the 100B KCFG row the loader
     // path writes must read back byte-identical (pin + codec + dims).
     let bytes = kcrypto_bytes();
     let ids = resolve_btf_ids().expect("P0 symbols must resolve");
@@ -1352,12 +1356,16 @@ fn kcfg_roundtrip_matches_resolver() {
         task_group_leader_off: 0,
         gl_ok: 0,
         _pad4: [0, 0, 0],
+        // R4-M1 scan bounds (same clamp as `kconfig_from_offsets`;
+        // zero would zero every name in the BPF scan).
+        alg_name_len: off.alg_name_len.min(128),
+        alg_drv_len: off.alg_drv_len.min(128),
     };
     let want = cfg.to_bytes();
     assert_eq!(
         want.len(),
-        92,
-        "KCFG wire is 92B (C2 + shash_base + K5 tail + ctx-v1 pair + F5 pair)"
+        100,
+        "KCFG wire is 100B (C2 + shash_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds)"
     );
     map_update_bytes(
         &loaded.maps.config,
@@ -1366,12 +1374,12 @@ fn kcfg_roundtrip_matches_resolver() {
         "kcfg/roundtrip",
     )
     .expect("KCFG write");
-    // SAFETY: KCFG wire is exactly 92B (asserted above).
+    // SAFETY: KCFG wire is exactly 100B (asserted above).
     let got = unsafe {
         map_lookup_bytes(
             &loaded.maps.config,
             &0u32.to_le_bytes(),
-            92,
+            100,
             "kcfg/roundtrip",
         )
     }
