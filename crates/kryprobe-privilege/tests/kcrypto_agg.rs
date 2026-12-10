@@ -37,9 +37,9 @@ use kryprobe_privilege::LocalPrivilegedAuthority;
 use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
-    FIRST_MEMBER_LINKS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
-    resolve_aggregate_offsets, resolve_akcipher_base, resolve_btf_ids, resolve_member_offset,
-    resolve_route_btf_ids, resolve_route_func_presence,
+    FIRST_MEMBER_LINKS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD, RouteResolution,
+    resolve_aggregate_offsets, resolve_akcipher_base, resolve_btf_ids, resolve_kcrypto_offsets,
+    resolve_member_offset, resolve_route_btf_ids, resolve_route_func_presence,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::mapops::{
@@ -101,6 +101,28 @@ fn object() -> ObjectRef {
     }
 }
 
+/// Lane akcipher-link word (tier-2 C2): mirrors production's optional
+/// resolution (staged bring-up writes zero when the proof fails — the
+/// suite must not fail on the layout absence/drift production
+/// handles). On proof failure additionally pins the pairing: the
+/// route gate darkened both akcipher hooks, so no akcipher program
+/// attaches and the zero word stays unread.
+fn akcipher_base_for_lane(route: &RouteResolution) -> u32 {
+    let link = resolve_akcipher_base();
+    if link.is_err() {
+        for name in KCRYPTO_ROUTE_SYMBOLS
+            .iter()
+            .filter(|n| n.contains("akcipher"))
+        {
+            assert!(
+                !route.ids.contains_key(*name),
+                "link proof failed but {name} still validated (the route gate must darken it)"
+            );
+        }
+    }
+    link.unwrap_or(0)
+}
+
 /// Loaded + configured + attached sensor (RAII: drop detaches everything).
 struct Sensor {
     loaded: LoadedKcrypto,
@@ -140,6 +162,11 @@ impl Sensor {
         );
         assert_eq!(loaded.progs.len(), want);
         let off = resolve_aggregate_offsets().expect("offsets must resolve");
+        // Production-shaped K5 tail (tier-2 C2): the BPF alloc chase
+        // is pre-gated on `params_ok`, so the lane must resolve the
+        // real K5 group — a zeroed tail would disarm the chase under
+        // test and the alloc proofs would attest an unproven path.
+        let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
         let cfg = KConfig {
             sk_req_base: off.sk_req_base,
             async_tfm: off.async_tfm,
@@ -152,27 +179,29 @@ impl Sensor {
             ahash_nbytes_off: off.ahash_nbytes_off,
             shash_base: off.shash_base,
             // Route-scoped link (tier-2 MAJOR#2): the aggregate no
-            // longer carries it — resolve separately.
-            akcipher_base: resolve_akcipher_base().expect("akcipher link must resolve"),
-            type_tfmsize_off: off.type_tfmsize_off,
-            // K5 attribution tail, zeroed (Task 3 wires resolution).
-            task_real_parent: 0,
-            task_tgid: 0,
-            task_comm: 0,
-            cra_blocksize: 0,
-            cra_ivsize: 0,
-            cra_min_keysize: 0,
-            cra_max_keysize: 0,
-            parent_ok: 0,
-            params_ok: 0,
+            // longer carries it — resolve separately, mirroring
+            // production's optional resolution (staged bring-up
+            // writes zero when the proof fails — tier-2 C2): the
+            // suite must not fail on the layout absence/drift
+            // production handles.
+            akcipher_base: akcipher_base_for_lane(&route),
+            // Chase-layout leg (tier-2 C2): rides K5 fail-soft.
+            type_tfmsize_off: k5.type_tfmsize_off,
+            task_real_parent: k5.task_real_parent,
+            task_tgid: k5.task_tgid,
+            task_comm: k5.task_comm,
+            cra_blocksize: k5.cra_blocksize,
+            cra_ivsize: k5.cra_ivsize,
+            cra_min_keysize: k5.cra_min_keysize,
+            cra_max_keysize: k5.cra_max_keysize,
+            parent_ok: u8::from(k5.parent_ok),
+            params_ok: u8::from(k5.params_ok),
             _pad2: [0, 0],
-            // ctx-v1 lifetime pair, zeroed (Task02 wires resolution).
-            task_start_off: 0,
-            start_ok: 0,
+            task_start_off: k5.task_start_off,
+            start_ok: u8::from(k5.start_ok),
             _pad3: [0, 0, 0],
-            // F5 group-leader pair, zeroed (unknown-lifetime bucket).
-            task_group_leader_off: 0,
-            gl_ok: 0,
+            task_group_leader_off: k5.task_group_leader_off,
+            gl_ok: u8::from(k5.gl_ok),
             _pad4: [0, 0, 0],
             // R4-M1 scan bounds (same clamp as `kconfig_from_offsets`;
             // zero would zero every name in the BPF scan).
@@ -1328,6 +1357,10 @@ fn kcfg_roundtrip_matches_resolver() {
         .collect();
     let (loaded, _) = load_kcrypto(&bytes, &entries, None).expect("load for KCFG roundtrip");
     let off = resolve_aggregate_offsets().expect("offsets must resolve");
+    // Production-shaped K5 tail (tier-2 C2): same as the body-test
+    // site above — the roundtrip pins the real loader projection.
+    let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
     let cfg = KConfig {
         sk_req_base: off.sk_req_base,
         async_tfm: off.async_tfm,
@@ -1340,32 +1373,31 @@ fn kcfg_roundtrip_matches_resolver() {
         ahash_nbytes_off: off.ahash_nbytes_off,
         shash_base: off.shash_base,
         // Route-scoped link (tier-2 MAJOR#2): the aggregate no
-        // longer carries it — resolve separately.
-        akcipher_base: resolve_akcipher_base().expect("akcipher link must resolve"),
-        // K5 attribution tail, zeroed (Task 3 wires resolution).
-        task_real_parent: 0,
-        task_tgid: 0,
-        task_comm: 0,
-        cra_blocksize: 0,
-        cra_ivsize: 0,
-        cra_min_keysize: 0,
-        cra_max_keysize: 0,
-        parent_ok: 0,
-        params_ok: 0,
+        // longer carries it — resolve separately, mirroring
+        // production's optional resolution (tier-2 C2 helper).
+        akcipher_base: akcipher_base_for_lane(&route),
+        task_real_parent: k5.task_real_parent,
+        task_tgid: k5.task_tgid,
+        task_comm: k5.task_comm,
+        cra_blocksize: k5.cra_blocksize,
+        cra_ivsize: k5.cra_ivsize,
+        cra_min_keysize: k5.cra_min_keysize,
+        cra_max_keysize: k5.cra_max_keysize,
+        parent_ok: u8::from(k5.parent_ok),
+        params_ok: u8::from(k5.params_ok),
         _pad2: [0, 0],
-        // ctx-v1 lifetime pair, zeroed (Task02 wires resolution).
-        task_start_off: 0,
-        start_ok: 0,
+        task_start_off: k5.task_start_off,
+        start_ok: u8::from(k5.start_ok),
         _pad3: [0, 0, 0],
-        // F5 group-leader pair, zeroed (unknown-lifetime bucket).
-        task_group_leader_off: 0,
-        gl_ok: 0,
+        task_group_leader_off: k5.task_group_leader_off,
+        gl_ok: u8::from(k5.gl_ok),
         _pad4: [0, 0, 0],
         // R4-M1 scan bounds (same clamp as `kconfig_from_offsets`;
         // zero would zero every name in the BPF scan).
         alg_name_len: off.alg_name_len.min(128),
         alg_drv_len: off.alg_drv_len.min(128),
-        type_tfmsize_off: off.type_tfmsize_off,
+        // Chase-layout leg (tier-2 C2): rides K5 fail-soft.
+        type_tfmsize_off: k5.type_tfmsize_off,
     };
     let want = cfg.to_bytes();
     assert_eq!(
@@ -1434,18 +1466,48 @@ struct RsaKeymat {
     pdata: PathBuf,
 }
 
+/// RAII cleanup (tier-2 C2): the scratch dir (private key material +
+/// redirected tool output) is removed when the keymat drops — prior
+/// runs left every dir behind.
+impl Drop for RsaKeymat {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// 15B plaintext (odd size — the sensor must report `slen` exactly).
 const ORACLE_PDATA: &[u8] = b"0123456789abcde";
 
 fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
-    let dir = std::env::temp_dir().join(format!(
-        "kprobe-akcipher-oracle-{test}-{}",
-        std::process::id()
-    ));
-    if let Err(err) = std::fs::create_dir_all(&dir) {
-        println!("SKIP: cannot create {dir:?}: {err}");
-        return None;
+    // Exclusively created private dir (tier-2 C2): `create_dir`
+    // (never `create_dir_all`) fails on a pre-existing path — a
+    // planted symlink or prior-run dir can neither hijack nor
+    // inherit the key material — and 0700 is umask-proof (no
+    // group/other bits to mask off). Bounded suffix retries absorb
+    // stale dirs from killed runs.
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut dir = None;
+    for attempt in 0..16u32 {
+        let cand = std::env::temp_dir().join(format!(
+            "kprobe-akcipher-oracle-{test}-{}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&cand) {
+            Ok(()) => {
+                dir = Some(cand);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                println!("SKIP: cannot create {cand:?}: {err}");
+                return None;
+            }
+        }
     }
+    let Some(dir) = dir else {
+        println!("SKIP: scratch dir namespace exhausted (16 stale dirs?)");
+        return None;
+    };
     let run = |prog: &str, args: &[&str]| -> Option<()> {
         let out = std::process::Command::new(prog)
             .args(args)
@@ -1509,29 +1571,32 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
 /// `pkcs8_key_parser` module is absent — the decrypt leg needs a
 /// private key the kernel can parse).
 ///
-/// The keyctl exit codes are DIAGNOSTIC ONLY (printed, never
-/// asserted — tool behavior is not the oracle): the sensor rows
-/// below are.
+/// The keyctl exit codes are DIAGNOSTIC + lane selection (printed;
+/// `dec_rc` selects the ENOSYS lane vs the decrypt-capable skip —
+/// never asserted as oracle: the sensor rows below are).
 fn keyctl_pkey_traffic(km: &RsaKeymat) -> Option<(u32, Option<i32>)> {
     let ct = km.dir.join("ct.bin");
-    let script = format!(
-        "K=$(keyctl padd asymmetric kq @s < {}) || exit 11; \
-         keyctl pkey_query $K 0 >/dev/null || exit 12; \
-         keyctl pkey_encrypt $K 0 {} enc=pkcs1 > {} || exit 13; \
-         P=$(keyctl padd asymmetric kp @s < {}) || exit 14; \
-         keyctl pkey_encrypt $P 0 {} enc=pkcs1 > {}-priv || exit 15; \
-         keyctl pkey_decrypt $P 0 {}-priv enc=pkcs1 > {}/pt.bin; echo DEC_RC=$?",
-        km.cert_der.display(),
-        km.pdata.display(),
-        ct.display(),
-        km.priv_der.display(),
-        km.pdata.display(),
-        ct.display(),
-        ct.display(),
-        km.dir.display(),
-    );
+    // Paths ride as quoted positional args (tier-2 C2), never
+    // interpolated into the shell source: $1 cert, $2 pdata, $3 ct
+    // output, $4 private blob, $5 scratch dir ($0 is the "sh" below).
+    let script = "K=$(keyctl padd asymmetric kq @s < \"$1\") || exit 11; \
+         keyctl pkey_query \"$K\" 0 >/dev/null || exit 12; \
+         keyctl pkey_encrypt \"$K\" 0 \"$2\" enc=pkcs1 > \"$3\" || exit 13; \
+         P=$(keyctl padd asymmetric kp @s < \"$4\") || exit 14; \
+         keyctl pkey_encrypt \"$P\" 0 \"$2\" enc=pkcs1 > \"$3-priv\" || exit 15; \
+         keyctl pkey_decrypt \"$P\" 0 \"$3-priv\" enc=pkcs1 > \"$5/pt.bin\"; echo DEC_RC=$?";
     let out = std::process::Command::new("keyctl")
-        .args(["session", "-", "sh", "-c", &script])
+        .arg("session")
+        .arg("-")
+        .arg("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(&km.cert_der)
+        .arg(&km.pdata)
+        .arg(&ct)
+        .arg(&km.priv_der)
+        .arg(&km.dir)
         .output()
         .ok()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1612,7 +1677,24 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     let Some((enc_n, dec_rc)) = keyctl_pkey_traffic(&km) else {
         return;
     };
-    println!("decrypt keyctl rc={dec_rc:?} (diagnostic only)");
+    println!("decrypt keyctl rc={dec_rc:?} (lane selector + diagnostic)");
+    // ENOSYS-lane pin (tier-2 C2): this test pins the decrypt-FAILURE
+    // lane — a decrypt-capable host (decrypt exits 0) skips, since
+    // the ERR assertions below fail on success by design. The exit
+    // code only selects the lane; the sensor rows stay the oracle.
+    match dec_rc {
+        Some(0) => {
+            println!(
+                "SKIP: host decrypts (decrypt-capable); the ENOSYS lane needs a failing decrypt"
+            );
+            return;
+        }
+        Some(_) => {}
+        None => {
+            println!("SKIP: no DEC_RC marker (keyctl output garbled?)");
+            return;
+        }
+    }
     let rows = dump_kagg(&sensor);
     let ring = drain_ring(&sensor);
     assert_no_overflow(&sensor, &ring, "akcipher-terminal-error");
@@ -1628,11 +1710,12 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     );
     assert_eq!(enc.ok, 2, "encrypts ok");
     assert_eq!((enc.errors, enc.queued), (0, 0));
-    // The decrypt leg: reached the kernel (ENOSYS from the default
-    // op on hosts without the decrypt wiring — a terminal negative
-    // either way) and classified ERRORS, never queued: the sync
-    // wrappers wait away `-EINPROGRESS`/`-EBUSY` via
-    // `crypto_wait_req`, so no sync return is "still queued".
+    // The decrypt leg: reached the kernel and failed with the
+    // pinned -ENOSYS (the default op on hosts without the decrypt
+    // wiring — decrypt-capable hosts skip above), classified
+    // ERRORS, never queued: the sync wrappers wait away
+    // `-EINPROGRESS`/`-EBUSY` via `crypto_wait_req`, so no sync
+    // return is "still queued".
     let dec_err = sum_rows(&rows, KFAM_AKCIPHER, KOP_DEC, KRES_ERR, "pkcs1pad(rsa)");
     assert!(dec_err.calls >= 1, "decrypt reached the kernel");
     assert_eq!(dec_err.errors, dec_err.calls, "every decrypt errors");
@@ -1666,9 +1749,10 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
             .iter()
             .find_map(|(k, e)| (*k == kh).then_some(*e))
             .unwrap_or_else(|| panic!("KERR holds the decrypt ERR kh {kh}"));
-        assert!(
-            errno < 0,
-            "KERR holds the terminal negative errno, got {errno}"
+        assert_eq!(
+            errno,
+            -libc::ENOSYS,
+            "KERR holds the pinned -ENOSYS (ENOSYS lane pins the exact errno, not any negative)"
         );
         joined += 1;
     }
@@ -1722,4 +1806,66 @@ fn queued_lengths_and_kerr_stay_honest() {
         assert!(*errno < 0, "KERR[{kh}] holds non-error {errno}");
     }
     println!("KERR entries scanned: {} (all negative)", kerr.len());
+}
+
+/// Dump every `KPARAMS` key (kh). `KPARAMS` is a plain
+/// `HashMap<u64, VParams>` (not percpu): 8B key, 16B value (values
+/// unread here — presence is the assertion).
+fn dump_kparams(sensor: &Sensor) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut key: Option<Vec<u8>> = None;
+    loop {
+        // SAFETY: KPARAMS keys are 8 bytes (u64 kh).
+        let next = unsafe {
+            map_get_next_key(
+                &sensor.loaded.maps.params,
+                key.as_deref(),
+                8,
+                "unproven-params/kparams-key",
+            )
+        }
+        .expect("kparams keys");
+        let Some(k) = next else { break };
+        out.push(u64::from_le_bytes(k[..8].try_into().expect("8B kh")));
+        key = Some(k);
+    }
+    out
+}
+
+#[test]
+#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+fn unproven_params_yield_rows_without_params() {
+    let _guard = suite_guard();
+    if !lane_ready("unproven_params_yield_rows_without_params") {
+        return;
+    }
+    // Fail-soft leg only (tier-2 C2 BLOCKER): on a params-bearing
+    // host the alloc chase is proven and this contract is vacuous.
+    let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
+    if k5.params_ok {
+        println!(
+            "SKIP: unproven_params_yield_rows_without_params needs unproven params (host proves them)"
+        );
+        return;
+    }
+    let sensor = Sensor::attach();
+    let counts = alg_fixture::skcipher_roundtrip("cbc(aes)", 5).expect("skcipher traffic");
+    assert_eq!((counts.enc, counts.dec), (5, 5));
+    let rows = dump_kagg(&sensor);
+    // Rows flow: the alloc leg emits its requested-name row.
+    // (`>= 1`: shared-VM background binds only add rows.)
+    let alloc = sum_rows(&rows, KFAM_ANY, KOP_ALLOC, KRES_OK, "cbc(aes)");
+    assert!(
+        alloc.calls >= 1,
+        "alloc rows flow while params are unproven: {alloc:?}"
+    );
+    // ...but KPARAMS stays empty: the chase is pre-gated on
+    // `params_ok`, so no chase ran and no params recorded.
+    // (Contamination-proof: with `params_ok == 0` in this sensor's
+    // KCFG, no event from any source can insert.)
+    let params = dump_kparams(&sensor);
+    assert!(
+        params.is_empty(),
+        "KPARAMS must stay empty without proven params: {params:?}"
+    );
 }

@@ -66,6 +66,11 @@ use aya_ebpf::{
 // shadows the raw name in `helpers`.
 use aya_ebpf::helpers::generated::bpf_get_current_comm as bpf_get_current_comm_raw;
 use core::mem::MaybeUninit;
+// Shared verdict decisions (single source in kryprobe-abi, host
+// truth-table-tested — NOT twinned: the sync/queued/terminal paths
+// lack live triggers, so a twin's userspace copy would be
+// unverifiable).
+use kryprobe_abi::kcrypto_agg::{classify_sync_ret, kerr_for_res, nbytes_for_res};
 
 // ---------------------------------------------------------------------------
 // Twinned enum values (mirror: kryprobe-abi/src/kcrypto_agg.rs)
@@ -434,6 +439,17 @@ fn read_u32(addr: u64) -> u32 {
     unsafe { bpf_probe_read_kernel(addr as *const u32) }.unwrap_or(0)
 }
 
+/// Probe-read one `u32`, distinguishing faults (`None`) from a
+/// legitimately-read zero (`Some(0)`) — for reads where 0 is a
+/// meaningful value, not a skip sentinel (tier-2 C2: the alloc
+/// `tfmsize` read, where `ret + 0` is a valid chase base only when
+/// actually read).
+#[inline(always)]
+fn try_read_u32(addr: u64) -> Option<u32> {
+    // SAFETY: probe-read faults safely into Err.
+    unsafe { bpf_probe_read_kernel(addr as *const u32) }.ok()
+}
+
 /// Probe-read a name into `dst` (a 128B stack range), copying at
 /// most `bound` bytes (R5-M1: the copy window never crosses the
 /// resolved field extent — bytes past the bound stay unread, not
@@ -558,22 +574,6 @@ fn classify_ret(ret: i32) -> u8 {
     } else {
         KRES_OK
     }
-}
-
-/// Classify a SYNC akcipher wrapper return by sign (tier-2
-/// MAJOR#4): `crypto_akcipher_sync_encrypt/decrypt` run the op
-/// through `crypto_wait_req` — which waits away BOTH
-/// `-EINPROGRESS` and `-EBUSY` (`include/linux/crypto.h`) — and
-/// free the request before returning, so NO return is "still
-/// queued": any negative (including a terminal `-EBUSY` from the
-/// completion callback) is a terminal error, while zero (encrypt
-/// ok) and positive (decrypt's output length, `?: data.dlen` in
-/// `crypto/akcipher.c`) are ok. The shared `classify_ret` MUST
-/// NOT serve these two legs: it would count terminal `-EBUSY` as
-/// queued and hide it from `first_errno`.
-#[inline(always)]
-fn classify_sync_ret(ret: i32) -> u8 {
-    if ret < 0 { KRES_ERR } else { KRES_OK }
 }
 
 /// Classify the alloc path: `ERR_PTR` (`IS_ERR_VALUE`, `linux/err.h`) →
@@ -1595,14 +1595,10 @@ fn observe(
     }
     // Caller attribution, after the agg update + first-seen gate (never
     // disturbs them: who-path loss counts `who_drops` only).
-    // KERR holds first ERRORS only (tier-2 MAJOR#4 — the same gate
-    // the alloc leg already applies at its call site): a positive
-    // return (decrypt's output length) or a queued return is not an
-    // errno, so recording it would both waste the insert-if-absent
-    // slot and disagree with the verdict (which counts it ok or
-    // queued, never errors). Only ERR returns reach `record_kerr`,
-    // on every leg.
-    let kerr = if res == KRES_ERR { kerr } else { 0 };
+    // KERR holds first ERRORS only (tier-2 MAJOR#4 — the shared
+    // `kerr_for_res`: only ERR returns reach `record_kerr`, on
+    // every leg).
+    let kerr = kerr_for_res(res, kerr);
     // SAFETY: `aux` spans 120 exclusive stack bytes, 8-aligned; the
     // `VAgg` zero above is dead (copied into the map by the insert, or
     // never built on the hit path).
@@ -1712,25 +1708,36 @@ fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
     // in `crypto_create_tfm_node`), NOT the `crypto_tfm`: the tfm
     // sits `frontend->tfmsize` bytes past it (live-proven: destroy
     // receives `(mem, tfm)` 8 apart on skcipher, and the old
-    // `chase_tfm(ret)` read 0x0 there). A null/unreadable frontend
-    // reads `tfmsize` 0 and degrades to the old chase (fail-soft,
-    // never a fault: probe reads).
+    // `chase_tfm(ret)` read 0x0 there).
     // Trust basis: the row identity never depends on this chase
     // (the alloc row keys on the requested arg0 name, `drv_src ==
-    // 0`); the chase feeds ONLY the miss-only params row, which
-    // `record_params` gates on `params_ok` — and `params_ok` now
-    // conjoins the proven `crypto_alloc_tfm_node` shape (arg1 at
-    // THE `crypto_type`, pointer mem-base return; tier-2 BLOCKER).
-    // Drift fails soft (unproven shape -> params omitted, the alloc
-    // row still emitted), and the 4-kernel live sensor rows
-    // (5.14/6.12/7.3/7.4, exact alg attribution) are the standing
-    // proof.
-    let alg = if res == KRES_ERR {
+    // 0`); the chase feeds ONLY the miss-only params row. The
+    // chase is pre-gated on `params_ok` (tier-2 C2 BLOCKER): when
+    // the alloc-shape proof fails, NO read runs through arg1 or
+    // `ret + tfmsize` at all (previously the chase ran and only
+    // its consumer was gated). `params_ok` conjoins the proven
+    // `crypto_alloc_tfm_node` shape (arg1 at THE `crypto_type`,
+    // `void *` mem-base return) with the params members and the
+    // `tfmsize` layout. Drift fails soft (unproven -> no chase,
+    // params omitted, the alloc row still emitted), and the
+    // 4-kernel live sensor rows (5.14/6.12/7.3/7.4, exact alg
+    // attribution) are the standing proof.
+    // The flag comes from a second `KCFG` lookup (the K5-tail
+    // pattern `who_record` already uses): the per-event `Cfg`
+    // stays 56B and no other leg pays for the alloc gate.
+    let params_ok = KCFG.get(0).map(|row| row.params_ok != 0).unwrap_or(false);
+    let alg = if res == KRES_ERR || !params_ok {
         0
     } else {
         let frontend: u64 = ctx.arg(1);
-        let tfmsize = read_u32(frontend.wrapping_add(cfg.type_tfmsize_off as u64)) as u64;
-        chase_tfm(ret.wrapping_add(tfmsize), cfg.tfm_alg)
+        // Checked read (tier-2 C2 BLOCKER): a faulted `tfmsize`
+        // read skips enrichment (`alg` 0 — `record_params` needs a
+        // nonzero alg) instead of degrading to a `ret + 0` chase —
+        // 0 is a valid chase base only when actually read.
+        match try_read_u32(frontend.wrapping_add(cfg.type_tfmsize_off as u64)) {
+            Some(t) => chase_tfm(ret.wrapping_add(t as u64), cfg.tfm_alg),
+            None => 0,
+        }
     };
     observe(
         KPROG_ALLOC,
@@ -2204,18 +2211,15 @@ fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
         return 0;
     };
     let res = classify_ret(ret as i32);
-    // Queued input length is unavailable (tier-2 MAJOR#3 — same rule
-    // as the update leg): on the `-EINPROGRESS`/`-EBUSY` path
+    // Queued input length is unavailable (tier-2 MAJOR#3 — same
+    // shared `nbytes_for_res` as the update leg):
     // `crypto_ahash_finup` returns WITHOUT the `ahash_finup_finish`
-    // restore (`-= blen`), so `req->nbytes` holds the
-    // buffered-adjusted value, not the caller's input length
-    // (`crypto/ahash.c`, 7.4 tree). The call still counts (calls +
-    // queued via `res`), but charges 0 bytes — never a lie.
-    let nbytes = if res == KRES_QUEUED {
-        0
-    } else {
-        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
-    };
+    // restore (`-= blen`) on the queued path
+    // (`crypto/ahash.c`, 7.4 tree).
+    let nbytes = nbytes_for_res(
+        res,
+        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64,
+    );
     let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
     if alg == 0 {
         drop_inc(KPROG_AHASHFINUP, KDROPS_CHASE);
@@ -2422,15 +2426,16 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
     // WITHOUT the `ahash_update_finish` restore, so `req->nbytes`
     // holds the buffered-adjusted value (`+= blen`, `-= nonzero`
     // pre-dispatch), not the caller's input length
-    // (`crypto/ahash.c`, 7.4 tree). The call still counts (calls +
-    // queued via `res`), but charges 0 bytes — never a lie. (The
+    // (`crypto/ahash.c`, 7.4 tree). The shared `nbytes_for_res`
+    // charges 0 on QUEUED (the queued-path read below is wasted
+    // but harmless — a valid req pointer, probe-safe — and
+    // single-sourcing the decision outweighs skipping it). (The
     // digest leg needs no rule: its wrapper never adjusts
     // `nbytes`; final/init charge 0 unconditionally.)
-    let nbytes = if res == KRES_QUEUED {
-        0
-    } else {
-        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
-    };
+    let nbytes = nbytes_for_res(
+        res,
+        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64,
+    );
     let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
     if alg == 0 {
         drop_inc(KPROG_AHASHUPDATE, KDROPS_CHASE);

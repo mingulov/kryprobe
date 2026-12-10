@@ -492,14 +492,12 @@ impl<'a> Btf<'a> {
     /// pins but the signedness does not), arg1 a pointer at
     /// STRUCT `crypto_type` bound to the SAME first definition
     /// the `tfmsize` offset resolves from (R2-M1: a rival
-    /// same-named STRUCT refuses), and a pointer return (the
-    /// `void *` mem base — pointee unchecked: any pointer-typed
-    /// return carries the allocation start, and the BPF only
-    /// adds the proven `tfmsize` to the address). Args 2-4
-    /// (`type`, `mask`, `node`) are unread by the BPF and
-    /// unpinned beyond the arity gate. A drifted shape fails
-    /// the params group (fail-soft: rows flow, params omitted),
-    /// never the bring-up.
+    /// same-named STRUCT refuses), and a `void *` return (BTF
+    /// void is id 0 — a `struct crypto_tfm *` return would hand
+    /// the chase an already-adjusted address). Args 2-4 (`type`,
+    /// `mask`, `node`) are unread by the BPF and unpinned beyond
+    /// the arity gate. A drifted shape fails the params group
+    /// (fail-soft: rows flow, params omitted), never the bring-up.
     pub(crate) fn alloc_tfm_node_proto_id(&self) -> Result<u32, BtfError> {
         let name = "crypto_alloc_tfm_node";
         let bad_proto = |reason: String| BtfError::BadPrototype {
@@ -558,9 +556,11 @@ impl<'a> Btf<'a> {
                 "arg1 does not point at STRUCT crypto_type".to_owned(),
             ));
         }
-        // Return: the mem-base pointer (address-only use — the
-        // constructor returns the allocation start, `tfm` at
-        // `+tfmsize`, so any pointer type carries it).
+        // Return: the `void *` mem base (tier-2 C2: a bare
+        // pointer check would accept a `struct crypto_tfm *`
+        // return — an already-adjusted address the `+tfmsize`
+        // chase would corrupt. BTF void is always id 0, so the
+        // kernel-exact shape is one comparison).
         let ret = proto.size_or_type;
         if ret == 0 {
             return Err(bad_proto("return is VOID, not a pointer".to_owned()));
@@ -568,6 +568,9 @@ impl<'a> Btf<'a> {
         let rec = self.rec(self.chase_wrappers(ret)?)?;
         if rec.kind != KIND_PTR {
             return Err(bad_proto("return is not a pointer".to_owned()));
+        }
+        if rec.size_or_type != 0 {
+            return Err(bad_proto("return is not a void pointer".to_owned()));
         }
         Ok(id)
     }
@@ -2784,7 +2787,9 @@ mod tests {
     /// frontend shape (0 = PTR at the bound `crypto_type`
     /// entry, 1 = bare INT, 2 = PTR at STRUCT `crypto_tfm`,
     /// 3 = PTR at a rival second `crypto_type` STRUCT);
-    /// `ret` selects the return (0 = PTR, 1 = VOID, 2 = INT);
+    /// `ret` selects the return (0 = `void *`, 1 = VOID,
+    /// 2 = INT, 3 = PTR at STRUCT `crypto_type` — the
+    /// already-adjusted drift twin);
     /// `nargs` is the prototype arity (5 accepts; anything
     /// else refuses at the arity gate).
     fn alloc_tfm_node_image_shaped(arg0_ptr: bool, arg1: u32, ret: u32, nargs: u32) -> Vec<u8> {
@@ -2829,6 +2834,7 @@ mod tests {
         let ret_id = match ret {
             1 => 0,
             2 => int_id,
+            3 => img.rec(anon, KIND_PTR, 0, ctype_entry, &[]),
             _ => img.rec(anon, KIND_PTR, 0, 0, &[]),
         };
         // Capture the proto id (never hardcode it — see the
@@ -2925,6 +2931,23 @@ mod tests {
             btf.alloc_tfm_node_proto_id(),
             Err(BtfError::BadPrototype { .. })
         ));
+    }
+
+    #[test]
+    fn alloc_tfm_node_struct_return_refuses() {
+        // Tier-2 C2: the return must be `void *` — a STRUCT
+        // pointee (e.g. an already-adjusted `crypto_tfm *`) would
+        // hand the `+tfmsize` chase a wrong base.
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 3, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .alloc_tfm_node_proto_id()
+            .expect_err("struct return must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not a void pointer")),
+            "pointee-specific refusal: {err:?}"
+        );
     }
 
     #[test]

@@ -308,13 +308,21 @@ pub struct KcryptoOffsets {
     pub cra_min_keysize: u32,
     /// `crypto_alg.cra_max_keysize` (bytes; K5 crypto params).
     pub cra_max_keysize: u32,
+    /// `crypto_type.tfmsize` member offset (bytes; K5 params
+    /// chase prerequisite — the alloc chase adds the VALUE read
+    /// here to the mem base. Lives in the fail-soft params group
+    /// (tier-2 C2), NOT the fail-closed aggregate: its only
+    /// consumer is optional alloc enrichment, so an unproven
+    /// layout omits params instead of refusing the session).
+    pub type_tfmsize_off: u32,
     /// True iff all three parent offsets resolved.
     pub parent_ok: bool,
     /// True iff all four params offsets resolved AND the
     /// `crypto_alloc_tfm_node` shape is proven (arg1 bound to
-    /// THE `crypto_type`, pointer return) — the params row is
-    /// read through the alloc chase, so unproven provenance
-    /// omits params rather than risk misattribution.
+    /// THE `crypto_type`, `void *` return) AND the `tfmsize`
+    /// layout is proven — the params row is read through the
+    /// alloc chase, so any unproven leg omits params rather than
+    /// risk misattribution.
     pub params_ok: bool,
     /// `task_struct.start_time` (bytes; ctx-v1 lifetime discriminator —
     /// read from the group leader, see below).
@@ -385,7 +393,11 @@ impl From<ResolveError> for BtfError {
 /// else), so its proof lives in route scope
 /// ([`resolve_akcipher_base`], gating the akcipher hooks in
 /// [`RouteResolution`]): a broken akcipher layout darkens the
-/// akcipher route, never the session.
+/// akcipher route, never the session. Tier-2 C2 extends the
+/// scoping to `crypto_type.tfmsize`: its only consumer is
+/// optional alloc enrichment, so it lives in the fail-soft K5
+/// params group ([`KcryptoOffsets::type_tfmsize_off`]) — an
+/// unproven layout omits params, never refuses the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AggregateOffsets {
     /// `skcipher_request.base`.
@@ -414,10 +426,6 @@ pub struct AggregateOffsets {
     /// `crypto_shash.base` (shash tfm link; @0 on 7.0, @8 on 6.12 —
     /// CONFIG-resolved so the reorder resolves instead of refusing).
     pub shash_base: u32,
-    /// `crypto_type.tfmsize` member offset (the alloc chase reads
-    /// the frontend's `tfmsize` at this offset: the returned
-    /// pointer is `tfmsize` bytes before the `crypto_tfm`).
-    pub type_tfmsize_off: u32,
 }
 
 /// Explicit-offset reads for the lifecycle BPF (all u32 byte
@@ -705,7 +713,7 @@ pub fn resolve_lifecycle_offsets() -> Result<LifecycleOffsets, BtfError> {
     resolve_lifecycle_offsets_from(bytes)
 }
 
-/// Resolve the 7 K5 attribution offsets from vmlinux BTF. Unprivileged.
+/// Resolve the 8 K5 attribution offsets from vmlinux BTF. Unprivileged.
 ///
 /// Fail-soft per group (never `Err` for members): each unresolvable
 /// member zeroes its whole group (`parent_ok`/`params_ok` false + group
@@ -809,13 +817,28 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
     // through the alloc chase (`frontend->tfmsize` + tfm→alg), so
     // the group additionally requires the proven
     // `crypto_alloc_tfm_node` shape (arg1 bound to THE
-    // `crypto_type`, pointer mem-base return). Drift omits
+    // `crypto_type`, `void *` mem-base return). Drift omits
     // params (fail-soft with group zeros, rows unaffected),
     // never misattributes.
     let alloc_shape_ok = btf.alloc_tfm_node_proto_id().is_ok();
-    let (params_ok, (cra_blocksize, cra_ivsize, cra_min_keysize, cra_max_keysize)) = match params {
-        (Some(bs), Some(iv), Some(min), Some(max)) if alloc_shape_ok => (true, (bs, iv, min, max)),
-        _ => (false, (0, 0, 0, 0)),
+    // Chase layout (tier-2 C2): `tfmsize` must be an exact u32
+    // scalar (the BPF adds the VALUE read here — a misshapen
+    // member misreads). Missing type/member or wrong shape →
+    // `None` → the group below goes fail-soft; the layout proof
+    // failing must never refuse the session (its only consumer
+    // is optional alloc enrichment).
+    let tfmsize = btf
+        .find_struct("crypto_type")
+        .ok()
+        .and_then(|entry| btf.member_counter_in(entry, "crypto_type", "tfmsize").ok());
+    let (
+        params_ok,
+        (cra_blocksize, cra_ivsize, cra_min_keysize, cra_max_keysize, type_tfmsize_off),
+    ) = match (params, tfmsize) {
+        ((Some(bs), Some(iv), Some(min), Some(max)), Some(tfmsize)) if alloc_shape_ok => {
+            (true, (bs, iv, min, max, tfmsize))
+        }
+        _ => (false, (0, 0, 0, 0, 0)),
     };
     let (start_ok, task_start_off) = match btf.member_offset("task_struct", "start_time").ok() {
         Some(off) => (true, off),
@@ -834,6 +857,7 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
         cra_ivsize,
         cra_min_keysize,
         cra_max_keysize,
+        type_tfmsize_off,
         parent_ok,
         params_ok,
         task_start_off,
@@ -844,12 +868,12 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
 }
 
 /// Pure CONFIG projection (K1 Task 3 head, K5 Task 3 tail, ctx-v1
-/// lifetime pairs, R4-M1 name-scan bounds): the 10 aggregate
-/// offsets plus the route-scoped akcipher link
+/// lifetime pairs, R4-M1 name-scan bounds): the aggregate offsets
+/// plus the route-scoped akcipher link
 /// ([`resolve_akcipher_base`] — 0 when the link proof fails, then
 /// unread since the route gate darkened both akcipher hooks) plus
 /// [`PF_KTHREAD`] project to the 104B [`KConfig`] in
-/// C2 word order, with the 7 K5 attribution offsets plus flags
+/// C2 word order, with the 8 K5 attribution offsets plus flags
 /// (`parent_ok`/`params_ok` nonzero iff the group resolved — a false
 /// flag pairs with group zeros by [`resolve_kcrypto_offsets`]), the
 /// ctx-v1 start-time offset plus `start_ok`, the ctx-v1
@@ -894,7 +918,7 @@ pub fn kconfig_from_offsets(
         _pad4: [0, 0, 0],
         alg_name_len: off.alg_name_len.min(128),
         alg_drv_len: off.alg_drv_len.min(128),
-        type_tfmsize_off: off.type_tfmsize_off,
+        type_tfmsize_off: k5.type_tfmsize_off,
     }
 }
 
@@ -1648,11 +1672,10 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     // two akcipher route fexits consume it, so its proof gates
     // those hooks in route scope (`akcipher_base_from_btf`) —
     // a broken akcipher layout must not refuse the session.
-    // Frontend tfm size (the alloc chase adds the VALUE read here
-    // to the returned pointer before the tfm→alg step — the
-    // member is an exact u32 scalar like the other length reads).
-    let ctype_entry = btf.find_struct("crypto_type")?;
-    let type_tfmsize_off = btf.member_counter_in(ctype_entry, "crypto_type", "tfmsize")?;
+    // No `crypto_type.tfmsize` here (tier-2 C2): its only
+    // consumer is optional alloc enrichment, so it resolves
+    // fail-soft in the K5 params group (a third `params_ok` leg) —
+    // an unproven layout must not refuse the session.
     let out = AggregateOffsets {
         sk_req_base,
         async_tfm,
@@ -1665,7 +1688,6 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
         aead_cryptlen_off,
         ahash_nbytes_off,
         shash_base,
-        type_tfmsize_off,
     };
     // C3 first-member links: literal offset 0 (the BPF hardcodes 0)
     // AND the member shape the BPF reads there (R3-M1: offset-only
@@ -3013,12 +3035,13 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_aggregate_offsets_resolve_ten_exact() {
-        // D3: aggregate bring-up resolves its OWN 10 members — the
-        // T07 `sk_base` prerequisite it never used is gone, and
-        // (tier-2 MAJOR#2) the akcipher link it never used either:
-        // only the two akcipher route fexits add that offset, so
-        // its proof gates those hooks in route scope, not here.
+    fn synthetic_aggregate_offsets_resolve_exact() {
+        // D3: aggregate bring-up resolves its OWN members — the
+        // T07 `sk_base` prerequisite it never used is gone,
+        // (tier-2 MAJOR#2) the akcipher link it never used either
+        // (proof gates those hooks in route scope, not here), and
+        // (tier-2 C2) the `tfmsize` layout whose only consumer is
+        // optional alloc enrichment (fail-soft K5 leg, not here).
         // R3-M1: the fixture carries real member shapes now (the
         // resolver proves them), and the name arrays sit adjacent
         // (`cra_driver_name`@124 == 60 + 64).
@@ -3038,7 +3061,6 @@ mod tests {
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,
                 shash_base: 0,
-                type_tfmsize_off: 68,
             }
         );
     }
@@ -3056,6 +3078,21 @@ mod tests {
         // spare (not an embedded STRUCT) still resolves.
         let bytes = crypto_fixture_inner(None, None, &[("crypto_akcipher", "base", 1)]);
         resolve_aggregate_offsets_from(&bytes).expect("misshapen akcipher link must not refuse");
+    }
+
+    #[test]
+    fn aggregate_accepts_broken_tfmsize() {
+        // Tier-2 C2, same inversion as the akcipher link:
+        // `crypto_type` WITHOUT `tfmsize` must NOT refuse the
+        // aggregate — the layout proof is a fail-soft K5 leg
+        // (params omitted), never a session refusal.
+        let bytes = crypto_fixture_inner(None, Some(("crypto_type", "tfmsize")), &[]);
+        resolve_aggregate_offsets_from(&bytes).expect("broken tfmsize must not refuse");
+        // Same for a misshapen member: `tfmsize` retyped to the
+        // u16 narrowing spare (not an exact u32 scalar — the K5
+        // leg would refuse it) still resolves.
+        let bytes = crypto_fixture_inner(None, None, &[("crypto_type", "tfmsize", 18)]);
+        resolve_aggregate_offsets_from(&bytes).expect("misshapen tfmsize must not refuse");
     }
 
     #[test]
@@ -3182,15 +3219,20 @@ mod tests {
     #[test]
     fn kconfig_from_offsets_lays_out_c2_words() {
         // Pure CONFIG projection (K1 Task 3 head + K5 Task 3 tail +
-        // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 10
-        // aggregate offsets + the route-scoped akcipher link (8,
-        // the live value — passed separately since tier-2 MAJOR#2)
-        // + PF_KTHREAD → the 104B KCFG wire layout in C2 word
-        // order, with the K5
+        // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 9
+        // aggregate head offsets + the route-scoped akcipher link
+        // (8, the live value — passed separately since tier-2
+        // MAJOR#2) + PF_KTHREAD → the 104B KCFG wire layout in C2
+        // word order, with the K5
         // attribution offsets + flags
         // verbatim in the tail (a false flag pairs with group zeros
-        // — here the params group is off, so its words are 0; the
-        // ctx-v1 start pair is on, the F5 group-leader pair is on).
+        // — here the params group is off, so its cra words are 0;
+        // word 25 still projects the leg verbatim since the
+        // projection copies unconditionally — only the resolver
+        // pairs the flag with group zeros; the ctx-v1 start pair is
+        // on, the F5 group-leader pair is on), the two R4-M1 scan
+        // bounds, and the K5 chase-layout leg (word 25 — sourced
+        // from K5 since tier-2 C2).
         // The 256-byte name extent pins the 128 clamp (wider future
         // fields truncate to the frozen `KAGG` lanes).
         let off = AggregateOffsets {
@@ -3205,7 +3247,6 @@ mod tests {
             aead_cryptlen_off: 52,
             ahash_nbytes_off: 48,
             shash_base: 8,
-            type_tfmsize_off: 68,
         };
         let k5 = KcryptoOffsets {
             task_real_parent: 1432,
@@ -3215,6 +3256,7 @@ mod tests {
             cra_ivsize: 0,
             cra_min_keysize: 0,
             cra_max_keysize: 0,
+            type_tfmsize_off: 68,
             parent_ok: true,
             params_ok: false,
             task_start_off: 1664,
@@ -3255,10 +3297,14 @@ mod tests {
     /// [`k5_fixture`] with an alloc-shape knob: `alloc` true appends
     /// the exact `crypto_alloc_tfm_node` prototype block the params
     /// group conjoins (tier-2 BLOCKER) — [4] STRUCT `crypto_type`
-    /// (bare), [5] INT char, [6] name PTR→[5], [7] frontend
+    /// (`tfmsize` u32 @ 68, the chase-layout leg — tier-2 C2),
+    /// [5] INT char, [6] name PTR→[5], [7] frontend
     /// PTR→[4], [8] void* return PTR, [9] exact 5-arg FUNC_PROTO,
     /// [10] FUNC→[9] — so member-complete images resolve
     /// `params_ok`; false omits it (provenance fail-soft proof).
+    /// `drop` of `("crypto_type", "tfmsize")` emits [4] bare
+    /// (layout fail-soft proof — the alloc-shape proof needs the
+    /// entry, not the member).
     fn k5_fixture_inner(drop: Option<(&str, &str)>, alloc: bool) -> Vec<u8> {
         let mut b = BtfBuild::new();
         // [1] INT (shared member type).
@@ -3298,7 +3344,15 @@ mod tests {
         );
         if alloc {
             let o_ctype = b.str("crypto_type");
-            b.rec(o_ctype, KIND_STRUCT, 0, false, 64); // [4]
+            if drop == Some(("crypto_type", "tfmsize")) {
+                b.rec(o_ctype, KIND_STRUCT, 0, false, 64); // [4] bare
+            } else {
+                // [4] with the exact-u32 `tfmsize` member @ 68
+                // (live offset; member type [1], the shared INT).
+                b.rec(o_ctype, KIND_STRUCT, 1, false, 128); // [4]
+                let o_tfmsize = b.str("tfmsize");
+                b.member(o_tfmsize, 1, 68 * 8);
+            }
             b.int_enc("char", 1, 8, 0, 0); // [5]
             b.rec(0, KIND_PTR, 0, false, 5); // [6]
             b.rec(0, KIND_PTR, 0, false, 4); // [7]
@@ -3328,6 +3382,7 @@ mod tests {
                 cra_ivsize: 400,
                 cra_min_keysize: 404,
                 cra_max_keysize: 408,
+                type_tfmsize_off: 68,
                 parent_ok: true,
                 params_ok: true,
                 task_start_off: 1664,
@@ -3355,9 +3410,10 @@ mod tests {
                 off.cra_blocksize,
                 off.cra_ivsize,
                 off.cra_min_keysize,
-                off.cra_max_keysize
+                off.cra_max_keysize,
+                off.type_tfmsize_off
             ),
-            (36, 400, 404, 408)
+            (36, 400, 404, 408, 68)
         );
         // One missing params member zeroes the PARAMS group only (even
         // though `cra_blocksize` itself resolves — group-atomic).
@@ -3374,9 +3430,10 @@ mod tests {
                 off.cra_blocksize,
                 off.cra_ivsize,
                 off.cra_min_keysize,
-                off.cra_max_keysize
+                off.cra_max_keysize,
+                off.type_tfmsize_off
             ),
-            (0, 0, 0, 0)
+            (0, 0, 0, 0, 0)
         );
         // Each ctx-v1 lifetime member fails soft INDEPENDENTLY (F5):
         // a missing `group_leader` zeroes only its own pair (BPF then
@@ -3414,10 +3471,35 @@ mod tests {
                 off.cra_blocksize,
                 off.cra_ivsize,
                 off.cra_min_keysize,
-                off.cra_max_keysize
+                off.cra_max_keysize,
+                off.type_tfmsize_off
             ),
-            (0, 0, 0, 0)
+            (0, 0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn synthetic_k5_unproven_tfmsize_omits_params() {
+        // Tier-2 C2 at the resolver: all four params members resolve
+        // AND the alloc shape is proven, but the `tfmsize` layout leg
+        // is unproven (`crypto_type` bare, member dropped) — the
+        // params group goes fail-soft (flag + five zeros), sibling
+        // groups untouched, never Err.
+        let bytes = k5_fixture_inner(Some(("crypto_type", "tfmsize")), true);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(off.parent_ok);
+        assert!(!off.params_ok);
+        assert_eq!(
+            (
+                off.cra_blocksize,
+                off.cra_ivsize,
+                off.cra_min_keysize,
+                off.cra_max_keysize,
+                off.type_tfmsize_off
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert!(off.start_ok && off.gl_ok, "siblings untouched: {off:?}");
     }
 
     #[test]
@@ -3695,10 +3777,12 @@ mod tests {
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,
                 shash_base: 0,
-                type_tfmsize_off: 68,
             }
         );
         assert!(k5.parent_ok && k5.params_ok);
+        // Chase-layout leg rides K5 (tier-2 C2): the fixture's
+        // `crypto_type.tfmsize` is @ 68.
+        assert_eq!(k5.type_tfmsize_off, 68);
         // Route-scoped link rides the combo (tier-2 MAJOR#2): the
         // fixture's `crypto_akcipher.base` is @ 8.
         assert_eq!(akcipher_base, 8);

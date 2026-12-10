@@ -5,9 +5,9 @@ name = "bpf-kcrypto"
 # (BP-L4). `version` must equal `[workspace.package]` version
 # (enforced by `xtask check`'s manifest gate). No `rust-version`:
 # this crate builds only under the pinned nightly (rust-toolchain.toml).
-# NOTE: `kryprobe-abi` below is currently unused by kcrypto.rs
-# (nightly cargo warns); removing it would churn Cargo.lock against
-# the twin-lockfile sync gate, so it stays until the next dep pass.
+# NOTE: `kryprobe-abi` below is used by kcrypto.rs for the shared
+# verdict decisions (`classify_sync_ret`, `nbytes_for_res`,
+# `kerr_for_res` — single source, host truth-table-tested).
 version = "0.2.0"
 edition = "2024"
 # Intentional GPL-2.0-only (not the host GPL-3.0-or-later):
