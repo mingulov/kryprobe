@@ -65,8 +65,8 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 // 1A-M10: the unit tests stayed in this file, so their imports live
 // here behind cfg(test); production names moved to the phases.
-use crate::bpfloader::PointStatus;
 use crate::bpfloader::KCRYPTO_MAPS;
+use crate::bpfloader::PointStatus;
 use crate::btf_resolve::{
     AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, KCRYPTO_SYMBOLS,
     StagedKcrypto, attach_kcrypto_staged, load_kcrypto_staged, resolve_btf_ids,
@@ -773,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn symbol_table_pins_fourteen_rows() {
+    fn symbol_table_pins_fifteen_rows() {
         let rows = [
             ((KFAM_SK, KOP_ENC), "crypto_skcipher_encrypt"),
             ((KFAM_SK, KOP_DEC), "crypto_skcipher_decrypt"),
@@ -786,6 +786,7 @@ mod tests {
             ((KFAM_AHASH, KOP_FINAL), "crypto_ahash_final"),
             ((KFAM_SHASH, KOP_FINAL), "crypto_shash_final"),
             ((KFAM_SHASH, KOP_UPDATE), "crypto_shash_update"),
+            ((KFAM_AHASH, KOP_UPDATE), "crypto_ahash_update"),
             ((KFAM_AHASH, KOP_INIT), "crypto_ahash_init"),
             ((KFAM_ANY, KOP_ALLOC), "crypto_alloc_tfm_node"),
             ((KFAM_ANY, KOP_DESTROY), "crypto_destroy_tfm"),
@@ -801,7 +802,7 @@ mod tests {
         assert_eq!(symbol_for(KFAM_SK, KOP_DIGEST), None);
         assert_eq!(symbol_for(KFAM_ANY, KOP_ENC), None);
         assert_eq!(symbol_for(KFAM_AEAD, KOP_FINUP), None);
-        assert_eq!(symbol_for(KFAM_AHASH, KOP_UPDATE), None);
+        assert_eq!(symbol_for(KFAM_SK, KOP_UPDATE), None);
         assert_eq!(symbol_for(KFAM_SK, KOP_FINAL), None);
         assert_eq!(symbol_for(KFAM_SHASH, KOP_INIT), None);
     }

@@ -28,13 +28,13 @@ api-returns route hooks (fexit, attach-if-present,
 running kernel's BTF skips its program as `Missing`, never gating,
 and coverage names it):
 
-- `crypto_ahash_final`, `crypto_ahash_finup`, `crypto_ahash_init`
+- `crypto_ahash_final`, `crypto_ahash_finup`, `crypto_ahash_init`,
+  `crypto_ahash_update`
 - `crypto_shash_update`, `crypto_shash_final`
 
-`crypto_ahash_update` is not a hook in this release: it is out-of-line
-on 6.12+ (BTF FUNC — a sixth route hook covers it in the 0.3.0 hook
-batch) but a static inline on 5.14 (no fexit can attach there; its
-shash-backed leg lands on `crypto_shash_update`). Earlier notes called
+`crypto_ahash_update` is the sixth route hook (D3): out-of-line
+on 6.12+ (BTF FUNC) but a static inline on 5.14, where it stays
+`Missing` (no fexit can attach there). Earlier notes called
 it inline-only everywhere; 6.12 BTF proved otherwise.
 
 request-lifecycle (fsession required + fentry callbacks,
@@ -52,10 +52,10 @@ request-lifecycle (fsession required + fentry callbacks,
   `kxc_complete` (module `kcrypto_fixture`)
 
 No hash hooks exist under request-lifecycle. Under api-returns,
-hash final/finup/init plus shash update are covered by the route
-hooks above wherever the running kernel provides them out-of-line;
-`ahash/update` has no hook yet (its leg is unobservable even where
-out-of-line) until the 0.3.0 hook batch lands.
+hash final/finup/init/update plus shash update are covered by the
+route hooks above wherever the running kernel provides them
+out-of-line (`ahash/update` stays `Missing` on 5.14, where it is
+a static inline).
 
 ## api-returns
 
@@ -63,7 +63,7 @@ out-of-line) until the 0.3.0 hook batch lands.
 |---|---|---|---|---|---|---|
 | skcipher | API returns per (op, result, context); caller contexts (who rows); params + first failure | Selected driver observed per row; provider-body entry unproven (F03); `-EINPROGRESS`/`-EBUSY` read `queued`, never completion | supported | supported | supported | `kcrypto_agg` (`skcipher_exactness`), `kcrypto_canary`, `kcrypto_who` |
 | AEAD | Same return/context boundary as skcipher | Same provider limits as skcipher; bad-tag decrypt proven live as `errors` | supported | supported | supported | `kcrypto_agg` (`aead_exactness_and_bad_tag_errors`), `kcrypto_canary` |
-| ahash | `digest` (core: BTF-missing refuses startup via the resolve gate; loaded-but-unattachable runs the session with partial coverage when another point attaches — only zero-attached refuses) + `finup` + `final` + `init` returns (route hooks: optional after BTF validation; absent/drifted symbols skip as `Missing`) | Same provider limits; `finup` bytes sum observed `req->nbytes`; `final`/`init` bytes 0 (no length exists — never guessed); `update` unhooked (0.3.0 hook-batch gap) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
+| ahash | `digest` (core: BTF-missing refuses startup via the resolve gate; loaded-but-unattachable runs the session with partial coverage when another point attaches — only zero-attached refuses) + `finup` + `final` + `init` + `update` returns (route hooks: optional after BTF validation; absent/drifted symbols skip as `Missing`) | Same provider limits; `finup`/`update` bytes sum observed `req->nbytes`; `final`/`init` bytes 0 (no length exists — never guessed) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
 | shash | `digest` + `finup` (core: same gate as ahash — BTF-missing refuses startup, attach-failed runs partial when another point attaches) + `update` + `final` returns (route hooks: optional after BTF validation; absent/drifted symbols skip as `Missing`) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
 | alloc | Transform selection + requested names; destroy counted as skip only (no exit-edge read — C7) | Failed setup (incl. early ENOKEY) claims no provider entry, no work | supported | supported | supported | `kcrypto_agg`, `kcrypto_canary` |
 
@@ -293,8 +293,8 @@ Cell notes:
   alloc attribution (`cbc(aes)` 2 bind-allocs, `sha256` 1,
   plus the nested `cryptd(__cbc-aes-aesni)` 2 on el9/el10)
   and `python3` who rows held in every cell.
-  `crypto_ahash_update` is out-of-line (BTF FUNC)
-  on el10/7.4 but stays unhooked until the D3 hook batch.
+  `crypto_ahash_update` was unhooked in the D2 cells (D3 added
+  it as the sixth route hook; el9 stays `Missing` — inline there).
 - 7.4 final gets its own cell when released; the rc6 pins
   do not admit it (see `PINNED_ROUTE_RELEASES`).
 

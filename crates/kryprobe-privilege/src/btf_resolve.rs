@@ -73,27 +73,27 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
     "crypto_shash_finup",
 ];
 
-/// The 5 route hash symbols: alternate hash entry points whose
+/// The 6 route hash symbols: alternate hash entry points whose
 /// out-of-line presence varies by kernel (e.g. `crypto_ahash_final`
 /// exists on 5.14/6.12 but not 7.3/7.4; `crypto_ahash_init` exists
 /// on 6.12/7.3/7.4 but not 5.14; `crypto_shash_update`/
-/// `crypto_shash_final` exist on 5.14/6.12 but not 7.3/7.4 —
-/// D2 guest matrix: el9 4/5, el10 5/5, 7.4-rc6 2/5, all zero
-/// incompatible). Resolved best-effort by
+/// `crypto_shash_final` exist on 5.14/6.12 but not 7.3/7.4;
+/// `crypto_ahash_update` exists on 6.12+ but is a static inline
+/// on 5.14, where no fexit can attach (D3 sixth hook: host 7.3.8
+/// validates 3/6 with zero incompatible; el9 stays 4/6 with
+/// `update` missing; el10/7.4 `update` validation pending the
+/// D3 guest re-run). Resolved best-effort by
 /// [`resolve_route_btf_ids`]: a missing one skips its program
 /// (`Missing`, never gating) and is named in coverage; a present
 /// one must also prove its prototype (M6) or it lands in
 /// [`RouteResolution::incompatible`] instead of attaching.
-/// `crypto_ahash_update` is not in this table yet: it is out-of-line
-/// on 6.12+ (BTF FUNC — a sixth route hook covers it in the 0.3.0
-/// hook batch) but a static inline on 5.14, where no fexit can attach
-/// (its shash-backed leg lands on `crypto_shash_update` there).
 pub const KCRYPTO_ROUTE_SYMBOLS: &[&str] = &[
     "crypto_ahash_final",
     "crypto_ahash_finup",
     "crypto_ahash_init",
     "crypto_shash_update",
     "crypto_shash_final",
+    "crypto_ahash_update",
 ];
 
 /// Program-name side of the route mapping, index-parallel to
@@ -108,6 +108,7 @@ pub const KCRYPTO_ROUTE_PROGRAMS: &[&str] = &[
     "kcrypto_ahashinit",
     "kcrypto_shashupdate",
     "kcrypto_shashfinal",
+    "kcrypto_ahashupdate",
 ];
 
 /// Route symbol for a route program name (`None` for core/other

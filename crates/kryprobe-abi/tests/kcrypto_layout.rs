@@ -149,7 +149,7 @@ fn kattrloss_flag_pins() {
     // lost-call count. The fold units below pin the cap contract the
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
-    assert_eq!(KATTRLOSS_SLOTS, 14);
+    assert_eq!(KATTRLOSS_SLOTS, 15);
     assert_eq!(KATTRLOSS_CAP, 255);
     assert_eq!(kattrloss_fold(&[]), 0);
     assert_eq!(kattrloss_fold(&[0, 0, 0]), 0);
