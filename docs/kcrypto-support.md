@@ -55,7 +55,7 @@ No hash hooks exist under request-lifecycle. Under api-returns,
 hash final/finup/init plus shash update are covered by the route
 hooks above wherever the running kernel provides them out-of-line;
 `ahash/update` has no hook yet (its leg is unobservable even where
-out-of-line) until the D3 hook batch lands.
+out-of-line) until the 0.3.0 hook batch lands.
 
 ## api-returns
 
@@ -63,8 +63,8 @@ out-of-line) until the D3 hook batch lands.
 |---|---|---|---|---|---|---|
 | skcipher | API returns per (op, result, context); caller contexts (who rows); params + first failure | Selected driver observed per row; provider-body entry unproven (F03); `-EINPROGRESS`/`-EBUSY` read `queued`, never completion | supported | supported | supported | `kcrypto_agg` (`skcipher_exactness`), `kcrypto_canary`, `kcrypto_who` |
 | AEAD | Same return/context boundary as skcipher | Same provider limits as skcipher; bad-tag decrypt proven live as `errors` | supported | supported | supported | `kcrypto_agg` (`aead_exactness_and_bad_tag_errors`), `kcrypto_canary` |
-| ahash | `digest` + `finup` + `final` + `init` returns (route hooks; absent symbols skip as `Missing`) | Same provider limits; `finup` bytes sum observed `req->nbytes`; `final`/`init` bytes 0 (no length exists — never guessed); `update` unhooked (D3 gap) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
-| shash | `digest` + `finup` + `update` + `final` returns (route hooks; absent symbols skip as `Missing`) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
+| ahash | `digest` (core, always attached) + `finup` + `final` + `init` returns (route hooks; absent symbols skip as `Missing`) | Same provider limits; `finup` bytes sum observed `req->nbytes`; `final`/`init` bytes 0 (no length exists — never guessed); `update` unhooked (0.3.0 hook-batch gap) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
+| shash | `digest` + `finup` (core, always attached) + `update` + `final` returns (route hooks; absent symbols skip as `Missing`) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
 | alloc | Transform selection + requested names; destroy counted as skip only (no exit-edge read — C7) | Failed setup (incl. early ENOKEY) claims no provider entry, no work | supported | supported | supported | `kcrypto_agg`, `kcrypto_canary` |
 
 Route note 1 (6.12.111, SUPERSEDED by the route hooks —

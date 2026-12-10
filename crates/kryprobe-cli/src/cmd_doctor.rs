@@ -319,7 +319,20 @@ fn attach_pass_detail(points: &[ConfiguredPoint], route: Option<&RouteResolution
         KCRYPTO_SYMBOLS.len(),
         KCRYPTO_SYMBOLS.len(),
     );
-    if skipped.is_empty() {
+    // T1E-m2: a route point refused at load (`Unsupported`) or
+    // failed at attach is not `Missing`, but it still did not
+    // attach — render it with its status, or the row claims "no
+    // route hook missing" while a hook failed.
+    let unattached: Vec<String> = points
+        .iter()
+        .filter(|point| {
+            is_route(point)
+                && !matches!(point.load, PointStatus::Missing { .. })
+                && !matches!(point.attach, Some(AttachOutcome::Attached))
+        })
+        .map(point_word)
+        .collect();
+    if skipped.is_empty() && unattached.is_empty() {
         detail.push_str("; no route hook missing");
         return detail;
     }
@@ -327,10 +340,14 @@ fn attach_pass_detail(points: &[ConfiguredPoint], route: Option<&RouteResolution
     // buckets the loader built its entries from) — an incompatible
     // hook says so with its reason, never "no BTF".
     let Some(route) = route else {
-        detail.push_str(&format!(
-            "; route skip reasons unavailable (BTF re-read failed): {}",
-            skipped.join(", ")
-        ));
+        let mut gaps = unattached;
+        if !skipped.is_empty() {
+            gaps.push(format!(
+                "route skip reasons unavailable (BTF re-read failed): {}",
+                skipped.join(", ")
+            ));
+        }
+        detail.push_str(&format!("; {}", gaps.join("; ")));
         return detail;
     };
     let mut gaps = Vec::new();
@@ -353,6 +370,7 @@ fn attach_pass_detail(points: &[ConfiguredPoint], route: Option<&RouteResolution
     if !no_btf.is_empty() {
         gaps.push(format!("no BTF for: {}", no_btf.join(", ")));
     }
+    gaps.extend(unattached);
     detail.push_str(&format!("; {}", gaps.join("; ")));
     detail
 }
@@ -632,6 +650,17 @@ mod tests {
         }
     }
 
+    fn unsupported_point(program: &str) -> ConfiguredPoint {
+        ConfiguredPoint {
+            name: program.to_owned(),
+            load: PointStatus::Unsupported {
+                name: program.to_owned(),
+                detail: "verifier refuse".to_owned(),
+            },
+            attach: None,
+        }
+    }
+
     fn missing_point(program: &str) -> ConfiguredPoint {
         ConfiguredPoint {
             name: program.to_owned(),
@@ -704,6 +733,16 @@ mod tests {
             attach_pass_detail(&points, None),
             "9/9 attached (+route 4/4); route skip reasons unavailable \
              (BTF re-read failed): crypto_ahash_init"
+        );
+        // T1E-m2: a route point refused at load is not `Missing`,
+        // but the row must not claim nothing is missing.
+        let mut refused = el9_points();
+        refused.pop();
+        refused.push(unsupported_point("kcrypto_ahashinit"));
+        assert_eq!(
+            attach_pass_detail(&refused, Some(&route)),
+            "9/9 attached (+route 4/5); \
+             kcrypto_ahashinit=unsupported:verifier refuse"
         );
         let stage = attach_stage(&points);
         assert!(

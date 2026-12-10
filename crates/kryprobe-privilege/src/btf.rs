@@ -2308,6 +2308,46 @@ mod tests {
     }
 
     #[test]
+    fn route_dispatch_rival_shash_desc_refuses() {
+        // T1E-m3: mirror of the ahash rival test for the shash arm
+        // — the prototype's `shash_desc` root is the SECOND
+        // same-named STRUCT, so the bound first entry refuses (a
+        // request-string swap on this arm would otherwise pass
+        // silently).
+        let mut img = Img::new();
+        let anon = img.anon();
+        let entry_name = img.str("shash_desc");
+        img.rec(entry_name, KIND_STRUCT, 0, 8, &[]); // [1] entry
+        let rival_name = img.str("shash_desc");
+        img.rec(rival_name, KIND_STRUCT, 0, 16, &[]); // [2] rival
+        let desc_ptr = img.rec(anon, KIND_PTR, 0, 2, &[]); // [3] desc PTR -> rival
+        let u8_id = img.int("unsigned char", 1); // [4]
+        let data_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]); // [5] data PTR
+        let len_id = img.int("unsigned int", 4); // [6]
+        let ret_id = img.int("int", 4); // [7]
+        let aux = proto_aux(&[(0, desc_ptr), (0, data_ptr), (0, len_id)]);
+        img.rec(anon, KIND_FUNC_PROTO, 3, ret_id, &aux); // [8]
+        let func = img.str("crypto_shash_update");
+        img.rec(func, KIND_FUNC, 0, 8, &[]); // [9]
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .route_proto_id("crypto_shash_update")
+            .expect_err("rival root must refuse");
+        assert!(
+            matches!(
+                err,
+                BtfError::IncompatibleDefinitions {
+                    entry_id: 1,
+                    linked_id: 2,
+                    ..
+                }
+            ),
+            "names entry vs rival: {err:?}"
+        );
+    }
+
+    #[test]
     fn route_dispatch_unknown_symbol_is_programmer_error() {
         let bytes = shash_route_image(
             "crypto_shash_digest",
