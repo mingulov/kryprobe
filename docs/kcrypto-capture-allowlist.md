@@ -77,8 +77,8 @@ the BPF cannot chase request→tfm→algorithm.
 | `op` | u8 | probe site (alloc/enc/dec/digest/finup; destroy — see below) | operation (kp2 §9: family and operation) |
 | `res` | u8 | classified return value (`KRES_OK/ERR/QUEUED/UNOBSERVED`) | return/error class (kp2 §9; semantics kp2 §5) |
 | `ctx` | u8 | current-task flags vs `pf_kthread` (proc/kthread/unknown) | coarse process-vs-kthread attribution (kp2 §9 PID/TGID/comm/cgroup category, hardened: no raw IDs — see Attribution) |
-| `alg` | 128B | `cra_name` (or requested alloc name), NUL-padded whole | bounded algorithm name (kp2 §9) |
-| `drv` | 128B | `cra_driver_name`, NUL-padded whole (zeros on alloc: driver not chosen yet) | bounded driver name (kp2 §9) |
+| `alg` | 128B | `cra_name` (or requested alloc name), NUL-padded whole; the probe read stops at the resolved extent (R5-M1; the alloc lane keeps the full 128B, R5-m1) | bounded algorithm name (kp2 §9) |
+| `drv` | 128B | `cra_driver_name`, NUL-padded whole (zeros on alloc: driver not chosen yet); the probe read stops at the resolved extent (R5-M1) | bounded driver name (kp2 §9) |
 
 Destroy rows never materialize: a final release frees the transform
 before `crypto_destroy_tfm` returns. Zeroing before free does not make

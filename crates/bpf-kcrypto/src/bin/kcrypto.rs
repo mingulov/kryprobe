@@ -422,15 +422,23 @@ fn read_u32(addr: u64) -> u32 {
     unsafe { bpf_probe_read_kernel(addr as *const u32) }.unwrap_or(0)
 }
 
-/// Probe-read a 128B name (`cra_name`-sized) into `dst` (a 128B stack
-/// range). `false` = unreadable source, fail-closed by the caller.
+/// Probe-read a name into `dst` (a 128B stack range), copying at
+/// most `bound` bytes (R5-M1: the copy window never crosses the
+/// resolved field extent — bytes past the bound stay unread, not
+/// merely zeroed after the fact; the caller pre-zeroed the lane so
+/// the uncopied tail stays zero-padded). `bound` clamps to the 128B
+/// lane. `false` = unreadable source, fail-closed by the caller.
+/// The `min` is straight-line (one range merge, no loop dataflow —
+/// the latch loop takes no bound input, see `canon_len`).
 #[inline(always)]
-fn read_name(src: u64, dst: *mut u8) -> bool {
+fn read_name(src: u64, dst: *mut u8, bound: u32) -> bool {
     if src == 0 {
         return false;
     }
-    // SAFETY: `dst` spans 128 exclusive stack bytes (caller contract).
-    let slice = unsafe { core::slice::from_raw_parts_mut(dst, 128) };
+    let len = bound.min(128) as usize;
+    // SAFETY: `dst` spans 128 exclusive stack bytes (caller
+    // contract) and `len <= 128` (clamp above).
+    let slice = unsafe { core::slice::from_raw_parts_mut(dst, len) };
     // SAFETY: probe-read faults safely into Err.
     unsafe { bpf_probe_read_kernel_buf(src as *const u8, slice) }.is_ok()
 }
@@ -698,17 +706,25 @@ fn kh_of(key: &KAgg) -> u64 {
 /// emits one straight-line AND. Register scalars only — no new stack
 /// slots (the 512B frame binds).
 /// R4-M1 `bound`: the resolved field extent (loader-clamped to
-/// 128). The 128B copy may extend past the field (64/64 kernels),
-/// so a SECOND pass zeroes `[bound, 128)` and the length clamps to
+/// 128). The probe read already stops at the bound (R5-M1), and a
+/// SECOND pass zeroes `[bound, 128)` while the length clamps to
 /// `min(len0, bound)`: copy bytes at/after the bound never count,
 /// even when the field holds no in-bounds NUL (a stranger byte
-/// there would otherwise join the key). The bound lives ONLY in
-/// the second pass — folding it into the pass-1 latch (comparison,
-/// u32 arithmetic, or u64 borrow alike) breaks program load
-/// (observed: the verifier grinds, then refuses every `observe()`
-/// program with ENOSPC); the second pass is a plain bounded
-/// zeroing loop whose only runtime input is its START (`j =
-/// bound`), with no per-iteration bound dataflow. Volatile stores:
+/// there would otherwise join the key). The second pass normally
+/// re-zeroes zeroes — it stands as the backstop that keeps
+/// `canon_len` correct standalone for any bound. The bound lives
+/// ONLY in the second pass — folding it into the pass-1 latch
+/// (comparison, u32 arithmetic, or u64 borrow alike) breaks program
+/// load (observed: the verifier grinds, then refuses every
+/// `observe()` program with ENOSPC); the second pass is a plain
+/// bounded zeroing loop whose only runtime input is its START.
+/// The `bound >= 128` early return refines the runtime bound UP
+/// FRONT (one value, one check — every downstream copy inherits
+/// the bounded range). Refining at the loop guard or a `min`
+/// instead lets LLVM split `bound` into two zero-extension chains
+/// where the refinement lands on the wrong copy and the store
+/// offset stays unbounded (observed EACCES `invalid unbounded
+/// variable-offset write to stack`). Volatile stores:
 /// plain zero chains fuse into `memset` calls and break R4 (same
 /// hazard as the key-zeroing loop in `observe`). Correct for ANY
 /// u32 bound; a bound above 128 degrades to the historical full
@@ -730,6 +746,11 @@ fn canon_len(name: *mut u8, bound: u32) -> u32 {
             *name.add(i as usize) = byte & keep;
         }
         i += 1;
+    }
+    // Up-front bound refinement (see doc above): past the lane,
+    // the full scan stands and no second pass runs.
+    if bound >= 128 {
+        return len0;
     }
     let mut j = bound;
     while j < 128 {
@@ -1347,7 +1368,10 @@ fn who_record(
 ///
 /// `cra_src` = 128B name source (`cra_name`, or the requested alloc
 /// name); `drv_src` = `cra_driver_name` source, or 0 on the alloc path
-/// (driver unknown yet — the pre-zeroed bytes stay).
+/// (driver unknown yet — the pre-zeroed bytes stay). `drv_src == 0`
+/// is the alloc-path signal: the requested name is a caller string,
+/// not a `cra_name` read, so it keeps the full 128B lane (R5-m1)
+/// while `cra_name` reads stop at the resolved extent (R5-M1).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn observe(
@@ -1374,11 +1398,16 @@ fn observe(
         p = unsafe { p.add(1) };
         i += 1;
     }
-    if !read_name(cra_src, unsafe { base.add(4) }) {
+    // R5-m1: the alloc path's requested name is NOT a `cra_name`
+    // read — clamping it to the `cra_name` extent would merge
+    // requests that differ only past the bound, so it keeps the
+    // full lane (the historical behavior for caller strings).
+    let alg_bound = if drv_src == 0 { 128 } else { cfg.alg_name_len };
+    if !read_name(cra_src, unsafe { base.add(4) }, alg_bound) {
         drop_inc(prog, KDROPS_NAME);
         return 0;
     }
-    if drv_src != 0 && !read_name(drv_src, unsafe { base.add(132) }) {
+    if drv_src != 0 && !read_name(drv_src, unsafe { base.add(132) }, cfg.alg_drv_len) {
         drop_inc(prog, KDROPS_NAME);
         return 0;
     }
@@ -1395,7 +1424,7 @@ fn observe(
     // pre-zeroed, so its length is 0 without a wasted scan. Runs before
     // the `key_ref` borrow below (no shared borrow live across the
     // mutation).
-    let alg_len = canon_len(unsafe { base.add(4) }, cfg.alg_name_len);
+    let alg_len = canon_len(unsafe { base.add(4) }, alg_bound);
     let drv_len = if drv_src != 0 {
         canon_len(unsafe { base.add(132) }, cfg.alg_drv_len)
     } else {
