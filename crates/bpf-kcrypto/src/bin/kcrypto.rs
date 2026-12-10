@@ -83,6 +83,9 @@ const KOP_ENC: u8 = 3;
 const KOP_DEC: u8 = 4;
 const KOP_DIGEST: u8 = 5;
 const KOP_FINUP: u8 = 6;
+const KOP_UPDATE: u8 = 7;
+const KOP_FINAL: u8 = 8;
+const KOP_INIT: u8 = 9;
 
 const KRES_OK: u8 = 0;
 const KRES_ERR: u8 = 1;
@@ -157,7 +160,12 @@ const KPROG_AEADDEC: u32 = 5;
 const KPROG_AHASH: u32 = 6;
 const KPROG_SHASH: u32 = 7;
 const KPROG_FINUP: u32 = 8;
-const N_KPROGS: u32 = 9;
+const KPROG_AHASHFINAL: u32 = 9;
+const KPROG_AHASHFINUP: u32 = 10;
+const KPROG_AHASHINIT: u32 = 11;
+const KPROG_SHASHUPDATE: u32 = 12;
+const KPROG_SHASHFINAL: u32 = 13;
+const N_KPROGS: u32 = 14;
 
 /// `BPF_NOEXIST` (`enum bpf_map_update_elem_flags`, UAPI `linux/bpf.h`).
 const BPF_NOEXIST: u64 = 1;
@@ -1931,6 +1939,253 @@ fn kcrypto_finup_inner(ctx: FExitContext) -> i32 {
         KOP_FINUP,
         classify_ret(ret as i32),
         len,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        &ctx,
+    )
+}
+
+/// `crypto_ahash_final(req)` exit: same chase as digest; bytes from
+/// the KCFG `ahash_nbytes_off` (observed `req->nbytes` only).
+#[fexit(function = "crypto_ahash_final")]
+pub fn kcrypto_ahashfinal(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_AHASHFINAL) {
+        return 0;
+    }
+    let rc = kcrypto_ahashfinal_inner(ctx);
+    fence_release(KPROG_AHASHFINAL);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_ahashfinal_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_AHASHFINAL, KDROPS_CFG);
+        return 0;
+    };
+    let req: u64 = ctx.arg(0);
+    if req == 0 {
+        drop_inc(KPROG_AHASHFINAL, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_AHASHFINAL, KDROPS_FRET);
+        return 0;
+    };
+    let nbytes = read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64;
+    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_AHASHFINAL, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_AHASHFINAL,
+        KFAM_AHASH,
+        KOP_FINAL,
+        classify_ret(ret as i32),
+        nbytes,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        &ctx,
+    )
+}
+
+/// `crypto_ahash_finup(req)` exit: same chase as digest.
+#[fexit(function = "crypto_ahash_finup")]
+pub fn kcrypto_ahashfinup(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_AHASHFINUP) {
+        return 0;
+    }
+    let rc = kcrypto_ahashfinup_inner(ctx);
+    fence_release(KPROG_AHASHFINUP);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_AHASHFINUP, KDROPS_CFG);
+        return 0;
+    };
+    let req: u64 = ctx.arg(0);
+    if req == 0 {
+        drop_inc(KPROG_AHASHFINUP, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_AHASHFINUP, KDROPS_FRET);
+        return 0;
+    };
+    let nbytes = read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64;
+    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_AHASHFINUP, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_AHASHFINUP,
+        KFAM_AHASH,
+        KOP_FINUP,
+        classify_ret(ret as i32),
+        nbytes,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        &ctx,
+    )
+}
+
+/// `crypto_ahash_init(req)` exit: per-request setup; no byte count
+/// exists at init, so `nbytes` is 0 (never guessed).
+#[fexit(function = "crypto_ahash_init")]
+pub fn kcrypto_ahashinit(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_AHASHINIT) {
+        return 0;
+    }
+    let rc = kcrypto_ahashinit_inner(ctx);
+    fence_release(KPROG_AHASHINIT);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_ahashinit_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_AHASHINIT, KDROPS_CFG);
+        return 0;
+    };
+    let req: u64 = ctx.arg(0);
+    if req == 0 {
+        drop_inc(KPROG_AHASHINIT, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_AHASHINIT, KDROPS_FRET);
+        return 0;
+    };
+    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_AHASHINIT, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_AHASHINIT,
+        KFAM_AHASH,
+        KOP_INIT,
+        classify_ret(ret as i32),
+        0,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        &ctx,
+    )
+}
+
+/// `crypto_shash_update(desc, data, len)` exit: same chase as digest;
+/// `len` = `arg2`.
+#[fexit(function = "crypto_shash_update")]
+pub fn kcrypto_shashupdate(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_SHASHUPDATE) {
+        return 0;
+    }
+    let rc = kcrypto_shashupdate_inner(ctx);
+    fence_release(KPROG_SHASHUPDATE);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_shashupdate_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_SHASHUPDATE, KDROPS_CFG);
+        return 0;
+    };
+    let desc: u64 = ctx.arg(0);
+    if desc == 0 {
+        drop_inc(KPROG_SHASHUPDATE, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_SHASHUPDATE, KDROPS_FRET);
+        return 0;
+    };
+    let len: u64 = ctx.arg(2);
+    let shash = read_u64(desc);
+    if shash == 0 {
+        drop_inc(KPROG_SHASHUPDATE, KDROPS_CHASE);
+        return 0;
+    }
+    let alg = chase_tfm(shash.wrapping_add(cfg.shash_base as u64), cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_SHASHUPDATE, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_SHASHUPDATE,
+        KFAM_SHASH,
+        KOP_UPDATE,
+        classify_ret(ret as i32),
+        len,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        &ctx,
+    )
+}
+
+/// `crypto_shash_final(desc, out)` exit: same chase as digest; no
+/// length argument exists, so `nbytes` is 0 (never guessed).
+#[fexit(function = "crypto_shash_final")]
+pub fn kcrypto_shashfinal(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_SHASHFINAL) {
+        return 0;
+    }
+    let rc = kcrypto_shashfinal_inner(ctx);
+    fence_release(KPROG_SHASHFINAL);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_shashfinal_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_SHASHFINAL, KDROPS_CFG);
+        return 0;
+    };
+    let desc: u64 = ctx.arg(0);
+    if desc == 0 {
+        drop_inc(KPROG_SHASHFINAL, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_SHASHFINAL, KDROPS_FRET);
+        return 0;
+    };
+    let shash = read_u64(desc);
+    if shash == 0 {
+        drop_inc(KPROG_SHASHFINAL, KDROPS_CHASE);
+        return 0;
+    }
+    let alg = chase_tfm(shash.wrapping_add(cfg.shash_base as u64), cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_SHASHFINAL, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_SHASHFINAL,
+        KFAM_SHASH,
+        KOP_FINAL,
+        classify_ret(ret as i32),
+        0,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
         &cfg,

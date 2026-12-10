@@ -740,6 +740,7 @@ fn batch_vs_live_aggregate_agree() {
         &mut sensor,
         &stop,
         kryprobe_privilege::btf_resolve::KCRYPTO_SYMBOLS.len(),
+        kryprobe_privilege::btf_resolve::KCRYPTO_SYMBOLS.len(),
         SessionId::new(1),
         PlanGeneration::new(1),
         &IdIssuer::default(),

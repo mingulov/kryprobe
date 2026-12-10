@@ -13,8 +13,9 @@ use crate::cmd_backends::{backend_rows, human_row};
 use crate::token::{DEFAULT_TOKEN_PIN, PinState, probe_selected_pin};
 use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
-    AttachOutcome, ConfiguredError, ConfiguredPoint, KCRYPTO_SYMBOLS, load_kcrypto_configured,
-    resolve_btf_ids,
+    AttachOutcome, ConfiguredError, ConfiguredPoint, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
+    KCRYPTO_SYMBOLS, load_kcrypto_configured, resolve_btf_ids, resolve_route_btf_ids,
+    route_symbol_for_program,
 };
 use kryprobe_privilege::probe::{ProbeOutcome, ProbeRow};
 use kryprobe_privilege::run_probe_matrix;
@@ -120,6 +121,30 @@ fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeR
     ProbeRow {
         name: "token_delegated",
         outcome: token_delegated_outcome_at(&crate::token::probe_pin(pin_path), caps, pin_path),
+    }
+}
+
+/// Route-hook coverage row: how many of the [`KCRYPTO_ROUTE_SYMBOLS`]
+/// resolve on this kernel, with the missing names spelled out. Always
+/// informational (`pass`): route hooks are attach-if-present by design,
+/// and a missing one is ordinary per-kernel variation, never a fault.
+/// Only a BTF I/O/parse failure denies (nothing could be resolved).
+fn kcrypto_route_row() -> ProbeRow {
+    let outcome = match resolve_route_btf_ids() {
+        Ok((ids, missing)) => {
+            let mut detail = format!("{}/{}", ids.len(), KCRYPTO_ROUTE_SYMBOLS.len());
+            if missing.is_empty() {
+                detail.push_str(" (all route hooks resolvable)");
+            } else {
+                detail.push_str(&format!(" (missing: {})", missing.join(", ")));
+            }
+            ProbeOutcome::pass(detail)
+        }
+        Err(err) => ProbeOutcome::denied(format!("route resolve: {err:?}"), 5),
+    };
+    ProbeRow {
+        name: "kcrypto_route",
+        outcome,
     }
 }
 
@@ -244,22 +269,60 @@ fn point_word(point: &ConfiguredPoint) -> String {
 
 /// Per-point detail rides the denied stage (`Denied` carries no detail
 /// field); the stage always starts with `attach` per the brief.
-fn attach_stage(points: &[ConfiguredPoint], attached: usize) -> String {
+fn attach_stage(points: &[ConfiguredPoint]) -> String {
     let words = points.iter().map(point_word).collect::<Vec<_>>().join(", ");
-    format!("attach {attached}/{}: {words}", KCRYPTO_SYMBOLS.len())
+    // Numerator counts core attach only, matching the /9 denominator
+    // (route points attach opportunistically and are listed by word).
+    let core_attached = points
+        .iter()
+        .filter(|point| {
+            !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str())
+                && matches!(point.attach, Some(AttachOutcome::Attached))
+        })
+        .count();
+    format!("attach {core_attached}/{}: {words}", KCRYPTO_SYMBOLS.len())
+}
+
+/// Pass detail for a full core attach: `9/9 attached` plus the route
+/// hook fraction over the route points this kernel can load, with
+/// the no-BTF names spelled out (attach-if-present: missing route
+/// hooks never fail the row).
+fn attach_pass_detail(points: &[ConfiguredPoint]) -> String {
+    // Point names are BPF program names, so route classification keys
+    // off the program table; only the missing display maps back to
+    // kernel symbols (what BTF lacks).
+    let is_route = |point: &&ConfiguredPoint| KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str());
+    let route_seen = points
+        .iter()
+        .filter(|point| is_route(point) && !matches!(point.load, PointStatus::Missing { .. }))
+        .count();
+    let route_attached = points
+        .iter()
+        .filter(|point| is_route(point) && matches!(point.attach, Some(AttachOutcome::Attached)))
+        .count();
+    let missing: Vec<&str> = points
+        .iter()
+        .filter(|point| is_route(point) && matches!(point.load, PointStatus::Missing { .. }))
+        .filter_map(|point| route_symbol_for_program(&point.name))
+        .collect();
+    let mut detail = format!(
+        "{}/{} attached (+route {route_attached}/{route_seen})",
+        KCRYPTO_SYMBOLS.len(),
+        KCRYPTO_SYMBOLS.len(),
+    );
+    if missing.is_empty() {
+        detail.push_str("; no route hook missing");
+    } else {
+        detail.push_str(&format!("; no BTF for: {}", missing.join(", ")));
+    }
+    detail
 }
 
 fn attach_denied(err: &ConfiguredError) -> ProbeOutcome {
     match err {
         // 1B-M7: zero attached points is counted, not a syscall
         // failure — `Failed` carries counts, no invented errno.
-        ConfiguredError::NoPointAttached { points } => {
-            let attached = points
-                .iter()
-                .filter(|point| matches!(point.attach, Some(AttachOutcome::Attached)))
-                .count();
-            ProbeOutcome::failed(attach_stage(points, attached))
-        }
+        ConfiguredError::NoPointAttached { points } => ProbeOutcome::failed(attach_stage(points)),
         other => ProbeOutcome::denied(
             format!("attach: {other}"),
             // Errno plumbing lives behind the boundary (1B-M7).
@@ -310,17 +373,24 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
     };
     let outcome = match load_kcrypto_configured(&bytes, None) {
         Ok((sensor, points)) => {
-            let attached = points
+            // Core = every non-route point: point names are program
+            // names, so core is "attached and not in the route
+            // program table" (comparing to the symbol table would
+            // match nothing).
+            let core_attached = points
                 .iter()
-                .filter(|point| matches!(point.attach, Some(AttachOutcome::Attached)))
+                .filter(|point| {
+                    !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str())
+                        && matches!(point.attach, Some(AttachOutcome::Attached))
+                })
                 .count();
             drop(sensor);
-            if attached == KCRYPTO_SYMBOLS.len() {
-                ProbeOutcome::pass(format!("{attached}/{} attached", KCRYPTO_SYMBOLS.len()))
+            if core_attached == KCRYPTO_SYMBOLS.len() {
+                ProbeOutcome::pass(attach_pass_detail(&points))
             } else {
                 // 1B-M7: partial attach is counted — `Failed`, never a
                 // fabricated errno.
-                ProbeOutcome::failed(attach_stage(&points, attached))
+                ProbeOutcome::failed(attach_stage(&points))
             }
         }
         Err(err) => attach_denied(&err),
@@ -410,6 +480,7 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
         .find(|row| row.name == "btf_present")
         .is_some_and(|row| matches!(row.outcome, ProbeOutcome::Pass { .. }));
     matrix.rows.push(symbols_row);
+    matrix.rows.push(kcrypto_route_row());
     matrix.rows.push(kcrypto_object_row());
     matrix.rows.push(attach.row);
     matrix.rows.push(lockdown);
@@ -505,6 +576,76 @@ mod tests {
                 "outcome": "failed",
                 "detail": "attach 7/9: aead_decrypt=loaded+unattached",
             })
+        );
+    }
+
+    fn attached_point(program: &str) -> ConfiguredPoint {
+        ConfiguredPoint {
+            name: program.to_owned(),
+            load: PointStatus::Loaded {
+                name: program.to_owned(),
+            },
+            attach: Some(AttachOutcome::Attached),
+        }
+    }
+
+    fn missing_point(program: &str) -> ConfiguredPoint {
+        ConfiguredPoint {
+            name: program.to_owned(),
+            load: PointStatus::Missing {
+                name: program.to_owned(),
+            },
+            attach: None,
+        }
+    }
+
+    /// El9-shaped bring-up: 9 core programs attached, 4 route programs
+    /// attached, 1 route program missing (no BTF for its symbol).
+    fn el9_points() -> Vec<ConfiguredPoint> {
+        let mut points = vec![
+            "kcrypto_alloc",
+            "kcrypto_destroy",
+            "kcrypto_skenc",
+            "kcrypto_skdec",
+            "kcrypto_aeadenc",
+            "kcrypto_aeaddec",
+            "kcrypto_ahash",
+            "kcrypto_shash",
+            "kcrypto_finup",
+        ]
+        .into_iter()
+        .map(attached_point)
+        .collect::<Vec<_>>();
+        for program in [
+            "kcrypto_ahashfinal",
+            "kcrypto_ahashfinup",
+            "kcrypto_shashupdate",
+            "kcrypto_shashfinal",
+        ] {
+            points.push(attached_point(program));
+        }
+        points.push(missing_point("kcrypto_ahashinit"));
+        points
+    }
+
+    #[test]
+    fn attach_detail_classifies_by_program_name() {
+        // Point names are BPF program names: route classification must
+        // key off the program table (the symbol table matches nothing
+        // here), and the missing display maps back to symbols.
+        let points = el9_points();
+        assert_eq!(
+            attach_pass_detail(&points),
+            "9/9 attached (+route 4/4); no BTF for: crypto_ahash_init"
+        );
+        let stage = attach_stage(&points);
+        assert!(
+            stage.starts_with("attach 9/9: "),
+            "failure-path counter stays core-only, got: {stage}"
+        );
+        assert!(
+            stage.contains("kcrypto_ahashinit=missing"),
+            "route words still listed, got: {stage}"
         );
     }
 
