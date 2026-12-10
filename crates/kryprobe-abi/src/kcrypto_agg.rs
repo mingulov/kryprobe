@@ -264,11 +264,12 @@ pub struct KConfig {
     /// Reserved, zero.
     pub _pad4: [u8; 3],
     /// `crypto_alg.cra_name` array extent in bytes, clamped to 128
-    /// (R4-M1: the BPF bounds its 128B alg scan at this length so
-    /// copy bytes past the field zero out instead of keying).
+    /// (R5-M1: the BPF stops its alg probe read at this length; the
+    /// R4-M1 scan bound backstops it).
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` array extent in bytes, clamped
-    /// to 128 (same R4-M1 scan bound for the driver copy).
+    /// to 128 (same R5-M1 read bound + R4-M1 scan backstop for the
+    /// driver copy).
     pub alg_drv_len: u32,
 }
 

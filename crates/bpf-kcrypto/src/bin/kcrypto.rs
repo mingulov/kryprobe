@@ -240,10 +240,11 @@ pub struct KConfig {
     /// Reserved, zero.
     pub _pad4: [u8; 3],
     /// `crypto_alg.cra_name` extent (bytes, loader-clamped to 128):
-    /// the R4-M1 scan bound for the 128B alg copy.
+    /// the R5-M1 read bound + R4-M1 scan backstop for the alg copy.
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` extent (bytes, loader-clamped
-    /// to 128): the R4-M1 scan bound for the driver copy.
+    /// to 128): the R5-M1 read bound + R4-M1 scan backstop for the
+    /// driver copy.
     pub alg_drv_len: u32,
 }
 
@@ -728,8 +729,8 @@ fn kh_of(key: &KAgg) -> u64 {
 /// plain zero chains fuse into `memset` calls and break R4 (same
 /// hazard as the key-zeroing loop in `observe`). Correct for ANY
 /// u32 bound; a bound above 128 degrades to the historical full
-/// scan (the second loop exits immediately — but the loader never
-/// emits one).
+/// scan (the early return skips the second loop — but the loader
+/// never emits one).
 #[inline(always)]
 fn canon_len(name: *mut u8, bound: u32) -> u32 {
     let mut len0 = 0u32;
