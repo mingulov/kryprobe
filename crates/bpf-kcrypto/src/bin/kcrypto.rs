@@ -459,7 +459,28 @@ fn read_cstr(src: u64, dst: *mut u8) -> bool {
     // SAFETY: `dst` spans 128 exclusive stack bytes (caller contract).
     let slice = unsafe { core::slice::from_raw_parts_mut(dst, 128) };
     // SAFETY: probe-read faults safely into Err.
-    unsafe { bpf_probe_read_kernel_str_bytes(src as *const u8, slice) }.is_ok()
+    let s = match unsafe { bpf_probe_read_kernel_str_bytes(src as *const u8, slice) } {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    // R7-m1: the helper NUL-terminates INSIDE the lane, so a
+    // 127-plus-char string reports length 127 with `dst[127]`
+    // forced NUL — two names differing only at byte 127 would
+    // merge. Restore the true 128th byte with a single-byte probe
+    // read (the address was just read, so a fault is a genuine
+    // race — fail-closed like any unreadable source). A genuinely
+    // 127-char string re-reads its own NUL (no-op); a truncated
+    // longer one regains its 128th payload byte, matching the
+    // historical raw-copy identity exactly.
+    if s.len() == 127 {
+        match unsafe { bpf_probe_read_kernel(src.wrapping_add(127) as *const u8) } {
+            Ok(b) => unsafe {
+                *dst.add(127) = b;
+            },
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Probe-read a 16B `comm` (`TASK_COMM_LEN`) into `dst` (a 16B stack
