@@ -83,8 +83,10 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
 /// `crypto_akcipher_sync_*` wrappers are out-of-line on 6.12+ but
 /// absent on 5.14 (D3 M4 hooks: host 7.3.8 validates 5/8 with zero
 /// incompatible; el9 stays 4/8 with `init`, `update` and both
-/// sync wrappers missing; el10/7.4 sync validation pending the
-/// D3 guest re-run). Resolved best-effort by
+/// sync wrappers missing; el10 validates 8/8; 7.4-rc6
+/// validates 5/8 with sync fired via `keyctl pkey_encrypt`
+/// (D3 guest re-run; rc6 pins never admit 7.4 final).
+/// Resolved best-effort by
 /// [`resolve_route_btf_ids`]: a missing one skips its program
 /// (`Missing`, never gating) and is named in coverage; a present
 /// one must also prove its prototype (M6) or it lands in

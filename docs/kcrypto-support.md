@@ -362,7 +362,14 @@ profiles above.
     surface. Not hooked; revisit if out-of-line wrappers appear.
     (`dh_compute` itself fails on FIPS guests: `dh-generic`
     carries `FIPS_INTERNAL`, so normal lookup returns ENOENT —
-    correct FIPS behavior, not a sensor gap.)
+    correct FIPS behavior, not a sensor gap. Same class:
+    `keyctl pkey_encrypt enc=pkcs1` fails on FIPS el10 at the
+    tool-internal `KEYCTL_PKEY_QUERY` with ENOENT
+    (pkcs1pad instantiation refused) while direct `pkey_query`
+    works — crypto-policy matter, sensor hooks attach 8/8;
+    the guest akcipher observation proof runs on non-FIPS
+    7.4-rc6 instead: `pkey_encrypt` → 256B ct + 1 ok row
+    `pkcs1pad(rsa)`/`pkcs1pad(rsa-generic)`.)
   - RNG `generate`/`seed`: static inline on all four kernels
     (only `crypto_rng_reset` is out-of-line, and it carries no
     data). Not hooked.
