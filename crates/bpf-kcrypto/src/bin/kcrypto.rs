@@ -1948,8 +1948,11 @@ fn kcrypto_finup_inner(ctx: FExitContext) -> i32 {
     )
 }
 
-/// `crypto_ahash_final(req)` exit: same chase as digest; bytes from
-/// the KCFG `ahash_nbytes_off` (observed `req->nbytes` only).
+/// `crypto_ahash_final(req)` exit: same chase as digest, but zero
+/// bytes — finalization consumes prior state and ignores
+/// `req->nbytes` (whatever it retains belongs to the last update,
+/// whose leg carries the bytes; charging it here would double-count
+/// once the update hook lands).
 #[fexit(function = "crypto_ahash_final")]
 pub fn kcrypto_ahashfinal(ctx: FExitContext) -> i32 {
     if !fence_admit(KPROG_AHASHFINAL) {
@@ -1975,7 +1978,6 @@ fn kcrypto_ahashfinal_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHFINAL, KDROPS_FRET);
         return 0;
     };
-    let nbytes = read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64;
     let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
     if alg == 0 {
         drop_inc(KPROG_AHASHFINAL, KDROPS_CHASE);
@@ -1986,7 +1988,7 @@ fn kcrypto_ahashfinal_inner(ctx: FExitContext) -> i32 {
         KFAM_AHASH,
         KOP_FINAL,
         classify_ret(ret as i32),
-        nbytes,
+        0,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
         &cfg,

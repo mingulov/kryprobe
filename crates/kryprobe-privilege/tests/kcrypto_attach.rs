@@ -418,11 +418,12 @@ fn attach_all_points() {
     }
     let bytes = kcrypto_bytes();
     let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-    let (route_ids, _) = resolve_route_btf_ids().expect("route resolve reads BTF");
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    let route_ids = &route.ids;
     // ONE load of the true 14-prog object with the core ids plus the
     // route ids that resolve here; every program binds its own
     // section suffix, unresolvable route sections skip as Missing.
-    let entries = all_attach_ids(&ids, &route_ids);
+    let entries = all_attach_ids(&ids, route_ids);
     let want = entries.len();
     let (loaded, statuses) = load_kcrypto(&bytes, &entries, None)
         .unwrap_or_else(|err| panic!("sensor load failed: {err}"));
@@ -509,8 +510,9 @@ fn pin_roundtrip_proves_r2_and_cleanup() {
     }
     let bytes = kcrypto_bytes();
     let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-    let (route_ids, _) = resolve_route_btf_ids().expect("route resolve reads BTF");
-    let (loaded, _) = load_kcrypto(&bytes, &all_attach_ids(&ids, &route_ids), None)
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    let route_ids = &route.ids;
+    let (loaded, _) = load_kcrypto(&bytes, &all_attach_ids(&ids, route_ids), None)
         .unwrap_or_else(|err| panic!("load for pin roundtrip failed: {err}"));
     // Dotted names reject typed even as root (no syscall attempted).
     assert!(

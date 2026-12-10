@@ -31,10 +31,11 @@ and coverage names it):
 - `crypto_ahash_final`, `crypto_ahash_finup`, `crypto_ahash_init`
 - `crypto_shash_update`, `crypto_shash_final`
 
-`crypto_ahash_update` is deliberately not a hook: it is a static
-inline on every kernel checked, so no fexit can attach to it (its
-shash-backed leg lands on `crypto_shash_update`; a non-shash-backed
-update leg is unobservable and the report says so).
+`crypto_ahash_update` is not a hook in this release: it is out-of-line
+on 6.12+ (BTF FUNC — a sixth route hook covers it in the 0.3.0 hook
+batch) but a static inline on 5.14 (no fexit can attach there; its
+shash-backed leg lands on `crypto_shash_update`). Earlier notes called
+it inline-only everywhere; 6.12 BTF proved otherwise.
 
 request-lifecycle (fsession required + fentry callbacks,
 `LIFECYCLE_REQUIRED`/`LIFECYCLE_CALLBACKS` in

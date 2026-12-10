@@ -6,9 +6,11 @@
 //! pad per C2 plus the K5 attribution tail, from live BTF).
 //! `configured_entry_writes_kcfg_from_
 //! resolver` is the privileged half: `load_kcrypto_configured` writes
-//! the 92B KCFG row the live resolver dictates, attaches all 9 points,
-//! and the row reads back byte-identical (from the map fd, then again
-//! after a real bpffs pin). `canary_kcrypto` plants `KPROBE-CANARY-*`
+//! the 92B KCFG row the live resolver dictates, attaches all 9 core
+//! points plus each validated route hook (missing/incompatible route
+//! hooks skip as `Missing`), and the row reads back byte-identical
+//! (from the map fd, then again after a real bpffs pin).
+//! `canary_kcrypto` plants `KPROBE-CANARY-*`
 //! markers in key, IV, and plaintext fixture buffers and byte-scans
 //! every `KAGG`/`KTOT`/`KIDN`/`KRING`/`KCFG` dump for zero occurrences
 //! (kp2 §9 never-list tripwire: any drift that leaks buffer bytes
@@ -25,8 +27,9 @@ use kryprobe_abi::kcrypto_agg::{
 };
 use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, pin_fd};
 use kryprobe_privilege::btf_resolve::{
-    AttachOutcome, ConfiguredKcrypto, kconfig_from_offsets, load_kcrypto_configured,
-    resolve_aggregate_offsets, resolve_kcrypto_offsets,
+    AttachOutcome, ConfiguredKcrypto, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, kconfig_from_offsets,
+    load_kcrypto_configured, resolve_aggregate_offsets, resolve_kcrypto_offsets,
+    resolve_route_btf_ids, route_symbol_for_program,
 };
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
@@ -426,25 +429,85 @@ fn configured_entry_writes_kcfg_from_resolver() {
     let bytes = kcrypto_bytes();
     let (sensor, points) = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
-    // All 9 points: loaded AND attached (per-point outcomes surfaced).
-    assert_eq!(points.len(), 9, "the matrix is 9 points");
+    // M1: the 14-prog object carries 9 core points (always loaded +
+    // attached) and 5 route points, each checked independently
+    // against live BTF: validated hooks attach, missing and
+    // incompatible ones skip as `Missing` (never attached).
+    assert_eq!(
+        points.len(),
+        KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
+        "the matrix is 9 core + 5 route points"
+    );
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    let mut core = 0;
     for point in &points {
-        assert!(
-            matches!(point.load, PointStatus::Loaded { .. }),
-            "{}: expected Loaded, got {:?}",
-            point.name,
-            point.load
-        );
-        assert_eq!(
-            point.attach,
-            Some(AttachOutcome::Attached),
-            "{}: expected Attached, got {:?}",
-            point.name,
-            point.attach
-        );
+        match route_symbol_for_program(&point.name) {
+            Some(symbol) => {
+                if route.ids.contains_key(symbol) {
+                    assert!(
+                        matches!(point.load, PointStatus::Loaded { .. }),
+                        "{}: validated route hook must load, got {:?}",
+                        point.name,
+                        point.load
+                    );
+                    assert_eq!(
+                        point.attach,
+                        Some(AttachOutcome::Attached),
+                        "{}: validated route hook must attach, got {:?}",
+                        point.name,
+                        point.attach
+                    );
+                } else {
+                    assert!(
+                        matches!(point.load, PointStatus::Missing { .. }),
+                        "{}: unvalidated route hook must skip, got {:?}",
+                        point.name,
+                        point.load
+                    );
+                    assert_eq!(
+                        point.attach, None,
+                        "{}: skipped route hook must not attach, got {:?}",
+                        point.name, point.attach
+                    );
+                    assert!(
+                        route.missing.contains(&symbol.to_owned())
+                            || route
+                                .incompatible
+                                .iter()
+                                .any(|drift| drift.symbol == symbol),
+                        "{symbol}: skipped hook is missing or incompatible in live BTF"
+                    );
+                }
+            }
+            None => {
+                core += 1;
+                assert!(
+                    matches!(point.load, PointStatus::Loaded { .. }),
+                    "{}: expected Loaded, got {:?}",
+                    point.name,
+                    point.load
+                );
+                assert_eq!(
+                    point.attach,
+                    Some(AttachOutcome::Attached),
+                    "{}: expected Attached, got {:?}",
+                    point.name,
+                    point.attach
+                );
+            }
+        }
     }
-    assert_eq!(sensor.links.len(), 9, "9 live links");
-    assert_eq!(sensor.loaded.progs.len(), 9, "9 loaded programs");
+    assert_eq!(core, KCRYPTO_SYMBOLS.len(), "9 core points");
+    assert_eq!(
+        sensor.links.len(),
+        KCRYPTO_SYMBOLS.len() + route.ids.len(),
+        "core links plus one per validated route hook"
+    );
+    assert_eq!(
+        sensor.loaded.progs.len(),
+        KCRYPTO_SYMBOLS.len() + route.ids.len(),
+        "core progs plus one per validated route hook"
+    );
     // The KCFG row reads back byte-identical to the resolver's bytes.
     let want = kconfig_from_offsets(
         resolve_aggregate_offsets().expect("offsets must resolve"),

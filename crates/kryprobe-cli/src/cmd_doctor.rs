@@ -125,18 +125,27 @@ fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeR
 }
 
 /// Route-hook coverage row: how many of the [`KCRYPTO_ROUTE_SYMBOLS`]
-/// resolve on this kernel, with the missing names spelled out. Always
-/// informational (`pass`): route hooks are attach-if-present by design,
-/// and a missing one is ordinary per-kernel variation, never a fault.
+/// resolve AND validate on this kernel, with the missing names and
+/// any drifted (incompatible) ones spelled out. Always informational
+/// (`pass`): route hooks are attach-if-present by design, a missing
+/// one is ordinary per-kernel variation, and an incompatible one is
+/// skipped loudly (named with its reason) rather than attached.
 /// Only a BTF I/O/parse failure denies (nothing could be resolved).
 fn kcrypto_route_row() -> ProbeRow {
     let outcome = match resolve_route_btf_ids() {
-        Ok((ids, missing)) => {
-            let mut detail = format!("{}/{}", ids.len(), KCRYPTO_ROUTE_SYMBOLS.len());
-            if missing.is_empty() {
+        Ok(resolution) => {
+            let mut detail = format!("{}/{}", resolution.ids.len(), KCRYPTO_ROUTE_SYMBOLS.len());
+            let mut gaps = Vec::new();
+            if !resolution.missing.is_empty() {
+                gaps.push(format!("missing: {}", resolution.missing.join(", ")));
+            }
+            for drift in &resolution.incompatible {
+                gaps.push(format!("incompatible: {} ({})", drift.symbol, drift.reason));
+            }
+            if gaps.is_empty() {
                 detail.push_str(" (all route hooks resolvable)");
             } else {
-                detail.push_str(&format!(" (missing: {})", missing.join(", ")));
+                detail.push_str(&format!(" ({})", gaps.join("; ")));
             }
             ProbeOutcome::pass(detail)
         }

@@ -46,7 +46,7 @@ use kryprobe_core::ids::{IdIssuer, PlanGeneration, SessionId};
 use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
-use kryprobe_privilege::btf_resolve::{KCRYPTO_SYMBOLS, resolve_route_btf_ids};
+use kryprobe_privilege::btf_resolve::{KCRYPTO_SYMBOLS, RouteResolution, resolve_route_btf_ids};
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
 use kryprobe_privilege::kcrypto_backend::{
@@ -108,55 +108,76 @@ fn emit_audit(json_audit: bool, line: &str) {
     }
 }
 
-/// Route symbols absent from this kernel's BTF (their programs load
-/// as `Missing`, never gating). Empty when all resolve or when BTF
-/// itself is unreadable (bring-up fails closed separately).
-fn missing_route_hooks() -> Vec<String> {
-    route_coverage().1
-}
-
-/// Expected api-returns attach points plus the missing list from a
-/// single BTF resolution: the 9 core symbols (fail-closed, always
-/// present) plus the route symbols that resolve here
-/// (attach-if-present). A BTF failure degrades to the core count —
-/// bring-up already failed closed by then, so this only feeds
-/// counters, never a gate. Session start calls this once and passes
-/// the pieces down; the end-of-session note re-reads deliberately —
-/// freshness after capture costs one parse against a minutes-long
-/// session.
-fn route_coverage() -> (usize, Vec<String>) {
-    let (ids, missing) = resolve_route_btf_ids().unwrap_or_default();
-    (KCRYPTO_SYMBOLS.len() + ids.len(), missing)
+/// Expected api-returns attach points plus the route resolution from
+/// a single BTF parse: the 9 core symbols (fail-closed, always
+/// present) plus the route symbols that resolve AND validate here
+/// (attach-if-present; missing and incompatible skip). A BTF failure
+/// degrades to the core count — bring-up already failed closed by
+/// then, so this only feeds counters, never a gate. Session start
+/// calls this once and passes the pieces down; the end-of-session
+/// note re-reads deliberately — freshness after capture costs one
+/// parse against a minutes-long session.
+fn route_coverage() -> (usize, RouteResolution) {
+    let resolution = resolve_route_btf_ids().unwrap_or_default();
+    let expected = KCRYPTO_SYMBOLS.len() + resolution.ids.len();
+    (expected, resolution)
 }
 
 /// Warns (stderr, human channel) when transform setup was captured
 /// but zero operation rows completed: either idle transforms, or
-/// traffic on paths kryprobe cannot hook (`crypto_ahash_update` is
-/// a static inline on every kernel — its non-shash-backed leg is
-/// unobservable). The route-hook names missing here ride along so
-/// a silent zero always names its coverage.
-fn note_setup_without_ops(observations: &[NativeObservation]) {
-    use kryprobe_core::enums::CallKind;
+/// traffic on paths kryprobe cannot hook yet (`crypto_ahash_update`
+/// is out-of-line on 6.12+ but inline-only on 5.14 — its leg is
+/// unobservable until the sixth route hook lands). The route-hook
+/// names missing here ride along so a silent zero always names its
+/// coverage.
+/// Pure predicate behind the setup-without-ops note: transform
+/// allocation present with zero operation rows. Setup means alloc
+/// rows (`Initialization` + `KeyManagement`) — per-request init is
+/// `Digest` work setup, not a transform — and `Discovered` identity
+/// markers never count as operation rows.
+fn setup_without_ops(observations: &[NativeObservation]) -> bool {
+    use kryprobe_core::enums::{CallKind, EvidencePhase, OperationClass};
     let mut setup = false;
     let mut ops = false;
     for obs in observations {
+        if obs.phase == EvidencePhase::Discovered {
+            continue;
+        }
         match obs.call_kind {
-            CallKind::Initialization => setup = true,
+            CallKind::Initialization if obs.operation_class == OperationClass::KeyManagement => {
+                setup = true;
+            }
             CallKind::Operation | CallKind::Finalization => ops = true,
             _ => {}
         }
     }
-    if setup && !ops {
-        let missing = missing_route_hooks();
-        let route = if missing.is_empty() {
+    setup && !ops
+}
+
+fn note_setup_without_ops(observations: &[NativeObservation]) {
+    if setup_without_ops(observations) {
+        let coverage = route_coverage().1;
+        let route = if coverage.missing.is_empty() {
             String::from("none")
         } else {
-            missing.join(", ")
+            coverage.missing.join(", ")
+        };
+        let drift = coverage
+            .incompatible
+            .iter()
+            .map(|drift| format!("{} ({})", drift.symbol, drift.reason))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let drift = if drift.is_empty() {
+            String::from("none")
+        } else {
+            drift
         };
         eprintln!(
             "kryprobe: note: transform setup captured but zero operation rows — \
              idle transforms, or traffic on unhookable paths \
-             (`crypto_ahash_update` is inline-only; route hooks missing here: {route})"
+             (ahash_update leg unhooked; route hooks missing here: {route}; \
+             incompatible here: {drift})"
         );
     }
 }
@@ -2884,18 +2905,25 @@ fn run_live_session_inner(
     let result = (|| {
         let attached_points = production.open()?;
         // One BTF parse feeds all three start-of-session counters.
-        let (expected_points, missing_route) = route_coverage();
+        let (expected_points, route) = route_coverage();
         emit_audit(
             cfg.json_audit,
             &audit_attach_line(attached_points, expected_points),
         );
         // Route-hook coverage rides the human stderr channel (never
         // the frozen envelopes): a kernel without some route BTF is
-        // ordinary variation, but a silent zero must name it.
-        if !missing_route.is_empty() {
+        // ordinary variation, but a silent zero must name it — and a
+        // drifted hook must name its reason (never attached).
+        if !route.missing.is_empty() {
             eprintln!(
                 "kryprobe: note: route hooks unavailable on this kernel (no BTF): {}",
-                missing_route.join(", ")
+                route.missing.join(", ")
+            );
+        }
+        for drift in &route.incompatible {
+            eprintln!(
+                "kryprobe: note: route hook {} present but incompatible (not attached): {}",
+                drift.symbol, drift.reason
             );
         }
         kryprobe_privilege::host::install_sigint_flag()
@@ -2972,6 +3000,75 @@ fn run_live_session_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn note_obs(
+        phase: kryprobe_core::enums::EvidencePhase,
+        kind: kryprobe_core::enums::CallKind,
+        class: kryprobe_core::enums::OperationClass,
+    ) -> NativeObservation {
+        NativeObservation {
+            id: kryprobe_core::ids::ObservationId::new(1),
+            backend: BackendId::KCrypto,
+            target: None,
+            object: None,
+            implementation: None,
+            phase,
+            call_kind: kind,
+            operation_class: class,
+            native_name: None,
+            native_code: None,
+            native_result: kryprobe_core::evidence::NativeResult::KCrypto { status: 0 },
+            started_ns: None,
+            ended_ns: None,
+            correlation: None,
+            integrity: kryprobe_core::evidence::IntegrityRef::new(0),
+            backend_payload: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn setup_note_counts_alloc_setup_and_real_ops_only() {
+        use kryprobe_core::enums::{CallKind, EvidencePhase, OperationClass};
+        let alloc = || {
+            note_obs(
+                EvidencePhase::Completed,
+                CallKind::Initialization,
+                OperationClass::KeyManagement,
+            )
+        };
+        let op = || {
+            note_obs(
+                EvidencePhase::Completed,
+                CallKind::Operation,
+                OperationClass::Encrypt,
+            )
+        };
+        // Alloc alone: setup without ops -> note fires.
+        assert!(setup_without_ops(&[alloc()]));
+        // Alloc + real op: no note.
+        assert!(!setup_without_ops(&[alloc(), op()]));
+        // Per-request init alone is not transform setup: no note.
+        let init = note_obs(
+            EvidencePhase::Completed,
+            CallKind::Initialization,
+            OperationClass::Digest,
+        );
+        assert!(!setup_without_ops(&[init]));
+        // Identity markers (Discovered) are not operation rows.
+        let marker = note_obs(
+            EvidencePhase::Discovered,
+            CallKind::Operation,
+            OperationClass::Encrypt,
+        );
+        assert!(setup_without_ops(&[alloc(), marker]));
+        // Finalization counts as ops: no note.
+        let fin = note_obs(
+            EvidencePhase::Completed,
+            CallKind::Finalization,
+            OperationClass::Digest,
+        );
+        assert!(!setup_without_ops(&[alloc(), fin]));
+    }
 
     #[test]
     fn telemetry_tick_line_vectors() {
