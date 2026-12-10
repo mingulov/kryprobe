@@ -1095,7 +1095,7 @@ unsafe fn update_who_slot(slot: *mut VWho, tid: u32, comm: &[u8; 16], now: u64) 
 #[inline(always)]
 unsafe fn chase_parent(base: *mut VWho) {
     // K5 tail of KCFG (miss-only lookup: keeps the per-event
-    // `Cfg` at 40B and no borrow live across the populate).
+    // `Cfg` at 48B and no borrow live across the populate).
     // `None` (unreadable map — essentially never) degrades to
     // flags-off: identity without parent, never a skip.
     if let Some(row) = KCFG.get(0)
@@ -1389,7 +1389,7 @@ fn observe(
         *base.add(2) = res;
         *base.add(3) = ctx_class;
     }
-    // G-I1: single-pass scan + rewrite BEFORE the hashes (the scan
+    // G-I1: two-pass scan + rewrite BEFORE the hashes (each pass
     // yields one range state, so the rewritten bytes stay single-state
     // through them — see `ident_hash`). The alloc path's drv bytes are
     // pre-zeroed, so its length is 0 without a wasted scan. Runs before
