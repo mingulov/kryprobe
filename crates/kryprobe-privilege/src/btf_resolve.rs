@@ -140,7 +140,9 @@ pub struct RouteDrift {
     pub symbol: String,
     /// Why the prototype refuses: the [`BtfError::BadPrototype`]
     /// reason (expected vs actual shape), a rival-root refusal
-    /// (R2-M1), or an unreadable-prototype note (R2-m1).
+    /// (R2-M1), an unreadable-prototype note (R2-m1), or — for the
+    /// two akcipher hooks only — an unproven `crypto_akcipher.base`
+    /// link (tier-2 MAJOR#2).
     pub reason: String,
 }
 
@@ -308,7 +310,11 @@ pub struct KcryptoOffsets {
     pub cra_max_keysize: u32,
     /// True iff all three parent offsets resolved.
     pub parent_ok: bool,
-    /// True iff all four params offsets resolved.
+    /// True iff all four params offsets resolved AND the
+    /// `crypto_alloc_tfm_node` shape is proven (arg1 bound to
+    /// THE `crypto_type`, pointer return) — the params row is
+    /// read through the alloc chase, so unproven provenance
+    /// omits params rather than risk misattribution.
     pub params_ok: bool,
     /// `task_struct.start_time` (bytes; ctx-v1 lifetime discriminator —
     /// read from the group leader, see below).
@@ -372,6 +378,14 @@ impl From<ResolveError> for BtfError {
 /// `sk_base` prerequisite it never used is gone (it lives in
 /// [`LifecycleOffsets` now), so an skcipher reorder refuses the
 /// lifecycle sensor, never the aggregate one, and vice versa.
+///
+/// Tier-2 MAJOR#2 applies the same scoping one level down: the
+/// akcipher frontend link is NOT a member (only the two akcipher
+/// route fexits add it — the BPF reads `akcipher_base` nowhere
+/// else), so its proof lives in route scope
+/// ([`resolve_akcipher_base`], gating the akcipher hooks in
+/// [`RouteResolution`]): a broken akcipher layout darkens the
+/// akcipher route, never the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AggregateOffsets {
     /// `skcipher_request.base`.
@@ -400,9 +414,6 @@ pub struct AggregateOffsets {
     /// `crypto_shash.base` (shash tfm link; @0 on 7.0, @8 on 6.12 —
     /// CONFIG-resolved so the reorder resolves instead of refusing).
     pub shash_base: u32,
-    /// `crypto_akcipher.base` (akcipher tfm link; @8 on 7.3 —
-    /// CONFIG-resolved like the shash link, never hardcoded).
-    pub akcipher_base: u32,
     /// `crypto_type.tfmsize` member offset (the alloc chase reads
     /// the frontend's `tfmsize` at this offset: the returned
     /// pointer is `tfmsize` bytes before the `crypto_tfm`).
@@ -528,11 +539,56 @@ pub fn resolve_route_func_presence() -> Result<HashMap<String, bool>, BtfError> 
     Ok(out)
 }
 
+/// The two akcipher route symbols: the only hooks whose fexit
+/// reads the `crypto_akcipher.base` link, hence the only ones the
+/// link proof gates. Keep in sync with the akcipher dispatch arms
+/// of [`Btf::route_proto_id`] (btf.rs): a symbol gated here must
+/// validate there, and vice versa.
+fn is_akcipher_route(name: &str) -> bool {
+    matches!(
+        name,
+        "crypto_akcipher_sync_encrypt" | "crypto_akcipher_sync_decrypt"
+    )
+}
+
+/// Prove the akcipher frontend link over an already-parsed image:
+/// `crypto_akcipher.base` is an embedded STRUCT `crypto_tfm` (with
+/// nonzero extent, contained in its parent) rooted in THE bound
+/// `crypto_tfm` entry — the exact proof the fail-closed aggregate
+/// used to carry (tier-2 MAJOR#2 moved it to route scope: only the
+/// two akcipher fexits add this offset, so only they are gated by
+/// it). The offset is NOT a C3 first-member link (@8 on 7.3 —
+/// `reqsize` + alignment pad lead).
+fn akcipher_base_from_btf(btf: &Btf) -> Result<u32, BtfError> {
+    let akcipher_entry = btf.find_struct("crypto_akcipher")?;
+    let (base, tfm_id) =
+        btf.member_embedded_target_in(akcipher_entry, "crypto_akcipher", "base", "crypto_tfm")?;
+    let tfm_entry = btf.find_struct("crypto_tfm")?;
+    require_proto_root("crypto_tfm", tfm_entry, tfm_id, "crypto_akcipher.base")?;
+    Ok(base)
+}
+
+/// Resolve the akcipher frontend-link offset (`crypto_akcipher.base`)
+/// from vmlinux BTF. Unprivileged. Fail-closed per call: the ROUTE
+/// resolver calls the `_from_btf` core per hook (an unproven link
+/// darkens the akcipher hooks via [`RouteResolution::incompatible`]),
+/// while staged bring-up resolves it once for the KCFG word (zero
+/// when unproven — then unread, since the gate darkened every
+/// reader on the same parse).
+pub fn resolve_akcipher_base() -> Result<u32, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    akcipher_base_from_btf(&btf)
+}
+
 /// Best-effort validated resolution over an already-parsed image
 /// for the route symbols (M6): a present symbol still has to prove
 /// the shape its fexit reads — a drifted prototype is
 /// [`RouteResolution::incompatible`] (never attached, never silently
-/// skipped), not [`RouteResolution::missing`].
+/// skipped), not [`RouteResolution::missing`]. The two akcipher
+/// hooks additionally prove the `crypto_akcipher.base` link they
+/// add (tier-2 MAJOR#2): an unproven link darkens exactly those
+/// two hooks, never the session.
 fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
     let mut ids = HashMap::with_capacity(KCRYPTO_ROUTE_SYMBOLS.len());
     let mut missing = Vec::new();
@@ -540,6 +596,21 @@ fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
     for name in KCRYPTO_ROUTE_SYMBOLS {
         match btf.route_proto_id(name) {
             Ok(id) => {
+                // Akcipher link gate: the fexit adds this offset to
+                // the sync `tfm` argument, so a validated prototype
+                // alone must not attach it. Any link refusal —
+                // dropped/misshapen `base`, missing `crypto_tfm`,
+                // rival root — lands the hook in `incompatible`
+                // with the refusal text (loud, never attached).
+                if is_akcipher_route(name)
+                    && let Err(err) = akcipher_base_from_btf(btf)
+                {
+                    incompatible.push(RouteDrift {
+                        symbol: (*name).to_owned(),
+                        reason: format!("crypto_akcipher.base link unproven: {err}"),
+                    });
+                    continue;
+                }
                 ids.insert((*name).to_owned(), id);
             }
             // Absent from this kernel's BTF: ordinary per-kernel
@@ -661,12 +732,16 @@ pub fn resolve_kcrypto_offsets() -> Result<KcryptoOffsets, ResolveError> {
 /// Bring-up resolutions over one BTF image: core func ids
 /// (fail-closed), crypto offsets (fail-closed), K5 groups (fail-soft
 /// inside the struct), route hooks ([`RouteResolution`]: validated
-/// ids attach, missing and incompatible skip per symbol).
+/// ids attach, missing and incompatible skip per symbol), and the
+/// route-scoped akcipher link (validated offset, or 0 when the link
+/// proof fails on this same parse — then unread, since the route
+/// gate darkened both akcipher hooks above).
 struct KcryptoBringup {
     ids: HashMap<String, u32>,
     off: AggregateOffsets,
     k5: KcryptoOffsets,
     route: RouteResolution,
+    akcipher_base: u32,
 }
 
 /// All bringup resolutions over one BTF image with ONE parse
@@ -681,11 +756,17 @@ fn resolve_kcrypto_bringup_from(bytes: &[u8]) -> Result<KcryptoBringup, BtfError
     // two resolutions above already trusted that same image).
     let k5 = kcrypto_offsets_from_btf(&btf);
     let route = btf_route_ids_from_btf(&btf);
+    // Route-scoped link (tier-2 MAJOR#2): the same-parse route gate
+    // above already darkened both akcipher hooks when this proof
+    // fails, so 0 is unread then (the BPF adds this offset only in
+    // the two akcipher fexits) — the session never refuses here.
+    let akcipher_base = akcipher_base_from_btf(&btf).unwrap_or(0);
     Ok(KcryptoBringup {
         ids,
         off,
         k5,
         route,
+        akcipher_base,
     })
 }
 
@@ -724,8 +805,16 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
         (Some(rp), Some(tgid), Some(comm)) => (true, (rp, tgid, comm)),
         _ => (false, (0, 0, 0)),
     };
+    // Params provenance (tier-2 BLOCKER): the params row is read
+    // through the alloc chase (`frontend->tfmsize` + tfm→alg), so
+    // the group additionally requires the proven
+    // `crypto_alloc_tfm_node` shape (arg1 bound to THE
+    // `crypto_type`, pointer mem-base return). Drift omits
+    // params (fail-soft with group zeros, rows unaffected),
+    // never misattributes.
+    let alloc_shape_ok = btf.alloc_tfm_node_proto_id().is_ok();
     let (params_ok, (cra_blocksize, cra_ivsize, cra_min_keysize, cra_max_keysize)) = match params {
-        (Some(bs), Some(iv), Some(min), Some(max)) => (true, (bs, iv, min, max)),
+        (Some(bs), Some(iv), Some(min), Some(max)) if alloc_shape_ok => (true, (bs, iv, min, max)),
         _ => (false, (0, 0, 0, 0)),
     };
     let (start_ok, task_start_off) = match btf.member_offset("task_struct", "start_time").ok() {
@@ -755,8 +844,11 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
 }
 
 /// Pure CONFIG projection (K1 Task 3 head, K5 Task 3 tail, ctx-v1
-/// lifetime pairs, R4-M1 name-scan bounds): the 11 resolved offsets
-/// plus [`PF_KTHREAD`] project to the 104B [`KConfig`] in
+/// lifetime pairs, R4-M1 name-scan bounds): the 10 aggregate
+/// offsets plus the route-scoped akcipher link
+/// ([`resolve_akcipher_base`] — 0 when the link proof fails, then
+/// unread since the route gate darkened both akcipher hooks) plus
+/// [`PF_KTHREAD`] project to the 104B [`KConfig`] in
 /// C2 word order, with the 7 K5 attribution offsets plus flags
 /// (`parent_ok`/`params_ok` nonzero iff the group resolved — a false
 /// flag pairs with group zeros by [`resolve_kcrypto_offsets`]), the
@@ -767,7 +859,11 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
 /// `KAGG` lanes (a wider future field truncates canonically in the
 /// BPF).
 #[must_use]
-pub fn kconfig_from_offsets(off: AggregateOffsets, k5: KcryptoOffsets) -> KConfig {
+pub fn kconfig_from_offsets(
+    off: AggregateOffsets,
+    k5: KcryptoOffsets,
+    akcipher_base: u32,
+) -> KConfig {
     KConfig {
         sk_req_base: off.sk_req_base,
         async_tfm: off.async_tfm,
@@ -779,7 +875,7 @@ pub fn kconfig_from_offsets(off: AggregateOffsets, k5: KcryptoOffsets) -> KConfi
         aead_cryptlen_off: off.aead_cryptlen_off,
         ahash_nbytes_off: off.ahash_nbytes_off,
         shash_base: off.shash_base,
-        akcipher_base: off.akcipher_base,
+        akcipher_base,
         task_real_parent: k5.task_real_parent,
         task_tgid: k5.task_tgid,
         task_comm: k5.task_comm,
@@ -981,6 +1077,7 @@ pub fn load_kcrypto_staged(
         off,
         k5,
         route: RouteResolution { ids: route_ids, .. },
+        akcipher_base,
     } = bringup;
     let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
         .iter()
@@ -996,7 +1093,7 @@ pub fn load_kcrypto_staged(
     }
     let (loaded, statuses) =
         load_kcrypto(object_bytes, &entries, token_fd).map_err(ConfiguredError::Load)?;
-    let cfg = kconfig_from_offsets(off, k5);
+    let cfg = kconfig_from_offsets(off, k5, akcipher_base);
     map_update_bytes(
         &loaded.maps.config,
         &0u32.to_le_bytes(),
@@ -1547,18 +1644,10 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     let (shash_base, shash_tfm_id) =
         btf.member_embedded_target_in(shash_entry, "crypto_shash", "base", "crypto_tfm")?;
     require_proto_root("crypto_tfm", tfm_entry, shash_tfm_id, "crypto_shash.base")?;
-    // Akcipher frontend base (the BPF adds this to the sync
-    // `tfm` argument before the tfm→alg chase — @8 on 7.3, so
-    // NOT a C3 first-member link; resolved like the shash link).
-    let akcipher_entry = btf.find_struct("crypto_akcipher")?;
-    let (akcipher_base, akcipher_tfm_id) =
-        btf.member_embedded_target_in(akcipher_entry, "crypto_akcipher", "base", "crypto_tfm")?;
-    require_proto_root(
-        "crypto_tfm",
-        tfm_entry,
-        akcipher_tfm_id,
-        "crypto_akcipher.base",
-    )?;
+    // No akcipher frontend link here (tier-2 MAJOR#2): only the
+    // two akcipher route fexits consume it, so its proof gates
+    // those hooks in route scope (`akcipher_base_from_btf`) —
+    // a broken akcipher layout must not refuse the session.
     // Frontend tfm size (the alloc chase adds the VALUE read here
     // to the returned pointer before the tfm→alg step — the
     // member is an exact u32 scalar like the other length reads).
@@ -1576,7 +1665,6 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
         aead_cryptlen_off,
         ahash_nbytes_off,
         shash_base,
-        akcipher_base,
         type_tfmsize_off,
     };
     // C3 first-member links: literal offset 0 (the BPF hardcodes 0)
@@ -2925,9 +3013,12 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_aggregate_offsets_resolve_eleven_exact() {
-        // D3: aggregate bring-up resolves its OWN 11 members — the
-        // T07 `sk_base` prerequisite it never used is gone.
+    fn synthetic_aggregate_offsets_resolve_ten_exact() {
+        // D3: aggregate bring-up resolves its OWN 10 members — the
+        // T07 `sk_base` prerequisite it never used is gone, and
+        // (tier-2 MAJOR#2) the akcipher link it never used either:
+        // only the two akcipher route fexits add that offset, so
+        // its proof gates those hooks in route scope, not here.
         // R3-M1: the fixture carries real member shapes now (the
         // resolver proves them), and the name arrays sit adjacent
         // (`cra_driver_name`@124 == 60 + 64).
@@ -2947,10 +3038,24 @@ mod tests {
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,
                 shash_base: 0,
-                akcipher_base: 8,
                 type_tfmsize_off: 68,
             }
         );
+    }
+
+    #[test]
+    fn aggregate_accepts_broken_akcipher_link() {
+        // Tier-2 MAJOR#2, inverted mirror of
+        // `shash_base_missing_member_fails_closed`: `crypto_akcipher`
+        // WITHOUT `base` must NOT refuse the aggregate — the link
+        // proof gates only the two akcipher route hooks (which go
+        // `incompatible`, loud), never the session.
+        let bytes = crypto_fixture_inner(None, Some(("crypto_akcipher", "base")), &[]);
+        resolve_aggregate_offsets_from(&bytes).expect("broken akcipher link must not refuse");
+        // Same for a misshapen link: `base` retyped to the u32
+        // spare (not an embedded STRUCT) still resolves.
+        let bytes = crypto_fixture_inner(None, None, &[("crypto_akcipher", "base", 1)]);
+        resolve_aggregate_offsets_from(&bytes).expect("misshapen akcipher link must not refuse");
     }
 
     #[test]
@@ -3077,8 +3182,10 @@ mod tests {
     #[test]
     fn kconfig_from_offsets_lays_out_c2_words() {
         // Pure CONFIG projection (K1 Task 3 head + K5 Task 3 tail +
-        // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 11 resolved
-        // offsets + PF_KTHREAD → the 104B KCFG wire layout in C2 word
+        // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 10
+        // aggregate offsets + the route-scoped akcipher link (8,
+        // the live value — passed separately since tier-2 MAJOR#2)
+        // + PF_KTHREAD → the 104B KCFG wire layout in C2 word
         // order, with the K5
         // attribution offsets + flags
         // verbatim in the tail (a false flag pairs with group zeros
@@ -3098,7 +3205,6 @@ mod tests {
             aead_cryptlen_off: 52,
             ahash_nbytes_off: 48,
             shash_base: 8,
-            akcipher_base: 8,
             type_tfmsize_off: 68,
         };
         let k5 = KcryptoOffsets {
@@ -3116,7 +3222,7 @@ mod tests {
             task_group_leader_off: 1392,
             gl_ok: true,
         };
-        let cfg = kconfig_from_offsets(off, k5);
+        let cfg = kconfig_from_offsets(off, k5, 8);
         let mut want = [0u8; 104];
         for (i, word) in [
             32u32, 32, 32, 60, 188, 44, PF_KTHREAD, 52, 48, 8, 8, 1432, 1424, 1648, 0, 0, 0, 0,
@@ -3143,6 +3249,17 @@ mod tests {
     /// `crypto_alg` with the 4 params members. `drop` omits one member
     /// entirely (group fail-soft proof).
     fn k5_fixture(drop: Option<(&str, &str)>) -> Vec<u8> {
+        k5_fixture_inner(drop, true)
+    }
+
+    /// [`k5_fixture`] with an alloc-shape knob: `alloc` true appends
+    /// the exact `crypto_alloc_tfm_node` prototype block the params
+    /// group conjoins (tier-2 BLOCKER) — [4] STRUCT `crypto_type`
+    /// (bare), [5] INT char, [6] name PTR→[5], [7] frontend
+    /// PTR→[4], [8] void* return PTR, [9] exact 5-arg FUNC_PROTO,
+    /// [10] FUNC→[9] — so member-complete images resolve
+    /// `params_ok`; false omits it (provenance fail-soft proof).
+    fn k5_fixture_inner(drop: Option<(&str, &str)>, alloc: bool) -> Vec<u8> {
         let mut b = BtfBuild::new();
         // [1] INT (shared member type).
         b.rec(0, KIND_INT, 0, false, 4);
@@ -3179,6 +3296,21 @@ mod tests {
                 ("cra_max_keysize", 408),
             ],
         );
+        if alloc {
+            let o_ctype = b.str("crypto_type");
+            b.rec(o_ctype, KIND_STRUCT, 0, false, 64); // [4]
+            b.int_enc("char", 1, 8, 0, 0); // [5]
+            b.rec(0, KIND_PTR, 0, false, 5); // [6]
+            b.rec(0, KIND_PTR, 0, false, 4); // [7]
+            b.rec(0, KIND_PTR, 0, false, 0); // [8]
+            b.rec(0, KIND_FUNC_PROTO, 5, false, 8); // [9]
+            for ty in [6u32, 7, 1, 1, 1] {
+                b.word(0);
+                b.word(ty);
+            }
+            let o_alloc = b.str("crypto_alloc_tfm_node");
+            b.rec(o_alloc, KIND_FUNC, 0, false, 9); // [10]
+        }
         b.finish()
     }
 
@@ -3267,6 +3399,28 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_k5_unproven_alloc_omits_params() {
+        // Tier-2 BLOCKER at the resolver: all four params members
+        // resolve, but the alloc shape is absent (no
+        // `crypto_alloc_tfm_node` FUNC at all) — the params group
+        // goes fail-soft (flag + zeros), sibling groups untouched,
+        // never Err (rows flow, params omitted).
+        let bytes = k5_fixture_inner(None, false);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(off.parent_ok);
+        assert!(!off.params_ok);
+        assert_eq!(
+            (
+                off.cra_blocksize,
+                off.cra_ivsize,
+                off.cra_min_keysize,
+                off.cra_max_keysize
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
     fn synthetic_k5_malformed_btf_is_hard_err() {
         // Unreadable IMAGE (not members): truncated bytes fail hard as
         // `BadBtf` (fail-closed: nothing resolves off a broken image).
@@ -3333,9 +3487,21 @@ mod tests {
         b.word(0x0100_0020);
         b.rec(0, KIND_FUNC_PROTO, 0, false, 1);
         // [3..11] the 9 FUNCs in symbol order.
+        // `crypto_alloc_tfm_node` (first) targets its exact 5-arg
+        // prototype [34] (appended below — the K5 params group
+        // proves the alloc shape, so the healthy-combo fixture
+        // must carry it); the rest share the dummy 0-arg proto [2]
+        // (core ids prove presence only). The forward id is pinned
+        // by `bringup_combo_matches_split_resolvers` (a wrong
+        // target zeroes `params_ok` and fails it).
         for name in KCRYPTO_SYMBOLS {
             let o_name = b.str(name);
-            b.rec(o_name, KIND_FUNC, 1, false, 2);
+            let target = if *name == "crypto_alloc_tfm_node" {
+                34
+            } else {
+                2
+            };
+            b.rec(o_name, KIND_FUNC, 1, false, target);
         }
         // [12] INT char, [13]/[14] ARRAY char[64] (elem [12], idx [1]).
         b.rec(0, KIND_INT, 0, false, 1);
@@ -3467,6 +3633,20 @@ mod tests {
             &[("tfmsize", 1, 68)],
             4096,
         );
+        // [30..34] exact `crypto_alloc_tfm_node` prototype block
+        // (tier-2 BLOCKER): [30] name PTR→char [12], [31]
+        // frontend PTR→`crypto_type` [29], [32] INT s32 (the `node`
+        // word — kernel-exact though unpinned), [33] void* return
+        // PTR, [34] the 5-arg FUNC_PROTO FUNC [3] targets.
+        b.rec(0, KIND_PTR, 0, false, 12); // [30]
+        b.rec(0, KIND_PTR, 0, false, 29); // [31]
+        b.int_enc("int", 4, 32, 0, 1); // [32]
+        b.rec(0, KIND_PTR, 0, false, 0); // [33]
+        b.rec(0, KIND_FUNC_PROTO, 5, false, 33); // [34]
+        for ty in [30u32, 31, 1, 1, 32] {
+            b.word(0);
+            b.word(ty);
+        }
         b.finish()
     }
 
@@ -3481,6 +3661,7 @@ mod tests {
             off,
             k5,
             route,
+            akcipher_base,
         } = bringup;
         assert_eq!(ids, resolve_btf_ids_from(&bytes).expect("ids resolve"));
         // The combo fixture carries no route FUNCs: all eight resolve
@@ -3514,11 +3695,13 @@ mod tests {
                 aead_cryptlen_off: 52,
                 ahash_nbytes_off: 48,
                 shash_base: 0,
-                akcipher_base: 8,
                 type_tfmsize_off: 68,
             }
         );
         assert!(k5.parent_ok && k5.params_ok);
+        // Route-scoped link rides the combo (tier-2 MAJOR#2): the
+        // fixture's `crypto_akcipher.base` is @ 8.
+        assert_eq!(akcipher_base, 8);
     }
 
     #[test]
@@ -3551,6 +3734,152 @@ mod tests {
             "reason names the rival root: {}",
             route.incompatible[0].reason
         );
+    }
+
+    /// Akcipher route-gate fixture (tier-2 MAJOR#2): both sync FUNCs
+    /// share one exact 5-arg `(tfm, src, slen, dst, dlen)` prototype
+    /// with an s32 return; `members` shapes the `crypto_akcipher`
+    /// STRUCT (`&[("base", 4, 8)]` valid, `&[]` dropped, base
+    /// retyped to [1] misshapen). Ids positional: [1] INT u32,
+    /// [2] INT s32, [3] INT u8, [4] STRUCT `crypto_tfm` (bare,
+    /// 64B), [5] STRUCT `crypto_akcipher` (128B), [6] PTR→akcipher,
+    /// [7]/[8] buffer PTRs, [9] FUNC_PROTO, [10]/[11] the two FUNCs.
+    fn akcipher_route_fixture(members: &[(&str, u32, u32)]) -> Vec<u8> {
+        let mut b = BtfBuild::new();
+        b.int_enc("unsigned int", 4, 32, 0, 0); // [1]
+        b.int_enc("int", 4, 32, 0, 1); // [2]
+        b.int_enc("unsigned char", 1, 8, 0, 0); // [3]
+        let o_tfm = b.str("crypto_tfm");
+        b.rec(o_tfm, KIND_STRUCT, 0, false, 64); // [4]
+        let shape = |_: &str, _: &str, ty: u32| -> Option<u32> { Some(ty) };
+        let at = |_: &str, _: &str, byte: u32| -> u32 { byte };
+        emit_struct(&mut b, &shape, &at, "crypto_akcipher", members, 128); // [5]
+        b.rec(0, KIND_PTR, 0, false, 5); // [6]
+        b.rec(0, KIND_PTR, 0, false, 3); // [7]
+        b.rec(0, KIND_PTR, 0, false, 3); // [8]
+        b.rec(0, KIND_FUNC_PROTO, 5, false, 2); // [9]
+        for ty in [6u32, 7, 1, 8, 1] {
+            b.word(0);
+            b.word(ty);
+        }
+        for name in [
+            "crypto_akcipher_sync_encrypt",
+            "crypto_akcipher_sync_decrypt",
+        ] {
+            let o_func = b.str(name);
+            b.rec(o_func, KIND_FUNC, 0, false, 9); // [10]/[11]
+        }
+        b.finish()
+    }
+
+    #[test]
+    fn akcipher_base_from_btf_proves_link() {
+        // Direct core proof: valid link resolves @ 8, a dropped
+        // `base` refuses MissingMember, a u32-typed `base`
+        // refuses misshapen (not an embedded STRUCT).
+        let bytes = akcipher_route_fixture(&[("base", 4, 8)]);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert_eq!(akcipher_base_from_btf(&btf).expect("valid link proves"), 8);
+        let bytes = akcipher_route_fixture(&[]);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            akcipher_base_from_btf(&btf).expect_err("dropped base must refuse"),
+            BtfError::MissingMember {
+                type_name: "crypto_akcipher".to_owned(),
+                member: "base".to_owned(),
+            }
+        );
+        let bytes = akcipher_route_fixture(&[("base", 1, 8)]);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = akcipher_base_from_btf(&btf).expect_err("misshapen base must refuse");
+        assert!(
+            matches!(err, BtfError::BadBtf { ref reason } if reason.contains("not embedded STRUCT")),
+            "names the misshapen link: {err:?}"
+        );
+    }
+
+    #[test]
+    fn route_akcipher_pair_attaches_with_proven_link() {
+        // Valid prototypes + proven link: both hooks validate; the
+        // other six symbols stay missing on this bare image.
+        let bytes = akcipher_route_fixture(&[("base", 4, 8)]);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert_eq!(route.ids.len(), 2);
+        assert!(route.ids.contains_key("crypto_akcipher_sync_encrypt"));
+        assert!(route.ids.contains_key("crypto_akcipher_sync_decrypt"));
+        assert!(route.incompatible.is_empty());
+        assert_eq!(route.missing.len(), KCRYPTO_ROUTE_SYMBOLS.len() - 2);
+    }
+
+    #[test]
+    fn route_akcipher_pair_dark_without_base_member() {
+        // Valid prototypes + dropped `base`: BOTH hooks land
+        // `incompatible` with the link refusal named (loud, never
+        // attached) — while the other six symbols stay plainly
+        // missing (the link gate touches akcipher hooks only).
+        let bytes = akcipher_route_fixture(&[]);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert!(route.ids.is_empty());
+        assert_eq!(route.incompatible.len(), 2);
+        for drift in &route.incompatible {
+            assert!(
+                is_akcipher_route(&drift.symbol),
+                "only akcipher hooks gate: {}",
+                drift.symbol
+            );
+            assert!(
+                drift.reason.contains("crypto_akcipher.base link unproven"),
+                "reason names the link refusal: {}",
+                drift.reason
+            );
+        }
+        assert_eq!(route.missing.len(), KCRYPTO_ROUTE_SYMBOLS.len() - 2);
+    }
+
+    #[test]
+    fn route_akcipher_pair_dark_with_misshapen_base() {
+        // Valid prototypes + u32-typed `base` (not an embedded
+        // STRUCT): same dark pair, same loud bucket.
+        let bytes = akcipher_route_fixture(&[("base", 1, 8)]);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert!(route.ids.is_empty());
+        assert_eq!(route.incompatible.len(), 2);
+        assert!(
+            route
+                .incompatible
+                .iter()
+                .all(|drift| drift.reason.contains("crypto_akcipher.base link unproven")),
+            "reasons name the link refusal: {:?}",
+            route.incompatible
+        );
+        assert_eq!(route.missing.len(), KCRYPTO_ROUTE_SYMBOLS.len() - 2);
+    }
+
+    #[test]
+    fn route_non_akcipher_ignores_missing_akcipher_link() {
+        // Route scope cuts both ways: with NO akcipher types at all
+        // (no FUNCs, no STRUCTs), a valid `crypto_ahash_init` hook
+        // still validates — akcipher absence touches nothing else.
+        let mut b = BtfBuild::new();
+        b.int_enc("int", 4, 32, 0, 1); // [1] s32 ret
+        let o_req = b.str("ahash_request");
+        b.rec(o_req, KIND_STRUCT, 0, false, 64); // [2] entry
+        b.rec(0, KIND_PTR, 0, false, 2); // [3] PTR -> entry
+        b.rec(0, KIND_FUNC_PROTO, 1, false, 1); // [4]
+        b.word(0);
+        b.word(3);
+        let o_init = b.str("crypto_ahash_init");
+        b.rec(o_init, KIND_FUNC, 0, false, 4); // [5]
+        let bytes = b.finish();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert_eq!(route.ids.len(), 1);
+        assert!(route.ids.contains_key("crypto_ahash_init"));
+        assert!(route.incompatible.is_empty());
+        assert_eq!(route.missing.len(), KCRYPTO_ROUTE_SYMBOLS.len() - 1);
     }
 
     /// T07-R4-N1 fixture: full lifecycle image whose

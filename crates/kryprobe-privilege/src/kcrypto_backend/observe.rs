@@ -322,11 +322,16 @@ fn comm_str(raw: &[u8; 16]) -> String {
     String::from_utf8_lossy(&raw[..end]).into_owned()
 }
 
-/// `first_errno` render rule (Task 2 review M-1): `KERR` may hold queued
-/// (`-EINPROGRESS`/`-EBUSY`) or positive-ok returns — render ONLY when the
-/// value is < 0 and neither queued code, else omit (`None`).
+/// `first_errno` render rule (tier-2 MAJOR#4, retiring the Task 2
+/// review M-1 queued-code exclusions): the BPF gates `KERR` on ERR
+/// verdicts (`observe` passes 0 unless `res == KRES_ERR`), so every
+/// negative `KERR` value is a terminal error BY CONSTRUCTION —
+/// including a terminal `-EBUSY` from the sync akcipher legs (whose
+/// by-sign classifier counts it errors, never queued). Render every
+/// negative; omit zero/positive (unreachable post-gate — the filter
+/// backstops them) and absent.
 fn render_first_errno(first_errno: Option<i32>) -> Option<i32> {
-    first_errno.filter(|e| *e < 0 && *e != -libc::EINPROGRESS && *e != -libc::EBUSY)
+    first_errno.filter(|e| *e < 0)
 }
 
 /// Who row → observation: a caller-identity marker (`Discovered`, no

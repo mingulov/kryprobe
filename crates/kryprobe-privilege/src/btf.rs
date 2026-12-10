@@ -483,6 +483,95 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
+    /// FUNC id of `crypto_alloc_tfm_node` proven to be the exact
+    /// allocation shape `void *(const char *, const struct
+    /// crypto_type *, u32, u32, int)` (params provenance for the
+    /// D3 `frontend->tfmsize` chase): exactly 5 arguments, arg0 a
+    /// pointer (after qualifier chase) to 1-byte INT (`char` —
+    /// the requested-name copy reads raw bytes, so the width
+    /// pins but the signedness does not), arg1 a pointer at
+    /// STRUCT `crypto_type` bound to the SAME first definition
+    /// the `tfmsize` offset resolves from (R2-M1: a rival
+    /// same-named STRUCT refuses), and a pointer return (the
+    /// `void *` mem base — pointee unchecked: any pointer-typed
+    /// return carries the allocation start, and the BPF only
+    /// adds the proven `tfmsize` to the address). Args 2-4
+    /// (`type`, `mask`, `node`) are unread by the BPF and
+    /// unpinned beyond the arity gate. A drifted shape fails
+    /// the params group (fail-soft: rows flow, params omitted),
+    /// never the bring-up.
+    pub(crate) fn alloc_tfm_node_proto_id(&self) -> Result<u32, BtfError> {
+        let name = "crypto_alloc_tfm_node";
+        let bad_proto = |reason: String| BtfError::BadPrototype {
+            name: name.to_owned(),
+            reason,
+        };
+        let id = self.func_id(name)?.ok_or_else(|| BtfError::MissingFunc {
+            name: name.to_owned(),
+        })?;
+        let target = self.rec(id)?.size_or_type;
+        let proto = self.rec(target)?;
+        if proto.kind != KIND_FUNC_PROTO {
+            return Err(bad_proto(format!(
+                "FUNC target id {target} is kind {}, not FUNC_PROTO",
+                proto.kind
+            )));
+        }
+        if proto.vlen != 5 {
+            return Err(bad_proto(format!(
+                "prototype takes {} arguments, want exactly 5",
+                proto.vlen
+            )));
+        }
+        // arg0: requested-name pointer (raw byte copy — 1-byte
+        // INT pointee, mirroring `alloc_proto_id`).
+        let arg0 = read_u32(self.bytes, proto.aux_at + 4, "proto arg0 type")?;
+        let ptr = self.rec(self.chase_wrappers(arg0)?)?;
+        if ptr.kind != KIND_PTR {
+            return Err(bad_proto("arg0 is not a pointer".to_owned()));
+        }
+        let pointee = self.rec(self.chase_wrappers(ptr.size_or_type)?)?;
+        if pointee.kind != KIND_INT {
+            return Err(bad_proto(format!(
+                "arg0 points at kind {}, not INT char",
+                pointee.kind
+            )));
+        }
+        if pointee.size_or_type != 1 {
+            return Err(bad_proto(format!(
+                "arg0 pointee INT is {} bytes, not 1",
+                pointee.size_or_type
+            )));
+        }
+        // arg1: frontend pointer at THE `crypto_type` (the same
+        // first definition `member_counter_in` binds `tfmsize`
+        // from — id equality is the R2-M1 rival check).
+        let ctype_entry = self.find_struct("crypto_type")?;
+        let arg1 = read_u32(self.bytes, proto.aux_at + 12, "proto arg1 type")?;
+        let frontend = self.rec(self.chase_wrappers(arg1)?)?;
+        if frontend.kind != KIND_PTR {
+            return Err(bad_proto("arg1 is not a pointer".to_owned()));
+        }
+        let frontend_id = self.chase_wrappers(frontend.size_or_type)?;
+        if frontend_id != ctype_entry {
+            return Err(bad_proto(
+                "arg1 does not point at STRUCT crypto_type".to_owned(),
+            ));
+        }
+        // Return: the mem-base pointer (address-only use — the
+        // constructor returns the allocation start, `tfm` at
+        // `+tfmsize`, so any pointer type carries it).
+        let ret = proto.size_or_type;
+        if ret == 0 {
+            return Err(bad_proto("return is VOID, not a pointer".to_owned()));
+        }
+        let rec = self.rec(self.chase_wrappers(ret)?)?;
+        if rec.kind != KIND_PTR {
+            return Err(bad_proto("return is not a pointer".to_owned()));
+        }
+        Ok(id)
+    }
+
     /// FUNC id of `name` proven to be a shash route shape
     /// `int (struct shash_desc *, u8 *, [unsigned int])`, plus the
     /// chased STRUCT pointee id: exactly `arity` arguments (2 for
@@ -585,13 +674,15 @@ impl<'a> Btf<'a> {
     /// check in [`Btf::route_proto_id`] compares this pointee
     /// against the entry def), `arg1`/`arg3` pointers (the BPF
     /// never dereferences the buffers, so their targets stay
-    /// unpinned), `arg2`/`arg4` exact 32-bit length words at bit
-    /// offset 0 (the BPF masks the low 32 bits — R2-M2), and a
+    /// unpinned), `arg2`/`arg4` exact 32-bit UNSIGNED length words
+    /// at bit offset 0 (the BPF adds the low word as an unsigned
+    /// byte count — R2-M2 — so a signed word is drift), and a
     /// signed 32-bit int return ([`Btf::int_return_exact`]).
     /// The `crypto_akcipher.base` link offset is NOT proven here:
-    /// it resolves in the aggregate pass (`akcipher_base`,
-    /// loader-side like `shash_base`) and therefore cannot gate a
-    /// per-route validator.
+    /// the route resolver gates these hooks on the link proof
+    /// (`akcipher_base_from_btf` in btf_resolve.rs — tier-2 MAJOR#2
+    /// moved it out of the fail-closed aggregate into route scope),
+    /// so this validator proves the prototype only.
     pub(crate) fn akcipher_sync_proto_id(&self, name: &str) -> Result<(u32, u32), BtfError> {
         let bad_proto = |reason: String| BtfError::BadPrototype {
             name: name.to_owned(),
@@ -667,6 +758,16 @@ impl<'a> Btf<'a> {
             if offset != 0 {
                 return Err(bad_proto(format!(
                     "{what} INT has bit offset {offset}, not 0"
+                )));
+            }
+            // Tier-2 MINOR: the kernel words are `unsigned int`
+            // (encoding 0) and the BPF adds the low word as an
+            // unsigned byte count — a SIGNED word would charge a
+            // negative length as ~4G bytes.
+            let encoding = (data >> 24) & 0x0f;
+            if encoding != 0 {
+                return Err(bad_proto(format!(
+                    "{what} INT encoding is {encoding:#x}, not exactly UNSIGNED"
                 )));
             }
         }
@@ -2506,6 +2607,24 @@ mod tests {
     }
 
     #[test]
+    fn route_dispatch_akcipher_refuses_signed_len() {
+        // Tier-2 MINOR: the length words must be UNSIGNED — the
+        // BPF adds the low word as an unsigned byte count, so a
+        // signed `int` word (encoding 1) is drift even at the
+        // right width (a `-1` would charge ~4G bytes).
+        let bytes = akcipher_sync_image_shaped("crypto_akcipher_sync_decrypt", ("int", 4), true);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .route_proto_id("crypto_akcipher_sync_decrypt")
+            .expect_err("signed length word must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not exactly UNSIGNED")),
+            "encoding-specific refusal: {err:?}"
+        );
+    }
+
+    #[test]
     fn route_dispatch_akcipher_refuses_nonpointer_buf() {
         // `src`/`dst` must be pointers: bare INT buffers are drift.
         let bytes =
@@ -2520,7 +2639,10 @@ mod tests {
     #[test]
     fn route_dispatch_akcipher_refuses_4arg() {
         // Per-symbol dispatch, not blanket acceptance: a 4-arg
-        // sync prototype is drift (want exactly 5).
+        // sync prototype is drift (want exactly 5). The FUNC
+        // targets the captured proto id (a hardcoded id can
+        // self-target and pass at the wrong-kind check instead
+        // of the arity gate).
         let mut img = Img::new();
         let anon = img.anon();
         let tfm_name = img.str("crypto_akcipher");
@@ -2531,15 +2653,19 @@ mod tests {
         let len_id = img.int("unsigned int", 4);
         let ret_id = img.int("int", 4);
         let aux = proto_aux(&[(0, tfm_ptr), (0, src_ptr), (0, len_id), (0, len_id)]);
-        img.rec(anon, KIND_FUNC_PROTO, 4, ret_id, &aux);
+        let proto = img.rec(anon, KIND_FUNC_PROTO, 4, ret_id, &aux);
         let func = img.str("crypto_akcipher_sync_encrypt");
-        img.rec(func, KIND_FUNC, 0, 8, &[]);
+        img.rec(func, KIND_FUNC, 0, proto, &[]);
         let bytes = img.image();
         let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.route_proto_id("crypto_akcipher_sync_encrypt"),
-            Err(BtfError::BadPrototype { .. })
-        ));
+        let err = btf
+            .route_proto_id("crypto_akcipher_sync_encrypt")
+            .expect_err("4-arg sync prototype must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("want exactly 5")),
+            "arity-specific refusal: {err:?}"
+        );
     }
 
     #[test]
@@ -2619,6 +2745,156 @@ mod tests {
             ),
             "names entry vs rival: {err:?}"
         );
+    }
+
+    /// `crypto_alloc_tfm_node` fixture with shape knobs for the
+    /// params-provenance validator
+    /// ([`Btf::alloc_tfm_node_proto_id`]): `arg0_ptr` false makes
+    /// arg0 a bare INT (non-pointer); `arg1` selects the
+    /// frontend shape (0 = PTR at the bound `crypto_type`
+    /// entry, 1 = bare INT, 2 = PTR at STRUCT `crypto_tfm`,
+    /// 3 = PTR at a rival second `crypto_type` STRUCT);
+    /// `ret` selects the return (0 = PTR, 1 = VOID, 2 = INT);
+    /// `nargs` is the prototype arity (5 accepts; anything
+    /// else refuses at the arity gate).
+    fn alloc_tfm_node_image_shaped(arg0_ptr: bool, arg1: u32, ret: u32, nargs: u32) -> Vec<u8> {
+        let mut img = Img::new();
+        let anon = img.anon();
+        let ctype_name = img.str("crypto_type");
+        let ctype_entry = img.rec(ctype_name, KIND_STRUCT, 0, 64, &[]);
+        let u8_id = img.int("unsigned char", 1);
+        let u32_id = img.int("unsigned int", 4);
+        let int_id = img.int("int", 4);
+        let name = if arg0_ptr {
+            img.rec(anon, KIND_PTR, 0, u8_id, &[])
+        } else {
+            u8_id
+        };
+        let frontend = match arg1 {
+            1 => u8_id,
+            2 => {
+                let tfm_name = img.str("crypto_tfm");
+                let tfm_entry = img.rec(tfm_name, KIND_STRUCT, 0, 64, &[]);
+                img.rec(anon, KIND_PTR, 0, tfm_entry, &[])
+            }
+            3 => {
+                let rival_name = img.str("crypto_type");
+                let rival_entry = img.rec(rival_name, KIND_STRUCT, 0, 64, &[]);
+                img.rec(anon, KIND_PTR, 0, rival_entry, &[])
+            }
+            _ => img.rec(anon, KIND_PTR, 0, ctype_entry, &[]),
+        };
+        let mut args = vec![
+            (0, name),
+            (0, frontend),
+            (0, u32_id),
+            (0, u32_id),
+            (0, int_id),
+        ];
+        args.truncate(nargs as usize);
+        while args.len() < nargs as usize {
+            args.push((0, u32_id));
+        }
+        let aux = proto_aux(&args);
+        let ret_id = match ret {
+            1 => 0,
+            2 => int_id,
+            _ => img.rec(anon, KIND_PTR, 0, 0, &[]),
+        };
+        // Capture the proto id (never hardcode it — see the
+        // `refuses_4arg` fixture note above).
+        let proto = img.rec(anon, KIND_FUNC_PROTO, nargs, ret_id, &aux);
+        let func = img.str("crypto_alloc_tfm_node");
+        img.rec(func, KIND_FUNC, 0, proto, &[]);
+        img.image()
+    }
+
+    #[test]
+    fn alloc_tfm_node_exact_shape_accepts() {
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.alloc_tfm_node_proto_id()
+            .expect("exact alloc shape validates");
+    }
+
+    #[test]
+    fn alloc_tfm_node_wrong_arity_refuses() {
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 4);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .alloc_tfm_node_proto_id()
+            .expect_err("4-arg alloc prototype must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("want exactly 5")),
+            "arity-specific refusal: {err:?}"
+        );
+    }
+
+    #[test]
+    fn alloc_tfm_node_nonpointer_name_refuses() {
+        let bytes = alloc_tfm_node_image_shaped(false, 0, 0, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.alloc_tfm_node_proto_id(),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn alloc_tfm_node_nonpointer_frontend_refuses() {
+        let bytes = alloc_tfm_node_image_shaped(true, 1, 0, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.alloc_tfm_node_proto_id(),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn alloc_tfm_node_wrong_frontend_struct_refuses() {
+        // arg1 at STRUCT `crypto_tfm` (not `crypto_type`): the
+        // `tfmsize` read would land in the wrong object.
+        let bytes = alloc_tfm_node_image_shaped(true, 2, 0, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.alloc_tfm_node_proto_id(),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn alloc_tfm_node_rival_frontend_refuses() {
+        // R2-M1: arg1 at the SECOND same-named STRUCT while the
+        // bound entry is the first — refuses by id inequality.
+        let bytes = alloc_tfm_node_image_shaped(true, 3, 0, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.alloc_tfm_node_proto_id(),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn alloc_tfm_node_void_return_refuses() {
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 1, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.alloc_tfm_node_proto_id(),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn alloc_tfm_node_nonpointer_return_refuses() {
+        // The mem base must arrive as a pointer: an INT return
+        // would add `tfmsize` to a scalar.
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 2, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.alloc_tfm_node_proto_id(),
+            Err(BtfError::BadPrototype { .. })
+        ));
     }
 
     #[test]
