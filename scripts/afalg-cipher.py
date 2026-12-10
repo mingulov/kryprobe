@@ -13,6 +13,7 @@ be exactly 32B) and decrypts it back N times, asserting the
 """
 import os
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -21,6 +22,8 @@ ALG_SET_KEY, ALG_SET_IV, ALG_SET_OP = 1, 2, 3
 ALG_OP_ENCRYPT, ALG_OP_DECRYPT = 1, 0
 
 which, alg, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+if which not in ("enc", "dec"):
+    raise SystemExit(f"verb must be enc or dec, got {which!r}")
 opflag = ALG_OP_ENCRYPT if which == "enc" else ALG_OP_DECRYPT
 
 if which == "enc":
@@ -38,8 +41,16 @@ else:
     if not os.path.isdir(sys.argv[4]):
         raise SystemExit(f"not a directory: {sys.argv[4]}")
     ctpath = os.path.join(sys.argv[4], "ct.bin")
-    with open(ctpath, "rb") as f:
-        ct = f.read()
+    # No symlink follow, no FIFO hang (O_NONBLOCK + regular-file
+    # check), no unbounded read: at most 33 bytes, exactly 32 wanted.
+    try:
+        fd = os.open(ctpath, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise SystemExit(f"cannot open ciphertext file {ctpath}: {e}") from None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise SystemExit(f"not a regular file: {ctpath}")
+        ct = f.read(33)
     if len(ct) != 32:
         raise SystemExit(f"bad ciphertext file {ctpath}: {len(ct)} bytes")
 
