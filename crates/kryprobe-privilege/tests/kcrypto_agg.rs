@@ -1748,6 +1748,23 @@ fn c3_first_member_links_reverified() {
         checked += 1;
     }
     if checked == 0 {
+        // Vacuity guard (tier-1 MINOR): a zero-check pass must still
+        // prove WHY nothing was lit — every C3 family unneeded or
+        // darkened per the bringup, with the darken reasons named
+        // (a kernel that wrongly darkens everything passes loudly,
+        // not silently; the moved-link refusal itself is pinned by
+        // the synthetic `FirstMemberMoved` fixtures).
+        assert!(
+            !need.sk && !need.aead && !need.ahash && !need.shash,
+            "no link checked but a family is lit (lit-mapping breakage?)"
+        );
+        for darken in &bringup.darkened {
+            println!(
+                "SKIP cause: {} family darkened: {}",
+                darken.family.display(),
+                darken.reason
+            );
+        }
         println!("SKIP: no C3 link lit on this kernel — nothing to reverify");
     }
 }

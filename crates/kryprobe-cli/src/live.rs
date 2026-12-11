@@ -78,7 +78,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 pub mod telemetry;
-use self::telemetry::{audit_attach_line, audit_attach_line_hooks, audit_object_line};
+use self::telemetry::{
+    audit_attach_line, audit_attach_line_hooks, audit_attach_line_unavailable, audit_object_line,
+};
 pub use self::telemetry::{
     render_enrichment_line, telemetry_ctx_line, telemetry_detail_occupancy_line,
     telemetry_miss_line, telemetry_occupancy_line, telemetry_stop_line, telemetry_tick_line,
@@ -3091,15 +3093,19 @@ fn run_live_session_inner(
         let (expected_points, coverage) = hook_coverage();
         // D4.2: the attach audit carries the retained per-point
         // outcomes (load + attach verdicts); a session that cannot
-        // report them degrades to the counts-only line (never a
-        // failed session — the audit is evidence, not a gate).
+        // report them degrades to the counts line with the
+        // unavailability reason (never a failed session — the audit
+        // is evidence, not a gate — and never silently the
+        // lifecycle shape, which omits `hooks` by design).
         let audit = match concrete.session_points(generation) {
             Ok(points) => audit_attach_line_hooks(
                 attached_points,
                 expected_points,
                 &audit_hook_words(&points, &coverage),
             ),
-            Err(_) => audit_attach_line(attached_points, expected_points),
+            Err(err) => {
+                audit_attach_line_unavailable(attached_points, expected_points, &err.to_string())
+            }
         };
         emit_audit(cfg.json_audit, &audit);
         // Hook coverage rides the human stderr channel (never
@@ -3554,6 +3560,21 @@ mod tests {
         assert_eq!(
             attach,
             serde_json::json!({"audit": "attach", "attached": 9, "expected": 9})
+        );
+        // Tier-1 MINOR: the failure fallback carries its reason —
+        // distinguishable from the lifecycle shape (no `hooks` key
+        // by design) and from the hook-words line.
+        let unavailable: serde_json::Value =
+            serde_json::from_str(&audit_attach_line_unavailable(9, 9, "generation mismatch"))
+                .expect("unavailable line parses");
+        assert_eq!(
+            unavailable,
+            serde_json::json!({
+                "audit": "attach",
+                "attached": 9,
+                "expected": 9,
+                "hooks_unavailable": "generation mismatch",
+            })
         );
         // D4.2: hook words list per-point outcomes first
         // (program names, doctor vocabulary), then unvalidated
