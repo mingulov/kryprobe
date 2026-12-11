@@ -98,8 +98,13 @@ averaged):
   `cryptlen` covers ciphertext + auth tag (the kernel refuses
   `cryptlen < authsize` with `-EINVAL`, so a decrypt operand
   always includes the tag bytes).
-- ahash digest/final/finup/update: `ahash_request.nbytes`.
-- shash digest/finup/update/final: the `len` argument word.
+- ahash digest/finup/update: `ahash_request.nbytes`.
+- shash digest/finup/update: the `len` argument word.
+- akcipher sync encrypt/decrypt: the `slen` argument word.
+- Zero-byte legs (operand literal `0`, never measured): ahash and
+  shash `final` (finalization consumes prior state — charging
+  `nbytes` there would double-count the update leg, and shash
+  final takes no length argument), ahash `init`, and alloc rows.
 - Queued rows carry `bytes = 0` (unavailable, not measured):
   on the queued path the length read is skipped (the request
   lifetime at fexit is unproven while the engine may complete

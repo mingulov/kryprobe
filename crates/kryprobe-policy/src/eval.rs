@@ -206,22 +206,63 @@ pub(crate) fn rule_matches(rule: &Rule, obs: &NativeObservation) -> bool {
     true
 }
 
-/// Pattern-level unsatisfiability (tier-1 round-10 MAJOR): a
-/// `Selected` deny whose `result` pattern cannot match `"ok"` can
-/// never fire on any row — `stage_matches` requires `result ==
-/// "ok"` while `rule_matches` additionally requires the glob to
-/// hit the row's result. Unevaluable by construction, even over
-/// an empty capture/selection where the per-observation
+/// Pattern-level unsatisfiability (tier-1 round-10 MAJOR,
+/// extended round-11): a deny that can never fire on any
+/// fully-specified row. Unevaluable by construction, even over an
+/// empty capture/selection where the per-observation
 /// `rule_specified` gate has nothing to bite on. Shared by
 /// `rule_specified` and both evaluators' unevaluable arms so the
-/// definition cannot drift between them.
+/// definition cannot drift between them. Three decidable classes:
+/// (1) `Selected` with a `result` pattern that cannot match
+/// `"ok"`; (2) an empty pattern on a specifiedness-gated positive
+/// string key; (3) a universal `driver_not`. General
+/// glob-inclusion contradictions (e.g. `driver: abc` plus
+/// `driver_not: a*`) stay out of scope.
 pub(crate) fn rule_unsatisfiable(rule: &Rule) -> bool {
-    rule.match_spec.stage == Some(Stage::Selected)
-        && rule
-            .match_spec
+    let spec = &rule.match_spec;
+    // Class 1 (round-10): `stage_matches` requires `result ==
+    // "ok"` while `rule_matches` additionally requires the glob
+    // to hit the row's result.
+    if spec.stage == Some(Stage::Selected)
+        && spec
             .result
             .as_deref()
             .is_some_and(|pattern| !glob::matches(pattern, "ok"))
+    {
+        return true;
+    }
+    // Class 2 (round-11): specifiedness requires a non-empty value
+    // for every constrained string key while glob `""` matches only
+    // `""` — an empty positive pattern never fires on a specified
+    // row. `driver_not` is excluded: its negated semantics make an
+    // empty pattern vacuous (always passes), not unsatisfiable.
+    if [
+        &spec.algorithm,
+        &spec.driver,
+        &spec.family,
+        &spec.operation,
+        &spec.result,
+        &spec.context,
+        &spec.comm,
+        &spec.module,
+    ]
+    .iter()
+    .any(|pattern| pattern.as_deref() == Some(""))
+    {
+        return true;
+    }
+    // Class 3 (round-11): the exclusion fires only on glob
+    // non-match while specifiedness requires a non-empty driver,
+    // so a `driver_not` matching every non-empty string never
+    // fires on a specified row.
+    if spec
+        .driver_not
+        .as_deref()
+        .is_some_and(glob::matches_all_nonempty)
+    {
+        return true;
+    }
+    false
 }
 
 /// Whether a deny rule is evaluable against an observation: the
