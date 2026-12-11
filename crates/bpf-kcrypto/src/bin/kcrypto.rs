@@ -23,10 +23,13 @@
 //! - Identity chase failures (null/exotic inputs) skip the observation
 //!   entirely (including `KTOT`): `KTOT` counts attributed observations,
 //!   so it equals the `KAGG` sum whenever `KAGG` does not overflow.
-//! - A queued ahash verdict skips the chase instead (tier-2 C4: the
-//!   request lifetime is unproven on the queued path): the return
-//!   count lands in `KTOT` only, reported via `KATTRLOSS`, so `KTOT`
-//!   can exceed the `KAGG` sum by the queued-unattributed count.
+//! - A queued verdict on a raw leg (ahash five + skcipher/AEAD
+//!   four — tier-2 C4, extended tier-2 C5: the request lifetime
+//!   is unproven on the queued path) skips length, chase, and
+//!   name reads alike: the return count lands in `KTOT` only
+//!   (zero bytes), counted separately in `KQSKIP`, so `KTOT`
+//!   exceeds the `KAGG` sum by exactly the queued-omission
+//!   count (`KTOT == ΣKAGG + KQSKIP`).
 //!
 //! Privacy: the sensor reads pointers (for chasing), `cra_name`,
 //! `cra_driver_name`, the requested alloc name, length words, the shash
@@ -423,6 +426,15 @@ static KCTXOVF: HashMap<u64, u8> = HashMap::with_max_entries(256, 0);
 // map; host folds lanes × slots saturating at 255).
 #[map]
 static KATTRLOSS: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS, 0);
+// Tier-2 C5: dedicated queued-omission counter, one slot per
+// program ordinal — deliberately NOT folded into `KATTRLOSS`
+// (an omission attempts no insertion, so sharing the
+// insert-failure flag would misreport it). EXACT per-CPU u64
+// (plain saturating add — saturates only at u64::MAX), so the
+// host reconciles `KTOT == ΣKAGG + KQSKIP` exactly; the
+// conservation oracle and the integrity summary read it.
+#[map]
+static KQSKIP: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS, 0);
 
 // ---------------------------------------------------------------------------
 // Helpers (all #[inline(always)]: R4 call-free)
@@ -919,10 +931,10 @@ fn drop_inc(prog: u32, site: u32) {
 }
 
 /// Attribution-loss flag: `KWHO`/`KERR`/`KPARAMS` insert failed
-/// while the key stayed absent, or a queued ahash observation
-/// skipped its identity chase (tier-2 C4 MAJOR — the chase is
-/// unproven there, so the observation is unattributable by
-/// construction). Bumps this CPU's lane of the `prog`
+/// while the key stayed absent. (Queued chase-skips ride the
+/// separate `KQSKIP` counter — tier-2 C5: an omission attempts
+/// no insertion, so sharing this flag would misreport it.)
+/// Bumps this CPU's lane of the `prog`
 /// slot in the dedicated `KATTRLOSS` array, each increment saturating
 /// at 255 (F02/BPF2: a lazily inserted `KIDN` marker went blind
 /// exactly when the identity gate filled, so loss rides its own
@@ -940,6 +952,22 @@ fn who_drops_inc(prog: u32) {
             if *slot < 255 {
                 *slot = (*slot).saturating_add(1);
             }
+        }
+    }
+}
+
+/// Queued-omission count (tier-2 C5): a gated raw leg skipped
+/// its length/chase/name reads on QUEUED. Bumps this CPU's lane
+/// of the `prog` slot in the dedicated `KQSKIP` array — EXACT
+/// (plain saturating `u64`, saturates only at `u64::MAX`), so
+/// the host reconciles `KTOT == ΣKAGG + KQSKIP` exactly. A
+/// missing slot (live-impossible on a `PerCpuArray`) is
+/// ignored, same as [`drop_inc`].
+#[inline(always)]
+fn qskip_inc(prog: u32) {
+    if let Some(slot) = KQSKIP.get_ptr_mut(prog) {
+        unsafe {
+            *slot = (*slot).saturating_add(1);
         }
     }
 }
@@ -1435,19 +1463,25 @@ fn who_record(
     record_kerr(prog, kh, kerr);
 }
 
-/// Record one QUEUED ahash observation with the identity chase
-/// skipped (tier-2 C4 MAJOR): on the queued path the crypto
-/// engine can run completion independently of the submitter
-/// reaching fexit (`crypto/crypto_engine.c`, 7.4 tree), so the
-/// request lifetime at fexit is unproven — no chase and no name
-/// read may run. The return count is preserved in this
-/// program's `KTOT` slot (calls + queued); the missing
-/// attribution is reported via `KATTRLOSS` ([`who_drops_inc`]).
-/// No `KAGG` row (there is no identity to key it by), no
-/// `KWHO`/`KERR`/ring event. Sync legs need no rule: their
-/// wrappers wait the queued pair away (`crypto_wait_req`), so a
-/// queued verdict there is terminal and the request lifetime is
-/// proven by completion.
+/// Record one QUEUED observation on a raw leg with the identity
+/// chase skipped (tier-2 C4 MAJOR, extended tier-2 C5): on the
+/// queued path the crypto engine can run completion
+/// independently of the submitter reaching fexit
+/// (`crypto/crypto_engine.c`, 7.4 tree) — a completion can even
+/// free the request storage — so the request lifetime at fexit
+/// is unproven: no chase, no length read, and no name read may
+/// run. The return count is preserved in this program's `KTOT`
+/// slot (calls + queued, zero bytes); the omission is counted
+/// separately in `KQSKIP` ([`qskip_inc`] — tier-2 C5, never
+/// folded into the `KATTRLOSS` insert-failure flag). No `KAGG`
+/// row (there is no identity to key it by), no
+/// `KWHO`/`KERR`/ring event. Excluded: the
+/// `crypto_akcipher_sync_*` legs (those wrappers wait in
+/// `crypto_wait_req` — `crypto/akcipher.c` — and the BPF reads
+/// the caller's transform plus scalar arguments, so QUEUED is
+/// impossible there; a terminal `-EBUSY` counts ERR under the
+/// by-sign classifier — tier-2 C5 ruling) and the shash legs
+/// (fully synchronous — QUEUED unreachable).
 #[inline(always)]
 fn observe_queued_unattributed(prog: u32, nbytes: u64) -> i32 {
     // SAFETY: helper with no pointer arguments.
@@ -1457,7 +1491,7 @@ fn observe_queued_unattributed(prog: u32, nbytes: u64) -> i32 {
             update_slot(tot, nbytes, now, KRES_QUEUED);
         }
     }
-    who_drops_inc(prog);
+    qskip_inc(prog);
     0
 }
 
@@ -1847,9 +1881,22 @@ fn kcrypto_skenc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SKENC, KDROPS_FRET);
         return 0;
     };
-    let nbytes = read_u32(req) as u64;
-    let alg = chase_req(req, cfg.sk_req_base, cfg.async_tfm, cfg.tfm_alg);
+    // Classify FIRST (tier-2 C5 MAJOR): these are raw APIs
+    // returning the provider status directly (`crypto/skcipher.c`,
+    // 7.4 tree) — on QUEUED the request lifetime at fexit is
+    // unproven (completion can even free the request storage),
+    // so BOTH the length read and the chase are gated behind
+    // the shared lazy pins and the queued observation counts
+    // unattributed with zero bytes.
+    let res = classify_ret(ret as i32);
+    let nbytes = nbytes_for_res(res, || read_u32(req) as u64);
+    let alg = chase_for_res(res, || {
+        chase_req(req, cfg.sk_req_base, cfg.async_tfm, cfg.tfm_alg)
+    });
     if alg == 0 {
+        if res == KRES_QUEUED {
+            return observe_queued_unattributed(KPROG_SKENC, nbytes);
+        }
         drop_inc(KPROG_SKENC, KDROPS_CHASE);
         return 0;
     }
@@ -1857,7 +1904,7 @@ fn kcrypto_skenc_inner(ctx: FExitContext) -> i32 {
         KPROG_SKENC,
         KFAM_SK,
         KOP_ENC,
-        classify_ret(ret as i32),
+        res,
         nbytes,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -1894,9 +1941,18 @@ fn kcrypto_skdec_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SKDEC, KDROPS_FRET);
         return 0;
     };
-    let nbytes = read_u32(req) as u64;
-    let alg = chase_req(req, cfg.sk_req_base, cfg.async_tfm, cfg.tfm_alg);
+    // Classify FIRST (tier-2 C5 MAJOR — same raw-API
+    // argument as the encrypt leg): length and chase both run
+    // only off-QUEUED via the shared lazy pins.
+    let res = classify_ret(ret as i32);
+    let nbytes = nbytes_for_res(res, || read_u32(req) as u64);
+    let alg = chase_for_res(res, || {
+        chase_req(req, cfg.sk_req_base, cfg.async_tfm, cfg.tfm_alg)
+    });
     if alg == 0 {
+        if res == KRES_QUEUED {
+            return observe_queued_unattributed(KPROG_SKDEC, nbytes);
+        }
         drop_inc(KPROG_SKDEC, KDROPS_CHASE);
         return 0;
     }
@@ -1904,7 +1960,7 @@ fn kcrypto_skdec_inner(ctx: FExitContext) -> i32 {
         KPROG_SKDEC,
         KFAM_SK,
         KOP_DEC,
-        classify_ret(ret as i32),
+        res,
         nbytes,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -1942,9 +1998,20 @@ fn kcrypto_aeadenc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AEADENC, KDROPS_FRET);
         return 0;
     };
-    let nbytes = read_u32(req.wrapping_add(cfg.aead_cryptlen_off as u64)) as u64;
-    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    // Classify FIRST (tier-2 C5 MAJOR): raw API returning
+    // the provider status directly (`crypto/aead.c`, 7.4 tree)
+    // — an AEAD completion can free the allocation containing
+    // the request, so length and chase both run only
+    // off-QUEUED via the shared lazy pins.
+    let res = classify_ret(ret as i32);
+    let nbytes = nbytes_for_res(res, || {
+        read_u32(req.wrapping_add(cfg.aead_cryptlen_off as u64)) as u64
+    });
+    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
     if alg == 0 {
+        if res == KRES_QUEUED {
+            return observe_queued_unattributed(KPROG_AEADENC, nbytes);
+        }
         drop_inc(KPROG_AEADENC, KDROPS_CHASE);
         return 0;
     }
@@ -1952,7 +2019,7 @@ fn kcrypto_aeadenc_inner(ctx: FExitContext) -> i32 {
         KPROG_AEADENC,
         KFAM_AEAD,
         KOP_ENC,
-        classify_ret(ret as i32),
+        res,
         nbytes,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -1990,9 +2057,18 @@ fn kcrypto_aeaddec_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AEADDEC, KDROPS_FRET);
         return 0;
     };
-    let nbytes = read_u32(req.wrapping_add(cfg.aead_cryptlen_off as u64)) as u64;
-    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    // Classify FIRST (tier-2 C5 MAJOR — same raw-API
+    // argument as the encrypt leg): length and chase both run
+    // only off-QUEUED via the shared lazy pins.
+    let res = classify_ret(ret as i32);
+    let nbytes = nbytes_for_res(res, || {
+        read_u32(req.wrapping_add(cfg.aead_cryptlen_off as u64)) as u64
+    });
+    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
     if alg == 0 {
+        if res == KRES_QUEUED {
+            return observe_queued_unattributed(KPROG_AEADDEC, nbytes);
+        }
         drop_inc(KPROG_AEADDEC, KDROPS_CHASE);
         return 0;
     }
@@ -2000,7 +2076,7 @@ fn kcrypto_aeaddec_inner(ctx: FExitContext) -> i32 {
         KPROG_AEADDEC,
         KFAM_AEAD,
         KOP_DEC,
-        classify_ret(ret as i32),
+        res,
         nbytes,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2039,15 +2115,18 @@ fn kcrypto_ahash_inner(ctx: FExitContext) -> i32 {
         return 0;
     };
     let res = classify_ret(ret as i32);
-    let nbytes = read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64;
+    // Queued length is unavailable (tier-2 C5 MAJOR): a digest
+    // completion can free the request storage, and a probe read
+    // can succeed on reused storage and charge an unrelated
+    // value — so the length runs through the shared lazy
+    // `nbytes_for_res` like update/finup (QUEUED charges 0
+    // without reading). (The wrapper never adjusts `nbytes`,
+    // but that only matters when the storage is the request's.)
+    let nbytes = nbytes_for_res(res, || {
+        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
+    });
     // Queued identity is unavailable (tier-2 C4 MAJOR): the
-    // shared `chase_for_res` pin skips the chase on QUEUED. The
-    // eager length above ALSO runs on QUEUED (honest note,
-    // tier-1 MINOR: under the C4 lifetime argument that read is
-    // unproven too — but the digest wrapper never adjusts
-    // `nbytes`, so a live request yields the caller's length, a
-    // dead one folds to 0 in the probe helper; pre-existing C3
-    // carve-out, unchanged by this fix).
+    // shared `chase_for_res` pin skips the chase on QUEUED.
     let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
     if alg == 0 {
         if res == KRES_QUEUED {
@@ -2500,8 +2579,9 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
     // reader — tier-2 C3: the request lifetime at fexit is
     // unproven on the queued path, so the read must not run
     // there at all, however probe-safe it looks). (The digest
-    // leg needs no rule: its wrapper never adjusts `nbytes`;
-    // final/init charge 0 unconditionally.)
+    // leg runs the same lazy pin — tier-2 C5: reused storage
+    // can charge an unrelated value; final/init charge 0
+    // unconditionally.)
     let nbytes = nbytes_for_res(res, || {
         read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
     });

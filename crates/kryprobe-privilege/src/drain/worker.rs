@@ -332,7 +332,8 @@ mod tests {
         report.push_summary(BackendSummary {
             backend: BackendId::KCrypto,
             observations: 0,
-            integrity: crate::kcrypto_backend::integrity_for_counts(100, Some(125), 7, 0).unwrap(),
+            integrity: crate::kcrypto_backend::integrity_for_counts(100, Some(125), 7, 0, 0)
+                .unwrap(),
         });
         report.feed_shared_losses(stats.shared_losses(0)).unwrap();
         let total = report.session_integrity_checked().unwrap();

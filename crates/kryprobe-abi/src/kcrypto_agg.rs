@@ -172,9 +172,9 @@ pub const KIDN_DROPS: u64 = u64::MAX;
 /// the K5 attribution-insert-failure flag lives in its own
 /// `PerCpuArray<u64>` instead of a lazily inserted `KIDN` marker, so a
 /// full identity gate can no longer hide caller-map insertion loss).
-/// Tier-2 C4 widening: the flag also covers queued ahash
-/// observations whose identity chase was deliberately skipped
-/// (reported, unattributed by construction).
+/// Insert failures ONLY (tier-2 C5 reverted the C4 widening:
+/// queued chase-skips ride the separate exact [`KQSKIP_SLOTS`]
+/// counter — an omission attempts no insertion).
 /// Disjoint per-program lanes (ADR-0013, same argument as
 /// `KCTX_DROPS`): the trampoline guard serializes each program
 /// against itself per CPU, so no BPF atomic RMW is needed.
@@ -182,9 +182,8 @@ pub const KATTRLOSS_SLOTS: u32 = N_KPROGS;
 
 /// `KATTRLOSS` saturation cap: every BPF lane increment saturates
 /// here and the host CPU x program fold saturates here too. The folded
-/// `who_drops` diagnostic is a 0..=255 flag (nonzero = attribution
-/// loss occurred — insert failure or queued chase-skip), NEVER an
-/// exact lost-call count. Separate from
+/// `who_drops` diagnostic is a 0..=255 flag (nonzero = caller loss
+/// occurred), NEVER an exact lost-call count. Separate from
 /// [`KIDN_DROPS`] so ring loss and attribution loss stay distinguishable.
 pub const KATTRLOSS_CAP: u64 = 255;
 
@@ -198,6 +197,30 @@ pub fn kattrloss_fold(values: &[u64]) -> u64 {
     let mut total = 0u64;
     for &v in values {
         total = total.saturating_add(v).min(KATTRLOSS_CAP);
+    }
+    total
+}
+
+/// `KQSKIP` slots: one per fexit program ordinal (tier-2 C5 —
+/// the queued-omission counter lives in its own
+/// `PerCpuArray<u64>` instead of sharing the `KATTRLOSS`
+/// insert-failure flag, so deliberate omissions and failed
+/// insertions stay distinguishable end to end).
+/// Disjoint per-program lanes (ADR-0013, same argument as
+/// [`KATTRLOSS_SLOTS`]).
+pub const KQSKIP_SLOTS: u32 = N_KPROGS;
+
+/// Fold `KQSKIP` lane values (CPU x program slots, plain
+/// saturating BPF `u64`s) into the queued-omission count:
+/// EXACT saturating sum (saturates only at `u64::MAX`), so the
+/// conservation oracle reconciles `KTOT == ΣKAGG + KQSKIP`
+/// exactly. Pure: unittests drive it directly, live reads
+/// decode LE `u64` lanes first.
+#[must_use]
+pub fn kqskip_fold(values: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for &v in values {
+        total = total.saturating_add(v);
     }
     total
 }
@@ -1089,6 +1112,18 @@ pub fn vparams_from_bytes(bytes: &[u8]) -> Option<VParams> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kqskip_fold_sums_exactly_and_saturates_only_at_max() {
+        // Tier-2 C5: the conservation oracle reconciles
+        // `KTOT == ΣKAGG + KQSKIP` against this fold, so it
+        // must be exact (no 255 cap, unlike `kattrloss_fold`).
+        assert_eq!(kqskip_fold(&[]), 0);
+        assert_eq!(kqskip_fold(&[0, 0, 0]), 0);
+        assert_eq!(kqskip_fold(&[1, 2, 300]), 303);
+        assert_eq!(kqskip_fold(&[u64::MAX, 1]), u64::MAX);
+        assert_eq!(kqskip_fold(&[u64::MAX, u64::MAX]), u64::MAX);
+    }
 
     #[test]
     fn fold_sums_counters_and_histogram_saturating() {

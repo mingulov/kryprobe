@@ -3643,7 +3643,11 @@ mod tests {
             b.rec(o_name, KIND_FUNC, 1, false, target);
         }
         // [12] INT char, [13]/[14] ARRAY char[64] (elem [12], idx [1]).
-        b.rec(0, KIND_INT, 0, false, 1);
+        // Named (tier-2 C5 BLOCKER): the alloc row proof pins
+        // the resolved leaf name, and the healthy combo must
+        // carry it.
+        let o_char = b.str("char");
+        b.rec(o_char, KIND_INT, 0, false, 1);
         b.word(0x0100_0008);
         for _ in 0..2 {
             b.rec(0, KIND_ARRAY, 0, false, 0);
@@ -4328,10 +4332,12 @@ mod tests {
     fn lifecycle_proto_rival_fixture(destroy_rival: bool, swap_aead_op: bool) -> Vec<u8> {
         use crate::btf::{KIND_ARRAY, KIND_PTR};
         let mut b = BtfBuild::new();
-        // [1] INT u32, [2] INT char.
+        // [1] INT u32, [2] INT char (named — tier-2 C5
+        // BLOCKER: the alloc arg0 proof pins the leaf name).
         b.rec(0, KIND_INT, 0, false, 4);
         b.word(0x0100_0020);
-        b.rec(0, KIND_INT, 0, false, 1);
+        let o_char = b.str("char");
+        b.rec(o_char, KIND_INT, 0, false, 1);
         b.word(0x0100_0008);
         // [3] STRUCT refcount_struct { refs: [1] @0 }.
         let o_rc = b.str("refcount_struct");

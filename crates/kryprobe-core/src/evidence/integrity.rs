@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Integrity model: nine loss/corruption counters, default zero.
+//! Integrity model: ten loss/corruption counters, default zero.
 //!
 //! Follows CONTRACTS §9. Aggregate counters can stay exact while detailed
 //! events go partial; these counters are the receipts that prove it.
@@ -41,6 +41,12 @@ pub struct IntegritySummary {
     /// Omissions forced by budget exhaustion.
     #[serde(with = "crate::evidence::wire::u64_string")]
     pub budget_omissions: u64,
+    /// Observations counted in totals but deliberately left
+    /// unattributed (tier-2 C5: a gated sensor leg skipped its
+    /// identity reads on a queued return — the count is exact,
+    /// never a flag).
+    #[serde(with = "crate::evidence::wire::u64_string")]
+    pub queued_attribution_omissions: u64,
 }
 
 impl IntegritySummary {
@@ -71,6 +77,9 @@ impl IntegritySummary {
                 .unknown_generation_events
                 .saturating_add(other.unknown_generation_events),
             budget_omissions: self.budget_omissions.saturating_add(other.budget_omissions),
+            queued_attribution_omissions: self
+                .queued_attribution_omissions
+                .saturating_add(other.queued_attribution_omissions),
         }
     }
 

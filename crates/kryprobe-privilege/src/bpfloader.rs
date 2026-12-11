@@ -31,7 +31,7 @@ pub use parse::{
 };
 
 use crate::fd::OwnedFd;
-use kryprobe_abi::kcrypto_agg::{KATTRLOSS_SLOTS, KDROPS_SLOTS, KTOT_SLOTS};
+use kryprobe_abi::kcrypto_agg::{KATTRLOSS_SLOTS, KDROPS_SLOTS, KQSKIP_SLOTS, KTOT_SLOTS};
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS};
 use kryprobe_core::ProgramId;
 
@@ -256,6 +256,15 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             max_entries: KATTRLOSS_SLOTS,
         },
     ),
+    (
+        "KQSKIP",
+        MapDims {
+            map_type: 6,
+            key_size: 4,
+            value_size: 8,
+            max_entries: KQSKIP_SLOTS,
+        },
+    ),
 ];
 
 /// One parsed map: name + dims as found in the object.
@@ -461,6 +470,10 @@ pub struct KcryptoMaps {
     /// program — ADR-0013; each lane saturates at 255 and the host
     /// fold saturates at 255 into `who_drops`).
     pub attr_loss: OwnedFd,
+    /// `KQSKIP` (tier-2 C5 queued-omission counter, one exact
+    /// per-CPU u64 lane per program — ADR-0013; the host folds
+    /// lanes × slots exactly for conservation + integrity).
+    pub qskip: OwnedFd,
 }
 
 /// Fully loaded kcrypto object: maps + per-program fds, all RAII-owned.

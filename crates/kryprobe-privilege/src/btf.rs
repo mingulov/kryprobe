@@ -317,19 +317,22 @@ impl<'a> Btf<'a> {
     }
 
     /// Prove the arg0 name leaf both alloc validators read
-    /// (tier-2 C4 BLOCKER): the BPF copies a NUL-terminated name
-    /// through this pointer, so the leaf must be a plain `char` —
-    /// KIND_INT, 1 byte, a full eight-bit value at bit offset
-    /// zero, encoding signed-or-unsigned (the observed set: host
-    /// BTF emits encoding none, el9 emits SIGNED). A same-width
-    /// non-string leaf (`_Bool`, bitfield) refuses: such an
-    /// object holds no NUL-terminated string, so the copy would
-    /// over-read past it. `u8`-shaped leaves pass (identical
-    /// bytes on the wire — only the value shape matters, never
-    /// the name). `pointee_id` is the already-chased arg0
-    /// pointee; `proto_name` names the refused prototype.
-    /// Corrupt images stay [`BtfError::BadBtf`]; well-formed but
-    /// incompatible leaves are [`BtfError::BadPrototype`].
+    /// (tier-2 C4 BLOCKER, name leg tier-2 C5 BLOCKER): the BPF
+    /// copies a NUL-terminated name through this pointer, so the
+    /// leaf must be a plain `char` — KIND_INT, 1 byte, a full
+    /// eight-bit value at bit offset zero, encoding
+    /// signed-or-unsigned (the observed set: host BTF emits
+    /// encoding none, el9 emits SIGNED), NAMED `char` (all four
+    /// BTF images name it so — a same-shape `unsigned char`
+    /// leaf is a different declared type and refuses). A
+    /// same-width non-string leaf (`_Bool`, bitfield) refuses:
+    /// such an object holds no NUL-terminated string, so the
+    /// copy would over-read past it. `pointee_id` is the
+    /// already-chased arg0 pointee (qualifiers and typedefs
+    /// resolved — the name pins the resolved leaf);
+    /// `proto_name` names the refused prototype. Corrupt images
+    /// stay [`BtfError::BadBtf`]; well-formed but incompatible
+    /// leaves are [`BtfError::BadPrototype`].
     fn prove_char_leaf(&self, pointee_id: u32, proto_name: &str) -> Result<(), BtfError> {
         let bad_proto = |reason: String| BtfError::BadPrototype {
             name: proto_name.to_owned(),
@@ -358,6 +361,16 @@ impl<'a> Btf<'a> {
         if encoding != 0 && encoding != 1 {
             return Err(bad_proto(format!(
                 "arg0 pointee INT encoding is {encoding:#x}, not plain char (signed/unsigned only)"
+            )));
+        }
+        // Name leg (tier-2 C5 BLOCKER): the resolved leaf must
+        // be NAMED `char` — shape alone admits `unsigned char`,
+        // a different declared type. Runs last so the
+        // value-shape pins keep their reasons.
+        if !self.name_is(pointee, "char")? {
+            let actual = String::from_utf8_lossy(self.str_at(pointee.name_off)?);
+            return Err(bad_proto(format!(
+                "arg0 pointee INT is named `{actual}', not `char'"
             )));
         }
         Ok(())
@@ -2892,7 +2905,10 @@ mod tests {
         let anon = img.anon();
         let ctype_name = img.str("crypto_type");
         let ctype_entry = img.rec(ctype_name, KIND_STRUCT, 0, 64, &[]);
-        let u8_id = img.int("unsigned char", 1);
+        // Tier-2 C5 BLOCKER: the positive shape names the leaf
+        // `char` (all four BTF images do — `unsigned char`
+        // refuses, pinned by its own tests).
+        let u8_id = img.int("char", 1);
         let u32_id = img.int("unsigned int", 4);
         let int_id = img.int("int", 4);
         let name = if arg0_ptr {
@@ -3196,6 +3212,23 @@ mod tests {
     }
 
     #[test]
+    fn alloc_row_unsigned_char_name_refuses() {
+        // Tier-2 C5 BLOCKER: same shape as plain-`char`
+        // (1 byte, full 8 bits, encoding none) but a
+        // different declared type — the name leg refuses.
+        let bytes = row_image_with_name_leaf("unsigned char", 1, 8, 0, 0);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        let err = b
+            .alloc_row_proto_id()
+            .expect_err("unsigned-char name leaf must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not `char'")),
+            "name-leg refusal: {err:?}"
+        );
+    }
+
+    #[test]
     fn alloc_row_bitfield_name_refuses() {
         // Tier-2 C4 BLOCKER: 1-bit value in 1-byte storage —
         // the full-value leg fires before encoding matters.
@@ -3283,6 +3316,23 @@ mod tests {
                 if name.contains("crypto_alloc_skcipher")
                     && reason.contains("not plain char")),
             "twin encoding-leg refusal: {err:?}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_alloc_unsigned_char_name_refuses() {
+        // Tier-2 C5 BLOCKER twin: the lifecycle validator
+        // refuses the same `unsigned char` leaf the aggregate
+        // row validator refuses.
+        let bytes = lifecycle_alloc_image_with_name_leaf("unsigned char", 1, 8, 0, 0);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        let err = b
+            .alloc_proto_id("crypto_alloc_skcipher", "crypto_skcipher")
+            .expect_err("unsigned-char name leaf must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not `char'")),
+            "twin name-leg refusal: {err:?}"
         );
     }
 

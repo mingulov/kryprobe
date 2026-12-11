@@ -15,6 +15,7 @@ pub(crate) fn integrity_for_snapshot(
     snap: &SnapshotRows,
     drops: u8,
     who_drops: u64,
+    queued_omissions: u64,
 ) -> Result<IntegritySummary, BackendError> {
     let reparse = |err: BackendError| {
         BackendError::Internal(InternalError::with_detail(
@@ -47,7 +48,7 @@ pub(crate) fn integrity_for_snapshot(
             }
         },
     };
-    integrity_for_counts(agg_calls, totals_calls, drops, who_drops)
+    integrity_for_counts(agg_calls, totals_calls, drops, who_drops, queued_omissions)
 }
 
 /// Only independently measured loss indicators enter integrity. Call operands
@@ -57,15 +58,15 @@ pub(crate) fn integrity_for_counts(
     _totals_calls: Option<u64>,
     drops: u8,
     who_drops: u64,
+    queued_omissions: u64,
 ) -> Result<IntegritySummary, BackendError> {
     Ok(IntegritySummary {
         ring_reservation_failures: u64::from(drops),
-        // Label drift (tier-1 MINOR, kept deliberately): `who_drops`
-        // now also covers queued chase-skips (tier-2 C4), which are
-        // not insert failures — but the field is shared schema
-        // (`kryprobe-core` evidence), so the widened meaning is
-        // documented at the source (`read_kwho_drops`), not renamed.
         state_insert_failures: who_drops,
+        // Tier-2 C5: queued omissions ride their own counter —
+        // an omission attempts no insertion, so folding it into
+        // `state_insert_failures` would misreport it.
+        queued_attribution_omissions: queued_omissions,
         // Queue refusal belongs to the shared transport feed.
         user_queue_drops: 0,
         // N/A: these maps never evict. Map-full volume is not separately measured.

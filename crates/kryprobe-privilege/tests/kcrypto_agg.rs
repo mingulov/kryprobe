@@ -14,10 +14,10 @@
 //! lands in other rows; background host crypto (none observed) would
 //! too. `KTOT` assertions are therefore conservation-shaped
 //! (`KTOT == ΣKAGG`, lower bounds), never exact equality with fixture
-//! counts. (Tier-2 C4: a queued ahash observation lands in `KTOT`
-//! only — its chase is skipped and the missing attribution reported
-//! via `KATTRLOSS` — so the equality holds exactly only while no
-//! queued-unattributed observation occurs, as on every host so far.)
+//! counts. (Tier-2 C4/C5: a queued observation on a gated leg
+//! lands in `KTOT` only — its reads are skipped — so the oracle
+//! reconciles `KTOT == ΣKAGG + KQSKIP` against the independently
+//! measured omission count, never a bare equality.)
 //!
 //! Honest skips: every privileged test returns early (not `#[ignore]`d
 //! out — they run and print `SKIP`) when not root or when BTF is
@@ -26,9 +26,9 @@
 use kryprobe_abi::kcrypto_agg::{
     KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT, KCTL_OVERFLOW, KCTX_PROC, KCTX_SOFTIRQ,
     KConfig, KCtl, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
-    KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_UPDATE, KRES_ERR, KRES_OK, KRES_QUEUED,
-    KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash, kctl_from_bytes,
-    kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
+    KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_UPDATE, KQSKIP_SLOTS, KRES_ERR,
+    KRES_OK, KRES_QUEUED, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash,
+    kctl_from_bytes, kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
 };
 use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
 use kryprobe_core::authority::AttachAuthority;
@@ -312,6 +312,34 @@ fn dump_kagg(sensor: &Sensor) -> Vec<AggRow> {
         key = Some(k);
     }
     rows
+}
+
+/// Fold the `KQSKIP` queued-omission counter (tier-2 C5): lanes ×
+/// per-program slots summed EXACTLY (mirrors the product
+/// `read_kqskip` fold). The conservation oracle reconciles
+/// `KTOT == ΣKAGG + KQSKIP` against this independently measured
+/// count — never a derived gap.
+fn dump_kqskip(sensor: &Sensor) -> u64 {
+    let ncpu = possible_cpus().expect("trusted possible CPU topology") as usize;
+    let mut total = 0u64;
+    for prog in 0..KQSKIP_SLOTS {
+        // SAFETY: KQSKIP value is u64 × possible_cpus, one slot per program.
+        let raw = unsafe {
+            map_lookup_bytes(
+                &sensor.loaded.maps.qskip,
+                &prog.to_le_bytes(),
+                8 * ncpu,
+                "kqskip/val",
+            )
+        }
+        .expect("KQSKIP lookup");
+        for c in 0..ncpu {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&raw[c * 8..(c + 1) * 8]);
+            total = total.saturating_add(u64::from_le_bytes(word));
+        }
+    }
+    total
 }
 
 /// Fold ALL `KTOT` per-program slots (ADR-0013: one slot per program;
@@ -941,11 +969,14 @@ fn suite_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// `KTOT == ΣKAGG` over ALL dumped rows (totals conservation; holds
-/// exactly when neither map overflowed — asserted overflow-free first —
-/// and no queued-unattributed observation occurred (tier-2 C4: those
-/// land in `KTOT` only, by design).
-fn assert_totals_conservation(rows: &[AggRow], tot: &VAgg, what: &str) {
+/// `KTOT == ΣKAGG + KQSKIP` over ALL dumped rows (totals
+/// conservation; holds exactly when neither map overflowed —
+/// asserted overflow-free first). Queued omissions land in
+/// `KTOT` only by design (tier-2 C4/C5) and reconcile against
+/// the independently measured `KQSKIP` count (`qskip` — never a
+/// derived gap): calls and queued admit it, bytes/ok/errors do
+/// not (an omission charges zero bytes and never ok/errors).
+fn assert_totals_conservation(rows: &[AggRow], tot: &VAgg, qskip: u64, what: &str) {
     let mut sum = VAgg::default();
     for row in rows {
         sum.calls = sum.calls.saturating_add(row.val.calls);
@@ -954,11 +985,19 @@ fn assert_totals_conservation(rows: &[AggRow], tot: &VAgg, what: &str) {
         sum.errors = sum.errors.saturating_add(row.val.errors);
         sum.queued = sum.queued.saturating_add(row.val.queued);
     }
-    assert_eq!(tot.calls, sum.calls, "{what}: KTOT.calls != ΣKAGG");
+    assert_eq!(
+        tot.calls,
+        sum.calls.saturating_add(qskip),
+        "{what}: KTOT.calls != ΣKAGG + KQSKIP"
+    );
     assert_eq!(tot.bytes, sum.bytes, "{what}: KTOT.bytes != ΣKAGG");
     assert_eq!(tot.ok, sum.ok, "{what}: KTOT.ok != ΣKAGG");
     assert_eq!(tot.errors, sum.errors, "{what}: KTOT.errors != ΣKAGG");
-    assert_eq!(tot.queued, sum.queued, "{what}: KTOT.queued != ΣKAGG");
+    assert_eq!(
+        tot.queued,
+        sum.queued.saturating_add(qskip),
+        "{what}: KTOT.queued != ΣKAGG + KQSKIP"
+    );
 }
 
 /// No-overflow gate: no `OVERFLOW` ring event, drops counter zero, and
@@ -1046,7 +1085,7 @@ fn skcipher_exactness() {
         "no error rows on clean traffic"
     );
     assert_conservation(&rows, "skcipher");
-    assert_totals_conservation(&rows, &tot, "skcipher");
+    assert_totals_conservation(&rows, &tot, dump_kqskip(&sensor), "skcipher");
     assert_honest_zeros(&rows, &ring, "skcipher");
     assert_ident_join(&rows, &ring, "skcipher");
     // First/last stamps are seen-edge stamps inside the run window.
@@ -1123,7 +1162,7 @@ fn aead_exactness_and_bad_tag_errors() {
     );
     assert_eq!(dec_err.queued, 0, "no queued on sync host");
     assert_conservation(&rows, "aead");
-    assert_totals_conservation(&rows, &tot, "aead");
+    assert_totals_conservation(&rows, &tot, dump_kqskip(&sensor), "aead");
     assert_honest_zeros(&rows, &ring, "aead");
     assert_ident_join(&rows, &ring, "aead");
 }
@@ -1282,7 +1321,7 @@ fn hash_points_observed() {
         );
     }
     assert_conservation(&rows, "hash");
-    assert_totals_conservation(&rows, &tot, "hash");
+    assert_totals_conservation(&rows, &tot, dump_kqskip(&sensor), "hash");
     assert_honest_zeros(&rows, &ring, "hash");
     assert_ident_join(&rows, &ring, "hash");
 }
@@ -1340,7 +1379,7 @@ fn burst_exactness_near_million() {
     assert_eq!(enc.ok, ops, "burst enc ok");
     assert_eq!(enc.errors + enc.queued, 0, "burst clean buckets");
     assert_conservation(&rows, "burst");
-    assert_totals_conservation(&rows, &tot, "burst");
+    assert_totals_conservation(&rows, &tot, dump_kqskip(&sensor), "burst");
     assert_honest_zeros(&rows, &ring, "burst");
     assert_ident_join(&rows, &ring, "burst");
 }
@@ -1924,7 +1963,12 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     }
     assert!(joined >= 1, "at least one decrypt ERR row joined KERR");
     assert_conservation(&rows, "akcipher-terminal-error");
-    assert_totals_conservation(&rows, &dump_ktot(&sensor), "akcipher-terminal-error");
+    assert_totals_conservation(
+        &rows,
+        &dump_ktot(&sensor),
+        dump_kqskip(&sensor),
+        "akcipher-terminal-error",
+    );
     assert_honest_zeros(&rows, &ring, "akcipher-terminal-error");
     assert_ident_join(&rows, &ring, "akcipher-terminal-error");
 }

@@ -738,6 +738,9 @@ fn integrity_for_lifecycle(ledger: &LifecycleLedger, output_omissions: u64) -> I
             .saturating_add(tfm.colliding_releases)
             .saturating_add(tfm.tombstone_evictions),
         budget_omissions: output_omissions,
+        // N/A: the lifecycle backend has no queued-identity
+        // skip (aggregate-backend counter only).
+        queued_attribution_omissions: 0,
     }
 }
 
