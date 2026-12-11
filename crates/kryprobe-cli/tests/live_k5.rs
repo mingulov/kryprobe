@@ -799,18 +799,17 @@ fn setcap_roundtrip_unpriv() {
             &object_dir,
         ),
     );
-    // Needed-leg trip (tier-1 round-14 U-MAJOR-1): TOTAL>0 holds
-    // on ANY firing hash leg (alloc rows carry calls too), so the
-    // gate trips on the first observed leg and skips when all three
-    // refuse — never on unrelated-link counts.
+    // Needed-leg trip (tier-1 round-14 U-MAJOR-1, narrowed round-15
+    // R15-MAJOR-2): TOTAL>0 holds on any UNCONDITIONALLY firing hash
+    // leg (alloc rows carry calls too), so the gate trips on the
+    // first observed of {alloc, ahash} and skips when both refuse.
+    // shash is excluded: it fires 0x for this burst on
+    // native-ahash kernels, so a shash-only trip would red a
+    // correctly-degraded session.
     let Some(mut guard) = gate_needed_links(
         TEST,
         guard,
-        &[
-            "crypto_alloc_tfm_node",
-            "crypto_ahash_digest",
-            "crypto_shash_digest",
-        ],
+        &["crypto_alloc_tfm_node", "crypto_ahash_digest"],
         true,
         None,
     ) else {
@@ -905,8 +904,17 @@ fn attribution_golden_python() {
     }
     // Exact oracle equality counts both digest legs (tier-1
     // round-11 U2): bpftrace counts ahash+shash digests while
-    // kryprobe would miss an unvalidated leg.
-    if !require_core_hooks(TEST, &["crypto_ahash_digest", "crypto_shash_digest"]) {
+    // kryprobe would miss an unvalidated leg. alloc joins the
+    // require list (round-15 R15-M3): the G-I1 pin asserts on alloc
+    // rows, so alloc is a strictly-needed leg.
+    if !require_core_hooks(
+        TEST,
+        &[
+            "crypto_alloc_tfm_node",
+            "crypto_ahash_digest",
+            "crypto_shash_digest",
+        ],
+    ) {
         return;
     }
     if !generator_path().is_file() {
@@ -983,6 +991,38 @@ fn attribution_golden_python() {
     }
     println!("{TEST}: oracle attached after {:?}", start.elapsed());
 
+    // Oracle-link settle (tier-1 round-15 R15-MAJOR-1): the break
+    // above matches bpftrace's PRE-attach `Attaching N probes...`
+    // print, so the oracle's links may not exist yet — snapshotting
+    // now would freeze a base missing them, and the all-of gate
+    // below would trip instantly on the oracle's own links (the
+    // S-MAJOR-3 shape the snapshot prevents). The lane was asserted
+    // start-clean (0 links), so poll until bpftool shows at least
+    // the oracle's 2 fexit links (`>=`, not `==`: ambient host links
+    // are harmless — the snapshot is only a base and the gate
+    // matches fresh ids by target — while `==` would red on them).
+    let settle = Instant::now();
+    loop {
+        if matches!(link_count_or_none(), Some(n) if n >= 2) {
+            break;
+        }
+        assert!(
+            oracle
+                .child()
+                .try_wait()
+                .expect("oracle try_wait")
+                .is_none(),
+            "{TEST}: bpftrace died while links attached: {:?}",
+            oracle_err.lock().expect("oracle err lock").join("\n")
+        );
+        assert!(
+            settle.elapsed() < Duration::from_secs(60),
+            "{TEST}: oracle links visible within 60s of attach print"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("{TEST}: oracle links settled after {:?}", settle.elapsed());
+
     // Oracle-link snapshot (tier-1 round-14 U-MAJOR-1, subsumes the
     // round-13 count baseline): taken after the oracle's attach is
     // confirmed but BEFORE spawning kryprobe, so the gate trips on
@@ -1005,12 +1045,19 @@ fn attribution_golden_python() {
             .expect("spawn report"),
     );
     // Needed-leg trip: the exact equality filters digest rows of
-    // BOTH families against the oracle, so BOTH digest legs must
-    // observe (fresh links above the oracle snapshot).
+    // BOTH families against the oracle, and the G-I1 pin below
+    // needs alloc rows — so ALL THREE legs must observe (fresh
+    // links above the oracle snapshot). alloc joined the gate
+    // round-15 R15-M3: without it the pin loop asserts nothing when
+    // alloc refuses (silent coverage loss).
     let Some(guard) = gate_needed_links(
         TEST,
         guard,
-        &["crypto_ahash_digest", "crypto_shash_digest"],
+        &[
+            "crypto_alloc_tfm_node",
+            "crypto_ahash_digest",
+            "crypto_shash_digest",
+        ],
         false,
         Some(base),
     ) else {
@@ -1134,6 +1181,34 @@ fn attribution_golden_python() {
         "{TEST}: python3 who rows={} calls={python_calls}; kryprobe digest agg={kryprobe_digest}; oracle={oracle_count}; totals_latest={totals_latest}",
         python_who.len()
     );
+    // Premise gate (tier-1 round-13 S-MINOR-4, corrected round-14,
+    // moved before the who asserts round-15 R15-M1 — as placed it
+    // could only fire after `python_calls >= 50` already passed, so
+    // the skip was unreachable for its stated purpose). Without
+    // this the equality below passes vacuously at 0==0 when
+    // traffic never fired. The floor is 50, not 100: round-14
+    // bpftrace re-measured the burst legs as 1× alloc + 50× ahash
+    // + 0–50× shash (shash fallback is kernel- and
+    // size-dependent — 896B messages on native-ahash kernels
+    // bypass it — so only the structural ahash layer pins the
+    // floor). Below 50 on BOTH observers with 50 completed
+    // digests, the kernel routes around digest ops for this traffic
+    // shape — the test's premise fails, so it skips instead of
+    // asserting (ambient hashing only adds hits both observers
+    // see). kryprobe >= 50 with oracle < 50 is NOT a premise
+    // failure: the oracle window covers kryprobe's over the same
+    // layers, so that shape is observer divergence (a real
+    // observer bug) and fails loudly.
+    if oracle_count < 50 && kryprobe_digest < 50 {
+        println!(
+            "{TEST}: SKIP — oracle saw {oracle_count} digest firings (< 50 for 50 completed digests); kernel routes around digest ops on this host"
+        );
+        return;
+    }
+    assert!(
+        oracle_count >= 50 || kryprobe_digest < 50,
+        "{TEST}: observer divergence: oracle={oracle_count} < 50 but kryprobe digest={kryprobe_digest} >= 50"
+    );
     assert!(
         !python_who.is_empty(),
         "{TEST}: who rows contain comm=python3"
@@ -1142,23 +1217,6 @@ fn attribution_golden_python() {
         python_calls >= 50,
         "{TEST}: python3 who calls >= 50, got {python_calls}"
     );
-    // Non-vacuity guard (tier-1 round-13 S-MINOR-4, corrected
-    // round-14): without this the equality below passes vacuously
-    // at 0==0 when traffic never fired. The floor is 50, not 100:
-    // round-14 bpftrace re-measured the burst legs as 1× alloc +
-    // 50× ahash + 0–50× shash (shash fallback is kernel- and
-    // size-dependent — 896B messages on native-ahash kernels
-    // bypass it — so only the structural ahash layer pins the
-    // floor). Below 50 with 50 completed digests the kernel routes
-    // around digest ops for this traffic shape — the test's
-    // premise fails, so it skips instead of asserting (ambient
-    // hashing only adds hits both observers see).
-    if oracle_count < 50 {
-        println!(
-            "{TEST}: SKIP — oracle saw {oracle_count} digest firings (< 50 for 50 completed digests); kernel routes around digest ops on this host"
-        );
-        return;
-    }
     assert_eq!(
         kryprobe_digest, oracle_count,
         "{TEST}: EXACT oracle equality (kryprobe filtered agg == bpftrace @c); totals_latest={totals_latest}"
@@ -1255,18 +1313,17 @@ fn stack_symbol_smoke() {
             .spawn()
             .expect("spawn report"),
     );
-    // Needed-leg trip (tier-1 round-14 U-MAJOR-1): who rows flow
-    // from EVERY `observe()` leg (BPF `who_record` is
-    // unconditional, alloc included), so the gate trips on the
-    // first observed firing leg and skips when all three refuse.
+    // Needed-leg trip (tier-1 round-14 U-MAJOR-1, narrowed round-15
+    // R15-MAJOR-2): who rows flow from every UNCONDITIONALLY firing
+    // `observe()` leg (BPF `who_record` is unconditional, alloc
+    // included), so the gate trips on the first observed of {alloc,
+    // ahash} and skips when both refuse. shash is excluded: it
+    // fires 0x for this burst on native-ahash kernels, so a
+    // shash-only trip would red a correctly-degraded session.
     let Some(guard) = gate_needed_links(
         TEST,
         guard,
-        &[
-            "crypto_alloc_tfm_node",
-            "crypto_ahash_digest",
-            "crypto_shash_digest",
-        ],
+        &["crypto_alloc_tfm_node", "crypto_ahash_digest"],
         true,
         None,
     ) else {

@@ -853,7 +853,7 @@ fn live_capture_proves_session() {
     let prepared = kryprobe_testkit::alg_fixture::PreparedHashFinups::new("sha512")
         .expect("prepare hash prefix before attachment");
     // Start-clean (tier-1 round-13 S-MINOR-6, mirrors live_k5's
-    // `gate_attach_and_settle`): R11's lowered threshold trips
+    // `gate_needed_links`): R11's lowered threshold trips
     // instantly on a dirty degraded lane with zero session links,
     // firing traffic before attach — a dirty lane fails loudly
     // here instead.
@@ -986,21 +986,37 @@ fn live_capture_proves_session() {
     println!("live proof: attach gate passed after {gate_wait:?}");
     // Traffic inline after the trip (session live, needed legs
     // observing): the positive controls the asserts pin below.
-    let sk = kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher");
-    let single = kryprobe_testkit::alg_fixture::hash_digest("sha512", 8).expect("hash");
-    let multi = prepared
-        .finish(4)
-        .expect("cloned finups and digest goldens");
-    let aead = kryprobe_testkit::alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead");
-    kryprobe_testkit::alg_fixture::aead_decrypt_bad_tag("gcm(aes)")
-        .expect("bad-tag decrypt must EBADMSG");
-    // Join the window, then attest. A post-trip `Unusable` means
-    // the session degraded after attach — the asserts can't run,
-    // so the proof skips; `Internal` (a kryprobe defect) fails.
-    let outcome = match session
+    // Wrapped in `catch_unwind` (tier-1 round-15 R15-M4): a
+    // fixture `.expect()` failure must not detach the session
+    // thread — its sensor would stay live until the window ends
+    // and trip the next lane test's start-clean assert. The join
+    // below reaps the session FIRST; only then does a traffic
+    // panic resume (it still fails the test — a traffic panic is a
+    // fixture failure, never a skip).
+    let traffic_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let sk =
+            kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher");
+        let single = kryprobe_testkit::alg_fixture::hash_digest("sha512", 8).expect("hash");
+        let multi = prepared
+            .finish(4)
+            .expect("cloned finups and digest goldens");
+        let aead = kryprobe_testkit::alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead");
+        kryprobe_testkit::alg_fixture::aead_decrypt_bad_tag("gcm(aes)")
+            .expect("bad-tag decrypt must EBADMSG");
+        (sk, single, multi, aead)
+    }));
+    // Join the window (BEFORE resuming any traffic panic), then
+    // attest. A post-trip `Unusable` means the session degraded
+    // after attach — the asserts can't run, so the proof skips;
+    // `Internal` (a kryprobe defect) fails.
+    let joined = session
         .join()
-        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-    {
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+    let (sk, single, multi, aead) = match traffic_outcome {
+        Ok(values) => values,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
+    let outcome = match joined {
         Ok(outcome) => outcome,
         Err(err) if !matches!(err, kryprobe_cli::live::LiveError::Internal(_)) => {
             println!(
