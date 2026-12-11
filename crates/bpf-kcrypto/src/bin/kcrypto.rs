@@ -66,10 +66,10 @@ use aya_ebpf::{
 // shadows the raw name in `helpers`.
 use aya_ebpf::helpers::generated::bpf_get_current_comm as bpf_get_current_comm_raw;
 use core::mem::MaybeUninit;
-// Shared verdict decisions (single source in kryprobe-abi, host
-// truth-table-tested — NOT twinned: the sync/queued/terminal paths
-// lack live triggers, so a twin's userspace copy would be
-// unverifiable).
+// Shared verdict decisions (single source in kryprobe-bpf-shared,
+// the GPL-2.0-only crate — host truth-table-tested, NOT twinned:
+// the sync/queued/terminal paths lack live triggers, so a twin's
+// userspace copy would be unverifiable).
 use kryprobe_bpf_shared::{classify_sync_ret, kerr_for_res, nbytes_for_res};
 
 // ---------------------------------------------------------------------------

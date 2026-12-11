@@ -206,12 +206,19 @@ rust-version.workspace = true
         std::fs::create_dir_all(dir.join("crates/kryprobe-bpf-shared")).unwrap();
         std::fs::write(
             dir.join("crates/kryprobe-bpf-shared/Cargo.toml"),
-            "[package]\nname = \"z\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"z\"\nversion = \"0.2.0\"\n",
         )
         .unwrap();
+        // Both drifted excluded manifests report (tier-1 re-review:
+        // the shared entry must be pinned by a WRONG version here —
+        // a correct one would pass with or without the gate entry).
         let violations = find_violations(dir);
-        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations.len(), 2, "{violations:?}");
         assert!(violations[0].contains("bpf-kcrypto"), "{violations:?}");
+        assert!(
+            violations[1].contains("kryprobe-bpf-shared"),
+            "{violations:?}"
+        );
     }
 
     /// The gate must hold on the real tree (BP-L4 migrated).
