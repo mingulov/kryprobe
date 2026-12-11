@@ -60,6 +60,11 @@ pub(crate) fn integrity_for_counts(
 ) -> Result<IntegritySummary, BackendError> {
     Ok(IntegritySummary {
         ring_reservation_failures: u64::from(drops),
+        // Label drift (tier-1 MINOR, kept deliberately): `who_drops`
+        // now also covers queued chase-skips (tier-2 C4), which are
+        // not insert failures — but the field is shared schema
+        // (`kryprobe-core` evidence), so the widened meaning is
+        // documented at the source (`read_kwho_drops`), not renamed.
         state_insert_failures: who_drops,
         // Queue refusal belongs to the shared transport feed.
         user_queue_drops: 0,
