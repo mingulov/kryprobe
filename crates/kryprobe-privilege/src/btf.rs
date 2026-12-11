@@ -2393,10 +2393,16 @@ mod tests {
         /// INT with explicit encoding: storage `size` bytes, value
         /// `bits` wide at bit `offset` (T07-R2-01 adversarial
         /// shapes: narrowed/shifted values in 4-byte storage).
+        /// INT aux data word: bits[0..8) + offset[16..24) +
+        /// encoding[24..28). Shared by the named and anonymous
+        /// leaf builders (tier-1 MINOR: one packing site).
+        fn int_data_word(bits: u32, offset: u32, encoding: u32) -> u32 {
+            (bits & 0xff) | ((offset & 0xff) << 16) | ((encoding & 0x0f) << 24)
+        }
+
         fn int_enc(&mut self, name: &str, size: u32, bits: u32, offset: u32, encoding: u32) -> u32 {
             let name_off = self.str(name);
-            // INT aux: bits[0..8) + offset[16..24) + encoding[24..28).
-            let data = (bits & 0xff) | ((offset & 0xff) << 16) | ((encoding & 0x0f) << 24);
+            let data = Self::int_data_word(bits, offset, encoding);
             self.rec(name_off, KIND_INT, 0, size, &data.to_le_bytes())
         }
 
@@ -2404,7 +2410,7 @@ mod tests {
         /// name-leg refusal pin (tier-1 MINOR — anonymous is
         /// not `char`).
         fn int_enc_anon(&mut self, size: u32, bits: u32, offset: u32, encoding: u32) -> u32 {
-            let data = (bits & 0xff) | ((offset & 0xff) << 16) | ((encoding & 0x0f) << 24);
+            let data = Self::int_data_word(bits, offset, encoding);
             self.rec(0, KIND_INT, 0, size, &data.to_le_bytes())
         }
 

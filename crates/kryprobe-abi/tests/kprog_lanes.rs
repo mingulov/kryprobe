@@ -3,7 +3,7 @@
 //!
 //! The 17 fexit programs own disjoint lanes in the formerly shared
 //! per-CPU slots (`KTOT`, `KCTLCOUNT`, `KDROPS`, `KCTX_DROPS`,
-//! `KATTRLOSS`), which restores exactness without BPF atomic RMW: the
+//! `KATTRLOSS`, `KQSKIP`), which restores exactness without BPF atomic RMW: the
 //! trampoline guard serializes each program against itself per CPU,
 //! and distinct programs touch disjoint slots. Ordinals follow BPF
 //! declaration order; the BPF twin + `max_entries` expressions are
@@ -15,7 +15,8 @@ use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_SLOTS, KDROPS_SITES_PER_PROG, KDROPS_SLOTS, KPROG_AEADDEC, KPROG_AEADENC,
     KPROG_AHASH, KPROG_AHASHFINAL, KPROG_AHASHFINUP, KPROG_AHASHINIT, KPROG_AHASHUPDATE,
     KPROG_AKCIPHERDEC, KPROG_AKCIPHERENC, KPROG_ALLOC, KPROG_DESTROY, KPROG_FINUP, KPROG_SHASH,
-    KPROG_SHASHFINAL, KPROG_SHASHUPDATE, KPROG_SKDEC, KPROG_SKENC, KTOT_SLOTS, N_KPROGS,
+    KPROG_SHASHFINAL, KPROG_SHASHUPDATE, KPROG_SKDEC, KPROG_SKENC, KQSKIP_SLOTS, KTOT_SLOTS,
+    N_KPROGS,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS};
 
@@ -47,6 +48,7 @@ fn per_program_slot_counts_pinned() {
     assert_eq!(KCTLCOUNT_SLOTS, N_KPROGS);
     assert_eq!(KCTX_DROPS_SLOTS, N_KPROGS);
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
+    assert_eq!(KQSKIP_SLOTS, N_KPROGS);
     assert_eq!(KDROPS_SITES_PER_PROG, 8);
     assert_eq!(KDROPS_SLOTS, N_KPROGS * KDROPS_SITES_PER_PROG);
     assert_eq!(KDROPS_SLOTS, 136);
