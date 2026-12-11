@@ -4720,6 +4720,27 @@ mod tests {
             matches!(err, BtfError::MissingMember { .. }),
             "absent member refuses fail-closed: {err:?}"
         );
+        // Tier-1 MINOR: multi-family all-darkened (sk dropped, aead
+        // moved) proceeds the same way, with both darkens recorded
+        // in consultation order.
+        let bytes = crypto_fixture_inner(
+            Some(("aead_request", "base", 8)),
+            Some(("skcipher_request", "base")),
+            &[],
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let need = FamilyNeed {
+            sk: true,
+            aead: true,
+            ..FamilyNeed::default()
+        };
+        let (off, darkened) =
+            aggregate_offsets_from_btf_for(&btf, need).expect("multi-family all-darkened proceeds");
+        assert_eq!(darkened.len(), 2);
+        assert_eq!(darkened[0].family, CoreFamily::SkCipher);
+        assert_eq!(darkened[1].family, CoreFamily::Aead);
+        assert_eq!(off.sk_req_base, 0);
+        assert_ne!(off.tfm_alg, 0);
     }
 
     #[test]

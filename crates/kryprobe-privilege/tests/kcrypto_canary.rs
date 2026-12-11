@@ -6,9 +6,9 @@
 //! pad per C2 plus the K5 attribution tail, from live BTF).
 //! `configured_entry_writes_kcfg_from_
 //! resolver` is the privileged half: `load_kcrypto_configured` writes
-//! the 104B KCFG row the live resolver dictates, attaches all 9 core
-//! points plus each validated route hook (missing/incompatible route
-//! hooks skip as `Missing`), and the row reads back byte-identical
+//! the 104B KCFG row the live resolver dictates, attaches each
+//! validated hook (missing/incompatible/darkened hooks skip as
+//! `Missing`), and the row reads back byte-identical
 //! (from the map fd, then again after a real bpffs pin).
 //! `canary_kcrypto` plants `KPROBE-CANARY-*`
 //! markers in key, IV, and plaintext fixture buffers and byte-scans
@@ -28,9 +28,10 @@ use kryprobe_abi::kcrypto_agg::{
 use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, parse_kcrypto_object, pin_fd};
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredKcrypto, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
-    KCRYPTO_SYMBOLS, RouteResolution, kconfig_from_offsets, load_kcrypto_configured,
-    resolve_aggregate_offsets, resolve_akcipher_base, resolve_kcrypto_offsets,
-    resolve_route_btf_ids, route_symbol_for_program,
+    KCRYPTO_SYMBOLS, RouteResolution, core_symbol_for_program, kconfig_from_offsets,
+    load_kcrypto_configured, resolve_aggregate_offsets, resolve_akcipher_base,
+    resolve_hook_coverage, resolve_kcrypto_offsets, resolve_route_btf_ids,
+    route_symbol_for_program,
 };
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
@@ -633,10 +634,11 @@ fn configured_entry_writes_kcfg_from_resolver() {
     let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
     let points = &sensor.points;
-    // M1: the 17-prog object carries 9 core points (always loaded +
-    // attached) and 8 route points, each checked independently
-    // against live BTF: validated hooks attach, missing and
-    // incompatible ones skip as `Missing` (never attached).
+    // M1: the 17-prog object carries 9 core points and 8 route
+    // points, each checked independently against live BTF
+    // (post-darken coverage): validated hooks load + attach,
+    // missing/incompatible/darkened ones skip as `Missing`
+    // (never attached).
     assert_eq!(
         points.len(),
         KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
@@ -671,12 +673,17 @@ fn configured_entry_writes_kcfg_from_resolver() {
     let want_core: HashSet<&str> = object_programs.difference(&want_route).copied().collect();
     assert_eq!(core_names, want_core, "exact core identity set");
     assert_eq!(core_names.len(), KCRYPTO_SYMBOLS.len(), "9 core points");
-    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    // Tier-1 MAJOR: post-darken coverage drives BOTH arms — core
+    // hooks validate per-hook and darken per-family (D4.1), so a
+    // drifted/darkened kernel the product supports must pass here,
+    // with unvalidated hooks skipping as `Missing` (never attached)
+    // and validated ones loading + attaching.
+    let coverage = resolve_hook_coverage().expect("coverage reads BTF");
     let mut core = 0;
     for point in points {
         match route_symbol_for_program(&point.name) {
             Some(symbol) => {
-                if route.ids.contains_key(symbol) {
+                if coverage.route.ids.contains_key(symbol) {
                     assert!(
                         matches!(point.load, PointStatus::Loaded { .. }),
                         "{}: validated route hook must load, got {:?}",
@@ -703,8 +710,9 @@ fn configured_entry_writes_kcfg_from_resolver() {
                         point.name, point.attach
                     );
                     assert!(
-                        route.missing.contains(&symbol.to_owned())
-                            || route
+                        coverage.route.missing.contains(&symbol.to_owned())
+                            || coverage
+                                .route
                                 .incompatible
                                 .iter()
                                 .any(|drift| drift.symbol == symbol),
@@ -714,32 +722,57 @@ fn configured_entry_writes_kcfg_from_resolver() {
             }
             None => {
                 core += 1;
-                assert!(
-                    matches!(point.load, PointStatus::Loaded { .. }),
-                    "{}: expected Loaded, got {:?}",
-                    point.name,
-                    point.load
-                );
-                assert_eq!(
-                    point.attach,
-                    Some(AttachOutcome::Attached),
-                    "{}: expected Attached, got {:?}",
-                    point.name,
-                    point.attach
-                );
+                let symbol = core_symbol_for_program(&point.name)
+                    .unwrap_or_else(|| panic!("{}: unknown core program", point.name));
+                if coverage.core.ids.contains_key(symbol) {
+                    assert!(
+                        matches!(point.load, PointStatus::Loaded { .. }),
+                        "{}: validated core hook must load, got {:?}",
+                        point.name,
+                        point.load
+                    );
+                    assert_eq!(
+                        point.attach,
+                        Some(AttachOutcome::Attached),
+                        "{}: validated core hook must attach, got {:?}",
+                        point.name,
+                        point.attach
+                    );
+                } else {
+                    assert!(
+                        matches!(point.load, PointStatus::Missing { .. }),
+                        "{}: unvalidated core hook must skip, got {:?}",
+                        point.name,
+                        point.load
+                    );
+                    assert_eq!(
+                        point.attach, None,
+                        "{}: skipped core hook must not attach, got {:?}",
+                        point.name, point.attach
+                    );
+                    assert!(
+                        coverage.core.missing.contains(&symbol.to_owned())
+                            || coverage
+                                .core
+                                .incompatible
+                                .iter()
+                                .any(|drift| drift.symbol == symbol),
+                        "{symbol}: skipped hook is missing or incompatible in live BTF"
+                    );
+                }
             }
         }
     }
     assert_eq!(core, KCRYPTO_SYMBOLS.len(), "9 core points");
     assert_eq!(
         sensor.links.len(),
-        KCRYPTO_SYMBOLS.len() + route.ids.len(),
-        "core links plus one per validated route hook"
+        coverage.core.ids.len() + coverage.route.ids.len(),
+        "one link per validated hook"
     );
     assert_eq!(
         sensor.loaded.progs.len(),
-        KCRYPTO_SYMBOLS.len() + route.ids.len(),
-        "core progs plus one per validated route hook"
+        coverage.core.ids.len() + coverage.route.ids.len(),
+        "one prog per validated hook"
     );
     // The KCFG row reads back byte-identical to the resolver's bytes.
     // (The link word mirrors production's optional resolution —
@@ -749,7 +782,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
     let want = kconfig_from_offsets(
         resolve_aggregate_offsets().expect("offsets must resolve"),
         resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft"),
-        akcipher_base_for_canary(&route),
+        akcipher_base_for_canary(&coverage.route),
     )
     .to_bytes();
     // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (104B:
@@ -828,17 +861,16 @@ fn canary_kcrypto() {
     let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
     let points = &sensor.points;
-    // Route-aware point contract (same as the configured-entry
-    // test above): core points must load + attach; a validated
-    // route hook must load + attach; only a route the resolver
-    // marked absent or incompatible may skip as Missing (R5-m3: a
-    // blanket Missing allowance would let a core or validated
-    // program vanish while the skcipher positive control below
-    // still passes).
-    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    // Coverage-aware point contract (same as the configured-entry
+    // test above, tier-1 MAJOR): a validated hook must load +
+    // attach; only a hook the post-darken coverage marked absent
+    // or incompatible may skip as Missing (R5-m3: a blanket
+    // Missing allowance would let a validated program vanish
+    // while the skcipher positive control below still passes).
+    let coverage = resolve_hook_coverage().expect("coverage reads BTF");
     for point in points {
         match route_symbol_for_program(&point.name) {
-            Some(symbol) if route.ids.contains_key(symbol) => {
+            Some(symbol) if coverage.route.ids.contains_key(symbol) => {
                 assert!(
                     matches!(point.load, PointStatus::Loaded { .. }),
                     "{}: validated route hook must load, got {:?}",
@@ -866,8 +898,9 @@ fn canary_kcrypto() {
                     point.name, point.attach
                 );
                 assert!(
-                    route.missing.contains(&symbol.to_owned())
-                        || route
+                    coverage.route.missing.contains(&symbol.to_owned())
+                        || coverage
+                            .route
                             .incompatible
                             .iter()
                             .any(|drift| drift.symbol == symbol),
@@ -875,19 +908,44 @@ fn canary_kcrypto() {
                 );
             }
             None => {
-                assert!(
-                    matches!(point.load, PointStatus::Loaded { .. }),
-                    "{}: core point must load, got {:?}",
-                    point.name,
-                    point.load
-                );
-                assert_eq!(
-                    point.attach,
-                    Some(AttachOutcome::Attached),
-                    "{}: core point must attach, got {:?}",
-                    point.name,
-                    point.attach
-                );
+                let symbol = core_symbol_for_program(&point.name)
+                    .unwrap_or_else(|| panic!("{}: unknown core program", point.name));
+                if coverage.core.ids.contains_key(symbol) {
+                    assert!(
+                        matches!(point.load, PointStatus::Loaded { .. }),
+                        "{}: validated core hook must load, got {:?}",
+                        point.name,
+                        point.load
+                    );
+                    assert_eq!(
+                        point.attach,
+                        Some(AttachOutcome::Attached),
+                        "{}: validated core hook must attach, got {:?}",
+                        point.name,
+                        point.attach
+                    );
+                } else {
+                    assert!(
+                        matches!(point.load, PointStatus::Missing { .. }),
+                        "{}: unvalidated core hook must skip, got {:?}",
+                        point.name,
+                        point.load
+                    );
+                    assert_eq!(
+                        point.attach, None,
+                        "{}: skipped core hook must not attach, got {:?}",
+                        point.name, point.attach
+                    );
+                    assert!(
+                        coverage.core.missing.contains(&symbol.to_owned())
+                            || coverage
+                                .core
+                                .incompatible
+                                .iter()
+                                .any(|drift| drift.symbol == symbol),
+                        "{symbol}: skipped hook is missing or incompatible in live BTF"
+                    );
+                }
             }
         }
     }

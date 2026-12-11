@@ -54,8 +54,8 @@ fn json_outcome(outcome: &ProbeOutcome) -> serde_json::Value {
     }
 }
 
-/// The 9 kcrypto symbols resolve (unprivileged) or the BTF read fails;
-/// `Denied` never (resolution needs no privilege).
+/// The kcrypto symbols validate post-darken (unprivileged) or the
+/// BTF read fails; `Denied` never (resolution needs no privilege).
 fn kcrypto_symbols_row() -> ProbeRow {
     // D4.1: validated fractions (post-darken), not presence —
     // ready needs ≥1 validated hook (zero validated refuses the
@@ -195,8 +195,8 @@ fn kcrypto_core_row() -> ProbeRow {
 /// family darkens). Always informational (`pass`): route hooks are
 /// attach-if-present by design, a missing one is ordinary per-kernel
 /// variation, and an incompatible one is skipped loudly (named with
-/// its reason) rather than attached. Only a BTF I/O/parse failure
-/// denies (nothing could be resolved).
+/// its reason) rather than attached. Only a BTF I/O/parse or
+/// shared-layout failure denies (nothing could be resolved).
 fn kcrypto_route_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
         Ok(coverage) => {
@@ -340,7 +340,6 @@ fn run_versions(json: bool, stdout: &mut dyn Write) -> i32 {
     0
 }
 
-/// One configured point as `name=word` (Task-2 `point_word` vocabulary).
 /// One configured point as `name=load-word` (shared with the
 /// live attach audit — same vocabulary in both places).
 pub(crate) fn point_word(point: &ConfiguredPoint) -> String {
@@ -360,10 +359,16 @@ pub(crate) fn point_word(point: &ConfiguredPoint) -> String {
 /// field); the stage always starts with `attach` per the brief.
 fn attach_stage(points: &[ConfiguredPoint]) -> String {
     let words = points.iter().map(point_word).collect::<Vec<_>>().join(", ");
-    // Numerator counts core attach over the core programs parsed
+    // Numerator counts core attach over the core points parsed
     // (points-counted, never a hardcoded 9 — darkened families
     // parse but never load); route points are listed by word.
-    let is_core = |point: &&ConfiguredPoint| !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str());
+    // Tier-1 MINOR: the zero-validated refusal names SYMBOLS (no
+    // program loaded to name), so route membership excludes route
+    // symbols too — otherwise 0 attached reads 0/17, not 0/9.
+    let is_core = |point: &&ConfiguredPoint| {
+        !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str())
+            && !KCRYPTO_ROUTE_SYMBOLS.contains(&point.name.as_str())
+    };
     let core_attached = points
         .iter()
         .filter(|point| is_core(point) && matches!(point.attach, Some(AttachOutcome::Attached)))
@@ -617,7 +622,7 @@ fn fips_row() -> ProbeRow {
     }
 }
 
-/// Ready rule (D11): symbols 9/9 ∧ btf ∧ (CAP_BPF ∨ CAP_SYS_ADMIN) ∧
+/// Ready rule (D11): symbols ≥1 validated ∧ btf ∧ (CAP_BPF ∨ CAP_SYS_ADMIN) ∧
 /// (priv → attach proven). Lockdown never blocks. Missing pieces in
 /// brief order: symbols, caps, btf, attach, object.
 fn coverage_verdict(
@@ -962,6 +967,23 @@ mod tests {
         assert!(
             stage.contains("kcrypto_ahashinit=missing"),
             "route words still listed, got: {stage}"
+        );
+    }
+
+    #[test]
+    fn attach_stage_counts_symbols_in_zero_validated_space() {
+        // Tier-1 MINOR: the zero-validated refusal names SYMBOLS (no
+        // program loaded to name) — route symbols must not inflate
+        // the core denominator (0 attached reads 0/9, not 0/17).
+        let points: Vec<ConfiguredPoint> = KCRYPTO_SYMBOLS
+            .iter()
+            .chain(KCRYPTO_ROUTE_SYMBOLS.iter())
+            .map(|symbol| missing_point(symbol))
+            .collect();
+        let stage = attach_stage(&points);
+        assert!(
+            stage.starts_with("attach 0/9: "),
+            "symbol-space denominator stays core-only, got: {stage}"
         );
     }
 

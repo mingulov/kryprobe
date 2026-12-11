@@ -46,7 +46,10 @@ use kryprobe_core::ids::{IdIssuer, PlanGeneration, SessionId};
 use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
-use kryprobe_privilege::btf_resolve::{ConfiguredPoint, HookCoverage, resolve_hook_coverage};
+use kryprobe_privilege::btf_resolve::{
+    ConfiguredPoint, HookCoverage, core_symbol_for_program, resolve_hook_coverage,
+    route_symbol_for_program,
+};
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
 use kryprobe_privilege::kcrypto_backend::{
@@ -129,8 +132,51 @@ fn hook_coverage() -> (usize, HookCoverage) {
 /// vocabulary) followed by the unvalidated symbols
 /// (`symbol=missing` / `symbol=incompatible:reason`, kernel
 /// symbol names, core list order then route list order).
+/// A skipped (`Missing`) point maps back to its symbol through
+/// the coverage (tier-1 MINOR, mirroring the doctor detail): a
+/// drifted hook reads `program=incompatible:reason`, never the
+/// `program=missing` mislabel.
+/// One audit point word: the doctor vocabulary, except a skipped
+/// (`Missing`) point whose symbol drifted reads
+/// `program=incompatible:reason` (mapped back through the
+/// coverage — a drifted hook is never "missing").
+fn audit_point_word(point: &ConfiguredPoint, coverage: &HookCoverage) -> String {
+    if matches!(
+        point.load,
+        kryprobe_privilege::bpfloader::PointStatus::Missing { .. }
+    ) {
+        let drifted = |symbol: Option<&str>| {
+            symbol.and_then(|name| {
+                coverage
+                    .core
+                    .incompatible
+                    .iter()
+                    .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
+                    .chain(
+                        coverage
+                            .route
+                            .incompatible
+                            .iter()
+                            .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
+                    )
+                    .find(|(symbol, _)| *symbol == name)
+                    .map(|(_, reason)| reason)
+            })
+        };
+        let symbol =
+            core_symbol_for_program(&point.name).or_else(|| route_symbol_for_program(&point.name));
+        if let Some(reason) = drifted(symbol) {
+            return format!("{}=incompatible:{reason}", point.name);
+        }
+    }
+    crate::cmd_doctor::point_word(point)
+}
+
 fn audit_hook_words(points: &[ConfiguredPoint], coverage: &HookCoverage) -> Vec<String> {
-    let mut words: Vec<String> = points.iter().map(crate::cmd_doctor::point_word).collect();
+    let mut words: Vec<String> = points
+        .iter()
+        .map(|point| audit_point_word(point, coverage))
+        .collect();
     for name in coverage
         .core
         .missing
@@ -3579,6 +3625,46 @@ mod tests {
                 "expected": 9,
                 "hooks": hooks,
             })
+        );
+    }
+
+    #[test]
+    fn audit_words_map_drifted_points_via_coverage() {
+        // Tier-1 MINOR: a skipped point whose symbol drifted reads
+        // `program=incompatible:reason` (mapped back through the
+        // coverage, mirroring the doctor detail) — never the
+        // `program=missing` mislabel.
+        let words = audit_hook_words(
+            &[ConfiguredPoint {
+                name: "kcrypto_aeaddec".to_owned(),
+                load: kryprobe_privilege::bpfloader::PointStatus::Missing {
+                    name: "kcrypto_aeaddec".to_owned(),
+                },
+                attach: None,
+            }],
+            &HookCoverage {
+                core: kryprobe_privilege::btf_resolve::CoreResolution {
+                    ids: std::collections::HashMap::new(),
+                    missing: Vec::new(),
+                    incompatible: vec![kryprobe_privilege::btf_resolve::CoreDrift {
+                        symbol: "crypto_aead_decrypt".to_owned(),
+                        reason: "arity drift".to_owned(),
+                    }],
+                },
+                route: kryprobe_privilege::btf_resolve::RouteResolution {
+                    ids: std::collections::HashMap::new(),
+                    missing: Vec::new(),
+                    incompatible: Vec::new(),
+                },
+                darkened: Vec::new(),
+            },
+        );
+        assert_eq!(
+            words,
+            vec![
+                "kcrypto_aeaddec=incompatible:arity drift".to_owned(),
+                "crypto_aead_decrypt=incompatible:arity drift".to_owned(),
+            ]
         );
     }
 
