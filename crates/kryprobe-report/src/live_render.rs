@@ -579,6 +579,9 @@ pub fn render_watch_tables(
 /// unfiltered tables byte-identically. `fence` renders the exact
 /// `FENCE ...` line after TOTAL when `Some` (D4.3: the terminal
 /// kernel-fence outcome — `None` where no kcrypto fence closed).
+/// A lifecycle-only render skips the agg section entirely (no
+/// header, no `TOTAL(api-returns)` — the LIFECYCLE block is the
+/// totals carrier there); idle api-returns keeps its zero table.
 #[must_use]
 pub fn render_watch_tables_filtered(
     observations: &[NativeObservation],
@@ -613,35 +616,50 @@ pub fn render_watch_tables_filtered(
         .or_default()
         .add(acc);
     }
-    let mut text = String::from(HEADER);
-    text.push('\n');
-    if filter.is_some() {
-        text.push_str("Aggregate rows and TOTAL: system-wide, unfiltered\n");
-    }
-    for (key, acc) in &rows {
+    // Tier-1 MAJOR: a lifecycle-only render carries no agg evidence,
+    // so the agg section (header + TOTAL(api-returns)) is skipped —
+    // the LIFECYCLE block below is the totals carrier there. Idle
+    // api-returns (no observations at all) keeps its zero table.
+    let lifecycle_only = totals_slot.is_none()
+        && rows.is_empty()
+        && observations.iter().any(|obs| {
+            obs.backend_payload
+                .get(K::ROW)
+                .and_then(serde_json::Value::as_str)
+                == Some("lifecycle")
+        });
+    let mut text = String::new();
+    if !lifecycle_only {
+        text.push_str(HEADER);
+        text.push('\n');
+        if filter.is_some() {
+            text.push_str("Aggregate rows and TOTAL: system-wide, unfiltered\n");
+        }
+        for (key, acc) in &rows {
+            text.push_str(&format!(
+                "{} {} {} {} {} {} {} {} {}\n",
+                show(key.family),
+                show(key.op),
+                show(key.algorithm),
+                show(key.driver),
+                acc.calls,
+                acc.bytes,
+                acc.ok,
+                acc.queued,
+                acc.errors
+            ));
+        }
+        let totals = totals_slot.unwrap_or_else(|| {
+            rows.values().fold(Acc::default(), |mut total, acc| {
+                total.add(*acc);
+                total
+            })
+        });
         text.push_str(&format!(
-            "{} {} {} {} {} {} {} {} {}\n",
-            show(key.family),
-            show(key.op),
-            show(key.algorithm),
-            show(key.driver),
-            acc.calls,
-            acc.bytes,
-            acc.ok,
-            acc.queued,
-            acc.errors
+            "TOTAL(api-returns) - - - {} {} {} {} {}\n",
+            totals.calls, totals.bytes, totals.ok, totals.queued, totals.errors
         ));
     }
-    let totals = totals_slot.unwrap_or_else(|| {
-        rows.values().fold(Acc::default(), |mut total, acc| {
-            total.add(*acc);
-            total
-        })
-    });
-    text.push_str(&format!(
-        "TOTAL(api-returns) - - - {} {} {} {} {}\n",
-        totals.calls, totals.bytes, totals.ok, totals.queued, totals.errors
-    ));
     // D4.3: the fence outcome is evidence, not coverage — a
     // `Pending` line never upgrades or degrades any dimension.
     if let Some(fence) = fence {

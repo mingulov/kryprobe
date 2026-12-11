@@ -224,12 +224,32 @@ pub(crate) fn rule_matches(rule: &Rule, obs: &NativeObservation) -> bool {
 /// semantics, D3) and `module` over kernel-crypto (explicit backend
 /// gate that never matches v0.1 data, D4 — other backends must carry
 /// the key).
+///
+/// Row-kind gate (tier-1 MAJOR): operation-dimension keys (`stage`,
+/// `family`, `operation`, `algorithm`, `driver`, `driver_not`,
+/// `result`, `context`) are specified only against `agg` rows.
+/// Ident markers carry those spellings but are first-seen markers,
+/// not operation evidence — an operation denial evaluated against
+/// a marker alone is unevaluable (never a violation on marker-only
+/// evidence, never a clean miss). Vacuous rules (no constrained
+/// keys) and `comm`/`uid` attribution rules are unaffected.
 pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
     if rule.source != source_name(obs.backend) {
         return false;
     }
     let spec = &rule.match_spec;
     let payload = &obs.backend_payload;
+    let op_constrained = spec.stage.is_some()
+        || spec.algorithm.is_some()
+        || spec.driver.is_some()
+        || spec.driver_not.is_some()
+        || spec.family.is_some()
+        || spec.operation.is_some()
+        || spec.result.is_some()
+        || spec.context.is_some();
+    if op_constrained && payload_str(payload, K::ROW) != "agg" {
+        return false;
+    }
     // A constrained string key is specified only when present AND
     // non-empty: `""` carries no evidence (D4.5).
     let specified_str = |key: &str| {

@@ -92,8 +92,12 @@ kernel-crypto rule with `stage: executed` refuses with exit 2
 returns, never completion — permitting `executed` would certify
 unprovable absence as `Clean`. `selected` and `returned` stages
 evaluate normally; carrier rows (totals/ident) never match a
-staged rule, empty driver values never satisfy a driver
-constraint, and failed allocations never satisfy `selected`.
+staged rule, and operation-dimension denials are unevaluable
+against ident markers (they carry operation spellings but are
+first-seen markers, not operation evidence — never a violation
+on marker-only evidence, never a clean miss). Empty driver
+values never satisfy a driver constraint, and failed
+allocations never satisfy `selected`.
 
 An empty workload selection can be clean when the capture source is
 known, the applicable deny rules are supported, and coverage is complete.
