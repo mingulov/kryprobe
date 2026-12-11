@@ -578,7 +578,7 @@ impl<'a> Btf<'a> {
         let target = self.rec(id)?.size_or_type;
         let proto = self.rec(target)?;
         // arg1: frontend pointer at THE `crypto_type` (the same
-        // first definition `member_counter_in` binds `tfmsize`
+        // first definition `member_u32_in` binds `tfmsize`
         // from — id equality is the R2-M1 rival check).
         let ctype_entry = self.find_struct("crypto_type")?;
         let arg1 = read_u32(self.bytes, proto.aux_at + 12, "proto arg1 type")?;
