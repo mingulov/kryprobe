@@ -105,7 +105,9 @@ are gated the same way: they carry `family`, but lifecycle rows
 were never D3 policy evidence, so an unstaged op rule over a
 lifecycle-only capture reads `Inconclusive`, not `Violation`.
 Empty driver values never satisfy a driver constraint, and failed
-allocations never satisfy `selected`.
+allocations never satisfy `selected`. A selection rule whose
+`result` pattern cannot match `"ok"` is unsatisfiable by
+construction, so it reads `Inconclusive`, never `Clean`.
 
 An empty workload selection can be clean when the capture source is
 known, the applicable deny rules are supported, and coverage is complete.

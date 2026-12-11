@@ -334,7 +334,11 @@ impl Sensor {
                 .unwrap_or_else(|err| panic!("attach {name}: {err}"));
             links.push(link);
         }
-        assert_eq!(links.len(), want);
+        // Tier-1 round-9 MAJOR: links attach only for loaded
+        // programs, so the count pins `loaded_entries`, not
+        // `want` — asserting `want` panicked on a refusing
+        // kernel and left the `require_*` gates below dead.
+        assert_eq!(links.len(), loaded_entries);
         Self {
             loaded,
             links,

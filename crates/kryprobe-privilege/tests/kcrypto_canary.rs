@@ -29,8 +29,9 @@ use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, parse_kcrypto_obj
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredKcrypto, CoreFamily, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
     KCRYPTO_SYMBOLS, RouteResolution, core_symbol_for_program, kconfig_from_offsets,
-    load_kcrypto_configured, resolve_akcipher_base, resolve_hook_coverage, resolve_kcrypto_bringup,
-    resolve_route_btf_ids, route_symbol_for_program,
+    load_kcrypto_configured, resolve_akcipher_base, resolve_core_func_presence,
+    resolve_hook_coverage, resolve_kcrypto_bringup, resolve_route_btf_ids,
+    resolve_route_func_presence, route_symbol_for_program,
 };
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
@@ -699,11 +700,26 @@ fn configured_entry_writes_kcfg_from_resolver() {
     // with unvalidated hooks skipping as `Missing` (never attached)
     // and validated ones loading + attaching.
     let coverage = resolve_hook_coverage().expect("coverage reads BTF");
+    // Tier-1 round-9 MINOR: the loop's bucket expectations come
+    // from the production resolver, so the missing/present
+    // partition is anchored against RAW BTF FUNC presence
+    // (independent of the resolver's validator — a resolver
+    // that mis-files a hook across that line fails here). The
+    // validated-vs-drifted split of present FUNCs stays
+    // resolver-derived in this lane; its independent carriers
+    // are the `btf_resolve` drift fixtures, the unprivileged
+    // partition tests, and the pinned-build pins above.
+    let raw_route = resolve_route_func_presence().expect("raw route FUNC presence reads BTF");
+    let raw_core = resolve_core_func_presence().expect("raw core FUNC presence reads BTF");
     let mut core = 0;
     for point in points {
         match route_symbol_for_program(&point.name) {
             Some(symbol) => {
                 if coverage.route.ids.contains_key(symbol) {
+                    assert!(
+                        raw_route.get(symbol).copied().unwrap_or(false),
+                        "{symbol}: validated route hook must have a raw BTF FUNC"
+                    );
                     assert!(
                         matches!(point.load, PointStatus::Loaded { .. }),
                         "{}: validated route hook must load, got {:?}",
@@ -738,6 +754,11 @@ fn configured_entry_writes_kcfg_from_resolver() {
                                 .any(|drift| drift.symbol == symbol),
                         "{symbol}: skipped hook is missing or incompatible in live BTF"
                     );
+                    assert_eq!(
+                        coverage.route.missing.contains(&symbol.to_owned()),
+                        !raw_route.get(symbol).copied().unwrap_or(false),
+                        "{symbol}: missing files exactly the hooks with no raw BTF FUNC"
+                    );
                 }
             }
             None => {
@@ -745,6 +766,10 @@ fn configured_entry_writes_kcfg_from_resolver() {
                 let symbol = core_symbol_for_program(&point.name)
                     .unwrap_or_else(|| panic!("{}: unknown core program", point.name));
                 if coverage.core.ids.contains_key(symbol) {
+                    assert!(
+                        raw_core.get(symbol).copied().unwrap_or(false),
+                        "{symbol}: validated core hook must have a raw BTF FUNC"
+                    );
                     assert!(
                         matches!(point.load, PointStatus::Loaded { .. }),
                         "{}: validated core hook must load, got {:?}",
@@ -779,6 +804,11 @@ fn configured_entry_writes_kcfg_from_resolver() {
                                 .any(|drift| drift.symbol == symbol),
                         "{symbol}: skipped hook is missing or incompatible in live BTF"
                     );
+                    assert_eq!(
+                        coverage.core.missing.contains(&symbol.to_owned()),
+                        !raw_core.get(symbol).copied().unwrap_or(false),
+                        "{symbol}: missing files exactly the hooks with no raw BTF FUNC"
+                    );
                 }
             }
         }
@@ -802,7 +832,13 @@ fn configured_entry_writes_kcfg_from_resolver() {
     // The link word mirrors production's optional resolution —
     // tier-2 C2 helper — so the suite survives the layout
     // absence/drift the configured entry handles; the per-point
-    // loop above already pins no-attach for unvalidated hooks.)
+    // loop above already pins no-attach for unvalidated hooks.
+    // Tier-1 round-9 MINOR: this byte oracle derives from the
+    // production resolver, so it pins wiring and format (the
+    // configured entry wrote exactly the resolver's bytes), not
+    // resolution correctness — offset correctness is carried by
+    // the `btf_resolve`/`btf` layout fixtures and the traffic
+    // lanes' decoded rows, not by this comparison.)
     let oracle = resolve_kcrypto_bringup().expect("bringup must resolve");
     // Family identity, not just the count (tier-1 MINOR): two
     // different darkened families must not compare equal.
