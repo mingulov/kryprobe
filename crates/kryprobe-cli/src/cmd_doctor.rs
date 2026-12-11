@@ -153,9 +153,9 @@ fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeR
 /// drifted/darkened ones skip loudly (named with reasons) rather
 /// than attaching. At 0/9 the row is `skipped` (tier-1 MN-1,
 /// matching the symbols row): zero validated core hooks is a
-/// refusal condition for core capture, not a passing state. Only
-/// a BTF I/O/parse/shared-layout failure denies (nothing could
-/// be resolved).
+/// refusal condition for core capture, not a passing state. A BTF
+/// I/O/parse/shared-layout failure skips (tier-1 MINOR: one root
+/// cause carries one severity — the symbols row skips it too).
 fn kcrypto_core_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
         Ok(coverage) => {
@@ -186,7 +186,7 @@ fn kcrypto_core_row() -> ProbeRow {
                 ProbeOutcome::pass(detail)
             }
         }
-        Err(err) => ProbeOutcome::denied(format!("core resolve: {err:?}"), 5),
+        Err(err) => ProbeOutcome::skipped(format!("bpf_btf_unreadable: {err}")),
     };
     ProbeRow {
         name: "kcrypto_core",
@@ -202,8 +202,9 @@ fn kcrypto_core_row() -> ProbeRow {
 /// family darkens). Always informational (`pass`): route hooks are
 /// attach-if-present by design, a missing one is ordinary per-kernel
 /// variation, and an incompatible one is skipped loudly (named with
-/// its reason) rather than attached. Only a BTF I/O/parse or
-/// shared-layout failure denies (nothing could be resolved).
+/// its reason) rather than attached. A BTF I/O/parse or
+/// shared-layout failure skips (tier-1 MINOR: one root cause
+/// carries one severity — the symbols row skips it too).
 fn kcrypto_route_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
         Ok(coverage) => {
@@ -234,7 +235,7 @@ fn kcrypto_route_row() -> ProbeRow {
             }
             ProbeOutcome::pass(detail)
         }
-        Err(err) => ProbeOutcome::denied(format!("route resolve: {err:?}"), 5),
+        Err(err) => ProbeOutcome::skipped(format!("bpf_btf_unreadable: {err}")),
     };
     ProbeRow {
         name: "kcrypto_route",
