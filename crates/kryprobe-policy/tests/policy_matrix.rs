@@ -1445,6 +1445,37 @@ fn operation_deny_vs_ident_marker_is_inconclusive() {
 }
 
 #[test]
+fn selection_deny_over_row_without_result_is_inconclusive() {
+    // Tier-1 MINOR: `Selected` matching reads `result`, so a stage-only
+    // selection rule over an agg row without the key is unevaluable
+    // (never Clean). Producer rows always carry it (pinned `AGG_KEYS`);
+    // only producer skew reaches this arm.
+    let mut row = agg_obs(
+        1,
+        EvidencePhase::Selected,
+        "skcipher",
+        "alloc",
+        "ok",
+        "cbc(aes)",
+        "",
+        "process",
+    );
+    row.backend_payload
+        .as_object_mut()
+        .expect("payload object")
+        .remove("result");
+    match eval_deny("      stage: selected\n", std::slice::from_ref(&row)) {
+        PolicyVerdict::Inconclusive { missing_dims } => {
+            assert!(
+                missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                "result-less row is unevaluable: {missing_dims:?}"
+            );
+        }
+        other => panic!("result-less row must not decide: {other:?}"),
+    }
+}
+
+#[test]
 fn operation_deny_vs_lifecycle_row_is_inconclusive() {
     // Tier-1 MN-10: lifecycle rows CARRY `family` but were never D3
     // policy evidence — an unstaged op rule over a lifecycle-only

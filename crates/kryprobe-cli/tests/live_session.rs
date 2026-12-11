@@ -430,6 +430,16 @@ fn btf_available() -> bool {
 
 /// Privileged-gate: true when this test must run (root + BTF).
 /// Callers `return` early on false (honest skip, prints why).
+/// Validated core hooks on this kernel (tier-1 MAJOR): the live
+/// proof gates on one fexit link per validated core hook (9 on a
+/// full host), never a fixed 9. Unreadable BTF reads 0 (the lane
+/// gate skips on 0 before spawning).
+fn validated_core_links() -> usize {
+    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
+        .map(|coverage| coverage.core.ids.len())
+        .unwrap_or(0)
+}
+
 fn lane_ready(name: &str) -> bool {
     if !is_root() {
         println!("SKIP: {name} requires root (euid != 0)");
@@ -437,6 +447,10 @@ fn lane_ready(name: &str) -> bool {
     }
     if !btf_available() {
         println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
+        return false;
+    }
+    if validated_core_links() == 0 {
+        println!("SKIP: {name} needs ≥1 validated core hook (none on this kernel)");
         return false;
     }
     true
@@ -552,10 +566,12 @@ fn link_parser_foreign_only_case() {
 
 #[test]
 fn link_parser_full_session_case() {
-    // A fully attached session holds the 9 core trace_fexit links (single sensor,
-    // H1(b); was 18 across the twins), plus resolved route hooks; the `n >= 9`
-    // gate below pins the core unit (the synthetic sample models those 9).
-    // Foreign links interleaved must not inflate the count.
+    // A fully attached session holds one core trace_fexit link per
+    // validated core hook (single sensor, H1(b); 9 on a full host,
+    // was 18 across the twins), plus resolved route hooks; the live
+    // gate waits for the validated count (the synthetic sample
+    // models the full-host 9). Foreign links interleaved must not
+    // inflate the count.
     let mut sample = String::from("15407: raw_tracepoint  prog 18717\n");
     for id in 15125..15125 + 9 {
         sample.push_str(&format!(
@@ -694,17 +710,21 @@ fn live_capture_proves_session() {
     set_bpf_dir(object_path.as_os_str());
 
     // Mid-session traffic burst (positive control): gated on the
-    // session sensor fully attached (9 true `trace_fexit` links — one
-    // session per K4 graded gates) — deterministic, no sleep-guessing
-    // against BPF load times — and done well before the window closes.
-    // Synchronously prepare before run_live_capture can attach. The
-    // worker only clones/finalizes the retained operation after readiness.
+    // session sensor fully attached (one true `trace_fexit` link per
+    // validated core hook — one session per K4 graded gates) —
+    // deterministic, no sleep-guessing against BPF load times — and
+    // done well before the window closes. Synchronously prepare
+    // before run_live_capture can attach. The worker only
+    // clones/finalizes the retained operation after readiness.
     let prepared = kryprobe_testkit::alg_fixture::PreparedHashFinups::new("sha512")
         .expect("prepare hash prefix before attachment");
+    // Validated-count target (tier-1 MAJOR): full hosts wait for 9
+    // as before; partial hosts wait for their degraded attach.
+    let expected = validated_core_links().max(1);
     let traffic = std::thread::spawn(move || {
         let start = std::time::Instant::now();
         loop {
-            if link_count_or_none().is_some_and(|n| n >= 9) {
+            if link_count_or_none().is_some_and(|n| n >= expected) {
                 break;
             }
             assert!(

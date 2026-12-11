@@ -153,9 +153,12 @@ fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeR
 /// drifted/darkened ones skip loudly (named with reasons) rather
 /// than attaching. At 0/9 the row is `skipped` (tier-1 MN-1,
 /// matching the symbols row): zero validated core hooks is a
-/// refusal condition for core capture, not a passing state. A BTF
-/// I/O/parse/shared-layout failure skips (tier-1 MINOR: one root
-/// cause carries one severity — the symbols row skips it too).
+/// refusal condition for core capture, not a passing state.
+/// Partial coverage says so in the detail (`partial coverage; …`,
+/// tier-1 MINOR — the `pass` word alone must not read as health
+/// for a nearly-dark kernel). A BTF I/O/parse/shared-layout
+/// failure skips (tier-1 MINOR: one root cause carries one
+/// severity — the symbols row skips it too).
 fn kcrypto_core_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
         Ok(coverage) => {
@@ -178,7 +181,7 @@ fn kcrypto_core_row() -> ProbeRow {
             if gaps.is_empty() {
                 detail.push_str(" (all core hooks validated)");
             } else {
-                detail.push_str(&format!(" ({})", gaps.join("; ")));
+                detail.push_str(&format!(" (partial coverage; {})", gaps.join("; ")));
             }
             if coverage.core.ids.is_empty() {
                 ProbeOutcome::skipped(format!("no core hook validated: {detail}"))
@@ -199,12 +202,15 @@ fn kcrypto_core_row() -> ProbeRow {
 /// missing names and any drifted (incompatible) ones spelled out.
 /// Post-darken buckets (tier-1 MINOR — same [`resolve_hook_coverage`]
 /// as the symbols/core/attach rows, so denominators agree when a
-/// family darkens). Always informational (`pass`): route hooks are
-/// attach-if-present by design, a missing one is ordinary per-kernel
-/// variation, and an incompatible one is skipped loudly (named with
-/// its reason) rather than attached. A BTF I/O/parse or
-/// shared-layout failure skips (tier-1 MINOR: one root cause
-/// carries one severity — the symbols row skips it too).
+/// family darkens). Informational (`pass`) while ≥1 route hook
+/// validates; at 0/8 the row is `skipped`, mirroring the core row.
+/// Partial coverage says so in the detail (`partial coverage; …`,
+/// tier-1 MINOR). Route hooks are attach-if-present by design, a
+/// missing one is ordinary per-kernel variation, and an
+/// incompatible one is skipped loudly (named with its reason)
+/// rather than attached. A BTF I/O/parse or shared-layout failure
+/// skips (tier-1 MINOR: one root cause carries one severity — the
+/// symbols row skips it too).
 fn kcrypto_route_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
         Ok(coverage) => {
@@ -231,9 +237,13 @@ fn kcrypto_route_row() -> ProbeRow {
             if gaps.is_empty() {
                 detail.push_str(" (all route hooks resolvable)");
             } else {
-                detail.push_str(&format!(" ({})", gaps.join("; ")));
+                detail.push_str(&format!(" (partial coverage; {})", gaps.join("; ")));
             }
-            ProbeOutcome::pass(detail)
+            if coverage.route.ids.is_empty() {
+                ProbeOutcome::skipped(format!("no route hook validated: {detail}"))
+            } else {
+                ProbeOutcome::pass(detail)
+            }
         }
         Err(err) => ProbeOutcome::skipped(format!("bpf_btf_unreadable: {err}")),
     };
@@ -436,24 +446,23 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
                 .count(),
         ),
     };
-    // Tier-1 MINOR: unknown programs render by program name —
-    // a `Missing` point never vanishes (loud, never a lie).
-    let skipped_core: Vec<String> = points
+    // Tier-1 MINOR: each skipped point maps to its kernel symbol
+    // plus table membership — unknown programs render by program
+    // name, never vanish, and never mislabel as "validated".
+    let skipped_core: Vec<(String, bool)> = points
         .iter()
         .filter(|point| !is_route(point) && missing_load(point))
-        .map(|point| {
-            core_symbol_for_program(&point.name)
-                .unwrap_or(point.name.as_str())
-                .to_owned()
+        .map(|point| match core_symbol_for_program(&point.name) {
+            Some(symbol) => (symbol.to_owned(), true),
+            None => (point.name.clone(), false),
         })
         .collect();
-    let skipped: Vec<String> = points
+    let skipped: Vec<(String, bool)> = points
         .iter()
         .filter(|point| is_route(point) && missing_load(point))
-        .map(|point| {
-            route_symbol_for_program(&point.name)
-                .unwrap_or(point.name.as_str())
-                .to_owned()
+        .map(|point| match route_symbol_for_program(&point.name) {
+            Some(symbol) => (symbol.to_owned(), true),
+            None => (point.name.clone(), false),
         })
         .collect();
     let mut detail =
@@ -476,8 +485,17 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
     // hook says so with its reason, never "no BTF".
     let Some(coverage) = coverage else {
         let mut gaps = unattached;
-        let mut unknown: Vec<String> = skipped_core;
-        unknown.extend(skipped);
+        let unknown: Vec<String> = skipped_core
+            .iter()
+            .chain(skipped.iter())
+            .map(|(name, known)| {
+                if *known {
+                    name.clone()
+                } else {
+                    format!("unknown program skipped: {name}")
+                }
+            })
+            .collect();
         if !unknown.is_empty() {
             gaps.push(format!(
                 "skip reasons unavailable (BTF re-read failed): {}",
@@ -489,8 +507,11 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
     };
     let mut gaps = Vec::new();
     let mut no_btf = Vec::new();
-    for symbol in skipped_core {
-        if coverage.core.missing.iter().any(|name| name == &symbol) {
+    for (symbol, known) in skipped_core {
+        if !known {
+            // Outside the program tables: named, never "validated".
+            gaps.push(format!("unknown program skipped: {symbol}"));
+        } else if coverage.core.missing.iter().any(|name| name == &symbol) {
             no_btf.push(symbol);
         } else if let Some(drift) = coverage
             .core
@@ -505,8 +526,11 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
             gaps.push(format!("skipped despite validating: {symbol}"));
         }
     }
-    for symbol in skipped {
-        if coverage.route.missing.iter().any(|name| name == &symbol) {
+    for (symbol, known) in skipped {
+        if !known {
+            // Outside the program tables: named, never "validated".
+            gaps.push(format!("unknown program skipped: {symbol}"));
+        } else if coverage.route.missing.iter().any(|name| name == &symbol) {
             no_btf.push(symbol);
         } else if let Some(drift) = coverage
             .route
@@ -1026,12 +1050,16 @@ mod tests {
         let points = vec![missing_point("kcrypto_mystery")];
         let detail = attach_pass_detail(&points, Some(&HookCoverage::default()));
         assert!(
-            detail.contains("kcrypto_mystery"),
-            "unknown program named, got: {detail}"
+            detail.contains("unknown program skipped: kcrypto_mystery"),
+            "unknown program named as unknown, got: {detail}"
         );
         assert!(
             !detail.contains("no hook missing"),
             "no false all-clear, got: {detail}"
+        );
+        assert!(
+            !detail.contains("despite validating"),
+            "unknown program never mislabels as validated, got: {detail}"
         );
     }
 

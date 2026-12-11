@@ -293,6 +293,13 @@ pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
     {
         return false;
     }
+    // `Selected` matching reads `result` (tier-1 MINOR): a
+    // selection rule over a row without the key is unevaluable,
+    // never Clean. Producer rows always carry it (pinned
+    // `AGG_KEYS`), so this bites only on producer skew.
+    if spec.stage == Some(Stage::Selected) && !specified_str(K::RESULT) {
+        return false;
+    }
     true
 }
 

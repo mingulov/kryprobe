@@ -417,7 +417,38 @@ fn register_kcrypto_detects_system_instance() {
         session: SessionId::new(1),
         runtime: &runtime,
     };
-    let instances = backend.detect(&ctx).expect("detect ok on BTF host");
+    let instances = match backend.detect(&ctx) {
+        Ok(instances) => instances,
+        Err(err) => {
+            // Zero-validated kernels refuse (tier-1 MAJOR): assert
+            // the typed refusal with per-hook diagnosis instead of
+            // failing where the product behaves correctly.
+            let coverage = kryprobe_privilege::btf_resolve::resolve_hook_coverage()
+                .expect("coverage resolves");
+            assert_eq!(
+                coverage.core.ids.len() + coverage.route.ids.len(),
+                0,
+                "detect refused with hooks validated: {err}"
+            );
+            match err {
+                BackendError::Unsupported(reason) => {
+                    assert_eq!(reason.reason, "kcrypto_no_hook_validated");
+                    let detail = reason.detail.unwrap_or_default();
+                    for name in KCRYPTO_SYMBOLS.iter().chain(KCRYPTO_ROUTE_SYMBOLS.iter()) {
+                        assert!(
+                            detail.contains(name),
+                            "refusal names every hook, missing {name}: {detail}"
+                        );
+                    }
+                    println!(
+                        "SKIP: register_kcrypto_detects_system_instance needs ≥1 validated hook (none on this kernel)"
+                    );
+                    return;
+                }
+                other => panic!("detect refused with unexpected error: {other:?}"),
+            }
+        }
+    };
     assert_eq!(instances.len(), 1, "D4: exactly one system instance");
     assert_eq!(instances[0].backend, BackendId::KCrypto);
     assert_eq!(instances[0].object, None);
@@ -488,7 +519,10 @@ fn plan_proposes_validated_ordinal_probes() {
     let coverage =
         kryprobe_privilege::btf_resolve::resolve_hook_coverage().expect("coverage resolves");
     let validated = coverage.core.ids.len() + coverage.route.ids.len();
-    assert!(validated > 0, "host validates at least one hook");
+    // Zero validated plans zero probes (tier-1 MAJOR): the per-mode
+    // asserts below hold at 0 (empty ordinals, static gates), so no
+    // `validated > 0` gate — the suite must not fail where the
+    // product's degraded states are defined.
     let full_host = validated == KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len();
     let backend = KCryptoBackend::new();
     let runtime = runtime_with_btf(true);

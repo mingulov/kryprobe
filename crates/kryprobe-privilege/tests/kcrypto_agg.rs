@@ -38,7 +38,7 @@ use kryprobe_core::plan::TargetScope;
 use kryprobe_core::program::ProgramId;
 use kryprobe_privilege::LocalPrivilegedAuthority;
 use kryprobe_privilege::attach::OwnedLink;
-use kryprobe_privilege::bpfloader::{LoadedKcrypto, load_kcrypto};
+use kryprobe_privilege::bpfloader::{LoadedKcrypto, PointStatus, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
     RouteResolution, resolve_akcipher_base, resolve_core_btf_ids, resolve_core_func_presence,
@@ -198,15 +198,23 @@ struct Sensor {
     /// Held (never read): dropping detaches.
     #[allow(dead_code)]
     links: Vec<OwnedLink>,
+    /// Programs refused at load (verifier/capability): the lane
+    /// attaches the rest like production, and each traffic test
+    /// skips when a program it strictly needs is listed here
+    /// ([`Sensor::require_loaded`]).
+    unsupported: Vec<String>,
 }
 
 impl Sensor {
     /// Load once with the validated core + route ids from the same
     /// bringup the production loader computes, init `KCFG` from it,
-    /// attach everything loaded. Panics (with stage context) on any
-    /// failure. Entries are validated hooks only (tier-1 MJ-2):
-    /// never presence-admitted drifted hooks, never darkened-family
-    /// hooks against zeroed KCFG words.
+    /// attach everything loaded. Panics (with stage context) on
+    /// load/attach failures. Entries are validated hooks only
+    /// (tier-1 MJ-2): never presence-admitted drifted hooks, never
+    /// darkened-family hooks against zeroed KCFG words. A refused
+    /// (verifier/capability) point degrades like production —
+    /// recorded in [`Sensor::unsupported`], never a harness panic
+    /// (tier-1 MAJOR).
     fn attach() -> Self {
         let bytes = kcrypto_bytes();
         let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
@@ -228,15 +236,31 @@ impl Sensor {
         let want = entries.len();
         let (loaded, statuses) = load_kcrypto(&bytes, &entries, None).expect("sensor load");
         assert_eq!(statuses.len(), 17);
-        assert!(
-            statuses.iter().all(|s| matches!(
-                s,
-                kryprobe_privilege::bpfloader::PointStatus::Loaded { .. }
-                    | kryprobe_privilege::bpfloader::PointStatus::Missing { .. }
-            )),
-            "every section loads or skips missing, never unsupported: {statuses:?}"
+        // Refused points degrade like production (tier-1 MAJOR): an
+        // entry is never silently Missing (entries were supplied),
+        // and refused programs record loudly for the per-test load
+        // gates below instead of panicking the harness.
+        let mut unsupported = Vec::new();
+        let mut loaded_entries = 0usize;
+        for status in &statuses {
+            match status {
+                PointStatus::Loaded { .. } => loaded_entries += 1,
+                PointStatus::Missing { name } => assert!(
+                    !entries.iter().any(|(entry, _)| entry == name),
+                    "supplied entry skipped missing: {name}"
+                ),
+                PointStatus::Unsupported { name, detail } => {
+                    println!("LOAD-SKIP: {name} refused at load: {detail}");
+                    unsupported.push(name.clone());
+                }
+            }
+        }
+        assert_eq!(
+            loaded_entries + unsupported.len(),
+            want,
+            "every entry loaded or refused, none silently missing"
         );
-        assert_eq!(loaded.progs.len(), want);
+        assert_eq!(loaded.progs.len(), loaded_entries);
         let off = &bringup.off;
         // Production-shaped K5 tail (tier-2 C2): the BPF alloc chase
         // is pre-gated on `params_ok`, so the lane must resolve the
@@ -311,7 +335,42 @@ impl Sensor {
             links.push(link);
         }
         assert_eq!(links.len(), want);
-        Self { loaded, links }
+        Self {
+            loaded,
+            links,
+            unsupported,
+        }
+    }
+
+    /// Load gate (tier-1 MAJOR): the traffic test `test` strictly
+    /// asserts rows from every listed program, so each must have
+    /// loaded (validation alone doesn't prove the verifier
+    /// accepted it). Prints the refusal and returns false when any
+    /// needed program was refused at load.
+    fn require_loaded(&self, test: &str, programs: &[&str]) -> bool {
+        for program in programs {
+            if self.unsupported.iter().any(|u| u == program) {
+                println!("SKIP: {test} needs {program} loaded, refused at load on this kernel");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Any-program variant of [`Sensor::require_loaded`] for tests
+    /// whose only strict assertion is that traffic produced rows.
+    fn require_any_loaded(&self, test: &str, programs: &[&str]) -> bool {
+        if programs
+            .iter()
+            .any(|program| !self.unsupported.iter().any(|u| u == program))
+        {
+            return true;
+        }
+        println!(
+            "SKIP: {test} needs one of {} loaded, all refused on this kernel",
+            programs.join("/")
+        );
+        false
     }
 
     /// Quiesce before terminal reads (tier-2 C6 MAJOR-2): detach
@@ -1234,6 +1293,12 @@ fn skcipher_exactness() {
         loop {
             attempt += 1;
             let mut sensor = Sensor::attach();
+            if !sensor.require_loaded(
+                "skcipher_exactness",
+                &["kcrypto_alloc", "kcrypto_skenc", "kcrypto_skdec"],
+            ) {
+                return;
+            }
             let counts = alg_fixture::skcipher_roundtrip("cbc(aes)", 50).expect("skcipher traffic");
             assert_eq!((counts.enc, counts.dec), (50, 50));
             sensor.detach_and_fence();
@@ -1329,6 +1394,12 @@ fn aead_exactness_and_bad_tag_errors() {
         loop {
             attempt += 1;
             let mut sensor = Sensor::attach();
+            if !sensor.require_loaded(
+                "aead_exactness_and_bad_tag_errors",
+                &["kcrypto_aeadenc", "kcrypto_aeaddec"],
+            ) {
+                return;
+            }
             let counts = alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead traffic");
             assert_eq!((counts.enc, counts.dec), (10, 10));
             alg_fixture::aead_decrypt_bad_tag("gcm(aes)").expect("bad-tag decrypt must EBADMSG");
@@ -1439,6 +1510,12 @@ fn hash_points_observed() {
         loop {
             attempt += 1;
             let mut sensor = Sensor::attach();
+            if !sensor.require_loaded(
+                "hash_points_observed",
+                &["kcrypto_ahash", "kcrypto_shash", "kcrypto_finup"],
+            ) {
+                return;
+            }
             let single = alg_fixture::hash_digest("sha256", 10).expect("hash traffic");
             assert_eq!(single.digests, 10);
             assert_eq!(single.digest_len, 32);
@@ -1566,6 +1643,9 @@ fn burst_exactness_near_million() {
         loop {
             attempt += 1;
             let mut sensor = Sensor::attach();
+            if !sensor.require_loaded("burst_exactness_near_million", &["kcrypto_skenc"]) {
+                return;
+            }
             // Distinct alg from the skcipher test (parallel-run isolation).
             let burst = alg_fixture::burst_encrypt("ctr(aes)", 10).expect("burst traffic");
             assert!(
@@ -2156,6 +2236,12 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
         return;
     }
     let mut sensor = Sensor::attach();
+    if !sensor.require_loaded(
+        "akcipher_sync_terminal_error_is_err_with_first_errno",
+        &["kcrypto_akcipherenc", "kcrypto_akcipherdec"],
+    ) {
+        return;
+    }
     let Some((enc_n, dec_rc)) = keyctl_pkey_traffic(&km) else {
         return;
     };
@@ -2263,6 +2349,12 @@ fn queued_lengths_and_kerr_stay_honest() {
         return;
     }
     let mut sensor = Sensor::attach();
+    if !sensor.require_any_loaded(
+        "queued_lengths_and_kerr_stay_honest",
+        &["kcrypto_ahash", "kcrypto_shash"],
+    ) {
+        return;
+    }
     // Broad sync traffic (no queued rows expected on sync-driver
     // hosts — the invariant binds whenever any appear, e.g. on
     // async-driver hosts, where a direct trigger is infeasible:
@@ -2348,6 +2440,12 @@ fn unproven_params_yield_rows_without_params() {
         return;
     }
     let mut sensor = Sensor::attach();
+    if !sensor.require_loaded(
+        "unproven_params_yield_rows_without_params",
+        &["kcrypto_alloc"],
+    ) {
+        return;
+    }
     let counts = alg_fixture::skcipher_roundtrip("cbc(aes)", 5).expect("skcipher traffic");
     assert_eq!((counts.enc, counts.dec), (5, 5));
     sensor.detach_and_fence();

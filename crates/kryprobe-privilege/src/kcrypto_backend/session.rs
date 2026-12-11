@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Aggregate session ownership and the checked, non-atomic terminal sample.
+//! Aggregate session ownership and the checked, fenced terminal sample.
 
 use super::*;
 use crate::drain::{DrainStats, DrainThread};
@@ -9,9 +9,10 @@ use crate::kcrypto_snapshot::{
 };
 use std::collections::HashMap;
 
-/// One checked terminal sample. Closing links and joining the host drain do
-/// not prove that all kernel writers have completed; every map read here is
-/// still non-atomic with respect to those writers.
+/// One checked terminal sample. The drain fence closes before the map
+/// reads: `Quiescent` proves no admitted writer remained, while `Pending`
+/// (deadline exhausted) leaves the reads non-atomic with respect to
+/// in-flight writers.
 #[derive(Debug, Clone)]
 pub struct AggregateTerminalSample {
     /// Final aggregate/totals rows and the joined drain's identity tail.

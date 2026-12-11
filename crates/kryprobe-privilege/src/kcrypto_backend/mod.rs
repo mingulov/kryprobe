@@ -6,13 +6,15 @@
 //! generations require a fresh backend. No live caller receives a link clone.
 //!
 //! `finish_session` closes links, checks the collector join and forwarded tail,
-//! then reads one terminal non-atomic map sample with cold who joins. Finalize
-//! consumes only that generation's checked receipt, caches its summary, and
-//! refuses configured callers without a receipt. It never reads active maps.
+//! then closes the drain fence and reads one terminal map sample with cold who
+//! joins. Finalize consumes only that generation's checked receipt, caches its
+//! summary, and refuses configured callers without a receipt. It never reads
+//! active maps.
 //!
 //! Ring and who loss indicators belong to the backend; queue refusal belongs
 //! to shared transport. A difference between KTOT and KAGG samples is not an
-//! insertion-loss oracle. Link close does not prove kernel writer completion.
+//! insertion-loss oracle. A `Quiescent` fence receipt proves no in-flight
+//! writer remained; `Pending` leaves a non-atomic sample.
 //!
 //! Decode retains the existing row and privacy contracts: aggregate metadata
 //! only, no keys, IVs, payload buffers or fabricated C10 attribution. Loading,

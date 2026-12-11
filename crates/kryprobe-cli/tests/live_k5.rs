@@ -38,9 +38,18 @@ type DecodedIdentity = (String, String, String, String, String, String);
 type DigestAgg = BTreeMap<(DecodedIdentity, u64), u64>;
 type AllocKh = BTreeMap<DecodedIdentity, BTreeSet<u64>>;
 
-/// Fully attached live session: 9 fexit symbols on the single sensor
-/// (H1(b); was x 2 twins). K4 graded gate, mirrored from `live_session.rs`.
-const ATTACHED_LINKS: usize = 9;
+/// Validated core hooks on this kernel (tier-1 MAJOR): a fully
+/// attached live session holds one fexit link per validated core
+/// hook on the single sensor (9 on a full host, H1(b)) plus
+/// resolved route hooks. The attach gate waits for this count,
+/// never a fixed 9, so partial kernels the product captures
+/// degraded don't burn the attach timeout. Unreadable BTF reads 0
+/// (callers skip on 0 before spawning).
+fn validated_core_links() -> usize {
+    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
+        .map(|coverage| coverage.core.ids.len())
+        .unwrap_or(0)
+}
 
 /// Built CLI under test (cargo builds the binary for integration tests).
 fn kryprobe() -> PathBuf {
@@ -61,7 +70,8 @@ fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
 }
 
-/// Privileged-gate: true when this test must run (root + BTF).
+/// Privileged-gate: true when this test must run (root + BTF +
+/// ≥1 validated core hook — every caller gates on core attach).
 /// Callers `return` early on false (honest skip, prints why).
 fn lane_ready(name: &str) -> bool {
     if !is_root() {
@@ -70,6 +80,10 @@ fn lane_ready(name: &str) -> bool {
     }
     if !btf_available() {
         println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
+        return false;
+    }
+    if validated_core_links() == 0 {
+        println!("SKIP: {name} needs ≥1 validated core hook (none on this kernel)");
         return false;
     }
     true
@@ -229,10 +243,13 @@ fn gate_attach_only(test: &'static str, guard: ChildGuard) -> ChildGuard {
 }
 
 fn gate_wait(test: &'static str, mut guard: ChildGuard) -> ChildGuard {
-    // Generous ceiling: verifier + BTF resolve + 9 links run ~9s on a
+    // Generous ceiling: verifier + BTF resolve + links run ~9s on a
     // quiet host but past 60s under heavy load (observed at loadavg
     // ~20); the child-liveness check keeps a real failure fast.
     const GATE_SECS: u64 = 180;
+    // Validated-count target (tier-1 MAJOR): full hosts wait for 9
+    // as before; partial hosts wait for their degraded attach.
+    let expected = validated_core_links().max(1);
     let start = Instant::now();
     // Log the first poll immediately (evidence progress trail).
     let mut last_log = Instant::now() - Duration::from_secs(10);
@@ -245,7 +262,7 @@ fn gate_wait(test: &'static str, mut guard: ChildGuard) -> ChildGuard {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        if link_count_or_none().is_some_and(|n| n >= ATTACHED_LINKS) {
+        if link_count_or_none().is_some_and(|n| n >= expected) {
             break;
         }
         if last_log.elapsed() >= Duration::from_secs(5) {
