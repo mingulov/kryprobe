@@ -1368,19 +1368,18 @@ fn stack_symbol_smoke() {
             .expect("spawn report"),
     );
     // Needed-leg trip (tier-1 round-14 U-MAJOR-1, narrowed round-15
-    // R15-MAJOR-2): who rows flow from every UNCONDITIONALLY firing
-    // `observe()` leg (BPF `who_record` is unconditional, alloc
-    // included), so the gate trips on the first observed of {alloc,
-    // ahash} and skips when both refuse. shash is excluded: it
-    // fires 0x for this burst on native-ahash kernels, so a
-    // shash-only trip would red a correctly-degraded session.
-    let Some(guard) = gate_needed_links(
-        TEST,
-        guard,
-        &["crypto_alloc_tfm_node", "crypto_ahash_digest"],
-        true,
-        None,
-    ) else {
+    // R15-MAJOR-2, narrowed to ahash-alone round-18 R18-MAJOR-1):
+    // this test calls `assert_report` before the who asserts, and
+    // `assert_report` requires positive operation evidence — alloc
+    // rows decode as family-"any" inventory and never increment
+    // `operations`. An alloc-alone trip (ahash refused) would
+    // therefore red a correctly-degraded session at
+    // `operations > 0`. ahash alone satisfies every assert below
+    // (who rows via unconditional `who_record`, operations via
+    // digest rows), so the gate trips on the observed ahash link
+    // and skips when ahash refuses. shash stays excluded (fires 0x
+    // for this burst on native-ahash kernels).
+    let Some(guard) = gate_needed_links(TEST, guard, &["crypto_ahash_digest"], false, None) else {
         return;
     };
     hash_traffic(TEST);
