@@ -2213,6 +2213,17 @@ fn aggregate_offsets_from_btf_for(
                 bound = Some(family);
                 break;
             }
+            // A failed bind — including a rival-def disagreement
+            // with the canonical shared root — darkens only this
+            // family (tier-1 round-13 ruling on the contested
+            // shared-type finding): every OTHER lit family is
+            // re-verified against the measured roots (Phase C
+            // shash leg vs `tfm`, Phase D aead/ahash turns vs
+            // `areq_entry`), so no lit family ever consumes a root
+            // its own refs contradict; the darkened family's hooks
+            // are stripped and its legs never attach. Refusing the
+            // session here would trade degraded capture for
+            // tripwire conservatism with no soundness gain.
             Err(err) => darkened.push(FamilyDarken {
                 family,
                 reason: format!("shared bind unproven: {err}"),

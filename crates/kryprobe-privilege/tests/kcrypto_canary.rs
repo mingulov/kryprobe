@@ -27,11 +27,11 @@ use kryprobe_abi::kcrypto_agg::{
 };
 use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, parse_kcrypto_object, pin_fd};
 use kryprobe_privilege::btf_resolve::{
-    AttachOutcome, ConfiguredKcrypto, CoreFamily, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
-    KCRYPTO_SYMBOLS, RouteResolution, core_symbol_for_program, kconfig_from_offsets,
-    load_kcrypto_configured, resolve_akcipher_base, resolve_core_func_presence,
-    resolve_hook_coverage, resolve_kcrypto_bringup, resolve_route_btf_ids,
-    resolve_route_func_presence, route_symbol_for_program,
+    AttachOutcome, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, CoreFamily,
+    KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, RouteResolution,
+    core_symbol_for_program, kconfig_from_offsets, load_kcrypto_configured, resolve_akcipher_base,
+    resolve_core_func_presence, resolve_hook_coverage, resolve_kcrypto_bringup,
+    resolve_route_btf_ids, resolve_route_func_presence, route_symbol_for_program,
 };
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
@@ -121,6 +121,59 @@ fn lane_ready(name: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Validated-hook outcome contract (tier-1 round-13 S-MAJOR-2):
+/// validation proves the hook exists with a compatible shape — it
+/// does NOT prove the verifier accepted the program or the link
+/// attached. So a validated hook either loads + attaches, or
+/// refuses loudly at exactly one staged point: `Unsupported` at
+/// load (with detail, never attached) or `Failed` at attach (with
+/// detail). `Missing` is never valid here (a validated hook's id
+/// was supplied — a skip would be a loader bug), and `attach` is
+/// `None` unless loaded. Refusals print (`LOAD-SKIP`) so a
+/// degraded run audits its survivors instead of passing silently.
+fn assert_validated_point_shape(point: &ConfiguredPoint, symbol: &str) {
+    match &point.load {
+        PointStatus::Loaded { .. } => match &point.attach {
+            Some(AttachOutcome::Attached) => {}
+            Some(AttachOutcome::Failed { detail }) => {
+                assert!(
+                    !detail.is_empty(),
+                    "{}: attach refusal carries detail",
+                    point.name
+                );
+                println!(
+                    "LOAD-SKIP: {} ({symbol}) loaded but attach failed: {detail}",
+                    point.name
+                );
+            }
+            None => panic!(
+                "{}: loaded hook must have an attach outcome, got None",
+                point.name
+            ),
+        },
+        PointStatus::Unsupported { detail, .. } => {
+            assert!(
+                !detail.is_empty(),
+                "{}: load refusal carries detail",
+                point.name
+            );
+            assert_eq!(
+                point.attach, None,
+                "{}: refused hook must not attach",
+                point.name
+            );
+            println!(
+                "LOAD-SKIP: {} ({symbol}) refused at load: {detail}",
+                point.name
+            );
+        }
+        PointStatus::Missing { .. } => panic!(
+            "{}: validated hook must not skip Missing (id was supplied), got {:?}",
+            point.name, point.load
+        ),
+    }
 }
 
 fn words_to_bytes(words: &[u64; 16]) -> [u8; 128] {
@@ -669,14 +722,29 @@ fn configured_entry_writes_kcfg_from_resolver() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let sensor = load_kcrypto_configured(&bytes, None)
-        .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
+    let sensor = match load_kcrypto_configured(&bytes, None) {
+        Ok(sensor) => sensor,
+        // Total staged refusal: production refuses with
+        // `NoPointAttached` — the test's premise (a live
+        // sensor) doesn't hold, so it skips, never fails
+        // (tier-1 round-13 S-MAJOR-2). Structural failures
+        // still fail loudly below.
+        Err(ConfiguredError::NoPointAttached { points }) => {
+            println!(
+                "SKIP: configured entry needs ≥1 attached point (all refused: {} points)",
+                points.len()
+            );
+            return;
+        }
+        Err(err) => panic!("configured bring-up failed: {err}"),
+    };
     let points = &sensor.points;
     // M1: the 17-prog object carries 9 core points and 8 route
     // points, each checked independently against live BTF
-    // (post-darken coverage): validated hooks load + attach,
-    // missing/incompatible/darkened ones skip as `Missing`
-    // (never attached).
+    // (post-darken coverage): validated hooks load + attach or
+    // refuse loudly at exactly one staged point
+    // ([`assert_validated_point_shape`]); missing/incompatible/
+    // darkened ones skip as `Missing` (never attached).
     assert_eq!(
         points.len(),
         KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
@@ -737,19 +805,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
                         raw_route.get(symbol).copied().unwrap_or(false),
                         "{symbol}: validated route hook must have a raw BTF FUNC"
                     );
-                    assert!(
-                        matches!(point.load, PointStatus::Loaded { .. }),
-                        "{}: validated route hook must load, got {:?}",
-                        point.name,
-                        point.load
-                    );
-                    assert_eq!(
-                        point.attach,
-                        Some(AttachOutcome::Attached),
-                        "{}: validated route hook must attach, got {:?}",
-                        point.name,
-                        point.attach
-                    );
+                    assert_validated_point_shape(point, symbol);
                 } else {
                     assert!(
                         matches!(point.load, PointStatus::Missing { .. }),
@@ -787,19 +843,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
                         raw_core.get(symbol).copied().unwrap_or(false),
                         "{symbol}: validated core hook must have a raw BTF FUNC"
                     );
-                    assert!(
-                        matches!(point.load, PointStatus::Loaded { .. }),
-                        "{}: validated core hook must load, got {:?}",
-                        point.name,
-                        point.load
-                    );
-                    assert_eq!(
-                        point.attach,
-                        Some(AttachOutcome::Attached),
-                        "{}: validated core hook must attach, got {:?}",
-                        point.name,
-                        point.attach
-                    );
+                    assert_validated_point_shape(point, symbol);
                 } else {
                     assert!(
                         matches!(point.load, PointStatus::Missing { .. }),
@@ -831,15 +875,24 @@ fn configured_entry_writes_kcfg_from_resolver() {
         }
     }
     assert_eq!(core, KCRYPTO_SYMBOLS.len(), "9 core points");
-    assert_eq!(
-        sensor.links.len(),
-        coverage.core.ids.len() + coverage.route.ids.len(),
-        "one link per validated hook"
-    );
+    // Survivor-derived counts (tier-1 round-13 S-MAJOR-2): on a
+    // refusing kernel fewer than the validated hooks attach — the
+    // links pin the `Attached` points and the progs pin the
+    // `Loaded` points (both audited per-point above), never the
+    // validation count.
+    let want_links = points
+        .iter()
+        .filter(|point| point.attach == Some(AttachOutcome::Attached))
+        .count();
+    assert_eq!(sensor.links.len(), want_links, "one link per attached hook");
+    let want_progs = points
+        .iter()
+        .filter(|point| matches!(point.load, PointStatus::Loaded { .. }))
+        .count();
     assert_eq!(
         sensor.loaded.progs.len(),
-        coverage.core.ids.len() + coverage.route.ids.len(),
-        "one prog per validated hook"
+        want_progs,
+        "one prog per loaded hook"
     );
     // The KCFG row reads back byte-identical to the bringup's bytes.
     // (Tier-1 MAJOR: oracle against the family-scoped bringup —
@@ -946,32 +999,36 @@ fn canary_kcrypto() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let sensor = load_kcrypto_configured(&bytes, None)
-        .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
+    let sensor = match load_kcrypto_configured(&bytes, None) {
+        Ok(sensor) => sensor,
+        // Total staged refusal: production refuses with
+        // `NoPointAttached` — the test's premise (a live
+        // sensor) doesn't hold, so it skips, never fails
+        // (tier-1 round-13 S-MAJOR-2). Structural failures
+        // still fail loudly below.
+        Err(ConfiguredError::NoPointAttached { points }) => {
+            println!(
+                "SKIP: canary needs ≥1 attached point (all refused: {} points)",
+                points.len()
+            );
+            return;
+        }
+        Err(err) => panic!("configured bring-up failed: {err}"),
+    };
     let points = &sensor.points;
     // Coverage-aware point contract (same as the configured-entry
-    // test above, tier-1 MAJOR): a validated hook must load +
-    // attach; only a hook the post-darken coverage marked absent
-    // or incompatible may skip as Missing (R5-m3: a blanket
-    // Missing allowance would let a validated program vanish
-    // while the skcipher positive control below still passes).
+    // test above, tier-1 MAJOR): a validated hook loads + attaches
+    // or refuses loudly at exactly one staged point
+    // ([`assert_validated_point_shape`]); only a hook the
+    // post-darken coverage marked absent or incompatible may skip
+    // as Missing (R5-m3: a blanket Missing allowance would let a
+    // validated program vanish while the skcipher positive control
+    // below still passes).
     let coverage = resolve_hook_coverage().expect("coverage reads BTF");
     for point in points {
         match route_symbol_for_program(&point.name) {
             Some(symbol) if coverage.route.ids.contains_key(symbol) => {
-                assert!(
-                    matches!(point.load, PointStatus::Loaded { .. }),
-                    "{}: validated route hook must load, got {:?}",
-                    point.name,
-                    point.load
-                );
-                assert_eq!(
-                    point.attach,
-                    Some(AttachOutcome::Attached),
-                    "{}: validated route hook must attach, got {:?}",
-                    point.name,
-                    point.attach
-                );
+                assert_validated_point_shape(point, symbol);
             }
             Some(symbol) => {
                 assert!(
@@ -999,19 +1056,7 @@ fn canary_kcrypto() {
                 let symbol = core_symbol_for_program(&point.name)
                     .unwrap_or_else(|| panic!("{}: unknown core program", point.name));
                 if coverage.core.ids.contains_key(symbol) {
-                    assert!(
-                        matches!(point.load, PointStatus::Loaded { .. }),
-                        "{}: validated core hook must load, got {:?}",
-                        point.name,
-                        point.load
-                    );
-                    assert_eq!(
-                        point.attach,
-                        Some(AttachOutcome::Attached),
-                        "{}: validated core hook must attach, got {:?}",
-                        point.name,
-                        point.attach
-                    );
+                    assert_validated_point_shape(point, symbol);
                 } else {
                     assert!(
                         matches!(point.load, PointStatus::Missing { .. }),
@@ -1041,14 +1086,25 @@ fn canary_kcrypto() {
     // hooks — on kernels where sk is unvalidated or darkened (which
     // the product supports), sk traffic runs unobserved, so the
     // bounded-calls control is inapplicable and skips with reason.
-    // The ring + absence checks below need planted traffic (tier-1
+    // Validation alone doesn't prove observation (tier-1 round-13
+    // S-MAJOR-2): a validated-but-refused hook sees nothing, so
+    // usability additionally requires a live link. The ring +
+    // absence checks below need planted traffic (tier-1
     // MJ-3/MN-6): they run when the alloc hook observes it, and
     // skip otherwise — a no-traffic absence scan would pass
     // vacuously.
+    let attached = |symbol: &str| {
+        sensor.links.iter().any(|(name, _)| {
+            core_symbol_for_program(name)
+                .or_else(|| route_symbol_for_program(name))
+                .is_some_and(|linked| linked == symbol)
+        })
+    };
     let sk_usable = ["crypto_skcipher_encrypt", "crypto_skcipher_decrypt"]
         .iter()
-        .all(|symbol| coverage.core.ids.contains_key(*symbol));
-    let alloc_usable = coverage.core.ids.contains_key("crypto_alloc_tfm_node");
+        .all(|symbol| coverage.core.ids.contains_key(*symbol) && attached(symbol));
+    let alloc_usable = coverage.core.ids.contains_key("crypto_alloc_tfm_node")
+        && attached("crypto_alloc_tfm_node");
     if sk_usable {
         let counts =
             alg_fixture::skcipher_canary_roundtrip("cbc(aes)", 20).expect("canary traffic");

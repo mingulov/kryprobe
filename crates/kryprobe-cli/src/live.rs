@@ -440,7 +440,8 @@ pub struct LiveOutcome {
     /// closed, e.g. the lifecycle profile). Rendered evidence: a
     /// receipt removes the disproven `not_quiescent` reason
     /// counters but upgrades no dimension status (delivery still
-    /// unproven — Unknown stays Unknown).
+    /// unproven — `Unknown` on a clean capture, `Partial` on
+    /// measured loss, never `Complete`).
     pub fence: Option<FenceState>,
     /// Kernel FIPS mode read at finalize (D4.6: `Some` on live
     /// captures of either profile — enabled/disabled/unreadable,
@@ -988,7 +989,8 @@ struct SessionMeasurements {
     /// The terminal fence closed `Quiescent`: no admitted writer
     /// remained when the terminal reads ran (D4.3). Removes the
     /// `not_quiescent` reason counters — the dimensions stay
-    /// `Unknown` on delivery, never `Complete`.
+    /// `Unknown` on a clean capture and `Partial` on measured
+    /// loss, never `Complete`.
     snapshot_quiescent: bool,
     observations_decoded: u64,
     interval: ValidityInterval,

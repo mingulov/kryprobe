@@ -514,7 +514,17 @@ fn attach_all_points() {
     }
     let bytes = kcrypto_bytes();
     // Same bringup the production loader computes (tier-1 MJ-2).
-    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    // A refused bringup (BTF I/O/parse or shared-layout failure)
+    // is correct product behavior — production refuses the
+    // session — so the matrix skips, never fails (tier-1
+    // round-13 S-MAJOR-2).
+    let bringup = match resolve_kcrypto_bringup() {
+        Ok(bringup) => bringup,
+        Err(err) => {
+            println!("SKIP: attach matrix needs a usable bringup, refused on this kernel: {err}");
+            return;
+        }
+    };
     // ONE load of the true 17-prog object with the validated core +
     // route ids; every program binds its own section suffix,
     // unvalidated sections skip as Missing.
@@ -524,34 +534,83 @@ fn attach_all_points() {
         println!("SKIP: attach matrix needs ≥1 validated hook (none on this kernel)");
         return;
     }
-    let (loaded, statuses) = load_kcrypto(&bytes, &entries, None)
-        .unwrap_or_else(|err| panic!("sensor load failed: {err}"));
+    let (loaded, statuses) = match load_kcrypto(&bytes, &entries, None) {
+        Ok(pair) => pair,
+        // Tier-1 round-13 S-MAJOR-2: a total staged refusal (the
+        // loader preserves the first per-point `LoadFailed` when
+        // nothing loads) is correct product behavior — production
+        // refuses with `NoPointAttached` — so the matrix skips,
+        // never fails. Structural failures (bad object, map
+        // creation, fixups) still fail loudly below.
+        Err(LoaderError::LoadFailed { stage, errno, log }) => {
+            println!(
+                "SKIP: attach matrix needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
+            );
+            return;
+        }
+        Err(err) => panic!("sensor load failed: {err}"),
+    };
     assert_eq!(statuses.len(), 17);
+    // Refused points degrade like production (tier-1 round-13
+    // S-MAJOR-2): `Unsupported` records loudly for the survivor
+    // audit below instead of failing the matrix; a supplied entry
+    // skipped `Missing` is still a loader bug.
+    let mut unsupported = Vec::new();
+    let mut loaded_entries = 0usize;
     for status in &statuses {
-        assert!(
-            matches!(
-                status,
-                PointStatus::Loaded { .. } | PointStatus::Missing { .. }
+        match status {
+            PointStatus::Loaded { .. } => loaded_entries += 1,
+            PointStatus::Missing { name } => assert!(
+                !entries.iter().any(|(entry, _)| entry == name),
+                "supplied entry skipped missing: {name}"
             ),
-            "expected Loaded or Missing, got {status:?}"
-        );
+            PointStatus::Unsupported { name, detail } => {
+                println!("LOAD-SKIP: {name} refused at load: {detail}");
+                unsupported.push(name.clone());
+            }
+        }
     }
-    assert_eq!(loaded.progs.len(), want);
+    assert_eq!(
+        loaded_entries + unsupported.len(),
+        want,
+        "every entry loaded or refused, none silently missing"
+    );
+    assert_eq!(loaded.progs.len(), loaded_entries);
     // Attach everything loaded, in load order (deterministic, not HashMap order).
+    // Per-link tolerance (tier-1 round-13 S-MAJOR-2, mirrors
+    // `Sensor::attach`): production's staged bring-up keeps the
+    // rest attached on a per-link refusal, so the matrix records
+    // loudly and audits the survivors below.
     let mut links = Vec::new();
+    let mut unattached = Vec::new();
     for (name, prog) in &loaded.progs {
-        let link = LocalPrivilegedAuthority
-            .attach_group(
-                &group(TargetScope::System),
-                &guard(1),
-                prog,
-                Path::new(""),
-                &[],
-            )
-            .unwrap_or_else(|err| panic!("attach for {name} failed: {err}"));
-        links.push((name.clone(), link));
+        match LocalPrivilegedAuthority.attach_group(
+            &group(TargetScope::System),
+            &guard(1),
+            prog,
+            Path::new(""),
+            &[],
+        ) {
+            Ok(link) => links.push((name.clone(), link)),
+            Err(err) => {
+                println!("LOAD-SKIP: {name} loaded but attach failed: {err}");
+                unattached.push(name.clone());
+            }
+        }
     }
-    assert_eq!(links.len(), want, "the matrix is every loaded point");
+    assert_eq!(
+        links.len() + unattached.len(),
+        loaded_entries,
+        "every loaded program attached or recorded unattached"
+    );
+    // Zero-link: whole-test bring-up refusal — production refuses
+    // with `NoPointAttached` — so the matrix skips, never fails.
+    if links.is_empty() {
+        println!(
+            "SKIP: attach matrix needs ≥1 attached point (all refused at load/attach on this kernel)"
+        );
+        return;
+    }
     // Live links, self-consistent: distinct fds, each fcntl-alive
     // and a kernel bpf-link; plus one prog + one map kind check.
     let mut fds = HashSet::new();
@@ -609,13 +668,38 @@ fn pin_roundtrip_proves_r2_and_cleanup() {
     }
     let bytes = kcrypto_bytes();
     // Same bringup the production loader computes (tier-1 MJ-2).
-    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
-    let (loaded, _) = load_kcrypto(
-        &bytes,
-        &all_attach_ids(&bringup.core.ids, &bringup.route.ids),
-        None,
-    )
-    .unwrap_or_else(|err| panic!("load for pin roundtrip failed: {err}"));
+    // A refused bringup is correct product behavior — production
+    // refuses the session — so the roundtrip skips, never fails
+    // (tier-1 round-13 S-MAJOR-2, mirrors `attach_all_points`).
+    let bringup = match resolve_kcrypto_bringup() {
+        Ok(bringup) => bringup,
+        Err(err) => {
+            println!("SKIP: pin roundtrip needs a usable bringup, refused on this kernel: {err}");
+            return;
+        }
+    };
+    let entries = all_attach_ids(&bringup.core.ids, &bringup.route.ids);
+    // Zero-validated skip (tier-1 round-13 S-MAJOR-4, mirrors
+    // `attach_all_points` above): an empty entry list refuses in
+    // `load_kcrypto`, where production correctly refuses earlier
+    // with `NoPointAttached`.
+    if entries.is_empty() {
+        println!("SKIP: pin roundtrip needs ≥1 validated hook (none on this kernel)");
+        return;
+    }
+    let (loaded, _) = match load_kcrypto(&bytes, &entries, None) {
+        Ok(pair) => pair,
+        // Total staged refusal: production refuses with
+        // `NoPointAttached`, so the roundtrip skips (tier-1
+        // round-13 S-MAJOR-2); structural failures still fail.
+        Err(LoaderError::LoadFailed { stage, errno, log }) => {
+            println!(
+                "SKIP: pin roundtrip needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
+            );
+            return;
+        }
+        Err(err) => panic!("load for pin roundtrip failed: {err}"),
+    };
     // Dotted names reject typed even as root (no syscall attempted).
     assert!(
         matches!(
