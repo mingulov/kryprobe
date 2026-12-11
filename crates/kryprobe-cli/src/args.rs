@@ -70,12 +70,14 @@ pub enum ReportFormat {
     WorkloadJson,
 }
 
-/// Post-ingestion per-request submitter filter (P6-N3):
+/// Post-ingestion WHO display filter (P6-N3, labeled D4.4):
 /// `--filter-pid`/`--filter-uid`/`--filter-comm` constrain the
-/// submitter identity AFTER capture ingestion, per request. All
-/// `None` disables filtering (every row renders, no FILTER line).
-/// Unknown policy is always `Exclude` from the CLI (unresolvable
-/// requests count `unknown`, never admitted-by-default).
+/// submitter identity AFTER capture ingestion, per request —
+/// WHO attribution rows hide or show, aggregate rows and TOTAL
+/// stay system-wide. All `None` disables filtering (every row
+/// renders, no FILTER line). Unknown policy is always `Exclude`
+/// from the CLI (unresolvable requests count `unknown`, never
+/// admitted-by-default).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterArgs {
     /// Constrain submitter process ID / thread-group ID (exact match).
@@ -425,18 +427,21 @@ flags:
   --duration N           capture window in seconds (1..=86400; default: until stdin closes)
   --token PATH           explicit token pin (unqualified; fails closed)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
-  --filter-pid N         admit only submitter process ID N (TGID; post-ingestion)
-  --filter-uid N         admit only submitter uid N (exact; post-ingestion)
-  --filter-comm S        admit only submitter comm S (exact decoded display name; post-ingestion)
+  --filter-pid N         WHO display filter: only rows with submitter TGID N (post-ingestion)
+  --filter-uid N         WHO display filter: only rows with submitter uid N (post-ingestion)
+  --filter-comm S        WHO display filter: only rows with submitter comm S (post-ingestion)
   --group-by G           workload grouping: none (default, historical tables) | cgroup | container
   --filter-cgroup-id ID  exact cgroup-id view (selectors are views, never confinement)
   --workload-metadata F  optional metadata file feeding the unprivileged helper
 
-filters (--filter-*): constrain the submitter identity AFTER capture
-ingestion, per request — capture is unfiltered, views filter. Rows
-failing a constraint hide (FILTERED OUT); rows the filter cannot
-evaluate stay visible and count UNKNOWN (lifecycle rows always:
-frozen edges carry no task identity). Tallies ride the FILTER line
+filters (--filter-*): WHO display filters — they constrain the
+submitter identity AFTER capture ingestion, per request (capture
+is unfiltered, views filter). WHO rows failing a constraint hide
+(FILTERED OUT); rows the filter cannot evaluate stay visible and
+count UNKNOWN (lifecycle rows always: frozen edges carry no task
+identity). Aggregate rows and TOTAL stay system-wide under any
+filter — a filtered and an unfiltered capture of the same fixture
+render identical aggregate totals. Tallies ride the FILTER line
 plus coverage counters (filter_admitted/filter_filtered/
 filter_unknown); an admitted completion follows its request.
 
@@ -494,18 +499,21 @@ flags (live mode):
   --token PATH           explicit token pin (unqualified; fails closed)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --expose-stack-ips    include numeric stack IPs (sensitive; requires --format json, api-returns)
-  --filter-pid N         admit only submitter process ID N (TGID; post-ingestion)
-  --filter-uid N         admit only submitter uid N (exact; post-ingestion)
-  --filter-comm S        admit only submitter comm S (exact decoded display name; post-ingestion)
+  --filter-pid N         WHO display filter: only rows with submitter TGID N (post-ingestion)
+  --filter-uid N         WHO display filter: only rows with submitter uid N (post-ingestion)
+  --filter-comm S        WHO display filter: only rows with submitter comm S (post-ingestion)
   --group-by G           workload grouping: none (default, historical render) | cgroup | container
   --filter-cgroup-id ID  exact cgroup-id view (selectors are views, never confinement)
   --workload-metadata F  optional metadata file feeding the unprivileged helper
 
-filters (--filter-*): constrain the submitter identity AFTER capture
-ingestion, per request — capture is unfiltered, views filter. Rows
-failing a constraint hide (FILTERED OUT); rows the filter cannot
-evaluate stay visible and count UNKNOWN (lifecycle rows always:
-frozen edges carry no task identity). Tallies ride the FILTER line,
+filters (--filter-*): WHO display filters — they constrain the
+submitter identity AFTER capture ingestion, per request (capture
+is unfiltered, views filter). WHO rows failing a constraint hide
+(FILTERED OUT); rows the filter cannot evaluate stay visible and
+count UNKNOWN (lifecycle rows always: frozen edges carry no task
+identity). Aggregate rows and TOTAL stay system-wide under any
+filter — a filtered and an unfiltered capture of the same fixture
+render identical aggregate totals. Tallies ride the FILTER line,
 coverage counters, and the session envelope; an admitted completion
 follows its request.
 
