@@ -1405,6 +1405,47 @@ fn failed_alloc_does_not_satisfy_selected() {
 }
 
 #[test]
+fn selected_rule_with_unmatchable_result_is_inconclusive() {
+    // Tier-1 round-9 MINOR: `Selected` matching requires
+    // `result == "ok"`, so a selection rule whose `result`
+    // pattern cannot match `"ok"` is unsatisfiable by
+    // construction — a failed-alloc-only capture reads
+    // `Inconclusive` (unevaluable), never `Clean`.
+    let failed = agg_obs(
+        1,
+        EvidencePhase::Selected,
+        "skcipher",
+        "alloc",
+        "error",
+        "cbc(aes)",
+        "",
+        "process",
+    );
+    match eval_deny(
+        "      stage: selected\n      result: error\n",
+        std::slice::from_ref(&failed),
+    ) {
+        PolicyVerdict::Inconclusive { missing_dims } => {
+            assert!(
+                missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                "unmatchable selection rule is unevaluable: {missing_dims:?}"
+            );
+        }
+        other => panic!("unmatchable selection rule must not decide: {other:?}"),
+    }
+    // Sanity twin: a `result` pattern spanning `"ok"` stays
+    // evaluable — failed allocs honestly miss it (Clean).
+    assert_eq!(
+        eval_deny(
+            "      stage: selected\n      result: \"*\"\n",
+            std::slice::from_ref(&failed),
+        ),
+        PolicyVerdict::Clean,
+        "spanning result pattern stays evaluable"
+    );
+}
+
+#[test]
 fn operation_deny_vs_totals_carrier_is_inconclusive() {
     // D4.5 (MUST 5): the totals carrier rows carry no operation keys,
     // so an operation-constrained deny is unevaluable against them —

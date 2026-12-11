@@ -147,13 +147,24 @@ pub(crate) fn audit_point_word(point: &ConfiguredPoint, coverage: &HookCoverage)
 
 /// Attach-audit hook words (D4.2): the retained per-point
 /// outcomes ([`audit_point_word`] each) followed by the
-/// unvalidated symbols (`symbol=missing` /
-/// `symbol=incompatible:reason`, kernel symbol names, core
-/// list order then route list order).
+/// unvalidated symbols with no retained point
+/// (`symbol=missing` / `symbol=incompatible:reason`, kernel
+/// symbol names, core list order then route list order). A
+/// symbol already named by a point word (tier-1 round-9
+/// MINOR: the point word carries the same fate — a skipped
+/// point reads `program=missing`, a drifted one
+/// `program=incompatible:reason`) is not listed twice.
 fn audit_hook_words(points: &[ConfiguredPoint], coverage: &HookCoverage) -> Vec<String> {
+    use kryprobe_privilege::btf_resolve::{core_symbol_for_program, route_symbol_for_program};
     let mut words: Vec<String> = points
         .iter()
         .map(|point| audit_point_word(point, coverage))
+        .collect();
+    let pointed: std::collections::HashSet<&str> = points
+        .iter()
+        .filter_map(|point| {
+            core_symbol_for_program(&point.name).or_else(|| route_symbol_for_program(&point.name))
+        })
         .collect();
     for name in coverage
         .core
@@ -161,7 +172,9 @@ fn audit_hook_words(points: &[ConfiguredPoint], coverage: &HookCoverage) -> Vec<
         .iter()
         .chain(coverage.route.missing.iter())
     {
-        words.push(format!("{name}=missing"));
+        if !pointed.contains(name.as_str()) {
+            words.push(format!("{name}=missing"));
+        }
     }
     for (symbol, reason) in coverage
         .core
@@ -176,7 +189,9 @@ fn audit_hook_words(points: &[ConfiguredPoint], coverage: &HookCoverage) -> Vec<
                 .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
         )
     {
-        words.push(format!("{symbol}=incompatible:{reason}"));
+        if !pointed.contains(symbol) {
+            words.push(format!("{symbol}=incompatible:{reason}"));
+        }
     }
     words
 }
@@ -3639,7 +3654,9 @@ mod tests {
         // Tier-1 MINOR: a skipped point whose symbol drifted reads
         // `program=incompatible:reason` (mapped back through the
         // coverage, mirroring the doctor detail) — never the
-        // `program=missing` mislabel.
+        // `program=missing` mislabel. Tier-1 round-9 MINOR: the
+        // symbol word is then redundant, so the audit lists the
+        // hook once (point word only).
         let words = audit_hook_words(
             &[ConfiguredPoint {
                 name: "kcrypto_aeaddec".to_owned(),
@@ -3667,10 +3684,7 @@ mod tests {
         );
         assert_eq!(
             words,
-            vec![
-                "kcrypto_aeaddec=incompatible:arity drift".to_owned(),
-                "crypto_aead_decrypt=incompatible:arity drift".to_owned(),
-            ]
+            vec!["kcrypto_aeaddec=incompatible:arity drift".to_owned(),]
         );
     }
 

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! vmlinux BTF resolver: func ids + struct-member offsets, unprivileged.
 //!
-//! [`resolve_btf_ids`] finds the 9 P0 kcrypto attach symbols
-//! (`evidence/k0/P0-btf-ids.txt`); [`resolve_aggregate_offsets`]
-//! returns the 11 explicit-offset reads the aggregate BPF needs (K0 P2
-//! chain + `task_struct.flags` for the kthread classifier + the C2
+//! [`resolve_core_btf_ids`] buckets the 9 P0 kcrypto attach symbols
+//! (D4.1: validated / missing / incompatible —
+//! `evidence/k0/P0-btf-ids.txt` pinned the original whole-map shape);
+//! [`aggregate_offsets_from_btf_for`] walks the family-scoped offset
+//! legs the aggregate BPF needs (K0 P2 chain +
+//! `task_struct.flags` for the kthread classifier + the C2
 //! AEAD/ahash length reads + the `crypto_shash.base` link (6.12 moved
 //! it to byte 8 — G6 option (a): loader-side resolution, no CO-RE
-//! relocations)) and asserts the C3 first-member links at 0; and
+//! relocations)) with per-family darken instead of the retired
+//! whole-map [`BtfError::FirstMemberMoved`] refusal; and
 //! [`resolve_lifecycle_offsets`] returns the shape-validated lifecycle
 //! set (D3: per-consumer resolution, no shared union). All parse
 //! `/sys/kernel/btf/vmlinux` raw
@@ -326,7 +329,10 @@ pub struct FamilyNeed {
 }
 
 impl FamilyNeed {
-    /// All families (the fail-closed legacy resolution).
+    /// All families (the fail-closed legacy resolution —
+    /// tier-1 round-9 MINOR: fixture-only since the whole-map
+    /// resolver was removed).
+    #[cfg(test)]
     const ALL: FamilyNeed = FamilyNeed {
         sk: true,
         aead: true,
@@ -740,26 +746,15 @@ fn vmlinux_btf_bytes() -> Result<&'static [u8], String> {
     Ok(VMLINUX_BTF_BYTES.get_or_init(|| bytes))
 }
 
-/// Resolve the 9 [`KCRYPTO_SYMBOLS`] to vmlinux BTF ids. Unprivileged.
-/// Every symbol must resolve; the first missing one fails the whole
-/// call (fail-closed: a half map would silently drop attach points).
-/// The `crypto_alloc_tfm_node` id additionally proves the row shape
-/// the fexit reads (arg0 C-string pointer, pointer return —
-/// tier-2 C3 BLOCKER): a drifted row shape refuses the session,
-/// never mis-rows.
-pub fn resolve_btf_ids() -> Result<HashMap<String, u32>, BtfError> {
-    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
-    resolve_btf_ids_from(bytes)
-}
-
 /// Resolve the 9 [`KCRYPTO_SYMBOLS`] best-effort with prototype
 /// validation (D4.1): every symbol lands in exactly one
 /// [`CoreResolution`] bucket. Unprivileged. Only BTF I/O/parse
 /// failures are `Err`; missing and incompatible symbols are data
 /// (their programs load as `Missing`, never gating the session —
-/// but only validated hooks attach). Product bring-up and
-/// `detect` use this; the fail-closed [`resolve_btf_ids`] stays
-/// for the lane (which pins full-core proofs) and tests.
+/// but only validated hooks attach). Product bring-up, `detect`,
+/// and the lanes use this (tier-1 round-9 MINOR: the retired
+/// fail-closed whole-map resolver had no callers left, so it was
+/// removed rather than kept beside this).
 pub fn resolve_core_btf_ids() -> Result<CoreResolution, BtfError> {
     let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
     let btf = Btf::parse(bytes)?;
@@ -1013,20 +1008,6 @@ pub fn resolve_kfunc_ids() -> Result<HashMap<String, u32>, BtfError> {
     let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
     let btf = Btf::parse(bytes)?;
     btf_ids_from_btf_for(&btf, KFUNC_SYMBOLS)
-}
-
-/// Resolve the [`AggregateOffsets`] from vmlinux BTF. Unprivileged.
-///
-/// Fail-closed on the C3 first-member links: the BPF hardcodes 0 for
-/// the four [`FIRST_MEMBER_LINKS`] below, so any nonzero live offset is
-/// [`BtfError::FirstMemberMoved`] (a kernel struct reorder must refuse
-/// here, never mis-chase in BPF). The retired fifth link
-/// (`crypto_shash.base`) is CONFIG-resolved instead (see
-/// [`AggregateOffsets::shash_base`]): a missing member still fails
-/// closed as [`BtfError::MissingMember`].
-pub fn resolve_aggregate_offsets() -> Result<AggregateOffsets, BtfError> {
-    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
-    resolve_aggregate_offsets_from(bytes)
 }
 
 /// Resolve the [`LifecycleOffsets`] from vmlinux BTF. Unprivileged.
@@ -1724,6 +1705,10 @@ pub fn resolve_member_offset(type_name: &str, member: &str) -> Result<u32, BtfEr
     btf.member_offset(type_name, member)
 }
 
+/// Fixture-only whole-map id resolution (tier-1 round-9 MINOR:
+/// the public whole-map resolver was removed; the id fixtures
+/// still pin this shape).
+#[cfg(test)]
 fn resolve_btf_ids_from(bytes: &[u8]) -> Result<HashMap<String, u32>, BtfError> {
     let btf = Btf::parse(bytes)?;
     btf_ids_from_btf(&btf)
@@ -1732,6 +1717,8 @@ fn resolve_btf_ids_from(bytes: &[u8]) -> Result<HashMap<String, u32>, BtfError> 
 /// Func-id resolution over an already-parsed image (H1(a): the
 /// bringup combo parses once and shares the `Btf` across all three
 /// resolutions instead of parsing per resolver).
+/// Fixture-only (tier-1 round-9 MINOR).
+#[cfg(test)]
 fn btf_ids_from_btf(btf: &Btf) -> Result<HashMap<String, u32>, BtfError> {
     let out = btf_ids_from_btf_for(btf, KCRYPTO_SYMBOLS)?;
     // Alloc row admission (tier-2 C3 BLOCKER): FUNC-name presence
@@ -2050,6 +2037,10 @@ pub const FIRST_MEMBER_LINKS: &[(&str, &str)] = &[
     ("skcipher_request", "cryptlen"),
 ];
 
+/// Fixture-only whole-map offset resolution (tier-1 round-9
+/// MINOR: the public whole-map resolver was removed; the layout
+/// fixtures still pin this shape).
+#[cfg(test)]
 fn resolve_aggregate_offsets_from(bytes: &[u8]) -> Result<AggregateOffsets, BtfError> {
     let btf = Btf::parse(bytes)?;
     aggregate_offsets_from_btf(&btf)
@@ -2087,10 +2078,11 @@ struct FamilyEntries {
 /// failure wins where the historical walk stopped at the earlier
 /// bind error. Single-defect identity is unchanged; the corner
 /// needs two simultaneous BTF defects, and the wrapper's only
-/// caller is [`resolve_aggregate_offsets_from`] behind the public
-/// [`resolve_aggregate_offsets`], which itself has no production
-/// callers — scoped bring-up (which reports darkens on the `Ok`
-/// path) supersedes it).
+/// caller is [`resolve_aggregate_offsets_from`], kept for the
+/// layout fixtures only — scoped bring-up (which reports darkens
+/// on the `Ok` path) supersedes it).
+/// Fixture-only (tier-1 round-9 MINOR).
+#[cfg(test)]
 fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     let (off, darkened) = aggregate_offsets_from_btf_for(btf, FamilyNeed::ALL)?;
     if let Some(first) = darkened.first() {

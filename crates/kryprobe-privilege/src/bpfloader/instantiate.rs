@@ -141,7 +141,7 @@ pub(crate) fn instantiate_with_token(
 /// with its `attach_btf_id` (R1 — `evidence/k0/P1-attach-matrix.txt`).
 ///
 /// `attach_ids` maps kernel symbol names (the section suffix after
-/// `fexit/`, as returned by `btf_resolve::resolve_btf_ids`) to vmlinux
+/// `fexit/`, as returned by `btf_resolve::resolve_core_btf_ids` (validated ids)) to vmlinux
 /// BTF ids. `token_fd` is an optional borrowed BPF token fd (`None`
 /// loads with privilege, like the spine path; `Some` threads the token
 /// to map create + prog load — link create carries no token field and

@@ -300,6 +300,19 @@ pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
     if spec.stage == Some(Stage::Selected) && !specified_str(K::RESULT) {
         return false;
     }
+    // `Selected` matching additionally requires `result == "ok"`
+    // (tier-1 round-9 MINOR): a selection rule whose `result`
+    // pattern cannot match `"ok"` is unsatisfiable by
+    // construction — no row can both pass the stage gate and
+    // the result glob — so it is unevaluable, never Clean.
+    if spec.stage == Some(Stage::Selected)
+        && spec
+            .result
+            .as_deref()
+            .is_some_and(|pattern| !glob::matches(pattern, "ok"))
+    {
+        return false;
+    }
     true
 }
 
