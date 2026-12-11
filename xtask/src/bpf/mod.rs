@@ -40,14 +40,21 @@ fn linker_version_ok(text: &str) -> bool {
 
 /// Sync key for one BPF lockfile (BP-M2): the lock text minus the
 /// root `[[package]]` stanza (the crate's own name/version, which
-/// differs by design). Pure over text for tests.
+/// differs by design) and minus sourceless stanzas (first-party
+/// path dependencies — tier-2 C3: `bpf-kcrypto` depends on
+/// `kryprobe-bpf-shared` while `bpf-spine` depends on
+/// `kryprobe-abi`, so the first-party stanzas differ by design;
+/// they resolve from the same tree and their versions pin in the
+/// manifest gate, leaving the registry closure as the compared
+/// surface). Pure over text for tests.
 fn lockfile_sync_key(text: &str) -> String {
     let mut kept = Vec::new();
     for stanza in text.split("[[package]]") {
         let root = stanza
             .lines()
             .any(|line| line == "name = \"bpf-spine\"" || line == "name = \"bpf-kcrypto\"");
-        if !root {
+        let first_party = !stanza.lines().any(|line| line.starts_with("source = "));
+        if !root && !first_party {
             kept.push(stanza);
         }
     }
@@ -446,8 +453,12 @@ mod tests {
     fn lockfile_sync_ignores_root_stanza() {
         // BP-M2: the twin lockfiles must agree modulo the root
         // package stanza (the crate name differs by design).
-        let spine = "version = 4\n\n[[package]]\nname = \"bpf-spine\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"aya-ebpf\"\nversion = \"0.2.1\"\n";
-        let kcrypto = spine.replace("bpf-spine", "bpf-kcrypto");
+        // Registry stanzas carry `source = "registry+..."` (real
+        // lock text); first-party path stanzas carry no source.
+        let spine = "version = 4\n\n[[package]]\nname = \"bpf-spine\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"aya-ebpf\"\nversion = \"0.2.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"kryprobe-abi\"\nversion = \"0.2.0\"\n";
+        let kcrypto = spine
+            .replace("bpf-spine", "bpf-kcrypto")
+            .replace("kryprobe-abi", "kryprobe-bpf-shared");
         assert_eq!(lockfile_sync_key(spine), lockfile_sync_key(&kcrypto));
         let drifted = spine.replace("0.2.1", "0.2.2");
         assert_ne!(lockfile_sync_key(spine), lockfile_sync_key(&drifted));

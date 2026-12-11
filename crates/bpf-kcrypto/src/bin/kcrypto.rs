@@ -70,7 +70,7 @@ use core::mem::MaybeUninit;
 // truth-table-tested — NOT twinned: the sync/queued/terminal paths
 // lack live triggers, so a twin's userspace copy would be
 // unverifiable).
-use kryprobe_abi::kcrypto_agg::{classify_sync_ret, kerr_for_res, nbytes_for_res};
+use kryprobe_bpf_shared::{classify_sync_ret, kerr_for_res, nbytes_for_res};
 
 // ---------------------------------------------------------------------------
 // Twinned enum values (mirror: kryprobe-abi/src/kcrypto_agg.rs)
@@ -1718,10 +1718,13 @@ fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
     // its consumer was gated). `params_ok` conjoins the proven
     // `crypto_alloc_tfm_node` shape (arg1 at THE `crypto_type`,
     // `void *` mem-base return) with the params members and the
-    // `tfmsize` layout. Drift fails soft (unproven -> no chase,
-    // params omitted, the alloc row still emitted), and the
-    // 4-kernel live sensor rows (5.14/6.12/7.3/7.4, exact alg
-    // attribution) are the standing proof.
+    // exact-unsigned `tfmsize` layout. Drift fails soft
+    // (unproven -> no chase, params omitted, the alloc row still
+    // emitted). The 4-kernel live sensor rows (5.14/6.12/7.3/7.4,
+    // exact alg attribution) are requested-name evidence, NOT
+    // chase proof (tier-2 C3: labels key on arg0) — the chase is
+    // proven by the constructor layout plus the resolver checks
+    // above, and its omission by the KPARAMS contract.
     // The flag comes from a second `KCFG` lookup (the K5-tail
     // pattern `who_record` already uses): the per-event `Cfg`
     // stays 56B and no other leg pays for the alloc gate.
@@ -2215,11 +2218,12 @@ fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
     // shared `nbytes_for_res` as the update leg):
     // `crypto_ahash_finup` returns WITHOUT the `ahash_finup_finish`
     // restore (`-= blen`) on the queued path
-    // (`crypto/ahash.c`, 7.4 tree).
-    let nbytes = nbytes_for_res(
-        res,
-        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64,
-    );
+    // (`crypto/ahash.c`, 7.4 tree). The length reader is lazy
+    // (tier-2 C3 — see the update leg): no probe read runs on
+    // the queued path.
+    let nbytes = nbytes_for_res(res, || {
+        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
+    });
     let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
     if alg == 0 {
         drop_inc(KPROG_AHASHFINUP, KDROPS_CHASE);
@@ -2427,15 +2431,15 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
     // holds the buffered-adjusted value (`+= blen`, `-= nonzero`
     // pre-dispatch), not the caller's input length
     // (`crypto/ahash.c`, 7.4 tree). The shared `nbytes_for_res`
-    // charges 0 on QUEUED (the queued-path read below is wasted
-    // but harmless — a valid req pointer, probe-safe — and
-    // single-sourcing the decision outweighs skipping it). (The
-    // digest leg needs no rule: its wrapper never adjusts
-    // `nbytes`; final/init charge 0 unconditionally.)
-    let nbytes = nbytes_for_res(
-        res,
-        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64,
-    );
+    // charges 0 on QUEUED WITHOUT running the probe read (lazy
+    // reader — tier-2 C3: the request lifetime at fexit is
+    // unproven on the queued path, so the read must not run
+    // there at all, however probe-safe it looks). (The digest
+    // leg needs no rule: its wrapper never adjusts `nbytes`;
+    // final/init charge 0 unconditionally.)
+    let nbytes = nbytes_for_res(res, || {
+        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
+    });
     let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
     if alg == 0 {
         drop_inc(KPROG_AHASHUPDATE, KDROPS_CHASE);

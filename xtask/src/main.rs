@@ -12,6 +12,7 @@ mod root;
 mod seam;
 
 use child::run_child;
+use child::run_child_in_timeout;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -109,6 +110,44 @@ fn check() -> i32 {
         let code = run_child("cargo", step);
         if code != 0 {
             return code;
+        }
+    }
+    check_shared()
+}
+
+/// fmt + clippy + tests for the workspace-excluded GPL-2.0-only
+/// shared crate (tier-2 C3 license MAJOR): the workspace steps
+/// above skip excluded crates (same reason the BPF crates lint in
+/// the BPF lane), so the shared verdict code gets its own explicit
+/// step on the host toolchain. Generous timeout: cold compile of a
+/// tiny crate is seconds; the bound is a hang verdict, not a budget.
+fn check_shared() -> i32 {
+    let Some(root) = root::climb_to("crates/kryprobe-bpf-shared/Cargo.toml") else {
+        eprintln!(
+            "xtask check: cannot find workspace root (no crates/kryprobe-bpf-shared above here)"
+        );
+        return 1;
+    };
+    let dir = root.join("crates/kryprobe-bpf-shared");
+    for argv in [
+        &["fmt", "--check"][..],
+        &[
+            "clippy",
+            "--locked",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ][..],
+        &["test", "--locked"][..],
+    ] {
+        match run_child_in_timeout(&dir, "cargo", argv, 600) {
+            Some(0) => {}
+            Some(code) => return code,
+            None => {
+                eprintln!("xtask check: [kryprobe-bpf-shared] step timed out after 600s");
+                return 1;
+            }
         }
     }
     0
