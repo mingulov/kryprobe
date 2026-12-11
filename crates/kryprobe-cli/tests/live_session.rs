@@ -1012,11 +1012,12 @@ fn live_capture_proves_session() {
     let joined = session
         .join()
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-    // Defect-first attribution (tier-1 round-20 U-MINOR-8): when
-    // BOTH traffic panics and the session ends `Internal`, the
-    // kryprobe defect reports — not the fixture panic. (A
-    // traffic-only failure still fails below; `Unusable` still
-    // skips in the match.)
+    // Defect-first attribution (tier-1 round-20 U-MINOR-8,
+    // three cases spelled out round-22 U7): `Internal` panics
+    // here (a kryprobe defect reports, not a concurrent fixture
+    // panic); a traffic-only failure fails at the resume below;
+    // `Unusable` skips in the match only with ok traffic (with a
+    // traffic panic the resume fails first).
     if let Err(err) = &joined
         && matches!(err, kryprobe_cli::live::LiveError::Internal(_))
     {
@@ -1034,7 +1035,7 @@ fn live_capture_proves_session() {
             );
             return;
         }
-        Err(err) => panic!("live capture failed: {err}"),
+        Err(_) => unreachable!("Internal panics defect-first above"),
     };
     assert_eq!((sk.enc, sk.dec), (20, 20), "skcipher positive control");
     assert_eq!((single.digests, single.digest_len), (8, 64), "hash control");

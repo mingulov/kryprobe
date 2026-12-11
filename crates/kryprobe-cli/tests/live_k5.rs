@@ -406,11 +406,12 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 /// symbols are excluded up front, and the gate skips only when
 /// NONE validate) while `any = false` trips when EVERY needed id
 /// holds a fresh link (any unvalidated symbol skips). `base`
-/// carries the pre-held per-id counts (`None` asserts a clean
-/// lane and starts from empty; `Some` — a pre-verified empty base
-/// or the oracle test's snapshot — trips above it). Returns the
-/// guard on success (still owning the child), `None` on an honest
-/// skip (child dropped with it).
+/// carries the pre-held per-id counts (a pre-verified empty base,
+/// or the oracle test's snapshot) — trips on fresh links above
+/// it. Callers assert start-clean BEFORE spawning (tier-1
+/// round-21 U-MINOR-4); the gate takes the base by value (tier-1
+/// round-22 U4). Returns the guard on success (still owning the
+/// child), `None` on an honest skip (child dropped with it).
 ///
 /// Why observed ids, not validation counts (tier-1 round-14
 /// U-MAJOR-1): validation proves the hook exists, never that the
@@ -437,7 +438,7 @@ fn gate_needed_links(
     mut guard: ChildGuard,
     needs: &[&'static str],
     any: bool,
-    base: Option<HashMap<u32, usize>>,
+    base: HashMap<u32, usize>,
 ) -> Option<ChildGuard> {
     // Generous ceiling: verifier + BTF resolve + links run ~9s on a
     // quiet host but past 60s under heavy load (observed at loadavg
@@ -481,17 +482,6 @@ fn gate_needed_links(
         );
         return None;
     }
-    let base = match base {
-        Some(base) => base,
-        None => {
-            assert_eq!(
-                link_count_or_none(),
-                Some(0),
-                "{test}: lane must start clean (no kryprobe-owned trace_fexit links)"
-            );
-            HashMap::new()
-        }
-    };
     let start = Instant::now();
     let mut bpftool_polls = 0u32;
     // Log the first poll immediately (evidence progress trail).
@@ -830,9 +820,12 @@ fn setcap_roundtrip_unpriv() {
         ),
     );
     // Needed-leg trip (tier-1 round-14 U-MAJOR-1, narrowed round-15
-    // R15-MAJOR-2): TOTAL>0 holds on any UNCONDITIONALLY firing hash
-    // leg (alloc rows carry calls too), so the gate trips on the
-    // first observed of {alloc, ahash} and skips when both refuse.
+    // R15-MAJOR-2): the gate trips on the first observed link of
+    // {alloc, ahash} and skips when both refuse — but attach ≠
+    // fire (tier-1 round-22 U1): on update→final-routing kernels
+    // (el9) an attached ahash leg stays dry, so TOTAL>0 holds only
+    // when a gated leg actually fires. The PARTIAL+0 shape passes
+    // below (honest dry session); COMPLETE+0 stays red (row loss).
     // shash is excluded: it fires 0x for this burst on
     // native-ahash kernels, so a shash-only trip would red a
     // correctly-degraded session.
@@ -841,7 +834,7 @@ fn setcap_roundtrip_unpriv() {
         guard,
         &["crypto_alloc_tfm_node", "crypto_ahash_digest"],
         true,
-        Some(HashMap::new()),
+        HashMap::new(),
     ) else {
         return;
     };
@@ -866,6 +859,20 @@ fn setcap_roundtrip_unpriv() {
         "watch exit follows coverage"
     );
     let total = parse_total_calls(&stdout).expect("TOTAL line parses");
+    // Exit-shape key (tier-1 round-22 U1): a PARTIAL session that
+    // observed zero calls is honestly dry (attached-but-dry gated
+    // legs — el9 update→final routing with final refused — plus
+    // an unavailable alloc), so TOTAL==0 is the honest
+    // observation and passes with this note (no skip token: a
+    // degraded pass is a lane PASS). COMPLETE+0 stays red (row
+    // loss — or the init-only-observable Franken-shape, the same
+    // known-loud limitation test-3 records).
+    if expected == 3 && total == 0 {
+        println!(
+            "{TEST}: DEGRADED-DRY NOTE — PARTIAL session observed zero calls (dry gated legs + dry remainder): TOTAL==0 is the honest observation, pass by design"
+        );
+        return;
+    }
     assert!(total > 0, "TOTAL calls > 0, got {total}");
 
     remove_and_check(dir.path(), TEST);
@@ -970,7 +977,9 @@ fn report_proves_degraded_attach(test: &str, doc: &serde_json::Value) -> bool {
     let darkened = lookup("uncovered:families_darkened")
         .and_then(extract)
         .unwrap_or(0);
-    let degraded = attached != expected || darkened > 0 || expected < 9;
+    // Strict `<` (tier-1 round-22 U5): `attached > expected` is a
+    // counting bug, not a refusal — it must stay loud, never waive.
+    let degraded = attached < expected || darkened > 0 || expected < 9;
     if degraded {
         println!(
             "{test}: DEGRADED-ATTACH (assert_report waived, downstream asserts still run): attached={attached}, expected={expected}, families_darkened={darkened}"
@@ -1060,6 +1069,17 @@ fn degraded_attach_skip_pins_supported_shapes() {
             json!({ "name": "uncovered:families_darkened", "value": "xx" }),
         ])
     ));
+    // Unparsable attached with a parsable expected: stays loud.
+    assert!(!report_proves_degraded_attach(
+        "t",
+        &doc(vec![
+            json!({ "name": "probes_attached", "value": "xx" }),
+            counter("probes_expected", 12),
+        ])
+    ));
+    // Over-attached (counting bug, not a refusal): stays loud
+    // (tier-1 round-22 U5).
+    assert!(!report_proves_degraded_attach("t", &doc(pair(13, 12))));
     // Wholly-malformed shapes stay loud.
     assert!(!report_proves_degraded_attach("t", &doc(vec![])));
     assert!(!report_proves_degraded_attach("t", &json!({})));
@@ -1282,15 +1302,19 @@ fn attribution_golden_python() {
             "crypto_shash_digest",
         ],
         false,
-        Some(base),
+        base,
     ) else {
-        // Oracle-alive check (tier-1 round-20 U-MINOR-5): a dead
-        // oracle's phantom base (snapshot taken without its links)
-        // means kryprobe's +1/id never exceeds base, so the gate
-        // spins to exit 3 — without this the "legs refused" skip
-        // would mask an oracle death in the settle→trip window.
-        // (Pre-settle death is loud via the settle assert;
-        // post-trip death via the SIGINT/exit asserts.)
+        // Oracle-alive check (tier-1 round-20 U-MINOR-5,
+        // mechanism corrected round-22 U6): a dead oracle leaves a
+        // phantom base (snapshot taken WITH its links, 1/id):
+        // death (−1) + kryprobe (+1) leaves fresh counts AT base
+        // forever, so the gate never trips and spins to exit 3 —
+        // without this the "legs refused" skip would mask an
+        // oracle death in the settle→trip window. (A base taken
+        // WITHOUT oracle links is honestly exceeded by kryprobe's
+        // +1 and trips fine. Pre-settle death is loud via the
+        // settle assert; post-trip death via the SIGINT/exit
+        // asserts.)
         assert!(
             oracle
                 .child()
@@ -1481,15 +1505,16 @@ fn attribution_golden_python() {
         oracle_count >= 50 || kryprobe_digest < 50,
         "{TEST}: observer divergence: oracle={oracle_count} < 50 but kryprobe digest={kryprobe_digest} >= 50"
     );
-    // Degraded attach waives ONLY `assert_report` (tier-1 round-19
-    // R19-MAJOR-1, fall-through round-20 U-MINOR-1): the all-of
-    // gate admits sessions with non-gated legs refused or families
-    // darkened, and only `assert_report` pins full attach. The
-    // digest/who/pin asserts below hold on every degraded shape
-    // reachable here (gated legs observed, `who_record`
-    // unconditional in `observe()`), so they still run — an early
-    // return would silently skip a real failure on a degraded
-    // host. (Premise-skip shapes already returned above.)
+    // Degraded attach waives ONLY the attachment-shape half
+    // (tier-1 round-19 R19-MAJOR-1, fall-through round-20
+    // U-MINOR-1, loss pins round-22 U3): the all-of gate admits
+    // sessions with non-gated legs refused or families darkened.
+    // Measured loss is still asserted; the digest/who/pin asserts
+    // below hold on every degraded shape reachable here (gated
+    // legs observed, `who_record` unconditional in `observe()`),
+    // so they still run — an early return would silently skip a
+    // real failure on a degraded host. (Premise-skip shapes
+    // already returned above.)
     let degraded_attach = report_proves_degraded_attach(TEST, &doc);
     // Report-shape assert (moved post-gate, tier-1 round-17 F1):
     // past the premise gate the window holds real digest traffic,
@@ -1497,6 +1522,8 @@ fn attribution_golden_python() {
     // oracle >= 50 with zero kryprobe ops still fails loudly here.
     if !degraded_attach {
         api_return::assert_report(&doc);
+    } else {
+        api_return::assert_report_loss_free(&doc);
     }
     // Exact equality runs BEFORE the python-specific asserts
     // (tier-1 round-20 U-MINOR-6): the premise gate is global
@@ -1687,13 +1714,9 @@ fn stack_symbol_smoke() {
     // first, and K<O trips test-2's equality). (The
     // alloc-refused remainder is covered by the degraded-attach
     // fall-through below.)
-    let Some(guard) = gate_needed_links(
-        TEST,
-        guard,
-        &["crypto_ahash_digest"],
-        false,
-        Some(HashMap::new()),
-    ) else {
+    let Some(guard) =
+        gate_needed_links(TEST, guard, &["crypto_ahash_digest"], false, HashMap::new())
+    else {
         return;
     };
     hash_traffic(TEST);
@@ -1708,18 +1731,32 @@ fn stack_symbol_smoke() {
 
     let doc: serde_json::Value =
         serde_json::from_str(stdout.trim_end()).expect("report json parses");
-    // Degraded attach waives ONLY `assert_report` (tier-1 round-19
-    // R19-MAJOR-1, fall-through round-20 U-MINOR-1): the
-    // ahash-alone gate admits sessions with other legs refused or
-    // families darkened, and only `assert_report` pins full
-    // attach. The who/stack asserts below hold on every degraded
-    // shape reachable here (ahash observed and fired), so they
-    // still run — an early return would silently skip a real
-    // failure on a degraded host.
-    if !report_proves_degraded_attach(TEST, &doc) {
-        api_return::assert_report(&doc);
-    }
+    // Degraded attach waives ONLY the attachment-shape half
+    // (tier-1 round-19 R19-MAJOR-1, fall-through round-20
+    // U-MINOR-1, loss pins round-22 U3): the ahash-alone gate
+    // admits sessions with other legs refused or families
+    // darkened; measured loss is still asserted, and the
+    // who/stack asserts below hold on every degraded shape with
+    // observable rows (rows observed ⟹ some leg fired —
+    // attach alone never satisfies them), so they still run.
+    // Fully-dry degraded (zero agg+totals calls — a dry
+    // ahash leg, e.g. el9 digest-dry with final refused, plus a
+    // dry remainder) passes with a note (U2): zero observable
+    // rows is the honest outcome there. Nonzero calls with empty
+    // whos stays loud below (who-loss, not dryness).
+    let degraded_attach = report_proves_degraded_attach(TEST, &doc);
     let observations = doc["observations"].as_array().expect("observations array");
+    if !degraded_attach {
+        api_return::assert_report(&doc);
+    } else {
+        api_return::assert_report_loss_free(&doc);
+        if api_return::total_calls(observations) == 0 {
+            println!(
+                "{TEST}: DEGRADED-DRY NOTE — degraded attach with zero agg+totals calls (dry ahash leg + dry remainder): zero observable rows is the honest outcome, pass by design"
+            );
+            return;
+        }
+    }
     let whos: Vec<&serde_json::Value> = observations
         .iter()
         .filter(|obs| {
