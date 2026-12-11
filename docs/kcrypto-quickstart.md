@@ -67,9 +67,9 @@ guessing (see `docs/runbook.md` for the exit-4 triage tree).
 
 Streams: per-tick progress + telemetry go to stderr
 (human-only, unstable — never script on them); the final
-tables (or `--format` bytes) go to stdout or `--out`.
-`watch` renders the same tables continuously; `report` renders
-once at the end of the window.
+tables (or `--format` bytes) go to stdout or `--out`. Both
+`watch` and `report` render once at the end of the window —
+the capture is continuous, the render is not.
 
 ## 4. Read the output
 

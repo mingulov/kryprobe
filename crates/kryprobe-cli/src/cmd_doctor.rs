@@ -378,12 +378,16 @@ fn attach_stage(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> 
         })
         .collect::<Vec<_>>()
         .join(", ");
-    // Numerator counts core attach over the core points parsed
-    // (points-counted, never a hardcoded 9 — darkened families
-    // parse but never load); route points are listed by word.
-    // Tier-1 MINOR: the zero-validated refusal names SYMBOLS (no
-    // program loaded to name), so route membership excludes route
-    // symbols too — otherwise 0 attached reads 0/17, not 0/9.
+    // Numerator counts core attach over the validated core hooks
+    // when coverage is present (tier-1 MINOR: same denominator as
+    // the pass path, so one drifted hook reads 8/8 on both), else
+    // points-counted over the core points parsed (never a hardcoded
+    // 9 — darkened families parse but never load); route points are
+    // listed by word. Tier-1 MINOR: the zero-validated refusal names
+    // SYMBOLS (no program loaded to name), so route membership
+    // excludes route symbols too — otherwise 0 attached reads 0/17,
+    // not 0/9; with coverage present it reads 0/0 (none validated,
+    // none attached).
     let is_core = |point: &&ConfiguredPoint| {
         !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str())
             && !KCRYPTO_ROUTE_SYMBOLS.contains(&point.name.as_str())
@@ -392,7 +396,10 @@ fn attach_stage(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> 
         .iter()
         .filter(|point| is_core(point) && matches!(point.attach, Some(AttachOutcome::Attached)))
         .count();
-    let core_total = points.iter().filter(is_core).count();
+    let core_total = match &coverage {
+        Some(coverage) => coverage.core.ids.len(),
+        None => points.iter().filter(is_core).count(),
+    };
     format!("attach {core_attached}/{core_total}: {words}")
 }
 
@@ -428,15 +435,25 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
                 .count(),
         ),
     };
-    let skipped_core: Vec<&str> = points
+    // Tier-1 MINOR: unknown programs render by program name —
+    // a `Missing` point never vanishes (loud, never a lie).
+    let skipped_core: Vec<String> = points
         .iter()
         .filter(|point| !is_route(point) && missing_load(point))
-        .filter_map(|point| core_symbol_for_program(&point.name))
+        .map(|point| {
+            core_symbol_for_program(&point.name)
+                .unwrap_or(point.name.as_str())
+                .to_owned()
+        })
         .collect();
-    let skipped: Vec<&str> = points
+    let skipped: Vec<String> = points
         .iter()
         .filter(|point| is_route(point) && missing_load(point))
-        .filter_map(|point| route_symbol_for_program(&point.name))
+        .map(|point| {
+            route_symbol_for_program(&point.name)
+                .unwrap_or(point.name.as_str())
+                .to_owned()
+        })
         .collect();
     let mut detail =
         format!("{core_attached}/{core_total} attached (+route {route_attached}/{route_total})");
@@ -458,7 +475,7 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
     // hook says so with its reason, never "no BTF".
     let Some(coverage) = coverage else {
         let mut gaps = unattached;
-        let mut unknown: Vec<&str> = skipped_core;
+        let mut unknown: Vec<String> = skipped_core;
         unknown.extend(skipped);
         if !unknown.is_empty() {
             gaps.push(format!(
@@ -472,7 +489,7 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
     let mut gaps = Vec::new();
     let mut no_btf = Vec::new();
     for symbol in skipped_core {
-        if coverage.core.missing.iter().any(|name| name == symbol) {
+        if coverage.core.missing.iter().any(|name| name == &symbol) {
             no_btf.push(symbol);
         } else if let Some(drift) = coverage
             .core
@@ -488,7 +505,7 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
         }
     }
     for symbol in skipped {
-        if coverage.route.missing.iter().any(|name| name == symbol) {
+        if coverage.route.missing.iter().any(|name| name == &symbol) {
             no_btf.push(symbol);
         } else if let Some(drift) = coverage
             .route
@@ -1001,6 +1018,23 @@ mod tests {
     }
 
     #[test]
+    fn attach_pass_detail_names_unknown_skipped_programs() {
+        // Tier-1 MINOR: a `Missing` point outside the program tables
+        // renders by program name — never vanishes into "no hook
+        // missing".
+        let points = vec![missing_point("kcrypto_mystery")];
+        let detail = attach_pass_detail(&points, Some(&HookCoverage::default()));
+        assert!(
+            detail.contains("kcrypto_mystery"),
+            "unknown program named, got: {detail}"
+        );
+        assert!(
+            !detail.contains("no hook missing"),
+            "no false all-clear, got: {detail}"
+        );
+    }
+
+    #[test]
     fn attach_stage_counts_symbols_in_zero_validated_space() {
         // Tier-1 MINOR: the zero-validated refusal names SYMBOLS (no
         // program loaded to name) — route symbols must not inflate
@@ -1049,6 +1083,52 @@ mod tests {
         assert!(
             !stage.contains("kcrypto_aeaddec=missing"),
             "no missing mislabel, got: {stage}"
+        );
+    }
+
+    #[test]
+    fn attach_stage_uses_validated_denominator_with_coverage() {
+        // Tier-1 MINOR: same denominator as the pass path — one
+        // drifted core hook reads 8/8 on a failed bring-up too (not
+        // 8/9 over parsed points).
+        use kryprobe_privilege::btf_resolve::{CoreDrift, CoreResolution, RouteResolution};
+        use std::collections::HashMap;
+        let mut points = el9_points();
+        let pos = points
+            .iter()
+            .position(|point| point.name == "kcrypto_aeaddec")
+            .expect("el9 fixture carries kcrypto_aeaddec");
+        points[pos] = missing_point("kcrypto_aeaddec");
+        let core_ids: HashMap<String, u32> = KCRYPTO_SYMBOLS
+            .iter()
+            .filter(|name| **name != "crypto_aead_decrypt")
+            .enumerate()
+            .map(|(i, name)| ((*name).to_owned(), i as u32))
+            .collect();
+        let coverage = HookCoverage {
+            core: CoreResolution {
+                ids: core_ids,
+                missing: Vec::new(),
+                incompatible: vec![CoreDrift {
+                    symbol: "crypto_aead_decrypt".to_owned(),
+                    reason: "arity drift".to_owned(),
+                }],
+            },
+            route: RouteResolution {
+                ids: HashMap::new(),
+                missing: Vec::new(),
+                incompatible: Vec::new(),
+            },
+            darkened: Vec::new(),
+        };
+        let stage = attach_stage(&points, Some(&coverage));
+        assert!(
+            stage.starts_with("attach 8/8: "),
+            "validated denominator on the fail path, got: {stage}"
+        );
+        assert!(
+            stage.contains("kcrypto_aeaddec=incompatible:arity drift"),
+            "drift mapped, got: {stage}"
         );
     }
 

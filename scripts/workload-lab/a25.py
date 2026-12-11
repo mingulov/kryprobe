@@ -486,8 +486,10 @@ def journey_watch(args) -> int:
     missing = trailers[0][len("PARTIAL: "):].split(",")
     if not set(EXPECTED_CLEAN_MISSING).issubset(missing):
         raise LabError(f"watch missing expected coverage gaps: {missing}")
+    # D4.3: the totals row reads `TOTAL(api-returns) - - - ...`
+    # (9 columns, index 4 still CALLS).
     totals = [line.split() for line in proc.stdout.splitlines()
-              if line.startswith("TOTAL ")]
+              if line.startswith("TOTAL(")]
     if len(totals) != 1 or len(totals[0]) != 9 or \
             not totals[0][4].isdigit() or int(totals[0][4]) <= 0:
         raise LabError("watch observed no calls under traffic")

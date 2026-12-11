@@ -123,6 +123,32 @@ fn ident_obs(id: u64) -> NativeObservation {
     )
 }
 
+fn lifecycle_obs(id: u64) -> NativeObservation {
+    // Faithful to `kcrypto_lifecycle::backend` observations: row +
+    // family, no op (records never guess encrypt-vs-decrypt).
+    obs(
+        id,
+        BackendId::KCrypto,
+        EvidencePhase::Completed,
+        serde_json::json!({
+            "row": "lifecycle",
+            "id": "lc:1",
+            "tfm_id": 7,
+            "terminal": "sync",
+            "status": 0,
+            "duration_ns": 100,
+            "evidence": true,
+            "count_unit": "request_lifecycle",
+            "completion_coverage": "observed",
+            "family": "skcipher",
+            "cryptlen": 32,
+            "assoclen": null,
+            "authsize": null,
+            "capture_profile": "request-lifecycle",
+        }),
+    )
+}
+
 fn interval() -> ValidityInterval {
     ValidityInterval {
         start_ns: 100,
@@ -1415,6 +1441,25 @@ fn operation_deny_vs_ident_marker_is_inconclusive() {
             );
         }
         other => panic!("ident marker must not decide: {other:?}"),
+    }
+}
+
+#[test]
+fn operation_deny_vs_lifecycle_row_is_inconclusive() {
+    // Tier-1 MN-10: lifecycle rows CARRY `family` but were never D3
+    // policy evidence — an unstaged op rule over a lifecycle-only
+    // capture is unevaluable (Inconclusive, never Violation).
+    match eval_deny(
+        "      family: skcipher\n",
+        std::slice::from_ref(&lifecycle_obs(1)),
+    ) {
+        PolicyVerdict::Inconclusive { missing_dims } => {
+            assert!(
+                missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                "lifecycle row is unevaluable: {missing_dims:?}"
+            );
+        }
+        other => panic!("lifecycle row must not decide: {other:?}"),
     }
 }
 
