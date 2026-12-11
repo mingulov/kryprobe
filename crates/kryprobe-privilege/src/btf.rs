@@ -2390,9 +2390,6 @@ mod tests {
             self.int_enc(name, size, size * 8, 0, encoding)
         }
 
-        /// INT with explicit encoding: storage `size` bytes, value
-        /// `bits` wide at bit `offset` (T07-R2-01 adversarial
-        /// shapes: narrowed/shifted values in 4-byte storage).
         /// INT aux data word: bits[0..8) + offset[16..24) +
         /// encoding[24..28). Shared by the named and anonymous
         /// leaf builders (tier-1 MINOR: one packing site).
@@ -2400,6 +2397,9 @@ mod tests {
             (bits & 0xff) | ((offset & 0xff) << 16) | ((encoding & 0x0f) << 24)
         }
 
+        /// INT with explicit encoding: storage `size` bytes, value
+        /// `bits` wide at bit `offset` (T07-R2-01 adversarial
+        /// shapes: narrowed/shifted values in 4-byte storage).
         fn int_enc(&mut self, name: &str, size: u32, bits: u32, offset: u32, encoding: u32) -> u32 {
             let name_off = self.str(name);
             let data = Self::int_data_word(bits, offset, encoding);
