@@ -126,15 +126,6 @@ fn hook_coverage() -> (usize, HookCoverage) {
     (expected, coverage)
 }
 
-/// Attach-audit hook words (D4.2): the retained per-point
-/// outcomes (`name=load-word`, program names — the doctor
-/// vocabulary) followed by the unvalidated symbols
-/// (`symbol=missing` / `symbol=incompatible:reason`, kernel
-/// symbol names, core list order then route list order).
-/// A skipped (`Missing`) point maps back to its symbol through
-/// the coverage (tier-1 MINOR, mirroring the doctor detail): a
-/// drifted hook reads `program=incompatible:reason`, never the
-/// `program=missing` mislabel.
 /// One audit point word: the doctor vocabulary, except a skipped
 /// (`Missing`) point whose symbol drifted reads
 /// `program=incompatible:reason` (mapped back through the
@@ -150,6 +141,11 @@ pub(crate) fn audit_point_word(point: &ConfiguredPoint, coverage: &HookCoverage)
     crate::cmd_doctor::point_word(point)
 }
 
+/// Attach-audit hook words (D4.2): the retained per-point
+/// outcomes ([`audit_point_word`] each) followed by the
+/// unvalidated symbols (`symbol=missing` /
+/// `symbol=incompatible:reason`, kernel symbol names, core
+/// list order then route list order).
 fn audit_hook_words(points: &[ConfiguredPoint], coverage: &HookCoverage) -> Vec<String> {
     let mut words: Vec<String> = points
         .iter()

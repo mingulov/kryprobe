@@ -508,8 +508,16 @@ fn attach_denied(err: &ConfiguredError) -> ProbeOutcome {
     match err {
         // 1B-M7: zero attached points is counted, not a syscall
         // failure — `Failed` carries counts, no invented errno.
+        // Tier-1 MAJOR: drift maps through fail-soft coverage here
+        // too — the all-links-failed refusal carries
+        // program-named points (the loader skips unattempted
+        // programs as `Missing`), and a drifted one must read
+        // `incompatible:reason`, not `missing`. Symbol-named
+        // zero-validated points fall back to `point_word`
+        // (their drift already reads `Unsupported{detail}`).
         ConfiguredError::NoPointAttached { points } => {
-            ProbeOutcome::failed(attach_stage(points, None))
+            let coverage = resolve_hook_coverage().ok();
+            ProbeOutcome::failed(attach_stage(points, coverage.as_ref()))
         }
         other => ProbeOutcome::denied(
             format!("attach: {other}"),

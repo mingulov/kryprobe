@@ -23,8 +23,8 @@ use kryprobe_privilege::bpfloader::{
 };
 use kryprobe_privilege::btf_resolve::{
     KCRYPTO_CORE_PROGRAMS, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
-    core_symbol_for_program, resolve_aggregate_offsets, resolve_btf_ids, resolve_lifecycle_offsets,
-    resolve_route_btf_ids, route_symbol_for_program,
+    core_symbol_for_program, resolve_aggregate_offsets, resolve_btf_ids, resolve_kcrypto_bringup,
+    resolve_lifecycle_offsets, resolve_route_btf_ids, route_symbol_for_program,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -305,7 +305,10 @@ fn resolve_offsets_are_structural() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
     }
-    let off = resolve_aggregate_offsets().expect("offsets must resolve");
+    // Same bringup the production loader computes (tier-1: the
+    // test oracle must not be a second legacy resolution chain).
+    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    let off = &bringup.off;
     // Structural only (exact values are host-coupled; the synthetic
     // unit test in `btf_resolve` pins exactness).
     for (name, value) in [
