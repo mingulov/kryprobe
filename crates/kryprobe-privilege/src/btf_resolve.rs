@@ -513,6 +513,10 @@ fn vmlinux_btf_bytes() -> Result<&'static [u8], String> {
 /// Resolve the 9 [`KCRYPTO_SYMBOLS`] to vmlinux BTF ids. Unprivileged.
 /// Every symbol must resolve; the first missing one fails the whole
 /// call (fail-closed: a half map would silently drop attach points).
+/// The `crypto_alloc_tfm_node` id additionally proves the row shape
+/// the fexit reads (arg0 C-string pointer, pointer return —
+/// tier-2 C3 BLOCKER): a drifted row shape refuses the session,
+/// never mis-rows.
 pub fn resolve_btf_ids() -> Result<HashMap<String, u32>, BtfError> {
     let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
     resolve_btf_ids_from(bytes)
@@ -821,16 +825,17 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
     // params (fail-soft with group zeros, rows unaffected),
     // never misattributes.
     let alloc_shape_ok = btf.alloc_tfm_node_proto_id().is_ok();
-    // Chase layout (tier-2 C2): `tfmsize` must be an exact u32
-    // scalar (the BPF adds the VALUE read here — a misshapen
-    // member misreads). Missing type/member or wrong shape →
-    // `None` → the group below goes fail-soft; the layout proof
-    // failing must never refuse the session (its only consumer
-    // is optional alloc enrichment).
+    // Chase layout (tier-2 C2, hardened tier-2 C3): `tfmsize`
+    // must be an exact UNSIGNED u32 scalar (the BPF adds the
+    // VALUE read here — a signed `-1` would displace ~4G, and a
+    // 4-byte wrapper is not a scalar). Missing type/member or
+    // wrong shape → `None` → the group below goes fail-soft;
+    // the layout proof failing must never refuse the session
+    // (its only consumer is optional alloc enrichment).
     let tfmsize = btf
         .find_struct("crypto_type")
         .ok()
-        .and_then(|entry| btf.member_counter_in(entry, "crypto_type", "tfmsize").ok());
+        .and_then(|entry| btf.member_u32_in(entry, "crypto_type", "tfmsize").ok());
     let (
         params_ok,
         (cra_blocksize, cra_ivsize, cra_min_keysize, cra_max_keysize, type_tfmsize_off),
@@ -1245,7 +1250,16 @@ fn resolve_btf_ids_from(bytes: &[u8]) -> Result<HashMap<String, u32>, BtfError> 
 /// bringup combo parses once and shares the `Btf` across all three
 /// resolutions instead of parsing per resolver).
 fn btf_ids_from_btf(btf: &Btf) -> Result<HashMap<String, u32>, BtfError> {
-    btf_ids_from_btf_for(btf, KCRYPTO_SYMBOLS)
+    let out = btf_ids_from_btf_for(btf, KCRYPTO_SYMBOLS)?;
+    // Alloc row admission (tier-2 C3 BLOCKER): FUNC-name presence
+    // admits the attach point, but the fexit READS arg0 as a C
+    // string and classifies the return as `ERR_PTR` — a drifted
+    // arg0 or return would mislabel or misclassify every alloc
+    // row, so the row shape proves here, fail-closed (the map
+    // above is discarded on refusal). The arg1/`void *`
+    // enrichment shape stays fail-soft in the K5 params group.
+    btf.alloc_row_proto_id()?;
+    Ok(out)
 }
 
 /// Func-id resolution over an already-parsed image for an explicit
@@ -3291,7 +3305,7 @@ mod tests {
     /// `crypto_alg` with the 4 params members. `drop` omits one member
     /// entirely (group fail-soft proof).
     fn k5_fixture(drop: Option<(&str, &str)>) -> Vec<u8> {
-        k5_fixture_inner(drop, true)
+        k5_fixture_inner(drop, true, false)
     }
 
     /// [`k5_fixture`] with an alloc-shape knob: `alloc` true appends
@@ -3300,12 +3314,15 @@ mod tests {
     /// (`tfmsize` u32 @ 68, the chase-layout leg — tier-2 C2),
     /// [5] INT char, [6] name PTR→[5], [7] frontend
     /// PTR→[4], [8] void* return PTR, [9] exact 5-arg FUNC_PROTO,
-    /// [10] FUNC→[9] — so member-complete images resolve
-    /// `params_ok`; false omits it (provenance fail-soft proof).
-    /// `drop` of `("crypto_type", "tfmsize")` emits [4] bare
-    /// (layout fail-soft proof — the alloc-shape proof needs the
-    /// entry, not the member).
-    fn k5_fixture_inner(drop: Option<(&str, &str)>, alloc: bool) -> Vec<u8> {
+    /// [10] FUNC→[9], [11] INT `unsigned int` (the `tfmsize`
+    /// leaf — the K5 leg requires exact-UNSIGNED, tier-2 C3) —
+    /// so member-complete images resolve `params_ok`; false
+    /// omits it (provenance fail-soft proof). `drop` of
+    /// `("crypto_type", "tfmsize")` emits [4] bare (layout
+    /// fail-soft proof — the alloc-shape proof needs the entry,
+    /// not the member). `signed_tfmsize` retypes the member to
+    /// the SIGNED shared [1] (signed-layout fail-soft proof).
+    fn k5_fixture_inner(drop: Option<(&str, &str)>, alloc: bool, signed_tfmsize: bool) -> Vec<u8> {
         let mut b = BtfBuild::new();
         // [1] INT (shared member type).
         b.rec(0, KIND_INT, 0, false, 4);
@@ -3347,11 +3364,13 @@ mod tests {
             if drop == Some(("crypto_type", "tfmsize")) {
                 b.rec(o_ctype, KIND_STRUCT, 0, false, 64); // [4] bare
             } else {
-                // [4] with the exact-u32 `tfmsize` member @ 68
-                // (live offset; member type [1], the shared INT).
+                // [4] with the exact-unsigned-u32 `tfmsize`
+                // member @ 68 (live offset; member type [11],
+                // forward-referenced — or the SIGNED shared [1]
+                // when `signed_tfmsize`).
                 b.rec(o_ctype, KIND_STRUCT, 1, false, 128); // [4]
                 let o_tfmsize = b.str("tfmsize");
-                b.member(o_tfmsize, 1, 68 * 8);
+                b.member(o_tfmsize, if signed_tfmsize { 1 } else { 11 }, 68 * 8);
             }
             b.int_enc("char", 1, 8, 0, 0); // [5]
             b.rec(0, KIND_PTR, 0, false, 5); // [6]
@@ -3364,6 +3383,7 @@ mod tests {
             }
             let o_alloc = b.str("crypto_alloc_tfm_node");
             b.rec(o_alloc, KIND_FUNC, 0, false, 9); // [10]
+            b.int_enc("unsigned int", 4, 32, 0, 0); // [11]
         }
         b.finish()
     }
@@ -3462,7 +3482,7 @@ mod tests {
         // `crypto_alloc_tfm_node` FUNC at all) — the params group
         // goes fail-soft (flag + zeros), sibling groups untouched,
         // never Err (rows flow, params omitted).
-        let bytes = k5_fixture_inner(None, false);
+        let bytes = k5_fixture_inner(None, false, false);
         let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
         assert!(off.parent_ok);
         assert!(!off.params_ok);
@@ -3485,7 +3505,32 @@ mod tests {
         // is unproven (`crypto_type` bare, member dropped) — the
         // params group goes fail-soft (flag + five zeros), sibling
         // groups untouched, never Err.
-        let bytes = k5_fixture_inner(Some(("crypto_type", "tfmsize")), true);
+        let bytes = k5_fixture_inner(Some(("crypto_type", "tfmsize")), true, false);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(off.parent_ok);
+        assert!(!off.params_ok);
+        assert_eq!(
+            (
+                off.cra_blocksize,
+                off.cra_ivsize,
+                off.cra_min_keysize,
+                off.cra_max_keysize,
+                off.type_tfmsize_off
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert!(off.start_ok && off.gl_ok, "siblings untouched: {off:?}");
+    }
+
+    #[test]
+    fn synthetic_k5_signed_tfmsize_omits_params() {
+        // Tier-2 C3 at the resolver: the `tfmsize` member is a
+        // SIGNED 32-bit INT (same width/offset, wrong encoding) —
+        // the BPF would add a `-1` as a ~4G displacement, so the
+        // exact-unsigned leg refuses it and the params group goes
+        // fail-soft (flag + five zeros), siblings untouched,
+        // never Err.
+        let bytes = k5_fixture_inner(None, true, true);
         let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
         assert!(off.parent_ok);
         assert!(!off.params_ok);
@@ -3563,6 +3608,15 @@ mod tests {
     /// Bringup fixture: the crypto structs (with K5 members merged in)
     /// plus all 9 [`KCRYPTO_SYMBOLS`] as FUNCs sharing one FUNC_PROTO.
     fn bringup_fixture() -> Vec<u8> {
+        bringup_fixture_inner(34)
+    }
+
+    /// [`bringup_fixture`] with an alloc-prototype knob:
+    /// `alloc_target` is the FUNC_PROTO `crypto_alloc_tfm_node`
+    /// targets — 34 (the exact 5-arg block, healthy) or 2 (the
+    /// dummy 0-arg proto: the row shape is unproven, so ids
+    /// resolution — and the combo — refuse fail-closed).
+    fn bringup_fixture_inner(alloc_target: u32) -> Vec<u8> {
         let mut b = BtfBuild::new();
         // [1] INT u32 (shared scalar type), [2] FUNC_PROTO (shared).
         b.rec(0, KIND_INT, 0, false, 4);
@@ -3573,13 +3627,16 @@ mod tests {
         // prototype [34] (appended below — the K5 params group
         // proves the alloc shape, so the healthy-combo fixture
         // must carry it); the rest share the dummy 0-arg proto [2]
-        // (core ids prove presence only). The forward id is pinned
-        // by `bringup_combo_matches_split_resolvers` (a wrong
-        // target zeroes `params_ok` and fails it).
+        // (core ids prove presence, plus the alloc row shape —
+        // tier-2 C3 BLOCKER). The forward id is pinned by
+        // `bringup_combo_matches_split_resolvers` (a wrong target
+        // refuses the bring-up) and
+        // `bringup_broken_alloc_row_refuses` (the refusal names
+        // the arity).
         for name in KCRYPTO_SYMBOLS {
             let o_name = b.str(name);
             let target = if *name == "crypto_alloc_tfm_node" {
-                34
+                alloc_target
             } else {
                 2
             };
@@ -3706,13 +3763,14 @@ mod tests {
             &[("base", 17, 8)],
             4096,
         );
-        // [29] crypto_type carrier (`tfmsize` u32 @ 68, live offset).
+        // [29] crypto_type carrier (`tfmsize` u32 @ 68, live offset;
+        // member type [35], the exact-unsigned leaf — tier-2 C3).
         emit_struct(
             &mut b,
             &shape,
             &at,
             "crypto_type",
-            &[("tfmsize", 1, 68)],
+            &[("tfmsize", 35, 68)],
             4096,
         );
         // [30..34] exact `crypto_alloc_tfm_node` prototype block
@@ -3729,6 +3787,10 @@ mod tests {
             b.word(0);
             b.word(ty);
         }
+        // [35] INT `unsigned int` (size 4, 32 value bits at
+        // offset 0, encoding UNSIGNED — the `tfmsize` leaf the
+        // K5 leg pins; forward-referenced by [29], like [34]).
+        b.int_enc("unsigned int", 4, 32, 0, 0); // [35]
         b.finish()
     }
 
@@ -3786,6 +3848,38 @@ mod tests {
         // Route-scoped link rides the combo (tier-2 MAJOR#2): the
         // fixture's `crypto_akcipher.base` is @ 8.
         assert_eq!(akcipher_base, 8);
+    }
+
+    #[test]
+    fn bringup_broken_alloc_row_refuses() {
+        // Tier-2 C3 BLOCKER at the resolver: the alloc FUNC
+        // retargeted at the dummy 0-arg proto (unproven row
+        // shape) refuses ids resolution AND the combo fail-closed
+        // with the arity named (FUNC-name presence alone never
+        // admits the point).
+        let bytes = bringup_fixture_inner(2);
+        // (`KcryptoBringup` is not `Debug`, so the combo refusal
+        // unwraps by match, not `expect_err`.)
+        let errs = [
+            (
+                "ids",
+                resolve_btf_ids_from(&bytes).expect_err("ids must refuse"),
+            ),
+            (
+                "combo",
+                match resolve_kcrypto_bringup_from(&bytes) {
+                    Err(err) => err,
+                    Ok(_) => panic!("combo must refuse"),
+                },
+            ),
+        ];
+        for (what, err) in errs {
+            assert!(
+                matches!(err, BtfError::BadPrototype { ref reason, .. }
+                    if reason.contains("want exactly 5")),
+                "{what}: arity-specific refusal: {err:?}"
+            );
+        }
     }
 
     #[test]

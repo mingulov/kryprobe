@@ -25,10 +25,12 @@ const HOST_MANIFESTS: &[&str] = &[
 const INHERITED_KEYS: &[&str] = &["version", "edition", "license", "rust-version"];
 
 /// Excluded-from-workspace manifests whose explicit `version` must
-/// equal the workspace version.
-const BPF_MANIFESTS: &[&str] = &[
+/// equal the workspace version (the BPF crates plus the GPL-2.0-only
+/// shared crate — all excluded, all explicit, all pinned in lockstep).
+const EXCLUDED_MANIFESTS: &[&str] = &[
     "crates/bpf-spine/Cargo.toml",
     "crates/bpf-kcrypto/Cargo.toml",
+    "crates/kryprobe-bpf-shared/Cargo.toml",
 ];
 
 /// Non-comment, non-empty manifest lines (TOML `#` comments only).
@@ -99,7 +101,7 @@ pub(crate) fn find_violations(root: &Path) -> Vec<String> {
     let root_text = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
     match workspace_version(&root_text) {
         Some(version) => {
-            for rel in BPF_MANIFESTS {
+            for rel in EXCLUDED_MANIFESTS {
                 let path = root.join(rel);
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 match manifest_version(&text) {
@@ -199,6 +201,12 @@ rust-version.workspace = true
         std::fs::write(
             dir.join("crates/bpf-kcrypto/Cargo.toml"),
             "[package]\nname = \"y\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("crates/kryprobe-bpf-shared")).unwrap();
+        std::fs::write(
+            dir.join("crates/kryprobe-bpf-shared/Cargo.toml"),
+            "[package]\nname = \"z\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
         let violations = find_violations(dir);

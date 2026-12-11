@@ -483,22 +483,20 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
-    /// FUNC id of `crypto_alloc_tfm_node` proven to be the exact
-    /// allocation shape `void *(const char *, const struct
-    /// crypto_type *, u32, u32, int)` (params provenance for the
-    /// D3 `frontend->tfmsize` chase): exactly 5 arguments, arg0 a
-    /// pointer (after qualifier chase) to 1-byte INT (`char` —
-    /// the requested-name copy reads raw bytes, so the width
-    /// pins but the signedness does not), arg1 a pointer at
-    /// STRUCT `crypto_type` bound to the SAME first definition
-    /// the `tfmsize` offset resolves from (R2-M1: a rival
-    /// same-named STRUCT refuses), and a `void *` return (BTF
-    /// void is id 0 — a `struct crypto_tfm *` return would hand
-    /// the chase an already-adjusted address). Args 2-4 (`type`,
-    /// `mask`, `node`) are unread by the BPF and unpinned beyond
-    /// the arity gate. A drifted shape fails the params group
-    /// (fail-soft: rows flow, params omitted), never the bring-up.
-    pub(crate) fn alloc_tfm_node_proto_id(&self) -> Result<u32, BtfError> {
+    /// FUNC id of `crypto_alloc_tfm_node` proven to carry the
+    /// ROW reads the aggregate fexit performs (tier-2 C3
+    /// BLOCKER): exactly 5 arguments, arg0 a pointer (after
+    /// qualifier chase) to 1-byte INT (`char` — the
+    /// requested-name copy reads raw bytes, so the width pins
+    /// but the signedness does not), and a pointer return of ANY
+    /// pointee (the `ERR_PTR` classification is an address-range
+    /// check — the pointee only matters to the chase). FUNC-name
+    /// presence alone must not admit the point: a drifted arg0
+    /// or return would mislabel or misclassify every alloc row.
+    /// Fail-closed at bring-up (the caller refuses the session);
+    /// the enrichment shape (arg1, `void *` return) stays
+    /// fail-soft in [`Btf::alloc_tfm_node_proto_id`].
+    pub(crate) fn alloc_row_proto_id(&self) -> Result<u32, BtfError> {
         let name = "crypto_alloc_tfm_node";
         let bad_proto = |reason: String| BtfError::BadPrototype {
             name: name.to_owned(),
@@ -541,6 +539,44 @@ impl<'a> Btf<'a> {
                 pointee.size_or_type
             )));
         }
+        // Return: any pointer (the row classifies `ERR_PTR` by
+        // address range — a `struct crypto_tfm *` return rows
+        // fine; only the `+tfmsize` chase needs `void *`).
+        let ret = proto.size_or_type;
+        if ret == 0 {
+            return Err(bad_proto("return is VOID, not a pointer".to_owned()));
+        }
+        let rec = self.rec(self.chase_wrappers(ret)?)?;
+        if rec.kind != KIND_PTR {
+            return Err(bad_proto("return is not a pointer".to_owned()));
+        }
+        Ok(id)
+    }
+
+    /// FUNC id of `crypto_alloc_tfm_node` proven to be the exact
+    /// allocation shape `void *(const char *, const struct
+    /// crypto_type *, u32, u32, int)` (params provenance for the
+    /// D3 `frontend->tfmsize` chase): the row shape above, PLUS
+    /// arg1 a pointer at STRUCT `crypto_type` bound to the SAME
+    /// first definition the `tfmsize` offset resolves from
+    /// (R2-M1: a rival same-named STRUCT refuses), and a `void *`
+    /// return (BTF void is id 0 — a `struct crypto_tfm *` return
+    /// would hand the chase an already-adjusted address). Args
+    /// 2-4 (`type`, `mask`, `node`) are unread by the BPF and
+    /// unpinned beyond the arity gate. A drifted shape fails the
+    /// params group (fail-soft: rows flow, params omitted), never
+    /// the bring-up.
+    pub(crate) fn alloc_tfm_node_proto_id(&self) -> Result<u32, BtfError> {
+        let name = "crypto_alloc_tfm_node";
+        let bad_proto = |reason: String| BtfError::BadPrototype {
+            name: name.to_owned(),
+            reason,
+        };
+        // Row shape first (identical reasons — the enrichment
+        // proof implies the row proof).
+        let id = self.alloc_row_proto_id()?;
+        let target = self.rec(id)?.size_or_type;
+        let proto = self.rec(target)?;
         // arg1: frontend pointer at THE `crypto_type` (the same
         // first definition `member_counter_in` binds `tfmsize`
         // from — id equality is the R2-M1 rival check).
@@ -560,15 +596,11 @@ impl<'a> Btf<'a> {
         // pointer check would accept a `struct crypto_tfm *`
         // return — an already-adjusted address the `+tfmsize`
         // chase would corrupt. BTF void is always id 0, so the
-        // kernel-exact shape is one comparison).
+        // kernel-exact shape is one comparison). The row proof
+        // above already established POINTER; only the pointee is
+        // new here.
         let ret = proto.size_or_type;
-        if ret == 0 {
-            return Err(bad_proto("return is VOID, not a pointer".to_owned()));
-        }
         let rec = self.rec(self.chase_wrappers(ret)?)?;
-        if rec.kind != KIND_PTR {
-            return Err(bad_proto("return is not a pointer".to_owned()));
-        }
         if rec.size_or_type != 0 {
             return Err(bad_proto("return is not a void pointer".to_owned()));
         }
@@ -1326,6 +1358,43 @@ impl<'a> Btf<'a> {
             return Err(bad(format!(
                 "{type_name}.{member} is kind {} size {}, not a first-word 4-byte counter",
                 rec.kind, rec.size_or_type
+            )));
+        }
+        self.check_contained_in(root, type_name, off, 4)?;
+        Ok(off)
+    }
+
+    /// Byte offset of an EXACT unsigned 32-bit scalar member
+    /// (tier-2 C3): the leaf (after qualifier chase — `typedef` /
+    /// `const` stay transparent, like every other validator) must
+    /// be KIND_INT, 4 bytes, 32 value bits at bit offset 0, and
+    /// encoding exactly UNSIGNED (the shash/akcipher length-word
+    /// rule — a SIGNED `-1` would read as a ~4G displacement).
+    /// Unlike [`Btf::member_counter_in`], 4-byte STRUCT/UNION
+    /// wrappers do NOT qualify: the consumer adds this VALUE, so
+    /// only a scalar leaf proves. Contained in the parent, like
+    /// the counter.
+    pub(crate) fn member_u32_in(
+        &self,
+        root: u32,
+        type_name: &str,
+        member: &str,
+    ) -> Result<u32, BtfError> {
+        let (off, mtype) = self.member_typed_in(root, type_name, member)?;
+        let target = self.chase_wrappers(mtype)?;
+        let rec = self.rec(target)?;
+        if rec.kind != KIND_INT {
+            return Err(bad(format!(
+                "{type_name}.{member} is kind {}, not INT",
+                rec.kind
+            )));
+        }
+        self.int_value_exact(target, &format!("{type_name}.{member}"))?;
+        let data = read_u32(self.bytes, rec.aux_at, "int data")?;
+        let encoding = (data >> 24) & 0x0f;
+        if encoding != 0 {
+            return Err(bad(format!(
+                "{type_name}.{member} INT encoding is {encoding:#x}, not exactly UNSIGNED"
             )));
         }
         self.check_contained_in(root, type_name, off, 4)?;
@@ -2951,6 +3020,90 @@ mod tests {
     }
 
     #[test]
+    fn alloc_row_exact_shape_accepts() {
+        // Tier-2 C3 BLOCKER: the row proof accepts the exact
+        // shape (it implies nothing about arg1/`void *` — those
+        // stay in the enrichment proof).
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.alloc_row_proto_id().expect("exact row shape validates");
+    }
+
+    #[test]
+    fn alloc_row_struct_return_accepts() {
+        // Row/enrichment separation: a STRUCT-pointee return
+        // rows fine (`ERR_PTR` is an address-range check) — the
+        // row proof accepts what the enrichment proof refuses
+        // (see `alloc_tfm_node_struct_return_refuses`).
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 3, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.alloc_row_proto_id().expect("any pointer return rows");
+    }
+
+    #[test]
+    fn alloc_row_ignores_frontend() {
+        // arg1 is unread by the row (name copy + return
+        // classification only): a non-pointer arg1 still rows —
+        // the enrichment proof refuses it (see
+        // `alloc_tfm_node_nonpointer_frontend_refuses`).
+        let bytes = alloc_tfm_node_image_shaped(true, 1, 0, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.alloc_row_proto_id().expect("arg1 unpinned for the row");
+    }
+
+    #[test]
+    fn alloc_row_void_return_refuses() {
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 1, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .alloc_row_proto_id()
+            .expect_err("VOID return must refuse the row");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("return is VOID")),
+            "void-specific refusal: {err:?}"
+        );
+    }
+
+    #[test]
+    fn alloc_row_nonpointer_return_refuses() {
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 2, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .alloc_row_proto_id()
+            .expect_err("INT return must refuse the row");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("return is not a pointer")),
+            "pointer-specific refusal: {err:?}"
+        );
+    }
+
+    #[test]
+    fn alloc_row_nonpointer_name_refuses() {
+        let bytes = alloc_tfm_node_image_shaped(false, 0, 0, 5);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.alloc_row_proto_id(),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn alloc_row_wrong_arity_refuses() {
+        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 4);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .alloc_row_proto_id()
+            .expect_err("4-arg alloc prototype must refuse the row");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("want exactly 5")),
+            "arity-specific refusal: {err:?}"
+        );
+    }
+
+    #[test]
     fn route_dispatch_rival_request_def_refuses() {
         // R2-M1: the prototype's `ahash_request` root is the SECOND
         // same-named STRUCT (rival layout) — the bound entry is the
@@ -3062,6 +3215,83 @@ mod tests {
             btf.member_counter_in(bind(&btf, "crypto_tfm"), "crypto_tfm", "refcnt")
                 .expect("u32 counter"),
             4
+        );
+    }
+
+    /// `crypto_type` (size 72) with a `tfmsize` member of INT
+    /// `leaf` at byte 68 (live shape, boundary-contained).
+    fn ctype_with_tfmsize(leaf: &str) -> Vec<u8> {
+        let mut img = Img::new();
+        let leaf_id = img.int(leaf, 4);
+        let ctype_name = img.str("crypto_type");
+        let tfmsize_name = img.str("tfmsize");
+        let aux = Img::member_aux(tfmsize_name, leaf_id, 68 * 8);
+        img.rec(ctype_name, KIND_STRUCT, 1, 72, &aux);
+        img.image()
+    }
+
+    #[test]
+    fn u32_member_unsigned_accepts() {
+        // Tier-2 C3: exact unsigned u32 leaf proves.
+        let bytes = ctype_with_tfmsize("unsigned int");
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            btf.member_u32_in(bind(&btf, "crypto_type"), "crypto_type", "tfmsize")
+                .expect("unsigned leaf"),
+            68
+        );
+    }
+
+    #[test]
+    fn u32_member_signed_refuses() {
+        // Tier-2 C3: same width/offset, SIGNED encoding — a `-1`
+        // would read as a ~4G displacement, so the leaf refuses
+        // (and the counter still accepts it: signedness is the
+        // only delta this proof adds).
+        let bytes = ctype_with_tfmsize("int");
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let root = bind(&btf, "crypto_type");
+        let err = btf
+            .member_u32_in(root, "crypto_type", "tfmsize")
+            .expect_err("signed leaf must refuse");
+        assert!(
+            matches!(err, BtfError::BadBtf { ref reason }
+                if reason.contains("not exactly UNSIGNED")),
+            "encoding-specific refusal: {err:?}"
+        );
+        assert_eq!(
+            btf.member_counter_in(root, "crypto_type", "tfmsize")
+                .expect("counter tolerates signed"),
+            68
+        );
+    }
+
+    #[test]
+    fn u32_member_struct_wrapper_refuses() {
+        // Tier-2 C3: a 4-byte STRUCT member is not a scalar leaf
+        // (the counter's wrapper branch would qualify it — the
+        // value-add consumer must not).
+        let mut img = Img::new();
+        let u32_id = img.int("unsigned int", 4);
+        let wrap_name = img.str("wrap");
+        let val_name = img.str("val");
+        let inner = Img::member_aux(val_name, u32_id, 0);
+        let wrap_id = img.rec(wrap_name, KIND_STRUCT, 1, 4, &inner);
+        let ctype_name = img.str("crypto_type");
+        let tfmsize_name = img.str("tfmsize");
+        let aux = Img::member_aux(tfmsize_name, wrap_id, 68 * 8);
+        img.rec(ctype_name, KIND_STRUCT, 1, 72, &aux);
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let root = bind(&btf, "crypto_type");
+        assert!(
+            btf.member_u32_in(root, "crypto_type", "tfmsize").is_err(),
+            "struct wrapper must refuse the scalar proof"
+        );
+        assert_eq!(
+            btf.member_counter_in(root, "crypto_type", "tfmsize")
+                .expect("counter qualifies the wrapper"),
+            68
         );
     }
 

@@ -1579,6 +1579,86 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
 /// The keyctl exit codes are DIAGNOSTIC + lane selection (printed;
 /// `dec_rc` selects the ENOSYS lane vs the decrypt-capable skip —
 /// never asserted as oracle: the sensor rows below are).
+///
+/// Pre-sensor ENOSYS probe (tier-2 C3): runs the priv-leg
+/// padd→encrypt→decrypt BEFORE the sensor attaches and returns
+/// true iff the decrypt fails with the independently observed
+/// `keyctl_pkey_decrypt: Function not implemented` tool diagnostic
+/// (ENOSYS established via tool stderr, not via the sensor under
+/// test — the sensor rows stay the oracle for the measured run).
+/// Any other outcome (decrypt works, setup fails, decrypt fails
+/// differently) prints its SKIP reason and returns false, so the
+/// oracle only runs where its pinned errno holds. `LC_ALL=C` pins
+/// the strerror spelling; paths ride as quoted positional args
+/// ($1 priv blob, $2 pdata, $3 ct, $4 pt).
+fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
+    let ct = km.dir.join("probe-ct.bin");
+    let pt = km.dir.join("probe-pt.bin");
+    let script = "P=$(keyctl padd asymmetric kp @s < \"$1\") || exit 14; \
+         keyctl pkey_encrypt \"$P\" 0 \"$2\" enc=pkcs1 > \"$3\" || exit 15; \
+         keyctl pkey_decrypt \"$P\" 0 \"$3\" enc=pkcs1 > \"$4\"; echo PROBE_RC=$?";
+    let out = match std::process::Command::new("keyctl")
+        .env("LC_ALL", "C")
+        .arg("session")
+        .arg("-")
+        .arg("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(&km.priv_der)
+        .arg(&km.pdata)
+        .arg(&ct)
+        .arg(&pt)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            println!("SKIP: ENOSYS probe cannot run keyctl: {err}");
+            return false;
+        }
+    };
+    match out.status.code() {
+        Some(14) => {
+            println!("SKIP: ENOSYS probe padd failed (needs pkcs8_key_parser)");
+            return false;
+        }
+        Some(15) => {
+            println!("SKIP: ENOSYS probe encrypt failed (FIPS pkcs1pad refusal?)");
+            return false;
+        }
+        _ => {}
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let probe_rc: Option<i32> = stdout.lines().find_map(|line| {
+        line.strip_prefix("PROBE_RC=")
+            .and_then(|rc| rc.parse().ok())
+    });
+    match probe_rc {
+        Some(0) => {
+            println!(
+                "SKIP: host decrypts (decrypt-capable); the ENOSYS lane needs a failing decrypt"
+            );
+            return false;
+        }
+        None => {
+            println!("SKIP: ENOSYS probe has no PROBE_RC marker (keyctl output garbled?)");
+            return false;
+        }
+        Some(_) => {}
+    }
+    // The decrypt failed: admit the lane only on the independently
+    // observed ENOSYS diagnostic (op-prefixed, so a padd/encrypt
+    // message cannot satisfy it).
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("keyctl_pkey_decrypt: Function not implemented") {
+        println!("ENOSYS probe: decrypt fails ENOSYS (lane admitted)");
+        true
+    } else {
+        println!("SKIP: decrypt fails, but not ENOSYS (not the ENOSYS lane); stderr={stderr:?}");
+        false
+    }
+}
+
 fn keyctl_pkey_traffic(km: &RsaKeymat) -> Option<(u32, Option<i32>)> {
     let ct = km.dir.join("ct.bin");
     // Paths ride as quoted positional args (tier-2 C2), never
@@ -1610,23 +1690,32 @@ fn keyctl_pkey_traffic(km: &RsaKeymat) -> Option<(u32, Option<i32>)> {
         "keyctl traffic rc={} stdout={stdout:?} stderr={stderr:?}",
         out.status
     );
+    // Traffic-setup failures SKIP (tier-2 C3 — the old panics
+    // assumed these never fail, but FIPS el10 refuses the
+    // pkcs1pad instantiation at the tool-internal query
+    // (SMOKE.md FIPS notes): a host that cannot run the traffic
+    // has nothing to assert, so it skips with its reason, never
+    // panics.
     match out.status.code() {
         Some(11) => {
             println!("SKIP: cert padd failed (restricted keyring?)");
             None
         }
-        Some(12) | Some(13) => {
-            panic!(
-                "keyctl cert-leg traffic failed unexpectedly: rc={}",
-                out.status
-            )
+        Some(12) => {
+            println!("SKIP: cert query failed (restricted/tool behavior?)");
+            None
+        }
+        Some(13) => {
+            println!("SKIP: cert encrypt failed (FIPS pkcs1pad refusal?)");
+            None
         }
         Some(14) => {
             println!("SKIP: private padd failed (needs pkcs8_key_parser)");
             None
         }
         Some(15) => {
-            panic!("keyctl priv-leg encrypt failed unexpectedly");
+            println!("SKIP: priv-leg encrypt failed (FIPS pkcs1pad refusal?)");
+            None
         }
         _ => {
             let dec_rc = stdout
@@ -1678,20 +1767,26 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     let Some(km) = rsa_keymat("terminal-error") else {
         return;
     };
+    // ENOSYS capability first (tier-2 C3): the probe establishes —
+    // pre-sensor, via tool stderr — that this host's decrypt fails
+    // ENOSYS. Only then does the sensor attach and the measured
+    // traffic run (a decrypt-capable or differently-failing host
+    // never reaches the oracle).
+    if !probe_decrypt_enosys(&km) {
+        return;
+    }
     let sensor = Sensor::attach();
     let Some((enc_n, dec_rc)) = keyctl_pkey_traffic(&km) else {
         return;
     };
-    println!("decrypt keyctl rc={dec_rc:?} (lane selector + diagnostic)");
-    // ENOSYS-lane pin (tier-2 C2): this test pins the decrypt-FAILURE
-    // lane — a decrypt-capable host (decrypt exits 0) skips, since
-    // the ERR assertions below fail on success by design. The exit
-    // code only selects the lane; the sensor rows stay the oracle.
+    println!("decrypt keyctl rc={dec_rc:?} (measured-run confirmation + diagnostic)");
+    // Second layer (tier-2 C2): the measured run's decrypt must
+    // still fail — if it somehow succeeded after the probe failed,
+    // skip rather than mis-assert. The exit code only selects the
+    // lane; the sensor rows stay the oracle.
     match dec_rc {
         Some(0) => {
-            println!(
-                "SKIP: host decrypts (decrypt-capable); the ENOSYS lane needs a failing decrypt"
-            );
+            println!("SKIP: measured decrypt succeeded after a failing probe (inconsistent host?)");
             return;
         }
         Some(_) => {}
