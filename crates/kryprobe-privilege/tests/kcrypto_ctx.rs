@@ -12,6 +12,11 @@
 
 use kryprobe_abi::kcrypto_agg::{KFAM_SK, KOP_ENC, KRES_OK, kh_of};
 use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
+use kryprobe_privilege::bpfloader::PointStatus;
+use kryprobe_privilege::btf_resolve::{
+    AttachOutcome, ConfiguredError, ConfiguredKcrypto, core_symbol_for_program,
+    load_kcrypto_configured, route_symbol_for_program,
+};
 use kryprobe_privilege::kcrypto_ctx_obs::{CtxBucket, ctx_observation};
 use kryprobe_privilege::kcrypto_fence::{FenceController, bpf_admit_twins};
 use kryprobe_privilege::kcrypto_snapshot::fold_ctx_dump;
@@ -35,7 +40,9 @@ fn same_process_cgroup_migration_splits_counts() {
     if !require_ctx_hooks("same_process_cgroup_migration_splits_counts") {
         return;
     }
-    let outcome = run_migration_oracle(10, 15).expect("migration oracle runs");
+    let Some(outcome) = run_migration_oracle(10, 15).expect("migration oracle runs") else {
+        return;
+    };
     // 6 rows: enc/dec × {A, B} plus one tfm alloc per phase (the
     // fixture binds once per roundtrip call — deterministic).
     assert_eq!(
@@ -383,7 +390,70 @@ fn is_root_with_btf() -> bool {
 /// layout-darken strip). The any-kind ≥1 check rides along so a
 /// zero-validated kernel — where bring-up refusal is correct
 /// product behavior — skips instead of going red in
-/// `load_kcrypto_configured(...).expect("bring-up")`.
+/// [`bringup_or_skip`].
+/// Hooks every ctx exactness test strictly needs: skcipher
+/// enc/dec rows + alloc rows. Shared by the validation gate
+/// ([`require_ctx_hooks`]) and the staged-refusal bring-up
+/// ([`bringup_or_skip`]) so the two can never pin different lists
+/// (tier-1 round-13 S-MAJOR-2).
+const CTX_NEEDED: [&str; 3] = [
+    "crypto_skcipher_encrypt",
+    "crypto_skcipher_decrypt",
+    "crypto_alloc_tfm_node",
+];
+
+/// Staged-refusal bring-up (tier-1 round-13 S-MAJOR-2):
+/// [`require_ctx_hooks`] proves validation, not observation — a
+/// validated hook may still refuse at load (verifier/capability)
+/// or at attach. A total staged refusal (`NoPointAttached`) skips
+/// (production refuses the session); a partial refusal skips when
+/// any [`CTX_NEEDED`] hook didn't attach. Every refusal prints
+/// (`LOAD-SKIP`) so a degraded run audits instead of passing
+/// silently. Structural bring-up failures still panic.
+fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
+    let sensor = match load_kcrypto_configured(bytes, None) {
+        Ok(sensor) => sensor,
+        Err(ConfiguredError::NoPointAttached { points }) => {
+            println!(
+                "SKIP: {test} needs ≥1 attached point (all refused: {} points)",
+                points.len()
+            );
+            return None;
+        }
+        Err(err) => panic!("{test}: configured bring-up failed: {err}"),
+    };
+    for point in &sensor.points {
+        match &point.load {
+            PointStatus::Unsupported { detail, .. } => {
+                println!("LOAD-SKIP: {} refused at load: {detail}", point.load.name())
+            }
+            PointStatus::Loaded { .. } => {
+                if let Some(AttachOutcome::Failed { detail }) = &point.attach {
+                    println!(
+                        "LOAD-SKIP: {} loaded but attach failed: {detail}",
+                        point.load.name()
+                    );
+                }
+            }
+            PointStatus::Missing { .. } => {}
+        }
+    }
+    let attached = |symbol: &str| {
+        sensor.links.iter().any(|(name, _)| {
+            core_symbol_for_program(name)
+                .or_else(|| route_symbol_for_program(name))
+                .is_some_and(|linked| linked == symbol)
+        })
+    };
+    for symbol in CTX_NEEDED {
+        if !attached(symbol) {
+            println!("SKIP: {test} needs {symbol} attached, refused at load/attach on this kernel");
+            return None;
+        }
+    }
+    Some(sensor)
+}
+
 fn require_ctx_hooks(test: &str) -> bool {
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
@@ -396,11 +466,7 @@ fn require_ctx_hooks(test: &str) -> bool {
         println!("SKIP: {test} needs ≥1 validated hook (none on this kernel)");
         return false;
     }
-    for symbol in [
-        "crypto_skcipher_encrypt",
-        "crypto_skcipher_decrypt",
-        "crypto_alloc_tfm_node",
-    ] {
+    for symbol in CTX_NEEDED {
         if coverage.core.ids.contains_key(symbol) {
             continue;
         }
@@ -442,8 +508,7 @@ struct MigrationOutcome {
 /// move SELF between them around AF_ALG fixture traffic, and read
 /// back our `KCTX` rows. Cleanup (move self home + rmdir) runs on
 /// every path; leftovers fail the test loudly, never silently.
-fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<MigrationOutcome, String> {
-    use kryprobe_privilege::btf_resolve::load_kcrypto_configured;
+fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcome>, String> {
     use kryprobe_privilege::kcrypto_backend::snapshot_ctx;
     use kryprobe_privilege::kcrypto_snapshot::{parse_snapshot_row, snapshot_rows};
 
@@ -495,7 +560,12 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<MigrationOutcome, Stri
             )
         })?
     };
-    let sensor = load_kcrypto_configured(&object, None).map_err(|e| format!("bring-up: {e:?}"))?;
+    // Staged refusal skips (tier-1 round-13 S-MAJOR-2): the
+    // helper prints the reason; `None` propagates the skip.
+    let Some(sensor) = bringup_or_skip("same_process_cgroup_migration_splits_counts", &object)
+    else {
+        return Ok(None);
+    };
 
     // Phase A: 2*ops_a ops (enc+dec pairs) in cgroup A.
     move_self(&dir_a)?;
@@ -537,11 +607,11 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<MigrationOutcome, Stri
             calls: row.val.calls,
         });
     }
-    Ok(MigrationOutcome {
+    Ok(Some(MigrationOutcome {
         rows_for_self,
         own_start,
         system_total,
-    })
+    }))
 }
 
 /// Our task start time (boot-time ns) from `/proc/<pid>/stat` field
@@ -616,7 +686,6 @@ fn our_ctx_rows(
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn fence_close_freezes_our_ctx_rows() {
-    use kryprobe_privilege::btf_resolve::load_kcrypto_configured;
     use kryprobe_privilege::kcrypto_fence::close_kernel_fence;
 
     if !is_root_with_btf() {
@@ -627,7 +696,9 @@ fn fence_close_freezes_our_ctx_rows() {
         return;
     }
     let object = kcrypto_object_bytes().expect("BPF object present");
-    let sensor = load_kcrypto_configured(&object, None).expect("bring-up");
+    let Some(sensor) = bringup_or_skip("fence_close_freezes_our_ctx_rows", &object) else {
+        return;
+    };
     let pid = unsafe { libc::getpid() } as u32;
 
     // Phase 1 (fence open): 5 roundtrips = 5 enc + 5 dec + 1 alloc.
@@ -854,8 +925,9 @@ fn ctx_map_full_refuse_new_is_exact() {
     const KIDS: usize = 350;
     const KEYS_PER_KID: u64 = 3;
     let object = kcrypto_object_bytes().expect("BPF object present");
-    let sensor =
-        kryprobe_privilege::btf_resolve::load_kcrypto_configured(&object, None).expect("bring-up");
+    let Some(sensor) = bringup_or_skip("ctx_map_full_refuse_new_is_exact", &object) else {
+        return;
+    };
     let (_rows0, drops0) = snapshot_ctx(&sensor).expect("baseline snapshot");
     let snap0 = snapshot_rows(&sensor).expect("baseline rows");
     let ktot0 = decode_ktot(&snap0).expect("baseline KTOT");
@@ -961,8 +1033,9 @@ fn ctx_first_over_capacity_is_exact() {
     assert_eq!(ATTEMPTED, 1032);
     assert_eq!(OVER, 8);
     let object = kcrypto_object_bytes().expect("BPF object present");
-    let sensor =
-        kryprobe_privilege::btf_resolve::load_kcrypto_configured(&object, None).expect("bring-up");
+    let Some(sensor) = bringup_or_skip("ctx_first_over_capacity_is_exact", &object) else {
+        return;
+    };
     // Pre-quiet: a fresh sensor with no traffic yet — any ambient
     // row already occupying a slot voids the equality (fail loud).
     let (rows0, drops0) = snapshot_ctx(&sensor).expect("baseline snapshot");
@@ -1047,7 +1120,6 @@ fn ctx_first_over_capacity_is_exact() {
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn second_observer_sees_same_ctx_rows() {
-    use kryprobe_privilege::btf_resolve::load_kcrypto_configured;
     use kryprobe_privilege::kcrypto_fence::close_kernel_fence;
 
     if !is_root_with_btf() {
@@ -1058,8 +1130,12 @@ fn second_observer_sees_same_ctx_rows() {
         return;
     }
     let object = kcrypto_object_bytes().expect("BPF object present");
-    let a = load_kcrypto_configured(&object, None).expect("bring-up A");
-    let b = load_kcrypto_configured(&object, None).expect("bring-up B");
+    let Some(a) = bringup_or_skip("second_observer_sees_same_ctx_rows", &object) else {
+        return;
+    };
+    let Some(b) = bringup_or_skip("second_observer_sees_same_ctx_rows", &object) else {
+        return;
+    };
     let pid = unsafe { libc::getpid() } as u32;
     // Traffic runs only after BOTH sensors are live (no attach gap).
     let counts =

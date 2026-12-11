@@ -32,7 +32,11 @@ use kryprobe_abi::{ABI_VERSION, BACKEND_KCRYPTO, EVENT_OBSERVATION, split_header
 use kryprobe_core::backend::RawEvent;
 use kryprobe_core::error::BackendError;
 use kryprobe_core::evidence::SharedLosses;
-use kryprobe_privilege::btf_resolve::{ConfiguredKcrypto, load_kcrypto_configured};
+use kryprobe_privilege::bpfloader::PointStatus;
+use kryprobe_privilege::btf_resolve::{
+    AttachOutcome, ConfiguredError, ConfiguredKcrypto, core_symbol_for_program,
+    load_kcrypto_configured, route_symbol_for_program,
+};
 use kryprobe_privilege::drain::drain_spawns;
 use kryprobe_privilege::kcrypto_snapshot::{
     IDENT_BYTES_LEN, IdentBytes, ParsedRow, ROW_BYTES_LEN, ROW_KIND_AGG, ROW_KIND_IDENT,
@@ -512,6 +516,71 @@ fn lane_ready(name: &str) -> bool {
     true
 }
 
+/// Staged-refusal bring-up (tier-1 round-13 S-MAJOR-2): the
+/// `require_*` gates prove validation, not observation — a
+/// validated hook may still refuse at load (verifier/capability)
+/// or at attach. A total staged refusal (`NoPointAttached`) skips
+/// (production refuses the session); a partial refusal skips when
+/// the test's needed hooks didn't attach (`require_all`) or when
+/// none of the candidates attached. Every refusal prints
+/// (`LOAD-SKIP`) so a degraded run audits instead of passing
+/// silently. Structural bring-up failures still panic.
+fn bringup_or_skip(
+    test: &str,
+    bytes: &[u8],
+    needed: &[&str],
+    require_all: bool,
+) -> Option<ConfiguredKcrypto> {
+    let sensor = match load_kcrypto_configured(bytes, None) {
+        Ok(sensor) => sensor,
+        Err(ConfiguredError::NoPointAttached { points }) => {
+            println!(
+                "SKIP: {test} needs ≥1 attached point (all refused: {} points)",
+                points.len()
+            );
+            return None;
+        }
+        Err(err) => panic!("{test}: configured bring-up failed: {err}"),
+    };
+    for point in &sensor.points {
+        match &point.load {
+            PointStatus::Unsupported { detail, .. } => {
+                println!("LOAD-SKIP: {} refused at load: {detail}", point.load.name())
+            }
+            PointStatus::Loaded { .. } => {
+                if let Some(AttachOutcome::Failed { detail }) = &point.attach {
+                    println!(
+                        "LOAD-SKIP: {} loaded but attach failed: {detail}",
+                        point.load.name()
+                    );
+                }
+            }
+            PointStatus::Missing { .. } => {}
+        }
+    }
+    let attached = |symbol: &str| {
+        sensor.links.iter().any(|(name, _)| {
+            core_symbol_for_program(name)
+                .or_else(|| route_symbol_for_program(name))
+                .is_some_and(|linked| linked == symbol)
+        })
+    };
+    let usable = if require_all {
+        needed.iter().all(|symbol| attached(symbol))
+    } else {
+        needed.iter().any(|symbol| attached(symbol))
+    };
+    if !usable {
+        println!(
+            "SKIP: {test} needs {} attached (refused at load/attach on this kernel): {}",
+            if require_all { "all of" } else { "one of" },
+            needed.join("/")
+        );
+        return None;
+    }
+    Some(sensor)
+}
+
 /// Suite serialization lock: the sensors are system-wide, so parallel
 /// privileged tests would race each other's dumps. Each privileged test
 /// holds this across its whole body (attach→detach), making sensor
@@ -729,17 +798,33 @@ fn compat_ring_matches_canary_twin() {
     if !lane_ready("compat_ring_matches_canary_twin") {
         return;
     }
-    // Ring IDENTs need a firing skcipher leg (tier-1 round-12
-    // U-MAJOR-2).
+    // Ring IDENTs need a firing leg (tier-1 round-12 U-MAJOR-2,
+    // widened round-13 S-MINOR-5): any-of skcipher enc/dec keeps
+    // the R12 shape, and alloc joins so alloc-only kernels run
+    // instead of skipping (alloc IDENTs flow — canary proves it).
     if !require_any_core_hook(
         "compat_ring_matches_canary_twin",
-        &["crypto_skcipher_encrypt", "crypto_skcipher_decrypt"],
+        &[
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+            "crypto_alloc_tfm_node",
+        ],
     ) {
         return;
     }
     let bytes = kcrypto_bytes();
-    let sensor = load_kcrypto_configured(&bytes, None)
-        .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
+    let Some(sensor) = bringup_or_skip(
+        "compat_ring_matches_canary_twin",
+        &bytes,
+        &[
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+            "crypto_alloc_tfm_node",
+        ],
+        false,
+    ) else {
+        return;
+    };
     let counts = alg_fixture::skcipher_roundtrip("ecb(aes)", 5).expect("compat traffic");
     assert_eq!((counts.enc, counts.dec), (5, 5));
     // Twin first (read-only peek): the snapshotter drains after on the
@@ -801,17 +886,33 @@ fn session_drain_serves_many_windows_with_one_spawn() {
     if !lane_ready("session_drain_serves_many_windows_with_one_spawn") {
         return;
     }
-    // Window idents need a firing skcipher leg (tier-1 round-12
-    // U-MAJOR-2).
+    // Window idents need a firing leg (tier-1 round-12 U-MAJOR-2,
+    // widened round-13 S-MINOR-5): any-of skcipher enc/dec keeps
+    // the R12 shape, and alloc joins so alloc-only kernels run
+    // instead of skipping (alloc IDENTs flow — canary proves it).
     if !require_any_core_hook(
         "session_drain_serves_many_windows_with_one_spawn",
-        &["crypto_skcipher_encrypt", "crypto_skcipher_decrypt"],
+        &[
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+            "crypto_alloc_tfm_node",
+        ],
     ) {
         return;
     }
     let bytes = kcrypto_bytes();
-    let sensor = load_kcrypto_configured(&bytes, None)
-        .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
+    let Some(sensor) = bringup_or_skip(
+        "session_drain_serves_many_windows_with_one_spawn",
+        &bytes,
+        &[
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+            "crypto_alloc_tfm_node",
+        ],
+        false,
+    ) else {
+        return;
+    };
     let before = drain_spawns();
     let drain = session_drain(&sensor).expect("session drain spawns");
     assert_eq!(
@@ -877,8 +978,23 @@ fn snapshot_byte_exactness_against_fixture() {
     let ready_aead = alg_fixture::aead_roundtrip("gcm(aes)", 1).expect("prepare AEAD");
     assert_eq!((ready_aead.enc, ready_aead.dec), (1, 1));
     let bytes = kcrypto_bytes();
-    let sensor = load_kcrypto_configured(&bytes, None)
-        .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
+    let Some(sensor) = bringup_or_skip(
+        "snapshot_byte_exactness_against_fixture",
+        &bytes,
+        &[
+            "crypto_alloc_tfm_node",
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+            "crypto_aead_encrypt",
+            "crypto_aead_decrypt",
+            "crypto_ahash_digest",
+            "crypto_shash_digest",
+            "crypto_shash_finup",
+        ],
+        true,
+    ) else {
+        return;
+    };
     // Committed fixture traffic, three families + the error path.
     let sk = alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher traffic");
     assert_eq!((sk.enc, sk.dec), (20, 20));
@@ -1222,8 +1338,14 @@ fn captured_row_matches_canonical_layout() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let sensor = load_kcrypto_configured(&bytes, None)
-        .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
+    let Some(sensor) = bringup_or_skip(
+        "captured_row_matches_canonical_layout",
+        &bytes,
+        &["crypto_skcipher_encrypt"],
+        true,
+    ) else {
+        return;
+    };
     let counts = alg_fixture::skcipher_roundtrip("ecb(aes)", 5).expect("capture traffic");
     assert_eq!((counts.enc, counts.dec), (5, 5));
     let snap = snapshot_rows(&sensor).expect("snapshot_rows");
@@ -1268,11 +1390,17 @@ fn drain_start_stop_cycle_leaks_nothing() {
     if !lane_ready("drain_start_stop_cycle_leaks_nothing") {
         return;
     }
-    // Cycle idents need a firing skcipher leg (tier-1 round-12
-    // U-MAJOR-2).
+    // Cycle idents need a firing leg (tier-1 round-12 U-MAJOR-2,
+    // widened round-13 S-MINOR-5): any-of skcipher enc/dec keeps
+    // the R12 shape, and alloc joins so alloc-only kernels run
+    // instead of skipping (alloc IDENTs flow — canary proves it).
     if !require_any_core_hook(
         "drain_start_stop_cycle_leaks_nothing",
-        &["crypto_skcipher_encrypt", "crypto_skcipher_decrypt"],
+        &[
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+            "crypto_alloc_tfm_node",
+        ],
     ) {
         return;
     }
@@ -1287,8 +1415,18 @@ fn drain_start_stop_cycle_leaks_nothing() {
             .count()
     }
     let bytes = kcrypto_bytes();
-    let sensor = load_kcrypto_configured(&bytes, None)
-        .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
+    let Some(sensor) = bringup_or_skip(
+        "drain_start_stop_cycle_leaks_nothing",
+        &bytes,
+        &[
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+            "crypto_alloc_tfm_node",
+        ],
+        false,
+    ) else {
+        return;
+    };
     let spawns_before = drain_spawns();
     let epoll_before = live_fds("anon_inode:[eventpoll]");
     let fds_before = std::fs::read_dir("/proc/self/fd")

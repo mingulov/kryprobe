@@ -946,28 +946,32 @@ impl<'a> Btf<'a> {
             reason,
         };
         // (prover pointee, request STRUCT bound by the offsets
-        // resolver); `None` for alloc (no pointee to bind).
-        let (id, bound): (u32, Option<(u32, &str)>) = match name {
+        // resolver, proven arg index for the `via` reason);
+        // `None` for alloc (no pointee to bind). Every prover
+        // reads its pointee from arg0 except destroy, whose tfm
+        // is arg1 (tier-1 round-13 S-MINOR-2: the old reason
+        // misnamed destroy's arg).
+        let (id, bound): (u32, Option<(u32, &str, u32)>) = match name {
             "crypto_alloc_tfm_node" => (self.alloc_row_proto_id()?, None),
             "crypto_destroy_tfm" => {
                 let (id, pointee) = self.destroy_proto_id(name)?;
-                (id, Some((pointee, "crypto_tfm")))
+                (id, Some((pointee, "crypto_tfm", 1)))
             }
             "crypto_skcipher_encrypt" | "crypto_skcipher_decrypt" => {
                 let (id, pointee) = self.lifecycle_proto_id(name, "skcipher_request")?;
-                (id, Some((pointee, "skcipher_request")))
+                (id, Some((pointee, "skcipher_request", 0)))
             }
             "crypto_aead_encrypt" | "crypto_aead_decrypt" => {
                 let (id, pointee) = self.lifecycle_proto_id(name, "aead_request")?;
-                (id, Some((pointee, "aead_request")))
+                (id, Some((pointee, "aead_request", 0)))
             }
             "crypto_ahash_digest" => {
                 let (id, pointee) = self.lifecycle_proto_id(name, "ahash_request")?;
-                (id, Some((pointee, "ahash_request")))
+                (id, Some((pointee, "ahash_request", 0)))
             }
             "crypto_shash_digest" | "crypto_shash_finup" => {
                 let (id, pointee) = self.shash_proto_id(name, 4)?;
-                (id, Some((pointee, "shash_desc")))
+                (id, Some((pointee, "shash_desc", 0)))
             }
             _ => {
                 return Err(bad(format!(
@@ -975,14 +979,14 @@ impl<'a> Btf<'a> {
                 )));
             }
         };
-        if let Some((pointee, request)) = bound {
+        if let Some((pointee, request, arg)) = bound {
             let entry = self.find_struct(request)?;
             if pointee != entry {
                 return Err(BtfError::IncompatibleDefinitions {
                     type_name: request.to_owned(),
                     entry_id: entry,
                     linked_id: pointee,
-                    via: format!("{name}.arg0"),
+                    via: format!("{name}.arg{arg}"),
                 });
             }
         }

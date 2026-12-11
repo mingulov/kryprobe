@@ -788,6 +788,16 @@ fn live_capture_proves_session() {
     // clones/finalizes the retained operation after readiness.
     let prepared = kryprobe_testkit::alg_fixture::PreparedHashFinups::new("sha512")
         .expect("prepare hash prefix before attachment");
+    // Start-clean (tier-1 round-13 S-MINOR-6, mirrors live_k5's
+    // `gate_attach_and_settle`): R11's lowered threshold trips
+    // instantly on a dirty degraded lane with zero session links,
+    // firing traffic before attach — a dirty lane fails loudly
+    // here instead.
+    assert_eq!(
+        link_count_or_none(),
+        Some(0),
+        "live_capture_proves_session: lane must start clean (no kryprobe-owned trace_fexit links)"
+    );
     // Validated-count target (tier-1 MAJOR): full hosts wait for 9
     // as before; partial hosts wait for their degraded attach.
     let expected = validated_core_links().max(1);
@@ -827,8 +837,22 @@ fn live_capture_proves_session() {
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
     };
-    let outcome = kryprobe_cli::live::run_live_capture(&cfg, &lane_runtime())
-        .unwrap_or_else(|err| panic!("live capture failed: {err}"));
+    let outcome = match kryprobe_cli::live::run_live_capture(&cfg, &lane_runtime()) {
+        Ok(outcome) => outcome,
+        // Session refusal is correct product behavior (bring-up
+        // refused: verifier/capability/detect) — the proof skips,
+        // never fails (tier-1 round-13 S-MAJOR-2). Only `Internal`
+        // (a kryprobe defect) fails loudly below. The traffic
+        // thread joins first: it spins on its attach gate (≤60s)
+        // and must not outlive the test firing stray traffic into
+        // a neighbor's sensor.
+        Err(err) if !matches!(err, kryprobe_cli::live::LiveError::Internal(_)) => {
+            println!("SKIP: live_capture_proves_session needs a usable session, refused: {err}");
+            let _ = traffic.join();
+            return;
+        }
+        Err(err) => panic!("live capture failed: {err}"),
+    };
 
     let (sk, single, multi, aead, gate_wait) = traffic.join().expect("traffic joins");
     println!("live proof: attach gate passed after {gate_wait:?}");

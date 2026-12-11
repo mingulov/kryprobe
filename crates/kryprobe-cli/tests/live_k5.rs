@@ -307,36 +307,55 @@ fn link_count_or_none() -> Option<usize> {
 /// Fails loudly when the lane starts dirty or attach never completes;
 /// fails FAST with the child's output when the child dies first. The
 /// guard returns to the caller on success (still owning the child).
-fn gate_attach_and_settle(test: &'static str, guard: ChildGuard) -> ChildGuard {
+fn gate_attach_and_settle(test: &'static str, guard: ChildGuard) -> Option<ChildGuard> {
     assert_eq!(
         link_count_or_none(),
         Some(0),
         "{test}: lane must start clean (no kryprobe-owned trace_fexit links)"
     );
-    gate_wait(test, guard)
+    gate_wait(test, guard, 0)
 }
 
 /// Same gate when an oracle already holds links (test 2: bpftrace's 2
 /// fexit links are up before kryprobe starts, so the lane is not
-/// clean — only the completion side applies).
-fn gate_attach_only(test: &'static str, guard: ChildGuard) -> ChildGuard {
-    gate_wait(test, guard)
+/// clean — only the completion side applies, counted ABOVE the
+/// oracle's links).
+fn gate_attach_only(test: &'static str, guard: ChildGuard) -> Option<ChildGuard> {
+    // Oracle baseline (tier-1 round-13 S-MAJOR-3): the completion
+    // target counts above bpftrace's 2 fexit links — without the
+    // baseline a minimal-gated host (validated core ≤ 2) trips the
+    // gate instantly with zero session links and fires traffic
+    // before attach.
+    gate_wait(test, guard, 2)
 }
 
-fn gate_wait(test: &'static str, mut guard: ChildGuard) -> ChildGuard {
+fn gate_wait(test: &'static str, mut guard: ChildGuard, base_links: usize) -> Option<ChildGuard> {
     // Generous ceiling: verifier + BTF resolve + links run ~9s on a
     // quiet host but past 60s under heavy load (observed at loadavg
     // ~20); the child-liveness check keeps a real failure fast.
     const GATE_SECS: u64 = 180;
     // Validated-count target (tier-1 MAJOR): full hosts wait for 9
-    // as before; partial hosts wait for their degraded attach.
-    let expected = validated_core_links().max(1);
+    // as before; partial hosts wait for their degraded attach —
+    // plus any pre-held oracle links (tier-1 round-13 S-MAJOR-3).
+    let expected = base_links + validated_core_links().max(1);
     let start = Instant::now();
     // Log the first poll immediately (evidence progress trail).
     let mut last_log = Instant::now() - Duration::from_secs(10);
     loop {
         if let Some(status) = guard.child().try_wait().expect("try_wait") {
             let output = guard.release().wait_with_output().expect("child output");
+            // Session refusal is correct product behavior (bring-up
+            // refused: the child exits 4 `Unusable`) — the lane
+            // skips, never fails (tier-1 round-13 S-MAJOR-2). Any
+            // other early exit (0/1/3/signal) fails loudly below.
+            if output.status.code() == Some(4) {
+                println!(
+                    "{test}: SKIP — session refused (exit 4)\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return None;
+            }
             panic!(
                 "{test}: child exited {status} before attach\nstdout: {}\nstderr: {}",
                 String::from_utf8_lossy(&output.stdout),
@@ -365,7 +384,7 @@ fn gate_wait(test: &'static str, mut guard: ChildGuard) -> ChildGuard {
     // Controller note: settle before generating (the gate already
     // avoids the instant-burst-at-t0 wart; this is margin).
     std::thread::sleep(Duration::from_secs(2));
-    guard
+    Some(guard)
 }
 
 /// One hash-traffic round through the proven generator (default mode is
@@ -615,7 +634,9 @@ fn setcap_roundtrip_unpriv() {
             &object_dir,
         ),
     );
-    let mut guard = gate_attach_and_settle(TEST, guard);
+    let Some(mut guard) = gate_attach_and_settle(TEST, guard) else {
+        return;
+    };
     // Nobody attestation (fix wave, G-M1): prove the watch leg runs as
     // nobody — `/proc/<child>/status` read pre-wait (the child must
     // still be alive).
@@ -796,7 +817,9 @@ fn attribution_golden_python() {
             .spawn()
             .expect("spawn report"),
     );
-    let guard = gate_attach_only(TEST, guard);
+    let Some(guard) = gate_attach_only(TEST, guard) else {
+        return;
+    };
     hash_traffic(TEST);
     let output = guard.release().wait_with_output().expect("report output");
     let stdout = String::from_utf8(output.stdout).expect("report stdout utf-8");
@@ -923,6 +946,16 @@ fn attribution_golden_python() {
         python_calls >= 50,
         "{TEST}: python3 who calls >= 50, got {python_calls}"
     );
+    // Non-vacuity pin (tier-1 round-13 S-MINOR-4): the R12
+    // fired-leg claim proves `kcrypto_gen.py 1` fires 50x
+    // ahash_digest + 50x shash_digest, so the oracle must see ≥100
+    // — without this the equality below passes vacuously at 0==0
+    // when traffic never fired. Bounded below (ambient kernel
+    // hashing only adds hits both observers see).
+    assert!(
+        oracle_count >= 100,
+        "{TEST}: oracle must see the 100 fired digests, got {oracle_count}"
+    );
     assert_eq!(
         kryprobe_digest, oracle_count,
         "{TEST}: EXACT oracle equality (kryprobe filtered agg == bpftrace @c); totals_latest={totals_latest}"
@@ -1019,7 +1052,9 @@ fn stack_symbol_smoke() {
             .spawn()
             .expect("spawn report"),
     );
-    let guard = gate_attach_and_settle(TEST, guard);
+    let Some(guard) = gate_attach_and_settle(TEST, guard) else {
+        return;
+    };
     hash_traffic(TEST);
     let output = guard.release().wait_with_output().expect("report output");
     let stdout = String::from_utf8(output.stdout).expect("report stdout utf-8");

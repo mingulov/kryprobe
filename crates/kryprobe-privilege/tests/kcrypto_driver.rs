@@ -40,8 +40,10 @@ use kryprobe_core::evidence::{
 };
 use kryprobe_core::ids::{IdIssuer, ObservationId, PlanGeneration, SessionId};
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
+use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
-    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, load_kcrypto_configured,
+    AttachOutcome, ConfiguredError, ConfiguredKcrypto, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
+    core_symbol_for_program, load_kcrypto_configured, route_symbol_for_program,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, GateCell, check_cells};
 use kryprobe_privilege::kcrypto_backend::{
@@ -1201,6 +1203,73 @@ fn lane_ready(name: &str) -> bool {
     true
 }
 
+/// Hooks the driver e2e strictly needs: the alloc row and all four
+/// op families. Shared by the validation gate and the
+/// staged-refusal bring-up ([`bringup_or_skip`]) so the two can
+/// never pin different lists (tier-1 round-13 S-MAJOR-2).
+const DRIVER_NEEDED: [&str; 8] = [
+    "crypto_alloc_tfm_node",
+    "crypto_skcipher_encrypt",
+    "crypto_skcipher_decrypt",
+    "crypto_aead_encrypt",
+    "crypto_aead_decrypt",
+    "crypto_ahash_digest",
+    "crypto_shash_digest",
+    "crypto_shash_finup",
+];
+
+/// Staged-refusal bring-up (tier-1 round-13 S-MAJOR-2): the
+/// `require_core_hooks` gate proves validation, not observation —
+/// a validated hook may still refuse at load (verifier/capability)
+/// or at attach. A total staged refusal (`NoPointAttached`) skips
+/// (production refuses the session); a partial refusal skips when
+/// any [`DRIVER_NEEDED`] hook didn't attach. Every refusal prints
+/// (`LOAD-SKIP`) so a degraded run audits instead of passing
+/// silently. Structural bring-up failures still panic.
+fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
+    let sensor = match load_kcrypto_configured(bytes, None) {
+        Ok(sensor) => sensor,
+        Err(ConfiguredError::NoPointAttached { points }) => {
+            println!(
+                "SKIP: {test} needs ≥1 attached point (all refused: {} points)",
+                points.len()
+            );
+            return None;
+        }
+        Err(err) => panic!("{test}: configured bring-up failed: {err}"),
+    };
+    for point in &sensor.points {
+        match &point.load {
+            PointStatus::Unsupported { detail, .. } => {
+                println!("LOAD-SKIP: {} refused at load: {detail}", point.load.name())
+            }
+            PointStatus::Loaded { .. } => {
+                if let Some(AttachOutcome::Failed { detail }) = &point.attach {
+                    println!(
+                        "LOAD-SKIP: {} loaded but attach failed: {detail}",
+                        point.load.name()
+                    );
+                }
+            }
+            PointStatus::Missing { .. } => {}
+        }
+    }
+    let attached = |symbol: &str| {
+        sensor.links.iter().any(|(name, _)| {
+            core_symbol_for_program(name)
+                .or_else(|| route_symbol_for_program(name))
+                .is_some_and(|linked| linked == symbol)
+        })
+    };
+    for symbol in DRIVER_NEEDED {
+        if !attached(symbol) {
+            println!("SKIP: {test} needs {symbol} attached, refused at load/attach on this kernel");
+            return None;
+        }
+    }
+    Some(sensor)
+}
+
 /// Suite serialization lock: sensors are system-wide. The privileged e2e
 /// holds this across its whole body (attach→detach). Poison-tolerant.
 static SUITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1606,19 +1675,7 @@ fn driver_e2e_matches_fixture_truth() {
     // families (skcipher enc+dec, aead enc+dec+bad-tag, ahash
     // digest, shash digest+finup) — a degraded kernel the product
     // captures on must skip here, not go red.
-    if !require_core_hooks(
-        "driver_e2e_matches_fixture_truth",
-        &[
-            "crypto_alloc_tfm_node",
-            "crypto_skcipher_encrypt",
-            "crypto_skcipher_decrypt",
-            "crypto_aead_encrypt",
-            "crypto_aead_decrypt",
-            "crypto_ahash_digest",
-            "crypto_shash_digest",
-            "crypto_shash_finup",
-        ],
-    ) {
+    if !require_core_hooks("driver_e2e_matches_fixture_truth", &DRIVER_NEEDED) {
         return;
     }
     // The backend's `configure` loads its own sensor from this object
@@ -1649,8 +1706,13 @@ fn driver_e2e_matches_fixture_truth() {
         loop {
             attempt += 1;
             let bytes = kcrypto_bytes();
-            let sensor = load_kcrypto_configured(&bytes, None)
-                .unwrap_or_else(|err| panic!("bring-up failed: {err}"));
+            // Staged refusal skips the whole test (tier-1 round-13
+            // S-MAJOR-2): production refuses the session, so there
+            // is no sensor to re-capture on — `return` diverges out
+            // of the retry loop and the test ends in SKIP.
+            let Some(sensor) = bringup_or_skip("driver_e2e_matches_fixture_truth", &bytes) else {
+                return;
+            };
             // Task-1 P4 traffic, identical counts (lane-exclusive, fresh sensor).
             let sk = alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher traffic");
             assert_eq!((sk.enc, sk.dec), (20, 20));

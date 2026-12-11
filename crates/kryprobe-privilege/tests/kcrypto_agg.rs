@@ -38,7 +38,7 @@ use kryprobe_core::plan::TargetScope;
 use kryprobe_core::program::ProgramId;
 use kryprobe_privilege::LocalPrivilegedAuthority;
 use kryprobe_privilege::attach::OwnedLink;
-use kryprobe_privilege::bpfloader::{LoadedKcrypto, PointStatus, load_kcrypto};
+use kryprobe_privilege::bpfloader::{LoadedKcrypto, LoaderError, PointStatus, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
     RouteResolution, resolve_akcipher_base, resolve_core_btf_ids, resolve_core_func_presence,
@@ -82,8 +82,19 @@ fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
 }
 
-/// Privileged-gate: true when this test must run (root + BTF + object).
-/// Callers `return` early on false (honest skip, prints why).
+/// Any-kind validated count (tier-1 round-13 S-MAJOR-5): the
+/// coarse lane gate matches bring-up/`detect`/canary (≥1 validated
+/// hook of either kind) — per-test `require_*` gates enforce the
+/// hooks each test's strict assertions need.
+fn validated_any_links() -> usize {
+    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
+        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
+        .unwrap_or(0)
+}
+
+/// Privileged-gate: true when this test must run (root + BTF +
+/// ≥1 validated hook of either kind). Callers `return` early on
+/// false (honest skip, prints why).
 fn lane_ready(name: &str) -> bool {
     if !is_root() {
         println!("SKIP: {name} requires root (euid != 0)");
@@ -91,6 +102,10 @@ fn lane_ready(name: &str) -> bool {
     }
     if !btf_available() {
         println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
+        return false;
+    }
+    if validated_any_links() == 0 {
+        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
         return false;
     }
     true
@@ -203,21 +218,43 @@ struct Sensor {
     /// skips when a program it strictly needs is listed here
     /// ([`Sensor::require_loaded`]).
     unsupported: Vec<String>,
+    /// Programs loaded but refused at attach: same treatment as
+    /// [`Sensor::unsupported`] — production's staged bring-up keeps
+    /// the rest attached, so the lane records the failure loudly
+    /// and each traffic test skips when a program it strictly
+    /// needs is listed here (tier-1 round-13 S-MAJOR-2).
+    unattached: Vec<String>,
 }
 
 impl Sensor {
     /// Load once with the validated core + route ids from the same
     /// bringup the production loader computes, init `KCFG` from it,
-    /// attach everything loaded. Panics (with stage context) on
-    /// load/attach failures. Entries are validated hooks only
-    /// (tier-1 MJ-2): never presence-admitted drifted hooks, never
-    /// darkened-family hooks against zeroed KCFG words. A refused
-    /// (verifier/capability) point degrades like production —
-    /// recorded in [`Sensor::unsupported`], never a harness panic
-    /// (tier-1 MAJOR).
-    fn attach() -> Self {
+    /// attach everything loaded. Returns `None` (after a `SKIP`
+    /// print) when the bringup or the whole load refuses — that is
+    /// correct product behavior, production refuses the session
+    /// (tier-1 round-13 S-MAJOR-2). Panics (with stage context)
+    /// only on catastrophic load failure (a structural
+    /// `load_kcrypto` error is not a staged refusal — it means no
+    /// graded unit ran, like a production measure-time fatal).
+    /// Entries are validated
+    /// hooks only (tier-1 MJ-2): never presence-admitted drifted
+    /// hooks, never darkened-family hooks against zeroed KCFG
+    /// words. A refused (verifier/capability) point degrades like
+    /// production — recorded in [`Sensor::unsupported`], never a
+    /// harness panic (tier-1 MAJOR); a loaded-but-unattachable
+    /// point degrades the same way into [`Sensor::unattached`]
+    /// (tier-1 round-13 S-MAJOR-2), because production's staged
+    /// bring-up keeps the rest attached and reports the refusal
+    /// instead of failing the session.
+    fn attach(test: &str) -> Option<Self> {
         let bytes = kcrypto_bytes();
-        let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+        let bringup = match resolve_kcrypto_bringup() {
+            Ok(bringup) => bringup,
+            Err(err) => {
+                println!("SKIP: {test} needs a usable bringup, refused on this kernel: {err}");
+                return None;
+            }
+        };
         let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
             .iter()
             .filter_map(|name| {
@@ -234,7 +271,19 @@ impl Sensor {
             }
         }
         let want = entries.len();
-        let (loaded, statuses) = load_kcrypto(&bytes, &entries, None).expect("sensor load");
+        let (loaded, statuses) = match load_kcrypto(&bytes, &entries, None) {
+            Ok(pair) => pair,
+            // Total staged refusal: production refuses with
+            // `NoPointAttached`, so the test skips (tier-1
+            // round-13 S-MAJOR-2); structural failures still fail.
+            Err(LoaderError::LoadFailed { stage, errno, log }) => {
+                println!(
+                    "SKIP: {test} needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
+                );
+                return None;
+            }
+            Err(err) => panic!("{test}: sensor load failed: {err}"),
+        };
         assert_eq!(statuses.len(), 17);
         // Refused points degrade like production (tier-1 MAJOR): an
         // entry is never silently Missing (entries were supplied),
@@ -317,6 +366,7 @@ impl Sensor {
         .expect("KCFG init");
         let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
         let mut links = Vec::with_capacity(want);
+        let mut unattached = Vec::new();
         for (name, prog) in &loaded.progs {
             let range = alloc.allocate(1).expect("group range fits");
             let group = LinkGroup::from_range(
@@ -329,32 +379,54 @@ impl Sensor {
             let guard = GenerationGuard {
                 generation: PlanGeneration::new(1),
             };
-            let link = LocalPrivilegedAuthority
-                .attach_group(&group, &guard, prog, Path::new(""), &[])
-                .unwrap_or_else(|err| panic!("attach {name}: {err}"));
-            links.push(link);
+            match LocalPrivilegedAuthority.attach_group(&group, &guard, prog, Path::new(""), &[]) {
+                Ok(link) => links.push(link),
+                Err(err) => {
+                    // Tier-1 round-13 S-MAJOR-2: production's staged
+                    // bring-up keeps the rest attached on a per-link
+                    // refusal, so the lane records loudly and degrades
+                    // — per-test `require_*` gates below skip tests
+                    // whose needed programs didn't attach.
+                    println!("LOAD-SKIP: {name} loaded but attach failed: {err}");
+                    unattached.push(name.clone());
+                }
+            }
         }
         // Tier-1 round-9 MAJOR: links attach only for loaded
         // programs, so the count pins `loaded_entries`, not
         // `want` — asserting `want` panicked on a refusing
         // kernel and left the `require_*` gates below dead.
-        assert_eq!(links.len(), loaded_entries);
-        Self {
+        // Round-13 S-MAJOR-2: a loaded program either attaches or
+        // is recorded unattached — both sides of the degraded
+        // outcome pin the count, never a panic.
+        assert_eq!(
+            links.len() + unattached.len(),
+            loaded_entries,
+            "every loaded program attached or recorded unattached"
+        );
+        Some(Self {
             loaded,
             links,
             unsupported,
-        }
+            unattached,
+        })
     }
 
     /// Load gate (tier-1 MAJOR): the traffic test `test` strictly
     /// asserts rows from every listed program, so each must have
     /// loaded (validation alone doesn't prove the verifier
-    /// accepted it). Prints the refusal and returns false when any
-    /// needed program was refused at load.
+    /// accepted it) and attached (a verifier pass doesn't prove
+    /// the link succeeded). Prints the refusal and returns false
+    /// when any needed program was refused at load or at attach
+    /// (tier-1 round-13 S-MAJOR-2).
     fn require_loaded(&self, test: &str, programs: &[&str]) -> bool {
         for program in programs {
             if self.unsupported.iter().any(|u| u == program) {
                 println!("SKIP: {test} needs {program} loaded, refused at load on this kernel");
+                return false;
+            }
+            if self.unattached.iter().any(|u| u == program) {
+                println!("SKIP: {test} needs {program} attached, attach failed on this kernel");
                 return false;
             }
         }
@@ -364,14 +436,14 @@ impl Sensor {
     /// Any-program variant of [`Sensor::require_loaded`] for tests
     /// whose only strict assertion is that traffic produced rows.
     fn require_any_loaded(&self, test: &str, programs: &[&str]) -> bool {
-        if programs
-            .iter()
-            .any(|program| !self.unsupported.iter().any(|u| u == program))
-        {
+        if programs.iter().any(|program| {
+            !self.unsupported.iter().any(|u| u == program)
+                && !self.unattached.iter().any(|u| u == program)
+        }) {
             return true;
         }
         println!(
-            "SKIP: {test} needs one of {} loaded, all refused on this kernel",
+            "SKIP: {test} needs one of {} loaded+attached, all refused on this kernel",
             programs.join("/")
         );
         false
@@ -1296,7 +1368,9 @@ fn skcipher_exactness() {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let mut sensor = Sensor::attach();
+            let Some(mut sensor) = Sensor::attach("skcipher_exactness") else {
+                return;
+            };
             if !sensor.require_loaded(
                 "skcipher_exactness",
                 &["kcrypto_alloc", "kcrypto_skenc", "kcrypto_skdec"],
@@ -1397,7 +1471,9 @@ fn aead_exactness_and_bad_tag_errors() {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let mut sensor = Sensor::attach();
+            let Some(mut sensor) = Sensor::attach("aead_exactness_and_bad_tag_errors") else {
+                return;
+            };
             if !sensor.require_loaded(
                 "aead_exactness_and_bad_tag_errors",
                 &["kcrypto_aeadenc", "kcrypto_aeaddec"],
@@ -1513,7 +1589,9 @@ fn hash_points_observed() {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let mut sensor = Sensor::attach();
+            let Some(mut sensor) = Sensor::attach("hash_points_observed") else {
+                return;
+            };
             if !sensor.require_loaded(
                 "hash_points_observed",
                 &["kcrypto_ahash", "kcrypto_shash", "kcrypto_finup"],
@@ -1646,7 +1724,9 @@ fn burst_exactness_near_million() {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let mut sensor = Sensor::attach();
+            let Some(mut sensor) = Sensor::attach("burst_exactness_near_million") else {
+                return;
+            };
             if !sensor.require_loaded("burst_exactness_near_million", &["kcrypto_skenc"]) {
                 return;
             }
@@ -1707,8 +1787,20 @@ fn kcfg_roundtrip_matches_resolver() {
     // Same bringup the production loader computes (tier-1: the
     // test oracle must not be a second legacy resolution chain).
     // Entries are validated hooks only (tier-1 MJ-2, as in
-    // `Sensor::attach` above).
-    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    // `Sensor::attach` above). A refused bringup is correct
+    // product behavior — production refuses the session — so the
+    // roundtrip skips, never fails (tier-1 round-13 S-MAJOR-2).
+    let bringup = match resolve_kcrypto_bringup() {
+        Ok(bringup) => bringup,
+        Err(err) => {
+            println!("SKIP: KCFG roundtrip needs a usable bringup, refused on this kernel: {err}");
+            return;
+        }
+    };
+    // Entries are validated hooks, core+route like production
+    // staged bring-up and `Sensor::attach` (tier-1 round-13
+    // S-MAJOR-5): core-only entries go empty on a core-zero
+    // kernel where the product proceeds route-only.
     let entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
         .iter()
         .filter_map(|name| {
@@ -1718,8 +1810,27 @@ fn kcfg_roundtrip_matches_resolver() {
                 .get(*name)
                 .map(|id| ((*name).to_owned(), *id))
         })
+        .chain(KCRYPTO_ROUTE_SYMBOLS.iter().filter_map(|name| {
+            bringup
+                .route
+                .ids
+                .get(*name)
+                .map(|id| ((*name).to_owned(), *id))
+        }))
         .collect();
-    let (loaded, _) = load_kcrypto(&bytes, &entries, None).expect("load for KCFG roundtrip");
+    // Total staged refusal: production refuses with
+    // `NoPointAttached`, so the roundtrip skips (tier-1 round-13
+    // S-MAJOR-2); structural failures still fail.
+    let (loaded, _) = match load_kcrypto(&bytes, &entries, None) {
+        Ok(pair) => pair,
+        Err(LoaderError::LoadFailed { stage, errno, log }) => {
+            println!(
+                "SKIP: KCFG roundtrip needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
+            );
+            return;
+        }
+        Err(err) => panic!("load for KCFG roundtrip failed: {err}"),
+    };
     let off = &bringup.off;
     // Production-shaped K5 tail (tier-2 C2): same as the body-test
     // site above — the roundtrip pins the real loader projection.
@@ -2239,7 +2350,10 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     if !require_akcipher_routes() {
         return;
     }
-    let mut sensor = Sensor::attach();
+    let Some(mut sensor) = Sensor::attach("akcipher_sync_terminal_error_is_err_with_first_errno")
+    else {
+        return;
+    };
     if !sensor.require_loaded(
         "akcipher_sync_terminal_error_is_err_with_first_errno",
         &["kcrypto_akcipherenc", "kcrypto_akcipherdec"],
@@ -2352,7 +2466,9 @@ fn queued_lengths_and_kerr_stay_honest() {
     ) {
         return;
     }
-    let mut sensor = Sensor::attach();
+    let Some(mut sensor) = Sensor::attach("queued_lengths_and_kerr_stay_honest") else {
+        return;
+    };
     if !sensor.require_any_loaded(
         "queued_lengths_and_kerr_stay_honest",
         &["kcrypto_ahash", "kcrypto_shash"],
@@ -2443,7 +2559,9 @@ fn unproven_params_yield_rows_without_params() {
     ) {
         return;
     }
-    let mut sensor = Sensor::attach();
+    let Some(mut sensor) = Sensor::attach("unproven_params_yield_rows_without_params") else {
+        return;
+    };
     if !sensor.require_loaded(
         "unproven_params_yield_rows_without_params",
         &["kcrypto_alloc"],
