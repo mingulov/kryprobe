@@ -2041,9 +2041,13 @@ fn kcrypto_ahash_inner(ctx: FExitContext) -> i32 {
     let res = classify_ret(ret as i32);
     let nbytes = read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64;
     // Queued identity is unavailable (tier-2 C4 MAJOR): the
-    // shared `chase_for_res` pin skips the chase on QUEUED (the
-    // digest wrapper never adjusts `nbytes`, so the eager length
-    // above stays — only the chase is unproven there).
+    // shared `chase_for_res` pin skips the chase on QUEUED. The
+    // eager length above ALSO runs on QUEUED (honest note,
+    // tier-1 MINOR: under the C4 lifetime argument that read is
+    // unproven too — but the digest wrapper never adjusts
+    // `nbytes`, so a live request yields the caller's length, a
+    // dead one folds to 0 in the probe helper; pre-existing C3
+    // carve-out, unchanged by this fix).
     let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
     if alg == 0 {
         if res == KRES_QUEUED {

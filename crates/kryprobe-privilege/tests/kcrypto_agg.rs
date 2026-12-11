@@ -14,7 +14,10 @@
 //! lands in other rows; background host crypto (none observed) would
 //! too. `KTOT` assertions are therefore conservation-shaped
 //! (`KTOT == ΣKAGG`, lower bounds), never exact equality with fixture
-//! counts.
+//! counts. (Tier-2 C4: a queued ahash observation lands in `KTOT`
+//! only — its chase is skipped and the missing attribution reported
+//! via `KATTRLOSS` — so the equality holds exactly only while no
+//! queued-unattributed observation occurs, as on every host so far.)
 //!
 //! Honest skips: every privileged test returns early (not `#[ignore]`d
 //! out — they run and print `SKIP`) when not root or when BTF is
@@ -939,7 +942,9 @@ fn suite_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// `KTOT == ΣKAGG` over ALL dumped rows (totals conservation; holds
-/// exactly when neither map overflowed — asserted overflow-free first).
+/// exactly when neither map overflowed — asserted overflow-free first —
+/// and no queued-unattributed observation occurred (tier-2 C4: those
+/// land in `KTOT` only, by design).
 fn assert_totals_conservation(rows: &[AggRow], tot: &VAgg, what: &str) {
     let mut sum = VAgg::default();
     for row in rows {

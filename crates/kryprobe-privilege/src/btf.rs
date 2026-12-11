@@ -3172,9 +3172,27 @@ mod tests {
         let err = b
             .alloc_row_proto_id()
             .expect_err("BOOL-encoded name leaf must refuse");
-        let reason = format!("{err:?}");
-        assert!(reason.contains("not plain char"), "reason gets {reason}");
-        assert!(reason.contains("0x4"), "reason gets {reason}");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not plain char") && reason.contains("0x4")),
+            "encoding-leg refusal: {err:?}"
+        );
+    }
+
+    #[test]
+    fn alloc_row_char_encoding_name_refuses() {
+        // Tier-1 MINOR: CHAR-encoded (0x2) full-width leaf —
+        // the remaining non-plain encoding bit refuses too.
+        let bytes = row_image_with_name_leaf("c", 1, 8, 0, 2);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        let err = b
+            .alloc_row_proto_id()
+            .expect_err("CHAR-encoded name leaf must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not plain char") && reason.contains("0x2")),
+            "encoding-leg refusal: {err:?}"
+        );
     }
 
     #[test]
@@ -3186,10 +3204,26 @@ mod tests {
         let err = b
             .alloc_row_proto_id()
             .expect_err("bitfield name leaf must refuse");
-        let reason = format!("{err:?}");
         assert!(
-            reason.contains("not a full eight-bit value"),
-            "reason gets {reason}"
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not a full eight-bit value")),
+            "full-value-leg refusal: {err:?}"
+        );
+    }
+
+    #[test]
+    fn alloc_row_bits_before_encoding_order_pins() {
+        // Tier-1 MINOR: 1-bit value AND BOOL encoding — the
+        // full-value leg fires first, pinning leg order.
+        let bytes = row_image_with_name_leaf("x", 1, 1, 0, 4);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        let err = b
+            .alloc_row_proto_id()
+            .expect_err("doubly-bad name leaf must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not a full eight-bit value")),
+            "full-value leg fires before encoding: {err:?}"
         );
     }
 
@@ -3212,6 +3246,7 @@ mod tests {
     /// (arg0 PTR→leaf, two 4-byte INTs) returning
     /// `struct crypto_skcipher *`.
     fn lifecycle_alloc_image_with_name_leaf(
+        leaf_name: &str,
         size: u32,
         bits: u32,
         offset: u32,
@@ -3219,7 +3254,7 @@ mod tests {
     ) -> Vec<u8> {
         let mut img = Img::new();
         let anon = img.anon();
-        let leaf = img.int_enc("_Bool", size, bits, offset, encoding);
+        let leaf = img.int_enc(leaf_name, size, bits, offset, encoding);
         let name = img.rec(anon, KIND_PTR, 0, leaf, &[]);
         let u32_id = img.int("unsigned int", 4);
         let sk = img.str("crypto_skcipher");
@@ -3238,17 +3273,28 @@ mod tests {
         // Tier-2 C4 BLOCKER twin: the lifecycle validator
         // refuses the same BOOL-encoded name leaf the
         // aggregate row validator refuses.
-        let bytes = lifecycle_alloc_image_with_name_leaf(1, 8, 0, 4);
+        let bytes = lifecycle_alloc_image_with_name_leaf("_Bool", 1, 8, 0, 4);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
             .alloc_proto_id("crypto_alloc_skcipher", "crypto_skcipher")
             .expect_err("BOOL-encoded name leaf must refuse");
-        let reason = format!("{err:?}");
-        assert!(reason.contains("not plain char"), "reason gets {reason}");
         assert!(
-            reason.contains("crypto_alloc_skcipher"),
-            "reason gets {reason}"
+            matches!(err, BtfError::BadPrototype { ref name, ref reason, .. }
+                if name.contains("crypto_alloc_skcipher")
+                    && reason.contains("not plain char")),
+            "twin encoding-leg refusal: {err:?}"
         );
+    }
+
+    #[test]
+    fn lifecycle_alloc_signed_char_accepts() {
+        // Tier-1 MINOR: the SIGNED-accept twin the row side
+        // has — same helper, but the twin call site proves
+        // end to end.
+        let bytes = lifecycle_alloc_image_with_name_leaf("char", 1, 8, 0, 1);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        b.alloc_proto_id("crypto_alloc_skcipher", "crypto_skcipher")
+            .expect("SIGNED plain-char must prove on the twin");
     }
 
     #[test]

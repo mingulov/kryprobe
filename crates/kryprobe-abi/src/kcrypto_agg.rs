@@ -172,6 +172,9 @@ pub const KIDN_DROPS: u64 = u64::MAX;
 /// the K5 attribution-insert-failure flag lives in its own
 /// `PerCpuArray<u64>` instead of a lazily inserted `KIDN` marker, so a
 /// full identity gate can no longer hide caller-map insertion loss).
+/// Tier-2 C4 widening: the flag also covers queued ahash
+/// observations whose identity chase was deliberately skipped
+/// (reported, unattributed by construction).
 /// Disjoint per-program lanes (ADR-0013, same argument as
 /// `KCTX_DROPS`): the trampoline guard serializes each program
 /// against itself per CPU, so no BPF atomic RMW is needed.
@@ -179,8 +182,9 @@ pub const KATTRLOSS_SLOTS: u32 = N_KPROGS;
 
 /// `KATTRLOSS` saturation cap: every BPF lane increment saturates
 /// here and the host CPU x program fold saturates here too. The folded
-/// `who_drops` diagnostic is a 0..=255 flag (nonzero = caller loss
-/// occurred), NEVER an exact lost-call count. Separate from
+/// `who_drops` diagnostic is a 0..=255 flag (nonzero = attribution
+/// loss occurred — insert failure or queued chase-skip), NEVER an
+/// exact lost-call count. Separate from
 /// [`KIDN_DROPS`] so ring loss and attribution loss stay distinguishable.
 pub const KATTRLOSS_CAP: u64 = 255;
 
