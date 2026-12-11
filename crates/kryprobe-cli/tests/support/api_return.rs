@@ -7,22 +7,51 @@ use kryprobe_core::evidence::{CoverageDimension, CoverageSummary, IntegritySumma
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Full strict acceptance: attachment-shape pins plus measured-loss
+/// pins. Degraded-attach sessions waive ONLY the shape half (via
+/// `assert_report_loss_free` below) — measured loss is never
+/// waived (tier-1 round-22 U3).
 pub(super) fn assert_report(doc: &Value) {
+    assert_report_shape(doc);
+    assert_report_loss_free(doc);
+}
+
+/// Summed `counts.calls` over one row kind (single counting source
+/// for both halves and the U2 dry check).
+fn row_calls(observations: &[Value], row: &str) -> u64 {
+    observations
+        .iter()
+        .filter(|o| o["backend_payload"]["row"] == row)
+        .try_fold(0u64, |sum, o| {
+            sum.checked_add(
+                o["backend_payload"]["counts"]["calls"]
+                    .as_u64()
+                    .expect("calls"),
+            )
+        })
+        .expect("fixture call sum does not overflow")
+}
+
+/// Summed `calls` over agg+totals rows — test-3's degraded-dry
+/// check uses the exact counting `assert_report` uses (tier-1
+/// round-22 U2; no divergent reimplementation).
+// Shared support module: only some including test targets use
+// every helper (cli_e2e uses just `assert_report`).
+#[allow(dead_code)]
+pub(super) fn total_calls(observations: &[Value]) -> u64 {
+    row_calls(observations, "agg")
+        .checked_add(row_calls(observations, "totals"))
+        .expect("fixture call sum does not overflow")
+}
+
+/// Full-attach + traffic-presence pins (waived on degraded
+/// attach): verdict, coverage statuses, attachment equality +
+/// floor, quiescence markers, per-row shape, positive operation
+/// evidence. Loss counters are SKIPPED here (asserted in the loss
+/// half) so a loss defect fires there with its required-list
+/// message, never here as an "unexpected counter".
+fn assert_report_shape(doc: &Value) {
     let observations = doc["observations"].as_array().expect("observations");
-    let calls = |row: &str| {
-        observations
-            .iter()
-            .filter(|o| o["backend_payload"]["row"] == row)
-            .try_fold(0u64, |sum, o| {
-                sum.checked_add(
-                    o["backend_payload"]["counts"]["calls"]
-                        .as_u64()
-                        .expect("calls"),
-                )
-            })
-            .expect("fixture call sum does not overflow")
-    };
-    let (agg_calls, totals_calls) = (calls("agg"), calls("totals"));
     assert_eq!(
         observations
             .iter()
@@ -39,9 +68,6 @@ pub(super) fn assert_report(doc: &Value) {
     );
     let coverage: CoverageSummary =
         serde_json::from_value(doc["coverage"].clone()).expect("typed coverage");
-    let integrity: IntegritySummary =
-        serde_json::from_value(doc["integrity"].clone()).expect("typed integrity");
-    assert_eq!(integrity, IntegritySummary::default(), "no measured loss");
     for kind in CoverageDimension::ALL {
         let dim = coverage.dimension(kind);
         let expected = match kind {
@@ -68,20 +94,32 @@ pub(super) fn assert_report(doc: &Value) {
             match name {
                 "probes_attached" => attached = Some(value),
                 "probes_expected" => expected = Some(value),
-                // F-C2: post-ADR-0013 the miss terminal reads, so the
-                // measured `kernel_misses` counter replaces the
-                // `unmeasured` reason in `aggregate_counts`. Exact zero
-                // is a quiet-fixture acceptance condition (same class
-                // as `ktot_gap` 0 — never an insertion-loss claim).
-                "kernel_misses" => assert_eq!(value, 0, "quiet fixture measures zero misses"),
                 "uncovered:kernel_delivery_unmeasured"
                 | "uncovered:completion_unobserved"
                 | "uncovered:aggregate_snapshot_not_quiescent" => {
                     assert_eq!(value, 1);
                 }
-                "snapshot_agg_calls" => assert_eq!(value, agg_calls),
-                "snapshot_totals_calls" => assert_eq!(value, totals_calls),
                 "observations_decoded" => assert!(value > 0),
+                // Loss-owned (asserted in the loss half — see its
+                // docstring for the ownership rule).
+                "kernel_misses"
+                | "snapshot_agg_calls"
+                | "snapshot_totals_calls"
+                | "ktot_gap"
+                | "snapshot_gap_unreconciled"
+                | "ring_drops"
+                | "overflow_identities"
+                | "user_queue_drops"
+                | "terminal_backlog_bytes"
+                | "terminal_busy"
+                | "who_drops"
+                | "predrop_cfg_fail"
+                | "predrop_fret_fail"
+                | "predrop_arg_null"
+                | "predrop_chase_fail"
+                | "predrop_name_fail"
+                | "predrop_spare_6"
+                | "predrop_spare_7" => {}
                 "predrop_destroy_skip" => {} // documented destroy-only inventory
                 _ => assert_eq!(value, 0, "unexpected counter {name} in {kind:?}"),
             }
@@ -98,33 +136,14 @@ pub(super) fn assert_report(doc: &Value) {
         }
         let required: &[(&str, u64)] = match kind {
             CoverageDimension::Attachment => &[],
-            CoverageDimension::AggregateCounts => &[
-                ("snapshot_agg_calls", agg_calls),
-                ("snapshot_totals_calls", totals_calls),
-                // Zero skew is a quiet-fixture acceptance condition only;
-                // it is never an insertion-loss or exactness assertion.
-                ("ktot_gap", 0),
-                ("snapshot_gap_unreconciled", 0),
-                ("uncovered:aggregate_snapshot_not_quiescent", 1),
-                ("kernel_misses", 0),
-                ("predrop_cfg_fail", 0),
-                ("predrop_fret_fail", 0),
-                ("predrop_arg_null", 0),
-                ("predrop_chase_fail", 0),
-                ("predrop_name_fail", 0),
-                ("predrop_spare_6", 0),
-                ("predrop_spare_7", 0),
-            ],
+            CoverageDimension::AggregateCounts => {
+                &[("uncovered:aggregate_snapshot_not_quiescent", 1)]
+            }
             CoverageDimension::DetailedEvents => &[
-                ("ring_drops", 0),
-                ("overflow_identities", 0),
-                ("user_queue_drops", 0),
-                ("terminal_backlog_bytes", 0),
-                ("terminal_busy", 0),
                 ("uncovered:aggregate_snapshot_not_quiescent", 1),
                 ("uncovered:kernel_delivery_unmeasured", 1),
             ],
-            CoverageDimension::Attribution => &[("who_drops", 0)],
+            CoverageDimension::Attribution => &[],
             CoverageDimension::Completion => &[("uncovered:completion_unobserved", 1)],
             _ => &[],
         };
@@ -132,7 +151,6 @@ pub(super) fn assert_report(doc: &Value) {
             assert_eq!(counters.get(name), Some(value), "required {kind:?}/{name}");
         }
     }
-    assert_eq!(agg_calls, totals_calls, "quiet fixture operands agree");
     let mut operations = 0;
     for row in observations {
         let payload = &row["backend_payload"];
@@ -192,6 +210,190 @@ pub(super) fn assert_report(doc: &Value) {
         }
     }
     assert!(operations > 0, "positive API-return evidence");
+}
+
+/// Measured-loss pins (run on EVERY path, degraded or not —
+/// tier-1 round-22 U3): integrity, skew gaps, miss/drop/overflow
+/// counters, predrop failures, operand agreement. Ownership rule:
+/// a pin lives here iff it must hold on a healthy-but-degraded
+/// session, including fully-dry (zero rows). Shape-owned
+/// counters are skipped (asserted in the shape half);
+/// `uncovered:families_darkened` is the one waived marker (the
+/// degradation being skipped around, not a loss) — every other
+/// unexpected counter (including present `queued_omissions`)
+/// must be zero.
+#[allow(dead_code)]
+pub(super) fn assert_report_loss_free(doc: &Value) {
+    let observations = doc["observations"].as_array().expect("observations");
+    let (agg_calls, totals_calls) = (
+        row_calls(observations, "agg"),
+        row_calls(observations, "totals"),
+    );
+    let coverage: CoverageSummary =
+        serde_json::from_value(doc["coverage"].clone()).expect("typed coverage");
+    let integrity: IntegritySummary =
+        serde_json::from_value(doc["integrity"].clone()).expect("typed integrity");
+    assert_eq!(integrity, IntegritySummary::default(), "no measured loss");
+    for kind in CoverageDimension::ALL {
+        let dim = coverage.dimension(kind);
+        let counters: BTreeMap<_, _> = dim
+            .counters
+            .iter()
+            .map(|counter| (counter.name.as_str(), counter.value))
+            .collect();
+        assert_eq!(counters.len(), dim.counters.len(), "unique counters");
+        for (&name, &value) in &counters {
+            match name {
+                // F-C2: post-ADR-0013 the miss terminal reads, so the
+                // measured `kernel_misses` counter replaces the
+                // `unmeasured` reason in `aggregate_counts`. Exact zero
+                // is a quiet-fixture acceptance condition (same class
+                // as `ktot_gap` 0 — never an insertion-loss claim).
+                "kernel_misses" => assert_eq!(value, 0, "quiet fixture measures zero misses"),
+                "snapshot_agg_calls" => assert_eq!(value, agg_calls),
+                "snapshot_totals_calls" => assert_eq!(value, totals_calls),
+                // Shape-owned (asserted in the shape half).
+                "probes_attached"
+                | "probes_expected"
+                | "uncovered:kernel_delivery_unmeasured"
+                | "uncovered:completion_unobserved"
+                | "uncovered:aggregate_snapshot_not_quiescent"
+                | "observations_decoded" => {}
+                // The waived degradation marker (not a loss).
+                "uncovered:families_darkened" => {}
+                "predrop_destroy_skip" => {} // documented destroy-only inventory
+                _ => assert_eq!(value, 0, "unexpected counter {name} in {kind:?}"),
+            }
+        }
+        let required: &[(&str, u64)] = match kind {
+            CoverageDimension::AggregateCounts => &[
+                ("snapshot_agg_calls", agg_calls),
+                ("snapshot_totals_calls", totals_calls),
+                // Zero skew is a quiet-fixture acceptance condition only;
+                // it is never an insertion-loss or exactness assertion.
+                ("ktot_gap", 0),
+                ("snapshot_gap_unreconciled", 0),
+                ("kernel_misses", 0),
+                ("predrop_cfg_fail", 0),
+                ("predrop_fret_fail", 0),
+                ("predrop_arg_null", 0),
+                ("predrop_chase_fail", 0),
+                ("predrop_name_fail", 0),
+                ("predrop_spare_6", 0),
+                ("predrop_spare_7", 0),
+            ],
+            CoverageDimension::DetailedEvents => &[
+                ("ring_drops", 0),
+                ("overflow_identities", 0),
+                ("user_queue_drops", 0),
+                ("terminal_backlog_bytes", 0),
+                ("terminal_busy", 0),
+            ],
+            CoverageDimension::Attribution => &[("who_drops", 0)],
+            _ => &[],
+        };
+        for (name, value) in required {
+            assert_eq!(counters.get(name), Some(value), "required {kind:?}/{name}");
+        }
+    }
+    assert_eq!(agg_calls, totals_calls, "quiet fixture operands agree");
+}
+
+#[test]
+fn loss_free_half_pins_loss_not_shape() {
+    use kryprobe_core::evidence::{DimensionCounter, DimensionCoverage, ValidityInterval};
+    // Degraded-shaped fixture: Partial statuses (ignored by the
+    // loss half), refused-leg + darkened markers, zero loss, zero
+    // rows (the U2 dry shape). Counters serialize typed (wire
+    // strings, like production).
+    let dim = DimensionCoverage::new(
+        CoverageStatus::Partial,
+        ValidityInterval {
+            start_ns: 1,
+            end_ns: Some(2),
+        },
+    );
+    let mut coverage = serde_json::Map::new();
+    for kind in CoverageDimension::ALL {
+        coverage.insert(
+            kind.as_core_str().to_owned(),
+            serde_json::to_value(&dim).unwrap(),
+        );
+    }
+    let counters = |pairs: &[(&str, u64)]| {
+        serde_json::to_value(
+            pairs
+                .iter()
+                .map(|(name, value)| DimensionCounter {
+                    name: (*name).to_owned(),
+                    value: *value,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    coverage["attachment"]["counters"] = counters(&[
+        ("probes_attached", 11),
+        ("probes_expected", 12),
+        ("uncovered:families_darkened", 1),
+    ]);
+    coverage["aggregate_counts"]["counters"] = counters(&[
+        ("snapshot_agg_calls", 0),
+        ("snapshot_totals_calls", 0),
+        ("ktot_gap", 0),
+        ("snapshot_gap_unreconciled", 0),
+        ("kernel_misses", 0),
+        ("predrop_cfg_fail", 0),
+        ("predrop_fret_fail", 0),
+        ("predrop_arg_null", 0),
+        ("predrop_chase_fail", 0),
+        ("predrop_name_fail", 0),
+        ("predrop_spare_6", 0),
+        ("predrop_spare_7", 0),
+    ]);
+    coverage["detailed_events"]["counters"] = counters(&[
+        ("ring_drops", 0),
+        ("overflow_identities", 0),
+        ("user_queue_drops", 0),
+        ("terminal_backlog_bytes", 0),
+        ("terminal_busy", 0),
+    ]);
+    coverage["attribution"]["counters"] = counters(&[("who_drops", 0)]);
+    let doc = json!({
+        "coverage": coverage,
+        "integrity": IntegritySummary::default(),
+        "verdict": {"status": "partial", "missing": ["capture-integrity", "completion"]},
+        "observations": [],
+    });
+    // Loss-free degraded-dry passes the loss half...
+    assert_report_loss_free(&doc);
+    // ...but fails the full report (shape pins fire).
+    assert!(
+        std::panic::catch_unwind(|| assert_report(&doc)).is_err(),
+        "degraded shape fails full acceptance"
+    );
+    // Genuine loss fails the loss half.
+    for (pointer, value) in [
+        ("/coverage/attribution/counters/0/value", json!("1")),
+        ("/coverage/detailed_events/counters/0/value", json!("1")),
+        ("/coverage/aggregate_counts/counters/4/value", json!("1")),
+        ("/integrity/user_queue_drops", json!("1")),
+    ] {
+        let mut bad = doc.clone();
+        *bad.pointer_mut(pointer).expect("mutation target") = value;
+        assert!(
+            std::panic::catch_unwind(|| assert_report_loss_free(&bad)).is_err(),
+            "loss accepted at {pointer}"
+        );
+    }
+    // Present-but-nonzero unexpected counter fails the loss half.
+    let mut queued = doc.clone();
+    queued["coverage"]["attribution"]["counters"] =
+        counters(&[("who_drops", 0), ("queued_omissions", 1)]);
+    assert!(
+        std::panic::catch_unwind(|| assert_report_loss_free(&queued)).is_err(),
+        "queued omissions accepted"
+    );
 }
 
 #[test]
