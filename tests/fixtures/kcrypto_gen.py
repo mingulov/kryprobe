@@ -6,10 +6,12 @@
 # parent is this header only -- the traffic core below is byte-identical.
 """Generate kernel-crypto traffic via AF_ALG so `kryprobe watch --system` shows events.
 
-Default mode (no flags) runs hash_burst only — ftrace-proven to fire
-exactly 1x crypto_alloc_tfm_node + 50x crypto_ahash_digest + 50x
-crypto_shash_digest per round (the ahash layer wraps the shash layer;
-finup/update/final fire 0x). The skcipher legs
+Default mode (no flags) runs hash_burst only: 1x crypto_alloc_tfm_node
++ 50x crypto_ahash_digest per round on every kernel, plus 0-50x
+crypto_shash_digest by driver fallback (bpftrace-measured round-14:
+the 896B messages bypass shash entirely on native-ahash kernels —
+1/50/0 on 7.3.8 — while small messages and fallback-only kernels
+wrap through shash; finup/update/final fire 0x). The skcipher legs
 (crypto_skcipher_encrypt/decrypt) fire only with --skcipher.
 No root needed to *generate* traffic; only the watcher needs privileges.
 

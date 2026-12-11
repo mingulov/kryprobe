@@ -32,7 +32,7 @@ use kryprobe_abi::{ABI_VERSION, BACKEND_KCRYPTO, EVENT_OBSERVATION, split_header
 use kryprobe_core::backend::RawEvent;
 use kryprobe_core::error::BackendError;
 use kryprobe_core::evidence::SharedLosses;
-use kryprobe_privilege::bpfloader::PointStatus;
+use kryprobe_privilege::bpfloader::{LoaderError, PointStatus};
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredKcrypto, core_symbol_for_program,
     load_kcrypto_configured, route_symbol_for_program,
@@ -519,12 +519,17 @@ fn lane_ready(name: &str) -> bool {
 /// Staged-refusal bring-up (tier-1 round-13 S-MAJOR-2): the
 /// `require_*` gates prove validation, not observation — a
 /// validated hook may still refuse at load (verifier/capability)
-/// or at attach. A total staged refusal (`NoPointAttached`) skips
-/// (production refuses the session); a partial refusal skips when
-/// the test's needed hooks didn't attach (`require_all`) or when
-/// none of the candidates attached. Every refusal prints
-/// (`LOAD-SKIP`) so a degraded run audits instead of passing
-/// silently. Structural bring-up failures still panic.
+/// or at attach. A total staged refusal skips (production refuses
+/// the session): `NoPointAttached`, total per-point load refusal
+/// (wrapped as `Load(LoadFailed)`, never `NoPointAttached`),
+/// map-creation denial (`Load(MapFailed)`), and bringup failure
+/// (`Resolve`) — tier-1 round-14 U-MAJOR-2. A partial refusal
+/// skips when the test's needed hooks didn't attach (`require_all`)
+/// or when none of the candidates attached. Every refusal prints
+/// (`LOAD-SKIP`/`SKIP`) so a degraded run audits instead of passing
+/// silently. `Configure` (production `Internal`), `SessionBusy`,
+/// and structural `Load` variants (a corrupt repo object is our
+/// defect) still panic.
 fn bringup_or_skip(
     test: &str,
     bytes: &[u8],
@@ -538,6 +543,20 @@ fn bringup_or_skip(
                 "SKIP: {test} needs ≥1 attached point (all refused: {} points)",
                 points.len()
             );
+            return None;
+        }
+        Err(ConfiguredError::Load(LoaderError::LoadFailed { stage, errno, .. })) => {
+            println!("SKIP: {test} needs ≥1 loadable point (all refused: {stage} errno {errno})");
+            return None;
+        }
+        Err(ConfiguredError::Load(LoaderError::MapFailed { stage, errno })) => {
+            println!(
+                "SKIP: {test} needs creatable maps (map creation denied: {stage} errno {errno})"
+            );
+            return None;
+        }
+        Err(ConfiguredError::Resolve(err)) => {
+            println!("SKIP: {test} needs a usable bringup, refused on this kernel: {err}");
             return None;
         }
         Err(err) => panic!("{test}: configured bring-up failed: {err}"),

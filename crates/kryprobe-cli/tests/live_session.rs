@@ -428,18 +428,6 @@ fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
 }
 
-/// Privileged-gate: true when this test must run (root + BTF).
-/// Callers `return` early on false (honest skip, prints why).
-/// Validated core hooks on this kernel (tier-1 MAJOR): the live
-/// proof gates on one fexit link per validated core hook (9 on a
-/// full host), never a fixed 9. Unreadable BTF reads 0 (the lane
-/// gate skips on 0 before spawning).
-fn validated_core_links() -> usize {
-    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
-        .map(|coverage| coverage.core.ids.len())
-        .unwrap_or(0)
-}
-
 /// Any-kind validated count (tier-1 round-11 U2): the coarse lane
 /// gate matches bring-up/`detect`/canary (≥1 validated hook of
 /// either kind) — per-test [`require_core_hooks`] gates enforce
@@ -576,6 +564,64 @@ fn link_count_or_none() -> Option<usize> {
     Some(count_trace_fexit_links(&text))
 }
 
+/// `target_btf_id` of one `bpftool link show` detail line (`None`
+/// when the line carries no target id; mirrors `live_k5.rs`).
+fn parse_target_btf_id(line: &str) -> Option<u32> {
+    let mut words = line.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "target_btf_id" {
+            return words.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// `target_btf_id` values of TRUE `trace_fexit` links in `bpftool
+/// link show` output (tier-1 round-14 U-MAJOR-1, mirrors
+/// `live_k5.rs`): one id per fexit block — the attached kernel
+/// function's live-BTF id, the same id space the bringup
+/// validated — in block order. Foreign and non-fexit blocks
+/// contribute nothing.
+fn trace_fexit_target_ids(output: &str) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut in_fexit_block = false;
+    let mut taken = false;
+    for line in output.lines() {
+        if is_link_header(line) {
+            in_fexit_block = false;
+            taken = false;
+        } else if !taken && !in_fexit_block && line.contains("attach_type trace_fexit") {
+            in_fexit_block = true;
+        } else if in_fexit_block
+            && !taken
+            && let Some(id) = parse_target_btf_id(line)
+        {
+            ids.push(id);
+            taken = true;
+        }
+    }
+    ids
+}
+
+/// `target_btf_id`s of TRUE `trace_fexit` links via bpftool. `None`
+/// when bpftool itself errors (the caller retries).
+fn link_target_ids_or_none() -> Option<Vec<u32>> {
+    let output = std::process::Command::new("bpftool")
+        .args(["link", "show"])
+        .output()
+        .or_else(|_| {
+            std::process::Command::new("/usr/sbin/bpftool")
+                .args(["link", "show"])
+                .output()
+        })
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    Some(trace_fexit_target_ids(&text))
+}
+
 #[test]
 fn link_parser_empty_case() {
     // `link-0.txt`: zero bytes before attach.
@@ -598,6 +644,24 @@ fn link_parser_midramp_with_error_case() {
         \ttarget_obj_id 1  target_btf_id 105317\n\
         Error: can't get link by id (15128): Resource temporarily unavailable\n";
     assert_eq!(count_trace_fexit_links(sample), 3);
+}
+
+#[test]
+fn target_id_parser_pins_fexit_blocks() {
+    // Same mid-ramp shape: ids kept per fexit block in order, the
+    // error line contributes nothing.
+    let sample = "15125: tracing  prog 18393\n\
+        \tprog_type tracing  attach_type trace_fexit\n\
+        \ttarget_obj_id 1  target_btf_id 105300\n\
+        15126: tracing  prog 18394\n\
+        \tprog_type tracing  attach_type trace_fexit\n\
+        \ttarget_obj_id 1  target_btf_id 105301\n\
+        15127: raw_tracepoint  prog 18395\n\
+        \tprog_type tracing  attach_type trace_raw_tp\n\
+        \ttarget_obj_id 0  target_btf_id 999999\n\
+        Error: can't get link by id (15128): Resource temporarily unavailable\n";
+    assert_eq!(trace_fexit_target_ids(sample), vec![105300, 105301]);
+    assert_eq!(trace_fexit_target_ids(""), Vec::<u32>::new());
 }
 
 #[test]
@@ -798,36 +862,51 @@ fn live_capture_proves_session() {
         Some(0),
         "live_capture_proves_session: lane must start clean (no kryprobe-owned trace_fexit links)"
     );
-    // Validated-count target (tier-1 MAJOR): full hosts wait for 9
-    // as before; partial hosts wait for their degraded attach.
-    let expected = validated_core_links().max(1);
-    let traffic = std::thread::spawn(move || {
-        let start = std::time::Instant::now();
-        loop {
-            if link_count_or_none().is_some_and(|n| n >= expected) {
-                break;
-            }
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(60),
-                "sensors attach within 60s (links: {:?})",
-                link_count_or_none()
+    // Needed-leg ids (tier-1 round-14 U-MAJOR-1): the strict
+    // asserts below need rows from these 7 hooks, so the gate trips
+    // when their `target_btf_id`s are OBSERVED — validation counts
+    // can't see per-point refusal (a refused needed leg spun the
+    // old count gate into a timeout panic, or tripped it via
+    // unrelated links and failed row asserts, where production
+    // captures degraded).
+    const NEEDED: [&str; 7] = [
+        "crypto_skcipher_encrypt",
+        "crypto_skcipher_decrypt",
+        "crypto_aead_encrypt",
+        "crypto_aead_decrypt",
+        "crypto_ahash_digest",
+        "crypto_shash_digest",
+        "crypto_shash_finup",
+    ];
+    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
+        Ok(coverage) => coverage,
+        Err(err) => {
+            println!(
+                "SKIP: live_capture_proves_session needs readable BTF for the attach gate: {err}"
             );
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            return;
         }
-        let gate_wait = start.elapsed();
-        let sk =
-            kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher");
-        let single = kryprobe_testkit::alg_fixture::hash_digest("sha512", 8).expect("hash");
-        let multi = prepared
-            .finish(4)
-            .expect("cloned finups and digest goldens");
-        let aead = kryprobe_testkit::alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead");
-        kryprobe_testkit::alg_fixture::aead_decrypt_bad_tag("gcm(aes)")
-            .expect("bad-tag decrypt must EBADMSG");
-        (sk, single, multi, aead, gate_wait)
-    });
+    };
+    let mut need_ids = Vec::with_capacity(NEEDED.len());
+    for symbol in NEEDED {
+        match coverage.core.ids.get(symbol) {
+            Some(id) => need_ids.push((symbol, *id)),
+            None => {
+                println!(
+                    "SKIP: live_capture_proves_session needs {symbol} observed, unvalidated on this kernel"
+                );
+                return;
+            }
+        }
+    }
 
-    // Main run: 8s window, 1s ticks → 9 ticks (opening + mids + closing).
+    // Main run in the background: 8s window, 1s ticks → 9 ticks
+    // (opening + mids + closing). The main thread gates on observed
+    // needed ids, fires traffic inline after the trip, then joins.
+    // (Roles swapped vs the old shape — the session blocked main
+    // while a traffic thread gated on counts; the needed-id gate
+    // must see session end to skip a refused session promptly
+    // instead of joining a worker spinning on a dead count.)
     let cfg = kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(8),
@@ -837,25 +916,100 @@ fn live_capture_proves_session() {
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
     };
-    let outcome = match kryprobe_cli::live::run_live_capture(&cfg, &lane_runtime()) {
+    let runtime = lane_runtime();
+    let session = std::thread::spawn(move || kryprobe_cli::live::run_live_capture(&cfg, &runtime));
+    let start = std::time::Instant::now();
+    let mut bpftool_polls = 0u32;
+    let mut missing: Vec<&str> = need_ids.iter().map(|(symbol, _)| *symbol).collect();
+    let mut last_log = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    let gate_wait = loop {
+        if let Some(ids) = link_target_ids_or_none() {
+            bpftool_polls += 1;
+            missing = need_ids
+                .iter()
+                .filter(|(_, id)| !ids.contains(id))
+                .map(|(symbol, _)| *symbol)
+                .collect();
+            if missing.is_empty() {
+                break start.elapsed();
+            }
+            if last_log.elapsed() >= std::time::Duration::from_secs(5) {
+                println!(
+                    "live proof: waiting for attach (missing: {:?}, {:?} elapsed)",
+                    missing,
+                    start.elapsed()
+                );
+                last_log = std::time::Instant::now();
+            }
+        }
+        if session.is_finished() {
+            // Session ended with needed ids never observed: attach
+            // is synchronous at startup, so a completed session
+            // refused them — traffic never fired, so the proof
+            // skips. Total refusal (`Unusable`) skips the same way;
+            // only `Internal` (a kryprobe defect) fails loudly. A
+            // gate with ~no successful polls cannot prove any of
+            // that — harness blindness fails loudly instead.
+            match session
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            {
+                Err(err) if matches!(err, kryprobe_cli::live::LiveError::Internal(_)) => {
+                    panic!("live capture failed: {err}")
+                }
+                Err(err) => {
+                    println!(
+                        "SKIP: live_capture_proves_session needs a usable session, refused: {err}"
+                    );
+                    return;
+                }
+                Ok(_) => {
+                    assert!(
+                        bpftool_polls >= 3,
+                        "live_capture_proves_session: session ended with bpftool answering {bpftool_polls}x — harness failure, not a refusal"
+                    );
+                    println!(
+                        "SKIP: live_capture_proves_session needs {} observed, refused at load/attach on this kernel",
+                        missing.join("/")
+                    );
+                    return;
+                }
+            }
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(180),
+            "live_capture_proves_session: sensors attach within 180s (links: {:?})",
+            link_count_or_none()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    println!("live proof: attach gate passed after {gate_wait:?}");
+    // Traffic inline after the trip (session live, needed legs
+    // observing): the positive controls the asserts pin below.
+    let sk = kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher");
+    let single = kryprobe_testkit::alg_fixture::hash_digest("sha512", 8).expect("hash");
+    let multi = prepared
+        .finish(4)
+        .expect("cloned finups and digest goldens");
+    let aead = kryprobe_testkit::alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead");
+    kryprobe_testkit::alg_fixture::aead_decrypt_bad_tag("gcm(aes)")
+        .expect("bad-tag decrypt must EBADMSG");
+    // Join the window, then attest. A post-trip `Unusable` means
+    // the session degraded after attach — the asserts can't run,
+    // so the proof skips; `Internal` (a kryprobe defect) fails.
+    let outcome = match session
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    {
         Ok(outcome) => outcome,
-        // Session refusal is correct product behavior (bring-up
-        // refused: verifier/capability/detect) — the proof skips,
-        // never fails (tier-1 round-13 S-MAJOR-2). Only `Internal`
-        // (a kryprobe defect) fails loudly below. The traffic
-        // thread joins first: it spins on its attach gate (≤60s)
-        // and must not outlive the test firing stray traffic into
-        // a neighbor's sensor.
         Err(err) if !matches!(err, kryprobe_cli::live::LiveError::Internal(_)) => {
-            println!("SKIP: live_capture_proves_session needs a usable session, refused: {err}");
-            let _ = traffic.join();
+            println!(
+                "SKIP: live_capture_proves_session needs a usable session end-to-end, refused after attach: {err}"
+            );
             return;
         }
         Err(err) => panic!("live capture failed: {err}"),
     };
-
-    let (sk, single, multi, aead, gate_wait) = traffic.join().expect("traffic joins");
-    println!("live proof: attach gate passed after {gate_wait:?}");
     assert_eq!((sk.enc, sk.dec), (20, 20), "skcipher positive control");
     assert_eq!((single.digests, single.digest_len), (8, 64), "hash control");
     assert_eq!(
