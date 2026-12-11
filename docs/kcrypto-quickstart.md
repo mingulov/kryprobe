@@ -144,12 +144,12 @@ legs plus route init/update/final/finup). Anything that flows
 through those entries while attached is visible:
 
 - dm-crypt: block I/O encrypts through the skcipher API —
-  visible (proven by the R02 matrix cell: exact per-direction
+  visible (proven by task-R02 / R02-7014: exact per-direction
   byte equality under load).
 - AF_ALG: the userspace socket front-end to the same API —
   visible (it is the standard positive-control traffic).
 - Software IPsec (XFRM/ESP via the kernel crypto API) —
-  visible (proven by the R03 matrix cell).
+  visible (proven by task-R03 / R03-7014).
 - Runtime IMA hashing through the hash API — visible while
   attached.
 

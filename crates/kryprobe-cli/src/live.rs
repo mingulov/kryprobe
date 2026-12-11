@@ -8,11 +8,13 @@
 //! who joins. The driver replaces running cumulative rows with that sample,
 //! decodes the tail once, and finalizes the generation-bound receipt.
 //!
-//! The terminal sample is non-atomic. Link close and a host stream barrier are
-//! not a kernel writer fence; KTOT minus summed KAGG is an unreconciled
-//! diagnostic, never an insertion-loss count. Ring loss belongs to the backend,
-//! queue loss to the shared transport feed. Counts, detailed events and
-//! completion cannot become exact from zero measured loss counters.
+//! The close path enforces a drain fence with two outcomes: `Quiescent`
+//! proves no in-flight kernel writer remained when the terminal reads ran,
+//! while `Pending` (drain deadline exhausted) leaves a non-atomic sample.
+//! KTOT minus summed KAGG is an unreconciled diagnostic, never an
+//! insertion-loss count. Ring loss belongs to the backend, queue loss to
+//! the shared transport feed. Counts, detailed events and completion cannot
+//! become exact from zero measured loss counters.
 //!
 //! Cleanup begins immediately after configure and covers setup, initial state
 //! transition and runtime failures. Original and secondary cleanup failures

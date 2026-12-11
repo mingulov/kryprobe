@@ -358,42 +358,65 @@ mod tests {
     use super::*;
     use crate::cmd_watch::fixtures::*;
 
-    fn deny_md5() -> Policy {
+    // Preflight-only fixture (tier-1 MINOR): `stage: executed` is
+    // refused by `run()` before capture — finish_check tests must
+    // never exercise the evaluator on it.
+    fn deny_md5_executed() -> Policy {
         parse_policy(
             "version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: md5\n    decision: deny\n",
         )
         .expect("deny-md5 parses")
     }
 
+    fn deny_md5_returned() -> Policy {
+        parse_policy(
+            "version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n",
+        )
+        .expect("deny-md5 parses")
+    }
+
     fn clean_policy() -> Policy {
         parse_policy(
-            "version: 1\nrules:\n  - id: no-such-alg\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: no-such-alg-zzz\n    decision: deny\n",
+            "version: 1\nrules:\n  - id: no-such-alg\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: no-such-alg-zzz\n    decision: deny\n",
         )
         .expect("clean policy parses")
     }
 
+    // Returned-phase scoped fixture (tier-1 MINOR): the shared
+    // `workload_outcome` rows are Completed-phase; the evaluator
+    // fixtures below agree with the supported `returned` stage.
+    fn workload_outcome_returned() -> LiveOutcome {
+        let mut outcome = workload_outcome();
+        for obs in &mut outcome.observations {
+            obs.phase = kryprobe_core::enums::EvidencePhase::Returned;
+        }
+        outcome
+    }
+
     fn md5_outcome() -> LiveOutcome {
+        // Returned-phase rows (tier-1 MINOR): the evaluator fixtures
+        // agree with the supported `returned` stage above.
+        let mut sk = agg_obs(
+            1, "skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process", 3, 300, 3, 0, 0,
+        );
+        sk.phase = kryprobe_core::enums::EvidencePhase::Returned;
+        let mut md5 = agg_obs(
+            2,
+            "shash",
+            "digest",
+            "ok",
+            "md5",
+            "md5-generic",
+            "kthread",
+            20,
+            320,
+            20,
+            0,
+            0,
+        );
+        md5.phase = kryprobe_core::enums::EvidencePhase::Returned;
         outcome_with(
-            vec![
-                agg_obs(
-                    1, "skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process", 3, 300, 3, 0, 0,
-                ),
-                agg_obs(
-                    2,
-                    "shash",
-                    "digest",
-                    "ok",
-                    "md5",
-                    "md5-generic",
-                    "kthread",
-                    20,
-                    320,
-                    20,
-                    0,
-                    0,
-                ),
-                totals_obs(3, 23, 620, 23, 0, 0),
-            ],
+            vec![sk, md5, totals_obs(3, 23, 620, 23, 0, 0)],
             healthy_coverage(3),
         )
     }
@@ -423,7 +446,7 @@ mod tests {
         // (foreign sources stay post-capture inconclusive, D4).
         // `report` rules skip the gate (tier-1 MN-3): dropping the
         // `Decision::Deny` conjunct must fail this test.
-        let err = preflight_live_policy(&deny_md5()).expect_err("executed refuses");
+        let err = preflight_live_policy(&deny_md5_executed()).expect_err("executed refuses");
         assert!(err.contains("no-kernel-md5"), "rule named: {err}");
         assert!(err.contains("executed"), "stage named: {err}");
         let ok = parse_policy(
@@ -471,7 +494,12 @@ mod tests {
     fn check_finish_violation_exit10() {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = finish_check(Ok(md5_outcome()), &deny_md5(), &mut stdout, &mut stderr);
+        let code = finish_check(
+            Ok(md5_outcome()),
+            &deny_md5_returned(),
+            &mut stdout,
+            &mut stderr,
+        );
         assert_eq!(code, 10);
         let stdout = String::from_utf8(stdout).expect("utf-8");
         assert_eq!(stdout, "VIOLATION rule=no-kernel-md5 observations=1\n");
@@ -597,7 +625,7 @@ mod tests {
         outcome.coverage = gapped_coverage();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = finish_check(Ok(outcome), &deny_md5(), &mut stdout, &mut stderr);
+        let code = finish_check(Ok(outcome), &deny_md5_returned(), &mut stdout, &mut stderr);
         assert_eq!(code, 10);
     }
 
@@ -625,7 +653,7 @@ mod tests {
         violated.interrupted = true;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = finish_check(Ok(violated), &deny_md5(), &mut stdout, &mut stderr);
+        let code = finish_check(Ok(violated), &deny_md5_returned(), &mut stdout, &mut stderr);
         assert_eq!(code, 10);
         assert!(String::from_utf8(stdout).unwrap().starts_with("VIOLATION "));
     }
@@ -664,8 +692,8 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = finish_check_scoped(
-            Ok(workload_outcome()),
-            &deny_md5(),
+            Ok(workload_outcome_returned()),
+            &deny_md5_returned(),
             43,
             &scoped_opts(43),
             &mut stdout,
@@ -828,13 +856,13 @@ mod tests {
     fn scoped_interrupted_keeps_violation_degrades_rest() {
         // A confirmed violation stands on a cut window (10);
         // anything else degrades to 3 (a cut window never cleans).
-        let mut violated = workload_outcome();
+        let mut violated = workload_outcome_returned();
         violated.interrupted = true;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = finish_check_scoped(
             Ok(violated),
-            &deny_md5(),
+            &deny_md5_returned(),
             43,
             &scoped_opts(43),
             &mut stdout,
@@ -905,8 +933,8 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = finish_check_scoped(
-            Ok(workload_outcome()),
-            &deny_md5(),
+            Ok(workload_outcome_returned()),
+            &deny_md5_returned(),
             0,
             &scoped_opts(0),
             &mut stdout,
@@ -918,7 +946,7 @@ mod tests {
         let mut stderr = Vec::new();
         let code = finish_check_scoped(
             Ok(md5_outcome()),
-            &deny_md5(),
+            &deny_md5_returned(),
             43,
             &scoped_opts(43),
             &mut stdout,
