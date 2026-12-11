@@ -421,8 +421,81 @@ fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
 }
 
-/// Privileged-gate: true when this test must run (root + BTF).
-/// Callers `return` early on false (honest skip, prints why).
+/// Any-kind validated count (tier-1 round-12 U-MAJOR-2): the
+/// coarse lane gate matches bring-up/`detect`/canary (≥1 validated
+/// hook of either kind) — per-test `require_*` gates enforce the
+/// hooks each test's strict assertions need.
+fn validated_any_links() -> usize {
+    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
+        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
+        .unwrap_or(0)
+}
+
+/// Per-hook require gate (tier-1 round-12 U-MAJOR-2, mirrors the
+/// `kcrypto_agg` helper): the caller strictly asserts rows from
+/// every listed core hook, so each must be validated (post
+/// layout-darken strip). Prints the bucket diagnosis and returns
+/// false when any hook is missing, drifted, or darkened.
+fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
+    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
+        Ok(coverage) => coverage,
+        Err(err) => {
+            println!("SKIP: {test} needs a readable BTF image: {err}");
+            return false;
+        }
+    };
+    for symbol in symbols {
+        if coverage.core.ids.contains_key(*symbol) {
+            continue;
+        }
+        if coverage.core.missing.iter().any(|m| m == symbol) {
+            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
+            return false;
+        }
+        match coverage
+            .core
+            .incompatible
+            .iter()
+            .find(|drift| drift.symbol == *symbol)
+        {
+            Some(drift) => println!(
+                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
+                drift.reason
+            ),
+            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
+        }
+        return false;
+    }
+    true
+}
+
+/// Any-hook variant of [`require_core_hooks`] for tests whose only
+/// strict assertion is that traffic produced rows: any one listed
+/// hook validated keeps the test live.
+fn require_any_core_hook(test: &str, symbols: &[&str]) -> bool {
+    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
+        Ok(coverage) => coverage,
+        Err(err) => {
+            println!("SKIP: {test} needs a readable BTF image: {err}");
+            return false;
+        }
+    };
+    if symbols
+        .iter()
+        .any(|symbol| coverage.core.ids.contains_key(*symbol))
+    {
+        return true;
+    }
+    println!(
+        "SKIP: {test} needs one of {} validated, none is on this kernel",
+        symbols.join("/")
+    );
+    false
+}
+
+/// Privileged-gate: true when this test must run (root + BTF + ≥1
+/// validated hook of either kind). Callers `return` early on false
+/// (honest skip, prints why).
 fn lane_ready(name: &str) -> bool {
     if !is_root() {
         println!("SKIP: {name} requires root (euid != 0)");
@@ -430,6 +503,10 @@ fn lane_ready(name: &str) -> bool {
     }
     if !btf_available() {
         println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
+        return false;
+    }
+    if validated_any_links() == 0 {
+        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
         return false;
     }
     true
@@ -652,6 +729,14 @@ fn compat_ring_matches_canary_twin() {
     if !lane_ready("compat_ring_matches_canary_twin") {
         return;
     }
+    // Ring IDENTs need a firing skcipher leg (tier-1 round-12
+    // U-MAJOR-2).
+    if !require_any_core_hook(
+        "compat_ring_matches_canary_twin",
+        &["crypto_skcipher_encrypt", "crypto_skcipher_decrypt"],
+    ) {
+        return;
+    }
     let bytes = kcrypto_bytes();
     let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
@@ -716,6 +801,14 @@ fn session_drain_serves_many_windows_with_one_spawn() {
     if !lane_ready("session_drain_serves_many_windows_with_one_spawn") {
         return;
     }
+    // Window idents need a firing skcipher leg (tier-1 round-12
+    // U-MAJOR-2).
+    if !require_any_core_hook(
+        "session_drain_serves_many_windows_with_one_spawn",
+        &["crypto_skcipher_encrypt", "crypto_skcipher_decrypt"],
+    ) {
+        return;
+    }
     let bytes = kcrypto_bytes();
     let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
@@ -746,6 +839,23 @@ fn session_drain_serves_many_windows_with_one_spawn() {
 fn snapshot_byte_exactness_against_fixture() {
     let _guard = suite_guard();
     if !lane_ready("snapshot_byte_exactness_against_fixture") {
+        return;
+    }
+    // Exactness cells need the alloc row and all four op families
+    // (tier-1 round-12 U-MAJOR-2).
+    if !require_core_hooks(
+        "snapshot_byte_exactness_against_fixture",
+        &[
+            "crypto_alloc_tfm_node",
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+            "crypto_aead_encrypt",
+            "crypto_aead_decrypt",
+            "crypto_ahash_digest",
+            "crypto_shash_digest",
+            "crypto_shash_finup",
+        ],
+    ) {
         return;
     }
     if !alg_fixture::aead_alg_available("gcm(aes)") {
@@ -1103,6 +1213,14 @@ fn captured_row_matches_canonical_layout() {
     if !lane_ready("captured_row_matches_canonical_layout") {
         return;
     }
+    // The layout asserts key to the enc row (tier-1 round-12
+    // U-MAJOR-2).
+    if !require_core_hooks(
+        "captured_row_matches_canonical_layout",
+        &["crypto_skcipher_encrypt"],
+    ) {
+        return;
+    }
     let bytes = kcrypto_bytes();
     let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
@@ -1148,6 +1266,14 @@ fn drain_start_stop_cycle_leaks_nothing() {
     // behind. Lane-exclusive, so exact deltas are meaningful.
     let _guard = suite_guard();
     if !lane_ready("drain_start_stop_cycle_leaks_nothing") {
+        return;
+    }
+    // Cycle idents need a firing skcipher leg (tier-1 round-12
+    // U-MAJOR-2).
+    if !require_any_core_hook(
+        "drain_start_stop_cycle_leaks_nothing",
+        &["crypto_skcipher_encrypt", "crypto_skcipher_decrypt"],
+    ) {
         return;
     }
     fn live_fds(prefix: &str) -> usize {

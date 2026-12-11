@@ -606,6 +606,61 @@ fn degenerate_patterns_are_unevaluable_over_empty_selection() {
 }
 
 #[test]
+fn unsatisfiable_rules_are_unevaluable_over_matched_selection() {
+    // Tier-1 round-12 U-MINOR-2: the unscoped twins pin every
+    // unsatisfiability class on non-empty inputs; the scoped side
+    // does the same over a MATCHED selection (one matched row, no
+    // unknown weight, complete integrity).
+    let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
+    let obs = agg_obs(1, "cbc(aes)", "cbc-aes-aesni", "ok");
+    let rows = [row(20, 43812, WorkloadIdentity::none(), unresolved(), &obs)];
+    let scoped = scope_rows(&selector, &rows).expect("scopes");
+    assert_eq!(scoped.partition.matched(), 20);
+    assert_eq!(scoped.partition.unknown_match(), 0);
+    for matches in [
+        "      stage: selected\n      result: error\n",
+        "      driver: \"\"\n",
+        "      algorithm: \"\"\n",
+        "      driver_not: \"*\"\n",
+        "      driver_not: \"*?*\"\n",
+    ] {
+        let policy = parse_policy(&format!(
+            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n{matches}    decision: deny\n"
+        ))
+        .expect("deny policy parses");
+        match evaluate_scoped(&policy, &selector, &rows, CaptureIntegrity::Complete)
+            .expect("scoped evaluation succeeds")
+        {
+            ScopedVerdict::Inconclusive { missing, .. } => {
+                assert!(
+                    missing.iter().any(|dim| dim == "evidence-shape"),
+                    "unsatisfiable rule is unevaluable over matched rows ({matches:?}): {missing:?}"
+                );
+            }
+            other => panic!(
+                "unsatisfiable rule over matched rows must not decide ({matches:?}): {other:?}"
+            ),
+        }
+    }
+    // Boundary twins (mirror the unscoped pair): an empty
+    // `driver_not` is vacuous and `?` is not universal, so both
+    // stay evaluable — over matched specified rows they fire
+    // (decided Violation), never `Inconclusive`.
+    for matches in ["      driver_not: \"\"\n", "      driver_not: \"?\"\n"] {
+        let policy = parse_policy(&format!(
+            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n{matches}    decision: deny\n"
+        ))
+        .expect("deny policy parses");
+        match evaluate_scoped(&policy, &selector, &rows, CaptureIntegrity::Complete)
+            .expect("scoped evaluation succeeds")
+        {
+            ScopedVerdict::Violation { .. } => {}
+            other => panic!("boundary exclusion stays decidable ({matches:?}): {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn partial_capture_without_violation_is_inconclusive() {
     // No matching violation plus a possibly-matching capture gap
     // (unproven ledger at integration) cannot be clean.

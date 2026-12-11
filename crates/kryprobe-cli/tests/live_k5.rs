@@ -100,11 +100,14 @@ fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
 }
 
 /// Traffic-leg gate for the `hash_traffic`-driven tests (tier-1
-/// round-11 U2): the generator certainly fires skcipher enc+dec
-/// and at least one shash leg — digest and/or finup, the kernel
-/// picks — so rows exist iff a skcipher leg or the whole shash
-/// pair is validated. A single shash leg is not enough to keep
-/// the test live (the kernel may fire only the other one).
+/// round-11 U2, corrected round-12): `hash_traffic` invokes
+/// `kcrypto_gen.py 1` with no `--skcipher`, so only `hash_burst`
+/// runs — ftrace on the host proves it fires exactly 1×
+/// `crypto_alloc_tfm_node` + 50× `crypto_ahash_digest` + 50×
+/// `crypto_shash_digest` (the ahash layer wraps the shash layer;
+/// finup/update/final fire 0×, skcipher never runs). Rows exist
+/// iff any one of those three legs is validated — each fires
+/// unconditionally per burst, so no conjunction is needed.
 fn require_hash_traffic_hooks(test: &str) -> bool {
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
@@ -114,15 +117,15 @@ fn require_hash_traffic_hooks(test: &str) -> bool {
         }
     };
     let validated = |symbol: &str| coverage.core.ids.contains_key(symbol);
-    if validated("crypto_skcipher_encrypt")
-        || validated("crypto_skcipher_decrypt")
-        || (validated("crypto_shash_digest") && validated("crypto_shash_finup"))
+    if validated("crypto_alloc_tfm_node")
+        || validated("crypto_ahash_digest")
+        || validated("crypto_shash_digest")
     {
         return true;
     }
     println!(
         "SKIP: {test} needs a firing hash-traffic leg validated \
-         (skcipher enc/dec or the shash digest+finup pair)"
+         (alloc, ahash digest, or shash digest)"
     );
     false
 }
