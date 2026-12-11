@@ -624,7 +624,7 @@ fn agg_batch_events(tick: &SnapshotRows) -> Vec<(kryprobe_abi::RawEventHeader, V
 /// Harness-supplied I2 expectation for the aggregate script: a fully
 /// attached single clean tick with reconciled totals (gap 0, no
 /// unexpected drops) decodes `decoded` observations. Hand-derived from
-/// `session_coverage` (`live.rs:739`): attach `Complete`; aggregate
+/// `session_coverage` (`live.rs:872`): attach `Complete`; aggregate
 /// counts / detailed events / completion `Unknown` with their reason
 /// counters (S04/T02 — measured-clean still cannot claim delivery or
 /// completion); the four declared-boundary dims `Complete`.
