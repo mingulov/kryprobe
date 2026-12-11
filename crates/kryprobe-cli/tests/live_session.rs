@@ -1012,6 +1012,16 @@ fn live_capture_proves_session() {
     let joined = session
         .join()
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+    // Defect-first attribution (tier-1 round-20 U-MINOR-8): when
+    // BOTH traffic panics and the session ends `Internal`, the
+    // kryprobe defect reports — not the fixture panic. (A
+    // traffic-only failure still fails below; `Unusable` still
+    // skips in the match.)
+    if let Err(err) = &joined
+        && matches!(err, kryprobe_cli::live::LiveError::Internal(_))
+    {
+        panic!("live capture failed: {err}");
+    }
     let (sk, single, multi, aead) = match traffic_outcome {
         Ok(values) => values,
         Err(payload) => std::panic::resume_unwind(payload),
