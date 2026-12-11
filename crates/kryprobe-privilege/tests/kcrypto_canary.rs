@@ -25,7 +25,9 @@
 use kryprobe_abi::kcrypto_agg::{
     KConfig, KFAM_SK, KOP_DEC, KOP_ENC, KRES_OK, VAgg, fold_vagg, kagg_from_bytes, vagg_from_bytes,
 };
-use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, parse_kcrypto_object, pin_fd};
+use kryprobe_privilege::bpfloader::{
+    KCRYPTO_MAPS, LoaderError, PointStatus, parse_kcrypto_object, pin_fd,
+};
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, CoreFamily,
     KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, RouteResolution,
@@ -173,6 +175,43 @@ fn assert_validated_point_shape(point: &ConfiguredPoint, symbol: &str) {
             "{}: validated hook must not skip Missing (id was supplied), got {:?}",
             point.name, point.load
         ),
+    }
+}
+
+/// Total-refusal bring-up (tier-1 round-13 S-MAJOR-2, widened
+/// round-14 U-MAJOR-2): production refuses the session on
+/// `NoPointAttached`, on total per-point load refusal (wrapped as
+/// `Load(LoadFailed)`, never `NoPointAttached`), on map-creation
+/// denial (`Load(MapFailed)`), and on bringup failure (`Resolve`
+/// — `Load->Denied`, `Resolve->Unsupported`, exit 4) — so the
+/// test skips, never fails. `Configure` (production `Internal`),
+/// `SessionBusy`, and structural `Load` variants (a corrupt repo
+/// object is our defect) still panic.
+fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
+    match load_kcrypto_configured(bytes, None) {
+        Ok(sensor) => Some(sensor),
+        Err(ConfiguredError::NoPointAttached { points }) => {
+            println!(
+                "SKIP: {test} needs ≥1 attached point (all refused: {} points)",
+                points.len()
+            );
+            None
+        }
+        Err(ConfiguredError::Load(LoaderError::LoadFailed { stage, errno, .. })) => {
+            println!("SKIP: {test} needs ≥1 loadable point (all refused: {stage} errno {errno})");
+            None
+        }
+        Err(ConfiguredError::Load(LoaderError::MapFailed { stage, errno })) => {
+            println!(
+                "SKIP: {test} needs creatable maps (map creation denied: {stage} errno {errno})"
+            );
+            None
+        }
+        Err(ConfiguredError::Resolve(err)) => {
+            println!("SKIP: {test} needs a usable bringup, refused on this kernel: {err}");
+            None
+        }
+        Err(err) => panic!("{test}: configured bring-up failed: {err}"),
     }
 }
 
@@ -418,8 +457,19 @@ fn kconfig_bytes_match_live_resolver() {
     // Tier-1 MAJOR: oracle against the family-scoped bringup (the
     // same computation production loads), not the legacy full-need
     // resolver — layout-darkened kernels the product supports
-    // resolve here instead of panicking.
-    let bringup = resolve_kcrypto_bringup().expect("bringup must resolve");
+    // resolve here instead of panicking. A refused bringup
+    // (shared-layout refusal) is correct product behavior —
+    // production refuses the session — so the check skips, never
+    // fails (tier-1 round-14 U-MINOR-2).
+    let bringup = match resolve_kcrypto_bringup() {
+        Ok(bringup) => bringup,
+        Err(err) => {
+            println!(
+                "SKIP: kconfig_bytes_match_live_resolver needs a usable bringup, refused on this kernel: {err}"
+            );
+            return;
+        }
+    };
     let off = bringup.off;
     let k5 = bringup.k5;
     let akcipher_base = akcipher_base_for_canary(&bringup.route);
@@ -722,21 +772,8 @@ fn configured_entry_writes_kcfg_from_resolver() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let sensor = match load_kcrypto_configured(&bytes, None) {
-        Ok(sensor) => sensor,
-        // Total staged refusal: production refuses with
-        // `NoPointAttached` — the test's premise (a live
-        // sensor) doesn't hold, so it skips, never fails
-        // (tier-1 round-13 S-MAJOR-2). Structural failures
-        // still fail loudly below.
-        Err(ConfiguredError::NoPointAttached { points }) => {
-            println!(
-                "SKIP: configured entry needs ≥1 attached point (all refused: {} points)",
-                points.len()
-            );
-            return;
-        }
-        Err(err) => panic!("configured bring-up failed: {err}"),
+    let Some(sensor) = bringup_or_skip("configured_entry_writes_kcfg_from_resolver", &bytes) else {
+        return;
     };
     let points = &sensor.points;
     // M1: the 17-prog object carries 9 core points and 8 route
@@ -999,21 +1036,8 @@ fn canary_kcrypto() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let sensor = match load_kcrypto_configured(&bytes, None) {
-        Ok(sensor) => sensor,
-        // Total staged refusal: production refuses with
-        // `NoPointAttached` — the test's premise (a live
-        // sensor) doesn't hold, so it skips, never fails
-        // (tier-1 round-13 S-MAJOR-2). Structural failures
-        // still fail loudly below.
-        Err(ConfiguredError::NoPointAttached { points }) => {
-            println!(
-                "SKIP: canary needs ≥1 attached point (all refused: {} points)",
-                points.len()
-            );
-            return;
-        }
-        Err(err) => panic!("configured bring-up failed: {err}"),
+    let Some(sensor) = bringup_or_skip("canary_kcrypto", &bytes) else {
+        return;
     };
     let points = &sensor.points;
     // Coverage-aware point contract (same as the configured-entry

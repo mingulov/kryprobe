@@ -1798,7 +1798,45 @@ mod tests {
                 return;
             }
         };
-        let sensor = crate::btf_resolve::load_kcrypto_configured(&object, None).expect("bring-up");
+        // Total-refusal skips (tier-1 round-14 U-MINOR-3, same
+        // production-refusal class as U-MAJOR-2): production
+        // refuses the session on `NoPointAttached`, total
+        // per-point load refusal (`Load(LoadFailed)`), map-creation
+        // denial (`Load(MapFailed)`), and bringup failure
+        // (`Resolve`) — so the hammer skips, never fails.
+        // `Configure` (production `Internal`), `SessionBusy`, and
+        // structural `Load` variants still fail loudly below.
+        let sensor = match crate::btf_resolve::load_kcrypto_configured(&object, None) {
+            Ok(sensor) => sensor,
+            Err(crate::btf_resolve::ConfiguredError::NoPointAttached { points }) => {
+                println!(
+                    "SKIP: hammer needs ≥1 attached point (all refused: {} points)",
+                    points.len()
+                );
+                return;
+            }
+            Err(crate::btf_resolve::ConfiguredError::Load(
+                crate::bpfloader::LoaderError::LoadFailed { stage, errno, .. },
+            )) => {
+                println!(
+                    "SKIP: hammer needs ≥1 loadable point (all refused: {stage} errno {errno})"
+                );
+                return;
+            }
+            Err(crate::btf_resolve::ConfiguredError::Load(
+                crate::bpfloader::LoaderError::MapFailed { stage, errno },
+            )) => {
+                println!(
+                    "SKIP: hammer needs creatable maps (map creation denied: {stage} errno {errno})"
+                );
+                return;
+            }
+            Err(crate::btf_resolve::ConfiguredError::Resolve(err)) => {
+                println!("SKIP: hammer needs a usable bringup, refused on this kernel: {err}");
+                return;
+            }
+            Err(err) => panic!("hammer bring-up failed: {err}"),
+        };
         assert!(!sensor.links.is_empty(), "test needs attached links");
         let backend = KCryptoBackend::new();
         let generation = PlanGeneration::new(7);

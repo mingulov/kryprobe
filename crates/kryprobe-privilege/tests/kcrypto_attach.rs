@@ -342,7 +342,18 @@ fn resolve_offsets_are_structural() {
     }
     // Same bringup the production loader computes (tier-1: the
     // test oracle must not be a second legacy resolution chain).
-    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    // A refused bringup (shared-layout refusal) is correct product
+    // behavior — production refuses the session — so the structural
+    // check skips, never fails (tier-1 round-14 U-MINOR-2).
+    let bringup = match resolve_kcrypto_bringup() {
+        Ok(bringup) => bringup,
+        Err(err) => {
+            println!(
+                "SKIP: resolve_offsets_are_structural needs a usable bringup, refused on this kernel: {err}"
+            );
+            return;
+        }
+    };
     let off = &bringup.off;
     // Structural only (exact values are host-coupled; the synthetic
     // unit test in `btf_resolve` pins exactness).
@@ -403,7 +414,18 @@ fn resolve_lifecycle_offsets_are_structural() {
     // and the check needs a non-darkened kernel — a darkened
     // family's bringup words are zeroed by design, so agreement
     // with the fully-resolved lifecycle set cannot hold there.
-    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    // A refused bringup is correct product behavior — production
+    // refuses the session — so the cross-check skips, never fails
+    // (tier-1 round-14 U-MINOR-2, mirrors the offsets skip above).
+    let bringup = match resolve_kcrypto_bringup() {
+        Ok(bringup) => bringup,
+        Err(err) => {
+            println!(
+                "SKIP: resolve_lifecycle_offsets_are_structural needs a usable bringup, refused on this kernel: {err}"
+            );
+            return;
+        }
+    };
     if !bringup.darkened.is_empty() {
         println!(
             "SKIP: lifecycle/aggregate cross-check needs a non-darkened kernel: {:?}",
@@ -540,11 +562,19 @@ fn attach_all_points() {
         // loader preserves the first per-point `LoadFailed` when
         // nothing loads) is correct product behavior — production
         // refuses with `NoPointAttached` — so the matrix skips,
-        // never fails. Structural failures (bad object, map
-        // creation, fixups) still fail loudly below.
+        // never fails. Structural failures (bad object, fixups)
+        // still fail loudly below. Map-creation denial skips the
+        // same way (tier-1 round-14 U-MINOR-3: production
+        // `Load->Denied`).
         Err(LoaderError::LoadFailed { stage, errno, log }) => {
             println!(
                 "SKIP: attach matrix needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
+            );
+            return;
+        }
+        Err(LoaderError::MapFailed { stage, errno }) => {
+            println!(
+                "SKIP: attach matrix needs creatable maps (map creation denied: {stage} errno {errno})"
             );
             return;
         }
@@ -560,10 +590,16 @@ fn attach_all_points() {
     for status in &statuses {
         match status {
             PointStatus::Loaded { .. } => loaded_entries += 1,
-            PointStatus::Missing { name } => assert!(
-                !entries.iter().any(|(entry, _)| entry == name),
-                "supplied entry skipped missing: {name}"
-            ),
+            // Tier-1 round-14 U-MINOR-1: `Missing` carries the
+            // program name while `entries` carry kernel symbols —
+            // compare through the prog→symbol map (comparing a
+            // symbol to a program name never fires).
+            PointStatus::Missing { name } => {
+                let supplied = core_symbol_for_program(name)
+                    .or_else(|| route_symbol_for_program(name))
+                    .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol));
+                assert!(!supplied, "supplied entry skipped missing: {name}");
+            }
             PointStatus::Unsupported { name, detail } => {
                 println!("LOAD-SKIP: {name} refused at load: {detail}");
                 unsupported.push(name.clone());
@@ -692,9 +728,17 @@ fn pin_roundtrip_proves_r2_and_cleanup() {
         // Total staged refusal: production refuses with
         // `NoPointAttached`, so the roundtrip skips (tier-1
         // round-13 S-MAJOR-2); structural failures still fail.
+        // Map-creation denial skips the same way (tier-1
+        // round-14 U-MINOR-3: production `Load->Denied`).
         Err(LoaderError::LoadFailed { stage, errno, log }) => {
             println!(
                 "SKIP: pin roundtrip needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
+            );
+            return;
+        }
+        Err(LoaderError::MapFailed { stage, errno }) => {
+            println!(
+                "SKIP: pin roundtrip needs creatable maps (map creation denied: {stage} errno {errno})"
             );
             return;
         }

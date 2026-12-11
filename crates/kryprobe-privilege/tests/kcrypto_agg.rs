@@ -41,9 +41,10 @@ use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, LoaderError, PointStatus, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
-    RouteResolution, resolve_akcipher_base, resolve_core_btf_ids, resolve_core_func_presence,
-    resolve_kcrypto_bringup, resolve_kcrypto_offsets, resolve_member_offset, resolve_route_btf_ids,
-    resolve_route_func_presence,
+    RouteResolution, core_symbol_for_program, resolve_akcipher_base, resolve_core_btf_ids,
+    resolve_core_func_presence, resolve_kcrypto_bringup, resolve_kcrypto_offsets,
+    resolve_member_offset, resolve_route_btf_ids, resolve_route_func_presence,
+    route_symbol_for_program,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::kcrypto_fence::{CloseOutcome, close_kernel_fence};
@@ -276,9 +277,17 @@ impl Sensor {
             // Total staged refusal: production refuses with
             // `NoPointAttached`, so the test skips (tier-1
             // round-13 S-MAJOR-2); structural failures still fail.
+            // Map-creation denial skips the same way (tier-1
+            // round-14 U-MINOR-3: production `Load->Denied`).
             Err(LoaderError::LoadFailed { stage, errno, log }) => {
                 println!(
                     "SKIP: {test} needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
+                );
+                return None;
+            }
+            Err(LoaderError::MapFailed { stage, errno }) => {
+                println!(
+                    "SKIP: {test} needs creatable maps (map creation denied: {stage} errno {errno})"
                 );
                 return None;
             }
@@ -294,10 +303,16 @@ impl Sensor {
         for status in &statuses {
             match status {
                 PointStatus::Loaded { .. } => loaded_entries += 1,
-                PointStatus::Missing { name } => assert!(
-                    !entries.iter().any(|(entry, _)| entry == name),
-                    "supplied entry skipped missing: {name}"
-                ),
+                // Tier-1 round-14 U-MINOR-1: `Missing` carries the
+                // program name while `entries` carry kernel symbols —
+                // compare through the prog→symbol map (comparing a
+                // symbol to a program name never fires).
+                PointStatus::Missing { name } => {
+                    let supplied = core_symbol_for_program(name)
+                        .or_else(|| route_symbol_for_program(name))
+                        .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol));
+                    assert!(!supplied, "supplied entry skipped missing: {name}");
+                }
                 PointStatus::Unsupported { name, detail } => {
                     println!("LOAD-SKIP: {name} refused at load: {detail}");
                     unsupported.push(name.clone());
@@ -1820,12 +1835,20 @@ fn kcfg_roundtrip_matches_resolver() {
         .collect();
     // Total staged refusal: production refuses with
     // `NoPointAttached`, so the roundtrip skips (tier-1 round-13
-    // S-MAJOR-2); structural failures still fail.
+    // S-MAJOR-2); structural failures still fail. Map-creation
+    // denial skips the same way (tier-1 round-14 U-MINOR-3:
+    // production `Load->Denied`).
     let (loaded, _) = match load_kcrypto(&bytes, &entries, None) {
         Ok(pair) => pair,
         Err(LoaderError::LoadFailed { stage, errno, log }) => {
             println!(
                 "SKIP: KCFG roundtrip needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
+            );
+            return;
+        }
+        Err(LoaderError::MapFailed { stage, errno }) => {
+            println!(
+                "SKIP: KCFG roundtrip needs creatable maps (map creation denied: {stage} errno {errno})"
             );
             return;
         }
@@ -1917,7 +1940,18 @@ fn c3_first_member_links_reverified() {
         4,
         "four C3 links (shash retired to resolution)"
     );
-    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    // A refused bringup (shared-layout refusal) is correct product
+    // behavior — production refuses the session — so the structural
+    // check skips, never fails (tier-1 round-14 U-MINOR-2).
+    let bringup = match resolve_kcrypto_bringup() {
+        Ok(bringup) => bringup,
+        Err(err) => {
+            println!(
+                "SKIP: c3_first_member_links_reverified needs a usable bringup, refused on this kernel: {err}"
+            );
+            return;
+        }
+    };
     let need = FamilyNeed::from_resolutions(&bringup.core, &bringup.route);
     let mut checked = 0u32;
     for (type_name, member) in FIRST_MEMBER_LINKS {
