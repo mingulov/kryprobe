@@ -40,7 +40,9 @@ use kryprobe_core::evidence::{
 };
 use kryprobe_core::ids::{IdIssuer, ObservationId, PlanGeneration, SessionId};
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
-use kryprobe_privilege::btf_resolve::{KCRYPTO_SYMBOLS, load_kcrypto_configured};
+use kryprobe_privilege::btf_resolve::{
+    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, load_kcrypto_configured,
+};
 use kryprobe_privilege::capture_gate::{CaptureVerdict, GateCell, check_cells};
 use kryprobe_privilege::kcrypto_backend::{
     KCRYPTO_CAPABILITIES, KCryptoBackend, SharedKcryptoBackend, register_kcrypto,
@@ -419,10 +421,29 @@ fn register_kcrypto_detects_system_instance() {
     assert_eq!(instances.len(), 1, "D4: exactly one system instance");
     assert_eq!(instances[0].backend, BackendId::KCrypto);
     assert_eq!(instances[0].object, None);
-    assert_eq!(
-        instances[0].detail, "system kcrypto sensor (9 core + route fexit points)",
-        "D4 detail verbatim"
+    // D4.1: detail names validated fractions (post-darken) against
+    // the same coverage the session brings up — never a fixed 9.
+    let coverage =
+        kryprobe_privilege::btf_resolve::resolve_hook_coverage().expect("coverage resolves");
+    let mut expected = format!(
+        "system kcrypto sensor ({}/{} core + {}/{} route fexit points)",
+        coverage.core.ids.len(),
+        KCRYPTO_SYMBOLS.len(),
+        coverage.route.ids.len(),
+        KCRYPTO_ROUTE_SYMBOLS.len(),
     );
+    if !coverage.darkened.is_empty() {
+        expected.push_str(&format!(
+            "; darkened: {}",
+            coverage
+                .darkened
+                .iter()
+                .map(|d| d.family.display())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    assert_eq!(instances[0].detail, expected, "D4 detail verbatim");
 }
 
 #[test]
@@ -435,8 +456,15 @@ fn duplicate_registration_rejected() {
 }
 
 #[test]
-fn plan_proposes_nine_ordinal_probes() {
+fn plan_proposes_validated_ordinal_probes() {
     assert_eq!(KCRYPTO_SYMBOLS.len(), 9, "K1 pins 9 attach symbols");
+    // D4.1: probes size from validated hooks (core + route
+    // post-darken) — the session plans exactly what bring-up
+    // will attach, never a fixed 9.
+    let coverage =
+        kryprobe_privilege::btf_resolve::resolve_hook_coverage().expect("coverage resolves");
+    let validated = coverage.core.ids.len() + coverage.route.ids.len();
+    assert!(validated > 0, "host validates at least one hook");
     let backend = KCryptoBackend::new();
     let runtime = runtime_with_btf(true);
     let plan_ctx = PlanContext {
@@ -446,7 +474,7 @@ fn plan_proposes_nine_ordinal_probes() {
     let instance = kryprobe_core::backend::DetectedInstance {
         backend: BackendId::KCrypto,
         object: None,
-        detail: "system kcrypto sensor (9 fexit points)".to_owned(),
+        detail: "system kcrypto sensor".to_owned(),
     };
     for mode in [
         kryprobe_core::enums::CaptureMode::Inventory,
@@ -455,11 +483,15 @@ fn plan_proposes_nine_ordinal_probes() {
     ] {
         let plan = backend.plan(&plan_ctx, &instance, mode).expect("plan ok");
         assert_eq!(plan.backend, BackendId::KCrypto);
-        assert_eq!(plan.probes.len(), 9, "D3: 9 probes in {mode:?} mode");
+        assert_eq!(
+            plan.probes.len(),
+            validated,
+            "D4.1: validated probes in {mode:?} mode"
+        );
         for (i, probe) in plan.probes.iter().enumerate() {
             assert_eq!(probe.file_offset, 0, "D3: kernel symbol, no file");
             assert_eq!(probe.cookie, 0, "D3: fexit ignores cookies");
-            assert_eq!(probe.descriptor_id, i as u32, "D3: KCRYPTO_SYMBOLS ordinal");
+            assert_eq!(probe.descriptor_id, i as u32, "D4.1: validated ordinal");
         }
         assert_eq!(
             plan.required, KCRYPTO_CAPABILITIES.required,
@@ -1478,7 +1510,7 @@ fn driver_e2e_matches_fixture_truth() {
         loop {
             attempt += 1;
             let bytes = kcrypto_bytes();
-            let (sensor, _points) = load_kcrypto_configured(&bytes, None)
+            let sensor = load_kcrypto_configured(&bytes, None)
                 .unwrap_or_else(|err| panic!("bring-up failed: {err}"));
             // Task-1 P4 traffic, identical counts (lane-exclusive, fresh sensor).
             let sk = alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher traffic");
@@ -1557,7 +1589,13 @@ fn driver_e2e_matches_fixture_truth() {
             CaptureMode::Trace,
         )
         .expect("plan fixture lane");
-    assert_eq!(plan.probes.len(), 9);
+    // D4.1: probes size from validated hooks, never a fixed 9.
+    let coverage =
+        kryprobe_privilege::btf_resolve::resolve_hook_coverage().expect("coverage resolves");
+    assert_eq!(
+        plan.probes.len(),
+        coverage.core.ids.len() + coverage.route.ids.len()
+    );
     // The generic seven-method driver has no aggregate close/join step. Its
     // configured finalizer must refuse; captured events from another sensor
     // cannot stand in for this backend's checked terminal receipt.

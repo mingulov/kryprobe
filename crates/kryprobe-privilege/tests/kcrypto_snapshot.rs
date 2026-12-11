@@ -653,7 +653,7 @@ fn compat_ring_matches_canary_twin() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let (sensor, _points) = load_kcrypto_configured(&bytes, None)
+    let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
     let counts = alg_fixture::skcipher_roundtrip("ecb(aes)", 5).expect("compat traffic");
     assert_eq!((counts.enc, counts.dec), (5, 5));
@@ -717,7 +717,7 @@ fn session_drain_serves_many_windows_with_one_spawn() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let (sensor, _points) = load_kcrypto_configured(&bytes, None)
+    let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
     let before = drain_spawns();
     let drain = session_drain(&sensor).expect("session drain spawns");
@@ -767,7 +767,7 @@ fn snapshot_byte_exactness_against_fixture() {
     let ready_aead = alg_fixture::aead_roundtrip("gcm(aes)", 1).expect("prepare AEAD");
     assert_eq!((ready_aead.enc, ready_aead.dec), (1, 1));
     let bytes = kcrypto_bytes();
-    let (sensor, _points) = load_kcrypto_configured(&bytes, None)
+    let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
     // Committed fixture traffic, three families + the error path.
     let sk = alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher traffic");
@@ -1104,7 +1104,7 @@ fn captured_row_matches_canonical_layout() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let (sensor, _points) = load_kcrypto_configured(&bytes, None)
+    let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
     let counts = alg_fixture::skcipher_roundtrip("ecb(aes)", 5).expect("capture traffic");
     assert_eq!((counts.enc, counts.dec), (5, 5));
@@ -1161,7 +1161,7 @@ fn drain_start_stop_cycle_leaks_nothing() {
             .count()
     }
     let bytes = kcrypto_bytes();
-    let (sensor, _points) = load_kcrypto_configured(&bytes, None)
+    let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
     let spawns_before = drain_spawns();
     let epoll_before = live_fds("anon_inode:[eventpoll]");

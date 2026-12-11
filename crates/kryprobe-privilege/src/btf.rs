@@ -646,31 +646,29 @@ impl<'a> Btf<'a> {
         Ok(id)
     }
 
-    /// FUNC id of `name` proven to be a shash route shape
-    /// `int (struct shash_desc *, u8 *, [unsigned int])`, plus the
-    /// chased STRUCT pointee id: exactly `arity` arguments (2 for
-    /// `shash_final`, 3 for `shash_update`), arg0 a pointer at STRUCT
-    /// `shash_desc` (the SAME name [`Btf::member_offset`] binds the
-    /// `tfm` read to — a same-named function over another request
-    /// type would misread), arg1 any pointer (data/out buffer — the
-    /// BPF never chases it), the arity-3 length word a full 32-bit
-    /// UNSIGNED INT value at bit offset 0 (the BPF adds the low
-    /// word as an unsigned byte count — same rule as the akcipher
-    /// `slen`/`dlen` words — so a signed word is drift), and the
-    /// return EXACTLY a signed 32-bit int
-    /// ([`Btf::int_return_exact`]).
-    pub(crate) fn shash_route_proto_id(
-        &self,
-        name: &str,
-        arity: u32,
-    ) -> Result<(u32, u32), BtfError> {
+    /// FUNC id of `name` proven to be a shash shape
+    /// `int (struct shash_desc *, u8 *, [unsigned int [, u8 *]])`,
+    /// plus the chased STRUCT pointee id: exactly `arity`
+    /// arguments (2 for `shash_final`, 3 for `shash_update`, 4 for
+    /// the core `shash_digest`/`shash_finup`), arg0 a pointer at
+    /// STRUCT `shash_desc` (the SAME name [`Btf::member_offset`]
+    /// binds the `tfm` read to — a same-named function over
+    /// another request type would misread), arg1 any pointer
+    /// (data/out buffer — the BPF never chases it), the
+    /// arity-3+ length word a full 32-bit UNSIGNED INT value at
+    /// bit offset 0 (the BPF adds the low word as an unsigned
+    /// byte count — same rule as the akcipher `slen`/`dlen`
+    /// words — so a signed word is drift), the arity-4 out
+    /// pointer unchecked (no BPF leg reads it), and the return
+    /// EXACTLY a signed 32-bit int ([`Btf::int_return_exact`]).
+    pub(crate) fn shash_proto_id(&self, name: &str, arity: u32) -> Result<(u32, u32), BtfError> {
         let bad_proto = |reason: String| BtfError::BadPrototype {
             name: name.to_owned(),
             reason,
         };
-        if arity != 2 && arity != 3 {
+        if arity != 2 && arity != 3 && arity != 4 {
             return Err(bad_proto(format!(
-                "route validator programmed with arity {arity}, want 2 or 3"
+                "shash validator programmed with arity {arity}, want 2, 3 or 4"
             )));
         }
         let id = self.func_id(name)?.ok_or_else(|| BtfError::MissingFunc {
@@ -713,7 +711,7 @@ impl<'a> Btf<'a> {
         if buf.kind != KIND_PTR {
             return Err(bad_proto("arg1 is not a pointer".to_owned()));
         }
-        if arity == 3 {
+        if arity == 3 || arity == 4 {
             let arg2 = read_u32(self.bytes, proto.aux_at + 20, "proto arg2 type")?;
             let len = self.rec(self.chase_wrappers(arg2)?)?;
             if len.kind != KIND_INT {
@@ -871,7 +869,7 @@ impl<'a> Btf<'a> {
     /// `update` likewise takes only the request),
     /// `shash_update` is 3-argument (`(desc, data, len)`) and
     /// `shash_final` 2-argument (`(desc, out)`) via
-    /// [`Btf::shash_route_proto_id`], and the two akcipher sync
+    /// [`Btf::shash_proto_id`], and the two akcipher sync
     /// hooks are 5-argument (`(tfm, src, slen, dst, dlen)`) via
     /// [`Btf::akcipher_sync_proto_id`]. A name outside the route table
     /// is a programming error ([`BtfError::BadBtf`]); a
@@ -890,11 +888,11 @@ impl<'a> Btf<'a> {
                 (id, pointee, "ahash_request")
             }
             "crypto_shash_update" => {
-                let (id, pointee) = self.shash_route_proto_id(name, 3)?;
+                let (id, pointee) = self.shash_proto_id(name, 3)?;
                 (id, pointee, "shash_desc")
             }
             "crypto_shash_final" => {
-                let (id, pointee) = self.shash_route_proto_id(name, 2)?;
+                let (id, pointee) = self.shash_proto_id(name, 2)?;
                 (id, pointee, "shash_desc")
             }
             "crypto_akcipher_sync_encrypt" | "crypto_akcipher_sync_decrypt" => {
@@ -921,6 +919,72 @@ impl<'a> Btf<'a> {
                 linked_id: pointee,
                 via: format!("{name}.arg0"),
             });
+        }
+        Ok(id)
+    }
+
+    /// FUNC id of a CORE api-returns hook proven against the shape
+    /// its fexit program reads (D4.1: the same per-hook discipline
+    /// as [`Btf::route_proto_id`] — presence alone no longer
+    /// admits a core point). Dispatch over `KCRYPTO_SYMBOLS`:
+    /// op hooks prove one request-pointer arg + the exact signed
+    /// 32-bit int return ([`Btf::lifecycle_proto_id`]), shash
+    /// hooks prove the desc/data/len/out shape
+    /// ([`Btf::shash_proto_id`] arity 4 — arg3 unread by BPF),
+    /// alloc proves the row reads
+    /// ([`Btf::alloc_row_proto_id`]), destroy proves the
+    /// `(mem, tfm)` pointers + void return
+    /// ([`Btf::destroy_proto_id`]). The R2-M1 bound-root check
+    /// compares each pointee against the entry def the offsets
+    /// resolver binds (a same-named rival def refuses as
+    /// `IncompatibleDefinitions`, never `missing`). Alloc has no
+    /// request pointee (its row proof returns the id only), so
+    /// no root check applies there.
+    pub(crate) fn core_proto_id(&self, name: &str) -> Result<u32, BtfError> {
+        let bad = |reason: String| BtfError::BadPrototype {
+            name: name.to_owned(),
+            reason,
+        };
+        // (prover pointee, request STRUCT bound by the offsets
+        // resolver); `None` for alloc (no pointee to bind).
+        let (id, bound): (u32, Option<(u32, &str)>) = match name {
+            "crypto_alloc_tfm_node" => (self.alloc_row_proto_id()?, None),
+            "crypto_destroy_tfm" => {
+                let (id, pointee) = self.destroy_proto_id(name)?;
+                (id, Some((pointee, "crypto_tfm")))
+            }
+            "crypto_skcipher_encrypt" | "crypto_skcipher_decrypt" => {
+                let (id, pointee) = self.lifecycle_proto_id(name, "skcipher_request")?;
+                (id, Some((pointee, "skcipher_request")))
+            }
+            "crypto_aead_encrypt" | "crypto_aead_decrypt" => {
+                let (id, pointee) = self.lifecycle_proto_id(name, "aead_request")?;
+                (id, Some((pointee, "aead_request")))
+            }
+            "crypto_ahash_digest" => {
+                let (id, pointee) = self.lifecycle_proto_id(name, "ahash_request")?;
+                (id, Some((pointee, "ahash_request")))
+            }
+            "crypto_shash_digest" | "crypto_shash_finup" => {
+                let (id, pointee) = self.shash_proto_id(name, 4)?;
+                (id, Some((pointee, "shash_desc")))
+            }
+            _ => {
+                return Err(bad(format!(
+                    "core validator programmed with non-core symbol {name}"
+                )));
+            }
+        };
+        if let Some((pointee, request)) = bound {
+            let entry = self.find_struct(request)?;
+            if pointee != entry {
+                return Err(BtfError::IncompatibleDefinitions {
+                    type_name: request.to_owned(),
+                    entry_id: entry,
+                    linked_id: pointee,
+                    via: format!("{name}.arg0"),
+                });
+            }
         }
         Ok(id)
     }
@@ -2487,7 +2551,7 @@ mod tests {
         );
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let (id, pointee) = btf
-            .shash_route_proto_id("crypto_shash_update", 3)
+            .shash_proto_id("crypto_shash_update", 3)
             .expect("exact update shape validates");
         assert!(id > 0 && pointee > 0);
     }
@@ -2502,7 +2566,7 @@ mod tests {
             ("unsigned int", 4),
         );
         let btf = Btf::parse(&bytes).expect("fixture parses");
-        btf.shash_route_proto_id("crypto_shash_final", 2)
+        btf.shash_proto_id("crypto_shash_final", 2)
             .expect("exact final shape validates");
     }
 
@@ -2517,7 +2581,7 @@ mod tests {
         );
         let btf = Btf::parse(&bytes).expect("fixture parses");
         assert!(matches!(
-            btf.shash_route_proto_id("crypto_shash_update", 3),
+            btf.shash_proto_id("crypto_shash_update", 3),
             Err(BtfError::BadPrototype { .. })
         ));
     }
@@ -2531,7 +2595,7 @@ mod tests {
         let bytes = shash_route_image("crypto_shash_update", 3, "shash_desc", "int", ("int", 4));
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
-            .shash_route_proto_id("crypto_shash_update", 3)
+            .shash_proto_id("crypto_shash_update", 3)
             .expect_err("signed length word must refuse");
         assert!(
             matches!(err, BtfError::BadPrototype { ref reason, .. }
@@ -2551,7 +2615,7 @@ mod tests {
         );
         let btf = Btf::parse(&bytes).expect("fixture parses");
         assert!(matches!(
-            btf.shash_route_proto_id("crypto_shash_update", 3),
+            btf.shash_proto_id("crypto_shash_update", 3),
             Err(BtfError::BadPrototype { .. })
         ));
     }
@@ -2567,7 +2631,7 @@ mod tests {
         );
         let btf = Btf::parse(&bytes).expect("fixture parses");
         assert!(matches!(
-            btf.shash_route_proto_id("crypto_shash_update", 3),
+            btf.shash_proto_id("crypto_shash_update", 3),
             Err(BtfError::BadPrototype { .. })
         ));
     }
@@ -2583,7 +2647,7 @@ mod tests {
         );
         let btf = Btf::parse(&bytes).expect("fixture parses");
         assert!(matches!(
-            btf.shash_route_proto_id("crypto_shash_update", 3),
+            btf.shash_proto_id("crypto_shash_update", 3),
             Err(BtfError::BadPrototype { .. })
         ));
     }
@@ -2695,6 +2759,155 @@ mod tests {
             btf.route_proto_id(name)
                 .expect("shash route hook dispatches to its arity check");
         }
+    }
+
+    /// Exact 1-arg core op image: `(STRUCT req *)` + signed int
+    /// return (the skcipher/AEAD/ahash dispatch arm).
+    fn core_op_image(name: &str, req: &str) -> Vec<u8> {
+        let mut img = Img::new();
+        let anon = img.anon();
+        let req_off = img.str(req);
+        let req_id = img.rec(req_off, KIND_STRUCT, 0, 64, b"");
+        let req_ptr = img.rec(anon, KIND_PTR, 0, req_id, b"");
+        let ret_id = img.int("int", 4);
+        let aux = proto_aux(&[(0, req_ptr)]);
+        let proto = img.rec(anon, KIND_FUNC_PROTO, 1, ret_id, &aux);
+        let name_off = img.str(name);
+        img.rec(name_off, KIND_FUNC, 0, proto, b"");
+        img.image()
+    }
+
+    /// Exact 4-arg core shash image: `(desc, data, len, out)` +
+    /// signed int return (digest/finup — arg3 unread by BPF).
+    fn core_shash4_image(name: &str) -> Vec<u8> {
+        let mut img = Img::new();
+        let anon = img.anon();
+        let desc_off = img.str("shash_desc");
+        let desc_id = img.rec(desc_off, KIND_STRUCT, 0, 8, b"");
+        let desc_ptr = img.rec(anon, KIND_PTR, 0, desc_id, b"");
+        let u8_id = img.int("unsigned char", 1);
+        let data_ptr = img.rec(anon, KIND_PTR, 0, u8_id, b"");
+        let len_id = img.int("unsigned int", 4);
+        let out_ptr = img.rec(anon, KIND_PTR, 0, u8_id, b"");
+        let ret_id = img.int("int", 4);
+        let aux = proto_aux(&[(0, desc_ptr), (0, data_ptr), (0, len_id), (0, out_ptr)]);
+        let proto = img.rec(anon, KIND_FUNC_PROTO, 4, ret_id, &aux);
+        let name_off = img.str(name);
+        img.rec(name_off, KIND_FUNC, 0, proto, b"");
+        img.image()
+    }
+
+    /// Exact destroy image: `(void *, STRUCT crypto_tfm *)` +
+    /// void return.
+    fn core_destroy_image(name: &str) -> Vec<u8> {
+        let mut img = Img::new();
+        let anon = img.anon();
+        let void_ptr = img.rec(anon, KIND_PTR, 0, 0, b"");
+        let tfm_off = img.str("crypto_tfm");
+        let tfm_id = img.rec(tfm_off, KIND_STRUCT, 0, 64, b"");
+        let tfm_ptr = img.rec(anon, KIND_PTR, 0, tfm_id, b"");
+        let aux = proto_aux(&[(0, void_ptr), (0, tfm_ptr)]);
+        let proto = img.rec(anon, KIND_FUNC_PROTO, 2, 0, &aux);
+        let name_off = img.str(name);
+        img.rec(name_off, KIND_FUNC, 0, proto, b"");
+        img.image()
+    }
+
+    #[test]
+    fn core_dispatch_op_arms_accept() {
+        // D4.1: one request-pointer arg + exact s32 return per
+        // family (alloc's row proof pins separately via the
+        // combo + alloc_row fixtures).
+        for (name, req) in [
+            ("crypto_skcipher_encrypt", "skcipher_request"),
+            ("crypto_skcipher_decrypt", "skcipher_request"),
+            ("crypto_aead_encrypt", "aead_request"),
+            ("crypto_aead_decrypt", "aead_request"),
+            ("crypto_ahash_digest", "ahash_request"),
+        ] {
+            let bytes = core_op_image(name, req);
+            let btf = Btf::parse(&bytes).expect("fixture parses");
+            btf.core_proto_id(name)
+                .expect("core op hook dispatches to its request shape");
+        }
+    }
+
+    #[test]
+    fn core_dispatch_shash4_accepts() {
+        // D4.1: digest/finup prove desc/data/len + s32 (arg3
+        // present but unchecked — no BPF leg reads it).
+        for name in ["crypto_shash_digest", "crypto_shash_finup"] {
+            let bytes = core_shash4_image(name);
+            let btf = Btf::parse(&bytes).expect("fixture parses");
+            btf.core_proto_id(name)
+                .expect("core shash hook proves arity 4");
+        }
+    }
+
+    #[test]
+    fn core_dispatch_destroy_accepts() {
+        // D4.1: `(mem, tfm)` pointers + void return.
+        let bytes = core_destroy_image("crypto_destroy_tfm");
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.core_proto_id("crypto_destroy_tfm")
+            .expect("destroy proves its shape");
+    }
+
+    #[test]
+    fn core_dispatch_wrong_arity_refuses() {
+        // D4.1: a 2-arg skcipher is drift, never validated.
+        let mut img = Img::new();
+        let anon = img.anon();
+        let req_off = img.str("skcipher_request");
+        let req_id = img.rec(req_off, KIND_STRUCT, 0, 64, b"");
+        let req_ptr = img.rec(anon, KIND_PTR, 0, req_id, b"");
+        let ret_id = img.int("int", 4);
+        let aux = proto_aux(&[(0, req_ptr), (0, req_ptr)]);
+        let proto = img.rec(anon, KIND_FUNC_PROTO, 2, ret_id, &aux);
+        let name_off = img.str("crypto_skcipher_encrypt");
+        img.rec(name_off, KIND_FUNC, 0, proto, b"");
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .core_proto_id("crypto_skcipher_encrypt")
+            .expect_err("arity drift refuses");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("exactly 1")),
+            "arity-specific refusal: {err:?}"
+        );
+    }
+
+    #[test]
+    fn core_dispatch_wrong_pointee_refuses() {
+        // D4.1: skcipher over the aead request keys the join on a
+        // stranger's address — drift, never validated.
+        let bytes = core_op_image("crypto_skcipher_encrypt", "aead_request");
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .core_proto_id("crypto_skcipher_encrypt")
+            .expect_err("pointee drift refuses");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("wrong STRUCT")),
+            "pointee-specific refusal: {err:?}"
+        );
+    }
+
+    #[test]
+    fn core_dispatch_non_core_symbol_refuses() {
+        // D4.1: the dispatcher only knows core symbols (a route
+        // symbol is a programming error, loud by construction).
+        let bytes = core_op_image("crypto_ahash_update", "ahash_request");
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .core_proto_id("crypto_ahash_update")
+            .expect_err("non-core symbol refuses");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("non-core symbol")),
+            "dispatch-guard refusal: {err:?}"
+        );
     }
 
     /// Exact 5-arg akcipher sync image: `(tfm, src, slen, dst,

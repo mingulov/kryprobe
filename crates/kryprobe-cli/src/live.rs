@@ -46,7 +46,7 @@ use kryprobe_core::ids::{IdIssuer, PlanGeneration, SessionId};
 use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
-use kryprobe_privilege::btf_resolve::{KCRYPTO_SYMBOLS, RouteResolution, resolve_route_btf_ids};
+use kryprobe_privilege::btf_resolve::{ConfiguredPoint, HookCoverage, resolve_hook_coverage};
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
 use kryprobe_privilege::kcrypto_backend::{
@@ -75,7 +75,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 pub mod telemetry;
-use self::telemetry::{audit_attach_line, audit_object_line};
+use self::telemetry::{audit_attach_line, audit_attach_line_hooks, audit_object_line};
 pub use self::telemetry::{
     render_enrichment_line, telemetry_ctx_line, telemetry_detail_occupancy_line,
     telemetry_miss_line, telemetry_occupancy_line, telemetry_stop_line, telemetry_tick_line,
@@ -108,19 +108,52 @@ fn emit_audit(json_audit: bool, line: &str) {
     }
 }
 
-/// Expected api-returns attach points plus the route resolution from
-/// a single BTF parse: the 9 core symbols (fail-closed, always
-/// present) plus the route symbols that resolve AND validate here
-/// (attach-if-present; missing and incompatible skip). A BTF failure
-/// degrades to the core count — bring-up already failed closed by
-/// then, so this only feeds counters, never a gate. Session start
-/// calls this once and passes the pieces down; the end-of-session
-/// note re-reads deliberately — freshness after capture costs one
-/// parse against a minutes-long session.
-fn route_coverage() -> (usize, RouteResolution) {
-    let resolution = resolve_route_btf_ids().unwrap_or_default();
-    let expected = KCRYPTO_SYMBOLS.len() + resolution.ids.len();
-    (expected, resolution)
+/// Expected api-returns attach points plus the hook coverage from
+/// a single BTF parse (D4.1/D4.2): validated core + route hooks
+/// post layout-darken (attach-if-validated; missing, incompatible,
+/// and darkened skip, always named). A BTF failure degrades to
+/// empty — bring-up already failed closed by then, so this only
+/// feeds counters, never a gate. Session start calls this once
+/// and passes the pieces down; the end-of-session note re-reads
+/// deliberately — freshness after capture costs one parse
+/// against a minutes-long session.
+fn hook_coverage() -> (usize, HookCoverage) {
+    let coverage = resolve_hook_coverage().unwrap_or_default();
+    let expected = coverage.core.ids.len() + coverage.route.ids.len();
+    (expected, coverage)
+}
+
+/// Attach-audit hook words (D4.2): the retained per-point
+/// outcomes (`name=load-word`, program names — the doctor
+/// vocabulary) followed by the unvalidated symbols
+/// (`symbol=missing` / `symbol=incompatible:reason`, kernel
+/// symbol names, core list order then route list order).
+fn audit_hook_words(points: &[ConfiguredPoint], coverage: &HookCoverage) -> Vec<String> {
+    let mut words: Vec<String> = points.iter().map(crate::cmd_doctor::point_word).collect();
+    for name in coverage
+        .core
+        .missing
+        .iter()
+        .chain(coverage.route.missing.iter())
+    {
+        words.push(format!("{name}=missing"));
+    }
+    for (symbol, reason) in coverage
+        .core
+        .incompatible
+        .iter()
+        .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
+        .chain(
+            coverage
+                .route
+                .incompatible
+                .iter()
+                .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
+        )
+    {
+        words.push(format!("{symbol}=incompatible:{reason}"));
+    }
+    words
 }
 
 /// Warns (stderr, human channel) when transform setup was captured
@@ -157,27 +190,42 @@ fn setup_without_ops(observations: &[NativeObservation]) -> bool {
 
 fn note_setup_without_ops(observations: &[NativeObservation]) {
     if setup_without_ops(observations) {
-        let coverage = route_coverage().1;
-        let route = if coverage.missing.is_empty() {
+        let coverage = hook_coverage().1;
+        let missing: Vec<&str> = coverage
+            .core
+            .missing
+            .iter()
+            .chain(coverage.route.missing.iter())
+            .map(String::as_str)
+            .collect();
+        let missing = if missing.is_empty() {
             String::from("none")
         } else {
-            coverage.missing.join(", ")
+            missing.join(", ")
         };
-        let drift = coverage
+        let drift: Vec<String> = coverage
+            .core
             .incompatible
             .iter()
-            .map(|drift| format!("{} ({})", drift.symbol, drift.reason))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
+            .chain(
+                coverage
+                    .route
+                    .incompatible
+                    .iter()
+                    .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
+            )
+            .map(|(symbol, reason)| format!("{symbol} ({reason})"))
+            .collect();
         let drift = if drift.is_empty() {
             String::from("none")
         } else {
-            drift
+            drift.join(", ")
         };
         eprintln!(
             "kryprobe: note: transform setup captured but zero operation rows — \
              idle transforms, or traffic on unhookable paths \
-             (route hooks missing here: {route}; incompatible here: {drift})"
+             (hooks missing here: {missing}; incompatible here: {drift})"
         );
     }
 }
@@ -828,6 +876,10 @@ fn ktot_gap_from_calls(agg_calls: &[u64], totals_calls: Option<u64>) -> Option<u
 struct SessionMeasurements {
     attached_points: usize,
     expected_points: usize,
+    /// Families layout-darkened at bring-up (D4.2: validated
+    /// hooks the session could not attach — explicit partial
+    /// coverage, distinct from hooks never validated here).
+    families_darkened: u64,
     totals_present: bool,
     ktot_gap: Option<u64>,
     agg_calls: Option<u64>,
@@ -871,18 +923,30 @@ fn counter(name: &str, value: u64) -> DimensionCounter {
 /// a clean misses read — absence claims stay inconclusive.
 fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     let dim = |status| DimensionCoverage::new(status, m.interval);
-    // Attach: counted at bring-up (always measured).
-    let mut attachment = dim(if m.attached_points == m.expected_points {
-        CoverageStatus::CompleteForDeclaredBoundary
-    } else {
-        CoverageStatus::Partial
-    });
+    // Attach: counted at bring-up (always measured). Darkened
+    // families force Partial (D4.2): their hooks validated but
+    // the session could not attach them — explicit partial
+    // coverage (missing/drifted hooks were never attachable
+    // here, so they stay out of `expected` without forcing
+    // Partial — named on stderr, in the audit, and by doctor).
+    let mut attachment = dim(
+        if m.attached_points == m.expected_points && m.families_darkened == 0 {
+            CoverageStatus::CompleteForDeclaredBoundary
+        } else {
+            CoverageStatus::Partial
+        },
+    );
     attachment
         .counters
         .push(counter("probes_attached", m.attached_points as u64));
     attachment
         .counters
         .push(counter("probes_expected", m.expected_points as u64));
+    if m.families_darkened > 0 {
+        attachment
+            .counters
+            .push(counter("uncovered:families_darkened", m.families_darkened));
+    }
     // Only measured pre-KTOT skips or identity overflows establish loss.
     // Non-atomic map skew remains Unknown even when the difference is zero.
     let mut unexpected_drops = 0u64;
@@ -2086,6 +2150,9 @@ fn drive_session_inner(
     let coverage = session_coverage(&SessionMeasurements {
         attached_points,
         expected_points,
+        // Fresh end-of-session read (the end-note discipline):
+        // families darkened at bring-up force Partial attach.
+        families_darkened: hook_coverage().1.darkened.len() as u64,
         totals_present: terminal.snapshot.totals.is_some(),
         ktot_gap: gap,
         agg_calls: closing_agg_calls
@@ -2915,26 +2982,57 @@ fn run_live_session_inner(
     let mut production = RealSensor::new(concrete, generation);
     let result = (|| {
         let attached_points = production.open()?;
-        // One BTF parse feeds all three start-of-session counters.
-        let (expected_points, route) = route_coverage();
-        emit_audit(
-            cfg.json_audit,
-            &audit_attach_line(attached_points, expected_points),
-        );
-        // Route-hook coverage rides the human stderr channel (never
-        // the frozen envelopes): a kernel without some route BTF is
-        // ordinary variation, but a silent zero must name it — and a
-        // drifted hook must name its reason (never attached).
-        if !route.missing.is_empty() {
+        // One BTF parse feeds all start-of-session counters.
+        let (expected_points, coverage) = hook_coverage();
+        // D4.2: the attach audit carries the retained per-point
+        // outcomes (load + attach verdicts); a session that cannot
+        // report them degrades to the counts-only line (never a
+        // failed session — the audit is evidence, not a gate).
+        let audit = match concrete.session_points(generation) {
+            Ok(points) => audit_attach_line_hooks(
+                attached_points,
+                expected_points,
+                &audit_hook_words(&points, &coverage),
+            ),
+            Err(_) => audit_attach_line(attached_points, expected_points),
+        };
+        emit_audit(cfg.json_audit, &audit);
+        // Hook coverage rides the human stderr channel (never
+        // the frozen envelopes): a kernel without some hook BTF is
+        // ordinary variation, but a silent zero must name it — a
+        // drifted hook must name its reason (never attached), and
+        // a layout-darkened family must name its family + reason.
+        for name in coverage
+            .core
+            .missing
+            .iter()
+            .chain(coverage.route.missing.iter())
+        {
+            eprintln!("kryprobe: note: hook {name} unavailable on this kernel (no BTF)");
+        }
+        for drift in coverage
+            .core
+            .incompatible
+            .iter()
+            .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
+            .chain(
+                coverage
+                    .route
+                    .incompatible
+                    .iter()
+                    .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
+            )
+        {
             eprintln!(
-                "kryprobe: note: route hooks unavailable on this kernel (no BTF): {}",
-                route.missing.join(", ")
+                "kryprobe: note: hook {} present but incompatible (not attached): {}",
+                drift.0, drift.1
             );
         }
-        for drift in &route.incompatible {
+        for darken in &coverage.darkened {
             eprintln!(
-                "kryprobe: note: route hook {} present but incompatible (not attached): {}",
-                drift.symbol, drift.reason
+                "kryprobe: note: {} family darkened by layout (hooks validated, not attached): {}",
+                darken.family.display(),
+                darken.reason
             );
         }
         kryprobe_privilege::host::install_sigint_flag()
@@ -3351,6 +3449,60 @@ mod tests {
             attach,
             serde_json::json!({"audit": "attach", "attached": 9, "expected": 9})
         );
+        // D4.2: hook words list per-point outcomes first
+        // (program names, doctor vocabulary), then unvalidated
+        // symbols (kernel names with reasons).
+        let words = audit_hook_words(
+            &[ConfiguredPoint {
+                name: "kcrypto_skenc".to_owned(),
+                load: kryprobe_privilege::bpfloader::PointStatus::Loaded {
+                    name: "kcrypto_skenc".to_owned(),
+                },
+                attach: Some(kryprobe_privilege::btf_resolve::AttachOutcome::Attached),
+            }],
+            &HookCoverage {
+                core: kryprobe_privilege::btf_resolve::CoreResolution {
+                    ids: std::collections::HashMap::new(),
+                    missing: Vec::new(),
+                    incompatible: vec![kryprobe_privilege::btf_resolve::CoreDrift {
+                        symbol: "crypto_aead_decrypt".to_owned(),
+                        reason: "arity drift".to_owned(),
+                    }],
+                },
+                route: kryprobe_privilege::btf_resolve::RouteResolution {
+                    ids: std::collections::HashMap::new(),
+                    missing: vec!["crypto_ahash_update".to_owned()],
+                    incompatible: Vec::new(),
+                },
+                darkened: Vec::new(),
+            },
+        );
+        assert_eq!(
+            words,
+            vec![
+                "kcrypto_skenc=loaded+attached".to_owned(),
+                "crypto_ahash_update=missing".to_owned(),
+                "crypto_aead_decrypt=incompatible:arity drift".to_owned(),
+            ]
+        );
+        // D4.2: the api-returns attach audit gains the `hooks`
+        // word list (per-point outcomes, then unvalidated
+        // symbols) — the counts shape stays byte-identical.
+        let hooks = vec![
+            "kcrypto_skenc=loaded+attached".to_owned(),
+            "crypto_ahash_update=missing".to_owned(),
+        ];
+        let full: serde_json::Value = serde_json::from_str(&audit_attach_line_hooks(9, 9, &hooks))
+            .expect("hooks line parses");
+        assert_eq!(
+            full,
+            serde_json::json!({
+                "audit": "attach",
+                "attached": 9,
+                "expected": 9,
+                "hooks": hooks,
+            })
+        );
     }
 
     #[test]
@@ -3430,6 +3582,7 @@ mod tests {
         SessionMeasurements {
             attached_points: 9,
             expected_points: 9,
+            families_darkened: 0,
             totals_present: true,
             ktot_gap: Some(0),
             agg_calls: Some(30),
@@ -3495,6 +3648,26 @@ mod tests {
             "ktot_gap kept: {:?}",
             coverage.aggregate_counts.counters
         );
+    }
+
+    #[test]
+    fn coverage_darkened_family_marks_attach_partial() {
+        // D4.2: validated hooks the session could not attach
+        // (layout-darkened families) force Partial attach with
+        // the count kept — even when every attempted point
+        // attached (9 == 9 here); zero darkened stays Complete
+        // per the healthy test.
+        let mut m = measurements();
+        m.families_darkened = 2;
+        let coverage = session_coverage(&m);
+        let attach = &coverage.attachment;
+        assert_eq!(attach.status, CoverageStatus::Partial);
+        let darkened = attach
+            .counters
+            .iter()
+            .find(|c| c.name == "uncovered:families_darkened")
+            .expect("darkened counter kept");
+        assert_eq!(darkened.value, 2);
     }
 
     #[test]

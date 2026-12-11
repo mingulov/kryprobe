@@ -30,6 +30,25 @@ pub(crate) fn audit_attach_line(attached: usize, expected: usize) -> String {
     serde_json::json!({"audit": "attach", "attached": attached, "expected": expected}).to_string()
 }
 
+/// Attach audit with per-hook outcomes (D4.2): the counts line
+/// plus the `hooks` word list (retained per-point outcomes, then
+/// unvalidated symbols — see `audit_hook_words`). Gaining a key
+/// is contract-legal (audit shapes may gain keys, never silently
+/// change meaning). Pure over inputs for tests.
+pub(crate) fn audit_attach_line_hooks(
+    attached: usize,
+    expected: usize,
+    hooks: &[String],
+) -> String {
+    serde_json::json!({
+        "audit": "attach",
+        "attached": attached,
+        "expected": expected,
+        "hooks": hooks,
+    })
+    .to_string()
+}
+
 /// R1 machine-readable telemetry line bodies (stderr
 /// `kryprobe: telemetry {...}`). The harness folds these into
 /// per-leg observer metrics (drain lag, stop spans, occupancy).

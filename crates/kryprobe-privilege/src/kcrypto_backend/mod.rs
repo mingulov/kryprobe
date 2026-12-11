@@ -69,8 +69,9 @@ use std::os::fd::AsRawFd;
 use crate::bpfloader::KCRYPTO_MAPS;
 use crate::bpfloader::PointStatus;
 use crate::btf_resolve::{
-    AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, KCRYPTO_SYMBOLS,
-    StagedKcrypto, attach_kcrypto_staged, load_kcrypto_staged, resolve_btf_ids,
+    AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint,
+    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, StagedKcrypto, attach_kcrypto_staged,
+    load_kcrypto_staged, resolve_hook_coverage,
 };
 use crate::kcrypto_lifecycle::profile::{LifecycleProfile, SessionGuard, acquire_kcrypto_session};
 #[cfg(test)]
@@ -455,11 +456,64 @@ impl Backend for KCryptoBackend {
     }
 
     fn detect(&self, _ctx: &DetectContext<'_>) -> Result<Vec<DetectedInstance>, BackendError> {
-        resolve_btf_ids().map_err(|err| btf_unsupported(&err))?;
+        // D4.1: per-hook admission — detect succeeds with ≥1
+        // validated hook (core or route, post layout-darken);
+        // zero validated refuses (exit 4 via `Unsupported`,
+        // per-hook diagnosis in the detail).
+        let coverage = resolve_hook_coverage().map_err(|err| btf_unsupported(&err))?;
+        let validated = coverage.core.ids.len() + coverage.route.ids.len();
+        if validated == 0 {
+            let mut words = Vec::new();
+            for name in KCRYPTO_SYMBOLS {
+                words.push(
+                    match coverage
+                        .core
+                        .incompatible
+                        .iter()
+                        .find(|d| &d.symbol == name)
+                    {
+                        Some(drift) => format!("{name}=incompatible:{}", drift.reason),
+                        None => format!("{name}=missing"),
+                    },
+                );
+            }
+            for name in KCRYPTO_ROUTE_SYMBOLS {
+                words.push(
+                    match coverage
+                        .route
+                        .incompatible
+                        .iter()
+                        .find(|d| &d.symbol == name)
+                    {
+                        Some(drift) => format!("{name}=incompatible:{}", drift.reason),
+                        None => format!("{name}=missing"),
+                    },
+                );
+            }
+            return Err(BackendError::Unsupported(UnsupportedReason::with_detail(
+                "kcrypto_no_hook_validated",
+                &words.join(", "),
+            )));
+        }
+        let mut detail = format!(
+            "system kcrypto sensor ({}/{} core + {}/{} route fexit points)",
+            coverage.core.ids.len(),
+            KCRYPTO_SYMBOLS.len(),
+            coverage.route.ids.len(),
+            KCRYPTO_ROUTE_SYMBOLS.len(),
+        );
+        if !coverage.darkened.is_empty() {
+            let families: Vec<&str> = coverage
+                .darkened
+                .iter()
+                .map(|d| d.family.display())
+                .collect();
+            detail.push_str(&format!("; darkened: {}", families.join(", ")));
+        }
         Ok(vec![DetectedInstance {
             backend: BackendId::KCrypto,
             object: None,
-            detail: "system kcrypto sensor (9 core + route fexit points)".to_owned(),
+            detail,
         }])
     }
 
@@ -469,14 +523,15 @@ impl Backend for KCryptoBackend {
         _instance: &DetectedInstance,
         _mode: CaptureMode,
     ) -> Result<BackendPlan, BackendError> {
+        // D4.1: probe ordinals size from validated hooks (core +
+        // route post-darken), not the fixed 9 — partial-family
+        // sessions plan exactly what bring-up will attach.
+        let coverage = resolve_hook_coverage().map_err(|err| btf_unsupported(&err))?;
+        let points = coverage.core.ids.len() + coverage.route.ids.len();
         Ok(BackendPlan {
             backend: BackendId::KCrypto,
-            // Core ordinals only by design: route hooks attach
-            // opportunistically at configure() time and never gate.
-            probes: KCRYPTO_SYMBOLS
-                .iter()
-                .enumerate()
-                .map(|(ordinal, _)| OffsetProbe {
+            probes: (0..points)
+                .map(|ordinal| OffsetProbe {
                     file_offset: 0,
                     cookie: 0,
                     descriptor_id: ordinal as u32,
@@ -544,7 +599,7 @@ impl Backend for KCryptoBackend {
         // hold the borrowed token file open across the load — a
         // shadow here would close it mid-bring-up.)
         let loader = load_kcrypto_staged(&bytes, token_fd).map_err(configured_error_to_backend)?;
-        let ((sensor, _points), miss_baseline) = run_bringup_with_baseline(
+        let (sensor, miss_baseline) = run_bringup_with_baseline(
             loader,
             |loader: &StagedKcrypto| snapshot_agg_misses(&loader.loaded.progs, &miss_sections).ok(),
             attach_kcrypto_staged,
@@ -1391,6 +1446,7 @@ mod tests {
                 progs: Vec::new(),
             },
             links: Vec::new(),
+            points: Vec::new(),
         }
     }
 
@@ -1686,8 +1742,7 @@ mod tests {
                 return;
             }
         };
-        let (sensor, _points) =
-            crate::btf_resolve::load_kcrypto_configured(&object, None).expect("bring-up");
+        let sensor = crate::btf_resolve::load_kcrypto_configured(&object, None).expect("bring-up");
         assert!(!sensor.links.is_empty(), "test needs attached links");
         let backend = KCryptoBackend::new();
         let generation = PlanGeneration::new(7);

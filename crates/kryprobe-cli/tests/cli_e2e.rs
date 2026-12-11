@@ -94,7 +94,7 @@ fn backends_json_shape_case() {
     }
 }
 
-const PROBE_NAMES: [&str; 21] = [
+const PROBE_NAMES: [&str; 22] = [
     "kernel_release",
     "bpf_syscall",
     "map_create",
@@ -113,7 +113,9 @@ const PROBE_NAMES: [&str; 21] = [
     "uretprobe_seccomp_fork",
     // K2.3: appended after the existing 14, never reordered.
     "kcrypto_symbols",
-    // Route hooks: coverage row right behind the core symbols row.
+    // D4.2: core coverage row right behind the symbols row.
+    "kcrypto_core",
+    // Route hooks: coverage row right behind the core row.
     "kcrypto_route",
     // Review-remain (4B-H6.3): resolved object path, ahead of the
     // attach probe that consumes it.
@@ -214,7 +216,7 @@ fn doctor_json_shape_case() {
     let output = run(&["doctor", "--json"]);
     let json: serde_json::Value = serde_json::from_str(&stdout_of(&output)).expect("doctor json");
     let probes = json["probes"].as_array().expect("probes array");
-    assert_eq!(probes.len(), 21);
+    assert_eq!(probes.len(), 22);
     for (probe, want) in probes.iter().zip(PROBE_NAMES) {
         assert_eq!(probe["name"], want);
         let outcome = probe["outcome"].as_str().expect("outcome");

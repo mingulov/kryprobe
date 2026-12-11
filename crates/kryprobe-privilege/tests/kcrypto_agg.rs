@@ -41,8 +41,9 @@ use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD, RouteResolution,
-    resolve_aggregate_offsets, resolve_akcipher_base, resolve_btf_ids, resolve_kcrypto_offsets,
-    resolve_member_offset, resolve_route_btf_ids, resolve_route_func_presence,
+    resolve_aggregate_offsets, resolve_akcipher_base, resolve_btf_ids, resolve_core_btf_ids,
+    resolve_core_func_presence, resolve_kcrypto_offsets, resolve_member_offset,
+    resolve_route_btf_ids, resolve_route_func_presence,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::kcrypto_fence::{CloseOutcome, close_kernel_fence};
@@ -447,6 +448,56 @@ fn route_resolution_partitions_live_btf() {
         }
     }
     for (symbol, id) in &route.ids {
+        assert_ne!(*id, 0, "{symbol} validated id is a real FUNC id");
+    }
+}
+
+/// D4.2: the core buckets partition live BTF exactly like the
+/// route ones — every symbol in one bucket, cross-checked
+/// against raw FUNC presence. Partition-only (no fixed counts):
+/// an unknown kernel where production correctly darkens must
+/// not fail here.
+#[test]
+fn core_buckets_partition_live_btf() {
+    if !btf_available() {
+        println!("SKIP: core partition needs /sys/kernel/btf/vmlinux on this host");
+        return;
+    }
+    let core = resolve_core_btf_ids().expect("core resolve reads BTF");
+    assert_eq!(
+        core.ids.len() + core.missing.len() + core.incompatible.len(),
+        KCRYPTO_SYMBOLS.len(),
+        "every core symbol lands in exactly one bucket"
+    );
+    let raw = resolve_core_func_presence().expect("raw FUNC presence reads BTF");
+    for symbol in KCRYPTO_SYMBOLS {
+        let in_ids = core.ids.contains_key(*symbol);
+        let drifted = core
+            .incompatible
+            .iter()
+            .any(|drift| drift.symbol == *symbol);
+        let missing = core.missing.iter().any(|name| name == symbol);
+        assert_eq!(
+            [in_ids, drifted, missing]
+                .iter()
+                .filter(|bucket| **bucket)
+                .count(),
+            1,
+            "{symbol} lands in exactly one bucket"
+        );
+        if raw[*symbol] {
+            assert!(
+                in_ids || drifted,
+                "{symbol} has a raw BTF FUNC so it validates or drifts, never missing"
+            );
+        } else {
+            assert!(
+                missing,
+                "{symbol} has no raw BTF FUNC so it is missing, never validated"
+            );
+        }
+    }
+    for (symbol, id) in &core.ids {
         assert_ne!(*id, 0, "{symbol} validated id is a real FUNC id");
     }
 }

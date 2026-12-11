@@ -22,8 +22,9 @@ use kryprobe_privilege::bpfloader::{
     parse_spine_object, pin_fd,
 };
 use kryprobe_privilege::btf_resolve::{
-    KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, resolve_aggregate_offsets,
-    resolve_btf_ids, resolve_lifecycle_offsets, resolve_route_btf_ids, route_symbol_for_program,
+    KCRYPTO_CORE_PROGRAMS, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
+    core_symbol_for_program, resolve_aggregate_offsets, resolve_btf_ids, resolve_lifecycle_offsets,
+    resolve_route_btf_ids, route_symbol_for_program,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -156,6 +157,40 @@ fn route_programs_pin_sections() {
         route_symbol_for_program("kcrypto_skenc"),
         None,
         "core programs map to no route symbol"
+    );
+}
+
+#[test]
+fn core_programs_pin_sections() {
+    // D4.2: the program-name side of the core mapping must match
+    // the real object (doctor classifies points by program name).
+    let parsed = parse_kcrypto_object(&kcrypto_bytes()).expect("real object must parse");
+    assert_eq!(
+        KCRYPTO_CORE_PROGRAMS.len(),
+        KCRYPTO_SYMBOLS.len(),
+        "program/symbol tables must stay index-parallel"
+    );
+    for (program, symbol) in KCRYPTO_CORE_PROGRAMS.iter().zip(KCRYPTO_SYMBOLS.iter()) {
+        let found = parsed
+            .programs
+            .iter()
+            .find(|p| p.name == *program)
+            .unwrap_or_else(|| panic!("core program {program} missing from object"));
+        assert_eq!(
+            found.section,
+            format!("fexit/{symbol}"),
+            "core program {program} must carry its own symbol section"
+        );
+        assert_eq!(
+            core_symbol_for_program(program),
+            Some(*symbol),
+            "lookup must map {program} back to {symbol}"
+        );
+    }
+    assert_eq!(
+        core_symbol_for_program("kcrypto_ahashupdate"),
+        None,
+        "route programs map to no core symbol"
     );
 }
 
