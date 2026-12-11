@@ -1659,6 +1659,61 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
     }
 }
 
+/// Route prerequisite (tier-2 C4 MAJOR): the ENOSYS oracle
+/// requires BOTH akcipher hooks, but `Sensor::attach` accepts
+/// missing route points — without this gate an unvalidated hook
+/// would surface as a mystery oracle failure ("no decrypt
+/// rows") instead of a named skip. Resolve the route table and
+/// require every akcipher symbol validated, naming the bucket
+/// (missing vs incompatible + reason) of any that did not. A
+/// validated hook that then fails to load or attach still panics
+/// inside `Sensor::attach` (visible, never silent).
+fn require_akcipher_routes() -> bool {
+    let route = match resolve_route_btf_ids() {
+        Ok(route) => route,
+        Err(err) => {
+            println!("SKIP: route table unreadable: {err}");
+            return false;
+        }
+    };
+    let akcipher: Vec<&&str> = KCRYPTO_ROUTE_SYMBOLS
+        .iter()
+        .filter(|n| n.contains("akcipher"))
+        .collect();
+    assert!(
+        akcipher.len() == 2,
+        "ENOSYS oracle needs exactly the 2 akcipher routes, found {}",
+        akcipher.len()
+    );
+    for name in akcipher {
+        if route.ids.contains_key(*name) {
+            println!("route prerequisite: {name} validated");
+            continue;
+        }
+        if route.missing.iter().any(|m| m.as_str() == *name) {
+            println!("SKIP: akcipher route {name} missing on this kernel (no BTF FUNC)");
+            return false;
+        }
+        match route
+            .incompatible
+            .iter()
+            .find(|drift| drift.symbol.as_str() == *name)
+        {
+            Some(drift) => {
+                println!(
+                    "SKIP: akcipher route {name} incompatible on this kernel: {}",
+                    drift.reason
+                );
+            }
+            None => {
+                println!("SKIP: akcipher route {name} in no bucket (resolver gap?)");
+            }
+        }
+        return false;
+    }
+    true
+}
+
 fn keyctl_pkey_traffic(km: &RsaKeymat) -> Option<(u32, Option<i32>)> {
     let ct = km.dir.join("ct.bin");
     // Paths ride as quoted positional args (tier-2 C2), never
@@ -1773,6 +1828,12 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     // traffic run (a decrypt-capable or differently-failing host
     // never reaches the oracle).
     if !probe_decrypt_enosys(&km) {
+        return;
+    }
+    // Route prerequisite (tier-2 C4 MAJOR): the errno probe
+    // above does not establish that either optional akcipher
+    // hook validated — qualify both before the oracle runs.
+    if !require_akcipher_routes() {
         return;
     }
     let sensor = Sensor::attach();

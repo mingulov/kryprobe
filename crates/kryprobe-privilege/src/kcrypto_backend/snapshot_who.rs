@@ -66,10 +66,14 @@ pub(crate) fn stack_ips_from_bytes(bytes: &[u8]) -> Vec<u64> {
     out
 }
 
-/// Read the `KATTRLOSS` WHO-loss flag as part of the terminal
-/// sample: CPU lanes x per-program slots folded with saturation at
-/// 255 into the `who_drops` diagnostic (F02/BPF2 — a flag, never an
-/// exact lost-call count). Unlike the retired lazy `KIDN` marker, the
+/// Read the `KATTRLOSS` attribution-loss flag as part of the
+/// terminal sample: CPU lanes x per-program slots folded with
+/// saturation at 255 into the `who_drops` diagnostic (F02/BPF2 —
+/// a flag, never an exact lost-call count). The flag covers
+/// `KWHO`/`KERR`/`KPARAMS` insert loss AND queued ahash
+/// observations whose identity chase was deliberately skipped
+/// (tier-2 C4 MAJOR — reported, unattributed by construction).
+/// Unlike the retired lazy `KIDN` marker, the
 /// indication survives a full identity gate. Any lookup failure —
 /// including a missing map/slot (`ENOENT`) — refuses loud: a
 /// `PerCpuArray` slot always exists on a live map, so absence means a

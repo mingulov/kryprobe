@@ -2,7 +2,7 @@
 //! Verdict decisions shared between the BPF programs and host tests
 //! (SINGLE SOURCE, not twinned).
 //!
-//! These three functions are the exact decision code the `kcrypto`
+//! These four functions are the exact decision code the `kcrypto`
 //! object calls; host truth-table tests below execute the same
 //! source. They live in this GPL-2.0-only crate — NOT in
 //! `kryprobe-abi` (GPL-3.0-or-later) — because the BPF objects are
@@ -77,6 +77,28 @@ pub fn nbytes_for_res(res: u8, read_observed: impl FnOnce() -> u64) -> u64 {
     } else {
         read_observed()
     }
+}
+
+/// Identity chase for a classified verdict (tier-2 C4 MAJOR):
+/// a QUEUED ahash leg must not run the `req -> base -> tfm ->
+/// __crt_alg` chase — on the queued path the crypto engine can
+/// run completion independently of the submitter reaching fexit
+/// (`crypto/crypto_engine.c`), so the request lifetime at fexit
+/// is unproven and the chased identity could come from a freed
+/// or reprogrammed request. QUEUED yields 0 WITHOUT running the
+/// chase (the caller counts the observation unattributed);
+/// every other verdict runs it verbatim.
+///
+/// SINGLE SOURCE (same non-twinning rationale as
+/// [`nbytes_for_res`]: no live queued trigger exists).
+///
+/// LAZY CHASE: the chase arrives as a closure — a by-value
+/// argument would evaluate the probe reads on the queued path
+/// too. The host test pins never-called on QUEUED.
+#[inline(always)]
+#[must_use]
+pub fn chase_for_res(res: u8, chase: impl FnOnce() -> u64) -> u64 {
+    if res == KRES_QUEUED { 0 } else { chase() }
 }
 
 /// `KERR` input for a classified verdict given the raw return: only
@@ -162,6 +184,33 @@ mod tests {
                 calls.set(0);
                 assert_eq!(nbytes_for_res(res, mk_read()), observed, "res {res}");
                 assert_eq!(calls.get(), 1, "res {res} reads once");
+            }
+        }
+    }
+
+    #[test]
+    fn queued_verdict_skips_identity_chase() {
+        // Tier-2 C4 deterministic pin of the BPF ahash rule
+        // (same source the object calls): QUEUED yields 0
+        // without running the chase (unproven request
+        // lifetime — the engine may complete before the
+        // submitter reaches fexit); every other verdict runs
+        // it exactly once and yields its value.
+        for chased in [0, 1, 0xffff_ffff_ffff_0000] {
+            let calls = Cell::new(0u32);
+            let mk_chase = || {
+                let calls = &calls;
+                move || {
+                    calls.set(calls.get() + 1);
+                    chased
+                }
+            };
+            assert_eq!(chase_for_res(KRES_QUEUED, mk_chase()), 0);
+            assert_eq!(calls.get(), 0, "QUEUED never chases");
+            for res in [KRES_OK, KRES_ERR, KRES_UNOBSERVED, 9] {
+                calls.set(0);
+                assert_eq!(chase_for_res(res, mk_chase()), chased, "res {res}");
+                assert_eq!(calls.get(), 1, "res {res} chases once");
             }
         }
     }

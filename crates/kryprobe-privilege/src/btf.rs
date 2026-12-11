@@ -316,14 +316,62 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
+    /// Prove the arg0 name leaf both alloc validators read
+    /// (tier-2 C4 BLOCKER): the BPF copies a NUL-terminated name
+    /// through this pointer, so the leaf must be a plain `char` —
+    /// KIND_INT, 1 byte, a full eight-bit value at bit offset
+    /// zero, encoding signed-or-unsigned (the observed set: host
+    /// BTF emits encoding none, el9 emits SIGNED). A same-width
+    /// non-string leaf (`_Bool`, bitfield) refuses: such an
+    /// object holds no NUL-terminated string, so the copy would
+    /// over-read past it. `u8`-shaped leaves pass (identical
+    /// bytes on the wire — only the value shape matters, never
+    /// the name). `pointee_id` is the already-chased arg0
+    /// pointee; `proto_name` names the refused prototype.
+    /// Corrupt images stay [`BtfError::BadBtf`]; well-formed but
+    /// incompatible leaves are [`BtfError::BadPrototype`].
+    fn prove_char_leaf(&self, pointee_id: u32, proto_name: &str) -> Result<(), BtfError> {
+        let bad_proto = |reason: String| BtfError::BadPrototype {
+            name: proto_name.to_owned(),
+            reason,
+        };
+        let pointee = self.rec(pointee_id)?;
+        if pointee.kind != KIND_INT {
+            return Err(bad_proto(format!(
+                "arg0 points at kind {}, not INT char",
+                pointee.kind
+            )));
+        }
+        if pointee.size_or_type != 1 {
+            return Err(bad_proto(format!(
+                "arg0 pointee INT is {} bytes, not 1",
+                pointee.size_or_type
+            )));
+        }
+        let data = read_u32(self.bytes, pointee.aux_at, "int data")?;
+        let (bits, offset, encoding) = (data & 0xff, (data >> 16) & 0xff, (data >> 24) & 0x0f);
+        if bits != 8 || offset != 0 {
+            return Err(bad_proto(format!(
+                "arg0 pointee INT is {bits} bits at offset {offset}, not a full eight-bit value"
+            )));
+        }
+        if encoding != 0 && encoding != 1 {
+            return Err(bad_proto(format!(
+                "arg0 pointee INT encoding is {encoding:#x}, not plain char (signed/unsigned only)"
+            )));
+        }
+        Ok(())
+    }
+
     /// Validate that `name`'s prototype is EXACTLY the qualified
     /// allocation-sensor read — `struct <expected> *(const char *,
     /// u32, u32)` — and return its `FUNC` id plus the chased STRUCT
     /// pointee id (T07.2, same refuse-on-drift discipline as
     /// [`Btf::lifecycle_proto_id`]): exactly three arguments, arg0 a
-    /// pointer (after qualifier chase) to 1-byte INT (`char` — the
-    /// bounded name copy reads raw bytes, so the width pins but the
-    /// signedness does not), arg1/arg2 4-byte INTs (the type/mask
+    /// pointer (after qualifier chase) at a plain-`char` leaf
+    /// ([`Btf::prove_char_leaf`] — the bounded name copy reads a
+    /// NUL-terminated string, so the leaf shape pins, not just the
+    /// width), arg1/arg2 4-byte INTs (the type/mask
     /// words travel as unshifted `u32` copies — the width pins, the
     /// encoding does not), return a pointer to STRUCT `expected`
     /// (`crypto_skcipher` on the skcipher alloc site, `crypto_aead`
@@ -363,22 +411,11 @@ impl<'a> Btf<'a> {
         if ptr.kind != KIND_PTR {
             return Err(bad_proto("arg0 is not a pointer".to_owned()));
         }
-        // The name copy reads raw bytes through this pointer: the
-        // pointee must be 1-byte INT (`char` — any wider pointee
-        // changes what a byte copy means).
-        let pointee = self.rec(self.chase_wrappers(ptr.size_or_type)?)?;
-        if pointee.kind != KIND_INT {
-            return Err(bad_proto(format!(
-                "arg0 points at kind {}, not INT char",
-                pointee.kind
-            )));
-        }
-        if pointee.size_or_type != 1 {
-            return Err(bad_proto(format!(
-                "arg0 pointee INT is {} bytes, not 1",
-                pointee.size_or_type
-            )));
-        }
+        // The name copy reads a NUL-terminated string through
+        // this pointer: the pointee must be a plain-`char` leaf
+        // (tier-2 C4 BLOCKER twin — same proof as the aggregate
+        // row validator).
+        self.prove_char_leaf(self.chase_wrappers(ptr.size_or_type)?, name)?;
         // Type/mask words: 4-byte INTs (the BPF copies the low 32
         // bits uninterpreted — a wider scalar would truncate, a
         // non-scalar would misread).
@@ -486,9 +523,10 @@ impl<'a> Btf<'a> {
     /// FUNC id of `crypto_alloc_tfm_node` proven to carry the
     /// ROW reads the aggregate fexit performs (tier-2 C3
     /// BLOCKER): exactly 5 arguments, arg0 a pointer (after
-    /// qualifier chase) to 1-byte INT (`char` — the
-    /// requested-name copy reads raw bytes, so the width pins
-    /// but the signedness does not), and a pointer return of ANY
+    /// qualifier chase) at a plain-`char` leaf
+    /// ([`Btf::prove_char_leaf`] — the requested-name copy reads
+    /// a NUL-terminated string, tier-2 C4 BLOCKER), and a pointer
+    /// return of ANY
     /// pointee (the `ERR_PTR` classification is an address-range
     /// check — the pointee only matters to the chase). FUNC-name
     /// presence alone must not admit the point: a drifted arg0
@@ -519,26 +557,14 @@ impl<'a> Btf<'a> {
                 proto.vlen
             )));
         }
-        // arg0: requested-name pointer (raw byte copy — 1-byte
-        // INT pointee, mirroring `alloc_proto_id`).
+        // arg0: requested-name pointer (NUL-terminated string
+        // copy — plain-`char` leaf, tier-2 C4 BLOCKER).
         let arg0 = read_u32(self.bytes, proto.aux_at + 4, "proto arg0 type")?;
         let ptr = self.rec(self.chase_wrappers(arg0)?)?;
         if ptr.kind != KIND_PTR {
             return Err(bad_proto("arg0 is not a pointer".to_owned()));
         }
-        let pointee = self.rec(self.chase_wrappers(ptr.size_or_type)?)?;
-        if pointee.kind != KIND_INT {
-            return Err(bad_proto(format!(
-                "arg0 points at kind {}, not INT char",
-                pointee.kind
-            )));
-        }
-        if pointee.size_or_type != 1 {
-            return Err(bad_proto(format!(
-                "arg0 pointee INT is {} bytes, not 1",
-                pointee.size_or_type
-            )));
-        }
+        self.prove_char_leaf(self.chase_wrappers(ptr.size_or_type)?, name)?;
         // Return: any pointer (the row classifies `ERR_PTR` by
         // address range — a `struct crypto_tfm *` return rows
         // fine; only the `+tfmsize` chase needs `void *`).
@@ -3100,6 +3126,128 @@ mod tests {
             matches!(err, BtfError::BadPrototype { ref reason, .. }
                 if reason.contains("want exactly 5")),
             "arity-specific refusal: {err:?}"
+        );
+    }
+
+    /// Row-proof image with a custom arg0 name leaf (tier-2 C4
+    /// BLOCKER): FUNC `crypto_alloc_tfm_node` → exact 5-arg
+    /// PROTO (arg0 PTR→leaf, the rest 4-byte INTs, `void *`
+    /// return) so each leg of [`Btf::prove_char_leaf`] gets its
+    /// own fixture.
+    fn row_image_with_name_leaf(
+        leaf_name: &str,
+        size: u32,
+        bits: u32,
+        offset: u32,
+        encoding: u32,
+    ) -> Vec<u8> {
+        let mut img = Img::new();
+        let anon = img.anon();
+        let leaf = img.int_enc(leaf_name, size, bits, offset, encoding);
+        let name = img.rec(anon, KIND_PTR, 0, leaf, &[]);
+        let u32_id = img.int("unsigned int", 4);
+        let void_star = img.rec(anon, KIND_PTR, 0, 0, &[]);
+        let args = [
+            (0, name),
+            (0, u32_id),
+            (0, u32_id),
+            (0, u32_id),
+            (0, u32_id),
+        ];
+        let aux = proto_aux(&args);
+        let proto = img.rec(anon, KIND_FUNC_PROTO, 5, void_star, &aux);
+        let f = img.str("crypto_alloc_tfm_node");
+        img.rec(f, KIND_FUNC, 0, proto, &[]);
+        img.image()
+    }
+
+    #[test]
+    fn alloc_row_bool_name_refuses() {
+        // Tier-2 C4 BLOCKER: same storage width (1 byte) and
+        // full 8 bits as plain-`char`, but BOOL-encoded — not
+        // a string. The reason names the encoding, proving the
+        // encoding leg fired (not the width leg).
+        let bytes = row_image_with_name_leaf("_Bool", 1, 8, 0, 4);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        let err = b
+            .alloc_row_proto_id()
+            .expect_err("BOOL-encoded name leaf must refuse");
+        let reason = format!("{err:?}");
+        assert!(reason.contains("not plain char"), "reason gets {reason}");
+        assert!(reason.contains("0x4"), "reason gets {reason}");
+    }
+
+    #[test]
+    fn alloc_row_bitfield_name_refuses() {
+        // Tier-2 C4 BLOCKER: 1-bit value in 1-byte storage —
+        // the full-value leg fires before encoding matters.
+        let bytes = row_image_with_name_leaf("x", 1, 1, 0, 1);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        let err = b
+            .alloc_row_proto_id()
+            .expect_err("bitfield name leaf must refuse");
+        let reason = format!("{err:?}");
+        assert!(
+            reason.contains("not a full eight-bit value"),
+            "reason gets {reason}"
+        );
+    }
+
+    #[test]
+    fn alloc_row_signed_char_accepts() {
+        // Tier-2 C4 BLOCKER: SIGNED plain-`char` (the el9
+        // shape) proves, like the UNSIGNED shape (host shape,
+        // pinned by the exact-shape accept test). The byte read
+        // is bit-identical either way.
+        let bytes = row_image_with_name_leaf("char", 1, 8, 0, 1);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        b.alloc_row_proto_id()
+            .expect("SIGNED plain-char must prove");
+    }
+
+    /// Lifecycle-alloc image with a custom arg0 name leaf
+    /// (tier-2 C4 BLOCKER twin of
+    /// [`row_image_with_name_leaf`]): FUNC
+    /// `crypto_alloc_skcipher` → exact 3-arg PROTO
+    /// (arg0 PTR→leaf, two 4-byte INTs) returning
+    /// `struct crypto_skcipher *`.
+    fn lifecycle_alloc_image_with_name_leaf(
+        size: u32,
+        bits: u32,
+        offset: u32,
+        encoding: u32,
+    ) -> Vec<u8> {
+        let mut img = Img::new();
+        let anon = img.anon();
+        let leaf = img.int_enc("_Bool", size, bits, offset, encoding);
+        let name = img.rec(anon, KIND_PTR, 0, leaf, &[]);
+        let u32_id = img.int("unsigned int", 4);
+        let sk = img.str("crypto_skcipher");
+        let skcipher = img.rec(sk, KIND_STRUCT, 0, 8, &[]);
+        let ret = img.rec(anon, KIND_PTR, 0, skcipher, &[]);
+        let args = [(0, name), (0, u32_id), (0, u32_id)];
+        let aux = proto_aux(&args);
+        let proto = img.rec(anon, KIND_FUNC_PROTO, 3, ret, &aux);
+        let f = img.str("crypto_alloc_skcipher");
+        img.rec(f, KIND_FUNC, 0, proto, &[]);
+        img.image()
+    }
+
+    #[test]
+    fn lifecycle_alloc_bool_name_refuses() {
+        // Tier-2 C4 BLOCKER twin: the lifecycle validator
+        // refuses the same BOOL-encoded name leaf the
+        // aggregate row validator refuses.
+        let bytes = lifecycle_alloc_image_with_name_leaf(1, 8, 0, 4);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        let err = b
+            .alloc_proto_id("crypto_alloc_skcipher", "crypto_skcipher")
+            .expect_err("BOOL-encoded name leaf must refuse");
+        let reason = format!("{err:?}");
+        assert!(reason.contains("not plain char"), "reason gets {reason}");
+        assert!(
+            reason.contains("crypto_alloc_skcipher"),
+            "reason gets {reason}"
         );
     }
 
