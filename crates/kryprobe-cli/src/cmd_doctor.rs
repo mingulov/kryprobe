@@ -357,8 +357,20 @@ pub(crate) fn point_word(point: &ConfiguredPoint) -> String {
 
 /// Per-point detail rides the denied stage (`Denied` carries no detail
 /// field); the stage always starts with `attach` per the brief.
-fn attach_stage(points: &[ConfiguredPoint]) -> String {
-    let words = points.iter().map(point_word).collect::<Vec<_>>().join(", ");
+/// Words map drift through the coverage when provided (tier-1
+/// MINOR — same mapping as the live attach audit): a
+/// drifted/darkened hook reads `program=incompatible:reason`,
+/// never `missing`. `None` keeps the bare `point_word`
+/// vocabulary (symbol-named zero-validated points, tests).
+fn attach_stage(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> String {
+    let words = points
+        .iter()
+        .map(|point| match coverage {
+            Some(coverage) => crate::live::audit_point_word(point, coverage),
+            None => point_word(point),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     // Numerator counts core attach over the core points parsed
     // (points-counted, never a hardcoded 9 — darkened families
     // parse but never load); route points are listed by word.
@@ -496,7 +508,9 @@ fn attach_denied(err: &ConfiguredError) -> ProbeOutcome {
     match err {
         // 1B-M7: zero attached points is counted, not a syscall
         // failure — `Failed` carries counts, no invented errno.
-        ConfiguredError::NoPointAttached { points } => ProbeOutcome::failed(attach_stage(points)),
+        ConfiguredError::NoPointAttached { points } => {
+            ProbeOutcome::failed(attach_stage(points, None))
+        }
         other => ProbeOutcome::denied(
             format!("attach: {other}"),
             // Errno plumbing lives behind the boundary (1B-M7).
@@ -555,15 +569,16 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
                 matches!(point.attach, Some(AttachOutcome::Attached))
                     || matches!(point.load, PointStatus::Missing { .. })
             });
+            // Bring-up just resolved this same image, so the
+            // re-read succeeds; `None` still renders honestly.
+            let coverage = resolve_hook_coverage().ok();
             let outcome = if clean {
-                // Bring-up just resolved this same image, so the
-                // re-read succeeds; `None` still renders honestly.
-                let coverage = resolve_hook_coverage().ok();
                 ProbeOutcome::pass(attach_pass_detail(&sensor.points, coverage.as_ref()))
             } else {
                 // 1B-M7: partial attach is counted — `Failed`, never a
-                // fabricated errno.
-                ProbeOutcome::failed(attach_stage(&sensor.points))
+                // fabricated errno. Drift maps through the same
+                // coverage as the pass detail (tier-1 MINOR).
+                ProbeOutcome::failed(attach_stage(&sensor.points, coverage.as_ref()))
             };
             drop(sensor);
             outcome
@@ -959,7 +974,7 @@ mod tests {
              crypto_ahash_update, crypto_akcipher_sync_encrypt, \
              crypto_akcipher_sync_decrypt"
         );
-        let stage = attach_stage(&points);
+        let stage = attach_stage(&points, None);
         assert!(
             stage.starts_with("attach 9/9: "),
             "failure-path counter stays points-counted, got: {stage}"
@@ -980,10 +995,45 @@ mod tests {
             .chain(KCRYPTO_ROUTE_SYMBOLS.iter())
             .map(|symbol| missing_point(symbol))
             .collect();
-        let stage = attach_stage(&points);
+        let stage = attach_stage(&points, None);
         assert!(
             stage.starts_with("attach 0/9: "),
             "symbol-space denominator stays core-only, got: {stage}"
+        );
+    }
+
+    #[test]
+    fn attach_stage_maps_drift_through_coverage() {
+        // Tier-1 MINOR: with coverage, a skipped point whose symbol
+        // drifted reads `program=incompatible:reason` (same mapping
+        // as the live attach audit) — never `missing`.
+        use kryprobe_privilege::btf_resolve::{CoreDrift, CoreResolution, RouteResolution};
+        use std::collections::HashMap;
+        let points = vec![missing_point("kcrypto_aeaddec")];
+        let coverage = HookCoverage {
+            core: CoreResolution {
+                ids: HashMap::new(),
+                missing: Vec::new(),
+                incompatible: vec![CoreDrift {
+                    symbol: "crypto_aead_decrypt".to_owned(),
+                    reason: "arity drift".to_owned(),
+                }],
+            },
+            route: RouteResolution {
+                ids: HashMap::new(),
+                missing: Vec::new(),
+                incompatible: Vec::new(),
+            },
+            darkened: Vec::new(),
+        };
+        let stage = attach_stage(&points, Some(&coverage));
+        assert!(
+            stage.contains("kcrypto_aeaddec=incompatible:arity drift"),
+            "drift mapped, got: {stage}"
+        );
+        assert!(
+            !stage.contains("kcrypto_aeaddec=missing"),
+            "no missing mislabel, got: {stage}"
         );
     }
 

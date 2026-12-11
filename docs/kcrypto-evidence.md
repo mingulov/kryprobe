@@ -48,8 +48,10 @@ terminal reads ran; `Pending` means the snapshot stays a
 non-atomic sample. A `Pending` close keeps the
 `uncovered:aggregate_snapshot_not_quiescent` reason counters on
 the `aggregate_counts` and `detailed_events` dimensions; a
-`Quiescent` receipt removes them. The fence outcome is evidence,
-never a coverage input — a receipt upgrades no delivery claim.
+`Quiescent` receipt removes them. The fence outcome is rendered
+evidence: a receipt removes the disproven counters but upgrades
+no dimension status — delivery stays unproven, so the
+dimensions stay `Unknown`, never `Complete`.
 
 The backend owns the measured ring and who drop indicators; shared transport
 owns measured queue refusals. Ring 7 and queue 3 therefore remain 7 and 3.

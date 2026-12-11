@@ -225,8 +225,8 @@ fn render_report_json_with_privacy(
         .map_err(|err| format!("defect: integrity does not serialize: {err}"))?;
     // D4.3: the terminal fence outcome rides the JSON report —
     // quiescent (with its completion stamp) / pending / null
-    // (no kcrypto fence closed) — evidence, never a coverage
-    // input, so a receipt upgrades no delivery claim.
+    // (no kcrypto fence closed) — rendered evidence: removes the
+    // disproven reason counters, upgrades no dimension status.
     buf.extend_from_slice(b",\"fence\":");
     match &outcome.fence {
         None => buf.extend_from_slice(b"null"),
