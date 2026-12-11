@@ -27,11 +27,10 @@ use kryprobe_abi::kcrypto_agg::{
 };
 use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, PointStatus, parse_kcrypto_object, pin_fd};
 use kryprobe_privilege::btf_resolve::{
-    AttachOutcome, ConfiguredKcrypto, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
+    AttachOutcome, ConfiguredKcrypto, CoreFamily, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
     KCRYPTO_SYMBOLS, RouteResolution, core_symbol_for_program, kconfig_from_offsets,
-    load_kcrypto_configured, resolve_aggregate_offsets, resolve_akcipher_base,
-    resolve_hook_coverage, resolve_kcrypto_offsets, resolve_route_btf_ids,
-    route_symbol_for_program,
+    load_kcrypto_configured, resolve_akcipher_base, resolve_hook_coverage, resolve_kcrypto_bringup,
+    resolve_route_btf_ids, route_symbol_for_program,
 };
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
@@ -345,10 +344,31 @@ fn kconfig_bytes_match_live_resolver() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
     }
-    let off = resolve_aggregate_offsets().expect("offsets must resolve");
-    let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
-    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
-    let akcipher_base = akcipher_base_for_canary(&route);
+    // Tier-1 MAJOR: oracle against the family-scoped bringup (the
+    // same computation production loads), not the legacy full-need
+    // resolver — layout-darkened kernels the product supports
+    // resolve here instead of panicking.
+    let bringup = resolve_kcrypto_bringup().expect("bringup must resolve");
+    let off = bringup.off;
+    let k5 = bringup.k5;
+    let akcipher_base = akcipher_base_for_canary(&bringup.route);
+    assert_eq!(
+        akcipher_base, bringup.akcipher_base,
+        "canary link gate agrees with bringup"
+    );
+    for darken in &bringup.darkened {
+        let word = match darken.family {
+            CoreFamily::SkCipher => off.sk_req_base,
+            CoreFamily::Aead => off.aead_cryptlen_off,
+            CoreFamily::Ahash => off.ahash_nbytes_off,
+            CoreFamily::Shash => off.shash_base,
+        };
+        assert_eq!(
+            word, 0,
+            "{:?} darkened: family word zeroed (unread, hooks stripped)",
+            darken.family
+        );
+    }
     let bytes = kconfig_from_offsets(off, k5, akcipher_base).to_bytes();
     assert_eq!(
         bytes.len(),
@@ -774,14 +794,24 @@ fn configured_entry_writes_kcfg_from_resolver() {
         coverage.core.ids.len() + coverage.route.ids.len(),
         "one prog per validated hook"
     );
-    // The KCFG row reads back byte-identical to the resolver's bytes.
-    // (The link word mirrors production's optional resolution —
+    // The KCFG row reads back byte-identical to the bringup's bytes.
+    // (Tier-1 MAJOR: oracle against the family-scoped bringup —
+    // `coverage` above came from `resolve_hook_coverage`, which
+    // drops offsets, so re-resolve the full bringup here rather
+    // than the legacy full-need resolver that Errs on any darken.
+    // The link word mirrors production's optional resolution —
     // tier-2 C2 helper — so the suite survives the layout
     // absence/drift the configured entry handles; the per-point
     // loop above already pins no-attach for unvalidated hooks.)
+    let oracle = resolve_kcrypto_bringup().expect("bringup must resolve");
+    assert_eq!(
+        oracle.darkened.len(),
+        coverage.darkened.len(),
+        "oracle and coverage agree on darkened families"
+    );
     let want = kconfig_from_offsets(
-        resolve_aggregate_offsets().expect("offsets must resolve"),
-        resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft"),
+        oracle.off,
+        oracle.k5,
         akcipher_base_for_canary(&coverage.route),
     )
     .to_bytes();
@@ -949,26 +979,40 @@ fn canary_kcrypto() {
             }
         }
     }
-    let counts = alg_fixture::skcipher_canary_roundtrip("cbc(aes)", 20).expect("canary traffic");
-    assert_eq!((counts.enc, counts.dec), (20, 20));
-    // Positive control: the sensor SAW the canary ops (an unconfigured
-    // sensor would pass the absence scan trivially — this blocks that).
-    // BOUNDED 18..=20 (G9 kworker-miss finding: cbc(aes) is
-    // cryptd-async here and ~1% of kworker completions never reach BPF
-    // — see the kcrypto_driver comment + evidence/review-remain/
-    // g9-kworker-miss/).
-    let rows = dump_kagg_rows(&sensor);
-    for (op, what) in [(KOP_ENC, "enc"), (KOP_DEC, "dec")] {
-        let mut calls = 0u64;
-        for row in rows
-            .iter()
-            .filter(|r| r.fam == KFAM_SK && r.op == op && r.res == KRES_OK && r.alg == "cbc(aes)")
-        {
-            calls = calls.saturating_add(row.val.calls);
+    // Tier-1 MAJOR: the positive control needs validated skcipher
+    // hooks — on kernels where sk is unvalidated or darkened (which
+    // the product supports), traffic runs unobserved, so the
+    // bounded-calls control is inapplicable and skips with reason
+    // while the absence scan below still runs.
+    let sk_usable = ["crypto_skcipher_encrypt", "crypto_skcipher_decrypt"]
+        .iter()
+        .all(|symbol| coverage.core.ids.contains_key(*symbol));
+    if sk_usable {
+        let counts =
+            alg_fixture::skcipher_canary_roundtrip("cbc(aes)", 20).expect("canary traffic");
+        assert_eq!((counts.enc, counts.dec), (20, 20));
+        // Positive control: the sensor SAW the canary ops (an unconfigured
+        // sensor would pass the absence scan trivially — this blocks that).
+        // BOUNDED 18..=20 (G9 kworker-miss finding: cbc(aes) is
+        // cryptd-async here and ~1% of kworker completions never reach BPF
+        // — see the kcrypto_driver comment + evidence/review-remain/
+        // g9-kworker-miss/).
+        let rows = dump_kagg_rows(&sensor);
+        for (op, what) in [(KOP_ENC, "enc"), (KOP_DEC, "dec")] {
+            let mut calls = 0u64;
+            for row in rows.iter().filter(|r| {
+                r.fam == KFAM_SK && r.op == op && r.res == KRES_OK && r.alg == "cbc(aes)"
+            }) {
+                calls = calls.saturating_add(row.val.calls);
+            }
+            assert!(
+                (18..=20).contains(&calls),
+                "canary {what} calls bounded 18..=20: {calls}"
+            );
         }
-        assert!(
-            (18..=20).contains(&calls),
-            "canary {what} calls bounded 18..=20: {calls}"
+    } else {
+        println!(
+            "SKIP: skcipher hooks unvalidated or darkened on this kernel — positive control inapplicable"
         );
     }
     // The ring dump path is live (alloc IDENT at minimum).

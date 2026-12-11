@@ -47,8 +47,7 @@ use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
 use kryprobe_privilege::btf_resolve::{
-    ConfiguredPoint, HookCoverage, core_symbol_for_program, resolve_hook_coverage,
-    route_symbol_for_program,
+    ConfiguredPoint, HookCoverage, drift_reason_for_program, resolve_hook_coverage,
 };
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
@@ -140,34 +139,13 @@ fn hook_coverage() -> (usize, HookCoverage) {
 /// (`Missing`) point whose symbol drifted reads
 /// `program=incompatible:reason` (mapped back through the
 /// coverage — a drifted hook is never "missing").
-fn audit_point_word(point: &ConfiguredPoint, coverage: &HookCoverage) -> String {
+pub(crate) fn audit_point_word(point: &ConfiguredPoint, coverage: &HookCoverage) -> String {
     if matches!(
         point.load,
         kryprobe_privilege::bpfloader::PointStatus::Missing { .. }
-    ) {
-        let drifted = |symbol: Option<&str>| {
-            symbol.and_then(|name| {
-                coverage
-                    .core
-                    .incompatible
-                    .iter()
-                    .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
-                    .chain(
-                        coverage
-                            .route
-                            .incompatible
-                            .iter()
-                            .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
-                    )
-                    .find(|(symbol, _)| *symbol == name)
-                    .map(|(_, reason)| reason)
-            })
-        };
-        let symbol =
-            core_symbol_for_program(&point.name).or_else(|| route_symbol_for_program(&point.name));
-        if let Some(reason) = drifted(symbol) {
-            return format!("{}=incompatible:{reason}", point.name);
-        }
+    ) && let Some(reason) = drift_reason_for_program(coverage, &point.name)
+    {
+        return format!("{}=incompatible:{reason}", point.name);
     }
     crate::cmd_doctor::point_word(point)
 }
@@ -444,8 +422,10 @@ pub struct LiveOutcome {
     /// writer remained when the terminal reads ran, `Pending`
     /// means the drain deadline exhausted and the snapshot stays
     /// a non-atomic sample; `None` where no kcrypto fence
-    /// closed, e.g. the lifecycle profile). Rendered, never a
-    /// coverage input (a receipt upgrades no delivery claim).
+    /// closed, e.g. the lifecycle profile). Rendered evidence: a
+    /// receipt removes the disproven `not_quiescent` reason
+    /// counters but upgrades no dimension status (delivery still
+    /// unproven — Unknown stays Unknown).
     pub fence: Option<FenceState>,
     /// Kernel FIPS mode read at finalize (D4.6: `Some` on live
     /// captures of either profile — enabled/disabled/unreadable,
@@ -2301,7 +2281,8 @@ fn drive_session_inner(
         // The aggregate profile runs no lifecycle reducer.
         lifecycle_totals: None,
         // The terminal fence outcome rides the outcome to the
-        // report (D4.3: rendered, never a coverage input).
+        // report (D4.3: rendered evidence — removes the disproven
+        // reason counters, upgrades no dimension status).
         fence: Some(match terminal.fence {
             CloseOutcome::Quiescent(receipt) => FenceState::Quiescent {
                 fence_ns: receipt.fence_ns,

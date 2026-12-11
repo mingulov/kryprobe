@@ -156,6 +156,31 @@ pub fn core_symbol_for_program(program: &str) -> Option<&'static str> {
         .map(|index| KCRYPTO_SYMBOLS[index])
 }
 
+/// Drift reason for a program name through post-darken coverage
+/// (tier-1 MINOR): maps the program back to its symbol (core or
+/// route) and returns the `incompatible` reason when the symbol
+/// drifted — including `layout unproven: ...` for hooks stripped
+/// by a darkened family. Diagnostics use this so a drifted hook
+/// never mislabels as `missing` (doctor Failed stage, live
+/// attach audit).
+pub fn drift_reason_for_program<'a>(coverage: &'a HookCoverage, program: &str) -> Option<&'a str> {
+    let symbol = core_symbol_for_program(program).or_else(|| route_symbol_for_program(program))?;
+    coverage
+        .core
+        .incompatible
+        .iter()
+        .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
+        .chain(
+            coverage
+                .route
+                .incompatible
+                .iter()
+                .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
+        )
+        .find(|(name, _)| *name == symbol)
+        .map(|(_, reason)| reason)
+}
+
 /// One route hook present in this kernel's BTF but with a drifted
 /// prototype (M6): its program must NOT attach (the fexit would
 /// misread registers), and it surfaces distinctly from
@@ -1045,13 +1070,24 @@ pub fn resolve_kcrypto_offsets() -> Result<KcryptoOffsets, ResolveError> {
 /// route-scoped akcipher link (validated offset, or 0 when the
 /// link proof fails on this same parse — then unread, since the
 /// route gate darkened both akcipher hooks above).
-struct KcryptoBringup {
-    core: CoreResolution,
-    off: AggregateOffsets,
-    k5: KcryptoOffsets,
-    route: RouteResolution,
-    darkened: Vec<FamilyDarken>,
-    akcipher_base: u32,
+/// Bring-up resolution: everything one parse proves (core +
+/// route buckets with layout-darkened families stripped,
+/// family-scoped aggregate offsets, fail-soft K5 offsets, the
+/// darkened families, and the route-scoped akcipher link).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KcryptoBringup {
+    /// Core hook buckets, darkened families stripped.
+    pub core: CoreResolution,
+    /// Family-scoped aggregate offsets (darkened families zeroed).
+    pub off: AggregateOffsets,
+    /// K5 attribution offsets (fail-soft: flags + zeros inside).
+    pub k5: KcryptoOffsets,
+    /// Route hook buckets, darkened families stripped.
+    pub route: RouteResolution,
+    /// Families darkened by layout (hooks stripped above).
+    pub darkened: Vec<FamilyDarken>,
+    /// Validated akcipher link offset, or 0 when unproven.
+    pub akcipher_base: u32,
 }
 
 /// Strip a layout-darkened family's hooks from both resolutions
@@ -1125,6 +1161,19 @@ fn resolve_kcrypto_bringup_from(bytes: &[u8]) -> Result<KcryptoBringup, BtfError
 /// stripped (same computation as bring-up, re-resolved fresh —
 /// the pre-existing route-display discipline; TOCTOU divergence
 /// from the live session's bring-up is accepted as for route).
+/// Unprivileged bringup resolution (tier-1 MAJOR): the same
+/// one-parse computation production bring-up loads against
+/// (need from validated hooks, family-scoped offsets, darkened
+/// families stripped) without loading anything. The canary
+/// tests oracle against this — not the legacy full-need
+/// resolver — so layout-darkened kernels the product supports
+/// pass instead of panicking. Only BTF I/O/parse and
+/// shared-layout failures are `Err`.
+pub fn resolve_kcrypto_bringup() -> Result<KcryptoBringup, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    resolve_kcrypto_bringup_from(bytes)
+}
+
 /// Only BTF I/O/parse and shared-layout failures are `Err`
 /// (an all-darkened bind set still resolves alloc-only).
 pub fn resolve_hook_coverage() -> Result<HookCoverage, BtfError> {

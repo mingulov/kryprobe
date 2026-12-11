@@ -457,6 +457,12 @@ fn duplicate_registration_rejected() {
 
 #[test]
 fn plan_proposes_validated_ordinal_probes() {
+    // Tier-1 MINOR: coverage reads live BTF — skip (like the
+    // siblings) where the host has none.
+    if !btf_available() {
+        println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
+        return;
+    }
     assert_eq!(KCRYPTO_SYMBOLS.len(), 9, "K1 pins 9 attach symbols");
     // D4.1: probes size from validated hooks (core + route
     // post-darken) — the session plans exactly what bring-up
