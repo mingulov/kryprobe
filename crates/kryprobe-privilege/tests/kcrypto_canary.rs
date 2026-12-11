@@ -92,8 +92,21 @@ fn akcipher_base_for_canary(route: &RouteResolution) -> u32 {
     link.unwrap_or(0)
 }
 
-/// Privileged-gate: true when this test must run (root + BTF).
-/// Callers `return` early on false (honest skip, prints why).
+/// Validated-hook count (core + route) behind the zero-validated
+/// skip in [`lane_ready`] (tier-1 round-10 MINOR, same shape as the
+/// `live_session`/`live_k5` gate): bring-up refuses with
+/// `NoPointAttached` where the product has nothing to attach, so
+/// the lane skips instead of failing. Any-kind (not core-only):
+/// bring-up succeeds at ≥1 validated hook of either kind.
+fn validated_hook_count() -> usize {
+    resolve_hook_coverage()
+        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
+        .unwrap_or(0)
+}
+
+/// Privileged-gate: true when this test must run (root + BTF +
+/// ≥1 validated hook). Callers `return` early on false (honest
+/// skip, prints why).
 fn lane_ready(name: &str) -> bool {
     if !is_root() {
         println!("SKIP: {name} requires root (euid != 0)");
@@ -101,6 +114,10 @@ fn lane_ready(name: &str) -> bool {
     }
     if !btf_available() {
         println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
+        return false;
+    }
+    if validated_hook_count() == 0 {
+        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
         return false;
     }
     true

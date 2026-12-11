@@ -41,8 +41,10 @@ pub enum PolicyVerdict<'a> {
     Clean,
     /// No deny matched but the capture cannot prove absence:
     /// coverage has gaps on rule dimensions, a deny rule's constrained
-    /// keys are absent from every in-source observation (`evidence-shape`),
-    /// or a deny cannot be checked for the captured sources (`policy-scope`).
+    /// keys are absent from every in-source observation (`evidence-shape`
+    /// — including an unsatisfiable-by-construction deny over an empty
+    /// capture, tier-1 round-10), or a deny cannot be checked for the
+    /// captured sources (`policy-scope`).
     Inconclusive {
         /// Weaker coverage dimensions in core order.
         missing_dims: Vec<String>,
@@ -204,6 +206,24 @@ pub(crate) fn rule_matches(rule: &Rule, obs: &NativeObservation) -> bool {
     true
 }
 
+/// Pattern-level unsatisfiability (tier-1 round-10 MAJOR): a
+/// `Selected` deny whose `result` pattern cannot match `"ok"` can
+/// never fire on any row — `stage_matches` requires `result ==
+/// "ok"` while `rule_matches` additionally requires the glob to
+/// hit the row's result. Unevaluable by construction, even over
+/// an empty capture/selection where the per-observation
+/// `rule_specified` gate has nothing to bite on. Shared by
+/// `rule_specified` and both evaluators' unevaluable arms so the
+/// definition cannot drift between them.
+pub(crate) fn rule_unsatisfiable(rule: &Rule) -> bool {
+    rule.match_spec.stage == Some(Stage::Selected)
+        && rule
+            .match_spec
+            .result
+            .as_deref()
+            .is_some_and(|pattern| !glob::matches(pattern, "ok"))
+}
+
 /// Whether a deny rule is evaluable against an observation: the
 /// source must agree and every constrained evidence key must be
 /// present, correctly typed, and non-empty in the payload.
@@ -301,16 +321,12 @@ pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
         return false;
     }
     // `Selected` matching additionally requires `result == "ok"`
-    // (tier-1 round-9 MINOR): a selection rule whose `result`
-    // pattern cannot match `"ok"` is unsatisfiable by
-    // construction — no row can both pass the stage gate and
-    // the result glob — so it is unevaluable, never Clean.
-    if spec.stage == Some(Stage::Selected)
-        && spec
-            .result
-            .as_deref()
-            .is_some_and(|pattern| !glob::matches(pattern, "ok"))
-    {
+    // (tier-1 round-9 MINOR, shared predicate since round-10): a
+    // selection rule whose `result` pattern cannot match `"ok"`
+    // is unsatisfiable by construction — no row can both pass
+    // the stage gate and the result glob — so it is unevaluable,
+    // never Clean.
+    if rule_unsatisfiable(rule) {
         return false;
     }
     true
@@ -400,6 +416,18 @@ fn evaluate_inner<'a>(
     let unevaluable = policy.rules.iter().any(|rule| {
         if rule.decision != Decision::Deny {
             return false;
+        }
+        // Pattern-level unsatisfiability (tier-1 round-10 MAJOR):
+        // an unsatisfiable `Selected` deny can never fire on any
+        // row, so it is unevaluable even over an empty capture
+        // where the per-observation gate below has nothing to bite
+        // on. Scoped to in-scope rules (mirroring
+        // `policy_scope_uncheckable`): out-of-scope rules already
+        // fail closed via `policy-scope`.
+        let in_scope = source.is_some_and(|backend| rule.source == source_name(backend))
+            || by_source.contains_key(rule.source.as_str());
+        if in_scope && rule_unsatisfiable(rule) {
+            return true;
         }
         // Inapplicable (no in-source observations) is not unevaluable:
         // only a rule that should have been answerable, but finds no

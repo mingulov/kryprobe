@@ -4,7 +4,7 @@
 //! [`resolve_core_btf_ids`] buckets the 9 P0 kcrypto attach symbols
 //! (D4.1: validated / missing / incompatible —
 //! `evidence/k0/P0-btf-ids.txt` pinned the original whole-map shape);
-//! [`aggregate_offsets_from_btf_for`] walks the family-scoped offset
+//! [`resolve_kcrypto_bringup`] walks the family-scoped offset
 //! legs the aggregate BPF needs (K0 P2 chain +
 //! `task_struct.flags` for the kthread classifier + the C2
 //! AEAD/ahash length reads + the `crypto_shash.base` link (6.12 moved

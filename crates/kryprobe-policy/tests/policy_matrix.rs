@@ -1443,6 +1443,32 @@ fn selected_rule_with_unmatchable_result_is_inconclusive() {
         PolicyVerdict::Clean,
         "spanning result pattern stays evaluable"
     );
+    // Empty-capture twin (tier-1 round-10 MAJOR): unsatisfiability
+    // is pattern-level, so an empty capture with a declared source
+    // and complete coverage still reads `Inconclusive` — the
+    // per-observation gate has nothing to bite on, but the deny
+    // could never fire on any row.
+    let text = policy_yaml(&deny_rule(
+        "r",
+        "kernel-crypto",
+        "      stage: selected\n      result: error\n",
+        "deny",
+    ));
+    let policy = parse_policy(&text).expect("rule parses");
+    match kryprobe_policy::evaluate_for_source(
+        &policy,
+        &[],
+        &complete_coverage(),
+        BackendId::KCrypto,
+    ) {
+        PolicyVerdict::Inconclusive { missing_dims } => {
+            assert!(
+                missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                "empty capture over an unsatisfiable rule is unevaluable: {missing_dims:?}"
+            );
+        }
+        other => panic!("empty capture over an unsatisfiable rule must not decide: {other:?}"),
+    }
 }
 
 #[test]
