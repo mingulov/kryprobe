@@ -1000,8 +1000,9 @@ fn attribution_golden_python() {
     // snapshot prevents). Poll until EACH oracle target id holds a
     // link — a raw `>= 2` count is target-blind (a foreign fexit
     // link could substitute for an oracle link), while per-id
-    // presence makes ambient links truly harmless (extra ids are
-    // simply not oracle ids).
+    // presence excludes extra non-oracle ids. Same-target-id
+    // foreign links remain excluded by the lane lock + start-clean
+    // assert, as for the gate — not by this check.
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
         Err(err) => {
@@ -1116,13 +1117,29 @@ fn attribution_golden_python() {
     oracle_err_handle.join().expect("oracle stderr joins");
     let oracle_lines = oracle_out.lock().expect("oracle out lock").clone();
     println!("{TEST}: oracle output:\n{}", oracle_lines.join("\n"));
-    let oracle_count = parse_oracle_count(&oracle_lines).expect("oracle @c parses");
+    // Absent `@c` means zero hits, not a broken oracle (tier-1
+    // round-17 F1): bpftrace prints only non-empty maps at exit,
+    // while attach is proven (settle link visibility), SIGINT
+    // delivery asserted, clean exit asserted (`wait_timeout`),
+    // and both drains joined — so `.expect` here would red the
+    // exact-zero case the premise gate below must skip.
+    let oracle_count = match parse_oracle_count(&oracle_lines) {
+        Some(count) => count,
+        None => {
+            println!("{TEST}: oracle printed no @c map — zero digest hits on a clean exit");
+            0
+        }
+    };
 
     // Golden decode: per-tick rows carry CUMULATIVE counters, so both
     // goldens take the latest value per row key (the WHO-block idiom).
     let doc: serde_json::Value =
         serde_json::from_str(stdout.trim_end()).expect("report json parses");
-    api_return::assert_report(&doc);
+    // NOTE: `assert_report` runs AFTER the premise gate below
+    // (tier-1 round-17 F1): it requires positive operation
+    // evidence, which the routed-around shape (alloc+totals only,
+    // zero digest ops) legitimately lacks — asserting here would
+    // red the skip the gate exists to take.
     let observations = doc["observations"].as_array().expect("observations array");
 
     let mut python_who: BTreeMap<(u64, u64), u64> = BTreeMap::new();
@@ -1233,6 +1250,11 @@ fn attribution_golden_python() {
         oracle_count >= 50 || kryprobe_digest < 50,
         "{TEST}: observer divergence: oracle={oracle_count} < 50 but kryprobe digest={kryprobe_digest} >= 50"
     );
+    // Report-shape assert (moved post-gate, tier-1 round-17 F1):
+    // past the premise gate the window holds real digest traffic,
+    // so the positive-operation-evidence requirement applies —
+    // oracle >= 50 with zero kryprobe ops still fails loudly here.
+    api_return::assert_report(&doc);
     assert!(
         !python_who.is_empty(),
         "{TEST}: who rows contain comm=python3"
