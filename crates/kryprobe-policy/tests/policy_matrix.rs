@@ -1307,6 +1307,97 @@ fn driver_not_only_rule_vs_keyless_obs_is_inconclusive() {
 }
 
 #[test]
+fn empty_driver_rows_are_unevaluable_never_violations() {
+    // D4.5 (MUST 5): an alloc row's driver is "" (no transform chosen
+    // yet) — an empty string carries no evidence. Exact patterns must
+    // not read it as Clean, exclusions and wildcards must not read it
+    // as a Violation: all three fail closed to Inconclusive.
+    let alloc = || {
+        agg_obs(
+            1,
+            EvidencePhase::Selected,
+            "skcipher",
+            "alloc",
+            "ok",
+            "cbc(aes)",
+            "",
+            "process",
+        )
+    };
+    for matches in [
+        "      driver: aesni\n",
+        "      driver_not: aesni\n",
+        "      driver: \"*\"\n",
+    ] {
+        match eval_deny(matches, &[alloc()]) {
+            PolicyVerdict::Inconclusive { missing_dims } => {
+                assert!(
+                    missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                    "empty driver is unevaluable ({matches:?}): {missing_dims:?}"
+                );
+            }
+            other => panic!("empty driver must not decide ({matches:?}): {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn failed_alloc_does_not_satisfy_selected() {
+    // D4.5 (MUST 5): failed allocations present as Selected phase but
+    // selected nothing — a selection denial must not fire on them. A
+    // failed-alloc-only capture is honestly Clean of selection.
+    let failed = agg_obs(
+        1,
+        EvidencePhase::Selected,
+        "skcipher",
+        "alloc",
+        "error",
+        "cbc(aes)",
+        "",
+        "process",
+    );
+    assert_eq!(
+        eval_deny("      stage: selected\n", &[failed]),
+        PolicyVerdict::Clean,
+        "failed alloc is no selection"
+    );
+    // Positive twin (already pinned per-D3): a successful alloc fires.
+    let ok = agg_obs(
+        1,
+        EvidencePhase::Selected,
+        "skcipher",
+        "alloc",
+        "ok",
+        "cbc(aes)",
+        "",
+        "process",
+    );
+    assert!(
+        is_violation(&eval_deny("      stage: selected\n", &[ok])),
+        "successful alloc satisfies selected"
+    );
+}
+
+#[test]
+fn operation_deny_vs_totals_carrier_is_inconclusive() {
+    // D4.5 (MUST 5): the totals carrier rows carry no operation keys,
+    // so an operation-constrained deny is unevaluable against them —
+    // never a violation, never clean.
+    match eval_deny(
+        "      operation: encrypt\n",
+        std::slice::from_ref(&totals_obs(1)),
+    ) {
+        PolicyVerdict::Inconclusive { missing_dims } => {
+            assert!(
+                missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                "totals carrier is unevaluable: {missing_dims:?}"
+            );
+        }
+        other => panic!("totals carrier must not decide: {other:?}"),
+    }
+}
+
+#[test]
 fn doc_example_parses_exact() {
     // 3B-M2: the `docs/policy.md` worked example parses — the guide
     // cannot drift from the engine.

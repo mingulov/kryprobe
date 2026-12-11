@@ -15,7 +15,7 @@ use crate::workload::{
 use kryprobe_policy::workload::{
     CaptureIntegrity, ScopedRow, ScopedVerdict, evaluate_scoped_for_source,
 };
-use kryprobe_policy::{Policy, evaluate_for_source, parse_policy};
+use kryprobe_policy::{Policy, Stage, evaluate_for_source, parse_policy};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_report::workload::GroupBy;
 use std::io::{Read, Write};
@@ -54,6 +54,24 @@ fn read_policy_capped(policy: &Path) -> Result<String, String> {
     }
     String::from_utf8(bytes)
         .map_err(|err| format!("check: cannot read policy {}: {err}", policy.display()))
+}
+
+/// Live-policy preflight (D4.5, MUST 5): reject kernel-crypto rules
+/// the live capture can never evaluate, BEFORE attachment. `executed`
+/// needs proved completion and the api-returns profile observes none
+/// (live rows never carry `Completed`), so permitting it would let an
+/// unprovable absence read as `Clean`. Runs after parse, before any
+/// capture — bad policy stays a usage error (exit 2) on every lane.
+fn preflight_live_policy(policy: &Policy) -> Result<(), String> {
+    for rule in &policy.rules {
+        if rule.source == "kernel-crypto" && rule.match_spec.stage == Some(Stage::Executed) {
+            return Err(format!(
+                "rule '{}': stage 'executed' is unsupported by live capture in 0.3 (completion unobserved; api-returns rows never match)",
+                rule.id
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Finishes a capture against a parsed policy: the verdict line to
@@ -127,6 +145,12 @@ pub fn run(
             return 2;
         }
     };
+    // D4.5: unsupported live stages refuse before attachment (exit 2
+    // on every lane — never a capture, never a verdict).
+    if let Err(detail) = preflight_live_policy(&policy) {
+        let _ = writeln!(stderr, "check: unsupported policy: {detail}");
+        return 2;
+    }
     // The argument layer refuses metadata without a scope; direct
     // callers get the same refusal (never a silent downgrade).
     if workload_metadata.is_some() && filter_cgroup_id.is_none() {
@@ -382,6 +406,21 @@ mod tests {
     fn check_window_defaults_to_60s() {
         assert_eq!(check_window_secs(None), 60);
         assert_eq!(check_window_secs(Some(2)), 2);
+    }
+
+    #[test]
+    fn live_preflight_rejects_executed_before_attachment() {
+        // D4.5 (MUST 5): kernel-crypto `executed` refuses (names the
+        // rule); other stages and foreign sources pass preflight
+        // (foreign sources stay post-capture inconclusive, D4).
+        let err = preflight_live_policy(&deny_md5()).expect_err("executed refuses");
+        assert!(err.contains("no-kernel-md5"), "rule named: {err}");
+        assert!(err.contains("executed"), "stage named: {err}");
+        let ok = parse_policy(
+            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n  - id: f\n    source: openssl\n    match:\n      stage: executed\n    decision: deny\n",
+        )
+        .expect("supported policy parses");
+        assert!(preflight_live_policy(&ok).is_ok());
     }
 
     #[test]

@@ -121,13 +121,19 @@ fn payload_str<'a>(payload: &'a serde_json::Value, key: &str) -> &'a str {
 /// Stage match (D3): only agg rows carry a stage — totals/ident rows
 /// are carriers/markers and never match. `Executed` requires proved
 /// completion (F03): a bare API return, however selected, is
-/// `Returned`, never execution.
+/// `Returned`, never execution. `Selected` additionally requires a
+/// successful result (D4.5): failed allocations present as
+/// `Selected` phase but selected nothing, so they must never fire
+/// a selection denial.
 fn stage_matches(stage: Stage, obs: &NativeObservation) -> bool {
     if payload_str(&obs.backend_payload, K::ROW) != "agg" {
         return false;
     }
     match stage {
-        Stage::Selected => obs.phase == EvidencePhase::Selected,
+        Stage::Selected => {
+            obs.phase == EvidencePhase::Selected
+                && payload_str(&obs.backend_payload, K::RESULT) == "ok"
+        }
         Stage::Returned => obs.phase == EvidencePhase::Returned,
         Stage::Executed => obs.phase == EvidencePhase::Completed,
     }
@@ -200,16 +206,19 @@ pub(crate) fn rule_matches(rule: &Rule, obs: &NativeObservation) -> bool {
 
 /// Whether a deny rule is evaluable against an observation: the
 /// source must agree and every constrained evidence key must be
-/// present and correctly typed in the payload.
+/// present, correctly typed, and non-empty in the payload.
 ///
 /// A missing key is not a non-match — it means the evidence cannot
-/// answer the rule (producer skew, shape drift, carrier rows).
-/// Matching against absent keys fails open toward `Clean` for exact
-/// patterns (glob vs `""` misses) and fabricates `Violation`s for
-/// exclusions (`driver_not` vs `""` passes), so both directions fail
-/// closed here (H-SEC-02): matches count only on fully-specified
-/// observations, and a deny rule with no fully-specified in-source
-/// observation makes the capture `Inconclusive` instead of `Clean`.
+/// answer the rule (producer skew, shape drift, carrier rows). An
+/// empty string is not an answer either (D4.5): an alloc row's
+/// driver is `""` (no transform chosen yet), and matching against
+/// it fails open toward `Clean` for exact patterns (glob vs `""`
+/// misses) and fabricates `Violation`s for exclusions
+/// (`driver_not` vs `""` passes) and wildcards (`*` spans empty).
+/// So all three directions fail closed here (H-SEC-02): matches
+/// count only on fully-specified observations, and a deny rule
+/// with no fully-specified in-source observation makes the capture
+/// `Inconclusive` instead of `Clean`.
 ///
 /// Out of scope by design: `stage` (row/phase gating is matching
 /// semantics, D3) and `module` over kernel-crypto (explicit backend
@@ -221,6 +230,14 @@ pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
     }
     let spec = &rule.match_spec;
     let payload = &obs.backend_payload;
+    // A constrained string key is specified only when present AND
+    // non-empty: `""` carries no evidence (D4.5).
+    let specified_str = |key: &str| {
+        payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    };
     for (pattern, key) in [
         (&spec.algorithm, K::ALGORITHM),
         (&spec.driver, K::DRIVER),
@@ -230,32 +247,16 @@ pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
         (&spec.context, K::CONTEXT),
         (&spec.comm, K::COMM),
     ] {
-        if pattern.is_some()
-            && payload
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .is_none()
-        {
+        if pattern.is_some() && !specified_str(key) {
             return false;
         }
     }
     // `driver_not` constrains the driver key too: without a driver to
     // exclude on, the rule cannot be evaluated.
-    if spec.driver_not.is_some()
-        && payload
-            .get(K::DRIVER)
-            .and_then(serde_json::Value::as_str)
-            .is_none()
-    {
+    if spec.driver_not.is_some() && !specified_str(K::DRIVER) {
         return false;
     }
-    if spec.module.is_some()
-        && obs.backend != BackendId::KCrypto
-        && payload
-            .get(K::MODULE)
-            .and_then(serde_json::Value::as_str)
-            .is_none()
-    {
+    if spec.module.is_some() && obs.backend != BackendId::KCrypto && !specified_str(K::MODULE) {
         return false;
     }
     // `uid` is an exact u32: presence + numeric type is specifiedness;

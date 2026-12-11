@@ -570,7 +570,10 @@ const CHECK_HELP: &str = "\
 usage: kryprobe check --system --policy F [--duration N] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
 System-wide policy check: live kcrypto capture evaluated against
-the policy (--policy required: v0.1 has no default policy).
+the policy (--policy required: v0.1 has no default policy). The
+policy reads, parses, and preflights BEFORE capture: `executed`
+stages refuse (exit 2, completion unobserved in 0.3) without
+attaching anything.
 
 flags:
   --system               select-all scope (required)

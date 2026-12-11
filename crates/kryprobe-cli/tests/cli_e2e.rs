@@ -1460,6 +1460,12 @@ fn write_policy(dir: &std::path::Path, text: &str) -> PathBuf {
 
 /// Valid policy whose deny rule matches nothing observable.
 fn clean_policy_text() -> &'static str {
+    "version: 1\nrules:\n  - id: no-such-alg\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: no-such-alg-zzz\n    decision: deny\n"
+}
+
+/// Valid YAML the live preflight refuses: `executed` needs proved
+/// completion and live capture observes none (D4.5).
+fn executed_policy_text() -> &'static str {
     "version: 1\nrules:\n  - id: no-such-alg\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: no-such-alg-zzz\n    decision: deny\n"
 }
 
@@ -1551,6 +1557,40 @@ fn check_bad_policy_exit2_case() {
         "stderr: {}",
         stderr_of(&output)
     );
+}
+
+#[test]
+fn check_executed_stage_exit2_case() {
+    // D4.5 (MUST 5): `executed` refuses BEFORE attachment — exit 2
+    // even when the lane is unusable (no privilege needed, fully
+    // deterministic). Permitting it would certify unprovable absence
+    // as Clean.
+    let scratch = check_scratch("check-exec");
+    let dir = scratch.path();
+    let policy = write_policy(dir, executed_policy_text());
+    let absent = dir.join("absent.o");
+    let output = run_with(
+        &[("KRYPROBE_BPF_DIR", absent.to_str().expect("utf-8 tmp"))],
+        dir,
+        &[
+            "check",
+            "--system",
+            "--duration",
+            "1",
+            "--policy",
+            policy.to_str().expect("utf-8 tmp"),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("unsupported"), "stderr: {stderr}");
+    assert!(stderr.contains("executed"), "stderr: {stderr}");
+    assert!(stderr.contains("no-such-alg"), "rule named: {stderr}");
 }
 
 #[test]
