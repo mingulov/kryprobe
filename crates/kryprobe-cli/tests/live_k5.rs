@@ -991,20 +991,44 @@ fn attribution_golden_python() {
     }
     println!("{TEST}: oracle attached after {:?}", start.elapsed());
 
-    // Oracle-link settle (tier-1 round-15 R15-MAJOR-1): the break
-    // above matches bpftrace's PRE-attach `Attaching N probes...`
-    // print, so the oracle's links may not exist yet — snapshotting
-    // now would freeze a base missing them, and the all-of gate
-    // below would trip instantly on the oracle's own links (the
-    // S-MAJOR-3 shape the snapshot prevents). The lane was asserted
-    // start-clean (0 links), so poll until bpftool shows at least
-    // the oracle's 2 fexit links (`>=`, not `==`: ambient host links
-    // are harmless — the snapshot is only a base and the gate
-    // matches fresh ids by target — while `==` would red on them).
+    // Oracle-link settle (tier-1 round-15 R15-MAJOR-1, hardened
+    // round-16 S16-MINOR-1): the break above matches bpftrace's
+    // PRE-attach `Attaching N probes...` print, so the oracle's
+    // links may not exist yet — snapshotting now would freeze a
+    // base missing them, and the all-of gate below would trip
+    // instantly on the oracle's own links (the S-MAJOR-3 shape the
+    // snapshot prevents). Poll until EACH oracle target id holds a
+    // link — a raw `>= 2` count is target-blind (a foreign fexit
+    // link could substitute for an oracle link), while per-id
+    // presence makes ambient links truly harmless (extra ids are
+    // simply not oracle ids).
+    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
+        Ok(coverage) => coverage,
+        Err(err) => {
+            println!("SKIP: {TEST} needs readable BTF for the oracle settle: {err}");
+            return;
+        }
+    };
+    let mut oracle_ids = Vec::with_capacity(2);
+    for symbol in ["crypto_ahash_digest", "crypto_shash_digest"] {
+        match coverage.core.ids.get(symbol) {
+            Some(id) => oracle_ids.push(*id),
+            None => {
+                println!("SKIP: {TEST} needs oracle target {symbol}, unvalidated on this kernel");
+                return;
+            }
+        }
+    }
     let settle = Instant::now();
     loop {
-        if matches!(link_count_or_none(), Some(n) if n >= 2) {
-            break;
+        if let Some(ids) = link_target_ids_or_none() {
+            let counts = count_ids(&ids);
+            if oracle_ids
+                .iter()
+                .all(|id| counts.get(id).copied().unwrap_or(0) >= 1)
+            {
+                break;
+            }
         }
         assert!(
             oracle
@@ -1012,7 +1036,7 @@ fn attribution_golden_python() {
                 .try_wait()
                 .expect("oracle try_wait")
                 .is_none(),
-            "{TEST}: bpftrace died while links attached: {:?}",
+            "{TEST}: bpftrace died while links attach: {:?}",
             oracle_err.lock().expect("oracle err lock").join("\n")
         );
         assert!(
@@ -1223,7 +1247,15 @@ fn attribution_golden_python() {
     );
     // Single-kh-per-alloc-identity pin (fix wave, G-I1): post-NUL
     // canonicalization makes this deterministic (pre-fix it was
-    // probabilistic — L4 alloc showed 8 key_hashes × 500).
+    // probabilistic — L4 alloc showed 8 key_hashes × 500). The
+    // non-emptiness anchor (tier-1 round-16 S16-MINOR-2): the burst
+    // fires exactly one alloc on an attached leg, so zero decoded
+    // alloc rows is row loss (BPF-side drop or decode-side loss),
+    // never an empty pin.
+    assert!(
+        !alloc_kh.is_empty(),
+        "{TEST}: alloc rows decode (all-of gate observed the alloc link)"
+    );
     for (identity, hashes) in &alloc_kh {
         println!("{TEST}: alloc {identity:?} key_hashes={hashes:?}");
         assert_eq!(
