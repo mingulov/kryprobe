@@ -23,6 +23,10 @@
 //! - Identity chase failures (null/exotic inputs) skip the observation
 //!   entirely (including `KTOT`): `KTOT` counts attributed observations,
 //!   so it equals the `KAGG` sum whenever `KAGG` does not overflow.
+//! - A queued ahash verdict skips the chase instead (tier-2 C4: the
+//!   request lifetime is unproven on the queued path): the return
+//!   count lands in `KTOT` only, reported via `KATTRLOSS`, so `KTOT`
+//!   can exceed the `KAGG` sum by the queued-unattributed count.
 //!
 //! Privacy: the sensor reads pointers (for chasing), `cra_name`,
 //! `cra_driver_name`, the requested alloc name, length words, the shash
@@ -70,7 +74,7 @@ use core::mem::MaybeUninit;
 // the GPL-2.0-only crate — host truth-table-tested, NOT twinned:
 // the sync/queued/terminal paths lack live triggers, so a twin's
 // userspace copy would be unverifiable).
-use kryprobe_bpf_shared::{classify_sync_ret, kerr_for_res, nbytes_for_res};
+use kryprobe_bpf_shared::{chase_for_res, classify_sync_ret, kerr_for_res, nbytes_for_res};
 
 // ---------------------------------------------------------------------------
 // Twinned enum values (mirror: kryprobe-abi/src/kcrypto_agg.rs)
@@ -915,7 +919,10 @@ fn drop_inc(prog: u32, site: u32) {
 }
 
 /// Attribution-loss flag: `KWHO`/`KERR`/`KPARAMS` insert failed
-/// while the key stayed absent. Bumps this CPU's lane of the `prog`
+/// while the key stayed absent, or a queued ahash observation
+/// skipped its identity chase (tier-2 C4 MAJOR — the chase is
+/// unproven there, so the observation is unattributable by
+/// construction). Bumps this CPU's lane of the `prog`
 /// slot in the dedicated `KATTRLOSS` array, each increment saturating
 /// at 255 (F02/BPF2: a lazily inserted `KIDN` marker went blind
 /// exactly when the identity gate filled, so loss rides its own
@@ -1426,6 +1433,32 @@ fn who_record(
         }
     }
     record_kerr(prog, kh, kerr);
+}
+
+/// Record one QUEUED ahash observation with the identity chase
+/// skipped (tier-2 C4 MAJOR): on the queued path the crypto
+/// engine can run completion independently of the submitter
+/// reaching fexit (`crypto/crypto_engine.c`, 7.4 tree), so the
+/// request lifetime at fexit is unproven — no chase and no name
+/// read may run. The return count is preserved in this
+/// program's `KTOT` slot (calls + queued); the missing
+/// attribution is reported via `KATTRLOSS` ([`who_drops_inc`]).
+/// No `KAGG` row (there is no identity to key it by), no
+/// `KWHO`/`KERR`/ring event. Sync legs need no rule: their
+/// wrappers wait the queued pair away (`crypto_wait_req`), so a
+/// queued verdict there is terminal and the request lifetime is
+/// proven by completion.
+#[inline(always)]
+fn observe_queued_unattributed(prog: u32, nbytes: u64) -> i32 {
+    // SAFETY: helper with no pointer arguments.
+    let now = unsafe { bpf_ktime_get_ns() };
+    if let Some(tot) = KTOT.get_ptr_mut(prog) {
+        unsafe {
+            update_slot(tot, nbytes, now, KRES_QUEUED);
+        }
+    }
+    who_drops_inc(prog);
+    0
 }
 
 /// Record one attributed observation: build the key (volatile-zeroed,
@@ -2005,9 +2038,17 @@ fn kcrypto_ahash_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASH, KDROPS_FRET);
         return 0;
     };
+    let res = classify_ret(ret as i32);
     let nbytes = read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64;
-    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    // Queued identity is unavailable (tier-2 C4 MAJOR): the
+    // shared `chase_for_res` pin skips the chase on QUEUED (the
+    // digest wrapper never adjusts `nbytes`, so the eager length
+    // above stays — only the chase is unproven there).
+    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
     if alg == 0 {
+        if res == KRES_QUEUED {
+            return observe_queued_unattributed(KPROG_AHASH, nbytes);
+        }
         drop_inc(KPROG_AHASH, KDROPS_CHASE);
         return 0;
     }
@@ -2015,7 +2056,7 @@ fn kcrypto_ahash_inner(ctx: FExitContext) -> i32 {
         KPROG_AHASH,
         KFAM_AHASH,
         KOP_DIGEST,
-        classify_ret(ret as i32),
+        res,
         nbytes,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2167,8 +2208,15 @@ fn kcrypto_ahashfinal_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHFINAL, KDROPS_FRET);
         return 0;
     };
-    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    let res = classify_ret(ret as i32);
+    // Queued identity is unavailable (tier-2 C4 MAJOR — the
+    // shared `chase_for_res` pin; final is a finup passthrough
+    // with documented queued returns).
+    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
     if alg == 0 {
+        if res == KRES_QUEUED {
+            return observe_queued_unattributed(KPROG_AHASHFINAL, 0);
+        }
         drop_inc(KPROG_AHASHFINAL, KDROPS_CHASE);
         return 0;
     }
@@ -2176,7 +2224,7 @@ fn kcrypto_ahashfinal_inner(ctx: FExitContext) -> i32 {
         KPROG_AHASHFINAL,
         KFAM_AHASH,
         KOP_FINAL,
-        classify_ret(ret as i32),
+        res,
         0,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2224,8 +2272,14 @@ fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
     let nbytes = nbytes_for_res(res, || {
         read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
     });
-    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    // Queued identity is unavailable (tier-2 C4 MAJOR): the
+    // shared `chase_for_res` pin skips the chase on QUEUED, the
+    // same unproven-lifetime argument as the lazy length above.
+    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
     if alg == 0 {
+        if res == KRES_QUEUED {
+            return observe_queued_unattributed(KPROG_AHASHFINUP, nbytes);
+        }
         drop_inc(KPROG_AHASHFINUP, KDROPS_CHASE);
         return 0;
     }
@@ -2271,8 +2325,15 @@ fn kcrypto_ahashinit_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHINIT, KDROPS_FRET);
         return 0;
     };
-    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    let res = classify_ret(ret as i32);
+    // Queued identity is unavailable (tier-2 C4 MAJOR — the
+    // shared `chase_for_res` pin; init returns the alg verdict
+    // directly like the other raw ahash legs).
+    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
     if alg == 0 {
+        if res == KRES_QUEUED {
+            return observe_queued_unattributed(KPROG_AHASHINIT, 0);
+        }
         drop_inc(KPROG_AHASHINIT, KDROPS_CHASE);
         return 0;
     }
@@ -2280,7 +2341,7 @@ fn kcrypto_ahashinit_inner(ctx: FExitContext) -> i32 {
         KPROG_AHASHINIT,
         KFAM_AHASH,
         KOP_INIT,
-        classify_ret(ret as i32),
+        res,
         0,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2440,8 +2501,14 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
     let nbytes = nbytes_for_res(res, || {
         read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
     });
-    let alg = chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg);
+    // Queued identity is unavailable (tier-2 C4 MAJOR): the
+    // shared `chase_for_res` pin skips the chase on QUEUED, the
+    // same unproven-lifetime argument as the lazy length above.
+    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
     if alg == 0 {
+        if res == KRES_QUEUED {
+            return observe_queued_unattributed(KPROG_AHASHUPDATE, nbytes);
+        }
         drop_inc(KPROG_AHASHUPDATE, KDROPS_CHASE);
         return 0;
     }
