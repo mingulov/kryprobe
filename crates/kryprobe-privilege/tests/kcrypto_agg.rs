@@ -45,6 +45,7 @@ use kryprobe_privilege::btf_resolve::{
     resolve_member_offset, resolve_route_btf_ids, resolve_route_func_presence,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
+use kryprobe_privilege::kcrypto_fence::{CloseOutcome, close_kernel_fence};
 use kryprobe_privilege::mapops::{
     map_get_next_key, map_lookup_bytes, map_update_bytes, possible_cpus,
 };
@@ -239,6 +240,22 @@ impl Sensor {
         }
         assert_eq!(links.len(), want);
         Self { loaded, links }
+    }
+
+    /// Quiesce before terminal reads (tier-2 C6 MAJOR-2): detach
+    /// FIRST (stops new BPF invocations at the source), then close
+    /// the kernel fence and require the `Quiescent` receipt — the
+    /// lane mirrors the product F1 order
+    /// (`detach_and_close_fence`). Every oracle read below
+    /// (`dump_kagg`/`dump_ktot`/`dump_kqskip`/`drain_ring`/
+    /// `dump_kerr`/KWHO joins) runs past this call, so the three
+    /// non-atomic map dumps compare settled maps, never live ones.
+    fn detach_and_fence(&mut self) {
+        self.links.clear();
+        match close_kernel_fence(&self.loaded.maps).expect("lane fence close") {
+            CloseOutcome::Quiescent(_) => {}
+            CloseOutcome::Pending => panic!("lane fence never drained (sick machine?)"),
+        }
     }
 }
 
@@ -864,6 +881,60 @@ fn capture_gates_classify_agg_tables() {
     assert!(matches!(gate_burst(&rows, ops), CaptureVerdict::Short(_)));
 }
 
+/// The reconciling oracle is load-bearing on a NONZERO omission
+/// (tier-2 C6 MAJOR-2): a totals table whose `KTOT` exceeds
+/// `ΣKAGG` by exactly the independently measured `KQSKIP`
+/// (`qskip = 2` here, on calls/queued only — an omission charges
+/// zero bytes and never ok/errors) passes; the same table with
+/// `qskip = 0` fails. Host-side (no BPF): pins the formula the
+/// five lane oracles share, where live traffic always yields
+/// `qskip == 0`.
+#[test]
+fn totals_oracle_reconciles_nonzero_qskip() {
+    let rows = vec![
+        agg_row(KFAM_SK, KOP_ENC, KRES_OK, "cbc(aes)", 50, 1600, 50, 0, 0),
+        agg_row(KFAM_SK, KOP_DEC, KRES_OK, "cbc(aes)", 50, 1600, 50, 0, 0),
+        agg_row(KFAM_SK, KOP_ENC, KRES_QUEUED, "cbc(aes)", 3, 96, 0, 0, 3),
+    ];
+    // ΣKAGG: calls 103, bytes 3296, ok 100, errors 0, queued 3.
+    // KTOT with two queued omissions (KTOT-only by design):
+    // calls 105, queued 5, bytes/ok/errors unchanged.
+    let tot = VAgg {
+        calls: 105,
+        bytes: 3296,
+        ok: 100,
+        errors: 0,
+        queued: 5,
+        first_ns: 100,
+        last_ns: 200,
+        lat: [0; 8],
+    };
+    assert_totals_conservation(&rows, &tot, 2, "nonzero-qskip");
+}
+
+/// Companion: the same nonzero-gap table FAILS without the
+/// reconciliation term — the oracle is not a vacuous equality.
+#[test]
+#[should_panic(expected = "KTOT.calls != ΣKAGG + KQSKIP")]
+fn totals_oracle_rejects_unreconciled_gap() {
+    let rows = vec![
+        agg_row(KFAM_SK, KOP_ENC, KRES_OK, "cbc(aes)", 50, 1600, 50, 0, 0),
+        agg_row(KFAM_SK, KOP_DEC, KRES_OK, "cbc(aes)", 50, 1600, 50, 0, 0),
+        agg_row(KFAM_SK, KOP_ENC, KRES_QUEUED, "cbc(aes)", 3, 96, 0, 0, 3),
+    ];
+    let tot = VAgg {
+        calls: 105,
+        bytes: 3296,
+        ok: 100,
+        errors: 0,
+        queued: 5,
+        first_ns: 100,
+        last_ns: 200,
+        lat: [0; 8],
+    };
+    assert_totals_conservation(&rows, &tot, 0, "unreconciled-gap");
+}
+
 /// `ok + errors + queued == calls` on every row (the conservation law;
 /// destroy rows are exempt — none exist — see the BPF limitation note).
 fn assert_conservation(rows: &[AggRow], what: &str) {
@@ -1030,9 +1101,10 @@ fn skcipher_exactness() {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let sensor = Sensor::attach();
+            let mut sensor = Sensor::attach();
             let counts = alg_fixture::skcipher_roundtrip("cbc(aes)", 50).expect("skcipher traffic");
             assert_eq!((counts.enc, counts.dec), (50, 50));
+            sensor.detach_and_fence();
             let rows = dump_kagg(&sensor);
             let tot = dump_ktot(&sensor);
             let ring = drain_ring(&sensor);
@@ -1118,10 +1190,11 @@ fn aead_exactness_and_bad_tag_errors() {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let sensor = Sensor::attach();
+            let mut sensor = Sensor::attach();
             let counts = alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead traffic");
             assert_eq!((counts.enc, counts.dec), (10, 10));
             alg_fixture::aead_decrypt_bad_tag("gcm(aes)").expect("bad-tag decrypt must EBADMSG");
+            sensor.detach_and_fence();
             let rows = dump_kagg(&sensor);
             let tot = dump_ktot(&sensor);
             let ring = drain_ring(&sensor);
@@ -1217,7 +1290,7 @@ fn hash_points_observed() {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let sensor = Sensor::attach();
+            let mut sensor = Sensor::attach();
             let single = alg_fixture::hash_digest("sha256", 10).expect("hash traffic");
             assert_eq!(single.digests, 10);
             assert_eq!(single.digest_len, 32);
@@ -1225,6 +1298,7 @@ fn hash_points_observed() {
                 .finish(6)
                 .expect("cloned finup traffic and digest goldens");
             assert_eq!((multi.digests, multi.digest_len), (6, 32));
+            sensor.detach_and_fence();
             let rows = dump_kagg(&sensor);
             let tot = dump_ktot(&sensor);
             let ring = drain_ring(&sensor);
@@ -1340,7 +1414,7 @@ fn burst_exactness_near_million() {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let sensor = Sensor::attach();
+            let mut sensor = Sensor::attach();
             // Distinct alg from the skcipher test (parallel-run isolation).
             let burst = alg_fixture::burst_encrypt("ctr(aes)", 10).expect("burst traffic");
             assert!(
@@ -1348,6 +1422,7 @@ fn burst_exactness_near_million() {
                 "burst made sensible progress: {}",
                 burst.ops
             );
+            sensor.detach_and_fence();
             let rows = dump_kagg(&sensor);
             let tot = dump_ktot(&sensor);
             let ring = drain_ring(&sensor);
@@ -1880,7 +1955,7 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     if !require_akcipher_routes() {
         return;
     }
-    let sensor = Sensor::attach();
+    let mut sensor = Sensor::attach();
     let Some((enc_n, dec_rc)) = keyctl_pkey_traffic(&km) else {
         return;
     };
@@ -1900,6 +1975,7 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
             return;
         }
     }
+    sensor.detach_and_fence();
     let rows = dump_kagg(&sensor);
     let ring = drain_ring(&sensor);
     assert_no_overflow(&sensor, &ring, "akcipher-terminal-error");
@@ -1980,7 +2056,7 @@ fn queued_lengths_and_kerr_stay_honest() {
     if !lane_ready("queued_lengths_and_kerr_stay_honest") {
         return;
     }
-    let sensor = Sensor::attach();
+    let mut sensor = Sensor::attach();
     // Broad sync traffic (no queued rows expected on sync-driver
     // hosts — the invariant binds whenever any appear, e.g. on
     // async-driver hosts, where a direct trigger is infeasible:
@@ -1990,6 +2066,7 @@ fn queued_lengths_and_kerr_stay_honest() {
     // security-policy change the suite must not make).
     let dig = alg_fixture::hash_digest("sha256", 5).expect("hash traffic");
     assert_eq!(dig.digests, 5);
+    sensor.detach_and_fence();
     let rows = dump_kagg(&sensor);
     assert!(!rows.is_empty(), "traffic produced rows to scan");
     // MAJOR#3: a QUEUED update/finup row charges 0 bytes — on the
@@ -2058,9 +2135,10 @@ fn unproven_params_yield_rows_without_params() {
         );
         return;
     }
-    let sensor = Sensor::attach();
+    let mut sensor = Sensor::attach();
     let counts = alg_fixture::skcipher_roundtrip("cbc(aes)", 5).expect("skcipher traffic");
     assert_eq!((counts.enc, counts.dec), (5, 5));
+    sensor.detach_and_fence();
     let rows = dump_kagg(&sensor);
     // Rows flow: the alloc leg emits its requested-name row.
     // (`>= 1`: shared-VM background binds only add rows.)

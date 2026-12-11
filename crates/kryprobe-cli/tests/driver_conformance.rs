@@ -678,6 +678,7 @@ fn expected_agg_coverage(attached: usize, expected: usize, decoded: u64) -> Cove
     ]);
     let mut attribution = DimensionCoverage::new(complete, zero);
     attribution.counters.push(counter("who_drops", 0));
+    attribution.counters.push(counter("queued_omissions", 0));
     let mut completion = DimensionCoverage::new(CoverageStatus::Unknown, zero);
     completion
         .counters
