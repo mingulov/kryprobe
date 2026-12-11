@@ -949,6 +949,84 @@ fn report_json_handfed_shape_case() {
     assert_eq!(doc["observations"].as_array().expect("obs array").len(), 1);
 }
 
+/// WHO attribution fixture (shape-gated keys only).
+fn who_obs_e2e(id: u64, tid: u32, tgid: u32, comm: &str, uid: u32) -> NativeObservation {
+    NativeObservation {
+        id: ObservationId::new(id),
+        backend: BackendId::KCrypto,
+        target: None,
+        object: None,
+        implementation: None,
+        phase: EvidencePhase::Discovered,
+        call_kind: CallKind::Unknown,
+        operation_class: OperationClass::Unknown,
+        native_name: None,
+        native_code: None,
+        native_result: NativeResult::KCrypto { status: 0 },
+        started_ns: Some(10),
+        ended_ns: Some(20),
+        correlation: None,
+        integrity: IntegrityRef::new(0),
+        backend_payload: serde_json::json!({
+            "row": "who",
+            "key_hash": 194,
+            "tgid": tgid,
+            "tid": tid,
+            "comm": comm,
+            "uid": uid,
+            "cgroup": 7,
+            "stack": {"id": -22, "frames": []},
+            "calls": 6,
+            "first_ns": 10,
+            "last_ns": 20,
+            "capture_profile": "api-returns",
+        }),
+    }
+}
+
+#[test]
+fn who_display_filter_keeps_aggregate_totals_identical() {
+    // D4.4 (MUST 4): a WHO display filter hides WHO rows but the
+    // filtered and unfiltered renders of the same fixture carry
+    // identical aggregate rows and TOTAL — filtering judges views,
+    // never totals.
+    use kryprobe_cli::request_filter::apply_request_filter;
+    use kryprobe_privilege::kcrypto_context::{ContextFilter, UnknownPolicy};
+    let observations = vec![
+        agg_obs(
+            1, "skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process", 10, 1000, 10, 0, 0,
+        ),
+        totals_obs(2, 10, 1000, 10, 0, 0),
+        who_obs_e2e(3, 101, 100, "bash", 1000),
+        who_obs_e2e(4, 102, 200, "sh", 1000),
+    ];
+    let coverage = healthy_coverage(4);
+    let plain = kryprobe_report::live_render::render_watch_tables(&observations, &coverage, None);
+    let filter = ContextFilter {
+        submitter_pid: Some(100),
+        submitter_uid: None,
+        submitter_comm: None,
+        unknown_policy: UnknownPolicy::Exclude,
+    };
+    let view = apply_request_filter(&observations, &filter, "evidence:v1", "rule:v1");
+    assert_eq!(view.observations.len(), 3, "one WHO row hides");
+    assert_eq!(view.tally.filtered_out, 1);
+    let filtered =
+        kryprobe_report::live_render::render_watch_tables(&view.observations, &coverage, None);
+    let total_of = |text: &str| {
+        text.lines()
+            .find(|line| line.starts_with("TOTAL("))
+            .expect("TOTAL line")
+            .to_owned()
+    };
+    assert_eq!(
+        total_of(&filtered),
+        total_of(&plain),
+        "identical TOTAL under filter"
+    );
+    assert_eq!(total_of(&plain), "TOTAL(api-returns) - - - 10 1000 10 0 0");
+}
+
 /// Spawn with caller-controlled env + cwd (deterministic locator tiers).
 fn run_with(env: &[(&str, &str)], cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(kryprobe());

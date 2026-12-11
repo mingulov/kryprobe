@@ -93,11 +93,14 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   three. Legacy workload selectors (`--pid`, `--tree`, `--cgroup`,
   `--unit`) stay deferred past v0.1 and are rejected naming the
   deferral; `--comm` filters are unchanged.
-- `--filter-pid` selects the observed submitter's process ID (TGID),
-  not a single thread ID. These filters apply to attribution rows;
-  aggregate rows and TOTAL remain system-wide and are labeled as such
-  in human output. JSON and JSONL aggregate observations likewise remain
-  system-wide.
+- `--filter-pid`/`--filter-uid`/`--filter-comm` are WHO display
+  filters: they hide or show WHO attribution rows after capture
+  ingestion, per request. `--filter-pid` selects the observed
+  submitter's process ID (TGID), not a single thread ID. Aggregate
+  rows and TOTAL remain system-wide under any filter (a filtered
+  and an unfiltered capture of the same fixture render identical
+  aggregate totals) and are labeled as such in human output. JSON
+  and JSONL aggregate observations likewise remain system-wide.
 - M1 workload views (`watch`/`report --system`, `check --system`):
   `--group-by cgroup|container` renders the common typed workload
   report (per-workload crypto call counts joined to kernel

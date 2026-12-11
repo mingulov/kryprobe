@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Post-ingestion per-request submitter filtering (P6-N3).
+//! Post-ingestion WHO display filtering (P6-N3, labeled D4.4).
 //!
 //! Applies [`ContextFilter`](kryprobe_privilege::kcrypto_context::ContextFilter)
 //! to captured observations AFTER ingestion, per request — capture is
 //! unfiltered, views filter. Wired into the production watch/report
-//! paths (CLI `--filter-pid`/`--filter-uid`/`--filter-comm`):
+//! paths (CLI `--filter-pid`/`--filter-uid`/`--filter-comm`, WHO
+//! attribution rows only — agg rows and TOTAL stay system-wide):
 //!
 //! - api-returns who rows (the qualifiable path): the submitter is
 //!   rebuilt from the row's own decoded scalars through

@@ -111,11 +111,40 @@ error class maps to `-EIO`, whatever the true kernel errno was. The
 representative status cannot satisfy a predicate that requires the
 exact original errno; aggregate rows carry no `native_code`.
 
-Exact native errnos appear only as `who` `first_errno`, rendered when
-the value is a real failure (negative, neither `-EINPROGRESS` nor
-`-EBUSY`). A row for `ENOKEY` carries the selected driver but states
+Exact native errnos appear only as `who` `first_errno`, at
+row-hash scope: the first ERR-verdict return for that `kh`,
+rendered when negative. Every negative `KERR` value is a
+terminal error by construction — the BPF gates `KERR` on ERR
+verdicts, so a queued return (or a positive output length)
+records 0 and never consumes the slot. A row for `ENOKEY`
+carries the selected driver but states
 no driver-body execution: selection is observed, entry is unproven,
 and zero successful work is counted.
+
+## WHO scope: current-task context, not caller biography
+
+A `who` row is keyed by row hash + thread group (`kh`, `tgid`)
+and carries the CURRENT TASK's context as observed at the hooked
+returns — `tgid`/`tid`/`comm`/`uid`/`cgroup`, the parent's
+`ppid`/`pcomm`, a first-seen kernel stack id, and the
+`first_ns`/`last_ns` seen-edge stamps. First-seen fields freeze
+at insert; the hit path updates only `calls`, `last_ns`, `tid`
+and `comm` (last-writer). `first_ns` is the first observed
+return for the row, `last_ns` the latest — an observation
+window, never a task lifetime.
+
+The row makes no caller-lifetime or origin claim: the named pid
+may be dead or recycled by display time, the comm may have been
+renamed, and the observed task is the context the return ran in,
+not proof of ultimate origin. Identity fields are snapshots for
+attribution display; lifetime questions are out of scope.
+
+`--filter-pid`/`--filter-uid`/`--filter-comm` are WHO display
+filters over these rows (TGID, exact uid, exact decoded comm).
+They hide or show WHO rows after capture ingestion; aggregate
+rows and `TOTAL(api-returns)` stay system-wide, so a filtered
+and an unfiltered capture of the same fixture render identical
+aggregate totals.
 
 ## Completion and latency are unobserved
 
