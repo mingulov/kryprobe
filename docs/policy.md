@@ -39,7 +39,7 @@ are wildcards, `{}` matches everything in the rule's source.
 
 | Key | Matches |
 |-----|---------|
-| `stage` | `selected` (transform/selection observed), `returned` (API invocation returned, no provider-entry claim), or `executed` (completion evidence observed — api-returns rows never match) |
+| `stage` | `selected` (successful transform selection observed — failed allocations never match), `returned` (API invocation returned, no provider-entry claim), or `executed` (completion evidence observed — refused before capture on the live path, exit 2; api-returns rows never match) |
 | `algorithm` | Kernel algorithm name, exact or glob (`md5`, `cbc(*)`) |
 | `driver` | Kernel driver name, exact or glob |
 | `driver_not` | Matches when the `driver` glob does NOT match |
@@ -58,7 +58,9 @@ String keys are D5 globs: `*` spans any run (including empty),
 brackets, backslashes, and braces never carry meaning. Matching
 is byte-wise over the whole value. A deny rule is not matched against
 an observation missing a constrained key, even if a wildcard would match
-an empty string.
+an empty string — and a present-but-empty value (`""`, e.g. an alloc
+row's driver: no transform chosen yet) is equally unevaluable, never
+a match and never a clean miss.
 
 ## Verdicts
 
@@ -73,13 +75,25 @@ an empty string.
 ## Fail-closed rule (unevaluable rules)
 
 A `deny` rule is evaluated only against observations carrying every
-key it constrains. A `deny` rule with in-source observations but
-none fully specified makes the capture `Inconclusive` (dimension
-`evidence-shape`) — never `Clean`. Failing closed here is load-bearing:
+key it constrains, present and non-empty. A `deny` rule with
+in-source observations but none fully specified makes the capture
+`Inconclusive` (dimension `evidence-shape`) — never `Clean`.
+Failing closed here is load-bearing:
 a `Clean` verdict must mean "checked and absent", not "could not
 evaluate". An unsupported deny or a deny for a source outside the
 capture makes the verdict inconclusive even when another deny can be
 checked. A confirmed matching violation still takes precedence.
+
+## Live preflight (before attachment)
+
+`check` preflights the parsed policy before any capture: a
+kernel-crypto rule with `stage: executed` refuses with exit 2
+(naming the rule), on every lane. Live capture observes API
+returns, never completion — permitting `executed` would certify
+unprovable absence as `Clean`. `selected` and `returned` stages
+evaluate normally; carrier rows (totals/ident) never match a
+staged rule, empty driver values never satisfy a driver
+constraint, and failed allocations never satisfy `selected`.
 
 An empty workload selection can be clean when the capture source is
 known, the applicable deny rules are supported, and coverage is complete.
