@@ -1156,11 +1156,6 @@ fn resolve_kcrypto_bringup_from(bytes: &[u8]) -> Result<KcryptoBringup, BtfError
     })
 }
 
-/// One-parse hook coverage for live/doctor display (D4.2): core
-/// buckets + route buckets with layout-darkened families
-/// stripped (same computation as bring-up, re-resolved fresh —
-/// the pre-existing route-display discipline; TOCTOU divergence
-/// from the live session's bring-up is accepted as for route).
 /// Unprivileged bringup resolution (tier-1 MAJOR): the same
 /// one-parse computation production bring-up loads against
 /// (need from validated hooks, family-scoped offsets, darkened
@@ -1174,6 +1169,11 @@ pub fn resolve_kcrypto_bringup() -> Result<KcryptoBringup, BtfError> {
     resolve_kcrypto_bringup_from(bytes)
 }
 
+/// One-parse hook coverage for live/doctor display (D4.2): core
+/// buckets + route buckets with layout-darkened families
+/// stripped (same computation as bring-up, re-resolved fresh —
+/// the pre-existing route-display discipline; TOCTOU divergence
+/// from the live session's bring-up is accepted as for route).
 /// Only BTF I/O/parse and shared-layout failures are `Err`
 /// (an all-darkened bind set still resolves alloc-only).
 pub fn resolve_hook_coverage() -> Result<HookCoverage, BtfError> {
@@ -2074,7 +2074,15 @@ struct FamilyEntries {
 ///
 /// Fail-closed legacy: full family need, and the first darken's
 /// error re-raises (same consultation order as the historical
-/// walk, so the first defect still wins exactly as before).
+/// walk, so the first defect still wins — except in one
+/// multi-defect corner, tier-1 MN-4: when an early family bind
+/// darkens and a later family's bind succeeds, the retrying walk
+/// proves the shared tail through that later bind, so a tail
+/// failure wins where the historical walk stopped at the earlier
+/// bind error. Single-defect identity is unchanged; the corner
+/// needs two simultaneous BTF defects and the wrapper has no
+/// callers left — scoped bring-up (which reports darkens on the
+/// `Ok` path) supersedes it).
 fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     let (off, darkened) = aggregate_offsets_from_btf_for(btf, FamilyNeed::ALL)?;
     if let Some(first) = darkened.first() {
@@ -2104,7 +2112,11 @@ fn aggregate_offsets_from_btf_for(
     // name must land on that SAME id. Binds interleave with member
     // proofs in consultation order (struct touch order matches the
     // pre-shape member order), so multi-defect error precedence is
-    // unchanged: the first defect in consultation order wins.
+    // unchanged — with one exception (tier-1 MN-4): a recorded
+    // Phase A darken loses to a later Phase B tail failure (the
+    // tail proves through the retrying family's bind and its `?`
+    // discards the recorded darken). The first defect in
+    // consultation order wins everywhere else.
     let mut darkened: Vec<FamilyDarken> = Vec::new();
     let mut entries = FamilyEntries::default();
     // Family KCFG words (darkened families keep zeros — unread,

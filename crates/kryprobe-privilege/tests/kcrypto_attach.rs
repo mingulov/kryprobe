@@ -23,8 +23,8 @@ use kryprobe_privilege::bpfloader::{
 };
 use kryprobe_privilege::btf_resolve::{
     KCRYPTO_CORE_PROGRAMS, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
-    core_symbol_for_program, resolve_aggregate_offsets, resolve_btf_ids, resolve_kcrypto_bringup,
-    resolve_lifecycle_offsets, resolve_route_btf_ids, route_symbol_for_program,
+    core_symbol_for_program, resolve_core_btf_ids, resolve_core_func_presence,
+    resolve_kcrypto_bringup, resolve_lifecycle_offsets, route_symbol_for_program,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -285,17 +285,52 @@ fn btf_available() -> bool {
 }
 
 #[test]
-fn resolve_btf_ids_finds_p0_symbols() {
+fn core_symbols_partition_live_btf() {
+    // Tier-1 MJ-2: per-hook admission — core absence is ordinary
+    // per-kernel variation, so this pins the partition (every
+    // symbol in exactly one bucket, cross-checked against raw
+    // FUNC presence), never a 9/9 presence count.
     if !btf_available() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
     }
-    let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-    assert_eq!(ids.len(), KCRYPTO_SYMBOLS.len());
-    // Presence by NAME, never hardcoded ids (ids vary by kernel).
-    for name in KCRYPTO_SYMBOLS {
-        let id = ids.get(*name).unwrap_or_else(|| panic!("{name} missing"));
-        assert!(*id > 0, "{name} id must be nonzero");
+    let core = resolve_core_btf_ids().expect("core resolve reads BTF");
+    assert_eq!(
+        core.ids.len() + core.missing.len() + core.incompatible.len(),
+        KCRYPTO_SYMBOLS.len(),
+        "every core symbol lands in exactly one bucket"
+    );
+    let raw = resolve_core_func_presence().expect("raw FUNC presence reads BTF");
+    for symbol in KCRYPTO_SYMBOLS {
+        let in_ids = core.ids.contains_key(*symbol);
+        let drifted = core
+            .incompatible
+            .iter()
+            .any(|drift| drift.symbol == *symbol);
+        let missing = core.missing.iter().any(|name| name == symbol);
+        assert_eq!(
+            [in_ids, drifted, missing]
+                .iter()
+                .filter(|bucket| **bucket)
+                .count(),
+            1,
+            "{symbol} lands in exactly one bucket"
+        );
+        if raw[*symbol] {
+            assert!(
+                in_ids || drifted,
+                "{symbol} has a raw BTF FUNC so it validates or drifts, never missing"
+            );
+        } else {
+            assert!(
+                missing,
+                "{symbol} has no raw BTF FUNC so it is missing, never validated"
+            );
+        }
+    }
+    // Validated by NAME, never hardcoded ids (ids vary by kernel).
+    for (symbol, id) in &core.ids {
+        assert_ne!(*id, 0, "{symbol} validated id is a real FUNC id");
     }
 }
 
@@ -339,7 +374,15 @@ fn resolve_lifecycle_offsets_are_structural() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
     }
-    let off = resolve_lifecycle_offsets().expect("lifecycle offsets must resolve");
+    // SKIP on unproven layout (tier-1 MJ-2): the production
+    // lifecycle load refuses here too (`ConfiguredError::Resolve`).
+    let off = match resolve_lifecycle_offsets() {
+        Ok(off) => off,
+        Err(err) => {
+            println!("SKIP: lifecycle offsets unproven on this kernel: {err}");
+            return;
+        }
+    };
     // P1e/E1: print the live resolution so a `--nocapture` resolving
     // run binds the refcount verdict (`refcnt_present`) to the
     // resolving kernel (output only — assertions below unchanged).
@@ -355,8 +398,24 @@ fn resolve_lifecycle_offsets_are_structural() {
         assert!(value < 4096, "{name}={value} out of range");
     }
     // Cross-consumer agreement: the lifecycle request link resolves
-    // the same members the aggregate identity chain uses.
-    let agg = resolve_aggregate_offsets().expect("aggregate offsets must resolve");
+    // the same members the aggregate identity chain uses. The
+    // aggregate side reads the production bringup (tier-1 MJ-2),
+    // and the check needs a non-darkened kernel — a darkened
+    // family's bringup words are zeroed by design, so agreement
+    // with the fully-resolved lifecycle set cannot hold there.
+    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    if !bringup.darkened.is_empty() {
+        println!(
+            "SKIP: lifecycle/aggregate cross-check needs a non-darkened kernel: {:?}",
+            bringup
+                .darkened
+                .iter()
+                .map(|d| d.family)
+                .collect::<Vec<_>>()
+        );
+        return;
+    }
+    let agg = &bringup.off;
     assert_eq!(off.req_base, agg.sk_req_base, "same skcipher_request.base");
     assert_eq!(off.req_tfm, agg.async_tfm, "same async_request.tfm");
     assert_eq!(off.tfm_alg, agg.tfm_alg, "same tfm.__crt_alg");
@@ -401,18 +460,16 @@ fn guard(generation: u32) -> GenerationGuard {
 
 /// All 9 attach ids, keyed by section suffix (the honest `load_kcrypto`
 /// shape: every program binds its own symbol's BTF id).
+/// Validated-hook entries for the attach/pin lanes (tier-1 MJ-2):
+/// unvalidated core symbols skip like unvalidated route symbols —
+/// production attaches validated hooks only, never the full nine.
 fn all_attach_ids(
     ids: &std::collections::HashMap<String, u32>,
     route_ids: &std::collections::HashMap<String, u32>,
 ) -> Vec<(String, u32)> {
     let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
         .iter()
-        .map(|name| {
-            let id = ids
-                .get(*name)
-                .unwrap_or_else(|| panic!("{name} missing from resolver output"));
-            ((*name).to_owned(), *id)
-        })
+        .filter_map(|name| ids.get(*name).map(|id| ((*name).to_owned(), *id)))
         .collect();
     for name in KCRYPTO_ROUTE_SYMBOLS {
         if let Some(id) = route_ids.get(*name) {
@@ -456,14 +513,17 @@ fn attach_all_points() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
-    let route_ids = &route.ids;
-    // ONE load of the true 17-prog object with the core ids plus the
-    // route ids that resolve here; every program binds its own
-    // section suffix, unresolvable route sections skip as Missing.
-    let entries = all_attach_ids(&ids, route_ids);
+    // Same bringup the production loader computes (tier-1 MJ-2).
+    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    // ONE load of the true 17-prog object with the validated core +
+    // route ids; every program binds its own section suffix,
+    // unvalidated sections skip as Missing.
+    let entries = all_attach_ids(&bringup.core.ids, &bringup.route.ids);
     let want = entries.len();
+    if want == 0 {
+        println!("SKIP: attach matrix needs ≥1 validated hook (none on this kernel)");
+        return;
+    }
     let (loaded, statuses) = load_kcrypto(&bytes, &entries, None)
         .unwrap_or_else(|err| panic!("sensor load failed: {err}"));
     assert_eq!(statuses.len(), 17);
@@ -548,11 +608,14 @@ fn pin_roundtrip_proves_r2_and_cleanup() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
-    let route_ids = &route.ids;
-    let (loaded, _) = load_kcrypto(&bytes, &all_attach_ids(&ids, route_ids), None)
-        .unwrap_or_else(|err| panic!("load for pin roundtrip failed: {err}"));
+    // Same bringup the production loader computes (tier-1 MJ-2).
+    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    let (loaded, _) = load_kcrypto(
+        &bytes,
+        &all_attach_ids(&bringup.core.ids, &bringup.route.ids),
+        None,
+    )
+    .unwrap_or_else(|err| panic!("load for pin roundtrip failed: {err}"));
     // Dotted names reject typed even as root (no syscall attempted).
     assert!(
         matches!(

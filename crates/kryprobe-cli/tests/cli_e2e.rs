@@ -1586,8 +1586,10 @@ fn check_bad_policy_exit2_case() {
 fn check_executed_stage_exit2_case() {
     // D4.5 (MUST 5): `executed` refuses BEFORE attachment — exit 2
     // even when the lane is unusable (no privilege needed, fully
-    // deterministic). Permitting it would certify unprovable absence
-    // as Clean.
+    // deterministic). On the scoped lane permitting it would certify
+    // unprovable absence as Clean (no coverage dimensions there);
+    // system-wide the same rule would read Inconclusive, and the
+    // refusal keeps the sharper exit-2 usage error.
     let scratch = check_scratch("check-exec");
     let dir = scratch.path();
     let policy = write_policy(dir, executed_policy_text());
@@ -1600,6 +1602,43 @@ fn check_executed_stage_exit2_case() {
             "--system",
             "--duration",
             "1",
+            "--policy",
+            policy.to_str().expect("utf-8 tmp"),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("unsupported"), "stderr: {stderr}");
+    assert!(stderr.contains("executed"), "stderr: {stderr}");
+    assert!(stderr.contains("no-such-alg"), "rule named: {stderr}");
+}
+
+#[test]
+fn check_scoped_executed_stage_exit2_case() {
+    // Tier-1 MN-11: the refusal above fires on the scoped lane too,
+    // where the load-bearing behavior lives (the scoped evaluator
+    // has no coverage dimensions, so an `executed` deny would
+    // otherwise certify unprovable absence as Clean). Same
+    // unusable-lane setup — the preflight runs before any capture.
+    let scratch = check_scratch("check-exec-scoped");
+    let dir = scratch.path();
+    let policy = write_policy(dir, executed_policy_text());
+    let absent = dir.join("absent.o");
+    let output = run_with(
+        &[("KRYPROBE_BPF_DIR", absent.to_str().expect("utf-8 tmp"))],
+        dir,
+        &[
+            "check",
+            "--system",
+            "--duration",
+            "1",
+            "--filter-cgroup-id",
+            "42",
             "--policy",
             policy.to_str().expect("utf-8 tmp"),
         ],

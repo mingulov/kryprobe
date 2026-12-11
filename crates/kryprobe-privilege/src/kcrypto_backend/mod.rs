@@ -69,9 +69,9 @@ use std::os::fd::AsRawFd;
 use crate::bpfloader::KCRYPTO_MAPS;
 use crate::bpfloader::PointStatus;
 use crate::btf_resolve::{
-    AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint,
+    AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, HookCoverage,
     KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, StagedKcrypto, attach_kcrypto_staged,
-    load_kcrypto_staged, resolve_hook_coverage,
+    drift_reason_for_program, load_kcrypto_staged, resolve_hook_coverage,
 };
 use crate::kcrypto_lifecycle::profile::{LifecycleProfile, SessionGuard, acquire_kcrypto_session};
 #[cfg(test)]
@@ -371,14 +371,24 @@ pub(crate) fn btf_unsupported(err: &BtfError) -> BackendError {
 }
 
 /// One configured point as `name=load-word` for error detail.
-fn point_word(point: &ConfiguredPoint) -> String {
+/// A skipped (`Missing`) point maps back to its symbol through
+/// the coverage (tier-1 MJ-1, mirroring the doctor/audit
+/// vocabulary): a drifted hook reads
+/// `program=incompatible:reason`, never the `program=missing`
+/// mislabel. Without a coverage the word stays plain.
+fn point_word(point: &ConfiguredPoint, coverage: Option<&HookCoverage>) -> String {
     let load = match &point.load {
         PointStatus::Loaded { .. } => match &point.attach {
             Some(AttachOutcome::Attached) => "loaded+attached".to_owned(),
             Some(AttachOutcome::Failed { detail }) => format!("loaded+attach-failed:{detail}"),
             None => "loaded+unattached".to_owned(),
         },
-        PointStatus::Missing { .. } => "missing".to_owned(),
+        PointStatus::Missing { .. } => {
+            match coverage.and_then(|coverage| drift_reason_for_program(coverage, &point.name)) {
+                Some(reason) => format!("incompatible:{reason}"),
+                None => "missing".to_owned(),
+            }
+        }
         PointStatus::Unsupported { detail, .. } => format!("unsupported:{detail}"),
     };
     format!("{}={load}", point.name)
@@ -386,11 +396,15 @@ fn point_word(point: &ConfiguredPoint) -> String {
 
 /// Per-point outcomes joined for the `NoPointAttached` detail (diagnosable,
 /// never swallowed — the K1 guarantee rides into the error).
-fn points_summary(points: &[ConfiguredPoint]) -> String {
+fn points_summary(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> String {
     format!(
         "{} points: {}",
         points.len(),
-        points.iter().map(point_word).collect::<Vec<_>>().join(", ")
+        points
+            .iter()
+            .map(|point| point_word(point, coverage))
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 
@@ -415,7 +429,11 @@ pub(crate) fn configured_error_to_backend(err: ConfiguredError) -> BackendError 
             BackendError::Denied(DeniedReason::with_detail("kcrypto_attach_setup", &detail))
         }
         ConfiguredError::NoPointAttached { points } => {
-            let detail = points_summary(&points);
+            // Fail-soft coverage for the drift mapping above (tier-1
+            // MJ-1): a failed BTF re-read on this error path keeps
+            // the words plain rather than refusing the diagnosis.
+            let coverage = resolve_hook_coverage().ok();
+            let detail = points_summary(&points, coverage.as_ref());
             // Vacuous `all` on an empty vec yields Unsupported: no point
             // even attempted, so nothing was denied.
             if points
@@ -827,6 +845,42 @@ mod tests {
         let (reason, detail) = unsupported_reason(&configured_error_to_backend(empty));
         assert_eq!(reason, "kcrypto_no_point_attached");
         assert_eq!(detail.as_deref(), Some("0 points: "));
+    }
+
+    #[test]
+    fn point_word_maps_drift_through_coverage() {
+        use crate::btf_resolve::{CoreDrift, CoreResolution};
+        let coverage = HookCoverage {
+            core: CoreResolution {
+                incompatible: vec![CoreDrift {
+                    symbol: "crypto_aead_decrypt".to_owned(),
+                    reason: "arity 3 != 4".to_owned(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let skipped = point(
+            "kcrypto_aeaddec",
+            PointStatus::Missing {
+                name: "kcrypto_aeaddec".to_owned(),
+            },
+            None,
+        );
+        assert_eq!(
+            point_word(&skipped, Some(&coverage)),
+            "kcrypto_aeaddec=incompatible:arity 3 != 4"
+        );
+        assert_eq!(point_word(&skipped, None), "kcrypto_aeaddec=missing");
+        // Unknown programs fall back to the plain word even with coverage.
+        let other = point(
+            "zzz",
+            PointStatus::Missing {
+                name: "zzz".to_owned(),
+            },
+            None,
+        );
+        assert_eq!(point_word(&other, Some(&coverage)), "zzz=missing");
     }
 
     #[test]

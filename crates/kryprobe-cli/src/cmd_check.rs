@@ -15,7 +15,7 @@ use crate::workload::{
 use kryprobe_policy::workload::{
     CaptureIntegrity, ScopedRow, ScopedVerdict, evaluate_scoped_for_source,
 };
-use kryprobe_policy::{Policy, Stage, evaluate_for_source, parse_policy};
+use kryprobe_policy::{Decision, Policy, Stage, evaluate_for_source, parse_policy};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_report::workload::GroupBy;
 use std::io::{Read, Write};
@@ -56,15 +56,23 @@ fn read_policy_capped(policy: &Path) -> Result<String, String> {
         .map_err(|err| format!("check: cannot read policy {}: {err}", policy.display()))
 }
 
-/// Live-policy preflight (D4.5, MUST 5): reject kernel-crypto rules
-/// the live capture can never evaluate, BEFORE attachment. `executed`
-/// needs proved completion and the api-returns profile observes none
-/// (live rows never carry `Completed`), so permitting it would let an
-/// unprovable absence read as `Clean`. Runs after parse, before any
-/// capture — bad policy stays a usage error (exit 2) on every lane.
+/// Live-policy preflight (D4.5, MUST 5): reject kernel-crypto deny
+/// rules the live capture can never evaluate, BEFORE attachment.
+/// `executed` needs proved completion and no live row can satisfy
+/// it (the api-returns profile observes returns, never completion)
+/// — on the scoped lane (no coverage dimensions) permitting it
+/// would certify unprovable absence as `Clean`; on the system-wide
+/// lane the same rule would read exit-3 `Inconclusive`, and the
+/// refusal keeps the sharper exit-2 usage error. `report` rules
+/// skip the gate (tier-1 MN-3): they never affect a verdict.
+/// Runs after parse, before any capture — bad policy stays a usage
+/// error (exit 2) on every lane.
 fn preflight_live_policy(policy: &Policy) -> Result<(), String> {
     for rule in &policy.rules {
-        if rule.source == "kernel-crypto" && rule.match_spec.stage == Some(Stage::Executed) {
+        if rule.source == "kernel-crypto"
+            && rule.decision == Decision::Deny
+            && rule.match_spec.stage == Some(Stage::Executed)
+        {
             return Err(format!(
                 "rule '{}': stage 'executed' is unsupported by live capture in 0.3 (completion unobserved; api-returns rows never match)",
                 rule.id

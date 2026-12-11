@@ -75,9 +75,10 @@ quiescence protocol. Zero counters never qualify exact counts or absence.
 `alloc` rows key on the REQUESTED name (the `char`-leaf arg0
 the kernel will parse — consumed by pointer type, never
 compared as text, so wrapper spells like `cryptd(...)` key
-exactly as passed) with driver `unknown` (the transform is
-not chosen yet — a used transform's name chases later from
-per-op hooks). `ok` counts successful allocations (a valid
+exactly as passed) with driver empty in JSON (rendered
+`unknown` in human tables — the transform is not chosen yet;
+a used transform's name chases later from per-op hooks). `ok`
+counts successful allocations (a valid
 transform pointer returned); `errors` count `ERR_PTR`
 failures with the first errno kept for the who join. Request,
 success, and failure are three separate readings — an alloc
