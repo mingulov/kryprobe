@@ -32,6 +32,9 @@ fn same_process_cgroup_migration_splits_counts() {
         println!("SKIP: needs root + BTF (privileged exactness lane)");
         return;
     }
+    if !require_ctx_hooks("same_process_cgroup_migration_splits_counts") {
+        return;
+    }
     let outcome = run_migration_oracle(10, 15).expect("migration oracle runs");
     // 6 rows: enc/dec × {A, B} plus one tfm alloc per phase (the
     // fixture binds once per roundtrip call — deterministic).
@@ -373,6 +376,55 @@ fn is_root_with_btf() -> bool {
     (unsafe { libc::geteuid() == 0 }) && std::path::Path::new("/sys/kernel/btf/vmlinux").exists()
 }
 
+/// Zero-validated skip + per-hook require gate (tier-1 round-12
+/// U-MAJOR-2, mirrors the `kcrypto_agg`/canary shape): every ctx
+/// exactness test drives skcipher traffic and asserts enc/dec (+
+/// alloc) rows, so all three legs must be validated (post
+/// layout-darken strip). The any-kind ≥1 check rides along so a
+/// zero-validated kernel — where bring-up refusal is correct
+/// product behavior — skips instead of going red in
+/// `load_kcrypto_configured(...).expect("bring-up")`.
+fn require_ctx_hooks(test: &str) -> bool {
+    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
+        Ok(coverage) => coverage,
+        Err(err) => {
+            println!("SKIP: {test} needs a readable BTF image: {err}");
+            return false;
+        }
+    };
+    if coverage.core.ids.is_empty() && coverage.route.ids.is_empty() {
+        println!("SKIP: {test} needs ≥1 validated hook (none on this kernel)");
+        return false;
+    }
+    for symbol in [
+        "crypto_skcipher_encrypt",
+        "crypto_skcipher_decrypt",
+        "crypto_alloc_tfm_node",
+    ] {
+        if coverage.core.ids.contains_key(symbol) {
+            continue;
+        }
+        if coverage.core.missing.iter().any(|m| m == symbol) {
+            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
+            return false;
+        }
+        match coverage
+            .core
+            .incompatible
+            .iter()
+            .find(|drift| drift.symbol == symbol)
+        {
+            Some(drift) => println!(
+                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
+                drift.reason
+            ),
+            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
+        }
+        return false;
+    }
+    true
+}
+
 struct CtxRowSummary {
     kh: u64,
     cgroup: u64,
@@ -569,6 +621,9 @@ fn fence_close_freezes_our_ctx_rows() {
 
     if !is_root_with_btf() {
         println!("SKIP: needs root + BTF (privileged exactness lane)");
+        return;
+    }
+    if !require_ctx_hooks("fence_close_freezes_our_ctx_rows") {
         return;
     }
     let object = kcrypto_object_bytes().expect("BPF object present");
@@ -793,6 +848,9 @@ fn ctx_map_full_refuse_new_is_exact() {
         println!("SKIP: needs root + BTF (privileged exactness lane)");
         return;
     }
+    if !require_ctx_hooks("ctx_map_full_refuse_new_is_exact") {
+        return;
+    }
     const KIDS: usize = 350;
     const KEYS_PER_KID: u64 = 3;
     let object = kcrypto_object_bytes().expect("BPF object present");
@@ -893,6 +951,9 @@ fn ctx_first_over_capacity_is_exact() {
         println!("SKIP: needs root + BTF (privileged exactness lane)");
         return;
     }
+    if !require_ctx_hooks("ctx_first_over_capacity_is_exact") {
+        return;
+    }
     const KIDS: usize = 344;
     const KEYS_PER_KID: u64 = 3;
     const ATTEMPTED: u64 = KIDS as u64 * KEYS_PER_KID;
@@ -991,6 +1052,9 @@ fn second_observer_sees_same_ctx_rows() {
 
     if !is_root_with_btf() {
         println!("SKIP: needs root + BTF (privileged exactness lane)");
+        return;
+    }
+    if !require_ctx_hooks("second_observer_sees_same_ctx_rows") {
         return;
     }
     let object = kcrypto_object_bytes().expect("BPF object present");
