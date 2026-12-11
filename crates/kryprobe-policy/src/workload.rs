@@ -28,7 +28,7 @@ use kryprobe_core::workload::{
 // rule. This module reexports the selector surface unchanged.
 pub use kryprobe_core::workload::{SelectorError, WorkloadSelector};
 
-use crate::eval::{policy_scope_uncheckable, rule_matches, rule_specified};
+use crate::eval::{policy_scope_uncheckable, rule_matches, rule_specified, rule_unsatisfiable};
 use crate::rule::{Decision, Policy};
 
 /// One weighted observed row: the policy-crate projection of a common
@@ -278,7 +278,9 @@ pub fn scope_rows(
 /// Fail-closed (H-SEC-02, scoped): matches count only on
 /// fully-specified rows, and a deny rule with in-scope in-source rows
 /// but no fully-specified one makes the check `Inconclusive`
-/// (`evidence-shape`) instead of `Clean`. A deny rule outside the
+/// (`evidence-shape`) instead of `Clean`. An unsatisfiable-by-construction
+/// deny ([`crate::eval::rule_unsatisfiable`]) is `evidence-shape` even over
+/// an empty selection (tier-1 round-10). A deny rule outside the
 /// captured sources or using an unsupported field contributes
 /// `policy-scope`. Source is inferred from all supplied rows, including
 /// rows outside the selection; empty input needs
@@ -357,6 +359,20 @@ fn evaluate_scoped_inner<'a>(
     let unevaluable = policy.rules.iter().any(|rule| {
         if rule.decision != Decision::Deny {
             return false;
+        }
+        // Pattern-level unsatisfiability (tier-1 round-10 MAJOR):
+        // an unsatisfiable `Selected` deny can never fire on any
+        // row, so it is unevaluable even over an empty selection
+        // where the per-row gate below has nothing to bite on.
+        // Scoped to in-scope rules (mirroring
+        // `policy_scope_uncheckable` over the captured rows):
+        // out-of-scope rules already fail closed via
+        // `policy-scope`.
+        let in_scope = source
+            .is_some_and(|backend| rule.source == crate::eval::source_name(backend))
+            || rows.iter().any(|row| rule_in_source(rule, row.observation));
+        if in_scope && rule_unsatisfiable(rule) {
+            return true;
         }
         let mut any_specified = false;
         for obs in &matched_obs {

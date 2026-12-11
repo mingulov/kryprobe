@@ -108,7 +108,10 @@ line per privileged operation (human formats stay silent):
 api-returns session adds the `hooks` word list (retained
 per-point outcomes as `program=load-word`, then unvalidated
 symbols as `symbol=missing` / `symbol=incompatible:reason`);
-the lifecycle session omits it. When an api-returns session
+a symbol with a retained point is named only by its
+`program=...` word (the point word carries the same fate), so the
+`symbol=...` form appears only for symbols with no retained point.
+The lifecycle session omits the list. When an api-returns session
 cannot read its point outcomes, the line carries
 `hooks_unavailable` with the reason instead — never silently
 the lifecycle shape. Filter stderr

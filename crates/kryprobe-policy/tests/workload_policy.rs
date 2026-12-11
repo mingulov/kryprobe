@@ -526,6 +526,57 @@ fn empty_selection_is_clean_not_inconclusive() {
 }
 
 #[test]
+fn unsatisfiable_selected_deny_is_inconclusive_over_empty_selection() {
+    // Tier-1 round-10 MAJOR: unsatisfiability is pattern-level, so an
+    // empty selection (no `Match` rows) with complete integrity reads
+    // `Inconclusive` — both for a truly empty capture and for the live
+    // `--filter-cgroup-id` shape (rows exist, none match).
+    let policy = parse_policy(
+        "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n      stage: selected\n      result: error\n    decision: deny\n",
+    )
+    .expect("deny policy parses");
+    let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
+    // Truly empty capture with declared source.
+    match kryprobe_policy::workload::evaluate_scoped_for_source(
+        &policy,
+        &selector,
+        &[],
+        CaptureIntegrity::Complete,
+        BackendId::KCrypto,
+    )
+    .expect("scoped evaluation succeeds")
+    {
+        ScopedVerdict::Inconclusive { missing, .. } => {
+            assert!(
+                missing.iter().any(|dim| dim == "evidence-shape"),
+                "empty capture over an unsatisfiable rule is unevaluable: {missing:?}"
+            );
+        }
+        other => panic!("empty capture over an unsatisfiable rule must not decide: {other:?}"),
+    }
+    // Live filter shape: rows exist for another cgroup, so the
+    // selection is empty while the capture is not.
+    let obs = agg_obs(1, "cbc(aes)", "cbc-aes-aesni", "ok");
+    let rows = [row(20, 99999, WorkloadIdentity::none(), unresolved(), &obs)];
+    let scoped = scope_rows(&selector, &rows).expect("scopes");
+    assert_eq!(scoped.partition.matched(), 0);
+    assert_eq!(scoped.partition.unknown_match(), 0);
+    match evaluate_scoped(&policy, &selector, &rows, CaptureIntegrity::Complete)
+        .expect("scoped evaluation succeeds")
+    {
+        ScopedVerdict::Inconclusive { missing, .. } => {
+            assert!(
+                missing.iter().any(|dim| dim == "evidence-shape"),
+                "empty selection over an unsatisfiable rule is unevaluable: {missing:?}"
+            );
+        }
+        other => {
+            panic!("empty selection over an unsatisfiable rule must not decide: {other:?}");
+        }
+    }
+}
+
+#[test]
 fn partial_capture_without_violation_is_inconclusive() {
     // No matching violation plus a possibly-matching capture gap
     // (unproven ledger at integration) cannot be clean.

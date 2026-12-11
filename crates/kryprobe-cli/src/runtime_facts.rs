@@ -150,8 +150,8 @@ fn parse_fips_value(text: &str) -> FipsState {
     }
 }
 
-/// Reads the kernel FIPS mode (fail-soft context read, like
-/// [`yama_scope`]).
+/// Reads the kernel FIPS mode (fail-soft context read, like the
+/// Yama scope context read).
 #[must_use]
 pub fn kernel_fips_state() -> FipsState {
     std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
