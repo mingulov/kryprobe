@@ -231,8 +231,12 @@ pub(crate) fn rule_matches(rule: &Rule, obs: &NativeObservation) -> bool {
 /// Ident markers carry those spellings but are first-seen markers,
 /// not operation evidence — an operation denial evaluated against
 /// a marker alone is unevaluable (never a violation on marker-only
-/// evidence, never a clean miss). Vacuous rules (no constrained
-/// keys) and `comm`/`uid` attribution rules are unaffected.
+/// evidence, never a clean miss). `lifecycle` rows are gated too
+/// (tier-1 MN-10): they carry `family`, but lifecycle rows were
+/// never D3 policy evidence, so an unstaged op rule over a
+/// lifecycle-only capture reads `Inconclusive`, not `Violation`.
+/// Vacuous rules (no constrained keys) and `comm`/`uid`
+/// attribution rules are unaffected.
 pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
     if rule.source != source_name(obs.backend) {
         return false;

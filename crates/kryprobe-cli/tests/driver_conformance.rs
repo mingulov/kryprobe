@@ -743,6 +743,7 @@ fn batch_vs_live_aggregate_agree() {
         &stop,
         kryprobe_privilege::btf_resolve::KCRYPTO_SYMBOLS.len(),
         kryprobe_privilege::btf_resolve::KCRYPTO_SYMBOLS.len(),
+        0,
         SessionId::new(1),
         PlanGeneration::new(1),
         &IdIssuer::default(),

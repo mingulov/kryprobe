@@ -147,10 +147,13 @@ fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeR
 /// Core-hook coverage row (D4.2): how many of the
 /// [`KCRYPTO_SYMBOLS`] validate on this kernel, with the missing
 /// names, any drifted (incompatible) ones, and any layout-darkened
-/// families spelled out. Always informational (`pass`): core
-/// hooks are attach-if-validated by design (D4.1) — a missing one
-/// is ordinary per-kernel variation, and drifted/darkened ones
-/// skip loudly (named with reasons) rather than attaching. Only
+/// families spelled out. Informational (`pass`) while ≥1 core hook
+/// validates — core hooks are attach-if-validated by design (D4.1),
+/// a missing one is ordinary per-kernel variation, and
+/// drifted/darkened ones skip loudly (named with reasons) rather
+/// than attaching. At 0/9 the row is `skipped` (tier-1 MN-1,
+/// matching the symbols row): zero validated core hooks is a
+/// refusal condition for core capture, not a passing state. Only
 /// a BTF I/O/parse/shared-layout failure denies (nothing could
 /// be resolved).
 fn kcrypto_core_row() -> ProbeRow {
@@ -177,7 +180,11 @@ fn kcrypto_core_row() -> ProbeRow {
             } else {
                 detail.push_str(&format!(" ({})", gaps.join("; ")));
             }
-            ProbeOutcome::pass(detail)
+            if coverage.core.ids.is_empty() {
+                ProbeOutcome::skipped(format!("no core hook validated: {detail}"))
+            } else {
+                ProbeOutcome::pass(detail)
+            }
         }
         Err(err) => ProbeOutcome::denied(format!("core resolve: {err:?}"), 5),
     };

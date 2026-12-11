@@ -470,9 +470,9 @@ setup:
               kryprobe doctor         # probe matrix must pass first
 
 streams: progress + telemetry go to stderr (human-only, unstable —
-  never script on them); the final tables (or --format bytes) go to
-  stdout (or --out). Startup is capability-based: after install +
-  token mint the file-cap binary captures as its owner, no sudo.
+  never script on them); the final tables go to stdout. Startup is
+  capability-based: after install + token mint the file-cap binary
+  captures as its owner, no sudo.
 
 examples:
   kryprobe watch --system --duration 30

@@ -47,8 +47,9 @@ kryprobe doctor
 
 `doctor --versions` must report `pins_enforced: true` with both
 object digests; `token status` shows the file-cap grant;
-`doctor` shows the capability probe matrix (`Pass` on all nine
-kcrypto attach points on a supported kernel).
+`doctor` shows the capability probe matrix (`Pass` on the
+validated kcrypto attach points — all nine on a full kernel,
+fewer on a supported partial kernel, e.g. `8/8 attached`).
 
 ## 3. First capture (bounded, unprivileged-readable output)
 

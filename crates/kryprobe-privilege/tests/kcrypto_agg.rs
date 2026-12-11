@@ -41,7 +41,7 @@ use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD, RouteResolution,
-    resolve_akcipher_base, resolve_btf_ids, resolve_core_btf_ids, resolve_core_func_presence,
+    resolve_akcipher_base, resolve_core_btf_ids, resolve_core_func_presence,
     resolve_kcrypto_bringup, resolve_kcrypto_offsets, resolve_member_offset, resolve_route_btf_ids,
     resolve_route_func_presence,
 };
@@ -96,6 +96,70 @@ fn lane_ready(name: &str) -> bool {
     true
 }
 
+/// Per-hook admission gate (tier-1 MJ-2): the traffic test `test`
+/// strictly asserts rows from every listed core hook, so each must
+/// be validated (post layout-darken strip — a darkened family's
+/// hooks sit in `incompatible` and gate to SKIP here). Prints the
+/// bucket diagnosis and returns false when any hook is missing,
+/// drifted, or darkened: the suite must not fail on the layout
+/// absence/drift production handles.
+fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
+    let bringup = match resolve_kcrypto_bringup() {
+        Ok(bringup) => bringup,
+        Err(err) => {
+            println!("SKIP: {test} needs a readable BTF image: {err}");
+            return false;
+        }
+    };
+    for symbol in symbols {
+        if bringup.core.ids.contains_key(*symbol) {
+            continue;
+        }
+        if bringup.core.missing.iter().any(|m| m == symbol) {
+            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
+            return false;
+        }
+        match bringup
+            .core
+            .incompatible
+            .iter()
+            .find(|drift| drift.symbol == *symbol)
+        {
+            Some(drift) => println!(
+                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
+                drift.reason
+            ),
+            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
+        }
+        return false;
+    }
+    true
+}
+
+/// Any-hook variant of [`require_core_hooks`] for tests whose only
+/// strict assertion is that traffic produced rows: any one listed
+/// hook validated keeps the test live.
+fn require_any_core_hook(test: &str, symbols: &[&str]) -> bool {
+    let bringup = match resolve_kcrypto_bringup() {
+        Ok(bringup) => bringup,
+        Err(err) => {
+            println!("SKIP: {test} needs a readable BTF image: {err}");
+            return false;
+        }
+    };
+    if symbols
+        .iter()
+        .any(|symbol| bringup.core.ids.contains_key(*symbol))
+    {
+        return true;
+    }
+    println!(
+        "SKIP: {test} needs one of {} validated, none is on this kernel",
+        symbols.join("/")
+    );
+    false
+}
+
 fn object() -> ObjectRef {
     ObjectRef {
         dev: 0,
@@ -137,22 +201,27 @@ struct Sensor {
 }
 
 impl Sensor {
-    /// Load once with the core ids plus the route ids that resolve
-    /// here, init `KCFG` from the live resolver, attach everything
-    /// loaded. Panics (with stage context) on any failure.
+    /// Load once with the validated core + route ids from the same
+    /// bringup the production loader computes, init `KCFG` from it,
+    /// attach everything loaded. Panics (with stage context) on any
+    /// failure. Entries are validated hooks only (tier-1 MJ-2):
+    /// never presence-admitted drifted hooks, never darkened-family
+    /// hooks against zeroed KCFG words.
     fn attach() -> Self {
         let bytes = kcrypto_bytes();
-        let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-        // Same bringup the production loader computes (tier-1: the
-        // test oracle must not be a second legacy resolution chain).
         let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
-        let route_ids = &bringup.route.ids;
         let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
             .iter()
-            .map(|name| ((*name).to_owned(), ids[*name]))
+            .filter_map(|name| {
+                bringup
+                    .core
+                    .ids
+                    .get(*name)
+                    .map(|id| ((*name).to_owned(), *id))
+            })
             .collect();
         for name in KCRYPTO_ROUTE_SYMBOLS {
-            if let Some(id) = route_ids.get(*name) {
+            if let Some(id) = bringup.route.ids.get(*name) {
                 entries.push(((*name).to_owned(), *id));
             }
         }
@@ -1147,6 +1216,16 @@ fn skcipher_exactness() {
     if !lane_ready("skcipher_exactness") {
         return;
     }
+    if !require_core_hooks(
+        "skcipher_exactness",
+        &[
+            "crypto_alloc_tfm_node",
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+        ],
+    ) {
+        return;
+    }
     // Bounded re-capture on the contamination signature (kernel-wide
     // rows + shared-VM background traffic — see `capture_gate`).
     // EXCESS re-captures (max 3); SHORTFALL fails immediately.
@@ -1235,6 +1314,12 @@ fn aead_exactness_and_bad_tag_errors() {
         println!(
             "SKIP: aead_exactness_and_bad_tag_errors requires an AEAD alg (none bind on this kernel)"
         );
+        return;
+    }
+    if !require_core_hooks(
+        "aead_exactness_and_bad_tag_errors",
+        &["crypto_aead_encrypt", "crypto_aead_decrypt"],
+    ) {
         return;
     }
     // Bounded re-capture on the contamination signature (see
@@ -1333,6 +1418,16 @@ fn kwho_live_stride_matches_abi_twin() {
 fn hash_points_observed() {
     let _guard = suite_guard();
     if !lane_ready("hash_points_observed") {
+        return;
+    }
+    if !require_core_hooks(
+        "hash_points_observed",
+        &[
+            "crypto_ahash_digest",
+            "crypto_shash_digest",
+            "crypto_shash_finup",
+        ],
+    ) {
         return;
     }
     let prepared = alg_fixture::PreparedHashFinups::new("sha256").expect("prepare hash prefix");
@@ -1460,6 +1555,9 @@ fn burst_exactness_near_million() {
     if !lane_ready("burst_exactness_near_million") {
         return;
     }
+    if !require_core_hooks("burst_exactness_near_million", &["crypto_skcipher_encrypt"]) {
+        return;
+    }
     // Bounded re-capture on the contamination signature (see
     // `capture_gate`): EXCESS re-captures (max 3), SHORTFALL fails.
     // The gate's truth is this attempt's fixture-reported ops.
@@ -1522,15 +1620,22 @@ fn kcfg_roundtrip_matches_resolver() {
     // Load only (no attach, no traffic): the 104B KCFG row the loader
     // path writes must read back byte-identical (pin + codec + dims).
     let bytes = kcrypto_bytes();
-    let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-    let entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
-        .iter()
-        .map(|name| ((*name).to_owned(), ids[*name]))
-        .collect();
-    let (loaded, _) = load_kcrypto(&bytes, &entries, None).expect("load for KCFG roundtrip");
     // Same bringup the production loader computes (tier-1: the
     // test oracle must not be a second legacy resolution chain).
+    // Entries are validated hooks only (tier-1 MJ-2, as in
+    // `Sensor::attach` above).
     let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    let entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
+        .iter()
+        .filter_map(|name| {
+            bringup
+                .core
+                .ids
+                .get(*name)
+                .map(|id| ((*name).to_owned(), *id))
+        })
+        .collect();
+    let (loaded, _) = load_kcrypto(&bytes, &entries, None).expect("load for KCFG roundtrip");
     let off = &bringup.off;
     // Production-shaped K5 tail (tier-2 C2): same as the body-test
     // site above — the roundtrip pins the real loader projection.
@@ -2111,6 +2216,12 @@ fn queued_lengths_and_kerr_stay_honest() {
     if !lane_ready("queued_lengths_and_kerr_stay_honest") {
         return;
     }
+    if !require_any_core_hook(
+        "queued_lengths_and_kerr_stay_honest",
+        &["crypto_ahash_digest", "crypto_shash_digest"],
+    ) {
+        return;
+    }
     let mut sensor = Sensor::attach();
     // Broad sync traffic (no queued rows expected on sync-driver
     // hosts — the invariant binds whenever any appear, e.g. on
@@ -2188,6 +2299,12 @@ fn unproven_params_yield_rows_without_params() {
         println!(
             "SKIP: unproven_params_yield_rows_without_params needs unproven params (host proves them)"
         );
+        return;
+    }
+    if !require_core_hooks(
+        "unproven_params_yield_rows_without_params",
+        &["crypto_alloc_tfm_node"],
+    ) {
         return;
     }
     let mut sensor = Sensor::attach();

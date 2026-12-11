@@ -423,6 +423,13 @@ fn register_kcrypto_detects_system_instance() {
     assert_eq!(instances[0].object, None);
     // D4.1: detail names validated fractions (post-darken) against
     // the same coverage the session brings up — never a fixed 9.
+    // Count agreement here is plumbing by design (tier-1 MN-5):
+    // the computation itself is pinned independently by the
+    // partition tests (buckets cross-checked against raw FUNC
+    // presence) and the exact-value fixtures in `btf_resolve`.
+    // What this pins verbatim is the detail FORMAT (an
+    // independently written string) plus the exact full-host
+    // shape below.
     let coverage =
         kryprobe_privilege::btf_resolve::resolve_hook_coverage().expect("coverage resolves");
     let mut expected = format!(
@@ -444,6 +451,15 @@ fn register_kcrypto_detects_system_instance() {
         ));
     }
     assert_eq!(instances[0].detail, expected, "D4 detail verbatim");
+    if coverage.core.ids.len() == KCRYPTO_SYMBOLS.len()
+        && coverage.route.ids.len() == KCRYPTO_ROUTE_SYMBOLS.len()
+        && coverage.darkened.is_empty()
+    {
+        assert_eq!(
+            instances[0].detail, "system kcrypto sensor (9/9 core + 8/8 route fexit points)",
+            "full-host detail shape exact"
+        );
+    }
 }
 
 #[test]
@@ -466,11 +482,14 @@ fn plan_proposes_validated_ordinal_probes() {
     assert_eq!(KCRYPTO_SYMBOLS.len(), 9, "K1 pins 9 attach symbols");
     // D4.1: probes size from validated hooks (core + route
     // post-darken) — the session plans exactly what bring-up
-    // will attach, never a fixed 9.
+    // will attach, never a fixed 9. Count agreement is plumbing
+    // by design (tier-1 MN-5 — see the detect test above); the
+    // exact full-host probe count below pins the named shape.
     let coverage =
         kryprobe_privilege::btf_resolve::resolve_hook_coverage().expect("coverage resolves");
     let validated = coverage.core.ids.len() + coverage.route.ids.len();
     assert!(validated > 0, "host validates at least one hook");
+    let full_host = validated == KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len();
     let backend = KCryptoBackend::new();
     let runtime = runtime_with_btf(true);
     let plan_ctx = PlanContext {
@@ -494,6 +513,13 @@ fn plan_proposes_validated_ordinal_probes() {
             validated,
             "D4.1: validated probes in {mode:?} mode"
         );
+        if full_host {
+            assert_eq!(
+                plan.probes.len(),
+                KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
+                "full host plans all 17 probes in {mode:?} mode"
+            );
+        }
         for (i, probe) in plan.probes.iter().enumerate() {
             assert_eq!(probe.file_offset, 0, "D3: kernel symbol, no file");
             assert_eq!(probe.cookie, 0, "D3: fexit ignores cookies");

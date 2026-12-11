@@ -1822,6 +1822,7 @@ pub fn drive_session(
     stop: &AtomicBool,
     attached_points: usize,
     expected_points: usize,
+    families_darkened: u64,
     session: SessionId,
     generation: PlanGeneration,
     issuer: &IdIssuer,
@@ -1838,6 +1839,7 @@ pub fn drive_session(
             stop,
             attached_points,
             expected_points,
+            families_darkened,
             session,
             generation,
             issuer,
@@ -2061,6 +2063,7 @@ fn drive_session_inner(
     stop: &AtomicBool,
     attached_points: usize,
     expected_points: usize,
+    families_darkened: u64,
     session: SessionId,
     generation: PlanGeneration,
     issuer: &IdIssuer,
@@ -2233,9 +2236,11 @@ fn drive_session_inner(
     let coverage = session_coverage(&SessionMeasurements {
         attached_points,
         expected_points,
-        // Fresh end-of-session read (the end-note discipline):
-        // families darkened at bring-up force Partial attach.
-        families_darkened: hook_coverage().1.darkened.len() as u64,
+        // Start-of-session count threaded through (tier-1 MN-2):
+        // families darkened at bring-up force Partial attach,
+        // and a fresh end-of-session BTF re-read could fail soft
+        // to 0 and silently upgrade the attachment to Complete.
+        families_darkened,
         totals_present: terminal.snapshot.totals.is_some(),
         ktot_gap: gap,
         agg_calls: closing_agg_calls
@@ -3151,6 +3156,7 @@ fn run_live_session_inner(
             &stop,
             attached_points,
             expected_points,
+            coverage.darkened.len() as u64,
             session,
             generation,
             &issuer,

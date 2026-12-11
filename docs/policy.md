@@ -87,16 +87,24 @@ checked. A confirmed matching violation still takes precedence.
 ## Live preflight (before attachment)
 
 `check` preflights the parsed policy before any capture: a
-kernel-crypto rule with `stage: executed` refuses with exit 2
-(naming the rule), on every lane. Live capture observes API
-returns, never completion — permitting `executed` would certify
-unprovable absence as `Clean`. `selected` and `returned` stages
-evaluate normally; carrier rows (totals/ident) never match a
-staged rule, and operation-dimension denials are unevaluable
-against ident markers (they carry operation spellings but are
-first-seen markers, not operation evidence — never a violation
-on marker-only evidence, never a clean miss). Empty driver
-values never satisfy a driver constraint, and failed
+kernel-crypto `deny` rule with `stage: executed` refuses with
+exit 2 (naming the rule), on every lane — `report` rules skip
+the gate (they never affect a verdict). Live capture observes
+API returns, never completion, and no live row can satisfy
+`executed`: on the scoped lane (no coverage dimensions)
+permitting it would certify unprovable absence as `Clean`,
+while on the system-wide lane the same rule would read
+`Inconclusive` and the refusal keeps the sharper exit-2 usage
+error. `selected` and `returned` stages evaluate normally;
+carrier rows (totals/ident) never match a staged rule, and
+operation-dimension denials are unevaluable against ident
+markers (they carry operation spellings but are first-seen
+markers, not operation evidence — never a violation on
+marker-only evidence, never a clean miss). `lifecycle` rows
+are gated the same way: they carry `family`, but lifecycle rows
+were never D3 policy evidence, so an unstaged op rule over a
+lifecycle-only capture reads `Inconclusive`, not `Violation`.
+Empty driver values never satisfy a driver constraint, and failed
 allocations never satisfy `selected`.
 
 An empty workload selection can be clean when the capture source is

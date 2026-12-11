@@ -986,12 +986,16 @@ fn canary_kcrypto() {
     }
     // Tier-1 MAJOR: the positive control needs validated skcipher
     // hooks — on kernels where sk is unvalidated or darkened (which
-    // the product supports), traffic runs unobserved, so the
-    // bounded-calls control is inapplicable and skips with reason
-    // while the absence scan below still runs.
+    // the product supports), sk traffic runs unobserved, so the
+    // bounded-calls control is inapplicable and skips with reason.
+    // The ring + absence checks below need planted traffic (tier-1
+    // MJ-3/MN-6): they run when the alloc hook observes it, and
+    // skip otherwise — a no-traffic absence scan would pass
+    // vacuously.
     let sk_usable = ["crypto_skcipher_encrypt", "crypto_skcipher_decrypt"]
         .iter()
         .all(|symbol| coverage.core.ids.contains_key(*symbol));
+    let alloc_usable = coverage.core.ids.contains_key("crypto_alloc_tfm_node");
     if sk_usable {
         let counts =
             alg_fixture::skcipher_canary_roundtrip("cbc(aes)", 20).expect("canary traffic");
@@ -1019,6 +1023,22 @@ fn canary_kcrypto() {
         println!(
             "SKIP: skcipher hooks unvalidated or darkened on this kernel — positive control inapplicable"
         );
+        if !alloc_usable {
+            // No hook observes canary traffic: the ring assertion
+            // would fail spuriously (empty by construction) and the
+            // absence scan would pass vacuously, so the test ends
+            // here — the point-contract loop above already ran.
+            println!(
+                "SKIP: alloc hook unusable too — ring/absence checks inapplicable on this kernel"
+            );
+            return;
+        }
+        // The alloc hook still observes the traffic: plant it so the
+        // ring carries alloc IDENTs and the absence scan below
+        // checks dumps written by a live hook.
+        let counts =
+            alg_fixture::skcipher_canary_roundtrip("cbc(aes)", 20).expect("canary traffic");
+        assert_eq!((counts.enc, counts.dec), (20, 20));
     }
     // The ring dump path is live (alloc IDENT at minimum).
     let ring = drain_ring_bytes(&sensor);
