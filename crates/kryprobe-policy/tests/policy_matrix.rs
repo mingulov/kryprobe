@@ -1472,6 +1472,78 @@ fn selected_rule_with_unmatchable_result_is_inconclusive() {
 }
 
 #[test]
+fn degenerate_patterns_are_unevaluable_never_clean() {
+    // Tier-1 round-11 MAJOR (U1): two more never-fire classes join
+    // the shared unsatisfiable predicate — an empty pattern on a
+    // specifiedness-gated key (specifiedness needs non-empty, glob
+    // `""` matches only `""`) and a universal `driver_not`
+    // (negated match over a required non-empty driver). Both read
+    // `Inconclusive` over non-empty and empty captures alike.
+    let row = agg_obs(
+        1,
+        EvidencePhase::Returned,
+        "skcipher",
+        "encrypt",
+        "ok",
+        "cbc(aes)",
+        "aesni",
+        "process",
+    );
+    for matches in [
+        "      driver: \"\"\n",
+        "      algorithm: \"\"\n",
+        "      driver_not: \"*\"\n",
+        "      driver_not: \"*?*\"\n",
+    ] {
+        match eval_deny(matches, std::slice::from_ref(&row)) {
+            PolicyVerdict::Inconclusive { missing_dims } => {
+                assert!(
+                    missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                    "degenerate pattern is unevaluable over rows ({matches:?}): {missing_dims:?}"
+                );
+            }
+            other => panic!("degenerate pattern must not decide ({matches:?}): {other:?}"),
+        }
+        let text = policy_yaml(&deny_rule("r", "kernel-crypto", matches, "deny"));
+        let policy = parse_policy(&text).expect("rule parses");
+        match kryprobe_policy::evaluate_for_source(
+            &policy,
+            &[],
+            &complete_coverage(),
+            BackendId::KCrypto,
+        ) {
+            PolicyVerdict::Inconclusive { missing_dims } => {
+                assert!(
+                    missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                    "degenerate pattern is unevaluable over empty capture ({matches:?}): {missing_dims:?}"
+                );
+            }
+            other => panic!(
+                "degenerate pattern over empty capture must not decide ({matches:?}): {other:?}"
+            ),
+        }
+    }
+    // Boundary twins: an empty `driver_not` is vacuous (its negated
+    // empty glob passes on every specified row) and `?` is not
+    // universal (it misses multi-byte drivers) — both stay
+    // evaluable, honestly Clean over an empty capture.
+    for matches in ["      driver_not: \"\"\n", "      driver_not: \"?\"\n"] {
+        let text = policy_yaml(&deny_rule("r", "kernel-crypto", matches, "deny"));
+        let policy = parse_policy(&text).expect("rule parses");
+        assert_eq!(
+            kryprobe_policy::evaluate_for_source(
+                &policy,
+                &[],
+                &complete_coverage(),
+                BackendId::KCrypto
+            ),
+            PolicyVerdict::Clean,
+            "boundary pattern stays evaluable ({matches:?})"
+        );
+    }
+}
+
+#[test]
 fn operation_deny_vs_totals_carrier_is_inconclusive() {
     // D4.5 (MUST 5): the totals carrier rows carry no operation keys,
     // so an operation-constrained deny is unevaluable against them —

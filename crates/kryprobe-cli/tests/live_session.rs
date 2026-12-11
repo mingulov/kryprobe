@@ -440,6 +440,57 @@ fn validated_core_links() -> usize {
         .unwrap_or(0)
 }
 
+/// Any-kind validated count (tier-1 round-11 U2): the coarse lane
+/// gate matches bring-up/`detect`/canary (≥1 validated hook of
+/// either kind) — per-test [`require_core_hooks`] gates enforce
+/// the hooks each test's strict assertions actually need.
+fn validated_any_links() -> usize {
+    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
+        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
+        .unwrap_or(0)
+}
+
+/// Per-hook require gate (tier-1 round-11 U2, mirrors the
+/// `kcrypto_agg` helper): the live proof strictly asserts rows
+/// from every listed core hook, so each must be validated (post
+/// layout-darken strip — a darkened family's hooks sit in
+/// `incompatible` and gate to SKIP here). Prints the bucket
+/// diagnosis and returns false when any hook is missing, drifted,
+/// or darkened: the suite must not fail on the layout
+/// absence/drift production handles.
+fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
+    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
+        Ok(coverage) => coverage,
+        Err(err) => {
+            println!("SKIP: {test} needs a readable BTF image: {err}");
+            return false;
+        }
+    };
+    for symbol in symbols {
+        if coverage.core.ids.contains_key(*symbol) {
+            continue;
+        }
+        if coverage.core.missing.iter().any(|m| m == symbol) {
+            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
+            return false;
+        }
+        match coverage
+            .core
+            .incompatible
+            .iter()
+            .find(|drift| drift.symbol == *symbol)
+        {
+            Some(drift) => println!(
+                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
+                drift.reason
+            ),
+            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
+        }
+        return false;
+    }
+    true
+}
+
 fn lane_ready(name: &str) -> bool {
     if !is_root() {
         println!("SKIP: {name} requires root (euid != 0)");
@@ -449,8 +500,8 @@ fn lane_ready(name: &str) -> bool {
         println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
         return false;
     }
-    if validated_core_links() == 0 {
-        println!("SKIP: {name} needs ≥1 validated core hook (none on this kernel)");
+    if validated_any_links() == 0 {
+        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
         return false;
     }
     true
@@ -693,6 +744,25 @@ fn live_capture_proves_session() {
         println!(
             "SKIP: live_capture_proves_session requires an AEAD alg (none bind on this kernel)"
         );
+        return;
+    }
+    // Per-hook traffic gate (tier-1 round-11 U2): the strict
+    // asserts below need rows from all four op families (skcipher
+    // enc+dec, aead enc+dec+bad-tag, ahash digest, shash
+    // digest+finup) — a degraded kernel the product captures on
+    // must skip here, not go red.
+    if !require_core_hooks(
+        "live_capture_proves_session",
+        &[
+            "crypto_skcipher_encrypt",
+            "crypto_skcipher_decrypt",
+            "crypto_aead_encrypt",
+            "crypto_aead_decrypt",
+            "crypto_ahash_digest",
+            "crypto_shash_digest",
+            "crypto_shash_finup",
+        ],
+    ) {
         return;
     }
     let _env = env_guard();

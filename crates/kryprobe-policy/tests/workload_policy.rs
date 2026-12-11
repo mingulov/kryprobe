@@ -577,6 +577,35 @@ fn unsatisfiable_selected_deny_is_inconclusive_over_empty_selection() {
 }
 
 #[test]
+fn degenerate_patterns_are_unevaluable_over_empty_selection() {
+    // Tier-1 round-11 MAJOR (U1): the scoped arm shares the
+    // unsatisfiable predicate — empty patterns and universal
+    // `driver_not` read `Inconclusive` over an empty selection.
+    let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
+    let obs = agg_obs(1, "cbc(aes)", "cbc-aes-aesni", "ok");
+    let rows = [row(20, 99999, WorkloadIdentity::none(), unresolved(), &obs)];
+    for matches in ["      driver: \"\"\n", "      driver_not: \"*\"\n"] {
+        let policy = parse_policy(&format!(
+            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n{matches}    decision: deny\n"
+        ))
+        .expect("deny policy parses");
+        match evaluate_scoped(&policy, &selector, &rows, CaptureIntegrity::Complete)
+            .expect("scoped evaluation succeeds")
+        {
+            ScopedVerdict::Inconclusive { missing, .. } => {
+                assert!(
+                    missing.iter().any(|dim| dim == "evidence-shape"),
+                    "degenerate pattern is unevaluable over empty selection ({matches:?}): {missing:?}"
+                );
+            }
+            other => panic!(
+                "degenerate pattern over empty selection must not decide ({matches:?}): {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn partial_capture_without_violation_is_inconclusive() {
     // No matching violation plus a possibly-matching capture gap
     // (unproven ledger at integration) cannot be clean.

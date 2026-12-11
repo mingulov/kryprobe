@@ -51,6 +51,82 @@ fn validated_core_links() -> usize {
         .unwrap_or(0)
 }
 
+/// Any-kind validated count (tier-1 round-11 U2): the coarse lane
+/// gate matches bring-up/`detect`/canary (≥1 validated hook of
+/// either kind) — per-test `require_*` gates enforce the hooks
+/// each test's strict assertions actually need.
+fn validated_any_links() -> usize {
+    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
+        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
+        .unwrap_or(0)
+}
+
+/// Per-hook require gate (tier-1 round-11 U2, mirrors the
+/// `kcrypto_agg` helper): the caller strictly asserts rows from
+/// every listed core hook, so each must be validated (post
+/// layout-darken strip). Prints the bucket diagnosis and returns
+/// false when any hook is missing, drifted, or darkened.
+fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
+    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
+        Ok(coverage) => coverage,
+        Err(err) => {
+            println!("SKIP: {test} needs a readable BTF image: {err}");
+            return false;
+        }
+    };
+    for symbol in symbols {
+        if coverage.core.ids.contains_key(*symbol) {
+            continue;
+        }
+        if coverage.core.missing.iter().any(|m| m == symbol) {
+            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
+            return false;
+        }
+        match coverage
+            .core
+            .incompatible
+            .iter()
+            .find(|drift| drift.symbol == *symbol)
+        {
+            Some(drift) => println!(
+                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
+                drift.reason
+            ),
+            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
+        }
+        return false;
+    }
+    true
+}
+
+/// Traffic-leg gate for the `hash_traffic`-driven tests (tier-1
+/// round-11 U2): the generator certainly fires skcipher enc+dec
+/// and at least one shash leg — digest and/or finup, the kernel
+/// picks — so rows exist iff a skcipher leg or the whole shash
+/// pair is validated. A single shash leg is not enough to keep
+/// the test live (the kernel may fire only the other one).
+fn require_hash_traffic_hooks(test: &str) -> bool {
+    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
+        Ok(coverage) => coverage,
+        Err(err) => {
+            println!("SKIP: {test} needs a readable BTF image: {err}");
+            return false;
+        }
+    };
+    let validated = |symbol: &str| coverage.core.ids.contains_key(symbol);
+    if validated("crypto_skcipher_encrypt")
+        || validated("crypto_skcipher_decrypt")
+        || (validated("crypto_shash_digest") && validated("crypto_shash_finup"))
+    {
+        return true;
+    }
+    println!(
+        "SKIP: {test} needs a firing hash-traffic leg validated \
+         (skcipher enc/dec or the shash digest+finup pair)"
+    );
+    false
+}
+
 /// Built CLI under test (cargo builds the binary for integration tests).
 fn kryprobe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_kryprobe"))
@@ -71,7 +147,9 @@ fn btf_available() -> bool {
 }
 
 /// Privileged-gate: true when this test must run (root + BTF +
-/// ≥1 validated core hook — every caller gates on core attach).
+/// ≥1 validated hook of either kind — the coarse gate matches
+/// bring-up/`detect`/canary; per-test `require_*` gates enforce
+/// the hooks each test's strict assertions need).
 /// Callers `return` early on false (honest skip, prints why).
 fn lane_ready(name: &str) -> bool {
     if !is_root() {
@@ -82,8 +160,8 @@ fn lane_ready(name: &str) -> bool {
         println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
         return false;
     }
-    if validated_core_links() == 0 {
-        println!("SKIP: {name} needs ≥1 validated core hook (none on this kernel)");
+    if validated_any_links() == 0 {
+        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
         return false;
     }
     true
@@ -424,6 +502,10 @@ fn setcap_roundtrip_unpriv() {
     if !lane_ready(TEST) {
         return;
     }
+    // TOTAL>0 needs a firing driven leg (tier-1 round-11 U2).
+    if !require_hash_traffic_hooks(TEST) {
+        return;
+    }
     if !setpriv_nobody_ready() {
         println!("SKIP: {TEST} requires setpriv + the nobody user");
         return;
@@ -616,6 +698,12 @@ fn attribution_golden_python() {
     const TEST: &str = "attribution_golden_python";
     let _suite = suite_guard();
     if !lane_ready(TEST) {
+        return;
+    }
+    // Exact oracle equality counts both digest legs (tier-1
+    // round-11 U2): bpftrace counts ahash+shash digests while
+    // kryprobe would miss an unvalidated leg.
+    if !require_core_hooks(TEST, &["crypto_ahash_digest", "crypto_shash_digest"]) {
         return;
     }
     if !generator_path().is_file() {
@@ -888,6 +976,11 @@ fn stack_symbol_smoke() {
     const TEST: &str = "stack_symbol_smoke";
     let _suite = suite_guard();
     if !lane_ready(TEST) {
+        return;
+    }
+    // Who rows need driven traffic through a firing leg (tier-1
+    // round-11 U2).
+    if !require_hash_traffic_hooks(TEST) {
         return;
     }
     if !generator_path().is_file() {

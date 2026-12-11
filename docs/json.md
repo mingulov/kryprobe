@@ -49,15 +49,22 @@ Outcome payloads: `pass` carries `detail`; `denied` carries
 
 ```text
 {"binary": str, "kcrypto": {"path": str, "sha256": str}|null,
- "spine": {"path": str, "sha256": str}|null, "pins_enforced": bool}
+ "kcrypto_lifecycle": {"path": str, "sha256": str}|null,
+ "spine": {"path": str, "sha256": str}|null, "pins_enforced": bool,
+ "profile_pins_enforced": bool}
 ```
 
-`binary` is the crate version; `kcrypto` is the pin-trusted object
-the locator resolved (null when none is present); `spine` is the
-best-effort exe-bundled/dev-layout object (null when not built —
-thin spine loads no spine object); `pins_enforced` is false exactly
-when the build baked an empty pin set (dev build: the pin check is
-skipped with a stderr warning). Best-effort diagnostic stability.
+`binary` is the crate version; `kcrypto` is the pin-trusted
+api-returns object the locator resolved (null when none is
+present); `kcrypto_lifecycle` is the same for the lifecycle
+profile object; `spine` is the best-effort exe-bundled/dev-layout
+object (null when not built — thin spine loads no spine object);
+`pins_enforced` is false exactly when the build baked an empty pin
+set (dev build: the pin check is skipped with a stderr warning);
+`profile_pins_enforced` is true exactly when both shipped profiles
+carry a name-bound digest (a flat allowlist alone cannot stop two
+trusted profiles being swapped). Best-effort diagnostic stability:
+readers must tolerate new keys.
 
 ## `backends --json`
 

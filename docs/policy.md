@@ -105,11 +105,17 @@ are gated the same way: they carry `family`, but lifecycle rows
 were never D3 policy evidence, so an unstaged op rule over a
 lifecycle-only capture reads `Inconclusive`, not `Violation`.
 Empty driver values never satisfy a driver constraint, and failed
-allocations never satisfy `selected`. A selection rule whose
-`result` pattern cannot match `"ok"` is unsatisfiable by
-construction, so it reads `Inconclusive`, never `Clean` — on both
-evaluators, including over an empty capture/selection, where the
-per-row specifiedness gate has nothing to bite on.
+allocations never satisfy `selected`. Three decidable rule shapes
+are unsatisfiable by construction, so they read `Inconclusive`,
+never `Clean` — on both evaluators, including over an empty
+capture/selection, where the per-row specifiedness gate has
+nothing to bite on: a selection rule whose `result` pattern
+cannot match `"ok"`; an empty pattern on a specifiedness-gated
+key (specifiedness needs a non-empty value, glob `""` matches
+only `""`); and a universal `driver_not` (one that matches every
+non-empty driver, so the negated exclusion never fires). An empty
+`driver_not` is the vacuous opposite — it passes on every
+specified row — and stays evaluable.
 
 An empty workload selection can be clean when the capture source is
 known, the applicable deny rules are supported, and coverage is complete.
