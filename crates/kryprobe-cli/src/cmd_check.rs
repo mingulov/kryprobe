@@ -74,7 +74,7 @@ fn preflight_live_policy(policy: &Policy) -> Result<(), String> {
             && rule.match_spec.stage == Some(Stage::Executed)
         {
             return Err(format!(
-                "rule '{}': stage 'executed' is unsupported by live capture in 0.3 (completion unobserved; api-returns rows never match)",
+                "rule '{}': stage 'executed' is unsupported by live capture in 0.3 (completion unobserved; live rows never match)",
                 rule.id
             ));
         }
@@ -421,11 +421,13 @@ mod tests {
         // D4.5 (MUST 5): kernel-crypto `executed` refuses (names the
         // rule); other stages and foreign sources pass preflight
         // (foreign sources stay post-capture inconclusive, D4).
+        // `report` rules skip the gate (tier-1 MN-3): dropping the
+        // `Decision::Deny` conjunct must fail this test.
         let err = preflight_live_policy(&deny_md5()).expect_err("executed refuses");
         assert!(err.contains("no-kernel-md5"), "rule named: {err}");
         assert!(err.contains("executed"), "stage named: {err}");
         let ok = parse_policy(
-            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n  - id: f\n    source: openssl\n    match:\n      stage: executed\n    decision: deny\n",
+            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n  - id: f\n    source: openssl\n    match:\n      stage: executed\n    decision: deny\n  - id: rep\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: md5\n    decision: report\n",
         )
         .expect("supported policy parses");
         assert!(preflight_live_policy(&ok).is_ok());

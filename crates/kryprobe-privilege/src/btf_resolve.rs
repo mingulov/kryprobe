@@ -220,7 +220,10 @@ pub struct RouteResolution {
 /// extended to [`KCRYPTO_SYMBOLS`] — presence alone no longer
 /// admits a core point, and one darkened family no longer
 /// refuses the session). Every entry lands in exactly one of
-/// the three buckets, in list order. Only a validated hook
+/// the three buckets, in list order (post layout-darken strip,
+/// stripped hooks append after any pre-existing `incompatible`
+/// entries — membership is the load-bearing invariant, not
+/// order). Only a validated hook
 /// attaches; a missing one loads its program as `Missing`
 /// (never gating) while a drifted one stays loud (named with
 /// its reason in `doctor`, coverage, and the live audit).
@@ -331,8 +334,11 @@ impl FamilyNeed {
         shash: true,
     };
 
-    /// Need from validated hooks (core + route).
-    fn from_resolutions(core: &CoreResolution, route: &RouteResolution) -> FamilyNeed {
+    /// Need from validated hooks (core + route). Over post-strip
+    /// buckets this is exactly the lit families (darkened families
+    /// have no validated hooks left) — the C3 lane test scopes its
+    /// link pins to these.
+    pub fn from_resolutions(core: &CoreResolution, route: &RouteResolution) -> FamilyNeed {
         let mut need = FamilyNeed::default();
         for name in core.ids.keys().chain(route.ids.keys()) {
             let family =
@@ -2080,9 +2086,11 @@ struct FamilyEntries {
 /// proves the shared tail through that later bind, so a tail
 /// failure wins where the historical walk stopped at the earlier
 /// bind error. Single-defect identity is unchanged; the corner
-/// needs two simultaneous BTF defects and the wrapper has no
-/// callers left — scoped bring-up (which reports darkens on the
-/// `Ok` path) supersedes it).
+/// needs two simultaneous BTF defects, and the wrapper's only
+/// caller is [`resolve_aggregate_offsets_from`] behind the public
+/// [`resolve_aggregate_offsets`], which itself has no production
+/// callers — scoped bring-up (which reports darkens on the `Ok`
+/// path) supersedes it).
 fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     let (off, darkened) = aggregate_offsets_from_btf_for(btf, FamilyNeed::ALL)?;
     if let Some(first) = darkened.first() {
@@ -2402,16 +2410,20 @@ fn aggregate_offsets_from_btf_for(
     // the family (recorded reason, zeroed words) instead of
     // refusing the session.
     for (type_name, member) in FIRST_MEMBER_LINKS {
-        let (family, needed) = match (*type_name, *member) {
-            ("aead_request", "base") => (CoreFamily::Aead, need.aead),
-            ("ahash_request", "base") => (CoreFamily::Ahash, need.ahash),
-            ("shash_desc", "tfm") => (CoreFamily::Shash, need.shash),
-            ("skcipher_request", "cryptlen") => (CoreFamily::SkCipher, need.sk),
-            // Defensive: the table is fixed, but a future link keeps
-            // resolving (its offset gate below already ran).
-            _ => continue,
+        let mapped = match (*type_name, *member) {
+            ("aead_request", "base") => Some((CoreFamily::Aead, need.aead)),
+            ("ahash_request", "base") => Some((CoreFamily::Ahash, need.ahash)),
+            ("shash_desc", "tfm") => Some((CoreFamily::Shash, need.shash)),
+            ("skcipher_request", "cryptlen") => Some((CoreFamily::SkCipher, need.sk)),
+            // Defensive: the table is fixed, but an unmapped future
+            // link still proves its offset below (C3: the BPF
+            // hardcodes 0) and refuses fail-closed on a move — it
+            // darkens nothing, having no family.
+            _ => None,
         };
-        if !needed || is_darkened(&darkened, family) {
+        if let Some((family, needed)) = mapped
+            && (!needed || is_darkened(&darkened, family))
+        {
             continue;
         }
         let link: Result<(), BtfError> = (|| {
@@ -2472,6 +2484,11 @@ fn aggregate_offsets_from_btf_for(
             }
         })();
         if let Err(err) = link {
+            let Some((family, _)) = mapped else {
+                // Unmapped future link: the historical offset-only
+                // gate — a move refuses, nothing to darken.
+                return Err(err);
+            };
             let reason = format!(
                 "{} link {}.{} unproven: {err}",
                 family.display(),

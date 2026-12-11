@@ -268,12 +268,18 @@ mod tests {
     }
 
     #[test]
-    fn fips_read_returns_a_named_state() {
-        // Live read smoke: whatever the host carries, the answer is
-        // one of the three named states.
-        assert!(matches!(
-            kernel_fips_state(),
-            FipsState::Enabled | FipsState::Disabled | FipsState::Unreadable
-        ));
+    fn fips_read_matches_proc_contents() {
+        // Live read against independently read file contents (tier-1:
+        // the old matches-all-three-variants assert could not fail).
+        // `fips_enabled` is a boot-time constant, so no TOCTOU.
+        let expected = match std::fs::read_to_string("/proc/sys/crypto/fips_enabled") {
+            Ok(text) => match text.trim() {
+                "1" => FipsState::Enabled,
+                "0" => FipsState::Disabled,
+                _ => FipsState::Unreadable,
+            },
+            Err(_) => FipsState::Unreadable,
+        };
+        assert_eq!(kernel_fips_state(), expected);
     }
 }

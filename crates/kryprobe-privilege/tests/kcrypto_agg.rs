@@ -40,8 +40,8 @@ use kryprobe_privilege::LocalPrivilegedAuthority;
 use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
-    FIRST_MEMBER_LINKS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD, RouteResolution,
-    resolve_akcipher_base, resolve_core_btf_ids, resolve_core_func_presence,
+    FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
+    RouteResolution, resolve_akcipher_base, resolve_core_btf_ids, resolve_core_func_presence,
     resolve_kcrypto_bringup, resolve_kcrypto_offsets, resolve_member_offset, resolve_route_btf_ids,
     resolve_route_func_presence,
 };
@@ -1709,7 +1709,10 @@ fn c3_first_member_links_reverified() {
     // Unprivileged (BTF read only): re-verifies every C3 literal-0 link
     // from LIVE BTF and fails closed on any nonzero (same walker the
     // loader asserts with — a kernel struct reorder breaks loudly here
-    // instead of mis-chasing in BPF).
+    // instead of mis-chasing in BPF). Scoped to lit families
+    // (tier-1 MINOR): an unneeded or darkened family's link is
+    // unread by production, so the pin skips it with reason
+    // instead of failing where the product proceeds degraded.
     if !btf_available() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
@@ -1719,13 +1722,33 @@ fn c3_first_member_links_reverified() {
         4,
         "four C3 links (shash retired to resolution)"
     );
+    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    let need = FamilyNeed::from_resolutions(&bringup.core, &bringup.route);
+    let mut checked = 0u32;
     for (type_name, member) in FIRST_MEMBER_LINKS {
+        // Same table as Phase D (a future link panics here until
+        // mapped — loud, matching the fail-closed link gate).
+        let lit = match (*type_name, *member) {
+            ("aead_request", "base") => need.aead,
+            ("ahash_request", "base") => need.ahash,
+            ("shash_desc", "tfm") => need.shash,
+            ("skcipher_request", "cryptlen") => need.sk,
+            _ => panic!("FIRST_MEMBER_LINKS carries an unmapped link {type_name}.{member}"),
+        };
+        if !lit {
+            println!("SKIP: C3 {type_name}.{member} unchecked — family unlit on this kernel");
+            continue;
+        }
         let offset = resolve_member_offset(type_name, member)
             .unwrap_or_else(|err| panic!("C3 resolve {type_name}.{member}: {err}"));
         assert_eq!(
             offset, 0,
             "C3 first-member link {type_name}.{member} moved to byte {offset} (BPF hardcodes 0)"
         );
+        checked += 1;
+    }
+    if checked == 0 {
+        println!("SKIP: no C3 link lit on this kernel — nothing to reverify");
     }
 }
 

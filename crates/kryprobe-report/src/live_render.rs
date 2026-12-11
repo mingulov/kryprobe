@@ -552,16 +552,19 @@ pub fn render_lifecycle_histograms(obs: &[NativeObservation]) -> String {
 }
 
 /// Renders observations + coverage: header + one row per
-/// (family, op, algorithm, driver) + `TOTAL` + the WHO attribution
-/// block + the lifecycle block (request-lifecycle rows only; empty
-/// when the session captured none) + the lifecycle histogram block
-/// (latency + size distributions over every row; empty when the
-/// session captured none) + the `COMPLETE` / `PARTIAL: <dims>`
-/// trailer. Latest wins per full row key (cumulative snapshots),
-/// then classes/contexts sum; idents never render as rows; `TOTAL`
-/// comes from the latest totals carrier (column sums when totals are
-/// absent — the coverage trailer separately attests the gap). No
-/// filter line (unfiltered sessions keep their exact bytes — use
+/// (family, op, algorithm, driver) + `TOTAL(api-returns)` + the WHO
+/// attribution block + the lifecycle block (request-lifecycle rows
+/// only; empty when the session captured none) + the lifecycle
+/// histogram block (latency + size distributions over every row;
+/// empty when the session captured none) + the `COMPLETE` /
+/// `PARTIAL: <dims>` trailer. Latest wins per full row key
+/// (cumulative snapshots), then classes/contexts sum; idents never
+/// render as rows; `TOTAL(api-returns)` comes from the latest totals
+/// carrier (column sums when totals are absent — the coverage
+/// trailer separately attests the gap). A lifecycle-only render
+/// skips the agg section entirely (no header, no
+/// `TOTAL(api-returns)`); idle api-returns keeps its zero table.
+/// No filter line (unfiltered sessions keep their exact bytes — use
 /// [`render_watch_tables_filtered`] for filtered views).
 #[must_use]
 pub fn render_watch_tables(
