@@ -776,8 +776,11 @@ impl SimAttrLoss {
 }
 
 /// Caller-attribution verdict mirror (`kryprobe-cli/src/live.rs`
-/// `session_coverage`: `Partial` iff `who_drops > 0`, else
-/// `CompleteForDeclaredBoundary`).
+/// `session_coverage` in its `queued_omissions == 0` domain:
+/// `Partial` iff `who_drops > 0`, else
+/// `CompleteForDeclaredBoundary`. The product also goes
+/// `Partial` on nonzero queued omissions (tier-2 C6); every
+/// call site here folds who-only sims, so the mirror agrees.
 fn attribution_is_partial(who_drops: u64) -> bool {
     who_drops > 0
 }
