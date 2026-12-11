@@ -10,8 +10,8 @@ use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_CAP, KATTRLOSS_SLOTS, KAgg, KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT,
     KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KConfig, KCtl, KFAM_AEAD,
     KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KOP_ALLOC, KOP_DEC,
-    KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED,
-    KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VAgg, VParams, VWho, kattrloss_fold,
+    KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP, KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED,
+    KRES_UNOBSERVED, KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VAgg, VParams, VWho, kattrloss_fold,
 };
 
 #[test]
@@ -153,6 +153,10 @@ fn kattrloss_flag_pins() {
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
     assert_eq!(KATTRLOSS_SLOTS, 17);
+    // Tier-2 C5 twin: the separate omission counter sizes
+    // identically (one slot per program ordinal).
+    assert_eq!(KQSKIP_SLOTS, N_KPROGS);
+    assert_eq!(KQSKIP_SLOTS, 17);
     assert_eq!(KATTRLOSS_CAP, 255);
     assert_eq!(kattrloss_fold(&[]), 0);
     assert_eq!(kattrloss_fold(&[0, 0, 0]), 0);

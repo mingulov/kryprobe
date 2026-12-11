@@ -107,6 +107,12 @@ fn bpf_twin_matches_abi_consts() {
     );
     assert!(
         src.contains(
+            "static KQSKIP: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS, 0);"
+        ),
+        "KQSKIP must size by N_KPROGS"
+    );
+    assert!(
+        src.contains(
             "static KDROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS * 8, 0);"
         ),
         "KDROPS must size by N_KPROGS * 8"

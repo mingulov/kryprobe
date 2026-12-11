@@ -92,8 +92,9 @@ pub const KCTX_UNKNOWN: u8 = 3;
 // ---------------------------------------------------------------------------
 
 /// fexit program ordinals (ADR-0013): index into the per-program lanes
-/// of `KTOT`, `KCTLCOUNT`, `KCTX_DROPS`, `KATTRLOSS` (slot = ordinal)
-/// and `KDROPS` (slot = ordinal × [`KDROPS_SITES_PER_PROG`] + site).
+/// of `KTOT`, `KCTLCOUNT`, `KCTX_DROPS`, `KATTRLOSS`, `KQSKIP`
+/// (slot = ordinal) and `KDROPS` (slot = ordinal ×
+/// [`KDROPS_SITES_PER_PROG`] + site).
 /// Declaration order in `kcrypto.rs`; the trampoline guard serializes
 /// each program against itself per CPU, so disjoint slots restore
 /// exactness without BPF atomic RMW.

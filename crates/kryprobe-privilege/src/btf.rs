@@ -2400,6 +2400,14 @@ mod tests {
             self.rec(name_off, KIND_INT, 0, size, &data.to_le_bytes())
         }
 
+        /// Anonymous INT leaf (name_off 0, empty string): the
+        /// name-leg refusal pin (tier-1 MINOR — anonymous is
+        /// not `char`).
+        fn int_enc_anon(&mut self, size: u32, bits: u32, offset: u32, encoding: u32) -> u32 {
+            let data = (bits & 0xff) | ((offset & 0xff) << 16) | ((encoding & 0x0f) << 24);
+            self.rec(0, KIND_INT, 0, size, &data.to_le_bytes())
+        }
+
         fn member_aux(name_off: u32, mtype: u32, bit_off: u32) -> [u8; 12] {
             let mut out = [0u8; 12];
             out[0..4].copy_from_slice(&name_off.to_le_bytes());
@@ -3151,7 +3159,7 @@ mod tests {
     /// return) so each leg of [`Btf::prove_char_leaf`] gets its
     /// own fixture.
     fn row_image_with_name_leaf(
-        leaf_name: &str,
+        leaf_name: Option<&str>,
         size: u32,
         bits: u32,
         offset: u32,
@@ -3159,7 +3167,10 @@ mod tests {
     ) -> Vec<u8> {
         let mut img = Img::new();
         let anon = img.anon();
-        let leaf = img.int_enc(leaf_name, size, bits, offset, encoding);
+        let leaf = match leaf_name {
+            Some(name) => img.int_enc(name, size, bits, offset, encoding),
+            None => img.int_enc_anon(size, bits, offset, encoding),
+        };
         let name = img.rec(anon, KIND_PTR, 0, leaf, &[]);
         let u32_id = img.int("unsigned int", 4);
         let void_star = img.rec(anon, KIND_PTR, 0, 0, &[]);
@@ -3183,7 +3194,7 @@ mod tests {
         // full 8 bits as plain-`char`, but BOOL-encoded — not
         // a string. The reason names the encoding, proving the
         // encoding leg fired (not the width leg).
-        let bytes = row_image_with_name_leaf("_Bool", 1, 8, 0, 4);
+        let bytes = row_image_with_name_leaf(Some("_Bool"), 1, 8, 0, 4);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
             .alloc_row_proto_id()
@@ -3199,7 +3210,7 @@ mod tests {
     fn alloc_row_char_encoding_name_refuses() {
         // Tier-1 MINOR: CHAR-encoded (0x2) full-width leaf —
         // the remaining non-plain encoding bit refuses too.
-        let bytes = row_image_with_name_leaf("c", 1, 8, 0, 2);
+        let bytes = row_image_with_name_leaf(Some("c"), 1, 8, 0, 2);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
             .alloc_row_proto_id()
@@ -3216,7 +3227,7 @@ mod tests {
         // Tier-2 C5 BLOCKER: same shape as plain-`char`
         // (1 byte, full 8 bits, encoding none) but a
         // different declared type — the name leg refuses.
-        let bytes = row_image_with_name_leaf("unsigned char", 1, 8, 0, 0);
+        let bytes = row_image_with_name_leaf(Some("unsigned char"), 1, 8, 0, 0);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
             .alloc_row_proto_id()
@@ -3229,10 +3240,27 @@ mod tests {
     }
 
     #[test]
+    fn alloc_row_anonymous_name_refuses() {
+        // Tier-1 MINOR: same shape as plain-`char` but
+        // anonymous (name_off 0) — anonymous is not `char`,
+        // so the name leg refuses.
+        let bytes = row_image_with_name_leaf(None, 1, 8, 0, 0);
+        let b = Btf::parse(&bytes).expect("fixture parses");
+        let err = b
+            .alloc_row_proto_id()
+            .expect_err("anonymous name leaf must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not `char'")),
+            "name-leg refusal: {err:?}"
+        );
+    }
+
+    #[test]
     fn alloc_row_bitfield_name_refuses() {
         // Tier-2 C4 BLOCKER: 1-bit value in 1-byte storage —
         // the full-value leg fires before encoding matters.
-        let bytes = row_image_with_name_leaf("x", 1, 1, 0, 1);
+        let bytes = row_image_with_name_leaf(Some("x"), 1, 1, 0, 1);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
             .alloc_row_proto_id()
@@ -3248,7 +3276,7 @@ mod tests {
     fn alloc_row_bits_before_encoding_order_pins() {
         // Tier-1 MINOR: 1-bit value AND BOOL encoding — the
         // full-value leg fires first, pinning leg order.
-        let bytes = row_image_with_name_leaf("x", 1, 1, 0, 4);
+        let bytes = row_image_with_name_leaf(Some("x"), 1, 1, 0, 4);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
             .alloc_row_proto_id()
@@ -3266,7 +3294,7 @@ mod tests {
         // shape) proves, like the UNSIGNED shape (host shape,
         // pinned by the exact-shape accept test). The byte read
         // is bit-identical either way.
-        let bytes = row_image_with_name_leaf("char", 1, 8, 0, 1);
+        let bytes = row_image_with_name_leaf(Some("char"), 1, 8, 0, 1);
         let b = Btf::parse(&bytes).expect("fixture parses");
         b.alloc_row_proto_id()
             .expect("SIGNED plain-char must prove");
