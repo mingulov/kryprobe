@@ -882,6 +882,73 @@ fn hex_bytes(bytes: &[u8]) -> String {
         .join(" ")
 }
 
+/// True when the decoded report proves degraded attach (tier-1
+/// round-19 R19-MAJOR-1): `assert_report` pins a fully-attached
+/// session (Attachment `CompleteForDeclaredBoundary`,
+/// `probes_attached == probes_expected`, `probes_expected >= 9`,
+/// no darkened-family counter), but the needed-leg gates admit
+/// correctly-degraded sessions — a non-gated validated leg
+/// refused at load/attach, or a family layout-darkened. Those
+/// shapes trip honestly and exit 3, then would red on the
+/// attachment pins instead of skipping. Skips on exactly the
+/// supported-degradation shapes (refused legs, darkened
+/// families, below-floor expectation); any other Attachment
+/// state — including a novel `Partial` cause or malformed
+/// counters — returns false and stays loud via `assert_report`.
+fn report_proves_degraded_attach(test: &str, doc: &serde_json::Value) -> bool {
+    let attachment = &doc["coverage"]["attachment"];
+    let counters = attachment["counters"].as_array();
+    let counter = |name: &str| {
+        counters.and_then(|list| {
+            list.iter()
+                .find(|entry| entry["name"] == name)
+                .and_then(|entry| entry["value"].as_u64())
+        })
+    };
+    let attached = counter("probes_attached");
+    let expected = counter("probes_expected");
+    let darkened = counter("uncovered:families_darkened").unwrap_or(0);
+    let degraded = matches!((attached, expected), (Some(a), Some(e)) if a != e)
+        || darkened > 0
+        || matches!(expected, Some(n) if n < 9);
+    if degraded {
+        println!(
+            "{test}: SKIP — report proves degraded attach (attached={attached:?}, expected={expected:?}, families_darkened={darkened})"
+        );
+    }
+    degraded
+}
+
+#[test]
+fn degraded_attach_skip_pins_supported_shapes() {
+    use serde_json::json;
+    let doc = |counters: serde_json::Value| json!({ "coverage": { "attachment": { "counters": counters } } });
+    let pair = |attached: u64, expected: u64| {
+        json!([
+            { "name": "probes_attached", "value": attached },
+            { "name": "probes_expected", "value": expected },
+        ])
+    };
+    // Full attach: strict pin applies, no skip.
+    assert!(!report_proves_degraded_attach("t", &doc(pair(12, 12))));
+    // Refused leg: skip.
+    assert!(report_proves_degraded_attach("t", &doc(pair(11, 12))));
+    // Darkened family: skip.
+    assert!(report_proves_degraded_attach(
+        "t",
+        &doc(json!([
+            { "name": "probes_attached", "value": 12 },
+            { "name": "probes_expected", "value": 12 },
+            { "name": "uncovered:families_darkened", "value": 1 },
+        ]))
+    ));
+    // Below-floor expectation: skip.
+    assert!(report_proves_degraded_attach("t", &doc(pair(7, 7))));
+    // Malformed counters stay loud (no skip to mask them).
+    assert!(!report_proves_degraded_attach("t", &doc(json!([]))));
+    assert!(!report_proves_degraded_attach("t", &json!({})));
+}
+
 // ---------------------------------------------------------------------------
 // Test 2: attribution golden — bounded capture + `kcrypto_gen.py 1` →
 // who rows contain comm=python3 with calls>=50; filtered agg counts ==
@@ -1126,6 +1193,18 @@ fn attribution_golden_python() {
     let oracle_count = match parse_oracle_count(&oracle_lines) {
         Some(count) => count,
         None => {
+            // Present-but-unparsable `@c` (bpftrace format drift)
+            // must not masquerade as zero (tier-1 round-19
+            // R19-MINOR-1): with kryprobe < 50 that would take the
+            // premise SKIP and mask a true-oracle->=50 undercount
+            // the divergence assert exists to catch.
+            assert!(
+                !oracle_lines
+                    .iter()
+                    .any(|line| line.strip_prefix("@c:").is_some()),
+                "{TEST}: oracle printed @c but none parsed (format drift?): {:?}",
+                oracle_lines.join("\n")
+            );
             println!("{TEST}: oracle printed no @c map — zero digest hits on a clean exit");
             0
         }
@@ -1250,6 +1329,14 @@ fn attribution_golden_python() {
         oracle_count >= 50 || kryprobe_digest < 50,
         "{TEST}: observer divergence: oracle={oracle_count} < 50 but kryprobe digest={kryprobe_digest} >= 50"
     );
+    // Degraded-attach skip (tier-1 round-19 R19-MAJOR-1): the
+    // all-of gate admits sessions with non-gated legs refused or
+    // families darkened — `assert_report` pins full attach, so
+    // those shapes skip here instead of reddening on its pins.
+    // (Premise-skip shapes already returned above.)
+    if report_proves_degraded_attach(TEST, &doc) {
+        return;
+    }
     // Report-shape assert (moved post-gate, tier-1 round-17 F1):
     // past the premise gate the window holds real digest traffic,
     // so the positive-operation-evidence requirement applies —
@@ -1394,6 +1481,13 @@ fn stack_symbol_smoke() {
 
     let doc: serde_json::Value =
         serde_json::from_str(stdout.trim_end()).expect("report json parses");
+    // Degraded-attach skip (tier-1 round-19 R19-MAJOR-1): the
+    // ahash-alone gate admits sessions with other legs refused or
+    // families darkened — `assert_report` pins full attach, so
+    // those shapes skip here instead of reddening on its pins.
+    if report_proves_degraded_attach(TEST, &doc) {
+        return;
+    }
     api_return::assert_report(&doc);
     let observations = doc["observations"].as_array().expect("observations array");
     let whos: Vec<&serde_json::Value> = observations
