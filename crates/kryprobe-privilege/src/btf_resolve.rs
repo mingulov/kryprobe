@@ -1088,9 +1088,10 @@ fn strip_darkened_family(
 }
 
 /// All bringup resolutions over one BTF image with ONE parse
-/// (H1(a)). Only the parse, the shared layout, and total bind
-/// failure can fail, as [`BtfError`]; per-hook and per-family
-/// gaps ride the buckets (never attached, always named).
+/// (H1(a)). Only the parse and the shared layout can fail, as
+/// [`BtfError`]; per-hook and per-family gaps ride the buckets
+/// (never attached, always named) — even an all-darkened bind
+/// set proceeds alloc-only with the darkens reported.
 fn resolve_kcrypto_bringup_from(bytes: &[u8]) -> Result<KcryptoBringup, BtfError> {
     let btf = Btf::parse(bytes)?;
     let mut core = btf_core_ids_from_btf(&btf);
@@ -1124,8 +1125,8 @@ fn resolve_kcrypto_bringup_from(bytes: &[u8]) -> Result<KcryptoBringup, BtfError
 /// stripped (same computation as bring-up, re-resolved fresh —
 /// the pre-existing route-display discipline; TOCTOU divergence
 /// from the live session's bring-up is accepted as for route).
-/// Only BTF I/O/parse, shared-layout, and total-bind failures
-/// are `Err`.
+/// Only BTF I/O/parse and shared-layout failures are `Err`
+/// (an all-darkened bind set still resolves alloc-only).
 pub fn resolve_hook_coverage() -> Result<HookCoverage, BtfError> {
     let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
     let bringup = resolve_kcrypto_bringup_from(bytes)?;
@@ -2040,8 +2041,9 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
 /// instead of refusing the session. Shared chase roots bind
 /// through the first needed family (consultation order); the
 /// shared tail (tfm→alg→names→task) stays fail-closed — every
-/// lit leg needs it. `Err` only when no family binds (total
-/// layout failure — first bind error) or shared fails.
+/// lit leg needs it. `Err` only when shared fails: even an
+/// all-darkened bind set resolves (direct `crypto_tfm` bind,
+/// alloc-only session) with the darkens reported.
 /// Full-need walks keep the historical member order exactly,
 /// so legacy precedence tests pin through the wrapper above.
 fn aggregate_offsets_from_btf_for(
@@ -2173,21 +2175,16 @@ fn aggregate_offsets_from_btf_for(
             require_proto_root("crypto_tfm", tfm, areq_tfm_id, "crypto_async_request.tfm")?;
             tfm_entry = Some(tfm);
         }
-    } else if need.bind_order().is_empty() {
-        // No op family needs offsets (alloc/destroy/akcipher-only
-        // session): tfm→alg binds directly — the shared tail
-        // below still proves names + task fail-closed.
-        tfm_entry = Some(btf.find_struct("crypto_tfm")?);
     } else {
-        // Every needed bind failed: total layout failure. The
-        // first bind error wins (consultation order); the darkens
-        // ride it (the wrapper re-raises this same first error).
-        let first = darkened
-            .first()
-            .expect("bind failures darken")
-            .error
-            .clone();
-        return Err(first);
+        // No usable family bind — either no op family needs offsets
+        // (alloc/destroy/akcipher-only session) or every needed bind
+        // failed and darkened (tier-1 MAJOR: validated non-family
+        // hooks stay usable, so the session proceeds alloc-only and
+        // detect succeeds with >=1 validated hook). tfm→alg binds
+        // directly; the shared tail below still proves names + task
+        // fail-closed, and the darkens ride the Ok return (the
+        // wrapper strips their hooks and reports them).
+        tfm_entry = Some(btf.find_struct("crypto_tfm")?);
     }
     let tfm = tfm_entry.expect("bind landed tfm");
     let (tfm_alg, tfm_alg_id) =
@@ -4690,6 +4687,38 @@ mod tests {
         assert!(
             matches!(err, BtfError::FirstMemberMoved { .. }),
             "move refuses fail-closed: {err:?}"
+        );
+    }
+
+    #[test]
+    fn all_darkened_bind_set_proceeds_alloc_only() {
+        // Tier-1 MAJOR: every needed bind failing darkens (recorded
+        // reason, zeroed words) instead of refusing the session —
+        // validated non-family hooks stay usable (detect succeeds
+        // with >=1 validated hook) while the shared tail still
+        // proves fail-closed. The legacy full-need wrapper still
+        // refuses with the move named.
+        let bytes = crypto_fixture_inner(None, Some(("skcipher_request", "base")), &[]);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let need = FamilyNeed {
+            sk: true,
+            ..FamilyNeed::default()
+        };
+        let (off, darkened) =
+            aggregate_offsets_from_btf_for(&btf, need).expect("all-darkened proceeds");
+        assert_eq!(darkened.len(), 1);
+        assert_eq!(darkened[0].family, CoreFamily::SkCipher);
+        assert!(
+            darkened[0].reason.contains("skcipher_request"),
+            "struct named: {}",
+            darkened[0].reason
+        );
+        assert_eq!(off.sk_req_base, 0);
+        assert_ne!(off.tfm_alg, 0);
+        let err = aggregate_offsets_from_btf(&btf).expect_err("legacy wrapper refuses");
+        assert!(
+            matches!(err, BtfError::MissingMember { .. }),
+            "absent member refuses fail-closed: {err:?}"
         );
     }
 

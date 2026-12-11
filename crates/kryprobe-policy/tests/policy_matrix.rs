@@ -1398,6 +1398,27 @@ fn operation_deny_vs_totals_carrier_is_inconclusive() {
 }
 
 #[test]
+fn operation_deny_vs_ident_marker_is_inconclusive() {
+    // Tier-1 MAJOR (MUST 5): ident markers CARRY operation spellings
+    // (family/op/result/context) but are first-seen markers, not
+    // operation evidence — an unstaged operation denial over a
+    // marker-only capture is unevaluable (never a violation on
+    // marker-only evidence, never a clean miss).
+    match eval_deny(
+        "      operation: encrypt\n",
+        std::slice::from_ref(&ident_obs(1)),
+    ) {
+        PolicyVerdict::Inconclusive { missing_dims } => {
+            assert!(
+                missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                "ident marker is unevaluable: {missing_dims:?}"
+            );
+        }
+        other => panic!("ident marker must not decide: {other:?}"),
+    }
+}
+
+#[test]
 fn doc_example_parses_exact() {
     // 3B-M2: the `docs/policy.md` worked example parses — the guide
     // cannot drift from the engine.

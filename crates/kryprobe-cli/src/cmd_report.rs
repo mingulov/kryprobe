@@ -995,6 +995,36 @@ mod tests {
     }
 
     #[test]
+    fn json_fence_and_fips_shapes_render() {
+        // Tier-1 MINOR: every fence/fips arm reaches the saved JSON
+        // with its documented shape (null placement alone pins
+        // nothing about the Some arms).
+        let mut outcome = json_fixture();
+        outcome.fence = Some(crate::live::FenceState::Quiescent { fence_ns: 7 });
+        outcome.fips = Some(crate::runtime_facts::FipsState::Enabled);
+        let text = render_report_json(&outcome).expect("some arms render");
+        let doc: serde_json::Value =
+            serde_json::from_str(text.trim_end()).expect("some json parses");
+        assert_eq!(
+            doc["fence"],
+            serde_json::json!({"state": "quiescent", "fence_ns": "7"})
+        );
+        assert_eq!(doc["fips"], serde_json::json!("enabled"));
+        outcome.fence = Some(crate::live::FenceState::Pending);
+        outcome.fips = Some(crate::runtime_facts::FipsState::Unreadable);
+        let text = render_report_json(&outcome).expect("pending renders");
+        let doc: serde_json::Value =
+            serde_json::from_str(text.trim_end()).expect("pending json parses");
+        assert_eq!(doc["fence"], serde_json::json!({"state": "pending"}));
+        assert_eq!(doc["fips"], serde_json::json!("unreadable"));
+        outcome.fips = Some(crate::runtime_facts::FipsState::Disabled);
+        let text = render_report_json(&outcome).expect("disabled renders");
+        let doc: serde_json::Value =
+            serde_json::from_str(text.trim_end()).expect("disabled json parses");
+        assert_eq!(doc["fips"], serde_json::json!("disabled"));
+    }
+
+    #[test]
     fn window_defaults_to_60s() {
         assert_eq!(report_window_secs(None), 60);
         assert_eq!(report_window_secs(Some(2)), 2);

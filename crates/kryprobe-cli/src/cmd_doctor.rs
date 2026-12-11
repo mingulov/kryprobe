@@ -5,7 +5,8 @@
 //! The 8 K2.3/K5/review/D4 rows extend [`run_probe_matrix`]'s 15 in fixed
 //! order (appended after, never reordered) as a library consumer:
 //! symbols via [`resolve_hook_coverage`], core via the same coverage,
-//! route via the route coverage, object via the resolved artifact,
+//! route via the same coverage (post-darken buckets), object via
+//! the resolved artifact,
 //! attach via a real [`load_kcrypto_configured`] load+attach+RAII drop,
 //! lockdown via a file parse, fips via the `fips_enabled` read,
 //! `token_delegated` via selected-pin diagnostics + CapEff. Lockdown,
@@ -18,7 +19,7 @@ use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredPoint, HookCoverage, KCRYPTO_ROUTE_PROGRAMS,
     KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, core_symbol_for_program, load_kcrypto_configured,
-    resolve_hook_coverage, resolve_route_btf_ids, route_symbol_for_program,
+    resolve_hook_coverage, route_symbol_for_program,
 };
 use kryprobe_privilege::probe::{ProbeOutcome, ProbeRow};
 use kryprobe_privilege::run_probe_matrix;
@@ -187,22 +188,37 @@ fn kcrypto_core_row() -> ProbeRow {
 }
 
 /// Route-hook coverage row: how many of the [`KCRYPTO_ROUTE_SYMBOLS`]
-/// resolve AND validate on this kernel, with the missing names and
-/// any drifted (incompatible) ones spelled out. Always informational
-/// (`pass`): route hooks are attach-if-present by design, a missing
-/// one is ordinary per-kernel variation, and an incompatible one is
-/// skipped loudly (named with its reason) rather than attached.
-/// Only a BTF I/O/parse failure denies (nothing could be resolved).
+/// validated AND survived layout darken on this kernel, with the
+/// missing names and any drifted (incompatible) ones spelled out.
+/// Post-darken buckets (tier-1 MINOR — same [`resolve_hook_coverage`]
+/// as the symbols/core/attach rows, so denominators agree when a
+/// family darkens). Always informational (`pass`): route hooks are
+/// attach-if-present by design, a missing one is ordinary per-kernel
+/// variation, and an incompatible one is skipped loudly (named with
+/// its reason) rather than attached. Only a BTF I/O/parse failure
+/// denies (nothing could be resolved).
 fn kcrypto_route_row() -> ProbeRow {
-    let outcome = match resolve_route_btf_ids() {
-        Ok(resolution) => {
-            let mut detail = format!("{}/{}", resolution.ids.len(), KCRYPTO_ROUTE_SYMBOLS.len());
+    let outcome = match resolve_hook_coverage() {
+        Ok(coverage) => {
+            let mut detail = format!(
+                "{}/{}",
+                coverage.route.ids.len(),
+                KCRYPTO_ROUTE_SYMBOLS.len()
+            );
             let mut gaps = Vec::new();
-            if !resolution.missing.is_empty() {
-                gaps.push(format!("missing: {}", resolution.missing.join(", ")));
+            if !coverage.route.missing.is_empty() {
+                gaps.push(format!("missing: {}", coverage.route.missing.join(", ")));
             }
-            for drift in &resolution.incompatible {
+            for drift in &coverage.route.incompatible {
                 gaps.push(format!("incompatible: {} ({})", drift.symbol, drift.reason));
+            }
+            if !coverage.darkened.is_empty() {
+                let families: Vec<&str> = coverage
+                    .darkened
+                    .iter()
+                    .map(|d| d.family.display())
+                    .collect();
+                gaps.push(format!("darkened families: {}", families.join(", ")));
             }
             if gaps.is_empty() {
                 detail.push_str(" (all route hooks resolvable)");

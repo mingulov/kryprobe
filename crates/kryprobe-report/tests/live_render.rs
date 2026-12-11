@@ -381,8 +381,9 @@ fn lifecycle_block_renders_rows_and_exact_totals() {
 
 #[test]
 fn watch_tables_carry_lifecycle_sessions() {
-    // A lifecycle-only session no longer reports zero activity: the
-    // lifecycle block follows the (empty) agg table.
+    // Tier-1 MAJOR: a lifecycle-only session skips the agg section
+    // entirely (no header, no TOTAL(api-returns)) — the LIFECYCLE
+    // block is the totals carrier there.
     let obs = [lifecycle_obs(
         1,
         "sync",
@@ -394,7 +395,26 @@ fn watch_tables_carry_lifecycle_sessions() {
         text.contains("LIFECYCLE TOTAL n=1 sync=1 callback=0 unknown=0"),
         "lifecycle activity reported:\n{text}"
     );
+    assert!(
+        !text.contains("TOTAL("),
+        "no api-returns TOTAL on a lifecycle-only render:\n{text}"
+    );
+    assert!(
+        !text.contains("FAMILY OP ALGORITHM"),
+        "no agg header on a lifecycle-only render:\n{text}"
+    );
     assert!(text.ends_with("COMPLETE\n"), "trailer intact:\n{text}");
+}
+
+#[test]
+fn idle_api_returns_keeps_zero_table() {
+    // The lifecycle-only skip must not swallow the idle api-returns
+    // table: no observations at all still renders the zero TOTAL.
+    let text = render_watch_tables(&[], &healthy_coverage(), None);
+    assert!(
+        text.contains("TOTAL(api-returns) - - - 0 0 0 0 0\n"),
+        "idle zero table kept:\n{text}"
+    );
 }
 
 #[test]

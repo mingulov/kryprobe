@@ -1041,6 +1041,13 @@ fn who_display_filter_keeps_aggregate_totals_identical() {
         "identical TOTAL under filter"
     );
     assert_eq!(total_of(&plain), "TOTAL(api-returns) - - - 10 1000 10 0 0");
+    // Tier-1 MINOR: the comment promises identical aggregate ROWS
+    // too — pin the data line, not just the TOTAL.
+    let data_line = "skcipher encrypt cbc(aes) aesni 10 1000 10 0 0";
+    assert!(
+        plain.contains(data_line) && filtered.contains(data_line),
+        "identical agg data line under filter:\nplain:\n{plain}\nfiltered:\n{filtered}"
+    );
 }
 
 /// Spawn with caller-controlled env + cwd (deterministic locator tiers).
