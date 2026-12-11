@@ -374,6 +374,18 @@ impl KCryptoBackend {
         ))
     }
 
+    /// Retained per-point load + attach outcomes (D4.2: the
+    /// bring-up verdicts the live attach audit renders — load
+    /// verdicts for every parsed program, attach verdicts for
+    /// loaded ones, in parsed-program order).
+    pub fn session_points(
+        &self,
+        generation: PlanGeneration,
+    ) -> Result<Vec<crate::btf_resolve::ConfiguredPoint>, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(configured(&mut guard, generation)?.sensor.points.clone())
+    }
+
     /// Terminal ctx-v1 attribution account from one post-finish read
     /// (M1 early gate): links are closed and the fence is shut, so the
     /// maps are frozen and the walk is a consistent terminal read. The

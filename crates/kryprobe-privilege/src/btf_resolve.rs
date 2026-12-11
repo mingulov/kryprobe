@@ -129,6 +129,33 @@ pub fn route_symbol_for_program(program: &str) -> Option<&'static str> {
         .map(|index| KCRYPTO_ROUTE_SYMBOLS[index])
 }
 
+/// Program-name side of the core mapping, index-parallel to
+/// [`KCRYPTO_SYMBOLS`] (D4.2: doctor classifies points by program
+/// name — the symbol table matches nothing there). Pinned to the
+/// real object's `fexit/<core-symbol>` sections by
+/// `core_programs_pin_sections`.
+pub const KCRYPTO_CORE_PROGRAMS: &[&str] = &[
+    "kcrypto_alloc",
+    "kcrypto_destroy",
+    "kcrypto_skenc",
+    "kcrypto_skdec",
+    "kcrypto_aeadenc",
+    "kcrypto_aeaddec",
+    "kcrypto_ahash",
+    "kcrypto_shash",
+    "kcrypto_finup",
+];
+
+/// Core symbol for a core program name (`None` for route/other
+/// programs): index-parallel lookup over [`KCRYPTO_CORE_PROGRAMS`]
+/// into [`KCRYPTO_SYMBOLS`].
+pub fn core_symbol_for_program(program: &str) -> Option<&'static str> {
+    KCRYPTO_CORE_PROGRAMS
+        .iter()
+        .position(|name| *name == program)
+        .map(|index| KCRYPTO_SYMBOLS[index])
+}
+
 /// One route hook present in this kernel's BTF but with a drifted
 /// prototype (M6): its program must NOT attach (the fexit would
 /// misread registers), and it surfaces distinctly from
@@ -162,6 +189,178 @@ pub struct RouteResolution {
     pub missing: Vec<String>,
     /// Symbols present but prototype-drifted (never attached).
     pub incompatible: Vec<RouteDrift>,
+}
+
+/// Best-effort CORE-hook resolution (D4.1: the route M6 buckets
+/// extended to [`KCRYPTO_SYMBOLS`] — presence alone no longer
+/// admits a core point, and one darkened family no longer
+/// refuses the session). Every entry lands in exactly one of
+/// the three buckets, in list order. Only a validated hook
+/// attaches; a missing one loads its program as `Missing`
+/// (never gating) while a drifted one stays loud (named with
+/// its reason in `doctor`, coverage, and the live audit).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CoreResolution {
+    /// Shape-validated hooks: symbol → vmlinux BTF FUNC id. The
+    /// loader attaches exactly these.
+    pub ids: HashMap<String, u32>,
+    /// Symbols with no BTF FUNC on this kernel (ordinary
+    /// per-kernel variation: inline-only or absent).
+    pub missing: Vec<String>,
+    /// Symbols present but prototype-drifted (never attached).
+    pub incompatible: Vec<CoreDrift>,
+}
+
+/// A core symbol present but unbindable (D4.1 mirror of
+/// [`RouteDrift`], separate because the scope text differs:
+/// core drift darkens a whole capture family, route drift only
+/// its hook).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreDrift {
+    /// The core symbol whose prototype drifted.
+    pub symbol: String,
+    /// Why the prototype refuses: the [`BtfError::BadPrototype`]
+    /// reason (expected vs actual shape), a rival-root refusal
+    /// (R2-M1), an unreadable-prototype note, or a
+    /// `layout unproven: ...` note (bring-up moved the hook here
+    /// when its family's offsets failed — same bucket invariant:
+    /// every symbol still lands in exactly one bucket).
+    pub reason: String,
+}
+
+/// Capture families with aggregate (KCFG) offset needs (D4.1).
+/// Alloc/destroy and the akcipher route hooks need no aggregate
+/// offsets (alloc reads its proven arg0 + the shared chase,
+/// destroy reads nothing, akcipher is route-scoped), so they
+/// are not families here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoreFamily {
+    /// `crypto_skcipher_encrypt/decrypt` (+ `sk_req_base`).
+    SkCipher,
+    /// `crypto_aead_encrypt/decrypt` (+ `aead_cryptlen_off`).
+    Aead,
+    /// `crypto_ahash_digest` + ahash route hooks (+ `ahash_nbytes_off`).
+    Ahash,
+    /// `crypto_shash_digest/finup` + shash route hooks (+ `shash_base`).
+    Shash,
+}
+
+impl CoreFamily {
+    /// Family of a validated core symbol, if it consumes
+    /// family offsets (`None` for alloc/destroy).
+    fn of_core_symbol(name: &str) -> Option<CoreFamily> {
+        match name {
+            "crypto_skcipher_encrypt" | "crypto_skcipher_decrypt" => Some(CoreFamily::SkCipher),
+            "crypto_aead_encrypt" | "crypto_aead_decrypt" => Some(CoreFamily::Aead),
+            "crypto_ahash_digest" => Some(CoreFamily::Ahash),
+            "crypto_shash_digest" | "crypto_shash_finup" => Some(CoreFamily::Shash),
+            _ => None,
+        }
+    }
+
+    /// Family of a validated route symbol, if it consumes
+    /// family offsets (`None` for the akcipher sync hooks —
+    /// route-scoped link, no aggregate offsets).
+    fn of_route_symbol(name: &str) -> Option<CoreFamily> {
+        match name {
+            "crypto_ahash_init"
+            | "crypto_ahash_final"
+            | "crypto_ahash_finup"
+            | "crypto_ahash_update" => Some(CoreFamily::Ahash),
+            "crypto_shash_update" | "crypto_shash_final" => Some(CoreFamily::Shash),
+            _ => None,
+        }
+    }
+
+    /// Short display name for coverage/doctor/audit.
+    pub fn display(self) -> &'static str {
+        match self {
+            CoreFamily::SkCipher => "skcipher",
+            CoreFamily::Aead => "aead",
+            CoreFamily::Ahash => "ahash",
+            CoreFamily::Shash => "shash",
+        }
+    }
+}
+
+/// Which families need offsets (have ≥1 validated hook among
+/// the core + route resolutions) — D4.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FamilyNeed {
+    /// Skcipher hooks validated.
+    pub sk: bool,
+    /// AEAD hooks validated.
+    pub aead: bool,
+    /// Ahash hooks validated.
+    pub ahash: bool,
+    /// Shash hooks validated.
+    pub shash: bool,
+}
+
+impl FamilyNeed {
+    /// All families (the fail-closed legacy resolution).
+    const ALL: FamilyNeed = FamilyNeed {
+        sk: true,
+        aead: true,
+        ahash: true,
+        shash: true,
+    };
+
+    /// Need from validated hooks (core + route).
+    fn from_resolutions(core: &CoreResolution, route: &RouteResolution) -> FamilyNeed {
+        let mut need = FamilyNeed::default();
+        for name in core.ids.keys().chain(route.ids.keys()) {
+            let family =
+                CoreFamily::of_core_symbol(name).or_else(|| CoreFamily::of_route_symbol(name));
+            match family {
+                Some(CoreFamily::SkCipher) => need.sk = true,
+                Some(CoreFamily::Aead) => need.aead = true,
+                Some(CoreFamily::Ahash) => need.ahash = true,
+                Some(CoreFamily::Shash) => need.shash = true,
+                None => {}
+            }
+        }
+        need
+    }
+
+    /// Bind order (consultation order): the shared chase binds
+    /// through the first needed family.
+    fn bind_order(self) -> Vec<CoreFamily> {
+        [
+            (CoreFamily::SkCipher, self.sk),
+            (CoreFamily::Aead, self.aead),
+            (CoreFamily::Ahash, self.ahash),
+            (CoreFamily::Shash, self.shash),
+        ]
+        .into_iter()
+        .filter_map(|(family, need)| need.then_some(family))
+        .collect()
+    }
+}
+
+/// Whether `family` already darkened (a darkened family skips
+/// its later legs and links — its words stay zero, never
+/// partial proofs).
+fn is_darkened(darkened: &[FamilyDarken], family: CoreFamily) -> bool {
+    darkened.iter().any(|d| d.family == family)
+}
+
+/// A family darkened by layout (D4.1): its hooks validated but
+/// its offsets are unproven, so the hooks must not attach (the
+/// BPF would misread at zeroed offsets). Bring-up strips the
+/// family's hooks from both resolutions (moved to
+/// `incompatible` with a `layout unproven: ...` reason, keeping
+/// the one-bucket invariant) and zeroes the family's KCFG
+/// words (unread — no leg attaches).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyDarken {
+    /// The darkened family.
+    pub family: CoreFamily,
+    /// Human reason: which layout proof failed.
+    pub reason: String,
+    /// The structured refusal (fail-closed wrapper re-raises
+    /// the first darken's error, preserving legacy precedence).
+    pub error: BtfError,
 }
 
 /// BTF resolution failure: I/O, malformed image, a missing record,
@@ -522,6 +721,20 @@ pub fn resolve_btf_ids() -> Result<HashMap<String, u32>, BtfError> {
     resolve_btf_ids_from(bytes)
 }
 
+/// Resolve the 9 [`KCRYPTO_SYMBOLS`] best-effort with prototype
+/// validation (D4.1): every symbol lands in exactly one
+/// [`CoreResolution`] bucket. Unprivileged. Only BTF I/O/parse
+/// failures are `Err`; missing and incompatible symbols are data
+/// (their programs load as `Missing`, never gating the session —
+/// but only validated hooks attach). Product bring-up and
+/// `detect` use this; the fail-closed [`resolve_btf_ids`] stays
+/// for the lane (which pins full-core proofs) and tests.
+pub fn resolve_core_btf_ids() -> Result<CoreResolution, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    Ok(btf_core_ids_from_btf(&btf))
+}
+
 /// Resolve the [`KCRYPTO_ROUTE_SYMBOLS`] best-effort with
 /// prototype validation (M6): every symbol lands in exactly one
 /// [`RouteResolution`] bucket. Unprivileged. Only BTF I/O/parse
@@ -546,6 +759,21 @@ pub fn resolve_route_func_presence() -> Result<HashMap<String, bool>, BtfError> 
     let btf = Btf::parse(bytes)?;
     let mut out = HashMap::with_capacity(KCRYPTO_ROUTE_SYMBOLS.len());
     for name in KCRYPTO_ROUTE_SYMBOLS {
+        out.insert((*name).to_owned(), btf.func_id(name)?.is_some());
+    }
+    Ok(out)
+}
+
+/// Raw FUNC presence for the core symbols (D4.2 test seam): the
+/// unvalidated counterpart to [`resolve_core_btf_ids`] — tests
+/// cross-check bucketing against it (a raw FUNC validates or
+/// drifts, never `missing`; absence is `missing`, never
+/// validated). Unprivileged.
+pub fn resolve_core_func_presence() -> Result<HashMap<String, bool>, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    let mut out = HashMap::with_capacity(KCRYPTO_SYMBOLS.len());
+    for name in KCRYPTO_SYMBOLS {
         out.insert((*name).to_owned(), btf.func_id(name)?.is_some());
     }
     Ok(out)
@@ -674,6 +902,71 @@ fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
     }
 }
 
+/// Core-hook buckets over an already-parsed image (D4.1: the
+/// `btf_route_ids_from_btf` discipline for [`KCRYPTO_SYMBOLS`]).
+/// Infallible by design — every symbol lands in exactly one
+/// bucket, in list order. Only `ids` attach; `missing` is
+/// ordinary per-kernel variation (inline-only or absent) and
+/// `incompatible` is loud (drift reason recorded, never
+/// attached).
+fn btf_core_ids_from_btf(btf: &Btf) -> CoreResolution {
+    let mut ids = HashMap::with_capacity(KCRYPTO_SYMBOLS.len());
+    let mut missing = Vec::new();
+    let mut incompatible = Vec::new();
+    for name in KCRYPTO_SYMBOLS {
+        match btf.core_proto_id(name) {
+            Ok(id) => {
+                ids.insert((*name).to_owned(), id);
+            }
+            // Absent from this kernel's BTF: ordinary per-kernel
+            // variation (its program loads as `Missing`). R2-m1:
+            // NOTHING else lands here — only a genuinely absent
+            // FUNC record is `missing`.
+            Err(BtfError::MissingFunc { .. }) => missing.push((*name).to_owned()),
+            // Present but drifted: NEVER attached, and named
+            // distinctly from missing (drift is loud).
+            Err(BtfError::BadPrototype { reason, .. }) => {
+                incompatible.push(CoreDrift {
+                    symbol: (*name).to_owned(),
+                    reason,
+                });
+            }
+            // R2-M1: prototype rooted in a rival same-named def —
+            // present, so never `missing`; unbindable, so never
+            // attached.
+            Err(BtfError::IncompatibleDefinitions {
+                type_name,
+                entry_id,
+                linked_id,
+                via,
+            }) => incompatible.push(CoreDrift {
+                symbol: (*name).to_owned(),
+                reason: format!(
+                    "{via} roots rival {type_name} def {linked_id}, want entry {entry_id}"
+                ),
+            }),
+            // R2-m1: corrupt refs inside an otherwise parsed image
+            // are unreadable, not absent — loud, never attached.
+            Err(BtfError::BadBtf { reason }) => incompatible.push(CoreDrift {
+                symbol: (*name).to_owned(),
+                reason: format!("unreadable prototype: {reason}"),
+            }),
+            // Defensive: the core path raises no other variant
+            // today (no I/O, no member reads); an unknown failure
+            // still must not attach, and must not claim absence.
+            Err(other) => incompatible.push(CoreDrift {
+                symbol: (*name).to_owned(),
+                reason: format!("unresolvable: {other}"),
+            }),
+        }
+    }
+    CoreResolution {
+        ids,
+        missing,
+        incompatible,
+    }
+}
+
 /// Session-kfunc FUNC names (T06 W8): the two kfuncs the fsession BPF
 /// calls through loader-rewritten stubs. Guest-proven present even
 /// on 6.12.111 — kfunc presence is NOT the floor discriminator (the
@@ -741,45 +1034,120 @@ pub fn resolve_kcrypto_offsets() -> Result<KcryptoOffsets, ResolveError> {
     resolve_kcrypto_offsets_from(bytes)
 }
 
-/// Bring-up resolutions over one BTF image: core func ids
-/// (fail-closed), crypto offsets (fail-closed), K5 groups (fail-soft
-/// inside the struct), route hooks ([`RouteResolution`]: validated
-/// ids attach, missing and incompatible skip per symbol), and the
-/// route-scoped akcipher link (validated offset, or 0 when the link
-/// proof fails on this same parse — then unread, since the route
-/// gate darkened both akcipher hooks above).
+/// Bring-up resolutions over one BTF image: core hooks
+/// ([`CoreResolution`]: validated ids attach, missing and
+/// incompatible skip per symbol — D4.1), crypto offsets
+/// (family-scoped: shared fail-closed, per-family darkens),
+/// K5 groups (fail-soft inside the struct), route hooks
+/// ([`RouteResolution`]: validated ids attach, missing and
+/// incompatible skip per symbol), the families darkened by
+/// layout (hooks stripped from both resolutions below), and the
+/// route-scoped akcipher link (validated offset, or 0 when the
+/// link proof fails on this same parse — then unread, since the
+/// route gate darkened both akcipher hooks above).
 struct KcryptoBringup {
-    ids: HashMap<String, u32>,
+    core: CoreResolution,
     off: AggregateOffsets,
     k5: KcryptoOffsets,
     route: RouteResolution,
+    darkened: Vec<FamilyDarken>,
     akcipher_base: u32,
 }
 
+/// Strip a layout-darkened family's hooks from both resolutions
+/// (D4.1): each hook moves `ids` → `incompatible` with a
+/// `layout unproven: ...` reason — the one-bucket invariant
+/// holds (every symbol still lands in exactly one bucket), and
+/// the loader (entries from `ids` only) never attaches them.
+fn strip_darkened_family(
+    core: &mut CoreResolution,
+    route: &mut RouteResolution,
+    darken: &FamilyDarken,
+) {
+    let reason = format!("layout unproven: {}", darken.reason);
+    for name in KCRYPTO_SYMBOLS {
+        if CoreFamily::of_core_symbol(name) == Some(darken.family)
+            && core.ids.remove(*name).is_some()
+        {
+            core.incompatible.push(CoreDrift {
+                symbol: (*name).to_owned(),
+                reason: reason.clone(),
+            });
+        }
+    }
+    for name in KCRYPTO_ROUTE_SYMBOLS {
+        if CoreFamily::of_route_symbol(name) == Some(darken.family)
+            && route.ids.remove(*name).is_some()
+        {
+            route.incompatible.push(RouteDrift {
+                symbol: (*name).to_owned(),
+                reason: reason.clone(),
+            });
+        }
+    }
+}
+
 /// All bringup resolutions over one BTF image with ONE parse
-/// (H1(a)). Only the parse and the two fail-closed resolutions can
-/// fail, as [`BtfError`].
+/// (H1(a)). Only the parse, the shared layout, and total bind
+/// failure can fail, as [`BtfError`]; per-hook and per-family
+/// gaps ride the buckets (never attached, always named).
 fn resolve_kcrypto_bringup_from(bytes: &[u8]) -> Result<KcryptoBringup, BtfError> {
     let btf = Btf::parse(bytes)?;
-    let ids = btf_ids_from_btf(&btf)?;
-    let off = aggregate_offsets_from_btf(&btf)?;
+    let mut core = btf_core_ids_from_btf(&btf);
+    let mut route = btf_route_ids_from_btf(&btf);
+    let need = FamilyNeed::from_resolutions(&core, &route);
+    let (off, darkened) = aggregate_offsets_from_btf_for(&btf, need)?;
+    for darken in &darkened {
+        strip_darkened_family(&mut core, &mut route, darken);
+    }
     // Fail-soft member cases ride INSIDE `k5` (flags + zeros); only a
     // BTF image that vanished mid-bring-up fails here (fail-closed: the
-    // two resolutions above already trusted that same image).
+    // resolutions above already trusted that same image).
     let k5 = kcrypto_offsets_from_btf(&btf);
-    let route = btf_route_ids_from_btf(&btf);
     // Route-scoped link (tier-2 MAJOR#2): the same-parse route gate
     // above already darkened both akcipher hooks when this proof
     // fails, so 0 is unread then (the BPF adds this offset only in
     // the two akcipher fexits) — the session never refuses here.
     let akcipher_base = akcipher_base_from_btf(&btf).unwrap_or(0);
     Ok(KcryptoBringup {
-        ids,
+        core,
         off,
         k5,
         route,
+        darkened,
         akcipher_base,
     })
+}
+
+/// One-parse hook coverage for live/doctor display (D4.2): core
+/// buckets + route buckets with layout-darkened families
+/// stripped (same computation as bring-up, re-resolved fresh —
+/// the pre-existing route-display discipline; TOCTOU divergence
+/// from the live session's bring-up is accepted as for route).
+/// Only BTF I/O/parse, shared-layout, and total-bind failures
+/// are `Err`.
+pub fn resolve_hook_coverage() -> Result<HookCoverage, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let bringup = resolve_kcrypto_bringup_from(bytes)?;
+    Ok(HookCoverage {
+        core: bringup.core,
+        route: bringup.route,
+        darkened: bringup.darkened,
+    })
+}
+
+/// Post-darken hook coverage (D4.1/D4.2): every core + route
+/// symbol sits in exactly one bucket; `darkened` names the
+/// families stripped by layout (their hooks read in
+/// `incompatible` with `layout unproven: ...` reasons).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HookCoverage {
+    /// Core buckets after layout-darken stripping.
+    pub core: CoreResolution,
+    /// Route buckets after layout-darken stripping.
+    pub route: RouteResolution,
+    /// Families darkened by layout (hooks stripped above).
+    pub darkened: Vec<FamilyDarken>,
 }
 
 /// [`resolve_kcrypto_offsets`] over an injected BTF image (test seam).
@@ -967,6 +1335,10 @@ pub struct ConfiguredKcrypto {
     pub loaded: LoadedKcrypto,
     /// Live tracing links (only the points that attached), load order.
     pub links: Vec<(String, OwnedLink)>,
+    /// Per-point load + attach outcomes (D4.2: retained for the
+    /// live attach audit and doctor — load verdicts for every
+    /// parsed program, attach verdicts for loaded ones).
+    pub points: Vec<ConfiguredPoint>,
 }
 
 /// Configured bring-up failure: resolution, load, KCFG write, group
@@ -1078,6 +1450,48 @@ pub struct StagedKcrypto {
     pub statuses: Vec<PointStatus>,
 }
 
+/// Per-symbol diagnosis for the zero-validated refusal (D4.1):
+/// every core + route symbol reads `Missing` (no BTF FUNC) or
+/// `Unsupported` (drifted — reason carried, never attached).
+/// Point `name`s are kernel symbols here (no program loaded to
+/// name); order is core list order, then route list order.
+fn unvalidated_points(core: &CoreResolution, route: &RouteResolution) -> Vec<ConfiguredPoint> {
+    let mut points = Vec::with_capacity(KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len());
+    for name in KCRYPTO_SYMBOLS {
+        let load = match core.incompatible.iter().find(|d| d.symbol == *name) {
+            Some(drift) => PointStatus::Unsupported {
+                name: (*name).to_owned(),
+                detail: drift.reason.clone(),
+            },
+            None => PointStatus::Missing {
+                name: (*name).to_owned(),
+            },
+        };
+        points.push(ConfiguredPoint {
+            name: (*name).to_owned(),
+            load,
+            attach: None,
+        });
+    }
+    for name in KCRYPTO_ROUTE_SYMBOLS {
+        let load = match route.incompatible.iter().find(|d| d.symbol == *name) {
+            Some(drift) => PointStatus::Unsupported {
+                name: (*name).to_owned(),
+                detail: drift.reason.clone(),
+            },
+            None => PointStatus::Missing {
+                name: (*name).to_owned(),
+            },
+        };
+        points.push(ConfiguredPoint {
+            name: (*name).to_owned(),
+            load,
+            attach: None,
+        });
+    }
+    points
+}
+
 /// Staged bring-up, first half: resolve BTF ids + offsets (+ K5
 /// attribution offsets, fail-soft) → load → write KCFG. No fence
 /// open, no attach: nothing executes yet, so the caller reads the
@@ -1102,23 +1516,32 @@ pub fn load_kcrypto_staged(
         vmlinux_btf_bytes().map_err(|detail| ConfiguredError::Resolve(BtfError::Io { detail }))?;
     let bringup = resolve_kcrypto_bringup_from(bytes).map_err(ConfiguredError::Resolve)?;
     let KcryptoBringup {
-        ids,
+        core,
         off,
         k5,
-        route: RouteResolution { ids: route_ids, .. },
+        route,
+        darkened: _darkened,
         akcipher_base,
     } = bringup;
-    let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
-        .iter()
-        .map(|name| ((*name).to_owned(), ids[*name]))
-        .collect();
-    // Route hooks ride the same entries table; a symbol absent from
-    // this kernel simply supplies no entry, so its program loads as
-    // `Missing` (never gating) and coverage names it.
-    for name in KCRYPTO_ROUTE_SYMBOLS {
-        if let Some(id) = route_ids.get(*name) {
+    // Entries from validated hooks only (D4.1): a symbol absent
+    // from this kernel — or drifted, or layout-darkened —
+    // supplies no entry, so its program loads as `Missing`
+    // (never gating) and coverage names it.
+    let mut entries: Vec<(String, u32)> = Vec::with_capacity(core.ids.len() + route.ids.len());
+    for name in KCRYPTO_SYMBOLS.iter().chain(KCRYPTO_ROUTE_SYMBOLS.iter()) {
+        if let Some(id) = core.ids.get(*name).or_else(|| route.ids.get(*name)) {
             entries.push(((*name).to_owned(), *id));
         }
+    }
+    if entries.is_empty() {
+        // Zero validated hooks (D4.1): refuse with per-hook
+        // diagnosis instead of loading an empty sensor — each
+        // symbol reads `Missing` (no BTF) or `Unsupported`
+        // (drifted, with its reason). Maps to exit 4 via the
+        // `NoPointAttached` rule (never a fake success).
+        return Err(ConfiguredError::NoPointAttached {
+            points: unvalidated_points(&core, &route),
+        });
     }
     let (loaded, statuses) =
         load_kcrypto(object_bytes, &entries, token_fd).map_err(ConfiguredError::Load)?;
@@ -1144,7 +1567,7 @@ pub fn load_kcrypto_staged(
 /// program remembers its token, and the kernel authorizes the fexit
 /// link against it — so `Some` attaches work unprivileged against the
 /// token-loaded progs, while `None` needs privilege as before.
-/// Per-point outcomes surface in the returned [`ConfiguredPoint`]s in
+/// Per-point outcomes ride the returned sensor's `points` in
 /// parsed-program order (load verdict + attach verdict each).
 ///
 /// Each link rides its own allocator-issued [`LinkGroup`] (generation
@@ -1158,10 +1581,10 @@ pub fn load_kcrypto_staged(
 ///
 /// Succeeds iff at least one point attaches (the load rule, mapped
 /// forward); a total attach failure drops everything (RAII) and
-/// returns the per-point outcomes in the error.
-pub fn attach_kcrypto_staged(
-    staged: StagedKcrypto,
-) -> Result<(ConfiguredKcrypto, Vec<ConfiguredPoint>), ConfiguredError> {
+/// returns the per-point outcomes in the error. Per-point
+/// outcomes also ride the sensor (D4.2 — retained, never
+/// dropped, for the live audit and doctor).
+pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto, ConfiguredError> {
     let StagedKcrypto { loaded, statuses } = staged;
     // ctx-v1 fence open (ADR-0009): explicit `CLOSED = 0` before the
     // first attach — admission is open by construction from here on.
@@ -1214,7 +1637,11 @@ pub fn attach_kcrypto_staged(
     if links.is_empty() {
         return Err(ConfiguredError::NoPointAttached { points });
     }
-    Ok((ConfiguredKcrypto { loaded, links }, points))
+    Ok(ConfiguredKcrypto {
+        loaded,
+        links,
+        points,
+    })
 }
 
 /// Single configured entry for K2: staged load (see
@@ -1227,7 +1654,7 @@ pub fn attach_kcrypto_staged(
 pub fn load_kcrypto_configured(
     object_bytes: &[u8],
     token_fd: Option<RawFd>,
-) -> Result<(ConfiguredKcrypto, Vec<ConfiguredPoint>), ConfiguredError> {
+) -> Result<ConfiguredKcrypto, ConfiguredError> {
     let staged = load_kcrypto_staged(object_bytes, token_fd)?;
     attach_kcrypto_staged(staged)
 }
@@ -1572,6 +1999,18 @@ fn resolve_aggregate_offsets_from(bytes: &[u8]) -> Result<AggregateOffsets, BtfE
     aggregate_offsets_from_btf(&btf)
 }
 
+/// Family entries bound so far (options: a family binds its
+/// request entry on the shared-bind path or its own leg — an
+/// unneeded family's entry stays `None` and is never read).
+#[derive(Default)]
+struct FamilyEntries {
+    sreq: Option<u32>,
+    adreq: Option<u32>,
+    ahreq: Option<u32>,
+    shash: Option<u32>,
+    desc: Option<u32>,
+}
+
 /// Aggregate resolution over an already-parsed image (H1(a) combo core).
 ///
 /// R3-M1: shape-proving, not offset-only (the lifecycle resolver's
@@ -1582,40 +2021,177 @@ fn resolve_aggregate_offsets_from(bytes: &[u8]) -> Result<AggregateOffsets, BtfE
 /// and the two name arrays prove extents covering the BPF's 128B
 /// copies (measured 128/128 on 5.14/6.12/7.3/7.4 — but the proof
 /// measures per kernel and accepts a 64/64 floor, never assumes).
+///
+/// Fail-closed legacy: full family need, and the first darken's
+/// error re-raises (same consultation order as the historical
+/// walk, so the first defect still wins exactly as before).
 fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
+    let (off, darkened) = aggregate_offsets_from_btf_for(btf, FamilyNeed::ALL)?;
+    if let Some(first) = darkened.first() {
+        return Err(first.error.clone());
+    }
+    Ok(off)
+}
+
+/// Family-scoped aggregate resolution (D4.1): offsets resolve
+/// only for needed families (≥1 validated hook); a needed
+/// family whose layout fails darkens (recorded reason, zeroed
+/// KCFG words — unread, since bring-up strips its hooks)
+/// instead of refusing the session. Shared chase roots bind
+/// through the first needed family (consultation order); the
+/// shared tail (tfm→alg→names→task) stays fail-closed — every
+/// lit leg needs it. `Err` only when no family binds (total
+/// layout failure — first bind error) or shared fails.
+/// Full-need walks keep the historical member order exactly,
+/// so legacy precedence tests pin through the wrapper above.
+fn aggregate_offsets_from_btf_for(
+    btf: &Btf,
+    need: FamilyNeed,
+) -> Result<(AggregateOffsets, Vec<FamilyDarken>), BtfError> {
     // Single-definition threading (T07-R3-09, as in the lifecycle
     // resolver): each entry binds ONCE; every chain through the
     // name must land on that SAME id. Binds interleave with member
     // proofs in consultation order (struct touch order matches the
     // pre-shape member order), so multi-defect error precedence is
     // unchanged: the first defect in consultation order wins.
-    // Request→async→tfm→alg chase roots (the BPF adds these offsets
-    // then dereferences — the target proves the pointee).
-    let sreq_entry = btf.find_struct("skcipher_request")?;
-    let (sk_req_base, sk_areq_id) = btf.member_embedded_target_in(
-        sreq_entry,
-        "skcipher_request",
-        "base",
-        "crypto_async_request",
-    )?;
-    let areq_entry = btf.find_struct("crypto_async_request")?;
-    require_proto_root(
-        "crypto_async_request",
-        areq_entry,
-        sk_areq_id,
-        "skcipher_request.base",
-    )?;
-    let (async_tfm, areq_tfm_id) =
-        btf.member_ptr_target_in(areq_entry, "crypto_async_request", "tfm", "crypto_tfm")?;
-    let tfm_entry = btf.find_struct("crypto_tfm")?;
-    require_proto_root(
-        "crypto_tfm",
-        tfm_entry,
-        areq_tfm_id,
-        "crypto_async_request.tfm",
-    )?;
+    let mut darkened: Vec<FamilyDarken> = Vec::new();
+    let mut entries = FamilyEntries::default();
+    // Family KCFG words (darkened families keep zeros — unread,
+    // since bring-up strips their hooks — never partial proofs).
+    let mut sk_req_base = 0u32;
+    let mut aead_cryptlen_off = 0u32;
+    let mut ahash_nbytes_off = 0u32;
+    let mut shash_base = 0u32;
+    // Phase A — shared bind through the first needed family (a
+    // failed bind darkens that family and retries the next; the
+    // darkened binder's hooks are already stripped by the time
+    // any leg attaches, so its half-proven words stay unread).
+    let mut areq_entry: Option<u32> = None;
+    let mut tfm_entry: Option<u32> = None;
+    let mut bound: Option<CoreFamily> = None;
+    for family in need.bind_order() {
+        let attempt: Result<(), BtfError> = (|| {
+            match family {
+                // Request→async→tfm→alg chase roots (the BPF adds
+                // these offsets then dereferences — the target
+                // proves the pointee).
+                CoreFamily::SkCipher => {
+                    let sreq = btf.find_struct("skcipher_request")?;
+                    let (base, areq_id) = btf.member_embedded_target_in(
+                        sreq,
+                        "skcipher_request",
+                        "base",
+                        "crypto_async_request",
+                    )?;
+                    let areq = btf.find_struct("crypto_async_request")?;
+                    require_proto_root(
+                        "crypto_async_request",
+                        areq,
+                        areq_id,
+                        "skcipher_request.base",
+                    )?;
+                    entries.sreq = Some(sreq);
+                    sk_req_base = base;
+                    areq_entry = Some(areq);
+                    Ok(())
+                }
+                CoreFamily::Aead => {
+                    let adreq = btf.find_struct("aead_request")?;
+                    let (_, areq_id) = btf.member_embedded_target_in(
+                        adreq,
+                        "aead_request",
+                        "base",
+                        "crypto_async_request",
+                    )?;
+                    let areq = btf.find_struct("crypto_async_request")?;
+                    require_proto_root("crypto_async_request", areq, areq_id, "aead_request.base")?;
+                    entries.adreq = Some(adreq);
+                    areq_entry = Some(areq);
+                    Ok(())
+                }
+                CoreFamily::Ahash => {
+                    let ahreq = btf.find_struct("ahash_request")?;
+                    let (_, areq_id) = btf.member_embedded_target_in(
+                        ahreq,
+                        "ahash_request",
+                        "base",
+                        "crypto_async_request",
+                    )?;
+                    let areq = btf.find_struct("crypto_async_request")?;
+                    require_proto_root(
+                        "crypto_async_request",
+                        areq,
+                        areq_id,
+                        "ahash_request.base",
+                    )?;
+                    entries.ahreq = Some(ahreq);
+                    areq_entry = Some(areq);
+                    Ok(())
+                }
+                CoreFamily::Shash => {
+                    // No async leg: shash legs chase
+                    // desc.tfm→shash→base→tfm→alg, so the bind
+                    // lands tfm directly (the desc→shash link
+                    // proves in the C3 turn, as before).
+                    let shash = btf.find_struct("crypto_shash")?;
+                    let (base, tfm_id) =
+                        btf.member_embedded_target_in(shash, "crypto_shash", "base", "crypto_tfm")?;
+                    let tfm = btf.find_struct("crypto_tfm")?;
+                    require_proto_root("crypto_tfm", tfm, tfm_id, "crypto_shash.base")?;
+                    entries.shash = Some(shash);
+                    shash_base = base;
+                    tfm_entry = Some(tfm);
+                    Ok(())
+                }
+            }
+        })();
+        match attempt {
+            Ok(()) => {
+                bound = Some(family);
+                break;
+            }
+            Err(err) => darkened.push(FamilyDarken {
+                family,
+                reason: format!("shared bind unproven: {err}"),
+                error: err,
+            }),
+        }
+    }
+    // Phase B — shared tail (fail-closed: every lit leg chases
+    // tfm→alg→names and classifies ctx, so a shared defect
+    // refuses the session — never a half-chased KCFG).
+    let mut async_tfm = 0u32;
+    if let Some(family) = bound {
+        if family != CoreFamily::Shash {
+            // Sk/Aead/Ahash binds landed areq; the shash bind
+            // landed tfm directly (no async leg — zero stays).
+            let areq = areq_entry.expect("bind landed areq");
+            let (tfm_off, areq_tfm_id) =
+                btf.member_ptr_target_in(areq, "crypto_async_request", "tfm", "crypto_tfm")?;
+            async_tfm = tfm_off;
+            let tfm = btf.find_struct("crypto_tfm")?;
+            require_proto_root("crypto_tfm", tfm, areq_tfm_id, "crypto_async_request.tfm")?;
+            tfm_entry = Some(tfm);
+        }
+    } else if need.bind_order().is_empty() {
+        // No op family needs offsets (alloc/destroy/akcipher-only
+        // session): tfm→alg binds directly — the shared tail
+        // below still proves names + task fail-closed.
+        tfm_entry = Some(btf.find_struct("crypto_tfm")?);
+    } else {
+        // Every needed bind failed: total layout failure. The
+        // first bind error wins (consultation order); the darkens
+        // ride it (the wrapper re-raises this same first error).
+        let first = darkened
+            .first()
+            .expect("bind failures darken")
+            .error
+            .clone();
+        return Err(first);
+    }
+    let tfm = tfm_entry.expect("bind landed tfm");
     let (tfm_alg, tfm_alg_id) =
-        btf.member_ptr_target_in(tfm_entry, "crypto_tfm", "__crt_alg", "crypto_alg")?;
+        btf.member_ptr_target_in(tfm, "crypto_tfm", "__crt_alg", "crypto_alg")?;
     let alg_entry = btf.find_struct("crypto_alg")?;
     require_proto_root("crypto_alg", alg_entry, tfm_alg_id, "crypto_tfm.__crt_alg")?;
     // Name windows: the BPF copies at most the resolved extent
@@ -1672,16 +2248,84 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     // width — a narrowed/shifted/wider value misreads).
     let task_entry = btf.find_struct("task_struct")?;
     let task_flags = btf.member_counter_in(task_entry, "task_struct", "flags")?;
-    let adreq_entry = btf.find_struct("aead_request")?;
-    let aead_cryptlen_off = btf.member_counter_in(adreq_entry, "aead_request", "cryptlen")?;
-    let ahreq_entry = btf.find_struct("ahash_request")?;
-    let ahash_nbytes_off = btf.member_counter_in(ahreq_entry, "ahash_request", "nbytes")?;
-    // Shash frontend base (the BPF adds this to `shash_desc.tfm`
-    // before the tfm→alg chase).
-    let shash_entry = btf.find_struct("crypto_shash")?;
-    let (shash_base, shash_tfm_id) =
-        btf.member_embedded_target_in(shash_entry, "crypto_shash", "base", "crypto_tfm")?;
-    require_proto_root("crypto_tfm", tfm_entry, shash_tfm_id, "crypto_shash.base")?;
+    // Phase C — per-family legs (a needed family's layout
+    // failure darkens that family — recorded reason, zeroed
+    // words — instead of refusing the session; unneeded
+    // families skip silently). Skcipher has no leg: its only
+    // family word (`sk_req_base`) resolves on the bind path —
+    // a needed skcipher either bound (resolved) or darkened.
+    // Order keeps the historical relative order (aead, ahash,
+    // shash after the sk bind), so full-need precedence is
+    // unchanged.
+    if need.aead && !is_darkened(&darkened, CoreFamily::Aead) {
+        let leg: Result<u32, BtfError> = (|| {
+            let adreq = match entries.adreq {
+                Some(id) => id,
+                None => {
+                    let id = btf.find_struct("aead_request")?;
+                    entries.adreq = Some(id);
+                    id
+                }
+            };
+            btf.member_counter_in(adreq, "aead_request", "cryptlen")
+        })();
+        match leg {
+            Ok(off) => aead_cryptlen_off = off,
+            Err(err) => darkened.push(FamilyDarken {
+                family: CoreFamily::Aead,
+                reason: format!("aead offsets unproven: {err}"),
+                error: err,
+            }),
+        }
+    }
+    if need.ahash && !is_darkened(&darkened, CoreFamily::Ahash) {
+        let leg: Result<u32, BtfError> = (|| {
+            let ahreq = match entries.ahreq {
+                Some(id) => id,
+                None => {
+                    let id = btf.find_struct("ahash_request")?;
+                    entries.ahreq = Some(id);
+                    id
+                }
+            };
+            btf.member_counter_in(ahreq, "ahash_request", "nbytes")
+        })();
+        match leg {
+            Ok(off) => ahash_nbytes_off = off,
+            Err(err) => darkened.push(FamilyDarken {
+                family: CoreFamily::Ahash,
+                reason: format!("ahash offsets unproven: {err}"),
+                error: err,
+            }),
+        }
+    }
+    if need.shash && !is_darkened(&darkened, CoreFamily::Shash) && bound != Some(CoreFamily::Shash)
+    {
+        // Shash frontend base (the BPF adds this to
+        // `shash_desc.tfm` before the tfm→alg chase).
+        let leg: Result<u32, BtfError> = (|| {
+            let shash = match entries.shash {
+                Some(id) => id,
+                None => {
+                    let id = btf.find_struct("crypto_shash")?;
+                    entries.shash = Some(id);
+                    id
+                }
+            };
+            let (base, tfm_id) =
+                btf.member_embedded_target_in(shash, "crypto_shash", "base", "crypto_tfm")?;
+            require_proto_root("crypto_tfm", tfm, tfm_id, "crypto_shash.base")?;
+            Ok(base)
+        })();
+        match leg {
+            Ok(base) => shash_base = base,
+            Err(err) => darkened.push(FamilyDarken {
+                family: CoreFamily::Shash,
+                reason: format!("shash offsets unproven: {err}"),
+                error: err,
+            }),
+        }
+    }
     // No akcipher frontend link here (tier-2 MAJOR#2): only the
     // two akcipher route fexits consume it, so its proof gates
     // those hooks in route scope (`akcipher_base_from_btf`) —
@@ -1690,6 +2334,105 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
     // consumer is optional alloc enrichment, so it resolves
     // fail-soft in the K5 params group (a third `params_ok` leg) —
     // an unproven layout must not refuse the session.
+    // C3 first-member links: literal offset 0 (the BPF hardcodes 0)
+    // AND the member shape the BPF reads there (R3-M1: offset-only
+    // would admit a same-named stranger at 0). The offset gate runs
+    // FIRST so a moved link still reports `FirstMemberMoved` (not a
+    // shape/containment refusal for the displaced member).
+    // Phase D — per lit family (table order): an unneeded or
+    // darkened family's link skips; a lit link failure darkens
+    // the family (recorded reason, zeroed words) instead of
+    // refusing the session.
+    for (type_name, member) in FIRST_MEMBER_LINKS {
+        let (family, needed) = match (*type_name, *member) {
+            ("aead_request", "base") => (CoreFamily::Aead, need.aead),
+            ("ahash_request", "base") => (CoreFamily::Ahash, need.ahash),
+            ("shash_desc", "tfm") => (CoreFamily::Shash, need.shash),
+            ("skcipher_request", "cryptlen") => (CoreFamily::SkCipher, need.sk),
+            // Defensive: the table is fixed, but a future link keeps
+            // resolving (its offset gate below already ran).
+            _ => continue,
+        };
+        if !needed || is_darkened(&darkened, family) {
+            continue;
+        }
+        let link: Result<(), BtfError> = (|| {
+            let offset = btf.member_offset(type_name, member)?;
+            if offset != 0 {
+                return Err(BtfError::FirstMemberMoved {
+                    type_name: (*type_name).to_owned(),
+                    member: (*member).to_owned(),
+                    offset,
+                });
+            }
+            match (*type_name, *member) {
+                ("aead_request", "base") => {
+                    let adreq = entries.adreq.expect("lit aead bound its entry");
+                    let areq = areq_entry.expect("lit aead shares the async bind");
+                    let (_off, id) = btf.member_embedded_target_in(
+                        adreq,
+                        "aead_request",
+                        "base",
+                        "crypto_async_request",
+                    )?;
+                    require_proto_root("crypto_async_request", areq, id, "aead_request.base")?;
+                    Ok(())
+                }
+                ("ahash_request", "base") => {
+                    let ahreq = entries.ahreq.expect("lit ahash bound its entry");
+                    let areq = areq_entry.expect("lit ahash shares the async bind");
+                    let (_off, id) = btf.member_embedded_target_in(
+                        ahreq,
+                        "ahash_request",
+                        "base",
+                        "crypto_async_request",
+                    )?;
+                    require_proto_root("crypto_async_request", areq, id, "ahash_request.base")?;
+                    Ok(())
+                }
+                ("shash_desc", "tfm") => {
+                    // Bound HERE (not hoisted): pre-shape code first
+                    // touches `shash_desc` at C3 turn 3, so a hoisted
+                    // bind would let desc-missing beat an aead/ahash
+                    // defect that consultation order says wins.
+                    let desc = btf.find_struct("shash_desc")?;
+                    entries.desc = Some(desc);
+                    let shash = entries.shash.expect("lit shash bound its entry");
+                    let (_off, id) =
+                        btf.member_ptr_target_in(desc, "shash_desc", "tfm", "crypto_shash")?;
+                    require_proto_root("crypto_shash", shash, id, "shash_desc.tfm")?;
+                    Ok(())
+                }
+                ("skcipher_request", "cryptlen") => {
+                    // A lit skcipher always bound (tried first among
+                    // needed — success binds, failure darkens).
+                    let sreq = entries.sreq.expect("lit skcipher bound its entry");
+                    btf.member_counter_in(sreq, "skcipher_request", "cryptlen")?;
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        })();
+        if let Err(err) = link {
+            let reason = format!(
+                "{} link {}.{} unproven: {err}",
+                family.display(),
+                type_name,
+                member
+            );
+            match family {
+                CoreFamily::SkCipher => sk_req_base = 0,
+                CoreFamily::Aead => aead_cryptlen_off = 0,
+                CoreFamily::Ahash => ahash_nbytes_off = 0,
+                CoreFamily::Shash => shash_base = 0,
+            }
+            darkened.push(FamilyDarken {
+                family,
+                reason,
+                error: err,
+            });
+        }
+    }
     let out = AggregateOffsets {
         sk_req_base,
         async_tfm,
@@ -1703,58 +2446,7 @@ fn aggregate_offsets_from_btf(btf: &Btf) -> Result<AggregateOffsets, BtfError> {
         ahash_nbytes_off,
         shash_base,
     };
-    // C3 first-member links: literal offset 0 (the BPF hardcodes 0)
-    // AND the member shape the BPF reads there (R3-M1: offset-only
-    // would admit a same-named stranger at 0). The offset gate runs
-    // FIRST so a moved link still reports `FirstMemberMoved` (not a
-    // shape/containment refusal for the displaced member).
-    for (type_name, member) in FIRST_MEMBER_LINKS {
-        let offset = btf.member_offset(type_name, member)?;
-        if offset != 0 {
-            return Err(BtfError::FirstMemberMoved {
-                type_name: (*type_name).to_owned(),
-                member: (*member).to_owned(),
-                offset,
-            });
-        }
-        match (*type_name, *member) {
-            ("aead_request", "base") => {
-                let (_off, id) = btf.member_embedded_target_in(
-                    adreq_entry,
-                    "aead_request",
-                    "base",
-                    "crypto_async_request",
-                )?;
-                require_proto_root("crypto_async_request", areq_entry, id, "aead_request.base")?;
-            }
-            ("ahash_request", "base") => {
-                let (_off, id) = btf.member_embedded_target_in(
-                    ahreq_entry,
-                    "ahash_request",
-                    "base",
-                    "crypto_async_request",
-                )?;
-                require_proto_root("crypto_async_request", areq_entry, id, "ahash_request.base")?;
-            }
-            ("shash_desc", "tfm") => {
-                // Bound HERE (not hoisted): pre-shape code first
-                // touches `shash_desc` at C3 turn 3, so a hoisted
-                // bind would let desc-missing beat an aead/ahash
-                // defect that consultation order says wins.
-                let desc_entry = btf.find_struct("shash_desc")?;
-                let (_off, id) =
-                    btf.member_ptr_target_in(desc_entry, "shash_desc", "tfm", "crypto_shash")?;
-                require_proto_root("crypto_shash", shash_entry, id, "shash_desc.tfm")?;
-            }
-            ("skcipher_request", "cryptlen") => {
-                btf.member_counter_in(sreq_entry, "skcipher_request", "cryptlen")?;
-            }
-            // Defensive: the table is fixed, but a future link keeps
-            // resolving (its offset gate above already ran).
-            _ => {}
-        }
-    }
-    Ok(out)
+    Ok((out, darkened))
 }
 
 /// Lifecycle resolution over an explicit BTF image (fixture seam;
@@ -3802,46 +4494,52 @@ mod tests {
     fn bringup_combo_matches_split_resolvers() {
         // H1(a): one parse serves all three bringup resolutions —
         // identical results to the three separate resolvers.
+        // D4.1: the fixture's non-alloc FUNCs share the dummy
+        // 0-arg proto, so presence admits them to the fail-closed
+        // map but prototype validation lands them `incompatible`
+        // (only the exact alloc shape validates) — and offsets
+        // resolve for the alloc-only need (shared tail only).
         let bytes = bringup_fixture();
         let bringup = resolve_kcrypto_bringup_from(&bytes).expect("combo resolves");
         let KcryptoBringup {
-            ids,
+            core,
             off,
             k5,
             route,
+            darkened,
             akcipher_base,
         } = bringup;
-        assert_eq!(ids, resolve_btf_ids_from(&bytes).expect("ids resolve"));
+        assert_eq!(resolve_btf_ids_from(&bytes).expect("ids resolve").len(), 9);
+        assert_eq!(core.ids.len(), 1);
+        assert_eq!(core.ids["crypto_alloc_tfm_node"], 3);
+        assert!(core.missing.is_empty());
+        assert_eq!(core.incompatible.len(), 8);
+        assert!(darkened.is_empty());
         // The combo fixture carries no route FUNCs: all eight resolve
         // soft-missing without failing the bringup, none drifted.
         assert!(route.ids.is_empty());
         assert_eq!(route.missing.len(), KCRYPTO_ROUTE_SYMBOLS.len());
         assert!(route.incompatible.is_empty());
         assert_eq!(
-            off,
-            resolve_aggregate_offsets_from(&bytes).expect("offsets resolve")
-        );
-        assert_eq!(
             k5,
             resolve_kcrypto_offsets_from(&bytes).expect("k5 resolves")
         );
         // Spot values pin the combo to the fixture (not just to the
-        // split path): func ids in declaration order, crypto + k5.
-        assert_eq!(ids["crypto_alloc_tfm_node"], 3);
-        assert_eq!(ids["crypto_shash_finup"], 11);
+        // split path): shared tail resolves (tfm→alg→names→task),
+        // family words stay zero (no op family needs them).
         assert_eq!(
             off,
             AggregateOffsets {
-                sk_req_base: 32,
-                async_tfm: 32,
+                sk_req_base: 0,
+                async_tfm: 0,
                 tfm_alg: 32,
                 alg_name: 60,
                 alg_drv: 124,
                 alg_name_len: 64,
                 alg_drv_len: 64,
                 task_flags: 44,
-                aead_cryptlen_off: 52,
-                ahash_nbytes_off: 48,
+                aead_cryptlen_off: 0,
+                ahash_nbytes_off: 0,
                 shash_base: 0,
             }
         );
@@ -3855,35 +4553,228 @@ mod tests {
     }
 
     #[test]
-    fn bringup_broken_alloc_row_refuses() {
-        // Tier-2 C3 BLOCKER at the resolver: the alloc FUNC
-        // retargeted at the dummy 0-arg proto (unproven row
-        // shape) refuses ids resolution AND the combo fail-closed
-        // with the arity named (FUNC-name presence alone never
-        // admits the point).
+    fn bringup_broken_alloc_row_darkens_hook() {
+        // Tier-2 C3 BLOCKER at the resolver (D4.1 bucket form):
+        // the alloc FUNC retargeted at the dummy 0-arg proto
+        // (unproven row shape) refuses ids resolution fail-closed
+        // with the arity named — but the combo resolves with the
+        // hook `incompatible` (FUNC-name presence alone never
+        // admits the point, and one darkened hook no longer
+        // refuses the session).
         let bytes = bringup_fixture_inner(2);
-        // (`KcryptoBringup` is not `Debug`, so the combo refusal
-        // unwraps by match, not `expect_err`.)
-        let errs = [
-            (
-                "ids",
-                resolve_btf_ids_from(&bytes).expect_err("ids must refuse"),
-            ),
-            (
-                "combo",
-                match resolve_kcrypto_bringup_from(&bytes) {
-                    Err(err) => err,
-                    Ok(_) => panic!("combo must refuse"),
-                },
-            ),
-        ];
-        for (what, err) in errs {
-            assert!(
-                matches!(err, BtfError::BadPrototype { ref reason, .. }
-                    if reason.contains("want exactly 5")),
-                "{what}: arity-specific refusal: {err:?}"
-            );
-        }
+        let err = resolve_btf_ids_from(&bytes).expect_err("ids must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("want exactly 5")),
+            "ids: arity-specific refusal: {err:?}"
+        );
+        let bringup = resolve_kcrypto_bringup_from(&bytes).expect("combo resolves");
+        assert!(bringup.core.ids.is_empty());
+        assert_eq!(bringup.core.incompatible.len(), 9);
+        let alloc = bringup
+            .core
+            .incompatible
+            .iter()
+            .find(|d| d.symbol == "crypto_alloc_tfm_node")
+            .expect("alloc drifted, not missing");
+        assert!(
+            alloc.reason.contains("want exactly 5"),
+            "arity-specific reason: {}",
+            alloc.reason
+        );
+    }
+
+    /// Core bucket fixture: exact `crypto_skcipher_encrypt`
+    /// (validates), 2-arg `crypto_aead_encrypt` (arity drift),
+    /// all other core symbols absent.
+    fn core_bucket_fixture() -> Vec<u8> {
+        let mut b = BtfBuild::new();
+        // [1] INT s32 return.
+        b.int_enc("int", 4, 32, 0, 1);
+        // [2] STRUCT skcipher_request.
+        let o_sk = b.str("skcipher_request");
+        b.rec(o_sk, KIND_STRUCT, 0, false, 64);
+        // [3] PTR → [2].
+        b.rec(0, KIND_PTR, 0, false, 2);
+        // [4] FUNC_PROTO 1-arg → [1]; aux (0,[3]).
+        b.rec(0, KIND_FUNC_PROTO, 1, false, 1);
+        b.word(0);
+        b.word(3);
+        // [5] FUNC crypto_skcipher_encrypt → [4].
+        let o_enc = b.str("crypto_skcipher_encrypt");
+        b.rec(o_enc, KIND_FUNC, 1, false, 4);
+        // [6] FUNC_PROTO 2-arg → [1]; aux (0,[3]) × 2.
+        b.rec(0, KIND_FUNC_PROTO, 2, false, 1);
+        b.word(0);
+        b.word(3);
+        b.word(0);
+        b.word(3);
+        // [7] FUNC crypto_aead_encrypt → [6] (drifted arity).
+        let o_aead = b.str("crypto_aead_encrypt");
+        b.rec(o_aead, KIND_FUNC, 1, false, 6);
+        b.finish()
+    }
+
+    #[test]
+    fn core_buckets_partition_symbols() {
+        // D4.1: exact hook validates, drifted hook lands
+        // `incompatible` with its reason, absent hooks land
+        // `missing` — every symbol in exactly one bucket.
+        let bytes = core_bucket_fixture();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let core = btf_core_ids_from_btf(&btf);
+        assert_eq!(core.ids.len(), 1);
+        assert_eq!(core.ids["crypto_skcipher_encrypt"], 5);
+        assert_eq!(core.missing.len(), KCRYPTO_SYMBOLS.len() - 2);
+        assert!(!core.missing.contains(&"crypto_skcipher_encrypt".to_owned()));
+        assert!(!core.missing.contains(&"crypto_aead_encrypt".to_owned()));
+        assert_eq!(core.incompatible.len(), 1);
+        assert_eq!(core.incompatible[0].symbol, "crypto_aead_encrypt");
+        assert!(
+            core.incompatible[0].reason.contains("exactly 1"),
+            "arity reason carried: {}",
+            core.incompatible[0].reason
+        );
+    }
+
+    #[test]
+    fn family_offsets_partial_need_skips_absent() {
+        // D4.1: sk-only need resolves shared + sk words while an
+        // absent aead member (dropped `cryptlen`) stays unread —
+        // the fail-closed full resolution still refuses it.
+        let bytes = crypto_fixture_inner(None, Some(("aead_request", "cryptlen")), &[]);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let need = FamilyNeed {
+            sk: true,
+            ..FamilyNeed::default()
+        };
+        let (off, darkened) =
+            aggregate_offsets_from_btf_for(&btf, need).expect("partial need resolves");
+        assert!(darkened.is_empty());
+        assert_ne!(off.sk_req_base, 0);
+        assert_ne!(off.tfm_alg, 0);
+        assert_eq!(off.aead_cryptlen_off, 0);
+        assert_eq!(off.ahash_nbytes_off, 0);
+        assert_eq!(off.shash_base, 0);
+        let err = aggregate_offsets_from_btf(&btf).expect_err("full need refuses");
+        assert!(
+            matches!(err, BtfError::MissingMember { .. }),
+            "absent member refuses fail-closed: {err:?}"
+        );
+    }
+
+    #[test]
+    fn family_layout_failure_darkens_session_proceeds() {
+        // D4.1: a moved aead first-member link darkens aead
+        // (recorded reason, zeroed words) while the other
+        // families resolve — the fail-closed full resolution
+        // still refuses with the move named.
+        let bytes = crypto_fixture(Some(("aead_request", "base")));
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let (off, darkened) =
+            aggregate_offsets_from_btf_for(&btf, FamilyNeed::ALL).expect("darken, not refuse");
+        assert_eq!(darkened.len(), 1);
+        assert_eq!(darkened[0].family, CoreFamily::Aead);
+        assert!(
+            darkened[0].reason.contains("aead_request.base"),
+            "link named: {}",
+            darkened[0].reason
+        );
+        assert_eq!(off.aead_cryptlen_off, 0);
+        assert_ne!(off.sk_req_base, 0);
+        assert_ne!(off.ahash_nbytes_off, 0);
+        // shash resolves @0 on this fixture (7.0 layout) — the
+        // single-darken assertion above (not the word value)
+        // proves it stayed lit.
+        let err = aggregate_offsets_from_btf(&btf).expect_err("full need refuses");
+        assert!(
+            matches!(err, BtfError::FirstMemberMoved { .. }),
+            "move refuses fail-closed: {err:?}"
+        );
+    }
+
+    #[test]
+    fn strip_darkened_family_moves_hooks() {
+        // D4.1: stripping moves the darkened family's hooks
+        // `ids` → `incompatible` in BOTH resolutions with a
+        // `layout unproven` reason; other hooks stay validated.
+        let mut core = CoreResolution {
+            ids: HashMap::from([
+                ("crypto_skcipher_encrypt".to_owned(), 5),
+                ("crypto_aead_encrypt".to_owned(), 7),
+                ("crypto_alloc_tfm_node".to_owned(), 3),
+            ]),
+            missing: Vec::new(),
+            incompatible: Vec::new(),
+        };
+        let mut route = RouteResolution {
+            ids: HashMap::from([("crypto_ahash_update".to_owned(), 9)]),
+            missing: Vec::new(),
+            incompatible: Vec::new(),
+        };
+        let darken = FamilyDarken {
+            family: CoreFamily::Aead,
+            reason: "aead offsets unproven: boom".to_owned(),
+            error: BtfError::BadBtf {
+                reason: "boom".to_owned(),
+            },
+        };
+        strip_darkened_family(&mut core, &mut route, &darken);
+        assert_eq!(core.ids.len(), 2);
+        assert!(!core.ids.contains_key("crypto_aead_encrypt"));
+        assert_eq!(core.incompatible.len(), 1);
+        assert_eq!(core.incompatible[0].symbol, "crypto_aead_encrypt");
+        assert!(
+            core.incompatible[0].reason.contains("layout unproven"),
+            "reason: {}",
+            core.incompatible[0].reason
+        );
+        assert_eq!(route.ids.len(), 1);
+        assert!(route.incompatible.is_empty());
+    }
+
+    #[test]
+    fn unvalidated_points_name_all_symbols() {
+        // D4.1: the zero-validated refusal diagnoses every
+        // symbol — drifted read `Unsupported` with reasons,
+        // the rest `Missing`.
+        let core = CoreResolution {
+            ids: HashMap::new(),
+            missing: vec!["crypto_skcipher_encrypt".to_owned()],
+            incompatible: vec![CoreDrift {
+                symbol: "crypto_aead_encrypt".to_owned(),
+                reason: "arity drift".to_owned(),
+            }],
+        };
+        let route = RouteResolution {
+            ids: HashMap::new(),
+            missing: KCRYPTO_ROUTE_SYMBOLS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            incompatible: Vec::new(),
+        };
+        let points = unvalidated_points(&core, &route);
+        assert_eq!(
+            points.len(),
+            KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len()
+        );
+        let aead = points
+            .iter()
+            .find(|p| p.name == "crypto_aead_encrypt")
+            .expect("drifted hook present");
+        assert!(
+            matches!(&aead.load, PointStatus::Unsupported { detail, .. }
+                if detail.contains("arity drift")),
+            "reason carried: {:?}",
+            aead.load
+        );
+        assert!(aead.attach.is_none());
+        let sk = points
+            .iter()
+            .find(|p| p.name == "crypto_skcipher_encrypt")
+            .expect("missing hook present");
+        assert!(matches!(sk.load, PointStatus::Missing { .. }));
     }
 
     #[test]

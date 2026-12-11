@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `doctor`: the 19-row probe matrix plus backend rows plus the kcrypto
+//! `doctor`: the 20-row probe matrix plus backend rows plus the kcrypto
 //! coverage profile + ready/degraded verdict.
 //!
-//! The 5 K2.3/K5/review rows extend [`run_probe_matrix`]'s 14 in fixed order
+//! The 6 K2.3/K5/review rows extend [`run_probe_matrix`]'s 14 in fixed order
 //! (appended after, never reordered) as a library consumer: symbols via
-//! [`resolve_btf_ids`], attach via a real [`load_kcrypto_configured`]
-//! load+attach+RAII drop, lockdown via a file parse, `token_delegated`
-//! via selected-pin diagnostics + CapEff. Lockdown and `token_delegated`
-//! are informational and never block the verdict.
+//! [`resolve_hook_coverage`], core via the same coverage, attach via a
+//! real [`load_kcrypto_configured`] load+attach+RAII drop, lockdown via
+//! a file parse, `token_delegated` via selected-pin diagnostics +
+//! CapEff. Lockdown and `token_delegated` are informational and never
+//! block the verdict.
 
 use crate::cmd_backends::{backend_rows, human_row};
 use crate::token::{DEFAULT_TOKEN_PIN, PinState, probe_selected_pin};
 use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
-    AttachOutcome, ConfiguredError, ConfiguredPoint, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS,
-    KCRYPTO_SYMBOLS, RouteResolution, load_kcrypto_configured, resolve_btf_ids,
-    resolve_route_btf_ids, route_symbol_for_program,
+    AttachOutcome, ConfiguredError, ConfiguredPoint, HookCoverage, KCRYPTO_ROUTE_PROGRAMS,
+    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, core_symbol_for_program, load_kcrypto_configured,
+    resolve_hook_coverage, resolve_route_btf_ids, route_symbol_for_program,
 };
 use kryprobe_privilege::probe::{ProbeOutcome, ProbeRow};
 use kryprobe_privilege::run_probe_matrix;
@@ -53,8 +54,24 @@ fn json_outcome(outcome: &ProbeOutcome) -> serde_json::Value {
 /// The 9 kcrypto symbols resolve (unprivileged) or the BTF read fails;
 /// `Denied` never (resolution needs no privilege).
 fn kcrypto_symbols_row() -> ProbeRow {
-    let outcome = match resolve_btf_ids() {
-        Ok(ids) => ProbeOutcome::pass(format!("{}/{}", ids.len(), KCRYPTO_SYMBOLS.len())),
+    // D4.1: validated fractions (post-darken), not presence —
+    // ready needs ≥1 validated hook (zero validated refuses the
+    // session, so the verdict must not claim symbols).
+    let outcome = match resolve_hook_coverage() {
+        Ok(coverage) => {
+            let validated = coverage.core.ids.len() + coverage.route.ids.len();
+            if validated == 0 {
+                ProbeOutcome::skipped(String::from("no hook validated on this kernel"))
+            } else {
+                ProbeOutcome::pass(format!(
+                    "{}/{} core + {}/{} route",
+                    coverage.core.ids.len(),
+                    KCRYPTO_SYMBOLS.len(),
+                    coverage.route.ids.len(),
+                    KCRYPTO_ROUTE_SYMBOLS.len(),
+                ))
+            }
+        }
         Err(err) => ProbeOutcome::skipped(format!("bpf_btf_unreadable: {err}")),
     };
     ProbeRow {
@@ -121,6 +138,49 @@ fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeR
     ProbeRow {
         name: "token_delegated",
         outcome: token_delegated_outcome_at(&crate::token::probe_pin(pin_path), caps, pin_path),
+    }
+}
+
+/// Core-hook coverage row (D4.2): how many of the
+/// [`KCRYPTO_SYMBOLS`] validate on this kernel, with the missing
+/// names, any drifted (incompatible) ones, and any layout-darkened
+/// families spelled out. Always informational (`pass`): core
+/// hooks are attach-if-validated by design (D4.1) — a missing one
+/// is ordinary per-kernel variation, and drifted/darkened ones
+/// skip loudly (named with reasons) rather than attaching. Only
+/// a BTF I/O/parse/shared-layout failure denies (nothing could
+/// be resolved).
+fn kcrypto_core_row() -> ProbeRow {
+    let outcome = match resolve_hook_coverage() {
+        Ok(coverage) => {
+            let mut detail = format!("{}/{}", coverage.core.ids.len(), KCRYPTO_SYMBOLS.len());
+            let mut gaps = Vec::new();
+            if !coverage.core.missing.is_empty() {
+                gaps.push(format!("missing: {}", coverage.core.missing.join(", ")));
+            }
+            for drift in &coverage.core.incompatible {
+                gaps.push(format!("incompatible: {} ({})", drift.symbol, drift.reason));
+            }
+            if !coverage.darkened.is_empty() {
+                let families: Vec<&str> = coverage
+                    .darkened
+                    .iter()
+                    .map(|d| d.family.display())
+                    .collect();
+                gaps.push(format!("darkened families: {}", families.join(", ")));
+            }
+            if gaps.is_empty() {
+                detail.push_str(" (all core hooks validated)");
+            } else {
+                detail.push_str(&format!(" ({})", gaps.join("; ")));
+            }
+            ProbeOutcome::pass(detail)
+        }
+        Err(err) => ProbeOutcome::denied(format!("core resolve: {err:?}"), 5),
+    };
+    ProbeRow {
+        name: "kcrypto_core",
+        outcome,
     }
 }
 
@@ -263,7 +323,9 @@ fn run_versions(json: bool, stdout: &mut dyn Write) -> i32 {
 }
 
 /// One configured point as `name=word` (Task-2 `point_word` vocabulary).
-fn point_word(point: &ConfiguredPoint) -> String {
+/// One configured point as `name=load-word` (shared with the
+/// live attach audit — same vocabulary in both places).
+pub(crate) fn point_word(point: &ConfiguredPoint) -> String {
     let load = match &point.load {
         PointStatus::Loaded { .. } => match &point.attach {
             Some(AttachOutcome::Attached) => "loaded+attached".to_owned(),
@@ -280,71 +342,86 @@ fn point_word(point: &ConfiguredPoint) -> String {
 /// field); the stage always starts with `attach` per the brief.
 fn attach_stage(points: &[ConfiguredPoint]) -> String {
     let words = points.iter().map(point_word).collect::<Vec<_>>().join(", ");
-    // Numerator counts core attach only, matching the /9 denominator
-    // (route points attach opportunistically and are listed by word).
+    // Numerator counts core attach over the core programs parsed
+    // (points-counted, never a hardcoded 9 — darkened families
+    // parse but never load); route points are listed by word.
+    let is_core = |point: &&ConfiguredPoint| !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str());
     let core_attached = points
         .iter()
-        .filter(|point| {
-            !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str())
-                && matches!(point.attach, Some(AttachOutcome::Attached))
-        })
+        .filter(|point| is_core(point) && matches!(point.attach, Some(AttachOutcome::Attached)))
         .count();
-    format!("attach {core_attached}/{}: {words}", KCRYPTO_SYMBOLS.len())
+    let core_total = points.iter().filter(is_core).count();
+    format!("attach {core_attached}/{core_total}: {words}")
 }
 
-/// Pass detail for a full core attach: `9/9 attached` plus the route
-/// hook fraction over the route points this kernel can load, with
-/// every skipped route hook's reason spelled out (attach-if-present:
-/// skipped route hooks never fail the row).
-fn attach_pass_detail(points: &[ConfiguredPoint], route: Option<&RouteResolution>) -> String {
-    // Point names are BPF program names, so route classification keys
-    // off the program table; only the skip display maps back to
+/// Pass detail for a clean attach: `c/C attached` plus the route
+/// hook fraction, with every skipped core AND route hook's reason
+/// spelled out (attach-if-validated: skipped hooks never fail the
+/// row). Denominators are validated counts when the coverage
+/// re-read succeeds, else points-counted (parsed programs).
+fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> String {
+    // Point names are BPF program names, so classification keys off
+    // the program tables; only the skip display maps back to
     // kernel symbols.
     let is_route = |point: &&ConfiguredPoint| KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str());
-    let route_seen = points
+    let attached = |point: &&ConfiguredPoint| matches!(point.attach, Some(AttachOutcome::Attached));
+    let missing_load = |point: &&ConfiguredPoint| matches!(point.load, PointStatus::Missing { .. });
+    let core_attached = points
         .iter()
-        .filter(|point| is_route(point) && !matches!(point.load, PointStatus::Missing { .. }))
+        .filter(|point| !is_route(point) && attached(point))
         .count();
     let route_attached = points
         .iter()
-        .filter(|point| is_route(point) && matches!(point.attach, Some(AttachOutcome::Attached)))
+        .filter(|point| is_route(point) && attached(point))
         .count();
+    // Denominators: validated counts when known (the loader
+    // attempted exactly these), else points-counted.
+    let (core_total, route_total) = match &coverage {
+        Some(coverage) => (coverage.core.ids.len(), coverage.route.ids.len()),
+        None => (
+            points.iter().filter(|point| !is_route(point)).count(),
+            points
+                .iter()
+                .filter(|point| is_route(point) && !missing_load(point))
+                .count(),
+        ),
+    };
+    let skipped_core: Vec<&str> = points
+        .iter()
+        .filter(|point| !is_route(point) && missing_load(point))
+        .filter_map(|point| core_symbol_for_program(&point.name))
+        .collect();
     let skipped: Vec<&str> = points
         .iter()
-        .filter(|point| is_route(point) && matches!(point.load, PointStatus::Missing { .. }))
+        .filter(|point| is_route(point) && missing_load(point))
         .filter_map(|point| route_symbol_for_program(&point.name))
         .collect();
-    let mut detail = format!(
-        "{}/{} attached (+route {route_attached}/{route_seen})",
-        KCRYPTO_SYMBOLS.len(),
-        KCRYPTO_SYMBOLS.len(),
-    );
-    // T1E-m2: a route point refused at load (`Unsupported`) or
-    // failed at attach is not `Missing`, but it still did not
-    // attach — render it with its status, or the row claims "no
-    // route hook missing" while a hook failed.
+    let mut detail =
+        format!("{core_attached}/{core_total} attached (+route {route_attached}/{route_total})");
+    // T1E-m2: a point refused at load (`Unsupported`) or failed at
+    // attach is not `Missing`, but it still did not attach —
+    // render it with its status, or the row claims nothing is
+    // missing while a hook failed.
     let unattached: Vec<String> = points
         .iter()
-        .filter(|point| {
-            is_route(point)
-                && !matches!(point.load, PointStatus::Missing { .. })
-                && !matches!(point.attach, Some(AttachOutcome::Attached))
-        })
+        .filter(|point| !missing_load(point) && !attached(point))
         .map(point_word)
         .collect();
-    if skipped.is_empty() && unattached.is_empty() {
-        detail.push_str("; no route hook missing");
+    if skipped_core.is_empty() && skipped.is_empty() && unattached.is_empty() {
+        detail.push_str("; no hook missing");
         return detail;
     }
-    // R2-m1: skip reasons render from the route resolution (the same
+    // R2-m1: skip reasons render from the resolutions (the same
     // buckets the loader built its entries from) — an incompatible
     // hook says so with its reason, never "no BTF".
-    let Some(route) = route else {
+    let Some(coverage) = coverage else {
         let mut gaps = unattached;
-        if !skipped.is_empty() {
+        let mut unknown: Vec<&str> = skipped_core;
+        unknown.extend(skipped);
+        if !unknown.is_empty() {
             gaps.push(format!(
-                "route skip reasons unavailable (BTF re-read failed): {}",
-                skipped.join(", ")
+                "skip reasons unavailable (BTF re-read failed): {}",
+                unknown.join(", ")
             ));
         }
         detail.push_str(&format!("; {}", gaps.join("; ")));
@@ -352,10 +429,27 @@ fn attach_pass_detail(points: &[ConfiguredPoint], route: Option<&RouteResolution
     };
     let mut gaps = Vec::new();
     let mut no_btf = Vec::new();
-    for symbol in skipped {
-        if route.missing.iter().any(|name| name == symbol) {
+    for symbol in skipped_core {
+        if coverage.core.missing.iter().any(|name| name == symbol) {
             no_btf.push(symbol);
-        } else if let Some(drift) = route
+        } else if let Some(drift) = coverage
+            .core
+            .incompatible
+            .iter()
+            .find(|drift| drift.symbol == symbol)
+        {
+            gaps.push(format!("incompatible: {} ({})", drift.symbol, drift.reason));
+        } else {
+            // Live-impossible (BTF is boot-pinned: the loader's
+            // buckets equal this re-read's), but loud, never a lie.
+            gaps.push(format!("skipped despite validating: {symbol}"));
+        }
+    }
+    for symbol in skipped {
+        if coverage.route.missing.iter().any(|name| name == symbol) {
+            no_btf.push(symbol);
+        } else if let Some(drift) = coverage
+            .route
             .incompatible
             .iter()
             .find(|drift| drift.symbol == symbol)
@@ -429,29 +523,27 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
         }
     };
     let outcome = match load_kcrypto_configured(&bytes, None) {
-        Ok((sensor, points)) => {
-            // Core = every non-route point: point names are program
-            // names, so core is "attached and not in the route
-            // program table" (comparing to the symbol table would
-            // match nothing).
-            let core_attached = points
-                .iter()
-                .filter(|point| {
-                    !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str())
-                        && matches!(point.attach, Some(AttachOutcome::Attached))
-                })
-                .count();
-            drop(sensor);
-            if core_attached == KCRYPTO_SYMBOLS.len() {
+        Ok(sensor) => {
+            // D4.2: pass iff every point attached or was never
+            // attempted (`Missing` load — unvalidated here, named
+            // in the detail); a load refusal or attach failure is
+            // `Failed` with counts — never a fabricated errno.
+            let clean = sensor.points.iter().all(|point| {
+                matches!(point.attach, Some(AttachOutcome::Attached))
+                    || matches!(point.load, PointStatus::Missing { .. })
+            });
+            let outcome = if clean {
                 // Bring-up just resolved this same image, so the
                 // re-read succeeds; `None` still renders honestly.
-                let route = resolve_route_btf_ids().ok();
-                ProbeOutcome::pass(attach_pass_detail(&points, route.as_ref()))
+                let coverage = resolve_hook_coverage().ok();
+                ProbeOutcome::pass(attach_pass_detail(&sensor.points, coverage.as_ref()))
             } else {
                 // 1B-M7: partial attach is counted — `Failed`, never a
                 // fabricated errno.
-                ProbeOutcome::failed(attach_stage(&points))
-            }
+                ProbeOutcome::failed(attach_stage(&sensor.points))
+            };
+            drop(sensor);
+            outcome
         }
         Err(err) => attach_denied(&err),
     };
@@ -540,6 +632,7 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
         .find(|row| row.name == "btf_present")
         .is_some_and(|row| matches!(row.outcome, ProbeOutcome::Pass { .. }));
     matrix.rows.push(symbols_row);
+    matrix.rows.push(kcrypto_core_row());
     matrix.rows.push(kcrypto_route_row());
     matrix.rows.push(kcrypto_object_row());
     matrix.rows.push(attach.row);
@@ -707,38 +800,64 @@ mod tests {
 
     #[test]
     fn attach_detail_classifies_by_program_name() {
-        // Point names are BPF program names: route classification must
-        // key off the program table (the symbol table matches nothing
+        // Point names are BPF program names: classification must key
+        // off the program tables (the symbol tables match nothing
         // here), and the skip display maps back to symbols with
-        // reasons from the resolution (R2-m1).
+        // reasons from the resolutions (R2-m1).
+        use kryprobe_privilege::btf_resolve::{CoreDrift, CoreResolution, RouteResolution};
+        use std::collections::HashMap;
         let points = el9_points();
-        let route = RouteResolution {
-            missing: vec![
-                "crypto_ahash_init".to_owned(),
-                "crypto_ahash_update".to_owned(),
-                "crypto_akcipher_sync_encrypt".to_owned(),
-                "crypto_akcipher_sync_decrypt".to_owned(),
-            ],
-            ..RouteResolution::default()
+        // El9-shaped coverage: 9/9 core validated, 4/8 route
+        // validated + 4 missing (D4.2: denominators are validated
+        // counts, not hardcoded 9).
+        let core_ids: HashMap<String, u32> = KCRYPTO_SYMBOLS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ((*name).to_owned(), i as u32))
+            .collect();
+        let route_ids: HashMap<String, u32> = [
+            "crypto_ahash_final",
+            "crypto_ahash_finup",
+            "crypto_shash_update",
+            "crypto_shash_final",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (name.to_owned(), i as u32))
+        .collect();
+        let coverage = HookCoverage {
+            core: CoreResolution {
+                ids: core_ids.clone(),
+                missing: Vec::new(),
+                incompatible: Vec::new(),
+            },
+            route: RouteResolution {
+                ids: route_ids,
+                missing: vec![
+                    "crypto_ahash_init".to_owned(),
+                    "crypto_ahash_update".to_owned(),
+                    "crypto_akcipher_sync_encrypt".to_owned(),
+                    "crypto_akcipher_sync_decrypt".to_owned(),
+                ],
+                incompatible: Vec::new(),
+            },
+            darkened: Vec::new(),
         };
         assert_eq!(
-            attach_pass_detail(&points, Some(&route)),
+            attach_pass_detail(&points, Some(&coverage)),
             "9/9 attached (+route 4/4); no BTF for: crypto_ahash_init, crypto_ahash_update, \
              crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt"
         );
         // An incompatible hook never renders as "no BTF".
-        let drifted = RouteResolution {
-            missing: vec![
-                "crypto_ahash_update".to_owned(),
-                "crypto_akcipher_sync_encrypt".to_owned(),
-                "crypto_akcipher_sync_decrypt".to_owned(),
-            ],
-            incompatible: vec![RouteDrift {
-                symbol: "crypto_ahash_init".to_owned(),
-                reason: "prototype takes 3 arguments, want exactly 1".to_owned(),
-            }],
-            ..RouteResolution::default()
-        };
+        let mut drifted = coverage.clone();
+        drifted
+            .route
+            .missing
+            .retain(|name| name != "crypto_ahash_init");
+        drifted.route.incompatible.push(RouteDrift {
+            symbol: "crypto_ahash_init".to_owned(),
+            reason: "prototype takes 3 arguments, want exactly 1".to_owned(),
+        });
         assert_eq!(
             attach_pass_detail(&points, Some(&drifted)),
             "9/9 attached (+route 4/4); incompatible: crypto_ahash_init \
@@ -748,7 +867,7 @@ mod tests {
         // An unreadable re-read still names the skipped hooks honestly.
         assert_eq!(
             attach_pass_detail(&points, None),
-            "9/9 attached (+route 4/4); route skip reasons unavailable \
+            "9/9 attached (+route 4/4); skip reasons unavailable \
              (BTF re-read failed): crypto_ahash_init, crypto_ahash_update, \
              crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt"
         );
@@ -760,16 +879,47 @@ mod tests {
             .position(|point| point.name == "kcrypto_ahashinit")
             .expect("el9 fixture carries kcrypto_ahashinit");
         refused[pos] = unsupported_point("kcrypto_ahashinit");
+        // The refused point loaded, so its hook validated (5/8).
+        let mut refused_coverage = coverage.clone();
+        refused_coverage
+            .route
+            .missing
+            .retain(|name| name != "crypto_ahash_init");
+        refused_coverage
+            .route
+            .ids
+            .insert("crypto_ahash_init".to_owned(), 4);
         assert_eq!(
-            attach_pass_detail(&refused, Some(&route)),
+            attach_pass_detail(&refused, Some(&refused_coverage)),
             "9/9 attached (+route 4/5); no BTF for: crypto_ahash_update, \
              crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt; \
              kcrypto_ahashinit=unsupported:verifier refuse"
         );
+        // D4.2: a missing core point maps back to its symbol with
+        // the core reason (drifted here, never "no BTF").
+        let mut core_drift = el9_points();
+        let pos = core_drift
+            .iter()
+            .position(|point| point.name == "kcrypto_aeaddec")
+            .expect("el9 fixture carries kcrypto_aeaddec");
+        core_drift[pos] = missing_point("kcrypto_aeaddec");
+        let mut core_coverage = coverage.clone();
+        core_coverage.core.ids.remove("crypto_aead_decrypt");
+        core_coverage.core.incompatible.push(CoreDrift {
+            symbol: "crypto_aead_decrypt".to_owned(),
+            reason: "shadows the aead decrypt shape".to_owned(),
+        });
+        assert_eq!(
+            attach_pass_detail(&core_drift, Some(&core_coverage)),
+            "8/8 attached (+route 4/4); incompatible: crypto_aead_decrypt \
+             (shadows the aead decrypt shape); no BTF for: crypto_ahash_init, \
+             crypto_ahash_update, crypto_akcipher_sync_encrypt, \
+             crypto_akcipher_sync_decrypt"
+        );
         let stage = attach_stage(&points);
         assert!(
             stage.starts_with("attach 9/9: "),
-            "failure-path counter stays core-only, got: {stage}"
+            "failure-path counter stays points-counted, got: {stage}"
         );
         assert!(
             stage.contains("kcrypto_ahashinit=missing"),

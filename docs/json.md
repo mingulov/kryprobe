@@ -94,11 +94,15 @@ line per privileged operation (human formats stay silent):
 
 ```text
 {"audit": "object-load", "path": str, "sha256": str}
-{"audit": "attach", "attached": u64, "expected": u64}
+{"audit": "attach", "attached": u64, "expected": u64, "hooks": [str]?}
 ```
 
 `object-load` names the staged BPF object and its digest;
-`attach` reports attached vs expected probe points. Filter stderr
+`attach` reports attached vs expected probe points. The
+api-returns session adds the `hooks` word list (retained
+per-point outcomes as `program=load-word`, then unvalidated
+symbols as `symbol=missing` / `symbol=incompatible:reason`);
+the lifecycle session omits it. Filter stderr
 for lines parsing as JSON objects with an `"audit"` key; every
 other stderr line is human-only/unstable.
 

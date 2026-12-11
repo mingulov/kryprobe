@@ -443,8 +443,7 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<MigrationOutcome, Stri
             )
         })?
     };
-    let (sensor, _points) =
-        load_kcrypto_configured(&object, None).map_err(|e| format!("bring-up: {e:?}"))?;
+    let sensor = load_kcrypto_configured(&object, None).map_err(|e| format!("bring-up: {e:?}"))?;
 
     // Phase A: 2*ops_a ops (enc+dec pairs) in cgroup A.
     move_self(&dir_a)?;
@@ -573,7 +572,7 @@ fn fence_close_freezes_our_ctx_rows() {
         return;
     }
     let object = kcrypto_object_bytes().expect("BPF object present");
-    let (sensor, _points) = load_kcrypto_configured(&object, None).expect("bring-up");
+    let sensor = load_kcrypto_configured(&object, None).expect("bring-up");
     let pid = unsafe { libc::getpid() } as u32;
 
     // Phase 1 (fence open): 5 roundtrips = 5 enc + 5 dec + 1 alloc.
@@ -797,7 +796,7 @@ fn ctx_map_full_refuse_new_is_exact() {
     const KIDS: usize = 350;
     const KEYS_PER_KID: u64 = 3;
     let object = kcrypto_object_bytes().expect("BPF object present");
-    let (sensor, _points) =
+    let sensor =
         kryprobe_privilege::btf_resolve::load_kcrypto_configured(&object, None).expect("bring-up");
     let (_rows0, drops0) = snapshot_ctx(&sensor).expect("baseline snapshot");
     let snap0 = snapshot_rows(&sensor).expect("baseline rows");
@@ -901,7 +900,7 @@ fn ctx_first_over_capacity_is_exact() {
     assert_eq!(ATTEMPTED, 1032);
     assert_eq!(OVER, 8);
     let object = kcrypto_object_bytes().expect("BPF object present");
-    let (sensor, _points) =
+    let sensor =
         kryprobe_privilege::btf_resolve::load_kcrypto_configured(&object, None).expect("bring-up");
     // Pre-quiet: a fresh sensor with no traffic yet — any ambient
     // row already occupying a slot voids the equality (fail loud).
@@ -995,8 +994,8 @@ fn second_observer_sees_same_ctx_rows() {
         return;
     }
     let object = kcrypto_object_bytes().expect("BPF object present");
-    let (a, _pa) = load_kcrypto_configured(&object, None).expect("bring-up A");
-    let (b, _pb) = load_kcrypto_configured(&object, None).expect("bring-up B");
+    let a = load_kcrypto_configured(&object, None).expect("bring-up A");
+    let b = load_kcrypto_configured(&object, None).expect("bring-up B");
     let pid = unsafe { libc::getpid() } as u32;
     // Traffic runs only after BOTH sensors are live (no attach gap).
     let counts =

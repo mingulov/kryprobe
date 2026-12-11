@@ -630,8 +630,9 @@ fn configured_entry_writes_kcfg_from_resolver() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let (sensor, points) = load_kcrypto_configured(&bytes, None)
+    let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
+    let points = &sensor.points;
     // M1: the 17-prog object carries 9 core points (always loaded +
     // attached) and 8 route points, each checked independently
     // against live BTF: validated hooks attach, missing and
@@ -672,7 +673,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
     assert_eq!(core_names.len(), KCRYPTO_SYMBOLS.len(), "9 core points");
     let route = resolve_route_btf_ids().expect("route resolve reads BTF");
     let mut core = 0;
-    for point in &points {
+    for point in points {
         match route_symbol_for_program(&point.name) {
             Some(symbol) => {
                 if route.ids.contains_key(symbol) {
@@ -824,8 +825,9 @@ fn canary_kcrypto() {
         return;
     }
     let bytes = kcrypto_bytes();
-    let (sensor, points) = load_kcrypto_configured(&bytes, None)
+    let sensor = load_kcrypto_configured(&bytes, None)
         .unwrap_or_else(|err| panic!("configured bring-up failed: {err}"));
+    let points = &sensor.points;
     // Route-aware point contract (same as the configured-entry
     // test above): core points must load + attach; a validated
     // route hook must load + attach; only a route the resolver
@@ -834,7 +836,7 @@ fn canary_kcrypto() {
     // program vanish while the skcipher positive control below
     // still passes).
     let route = resolve_route_btf_ids().expect("route resolve reads BTF");
-    for point in &points {
+    for point in points {
         match route_symbol_for_program(&point.name) {
             Some(symbol) if route.ids.contains_key(symbol) => {
                 assert!(
