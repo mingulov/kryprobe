@@ -837,6 +837,7 @@ struct SessionMeasurements {
     backlog_bytes: u64,
     busy: bool,
     who_drops: u64,
+    queued_omissions: u64,
     overflow_identities: u64,
     ctx_overflow_identities: u64,
     drops: [u64; 8],
@@ -987,12 +988,21 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
         counter("terminal_busy", u64::from(m.busy)),
         counter("uncovered:aggregate_snapshot_not_quiescent", 1),
     ]);
-    let mut attribution = dim(if m.who_drops > 0 {
+    // Tier-2 C6: EITHER attribution-loss signal weakens the
+    // dimension — insert failures (`who_drops`) or deliberate
+    // queued omissions (`queued_omissions`). Checking only
+    // `who_drops` claimed complete attribution while omissions
+    // went uncovered (the report gap emission keys off this
+    // status, so `Partial` surfaces the gap).
+    let mut attribution = dim(if m.who_drops > 0 || m.queued_omissions > 0 {
         CoverageStatus::Partial
     } else {
         CoverageStatus::CompleteForDeclaredBoundary
     });
     attribution.counters.push(counter("who_drops", m.who_drops));
+    attribution
+        .counters
+        .push(counter("queued_omissions", m.queued_omissions));
     // Completion: the api-returns sensor observes returns, never
     // terminal request completion — always `Unknown`, with the
     // decoded count kept as a magnitude, not a completeness proof.
@@ -2086,6 +2096,7 @@ fn drive_session_inner(
         backlog_bytes: terminal.drain.backlog_bytes,
         busy: terminal.drain.busy,
         who_drops: terminal.who_drops,
+        queued_omissions: terminal.queued_omissions,
         ring_drops: u64::from(drops),
         overflow_identities,
         ctx_overflow_identities,
@@ -3427,6 +3438,7 @@ mod tests {
             backlog_bytes: 0,
             busy: false,
             who_drops: 0,
+            queued_omissions: 0,
             ring_drops: 0,
             overflow_identities: 0,
             ctx_overflow_identities: 0,
@@ -3483,6 +3495,39 @@ mod tests {
             "ktot_gap kept: {:?}",
             coverage.aggregate_counts.counters
         );
+    }
+
+    #[test]
+    fn coverage_either_attribution_loss_marks_partial() {
+        // Tier-2 C6: insert failures AND queued omissions each
+        // weaken attribution to `Partial` with their magnitude
+        // kept (either alone suffices; both zero stays
+        // `CompleteForDeclaredBoundary` per the healthy test).
+        for (who_drops, queued_omissions) in [(1, 0), (0, 3), (2, 4)] {
+            let mut m = measurements();
+            m.who_drops = who_drops;
+            m.queued_omissions = queued_omissions;
+            let coverage = session_coverage(&m);
+            assert_eq!(
+                coverage.attribution.status,
+                CoverageStatus::Partial,
+                "who {who_drops} qskip {queued_omissions}"
+            );
+            for (name, want) in [
+                ("who_drops", who_drops),
+                ("queued_omissions", queued_omissions),
+            ] {
+                assert!(
+                    coverage
+                        .attribution
+                        .counters
+                        .iter()
+                        .any(|c| c.name == name && c.value == want),
+                    "{name}=={want}: {:?}",
+                    coverage.attribution.counters
+                );
+            }
+        }
     }
 
     #[test]
