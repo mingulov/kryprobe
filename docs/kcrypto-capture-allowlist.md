@@ -214,7 +214,7 @@ faults.
 | `min_keysize` | u32 | per-family min-keysize member | kernel/build metadata (a bound, never key bytes) |
 | `max_keysize` | u32 | per-family max-keysize member | kernel/build metadata (a bound, never key bytes) |
 
-## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 9 program slots)
+## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 17 program slots)
 
 `KWHO`/`KERR`/`KPARAMS` insert-failure flag: each failure bumps the
 failing program's slot on the current CPU, each increment saturating
@@ -226,6 +226,20 @@ of `KIDN` capacity (a full identity gate no longer hides caller-map
 insertion loss), and it is a flag, never an exact lost-call count —
 `KIDN` keeps all 256 entries for identity gating. A missing or
 unreadable map refuses measurement (never healthy-zero).
+(Insert failures only — queued chase-skips ride `KQSKIP` below.)
+
+## `KQSKIP`: queued-omission counter (tier-2 C5; exact per-CPU `u64` x 17 program slots)
+
+Deliberate-omission counter: each time a gated raw leg skips its
+length/chase/name reads on a queued return, it bumps its own
+program slot on the current CPU (plain saturating `u64` — exact,
+saturates only at `u64::MAX`). The host folds CPU x program
+slots exactly: the conservation oracle reconciles
+`KTOT == ΣKAGG + KQSKIP` against it, and the integrity summary
+reports it as `queued_attribution_omissions`, separately from
+the `KATTRLOSS` insert-failure flag (an omission attempts no
+insertion, so sharing that flag would misreport it). A missing
+or unreadable map refuses measurement (never healthy-zero).
 
 ## `KCTX` key: accounting identity (32B `KCtxKey`, ctx-v1)
 

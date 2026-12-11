@@ -109,7 +109,8 @@ pub const SPINE_MAPS: &[(&str, MapDims)] = &[
 /// the fix-wave `KDROPS` pre-`KTOT` site counters (G-C1) plus the five
 /// ctx-v1 maps (`KCTX`/`KCTX_DROPS`/`KCTLCLOSED`/`KCTXOVF`/`KCTLCOUNT`
 /// — ADR-0008/ADR-0009) plus the F02 `KATTRLOSS` WHO-loss flag
-/// (BPF2: loss indication independent of `KIDN` capacity);
+/// (BPF2: loss indication independent of `KIDN` capacity) plus the
+/// tier-2 C5 `KQSKIP` queued-omission counter;
 /// names dot-free per R3 (`evidence/k0/P1-attach-matrix.txt`).
 pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
     (

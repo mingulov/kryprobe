@@ -157,8 +157,8 @@ const KDROPS_DESTROY: u32 = 5;
 
 /// Per-program lane ordinals (ADR-0013; twin:
 /// `kryprobe-abi/src/kcrypto_agg.rs`, pinned by `kprog_lanes.rs`).
-/// `KTOT`/`KCTLCOUNT`/`KCTX_DROPS`/`KATTRLOSS` index by ordinal,
-/// `KDROPS` by ordinal × 8 + site. FORENSICS-2 proved shared slots
+/// `KTOT`/`KCTLCOUNT`/`KCTX_DROPS`/`KATTRLOSS`/`KQSKIP` index by
+/// ordinal, `KDROPS` by ordinal × 8 + site. FORENSICS-2 proved shared slots
 /// lose increments when two programs interleave on one CPU
 /// (`KTOT` lag on every 1M n_cgroup leg); disjoint slots restore
 /// exactness because the trampoline guard serializes each program
