@@ -20,6 +20,10 @@ pub struct AggregateTerminalSample {
     pub who: Vec<WhoSnapshot>,
     /// Measured attribution insertion-loss indicator.
     pub who_drops: u64,
+    /// Measured queued-omission count (tier-2 C5): exact, NOT a
+    /// flag — observations counted in `KTOT` but unattributed
+    /// because a gated leg skipped its reads on QUEUED.
+    pub queued_omissions: u64,
     /// Measured pre-KTOT drop-site counters.
     pub drops: [u64; 8],
     /// Joined transport statistics, including bounded-sweep residue.
@@ -281,6 +285,8 @@ impl KCryptoBackend {
                     .map_err(|err| protocol("kcrypto_terminal_maps", &err.to_string()))?;
                 let (who, who_drops) = snapshot_who(&state.sensor)
                     .map_err(|err| protocol("kcrypto_terminal_who", &err.to_string()))?;
+                let queued_omissions = read_kqskip(&state.sensor)
+                    .map_err(|err| protocol("kcrypto_terminal_qskip", &err.to_string()))?;
                 let drops = snapshot_drops(&state.sensor)
                     .map_err(|err| protocol("kcrypto_terminal_drops", &err.to_string()))?;
                 snapshot.monotonic_ns = crate::host::monotonic_ns()
@@ -289,6 +295,7 @@ impl KCryptoBackend {
                     snapshot,
                     who,
                     who_drops,
+                    queued_omissions,
                     drops,
                     drain: stats,
                     started_ns: state.started_ns,
@@ -299,6 +306,7 @@ impl KCryptoBackend {
                     &sample.snapshot,
                     sample.snapshot.drops,
                     sample.who_drops,
+                    sample.queued_omissions,
                 )?;
                 Ok((sample, integrity))
             })();

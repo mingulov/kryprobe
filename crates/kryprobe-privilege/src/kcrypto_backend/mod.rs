@@ -58,6 +58,7 @@ pub(crate) use object::{PINNED_DIGESTS, PINNED_OBJECTS, pin_skip_warning, verify
 #[cfg(test)]
 pub(crate) use observe::{name_from_words, symbol_for, unpack_head};
 pub(crate) use observe::{observation_for_agg, observation_for_ident, observation_for_totals};
+pub(crate) use snapshot_who::read_kqskip;
 #[cfg(test)]
 pub(crate) use snapshot_who::{fold_vwho, stack_ips_from_bytes};
 
@@ -118,7 +119,8 @@ pub const KCRYPTO_CAPABILITIES: BackendCapabilities = BackendCapabilities {
 /// `KRING`, `KCFG` (K1 five) + `KWHO`/`KSTACK`/`KERR`/`KPARAMS` (K5
 /// attribution four) + `KDROPS` (fix-wave pre-`KTOT` site counters) +
 /// `KCTX`/`KCTX_DROPS`/`KCTLCLOSED`/`KCTXOVF`/`KCTLCOUNT` (ctx-v1
-/// five) + `KATTRLOSS` (F02 WHO-loss flag). The `StateEntries`
+/// five) + `KATTRLOSS` (F02 WHO-loss flag) + `KQSKIP` (tier-2 C5
+/// queued-omission counter). The `StateEntries`
 /// charge on first configure derives from the manifest length
 /// (the message contract is maps-count, so the charge tracks
 /// the loaded map count — never a stale literal).
@@ -1151,7 +1153,7 @@ mod tests {
     fn partial_path_gap_reports_with_totals_preserved() {
         // Non-atomic sample skew cannot establish insertion failure.
         let snap = hand_snapshot(&[10, 20], Some(40));
-        let integrity = integrity_for_snapshot(&snap, 0, 0).expect("gap maps");
+        let integrity = integrity_for_snapshot(&snap, 0, 0, 0).expect("gap maps");
         assert_eq!(
             integrity.state_insert_failures, 0,
             "non-atomic difference is not loss"
@@ -1159,23 +1161,23 @@ mod tests {
         assert_eq!(integrity.ring_reservation_failures, 0);
         // Healthy: no gap, drops ride through saturating.
         let snap = hand_snapshot(&[10, 20], Some(30));
-        let integrity = integrity_for_snapshot(&snap, 3, 0).expect("healthy maps");
+        let integrity = integrity_for_snapshot(&snap, 3, 0, 0).expect("healthy maps");
         assert_eq!(integrity.state_insert_failures, 0);
         assert_eq!(integrity.ring_reservation_failures, 3);
         // K5: who_drops merges into the state-insert counter (saturating).
         let snap = hand_snapshot(&[10, 20], Some(40));
-        let integrity = integrity_for_snapshot(&snap, 0, 5).expect("who drops merge");
+        let integrity = integrity_for_snapshot(&snap, 0, 5, 0).expect("who drops merge");
         assert_eq!(
             integrity.state_insert_failures, 5,
             "only measured who_drops"
         );
-        let integrity = integrity_for_snapshot(&snap, 0, u64::MAX).expect("who drops saturate");
+        let integrity = integrity_for_snapshot(&snap, 0, u64::MAX, 0).expect("who drops saturate");
         assert_eq!(integrity.state_insert_failures, u64::MAX);
         // Totals missing: no baseline, no gap claim (live-impossible).
         let snap = hand_snapshot(&[10], None);
-        let integrity = integrity_for_snapshot(&snap, 0, 0).expect("missing totals maps");
+        let integrity = integrity_for_snapshot(&snap, 0, 0, 0).expect("missing totals maps");
         assert_eq!(integrity.state_insert_failures, 0);
-        // The other 7 counters pin zero with N/A reasons in code.
+        // The other 8 counters pin zero with N/A reasons in code.
         assert_eq!(
             integrity,
             IntegritySummary {
@@ -1208,7 +1210,7 @@ mod tests {
         // A writer can advance KTOT after KAGG was read. The 25-call
         // difference has no omission oracle; only who_drops is measured.
         let snap = hand_snapshot(&[100], Some(125));
-        let integrity = integrity_for_snapshot(&snap, 7, 5).expect("valid rows");
+        let integrity = integrity_for_snapshot(&snap, 7, 5, 0).expect("valid rows");
         assert_eq!(integrity.state_insert_failures, 5);
         assert_eq!(integrity.ring_reservation_failures, 7);
     }
@@ -1221,7 +1223,7 @@ mod tests {
         report.push_summary(BackendSummary {
             backend: BackendId::KCrypto,
             observations: 0,
-            integrity: integrity_for_snapshot(&snap, 7, 0).expect("valid rows"),
+            integrity: integrity_for_snapshot(&snap, 7, 0, 0).expect("valid rows"),
         });
         report
             .feed_shared_losses(crate::kcrypto_snapshot::shared_losses_from_drain(
@@ -1265,16 +1267,20 @@ mod tests {
         // M5: the staged fast path computes integrity from closing
         // counts — identical to the parse-then-compute wrapper.
         let snap = hand_snapshot(&[10, 20], Some(30));
-        let via_snapshot = integrity_for_snapshot(&snap, 3, 5).expect("wrapper computes");
-        let via_counts = integrity_for_counts(30, Some(30), 3, 5).expect("core computes");
+        let via_snapshot = integrity_for_snapshot(&snap, 3, 5, 9).expect("wrapper computes");
+        let via_counts = integrity_for_counts(30, Some(30), 3, 5, 9).expect("core computes");
         assert_eq!(via_counts, via_snapshot);
         assert_eq!(via_counts.ring_reservation_failures, 3);
         assert_eq!(via_counts.state_insert_failures, 5, "gap 0 + who 5");
+        assert_eq!(
+            via_counts.queued_attribution_omissions, 9,
+            "qskip rides its own counter"
+        );
         // Gap leg: totals beyond Σagg do not change measured insertion loss.
-        let gapped = integrity_for_counts(30, Some(40), 0, 1).expect("gap");
+        let gapped = integrity_for_counts(30, Some(40), 0, 1, 0).expect("gap");
         assert_eq!(gapped.state_insert_failures, 1, "only measured who drops");
         // Missing totals: no baseline, no gap claim.
-        let nobase = integrity_for_counts(30, None, 0, 2).expect("no baseline");
+        let nobase = integrity_for_counts(30, None, 0, 2, 0).expect("no baseline");
         assert_eq!(nobase.state_insert_failures, 2);
     }
 
@@ -1380,6 +1386,7 @@ mod tests {
                     ctx_ovf: fd(),
                     ctl_count: fd(),
                     attr_loss: fd(),
+                    qskip: fd(),
                 },
                 progs: Vec::new(),
             },
@@ -1481,7 +1488,7 @@ mod tests {
             std::collections::HashMap::new(),
             None,
         );
-        state.phase = SessionPhase::Sampled(integrity_for_counts(100, Some(125), 7, 5).unwrap());
+        state.phase = SessionPhase::Sampled(integrity_for_counts(100, Some(125), 7, 5, 0).unwrap());
         *backend.state.lock().unwrap() = Some(state);
         backend.decoded.store(12, Ordering::Relaxed);
         let ctx = FinalizeContext {
@@ -1807,6 +1814,7 @@ mod tests {
             snapshot: hand_snapshot(&[1], Some(1)),
             who: Vec::new(),
             who_drops: 0,
+            queued_omissions: 0,
             drops: [0; 8],
             drain: Default::default(),
             started_ns: 10,

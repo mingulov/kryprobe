@@ -525,6 +525,7 @@ impl SessionSensor for ConformanceSensor {
                 snapshot,
                 who: Vec::new(),
                 who_drops: 0,
+                queued_omissions: 0,
                 drops: [0; 8],
                 drain: Default::default(),
                 started_ns,

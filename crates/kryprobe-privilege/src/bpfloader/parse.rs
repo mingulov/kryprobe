@@ -587,8 +587,9 @@ mod tests {
             .collect();
         // 5 K1 maps + 4 K5 attribution maps + KDROPS (fix wave) +
         // 5 ctx-v1 maps (KCTX, KCTX_DROPS, KCTLCLOSED, KCTLCOUNT,
-        // KCTXOVF; ADR-0009) + KATTRLOSS (F02 WHO-loss flag).
-        assert_eq!(good.len(), 16);
+        // KCTXOVF; ADR-0009) + KATTRLOSS (F02 WHO-loss flag) +
+        // KQSKIP (tier-2 C5 queued-omission counter).
+        assert_eq!(good.len(), 17);
         assert!(valid_kcrypto_dims(&good));
         for ctx in ["KCTX", "KCTX_DROPS", "KCTLCLOSED", "KCTLCOUNT", "KCTXOVF"] {
             assert!(
@@ -599,6 +600,10 @@ mod tests {
         assert!(
             good.iter().any(|m| m.name == "KATTRLOSS"),
             "F02 map KATTRLOSS missing from KCRYPTO_MAPS"
+        );
+        assert!(
+            good.iter().any(|m| m.name == "KQSKIP"),
+            "tier-2 C5 map KQSKIP missing from KCRYPTO_MAPS"
         );
         // Spine shape is NOT kcrypto shape (discrimination).
         let spineish = vec![ParsedMap {

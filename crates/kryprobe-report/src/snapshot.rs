@@ -89,6 +89,7 @@ fn spotless(summary: &IntegritySummary) -> bool {
         && summary.correlation_overflows == 0
         && summary.unknown_generation_events == 0
         && summary.budget_omissions == 0
+        && summary.queued_attribution_omissions == 0
 }
 
 impl JsonlWriter {

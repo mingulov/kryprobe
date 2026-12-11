@@ -5,8 +5,8 @@ use super::SnapshotError;
 use crate::btf_resolve::ConfiguredKcrypto;
 use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
 use kryprobe_abi::kcrypto_agg::{
-    KATTRLOSS_SLOTS, KWhoKey, VParams, VWho, kattrloss_fold, kwho_key_from_bytes, try_fold_vwho,
-    vparams_from_bytes, vwho_from_bytes,
+    KATTRLOSS_SLOTS, KQSKIP_SLOTS, KWhoKey, VParams, VWho, kattrloss_fold, kqskip_fold,
+    kwho_key_from_bytes, try_fold_vwho, vparams_from_bytes, vwho_from_bytes,
 };
 use std::collections::HashMap;
 
@@ -66,14 +66,13 @@ pub(crate) fn stack_ips_from_bytes(bytes: &[u8]) -> Vec<u64> {
     out
 }
 
-/// Read the `KATTRLOSS` attribution-loss flag as part of the
-/// terminal sample: CPU lanes x per-program slots folded with
-/// saturation at 255 into the `who_drops` diagnostic (F02/BPF2 —
-/// a flag, never an exact lost-call count). The flag covers
-/// `KWHO`/`KERR`/`KPARAMS` insert loss AND queued ahash
-/// observations whose identity chase was deliberately skipped
-/// (tier-2 C4 MAJOR — reported, unattributed by construction).
-/// Unlike the retired lazy `KIDN` marker, the
+/// Read the `KATTRLOSS` WHO-loss flag as part of the terminal
+/// sample: CPU lanes x per-program slots folded with saturation at
+/// 255 into the `who_drops` diagnostic (F02/BPF2 — a flag, never an
+/// exact lost-call count). Insert failures ONLY (tier-2 C5
+/// reverted the C4 widening — queued omissions ride the
+/// separate exact `KQSKIP` counter, read by
+/// [`read_kqskip`]). Unlike the retired lazy `KIDN` marker, the
 /// indication survives a full identity gate. Any lookup failure —
 /// including a missing map/slot (`ENOENT`) — refuses loud: a
 /// `PerCpuArray` slot always exists on a live map, so absence means a
@@ -106,6 +105,43 @@ pub(crate) fn read_kwho_drops(maps: &ConfiguredKcrypto) -> Result<u64, SnapshotE
         }
     }
     Ok(kattrloss_fold(&values))
+}
+
+/// Read the `KQSKIP` queued-omission counter as part of the
+/// terminal sample (tier-2 C5): CPU lanes x per-program slots
+/// folded EXACTLY (plain saturating `u64` sum — saturates only
+/// at `u64::MAX`). Unlike `who_drops`, this is a count, not a
+/// flag: the conservation oracle reconciles
+/// `KTOT == ΣKAGG + KQSKIP` against it, and the integrity
+/// summary reports it separately from insert failures. Same
+/// fail-loud lookup discipline as [`read_kwho_drops`].
+pub(crate) fn read_kqskip(maps: &ConfiguredKcrypto) -> Result<u64, SnapshotError> {
+    let (ncpu, value_len) = percpu_buffer_len(8)?;
+    let mut values = Vec::with_capacity(ncpu * KQSKIP_SLOTS as usize);
+    for prog in 0..KQSKIP_SLOTS {
+        // SAFETY: KQSKIP is PerCpuArray<u64> with one slot per
+        // program (bpf-kcrypto map def); value_len is ncpu * 8.
+        let raw = unsafe {
+            map_lookup_bytes(
+                &maps.loaded.maps.qskip,
+                &prog.to_le_bytes(),
+                value_len,
+                "snapshot/qskip",
+            )
+        }?;
+        for c in 0..ncpu {
+            let lane = raw
+                .get(c * 8..(c + 1) * 8)
+                .ok_or_else(|| MapOpsError::LookupFailed {
+                    stage: "snapshot/qskip-lane".to_owned(),
+                    errno: libc::EBADMSG,
+                })?;
+            let mut word = [0u8; 8];
+            word.copy_from_slice(lane);
+            values.push(u64::from_le_bytes(word));
+        }
+    }
+    Ok(kqskip_fold(&values))
 }
 
 /// Joined attribution for one who row: the three map joins
@@ -364,6 +400,22 @@ mod tests {
         match err {
             SnapshotError::Map(MapOpsError::LookupFailed { stage, .. }) => assert!(
                 stage == "snapshot/who-drops" || stage.starts_with("percpu/"),
+                "typed read refusal, got stage {stage:?}"
+            ),
+            other => panic!("expected a typed map refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kqskip_read_refuses_on_unreadable_map() {
+        // Tier-2 C5 mirror of the KATTRLOSS bad-fd pin: a
+        // missing/unreadable `KQSKIP` map refuses measurement
+        // (never healthy-zero).
+        let sensor = crate::mapops::topology_tests::sensor();
+        let err = read_kqskip(&sensor).expect_err("unreadable KQSKIP must refuse");
+        match err {
+            SnapshotError::Map(MapOpsError::LookupFailed { stage, .. }) => assert!(
+                stage == "snapshot/qskip" || stage.starts_with("percpu/"),
                 "typed read refusal, got stage {stage:?}"
             ),
             other => panic!("expected a typed map refusal, got {other:?}"),

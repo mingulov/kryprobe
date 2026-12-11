@@ -52,17 +52,20 @@ pub fn classify_sync_ret(ret: i32) -> u8 {
 }
 
 /// Byte charge for a classified verdict given the observed length:
-/// a QUEUED ahash update/finup charges 0 — on the queued path the
-/// kernel returns WITHOUT the `*_finish` `nbytes` restore, so the
-/// field holds the buffered-adjusted value, not the caller's input
-/// length (`crypto/ahash.c`); the call still counts via `res`, but
+/// a QUEUED verdict on a gated raw leg charges 0 — on the queued
+/// path the request lifetime at fexit is unproven (a completion
+/// can free or reuse the storage), so the field may hold an
+/// unrelated value; update/finup additionally return WITHOUT the
+/// `*_finish` `nbytes` restore, so the field holds the
+/// buffered-adjusted value, not the caller's input length
+/// (`crypto/ahash.c`). The call still counts via `res`, but
 /// charges no bytes, never a lie. All other verdicts charge the
 /// observed length verbatim.
 ///
-/// SINGLE SOURCE (tier-2 C2, relocated tier-2 C3): the BPF
-/// update/finup legs call this function (same non-twinning
-/// rationale as [`classify_sync_ret`]: no live queued trigger
-/// exists).
+/// SINGLE SOURCE (tier-2 C2, relocated tier-2 C3, extended tier-2
+/// C5): the BPF gated legs (ahash five + skcipher/AEAD four)
+/// call this function (same non-twinning rationale as
+/// [`classify_sync_ret`]: no live queued trigger exists).
 ///
 /// LAZY READER (tier-2 C3): the length arrives as a closure, not a
 /// value — a by-value argument would evaluate the `req->nbytes`
@@ -79,15 +82,17 @@ pub fn nbytes_for_res(res: u8, read_observed: impl FnOnce() -> u64) -> u64 {
     }
 }
 
-/// Identity chase for a classified verdict (tier-2 C4 MAJOR):
-/// a QUEUED ahash leg must not run the `req -> base -> tfm ->
-/// __crt_alg` chase — on the queued path the crypto engine can
-/// run completion independently of the submitter reaching fexit
-/// (`crypto/crypto_engine.c`), so the request lifetime at fexit
-/// is unproven and the chased identity could come from a freed
-/// or reprogrammed request. QUEUED yields 0 WITHOUT running the
-/// chase (the caller counts the observation unattributed);
-/// every other verdict runs it verbatim.
+/// Identity chase for a classified verdict (tier-2 C4 MAJOR,
+/// extended tier-2 C5): a QUEUED verdict on a gated raw leg
+/// (ahash five + skcipher/AEAD four) must not run the
+/// `req -> base -> tfm -> __crt_alg` chase — on the queued path
+/// the crypto engine can run completion independently of the
+/// submitter reaching fexit (`crypto/crypto_engine.c`), so the
+/// request lifetime at fexit is unproven and the chased
+/// identity could come from a freed or reprogrammed request.
+/// QUEUED yields 0 WITHOUT running the chase (the caller counts
+/// the observation unattributed); every other verdict runs it
+/// verbatim.
 ///
 /// SINGLE SOURCE (same non-twinning rationale as
 /// [`nbytes_for_res`]: no live queued trigger exists).

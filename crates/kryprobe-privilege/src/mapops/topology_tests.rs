@@ -60,6 +60,7 @@ pub(crate) fn sensor() -> crate::btf_resolve::ConfiguredKcrypto {
                 ctx_ovf: bad_fd(),
                 ctl_count: bad_fd(),
                 attr_loss: bad_fd(),
+                qskip: bad_fd(),
             },
             progs: Vec::new(),
         },

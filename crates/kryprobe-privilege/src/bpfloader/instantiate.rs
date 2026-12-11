@@ -286,6 +286,7 @@ pub fn load_kcrypto(
                 ctx_ovf: take("KCTXOVF")?,
                 ctl_count: take("KCTLCOUNT")?,
                 attr_loss: take("KATTRLOSS")?,
+                qskip: take("KQSKIP")?,
             },
             progs,
         },
