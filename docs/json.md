@@ -81,11 +81,17 @@ skipped with a stderr warning). Best-effort diagnostic stability.
 ## `report --system --format json`
 
 Top-level keys (pinned order): `observations`, `coverage`,
-`integrity`, `verdict`. `verdict` is
+`integrity`, `fence`, `fips`, `enrichment`, `verdict`. `verdict` is
 `{"status": "complete"|"partial", "missing": [str]}` with `missing`
 naming the uncovered kp2 dimensions in core order. `observations`
 is the `NativeObservation` serde shape; `coverage` the
-`CoverageSummary` serde shape.
+`CoverageSummary` serde shape. `fence` is the terminal
+kernel-fence outcome (`{"state": "quiescent", "fence_ns": str} /
+`{"state": "pending"}` / `null` where no kcrypto fence closed);
+`fips` is the host FIPS mode read at finalize
+(`"enabled"|"disabled"|"unreadable"`, `null` where never read);
+`enrichment` is the registry-snapshot verdict object or `null`
+where the profile never snapshots.
 
 ## JSON-mode audit trail (stderr, 4B-M4)
 

@@ -469,6 +469,11 @@ setup:
   privilege:  kryprobe token status   # file caps + usability, unprivileged
               kryprobe doctor         # probe matrix must pass first
 
+streams: progress + telemetry go to stderr (human-only, unstable —
+  never script on them); the final tables (or --format bytes) go to
+  stdout (or --out). Startup is capability-based: after install +
+  token mint the file-cap binary captures as its owner, no sudo.
+
 examples:
   kryprobe watch --system --duration 30
   kryprobe watch --system --duration 30 --kcrypto-profile request-lifecycle
@@ -551,6 +556,11 @@ setup:
   privilege:  kryprobe token status   # file caps + usability, unprivileged
               kryprobe doctor         # probe matrix must pass first
 
+streams: progress + telemetry go to stderr (human-only, unstable —
+  never script on them); the final tables (or --format bytes) go to
+  stdout (or --out). Startup is capability-based: after install +
+  token mint the file-cap binary captures as its owner, no sudo.
+
 examples:
   kryprobe report session.jsonl
   kryprobe report stored-workload.json
@@ -608,6 +618,11 @@ setup:
               re-mint after every binary swap)
   privilege:  kryprobe token status   # file caps + usability, unprivileged
               kryprobe doctor         # probe matrix must pass first
+
+streams: progress + verdict detail go to stderr (human-only,
+  unstable — never script on them); the verdict line goes to
+  stdout. Startup is capability-based: after install + token mint
+  the file-cap binary captures as its owner, no sudo.
 
 examples:
   kryprobe check --system --policy policy/kcrypto-baseline.yaml --duration 30

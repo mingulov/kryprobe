@@ -112,6 +112,53 @@ fn yama_scope() -> u32 {
         .unwrap_or(0)
 }
 
+/// Kernel FIPS mode (D4.6, MUST 6): enabled, disabled, or unreadable
+/// — reported independently of lockdown and policy, never derived
+/// from them. Read from `/proc/sys/crypto/fips_enabled` (`1` /
+/// `0`); a missing, unreadable, or unparseable file is
+/// `Unreadable`, never a guessed mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FipsState {
+    /// `fips_enabled` reads `1`: the kernel runs in FIPS mode.
+    Enabled,
+    /// `fips_enabled` reads `0`: FIPS mode is off.
+    Disabled,
+    /// The file is missing, unreadable, or unparseable: no mode
+    /// claim, never a guess.
+    Unreadable,
+}
+
+impl FipsState {
+    /// Wire spelling: `enabled` / `disabled` / `unreadable`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FipsState::Enabled => "enabled",
+            FipsState::Disabled => "disabled",
+            FipsState::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// Parses one `fips_enabled` file body (pure half of the read, for
+/// tests — the file carries `1` or `0` plus a newline).
+fn parse_fips_value(text: &str) -> FipsState {
+    match text.trim() {
+        "1" => FipsState::Enabled,
+        "0" => FipsState::Disabled,
+        _ => FipsState::Unreadable,
+    }
+}
+
+/// Reads the kernel FIPS mode (fail-soft context read, like
+/// [`yama_scope`]).
+#[must_use]
+pub fn kernel_fips_state() -> FipsState {
+    std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
+        .map(|text| parse_fips_value(&text))
+        .unwrap_or(FipsState::Unreadable)
+}
+
 /// Effective capability names from CapEff (fail-closed: unreadable or
 /// unparseable reads as no caps, never as privileged; verified order —
 /// see [`CAP_NAMES`]).
@@ -200,5 +247,33 @@ mod tests {
         assert_eq!(cap_display_name(39), "cap_bpf");
         assert_eq!(cap_display_name(11), "cap_net_broadcast");
         assert_eq!(cap_display_name(99), "cap_99");
+    }
+
+    #[test]
+    fn fips_value_parses_three_states() {
+        // `1`/`0` plus newline; anything else is unreadable, never a
+        // guessed mode.
+        assert_eq!(parse_fips_value("1\n"), FipsState::Enabled);
+        assert_eq!(parse_fips_value("0\n"), FipsState::Disabled);
+        for body in ["", "\n", "2\n", "yes\n"] {
+            assert_eq!(
+                parse_fips_value(body),
+                FipsState::Unreadable,
+                "unparseable body {body:?}"
+            );
+        }
+        assert_eq!(FipsState::Enabled.as_str(), "enabled");
+        assert_eq!(FipsState::Disabled.as_str(), "disabled");
+        assert_eq!(FipsState::Unreadable.as_str(), "unreadable");
+    }
+
+    #[test]
+    fn fips_read_returns_a_named_state() {
+        // Live read smoke: whatever the host carries, the answer is
+        // one of the three named states.
+        assert!(matches!(
+            kernel_fips_state(),
+            FipsState::Enabled | FipsState::Disabled | FipsState::Unreadable
+        ));
     }
 }

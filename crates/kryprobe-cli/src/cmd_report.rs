@@ -239,6 +239,18 @@ fn render_report_json_with_privacy(
             buf.extend_from_slice(b"{\"state\":\"pending\"}");
         }
     }
+    // D4.6: the host FIPS mode read at finalize rides the saved
+    // report — enabled/disabled/unreadable, null where never read
+    // (hand-fed outcomes). Evidence, never a coverage input.
+    buf.extend_from_slice(b",\"fips\":");
+    match &outcome.fips {
+        None => buf.extend_from_slice(b"null"),
+        Some(state) => {
+            buf.extend_from_slice(b"\"");
+            buf.extend_from_slice(state.as_str().as_bytes());
+            buf.extend_from_slice(b"\"");
+        }
+    }
     // T07-R2-09: the ledger's enrichment verdict rides the JSON
     // report — available/unavailable/not-attempted, never dropped.
     buf.extend_from_slice(b",\"enrichment\":");
@@ -903,6 +915,7 @@ mod tests {
                 "coverage",
                 "enrichment",
                 "fence",
+                "fips",
                 "integrity",
                 "observations",
                 "verdict"
@@ -912,7 +925,7 @@ mod tests {
         // D4.3: the fence outcome rides between integrity and
         // enrichment; the aggregate fixture closes no fence (null).
         assert!(
-            text.contains(",\"fence\":null,\"enrichment\":"),
+            text.contains(",\"fence\":null,\"fips\":null,\"enrichment\":"),
             "fence key placement: {text}"
         );
         // T07-R2-09: enrichment rides between integrity and

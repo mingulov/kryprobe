@@ -401,6 +401,12 @@ pub struct LiveOutcome {
     /// closed, e.g. the lifecycle profile). Rendered, never a
     /// coverage input (a receipt upgrades no delivery claim).
     pub fence: Option<FenceState>,
+    /// Kernel FIPS mode read at finalize (D4.6: `Some` on live
+    /// captures of either profile — enabled/disabled/unreadable,
+    /// independently of lockdown and policy; `None` where the mode
+    /// was never read, e.g. hand-fed fixtures). Rendered, never a
+    /// coverage input.
+    pub fips: Option<crate::runtime_facts::FipsState>,
     /// Session-stop spans (R1 telemetry): `Some` on governed
     /// sessions that time their tail; never rendered into the
     /// report (the renderer field-picks — this rides the stderr
@@ -2256,6 +2262,9 @@ fn drive_session_inner(
             },
             CloseOutcome::Pending => FenceState::Pending,
         }),
+        // D4.6: the host FIPS mode rides the outcome to the saved
+        // report (read once at finalize, either profile).
+        fips: Some(crate::runtime_facts::kernel_fips_state()),
         stop: Some(SessionStop {
             finish_us,
             finalize_us,
@@ -2702,6 +2711,8 @@ fn drive_lifecycle_session_inner(
         lifecycle_totals: Some(lifecycle_totals),
         // The lifecycle profile closes no kcrypto fence.
         fence: None,
+        // D4.6: FIPS mode is host state, profile-independent.
+        fips: Some(crate::runtime_facts::kernel_fips_state()),
         stop: Some(SessionStop {
             finish_us,
             finalize_us,
