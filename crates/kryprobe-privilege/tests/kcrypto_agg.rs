@@ -41,9 +41,9 @@ use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD, RouteResolution,
-    resolve_aggregate_offsets, resolve_akcipher_base, resolve_btf_ids, resolve_core_btf_ids,
-    resolve_core_func_presence, resolve_kcrypto_offsets, resolve_member_offset,
-    resolve_route_btf_ids, resolve_route_func_presence,
+    resolve_akcipher_base, resolve_btf_ids, resolve_core_btf_ids, resolve_core_func_presence,
+    resolve_kcrypto_bringup, resolve_kcrypto_offsets, resolve_member_offset, resolve_route_btf_ids,
+    resolve_route_func_presence,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::kcrypto_fence::{CloseOutcome, close_kernel_fence};
@@ -143,8 +143,10 @@ impl Sensor {
     fn attach() -> Self {
         let bytes = kcrypto_bytes();
         let ids = resolve_btf_ids().expect("P0 symbols must resolve");
-        let route = resolve_route_btf_ids().expect("route resolve reads BTF");
-        let route_ids = &route.ids;
+        // Same bringup the production loader computes (tier-1: the
+        // test oracle must not be a second legacy resolution chain).
+        let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+        let route_ids = &bringup.route.ids;
         let mut entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
             .iter()
             .map(|name| ((*name).to_owned(), ids[*name]))
@@ -166,12 +168,12 @@ impl Sensor {
             "every section loads or skips missing, never unsupported: {statuses:?}"
         );
         assert_eq!(loaded.progs.len(), want);
-        let off = resolve_aggregate_offsets().expect("offsets must resolve");
+        let off = &bringup.off;
         // Production-shaped K5 tail (tier-2 C2): the BPF alloc chase
         // is pre-gated on `params_ok`, so the lane must resolve the
         // real K5 group — a zeroed tail would disarm the chase under
         // test and the alloc proofs would attest an unproven path.
-        let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
+        let k5 = &bringup.k5;
         let cfg = KConfig {
             sk_req_base: off.sk_req_base,
             async_tfm: off.async_tfm,
@@ -189,7 +191,7 @@ impl Sensor {
             // writes zero when the proof fails — tier-2 C2): the
             // suite must not fail on the layout absence/drift
             // production handles.
-            akcipher_base: akcipher_base_for_lane(&route),
+            akcipher_base: akcipher_base_for_lane(&bringup.route),
             // Chase-layout leg (tier-2 C2): rides K5 fail-soft.
             type_tfmsize_off: k5.type_tfmsize_off,
             task_real_parent: k5.task_real_parent,
@@ -1526,11 +1528,13 @@ fn kcfg_roundtrip_matches_resolver() {
         .map(|name| ((*name).to_owned(), ids[*name]))
         .collect();
     let (loaded, _) = load_kcrypto(&bytes, &entries, None).expect("load for KCFG roundtrip");
-    let off = resolve_aggregate_offsets().expect("offsets must resolve");
+    // Same bringup the production loader computes (tier-1: the
+    // test oracle must not be a second legacy resolution chain).
+    let bringup = resolve_kcrypto_bringup().expect("bringup resolves");
+    let off = &bringup.off;
     // Production-shaped K5 tail (tier-2 C2): same as the body-test
     // site above — the roundtrip pins the real loader projection.
-    let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
-    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    let k5 = &bringup.k5;
     let cfg = KConfig {
         sk_req_base: off.sk_req_base,
         async_tfm: off.async_tfm,
@@ -1545,7 +1549,7 @@ fn kcfg_roundtrip_matches_resolver() {
         // Route-scoped link (tier-2 MAJOR#2): the aggregate no
         // longer carries it — resolve separately, mirroring
         // production's optional resolution (tier-2 C2 helper).
-        akcipher_base: akcipher_base_for_lane(&route),
+        akcipher_base: akcipher_base_for_lane(&bringup.route),
         task_real_parent: k5.task_real_parent,
         task_tgid: k5.task_tgid,
         task_comm: k5.task_comm,

@@ -804,9 +804,14 @@ fn configured_entry_writes_kcfg_from_resolver() {
     // absence/drift the configured entry handles; the per-point
     // loop above already pins no-attach for unvalidated hooks.)
     let oracle = resolve_kcrypto_bringup().expect("bringup must resolve");
+    // Family identity, not just the count (tier-1 MINOR): two
+    // different darkened families must not compare equal.
+    let oracle_families: std::collections::HashSet<CoreFamily> =
+        oracle.darkened.iter().map(|d| d.family).collect();
+    let coverage_families: std::collections::HashSet<CoreFamily> =
+        coverage.darkened.iter().map(|d| d.family).collect();
     assert_eq!(
-        oracle.darkened.len(),
-        coverage.darkened.len(),
+        oracle_families, coverage_families,
         "oracle and coverage agree on darkened families"
     );
     let want = kconfig_from_offsets(
