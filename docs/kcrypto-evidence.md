@@ -36,10 +36,20 @@ map sample with fresh who joins. Cumulative terminal rows replace running
 rows. The interval starts before attachment and ends after the terminal
 map reads; contradictory nonzero timestamps fail the capture.
 
-This remains a **non-atomic sample**. Link close, an empty ring, repeated
-stable reads and userspace barriers do not establish a kernel writer fence.
-`uncovered:aggregate_snapshot_not_quiescent` records that limit. Exact
-reconciliation requires a later versioned kernel control contract.
+The api-returns profile closes a kernel fence before the terminal
+reads: detach first (no new invocations), then CLOSED + drain with
+a deadline. The outcome renders as its own evidence line (`FENCE
+quiescent fence_ns=<completion>` or `FENCE pending (drain deadline
+exhausted; terminal sample non-atomic)`) in human output and as the
+`fence` key (`{"state":"quiescent","fence_ns":"<completion>"}` /
+`{"state":"pending"}` / `null` where no kcrypto fence closed) in
+JSON. `Quiescent` proves no admitted writer remained when the
+terminal reads ran; `Pending` means the snapshot stays a
+non-atomic sample. A `Pending` close keeps the
+`uncovered:aggregate_snapshot_not_quiescent` reason counters on
+the `aggregate_counts` and `detailed_events` dimensions; a
+`Quiescent` receipt removes them. The fence outcome is evidence,
+never a coverage input — a receipt upgrades no delivery claim.
 
 The backend owns the measured ring and who drop indicators; shared transport
 owns measured queue refusals. Ring 7 and queue 3 therefore remain 7 and 3.
@@ -57,6 +67,41 @@ sample-difference magnitude. A difference never becomes `omitted_count`.
 not atomic maps or finished kernel writers. `missing_final_barrier` means an
 actually expected host marker failed, not that this profile lacks a kernel
 quiescence protocol. Zero counters never qualify exact counts or absence.
+
+## Row identity: requested names, allocation, failures
+
+`alloc` rows key on the REQUESTED name (the `char`-leaf arg0
+the kernel will parse — consumed by pointer type, never
+compared as text, so wrapper spells like `cryptd(...)` key
+exactly as passed) with driver `unknown` (the transform is
+not chosen yet — a used transform's name chases later from
+per-op hooks). `ok` counts successful allocations (a valid
+transform pointer returned); `errors` count `ERR_PTR`
+failures with the first errno kept for the who join. Request,
+success, and failure are three separate readings — an alloc
+row never claims a resolved driver, and a failed return never
+reads as an allocation.
+
+## Byte operands per hook
+
+The `BYTES` column folds the request length word each fexit
+reads (measured at return, per invocation — summed, never
+averaged):
+
+- skcipher encrypt/decrypt: `skcipher_request.cryptlen` (input
+  bytes processed).
+- AEAD encrypt: `aead_request.cryptlen` (plaintext bytes; the
+  produced tag is not in the operand). AEAD decrypt:
+  `cryptlen` covers ciphertext + auth tag (the kernel refuses
+  `cryptlen < authsize` with `-EINVAL`, so a decrypt operand
+  always includes the tag bytes).
+- ahash digest/final/finup/update: `ahash_request.nbytes`.
+- shash digest/finup/update/final: the `len` argument word.
+- Queued rows carry `bytes = 0` (unavailable, not measured):
+  on the queued path the length read is skipped (the request
+  lifetime at fexit is unproven while the engine may complete
+  concurrently), so a queued row's zero bytes must read as
+  "unavailable", never as an empty operation.
 
 ## Status is representative, errnos are exact only on who rows
 

@@ -288,11 +288,11 @@ fn hash_traffic(test: &str) {
 }
 
 /// `TOTAL` calls cell from `watch`/`report` human tables
-/// (`TOTAL - - - CALLS BYTES OK QUEUED ERRORS`).
+/// (`TOTAL(api-returns) - - - CALLS BYTES OK QUEUED ERRORS`).
 fn parse_total_calls(stdout: &str) -> Option<u64> {
     stdout
         .lines()
-        .find(|line| line.starts_with("TOTAL "))
+        .find(|line| line.starts_with("TOTAL("))
         .and_then(|line| line.split_whitespace().nth(4)?.parse().ok())
 }
 

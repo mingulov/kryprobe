@@ -70,10 +70,12 @@ fn finish_watch(
             // silent capture code. Bytes identical to the two-write
             // form on success.
             let t_render = std::time::Instant::now();
+            let fence = outcome.fence.map(crate::live::fence_line);
             let mut text = kryprobe_report::live_render::render_watch_tables_filtered(
                 &outcome.observations,
                 &outcome.coverage,
                 filter_counts,
+                fence.as_deref(),
             );
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
             // 4B-M5: an interrupted window is partial evidence even
@@ -458,6 +460,7 @@ pub(crate) mod fixtures {
             enrichment: None,
             // Aggregate-profile fixture: no lifecycle reducer.
             lifecycle_totals: None,
+            fence: None,
             stop: None,
             // Non-workload fixture: no helper, no terminal, no capture.
             workload_preflight: None,
@@ -657,7 +660,7 @@ mod tests {
 
     /// Renders a hand-fed outcome through the report tables (1B-H2).
     fn render(fixture: &crate::live::LiveOutcome) -> String {
-        render_watch_tables(&fixture.observations, &fixture.coverage)
+        render_watch_tables(&fixture.observations, &fixture.coverage, None)
     }
 
     #[test]
@@ -673,6 +676,37 @@ mod tests {
             &golden("report_partial.txt"),
             render(&partial_fixture()).as_bytes(),
         );
+    }
+
+    #[test]
+    fn fence_line_renders_after_totals() {
+        // D4.3: the totals row carries the api-returns label and
+        // the fence outcome renders as its own line right after
+        // (evidence, not coverage — position pinned).
+        let text = render_watch_tables(
+            &watch_fixture().observations,
+            &watch_fixture().coverage,
+            Some("quiescent fence_ns=123"),
+        );
+        let total = text
+            .find("TOTAL(api-returns) - - - 32 2948 30 0 2\n")
+            .expect("labeled totals row");
+        let fence = text
+            .find("FENCE quiescent fence_ns=123\n")
+            .expect("fence line");
+        assert!(fence > total, "fence follows totals: {text:?}");
+        let pending = render_watch_tables(
+            &watch_fixture().observations,
+            &watch_fixture().coverage,
+            Some("pending (drain deadline exhausted; terminal sample non-atomic)"),
+        );
+        assert!(
+            pending
+                .contains("FENCE pending (drain deadline exhausted; terminal sample non-atomic)\n"),
+            "pending spelled out: {pending:?}"
+        );
+        // `None` renders no FENCE line (profiles without a fence).
+        assert!(!render(&watch_fixture()).contains("FENCE"));
     }
 
     #[test]
@@ -708,7 +742,10 @@ mod tests {
             ),
         ];
         let text = render(&outcome_with(observations, healthy_coverage(2)));
-        assert!(text.contains("TOTAL - - - 15 150 15 0 0\n"), "{text:?}");
+        assert!(
+            text.contains("TOTAL(api-returns) - - - 15 150 15 0 0\n"),
+            "{text:?}"
+        );
     }
 
     #[test]

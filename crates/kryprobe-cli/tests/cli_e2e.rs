@@ -809,6 +809,7 @@ fn outcome_with(
         enrichment: None,
         // Aggregate-profile fixture: no lifecycle reducer.
         lifecycle_totals: None,
+        fence: None,
         stop: None,
         // Non-workload fixture: no helper, no terminal, no capture.
         workload_preflight: None,
@@ -867,6 +868,7 @@ fn watch_tables_handfed_markers_case() {
     let text = kryprobe_report::live_render::render_watch_tables(
         &watch_fixture().observations,
         &watch_fixture().coverage,
+        None,
     );
     assert!(
         text.starts_with("FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n"),
@@ -882,7 +884,7 @@ fn watch_tables_handfed_markers_case() {
         "skcipher row: {text:?}"
     );
     assert!(
-        text.contains("TOTAL - - - 32 2948 30 0 2\n"),
+        text.contains("TOTAL(api-returns) - - - 32 2948 30 0 2\n"),
         "totals row: {text:?}"
     );
     assert!(text.ends_with("COMPLETE\n"), "trailer: {text:?}");
@@ -895,6 +897,7 @@ fn report_human_partial_handfed_markers_case() {
     let text = kryprobe_report::live_render::render_watch_tables(
         &partial_fixture().observations,
         &partial_fixture().coverage,
+        None,
     );
     assert!(
         text.contains("skcipher encrypt cbc(aes) aesni 3 300 3 0 0\n"),
@@ -923,6 +926,7 @@ fn report_json_handfed_shape_case() {
         [
             "coverage",
             "enrichment",
+            "fence",
             "integrity",
             "observations",
             "verdict"
@@ -937,6 +941,9 @@ fn report_json_handfed_shape_case() {
     // T07-R2-09: the hand-fed aggregate fixture honestly reports no
     // registry snapshot (null, not a fabricated inventory).
     assert!(doc["enrichment"].is_null(), "no silent inventory: {text:?}");
+    // D4.3: the hand-fed fixture closed no fence (null, never a
+    // fabricated receipt).
+    assert!(doc["fence"].is_null(), "no silent receipt: {text:?}");
     assert_eq!(doc["verdict"]["status"], "complete");
     assert_eq!(doc["verdict"]["missing"], serde_json::json!([]));
     assert_eq!(doc["observations"].as_array().expect("obs array").len(), 1);

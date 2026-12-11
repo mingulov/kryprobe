@@ -223,6 +223,22 @@ fn render_report_json_with_privacy(
     buf.extend_from_slice(b",\"integrity\":");
     serde_json::to_writer(&mut buf, &outcome.integrity)
         .map_err(|err| format!("defect: integrity does not serialize: {err}"))?;
+    // D4.3: the terminal fence outcome rides the JSON report —
+    // quiescent (with its completion stamp) / pending / null
+    // (no kcrypto fence closed) — evidence, never a coverage
+    // input, so a receipt upgrades no delivery claim.
+    buf.extend_from_slice(b",\"fence\":");
+    match &outcome.fence {
+        None => buf.extend_from_slice(b"null"),
+        Some(crate::live::FenceState::Quiescent { fence_ns }) => {
+            buf.extend_from_slice(b"{\"state\":\"quiescent\",\"fence_ns\":\"");
+            buf.extend_from_slice(fence_ns.to_string().as_bytes());
+            buf.extend_from_slice(b"\"}");
+        }
+        Some(crate::live::FenceState::Pending) => {
+            buf.extend_from_slice(b"{\"state\":\"pending\"}");
+        }
+    }
     // T07-R2-09: the ledger's enrichment verdict rides the JSON
     // report — available/unavailable/not-attempted, never dropped.
     buf.extend_from_slice(b",\"enrichment\":");
@@ -533,10 +549,12 @@ fn finish_report_live_with_privacy(
     let t_render = std::time::Instant::now();
     let text = match format {
         ReportFormat::Human => {
+            let fence = outcome.fence.map(crate::live::fence_line);
             let mut text = kryprobe_report::live_render::render_watch_tables_filtered(
                 &outcome.observations,
                 &outcome.coverage,
                 filter_counts,
+                fence.as_deref(),
             );
             // T07-R2-09: the enrichment verdict trailers the human
             // report (same line as `watch` — one shared renderer).
@@ -884,12 +902,19 @@ mod tests {
             [
                 "coverage",
                 "enrichment",
+                "fence",
                 "integrity",
                 "observations",
                 "verdict"
             ]
         );
         assert!(text.starts_with("{\"observations\":"), "brief key order");
+        // D4.3: the fence outcome rides between integrity and
+        // enrichment; the aggregate fixture closes no fence (null).
+        assert!(
+            text.contains(",\"fence\":null,\"enrichment\":"),
+            "fence key placement: {text}"
+        );
         // T07-R2-09: enrichment rides between integrity and
         // verdict; the aggregate fixture never snapshots (null).
         assert!(
@@ -1407,6 +1432,7 @@ mod tests {
         let mut human_text = kryprobe_report::live_render::render_watch_tables(
             &json_fixture().observations,
             &json_fixture().coverage,
+            None,
         );
         human_text.push_str(&crate::live::render_enrichment_line(
             &json_fixture().enrichment,
