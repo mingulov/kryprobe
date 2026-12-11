@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `doctor`: the 20-row probe matrix plus backend rows plus the kcrypto
+//! `doctor`: the 23-row probe matrix plus backend rows plus the kcrypto
 //! coverage profile + ready/degraded verdict.
 //!
-//! The 6 K2.3/K5/review rows extend [`run_probe_matrix`]'s 14 in fixed order
-//! (appended after, never reordered) as a library consumer: symbols via
-//! [`resolve_hook_coverage`], core via the same coverage, attach via a
-//! real [`load_kcrypto_configured`] load+attach+RAII drop, lockdown via
-//! a file parse, `token_delegated` via selected-pin diagnostics +
-//! CapEff. Lockdown and `token_delegated` are informational and never
-//! block the verdict.
+//! The 8 K2.3/K5/review/D4 rows extend [`run_probe_matrix`]'s 15 in fixed
+//! order (appended after, never reordered) as a library consumer:
+//! symbols via [`resolve_hook_coverage`], core via the same coverage,
+//! route via the route coverage, object via the resolved artifact,
+//! attach via a real [`load_kcrypto_configured`] load+attach+RAII drop,
+//! lockdown via a file parse, fips via the `fips_enabled` read,
+//! `token_delegated` via selected-pin diagnostics + CapEff. Lockdown,
+//! fips, and `token_delegated` are informational and never block the
+//! verdict.
 
 use crate::cmd_backends::{backend_rows, human_row};
 use crate::token::{DEFAULT_TOKEN_PIN, PinState, probe_selected_pin};
@@ -580,6 +582,25 @@ fn lockdown_row() -> ProbeRow {
     }
 }
 
+/// Kernel FIPS mode (D4.6, MUST 6): enabled, disabled, or unreadable
+/// — informational only (never blocks the verdict), independently of
+/// lockdown and policy. A readable mode passes with the mode as its
+/// detail; an unreadable file skips (never a guessed mode).
+fn fips_row() -> ProbeRow {
+    use crate::runtime_facts::{FipsState, kernel_fips_state};
+    let outcome = match kernel_fips_state() {
+        FipsState::Enabled => ProbeOutcome::pass("enabled".to_owned()),
+        FipsState::Disabled => ProbeOutcome::pass("disabled".to_owned()),
+        FipsState::Unreadable => {
+            ProbeOutcome::skipped("fips_enabled file unreadable or unparseable".to_owned())
+        }
+    };
+    ProbeRow {
+        name: "fips",
+        outcome,
+    }
+}
+
 /// Ready rule (D11): symbols 9/9 ∧ btf ∧ (CAP_BPF ∨ CAP_SYS_ADMIN) ∧
 /// (priv → attach proven). Lockdown never blocks. Missing pieces in
 /// brief order: symbols, caps, btf, attach, object.
@@ -637,6 +658,7 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
     matrix.rows.push(kcrypto_object_row());
     matrix.rows.push(attach.row);
     matrix.rows.push(lockdown);
+    matrix.rows.push(fips_row());
     let (pin_path, pin_state) = probe_selected_pin();
     matrix.rows.push(ProbeRow {
         name: "token_delegated",

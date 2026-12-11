@@ -31,6 +31,12 @@ verifies the install. It refuses anything but a byte-exact v2
 stage — a missing or swapped object fails closed, never loads
 a stray file.
 
+Startup is capability-based: after install + token mint, the
+file-cap binary captures as its owner — `watch`, `report` and
+`check` need no sudo. Root is only for install/mint (and
+re-mint after every binary swap). `token status` + `doctor`
+(§2) prove usability before the first capture.
+
 ## 2. Verify the install
 
 ```sh
@@ -48,6 +54,7 @@ kcrypto attach points on a supported kernel).
 
 ```sh
 kryprobe report --system --duration 30 --format json --out first.json
+kryprobe watch --system --duration 30
 ```
 
 `report --system` attaches the api-returns sensor for 30 seconds
@@ -56,6 +63,12 @@ rows), and a coverage receipt. Exit 0/3 with a `partial`
 verdict is normal (completion is unobserved by design — see
 step 5). Exit 4 names the missing capability instead of
 guessing (see `docs/runbook.md` for the exit-4 triage tree).
+
+Streams: per-tick progress + telemetry go to stderr
+(human-only, unstable — never script on them); the final
+tables (or `--format` bytes) go to stdout or `--out`.
+`watch` renders the same tables continuously; `report` renders
+once at the end of the window.
 
 ## 4. Read the output
 
@@ -120,6 +133,32 @@ the loss as disqualifying, never as free headroom.
 Support window, kernel floor, and accepted residuals:
 `docs/kcrypto-support.md`. Release identity and evidence map:
 `docs/release-ledger.md`.
+
+## 5b. Visible and bypassed crypto paths
+
+The sensor hooks the kernel crypto API layer
+(`crypto_alloc_tfm_node`, `crypto_destroy_tfm`, the
+skcipher/AEAD encrypt/decrypt entries, the ahash/shash digest
+legs plus route init/update/final/finup). Anything that flows
+through those entries while attached is visible:
+
+- dm-crypt: block I/O encrypts through the skcipher API —
+  visible (proven by the R02 matrix cell: exact per-direction
+  byte equality under load).
+- AF_ALG: the userspace socket front-end to the same API —
+  visible (it is the standard positive-control traffic).
+- Software IPsec (XFRM/ESP via the kernel crypto API) —
+  visible (proven by the R03 matrix cell).
+- Runtime IMA hashing through the hash API — visible while
+  attached.
+
+Bypassed (never observed, by construction):
+
+- NIC-offloaded IPsec: the crypto runs on the NIC, the kernel
+  API is never invoked — no hook fires.
+- Pre-attach traffic: transforms allocated and IMA measurements
+  taken before attach have unknown provenance (§5) — boot-time
+  IMA is missed, late observer sees only post-attach returns.
 
 ## 6. Workload reports: what ran where (M1)
 

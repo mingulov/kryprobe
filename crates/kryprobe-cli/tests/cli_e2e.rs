@@ -94,7 +94,7 @@ fn backends_json_shape_case() {
     }
 }
 
-const PROBE_NAMES: [&str; 22] = [
+const PROBE_NAMES: [&str; 23] = [
     "kernel_release",
     "bpf_syscall",
     "map_create",
@@ -122,6 +122,9 @@ const PROBE_NAMES: [&str; 22] = [
     "kcrypto_object",
     "kcrypto_attach",
     "lockdown",
+    // D4.6: kernel FIPS mode, informational, ahead of the
+    // delegation probe that stays last.
+    "fips",
     // K5: delegation probe, appended last, never reordered.
     "token_delegated",
 ];
@@ -216,7 +219,7 @@ fn doctor_json_shape_case() {
     let output = run(&["doctor", "--json"]);
     let json: serde_json::Value = serde_json::from_str(&stdout_of(&output)).expect("doctor json");
     let probes = json["probes"].as_array().expect("probes array");
-    assert_eq!(probes.len(), 22);
+    assert_eq!(probes.len(), 23);
     for (probe, want) in probes.iter().zip(PROBE_NAMES) {
         assert_eq!(probe["name"], want);
         let outcome = probe["outcome"].as_str().expect("outcome");
@@ -238,6 +241,14 @@ fn doctor_json_shape_case() {
             assert!(
                 detail.contains('.') && detail.chars().any(|c| c.is_ascii_digit()),
                 "release shape: {detail}"
+            );
+        }
+        // D4.6: a passing fips row names the mode, nothing else.
+        if want == "fips" && outcome == "pass" {
+            let detail = probe["detail"].as_str().expect("fips detail");
+            assert!(
+                ["enabled", "disabled"].contains(&detail),
+                "fips mode shape: {detail}"
             );
         }
     }
@@ -810,6 +821,7 @@ fn outcome_with(
         // Aggregate-profile fixture: no lifecycle reducer.
         lifecycle_totals: None,
         fence: None,
+        fips: None,
         stop: None,
         // Non-workload fixture: no helper, no terminal, no capture.
         workload_preflight: None,
@@ -927,6 +939,7 @@ fn report_json_handfed_shape_case() {
             "coverage",
             "enrichment",
             "fence",
+            "fips",
             "integrity",
             "observations",
             "verdict"
@@ -944,6 +957,9 @@ fn report_json_handfed_shape_case() {
     // D4.3: the hand-fed fixture closed no fence (null, never a
     // fabricated receipt).
     assert!(doc["fence"].is_null(), "no silent receipt: {text:?}");
+    // D4.6: the hand-fed fixture read no FIPS mode (null, never a
+    // guessed mode).
+    assert!(doc["fips"].is_null(), "no silent mode: {text:?}");
     assert_eq!(doc["verdict"]["status"], "complete");
     assert_eq!(doc["verdict"]["missing"], serde_json::json!([]));
     assert_eq!(doc["observations"].as_array().expect("obs array").len(), 1);

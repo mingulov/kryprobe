@@ -461,6 +461,7 @@ pub(crate) mod fixtures {
             // Aggregate-profile fixture: no lifecycle reducer.
             lifecycle_totals: None,
             fence: None,
+            fips: None,
             stop: None,
             // Non-workload fixture: no helper, no terminal, no capture.
             workload_preflight: None,
