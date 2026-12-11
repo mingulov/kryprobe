@@ -389,7 +389,7 @@ fn watch_tables_carry_lifecycle_sessions() {
         serde_json::json!(0),
         serde_json::json!("50"),
     )];
-    let text = render_watch_tables(&obs, &healthy_coverage());
+    let text = render_watch_tables(&obs, &healthy_coverage(), None);
     assert!(
         text.contains("LIFECYCLE TOTAL n=1 sync=1 callback=0 unknown=0"),
         "lifecycle activity reported:\n{text}"
@@ -489,7 +489,7 @@ fn histograms_cover_collapsed_details_and_announce_sampling() {
         "mode change announced:\n{text}"
     );
     // And the tables carry the block ahead of the trailer.
-    let tables = render_watch_tables(&obs, &healthy_coverage());
+    let tables = render_watch_tables(&obs, &healthy_coverage(), None);
     assert!(
         tables.contains("HISTOGRAM population=terminal_latency_ns"),
         "tables publish histograms:\n{tables}"
@@ -508,13 +508,13 @@ fn filtered_tables_carry_exact_filter_line() {
         serde_json::json!(0),
         serde_json::json!("50"),
     )];
-    let plain = render_watch_tables(&obs, &healthy_coverage());
+    let plain = render_watch_tables(&obs, &healthy_coverage(), None);
     assert!(
         !plain.contains("FILTER admitted="),
         "unfiltered tables carry no FILTER line:\n{plain}"
     );
     assert_eq!(
-        render_watch_tables_filtered(&obs, &healthy_coverage(), None),
+        render_watch_tables_filtered(&obs, &healthy_coverage(), None, None),
         plain,
         "None is byte-identical"
     );
@@ -526,6 +526,7 @@ fn filtered_tables_carry_exact_filter_line() {
             filtered: 2,
             unknown: 3,
         }),
+        None,
     );
     assert!(
         filtered.contains("FILTER admitted=1 filtered=2 unknown=3\n"),
@@ -534,5 +535,41 @@ fn filtered_tables_carry_exact_filter_line() {
     assert!(
         filtered.ends_with("FILTER admitted=1 filtered=2 unknown=3\nCOMPLETE\n"),
         "FILTER line sits ahead of the trailer:\n{filtered}"
+    );
+}
+
+#[test]
+fn watch_tables_carry_exact_fence_line() {
+    // D4.3: the terminal kernel-fence outcome renders as its own
+    // evidence line after TOTAL; None (no kcrypto fence closed)
+    // renders no line.
+    let obs = [lifecycle_obs(
+        1,
+        "sync",
+        serde_json::json!(0),
+        serde_json::json!("50"),
+    )];
+    let plain = render_watch_tables(&obs, &healthy_coverage(), None);
+    assert!(
+        !plain.contains("FENCE "),
+        "no fence closed, no FENCE line:\n{plain}"
+    );
+    let quiescent = render_watch_tables(&obs, &healthy_coverage(), Some("quiescent fence_ns=7"));
+    assert!(
+        quiescent.contains("FENCE quiescent fence_ns=7\n"),
+        "exact FENCE line:\n{quiescent}"
+    );
+    assert!(
+        !quiescent.contains("FENCE FENCE"),
+        "renderer owns the prefix:\n{quiescent}"
+    );
+    let pending = render_watch_tables(
+        &obs,
+        &healthy_coverage(),
+        Some("pending (drain deadline exhausted; terminal sample non-atomic)"),
+    );
+    assert!(
+        pending.contains("FENCE pending (drain deadline exhausted; terminal sample non-atomic)\n"),
+        "exact FENCE line:\n{pending}"
     );
 }

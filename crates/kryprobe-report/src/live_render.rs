@@ -567,20 +567,24 @@ pub fn render_lifecycle_histograms(obs: &[NativeObservation]) -> String {
 pub fn render_watch_tables(
     observations: &[NativeObservation],
     coverage: &CoverageSummary,
+    fence: Option<&str>,
 ) -> String {
-    render_watch_tables_filtered(observations, coverage, None)
+    render_watch_tables_filtered(observations, coverage, None, fence)
 }
 
 /// Filtered watch tables (P6-N3): the same tables over the admitted
 /// observations, plus the exact `FILTER
 /// admitted=N filtered=M unknown=K` line ahead of the trailer when
 /// `filter` is `Some` (an active CLI filter). `None` renders the
-/// unfiltered tables byte-identically.
+/// unfiltered tables byte-identically. `fence` renders the exact
+/// `FENCE ...` line after TOTAL when `Some` (D4.3: the terminal
+/// kernel-fence outcome — `None` where no kcrypto fence closed).
 #[must_use]
 pub fn render_watch_tables_filtered(
     observations: &[NativeObservation],
     coverage: &CoverageSummary,
     filter: Option<FilterCounts>,
+    fence: Option<&str>,
 ) -> String {
     // M4: one projection pass builds the agg latest-map AND the
     // totals slot (last totals in vec order wins — the `rev().find`
@@ -635,9 +639,14 @@ pub fn render_watch_tables_filtered(
         })
     });
     text.push_str(&format!(
-        "TOTAL - - - {} {} {} {} {}\n",
+        "TOTAL(api-returns) - - - {} {} {} {} {}\n",
         totals.calls, totals.bytes, totals.ok, totals.queued, totals.errors
     ));
+    // D4.3: the fence outcome is evidence, not coverage — a
+    // `Pending` line never upgrades or degrades any dimension.
+    if let Some(fence) = fence {
+        text.push_str(&format!("FENCE {fence}\n"));
+    }
     text.push_str(&render_who_block(observations));
     text.push_str(&render_lifecycle_block(observations));
     text.push_str(&render_lifecycle_histograms(observations));

@@ -53,6 +53,7 @@ use kryprobe_privilege::kcrypto_backend::{
     AggregateTerminalSample, KCryptoBackend, KDROP_DESTROY, KDROP_SITES, MissTerminal,
     ProfileBackend, WhoSnapshot, observation_for_who, register_kcrypto_profile,
 };
+use kryprobe_privilege::kcrypto_fence::CloseOutcome;
 use kryprobe_privilege::kcrypto_lifecycle::backend::{LifecycleBackend, lifecycle_event};
 use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, manifest, max_programs};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
@@ -329,6 +330,38 @@ pub fn emit_stop_line(outcome: &LiveOutcome, t_render: std::time::Instant, stder
     );
 }
 
+/// Human `FENCE ...` line body (D4.3): `quiescent
+/// fence_ns=<completion>` proves no admitted writer remained
+/// when the terminal reads ran; `pending ...` says the drain
+/// deadline exhausted and the snapshot stays non-atomic.
+pub fn fence_line(fence: FenceState) -> String {
+    match fence {
+        FenceState::Quiescent { fence_ns } => {
+            format!("quiescent fence_ns={fence_ns}")
+        }
+        FenceState::Pending => {
+            String::from("pending (drain deadline exhausted; terminal sample non-atomic)")
+        }
+    }
+}
+
+/// Terminal kernel-fence outcome, render-side copy (D4.3: maps
+/// from the backend's `CloseOutcome` at finalize — the report
+/// crate never imports the fence type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FenceState {
+    /// Drained cleanly: no admitted writer remained on any lane.
+    Quiescent {
+        /// Completion timestamp (monotonic ns) recorded after
+        /// the drain.
+        fence_ns: u64,
+    },
+    /// Writers still inside when the drain deadline exhausted:
+    /// no receipt, no exact accounting — the terminal sample
+    /// stays non-atomic.
+    Pending,
+}
+
 /// Live capture outcome (brief-exact shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveOutcome {
@@ -360,6 +393,14 @@ pub struct LiveOutcome {
     /// coverage record and receipt; `None` where the profile runs no
     /// lifecycle reducer).
     pub lifecycle_totals: Option<LifecycleTotals>,
+    /// Terminal kernel-fence outcome (D4.3: `Some` on the
+    /// api-returns profile — `Quiescent` proves no admitted
+    /// writer remained when the terminal reads ran, `Pending`
+    /// means the drain deadline exhausted and the snapshot stays
+    /// a non-atomic sample; `None` where no kcrypto fence
+    /// closed, e.g. the lifecycle profile). Rendered, never a
+    /// coverage input (a receipt upgrades no delivery claim).
+    pub fence: Option<FenceState>,
     /// Session-stop spans (R1 telemetry): `Some` on governed
     /// sessions that time their tail; never rendered into the
     /// report (the renderer field-picks — this rides the stderr
@@ -897,6 +938,11 @@ struct SessionMeasurements {
     /// terminal was unreadable — ADR-0013 surfaces it in every
     /// report format instead of only workload mode).
     kernel_misses: Option<u64>,
+    /// The terminal fence closed `Quiescent`: no admitted writer
+    /// remained when the terminal reads ran (D4.3). Removes the
+    /// `not_quiescent` reason counters — the dimensions stay
+    /// `Unknown` on delivery, never `Complete`.
+    snapshot_quiescent: bool,
     observations_decoded: u64,
     interval: ValidityInterval,
 }
@@ -913,14 +959,17 @@ fn counter(name: &str, value: u64) -> DimensionCounter {
 /// measurement is absent (never `Complete` on a missing input — the
 /// no-silent-zeros rule). The interval stamps the session wall.
 ///
-/// T02 (api-returns): snapshot consistency and terminal completion
-/// are unproven — so a zero-difference session still reports
-/// `aggregate_counts`, `detailed_events`, and `completion` as
-/// `Unknown` (S04). Kernel hook delivery is measured since ADR-0013
-/// (the `kernel_misses` counter replaces the `unmeasured` reason
-/// when the miss terminal reads); nonzero misses flip
-/// `aggregate_counts` to `Partial`. Exact-count claims still require
-/// a clean misses read — absence claims stay inconclusive.
+/// T02 (api-returns): terminal completion and kernel hook
+/// delivery are unproven — so a zero-difference session still
+/// reports `aggregate_counts`, `detailed_events`, and `completion`
+/// as `Unknown` (S04). Snapshot quiescence IS proven since D4.3:
+/// a `Quiescent` fence receipt removes the `not_quiescent` reason
+/// counters (a `Pending` close keeps them). Kernel hook delivery
+/// is measured since ADR-0013 (the `kernel_misses` counter
+/// replaces the `unmeasured` reason when the miss terminal
+/// reads); nonzero misses flip `aggregate_counts` to `Partial`.
+/// Exact-count claims still require a clean misses read —
+/// absence claims stay inconclusive.
 fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     let dim = |status| DimensionCoverage::new(status, m.interval);
     // Attach: counted at bring-up (always measured). Darkened
@@ -967,9 +1016,11 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
             CoverageStatus::Unknown
         },
     );
-    aggregate_counts
-        .counters
-        .push(counter("uncovered:aggregate_snapshot_not_quiescent", 1));
+    if !m.snapshot_quiescent {
+        aggregate_counts
+            .counters
+            .push(counter("uncovered:aggregate_snapshot_not_quiescent", 1));
+    }
     match m.kernel_misses {
         Some(misses) => aggregate_counts
             .counters
@@ -1050,8 +1101,12 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
         counter("user_queue_drops", m.queue_drops),
         counter("terminal_backlog_bytes", m.backlog_bytes),
         counter("terminal_busy", u64::from(m.busy)),
-        counter("uncovered:aggregate_snapshot_not_quiescent", 1),
     ]);
+    if !m.snapshot_quiescent {
+        detailed_events
+            .counters
+            .push(counter("uncovered:aggregate_snapshot_not_quiescent", 1));
+    }
     // Tier-2 C6: EITHER attribution-loss signal weakens the
     // dimension — insert failures (`who_drops`) or deliberate
     // queued omissions (`queued_omissions`). Checking only
@@ -2169,6 +2224,7 @@ fn drive_session_inner(
         ctx_overflow_identities,
         drops: kdrop_sites,
         kernel_misses,
+        snapshot_quiescent: matches!(terminal.fence, CloseOutcome::Quiescent(_)),
         observations_decoded: report.observations().len() as u64,
         interval: ValidityInterval {
             start_ns: terminal.started_ns,
@@ -2192,6 +2248,14 @@ fn drive_session_inner(
         enrichment: None,
         // The aggregate profile runs no lifecycle reducer.
         lifecycle_totals: None,
+        // The terminal fence outcome rides the outcome to the
+        // report (D4.3: rendered, never a coverage input).
+        fence: Some(match terminal.fence {
+            CloseOutcome::Quiescent(receipt) => FenceState::Quiescent {
+                fence_ns: receipt.fence_ns,
+            },
+            CloseOutcome::Pending => FenceState::Pending,
+        }),
         stop: Some(SessionStop {
             finish_us,
             finalize_us,
@@ -2636,6 +2700,8 @@ fn drive_lifecycle_session_inner(
         // never dropped between sensor and render).
         enrichment: Some(ledger.enrichment.clone()),
         lifecycle_totals: Some(lifecycle_totals),
+        // The lifecycle profile closes no kcrypto fence.
+        fence: None,
         stop: Some(SessionStop {
             finish_us,
             finalize_us,
@@ -3597,11 +3663,51 @@ mod tests {
             ctx_overflow_identities: 0,
             drops: [0; 8],
             kernel_misses: None,
+            // Pending close: the not_quiescent counters fire.
+            snapshot_quiescent: false,
             observations_decoded: 12,
             interval: ValidityInterval {
                 start_ns: 100,
                 end_ns: Some(200),
             },
+        }
+    }
+
+    #[test]
+    fn coverage_quiescent_fence_removes_not_quiescent_counters() {
+        // D4.3: a Quiescent receipt proves the snapshot quiescent,
+        // so the reason counters named after the disproven claim
+        // vanish — but delivery stays unproven, so both dimensions
+        // stay Unknown on the delivery reason.
+        let mut m = measurements();
+        m.snapshot_quiescent = true;
+        let coverage = session_coverage(&m);
+        for (name, dim) in [
+            ("aggregate_counts", &coverage.aggregate_counts),
+            ("detailed_events", &coverage.detailed_events),
+        ] {
+            assert_eq!(dim.status, CoverageStatus::Unknown);
+            assert!(
+                !dim.counters
+                    .iter()
+                    .any(|c| c.name == "uncovered:aggregate_snapshot_not_quiescent"),
+                "{name} keeps a disproven reason counter",
+            );
+        }
+        // And the Pending twin keeps both counters.
+        let coverage = session_coverage(&measurements());
+        for (name, dim) in [
+            ("aggregate_counts", &coverage.aggregate_counts),
+            ("detailed_events", &coverage.detailed_events),
+        ] {
+            assert!(
+                dim.counters
+                    .iter()
+                    .any(|c| c.name
+                        == "uncovered:aggregate_snapshot_not_quiescent"
+                        && c.value == 1),
+                "{name} drops the Pending reason counter",
+            );
         }
     }
 
@@ -3647,6 +3753,20 @@ mod tests {
                 .any(|c| c.name == "ktot_gap" && c.value == 0),
             "ktot_gap kept: {:?}",
             coverage.aggregate_counts.counters
+        );
+    }
+
+    #[test]
+    fn fence_line_spells_both_outcomes() {
+        // D4.3: quiescent carries its completion stamp; pending
+        // says the snapshot stays non-atomic (never silent).
+        assert_eq!(
+            fence_line(FenceState::Quiescent { fence_ns: 7 }),
+            "quiescent fence_ns=7"
+        );
+        assert_eq!(
+            fence_line(FenceState::Pending),
+            "pending (drain deadline exhausted; terminal sample non-atomic)"
         );
     }
 

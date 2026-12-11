@@ -224,6 +224,7 @@ fn finish_outcome(
         interrupted: false,
         enrichment: None,
         lifecycle_totals: None,
+        fence: None,
         stop: None,
         workload_preflight: Some(preflight),
         workload_terminal: None,
