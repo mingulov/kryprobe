@@ -876,6 +876,25 @@ VERDICT_RULES_V1 = "kcrypto-perf-verdicts/v1"
 VERDICT_RULES_V2 = "kcrypto-perf-verdicts/v2"
 
 
+def _bounded_int(value: int) -> str:
+    """Render an int for a verdict reason without ever str()-ing a
+    giant int. CPython refuses str() past 4300 digits
+    (ValueError); a hostile t_end_ns reaches the R22 window
+    reason with thousands of digits, so exact rendering is
+    capped by bit length (13000 bits hold at most ~3914
+    decimal digits, safely under the cap) and anything larger
+    degrades to sign + exact digit count (counted by
+    division, never by string conversion)."""
+    if value.bit_length() < 13000:
+        return str(value)
+    magnitude = abs(value)
+    digits = 1
+    while magnitude >= 10:
+        magnitude //= 10
+        digits += 1
+    return f"{'-' if value < 0 else '+'}<int with {digits} digits>"
+
+
 def check_leg_timing(summary: dict, warmup_s: float,
                      measure_s: float) -> list:
     """Enforce the frozen 10 s warm-up + 30 s measurement (P9R1A-N7).
@@ -1032,15 +1051,19 @@ def judge_leg(cell_dir: Path, leg: dict, kernel: str,
                 f"got {t_end!r}"], outcome="invalid")
             return out
         try:
-            # Integer-ns comparison: the float form rejects an
-            # exact 0.001s deviation (binary overshoot), while
-            # the rule refuses iff strictly over 0.001s (1ms =
-            # 1e6 ns). meas_window_s is a validated non-bool
-            # number here; str() round-trips its decimal
-            # digits, so Decimal pins the window exactly.
+            # Exact decimal-ns comparison: the float form
+            # rejects an exact 0.001s deviation (binary
+            # overshoot), while int() truncation accepts a
+            # 1,000,000.5ns deviation the rule refuses
+            # (invalid iff strictly over 0.001s = 1e6 ns).
+            # meas_window_s is a validated non-bool number
+            # here; str() round-trips its decimal digits, so
+            # Decimal pins the window exactly with no
+            # truncation, and Decimal(int) keeps the delta
+            # exact at any magnitude.
             delta_ns = t_end - summary["t_meas_start_ns"]
-            window_ns = int(Decimal(str(summary["meas_window_s"]))
-                            * 1000000000)
+            window_ns = (Decimal(str(summary["meas_window_s"]))
+                         * 1000000000)
         except ArithmeticError:
             # Absurd magnitudes (e.g. a 400-digit t_end_ns)
             # are a named invalid verdict, never
@@ -1051,10 +1074,17 @@ def judge_leg(cell_dir: Path, leg: dict, kernel: str,
                 "window: derived window unreadable "
                 "(t_end_ns out of range)"], outcome="invalid")
             return out
-        if abs(delta_ns - window_ns) > 1000000:
+        if abs(Decimal(delta_ns) - window_ns) > 1000000:
+            # The derived delta is unbounded (a hostile
+            # t_end_ns carries thousands of digits), so the
+            # reason renders it via _bounded_int — never an
+            # unbounded int interpolation (CPython raises
+            # ValueError past 4300 digits). The window side
+            # is a small Decimal (meas_window_s passed the
+            # frozen -1/+5 gate), always safe to render.
             out.update(valid=False, reasons=[
-                f"window: derived {delta_ns}ns vs window "
-                f"{window_ns}ns from "
+                f"window: derived {_bounded_int(delta_ns)}ns "
+                f"vs window {window_ns}ns from "
                 f"meas_window_s={summary['meas_window_s']!r} "
                 "(>0.001s)"], outcome="invalid")
             return out
