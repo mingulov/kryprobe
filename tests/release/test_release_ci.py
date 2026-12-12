@@ -4,6 +4,7 @@ staging-to-publish flow with attestation, for any tag."""
 
 import importlib.util
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -78,6 +79,20 @@ class PublishFlowWiringTest(unittest.TestCase):
         self.assertIn("pins_sha:", self.text)
         self.assertNotIn("  push:\n", self.text)
 
+    def _tooling_run_script(self):
+        step_start = self.require_green.index("- name: resolve tooling ref")
+        step_end = self.require_green.index(
+            "- name:", step_start + len("- name: resolve tooling ref"))
+        step = self.require_green[step_start:step_end]
+        return step[step.index("run: |"):]
+
+    def _tooling_code(self):
+        # Full-line comments stripped: rationale comments name the
+        # anti-patterns (grep, ls-remote) they forbid.
+        return "\n".join(
+            line for line in self._tooling_run_script().splitlines()
+            if not line.strip().startswith("#"))
+
     def test_tools_ref_input_defaults_to_tag(self):
         self.assertIn("tools_ref:", self.text)
         # tools_ref input must reach the script via env indirection,
@@ -86,12 +101,19 @@ class PublishFlowWiringTest(unittest.TestCase):
         self.assertIn(
             "TOOLS_REF_INPUT: ${{ inputs.tools_ref }}",
             self.require_green)
+        # Default-equals-tag via the already-resolved, CI-gated peel:
+        # empty/unset input assigns PEEL directly instead of
+        # re-resolving the tag name (which could drift commits).
         self.assertIn(
-            "RESOLVED_TAG: ${{ steps.resolve.outputs.tag }}",
+            "RESOLVED_PEEL: ${{ steps.resolve.outputs.peel }}",
             self.require_green)
         self.assertIn(
-            'TOOLS_REF="${TOOLS_REF_INPUT:-$RESOLVED_TAG}"',
+            'if [ -z "${TOOLS_REF_INPUT:-}" ]; then',
             self.require_green)
+        self.assertIn(
+            'TOOLING_SHA="$RESOLVED_PEEL"',
+            self.require_green)
+        self.assertNotIn("RESOLVED_TAG", self.require_green)
 
     def test_no_inputs_interpolation_in_tooling_run_script(self):
         step_start = self.require_green.index("- name: resolve tooling ref")
@@ -113,6 +135,124 @@ class PublishFlowWiringTest(unittest.TestCase):
         self.assertIn('"refs/tags/$TOOLS_REF"', self.require_green)
         self.assertIn('"refs/heads/$TOOLS_REF"', self.require_green)
         self.assertIn("tooling SHA malformed", self.require_green)
+        # The tooling step itself spells refs/ detection as a
+        # whole-value parameter expansion, never line-oriented grep.
+        self.assertIn('"${TOOLS_REF#refs/}"', self.require_green)
+        self.assertIn('is_full_sha "$TOOLS_REF"', self.require_green)
+
+    def test_default_tooling_reuses_peel_without_reresolution(self):
+        code = self._tooling_code()
+        empty_branch = code.index('if [ -z "${TOOLS_REF_INPUT:-}" ]')
+        peel_assign = code.index('TOOLING_SHA="$RESOLVED_PEEL"')
+        else_match = re.search(r"^ *else$", code[peel_assign:], re.M)
+        self.assertIsNotNone(else_match)
+        else_branch = peel_assign + else_match.start()
+        self.assertLess(empty_branch, peel_assign)
+        self.assertLess(peel_assign, else_branch)
+        # Both ls-remote calls sit in the explicit-input branch: the
+        # default path reuses PEEL and never re-resolves.
+        remotes = [match.start() for match in
+                   re.finditer("ls-remote", code)]
+        self.assertEqual(len(remotes), 2)
+        for pos in remotes:
+            self.assertGreater(pos, else_branch)
+
+    def test_tooling_exact_match_beats_original_decoy(self):
+        run_script = self._tooling_run_script()
+        # Full ref names compared for equality, never substring or
+        # suffix match: ls-remote patterns can return decoys such as
+        # refs/original/refs/heads/main for refs/heads/main.
+        self.assertIn("$2 == want", run_script)
+        self.assertIn('$2 == want"^{}"', run_script)
+        self.assertIn("$2 == tag", run_script)
+        self.assertIn("$2 == branch", run_script)
+        # Fail closed on zero or multiple exact hits.
+        self.assertIn("c_plain > 1 || c_peeled > 1", run_script)
+        self.assertIn("tag_hit && branch_hit", run_script)
+        # Functional: the documented rule against a fixture carrying a
+        # refs/original/ decoy, in both orders; the exact ref wins.
+        rule = (
+            "$2 == want {plain=$1; c_plain++} "
+            '$2 == want"^{}" {peeled=$1; c_peeled++} '
+            "END { if (c_plain > 1 || c_peeled > 1) exit 1; "
+            'if (peeled != "") print peeled; '
+            'else if (plain != "") print plain; else exit 1 }'
+        )
+        exact, decoy = "b" * 40, "a" * 40
+        fixtures = (
+            f"{decoy}\trefs/original/refs/heads/main\n"
+            f"{exact}\trefs/heads/main\n",
+            f"{exact}\trefs/heads/main\n"
+            f"{decoy}\trefs/original/refs/heads/main\n",
+        )
+        for body in fixtures:
+            proc = subprocess.run(
+                ["awk", "-v", "want=refs/heads/main", rule],
+                input=body, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout.strip(), exact)
+        # Peeled ^{} wins when present; zero hits fail closed.
+        proc = subprocess.run(
+            ["awk", "-v", "want=refs/tags/v0.4.0", rule],
+            input=f"{'c' * 40}\trefs/tags/v0.4.0\n"
+                  f"{'d' * 40}\trefs/tags/v0.4.0^{{}}\n",
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "d" * 40)
+        proc = subprocess.run(
+            ["awk", "-v", "want=refs/heads/missing", rule],
+            input=fixtures[0], capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_tooling_rejects_multiline_input_first(self):
+        run_script = self._tooling_run_script()
+        # A literal-newline case arm refuses multiline input...
+        self.assertRegex(run_script, r"\*'\n\s+'\*\)")
+        self.assertIn("tools_ref must be a single line", run_script)
+        # ...before any other check in the script.
+        guard = run_script.index("tools_ref must be a single line")
+        self.assertLess(guard, run_script.index("is_full_sha() {"))
+        self.assertLess(
+            guard, run_script.index('if [ -z "${TOOLS_REF_INPUT:-}" ]'))
+        # No line-oriented matching left in the tooling code: grep
+        # passes when ANY line matches.
+        self.assertNotIn("grep", self._tooling_code())
+        # Functional: the guard arm refuses a newline-bearing value.
+        guard_arm = "case \"$1\" in *'\n'*) exit 1 ;; esac; exit 0"
+        proc = subprocess.run(
+            ["sh", "-c", guard_arm, "guard", "x\ny"])
+        self.assertNotEqual(proc.returncode, 0)
+        proc = subprocess.run(
+            ["sh", "-c", guard_arm, "guard", "refs/heads/main"])
+        self.assertEqual(proc.returncode, 0)
+
+    def test_tooling_sha_check_is_whole_value(self):
+        run_script = self._tooling_run_script()
+        # Length 40 plus lowercase-hex charset as whole-value case
+        # patterns; the tooling script never pipes a value to grep.
+        self.assertIn("?" * 40 + ") ;;", run_script)
+        self.assertIn("*[!0-9a-f]*)", run_script)
+        self.assertIn("tooling SHA malformed", run_script)
+        self.assertIn('is_full_sha "$TOOLING_SHA"', run_script)
+        # Functional: valid SHAs accepted, malformed refused.
+        check = (
+            'is_full_sha() { case "$1" in ' + "?" * 40 + ") ;; "
+            "*) return 1 ;; esac; "
+            'case "$1" in *[!0-9a-f]*) return 1 ;; esac; }; '
+            'is_full_sha "$1"'
+        )
+
+        def accepts(value):
+            return subprocess.run(
+                ["sh", "-c", check, "check", value],
+                capture_output=True).returncode == 0
+
+        self.assertTrue(accepts("a" * 40))
+        self.assertTrue(accepts("0123456789abcdef" * 2 + "01234567"))
+        for bad in ("", "a" * 39, "a" * 41, "g" * 40, "A" * 40,
+                    "a" * 40 + "\n" + "b" * 40, " a" * 20):
+            with self.subTest(value=repr(bad)):
+                self.assertFalse(accepts(bad))
 
     def test_publish_consumes_resolved_tooling_sha(self):
         # Publish checks out and asserts the same SHA require-green
