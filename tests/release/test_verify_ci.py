@@ -281,13 +281,20 @@ class ReleaseWorkflowWiringTest(unittest.TestCase):
         import re
         refusal = ("v0.1.0 is already published; "
                    "the release workflow refuses v0.1.0")
-        steps = [match.start() for match in
-                 re.finditer(r"^      - name: ", self.publish, re.M)]
-        self.assertGreaterEqual(len(steps), 2,
-                                "publish job must have steps")
-        bounds = steps + [len(self.publish)]
-        blocks = [self.publish[bounds[i]:bounds[i + 1]]
-                  for i in range(len(steps))]
+
+        def split_blocks(publish_text, pattern):
+            steps = [match.start() for match in
+                     re.finditer(pattern, publish_text, re.M)]
+            self.assertGreaterEqual(len(steps), 2,
+                                    "publish job must have steps")
+            bounds = steps + [len(publish_text)]
+            return [publish_text[bounds[i]:bounds[i + 1]]
+                    for i in range(len(steps))]
+
+        # Hardened split: every step bullet, named or unnamed
+        # (`- name:`, `- run:`, `- uses:`), so a TAG read hidden in an
+        # unnamed step cannot slip past the index assertions.
+        blocks = split_blocks(self.publish, r"^      - ")
         refusal_idx = next(
             i for i, block in enumerate(blocks) if refusal in block)
         self.assertEqual(
@@ -304,6 +311,28 @@ class ReleaseWorkflowWiringTest(unittest.TestCase):
         self.assertLess(refusal_pos, self.publish.index("env.TAG"))
         self.assertLess(refusal_pos,
                         self.publish.index("actions/checkout@"))
+        # Negative control: an unnamed TAG-reading run step smuggled
+        # before the refusal must trip the hardened idx-0 gate while the
+        # legacy named-only split stays blind to it.
+        probe = ('      - run: |\n'
+                 '          echo "probe $TAG"\n')
+        first_step = next(
+            match.start() for match in
+            re.finditer(r"^      - ", self.publish, re.M))
+        mutated = (self.publish[:first_step] + probe
+                   + self.publish[first_step:])
+        hardened = split_blocks(mutated, r"^      - ")
+        hardened_refusal_idx = next(
+            i for i, block in enumerate(hardened) if refusal in block)
+        self.assertNotEqual(
+            hardened_refusal_idx, 0,
+            "hardened split must flag an unnamed TAG read before refusal")
+        legacy = split_blocks(mutated, r"^      - name: ")
+        legacy_refusal_idx = next(
+            i for i, block in enumerate(legacy) if refusal in block)
+        self.assertEqual(
+            legacy_refusal_idx, 0,
+            "negative-control sanity: named-only split misses the probe")
 
     def test_checkouts_do_not_persist_credentials(self):
         import re
