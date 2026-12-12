@@ -28,6 +28,17 @@ def replay(payload, pipe=False):
         )
 
 
+def pad_first_line(data, content_len, terminator=b"\n"):
+    lines = data.split(b"\n")
+    first = json.loads(lines[0])
+    first["pad"] = ""
+    shell = json.dumps(first)
+    first["pad"] = "x" * (content_len - len(shell))
+    padded = json.dumps(first).encode()
+    assert len(padded) == content_len, len(padded)
+    return padded + terminator + b"\n".join(lines[1:])
+
+
 class StreamReplay(unittest.TestCase):
     def test_control_single_session(self):
         for file in (DEMO, IMPORT):
@@ -111,6 +122,43 @@ class StreamReplay(unittest.TestCase):
         self.assertFalse(p.stdout)
         self.assertIn(b"line too large", p.stderr)
 
+    def test_declared_workload_malformed_second_line_refuses(self):
+        compact = (json.dumps(json.loads(V2.read_bytes())) + "\n").encode()
+        self.assertIn(b"kryprobe.workload-report.v2", compact.splitlines()[0])
+        canary = b"CANARY-declared-malformed-7f3a"
+        payload = compact + b'{"oops": ' + canary + b"\n"
+        p = replay(payload)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertFalse(p.stdout)
+        self.assertIn(b"workload-report-v2 invalid", p.stderr)
+        self.assertIn(b"not valid JSON", p.stderr)
+        self.assertNotIn(canary, p.stderr)
+
+    def test_lifecycle_at_cap_first_line_routes_lifecycle_lf(self):
+        # Post-MINOR-3 pin: a marked first line completing exactly at
+        # the sniff cap (MAX+1 content + LF) classifies per the
+        # ordered sniff — lifecycle overlong wording, never legacy.
+        payload = pad_first_line(LIFECYCLE.read_bytes(), 1_048_577)
+        first, _ = payload.split(b"\n", 1)
+        self.assertEqual(len(first), 1_048_577)
+        p = replay(payload)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertFalse(p.stdout)
+        self.assertIn(b"overlong (refused unparsed)", p.stderr)
+        self.assertNotIn(b"line too large", p.stderr)
+
+    def test_lifecycle_at_cap_first_line_routes_lifecycle_crlf(self):
+        # CRLF twin: MAX content + CRLF completes exactly at the cap,
+        # fits the per-line budget, and validates — partial renders
+        # (legacy would refuse with exit 2 and empty stdout).
+        payload = pad_first_line(LIFECYCLE.read_bytes(), 1_048_576, b"\r\n")
+        first, _ = payload.split(b"\r\n", 1)
+        self.assertEqual(len(first), 1_048_576)
+        p = replay(payload)
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertEqual(p.stderr, b"")
+        self.assertIn(b"lifecycle-session v1 verdict=partial", p.stdout)
+
     def test_blank_leading_lines_replay_verbatim(self):
         blanks = b"\n  \n\t\n"
         demo, padded_demo = replay(DEMO.read_bytes()), replay(blanks + DEMO.read_bytes())
@@ -164,6 +212,29 @@ class StreamReplay(unittest.TestCase):
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertIn(b"lifecycle-session v1 verdict=truncated", p.stdout)
         self.assertIn(b"stored receipt reports truncation", p.stderr)
+
+    def test_lifecycle_truncated_verdict_failing_stdout_suppresses_diagnostic(self):
+        lines = LIFECYCLE.read_bytes().decode().splitlines(keepends=True)
+        receipt = json.loads(lines[-1])
+        receipt["verdict"] = "truncated"
+        receipt["truncated"] = True
+        lines[-1] = json.dumps(receipt) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "truncated.jsonl"
+            path.write_bytes("".join(lines).encode())
+            read_end, write_end = os.pipe()
+            os.close(read_end)  # no readers: every stdout write fails EPIPE
+            try:
+                p = subprocess.run(
+                    [os.environ["KRYPROBE"], "report", path],
+                    stdout=write_end, stderr=subprocess.PIPE,
+                    timeout=10, check=False,
+                )
+            finally:
+                os.close(write_end)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn(b"cannot write stdout", p.stderr)
+        self.assertNotIn(b"stored receipt reports truncation", p.stderr)
 
     def test_lifecycle_seq_gap_is_invalid(self):
         payload = LIFECYCLE.read_bytes().replace(b'"seq":2', b'"seq":9', 1)

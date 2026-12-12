@@ -1966,6 +1966,27 @@ mod tests {
     }
 
     #[test]
+    fn receipt_below_early_maximum_refuses() {
+        // Decreasing maxima (a:5, then a:1): the receipt must cover
+        // the RUNNING maximum — a receipt matching only the last
+        // record refuses (last-record-only accounting would pass
+        // it, and a receipt covering the early maximum validates).
+        let covered = loss_stream(&["\"a\":5", "\"a\":1"], "\"a\":5");
+        assert!(
+            validate_lifecycle_session(&covered).is_empty(),
+            "early maximum covered: {covered}"
+        );
+        let below = loss_stream(&["\"a\":5", "\"a\":1"], "\"a\":1");
+        let findings = validate_lifecycle_session(&below);
+        assert!(
+            findings.iter().any(
+                |finding| matches!(finding, SessionFinding::InvalidCombination { detail, .. } if detail == "receipt loss below coverage loss")
+            ),
+            "receipt below the early maximum refuses: {findings:?}"
+        );
+    }
+
+    #[test]
     fn sixty_fifth_loss_stage_fails_closed() {
         // 64 distinct stages validate (boundary); the 65th fails
         // closed even when the receipt covers every stage.
@@ -1992,6 +2013,31 @@ mod tests {
             );
         }
         assert_eq!(MAX_COVERAGE_LOSS_STAGES, 64, "cap pins at 64");
+    }
+
+    #[test]
+    fn sixty_fifth_loss_stage_on_later_line_fails_closed() {
+        // The 64-stage cap is stream-global (running maxima), not
+        // per-record: 64 stages on one coverage line plus a 65th on
+        // a LATER line fails closed (a per-record cap would pass
+        // both lines), even when the receipt covers every stage.
+        let stages: Vec<String> = (0..65).map(|n| format!("\"s{n:02}\":1")).collect();
+        let first = stages[..64].join(",");
+        let receipt = stages.join(",");
+        let stream = loss_stream(&[&first, &stages[64]], &receipt);
+        let findings = validate_lifecycle_session(&stream);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| matches!(finding, SessionFinding::TooManyLossStages { line: 3 })),
+            "65th stage on a later line fails closed: {findings:?}"
+        );
+        for finding in &findings {
+            assert!(
+                !finding.to_string().contains("s64"),
+                "stage names never echo: {finding}"
+            );
+        }
     }
 
     #[test]
