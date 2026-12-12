@@ -16,7 +16,10 @@ pub mod workload_v2;
 pub mod workload_v3;
 
 pub use lifecycle_v1::{LifecycleFinding, lifecycle_v1_payload, validate_lifecycle_v1};
-pub use session_v1::{SessionFinding, validate_lifecycle_session};
+pub use session_v1::{
+    LifecycleReplay, LifecycleVerdict, MAX_COVERAGE_LOSS_STAGES, SessionFinding, SessionValidator,
+    validate_lifecycle_session, validate_lifecycle_session_reader,
+};
 
 use self::kinds::KIND_TABLE;
 use crate::EVENT_SCHEMA_V0;

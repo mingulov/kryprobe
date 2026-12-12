@@ -241,10 +241,13 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         Err(detail) => return unreadable_report(file, detail, stderr),
     };
     match class {
-        // B4 lands the probe; the lifecycle arm rides the legacy
-        // reader until B1 wires replay on this same chain (the same
-        // exit-2 family as before — no new contract in between).
-        SniffClass::Lifecycle | SniffClass::EventV0 => run_report_file_legacy(
+        SniffClass::Lifecycle => run_report_file_lifecycle(
+            std::io::Cursor::new(prefix).chain(reader),
+            file,
+            stdout,
+            stderr,
+        ),
+        SniffClass::EventV0 => run_report_file_legacy(
             std::io::Cursor::new(prefix).chain(reader),
             file,
             stdout,
@@ -381,6 +384,62 @@ fn run_report_file_v1(
         Err(err) => {
             let _ = writeln!(stderr, "report: workload-report-v1 refused: {err}");
             2
+        }
+    }
+}
+
+/// Replays a lifecycle session over the single-open chain:
+/// validates the whole stream, then renders the stored receipt +
+/// coverage iff findings are empty (findings beat verdict). No
+/// workload cap — lifecycle streams are bounded per line only.
+/// Taxonomy: clean → stdout + exit 0, stderr silent; partial →
+/// stdout + exit 3, stderr silent; truncated-verdict → stdout +
+/// exit 2 + the truncation diagnostic; invalid (any finding,
+/// including a missing receipt) → empty stdout + the findings
+/// listing + exit 2.
+fn run_report_file_lifecycle(
+    reader: impl BufRead,
+    file: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let (findings, replay) = kryprobe_report::validate_lifecycle_session_reader(reader);
+    if !findings.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "report: {} finding(s) in {}:",
+            findings.len(),
+            file.display()
+        );
+        for finding in &findings {
+            let _ = writeln!(stderr, "  {finding}");
+        }
+        return 2;
+    }
+    let Some(replay) = replay else {
+        // Unreachable in practice (an empty finding list implies a
+        // well-shaped receipt); fail closed without rendering.
+        let _ = writeln!(
+            stderr,
+            "report: cannot render {}: incomplete pass",
+            file.display()
+        );
+        return 2;
+    };
+    match replay.verdict() {
+        kryprobe_report::LifecycleVerdict::Clean => {
+            emit_stdout_text(stdout, stderr, "report", &replay.render_text(), 0)
+        }
+        kryprobe_report::LifecycleVerdict::Partial => {
+            emit_stdout_text(stdout, stderr, "report", &replay.render_text(), 3)
+        }
+        kryprobe_report::LifecycleVerdict::Truncated => {
+            let code = emit_stdout_text(stdout, stderr, "report", &replay.render_text(), 2);
+            let _ = writeln!(
+                stderr,
+                "report: lifecycle-session truncated verdict: stored receipt reports truncation (stream validated; receipt rendered above)"
+            );
+            code
         }
     }
 }

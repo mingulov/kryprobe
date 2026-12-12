@@ -12,6 +12,7 @@ import unittest
 DEMO = Path("tests/fixtures/session-v0.jsonl")
 IMPORT = Path("crates/kryprobe-report/tests/fixtures/import-shell-v1.jsonl")
 V2 = Path("crates/kryprobe-report/tests/fixtures/workload-v2/asserted-metadata.json")
+LIFECYCLE = Path("crates/kryprobe-cli/tests/goldens/lifecycle_session.jsonl")
 
 
 def replay(payload, pipe=False):
@@ -98,6 +99,94 @@ class StreamReplay(unittest.TestCase):
         self.assertEqual(v2.returncode, 0, v2.stderr)
         self.assertEqual(padded_v2.returncode, 0, padded_v2.stderr)
         self.assertEqual(padded_v2.stdout, v2.stdout)
+
+    def test_lifecycle_export_reports_stored_partial_receipt(self):
+        data = LIFECYCLE.read_bytes()
+        receipt = json.loads(data.splitlines()[-1])
+        self.assertEqual(receipt["kind"], "session_receipt")
+        self.assertEqual((receipt["verdict"], receipt["unfinished"]), ("partial", 1))
+        p = replay(data)
+        self.assertEqual(p.returncode, 3, p.stderr.splitlines()[1:2])
+        self.assertIn(b"partial", p.stdout.lower())
+        self.assertIn(b"unfinished", p.stdout.lower())
+
+    def test_control_missing_lifecycle_receipt_is_not_clean(self):
+        data = LIFECYCLE.read_bytes()
+        body = b"".join(data.splitlines(keepends=True)[:-1])
+        p = replay(body)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertFalse(p.stdout)
+
+    def test_lifecycle_clean_receipt_replays_exit_zero(self):
+        lines = LIFECYCLE.read_bytes().decode().splitlines(keepends=True)
+        receipt = json.loads(lines[-1])
+        receipt["verdict"] = "clean"
+        receipt["unfinished"] = 0
+        lines[-1] = json.dumps(receipt) + "\n"
+        p = replay("".join(lines).encode())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, b"")
+        self.assertIn(b"lifecycle-session v1 verdict=clean", p.stdout)
+        self.assertIn(
+            b"receipt: admitted=2 emitted=2 unfinished=0 loss=0 truncated=false",
+            p.stdout,
+        )
+
+    def test_lifecycle_truncated_verdict_renders_with_diagnostic(self):
+        lines = LIFECYCLE.read_bytes().decode().splitlines(keepends=True)
+        receipt = json.loads(lines[-1])
+        receipt["verdict"] = "truncated"
+        receipt["truncated"] = True
+        lines[-1] = json.dumps(receipt) + "\n"
+        p = replay("".join(lines).encode())
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn(b"lifecycle-session v1 verdict=truncated", p.stdout)
+        self.assertIn(b"stored receipt reports truncation", p.stderr)
+
+    def test_lifecycle_seq_gap_is_invalid(self):
+        payload = LIFECYCLE.read_bytes().replace(b'"seq":2', b'"seq":9', 1)
+        p = replay(payload)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertFalse(p.stdout)
+        self.assertIn(b"finding(s)", p.stderr)
+
+    def test_lifecycle_stream_over_1mib_has_no_workload_cap(self):
+        lines = LIFECYCLE.read_bytes().splitlines()
+        start, obs = json.loads(lines[0]), json.loads(lines[1])
+        n = 6000
+        out = [json.dumps(start)]
+        for i in range(n):
+            record = dict(obs)
+            record["seq"] = 2 + i
+            out.append(json.dumps(record))
+        out.append(json.dumps({
+            "schema": start["schema"], "kind": "coverage",
+            "session": start["session"], "seq": 2 + n,
+            "admitted": n, "emitted": n, "unfinished": 3,
+            "loss": {}, "unknown": 0, "filtered": 0,
+        }))
+        out.append(json.dumps({
+            "schema": start["schema"], "kind": "session_receipt",
+            "session": start["session"], "seq": 3 + n,
+            "verdict": "partial", "admitted": n, "emitted": n,
+            "unfinished": 3, "loss": {}, "truncated": False,
+        }))
+        payload = ("\n".join(out) + "\n").encode()
+        self.assertGreater(len(payload), 1_048_576)
+        p = replay(payload)
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertIn(b"verdict=partial", p.stdout)
+        self.assertIn(b"unfinished=3", p.stdout)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux /dev/stdin")
+    def test_lifecycle_pipe_matches_file(self):
+        payload = LIFECYCLE.read_bytes()
+        regular, stream = replay(payload), replay(payload, pipe=True)
+        self.assertEqual(regular.returncode, 3, regular.stderr)
+        self.assertEqual(stream.returncode, 3, stream.stderr)
+        self.assertEqual(stream.stdout, regular.stdout)
+        self.assertEqual(regular.stderr, b"")
+        self.assertEqual(stream.stderr, b"")
 
 
 if __name__ == "__main__":

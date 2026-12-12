@@ -15,11 +15,13 @@
 //! so no property value, unknown key name, or embedded payload detail is
 //! ever echoed.
 
+use crate::checker::DEFAULT_MAX_FINDINGS;
 use crate::validate::MAX_VALIDATE_LINE_BYTES;
 use crate::validate::lifecycle_v1::validate_lifecycle_v1;
 use crate::{KCRYPTO_CONTEXT_V1, KCRYPTO_LIFECYCLE_SESSION_V1};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::{BufRead, Read};
 
 /// Closed record-kind vocabulary.
 const KINDS: &[&str] = &[
@@ -38,6 +40,12 @@ const EXECUTION_KINDS: &[&str] = &["process", "worker", "softirq", "unknown"];
 
 /// Closed stack-marker vocabulary (context-v1).
 const STACK_MARKERS: &[&str] = &["missing", "sampled", "full"];
+
+/// Cap on retained per-stage coverage-loss maxima: the validator
+/// keeps the running maximum per loss stage (never the per-record
+/// maps), and a 65th distinct stage fails closed (the producer
+/// emits 19; 3× headroom).
+pub const MAX_COVERAGE_LOSS_STAGES: usize = 64;
 
 /// Closed context-v1 object key sets (extra keys refuse — the
 /// shapes are closed; only the ENVELOPE stays open to extra keys).
@@ -151,6 +159,20 @@ pub enum SessionFinding {
         /// What contradicts what (closed vocabulary).
         detail: String,
     },
+    /// A coverage record introduced a 65th distinct loss stage: the
+    /// validator retains only [`MAX_COVERAGE_LOSS_STAGES`] running
+    /// maxima, so the stream fails closed (stage names never echo).
+    TooManyLossStages {
+        /// 1-based physical line number.
+        line: usize,
+    },
+    /// Retention cap reached: this many further findings were
+    /// counted but not retained. At most one, no line number; the
+    /// count saturates at `u64::MAX`.
+    Truncated {
+        /// Findings dropped after the cap (saturating).
+        dropped: u64,
+    },
 }
 
 impl SessionFinding {
@@ -205,6 +227,15 @@ impl std::fmt::Display for SessionFinding {
             Self::InvalidCombination { line, detail } => {
                 write!(f, "line {line}: invalid combination ({detail})")
             }
+            Self::TooManyLossStages { line } => {
+                write!(
+                    f,
+                    "line {line}: coverage loss exceeds {MAX_COVERAGE_LOSS_STAGES} retained stages (fail-closed)"
+                )
+            }
+            Self::Truncated { dropped } => {
+                write!(f, "+{dropped} further finding(s) truncated")
+            }
         }
     }
 }
@@ -250,38 +281,209 @@ fn required_for(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// Validates one lifecycle session-v1 JSONL stream. Fail-closed: any
-/// defect means the stream must not be evaluated as clean. Checks run
-/// in layers per record — parse, then header (version/kind/session/seq),
-/// then kind shape — plus whole-stream rules (first-is-start,
-/// receipt-last-and-unique, receipt combinations).
-pub fn validate_lifecycle_session(text: &str) -> Vec<SessionFinding> {
-    let mut out = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() {
-        out.push(SessionFinding::EmptyStream);
-        return out;
+/// Validated receipt verdict: the closed vocabulary the receipt
+/// shape check enforces (a misshapen verdict never becomes one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleVerdict {
+    /// Stored receipt claims a clean window.
+    Clean,
+    /// Stored receipt claims a partial window.
+    Partial,
+    /// Stored receipt claims truncation.
+    Truncated,
+}
+
+impl LifecycleVerdict {
+    /// Wire spelling (`clean`/`partial`/`truncated`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Partial => "partial",
+            Self::Truncated => "truncated",
+        }
     }
-    let mut session: Option<String> = None;
-    let mut want_seq: u64 = 1;
-    let mut receipt_line: Option<usize> = None;
-    let mut receipt_count: usize = 0;
-    // P6-N1 whole-stream state: start uniqueness + receipt loss vs
-    // every coverage loss (monotonicity checked after the loop).
-    let mut start_count: usize = 0;
-    let mut coverage_losses: Vec<(usize, BTreeMap<String, u64>)> = Vec::new();
-    let mut receipt_loss: Option<BTreeMap<String, u64>> = None;
-    for (index, line) in lines.iter().enumerate() {
-        let no = index + 1;
+}
+
+impl std::fmt::Display for LifecycleVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Stored receipt counters for replay: allowlisted numeric fields
+/// only (`loss` is the saturating total — stage names never echo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReceiptCounters {
+    admitted: u64,
+    emitted: u64,
+    unfinished: u64,
+    loss: u64,
+    truncated: bool,
+}
+
+/// Last stored coverage counters for replay: allowlisted numeric
+/// fields only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoverageCounters {
+    admitted: u64,
+    emitted: u64,
+    unfinished: u64,
+    loss: u64,
+    unknown: u64,
+    filtered: u64,
+}
+
+/// Validated lifecycle replay: the stored receipt plus the last
+/// stored coverage, populated only when the whole stream validated
+/// with zero findings. Renders allowlisted fields and numeric
+/// counters only — never session/profile/source/stage names or
+/// observation bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifecycleReplay {
+    verdict: LifecycleVerdict,
+    receipt: ReceiptCounters,
+    coverage: Option<CoverageCounters>,
+}
+
+impl LifecycleReplay {
+    /// The stored receipt verdict (drives the replay exit code).
+    #[must_use]
+    pub fn verdict(&self) -> LifecycleVerdict {
+        self.verdict
+    }
+
+    /// Renders the replay exactly: the verdict line, the receipt
+    /// line, and the coverage line (omitted iff the stream carried
+    /// no coverage record).
+    #[must_use]
+    pub fn render_text(&self) -> String {
+        let mut text = format!("lifecycle-session v1 verdict={}\n", self.verdict);
+        let receipt = self.receipt;
+        text.push_str(&format!(
+            "receipt: admitted={} emitted={} unfinished={} loss={} truncated={}\n",
+            receipt.admitted, receipt.emitted, receipt.unfinished, receipt.loss, receipt.truncated
+        ));
+        if let Some(coverage) = self.coverage {
+            text.push_str(&format!(
+                "coverage: admitted={} emitted={} unfinished={} loss={} unknown={} filtered={}\n",
+                coverage.admitted,
+                coverage.emitted,
+                coverage.unfinished,
+                coverage.loss,
+                coverage.unknown,
+                coverage.filtered
+            ));
+        }
+        text
+    }
+}
+
+/// Incremental lifecycle session-v1 validator: push every physical
+/// line exactly once in 1-based order ([`push_line`](Self::push_line)
+/// for decoded lines; the reader entry reports overlong, bad-UTF-8,
+/// and I/O edges itself), then [`finish`](Self::finish) for the
+/// whole-stream rules. Retention is bounded: findings cap at
+/// [`DEFAULT_MAX_FINDINGS`] plus one
+/// [`Truncated`](SessionFinding::Truncated) marker, coverage loss
+/// keeps running per-stage maxima only
+/// ([`MAX_COVERAGE_LOSS_STAGES`]), and `finish` consumes the
+/// validator (retention dropped).
+#[derive(Debug)]
+pub struct SessionValidator {
+    findings: Vec<SessionFinding>,
+    dropped: u64,
+    max_findings: usize,
+    lines_seen: usize,
+    session: Option<String>,
+    want_seq: u64,
+    receipt_line: Option<usize>,
+    receipt_count: usize,
+    start_count: usize,
+    coverage_loss_max: BTreeMap<String, u64>,
+    loss_stages_overflow: bool,
+    last_coverage: Option<CoverageCounters>,
+    receipt_loss: Option<BTreeMap<String, u64>>,
+    replay_receipt: Option<(LifecycleVerdict, ReceiptCounters)>,
+}
+
+impl SessionValidator {
+    /// New validator with the default retained-findings cap.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_findings(DEFAULT_MAX_FINDINGS)
+    }
+
+    /// New validator with an explicit retained-findings cap.
+    #[must_use]
+    pub fn with_max_findings(max_findings: usize) -> Self {
+        Self {
+            findings: Vec::new(),
+            dropped: 0,
+            max_findings,
+            lines_seen: 0,
+            session: None,
+            want_seq: 1,
+            receipt_line: None,
+            receipt_count: 0,
+            start_count: 0,
+            coverage_loss_max: BTreeMap::new(),
+            loss_stages_overflow: false,
+            last_coverage: None,
+            receipt_loss: None,
+            replay_receipt: None,
+        }
+    }
+
+    /// Cap-before-alloc sink: counts without retaining past the cap.
+    fn push_finding(&mut self, finding: SessionFinding) {
+        if self.findings.len() >= self.max_findings {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.findings.push(finding);
+    }
+
+    /// Pushes one decoded line (`line_no` is 1-based physical).
+    /// Overlong lines refuse unparsed here too (the reader entry
+    /// reports them before decoding, with identical numbering).
+    pub fn push_line(&mut self, line_no: usize, line: &str) {
+        self.lines_seen = self.lines_seen.max(line_no);
+        let mut scratch = Vec::new();
+        self.check_line(line_no, line, &mut scratch);
+        for finding in scratch {
+            self.push_finding(finding);
+        }
+    }
+
+    /// Reports an overlong physical line (the reader discards the
+    /// remainder in bounded chunks and continues).
+    fn push_overlong(&mut self, line_no: usize) {
+        self.lines_seen = self.lines_seen.max(line_no);
+        self.push_finding(SessionFinding::Overlong { line: line_no });
+    }
+
+    /// Reports an undecodable physical line (bad UTF-8 continues,
+    /// I/O error aborts — the reader decides).
+    fn push_unparseable(&mut self, line_no: usize) {
+        self.lines_seen = self.lines_seen.max(line_no);
+        self.push_finding(SessionFinding::Unparseable { line: line_no });
+    }
+
+    /// One record through the check layers — parse, then header
+    /// (version/kind/session/seq), then kind shape — into the
+    /// scratch sink (the capped sink drains it after).
+    fn check_line(&mut self, line_no: usize, line: &str, out: &mut Vec<SessionFinding>) {
+        let no = line_no;
         if line.len() > MAX_VALIDATE_LINE_BYTES {
             out.push(SessionFinding::Overlong { line: no });
-            continue;
+            return;
         }
         let parsed: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(_) => {
                 out.push(SessionFinding::Unparseable { line: no });
-                continue;
+                return;
             }
         };
         let Some(obj) = parsed.as_object() else {
@@ -290,21 +492,21 @@ pub fn validate_lifecycle_session(text: &str) -> Vec<SessionFinding> {
                 key: "record".to_owned(),
                 expected: "object".to_owned(),
             });
-            continue;
+            return;
         };
         // Header layer: version, kind, session, seq.
         match obj.get("schema") {
             Some(Value::String(found)) if found == KCRYPTO_LIFECYCLE_SESSION_V1 => {}
             _ => {
                 out.push(SessionFinding::UnknownVersion { line: no });
-                continue;
+                return;
             }
         }
         let kind = match obj.get("kind").and_then(Value::as_str) {
             Some(kind) if KINDS.contains(&kind) => kind,
             _ => {
                 out.push(SessionFinding::BadKind { line: no });
-                continue;
+                return;
             }
         };
         match obj.get("session").and_then(Value::as_str) {
@@ -319,12 +521,12 @@ pub fn validate_lifecycle_session(text: &str) -> Vec<SessionFinding> {
                         expected: "prefixed session id".to_owned(),
                     });
                 }
-                match session.as_deref() {
-                    None => session = Some(got.to_owned()),
+                match self.session.as_deref() {
+                    None => self.session = Some(got.to_owned()),
                     Some(first) if first == got => {}
                     Some(_) => {
                         out.push(SessionFinding::SessionMismatch { line: no });
-                        continue;
+                        return;
                     }
                 }
             }
@@ -333,18 +535,18 @@ pub fn validate_lifecycle_session(text: &str) -> Vec<SessionFinding> {
                     line: no,
                     key: "session".to_owned(),
                 });
-                continue;
+                return;
             }
         }
         match obj.get("seq").and_then(Value::as_u64) {
-            Some(got) if got == want_seq => want_seq += 1,
+            Some(got) if got == self.want_seq => self.want_seq += 1,
             Some(got) => {
                 out.push(SessionFinding::SeqGap {
                     line: no,
-                    want: want_seq,
+                    want: self.want_seq,
                     got,
                 });
-                continue;
+                return;
             }
             None => {
                 out.push(SessionFinding::BadShape {
@@ -352,12 +554,12 @@ pub fn validate_lifecycle_session(text: &str) -> Vec<SessionFinding> {
                     key: "seq".to_owned(),
                     expected: "u64".to_owned(),
                 });
-                continue;
+                return;
             }
         }
         if no == 1 && kind != "session_start" {
             out.push(SessionFinding::FirstNotStart { line: no });
-            continue;
+            return;
         }
         // Kind layer: required keys, then kind-specific shapes.
         let mut missing = false;
@@ -371,15 +573,15 @@ pub fn validate_lifecycle_session(text: &str) -> Vec<SessionFinding> {
             }
         }
         if missing {
-            continue;
+            return;
         }
         match kind {
             "session_start" => {
                 // P6-N1: honest producers emit exactly one start.
-                start_count += 1;
-                if start_count > 1 {
+                self.start_count += 1;
+                if self.start_count > 1 {
                     out.push(SessionFinding::DuplicateStart { line: no });
-                    continue;
+                    return;
                 }
                 // The envelope validates observations against payload-v1
                 // and nothing else: a start record declaring any other
@@ -408,7 +610,7 @@ pub fn validate_lifecycle_session(text: &str) -> Vec<SessionFinding> {
                 }
             }
             "context" => {
-                check_context(obj, no, &mut out);
+                check_context(obj, no, out);
             }
             "observation" => {
                 let record = &obj["record"];
@@ -421,49 +623,256 @@ pub fn validate_lifecycle_session(text: &str) -> Vec<SessionFinding> {
                 }
             }
             "session_receipt" => {
-                receipt_count += 1;
-                if receipt_count > 1 {
+                self.receipt_count += 1;
+                if self.receipt_count > 1 {
                     out.push(SessionFinding::DuplicateReceipt { line: no });
-                    continue;
+                    return;
                 }
-                receipt_line = Some(no);
-                receipt_loss = check_receipt(obj, no, &mut out);
+                self.receipt_line = Some(no);
+                self.note_receipt(obj, no, out);
             }
             "coverage" => {
-                check_counts(obj, no, &mut out);
-                // P6-N1: keep well-shaped coverage loss maps for the
-                // receipt-monotonicity check (misshapen maps already
-                // reported above — never double-counted).
-                if let Some(map) = loss_map_of(obj) {
-                    coverage_losses.push((no, map));
-                }
+                check_counts(obj, no, out);
+                self.note_coverage(obj, no, out);
             }
             _ => {}
         }
     }
-    match receipt_line {
-        None => out.push(SessionFinding::MissingReceipt),
-        Some(line) if line != lines.len() => out.push(SessionFinding::ReceiptNotLast { line }),
-        Some(_) => {}
+
+    /// Folds one coverage record into the running per-stage loss
+    /// maxima (capped — a 65th distinct stage fails closed) and
+    /// retains the last coverage counters for replay. Well-shaped
+    /// maps only (misshapen maps already reported above — never
+    /// double-counted, never retained).
+    fn note_coverage(
+        &mut self,
+        obj: &serde_json::Map<String, Value>,
+        line_no: usize,
+        out: &mut Vec<SessionFinding>,
+    ) {
+        let Some(map) = loss_map_of(obj) else {
+            return;
+        };
+        for (stage, count) in &map {
+            let held = self.coverage_loss_max.get(stage).copied();
+            match held {
+                Some(held) if held >= *count => {}
+                Some(_) => {
+                    self.coverage_loss_max.insert(stage.clone(), *count);
+                }
+                None if self.coverage_loss_max.len() >= MAX_COVERAGE_LOSS_STAGES => {
+                    if !self.loss_stages_overflow {
+                        self.loss_stages_overflow = true;
+                        out.push(SessionFinding::TooManyLossStages { line: line_no });
+                    }
+                }
+                None => {
+                    self.coverage_loss_max.insert(stage.clone(), *count);
+                }
+            }
+        }
+        // Last-coverage counters for replay (populated only when the
+        // whole stream validates — misshapen counters already
+        // refused above, so partial retention is unobservable).
+        let counters = (|| {
+            Some(CoverageCounters {
+                admitted: obj.get("admitted")?.as_u64()?,
+                emitted: obj.get("emitted")?.as_u64()?,
+                unfinished: obj.get("unfinished")?.as_u64()?,
+                loss: map
+                    .values()
+                    .fold(0u64, |total, count| total.saturating_add(*count)),
+                unknown: obj.get("unknown")?.as_u64()?,
+                filtered: obj.get("filtered")?.as_u64()?,
+            })
+        })();
+        if let Some(counters) = counters {
+            self.last_coverage = Some(counters);
+        }
     }
-    // P6-N1: receipt per-stage loss covers EVERY coverage per-stage
-    // loss (the honest producer emits identical maps from the same
-    // totals — a receipt below any coverage stage contradicts it).
-    // Input-free: stage names and counts never echo.
-    if let (Some(line), Some(receipt)) = (receipt_line, receipt_loss.as_ref()) {
-        for (_, coverage) in &coverage_losses {
-            let covered = coverage
-                .iter()
-                .all(|(stage, count)| receipt.get(stage).unwrap_or(&0) >= count);
-            if !covered {
-                out.push(SessionFinding::InvalidCombination {
-                    line,
-                    detail: "receipt loss below coverage loss".to_owned(),
-                });
+
+    /// Validates one receipt, retaining its loss map (for the
+    /// receipt-covers-coverage check at finish) and its replay
+    /// counters. Runs once per stream (repeats refuse above).
+    fn note_receipt(
+        &mut self,
+        obj: &serde_json::Map<String, Value>,
+        line_no: usize,
+        out: &mut Vec<SessionFinding>,
+    ) {
+        let Some(map) = check_receipt(obj, line_no, out) else {
+            return;
+        };
+        self.receipt_loss = Some(map.clone());
+        // A `Some` map means every field parsed (the checker
+        // returns `None` on any shape failure), so the closure
+        // below only re-reads validated values.
+        self.replay_receipt = (|| {
+            let verdict = match obj.get("verdict")?.as_str()? {
+                "clean" => LifecycleVerdict::Clean,
+                "partial" => LifecycleVerdict::Partial,
+                "truncated" => LifecycleVerdict::Truncated,
+                _ => return None,
+            };
+            Some((
+                verdict,
+                ReceiptCounters {
+                    admitted: obj.get("admitted")?.as_u64()?,
+                    emitted: obj.get("emitted")?.as_u64()?,
+                    unfinished: obj.get("unfinished")?.as_u64()?,
+                    loss: map
+                        .values()
+                        .fold(0u64, |total, count| total.saturating_add(*count)),
+                    truncated: obj.get("truncated")?.as_bool()?,
+                },
+            ))
+        })();
+    }
+
+    /// Whole-stream rules (receipt presence/placement plus
+    /// receipt-covers-coverage) and the truncation marker, with the
+    /// replay alongside (populated only when findings are empty).
+    /// Consumes the validator: retention dropped.
+    pub fn finish(mut self) -> (Vec<SessionFinding>, Option<LifecycleReplay>) {
+        if self.lines_seen == 0 {
+            self.push_finding(SessionFinding::EmptyStream);
+        } else {
+            match self.receipt_line {
+                None => self.push_finding(SessionFinding::MissingReceipt),
+                Some(line) if line != self.lines_seen => {
+                    self.push_finding(SessionFinding::ReceiptNotLast { line });
+                }
+                Some(_) => {}
+            }
+            // P6-N1: receipt per-stage loss covers EVERY coverage
+            // per-stage loss (the honest producer emits identical
+            // maps from the same totals — a receipt below any
+            // coverage stage contradicts it). Checked against the
+            // running maxima as one finding per stream (retention
+            // keeps maxima, never per-record maps). Input-free:
+            // stage names and counts never echo.
+            if let (Some(line), Some(receipt)) = (self.receipt_line, self.receipt_loss.as_ref()) {
+                let covered = self
+                    .coverage_loss_max
+                    .iter()
+                    .all(|(stage, count)| receipt.get(stage).unwrap_or(&0) >= count);
+                if !covered {
+                    self.push_finding(SessionFinding::InvalidCombination {
+                        line,
+                        detail: "receipt loss below coverage loss".to_owned(),
+                    });
+                }
+            }
+        }
+        if self.dropped > 0 {
+            self.findings.push(SessionFinding::Truncated {
+                dropped: self.dropped,
+            });
+        }
+        let replay = if self.findings.is_empty() {
+            self.replay_receipt
+                .map(|(verdict, receipt)| LifecycleReplay {
+                    verdict,
+                    receipt,
+                    coverage: self.last_coverage,
+                })
+        } else {
+            None
+        };
+        (self.findings, replay)
+    }
+}
+
+impl Default for SessionValidator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Validates one lifecycle session-v1 JSONL stream from a reader:
+/// same findings as [`validate_lifecycle_session`], O(1) records in
+/// memory, no workload cap (lifecycle streams are bounded per line
+/// only). Reader edges: overlong line → `Overlong` (remainder
+/// discarded in bounded chunks, continue); bad UTF-8 →
+/// `Unparseable` (continue); I/O error → `Unparseable` (abort).
+/// Returns the replay alongside (populated only when findings are
+/// empty — render only after EOF with zero findings).
+pub fn validate_lifecycle_session_reader(
+    reader: impl BufRead,
+) -> (Vec<SessionFinding>, Option<LifecycleReplay>) {
+    let mut reader = reader;
+    let mut validator = SessionValidator::new();
+    let allowance = MAX_VALIDATE_LINE_BYTES as u64 + 2;
+    let mut line_no = 0usize;
+    loop {
+        let mut buf = Vec::new();
+        let n = match reader.by_ref().take(allowance).read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                validator.push_unparseable(line_no + 1);
+                break;
+            }
+        };
+        line_no += 1;
+        // Complete when the newline landed or EOF cut the read short
+        // (unterminated last line); a full allowance without a
+        // newline means the line continues past the cap.
+        if buf.ends_with(b"\n") || (n as u64) < allowance {
+            if buf.ends_with(b"\n") {
+                buf.pop();
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+            }
+            if buf.len() > MAX_VALIDATE_LINE_BYTES {
+                validator.push_overlong(line_no);
+                continue;
+            }
+            match String::from_utf8(buf) {
+                Ok(line) => validator.push_line(line_no, &line),
+                Err(_) => validator.push_unparseable(line_no),
+            }
+        } else {
+            validator.push_overlong(line_no);
+            if !discard_session_line_rest(&mut reader) {
+                validator.push_unparseable(line_no);
+                break;
             }
         }
     }
-    out
+    validator.finish()
+}
+
+/// Discards bytes through the next newline (or EOF) in bounded
+/// chunks, stopping AT the newline (a plain `read` would overshoot
+/// into the next line). Returns false on I/O error.
+fn discard_session_line_rest(reader: &mut impl BufRead) -> bool {
+    loop {
+        let mut chunk = Vec::new();
+        match reader.by_ref().take(8192).read_until(b'\n', &mut chunk) {
+            Ok(0) => return true,
+            Ok(_) if chunk.ends_with(b"\n") || chunk.len() < 8192 => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Validates one lifecycle session-v1 JSONL stream. Fail-closed: any
+/// defect means the stream must not be evaluated as clean. Checks run
+/// in layers per record — parse, then header (version/kind/session/seq),
+/// then kind shape — plus whole-stream rules (first-is-start,
+/// receipt-last-and-unique, receipt combinations). Delegates to
+/// [`SessionValidator`] (same findings as
+/// [`validate_lifecycle_session_reader`]); findings only (replay
+/// arrives with the reader entry).
+pub fn validate_lifecycle_session(text: &str) -> Vec<SessionFinding> {
+    let mut validator = SessionValidator::new();
+    for (index, line) in text.lines().enumerate() {
+        validator.push_line(index + 1, line);
+    }
+    validator.finish().0
 }
 
 /// Header `session` shape (P6-N2): non-empty and matching the
@@ -1431,5 +1840,300 @@ mod tests {
                 "input-free: {finding}"
             );
         }
+    }
+
+    use super::{
+        LifecycleVerdict, MAX_COVERAGE_LOSS_STAGES, SessionValidator,
+        validate_lifecycle_session_reader,
+    };
+    use crate::MAX_VALIDATE_LINE_BYTES;
+    use std::io::Cursor;
+
+    /// Drives the `&str` entry through the incremental validator so
+    /// both findings and replay compare against the reader entry.
+    fn validate_incremental(text: &str) -> (Vec<SessionFinding>, Option<super::LifecycleReplay>) {
+        let mut validator = SessionValidator::new();
+        for (index, line) in text.lines().enumerate() {
+            validator.push_line(index + 1, line);
+        }
+        validator.finish()
+    }
+
+    #[test]
+    fn reader_matches_str_on_findings_and_replay() {
+        let clean = clean_stream();
+        let unterminated = clean.trim_end().to_owned();
+        for text in [
+            clean.as_str(),
+            unterminated.as_str(),
+            BAD_CONTEXT_PROBE,
+            BROKEN_EQUATION_PROBE,
+            "{not json}\n",
+            "",
+        ] {
+            let (str_findings, str_replay) = validate_incremental(text);
+            let (reader_findings, reader_replay) =
+                validate_lifecycle_session_reader(Cursor::new(text.as_bytes()));
+            assert_eq!(
+                validate_lifecycle_session(text),
+                str_findings,
+                "delegation matches: {text:?}"
+            );
+            assert_eq!(reader_findings, str_findings, "findings match: {text:?}");
+            assert_eq!(reader_replay, str_replay, "replay matches: {text:?}");
+        }
+        // The clean stream replays; the broken ones do not.
+        assert!(validate_incremental(&clean).1.is_some());
+        assert!(validate_incremental(BROKEN_EQUATION_PROBE).1.is_none());
+    }
+
+    #[test]
+    fn findings_cap_appends_truncation_marker() {
+        // 20 garbage lines + the missing receipt = 21 findings;
+        // cap 5 retains the first five and counts the rest.
+        let mut validator = SessionValidator::with_max_findings(5);
+        for line_no in 1..=20 {
+            validator.push_line(line_no, "{not json}");
+        }
+        let (findings, replay) = validator.finish();
+        assert!(replay.is_none(), "findings beat replay");
+        assert_eq!(findings.len(), 6, "five retained plus the marker");
+        assert!(
+            findings[..5]
+                .iter()
+                .enumerate()
+                .all(|(index, finding)| matches!(
+                    finding,
+                    SessionFinding::Unparseable { line } if *line == index + 1
+                )),
+            "first five retained in order: {findings:?}"
+        );
+        assert_eq!(
+            findings[5],
+            SessionFinding::Truncated { dropped: 16 },
+            "marker counts the rest"
+        );
+        assert_eq!(findings[5].to_string(), "+16 further finding(s) truncated");
+    }
+
+    fn loss_stream(coverage_losses: &[&str], receipt_loss: &str) -> String {
+        // start(1) + one coverage per entry + one partial receipt,
+        // dense seqs, 4/4/0 equation throughout.
+        let mut lines = vec![start_line(1)];
+        for (index, loss) in coverage_losses.iter().enumerate() {
+            lines.push(format!(
+                "{{\"schema\":\"kryprobe.kcrypto.lifecycle-session/v1\",\"kind\":\"coverage\",\
+                 \"session\":\"session:place\",\"seq\":{},\"admitted\":4,\"emitted\":4,\
+                 \"unfinished\":0,\"loss\":{{{}}},\"unknown\":0,\"filtered\":0}}",
+                index + 2,
+                loss
+            ));
+        }
+        lines.push(format!(
+            "{{\"schema\":\"kryprobe.kcrypto.lifecycle-session/v1\",\"kind\":\"session_receipt\",\
+             \"session\":\"session:place\",\"seq\":{},\"verdict\":\"partial\",\
+             \"admitted\":4,\"emitted\":4,\"unfinished\":0,\"loss\":{{{}}},\"truncated\":false}}",
+            coverage_losses.len() + 2,
+            receipt_loss
+        ));
+        lines.join("\n") + "\n"
+    }
+
+    #[test]
+    fn receipt_covers_running_loss_maxima() {
+        // Maxima across records (a:5, b:1): a covering receipt
+        // validates, a receipt below any maximum refuses.
+        let covered = loss_stream(&["\"a\":2", "\"a\":5,\"b\":1"], "\"a\":5,\"b\":1");
+        assert!(
+            validate_lifecycle_session(&covered).is_empty(),
+            "maxima covered: {covered}"
+        );
+        let below = loss_stream(&["\"a\":2", "\"a\":5,\"b\":1"], "\"a\":4,\"b\":1");
+        let findings = validate_lifecycle_session(&below);
+        assert!(
+            findings.iter().any(
+                |finding| matches!(finding, SessionFinding::InvalidCombination { detail, .. } if detail == "receipt loss below coverage loss")
+            ),
+            "below-maximum refuses: {findings:?}"
+        );
+        for finding in &findings {
+            let rendered = finding.to_string();
+            assert!(
+                !rendered.contains("\"a\"") && !rendered.contains("\"b\""),
+                "stage names never echo: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn sixty_fifth_loss_stage_fails_closed() {
+        // 64 distinct stages validate (boundary); the 65th fails
+        // closed even when the receipt covers every stage.
+        let stages: Vec<String> = (0..65).map(|n| format!("\"s{n:02}\":1")).collect();
+        let full = stages.join(",");
+        let sixty_four_map = stages[..64].join(",");
+        let ok = loss_stream(&[&sixty_four_map], &sixty_four_map);
+        assert!(
+            validate_lifecycle_session(&ok).is_empty(),
+            "64 stages validate"
+        );
+        let over = loss_stream(&[&full], &full);
+        let findings = validate_lifecycle_session(&over);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| matches!(finding, SessionFinding::TooManyLossStages { line: 2 })),
+            "65th stage fails closed: {findings:?}"
+        );
+        for finding in &findings {
+            assert!(
+                !finding.to_string().contains("s0"),
+                "stage names never echo: {finding}"
+            );
+        }
+        assert_eq!(MAX_COVERAGE_LOSS_STAGES, 64, "cap pins at 64");
+    }
+
+    #[test]
+    fn replay_renders_exact_allowlisted_text() {
+        // Verbatim render over the writer-clean stream.
+        let (findings, replay) =
+            validate_lifecycle_session_reader(Cursor::new(clean_stream().as_bytes()));
+        assert!(findings.is_empty(), "clean stream: {findings:?}");
+        let replay = replay.expect("populated when findings empty");
+        assert_eq!(replay.verdict(), LifecycleVerdict::Clean);
+        assert_eq!(
+            replay.render_text(),
+            "lifecycle-session v1 verdict=clean\n\
+             receipt: admitted=2 emitted=2 unfinished=0 loss=0 truncated=false\n\
+             coverage: admitted=2 emitted=2 unfinished=0 loss=0 unknown=0 filtered=0\n"
+        );
+        // Coverage omitted iff no coverage record.
+        let bare = format!("{}\n{}\n", start_line(1), receipt_line(2));
+        let (findings, replay) = validate_lifecycle_session_reader(Cursor::new(bare.as_bytes()));
+        assert!(findings.is_empty(), "bare stream: {findings:?}");
+        assert_eq!(
+            replay.expect("replay").render_text(),
+            "lifecycle-session v1 verdict=clean\n\
+             receipt: admitted=0 emitted=0 unfinished=0 loss=0 truncated=false\n"
+        );
+        // Truncated verdict renders (exit selection is the caller's).
+        let truncated = bare.replacen("\"clean\"", "\"truncated\"", 1).replacen(
+            "\"truncated\":false",
+            "\"truncated\":true",
+            1,
+        );
+        let (findings, replay) =
+            validate_lifecycle_session_reader(Cursor::new(truncated.as_bytes()));
+        assert!(findings.is_empty(), "truncated verdict: {findings:?}");
+        let replay = replay.expect("replay");
+        assert_eq!(replay.verdict(), LifecycleVerdict::Truncated);
+        assert!(
+            replay
+                .render_text()
+                .starts_with("lifecycle-session v1 verdict=truncated\n"),
+            "verdict renders"
+        );
+    }
+
+    #[test]
+    fn reader_overlong_lines_discard_and_continue() {
+        // A mid-stream overlong line (no newline within the
+        // allowance): Overlong at its line, then the stream
+        // continues (the receipt lands — with its own SeqGap, since
+        // the skipped line consumed no seq).
+        let fat = "x".repeat(MAX_VALIDATE_LINE_BYTES + 100);
+        let stream = format!("{}\n{fat}\n{}\n", start_line(1), receipt_line(3));
+        let (findings, replay) = validate_lifecycle_session_reader(Cursor::new(stream.as_bytes()));
+        assert!(replay.is_none());
+        assert!(
+            findings.contains(&SessionFinding::Overlong { line: 2 }),
+            "overlong named: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| matches!(finding, SessionFinding::SeqGap { line: 3, .. })),
+            "stream continues past the discard: {findings:?}"
+        );
+        // Complete-but-fat line (newline inside the allowance):
+        // identical finding, no discard needed.
+        let edge = "x".repeat(MAX_VALIDATE_LINE_BYTES + 1);
+        let stream = format!("{}\n{edge}\n{}\n", start_line(1), receipt_line(3));
+        let (findings, _) = validate_lifecycle_session_reader(Cursor::new(stream.as_bytes()));
+        assert!(
+            findings.contains(&SessionFinding::Overlong { line: 2 }),
+            "complete overlong named: {findings:?}"
+        );
+        // The `&str` entry refuses the same line identically.
+        assert_eq!(
+            validate_lifecycle_session(&edge),
+            vec![
+                SessionFinding::Overlong { line: 1 },
+                SessionFinding::MissingReceipt
+            ]
+        );
+    }
+
+    #[test]
+    fn reader_bad_utf8_continues_and_io_error_aborts() {
+        // Bad UTF-8 mid-stream: Unparseable at its line, then the
+        // stream continues.
+        let mut bytes = format!("{}\n", start_line(1)).into_bytes();
+        bytes.extend_from_slice(b"\xff\xfe\n");
+        bytes.extend_from_slice(format!("{}\n", receipt_line(3)).as_bytes());
+        let (findings, replay) = validate_lifecycle_session_reader(Cursor::new(&bytes));
+        assert!(replay.is_none());
+        assert!(
+            findings.contains(&SessionFinding::Unparseable { line: 2 }),
+            "bad UTF-8 named: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| matches!(finding, SessionFinding::SeqGap { line: 3, .. })),
+            "stream continues past bad UTF-8: {findings:?}"
+        );
+        // I/O error mid-stream: Unparseable at the line in progress,
+        // then abort (nothing past the error is examined).
+        struct FailingRead {
+            bytes: Vec<u8>,
+            fail_after: usize,
+            read_total: usize,
+        }
+        impl std::io::Read for FailingRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.read_total >= self.fail_after {
+                    return Err(std::io::Error::other("scripted read failure"));
+                }
+                let end = (self.read_total + buf.len()).min(self.fail_after);
+                let n = end - self.read_total;
+                buf[..n].copy_from_slice(&self.bytes[self.read_total..end]);
+                self.read_total = end;
+                Ok(n)
+            }
+        }
+        let line_one = format!("{}\n", start_line(1)).into_bytes();
+        let mut full = line_one.clone();
+        full.extend_from_slice(format!("{}\n", receipt_line(2)).as_bytes());
+        let failing = FailingRead {
+            bytes: full,
+            fail_after: line_one.len() + 5,
+            read_total: 0,
+        };
+        let (findings, replay) =
+            validate_lifecycle_session_reader(std::io::BufReader::new(failing));
+        assert!(replay.is_none());
+        assert!(
+            findings.contains(&SessionFinding::Unparseable { line: 2 }),
+            "I/O error named at the line in progress: {findings:?}"
+        );
+        assert!(
+            findings.iter().all(|finding| !matches!(
+                finding,
+                SessionFinding::Unparseable { line } if *line > 2
+            )),
+            "abort examines nothing past the error: {findings:?}"
+        );
     }
 }
