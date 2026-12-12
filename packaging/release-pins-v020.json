@@ -1,7 +1,7 @@
 {
   "$schema": "kryprobe/release-pins-2",
   "release": "0.2.0",
-  "note": "Draft. Fill these values only from reviewed final-source and payload receipts. v020.py refuses null pins, so this file cannot assemble or publish a release yet. Historical v0.1.0 pins stay in release-pins.json.",
+  "note": "Draft. Fill these values only from reviewed final-source and payload receipts. release.py refuses null pins, so this file cannot assemble or publish a release yet. Historical v0.1.0 pins stay in release-pins.json.",
   "source_commit": null,
   "source_tree": null,
   "payload": {
