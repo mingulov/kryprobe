@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 #[path = "support/api_return.rs"]
 mod api_return;
 
+#[path = "support/poll_outage.rs"]
+mod poll_outage;
+
 /// Traffic generator (hash-only mode default; proven lane fixture).
 fn generator_path() -> PathBuf {
     std::env::var_os("KRYPROBE_TEST_TRAFFIC_GENERATOR")
@@ -455,16 +458,17 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 /// needed leg with fired rows panics (fired ⟹ attached ⟹ the gate
 /// missed it — poll-independent proof); otherwise the skip needs
 /// BOTH a PARTIAL trailer naming `attach` (the session admits
-/// attach shortfall) AND a poll-health floor (≥3 successful polls,
-/// last within 5s of exit). Neither conjunct alone suffices: polls
-/// prove window visibility, never attach truth (T2b killed
-/// polls-alone), while outcomes-alone cannot distinguish "needed
-/// refused" from "needed attached but the gate was blind and an
-/// UNRELATED leg refused" (codex tier-2 T3 finding 1 — the floor
-/// rules out total blindness, so a quiet window the polls covered
-/// proves the links were absent). COMPLETE — or PARTIAL without
-/// `attach`, or no trailer, or a missed floor — panics (vmlinux
-/// BTF is immutable so gate/session validation cannot drift apart).
+/// attach shortfall) AND window coverage (no ≥5s blind stretch in
+/// the gate's outage tracker). Neither conjunct alone suffices:
+/// coverage proves window visibility, never attach truth (T2b
+/// killed polls-alone), while outcomes-alone cannot distinguish
+/// "needed refused" from "needed attached but the gate was blind
+/// and an UNRELATED leg refused" (codex tier-2 T3 finding 1 — a
+/// quiet COVERED window proves the links were absent; fixed
+/// counts and freshness bounds cannot substitute — T4 finding 1).
+/// COMPLETE — or PARTIAL without `attach`, or no trailer, or a
+/// blind window — panics (vmlinux BTF is immutable so gate/session
+/// validation cannot drift apart).
 fn gate_needed_links(
     test: &'static str,
     mut guard: ChildGuard,
@@ -522,14 +526,17 @@ fn gate_needed_links(
     // attached-but-unseen is a harness miss, seen-but-refused a
     // contradiction (foreign link or a lying session record).
     let mut seen: HashSet<u32> = HashSet::new();
-    // Window-visibility proof for the text authorizer (codex
-    // tier-2 T3 finding 1): the text exit-3 skip conjoins session
-    // evidence with this floor, ruling out total harness blindness
-    // (a blind gate over attached needs + an unrelated refusal
-    // would otherwise skip). The JSON path ignores these — the
-    // audit is ground truth there.
-    let mut bpftool_successes = 0u32;
-    let mut last_poll_success = None::<Instant>;
+    // Window-coverage proof for the text authorizer (codex tier-2
+    // T3 finding 1, mechanism T4 finding 1): the text exit-3 skip
+    // conjoins session evidence with this outage tracker, ruling
+    // out harness blindness (a blind gate over attached needs + an
+    // unrelated refusal would otherwise skip). Coverage, not
+    // magnitude or recency: any fixed success count and any
+    // freshness bound are satisfiable by polls entirely outside
+    // the capture window (pre-attach successes, post-detach empty
+    // poll — the child stays alive after detach). The JSON path
+    // ignores this — the audit is ground truth there.
+    let mut outage = poll_outage::PollOutage::new();
     // Log the first poll immediately (evidence progress trail).
     let mut last_log = Instant::now() - Duration::from_secs(10);
     loop {
@@ -551,9 +558,10 @@ fn gate_needed_links(
                 // The skip is authorized by the session's own
                 // retained outcomes (codex tier-2 T2b finding 2),
                 // with the text path additionally conjoining the
-                // poll-health floor (T3 finding 1 — outcomes alone
-                // cannot rule out total blindness there): both
-                // authorizers below panic on any shape where the
+                // window-coverage floor (T3 finding 1, mechanism
+                // T4 finding 1 — outcomes alone cannot rule out
+                // blindness there): both authorizers below panic on
+                // any shape where the
                 // session demonstrably attached a leg the gate
                 // never saw (harness miss) or where the outcome
                 // signal itself is lost (fail loud, never assume
@@ -567,8 +575,7 @@ fn gate_needed_links(
                         test,
                         &need_ids,
                         &stdout,
-                        bpftool_successes,
-                        last_poll_success,
+                        outage.blind(Instant::now()),
                     );
                 }
                 println!(
@@ -583,8 +590,7 @@ fn gate_needed_links(
             );
         }
         if let Some(ids) = link_target_ids_or_none() {
-            bpftool_successes += 1;
-            last_poll_success = Some(Instant::now());
+            outage.note_success();
             let counts = count_ids(&ids);
             let fresh = |id: u32| counts.get(&id).copied().unwrap_or(0);
             let based = |id: u32| base.get(&id).copied().unwrap_or(0);
@@ -612,6 +618,8 @@ fn gate_needed_links(
                 );
                 last_log = Instant::now();
             }
+        } else {
+            outage.note_failure(Instant::now());
         }
         assert!(
             start.elapsed() < Duration::from_secs(GATE_SECS),
@@ -831,26 +839,28 @@ fn authorize_gate_skip_json(
 /// existed ⟹ the gate missed it — poll-independent proof, checked
 /// first); otherwise the skip needs BOTH a PARTIAL trailer naming
 /// `attach` (the session itself admits attach shortfall: attached
-/// < expected or a darkened family) AND the poll-health floor
-/// (`successes >= 3`, last success within 5s of exit). The floor
-/// rules out total harness blindness (codex tier-2 T3 finding 1):
-/// a blind gate over attached needs plus an UNRELATED refusal
-/// yields exactly the dry + PARTIAL:attach shape, so outcomes
-/// alone cannot authorize it — but a quiet window the polls
-/// covered proves the links were absent (links persist; a
-/// mid-window success with live links would have seen them).
-/// COMPLETE — or PARTIAL without `attach`, or no trailer, or a
-/// missed floor — panics (vmlinux BTF is immutable, so the gate's
-/// validation cannot drift from the session's). Returns only on
-/// an honest skip. Residual one-sidedness (documented): an
-/// attached-but-dry needed leg with no ambient rows skips instead
-/// of running asserts — invisible in text mode by construction.
+/// < expected or a darkened family) AND window coverage
+/// (`window_blind == false` from the gate's outage tracker).
+/// Coverage rules out harness blindness (codex tier-2 T3 finding 1,
+/// mechanism T4 finding 1): a blind gate over attached needs plus
+/// an UNRELATED refusal yields exactly the dry + PARTIAL:attach
+/// shape, so outcomes alone cannot authorize it — but a quiet
+/// window with no ≥5s blind stretch proves the links were absent
+/// (links persist; any mid-window success with live links would
+/// have seen them). Fixed counts and freshness bounds cannot
+/// substitute: both are satisfiable by polls entirely outside the
+/// capture window. COMPLETE — or PARTIAL without `attach`, or no
+/// trailer, or a blind window — panics (vmlinux BTF is immutable,
+/// so the gate's validation cannot drift from the session's).
+/// Returns only on an honest skip. Residual one-sidedness
+/// (documented): an attached-but-dry needed leg with no ambient
+/// rows skips instead of asserting — invisible in text mode by
+/// construction.
 fn authorize_gate_skip_text(
     test: &'static str,
     need_ids: &[(&'static str, u32)],
     stdout: &str,
-    successes: u32,
-    last_success: Option<Instant>,
+    window_blind: bool,
 ) {
     for (symbol, _) in need_ids {
         assert!(
@@ -859,12 +869,8 @@ fn authorize_gate_skip_text(
         );
     }
     assert!(
-        successes >= 3,
-        "{test}: text exit-3 skip needs window-visibility proof — bpftool answered {successes}x (< 3): harness blindness, and PARTIAL:attach may name unrelated legs, not a refusal"
-    );
-    assert!(
-        last_success.is_some_and(|at| at.elapsed() < Duration::from_secs(5)),
-        "{test}: text exit-3 skip needs a fresh window view — last successful bpftool poll is stale: harness missed the window, not a refusal"
+        !window_blind,
+        "{test}: text exit-3 skip needs window coverage — bpftool was blind for ≥5s of the gate window (or never answered): harness blindness, and PARTIAL:attach may name unrelated legs, not a refusal"
     );
     match gate_text_attach_weak(stdout) {
         Some(true) => {
@@ -1295,102 +1301,99 @@ mod gate_outcome_tests {
         "PARTIAL: attach\n",
     );
 
-    /// Healthy window view for authorizer tests (proves the polls
-    /// covered the window, isolating the outcome branches).
-    fn fresh_polls() -> (u32, Option<Instant>) {
-        (3, Some(Instant::now()))
-    }
-
     #[test]
     fn text_authorizer_skips_on_dry_partial_attach() {
-        let (successes, last) = fresh_polls();
         authorize_gate_skip_text(
             "t",
             &[("crypto_alloc_tfm_node", 101), ("crypto_ahash_digest", 102)],
             DRY_PARTIAL_STDOUT,
-            successes,
-            last,
+            false,
         );
     }
 
     #[test]
     #[should_panic(expected = "fired rows")]
     fn text_authorizer_panics_on_fired_need() {
-        // Fired rows are poll-independent proof: blind polls do not
-        // change the verdict or the message (fired check first).
+        // Fired rows are poll-independent proof: a blind window does
+        // not change the verdict or the message (fired check first).
         let stdout = DRY_PARTIAL_STDOUT.replace(
             "TOTAL(api-returns)",
             "ahash digest sha256 generic 3 2688 3 0 0\nTOTAL(api-returns)",
         );
-        authorize_gate_skip_text("t", &[("crypto_ahash_digest", 102)], &stdout, 0, None);
+        authorize_gate_skip_text("t", &[("crypto_ahash_digest", 102)], &stdout, true);
     }
 
     #[test]
     #[should_panic(expected = "attach-complete session")]
     fn text_authorizer_panics_on_complete() {
-        let (successes, last) = fresh_polls();
         authorize_gate_skip_text(
             "t",
             &[("crypto_ahash_digest", 102)],
             "TOTAL(api-returns) - - - 0 0 0 0 0\nCOMPLETE\n",
-            successes,
-            last,
+            false,
         );
     }
 
     #[test]
     #[should_panic(expected = "attach-complete session")]
     fn text_authorizer_panics_on_partial_without_attach() {
-        let (successes, last) = fresh_polls();
         authorize_gate_skip_text(
             "t",
             &[("crypto_ahash_digest", 102)],
             "TOTAL(api-returns) - - - 0 0 0 0 0\nPARTIAL: capture-integrity\n",
-            successes,
-            last,
+            false,
         );
     }
 
     #[test]
     #[should_panic(expected = "no COMPLETE/PARTIAL trailer")]
     fn text_authorizer_panics_without_trailer() {
-        let (successes, last) = fresh_polls();
         authorize_gate_skip_text(
             "t",
             &[("crypto_ahash_digest", 102)],
             "TOTAL(api-returns) - - - 0 0 0 0 0\n",
-            successes,
-            last,
+            false,
         );
     }
 
     #[test]
     #[should_panic(expected = "harness blindness")]
     fn text_authorizer_panics_on_blind_partial_attach() {
-        // Tier-2 T3 finding 1 regression case: dry + PARTIAL:attach
-        // with zero successful polls is exactly the blind-gate /
-        // unrelated-refusal shape — the trailer may name legs this
-        // test never needed, so the skip is unauthorized.
+        // Tier-2 T3 finding 1 regression case (mechanism T4 finding
+        // 1): dry + PARTIAL:attach on a blind window is exactly the
+        // blind-gate / unrelated-refusal shape — the trailer may
+        // name legs this test never needed, so the skip is
+        // unauthorized. The timing shapes feeding the flag (T4-1's
+        // pre-attach + sliver successes with a blind middle) are
+        // pinned on the tracker itself (poll_outage tests).
         authorize_gate_skip_text(
             "t",
             &[("crypto_alloc_tfm_node", 101), ("crypto_ahash_digest", 102)],
             DRY_PARTIAL_STDOUT,
-            0,
-            None,
+            true,
         );
     }
 
     #[test]
-    #[should_panic(expected = "stale")]
-    fn text_authorizer_panics_on_stale_polls() {
-        // Count alone is not coverage: early successes plus a
-        // missed window are still blindness.
+    #[should_panic(expected = "harness blindness")]
+    fn text_authorizer_panics_on_t4_shape_wired_through_tracker() {
+        // Tier-2 T4 finding 1 end-to-end shape: successes before
+        // attach and one sliver after detach, blind during capture
+        // — the latched outage must refuse the skip (no fixed
+        // count or freshness bound sees this shape).
+        let t0 = Instant::now();
+        let mut outage = poll_outage::PollOutage::new();
+        outage.note_success();
+        outage.note_success();
+        outage.note_success();
+        outage.note_failure(t0);
+        outage.note_failure(t0 + Duration::from_secs(16));
+        outage.note_success();
         authorize_gate_skip_text(
             "t",
             &[("crypto_alloc_tfm_node", 101), ("crypto_ahash_digest", 102)],
             DRY_PARTIAL_STDOUT,
-            3,
-            Some(Instant::now() - Duration::from_secs(30)),
+            outage.blind(t0 + Duration::from_secs(20)),
         );
     }
 
@@ -1452,6 +1455,16 @@ mod gate_outcome_tests {
     fn bytgid_sum_mismatch_panics() {
         let out = dump(&["@bytgid[222]: 50"]);
         gate_bytgid_cell("t", &out, &[], 222, 49);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows u64")]
+    fn bytgid_saturating_sum_overflow_panics() {
+        // Tier-2 T4 finding 2 regression: cells u64::MAX + 1
+        // saturated to u64::MAX and passed against @c = u64::MAX
+        // — a wrapped sum is oracle fault, never agreement.
+        let out = dump(&["@bytgid[111]: 18446744073709551615", "@bytgid[222]: 1"]);
+        gate_bytgid_cell("t", &out, &[], 222, u64::MAX);
     }
 
     #[test]
@@ -2737,7 +2750,9 @@ fn parse_bytgid_line(line: &str) -> Option<(u32, u64)> {
 /// misread exactly that shape); pid cells must be unique (a map
 /// dump has unique keys); and the parsed cell SUM must equal the
 /// `@c` total (both maps increment per firing — disagreement is
-/// oracle fault). A `@bytgid` mention on stderr with no parsed
+/// oracle fault; summed checked — a wrapped sum is fault, never
+/// agreement: codex tier-2 T4 finding 2). A `@bytgid` mention on
+/// stderr with no parsed
 /// stdout map is drift (same round-19 argument as `@c`); stderr
 /// noise beside a valid stdout map is ignored (a warning echoing
 /// the script must not red a good map). Mid-line stdout mentions
@@ -2793,7 +2808,14 @@ fn gate_bytgid_cell(
             seen_pids.insert(*pid),
             "{test}: duplicate @bytgid[{pid}] cells (a map dump has unique keys): {stdout_lines:?}"
         );
-        sum = sum.saturating_add(*count);
+        // Summed checked (codex tier-2 T4 finding 2): a wrapped
+        // sum is oracle fault, never agreement — cells u64::MAX +
+        // 1 saturated to u64::MAX and passed against @c = u64::MAX.
+        sum = sum.checked_add(*count).unwrap_or_else(|| {
+            panic!(
+                "{test}: @bytgid cell sum overflows u64 (both maps increment per firing — oracle fault): {stdout_lines:?}"
+            )
+        });
         if *pid == tgid {
             ours = Some(*count);
         }
