@@ -72,9 +72,7 @@ pub fn resolve(
             refused: 0,
         },
     };
-    recount(&mut response);
     truncate_to_budget(&mut response)?;
-    recount(&mut response);
     response.validate()?;
     Ok(response)
 }
@@ -240,8 +238,18 @@ fn recount(response: &mut SnapshotResponse) {
 /// Convert request-order tail associations into budget errors until the
 /// response fits the byte budget. Refuses when even the all-errors
 /// response cannot fit.
-fn truncate_to_budget(response: &mut SnapshotResponse) -> Result<(), MetadataUnavailable> {
-    while response.encoded_len()? > MAX_SNAPSHOT_RESPONSE_BYTES {
+///
+/// Shared by the frozen core resolver and the workload helper: both
+/// twins call this one finalizer. Counters are recomputed before every
+/// size check — each popped association shrinks a status counter or
+/// grows the error count, and the wire size must size the counters
+/// being shipped, not the originals.
+pub fn truncate_to_budget(response: &mut SnapshotResponse) -> Result<(), MetadataUnavailable> {
+    loop {
+        recount(response);
+        if response.encoded_len()? <= MAX_SNAPSHOT_RESPONSE_BYTES {
+            return Ok(());
+        }
         let Some(dropped) = response.associations.pop() else {
             return Err(MetadataUnavailable::BudgetExceeded);
         };
@@ -252,7 +260,6 @@ fn truncate_to_budget(response: &mut SnapshotResponse) -> Result<(), MetadataUna
         });
         response.status = ResponseStatus::Truncated;
     }
-    Ok(())
 }
 
 /// Verify that a response answers a request: session equality, kernel
