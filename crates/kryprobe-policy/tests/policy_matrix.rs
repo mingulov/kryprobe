@@ -965,7 +965,10 @@ fn nonzero_totals_carrier_still_counts_as_activity() {
 }
 
 #[test]
-fn empty_match_matches_every_observation_of_source() {
+fn empty_match_matches_every_activity_observation_of_source() {
+    // (Renamed codex T2b finding 4: zero-call totals carriers are
+    // not activity evidence and never match — both fixtures below
+    // carry nonzero calls.)
     let observations = vec![
         agg_obs(
             1,
