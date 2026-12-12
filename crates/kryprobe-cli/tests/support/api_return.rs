@@ -157,8 +157,17 @@ fn assert_report_shape_core(doc: &Value) -> ShapeCore {
                 "probes_attached" => attached = Some(value),
                 "probes_expected" => expected = Some(value),
                 // Collected, not skipped (codex T1 finding 4): the
-                // wrappers pin darkened-vs-status consistency.
-                "uncovered:families_darkened" => darkened = Some(value),
+                // wrappers pin darkened-vs-status consistency — but
+                // only the Attachment dim emits it (tier-1 round-30
+                // U-M1, mirroring the quiescence guard below):
+                // presence anywhere else is a defect.
+                "uncovered:families_darkened" => {
+                    assert!(
+                        kind == CoverageDimension::Attachment,
+                        "darkened marker outside attachment: {kind:?}"
+                    );
+                    darkened = Some(value);
+                }
                 "uncovered:kernel_delivery_unmeasured" | "uncovered:completion_unobserved" => {
                     assert_eq!(value, 1);
                 }
@@ -383,7 +392,8 @@ pub(super) fn assert_report_shape_degraded(doc: &Value, ops_required: bool) {
 /// session, including fully-dry (zero rows). Shape-owned
 /// counters are skipped (asserted in the shape half);
 /// `uncovered:families_darkened` is the one waived marker (the
-/// degradation being skipped around, not a loss) — every other
+/// degradation being skipped around, not a loss — in Attachment
+/// only, tier-1 round-30 U-M1) — every other
 /// unexpected counter (including present `queued_omissions`)
 /// must be zero.
 #[allow(dead_code)]
@@ -432,8 +442,14 @@ pub(super) fn assert_report_loss_free(doc: &Value) {
                     ),
                     "quiescence marker outside aggregate/detailed: {kind:?}"
                 ),
-                // The waived degradation marker (not a loss).
-                "uncovered:families_darkened" => {}
+                // The waived degradation marker (not a loss) — but
+                // only Attachment emits it (tier-1 round-30 U-M1,
+                // mirroring the shape guard): presence elsewhere
+                // is a defect, not a waived degradation.
+                "uncovered:families_darkened" => assert!(
+                    kind == CoverageDimension::Attachment,
+                    "darkened marker outside attachment: {kind:?}"
+                ),
                 "predrop_destroy_skip" => {} // documented destroy-only inventory
                 _ => assert_eq!(value, 0, "unexpected counter {name} in {kind:?}"),
             }
@@ -941,6 +957,28 @@ fn degraded_shape_pins_core_and_consistency() {
     assert!(
         std::panic::catch_unwind(|| assert_report_shape_degraded(&complete, true)).is_err(),
         "fabricated verdict accepted"
+    );
+    // Wrong-dim darkened marker (tier-1 round-30 U-M1): only
+    // Attachment emits it — injected into aggregate_counts of an
+    // otherwise healthy full base it must panic in the full
+    // report, the degraded wrapper, and the loss half alike (the
+    // guards are kind-only, value-blind).
+    let mut wrong_dim = pending_base_doc();
+    wrong_dim["coverage"]["aggregate_counts"]["counters"]
+        .as_array_mut()
+        .expect("counters")
+        .push(json!({"name": "uncovered:families_darkened", "value": "3"}));
+    assert!(
+        std::panic::catch_unwind(|| assert_report(&wrong_dim)).is_err(),
+        "wrong-dim darkened accepted by full report"
+    );
+    assert!(
+        std::panic::catch_unwind(|| assert_report_shape_degraded(&wrong_dim, true)).is_err(),
+        "wrong-dim darkened accepted by degraded shape"
+    );
+    assert!(
+        std::panic::catch_unwind(|| assert_report_loss_free(&wrong_dim)).is_err(),
+        "wrong-dim darkened accepted by loss half"
     );
 }
 
