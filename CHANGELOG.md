@@ -16,7 +16,7 @@ any schema change requires an ADR plus a version bump.
   reports incomplete live installation with exit 3.
 - Scoped policy checks preserve incomplete coverage and unevaluable
   rules as `INCONCLUSIVE` (exit 3) instead of a false `CLEAN`; report
-  and watch keep their own `PARTIAL` coverage signal with exit 3.
+  and watch signal partial coverage with exit 3.
   `--duration` is bounded to 1–86400 seconds.
 - Live JSON reports redact sampled kernel stack IPs by default;
   `--expose-stack-ips` explicitly includes them for local diagnosis.
