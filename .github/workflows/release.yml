@@ -13,7 +13,9 @@
 # asset names, the notes path and the pins filename from the tag, and
 # packaging/release/verify-release-ci.py gates on the required lanes parsed
 # from the tag tree's own ci.yml. The pins commit must be a descendant of
-# the tag peel changing ONLY the tag's pins file. Release tooling comes
+# the tag peel changing ONLY the tag's pins file. The resolved tooling SHA
+# must be reachable from main history (gated before the verifier runs).
+# Release tooling comes
 # from a separately resolved tools_ref (default: the tag itself): tags cut
 # before the releaser merged (v0.4.0) dispatch tools_ref at a reviewed main
 # commit carrying packaging/release/*, because their pins-only descendant
@@ -207,9 +209,16 @@ jobs:
               # peeled ^{} line when present (annotated tags), else the
               # plain hit.
               WANT="$TOOLS_REF"
-              TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$WANT" "$WANT^{}" | awk -v want="$WANT" '
-                $2 == want {plain=$1; c_plain++}
-                $2 == want"^{}" {peeled=$1; c_peeled++}
+              # Ref-format gate: the exact queried name is validated before
+              # ls-remote, so traversal and escape spellings fail closed
+              # instead of reaching the resolver.
+              git check-ref-format "$WANT" || { echo "tooling ref invalid" >&2; exit 1; }
+              # Values reach awk via the environment (ENVIRON): the -v flag
+              # interprets backslash escapes in the value, which would let
+              # a crafted ref corrupt the exact-match comparison.
+              TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$WANT" "$WANT^{}" | WANT="$WANT" awk '
+                $2 == ENVIRON["WANT"] {plain=$1; c_plain++}
+                $2 == ENVIRON["WANT"]"^{}" {peeled=$1; c_peeled++}
                 END {
                   if (c_plain > 1 || c_peeled > 1) exit 1
                   if (peeled != "") print peeled
@@ -224,10 +233,18 @@ jobs:
               # present, else the tag plain hit, else the branch hit.
               WANT_TAG="refs/tags/$TOOLS_REF"
               WANT_BRANCH="refs/heads/$TOOLS_REF"
-              TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$WANT_TAG" "$WANT_TAG^{}" "$WANT_BRANCH" | awk -v tag="$WANT_TAG" -v branch="$WANT_BRANCH" '
-                $2 == tag {tag_plain=$1; c_tag++}
-                $2 == tag"^{}" {tag_peeled=$1; c_tagpeeled++}
-                $2 == branch {branch_sha=$1; c_branch++}
+              # Ref-format gate: the exact queried names are validated
+              # before ls-remote, so traversal and escape spellings fail
+              # closed instead of reaching the resolver.
+              git check-ref-format "$WANT_TAG" || { echo "tooling ref invalid" >&2; exit 1; }
+              git check-ref-format "$WANT_BRANCH" || { echo "tooling ref invalid" >&2; exit 1; }
+              # Values reach awk via the environment (ENVIRON): the -v flag
+              # interprets backslash escapes in the value, which would let
+              # a crafted ref corrupt the exact-match comparison.
+              TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$WANT_TAG" "$WANT_TAG^{}" "$WANT_BRANCH" | WANT_TAG="$WANT_TAG" WANT_BRANCH="$WANT_BRANCH" awk '
+                $2 == ENVIRON["WANT_TAG"] {tag_plain=$1; c_tag++}
+                $2 == ENVIRON["WANT_TAG"]"^{}" {tag_peeled=$1; c_tagpeeled++}
+                $2 == ENVIRON["WANT_BRANCH"] {branch_sha=$1; c_branch++}
                 END {
                   if (c_tag > 1 || c_tagpeeled > 1 || c_branch > 1) exit 1
                   tag_hit = (tag_plain != "" || tag_peeled != "")
@@ -264,6 +281,48 @@ jobs:
           fetch-depth: 1
           sparse-checkout: .github/workflows/ci.yml
           persist-credentials: false
+      - name: require tooling from main history
+        # Tooling provenance, rule (b): require-green executes the
+        # tooling-supplied verifier and publish runs tooling release.py
+        # with write+attest permissions, so the resolved TOOLING_SHA must
+        # sit in auditable main history. Resolve exact refs/heads/main
+        # with the same equality rule, fetch both SHAs, and require
+        # TOOLING_SHA to be an ancestor of main. The v0.4.0 bootstrap
+        # dispatches tooling at a reviewed main SHA, so it passes; an
+        # unreviewed side ref fails closed here, before the verifier
+        # ever runs.
+        env:
+          TOOLING_SHA: ${{ steps.tooling.outputs.tooling_sha }}
+        run: |
+          set -euo pipefail
+          # Exact-match rule: git ls-remote patterns match suffixes, so
+          # the output may carry decoys. The full ref name is compared
+          # for equality; zero or multiple exact hits fail closed.
+          WANT_MAIN="refs/heads/main"
+          MAIN_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$WANT_MAIN" | WANT_MAIN="$WANT_MAIN" awk '
+            $2 == ENVIRON["WANT_MAIN"] {sha=$1; c++}
+            END { if (c != 1) exit 1; print sha }')" || { echo "main has no single exact ref" >&2; exit 1; }
+          # The SHA comes from ls-remote output: refuse any newline
+          # before validating, so a crafted ref cannot smuggle extra
+          # lines into later commands.
+          case "${MAIN_SHA:-}" in
+          *'
+          '*) echo "main has no single exact ref" >&2; exit 1 ;;
+          esac
+          # Whole-value SHA check: exactly 40 chars, all lowercase hex.
+          # Never line-oriented grep here: grep passes when ANY line
+          # matches, so a multiline value would slip through.
+          case "$MAIN_SHA" in
+            ????????????????????????????????????????) ;;
+            *) echo "main has no single exact ref" >&2; exit 1 ;;
+          esac
+          case "$MAIN_SHA" in
+            *[!0-9a-f]*) echo "main has no single exact ref" >&2; exit 1 ;;
+          esac
+          git init -q toolhist
+          git -C toolhist fetch -q --no-tags "https://github.com/${{ github.repository }}.git" "$TOOLING_SHA" "$MAIN_SHA"
+          git -C toolhist merge-base --is-ancestor "$TOOLING_SHA" "$MAIN_SHA" || { echo "tooling is not in main history" >&2; exit 1; }
+          echo "tooling $TOOLING_SHA is in main history at $MAIN_SHA"
       - name: wait for green ci.yml on the tag commit
         id: wait
         env:
@@ -326,6 +385,10 @@ jobs:
         # releases) to a full immutable tooling SHA, and publish consumes
         # the same SHA: this checkout cannot drift from the tree the
         # verifier ran from. Audit the dispatch against that SHA.
+        # Provenance note: require-green already gated this exact SHA
+        # into main history before the verifier ran, and the steps below
+        # assert HEAD equals that same SHA, so no second ancestry fetch
+        # runs here.
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ env.TOOLING_SHA }}
@@ -354,6 +417,7 @@ jobs:
           test "$(git -C src rev-parse HEAD)" = "$PEEL"
           test "$(git -C tools rev-parse HEAD)" = "$TOOLING_SHA"
           git -C src fetch --no-tags origin "$PINS_SHA"
+          test "$(git -C src cat-file -t "$PINS_SHA")" = commit
           git -C src merge-base --is-ancestor "$PEEL" "$PINS_SHA"
           test "$(git -C src diff --name-only "$PEEL" "$PINS_SHA")" = \
             "${{ steps.names.outputs.pins_file }}" || \

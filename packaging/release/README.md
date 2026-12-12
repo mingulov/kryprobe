@@ -159,6 +159,16 @@ main commit that carries the release tooling:
 gh workflow run release.yml -f tag=v0.4.0 -f pins_sha=<pins-only-descendant-sha> -f tools_ref=<reviewed-main-sha>
 ```
 
+Tooling provenance: `require-green` gates the resolved tooling SHA into
+`main` history (exact `refs/heads/main` resolution, then
+`merge-base --is-ancestor`) before the tooling-supplied verifier runs,
+so dispatched tooling always comes from auditable `main` history --
+whether the default tag peel or an explicit reviewed `main` SHA for a
+tag that predates the releaser. `tools_ref` spellings are
+ref-format-validated and exact-matched (traversal and escape spellings
+fail closed), and the pins SHA is type-checked as a commit object after
+fetch.
+
 A tag without valid schema-2 pins is refused by `release.py` itself
 (missing, null or wrong-schema pins file), so the workflow carries no
 per-version gating.
