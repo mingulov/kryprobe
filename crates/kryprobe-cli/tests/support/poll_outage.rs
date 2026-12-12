@@ -12,7 +12,9 @@
 //! alive after detach through fence-close and render). Links
 //! persist from attach to session end, so what matters is that no
 //! long blind stretch hides the attached interval — any mid-window
-//! success would have seen persistent links.
+//! success would have seen persistent links. Zero data reads as
+//! uncovered (fail closed, tier-1 round-38): a virgin tracker or
+//! an all-fail window authorizes nothing.
 
 use std::time::{Duration, Instant};
 
@@ -21,23 +23,28 @@ const OUTAGE_SECS: u64 = 5;
 
 /// Tracks whether bpftool polling ever went blind for a contiguous
 /// stretch of the gate window. Every poll records exactly one call;
-/// `now` is caller-supplied so tests drive fake timelines.
+/// `now` is caller-supplied so tests drive fake timelines. Fail
+/// closed: `blind()` stays true until at least one success proves
+/// the window was visible (tier-1 round-38).
 #[derive(Debug, Default)]
 pub(super) struct PollOutage {
     blind_since: Option<Instant>,
     saw_outage: bool,
+    saw_success: bool,
 }
 
 impl PollOutage {
-    /// Fresh tracker: nothing recorded, no outage latched.
+    /// Fresh tracker: nothing recorded, reads blind (fail closed).
     pub(super) fn new() -> Self {
         Self::default()
     }
 
-    /// Record a successful poll: clears the current blind stretch.
-    /// A latched outage stays latched — recovery does not rewrite
-    /// the gap (the T4-1 shape recovers on the post-detach sliver).
+    /// Record a successful poll: proves visibility (fail-closed
+    /// release) and clears the current blind stretch. A latched
+    /// outage stays latched — recovery does not rewrite the gap
+    /// (the T4-1 shape recovers on the post-detach sliver).
     pub(super) fn note_success(&mut self) {
+        self.saw_success = true;
         self.blind_since = None;
     }
 
@@ -52,16 +59,22 @@ impl PollOutage {
         }
     }
 
-    /// True when the window lacks coverage at `now`: a latched
-    /// mid-window outage, or the CURRENT (tail) blind stretch
-    /// reaching `OUTAGE_SECS`. The gate evaluates this at exit-3, so
-    /// head, middle, and tail stretches share the one predicate
-    /// (freshness-at-exit is the tail case of it — no separate
-    /// recency check). Residual (documented): a blind tail under 5s
-    /// with attach slower than window-minus-5s could still hide
-    /// links — a sick verifier plus a total post-attach bpftool
-    /// outage plus an unrelated refusal plus dry ambient.
+    /// True when the window lacks coverage at `now`: no success
+    /// ever recorded (virgin tracker or all-fail window — fail
+    /// closed: a child exiting before the first poll reaches the
+    /// authorizer with zero records), a latched mid-window outage,
+    /// or the CURRENT (tail) blind stretch reaching `OUTAGE_SECS`.
+    /// The gate evaluates this at exit-3, so head, middle, and tail
+    /// stretches share the one predicate (freshness-at-exit is the
+    /// tail case of it — no separate recency check). Residual
+    /// (documented, narrowed): a blind tail under 5s AFTER a
+    /// success, with attach slower than window-minus-5s, could
+    /// still hide links — a sick verifier plus a total post-attach
+    /// bpftool outage plus an unrelated refusal plus dry ambient.
     pub(super) fn blind(&self, now: Instant) -> bool {
+        if !self.saw_success {
+            return true;
+        }
         if self.saw_outage {
             return true;
         }
@@ -92,12 +105,38 @@ mod tests {
 
     #[test]
     fn contiguous_outage_latches() {
+        // Seeded with one success so this pins the ≥5s latch, not
+        // the fail-closed rule (virgin/all-fail reads blind via
+        // saw_success — pinned below).
         let t0 = Instant::now();
         let mut outage = PollOutage::new();
+        outage.note_success();
         outage.note_failure(t0);
         assert!(!outage.blind(at(t0, 4)));
         outage.note_failure(at(t0, 5));
         assert!(outage.blind(at(t0, 5)));
+    }
+
+    #[test]
+    fn virgin_tracker_is_blind() {
+        // Tier-1 round-38: a child exiting before the first poll
+        // reaches the authorizer with zero records — no-data must
+        // read as uncovered (the authorizer messages promise "or
+        // never answered").
+        let outage = PollOutage::new();
+        assert!(outage.blind(Instant::now()));
+    }
+
+    #[test]
+    fn all_fail_span_under_threshold_is_blind() {
+        // Tier-1 round-38: a sub-5s total-bpftool-outage window
+        // never latches the ≥5s stretch, but zero successes means
+        // zero visibility — still blind.
+        let t0 = Instant::now();
+        let mut outage = PollOutage::new();
+        outage.note_failure(t0);
+        outage.note_failure(at(t0, 4));
+        assert!(outage.blind(at(t0, 4)));
     }
 
     #[test]
