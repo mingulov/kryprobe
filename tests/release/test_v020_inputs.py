@@ -136,6 +136,14 @@ class TagDerivation(unittest.TestCase):
             with self.subTest(tag=bad), self.assertRaises(REL.ReleaseError):
                 REL.parse_tag(bad)
 
+    def test_non_ascii_digits_refuse(self):
+        # TAG_RE is [0-9], matching the CI grep: Python \d would accept
+        # non-ASCII decimal digits (Arabic-Indic, fullwidth) that the
+        # workflow gate rejects.
+        for bad in ("v٠.٤.٠", "v４.０.０", "v0.٤.0"):
+            with self.subTest(tag=bad), self.assertRaises(REL.ReleaseError):
+                REL.parse_tag(bad)
+
 
 class PinsValidation(unittest.TestCase):
     def test_real_v010_record_validates(self):
@@ -164,6 +172,18 @@ class PinsValidation(unittest.TestCase):
         with self.assertRaises(REL.ReleaseError):
             REL.verified_pins({"$schema": "kryprobe/release-pins-9",
                                "release": "0.4.0"}, "0.4.0")
+
+    def test_schema2_for_v010_refuses(self):
+        # v0.1.0 is an immutable schema-1 historical record: schema-2
+        # pins naming 0.1.0 on either side are refused, symmetric with
+        # the schema-1 lock.
+        _binary, _vendor, pins = v2_fixtures("0.1.0")
+        with self.assertRaisesRegex(REL.ReleaseError, "historical v0.1.0"):
+            REL.verified_pins(pins, "0.1.0")
+        _binary, _vendor, pins = v2_fixtures("0.4.0")
+        pins["release"] = "0.1.0"
+        with self.assertRaisesRegex(REL.ReleaseError, "historical v0.1.0"):
+            REL.verified_pins(pins, "0.4.0")
 
 
 class ReleaseInputsV2(unittest.TestCase):
@@ -297,6 +317,40 @@ class ReleaseInputsV2(unittest.TestCase):
     def test_missing_notes_refuse(self):
         with self.assertRaisesRegex(REL.ReleaseError, "release notes"):
             REL.portable_notes_v2(self.staging, "a" * 40, "9.9.9")
+
+    def test_rebuilt_dist_outputs_ignored_unexpected_refused(self):
+        # A re-dispatch after a post-upload failure re-downloads the
+        # draft with the pipeline's own five rebuilt outputs alongside
+        # the two staging inputs (v2 stage names carry a -stage- infix,
+        # so the rebuilt archives land under distinct names). Exactly
+        # those five are ignored, never trusted; anything else refuses.
+        for version in self.VERSIONS:
+            with self.subTest(version=version):
+                binary, vendor, pins = v2_fixtures(version)
+                staging = self.write_inputs(version, binary, vendor)
+                for name in ("RELEASE-MANIFEST.json", "RELEASE-NOTES.md",
+                             "SHA256SUMS", REL.binary_asset(version),
+                             REL.source_asset(version)):
+                    (staging / name).write_bytes(b"rebuilt, never trusted")
+                got_binary, got_vendor = REL.verify_staging_v2(
+                    staging, pins, version)
+                self.assertEqual(got_binary, binary)
+                self.assertEqual(got_vendor, vendor)
+                (staging / "evidence.csv").write_text("private\n")
+                with self.assertRaises(REL.ReleaseError):
+                    REL.verify_staging_v2(staging, pins, version)
+
+    def test_nonregular_staging_entry_refuses(self):
+        for version in self.VERSIONS:
+            with self.subTest(version=version):
+                binary, vendor, pins = v2_fixtures(version)
+                staging = self.write_inputs(version, binary, vendor)
+                (staging / REL.binary_stage_v2(version)).rename(
+                    staging / "real.tar.gz")
+                (staging / REL.binary_stage_v2(version)).symlink_to(
+                    staging / "real.tar.gz")
+                with self.assertRaises(REL.ReleaseError):
+                    REL.verify_staging_v2(staging, pins, version)
 
 
 def git(repo, *args):
