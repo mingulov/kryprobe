@@ -961,13 +961,19 @@ fn degraded_shape_pins_core_and_consistency() {
     // Wrong-dim darkened marker (tier-1 round-30 U-M1): only
     // Attachment emits it — injected into aggregate_counts of an
     // otherwise healthy full base it must panic in the full
-    // report, the degraded wrapper, and the loss half alike (the
-    // guards are kind-only, value-blind).
+    // report, the degraded wrapper, and the loss half alike.
+    // Value 0 (tier-1 round-31 U-M1, mirroring the quiescence
+    // trigger): value-neutral injection — the dedicated arms
+    // intercept by name first, so the value never reaches a
+    // default in unmutated code; 0 additionally discriminates
+    // arm-deletion (with the dedicated arms removed, 0 would
+    // pass via the catch-alls while a nonzero value would still
+    // panic), proving the guards do the rejecting.
     let mut wrong_dim = pending_base_doc();
     wrong_dim["coverage"]["aggregate_counts"]["counters"]
         .as_array_mut()
         .expect("counters")
-        .push(json!({"name": "uncovered:families_darkened", "value": "3"}));
+        .push(json!({"name": "uncovered:families_darkened", "value": "0"}));
     assert!(
         std::panic::catch_unwind(|| assert_report(&wrong_dim)).is_err(),
         "wrong-dim darkened accepted by full report"
