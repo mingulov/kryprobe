@@ -50,7 +50,9 @@ EXPECTED = {
         "decoy_tgid_guard_drops_foreign", "decoy_stale_generation_drops"],
     ("kryprobe-privilege", "kcrypto_agg"): [
         "skcipher_exactness", "aead_exactness_and_bad_tag_errors", "hash_points_observed",
-        "burst_exactness_near_million", "kcfg_roundtrip_matches_resolver"],
+        "burst_exactness_near_million", "kcfg_roundtrip_matches_resolver",
+        "akcipher_sync_terminal_error_is_err_with_first_errno",
+        "queued_lengths_and_kerr_stay_honest", "unproven_params_yield_rows_without_params"],
     ("kryprobe-privilege", "kcrypto_attach"): [
         "attach_all_points", "pin_roundtrip_proves_r2_and_cleanup"],
     ("kryprobe-privilege", "kcrypto_canary"): [
