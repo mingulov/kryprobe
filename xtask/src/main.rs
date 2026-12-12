@@ -12,6 +12,7 @@ mod root;
 mod seam;
 
 use child::run_child;
+use child::run_child_in;
 use child::run_child_in_timeout;
 use std::env;
 use std::fs;
@@ -168,7 +169,14 @@ fn verify_supply() -> i32 {
             return 4;
         }
     }
-    let deny = run_child("cargo", &["deny", "--locked", "check"]);
+    // A13: deny reads its config from the cwd and the audit lock paths
+    // are root-relative, so every child runs from the workspace root
+    // (`deny.toml` is root-unique) no matter where xtask starts.
+    let Some(root) = root::climb_to("deny.toml") else {
+        eprintln!("xtask verify supply: cannot find workspace root (no deny.toml above here)");
+        return 1;
+    };
+    let deny = run_child_in(&root, "cargo", &["deny", "--locked", "check"]);
     if deny != 0 {
         return deny;
     }
@@ -182,7 +190,7 @@ fn verify_supply() -> i32 {
             args.push("--no-fetch");
         }
         args.extend(["--file", lock]);
-        let code = run_child("cargo", &args);
+        let code = run_child_in(&root, "cargo", &args);
         if code != 0 {
             return code;
         }

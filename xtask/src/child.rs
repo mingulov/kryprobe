@@ -14,6 +14,19 @@ pub(crate) fn run_child(program: &str, args: &[&str]) -> i32 {
     run_child_spawn(program, args, None)
 }
 
+/// Same as [`run_child`] but running in `dir` (A13: deny is
+/// cwd-dependent, so supply children run from the workspace root
+/// no matter where xtask starts).
+pub(crate) fn run_child_in(dir: &Path, program: &str, args: &[&str]) -> i32 {
+    let mut rendered = String::from(program);
+    for arg in args {
+        rendered.push(' ');
+        rendered.push_str(arg);
+    }
+    println!("+ cd {} && {rendered}", dir.display());
+    run_child_spawn(program, args, Some(dir))
+}
+
 /// Same as [`run_child`] but with an explicit working directory,
 /// and kills the child after `timeout_secs`, returning `None`
 /// (4B-L2: the bpf-linker hang flake must surface as a loud
