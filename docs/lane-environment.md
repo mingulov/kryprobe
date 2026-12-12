@@ -43,11 +43,11 @@ deviations in the lane evidence.
 
 ## Test-body prerequisites (env-gated, F-C3)
 
-Two `live_k5` bodies need host prerequisites beyond root + BTF. When a
-prerequisite is missing the body skips LOUDLY — it prints
-`SKIP (env-gated): <body> requires <prereq>; see
+Four bodies need host prerequisites beyond root + BTF (two `live_k5`,
+two `kcrypto_agg`). When a prerequisite is missing the body skips
+LOUDLY — it prints `SKIP (env-gated): <body> requires <prereq>; see
 docs/lane-environment.md` and exits 0 with its 1-passed summary. The
-sudo runner accepts ONLY these two bodies' markers
+sudo runner accepts ONLY these four bodies' markers
 (`scripts/sudo_lane.py::ENV_GATED_BODIES`); any other skip text, on
 any body, still FAILs. The lane never installs prerequisites (no
 shared-machine mutation); operators satisfy them out of band.
@@ -64,6 +64,19 @@ shared-machine mutation); operators satisfy them out of band.
   env-skips there. Do NOT rename the group per-distro in the
   test — the nobody-leg attestation pins `Uid: 65534` and the
   group is part of that pinned identity.
+- `akcipher_sync_terminal_error_is_err_with_first_errno` requires
+  `keyutils-and-ENOSYS-pkey-decrypt`: the `keyctl`/`openssl` tools on
+  a host whose `keyctl pkey_decrypt` fails `ENOSYS` (a kernel without
+  asymmetric-decrypt support). Debian/Ubuntu: `apt install keyutils`;
+  Fedora: `dnf install keyutils`. The ENOSYS behavior is a kernel
+  property, not an installable package: decrypt-capable kernels,
+  kernels refusing the pad/encrypt legs, and hosts without the tools
+  all env-skip. Garbled tool output still FAILs (broken tooling).
+- `unproven_params_yield_rows_without_params` requires
+  `unproven-params-host`: a kernel where the K5 params group does not
+  resolve, so the alloc chase runs fail-soft. Params-bearing kernels
+  (the chase is proven there and this contract is vacuous) env-skip.
+  Nothing to install; run the lane on a fail-soft host to execute it.
 
 ## What is NOT pinned (ambient, record in evidence)
 

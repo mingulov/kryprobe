@@ -83,6 +83,17 @@ fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
 }
 
+/// Loud env-gate marker (F-C3): the sudo runner accepts a skip ONLY
+/// from an allowlisted body printing this exact line
+/// (`scripts/sudo_lane.py::ENV_GATED_BODIES`; prerequisites in
+/// `docs/lane-environment.md`). Byte-identical to the helper in
+/// `kryprobe-cli/tests/live_k5.rs` (separate test targets cannot
+/// share it — keep the format strings in sync by review). Never
+/// silent, never general.
+fn print_env_gate_skip(test: &str, prereq: &str) {
+    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
+}
+
 /// Any-kind validated count (tier-1 round-13 S-MAJOR-5): the
 /// coarse lane gate matches bring-up/`detect`/canary (≥1 validated
 /// hook of either kind) — per-test `require_*` gates enforce the
@@ -2068,11 +2079,24 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
         dir,
     };
     let run = |prog: &str, args: &[&str]| -> Option<()> {
-        let out = std::process::Command::new(prog)
+        // Missing tool binary is host-prereq variance, not breakage:
+        // env-gate (never a silent pass). A failing openssl run below
+        // stays a loud SKIP (lane FAIL) — the tool exists but broke.
+        let out = match std::process::Command::new(prog)
             .args(args)
             .current_dir(&km.dir)
             .output()
-            .ok()?;
+        {
+            Ok(out) => out,
+            Err(err) => {
+                println!("akcipher oracle: cannot run {prog} ({:?})", err.kind());
+                print_env_gate_skip(
+                    "akcipher_sync_terminal_error_is_err_with_first_errno",
+                    "keyutils-and-ENOSYS-pkey-decrypt",
+                );
+                return None;
+            }
+        };
         if out.status.success() {
             return Some(());
         }
@@ -2160,18 +2184,34 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         .output()
     {
         Ok(out) => out,
+        // Host-prereq variance (missing tool): env-gate, never silent.
+        // `err.kind()` only — a raw io error string is external text.
         Err(err) => {
-            println!("SKIP: ENOSYS probe cannot run keyctl: {err}");
+            println!("ENOSYS probe: cannot run keyctl ({:?})", err.kind());
+            print_env_gate_skip(
+                "akcipher_sync_terminal_error_is_err_with_first_errno",
+                "keyutils-and-ENOSYS-pkey-decrypt",
+            );
             return false;
         }
     };
     match out.status.code() {
+        // Host-prereq variance (kernel lacks the parser / FIPS refuses
+        // the pad): the lane cannot be established here — env-gate.
         Some(14) => {
-            println!("SKIP: ENOSYS probe padd failed (needs pkcs8_key_parser)");
+            println!("ENOSYS probe: padd failed (needs pkcs8_key_parser)");
+            print_env_gate_skip(
+                "akcipher_sync_terminal_error_is_err_with_first_errno",
+                "keyutils-and-ENOSYS-pkey-decrypt",
+            );
             return false;
         }
         Some(15) => {
-            println!("SKIP: ENOSYS probe encrypt failed (FIPS pkcs1pad refusal?)");
+            println!("ENOSYS probe: encrypt failed (FIPS pkcs1pad refusal?)");
+            print_env_gate_skip(
+                "akcipher_sync_terminal_error_is_err_with_first_errno",
+                "keyutils-and-ENOSYS-pkey-decrypt",
+            );
             return false;
         }
         _ => {}
@@ -2182,12 +2222,20 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
             .and_then(|rc| rc.parse().ok())
     });
     match probe_rc {
+        // Host-prereq variance (decrypt-capable kernel): this oracle
+        // needs a failing decrypt — env-gate.
         Some(0) => {
             println!(
-                "SKIP: host decrypts (decrypt-capable); the ENOSYS lane needs a failing decrypt"
+                "ENOSYS probe: host decrypts (decrypt-capable); the ENOSYS lane needs a failing decrypt"
+            );
+            print_env_gate_skip(
+                "akcipher_sync_terminal_error_is_err_with_first_errno",
+                "keyutils-and-ENOSYS-pkey-decrypt",
             );
             return false;
         }
+        // Unintelligible tool output stays a loud SKIP (lane FAIL):
+        // broken tooling, not a host profile.
         None => {
             println!("SKIP: ENOSYS probe has no PROBE_RC marker (keyctl output garbled?)");
             return false;
@@ -2202,7 +2250,15 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         println!("ENOSYS probe: decrypt fails ENOSYS (lane admitted)");
         true
     } else {
-        println!("SKIP: decrypt fails, but not ENOSYS (not the ENOSYS lane); stderr={stderr:?}");
+        // Host-prereq variance (differently-failing decrypt): env-gate.
+        // rc only — raw tool stderr is external text and could smuggle
+        // skip-words past the marker rule.
+        let rc = out.status.code();
+        println!("ENOSYS probe: decrypt fails, but not ENOSYS (rc={rc:?}; not the ENOSYS lane)");
+        print_env_gate_skip(
+            "akcipher_sync_terminal_error_is_err_with_first_errno",
+            "keyutils-and-ENOSYS-pkey-decrypt",
+        );
         false
     }
 }
@@ -2273,7 +2329,10 @@ fn keyctl_pkey_traffic(km: &RsaKeymat) -> Option<(u32, Option<i32>)> {
          P=$(keyctl padd asymmetric kp @s < \"$4\") || exit 14; \
          keyctl pkey_encrypt \"$P\" 0 \"$2\" enc=pkcs1 > \"$3-priv\" || exit 15; \
          keyctl pkey_decrypt \"$P\" 0 \"$3-priv\" enc=pkcs1 > \"$5/pt.bin\"; echo DEC_RC=$?";
-    let out = std::process::Command::new("keyctl")
+    // The probe admitted this lane on a working keyctl seconds ago;
+    // a spawn failure here is a broken machine, not variance — loud
+    // SKIP (lane FAIL), never a silent pass.
+    let out = match std::process::Command::new("keyctl")
         .arg("session")
         .arg("-")
         .arg("sh")
@@ -2286,7 +2345,13 @@ fn keyctl_pkey_traffic(km: &RsaKeymat) -> Option<(u32, Option<i32>)> {
         .arg(&km.priv_der)
         .arg(&km.dir)
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(err) => {
+            println!("SKIP: keyctl traffic cannot run keyctl: {err:?}");
+            return None;
+        }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     println!(
@@ -2582,8 +2647,14 @@ fn unproven_params_yield_rows_without_params() {
     // host the alloc chase is proven and this contract is vacuous.
     let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
     if k5.params_ok {
+        // Host-prereq variance (params-bearing kernel): this contract
+        // covers the fail-soft path only — env-gate.
         println!(
-            "SKIP: unproven_params_yield_rows_without_params needs unproven params (host proves them)"
+            "unproven-params oracle: host proves params; this contract covers the fail-soft path only"
+        );
+        print_env_gate_skip(
+            "unproven_params_yield_rows_without_params",
+            "unproven-params-host",
         );
         return;
     }

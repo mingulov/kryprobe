@@ -98,10 +98,15 @@ class BodyAccounting(unittest.TestCase):
             with self.subTest(code=code, output=output):
                 self.assertEqual(lane.body_verdict(code, output), "FAIL")
 
-    def test_env_gate_allowlist_is_exactly_the_two_documented_bodies(self):
+    def test_env_gate_allowlist_is_exactly_the_four_documented_bodies(self):
         self.assertEqual(lane.ENV_GATED_BODIES, {
             ("kryprobe-cli", "live_k5", "attribution_golden_python"): "bpftrace",
             ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): "nogroup",
+            ("kryprobe-privilege", "kcrypto_agg",
+             "akcipher_sync_terminal_error_is_err_with_first_errno"):
+                "keyutils-and-ENOSYS-pkey-decrypt",
+            ("kryprobe-privilege", "kcrypto_agg",
+             "unproven_params_yield_rows_without_params"): "unproven-params-host",
         })
 
     def test_env_gated_skip_needs_allowlist_marker_and_clean_residual(self):
@@ -110,27 +115,41 @@ class BodyAccounting(unittest.TestCase):
                   "see docs/lane-environment.md")
         marker2 = ("SKIP (env-gated): setcap_roundtrip_unpriv requires nogroup; "
                    "see docs/lane-environment.md")
+        key_agg = ("kryprobe-privilege", "kcrypto_agg")
+        marker3 = ("SKIP (env-gated): akcipher_sync_terminal_error_is_err_with_first_errno "
+                   "requires keyutils-and-ENOSYS-pkey-decrypt; see docs/lane-environment.md")
+        marker4 = ("SKIP (env-gated): unproven_params_yield_rows_without_params "
+                   "requires unproven-params-host; see docs/lane-environment.md")
         self.assertEqual(lane.body_verdict(0, marker + "\n" + PASS, key, "attribution_golden_python"),
                          "ENV_GATED_SKIP")
         self.assertEqual(lane.body_verdict(0, marker2 + "\n" + PASS, key, "setcap_roundtrip_unpriv"),
                          "ENV_GATED_SKIP")
+        self.assertEqual(lane.body_verdict(
+            0, marker3 + "\n" + PASS, key_agg,
+            "akcipher_sync_terminal_error_is_err_with_first_errno"), "ENV_GATED_SKIP")
+        self.assertEqual(lane.body_verdict(
+            0, marker4 + "\n" + PASS, key_agg,
+            "unproven_params_yield_rows_without_params"), "ENV_GATED_SKIP")
         # libtest pretty framing: the body's marker lands inline after
         # "test <body> ... " (observed on fedora) — still gated.
         inline = "test attribution_golden_python ... " + marker + "\nok\n" + PASS
         self.assertEqual(lane.body_verdict(0, inline, key, "attribution_golden_python"),
                          "ENV_GATED_SKIP")
-        for name, output in [
+        for case_key, name, output in [
             # allowlisted body, plain SKIP without the loud marker
-            ("attribution_golden_python", "SKIP: requires bpftrace\n" + PASS),
+            (key, "attribution_golden_python", "SKIP: requires bpftrace\n" + PASS),
             # marker for the wrong prerequisite
-            ("attribution_golden_python", marker2 + "\n" + PASS),
+            (key, "attribution_golden_python", marker2 + "\n" + PASS),
             # marker plus unexplained skip text
-            ("attribution_golden_python", marker + "\ndecoy: cell denied; skipping\n" + PASS),
+            (key, "attribution_golden_python",
+             marker + "\ndecoy: cell denied; skipping\n" + PASS),
             # non-allowlisted body printing the marker
-            ("stack_symbol_smoke", marker + "\n" + PASS),
+            (key, "stack_symbol_smoke", marker + "\n" + PASS),
+            # allowlisted body printing another body's marker
+            (key_agg, "unproven_params_yield_rows_without_params", marker3 + "\n" + PASS),
         ]:
             with self.subTest(name=name, output=output):
-                self.assertEqual(lane.body_verdict(0, output, key, name), "FAIL")
+                self.assertEqual(lane.body_verdict(0, output, case_key, name), "FAIL")
         # unidentified caller (legacy shape): any skip fails
         self.assertEqual(lane.body_verdict(0, marker + "\n" + PASS), "FAIL")
         # nonzero exit never env-gates
