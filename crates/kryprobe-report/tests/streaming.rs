@@ -405,9 +405,12 @@ fn soak_observation(clock: u64) -> String {
 
 /// Minimal bulk record: unknown kind, so only envelope/shape/clock checks
 /// apply. `format!`, not `serde_json`, keeps debug-mode generation fast.
+/// Same `session:soak` id as the envelopes: one summary covers one
+/// session (A1), so the soak stream must stay single-session to validate
+/// clean.
 fn soak_probe(clock: u64) -> String {
     format!(
-        "{{\"schema\":\"kryprobe.event/v0\",\"kind\":\"p\",\"session_id\":\"s:x\",\
+        "{{\"schema\":\"kryprobe.event/v0\",\"kind\":\"p\",\"session_id\":\"session:soak\",\
          \"record_id\":\"r:{clock}\",\"monotonic_ns\":\"{clock}\",\"payload\":{{}}}}"
     )
 }
