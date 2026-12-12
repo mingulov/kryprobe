@@ -136,6 +136,10 @@ jobs:
       PINS_SHA: ${{ needs.require-green.outputs.pins_sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: refuse already-published v0.1.0
+        run: |
+          set -euo pipefail
+          if [ "$TAG" = v0.1.0 ]; then echo 'v0.1.0 is already published; the release workflow refuses v0.1.0' >&2; exit 1; fi
       - name: checkout tag sources
         # Pinned: actions/checkout v4.2.2 (release pipelines pin actions).
         # Full history: the v0.1.0 path diffs runtime build inputs against
@@ -162,9 +166,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$TAG" | grep -Eq '^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
-          # Defense in depth: require-green already refused v0.1.0, but the
-          # publish job must not depend on that gate alone.
-          if [ "$TAG" = v0.1.0 ]; then echo 'v0.1.0 is already published; the release workflow refuses v0.1.0' >&2; exit 1; fi
+          # v0.1.0 was already refused by the first step, before any checkout.
           VER="${TAG#v}"
           case "$VER" in
             0.1.0) PINS_FILE="packaging/release-pins.json" ;;

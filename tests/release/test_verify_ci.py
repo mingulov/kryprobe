@@ -277,6 +277,34 @@ class ReleaseWorkflowWiringTest(unittest.TestCase):
         self.assertIn(refusal, self.require_green)
         self.assertIn(refusal, self.publish)
 
+    def test_v010_refusal_precedes_first_tag_use_in_publish(self):
+        import re
+        refusal = ("v0.1.0 is already published; "
+                   "the release workflow refuses v0.1.0")
+        steps = [match.start() for match in
+                 re.finditer(r"^      - name: ", self.publish, re.M)]
+        self.assertGreaterEqual(len(steps), 2,
+                                "publish job must have steps")
+        bounds = steps + [len(self.publish)]
+        blocks = [self.publish[bounds[i]:bounds[i + 1]]
+                  for i in range(len(steps))]
+        refusal_idx = next(
+            i for i, block in enumerate(blocks) if refusal in block)
+        self.assertEqual(
+            refusal_idx, 0,
+            "v0.1.0 refusal must be the first publish step")
+        tag_use_idx = next(
+            i for i, block in enumerate(blocks) if "env.TAG" in block)
+        checkout_idx = next(
+            i for i, block in enumerate(blocks)
+            if "actions/checkout@" in block)
+        self.assertLess(refusal_idx, tag_use_idx)
+        self.assertLess(refusal_idx, checkout_idx)
+        refusal_pos = self.publish.index(refusal)
+        self.assertLess(refusal_pos, self.publish.index("env.TAG"))
+        self.assertLess(refusal_pos,
+                        self.publish.index("actions/checkout@"))
+
     def test_checkouts_do_not_persist_credentials(self):
         import re
         checkouts = [match.start() for match in
