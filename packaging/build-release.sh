@@ -84,7 +84,7 @@ if [ ! -d "$DEST_PARENT" ]; then
     echo "build-release.sh: dest parent missing: $DEST_PARENT" >&2
     exit 1
 fi
-DEST="$(CDPATH='' cd "$DEST_PARENT" && pwd)/$(basename -- "$DEST")"
+DEST="$(CDPATH='' cd -- "$DEST_PARENT" && pwd)/$(basename -- "$DEST")"
 # Caller-relative cargo: a $CARGO/--cargo spelling containing `/`
 # resolves against the caller's directory, but both build phases and
 # verification run after `cd` — absolutize the parent now, before the
@@ -97,7 +97,7 @@ case "$CARGO_BIN" in
     */*)
         CARGO_PARENT=$(dirname -- "$CARGO_BIN")
         CARGO_BASE=$(basename -- "$CARGO_BIN")
-        CARGO_PARENT_ABS=$(CDPATH='' cd "$CARGO_PARENT" 2>/dev/null && pwd) || {
+        CARGO_PARENT_ABS=$(CDPATH='' cd -- "$CARGO_PARENT" 2>/dev/null && pwd) || {
             echo "build-release.sh: cargo dir missing: $CARGO_PARENT" >&2
             exit 1
         }
@@ -199,6 +199,7 @@ if [ "$BUILD_CODE" -ne 0 ]; then
 fi
 # Exactly one executable compiler-artifact per binary from this one
 # invocation; missing or ambiguous refuses loudly before staging.
+# Identical paths deduped (unique); only distinct paths count as ambiguous.
 artifact_of() {
     jq -s -r --arg name "$1" \
         '[.[] | select(.reason == "compiler-artifact" and .target.name == $name and (.executable // "") != "") | .executable] | unique | if length == 0 then error("missing executable artifact for \($name)") elif length > 1 then error("ambiguous executable artifacts for \($name): \(join(", "))") else .[0] end' \
