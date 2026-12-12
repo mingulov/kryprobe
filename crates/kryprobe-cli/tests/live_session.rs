@@ -819,10 +819,13 @@ fn live_proof_probe_cells(symbol: &str) -> (&'static str, &'static str) {
 /// True when the outcome carries a fired agg row from the needed
 /// symbol's probe (calls > 0 over any result/algorithm — error
 /// rows still prove the probe fired, hence the link existed).
-/// Queued completions never yield agg rows (the chase is skipped
-/// on QUEUED and they divert to totals-only), so a queued-only
-/// leg reads dry here — the documented attached-but-dry
-/// one-sidedness, not a missed firing (tier-1 round-33).
+/// Queued completions never yield agg rows: on the gated raw legs
+/// the chase is skipped on QUEUED and they divert to totals-only,
+/// while the shash legs are fully synchronous (QUEUED unreachable
+/// — see the `observe_queued_unattributed` doc in kcrypto.rs). A
+/// queued-only leg would read dry here — the documented
+/// attached-but-dry one-sidedness, not a missed firing (tier-1
+/// round-33; qualified round-34).
 fn live_proof_fired(
     observations: &[kryprobe_core::evidence::NativeObservation],
     symbol: &str,
