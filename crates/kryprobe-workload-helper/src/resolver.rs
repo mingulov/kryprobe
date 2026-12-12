@@ -30,20 +30,22 @@
 //!   (entries examined plus queued directories).
 //!
 //! [`ScanBudget`]: crate::host_reader::ScanBudget
-//! - The response is recounted exactly, tail-truncated to the byte budget
-//!   (mirroring the frozen truncation semantics), revalidated, and its
-//!   outcome retained in bounded history.
+//! - The response is finalized to the byte budget by the shared core
+//!   finalizer (exact recount before every size check), revalidated,
+//!   and its outcome retained in bounded history.
 //!
 //! [`resolve()`]: kryprobe_core::workload::resolve
 //! [`HelperCounters`]: crate::cache::HelperCounters
 
 use crate::cache::{HelperCounters, LiveBinding, OutcomeRecord, ResolverCache, span_elapsed};
 use crate::host_reader::{HostReadError, HostView, RealFs, ScanBudget};
+#[cfg(test)]
+use kryprobe_core::workload::ResponseStatus;
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, HELPER_REQUEST_TIMEOUT_NS, KernelIdentity,
     METHOD_METADATA_FILE, MetadataSnapshot, MetadataUnavailable, Relationship, ResolvedAssociation,
-    ResponseStatus, SnapshotCounters, SnapshotErrorCode, SnapshotInterval, SnapshotKeyDetail,
-    SnapshotKeyError, SnapshotRequest, SnapshotResponse, ValidityInterval, WorkloadOrigin, resolve,
+    SnapshotErrorCode, SnapshotInterval, SnapshotKeyDetail, SnapshotKeyError, SnapshotRequest,
+    SnapshotResponse, ValidityInterval, WorkloadOrigin, resolve, truncate_to_budget,
 };
 
 /// Boot-nanosecond clock (uptime-derived in production, scripted in
@@ -147,9 +149,7 @@ impl Resolver {
         // as asserted through this path.
         honor_explicit_stale(&mut response, &effective);
         self.upgrade_unresolved(&mut response, &host_kernel, clock, start_ns, now_ns);
-        recount(&mut response);
         truncate_to_budget(&mut response)?;
-        recount(&mut response);
         response.validate()?;
         self.cache.record_outcome(OutcomeRecord {
             at_ns: now_ns,
@@ -436,45 +436,6 @@ fn convert_list_to_unsupported(response: &mut SnapshotResponse, indices: &[usize
     for index in ordered {
         convert_one_to_unsupported(response, index);
     }
-}
-
-/// Recompute exact counters over the current associations/errors.
-fn recount(response: &mut SnapshotResponse) {
-    let mut resolved: u64 = 0;
-    let mut unresolved: u64 = 0;
-    for assoc in &response.associations {
-        match assoc.evidence.status {
-            AttributionStatus::Verified | AttributionStatus::Asserted => resolved += 1,
-            AttributionStatus::Unresolved
-            | AttributionStatus::Ambiguous
-            | AttributionStatus::Stale
-            | AttributionStatus::Unsupported => unresolved += 1,
-        }
-    }
-    response.counters = SnapshotCounters {
-        resolved,
-        unresolved,
-        refused: response.errors.len() as u64,
-    };
-}
-
-/// Tail-truncate to the response byte budget, mirroring the frozen
-/// resolver semantics: request-order tail associations convert to
-/// `BudgetExceeded` errors (status `Truncated`) until the response fits;
-/// an unwritable key set refuses outright.
-fn truncate_to_budget(response: &mut SnapshotResponse) -> Result<(), MetadataUnavailable> {
-    while response.encoded_len()? > kryprobe_core::workload::MAX_SNAPSHOT_RESPONSE_BYTES {
-        let Some(dropped) = response.associations.pop() else {
-            return Err(MetadataUnavailable::BudgetExceeded);
-        };
-        response.errors.push(SnapshotKeyError {
-            key: dropped.key,
-            code: SnapshotErrorCode::BudgetExceeded,
-            detail: SnapshotKeyDetail::BudgetDropped,
-        });
-        response.status = ResponseStatus::Truncated;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

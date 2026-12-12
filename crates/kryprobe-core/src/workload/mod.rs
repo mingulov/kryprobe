@@ -29,7 +29,7 @@ pub use metadata::{
     WORKLOAD_METADATA_SCHEMA_FNV1A, metadata_schema_drifted, metadata_schema_fnv1a_hex,
 };
 pub use observation::WorkloadObservation;
-pub use resolve::{bind_response_to_request, chunk_sequence_complete, resolve};
+pub use resolve::{bind_response_to_request, chunk_sequence_complete, resolve, truncate_to_budget};
 pub use scope::{
     ScopeDecision, ScopePartition, SelectorError, WorkloadSelector, decide_workload_scope,
 };
