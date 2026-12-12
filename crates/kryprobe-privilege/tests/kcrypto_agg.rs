@@ -2079,21 +2079,26 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
         dir,
     };
     let run = |prog: &str, args: &[&str]| -> Option<()> {
-        // Missing tool binary is host-prereq variance, not breakage:
-        // env-gate (never a silent pass). A failing openssl run below
-        // stays a loud SKIP (lane FAIL) — the tool exists but broke.
+        // Missing tool binary is host-prereq variance: env-gate (never
+        // a silent pass). Any other launch error (present but broken —
+        // permissions, formats) stays a loud SKIP (lane FAIL), as does
+        // a failing openssl run below.
         let out = match std::process::Command::new(prog)
             .args(args)
             .current_dir(&km.dir)
             .output()
         {
             Ok(out) => out,
-            Err(err) => {
-                println!("akcipher oracle: cannot run {prog} ({:?})", err.kind());
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                println!("akcipher oracle: cannot run {prog} (missing tool)");
                 print_env_gate_skip(
                     "akcipher_sync_terminal_error_is_err_with_first_errno",
                     "keyutils-and-ENOSYS-pkey-decrypt",
                 );
+                return None;
+            }
+            Err(err) => {
+                println!("SKIP: akcipher oracle cannot run {prog}: {err:?}");
                 return None;
             }
         };
@@ -2185,13 +2190,18 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
     {
         Ok(out) => out,
         // Host-prereq variance (missing tool): env-gate, never silent.
-        // `err.kind()` only — a raw io error string is external text.
-        Err(err) => {
-            println!("ENOSYS probe: cannot run keyctl ({:?})", err.kind());
+        // Any other launch error (present but non-executable, search
+        // denied) is breakage — loud SKIP (lane FAIL).
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            println!("ENOSYS probe: cannot run keyctl (missing tool)");
             print_env_gate_skip(
                 "akcipher_sync_terminal_error_is_err_with_first_errno",
                 "keyutils-and-ENOSYS-pkey-decrypt",
             );
+            return false;
+        }
+        Err(err) => {
+            println!("SKIP: ENOSYS probe cannot run keyctl: {err:?}");
             return false;
         }
     };
@@ -2251,10 +2261,12 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         true
     } else {
         // Host-prereq variance (differently-failing decrypt): env-gate.
-        // rc only — raw tool stderr is external text and could smuggle
-        // skip-words past the marker rule.
-        let rc = out.status.code();
-        println!("ENOSYS probe: decrypt fails, but not ENOSYS (rc={rc:?}; not the ENOSYS lane)");
+        // The parsed PROBE_RC only — the shell's own exit code is 0
+        // (trailing echo) and raw tool stderr is external text that
+        // could smuggle skip-words past the marker rule.
+        println!(
+            "ENOSYS probe: decrypt fails, but not ENOSYS (PROBE_RC={probe_rc:?}; not the ENOSYS lane)"
+        );
         print_env_gate_skip(
             "akcipher_sync_terminal_error_is_err_with_first_errno",
             "keyutils-and-ENOSYS-pkey-decrypt",
