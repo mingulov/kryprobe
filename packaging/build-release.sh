@@ -10,10 +10,12 @@
 #   --cargo CARGO  cargo binary (default: $CARGO or cargo from PATH)
 #
 # Honors an explicit CARGO_TARGET_DIR for the host build and stages
-# the executable from that build; the BPF phase always uses the
+# the executable paths that build reports (--message-format=json) —
+# never guessed layout paths, so native-target and config-selected
+# layouts stage the requested binaries. The BPF phase always uses the
 # default target. Concurrent runs in one worktree serialize on a
 # target-dir lock. Tools: POSIX sh, cargo, coreutils (sha256sum,
-# mktemp), grep, flock — no jq/python.
+# mktemp), grep, flock, jq — no python.
 #
 # Two-phase order -- never rebuild objects after pinning without
 # rebuilding the host binary (the pin would name bytes that no
@@ -21,8 +23,12 @@
 #   1. cargo xtask build --bpf
 #   2. digest kcrypto.bpf.o and kcrypto-lifecycle.bpf.o
 #   3. KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_OBJECTS=<name=digest,...>
-#        cargo build --locked --release -p kryprobe-cli -p kryprobe-workload-helper
-#   4. stage binary + helper + both objects atomically, manifest v3 + sha256sums
+#        cargo build --locked --release --message-format=json \
+#          -p kryprobe-cli -p kryprobe-workload-helper
+#   4. resolve exactly one executable per binary from that one
+#      invocation (refuse when missing or ambiguous), then stage
+#      binary + helper + both objects atomically, manifest v3 +
+#      sha256sums
 #   5. verify staged doctor --versions: profile pins + both identities
 #
 # Stage layout (installed verbatim by install.sh --stage):
@@ -119,6 +125,10 @@ if ! command -v flock >/dev/null 2>&1; then
     echo "build-release.sh: flock not found" >&2
     exit 1
 fi
+if ! command -v jq >/dev/null 2>&1; then
+    echo "build-release.sh: jq not found" >&2
+    exit 1
+fi
 if [ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ]; then
     echo "build-release.sh: refusing non-empty dest: $DEST" >&2
     exit 1
@@ -134,11 +144,12 @@ exec 9>"$ROOT/target/.build-release.lock"
 flock 9 || { echo "build-release.sh: cannot lock $ROOT/target" >&2; exit 1; }
 OBJ_SRC="$ROOT/target/kryprobe-bpf/kcrypto.bpf.o"
 LIFECYCLE_SRC="$ROOT/target/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
-# BIN_SRC is resolved after `cd "$ROOT"` (phase 2): the host build
-# honors an explicit CARGO_TARGET_DIR, and the staged executable must
-# come from that build — never assume the default target (F05). The
-# BPF phase above always uses the default target (unset
-# CARGO_TARGET_DIR), so OBJ_SRC stays fixed.
+# BIN_SRC/HELPER_SRC resolve from the phase-2 cargo JSON stream
+# (after `cd "$ROOT"`): the host build honors an explicit
+# CARGO_TARGET_DIR, `--target`, and `[build] target` config, and the
+# staged executables are the ones that build reports — never assumed
+# layout paths (F05). The BPF phase above always uses the default
+# target (unset CARGO_TARGET_DIR), so OBJ_SRC stays fixed.
 
 echo "+ phase 1: BPF objects"
 ( unset CARGO_TARGET_DIR; cd "$ROOT" && "$CARGO_BIN" xtask build --bpf )
@@ -168,22 +179,44 @@ echo "+ lifecycle digest: $LIFECYCLE_DIGEST"
 
 echo "+ phase 2: pinned release binary"
 cd "$ROOT"
-if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-    case "$CARGO_TARGET_DIR" in
-        /*) HOST_TARGET_DIR="$CARGO_TARGET_DIR" ;;
-        # Cargo resolves a relative target dir against its invocation
-        # CWD, which is ROOT here — mirror that exactly.
-        *) HOST_TARGET_DIR="$ROOT/$CARGO_TARGET_DIR" ;;
-    esac
-else
-    HOST_TARGET_DIR="$ROOT/target"
-fi
-BIN_SRC="$HOST_TARGET_DIR/release/kryprobe"
-HELPER_SRC="$HOST_TARGET_DIR/release/kryprobe-workload-helper"
-echo "+ host target dir: $HOST_TARGET_DIR"
+# Invocation-true discovery: stage the executable paths this one
+# cargo invocation reports — never guessed target-layout paths, so a
+# native `--target` or `[build] target` config stages the requested
+# pair instead of a stale default-target pair. Cargo's human progress
+# stays on stderr; the JSON stream is captured for parsing and
+# replayed to stdout when the build fails.
+MSGS=$(mktemp "${TMPDIR:-/tmp}/kryprobe-build-msgs.XXXXXXXXXX")
+BUILD_CODE=0
 KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_DIGESTS='' \
     KRYPROBE_PIN_OBJECTS="kcrypto.bpf.o=$DIGEST,kcrypto-lifecycle.bpf.o=$LIFECYCLE_DIGEST" \
-    "$CARGO_BIN" build --locked --release -p kryprobe-cli -p kryprobe-workload-helper
+    "$CARGO_BIN" build --locked --release --message-format=json \
+        -p kryprobe-cli -p kryprobe-workload-helper >"$MSGS" || BUILD_CODE=$?
+if [ "$BUILD_CODE" -ne 0 ]; then
+    echo "build-release.sh: phase-2 cargo build failed (exit $BUILD_CODE)" >&2
+    cat "$MSGS"
+    rm -f "$MSGS"
+    exit "$BUILD_CODE"
+fi
+# Exactly one executable compiler-artifact per binary from this one
+# invocation; missing or ambiguous refuses loudly before staging.
+artifact_of() {
+    jq -s -r --arg name "$1" \
+        '[.[] | select(.reason == "compiler-artifact" and .target.name == $name and (.executable // "") != "") | .executable] | unique | if length == 0 then error("missing executable artifact for \($name)") elif length > 1 then error("ambiguous executable artifacts for \($name): \(join(", "))") else .[0] end' \
+        "$MSGS"
+}
+BIN_SRC=$(artifact_of kryprobe) || {
+    echo "build-release.sh: refusing to stage kryprobe: no single reported artifact" >&2
+    rm -f "$MSGS"
+    exit 1
+}
+HELPER_SRC=$(artifact_of kryprobe-workload-helper) || {
+    echo "build-release.sh: refusing to stage kryprobe-workload-helper: no single reported artifact" >&2
+    rm -f "$MSGS"
+    exit 1
+}
+rm -f "$MSGS"
+echo "+ staged-from build: $BIN_SRC"
+echo "+ staged-from build: $HELPER_SRC"
 
 if [ ! -f "$BIN_SRC" ]; then
     echo "build-release.sh: missing $BIN_SRC after release build" >&2
