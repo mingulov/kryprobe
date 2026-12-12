@@ -82,9 +82,29 @@ pub(super) fn assert_report_shape(doc: &Value) {
     // api-returns sessions always close a real fence (the
     // `fence: null` shape belongs to lifecycle-profile
     // aggregates, never asserted by this function).
+    // The stamp is rendered evidence too (tier-1 round-25 U-B2):
+    // quiescent always carries decimal `fence_ns`, pending never
+    // does (`cmd_report.rs` render).
     let fence_pending = match doc["fence"]["state"].as_str() {
-        Some("pending") => true,
-        Some("quiescent") => false,
+        Some("pending") => {
+            assert!(
+                doc["fence"].get("fence_ns").is_none(),
+                "pending fence must not carry fence_ns"
+            );
+            true
+        }
+        Some("quiescent") => {
+            let stamp = doc["fence"]
+                .get("fence_ns")
+                .expect("quiescent fence carries fence_ns");
+            assert!(
+                stamp
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
+                "quiescent fence_ns is a decimal stamp, got {stamp}"
+            );
+            false
+        }
         other => panic!("report fence state must be pending or quiescent, got {other:?}"),
     };
     for kind in CoverageDimension::ALL {
@@ -116,8 +136,16 @@ pub(super) fn assert_report_shape(doc: &Value) {
                 "uncovered:kernel_delivery_unmeasured" | "uncovered:completion_unobserved" => {
                     assert_eq!(value, 1);
                 }
-                // Fence-checked below (U-B1), not here.
-                "uncovered:aggregate_snapshot_not_quiescent" => {}
+                // Fence-checked below (U-B1) — but only the two
+                // dims production emits it in (tier-1 round-25
+                // U-B1): presence anywhere else is a defect.
+                "uncovered:aggregate_snapshot_not_quiescent" => assert!(
+                    matches!(
+                        kind,
+                        CoverageDimension::AggregateCounts | CoverageDimension::DetailedEvents
+                    ),
+                    "quiescence marker outside aggregate/detailed: {kind:?}"
+                ),
                 "observations_decoded" => assert!(value > 0),
                 // Loss-owned (asserted in the loss half — see its
                 // docstring for the ownership rule).
@@ -302,8 +330,17 @@ pub(super) fn assert_report_loss_free(doc: &Value) {
                 | "probes_expected"
                 | "uncovered:kernel_delivery_unmeasured"
                 | "uncovered:completion_unobserved"
-                | "uncovered:aggregate_snapshot_not_quiescent"
                 | "observations_decoded" => {}
+                // Shape-owned in the two emitting dims only
+                // (tier-1 round-25 U-B1); presence elsewhere is a
+                // defect, not shape.
+                "uncovered:aggregate_snapshot_not_quiescent" => assert!(
+                    matches!(
+                        kind,
+                        CoverageDimension::AggregateCounts | CoverageDimension::DetailedEvents
+                    ),
+                    "quiescence marker outside aggregate/detailed: {kind:?}"
+                ),
                 // The waived degradation marker (not a loss).
                 "uncovered:families_darkened" => {}
                 "predrop_destroy_skip" => {} // documented destroy-only inventory
@@ -622,9 +659,11 @@ fn partial_acceptance_rejects_loss_and_fabricated_completeness() {
 #[test]
 fn quiescent_fence_drops_not_quiescent_pins() {
     // Healthy quiescent close: markers absent in both dims, fence
-    // quiescent → full acceptance passes (tier-1 round-24 U-B1).
+    // quiescent with its decimal stamp → full acceptance passes
+    // (tier-1 round-24 U-B1, stamp tier-1 round-25 U-B2).
     let mut doc = pending_base_doc();
     doc["fence"]["state"] = json!("quiescent");
+    doc["fence"]["fence_ns"] = json!("123456789");
     for dim in ["aggregate_counts", "detailed_events"] {
         doc["coverage"][dim]["counters"]
             .as_array_mut()
@@ -635,6 +674,7 @@ fn quiescent_fence_drops_not_quiescent_pins() {
     // Quiescent close WITH the markers present → fails.
     let mut present = pending_base_doc();
     present["fence"]["state"] = json!("quiescent");
+    present["fence"]["fence_ns"] = json!("123456789");
     assert!(
         std::panic::catch_unwind(|| assert_report(&present)).is_err(),
         "quiescent close carrying markers accepted"
@@ -657,5 +697,40 @@ fn quiescent_fence_drops_not_quiescent_pins() {
     assert!(
         std::panic::catch_unwind(|| assert_report(&malformed)).is_err(),
         "null fence accepted"
+    );
+    // Quiescent without the stamp → fails (tier-1 round-25 U-B2).
+    let mut unstamped = pending_base_doc();
+    unstamped["fence"]["state"] = json!("quiescent");
+    for dim in ["aggregate_counts", "detailed_events"] {
+        unstamped["coverage"][dim]["counters"]
+            .as_array_mut()
+            .expect("counters")
+            .retain(|entry| entry["name"] != "uncovered:aggregate_snapshot_not_quiescent");
+    }
+    assert!(
+        std::panic::catch_unwind(|| assert_report(&unstamped)).is_err(),
+        "unstamped quiescent accepted"
+    );
+    // Pending WITH a stamp → fails (U-B2).
+    let mut stamped_pending = pending_base_doc();
+    stamped_pending["fence"]["fence_ns"] = json!("7");
+    assert!(
+        std::panic::catch_unwind(|| assert_report(&stamped_pending)).is_err(),
+        "stamped pending accepted"
+    );
+    // Marker injected into a non-emitting dim → fails in BOTH
+    // halves (tier-1 round-25 U-B1).
+    let mut wrong_dim = pending_base_doc();
+    wrong_dim["coverage"]["completion"]["counters"]
+        .as_array_mut()
+        .expect("counters")
+        .push(json!({"name": "uncovered:aggregate_snapshot_not_quiescent", "value": "7"}));
+    assert!(
+        std::panic::catch_unwind(|| assert_report(&wrong_dim)).is_err(),
+        "wrong-dim marker accepted by full report"
+    );
+    assert!(
+        std::panic::catch_unwind(|| assert_report_loss_free(&wrong_dim)).is_err(),
+        "wrong-dim marker accepted by loss half"
     );
 }
