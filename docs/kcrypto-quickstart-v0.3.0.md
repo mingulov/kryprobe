@@ -1,14 +1,14 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# KryProbe v0.2.0 candidate quick start
+# KryProbe v0.3.0 quick start
 
-**Development candidate, not a published release.** These commands
+**Released scope.** These commands
 are for an owned Linux x86-64 test host with the pinned toolchains and
 a kernel that passes the live capability probes. Read the
-[draft release limits](releases/v0.2.0.md) before using results.
+[release limits](releases/v0.3.0.md) before using results.
 
 ## Build and inspect a stage
 
-From a clean candidate checkout, choose an absent or empty owned stage:
+From a clean release checkout, choose an absent or empty owned stage:
 
 ```sh
 mkdir -p .artifacts
@@ -74,4 +74,4 @@ The rootless stage smoke (`bash scripts/first-run-smoke.sh`) checks
 install, synthetic report and uninstall on a private prefix. It exits
 3 to mark capability mint, live capture, policy and helper lookup as
 not run. The separate privileged first-run receipt is still required
-before v0.2.0 can be called qualified.
+before v0.3.0 can be called qualified.

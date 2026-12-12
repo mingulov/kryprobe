@@ -4,8 +4,9 @@
 
 The product version is `[workspace.package].version` in `Cargo.toml`.
 The published first release is `0.1.0` at Git tag `v0.1.0`.
-Version `0.2.0` in this development tree is a candidate, not a published
-release. Preparation of release notes does not create a tag or publish it.
+The current release is `0.3.0` at Git tag `v0.3.0`; it absorbs the
+unreleased `0.2.0` candidate, which was never published or tagged.
+Preparation of release notes does not create a tag or publish it.
 Published tags identify immutable commits and are never moved to replace
 released bytes. Source and binary assets record their source revision and
 checksums. A product release does not imply a bump of the internal markers

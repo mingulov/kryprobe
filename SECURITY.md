@@ -5,8 +5,9 @@
 
 | Version | Status |
 |---|---|
-| 0.1.0 | Current published release; security reports are triaged. No fix-time guarantee is promised. |
-| 0.2.0 | Development candidate; not a published or qualified release. |
+| 0.3.0 | Current published release; security reports are triaged. No fix-time guarantee is promised. |
+| 0.1.0 | Prior published release; security reports are triaged. No fix-time guarantee is promised. |
+| 0.2.0 | Never published or tagged; absorbed into 0.3.0. |
 | Earlier development builds | No public support commitment. |
 
 Send a private vulnerability report to **denis@mingulov.com** with the
@@ -31,7 +32,7 @@ attest the host, kernel or collector. Observed API returns do not prove
 provider-body execution or asynchronous completion. Missing coverage
 is reported explicitly and must not be read as a clean observation.
 
-New v0.2.0 live JSON api-returns reports set sampled kernel stack
+New v0.3.0 live JSON api-returns reports set sampled kernel stack
 `frames[].ip` to `null` by default. The explicit
 `report --system --format json --expose-stack-ips` command retains
 numeric IPs for local diagnosis.
