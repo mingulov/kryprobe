@@ -263,8 +263,10 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
 /// Replays a declared workload doc (first-line marker): past its
 /// budget the codec's `TooLarge` refuses (exit 2, never Legacy);
 /// EOF in budget parses as one JSON value — a workload marker
-/// replays, anything else (a JSONL stream opening on a workload
-/// marker) falls back to the legacy reader over the buffered bytes.
+/// replays, anything else (trailing bytes after the first-line
+/// object, broken syntax, a doc without a workload marker)
+/// refuses with the workload `Malformed` diagnostic on the
+/// declared route (exit 2, empty stdout — never Legacy).
 fn run_report_file_declared_workload(
     prefix: Vec<u8>,
     mut reader: impl BufRead,
@@ -294,10 +296,30 @@ fn run_report_file_declared_workload(
             Some(found) => {
                 run_report_file_workload(&buf, workload_version_tag(found), stdout, stderr)
             }
-            None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+            // Unreachable in practice (the first line already
+            // parsed as a workload object, so a single-value
+            // buffer carries its marker) — but a marker-less doc
+            // still refuses on the declared route, never Legacy.
+            None => declared_workload_malformed(class, stderr),
         },
-        Err(_) => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+        Err(_) => declared_workload_malformed(class, stderr),
     }
+}
+
+/// Declared-route `Malformed` refusal (§5 ordered sniff (3) +
+/// tie-break (c)): the first line declared a workload schema but
+/// the buffered bytes are not a single JSON workload value —
+/// refuse on the declared route (exit 2, empty stdout) with the
+/// workload decoder's input-free diagnostic. Never Legacy.
+fn declared_workload_malformed(class: SniffClass, stderr: &mut dyn Write) -> i32 {
+    let detail = kryprobe_report::WorkloadDecodeError::Malformed;
+    if class == SniffClass::WorkloadV1 {
+        let _ = writeln!(stderr, "report: workload-report-v1 refused: {detail}");
+    } else {
+        let tag = workload_version_tag(class);
+        let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
+    }
+    2
 }
 
 /// Resolves an undeclared stream: buffers prefix+rest up to 1 MiB+1
@@ -435,10 +457,16 @@ fn run_report_file_lifecycle(
         }
         kryprobe_report::LifecycleVerdict::Truncated => {
             let code = emit_stdout_text(stdout, stderr, "report", &replay.render_text(), 2);
-            let _ = writeln!(
-                stderr,
-                "report: lifecycle-session truncated verdict: stored receipt reports truncation (stream validated; receipt rendered above)"
-            );
+            // The stored-truncation diagnostic rides only a
+            // successful stdout emit — after a write failure
+            // (exit 1) the render never landed, so claiming it
+            // did would lie.
+            if code != 1 {
+                let _ = writeln!(
+                    stderr,
+                    "report: lifecycle-session truncated verdict: stored receipt reports truncation (stream validated; receipt rendered above)"
+                );
+            }
             code
         }
     }
@@ -1211,6 +1239,48 @@ mod tests {
         let mut reader = std::io::BufReader::new(&b" \n\n"[..]);
         let (prefix, class) = sniff_report_stream(&mut reader).expect("sniff reads");
         assert_eq!((prefix, class), (b" \n\n".to_vec(), SniffClass::Other));
+    }
+
+    #[test]
+    fn sniff_at_cap_classifies_per_ordered_sniff() {
+        // Post-MINOR-3 pin: a marked first line completing EXACTLY
+        // at the sniff cap (content + terminator == SNIFF_BUDGET)
+        // is fittable and classifies per the ordered sniff — never
+        // Legacy. LF: MAX+1 content + LF; CRLF: MAX content + CRLF.
+        // A marked line past the cap still defers (the routed
+        // reader then fails closed on the overlong line itself).
+        fn padded_marker(content_len: usize) -> Vec<u8> {
+            let shell = "{\"schema\":\"kryprobe.kcrypto.lifecycle-session/v1\",\"pad\":\"\"}";
+            assert!(content_len >= shell.len(), "content fits the shell");
+            let mut line = shell.as_bytes().to_vec();
+            let at = line.len() - 2;
+            line.splice(at..at, std::iter::repeat_n(b'x', content_len - shell.len()));
+            assert_eq!(line.len(), content_len);
+            line
+        }
+        let max = kryprobe_report::MAX_VALIDATE_LINE_BYTES;
+        for (content_len, terminator) in [(max + 1, b"\n".as_slice()), (max, b"\r\n".as_slice())] {
+            let mut input = padded_marker(content_len);
+            input.extend_from_slice(terminator);
+            assert_eq!(input.len(), SNIFF_BUDGET, "row completes at the cap");
+            let mut reader = std::io::BufReader::new(&input[..]);
+            let (prefix, class) = sniff_report_stream(&mut reader).expect("sniff reads");
+            assert_eq!(
+                class,
+                SniffClass::Lifecycle,
+                "at-cap classifies: {content_len}"
+            );
+            assert_eq!(prefix, input, "whole at-cap line retained");
+        }
+        // Marked but past the cap: no newline within budget, so the
+        // prefix defers (the legacy reader replays it and fails
+        // closed with `line too large`).
+        let mut over = padded_marker(max + 3);
+        over.extend_from_slice(b"\n");
+        let mut reader = std::io::BufReader::new(&over[..]);
+        let (prefix, class) = sniff_report_stream(&mut reader).expect("sniff reads");
+        assert_eq!(class, SniffClass::Other, "past-cap marked line defers");
+        assert_eq!(prefix.len(), SNIFF_BUDGET + 1, "capped prefix retained");
     }
 
     #[test]
