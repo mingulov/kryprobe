@@ -15,6 +15,7 @@ today — #11 is out of v0.4.0 per owner decision 6).
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -295,6 +296,90 @@ class MeasuredExtras(unittest.TestCase):
         self.assertTrue(any("window" in reason
                             for reason in result["reasons"]),
                         result["reasons"])
+
+    def test_lowered_digit_cap_huge_t_end_invalid_without_raise(self):
+        # Under a lowered int-string cap (640), a 640-digit t_end
+        # still parses, but the derived delta has 641 digits — the
+        # old fixed-threshold reason format str()-ed it and raised
+        # ValueError instead of judging invalid. Both signs are
+        # named invalid verdicts with a bounded window reason,
+        # never a raise. The cap is restored even on failure.
+        previous = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(640)
+        try:
+            for label, t_end in (("+", 10**640 - 1),
+                                 ("-", -(10**640 - 1))):
+                with self.subTest(sign=label):
+                    result = disabled_leg({"t_end_ns": t_end})
+                    self.assertFalse(result["valid"], result)
+                    reasons = [reason for reason in result["reasons"]
+                               if "window" in reason]
+                    self.assertTrue(reasons, result["reasons"])
+                    for reason in reasons:
+                        self.assertLess(len(reason), 1000, reason)
+        finally:
+            sys.set_int_max_str_digits(previous)
+
+    def test_disabled_digit_cap_huge_t_end_bounded_without_raise(self):
+        # With the digit cap disabled, str() never raises — but
+        # the reason must still stay bounded, not embed 5000
+        # digits. The cap is restored even on failure.
+        previous = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(0)
+        try:
+            for label, t_end in (("+", 10**5000 - 1),
+                                 ("-", -(10**5000 - 1))):
+                with self.subTest(sign=label):
+                    result = disabled_leg({"t_end_ns": t_end})
+                    self.assertFalse(result["valid"], result)
+                    reasons = [reason for reason in result["reasons"]
+                               if "window" in reason]
+                    self.assertTrue(reasons, result["reasons"])
+                    for reason in reasons:
+                        self.assertLess(len(reason), 1000, reason)
+        finally:
+            sys.set_int_max_str_digits(previous)
+
+    def test_default_digit_cap_multithousand_digit_both_signs(self):
+        # Default cap: a multi-thousand-digit t_end of either
+        # sign is an invalid window verdict with a bounded
+        # reason — and a small delta still renders exactly in
+        # the reason.
+        for label, t_end in (("+", 10**4000 - 1),
+                             ("-", -(10**4000 - 1))):
+            with self.subTest(sign=label):
+                result = disabled_leg({"t_end_ns": t_end})
+                self.assertFalse(result["valid"], result)
+                reasons = [reason for reason in result["reasons"]
+                           if "window" in reason]
+                self.assertTrue(reasons, result["reasons"])
+                for reason in reasons:
+                    self.assertLess(len(reason), 1000, reason)
+        end = fixture._summary()["t_meas_start_ns"] + 1_000_000_000
+        result = disabled_leg({"t_end_ns": end})
+        self.assertFalse(result["valid"], result)
+        self.assertTrue(any("derived 1000000000ns" in reason
+                            for reason in result["reasons"]),
+                        result["reasons"])
+
+    def test_million_digit_t_end_rejected_fast(self):
+        # The re-gate's 1,000,001-digit input with the cap
+        # disabled: invalid, fast — the exact Decimal compare and
+        # the per-digit loop each stall past ~1M digits (the old
+        # code exceeded 30 s). Generous <10 s bound against flake.
+        previous = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(0)
+        try:
+            start = time.monotonic()
+            result = disabled_leg({"t_end_ns": -(10**1000000)})
+            elapsed = time.monotonic() - start
+        finally:
+            sys.set_int_max_str_digits(previous)
+        self.assertFalse(result["valid"], result)
+        self.assertTrue(any("window" in reason
+                            for reason in result["reasons"]),
+                        result["reasons"])
+        self.assertLess(elapsed, 10, elapsed)
 
 
 class M1ManifestV4Tests(unittest.TestCase):
