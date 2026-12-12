@@ -19,10 +19,11 @@
 //! too — a blocked bpftool call or scheduling pause spans wall
 //! time with zero records, and a recovering success must not erase
 //! the blackout it ends (codex tier-2 T5 finding 1). The tracker is
-//! seeded at creation (before the gate's first blocking operation),
-//! so the FIRST record measures its head gap too — a first poll
-//! that blocks past detach latches instead of releasing fail-closed
-//! into covered (codex tier-2 T6 finding 1).
+//! seeded from a timestamp captured immediately before launching
+//! the child or worker, after pre-launch setup (codex tier-2 T7
+//! findings 1-2), so the FIRST record measures its head gap
+//! too — a first poll that blocks past detach latches instead of
+//! releasing fail-closed into covered (codex tier-2 T6 finding 1).
 
 use std::time::{Duration, Instant};
 
@@ -46,10 +47,13 @@ pub(super) struct PollOutage {
 impl PollOutage {
     /// Fresh tracker seeded at `now`: nothing recorded, reads blind
     /// (fail closed). The seed is the head-gap predecessor, so the
-    /// FIRST record measures creation-to-record too — a first poll
-    /// that blocks past detach latches the head gap instead of
-    /// releasing fail-closed into covered (codex tier-2 T6 finding
-    /// 1). Callers seed before the gate's first blocking operation.
+    /// FIRST record measures seed-to-record too — a first poll that
+    /// blocks past detach latches the head gap instead of releasing
+    /// fail-closed into covered (codex tier-2 T6 finding 1).
+    /// Callers pass a timestamp captured immediately before
+    /// launching the child or worker, after pre-launch setup
+    /// (codex tier-2 T7 findings 1-2): pre-spawn setup is not
+    /// window time, while post-spawn time must be measured.
     pub(super) fn new(now: Instant) -> Self {
         Self {
             last_note: Some(now),
