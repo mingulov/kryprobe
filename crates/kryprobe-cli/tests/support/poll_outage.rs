@@ -187,9 +187,13 @@ mod tests {
         // reaches the authorizer with zero records — no-data must
         // read as uncovered (the authorizer messages promise "or
         // never answered"). The seed changes nothing here: zero
-        // records still fail closed.
+        // records still fail closed. The +4 eval is the sharp one
+        // (tier-1 round-41: +30 alone passes via the tail-gap
+        // clause, so only a sub-threshold eval pins the
+        // fail-closed !saw_success rule this test names).
         let t0 = Instant::now();
         let outage = PollOutage::new(t0);
+        assert!(outage.blind(at(t0, 4)));
         assert!(outage.blind(at(t0, 30)));
     }
 
