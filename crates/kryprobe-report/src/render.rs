@@ -69,6 +69,9 @@ pub(crate) struct Summary {
     min_clock: Option<u64>,
     max_clock: Option<u64>,
     phases: [u64; PHASES.len()],
+    /// Scripted `synthetic_observation` phase counts (B7): counted
+    /// alongside but never merged into the observed-operation counts.
+    synthetic: [u64; PHASES.len()],
     gaps: [DimStat; table::SCHEMA_DIMS.len()],
     others: BTreeSet<String>,
     snapshots: u64,
@@ -94,11 +97,16 @@ impl Summary {
             self.max_clock = Some(self.max_clock.map_or(clock, |max| max.max(clock)));
         }
         match rec.kind.as_str() {
-            "operation_observation" => {
+            "operation_observation" | "synthetic_observation" => {
+                let scripted = rec.kind == "synthetic_observation";
                 if let Some(phase) = payload_str(&rec.payload, "phase")
                     && let Some(slot) = PHASES.iter().position(|want| *want == phase)
                 {
-                    self.phases[slot] += 1;
+                    if scripted {
+                        self.synthetic[slot] += 1;
+                    } else {
+                        self.phases[slot] += 1;
+                    }
                 }
             }
             "coverage_gap" => self.push_gap(&rec.payload),
@@ -194,6 +202,22 @@ impl Summary {
                 } else {
                     lines.push(format!("phase {phase}: {count} observations"));
                 }
+            }
+            // B7: the scripted-phase block renders only when the stream
+            // carried synthetic observations, so zero-synthetic streams
+            // stay byte-identical (goldens safe). Nonzero phases only:
+            // a bare `0` here would violate the R-024 zero wording.
+            if self.synthetic.iter().sum::<u64>() > 0 {
+                let parts: Vec<String> = PHASES
+                    .iter()
+                    .zip(self.synthetic)
+                    .filter(|(_, count)| *count > 0)
+                    .map(|(phase, count)| format!("{phase}: {count}"))
+                    .collect();
+                lines.push(format!(
+                    "synthetic phases: {} (scripted, not observed operations)",
+                    parts.join(", ")
+                ));
             }
             lines.extend(table::coverage_table(self, &interval));
             if self.snapshots == 0 {

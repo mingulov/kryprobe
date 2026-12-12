@@ -41,6 +41,24 @@ impl ScriptRun {
         }
         text
     }
+
+    /// Producer receipt for stderr (B8): the scripted detail-drop
+    /// count from `integrity`, labeled scripted. `None` when the
+    /// script dropped nothing, so zero-drop runs stay silent. The
+    /// `dropped` count rides `ring_reservation_failures`: both
+    /// increment in the same `DropDetailed` arm, so they agree by
+    /// construction. Only the producer can emit this — the JSONL
+    /// cannot establish the loss, so replay stays silent about it.
+    #[must_use]
+    pub fn scripted_loss_line(&self) -> Option<String> {
+        let failures = self.integrity.ring_reservation_failures;
+        if failures == 0 {
+            return None;
+        }
+        Some(format!(
+            "selftest synthetic: ring_reservation_failures={failures} dropped={failures} (scripted detail loss)"
+        ))
+    }
 }
 
 /// Clock step per emitted record, in monotonic nanoseconds.
