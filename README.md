@@ -22,12 +22,13 @@ bring-up (`token mint|status`). `docs/commands.md` is the command
 reference; this file is the overview.
 
 The published [v0.1.0 release](docs/releases/v0.1.0.md) has its own
-measured scope and limits. This tree is **v0.3.0**, which absorbs the
-unreleased v0.2.0 candidate scope: workload views, staged installation
-with the matching helper, and the redacted stack-IP default. The
+measured scope and limits. This tree is **v0.4.0**, prepared on the
+published v0.3.0 scope (workload views, staged installation with the
+matching helper, redacted stack-IP default): the PR #27 review batch
+plus versioned QA verdict rules. The
 [v0.1.0 quick start](docs/kcrypto-quickstart.md) covers the first
-release. The [v0.3.0 quick start](docs/kcrypto-quickstart-v0.3.0.md)
-and [release notes](docs/releases/v0.3.0.md) track the new path.
+release. The [v0.4.0 quick start](docs/kcrypto-quickstart-v0.4.0.md)
+and [release notes](docs/releases/v0.4.0.md) track the new path.
 
 ## Backends
 
