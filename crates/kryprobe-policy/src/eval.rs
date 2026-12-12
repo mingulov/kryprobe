@@ -296,7 +296,8 @@ pub(crate) fn rule_unsatisfiable(rule: &Rule) -> bool {
 /// (tier-1 MN-10): they carry `family`, but lifecycle rows were
 /// never D3 policy evidence, so an unstaged op rule over a
 /// lifecycle-only capture reads `Inconclusive`, not `Violation`.
-/// Vacuous rules (no constrained keys) and `comm`/`uid`
+/// Vacuous rules (no constrained keys) match any activity evidence
+/// but never a zero-call totals carrier (below); `comm`/`uid`
 /// attribution rules are unaffected.
 pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
     if rule.source != source_name(obs.backend) {
@@ -304,6 +305,23 @@ pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
     }
     let spec = &rule.match_spec;
     let payload = &obs.backend_payload;
+    // Zero-call totals carriers are not activity evidence (codex T1
+    // BLOCKER): a dry capture still emits its totals carrier (KTOT
+    // reads, zero calls), and a vacuous deny matches any observation
+    // — without this gate a dry capture violates "deny any activity".
+    // Positive totals still match (activity happened); non-vacuous
+    // rules already fail specifiedness on totals rows (missing keys),
+    // so this gate bites only where the hole is. A totals row with a
+    // missing/non-numeric call count fails closed (producer skew).
+    if payload_str(payload, K::ROW) == "totals"
+        && !payload
+            .get("counts")
+            .and_then(|counts| counts.get("calls"))
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|calls| calls > 0)
+    {
+        return false;
+    }
     let op_constrained = spec.stage.is_some()
         || spec.algorithm.is_some()
         || spec.driver.is_some()

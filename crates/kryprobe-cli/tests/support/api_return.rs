@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Full strict acceptance: attachment-shape pins plus measured-loss
-/// pins. Degraded-attach sessions waive ONLY the shape half (via
-/// `assert_report_loss_free` below) — measured loss is never
-/// waived (tier-1 round-22 U3).
+/// pins. Degraded-attach sessions run `assert_report_shape_degraded`
+/// instead of the full shape half (same unconditional core, relaxed
+/// attachment/traffic pins — codex T1 finding 4) — measured loss is
+/// never waived (tier-1 round-22 U3).
 pub(super) fn assert_report(doc: &Value) {
     assert_report_shape(doc);
     assert_report_loss_free(doc);
@@ -44,10 +45,22 @@ pub(super) fn total_calls(observations: &[Value]) -> u64 {
         .expect("fixture call sum does not overflow")
 }
 
-/// Full-attach + traffic-presence pins (waived on degraded
-/// attach): verdict, coverage statuses, attachment equality +
-/// floor, quiescence markers, per-row shape, positive operation
-/// evidence. Loss counters are SKIPPED here (asserted in the loss
+/// Attachment + traffic values the shape wrappers pin (codex T1
+/// finding 4): everything else in the shape core is unconditional.
+struct ShapeCore {
+    attached: Option<u64>,
+    expected: Option<u64>,
+    darkened: u64,
+    attachment_status: CoverageStatus,
+    operations: u64,
+}
+
+/// Unconditional shape core (codex T1 finding 4): verdict, fence +
+/// quiescence markers, per-row shape, coverage mechanics — every pin
+/// that must hold on degraded sessions too. Attachment expectations
+/// and traffic presence are pinned by the full/degraded wrappers
+/// (attachment status/counts and `operations > 0` vary by attach
+/// state). Loss counters are SKIPPED here (asserted in the loss
 /// half) so a loss defect fires there (tier-1 round-23 U9:
 /// via its `_` arm for arm-less counters, required-list
 /// otherwise), never here as an "unexpected counter".
@@ -56,10 +69,7 @@ pub(super) fn total_calls(observations: &[Value]) -> u64 {
 /// `uncovered:aggregate_snapshot_not_quiescent` ONLY on Pending
 /// close and removes it on Quiescent — an unconditional ==1 pin
 /// reds healthy quiescent sessions.
-// Shared support module: only some including test targets use
-// every helper (cli_e2e uses just `assert_report`).
-#[allow(dead_code)]
-pub(super) fn assert_report_shape(doc: &Value) {
+fn assert_report_shape_core(doc: &Value) -> ShapeCore {
     let observations = doc["observations"].as_array().expect("observations");
     assert_eq!(
         observations
@@ -108,15 +118,26 @@ pub(super) fn assert_report_shape(doc: &Value) {
         }
         other => panic!("report fence state must be pending or quiescent, got {other:?}"),
     };
+    let mut core = ShapeCore {
+        attached: None,
+        expected: None,
+        darkened: 0,
+        attachment_status: CoverageStatus::Unknown,
+        operations: 0,
+    };
     for kind in CoverageDimension::ALL {
         let dim = coverage.dimension(kind);
-        let expected = match kind {
-            CoverageDimension::AggregateCounts
-            | CoverageDimension::DetailedEvents
-            | CoverageDimension::Completion => CoverageStatus::Unknown,
-            _ => CoverageStatus::CompleteForDeclaredBoundary,
-        };
-        assert_eq!(dim.status, expected, "{kind:?}: {dim:?}");
+        // Attachment status is pinned by the wrappers (it varies by
+        // attach state); every other status is unconditional.
+        if kind != CoverageDimension::Attachment {
+            let expected = match kind {
+                CoverageDimension::AggregateCounts
+                | CoverageDimension::DetailedEvents
+                | CoverageDimension::Completion => CoverageStatus::Unknown,
+                _ => CoverageStatus::CompleteForDeclaredBoundary,
+            };
+            assert_eq!(dim.status, expected, "{kind:?}: {dim:?}");
+        }
         assert!(dim.omissions.is_empty(), "{kind:?}: {dim:?}");
         assert!(dim.interval.end_ns.is_some(), "closed interval: {dim:?}");
         let counters: BTreeMap<_, _> = dim
@@ -126,14 +147,18 @@ pub(super) fn assert_report_shape(doc: &Value) {
             .collect();
         assert_eq!(counters.len(), dim.counters.len(), "unique counters");
         // Attachment counts vary by kernel (9 core + the route hooks
-        // that resolve here): pin equality + the core floor, never an
-        // exact total.
+        // that resolve here) and by attach state: collected here,
+        // pinned by the wrappers — never an exact total.
         let mut attached = None;
         let mut expected = None;
+        let mut darkened = None;
         for (&name, &value) in &counters {
             match name {
                 "probes_attached" => attached = Some(value),
                 "probes_expected" => expected = Some(value),
+                // Collected, not skipped (codex T1 finding 4): the
+                // wrappers pin darkened-vs-status consistency.
+                "uncovered:families_darkened" => darkened = Some(value),
                 "uncovered:kernel_delivery_unmeasured" | "uncovered:completion_unobserved" => {
                     assert_eq!(value, 1);
                 }
@@ -182,14 +207,12 @@ pub(super) fn assert_report_shape(doc: &Value) {
             }
         }
         if kind == CoverageDimension::Attachment {
-            assert_eq!(
-                attached, expected,
-                "quiet fixture attaches everything it expects"
-            );
-            assert!(
-                expected.is_some_and(|n| n >= 9),
-                "attachment covers the 9 core hooks"
-            );
+            core.attached = attached;
+            core.expected = expected;
+            // Absent darkened counter means zero (production omits
+            // it unless > 0).
+            core.darkened = darkened.unwrap_or(0);
+            core.attachment_status = dim.status;
         }
         let required: &[(&str, u64)] = match kind {
             CoverageDimension::Attachment => &[],
@@ -225,7 +248,6 @@ pub(super) fn assert_report_shape(doc: &Value) {
             }
         }
     }
-    let mut operations = 0;
     for row in observations {
         let payload = &row["backend_payload"];
         if matches!(payload["row"].as_str(), Some("agg" | "totals")) {
@@ -252,16 +274,16 @@ pub(super) fn assert_report_shape(doc: &Value) {
                 let op = payload["op"].as_str();
                 assert!(
                     matches!(
+                        // Codex T1 finding 5: the D3 hooks extend the
+                        // emitted universe — `crypto_ahash_update`
+                        // emits `ahash/update`, the akcipher sync
+                        // hooks emit `akcipher/encrypt|decrypt`.
                         (payload["family"].as_str(), op),
-                        (Some("skcipher" | "aead"), Some("encrypt" | "decrypt"))
-                            | (
-                                Some("ahash" | "shash"),
-                                Some("digest" | "finup" | "final")
-                            )
-                            // R2-m5: `update` exists only on shash —
-                            // D1 hooks no `ahash/update` (its leg is
-                            // unobservable until the D3 hook lands).
-                            | (Some("shash"), Some("update"))
+                        (
+                            Some("skcipher" | "aead" | "akcipher"),
+                            Some("encrypt" | "decrypt")
+                        ) | (Some("ahash" | "shash"), Some("digest" | "finup" | "final"))
+                            | (Some("shash" | "ahash"), Some("update"))
                             | (Some("ahash"), Some("init"))
                     ),
                     "supported operation: {row}"
@@ -278,12 +300,80 @@ pub(super) fn assert_report_shape(doc: &Value) {
                 // call) but carries no crypto work, so it must not
                 // satisfy the positive-evidence count alone.
                 if op != Some("init") {
-                    operations += calls;
+                    core.operations += calls;
                 }
             }
         }
     }
-    assert!(operations > 0, "positive API-return evidence");
+    core
+}
+
+/// Full-attach + traffic-presence pins: the unconditional core
+/// plus attachment equality + the core floor, no darkened marker,
+/// and positive operation evidence.
+// Shared support module: only some including test targets use
+// every helper (cli_e2e uses just `assert_report`).
+#[allow(dead_code)]
+pub(super) fn assert_report_shape(doc: &Value) {
+    let core = assert_report_shape_core(doc);
+    assert_eq!(
+        core.attachment_status,
+        CoverageStatus::CompleteForDeclaredBoundary,
+        "full attach status"
+    );
+    assert_eq!(
+        core.attached, core.expected,
+        "quiet fixture attaches everything it expects"
+    );
+    assert!(
+        core.expected.is_some_and(|n| n >= 9),
+        "attachment covers the 9 core hooks"
+    );
+    assert_eq!(core.darkened, 0, "full attach carries no darkened marker");
+    assert!(core.operations > 0, "positive API-return evidence");
+}
+
+/// Degraded-attach shape pins (codex T1 finding 4): the
+/// unconditional core (verdict, fence, row shapes — a degraded
+/// report with `fence: null`, a contradictory status, or a
+/// fabricated `complete` verdict stays loud) plus
+/// attachment-vs-status consistency and separately parameterized
+/// traffic presence (`ops_required`: test-2's premise proves
+/// traffic; test-3's dry leg legitimately has none). Admission
+/// (the waiver disjunction) is the caller's job — this wrapper
+/// only guards malformed counter shapes, so weakening stays sound.
+#[allow(dead_code)]
+pub(super) fn assert_report_shape_degraded(doc: &Value, ops_required: bool) {
+    let core = assert_report_shape_core(doc);
+    let (Some(attached), Some(expected)) = (core.attached, core.expected) else {
+        panic!("degraded attach needs present counters: {doc}");
+    };
+    // Malformed counter shapes stay loud even here (same class as
+    // the waiver's conjunction — tier-1 round-24 U-M5).
+    assert!(
+        expected >= 1 && attached <= expected,
+        "degraded counters sane: attached={attached} expected={expected}"
+    );
+    // Production sets Partial on any shortfall/darkening and
+    // Complete only on exact full attach (`live.rs` attachment
+    // dim): below-floor-full (attached == expected < 9) is the
+    // only degraded shape with Complete status.
+    if attached < expected || core.darkened > 0 {
+        assert_eq!(
+            core.attachment_status,
+            CoverageStatus::Partial,
+            "shortfall/darkened status"
+        );
+    } else {
+        assert_eq!(
+            core.attachment_status,
+            CoverageStatus::CompleteForDeclaredBoundary,
+            "full-count degraded status"
+        );
+    }
+    if ops_required {
+        assert!(core.operations > 0, "positive API-return evidence");
+    }
 }
 
 /// Measured-loss pins (run on EVERY path, degraded or not —
@@ -758,5 +848,125 @@ fn quiescent_fence_drops_not_quiescent_pins() {
     assert!(
         std::panic::catch_unwind(|| assert_report(&padded)).is_err(),
         "padded stamp accepted"
+    );
+}
+
+#[test]
+fn supported_op_match_admits_d3_hook_rows() {
+    // Codex T1 finding 5: the D3 hooks emit `ahash/update` and
+    // `akcipher/encrypt|decrypt` rows — the supported-op match must
+    // admit them (positive control: full acceptance passes).
+    let mut doc = pending_base_doc();
+    let rows = doc["observations"].as_array_mut().expect("observations");
+    for (family, op) in [
+        ("ahash", "update"),
+        ("akcipher", "encrypt"),
+        ("akcipher", "decrypt"),
+    ] {
+        rows.push(json!({"phase": "returned", "backend_payload": {
+            "row": "agg", "capture_profile": "api-returns", "count_unit": "api_invocation_return",
+            "family": family, "op": op, "result": "ok",
+            "completion_coverage": "unobserved", "counts": {"calls": 1},
+        }}));
+    }
+    // Keep the diagnostic operands consistent (3 new agg calls):
+    // totals row + snapshot counters move 2 → 5.
+    doc["observations"][2]["backend_payload"]["counts"]["calls"] = json!(5);
+    for entry in doc["coverage"]["aggregate_counts"]["counters"]
+        .as_array_mut()
+        .expect("counters")
+    {
+        if entry["name"] == "snapshot_agg_calls" || entry["name"] == "snapshot_totals_calls" {
+            entry["value"] = json!("5");
+        }
+    }
+    assert_report(&doc);
+}
+
+/// Degraded-shape fixtures share the healthy pending base with a
+/// rewritten attachment section (codex T1 finding 4).
+fn degraded_base_doc(attached: u64, expected: u64, darkened: u64, status: &str) -> Value {
+    let mut doc = pending_base_doc();
+    let mut counters = vec![
+        json!({"name": "probes_attached", "value": attached.to_string()}),
+        json!({"name": "probes_expected", "value": expected.to_string()}),
+    ];
+    if darkened > 0 {
+        counters
+            .push(json!({"name": "uncovered:families_darkened", "value": darkened.to_string()}));
+    }
+    doc["coverage"]["attachment"]["counters"] = Value::Array(counters);
+    doc["coverage"]["attachment"]["status"] = json!(status);
+    doc
+}
+
+#[test]
+fn degraded_shape_pins_core_and_consistency() {
+    // Refused-leg shape (11/12, Partial): degraded-shape passes
+    // with traffic, full shape refuses.
+    let doc = degraded_base_doc(11, 12, 0, "partial");
+    assert_report_shape_degraded(&doc, true);
+    assert!(
+        std::panic::catch_unwind(|| assert_report_shape(&doc)).is_err(),
+        "refused legs accepted by full shape"
+    );
+    // Below-floor-full shape (8/8, Complete): degraded-shape passes.
+    let floor = degraded_base_doc(8, 8, 0, "complete_for_declared_boundary");
+    assert_report_shape_degraded(&floor, true);
+    // Darkened shape (12/12 + darkened, Partial): passes.
+    let dark = degraded_base_doc(12, 12, 1, "partial");
+    assert_report_shape_degraded(&dark, true);
+    // Contradictory status (shortfall + Complete): fails.
+    let contra = degraded_base_doc(11, 12, 0, "complete_for_declared_boundary");
+    assert!(
+        std::panic::catch_unwind(|| assert_report_shape_degraded(&contra, true)).is_err(),
+        "contradictory status accepted"
+    );
+    // Over-attached (counting bug): fails even here.
+    let over = degraded_base_doc(13, 12, 0, "partial");
+    assert!(
+        std::panic::catch_unwind(|| assert_report_shape_degraded(&over, true)).is_err(),
+        "over-attached accepted"
+    );
+    // Fence null: fails (core is unconditional).
+    let mut unfenced = degraded_base_doc(11, 12, 0, "partial");
+    unfenced["fence"] = Value::Null;
+    assert!(
+        std::panic::catch_unwind(|| assert_report_shape_degraded(&unfenced, true)).is_err(),
+        "null fence accepted"
+    );
+    // Fabricated complete verdict: fails.
+    let mut complete = degraded_base_doc(11, 12, 0, "partial");
+    complete["verdict"]["status"] = json!("complete");
+    assert!(
+        std::panic::catch_unwind(|| assert_report_shape_degraded(&complete, true)).is_err(),
+        "fabricated verdict accepted"
+    );
+}
+
+#[test]
+fn degraded_shape_dry_needs_no_traffic() {
+    // Dry degraded (zero rows, zero-call totals): degraded-shape
+    // without traffic passes (and the loss half agrees — full
+    // degraded acceptance), while traffic-required refuses.
+    let mut doc = degraded_base_doc(11, 12, 0, "partial");
+    doc["observations"]
+        .as_array_mut()
+        .expect("observations")
+        .drain(..2);
+    doc["observations"][0]["backend_payload"]["counts"]["calls"] = json!(0);
+    for entry in doc["coverage"]["aggregate_counts"]["counters"]
+        .as_array_mut()
+        .expect("counters")
+    {
+        if entry["name"] == "snapshot_agg_calls" || entry["name"] == "snapshot_totals_calls" {
+            entry["value"] = json!("0");
+        }
+    }
+    assert_report_loss_free(&doc);
+    assert_report_shape_degraded(&doc, false);
+    assert!(
+        std::panic::catch_unwind(|| assert_report_shape_degraded(&doc, true)).is_err(),
+        "dry degraded accepted with traffic required"
     );
 }

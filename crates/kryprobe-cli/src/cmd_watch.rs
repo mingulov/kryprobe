@@ -76,6 +76,9 @@ fn finish_watch(
                 &outcome.coverage,
                 filter_counts,
                 fence.as_deref(),
+                // Codex T1 MAJOR: the session profile drives the
+                // lifecycle render — never inferred from rows.
+                outcome.lifecycle_totals.is_some(),
             );
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
             // 4B-M5: an interrupted window is partial evidence even
@@ -661,7 +664,7 @@ mod tests {
 
     /// Renders a hand-fed outcome through the report tables (1B-H2).
     fn render(fixture: &crate::live::LiveOutcome) -> String {
-        render_watch_tables(&fixture.observations, &fixture.coverage, None)
+        render_watch_tables(&fixture.observations, &fixture.coverage, None, false)
     }
 
     #[test]
@@ -688,6 +691,7 @@ mod tests {
             &watch_fixture().observations,
             &watch_fixture().coverage,
             Some("quiescent fence_ns=123"),
+            false,
         );
         let total = text
             .find("TOTAL(api-returns) - - - 32 2948 30 0 2\n")
@@ -700,6 +704,7 @@ mod tests {
             &watch_fixture().observations,
             &watch_fixture().coverage,
             Some("pending (drain deadline exhausted; terminal sample non-atomic)"),
+            false,
         );
         assert!(
             pending

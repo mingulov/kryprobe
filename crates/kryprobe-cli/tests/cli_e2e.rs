@@ -881,6 +881,7 @@ fn watch_tables_handfed_markers_case() {
         &watch_fixture().observations,
         &watch_fixture().coverage,
         None,
+        false,
     );
     assert!(
         text.starts_with("FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n"),
@@ -910,6 +911,7 @@ fn report_human_partial_handfed_markers_case() {
         &partial_fixture().observations,
         &partial_fixture().coverage,
         None,
+        false,
     );
     assert!(
         text.contains("skcipher encrypt cbc(aes) aesni 3 300 3 0 0\n"),
@@ -1017,7 +1019,8 @@ fn who_display_filter_keeps_aggregate_totals_identical() {
         who_obs_e2e(4, 102, 200, "sh", 1000),
     ];
     let coverage = healthy_coverage(4);
-    let plain = kryprobe_report::live_render::render_watch_tables(&observations, &coverage, None);
+    let plain =
+        kryprobe_report::live_render::render_watch_tables(&observations, &coverage, None, false);
     let filter = ContextFilter {
         submitter_pid: Some(100),
         submitter_uid: None,
@@ -1027,8 +1030,12 @@ fn who_display_filter_keeps_aggregate_totals_identical() {
     let view = apply_request_filter(&observations, &filter, "evidence:v1", "rule:v1");
     assert_eq!(view.observations.len(), 3, "one WHO row hides");
     assert_eq!(view.tally.filtered_out, 1);
-    let filtered =
-        kryprobe_report::live_render::render_watch_tables(&view.observations, &coverage, None);
+    let filtered = kryprobe_report::live_render::render_watch_tables(
+        &view.observations,
+        &coverage,
+        None,
+        false,
+    );
     let total_of = |text: &str| {
         text.lines()
             .find(|line| line.starts_with("TOTAL("))

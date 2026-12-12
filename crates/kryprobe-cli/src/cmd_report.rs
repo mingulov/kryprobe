@@ -567,6 +567,9 @@ fn finish_report_live_with_privacy(
                 &outcome.coverage,
                 filter_counts,
                 fence.as_deref(),
+                // Codex T1 MAJOR: the session profile drives the
+                // lifecycle render — never inferred from rows.
+                outcome.lifecycle_totals.is_some(),
             );
             // T07-R2-09: the enrichment verdict trailers the human
             // report (same line as `watch` — one shared renderer).
@@ -1476,6 +1479,7 @@ mod tests {
             &json_fixture().observations,
             &json_fixture().coverage,
             None,
+            false,
         );
         human_text.push_str(&crate::live::render_enrichment_line(
             &json_fixture().enrichment,

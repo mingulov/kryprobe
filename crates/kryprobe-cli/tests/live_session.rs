@@ -920,11 +920,15 @@ fn live_capture_proves_session() {
     let session = std::thread::spawn(move || kryprobe_cli::live::run_live_capture(&cfg, &runtime));
     let start = std::time::Instant::now();
     let mut bpftool_polls = 0u32;
+    // Last successful poll (codex T1 finding 3): successes prove
+    // window visibility only when they cover the window.
+    let mut last_poll_success = None::<std::time::Instant>;
     let mut missing: Vec<&str> = need_ids.iter().map(|(symbol, _)| *symbol).collect();
     let mut last_log = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let gate_wait = loop {
         if let Some(ids) = link_target_ids_or_none() {
             bpftool_polls += 1;
+            last_poll_success = Some(std::time::Instant::now());
             missing = need_ids
                 .iter()
                 .filter(|(_, id)| !ids.contains(id))
@@ -967,6 +971,16 @@ fn live_capture_proves_session() {
                     assert!(
                         bpftool_polls >= 3,
                         "live_capture_proves_session: session ended with bpftool answering {bpftool_polls}x — harness failure, not a refusal"
+                    );
+                    // Codex T1 finding 3: stale successes prove
+                    // nothing — links persist for the whole session
+                    // and the 8s window exceeds 5s, so a success
+                    // within 5s of session end proves in-window
+                    // visibility; anything older missed the window.
+                    assert!(
+                        last_poll_success
+                            .is_some_and(|at| { at.elapsed() < std::time::Duration::from_secs(5) }),
+                        "live_capture_proves_session: last successful bpftool poll stale — harness missed the window, not a refusal"
                     );
                     println!(
                         "SKIP: live_capture_proves_session needs {} observed, refused at load/attach on this kernel",
