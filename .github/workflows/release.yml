@@ -81,9 +81,12 @@ jobs:
           echo "pins $PINS_SHA"
       - name: resolve tooling ref
         id: tooling
+        env:
+          TOOLS_REF_INPUT: ${{ inputs.tools_ref }}
+          RESOLVED_TAG: ${{ steps.resolve.outputs.tag }}
         run: |
           set -euo pipefail
-          TOOLS_REF="${{ inputs.tools_ref || steps.resolve.outputs.tag }}"
+          TOOLS_REF="${TOOLS_REF_INPUT:-$RESOLVED_TAG}"
           if printf '%s' "$TOOLS_REF" | grep -Eq '^[0-9a-f]{40}$'; then
             TOOLING_SHA="$TOOLS_REF"
           elif printf '%s' "$TOOLS_REF" | grep -Eq '^refs/'; then
