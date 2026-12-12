@@ -11,7 +11,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DOC = ROOT / "docs/kcrypto-quickstart-v0.3.0.md"
+DOC = ROOT / "docs/kcrypto-quickstart-v0.4.0.md"
 SCRIPT = "scripts/first-run-smoke.sh"
 
 

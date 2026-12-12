@@ -5,6 +5,33 @@ All notable user-facing changes to the KryProbe thin spine. The
 `kryprobe.event/v0` session schema is frozen and never appears here;
 any schema change requires an ADR plus a version bump.
 
+## 0.4.0
+
+- PR #27 review batch: thirteen discrepancy fixes (A1–A13) and ten
+  contract choices (B1–B10) across report replay, workload rendering,
+  packaging, argument handling and synthetic visibility.
+- Mixed-session JSONL summaries are refused (exit 2); a single-open
+  dispatch probe replays event-v0, workload v2/v3 and lifecycle streams
+  identically from file and pipe.
+- Lifecycle-session replay renders stored receipts with an exact exit
+  taxonomy — clean (0), partial (3), truncated verdict (2), invalid
+  input (2) — and turns overlong lines and bad UTF-8 into findings,
+  never panics.
+- Workload-report v3 carries `window.state`: SIGINT-interrupted captures
+  emit v3 bytes while uninterrupted captures stay byte-identical v2;
+  saved-human replay preserves the interruption marker.
+- Bounded workload rendering reserves the matched row and its group
+  within the 64-caps and counts omitted rows, groups and calls in
+  trailers; ancestor lifetimes and pod identities render distinctly.
+- `--out` preflight plus atomic-writer hardening; exactly-once guards
+  for `--pid`, `--out` and token mint operands; the installer selects
+  only complete release/debug pairs.
+- Synthetic selftest and replay name scripted phase counts and the
+  intentional detail drops; zero-synthetic streams are byte-identical.
+- Versioned QA verdict rules (`kcrypto-perf-verdicts/v2` measured
+  epoch): R19 ledger and R22 summary checks with crash guards; filed
+  verdicts are never rewritten.
+
 ## 0.3.0
 
 - Absorbs the unreleased 0.2.0 candidate scope; 0.2.0 was never
