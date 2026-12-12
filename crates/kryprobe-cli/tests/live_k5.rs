@@ -633,9 +633,16 @@ fn gate_audit_fate(hooks: &[String], symbol: &str) -> GateAuditFate {
     for word in hooks {
         let (name, fate) = match word.split_once('=') {
             Some(pair) => pair,
-            // A bare word can only be ours by exact name — and then
-            // it carries no fate (malformed audit shape, loud).
-            None if word == symbol => return GateAuditFate::Unknown(word.clone()),
+            // A bare word naming our symbol OR its program carries
+            // no fate (malformed audit shape, loud — tier-1
+            // round-33: a bare `kcrypto_ahash` must not skip as
+            // Unconfigured); anything else is not ours.
+            None if word == symbol
+                || core_symbol_for_program(word) == Some(symbol)
+                || route_symbol_for_program(word) == Some(symbol) =>
+            {
+                return GateAuditFate::Unknown(word.clone());
+            }
             None => continue,
         };
         let relevant = name == symbol
@@ -808,11 +815,13 @@ fn authorize_gate_skip_text(test: &'static str, need_ids: &[(&'static str, u32)]
 /// cannot false-positive (key-hash hex / numeric TGID never match
 /// the family/op cells), so the whole stdout scans. Panics on an
 /// unmapped symbol: a need without a fired rule would silently
-/// skip, so new text-mode needs fail loud here.
+/// skip, so new text-mode needs fail loud here — resolved BEFORE
+/// the line scan (tier-1 round-33), so the panic fires even on a
+/// dry stdout instead of hiding behind the calls>0 short-circuit.
 fn gate_text_fired(stdout: &str, symbol: &str) -> bool {
-    let matches = |family: &str, op: &str| match symbol {
-        "crypto_alloc_tfm_node" => op == "alloc",
-        "crypto_ahash_digest" => family == "ahash" && op == "digest",
+    let (family, op) = match symbol {
+        "crypto_alloc_tfm_node" => (None, "alloc"),
+        "crypto_ahash_digest" => (Some("ahash"), "digest"),
         _ => panic!("gate_text_fired: no fired rule for needed symbol {symbol}"),
     };
     stdout.lines().any(|line| {
@@ -821,7 +830,7 @@ fn gate_text_fired(stdout: &str, symbol: &str) -> bool {
             return false;
         }
         let calls: u64 = cells[4].parse().unwrap_or(0);
-        calls > 0 && matches(cells[0], cells[1])
+        calls > 0 && family.is_none_or(|want| cells[0] == want) && cells[1] == op
     })
 }
 
@@ -956,6 +965,17 @@ mod gate_outcome_tests {
             gate_audit_fate(&words(&["crypto_ahash_digest"]), "crypto_ahash_digest"),
             GateAuditFate::Unknown("crypto_ahash_digest".to_owned())
         );
+        // A bare PROGRAM word for our symbol is Unknown too
+        // (tier-1 round-33: must not skip as Unconfigured).
+        assert_eq!(
+            gate_audit_fate(&words(&["kcrypto_ahash"]), "crypto_ahash_digest"),
+            GateAuditFate::Unknown("kcrypto_ahash".to_owned())
+        );
+        // Bare words for OTHER programs are not ours.
+        assert_eq!(
+            gate_audit_fate(&words(&["kcrypto_alloc"]), "crypto_ahash_digest"),
+            GateAuditFate::Unconfigured
+        );
         // Malformed words for OTHER symbols are not ours.
         assert_eq!(
             gate_audit_fate(&words(&["garbage-without-equals"]), "crypto_ahash_digest"),
@@ -1000,6 +1020,18 @@ mod gate_outcome_tests {
              PARTIAL: attach\n";
         assert!(!gate_text_fired(stdout, "crypto_ahash_digest"));
         assert!(!gate_text_fired(stdout, "crypto_alloc_tfm_node"));
+    }
+
+    #[test]
+    #[should_panic(expected = "no fired rule")]
+    fn text_fired_panics_on_unmapped_even_when_dry() {
+        // Tier-1 round-33: the cell resolves before the line scan,
+        // so an unmapped need panics on a dry stdout instead of
+        // returning false behind the calls>0 short-circuit.
+        gate_text_fired(
+            "TOTAL(api-returns) - - - 0 0 0 0 0\nPARTIAL: attach\n",
+            "crypto_shash_digest",
+        );
     }
 
     #[test]

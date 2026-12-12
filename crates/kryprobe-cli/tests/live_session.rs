@@ -817,9 +817,12 @@ fn live_proof_probe_cells(symbol: &str) -> (&'static str, &'static str) {
 }
 
 /// True when the outcome carries a fired agg row from the needed
-/// symbol's probe (calls > 0 over any result/algorithm — error and
-/// queued rows still prove the probe fired, hence the link
-/// existed).
+/// symbol's probe (calls > 0 over any result/algorithm — error
+/// rows still prove the probe fired, hence the link existed).
+/// Queued completions never yield agg rows (the chase is skipped
+/// on QUEUED and they divert to totals-only), so a queued-only
+/// leg reads dry here — the documented attached-but-dry
+/// one-sidedness, not a missed firing (tier-1 round-33).
 fn live_proof_fired(
     observations: &[kryprobe_core::evidence::NativeObservation],
     symbol: &str,
@@ -891,19 +894,70 @@ fn authorize_live_proof_skip(
 mod live_proof_outcome_tests {
     use super::*;
 
-    // NOTE (codex tier-2 T2b finding 2): `authorize_live_proof_skip`
-    // has no fixture tests beyond the cells table below. Its row
-    // paths (`row`/`family`/`op`/`counts.calls` over
+    // NOTE (codex tier-2 T2b finding 2; polarity pins tier-1
+    // round-33): `authorize_live_proof_skip`'s dimension polarity
+    // is pinned via `dry_outcome` below (dry+Partial skips,
+    // dry+Complete panics). The fired-join's row paths
+    // (`row`/`family`/`op`/`counts.calls` over
     // `NativeObservation.backend_payload`) are shared verbatim with
     // `breakdown()`/`sum_obs()`, which the proof test's own
     // post-trip asserts exercise over real observations on every
-    // lane run; its dimension path shares the renderer's
-    // `dimension()` API; and its branch structure mirrors the
-    // text authorizer, which `live_k5.rs::gate_outcome_tests`
-    // pins exhaustively (a scripted `drive_session` cannot feed
-    // it — `SuccessBackend` who-ifies every decode — and a
-    // literal `LiveOutcome` fixture would pin shapes, not
-    // behavior, at high construction cost).
+    // lane run, and the branch structure mirrors the text
+    // authorizer, which `live_k5.rs::gate_outcome_tests` pins
+    // exhaustively (a scripted `drive_session` cannot feed the
+    // fired branch — `SuccessBackend` who-ifies every decode).
+    /// Minimal completed outcome: dry (no observations),
+    /// caller-chosen attachment status, everything else inert.
+    fn dry_outcome(
+        status: kryprobe_core::enums::CoverageStatus,
+    ) -> kryprobe_cli::live::LiveOutcome {
+        let mut coverage = kryprobe_core::evidence::CoverageSummary::not_run();
+        coverage.attachment = kryprobe_core::evidence::DimensionCoverage::new(
+            status,
+            kryprobe_core::evidence::ValidityInterval {
+                start_ns: 0,
+                end_ns: None,
+            },
+        );
+        kryprobe_cli::live::LiveOutcome {
+            observations: Vec::new(),
+            summary: kryprobe_core::backend::BackendSummary {
+                backend: kryprobe_core::enums::BackendId::KCrypto,
+                observations: 0,
+                integrity: kryprobe_core::evidence::IntegritySummary::default(),
+            },
+            coverage,
+            integrity: kryprobe_core::evidence::IntegritySummary::default(),
+            terminal_state: kryprobe_core::session::SessionState::Finalized,
+            interrupted: false,
+            enrichment: None,
+            lifecycle_totals: None,
+            fence: None,
+            fips: None,
+            stop: None,
+            workload_preflight: None,
+            workload_terminal: None,
+            workload_capture: None,
+            workload_misses: None,
+        }
+    }
+
+    #[test]
+    fn authorizer_skips_on_dry_weak_attach() {
+        let outcome = dry_outcome(kryprobe_core::enums::CoverageStatus::Partial);
+        let seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        authorize_live_proof_skip(&outcome, &[("crypto_ahash_digest", 2)], &seen);
+    }
+
+    #[test]
+    #[should_panic(expected = "attach-complete session")]
+    fn authorizer_panics_on_dry_complete_attach() {
+        let outcome =
+            dry_outcome(kryprobe_core::enums::CoverageStatus::CompleteForDeclaredBoundary);
+        let seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        authorize_live_proof_skip(&outcome, &[("crypto_ahash_digest", 2)], &seen);
+    }
+
     #[test]
     fn probe_cells_pin_all_seven_needs() {
         // Index-parallel to NEEDED in live_capture_proves_session;
