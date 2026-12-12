@@ -14,9 +14,10 @@ any schema change requires an ADR plus a version bump.
 - Staged installation carries the matching workload helper, records
   four measured payloads, supports bounded receipt-based uninstall and
   reports incomplete live installation with exit 3.
-- Scoped policy checks, report and watch exits preserve incomplete
-  coverage and unevaluable rules as `INCONCLUSIVE` (exit 3) instead of
-  a false `CLEAN`. `--duration` is bounded to 1–86400 seconds.
+- Scoped policy checks preserve incomplete coverage and unevaluable
+  rules as `INCONCLUSIVE` (exit 3) instead of a false `CLEAN`; report
+  and watch keep their own `PARTIAL` coverage signal with exit 3.
+  `--duration` is bounded to 1–86400 seconds.
 - Live JSON reports redact sampled kernel stack IPs by default;
   `--expose-stack-ips` explicitly includes them for local diagnosis.
   Historical stored files retain their original bytes.
