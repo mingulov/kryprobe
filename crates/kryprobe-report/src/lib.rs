@@ -28,13 +28,15 @@ pub use render::{render_summary, render_summary_reader, sanitize_cell};
 pub use session::{FinalBarrier, SessionEnd, SessionStart, SessionVerdict};
 pub use snapshot::{SnapshotBarrier, SnapshotParams, SnapshotUnit};
 pub use validate::{
-    LifecycleFinding, MAX_VALIDATE_LINE_BYTES, ResolvedSchema, SessionFinding, ValidationFinding,
+    LifecycleFinding, LifecycleReplay, LifecycleVerdict, MAX_COVERAGE_LOSS_STAGES,
+    MAX_VALIDATE_LINE_BYTES, ResolvedSchema, SessionFinding, SessionValidator, ValidationFinding,
     lifecycle_v1_payload, resolve_schema, resolve_schema_at, schema_fnv1a_hex,
     validate_and_render_file, validate_and_render_file_with_max_findings,
     validate_and_render_reader, validate_and_render_reader_resolved,
     validate_and_render_reader_with_max_findings, validate_file, validate_file_with_max_findings,
-    validate_lifecycle_session, validate_lifecycle_v1, validate_reader,
-    validate_reader_with_max_findings, validate_str, validate_str_with_max_findings,
+    validate_lifecycle_session, validate_lifecycle_session_reader, validate_lifecycle_v1,
+    validate_reader, validate_reader_with_max_findings, validate_str,
+    validate_str_with_max_findings,
 };
 pub use workload::{
     AssemblyInput, CoverageLevel, GroupBy, GroupKey, LegacyV1Error, MetadataAvailability,

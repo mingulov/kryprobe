@@ -77,10 +77,22 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   workload doc past 1 MiB surfaces the legacy diagnostic, which
   differs from `TooLarge`; a first line past 1 MiB fails closed
   with `line too large`, exit 2, empty stdout). A
-  `kryprobe.kcrypto.lifecycle-session/v1` marker routes to the
-  lifecycle reader (replay lands next on this same chain — until
-  then the legacy reader fails closed on the marker, exit 2, as
-  before). Replayed workload reports exit on the stored evidence
+  A `kryprobe.kcrypto.lifecycle-session/v1` marker replays the
+  stored session over the same handle with no workload cap (bounded
+  per line only): the whole stream validates first, then the stored
+  receipt + coverage render with findings beating verdict —
+  allowlisted counters only, never session/profile/stage names or
+  observation bodies (the coverage line drops iff the stream carried
+  no coverage record):
+
+  | Stored evidence | Stdout | Stderr | Exit |
+  |---|---|---|---|
+  | clean receipt | verdict + receipt + coverage | silent | 0 |
+  | partial receipt | verdict + receipt + coverage | silent | 3 |
+  | truncated verdict | verdict + receipt + coverage | `stored receipt reports truncation` | 2 |
+  | any finding (incl. missing receipt) | empty | `N finding(s)` listing | 2 |
+
+  Replayed workload reports exit on the stored evidence
   (0 asserted-complete, 3 on stored gaps or raw IDs — with no
   helper and no host queries, so replay-after-exit renders
   workloads that are long gone); v1 bytes render the legacy
