@@ -100,8 +100,10 @@ pub struct MatchSpec {
 }
 
 impl MatchSpec {
-    /// True when no key constrains the match (matches everything in
-    /// the rule's source — the vacuous AND).
+    /// True when no key constrains the match (the vacuous AND over
+    /// the rule's source — still eligibility-gated: zero-call
+    /// totals carriers are not activity evidence and never match,
+    /// see `docs/policy.md` "Match keys").
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.stage.is_none()
