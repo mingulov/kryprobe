@@ -26,6 +26,7 @@ sys.path.insert(0, str(HERE))
 
 import test_archive_verify as archive  # noqa: E402
 import test_judge as fixture  # noqa: E402
+import test_m1 as m1builders  # noqa: E402
 
 V1 = "kcrypto-perf-verdicts/v1"
 V2 = "kcrypto-perf-verdicts/v2"
@@ -72,6 +73,55 @@ def disabled_leg(case, manifest=None, drop=()):
                if row["leg_id"] == "leg00B"):
             raise AssertionError("unexpected observer-side acceptance")
         return leg
+
+
+def _seal_observed_v4(work):
+    """Seal one D/C pair cell with full C-side observed evidence.
+
+    The B leg carries a measured-consistent driver summary plus
+    the successor-consistent report/ctx/miss operands, so it
+    judges the v3 provisional pre-gate + truth equation end to
+    end. Returns (cell, v4, v3, truth, observed): the v3 twin
+    shares the seal (same sha), proving v4 keeps every v3
+    successor gate with only the epoch stamp changed."""
+    v4 = _measured_manifest()
+    v3 = archive._v3_manifest()
+    if v3["_manifest_sha256"] != v4["_manifest_sha256"]:
+        raise AssertionError("v3/v4 seal twin diverged")
+    entry = archive._cd_entry(v4)
+    legs = archive.CLI.gen_legs(entry, v4, "set", n_pairs=1)
+    if legs[0]["mode"] != "disabled" \
+            or legs[1]["mode"] != "aggregation" \
+            or legs[0]["threads"] != 1:
+        raise AssertionError("M1 cd fixture moved; review shape")
+    ops_total = 100
+    # Flat-7.x truth oracle: 2*ops + alloc, alloc = threads = 1.
+    truth, misses = 2 * ops_total + 1, 2
+    observed = truth - misses
+    summaries = [
+        dict(fixture._summary(), size=4096, ops_total=12,
+             offered=12),
+        dict(fixture._summary(), size=4096, ops_total=ops_total,
+             offered=ops_total),
+    ]
+    with patch.object(fixture, "_summary", side_effect=summaries):
+        cell = archive._sealed_m1_cell(work, v4, entry, legs)
+    report = m1builders._api_report(observed, misses, 0)
+    for counter in report["coverage"]["aggregate_counts"][
+            "counters"]:
+        if counter["name"] == "predrop_destroy_skip":
+            # Single-thread legs pin destroy_skip == 1.
+            counter["value"] = 1
+    legs_dir = cell / "legs"
+    (legs_dir / "leg00B-report.json").write_text(json.dumps(report))
+    (legs_dir / "leg00B-capture.stderr.log").write_text(
+        m1builders._ctx_line(3, observed, observed)
+        + m1builders._miss_line(9, misses))
+    (legs_dir / "leg00B-capture-rc.txt").write_text("capture_rc=0\n")
+    names = [str(path.relative_to(cell)) for path in cell.rglob("*")
+             if path.is_file() and path.name != "SHA256SUMS"]
+    archive.CLI.krecept.seal_artifacts(cell, names, writers_done=True)
+    return cell, v4, v3, truth, observed
 
 
 class RecordedSummary(unittest.TestCase):
@@ -188,6 +238,32 @@ class MeasuredExtras(unittest.TestCase):
                             for reason in result["reasons"]),
                         result["reasons"])
 
+    def test_enormous_t_end_invalid_without_raise(self):
+        # A 400-digit t_end is a named invalid verdict,
+        # never OverflowError out of the window compare.
+        result = disabled_leg({"t_end_ns": 10**400})
+        self.assertFalse(result["valid"], result)
+        self.assertTrue(any("window" in reason
+                            for reason in result["reasons"]),
+                        result["reasons"])
+
+    def test_exact_one_ms_window_deviation_passes(self):
+        # The rule refuses iff strictly over 0.001s: an
+        # exact 1ms deviation (1e6 ns) still passes.
+        end = fixture._summary()["t_meas_start_ns"] \
+            + 30_000_000_000 + 1_000_000
+        result = disabled_leg({"t_end_ns": end})
+        self.assertTrue(result["valid"], result)
+
+    def test_just_over_one_ms_window_deviation_fails(self):
+        end = fixture._summary()["t_meas_start_ns"] \
+            + 30_000_000_000 + 1_000_001
+        result = disabled_leg({"t_end_ns": end})
+        self.assertFalse(result["valid"], result)
+        self.assertTrue(any("window" in reason
+                            for reason in result["reasons"]),
+                        result["reasons"])
+
 
 class M1ManifestV4Tests(unittest.TestCase):
     """M1 loader accepts {1, 2, 3, 4} type-strict; v4 requires the v2
@@ -259,6 +335,33 @@ class M1ManifestV4Tests(unittest.TestCase):
         result = disabled_leg({}, manifest=manifest)
         self.assertTrue(result["valid"], result)
         self.assertEqual(result["verdict_rules"], V1, result)
+
+
+class V4SuccessorObservedLeg(unittest.TestCase):
+    """v4 runs every v3 successor gate on observed legs: the
+    C-side leg judges the provisional pre-gate + truth
+    equation end to end under both epochs — V2-stamped on v4,
+    V1-stamped on v3."""
+
+    def test_v4_observed_c_leg_valid_with_successor_receipt(self):
+        with tempfile.TemporaryDirectory() as work:
+            cell, v4, v3, truth, observed = _seal_observed_v4(work)
+            for manifest, rules in ((v4, V2), (v3, V1)):
+                result = archive.CLI.verify_cell(
+                    cell, manifest, check_imported=True)
+                self.assertTrue(result["seal_ok"])
+                self.assertEqual(result.get("errors"), [],
+                                 result.get("errors"))
+                leg = next(row for row in result["legs"]
+                           if row["leg_id"] == "leg00B")
+                self.assertTrue(leg["valid"], leg)
+                self.assertEqual(leg["verdict_rules"], rules, leg)
+                self.assertTrue(leg.get("successor_epoch"), leg)
+                self.assertEqual(leg.get("successor", {}).get("truth"),
+                                 truth, leg)
+                self.assertEqual(
+                    leg.get("successor", {}).get("observed"),
+                    observed, leg)
 
 
 class SuccessorCheckerBoundaryUnchanged(unittest.TestCase):

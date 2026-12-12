@@ -40,12 +40,17 @@ def _legacy_manifest():
     return fixture._manifest()
 
 
-def verify(*, summary=None, csv=None, manifest=None):
-    """Seal one two-leg cell and judge it (A varies, B is a control)."""
+def verify(*, summary=None, csv=None, manifest=None, drop=()):
+    """Seal one two-leg cell and judge it (A varies, B is a control).
+
+    ``drop`` removes summary keys from the A leg outright (a dict
+    update cannot express a missing member)."""
     if manifest is None:
         manifest = _measured_manifest()
     baseline = dict(fixture._summary(), ops_total=12, offered=12)
     a = {**baseline, **(summary or {})}
+    for key in drop:
+        a.pop(key, None)
     rows = fixture._csv()
     with tempfile.TemporaryDirectory() as work:
         # Patch the fixture generators, never the product judge or its readers.
@@ -79,6 +84,29 @@ def asynchronous(sequence, measured=True):
         f"{seq},meas,go,100\n" for seq in sequence)
     with tempfile.TemporaryDirectory() as work:
         fixture._write_leg(work, spec["leg_id"], summary, csv)
+        return fixture.CLI.judge_leg(Path(work), spec, "7.0.14",
+                                     fixture.WINDOWS, measured=measured)
+
+
+def full_details_leg(drop=(), measured=True):
+    """Judge one full-details leg directly (it reads ops_total past
+    R19, so a missing member is a KeyError probe)."""
+    spec = dict(fixture._leg_dict(), mode="full-details")
+    summary = dict(fixture._summary(), ops_total=12, offered=12)
+    for key in drop:
+        del summary[key]
+    with tempfile.TemporaryDirectory() as work:
+        fixture._write_leg(work, spec["leg_id"], summary,
+                           fixture._csv())
+        # A parseable lifecycle report: without it the leg
+        # refuses at the report gate before ever reading
+        # ops_total, and the KeyError probe would be vacuous.
+        receipt = {"kind": "session_receipt", "verdict": {},
+                   "truncated": False, "admitted": 0, "emitted": 0,
+                   "unfinished": 0, "loss": {}}
+        (Path(work) / "legs"
+         / f"{spec['leg_id']}-report.jsonl").write_text(
+             json.dumps(receipt) + "\n")
         return fixture.CLI.judge_leg(Path(work), spec, "7.0.14",
                                      fixture.WINDOWS, measured=measured)
 
@@ -241,6 +269,55 @@ class MeasuredExtras(unittest.TestCase):
                         manifest=_legacy_manifest())
         self.assertTrue(pair["valid"], pair)
 
+    def test_missing_ops_total_refused(self):
+        # A missing total cannot satisfy ops_meas <= ops_total:
+        # the disabled leg refuses (never silently passes) and
+        # the full-details leg refuses (never KeyError).
+        result = verify(drop=("ops_total",))
+        leg = next(row for row in result["legs"]
+                   if row["leg_id"] == "leg00A")
+        self.assertFalse(leg["valid"], leg)
+        self.assertTrue(any("ops_total" in reason
+                            for reason in leg["reasons"]),
+                        leg["reasons"])
+        leg = full_details_leg(drop=("ops_total",))
+        self.assertFalse(leg["valid"], leg)
+        self.assertTrue(any("ops_total" in reason
+                            for reason in leg["reasons"]),
+                        leg["reasons"])
+
+    def test_r19_first_failure_precedence(self):
+        # Detail-spec §1 order: the phase gate beats every
+        # later R19 check, and the negative-component check
+        # beats the trips/ops_total tail.
+        rows = fixture._csv().replace(",meas,encrypt,",
+                                      ",warm,encrypt,", 1)
+        rows = rows.replace("decrypt,2000", "decrypt,-2000", 1)
+        result = verify(summary={"ops_meas": 8, "ops_total": 1},
+                        csv=rows)
+        leg = next(row for row in result["legs"]
+                   if row["leg_id"] == "leg00A")
+        self.assertFalse(leg["valid"], leg)
+        self.assertEqual(len(leg["reasons"]), 1, leg["reasons"])
+        self.assertIn("phase", leg["reasons"][0], leg["reasons"])
+        rows = fixture._csv().replace("encrypt,1000",
+                                      "encrypt,-1000")
+        result = verify(summary={"ops_meas": 8, "ops_total": 1},
+                        csv=rows)
+        leg = next(row for row in result["legs"]
+                   if row["leg_id"] == "leg00A")
+        self.assertFalse(leg["valid"], leg)
+        self.assertEqual(len(leg["reasons"]), 1, leg["reasons"])
+        self.assertIn("dt_ns", leg["reasons"][0], leg["reasons"])
+
+    def test_measured_async_gapped_sequence_accepted(self):
+        # Seq uniqueness is contiguity-free: unique but
+        # gapped sequence numbers are a valid measurement.
+        leg = asynchronous([0, 1, 5, 9])
+        self.assertTrue(leg["valid"], leg)
+        self.assertEqual(leg["stats"]["n"], 4)
+        self.assertEqual(leg["verdict_rules"], V2, leg)
+
     def test_measured_bulk_control_valid(self):
         leg = bulk_leg(fixture._summary())
         self.assertTrue(leg["valid"], leg)
@@ -332,6 +409,37 @@ class VerdictRulesPropagation(unittest.TestCase):
             [{"legs": [self._leg("leg00A", "A", 0, V2),
                        self._leg("leg00B", "B", 1, V1)]}])
         self.assertEqual(pairs[0]["verdict_rules"], V1, pairs[0])
+
+    def test_pair_requires_unanimous_v2_for_v2_stamp(self):
+        # One stamped leg beside an unstamped leg is not
+        # unanimous v2 evidence (the pair predates
+        # versioning); the empty input stays pinned to v1.
+        self.assertEqual(fixture.CLI._propagated_rules([]), V1)
+        pairs = fixture.CLI.form_pairs(
+            [{"legs": [self._leg("leg00A", "A", 0, V2),
+                       self._leg("leg00B", "B", 1, None)]}])
+        self.assertEqual(pairs[0]["verdict_rules"], V1, pairs[0])
+
+    def test_cost_only_projection_carries_rules_stamp(self):
+        manifest = fixture.CLI.kmanifest.load_manifest(
+            HERE / "cells-v2.json")
+        judged = fixture.CLI.judge_set(
+            "perf-P-ASYNC-det-paced-7014",
+            [{"cell": "c", "errors": [],
+              "legs": [self._leg("leg00B", "B", 0, V2)]}],
+            manifest)
+        self.assertEqual(judged["verdict"], "ENVELOPE", judged)
+        self.assertEqual(judged["legs"][0]["verdict_rules"], V2,
+                         judged["legs"])
+
+    def test_m1_diag_projection_carries_rules_stamp(self):
+        entry = {"kind": "m1-612-ctx", "kernel": "6.12.111"}
+        stamped = dict(self._leg("leg00B", "B", 0, V2),
+                       mode="aggregation")
+        judged = fixture.CLI.judge_m1_diag(
+            "m1-diag-612-ctx", entry, {"legs": [stamped]})
+        self.assertEqual(judged["leg"]["verdict_rules"], V2,
+                         judged["leg"])
 
     def test_set_verdict_carries_manifest_epoch(self):
         v2 = fixture.CLI.kmanifest.load_manifest(HERE / "cells-v2.json")
