@@ -1145,6 +1145,7 @@ fn cgroup_zero_identity_refuses_every_ingress() {
                 metadata: kryprobe_report::workload::CoverageLevel::Complete,
                 correlation: kryprobe_report::workload::CoverageLevel::Complete,
             },
+            window: None,
         };
         assert!(
             kryprobe_report::workload::assemble(input).is_err(),

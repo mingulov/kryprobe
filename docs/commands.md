@@ -68,12 +68,15 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 - `report FILE` validates a JSONL stream against the frozen schema
   (exit 2 on corrupt input) and renders phase tables, coverage, and
   integrity. It dispatches on exact schema ids: stored
-  `kryprobe.workload-report.v2` bytes replay the typed workload
+  `kryprobe.workload-report.v2`/`v3` bytes replay the typed workload
   report with exits on the stored evidence (0 asserted-complete, 3
   on stored gaps or raw IDs — with no helper and no host queries,
   so replay-after-exit renders workloads that are long gone); v1
   bytes render the legacy workload view; anything else streams as
-  legacy JSONL byte-identically.
+  legacy JSONL byte-identically. Replay describes stored coverage:
+  a stored interrupted window (v3) renders a `window: interrupted
+  by SIGINT (partial window)` line and exits 3, while the original
+  command's exit/stderr carried the stop reason.
 - `watch --system`, `report --system`, and `check --system` are the
   system-wide kcrypto commands (kp2 §2–§3): `--system` select-all is
   the only v0.1 scope, so fork/exec, new containers, and module loads
@@ -119,7 +122,9 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   stale (identity kept, row marked), or unresolved (raw IDs kept,
   never guessed). Workload flags need the api-returns profile and
   combine only with `--format human` or `--format workload-json`
-  (`kryprobe.workload-report.v2` bytes); `--format json|jsonl` and
+  (v2 bytes when the window ran clean, v3 bytes with
+  `window.state = interrupted` when SIGINT cut it short);
+  `--format json|jsonl` and
   `--filter-pid/--filter-uid/--filter-comm` refuse with workload
   flags (those render or submitter-filter live observations, which
   carry no workload rows). `check --filter-cgroup-id` scopes one
@@ -142,9 +147,13 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 - Live sessions and SIGINT (4B-M5): Ctrl-C never kills a capture
   mid-flight. The session finalizes, renders the partial window it
   captured, and exits 3 (`check` still exits 10 when the verdict
-  fired on the cut-short window). Every tick also prints one
-  stderr progress line (`kryprobe: progress tick=N rows=M
-  drops=K`) — human-only, unstable, never script on it.
+  fired on the cut-short window). The stderr interruption notice
+  covers every format including workload human/json; saved human
+  reports also carry the `window: interrupted by SIGINT (partial
+  window)` marker line (stdout keeps the stderr notice only).
+  Every tick also prints one stderr progress line (`kryprobe:
+  progress tick=N rows=M drops=K`) — human-only, unstable, never
+  script on it.
 - Session bounds (4B-M5): observations accumulate in memory for
   the whole window (agg rows dedup by key, but idents keep every
   tick), so memory grows with ticks × rows — roughly 1KB per kept

@@ -11,10 +11,12 @@ use kryprobe_core::workload::{
     MAX_REPORT_V2_BYTES, MAX_V2_CONTEXT_ROWS, METHOD_METADATA_FILE, Relationship, ScopePartition,
     SnapshotConsistency, ValidityInterval, WorkloadIdentity,
 };
+use kryprobe_report::validate::{workload_v2, workload_v3};
 use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, GroupKey, MetadataAvailability, NativeIdentity,
     ReportCoverage, ReportRowInput, WorkloadBuildError, WorkloadDecodeError, WorkloadSelector,
-    WorkloadWriteError, assemble, render_legacy_v1, report_from_bytes, report_from_reader,
+    WorkloadWindow, WorkloadWriteError, assemble, render_legacy_v1, report_from_bytes,
+    report_from_reader,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -115,6 +117,7 @@ fn base_input(rows: Vec<ReportRowInput>, observed: u64) -> AssemblyInput {
         group_by: GroupBy::None,
         metadata: MetadataAvailability::Available,
         coverage: coverage_complete(),
+        window: None,
     }
 }
 
@@ -1434,5 +1437,120 @@ fn unscoped_overflow_reserves_only_the_unknown_group() {
     assert!(
         text.contains("total: 1360 calls across 65 rows"),
         "total line unchanged:\n{text}"
+    );
+}
+
+// v0.4.0 B3: v3 window vehicle.
+
+fn windowed_input(window: WorkloadWindow) -> AssemblyInput {
+    let (u1, e1) = unresolved();
+    let mut input = base_input(vec![row(7, 43812, 1000, 150, 50, native(), u1, e1)], 50);
+    input.window = Some(window);
+    input
+}
+
+/// v3 round-trips its window state: assemble → v3 bytes (v3 const +
+/// `window.state`) → decode → identical typed report → byte-identical
+/// re-encode. The window claim never reaches the shared renderer.
+#[test]
+fn v3_roundtrip_preserves_window_state() {
+    for (window, state) in [
+        (WorkloadWindow::Complete, "complete"),
+        (WorkloadWindow::Interrupted, "interrupted"),
+    ] {
+        let report = assemble(windowed_input(window)).expect("assembles");
+        assert_eq!(report.window, Some(window));
+        let bytes = report.to_json_bytes().expect("encodes");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(value["schema"], workload_v3::SCHEMA_ID);
+        assert_eq!(value["window"]["state"], state);
+        assert!(
+            workload_v3::validate_workload_v3(&value).is_empty(),
+            "v3 wrapper accepts v3 bytes"
+        );
+        let replay = report_from_bytes(&bytes).expect("replays");
+        assert_eq!(replay, report);
+        assert_eq!(
+            replay.to_json_bytes().expect("re-encodes"),
+            bytes,
+            "v3 re-encode is byte-identical"
+        );
+        let mut plain = report.clone();
+        plain.window = None;
+        assert_eq!(
+            report.render_text(),
+            plain.render_text(),
+            "shared renderer ignores the window claim"
+        );
+    }
+}
+
+/// The frozen v2 validator refuses v3 values (the `window` key is
+/// unknown to v2) — v3 never silently absorbs into the v2 path.
+#[test]
+fn v2_validator_refuses_v3_value() {
+    let value = assemble(windowed_input(WorkloadWindow::Interrupted))
+        .expect("assembles")
+        .to_json_value();
+    let findings = workload_v2::validate_workload_v2(&value);
+    assert!(
+        findings
+            .iter()
+            .any(|f| matches!(f, workload_v2::V2Finding::UnknownKey)),
+        "v2 names the unknown v3 key: {findings:?}"
+    );
+}
+
+/// The v3 wrapper checks the window shape itself and runs every other
+/// rule through the unmodified v2 core: a missing/mistyped/open
+/// window refuses, a v2-core defect (bad session) surfaces through the
+/// wrapper, and a v2 value is not a v3 value.
+#[test]
+fn v3_wrapper_checks_window_then_v2_core() {
+    let value = assemble(windowed_input(WorkloadWindow::Interrupted))
+        .expect("assembles")
+        .to_json_value();
+    let mut missing = value.clone();
+    missing.as_object_mut().expect("object").remove("window");
+    let mut bad_state = value.clone();
+    bad_state["window"]["state"] = serde_json::json!("cut");
+    let mut open = value.clone();
+    open["window"]["extra"] = serde_json::json!(1);
+    let mut bad_core = value.clone();
+    bad_core["session"]["session_id"] = serde_json::json!("short");
+    for (tag, broken) in [
+        ("missing window", &missing),
+        ("bad state", &bad_state),
+        ("open window", &open),
+        ("v2-core defect", &bad_core),
+    ] {
+        assert!(
+            !workload_v3::validate_workload_v3(broken).is_empty(),
+            "{tag} refuses"
+        );
+        let bytes = serde_json::to_vec(broken).expect("json");
+        assert!(
+            matches!(
+                report_from_bytes(&bytes),
+                Err(WorkloadDecodeError::SchemaDefects { .. })
+            ),
+            "{tag} decode refuses typed"
+        );
+    }
+    // Strip symmetry: the v3 value minus its window, under the v2
+    // const, is exactly v2-clean — the wrapper adds no second core.
+    let mut stripped = missing.clone();
+    stripped["schema"] = serde_json::json!(workload_v2::SCHEMA_ID);
+    assert!(
+        workload_v2::validate_workload_v2(&stripped).is_empty(),
+        "stripped subset is v2-clean"
+    );
+    // A v2 value offered as v3 refuses on the version const.
+    let v2_value = small_report().to_json_value();
+    assert!(
+        workload_v3::validate_workload_v3(&v2_value)
+            .iter()
+            .any(|f| matches!(f, workload_v2::V2Finding::UnknownVersion)),
+        "v2 const is not v3"
     );
 }

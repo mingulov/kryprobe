@@ -15,7 +15,7 @@ below or completion of every qualification milestone.
 
 ## Internal surfaces
 
-Six markers version six independent surfaces. Each marker versions
+Seven markers version seven independent surfaces. Each marker versions
 exactly one surface; a change to one surface never bumps another
 marker's version.
 
@@ -27,6 +27,7 @@ marker's version.
 | `SHELL_SCHEMA_V1` (`kryprobe-report/src/adapters.rs`) | import-shell `schema` field | frozen string | `kryprobe/shell/v1` |
 | policy `version` (`kryprobe-policy/src/rule.rs`) | policy YAML language | `u32`, exact match | `1` |
 | `KCRYPTO_LIFECYCLE_V1` (`kryprobe-report/src/lib.rs`) | kcrypto lifecycle payload `schema` (standalone report JSON; no v0 envelope carriage) | frozen string (bytes freeze after T05 review) | `kryprobe.kcrypto.lifecycle/v1` |
+| workload-report `SCHEMA_ID` (`kryprobe-report/src/validate/workload_v*.rs`) | workload-report `schema` field | frozen strings, accept-N/N-1 | `kryprobe.workload-report.v3` |
 
 ## Bump rules
 
@@ -41,7 +42,8 @@ marker's version.
 
 ## Reader tolerance
 
-All readers are strict today (accept-N only, reject anything else):
+All readers are strict (accept-N only, reject anything else), except
+the workload-report codec's documented accept-N/N-1 below:
 
 - `split_header` rejects any `RawEventHeader.version != ABI_VERSION`.
 - The JSONL validator requires exactly `EVENT_SCHEMA_V0` on every
@@ -51,6 +53,11 @@ All readers are strict today (accept-N only, reject anything else):
   (any other version is an `UnknownVersion` finding, fail-closed).
 - The policy parser accepts only `version: 1` (any other version is a
   usage error, exit 2).
+- The workload-report codec accepts exactly
+  `kryprobe.workload-report.v2` (no window claim) and
+  `kryprobe.workload-report.v3` (`window.state` required); any other
+  version refuses fail-closed (v0.4.0 B3 migration note: live output
+  emits v2 when the window ran clean, v3 when SIGINT cut it short).
 
 Rationale: kryprobe versions its surfaces before it has more than one
 of anything — strictness keeps every incompatibility loud and

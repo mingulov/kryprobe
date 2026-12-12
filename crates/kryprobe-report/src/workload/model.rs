@@ -240,6 +240,17 @@ pub enum CoverageLevel {
     Unavailable,
 }
 
+/// Capture-window state (v0.4.0 B3): whether the capture window ran
+/// to its full length or was cut short by SIGINT. v2 reports carry
+/// no claim (`None`); v3 reports always carry one (`Some`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadWindow {
+    /// The window completed its full length.
+    Complete,
+    /// SIGINT cut the window short (partial window).
+    Interrupted,
+}
+
 /// Four independent coverage dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportCoverage {
@@ -285,10 +296,14 @@ pub struct WorkloadReport {
     pub metadata: MetadataAvailability,
     /// Independent coverage.
     pub coverage: ReportCoverage,
+    /// Capture-window state: `None` encodes v2 bytes (identical to
+    /// today), `Some` encodes v3 bytes with `window.state`.
+    pub window: Option<WorkloadWindow>,
 }
 
 /// Assembly/encode input for one report: captured rows plus the session,
-/// ledger-operand, partition, selector, metadata, and coverage inputs.
+/// ledger-operand, partition, selector, metadata, coverage, and
+/// window-state inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssemblyInput {
     /// Session id (32 lowercase hex chars).
@@ -323,6 +338,8 @@ pub struct AssemblyInput {
     pub metadata: MetadataAvailability,
     /// Independent coverage.
     pub coverage: ReportCoverage,
+    /// Capture-window state (`None` = v2 bytes, `Some` = v3 bytes).
+    pub window: Option<WorkloadWindow>,
 }
 
 /// Typed assembly/encode refusal. Diagnostics are static: they name the

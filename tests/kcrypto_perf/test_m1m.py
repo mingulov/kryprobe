@@ -484,6 +484,34 @@ class WorkloadParseTests(unittest.TestCase):
         with self.assertRaises(kparsers.ParseError):
             kparsers.parse_workload_report(write_tmp(json.dumps(doc)))
 
+    def test_v2_window_is_none(self):
+        parsed = kparsers.parse_workload_report(
+            write_tmp(json.dumps(_wreport())))
+        self.assertIsNone(parsed["window"])
+
+    def test_v3_window_state_exposed(self):
+        for state in ("complete", "interrupted"):
+            doc = _wreport()
+            doc["schema"] = "kryprobe.workload-report.v3"
+            doc["window"] = {"state": state}
+            parsed = kparsers.parse_workload_report(
+                write_tmp(json.dumps(doc)))
+            self.assertEqual(parsed["window"], state)
+
+    def test_v3_window_shape_refused(self):
+        for window in (None, {}, {"state": "cut"},
+                       {"state": None}):
+            doc = _wreport()
+            doc["schema"] = "kryprobe.workload-report.v3"
+            if window is None:
+                doc.pop("window", None)
+            else:
+                doc["window"] = window
+            with self.assertRaises(kparsers.ParseError,
+                                   msg=repr(window)):
+                kparsers.parse_workload_report(
+                    write_tmp(json.dumps(doc)))
+
     def test_mistyped_counters_refused(self):
         for bad in ("seven", "-3", "3.0", "", None, True, 1.5):
             doc = _wreport()

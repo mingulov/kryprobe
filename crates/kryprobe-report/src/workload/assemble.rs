@@ -80,6 +80,7 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
         group_by,
         metadata,
         coverage,
+        window,
     } = input;
     for row in &rows {
         row.native.validate()?;
@@ -157,6 +158,7 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
         group_by,
         metadata,
         coverage,
+        window,
     })
 }
 

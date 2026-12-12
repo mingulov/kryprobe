@@ -18,7 +18,7 @@
 use super::model::{
     CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage, ReportInterval,
     ReportLedger, ReportRow, ReportScope, ReportSession, WorkloadBuildError, WorkloadReport,
-    WorkloadSelector,
+    WorkloadSelector, WorkloadWindow,
 };
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContainerRef, ContextIdentity, ExecutionKind,
@@ -182,6 +182,13 @@ fn boundary_wire(boundary: ObservationBoundary) -> &'static str {
     }
 }
 
+fn window_wire(window: WorkloadWindow) -> &'static str {
+    match window {
+        WorkloadWindow::Complete => "complete",
+        WorkloadWindow::Interrupted => "interrupted",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Encode
 // ---------------------------------------------------------------------------
@@ -279,7 +286,9 @@ fn encode_native(native: &NativeIdentity) -> Map<String, Value> {
 }
 
 impl WorkloadReport {
-    /// Encode this report as its exact v2 JSON value: schema id, session,
+    /// Encode this report as its exact v2 JSON value (`window: None` —
+    /// byte-identical to today) or v3 JSON value (`window: Some` — the
+    /// v3 schema const plus `window.state`): schema id, session,
     /// interval, profile, boundary, collision-qualified dictionary (one
     /// entry per distinct `(kh, native)` pair, `dict_id`s `n0..` in
     /// sorted order), context rows (every row via `native_ref`),
@@ -375,8 +384,14 @@ impl WorkloadReport {
                 );
             }
         }
-        serde_json::json!({
-            "schema": crate::validate::workload_v2::SCHEMA_ID,
+        // v0.4.0 B3: no window claim encodes v2 bytes (identical to
+        // today); a window claim encodes v3 bytes with `window.state`.
+        let schema = match self.window {
+            None => crate::validate::workload_v2::SCHEMA_ID,
+            Some(_) => crate::validate::workload_v3::SCHEMA_ID,
+        };
+        let mut value = serde_json::json!({
+            "schema": schema,
             "session": {
                 "session_id": self.session.session_id,
                 "kernel_identity": self.session.kernel_identity,
@@ -426,7 +441,17 @@ impl WorkloadReport {
                 "metadata": coverage_wire(self.coverage.metadata),
                 "correlation": coverage_wire(self.coverage.correlation),
             },
-        })
+        });
+        if let Some(window) = self.window {
+            value
+                .as_object_mut()
+                .expect("report value is an object")
+                .insert(
+                    "window".to_string(),
+                    serde_json::json!({ "state": window_wire(window) }),
+                );
+        }
+        value
     }
 
     /// Encode this report to v2 bytes, enforcing the row, dictionary, and
@@ -469,15 +494,25 @@ impl WorkloadReport {
 // ---------------------------------------------------------------------------
 
 /// Decode one report from stored bytes (replay): budget first, then
-/// parse, then the frozen v2 validator, then typed conversion. Pure over
-/// caller bytes — no host or runtime queries, so replay works after the
+/// parse, then schema dispatch (v3 const → the v3 wrapper, anything
+/// else → the frozen v2 validator, which refuses unknown consts with
+/// its existing refusal), then typed conversion. Pure over caller
+/// bytes — no host or runtime queries, so replay works after the
 /// observed workloads disappear.
 pub fn report_from_bytes(bytes: &[u8]) -> Result<WorkloadReport, WorkloadDecodeError> {
     if bytes.len() > MAX_REPORT_V2_BYTES {
         return Err(WorkloadDecodeError::TooLarge);
     }
     let value: Value = serde_json::from_slice(bytes).map_err(|_| WorkloadDecodeError::Malformed)?;
-    let findings = crate::validate::workload_v2::validate_workload_v2(&value);
+    // v0.4.0 B3: decode dispatches on the `schema` const; unknown
+    // consts keep the existing v2 refusal (never a partial report).
+    let is_v3 = value.get("schema").and_then(Value::as_str)
+        == Some(crate::validate::workload_v3::SCHEMA_ID);
+    let findings = if is_v3 {
+        crate::validate::workload_v3::validate_workload_v3(&value)
+    } else {
+        crate::validate::workload_v2::validate_workload_v2(&value)
+    };
     if !findings.is_empty() {
         return Err(WorkloadDecodeError::SchemaDefects {
             count: findings.len(),
@@ -880,6 +915,16 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
     }
     .ok_or(WorkloadDecodeError::Inconsistent)?;
     let availability = decode_availability(metadata).ok_or(WorkloadDecodeError::Inconsistent)?;
+    // v0.4.0 B3: v2 values carry no `window` key (the v2 validator
+    // refuses extras); v3 values carry a validated `window.state`.
+    let window = match obj.get("window") {
+        None => None,
+        Some(shape) => match shape.get("state").and_then(Value::as_str) {
+            Some("complete") => Some(WorkloadWindow::Complete),
+            Some("interrupted") => Some(WorkloadWindow::Interrupted),
+            _ => return Err(WorkloadDecodeError::Inconsistent),
+        },
+    };
 
     Ok(WorkloadReport {
         session: ReportSession {
@@ -949,5 +994,6 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
             correlation: decode_coverage_level(coverage.get("correlation"))
                 .ok_or(WorkloadDecodeError::Inconsistent)?,
         },
+        window,
     })
 }
