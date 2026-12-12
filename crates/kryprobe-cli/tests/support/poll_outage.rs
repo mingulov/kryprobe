@@ -18,7 +18,11 @@
 //! timestamped: an inter-record gap reaching `OUTAGE_SECS` latches
 //! too — a blocked bpftool call or scheduling pause spans wall
 //! time with zero records, and a recovering success must not erase
-//! the blackout it ends (codex tier-2 T5 finding 1).
+//! the blackout it ends (codex tier-2 T5 finding 1). The tracker is
+//! seeded at creation (before the gate's first blocking operation),
+//! so the FIRST record measures its head gap too — a first poll
+//! that blocks past detach latches instead of releasing fail-closed
+//! into covered (codex tier-2 T6 finding 1).
 
 use std::time::{Duration, Instant};
 
@@ -40,16 +44,24 @@ pub(super) struct PollOutage {
 }
 
 impl PollOutage {
-    /// Fresh tracker: nothing recorded, reads blind (fail closed).
-    pub(super) fn new() -> Self {
-        Self::default()
+    /// Fresh tracker seeded at `now`: nothing recorded, reads blind
+    /// (fail closed). The seed is the head-gap predecessor, so the
+    /// FIRST record measures creation-to-record too — a first poll
+    /// that blocks past detach latches the head gap instead of
+    /// releasing fail-closed into covered (codex tier-2 T6 finding
+    /// 1). Callers seed before the gate's first blocking operation.
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            last_note: Some(now),
+            ..Self::default()
+        }
     }
 
     /// Record a poll instant: an inter-record gap reaching
     /// `OUTAGE_SECS` is itself a blind stretch (a blocked bpftool
     /// call or scheduling pause spans wall time with zero records
-    /// — codex tier-2 T5 finding 1) and latches. The first record
-    /// has no predecessor, so nothing latches on it.
+    /// — codex tier-2 T5 finding 1) and latches. The seed is the
+    /// first record's predecessor (no unmeasured head interval).
     fn note_instant(&mut self, now: Instant) {
         if self
             .last_note
@@ -101,9 +113,14 @@ impl PollOutage {
     /// stretch between the last poll and the exit check is still
     /// caught — the at-exit case of T5 finding 1; subsumed by the
     /// stretch check while a stretch is open, decisive after a
-    /// success). Head, middle, and tail stretches share the one
-    /// predicate (freshness-at-exit is the tail case of it — no
-    /// separate recency check). Residual (documented, narrowed): a
+    /// success). The gate evaluates this once at exit-3, passing
+    /// the instant completion was FIRST observed — frozen before
+    /// draining output / joining the worker, so a scheduling pause
+    /// during result handling cannot flip a covered window to blind
+    /// (codex tier-2 T6 finding 2). Head, middle, and tail stretches
+    /// share the one predicate (freshness-at-exit is the tail case
+    /// of it — no separate recency check). Residual (documented,
+    /// narrowed): a
     /// blind tail under 5s AFTER a success, with attach slower than
     /// window-minus-5s, could still hide links — a sick verifier
     /// plus a total post-attach bpftool outage plus an unrelated
@@ -141,7 +158,7 @@ mod tests {
         // record would be a genuine 16s unobserved tail — see
         // exit_eval_catches_tail_gap_after_success.)
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(t0);
         for secs in [0, 1, 2, 3, 4] {
             outage.note_success(at(t0, secs));
             outage.note_failure(at(t0, secs));
@@ -156,7 +173,7 @@ mod tests {
         // the fail-closed rule (virgin/all-fail reads blind via
         // saw_success — pinned below).
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(t0);
         outage.note_success(t0);
         outage.note_failure(t0);
         assert!(!outage.blind(at(t0, 4)));
@@ -169,9 +186,11 @@ mod tests {
         // Tier-1 round-38: a child exiting before the first poll
         // reaches the authorizer with zero records — no-data must
         // read as uncovered (the authorizer messages promise "or
-        // never answered").
-        let outage = PollOutage::new();
-        assert!(outage.blind(Instant::now()));
+        // never answered"). The seed changes nothing here: zero
+        // records still fail closed.
+        let t0 = Instant::now();
+        let outage = PollOutage::new(t0);
+        assert!(outage.blind(at(t0, 30)));
     }
 
     #[test]
@@ -180,7 +199,7 @@ mod tests {
         // never latches the ≥5s stretch, but zero successes means
         // zero visibility — still blind.
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(t0);
         outage.note_failure(t0);
         outage.note_failure(at(t0, 4));
         assert!(outage.blind(at(t0, 4)));
@@ -191,7 +210,7 @@ mod tests {
         // The T4-1 shape: pre-attach successes, a 16s blind middle,
         // one post-detach sliver success — still blind at exit.
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(t0);
         outage.note_success(t0);
         outage.note_success(at(t0, 1));
         outage.note_success(at(t0, 2));
@@ -206,7 +225,7 @@ mod tests {
         // Sub-threshold in every sense: 4s failure span, 4s
         // inter-record gap, prompt exit eval — covered.
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(t0);
         outage.note_failure(t0);
         outage.note_failure(at(t0, 4));
         outage.note_success(at(t0, 4));
@@ -216,9 +235,11 @@ mod tests {
     #[test]
     fn tail_stretch_counts_at_exit_without_latch() {
         // No in-window poll lands 5s after the stretch opens, but
-        // evaluating at exit still catches the tail.
+        // evaluating at exit still catches the tail. Seeded at the
+        // first record (a 9s head gap would latch by design — see
+        // first_success_after_detach_latches_head_gap).
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(at(t0, 9));
         outage.note_success(at(t0, 9));
         outage.note_failure(at(t0, 10));
         outage.note_failure(at(t0, 14));
@@ -227,8 +248,10 @@ mod tests {
 
     #[test]
     fn tail_under_threshold_clear() {
+        // Seeded at the first record (a 9s head gap would latch by
+        // design — this pins the sub-threshold tail, not the head).
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(at(t0, 9));
         outage.note_success(at(t0, 9));
         outage.note_failure(at(t0, 10));
         outage.note_failure(at(t0, 13));
@@ -244,7 +267,7 @@ mod tests {
         // not clear it. (The old fixtures recorded a second
         // failure, which latched before recovery and missed this.)
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(t0);
         outage.note_success(t0);
         outage.note_failure(at(t0, 2));
         outage.note_success(at(t0, 18));
@@ -258,7 +281,7 @@ mod tests {
         // window — the inter-record gap latches even though the
         // snapshot itself is fresh.
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(t0);
         outage.note_success(t0);
         outage.note_success(at(t0, 16));
         assert!(outage.blind(at(t0, 17)));
@@ -270,10 +293,42 @@ mod tests {
         // between records latches with no open stretch involved
         // (sub-5s recovery is pinned by short_gap_recovers).
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(t0);
         outage.note_success(t0);
         outage.note_success(at(t0, 5));
         assert!(outage.blind(at(t0, 6)));
+    }
+
+    #[test]
+    fn first_success_after_detach_latches_head_gap() {
+        // Tier-2 T6 finding 1 regression: the tracker is seeded at
+        // creation, so a FIRST poll that blocks past detach (empty
+        // post-detach snapshot) latches the head gap instead of
+        // releasing fail-closed into covered. Unseeded, this exact
+        // timeline read covered: the success set saw_success with
+        // no predecessor to measure against.
+        let t0 = Instant::now();
+        let mut outage = PollOutage::new(t0);
+        outage.note_success(at(t0, 16));
+        assert!(outage.blind(at(t0, 17)));
+    }
+
+    #[test]
+    fn frozen_cutoff_survives_delayed_eval() {
+        // Tier-2 T6 finding 2 contract: the caller freezes the
+        // coverage cutoff when completion is FIRST observed, before
+        // draining output / joining the worker. This pins the
+        // predicate shape the freeze relies on — covered AT prompt
+        // detection, blind only if evaluated after a handling
+        // pause — so passing a delayed now() would flip a covered
+        // window. (The freeze itself lives at the two live call
+        // sites, which pass the detection instant, not now().)
+        let t0 = Instant::now();
+        let mut outage = PollOutage::new(t0);
+        outage.note_success(at(t0, 1));
+        outage.note_success(at(t0, 2));
+        assert!(!outage.blind(at(t0, 3)));
+        assert!(outage.blind(at(t0, 9)));
     }
 
     #[test]
@@ -284,7 +339,7 @@ mod tests {
         // after a success; subsumed by the stretch check while a
         // stretch is open). Boundary pinned both ways.
         let t0 = Instant::now();
-        let mut outage = PollOutage::new();
+        let mut outage = PollOutage::new(t0);
         outage.note_success(t0);
         assert!(!outage.blind(at(t0, 4)));
         assert!(outage.blind(at(t0, 16)));

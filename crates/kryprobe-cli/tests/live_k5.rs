@@ -481,6 +481,21 @@ fn gate_needed_links(
     // quiet host but past 60s under heavy load (observed at loadavg
     // ~20); the child-liveness check keeps a real failure fast.
     const GATE_SECS: u64 = 180;
+    // Window-coverage proof for the text authorizer (codex tier-2
+    // T3 finding 1, mechanism T4 finding 1): the text exit-3 skip
+    // conjoins session evidence with this outage tracker, ruling
+    // out harness blindness (a blind gate over attached needs + an
+    // unrelated refusal would otherwise skip). Coverage, not
+    // magnitude or recency: any fixed success count and any
+    // freshness bound are satisfiable by polls entirely outside
+    // the capture window (pre-attach successes, post-detach empty
+    // poll — the child stays alive after detach). The JSON path
+    // ignores this — the audit is ground truth there. Seeded here,
+    // before the gate's first blocking operation, so the first
+    // record measures its head gap too (codex tier-2 T6 finding 1:
+    // a first poll blocking past detach must latch, not release
+    // fail-closed into covered).
+    let mut outage = poll_outage::PollOutage::new(Instant::now());
     // Needed BTF ids from live coverage (same id space the session
     // attaches with). A needed symbol unvalidated here never
     // observes — the require gates normally exclude this, but
@@ -526,21 +541,16 @@ fn gate_needed_links(
     // attached-but-unseen is a harness miss, seen-but-refused a
     // contradiction (foreign link or a lying session record).
     let mut seen: HashSet<u32> = HashSet::new();
-    // Window-coverage proof for the text authorizer (codex tier-2
-    // T3 finding 1, mechanism T4 finding 1): the text exit-3 skip
-    // conjoins session evidence with this outage tracker, ruling
-    // out harness blindness (a blind gate over attached needs + an
-    // unrelated refusal would otherwise skip). Coverage, not
-    // magnitude or recency: any fixed success count and any
-    // freshness bound are satisfiable by polls entirely outside
-    // the capture window (pre-attach successes, post-detach empty
-    // poll — the child stays alive after detach). The JSON path
-    // ignores this — the audit is ground truth there.
-    let mut outage = poll_outage::PollOutage::new();
     // Log the first poll immediately (evidence progress trail).
     let mut last_log = Instant::now() - Duration::from_secs(10);
     loop {
         if let Some(status) = guard.child().try_wait().expect("try_wait") {
+            // Coverage cutoff frozen at completion detection
+            // (codex tier-2 T6 finding 2): the exit-3 authorizer
+            // below evaluates the tracker at THIS instant, not
+            // after draining output — a scheduling pause during
+            // result handling must not flip a covered window.
+            let completed_at = Instant::now();
             let output = guard.release().wait_with_output().expect("child output");
             if output.status.code() == Some(4) {
                 println!(
@@ -571,12 +581,7 @@ fn gate_needed_links(
                 if json_mode {
                     authorize_gate_skip_json(test, &need_ids, &seen, &stderr, any);
                 } else {
-                    authorize_gate_skip_text(
-                        test,
-                        &need_ids,
-                        &stdout,
-                        outage.blind(Instant::now()),
-                    );
+                    authorize_gate_skip_text(test, &need_ids, &stdout, outage.blind(completed_at));
                 }
                 println!(
                     "{test}: SKIP — needed legs refused (completed-partial exit 3, outcome-authorized)\nstdout: {stdout}\nstderr: {stderr}"
@@ -1382,7 +1387,7 @@ mod gate_outcome_tests {
         // — the latched outage must refuse the skip (no fixed
         // count or freshness bound sees this shape).
         let t0 = Instant::now();
-        let mut outage = poll_outage::PollOutage::new();
+        let mut outage = poll_outage::PollOutage::new(t0);
         outage.note_success(t0);
         outage.note_success(t0);
         outage.note_success(t0);
