@@ -326,16 +326,16 @@ else
     DEBUG_BIN="$TARGET_DIR/debug/kryprobe"
     DEBUG_HELPER="$TARGET_DIR/debug/kryprobe-workload-helper"
     if [ -f "$RELEASE_BIN" ] && [ -f "$RELEASE_HELPER" ]; then
-        BIN_SRC=$RELEASE_BIN
-        HELPER_SRC=$RELEASE_HELPER
+        BIN_SRC="$RELEASE_BIN"
+        HELPER_SRC="$RELEASE_HELPER"
     elif [ -f "$DEBUG_BIN" ] && [ -f "$DEBUG_HELPER" ]; then
-        BIN_SRC=$DEBUG_BIN
-        HELPER_SRC=$DEBUG_HELPER
+        BIN_SRC="$DEBUG_BIN"
+        HELPER_SRC="$DEBUG_HELPER"
     else
         MISSING_PAIR_PART=
         for candidate in "$RELEASE_BIN" "$RELEASE_HELPER" "$DEBUG_BIN" "$DEBUG_HELPER"; do
             if [ ! -f "$candidate" ]; then
-                MISSING_PAIR_PART="$MISSING_PAIR_PART $candidate"
+                MISSING_PAIR_PART="$MISSING_PAIR_PART '$candidate'"
             fi
         done
         echo "install.sh: no complete release or debug pair; missing:$MISSING_PAIR_PART" >&2
