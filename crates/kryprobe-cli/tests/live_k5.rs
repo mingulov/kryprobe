@@ -13,7 +13,7 @@
 //! the env-gate marker — the only skips the sudo runner accepts
 //! (`scripts/sudo_lane.py::ENV_GATED_BODIES`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -416,7 +416,10 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 /// (tier-1 round-21 U-MINOR-4; the oracle test asserts clean
 /// before spawning the oracle and passes a snapshot base to the
 /// guarded spawn — tier-1 round-24 U-M8); the gate takes the
-/// base by value (tier-1 round-22 U4). Returns the guard on success (still owning the
+/// base by value (tier-1 round-22 U4). `json_mode` selects the
+/// exit-3 authorizer: JSON children prove refusal via the stderr
+/// attach audit, text children via fired rows + the PARTIAL
+/// trailer (codex tier-2 T2b finding 2). Returns the guard on success (still owning the
 /// child), `None` on an honest skip (child dropped with it).
 ///
 /// Why observed ids, not validation counts (tier-1 round-14
@@ -434,17 +437,34 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 /// is synchronous at session startup, so a completed child whose
 /// needed ids never appeared refused them (the traffic phase
 /// never ran, so no assert can meaningfully run either). Any
-/// other early exit (0/1/signal) fails loudly. The exit-3 skip
-/// additionally requires several successful bpftool polls
-/// (`bpftool_polls`): a ~blind gate cannot rule out
-/// attached-needed, so that harness failure panics instead of
-/// masking as a skip.
+/// other early exit (0/1/signal) fails loudly. The exit-3 skip is
+/// authorized by the session's own retained outcomes (codex
+/// tier-2 T2b finding 2), never by poll health: JSON children
+/// carry the D4.2 attach audit (`{"audit":"attach","hooks":[...]}`)
+/// on stderr, and the skip requires every needed symbol to read
+/// refused-or-unconfigured there — a needed `loaded+attached`
+/// the gate never saw is a harness miss and panics, as does a
+/// seen-but-refused contradiction or a missing/malformed audit.
+/// Text children (no audit channel) authorize one-sided: a needed
+/// leg with fired rows panics (fired ⟹ attached ⟹ the gate
+/// missed it), else a PARTIAL trailer naming `attach` skips (the
+/// session admits attach shortfall) while COMPLETE — or PARTIAL
+/// without `attach`, or no trailer — panics (attach-complete
+/// sessions hold links the gate should have seen; vmlinux BTF is
+/// immutable so gate/session validation cannot drift apart).
+/// The old poll-health asserts (`bpftool_polls >= 3`, 5s
+/// freshness) are deleted as superseded: poll counts prove
+/// window visibility, never attach truth — a blind gate over a
+/// genuinely-refused session now skips honestly instead of
+/// redding, and a blind gate over an attached session still
+/// panics via the outcomes.
 fn gate_needed_links(
     test: &'static str,
     mut guard: ChildGuard,
     needs: &[&'static str],
     any: bool,
     base: HashMap<u32, usize>,
+    json_mode: bool,
 ) -> Option<ChildGuard> {
     // Generous ceiling: verifier + BTF resolve + links run ~9s on a
     // quiet host but past 60s under heavy load (observed at loadavg
@@ -489,11 +509,12 @@ fn gate_needed_links(
         return None;
     }
     let start = Instant::now();
-    let mut bpftool_polls = 0u32;
-    // Last successful poll (codex T1 finding 3): successful polls
-    // prove window visibility only when they cover the window — 3
-    // early successes plus a missed window is harness blindness.
-    let mut last_poll_success = None::<Instant>;
+    // Needed ids ever observed above base (codex tier-2 T2b
+    // finding 2): the exit-3 JSON authorizer joins these
+    // sightings against the session's retained per-hook outcomes —
+    // attached-but-unseen is a harness miss, seen-but-refused a
+    // contradiction (foreign link or a lying session record).
+    let mut seen: HashSet<u32> = HashSet::new();
     // Log the first poll immediately (evidence progress trail).
     let mut last_log = Instant::now() - Duration::from_secs(10);
     loop {
@@ -508,34 +529,26 @@ fn gate_needed_links(
                 return None;
             }
             if output.status.code() == Some(3) {
-                // Completed-partial with needed ids never observed:
-                // attach is synchronous at startup, so the session
-                // refused them — the traffic phase never ran, so the
-                // test skips (tier-1 round-14 U-MAJOR-1). A gate
-                // with ~no successful polls cannot prove that —
-                // harness blindness fails loudly instead. Nor can
-                // stale successes: links persist for the whole
-                // session and every lane window exceeds 5s, so a
-                // success within 5s of exit proves in-window
-                // visibility (codex T1 finding 3) — an older last
-                // success means the harness missed the window.
-                // (Above-base sightings trip immediately, so the
-                // skip path is unreachable with a needed hook
-                // recorded as attached.)
-                assert!(
-                    bpftool_polls >= 3,
-                    "{test}: child exited 3 with bpftool answering {bpftool_polls}x — harness failure, not a refusal:\nstdout: {}\nstderr: {}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert!(
-                    last_poll_success.is_some_and(|at| at.elapsed() < Duration::from_secs(5)),
-                    "{test}: child exited 3 with last successful bpftool poll stale — harness missed the window, not a refusal"
-                );
+                // Completed-partial without a trip: attach is
+                // synchronous at startup, so the session refused
+                // the untripped legs — the traffic phase never ran,
+                // so the test skips (tier-1 round-14 U-MAJOR-1).
+                // The skip is authorized by the session's own
+                // retained outcomes (codex tier-2 T2b finding 2):
+                // both authorizers below panic on any shape where
+                // the session demonstrably attached a leg the gate
+                // never saw (harness miss) or where the outcome
+                // signal itself is lost (fail loud, never assume
+                // refusal). Both return only on an honest skip.
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if json_mode {
+                    authorize_gate_skip_json(test, &need_ids, &seen, &stderr);
+                } else {
+                    authorize_gate_skip_text(test, &need_ids, &stdout);
+                }
                 println!(
-                    "{test}: SKIP — needed legs refused (completed-partial exit 3, needed ids never observed)\nstdout: {}\nstderr: {}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
+                    "{test}: SKIP — needed legs refused (completed-partial exit 3, outcome-authorized)\nstdout: {stdout}\nstderr: {stderr}"
                 );
                 return None;
             }
@@ -546,11 +559,14 @@ fn gate_needed_links(
             );
         }
         if let Some(ids) = link_target_ids_or_none() {
-            bpftool_polls += 1;
-            last_poll_success = Some(Instant::now());
             let counts = count_ids(&ids);
             let fresh = |id: u32| counts.get(&id).copied().unwrap_or(0);
             let based = |id: u32| base.get(&id).copied().unwrap_or(0);
+            for (_, id) in &need_ids {
+                if fresh(*id) > based(*id) {
+                    seen.insert(*id);
+                }
+            }
             let tripped = if any {
                 need_ids.iter().any(|(_, id)| fresh(*id) > based(*id))
             } else {
@@ -585,21 +601,599 @@ fn gate_needed_links(
     Some(guard)
 }
 
+/// One needed symbol's fate in the D4.2 attach-audit `hooks` word
+/// list (codex tier-2 T2b finding 2).
+#[derive(Debug, PartialEq, Eq)]
+enum GateAuditFate {
+    /// A word claims the session attached it (`loaded+attached`).
+    Attached,
+    /// At least one word, none claiming attach (refusal words:
+    /// `missing`, `incompatible:*`, `unsupported:*`,
+    /// `loaded+attach-failed:*`, `loaded+unattached`).
+    Refused,
+    /// No word names it: session-validated but unpointed (a
+    /// product coverage gap — the session demonstrably did not
+    /// attach it, since an attached point always yields a word).
+    Unconfigured,
+    /// A matching word carries unrecognized vocabulary (fail loud).
+    Unknown(String),
+}
+
+/// Classify one needed kernel symbol's fate in the attach-audit
+/// `hooks` words. Point words name BPF programs
+/// (`kcrypto_ahash=loaded+attached`); they map back to symbols via
+/// the same program tables the audit used
+/// (`core_symbol_for_program` / `route_symbol_for_program`).
+/// Symbol words name unpointed symbols directly
+/// (`crypto_foo=missing`). Pure over inputs for tests.
+fn gate_audit_fate(hooks: &[String], symbol: &str) -> GateAuditFate {
+    use kryprobe_privilege::btf_resolve::{core_symbol_for_program, route_symbol_for_program};
+    let mut matched = false;
+    let mut attached = false;
+    for word in hooks {
+        let (name, fate) = match word.split_once('=') {
+            Some(pair) => pair,
+            // A bare word can only be ours by exact name — and then
+            // it carries no fate (malformed audit shape, loud).
+            None if word == symbol => return GateAuditFate::Unknown(word.clone()),
+            None => continue,
+        };
+        let relevant = name == symbol
+            || core_symbol_for_program(name) == Some(symbol)
+            || route_symbol_for_program(name) == Some(symbol);
+        if !relevant {
+            continue;
+        }
+        matched = true;
+        if fate == "loaded+attached" {
+            attached = true;
+            continue;
+        }
+        if fate == "missing"
+            || fate == "loaded+unattached"
+            || fate.starts_with("incompatible:")
+            || fate.starts_with("unsupported:")
+            || fate.starts_with("loaded+attach-failed:")
+        {
+            continue;
+        }
+        return GateAuditFate::Unknown(word.clone());
+    }
+    if attached {
+        GateAuditFate::Attached
+    } else if matched {
+        GateAuditFate::Refused
+    } else {
+        GateAuditFate::Unconfigured
+    }
+}
+
+/// Extract the D4.2 `hooks` words from child stderr: exactly one
+/// `{"audit":"attach"}` line carrying a `hooks` string array.
+/// Panics (fail loud, never assume refusal) on zero/multiple
+/// attach lines, the `hooks_unavailable` degradation, the
+/// counts-only lifecycle shape, or non-string words. Pure over
+/// inputs for tests.
+fn gate_attach_hooks(test: &'static str, stderr: &str) -> Vec<String> {
+    let audits: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|value: &serde_json::Value| {
+            value.get("audit").and_then(serde_json::Value::as_str) == Some("attach")
+        })
+        .collect();
+    assert_eq!(
+        audits.len(),
+        1,
+        "{test}: completed-partial JSON child must carry exactly one attach audit on stderr, found {}: {stderr:?}",
+        audits.len()
+    );
+    let audit = &audits[0];
+    let Some(hooks) = audit.get("hooks").and_then(serde_json::Value::as_array) else {
+        if let Some(reason) = audit.get("hooks_unavailable") {
+            panic!(
+                "{test}: attach audit cannot report per-hook outcomes (hooks_unavailable={reason}) — refusal unprovable, not a skip: {stderr:?}"
+            );
+        }
+        panic!(
+            "{test}: attach audit lacks the hooks words (counts-only lifecycle shape on an api-returns spawn?) — refusal unprovable, not a skip: {stderr:?}"
+        );
+    };
+    let mut words = Vec::with_capacity(hooks.len());
+    for hook in hooks {
+        match hook.as_str() {
+            Some(word) => words.push(word.to_owned()),
+            None => panic!(
+                "{test}: malformed hooks word (non-string) in the attach audit — refusal unprovable, not a skip: {stderr:?}"
+            ),
+        }
+    }
+    words
+}
+
+/// JSON exit-3 authorizer (codex tier-2 T2b finding 2): the stderr
+/// attach audit must carry exactly one `{"audit":"attach"}`
+/// line with the D4.2 `hooks` words; every needed symbol must read
+/// refused-or-unconfigured there, joined against the gate's own
+/// sightings. Returns only on an honest skip — every other shape
+/// panics (fail loud, never assume refusal).
+fn authorize_gate_skip_json(
+    test: &'static str,
+    need_ids: &[(&'static str, u32)],
+    seen: &HashSet<u32>,
+    stderr: &str,
+) {
+    let words = gate_attach_hooks(test, stderr);
+    for (symbol, id) in need_ids {
+        match gate_audit_fate(&words, symbol) {
+            GateAuditFate::Attached if !seen.contains(id) => {
+                panic!(
+                    "{test}: session attached needed {symbol} (audit: {words:?}) but the gate never saw its link — harness miss, not a refusal"
+                );
+            }
+            GateAuditFate::Attached => {
+                println!(
+                    "{test}: needed {symbol} attached and gate-observed (trip failed on sibling legs)"
+                );
+            }
+            GateAuditFate::Refused | GateAuditFate::Unconfigured if seen.contains(id) => {
+                panic!(
+                    "{test}: gate saw a fresh link for needed {symbol} but the session refused it (audit: {words:?}) — contradictory evidence (foreign link or faulty session record), not a skip"
+                );
+            }
+            GateAuditFate::Refused => {
+                println!("{test}: needed {symbol} refused per the attach audit");
+            }
+            GateAuditFate::Unconfigured => {
+                println!(
+                    "{test}: needed {symbol} has no audit word (session-validated but unpointed — product coverage gap, nothing to assert)"
+                );
+            }
+            GateAuditFate::Unknown(word) => {
+                panic!(
+                    "{test}: unrecognized audit vocabulary for needed {symbol} ({word:?}) — refusal unprovable, not a skip: {stderr:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Text exit-3 authorizer (codex tier-2 T2b finding 2): text mode
+/// has no audit channel, so authorization is one-sided. A needed
+/// leg with fired rows panics (rows ⟹ the probe fired ⟹ the link
+/// existed ⟹ the gate missed it); otherwise a PARTIAL trailer
+/// naming `attach` skips (the session itself admits attach
+/// shortfall: attached < expected or a darkened family). COMPLETE,
+/// PARTIAL without `attach`, or no trailer panics: attach-complete
+/// sessions hold every expected link, so untripped needs are a
+/// harness miss (vmlinux BTF is immutable, so the gate's
+/// validation cannot drift from the session's). Returns only on
+/// an honest skip. Residual one-sidedness (documented): an
+/// attached-but-dry needed leg with no ambient rows skips instead
+/// of running asserts — invisible in text mode by construction.
+fn authorize_gate_skip_text(test: &'static str, need_ids: &[(&'static str, u32)], stdout: &str) {
+    for (symbol, _) in need_ids {
+        assert!(
+            !gate_text_fired(stdout, symbol),
+            "{test}: needed {symbol} fired rows but the gate never saw its link — harness miss, not a refusal: {stdout:?}"
+        );
+    }
+    match gate_text_attach_weak(stdout) {
+        Some(true) => {
+            println!("{test}: PARTIAL trailer names attach — session admits attach shortfall");
+        }
+        Some(false) => {
+            panic!(
+                "{test}: attach-complete session (no PARTIAL:attach) with untripped needs — the gate missed live links, not a refusal: {stdout:?}"
+            );
+        }
+        None => {
+            panic!(
+                "{test}: no COMPLETE/PARTIAL trailer in text output — outcome signal lost, not a skip: {stdout:?}"
+            );
+        }
+    }
+}
+
+/// True when the human-table stdout carries a fired agg row from
+/// the needed symbol's probe. Hook-injective by BPF construction
+/// (each `observe()` call site records a unique (family, op)
+/// pair — `crates/bpf-kcrypto/src/bin/kcrypto.rs`): the alloc
+/// probe records `op == "alloc"` (family `any`), the ahash-digest
+/// probe `(ahash, digest)`. Op precision matters: the ahash-final
+/// route probe records `(ahash, final)` — a family-only match
+/// would false-panic on el9-style final-routed traffic when the
+/// digest leg genuinely refused. Only rows with calls > 0 count
+/// (a rendered zero row is dryness, not firing). The WHO section
+/// cannot false-positive (key-hash hex / numeric TGID never match
+/// the family/op cells), so the whole stdout scans. Panics on an
+/// unmapped symbol: a need without a fired rule would silently
+/// skip, so new text-mode needs fail loud here.
+fn gate_text_fired(stdout: &str, symbol: &str) -> bool {
+    let matches = |family: &str, op: &str| match symbol {
+        "crypto_alloc_tfm_node" => op == "alloc",
+        "crypto_ahash_digest" => family == "ahash" && op == "digest",
+        _ => panic!("gate_text_fired: no fired rule for needed symbol {symbol}"),
+    };
+    stdout.lines().any(|line| {
+        let cells: Vec<&str> = line.split_whitespace().collect();
+        if cells.len() < 5 {
+            return false;
+        }
+        let calls: u64 = cells[4].parse().unwrap_or(0);
+        calls > 0 && matches(cells[0], cells[1])
+    })
+}
+
+/// The text trailer's attach verdict: `Some(true)` when a PARTIAL
+/// line names `attach`, `Some(false)` on COMPLETE or PARTIAL
+/// without `attach`, `None` when no trailer renders at all.
+/// (Attach state is session-constant — fixed at bring-up — so ANY
+/// naming line decides; per-tick trailers cannot disagree.)
+fn gate_text_attach_weak(stdout: &str) -> Option<bool> {
+    let mut saw_trailer = false;
+    let mut attach_weak = false;
+    for line in stdout.lines() {
+        if line == "COMPLETE" {
+            saw_trailer = true;
+        } else if let Some(dims) = line.strip_prefix("PARTIAL:") {
+            saw_trailer = true;
+            if dims.split(',').any(|dim| dim.trim() == "attach") {
+                attach_weak = true;
+            }
+        }
+    }
+    saw_trailer.then_some(attach_weak)
+}
+
+#[cfg(test)]
+mod gate_outcome_tests {
+    use super::*;
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn fate_reads_point_words_through_program_map() {
+        // `kcrypto_ahash` is the BPF program for
+        // `crypto_ahash_digest` (index-parallel core tables).
+        assert_eq!(
+            gate_audit_fate(
+                &words(&["kcrypto_ahash=loaded+attached", "kcrypto_alloc=missing"]),
+                "crypto_ahash_digest"
+            ),
+            GateAuditFate::Attached
+        );
+        assert_eq!(
+            gate_audit_fate(
+                &words(&["kcrypto_ahash=loaded+attached", "kcrypto_alloc=missing"]),
+                "crypto_alloc_tfm_node"
+            ),
+            GateAuditFate::Refused
+        );
+    }
+
+    #[test]
+    fn fate_reads_symbol_words_directly() {
+        assert_eq!(
+            gate_audit_fate(
+                &words(&["crypto_shash_digest=missing"]),
+                "crypto_shash_digest"
+            ),
+            GateAuditFate::Refused
+        );
+        assert_eq!(
+            gate_audit_fate(
+                &words(&["crypto_ahash_final=incompatible:prototype drift"]),
+                "crypto_ahash_final"
+            ),
+            GateAuditFate::Refused
+        );
+    }
+
+    #[test]
+    fn fate_accepts_every_refusal_word() {
+        for word in [
+            "kcrypto_ahash=missing",
+            "kcrypto_ahash=incompatible:layout unproven: shared-type darken",
+            "kcrypto_ahash=unsupported:route not attempted",
+            "kcrypto_ahash=loaded+attach-failed:verifier",
+            "kcrypto_ahash=loaded+unattached",
+        ] {
+            assert_eq!(
+                gate_audit_fate(&words(&[word]), "crypto_ahash_digest"),
+                GateAuditFate::Refused,
+                "refusal word: {word}"
+            );
+        }
+    }
+
+    #[test]
+    fn fate_attached_wins_over_sibling_words() {
+        assert_eq!(
+            gate_audit_fate(
+                &words(&[
+                    "kcrypto_ahash=loaded+attach-failed:verifier",
+                    "kcrypto_ahash=loaded+attached",
+                ]),
+                "crypto_ahash_digest"
+            ),
+            GateAuditFate::Attached
+        );
+    }
+
+    #[test]
+    fn fate_unconfigured_when_no_word_names_it() {
+        assert_eq!(
+            gate_audit_fate(
+                &words(&["kcrypto_alloc=loaded+attached"]),
+                "crypto_ahash_digest"
+            ),
+            GateAuditFate::Unconfigured
+        );
+    }
+
+    #[test]
+    fn fate_unknown_on_novel_vocabulary() {
+        assert_eq!(
+            gate_audit_fate(
+                &words(&["kcrypto_ahash=loaded+remapped"]),
+                "crypto_ahash_digest"
+            ),
+            GateAuditFate::Unknown("kcrypto_ahash=loaded+remapped".to_owned())
+        );
+        // Bare detail-less colon words the product never emits.
+        assert_eq!(
+            gate_audit_fate(
+                &words(&["kcrypto_ahash=incompatible"]),
+                "crypto_ahash_digest"
+            ),
+            GateAuditFate::Unknown("kcrypto_ahash=incompatible".to_owned())
+        );
+        // A bare symbol word carries no fate.
+        assert_eq!(
+            gate_audit_fate(&words(&["crypto_ahash_digest"]), "crypto_ahash_digest"),
+            GateAuditFate::Unknown("crypto_ahash_digest".to_owned())
+        );
+        // Malformed words for OTHER symbols are not ours.
+        assert_eq!(
+            gate_audit_fate(&words(&["garbage-without-equals"]), "crypto_ahash_digest"),
+            GateAuditFate::Unconfigured
+        );
+    }
+
+    #[test]
+    fn text_fired_matches_hook_injective_rows() {
+        let stdout = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n\
+             ahash digest sha256 generic 50 44800 50 0 0\n\
+             any alloc - - 1 0 1 0 0\n\
+             TOTAL(api-returns) - - - 51 44800 51 0 0\n\
+             COMPLETE\n";
+        assert!(gate_text_fired(stdout, "crypto_ahash_digest"));
+        assert!(gate_text_fired(stdout, "crypto_alloc_tfm_node"));
+    }
+
+    #[test]
+    fn text_fired_ignores_sibling_op_rows() {
+        // el9-style: final-routed traffic when the digest leg
+        // refused — (ahash, final) must NOT read as digest-fired.
+        let stdout = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n\
+             ahash final sha256 generic 50 0 50 0 0\n\
+             shash digest sha256 generic 50 44800 50 0 0\n\
+             TOTAL(api-returns) - - - 100 44800 100 0 0\n\
+             PARTIAL: attach\n";
+        assert!(!gate_text_fired(stdout, "crypto_ahash_digest"));
+        assert!(!gate_text_fired(stdout, "crypto_alloc_tfm_node"));
+    }
+
+    #[test]
+    fn text_fired_ignores_zero_and_who_rows() {
+        // Rendered zero rows are dryness, not firing; WHO rows
+        // (hex key-hash, numeric TGID) cannot match family/op —
+        // even a comm literally named `alloc`.
+        let stdout = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n\
+             ahash digest sha256 generic 0 0 0 0 0\n\
+             TOTAL(api-returns) - - - 0 0 0 0 0\n\
+             KH TGID COMM UID CALLS\n\
+             00000000000000c1 4242 alloc 1000 7\n\
+             PARTIAL: attach\n";
+        assert!(!gate_text_fired(stdout, "crypto_ahash_digest"));
+        assert!(!gate_text_fired(stdout, "crypto_alloc_tfm_node"));
+    }
+
+    #[test]
+    fn text_trailer_reads_attach_dim() {
+        assert_eq!(gate_text_attach_weak("COMPLETE\n"), Some(false));
+        assert_eq!(
+            gate_text_attach_weak("PARTIAL: attach,capture-integrity\n"),
+            Some(true)
+        );
+        assert_eq!(
+            gate_text_attach_weak("PARTIAL: capture-integrity\n"),
+            Some(false)
+        );
+        assert_eq!(
+            gate_text_attach_weak("TOTAL(api-returns) - - - 0 0 0 0 0\n"),
+            None
+        );
+    }
+
+    const HOOKS_STDERR: &str = concat!(
+        "{\"audit\": \"object-load\", \"path\": \"/x/kcrypto.bpf.o\", \"sha256\": \"aa\"}\n",
+        "kryprobe: tick 1/20\n",
+        "{\"audit\": \"attach\", \"attached\": 8, \"expected\": 9, \"hooks\": [\"kcrypto_alloc=loaded+attached\", \"crypto_ahash_digest=missing\"]}\n",
+    );
+
+    #[test]
+    fn attach_hooks_extracts_words_among_noise() {
+        assert_eq!(
+            gate_attach_hooks("t", HOOKS_STDERR),
+            vec![
+                "kcrypto_alloc=loaded+attached".to_owned(),
+                "crypto_ahash_digest=missing".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "exactly one attach audit")]
+    fn attach_hooks_panics_without_audit() {
+        gate_attach_hooks("t", "{\"audit\": \"object-load\"}\nnot json\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "exactly one attach audit")]
+    fn attach_hooks_panics_on_two_audits() {
+        let line = "{\"audit\": \"attach\", \"attached\": 9, \"expected\": 9, \"hooks\": []}\n";
+        gate_attach_hooks("t", &format!("{line}{line}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "hooks_unavailable")]
+    fn attach_hooks_panics_when_unavailable() {
+        gate_attach_hooks(
+            "t",
+            "{\"audit\": \"attach\", \"attached\": 9, \"expected\": 9, \"hooks_unavailable\": \"generation mismatch\"}\n",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lacks the hooks words")]
+    fn attach_hooks_panics_on_counts_only() {
+        gate_attach_hooks(
+            "t",
+            "{\"audit\": \"attach\", \"attached\": 9, \"expected\": 9}\n",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "non-string")]
+    fn attach_hooks_panics_on_non_string_word() {
+        gate_attach_hooks(
+            "t",
+            "{\"audit\": \"attach\", \"attached\": 9, \"expected\": 9, \"hooks\": [42]}\n",
+        );
+    }
+
+    #[test]
+    fn json_authorizer_skips_on_refused_unseen() {
+        // alloc attached+seen (trip failed on the sibling),
+        // ahash refused+unseen → honest skip (returns).
+        let seen: HashSet<u32> = HashSet::from([101]);
+        authorize_gate_skip_json(
+            "t",
+            &[("crypto_alloc_tfm_node", 101), ("crypto_ahash_digest", 102)],
+            &seen,
+            HOOKS_STDERR,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "never saw its link")]
+    fn json_authorizer_panics_on_attached_unseen() {
+        let seen: HashSet<u32> = HashSet::new();
+        authorize_gate_skip_json("t", &[("crypto_alloc_tfm_node", 101)], &seen, HOOKS_STDERR);
+    }
+
+    #[test]
+    #[should_panic(expected = "contradictory evidence")]
+    fn json_authorizer_panics_on_seen_refused() {
+        let seen: HashSet<u32> = HashSet::from([102]);
+        authorize_gate_skip_json("t", &[("crypto_ahash_digest", 102)], &seen, HOOKS_STDERR);
+    }
+
+    #[test]
+    #[should_panic(expected = "unrecognized audit vocabulary")]
+    fn json_authorizer_panics_on_unknown_word() {
+        let seen: HashSet<u32> = HashSet::new();
+        authorize_gate_skip_json(
+            "t",
+            &[("crypto_ahash_digest", 102)],
+            &seen,
+            "{\"audit\": \"attach\", \"attached\": 9, \"expected\": 9, \"hooks\": [\"kcrypto_ahash=loaded+remapped\"]}\n",
+        );
+    }
+
+    const DRY_PARTIAL_STDOUT: &str = concat!(
+        "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n",
+        "TOTAL(api-returns) - - - 0 0 0 0 0\n",
+        "PARTIAL: attach\n",
+    );
+
+    #[test]
+    fn text_authorizer_skips_on_dry_partial_attach() {
+        authorize_gate_skip_text(
+            "t",
+            &[("crypto_alloc_tfm_node", 101), ("crypto_ahash_digest", 102)],
+            DRY_PARTIAL_STDOUT,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fired rows")]
+    fn text_authorizer_panics_on_fired_need() {
+        let stdout = DRY_PARTIAL_STDOUT.replace(
+            "TOTAL(api-returns)",
+            "ahash digest sha256 generic 3 2688 3 0 0\nTOTAL(api-returns)",
+        );
+        authorize_gate_skip_text("t", &[("crypto_ahash_digest", 102)], &stdout);
+    }
+
+    #[test]
+    #[should_panic(expected = "attach-complete session")]
+    fn text_authorizer_panics_on_complete() {
+        authorize_gate_skip_text(
+            "t",
+            &[("crypto_ahash_digest", 102)],
+            "TOTAL(api-returns) - - - 0 0 0 0 0\nCOMPLETE\n",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "attach-complete session")]
+    fn text_authorizer_panics_on_partial_without_attach() {
+        authorize_gate_skip_text(
+            "t",
+            &[("crypto_ahash_digest", 102)],
+            "TOTAL(api-returns) - - - 0 0 0 0 0\nPARTIAL: capture-integrity\n",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no COMPLETE/PARTIAL trailer")]
+    fn text_authorizer_panics_without_trailer() {
+        authorize_gate_skip_text(
+            "t",
+            &[("crypto_ahash_digest", 102)],
+            "TOTAL(api-returns) - - - 0 0 0 0 0\n",
+        );
+    }
+}
+
 /// One hash-traffic round through the proven generator (default mode is
-/// hash-only: 50 sha256 digests).
-fn hash_traffic(test: &str) {
-    let output = Command::new("python3")
+/// hash-only: 50 sha256 digests); returns the generator child PID, which is
+/// the burst TGID: the generator is single-threaded, so its PID is
+/// the TGID of every digest it fires, and the TGID-scoped oracle /
+/// who asserts match on it (codex tier-2 T2b finding 3). `spawn` +
+/// `wait_with_output` instead of `output` so the PID is captured
+/// before the wait.
+fn hash_traffic(test: &str) -> u32 {
+    let child = Command::new("python3")
         .arg(generator_path())
         .arg("1")
-        .output()
+        .spawn()
         .expect("spawn kcrypto_gen.py");
+    let tgid = child.id();
+    let output = child.wait_with_output().expect("wait kcrypto_gen.py");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
         "{test}: generator must exit 0\nstdout: {stdout}\nstderr: {stderr}"
     );
-    println!("{test}: traffic done:\n{stdout}");
+    println!("{test}: traffic done (tgid={tgid}):\n{stdout}");
+    tgid
 }
 
 /// `TOTAL` calls cell from `watch`/`report` human tables
@@ -867,6 +1461,7 @@ fn setcap_roundtrip_unpriv() {
         &["crypto_alloc_tfm_node", "crypto_ahash_digest"],
         true,
         HashMap::new(),
+        false,
     ) else {
         return;
     };
@@ -874,7 +1469,7 @@ fn setcap_roundtrip_unpriv() {
     // nobody — `/proc/<child>/status` read pre-wait (the child must
     // still be alive).
     attest_nobody(TEST, guard.child());
-    hash_traffic(TEST);
+    let _ = hash_traffic(TEST);
     let output = guard.release().wait_with_output().expect("watch output");
     let stdout = String::from_utf8(output.stdout).expect("watch stdout utf-8");
     let stderr = String::from_utf8(output.stderr).expect("watch stderr utf-8");
@@ -1180,8 +1775,11 @@ fn degraded_attach_skip_pins_supported_shapes() {
 
 /// bpftrace oracle: count returns of the two digest entry points over
 /// the same window (read-only observer alongside kryprobe).
-const ORACLE_PROGRAM: &str =
-    "fexit:crypto_ahash_digest { @c = count(); }\nfexit:crypto_shash_digest { @c = count(); }";
+/// `@bytgid` mirrors `@c` per thread-group (codex tier-2 T2b
+/// finding 3): bpftrace `pid` is the TGID, and the generator is
+/// single-threaded, so the burst TGID's cell isolates generator
+/// firings from ambient system-wide digest noise.
+const ORACLE_PROGRAM: &str = "fexit:crypto_ahash_digest { @c = count(); @bytgid[pid] = count(); }\nfexit:crypto_shash_digest { @c = count(); @bytgid[pid] = count(); }";
 
 #[test]
 #[ignore = "BPF lane: run under sudo with the k5-bpf-lane lock"]
@@ -1374,6 +1972,7 @@ fn attribution_golden_python() {
         ],
         false,
         base,
+        true,
     ) else {
         // Oracle-alive check (tier-1 round-20 U-MINOR-5,
         // mechanism corrected round-22 U6): a dead oracle leaves a
@@ -1397,7 +1996,7 @@ fn attribution_golden_python() {
         );
         return;
     };
-    hash_traffic(TEST);
+    let generator_tgid = hash_traffic(TEST);
     let output = guard.release().wait_with_output().expect("report output");
     let stdout = String::from_utf8(output.stdout).expect("report stdout utf-8");
     let stderr = String::from_utf8(output.stderr).expect("report stderr utf-8");
@@ -1460,6 +2059,36 @@ fn attribution_golden_python() {
                 oracle_err.lock().expect("oracle err lock").join("\n")
             );
             println!("{TEST}: oracle printed no @c map — zero digest hits on a clean exit");
+            0
+        }
+    };
+    // TGID-scoped oracle cell (codex tier-2 T2b finding 3): the
+    // system-wide `@c` asserts below are pollution-tolerant by
+    // construction, so generator-scope agreement needs its own
+    // cell. None means the map is absent (zero hits everywhere)
+    // or carries other pids only (zero hits on the burst TGID);
+    // a bare `@bytgid` mention with no parseable line is format
+    // drift (same round-19 argument as `@c` above), never zero.
+    let oracle_tgid_count = match parse_oracle_tgid_count(&oracle_lines, generator_tgid) {
+        Some(count) => count,
+        None => {
+            let any_parses = oracle_lines
+                .iter()
+                .any(|line| parse_bytgid_line(line).is_some());
+            let drifted = !any_parses
+                && oracle_lines
+                    .iter()
+                    .chain(oracle_err.lock().expect("oracle err lock").iter())
+                    .any(|line| line.contains("@bytgid"));
+            assert!(
+                !drifted,
+                "{TEST}: oracle emitted @bytgid but none parsed (format drift?): stdout={:?} stderr={:?}",
+                oracle_lines.join("\n"),
+                oracle_err.lock().expect("oracle err lock").join("\n")
+            );
+            println!(
+                "{TEST}: oracle printed no @bytgid[{generator_tgid}] cell — zero digest hits on the burst TGID"
+            );
             0
         }
     };
@@ -1563,8 +2192,20 @@ fn attribution_golden_python() {
         .filter(|((key_hash, _), _)| digest_hashes.contains(key_hash))
         .map(|(_, calls)| *calls)
         .sum();
+    // TGID-scoped attribution cell (codex tier-2 T2b finding 3):
+    // digest-attributed who calls on the burst TGID itself, matched
+    // exactly against the oracle's `@bytgid` cell. Ambient
+    // system-wide digests land in other TGIDs on both observers,
+    // so this equality is pollution-free without any tolerance.
+    let python_tgid_digest: u64 = python_who
+        .iter()
+        .filter(|((key_hash, tgid), _)| {
+            *tgid == u64::from(generator_tgid) && digest_hashes.contains(key_hash)
+        })
+        .map(|(_, calls)| *calls)
+        .sum();
     println!(
-        "{TEST}: python3 who rows={} calls={python_calls} digest_calls={python_digest_calls}; kryprobe digest agg={kryprobe_digest}; oracle={oracle_count}; totals_latest={totals_latest}",
+        "{TEST}: python3 who rows={} calls={python_calls} digest_calls={python_digest_calls}; kryprobe digest agg={kryprobe_digest}; oracle={oracle_count}; totals_latest={totals_latest}; tgid[{generator_tgid}] oracle={oracle_tgid_count} python={python_tgid_digest}",
         python_who.len()
     );
     // Measured loss is asserted BEFORE the premise gate (tier-1
@@ -1648,15 +2289,31 @@ fn attribution_golden_python() {
         kryprobe_digest, oracle_count,
         "{TEST}: EXACT oracle equality (kryprobe filtered agg == bpftrace @c); totals_latest={totals_latest}"
     );
-    // Post-skip invariant (tier-1 round-23 U2): past this branch
-    // `python_who` is non-empty with `python_digest_calls >= 50`
-    // (the branch negation), so no separate who asserts remain.
-    // The round-21 `who_drops` guard lived here and was deleted:
-    // the loss half runs pre-premise on every path now and already
-    // requires `who_drops == 0`, making the guard unfireable.
-    if python_who.is_empty() || python_digest_calls < 50 {
+    // TGID-scoped exact attribution (codex tier-2 T2b finding
+    // 3): system-wide equality above is pollution-tolerant by
+    // construction, so generator-scope agreement needs its own
+    // exact compare — the oracle's `@bytgid` cell against
+    // kryprobe's who calls on the burst TGID, with NO tolerance
+    // and no shortfalls absorbed. Ambient system-wide digests
+    // land in other TGIDs on both observers, so any mismatch —
+    // including a 99-vs-100 shortfall — is true attribution
+    // loss (or a true oracle bug), never noise. (0, 0) passes
+    // here and skips below: the routed-around shape the skip
+    // exists for.
+    assert_eq!(
+        oracle_tgid_count, python_tgid_digest,
+        "{TEST}: EXACT TGID-scoped attribution (oracle @bytgid[{generator_tgid}] == python3 who on burst TGID); system oracle={oracle_count} kryprobe={kryprobe_digest}"
+    );
+    // Post-skip invariant (tier-1 round-23 U2, TGID-scoped T2b-3):
+    // past this branch `python_tgid_digest >= 50` (the branch
+    // negation — which implies `python_who` is non-empty), so no
+    // separate who asserts remain. The round-21 `who_drops` guard
+    // lived here and was deleted: the loss half runs pre-premise
+    // on every path now and already requires `who_drops == 0`,
+    // making the guard unfireable.
+    if python_tgid_digest < 50 {
         println!(
-            "{TEST}: SKIP — observers agree ({kryprobe_digest} == {oracle_count}) but python3 digest attribution short ({python_digest_calls} < 50): test traffic routed around digest ops, ambient firings only"
+            "{TEST}: SKIP — burst-TGID observers agree ({oracle_tgid_count} == {python_tgid_digest}) but below the burst floor (< 50 for 50 completed digests): test traffic routed around digest ops, ambient firings only"
         );
         return;
     }
@@ -1696,6 +2353,27 @@ fn parse_oracle_count(lines: &[String]) -> Option<u64> {
     lines.iter().find_map(|line| {
         let rest = line.trim_start().strip_prefix("@c:")?;
         rest.trim().parse().ok()
+    })
+}
+
+/// One `@bytgid[PID]: N` line of the oracle map dump: the (pid,
+/// count) pair, or None on any shape deviation (leading whitespace
+/// tolerated like `parse_oracle_count`; the key must be a plain
+/// decimal pid and the value a plain decimal count).
+fn parse_bytgid_line(line: &str) -> Option<(u32, u64)> {
+    let rest = line.trim_start().strip_prefix("@bytgid[")?;
+    let (pid, rest) = rest.split_once(']')?;
+    let rest = rest.strip_prefix(':')?;
+    Some((pid.parse().ok()?, rest.trim().parse().ok()?))
+}
+
+/// Generator-TGID cell of the oracle `@bytgid` map dump: None when
+/// the map is absent (zero hits everywhere) or carries other pids
+/// only (zero hits on this TGID).
+fn parse_oracle_tgid_count(lines: &[String], tgid: u32) -> Option<u64> {
+    lines.iter().find_map(|line| {
+        let (pid, count) = parse_bytgid_line(line)?;
+        (pid == tgid).then_some(count)
     })
 }
 
@@ -1808,12 +2486,17 @@ fn stack_symbol_smoke() {
     // first, and K<O trips test-2's equality). (The
     // alloc-refused remainder is covered by the degraded-attach
     // fall-through below.)
-    let Some(guard) =
-        gate_needed_links(TEST, guard, &["crypto_ahash_digest"], false, HashMap::new())
-    else {
+    let Some(guard) = gate_needed_links(
+        TEST,
+        guard,
+        &["crypto_ahash_digest"],
+        false,
+        HashMap::new(),
+        true,
+    ) else {
         return;
     };
-    hash_traffic(TEST);
+    let _ = hash_traffic(TEST);
     let output = guard.release().wait_with_output().expect("report output");
     let stdout = String::from_utf8(output.stdout).expect("report stdout utf-8");
     let stderr = String::from_utf8(output.stderr).expect("report stderr utf-8");

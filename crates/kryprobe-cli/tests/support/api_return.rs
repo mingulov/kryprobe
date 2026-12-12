@@ -79,14 +79,26 @@ fn assert_report_shape_core(doc: &Value) -> ShapeCore {
         1,
         "one terminal totals sample"
     );
-    assert_eq!(doc["verdict"]["status"], "partial", "{doc}");
-    assert_eq!(
-        doc["verdict"]["missing"],
-        json!(["capture-integrity", "completion"]),
-        "no additional missing dimension: {doc}"
-    );
     let coverage: CoverageSummary =
         serde_json::from_value(doc["coverage"].clone()).expect("typed coverage");
+    assert_eq!(doc["verdict"]["status"], "partial", "{doc}");
+    // The verdict's missing list tracks attachment (codex T2b
+    // finding 1): production renders it via `trailer_dims` —
+    // Attachment first in KP2 order — so a degraded session
+    // carries "attach" ahead of the always-weak
+    // capture/completion tokens. The status value itself is pinned
+    // by the wrappers; every fabrication fails somewhere (wrong
+    // list here, wrong status there).
+    let expected_missing =
+        if coverage.attachment.status == CoverageStatus::CompleteForDeclaredBoundary {
+            json!(["capture-integrity", "completion"])
+        } else {
+            json!(["attach", "capture-integrity", "completion"])
+        };
+    assert_eq!(
+        doc["verdict"]["missing"], expected_missing,
+        "missing tracks attachment: {doc}"
+    );
     // Fence outcome drives the quiescence-marker expectation
     // (tier-1 round-24 U-B1). `null`/other is malformed here:
     // api-returns sessions always close a real fence (the
@@ -900,7 +912,10 @@ fn supported_op_match_admits_d3_hook_rows() {
 }
 
 /// Degraded-shape fixtures share the healthy pending base with a
-/// rewritten attachment section (codex T1 finding 4).
+/// rewritten attachment section (codex T1 finding 4). A weak
+/// attachment status carries "attach" in the verdict's missing
+/// list (codex T2b finding 1: `trailer_dims` order); exact-full
+/// counts keep the base list.
 fn degraded_base_doc(attached: u64, expected: u64, darkened: u64, status: &str) -> Value {
     let mut doc = pending_base_doc();
     let mut counters = vec![
@@ -913,6 +928,9 @@ fn degraded_base_doc(attached: u64, expected: u64, darkened: u64, status: &str) 
     }
     doc["coverage"]["attachment"]["counters"] = Value::Array(counters);
     doc["coverage"]["attachment"]["status"] = json!(status);
+    if status != "complete_for_declared_boundary" {
+        doc["verdict"]["missing"] = json!(["attach", "capture-integrity", "completion"]);
+    }
     doc
 }
 
@@ -1012,5 +1030,28 @@ fn degraded_shape_dry_needs_no_traffic() {
     assert!(
         std::panic::catch_unwind(|| assert_report_shape_degraded(&doc, true)).is_err(),
         "dry degraded accepted with traffic required"
+    );
+}
+
+#[test]
+fn degraded_verdict_missing_comes_from_renderer() {
+    // Codex T2b finding 1: the degraded missing list is
+    // renderer-produced — deserialize the degraded coverage,
+    // run production `trailer_dims`, use its output as the
+    // verdict's missing list (proves the "attach"-first spelling
+    // instead of hand-writing it).
+    let mut doc = degraded_base_doc(11, 12, 0, "partial");
+    let coverage: CoverageSummary =
+        serde_json::from_value(doc["coverage"].clone()).expect("typed coverage");
+    let missing = kryprobe_report::live_render::trailer_dims(&coverage);
+    assert_eq!(missing, vec!["attach", "capture-integrity", "completion"]);
+    doc["verdict"]["missing"] = serde_json::to_value(&missing).unwrap();
+    assert_report_shape_degraded(&doc, true);
+    // Negative control: dropping "attach" fails.
+    let mut dropped = doc.clone();
+    dropped["verdict"]["missing"] = json!(["capture-integrity", "completion"]);
+    assert!(
+        std::panic::catch_unwind(|| assert_report_shape_degraded(&dropped, true)).is_err(),
+        "attach-less degraded verdict accepted"
     );
 }

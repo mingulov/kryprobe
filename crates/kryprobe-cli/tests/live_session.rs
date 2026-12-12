@@ -797,6 +797,148 @@ fn sum_obs(
         .sum()
 }
 
+/// Needed symbol → the (family, op) its probe records.
+/// Hook-injective by BPF construction: each `observe()` call site
+/// in `crates/bpf-kcrypto/src/bin/kcrypto.rs` records a unique
+/// pair, so a fired row for the pair proves that symbol's link
+/// existed. Panics on an unmapped symbol: a need without a fired
+/// rule would silently skip, so new needs fail loud here.
+fn live_proof_probe_cells(symbol: &str) -> (&'static str, &'static str) {
+    match symbol {
+        "crypto_skcipher_encrypt" => ("skcipher", "encrypt"),
+        "crypto_skcipher_decrypt" => ("skcipher", "decrypt"),
+        "crypto_aead_encrypt" => ("aead", "encrypt"),
+        "crypto_aead_decrypt" => ("aead", "decrypt"),
+        "crypto_ahash_digest" => ("ahash", "digest"),
+        "crypto_shash_digest" => ("shash", "digest"),
+        "crypto_shash_finup" => ("shash", "finup"),
+        _ => panic!("live_proof_probe_cells: no fired rule for needed symbol {symbol}"),
+    }
+}
+
+/// True when the outcome carries a fired agg row from the needed
+/// symbol's probe (calls > 0 over any result/algorithm — error and
+/// queued rows still prove the probe fired, hence the link
+/// existed).
+fn live_proof_fired(
+    observations: &[kryprobe_core::evidence::NativeObservation],
+    symbol: &str,
+) -> bool {
+    let (family, op) = live_proof_probe_cells(symbol);
+    observations.iter().any(|obs| {
+        row_kind(obs) == "agg"
+            && obs
+                .backend_payload
+                .get("family")
+                .and_then(serde_json::Value::as_str)
+                == Some(family)
+            && obs
+                .backend_payload
+                .get("op")
+                .and_then(serde_json::Value::as_str)
+                == Some(op)
+            && obs.backend_payload["counts"]["calls"].as_u64().unwrap_or(0) > 0
+    })
+}
+
+/// In-process completed-outcome authorizer (codex tier-2 T2b
+/// finding 2): the outcome carries the session's own evidence, so
+/// the skip needs no poll health. A needed leg with fired rows
+/// the gate never saw panics (rows ⟹ the link existed ⟹ a
+/// harness miss); otherwise a weak Attachment dimension skips
+/// (the session admits attach shortfall: attached < expected or a
+/// darkened family) while a complete one panics (an
+/// attach-complete session holds every expected link, so unseen
+/// needs are a gate miss — vmlinux BTF is immutable, so the
+/// gate's validation cannot drift from the session's). Returns
+/// only on an honest skip. Residual one-sidedness (documented,
+/// same as the text authorizer): an attached-but-dry needed leg
+/// with no ambient rows skips instead of asserting.
+fn authorize_live_proof_skip(
+    outcome: &kryprobe_cli::live::LiveOutcome,
+    need_ids: &[(&str, u32)],
+    seen: &std::collections::HashSet<u32>,
+) {
+    for (symbol, id) in need_ids {
+        if live_proof_fired(&outcome.observations, symbol) {
+            assert!(
+                seen.contains(id),
+                "live_capture_proves_session: needed {symbol} fired rows but the gate never saw its link — harness miss, not a refusal ({})",
+                breakdown(&outcome.observations)
+            );
+            println!(
+                "live_capture_proves_session: needed {symbol} fired and gate-observed (trip failed on sibling legs)"
+            );
+        }
+    }
+    let attach_complete = outcome
+        .coverage
+        .dimension(kryprobe_core::evidence::CoverageDimension::Attachment)
+        .status
+        == kryprobe_core::enums::CoverageStatus::CompleteForDeclaredBoundary;
+    if attach_complete {
+        panic!(
+            "live_capture_proves_session: attach-complete session with unseen needs — the gate missed live links, not a refusal ({})",
+            breakdown(&outcome.observations)
+        );
+    }
+    println!(
+        "live_capture_proves_session: Attachment dimension weak — session admits attach shortfall"
+    );
+}
+
+#[cfg(test)]
+mod live_proof_outcome_tests {
+    use super::*;
+
+    // NOTE (codex tier-2 T2b finding 2): `authorize_live_proof_skip`
+    // has no fixture tests beyond the cells table below. Its row
+    // paths (`row`/`family`/`op`/`counts.calls` over
+    // `NativeObservation.backend_payload`) are shared verbatim with
+    // `breakdown()`/`sum_obs()`, which the proof test's own
+    // post-trip asserts exercise over real observations on every
+    // lane run; its dimension path shares the renderer's
+    // `dimension()` API; and its branch structure mirrors the
+    // text authorizer, which `live_k5.rs::gate_outcome_tests`
+    // pins exhaustively (a scripted `drive_session` cannot feed
+    // it — `SuccessBackend` who-ifies every decode — and a
+    // literal `LiveOutcome` fixture would pin shapes, not
+    // behavior, at high construction cost).
+    #[test]
+    fn probe_cells_pin_all_seven_needs() {
+        // Index-parallel to NEEDED in live_capture_proves_session;
+        // a swapped pair would authorize against the wrong leg.
+        assert_eq!(
+            live_proof_probe_cells("crypto_skcipher_encrypt"),
+            ("skcipher", "encrypt")
+        );
+        assert_eq!(
+            live_proof_probe_cells("crypto_skcipher_decrypt"),
+            ("skcipher", "decrypt")
+        );
+        assert_eq!(
+            live_proof_probe_cells("crypto_aead_encrypt"),
+            ("aead", "encrypt")
+        );
+        assert_eq!(
+            live_proof_probe_cells("crypto_aead_decrypt"),
+            ("aead", "decrypt")
+        );
+        assert_eq!(
+            live_proof_probe_cells("crypto_ahash_digest"),
+            ("ahash", "digest")
+        );
+        assert_eq!(
+            live_proof_probe_cells("crypto_shash_digest"),
+            ("shash", "digest")
+        );
+        assert_eq!(
+            live_proof_probe_cells("crypto_shash_finup"),
+            ("shash", "finup")
+        );
+    }
+}
+
 #[test]
 #[ignore = "BPF lane: run under sudo with the lane lock + lease"]
 fn live_capture_proves_session() {
@@ -919,17 +1061,20 @@ fn live_capture_proves_session() {
     let runtime = lane_runtime();
     let session = std::thread::spawn(move || kryprobe_cli::live::run_live_capture(&cfg, &runtime));
     let start = std::time::Instant::now();
-    let mut bpftool_polls = 0u32;
-    // Last successful poll (codex T1 finding 3): successes prove
-    // window visibility only when they cover the window.
-    let mut last_poll_success = None::<std::time::Instant>;
-    let mut missing: Vec<&str> = need_ids.iter().map(|(symbol, _)| *symbol).collect();
+    // Needed ids ever observed (codex tier-2 T2b finding 2): the
+    // exit authorizer joins these sticky sightings against the
+    // outcome's own rows — fired-but-unseen is a harness miss.
+    // (`missing` below is the per-poll trip variable, not this.)
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut last_log = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let gate_wait = loop {
         if let Some(ids) = link_target_ids_or_none() {
-            bpftool_polls += 1;
-            last_poll_success = Some(std::time::Instant::now());
-            missing = need_ids
+            for (_, id) in &need_ids {
+                if ids.contains(id) {
+                    seen.insert(*id);
+                }
+            }
+            let missing: Vec<&str> = need_ids
                 .iter()
                 .filter(|(_, id)| !ids.contains(id))
                 .map(|(symbol, _)| *symbol)
@@ -947,13 +1092,17 @@ fn live_capture_proves_session() {
             }
         }
         if session.is_finished() {
-            // Session ended with needed ids never observed: attach
-            // is synchronous at startup, so a completed session
-            // refused them — traffic never fired, so the proof
-            // skips. Total refusal (`Unusable`) skips the same way;
-            // only `Internal` (a kryprobe defect) fails loudly. A
-            // gate with ~no successful polls cannot prove any of
-            // that — harness blindness fails loudly instead.
+            // Session ended without a trip: attach is synchronous
+            // at startup, so a completed session refused the
+            // untripped legs — traffic never fired, so the proof
+            // skips. Total refusal (`Unusable`) skips the same way
+            // (the error itself is the outcome evidence); only
+            // `Internal` (a kryprobe defect) fails loudly. A
+            // completed outcome authorizes its own skip via its
+            // rows + Attachment dimension (codex tier-2 T2b
+            // finding 2) — poll health no longer authorizes
+            // anything (counters deleted as superseded: polls
+            // prove window visibility, never attach truth).
             match session
                 .join()
                 .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
@@ -967,24 +1116,16 @@ fn live_capture_proves_session() {
                     );
                     return;
                 }
-                Ok(_) => {
-                    assert!(
-                        bpftool_polls >= 3,
-                        "live_capture_proves_session: session ended with bpftool answering {bpftool_polls}x — harness failure, not a refusal"
-                    );
-                    // Codex T1 finding 3: stale successes prove
-                    // nothing — links persist for the whole session
-                    // and the 8s window exceeds 5s, so a success
-                    // within 5s of session end proves in-window
-                    // visibility; anything older missed the window.
-                    assert!(
-                        last_poll_success
-                            .is_some_and(|at| { at.elapsed() < std::time::Duration::from_secs(5) }),
-                        "live_capture_proves_session: last successful bpftool poll stale — harness missed the window, not a refusal"
-                    );
+                Ok(outcome) => {
+                    authorize_live_proof_skip(&outcome, &need_ids, &seen);
+                    let unseen: Vec<&str> = need_ids
+                        .iter()
+                        .filter(|(_, id)| !seen.contains(id))
+                        .map(|(symbol, _)| *symbol)
+                        .collect();
                     println!(
                         "SKIP: live_capture_proves_session needs {} observed, refused at load/attach on this kernel",
-                        missing.join("/")
+                        unseen.join("/")
                     );
                     return;
                 }

@@ -35,7 +35,12 @@ establish a clean deny verdict.
 ## Match keys
 
 `match` is a conjunction: every present key must hold, absent keys
-are wildcards, `{}` matches everything in the rule's source.
+are wildcards, `{}` matches every *activity-evidence* observation
+in the rule's source. Eligibility (codex T2b finding 4): a
+zero-call totals carrier is not activity evidence — a dry capture
+(dry totals carrier only) reads `Inconclusive` (missing
+`evidence-shape`), never a violation, under a vacuous deny;
+positive totals still match.
 
 | Key | Matches |
 |-----|---------|
