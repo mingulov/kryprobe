@@ -80,10 +80,27 @@ class PublishFlowWiringTest(unittest.TestCase):
 
     def test_tools_ref_input_defaults_to_tag(self):
         self.assertIn("tools_ref:", self.text)
+        # tools_ref input must reach the script via env indirection,
+        # mirroring the RELEASE_TAG pattern — never interpolated
+        # directly into the run script.
         self.assertIn(
-            "TOOLS_REF=\"${{ inputs.tools_ref || "
-            "steps.resolve.outputs.tag }}\"",
+            "TOOLS_REF_INPUT: ${{ inputs.tools_ref }}",
             self.require_green)
+        self.assertIn(
+            "RESOLVED_TAG: ${{ steps.resolve.outputs.tag }}",
+            self.require_green)
+        self.assertIn(
+            'TOOLS_REF="${TOOLS_REF_INPUT:-$RESOLVED_TAG}"',
+            self.require_green)
+
+    def test_no_inputs_interpolation_in_tooling_run_script(self):
+        step_start = self.require_green.index("- name: resolve tooling ref")
+        step_end = self.require_green.index(
+            "- name:", step_start + len("- name: resolve tooling ref"))
+        step = self.require_green[step_start:step_end]
+        run_start = step.index("run: |")
+        run_script = step[run_start:]
+        self.assertNotIn("${{ inputs", run_script)
 
     def test_tooling_resolution_pins_full_sha(self):
         self.assertIn("- name: resolve tooling ref", self.require_green)
