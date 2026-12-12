@@ -16,7 +16,8 @@
 //! never add.
 
 use super::codec::WorkloadWriteError;
-use super::model::{GroupBy, ReportRow, WorkloadReport, WorkloadSelector};
+use super::model::{GroupBy, ReportRow, ReportVersion, WorkloadReport, WorkloadSelector};
+use kryprobe_core::kcrypto::TfmFlagsState;
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, Relationship, ScopeDecision, SnapshotConsistency,
     WorkloadIdentity, decide_workload_scope,
@@ -269,8 +270,13 @@ impl WorkloadReport {
             SnapshotConsistency::Quiescent => "quiescent",
             SnapshotConsistency::Unproven => "unproven",
         };
+        let version_word = match self.version {
+            ReportVersion::V4 => "v4",
+            // v2/v3 keep the historical header byte-identical.
+            _ => "v2",
+        };
         text.push_str(&format!(
-            "workload-report v2 session {} kernel {} interval {}..{}ns {} profile {}\n",
+            "workload-report {version_word} session {} kernel {} interval {}..{}ns {} profile {}\n",
             crate::sanitize_cell(&self.session.session_id),
             crate::sanitize_cell(&self.session.kernel_identity),
             self.interval.start_ns,
@@ -335,9 +341,15 @@ impl WorkloadReport {
         let decisions = self.scope_decisions();
         let first_match = self.first_match_row(&decisions);
         text.push_str(&format!("rows ({}):\n", self.rows.len()));
-        text.push_str(
-            "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR\n",
-        );
+        if self.version == ReportVersion::V4 {
+            text.push_str(
+                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY\n",
+            );
+        } else {
+            text.push_str(
+                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR\n",
+            );
+        }
         let chosen_rows = choose_bounded(
             self.rows.len(),
             WORKLOAD_RENDER_MAX_ROWS,
@@ -362,25 +374,49 @@ impl WorkloadReport {
                     .expect("omitted rows are a validated subset");
                 continue;
             }
-            text.push_str(&format!(
-                "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
-                row.context.kh,
-                row.context.cgroup,
-                row.context.tgid,
-                row.context.uid,
-                row.context.start_ns,
-                kind_word(row.context.execution_kind),
-                row.calls,
-                row.native.family,
-                row.native.op,
-                row.native.result,
-                row.native.context,
-                crate::sanitize_cell(&row.native.algorithm),
-                render_driver(row),
-                render_workload(row),
-                render_status(row),
-                render_ancestor(row),
-            ));
+            if self.version == ReportVersion::V4 {
+                text.push_str(&format!(
+                    "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                    row.context.kh,
+                    row.context.cgroup,
+                    row.context.tgid,
+                    row.context.uid,
+                    row.context.start_ns,
+                    kind_word(row.context.execution_kind),
+                    row.calls,
+                    row.native.family,
+                    row.native.op,
+                    row.native.result,
+                    row.native.context,
+                    crate::sanitize_cell(&row.native.algorithm),
+                    render_driver(row),
+                    render_workload(row),
+                    render_status(row),
+                    render_ancestor(row),
+                    render_tfm_flags(&row.tfm_flags),
+                    row.setkey_presence.wire_name(),
+                ));
+            } else {
+                text.push_str(&format!(
+                    "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                    row.context.kh,
+                    row.context.cgroup,
+                    row.context.tgid,
+                    row.context.uid,
+                    row.context.start_ns,
+                    kind_word(row.context.execution_kind),
+                    row.calls,
+                    row.native.family,
+                    row.native.op,
+                    row.native.result,
+                    row.native.context,
+                    crate::sanitize_cell(&row.native.algorithm),
+                    render_driver(row),
+                    render_workload(row),
+                    render_status(row),
+                    render_ancestor(row),
+                ));
+            }
         }
         if omitted_rows > 0 {
             text.push_str(&format!(
@@ -464,6 +500,26 @@ fn choose_bounded(total: usize, cap: usize, reserved: &[usize]) -> Vec<usize> {
     chosen.sort_unstable();
     chosen.truncate(cap);
     chosen
+}
+
+/// One v4 `TFM_FLAGS` cell: `<word>/fips=<true|false|unknown>`
+/// (a measured zero reads `0/fips=false`, never `unknown`), or
+/// `unknown(<reason>)` — known/unknown distinguishable at a
+/// glance, matching the stored v4 evidence exactly.
+fn render_tfm_flags(state: &TfmFlagsState) -> String {
+    match state {
+        TfmFlagsState::Known {
+            flags,
+            fips_compliance,
+        } => {
+            let fips = match fips_compliance {
+                Some(value) => value.to_string(),
+                None => "unknown".to_string(),
+            };
+            format!("{flags}/fips={fips}")
+        }
+        TfmFlagsState::Unknown(reason) => format!("unknown({})", reason.wire_name()),
+    }
 }
 
 fn kind_word(kind: kryprobe_core::workload::ExecutionKind) -> &'static str {
@@ -643,6 +699,8 @@ mod tests {
             native: NativeIdentity::new(1, 2, 0, 1, "cbc(aes)", Some("cbc-aes-aesni")),
             workload,
             evidence: None,
+            tfm_flags: TfmFlagsState::unknown_default(),
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::UnknownLifetime,
         }
     }
 
@@ -683,6 +741,7 @@ mod tests {
                 correlation: CoverageLevel::Complete,
             },
             window: None,
+            version: ReportVersion::V2,
         }
     }
 

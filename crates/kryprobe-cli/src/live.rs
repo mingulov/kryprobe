@@ -4179,6 +4179,7 @@ mod tests {
                 ..ReducerStats::default()
             },
             kernel_loss: [0; 5],
+            setkey_drops: [0; 2],
             agg_accepted: [
                 4, 4, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ],

@@ -462,6 +462,9 @@ fn snapshot_maps(maps: &LifecycleMaps) -> Result<Vec<MapIdentity>, ViewError> {
         ("LLOSS", &maps.loss),
         ("LAGG", &maps.agg),
         ("LCTR", &maps.ctr),
+        ("KSETKEY", &maps.setkey),
+        ("KTOK", &maps.setkey_tok),
+        ("LSETKLOSS", &maps.setkey_loss),
     ];
     let mut out = Vec::with_capacity(named.len());
     for (name, fd) in named {

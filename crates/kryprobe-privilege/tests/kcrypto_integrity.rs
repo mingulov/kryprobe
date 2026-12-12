@@ -29,6 +29,7 @@ fn meta() -> RequestMeta {
         cryptlen: Some(16),
         req_flags: Some(0),
         epoch: Some(0),
+        tfm_meta: None,
         aead: None,
     }
 }
@@ -214,7 +215,7 @@ fn i01_decode_table_full_refuses_fresh_submit() {
     ];
     assert_eq!(core.ingest_records(&three), 0, "submits emit nothing");
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.decode.admitted, 2, "two admitted");
     assert_eq!(ledger.decode.submit_refused, 1, "third refused");
@@ -223,7 +224,7 @@ fn i01_decode_table_full_refuses_fresh_submit() {
     let pair = vec![return_bytes(1, 150, 0), submit_bytes(3, 160)];
     assert_eq!(core.ingest_records(&pair), 1, "call 1 completes");
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.decode.admitted, 3, "retry admits");
     assert_eq!(ledger.decode.submit_refused, 1, "refusal count holds");
@@ -249,7 +250,7 @@ fn i02_decode_rejection_counts_without_edges() {
     let drift = vec![bad_magic, short, bad_version, bad_edge];
     assert_eq!(core.ingest_records(&drift), 0, "drift completes nothing");
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.decode.bad_records, 4, "four counted refusals");
     assert_eq!(ledger.decode.admitted, 0, "nothing admitted");
@@ -282,7 +283,7 @@ fn i03_retention_bound_drops_counted_not_silent() {
     }
     assert_eq!(core.ingest_records(&records), 5, "five complete");
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.completed.len(), 2, "retention capped at two");
     assert_eq!(ledger.retained_dropped, 3, "three counted drops");
@@ -292,7 +293,7 @@ fn i03_retention_bound_drops_counted_not_silent() {
     let more = vec![submit_bytes(6, 300), return_bytes(6, 301, 0)];
     assert_eq!(core.ingest_records(&more), 1, "call 6 completes");
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.retained_dropped, 3, "no new drops after drain");
     assert_eq!(ledger.completed.len(), 1, "fresh completion retained");
@@ -312,7 +313,7 @@ fn i04_reducer_full_refuses_fresh_submit() {
     ];
     assert_eq!(core.ingest_records(&three), 0);
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.decode.admitted, 3, "decoder admits all three");
     assert_eq!(ledger.reducer.admitted, 2, "reducer holds two live");
@@ -321,7 +322,7 @@ fn i04_reducer_full_refuses_fresh_submit() {
     let free = vec![return_bytes(1, 150, 0), submit_bytes(3, 160)];
     assert_eq!(core.ingest_records(&free), 1, "call 1 completes");
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.reducer.admitted, 3, "retry admits");
     assert_eq!(ledger.reducer.emitted, 1, "one emitted");
@@ -512,7 +513,7 @@ fn sol04_rejected_record_markers_found_by_scan() {
     let mut core = SensorCore::new(8, 8, 8, 8, 8, true);
     assert_eq!(core.ingest_records(&[dirty]), 0);
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.decode.bad_records, 1, "refused, counted");
 }
@@ -588,7 +589,7 @@ fn n5_fence_window_refuses_fresh_keeps_inflight() {
         "only the in-flight return completes"
     );
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.decode.admitted, 2, "nothing new admitted");
     assert_eq!(ledger.decode.submit_refused, 1, "fresh submit fenced");
@@ -609,7 +610,7 @@ fn n5_fence_window_refuses_fresh_keeps_inflight() {
     assert_eq!(rest.len(), 1, "pending drains at finish");
     assert_eq!(rest[0].terminal, Terminal::Unknown, "explicit unknown");
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!((ledger.reducer.admitted, ledger.reducer.emitted), (2, 2));
     assert_eq!(ledger.reducer.unfinished, 1, "truthless finish counted");
@@ -630,7 +631,7 @@ fn n5_fenced_resubmit_gaps_old_refuses_new() {
     core.set_admission_fenced(true);
     core.ingest_records(&[submit_bytes(1, 200)]);
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.decode.admitted, 1, "no new admission");
     assert_eq!(ledger.decode.submit_refused, 1, "resubmit refuses");

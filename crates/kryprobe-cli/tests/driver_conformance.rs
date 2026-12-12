@@ -1103,6 +1103,7 @@ fn lifecycle_record(id: u64, terminal: Terminal) -> RequestRecord {
             cryptlen: Some(16),
             req_flags: Some(0),
             epoch: Some(0),
+            tfm_meta: None,
             aead: None,
         },
     }
@@ -1129,6 +1130,7 @@ fn lifecycle_ledger() -> LifecycleLedger {
             ..ReducerStats::default()
         },
         kernel_loss: [0; 5],
+        setkey_drops: [0; 2],
         agg_accepted: [
             2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ],

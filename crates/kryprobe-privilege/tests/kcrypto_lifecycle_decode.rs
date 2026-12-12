@@ -901,7 +901,16 @@ fn v7_bad_meta_shapes_refuse() {
 
 #[test]
 fn v7_join_with_tfm_binds_submit_lifetime() {
-    use kryprobe_core::kcrypto::{LifecycleFamily, OpDirection};
+    use kryprobe_core::kcrypto::{
+        LifecycleFamily, OpDirection, SetkeyPresence, TfmFlagsState, TfmMeta,
+    };
+    let pinned = TfmMeta {
+        flags: TfmFlagsState::Known {
+            flags: 0x20,
+            fips_compliance: Some(true),
+        },
+        setkey: SetkeyPresence::Successful,
+    };
     let mut dec = LifecycleDecoder::new(16);
     let raw = decode_record(&edge_v7(
         1,
@@ -915,7 +924,7 @@ fn v7_join_with_tfm_binds_submit_lifetime() {
         b"drv",
     ))
     .expect("valid v7 submit");
-    let out = dec.join_with_tfm(raw, Some(7), Some(3));
+    let out = dec.join_with_tfm(raw, Some(7), Some(3), Some(pinned));
     assert!(
         matches!(
             out.as_slice(),
@@ -938,6 +947,11 @@ fn v7_join_with_tfm_binds_submit_lifetime() {
         (Some(16), Some(0), Some(3))
     );
     assert_eq!(meta.aead, None, "skcipher submits carry no AEAD extension");
+    assert_eq!(
+        meta.tfm_meta,
+        Some(pinned),
+        "P1/P4 evidence pins at submit beside the epoch"
+    );
     // The return joins the bound id; compat join stays unbound.
     let raw = decode_record(&edge_v7(2, 1, 0xabc, 150, 0, 0x4000, None, None, b""))
         .expect("valid v7 return");
@@ -960,11 +974,15 @@ fn v7_join_with_tfm_binds_submit_lifetime() {
     // and the invocation still admits (never destroyed by a caller slip).
     let raw = decode_record(&edge_v7(1, 1, 0xabc, 300, 0, 0x4004, Some(8), Some(0), b""))
         .expect("valid v7 submit");
-    let out = dec.join_with_tfm(raw, None, Some(9));
+    let out = dec.join_with_tfm(raw, None, Some(9), Some(pinned));
     let Edge::Submit { meta, tfm_id, .. } = &out[0] else {
         panic!("submit edge: {out:?}");
     };
     assert_eq!((*tfm_id, meta.epoch), (None, None));
+    assert_eq!(
+        meta.tfm_meta, None,
+        "evidence without a bound generation coerces away (no phantom association)"
+    );
     assert_eq!(dec.stats().admitted, 3);
 }
 
@@ -1091,7 +1109,7 @@ fn v7_aead_join_binds_aead_extension() {
         b"gcm-aesni",
     ))
     .expect("valid AEAD submit");
-    let out = dec.join_with_tfm(raw, Some(7), Some(1));
+    let out = dec.join_with_tfm(raw, Some(7), Some(1), None);
     let Edge::Submit { meta, .. } = &out[0] else {
         panic!("submit edge: {out:?}");
     };

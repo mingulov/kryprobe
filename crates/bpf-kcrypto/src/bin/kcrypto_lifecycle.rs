@@ -35,7 +35,7 @@
 //! `(frontend + family_base)->__crt_alg->cra_driver_name` at the
 //! `LCFG`-pinned offsets (an unreadable chase admits as
 //! empty/unknown — missing provenance is unknown, never fabricated).
-//! Each half emits one 112-byte v1 [`LTfm`] record carrying the
+//! Each half emits one 112-byte v2 [`LTfm`] record carrying the
 //! attempt token.
 //!
 //! The destroy program observes `crypto_destroy_tfm(mem, tfm)`: the
@@ -141,11 +141,12 @@ use aya_ebpf::{
     EbpfContext as _,
     helpers::{bpf_get_func_ret, bpf_ktime_get_ns},
     macros::map,
-    maps::{Array, PerCpuArray, RingBuf},
+    maps::{Array, HashMap, PerCpuArray, RingBuf},
     programs::FEntryContext,
 };
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
+use kryprobe_bpf_shared::{KSETKEY_NONE, setkey_map_next};
 
 // ---------------------------------------------------------------------------
 // Twinned enum values (mirror: kryprobe-abi/src/kcrypto_lifecycle.rs)
@@ -178,7 +179,7 @@ const LMETA_ASSOCLEN_OK: u16 = 0x0004;
 const LMETA_AUTHSIZE_OK: u16 = 0x0008;
 
 const LTFM_MAGIC: u16 = 0x544c;
-const LTFM_VERSION: u8 = 1;
+const LTFM_VERSION: u8 = 2;
 const LTFM_SITE_ALLOC_SK: u16 = 1;
 const LTFM_SITE_DESTROY: u16 = 2;
 const LTFM_SITE_SETKEY_SK: u16 = 3;
@@ -186,9 +187,10 @@ const LTFM_SITE_SETAUTHSIZE: u16 = 4;
 const LTFM_SITE_ALLOC_AEAD: u16 = 5;
 const LTFM_SITE_SETKEY_AEAD: u16 = 6;
 const LTFM_TRUNCATED: u16 = 0x0002;
+const LTFM_TFMFLAGS_OK: u16 = 0x0004;
 
 const LCONFIG_MAGIC: u32 = 0x3143_4c4b;
-const LCONFIG_VERSION: u32 = 6;
+const LCONFIG_VERSION: u32 = 7;
 
 const LLOSS_RESERVE: u32 = 0;
 const LLOSS_DISABLED: u32 = 1;
@@ -295,7 +297,8 @@ struct LEdge {
     drv: [u8; DRV_LEN],
 }
 
-/// Sensor config (80 bytes, `LCFG` key 0): v4 adds the op
+/// Sensor config (88 bytes, `LCFG` key 0): v7 adds the
+/// `tfm_flags_off`/`tfm_flags_present` words; v4 adds the op
 /// request-metadata words (`req_cryptlen`/`req_flags`) to the v3
 /// chase offsets; v5 adds the fixture `op->req` words
 /// (`op_req_off`/`op_req_present`); v6 adds the AEAD chase words
@@ -323,6 +326,8 @@ struct LConfig {
     aead_base: u32,
     aead_authsize: u32,
     reserved: [u8; 4],
+    tfm_flags_off: u32,
+    tfm_flags_present: u32,
 }
 
 /// Raw transform edge (112 bytes; field order pinned by ABI tests).
@@ -346,7 +351,7 @@ struct LTfm {
     name: [u8; 64],
 }
 const _: () = assert!(size_of::<LEdge>() == 112);
-const _: () = assert!(size_of::<LConfig>() == 80);
+const _: () = assert!(size_of::<LConfig>() == 88);
 const _: () = assert!(size_of::<LTfm>() == 112);
 
 #[map]
@@ -359,6 +364,21 @@ static LLOSS: PerCpuArray<u64> = PerCpuArray::with_max_entries(5 * LLOSS_LANES, 
 static LAGG: PerCpuArray<u64> = PerCpuArray::with_max_entries(22, 0);
 #[map]
 static LCTR: PerCpuArray<u64> = PerCpuArray::with_max_entries(10, 0);
+/// Per-transform setkey-presence state (P4; bounded): frontend
+/// pointer → `KSETKEY_*` class. Written at alloc return (NONE),
+/// folded at setkey exits (shared `setkey_map_next`), removed at
+/// destroy entry. Keys are pairing material — never rendered.
+#[map]
+static KSETKEY: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
+/// Transient setkey token → frontend scratch (P4; bounded):
+/// entry writes, exit reads + removes (exit arg registers are
+/// never re-read — the destroy-run discipline).
+#[map]
+static KTOK: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
+/// Setkey-map pressure counters (P4): slot 0 presence-insert
+/// refusals, slot 1 token-insert refusals / exit misses.
+#[map]
+static LSETKLOSS: PerCpuArray<u64> = PerCpuArray::with_max_entries(2, 0);
 
 // ---------------------------------------------------------------------------
 // Helpers (all #[inline(always)]: R4 call-free)
@@ -822,6 +842,71 @@ fn loss_inc(class: u32, hook: u32) {
     }
 }
 
+/// Saturating setkey-map pressure bump (P4): slot per failure
+/// class, per-CPU lane (map operations are not program-exclusive
+/// beyond the per-program guard, so plain RMW on the lane is
+/// exact — same argument as `loss_inc`).
+#[inline(always)]
+fn setk_loss_inc(slot: u32) {
+    if let Some(cell) = LSETKLOSS.get_ptr_mut(slot) {
+        unsafe {
+            *cell = (*cell).saturating_add(1);
+        }
+    }
+}
+
+/// Presence-map write (P4): insert-or-overwrite the frontend's
+/// class; a refused insert (map full) counts pressure, never
+/// silently drops. A null frontend writes nothing (no transform
+/// to key — the ring edge still carries the outcome).
+#[inline(always)]
+fn setkey_put(frontend: u64, value: u8) {
+    if frontend != 0 && KSETKEY.insert(frontend, value, 0).is_err() {
+        setk_loss_inc(0);
+    }
+}
+
+/// Allocation-time flags words (`LCFG` tail — volatile reads,
+/// copied once like [`chase_offsets`]). Only read on armed runs.
+#[inline(always)]
+fn tfm_flags_words() -> (u32, u32) {
+    let Some(cfg) = LCFG.get(0) else {
+        return (0, 0);
+    };
+    let off = unsafe { core::ptr::addr_of!(cfg.tfm_flags_off).read_volatile() };
+    let present = unsafe { core::ptr::addr_of!(cfg.tfm_flags_present).read_volatile() };
+    (off, present)
+}
+
+/// Snapshot the allocation-time `crypto_tfm.crt_flags` word for a
+/// freshly allocated frontend (P1): `(frontend + base_off) +
+/// tfm_flags_off` read only when the arm proved the member
+/// (`tfm_flags_present`). Returns (word, landed): a faulted read
+/// or unproven layout yields `(0, false)` — unknown, never a
+/// fabricated zero (a landed `(0, true)` is a measured zero).
+#[inline(always)]
+fn chase_tfm_flags(frontend: u64, base_off: u32) -> (u32, bool) {
+    if frontend == 0 {
+        return (0, false);
+    }
+    let (off, present) = tfm_flags_words();
+    if present == 0 {
+        return (0, false);
+    }
+    let Some(base_at) = frontend.checked_add(u64::from(base_off)) else {
+        return (0, false);
+    };
+    let Some(at) = base_at.checked_add(u64::from(off)) else {
+        return (0, false);
+    };
+    let mut word: u32 = 0;
+    if probe_read(core::ptr::addr_of_mut!(word).cast(), 4, at as *const c_void) {
+        (word, true)
+    } else {
+        (0, false)
+    }
+}
+
 /// Saturating per-CPU accepted-edge bump (post-gate, pre-reserve: an
 /// accepted edge that the ring cannot take still counts here AND in
 /// `LLOSS_RESERVE` — the canary reconciles the two). Already
@@ -933,6 +1018,7 @@ fn emit_tfm_edge(
     aux2: u32,
     tainted: bool,
     truncated: bool,
+    tfmflags_ok: bool,
     token: u64,
     name: &NameSlot,
     hook: u32,
@@ -949,6 +1035,9 @@ fn emit_tfm_edge(
     }
     if truncated {
         flags |= LTFM_TRUNCATED;
+    }
+    if tfmflags_ok {
+        flags |= LTFM_TFMFLAGS_OK;
     }
     unsafe {
         core::ptr::addr_of_mut!((*ptr).magic).write(LTFM_MAGIC);
@@ -1301,6 +1390,7 @@ fn alloc_run(ctx: &FEntryContext, site: u16, lane: u32, sub: u32, ret: u32, aead
                 0,
                 token == 0,
                 false,
+                false,
                 token,
                 name,
                 ret,
@@ -1313,7 +1403,14 @@ fn alloc_run(ctx: &FEntryContext, site: u16, lane: u32, sub: u32, ret: u32, aead
         // The pointer stays typed as *mut NameSlot, so word
         // accesses keep their 8-alignment by construction (D2).
         let raw_slot = slot.as_mut_ptr();
-        let truncated = chase_drv_name(raw_slot, retval, NAME_LEN, front_base_word(aead));
+        let base_off = front_base_word(aead);
+        let truncated = chase_drv_name(raw_slot, retval, NAME_LEN, base_off);
+        // P1: allocation-time flags snapshot (landed read only —
+        // `(0, false)` renders unknown host-side, never a
+        // fabricated zero). P4: fresh lifetime enters the
+        // presence map at NONE (reuse overwrites afresh).
+        let (tflags_word, tflags_ok) = chase_tfm_flags(retval, base_off);
+        setkey_put(retval, KSETKEY_NONE);
         // SAFETY: `chase_drv_name` leaves the slot fully initialized
         // on every path (zeroed, then helper-overwritten in part).
         let name = unsafe { &*raw_slot };
@@ -1323,10 +1420,11 @@ fn alloc_run(ctx: &FEntryContext, site: u16, lane: u32, sub: u32, ret: u32, aead
             retval,
             now,
             0,
-            0,
+            tflags_word,
             0,
             token == 0,
             truncated,
+            tflags_ok,
             token,
             name,
             ret,
@@ -1368,6 +1466,7 @@ fn alloc_run(ctx: &FEntryContext, site: u16, lane: u32, sub: u32, ret: u32, aead
         ctx.arg::<u64>(2) as u32,
         false,
         truncated,
+        false,
         token,
         name,
         sub,
@@ -1411,6 +1510,7 @@ fn destroy_run(ctx: &FEntryContext) -> i32 {
             0,
             token == 0,
             false,
+            false,
             token,
             name,
             LAGG_DESTROY_RET,
@@ -1446,6 +1546,12 @@ fn destroy_run(ctx: &FEntryContext) -> i32 {
         tfm
     };
     let (refcnt, observed) = read_refcnt(tfm);
+    // P4: a destroy entry ends the frontend's presence-map
+    // lifetime (a miss — pre-attach transform — is inventory,
+    // never pressure).
+    if mem != 0 && mem < ERR_PTR_MIN {
+        let _ = KSETKEY.remove(mem);
+    }
     let mut slot = MaybeUninit::<NameSlot>::uninit();
     // The pointer stays typed as *mut NameSlot, so word
     // accesses keep their 8-alignment by construction (D2).
@@ -1461,6 +1567,7 @@ fn destroy_run(ctx: &FEntryContext) -> i32 {
         0,
         refcnt,
         observed,
+        false,
         false,
         false,
         token,
@@ -1512,6 +1619,27 @@ fn config_run(
         zero_name(raw_slot);
         // SAFETY: volatile-zeroed above; exclusive stack slot.
         let name = unsafe { &*raw_slot };
+        // P4 presence map (setkey sites only): the frontend rides
+        // the entry's KTOK scratch — exit arg registers are never
+        // re-read (the destroy-run discipline). A token miss
+        // (entry insert refused or never ran) counts pressure;
+        // the ring edge still carries the outcome host-side.
+        if (site == LTFM_SITE_SETKEY_SK || site == LTFM_SITE_SETKEY_AEAD) && token != 0 {
+            // SAFETY: `get_ptr` returns the live element slot or
+            // null; the value copies out BEFORE the remove (the
+            // copy is the only read of the slot).
+            let frontend = KTOK.get_ptr(token).map(|slot| unsafe { *slot });
+            let _ = KTOK.remove(token);
+            match frontend {
+                Some(front) if front != 0 => {
+                    // SAFETY: same slot discipline as above —
+                    // copy out, then fold + write back.
+                    let prev = KSETKEY.get_ptr(front).map_or(0, |slot| unsafe { *slot });
+                    setkey_put(front, setkey_map_next(prev, errno == 0));
+                }
+                _ => setk_loss_inc(1),
+            }
+        }
         emit_tfm_edge(
             site,
             LEDGE_RETURN,
@@ -1521,6 +1649,7 @@ fn config_run(
             0,
             0,
             token == 0,
+            false,
             false,
             token,
             name,
@@ -1545,6 +1674,15 @@ fn config_run(
     }
     let tfm: u64 = ctx.arg(0);
     let len: u64 = ctx.arg(len_arg);
+    // P4: park the frontend under the attempt token for the exit
+    // run's presence fold (setkey sites only — setauthsize never
+    // moves presence). A refused insert counts pressure; the
+    // exit then misses and counts again — both loud.
+    if (site == LTFM_SITE_SETKEY_SK || site == LTFM_SITE_SETKEY_AEAD)
+        && KTOK.insert(token, tfm, 0).is_err()
+    {
+        setk_loss_inc(1);
+    }
     let mut slot = MaybeUninit::<NameSlot>::uninit();
     // The pointer stays typed as *mut NameSlot, so word
     // accesses keep their 8-alignment by construction (D2).
@@ -1560,6 +1698,7 @@ fn config_run(
         0,
         len as u32,
         0,
+        false,
         false,
         false,
         token,

@@ -1133,6 +1133,8 @@ fn cgroup_zero_identity_refuses_every_ingress() {
                 ),
                 identity: identity.clone(),
                 evidence: evidence.clone(),
+                tfm_flags: kryprobe_core::kcrypto::TfmFlagsState::unknown_default(),
+                setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::UnknownLifetime,
             }],
             partition: kryprobe_core::workload::ScopePartition::from_counts(50, 0, 0)
                 .expect("valid"),
@@ -1146,6 +1148,7 @@ fn cgroup_zero_identity_refuses_every_ingress() {
                 correlation: kryprobe_report::workload::CoverageLevel::Complete,
             },
             window: None,
+            version: kryprobe_report::workload::ReportVersion::V2,
         };
         assert!(
             kryprobe_report::workload::assemble(input).is_err(),
@@ -1260,6 +1263,8 @@ fn f05_row(
         evidence: kryprobe_core::workload::AttributionEvidence::unresolved(
             kryprobe_core::workload::Relationship::HookContext,
         ),
+        tfm_flags: kryprobe_core::kcrypto::TfmFlagsState::unknown_default(),
+        setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::UnknownLifetime,
     }
 }
 

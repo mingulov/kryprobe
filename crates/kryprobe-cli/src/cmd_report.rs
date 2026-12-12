@@ -2730,6 +2730,7 @@ mod tests {
                 correlation: CoverageLevel::Complete,
             },
             window: Some(WorkloadWindow::Interrupted),
+            version: kryprobe_report::workload::ReportVersion::V3,
         };
         let bytes = report.to_json_bytes().expect("encodes");
         let scratch = kryprobe_testkit::TempDir::named("k3-file-v3").expect("scratch");
@@ -2940,6 +2941,7 @@ mod tests {
                 correlation: CoverageLevel::Complete,
             },
             window: None,
+            version: kryprobe_report::workload::ReportVersion::V2,
         };
         let bytes = report.to_json_bytes().expect("encodes");
         let scratch = kryprobe_testkit::TempDir::named("k3-file-v2c").expect("scratch");

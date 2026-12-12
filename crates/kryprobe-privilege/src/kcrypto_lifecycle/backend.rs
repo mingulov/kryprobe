@@ -944,6 +944,7 @@ mod tests {
             adapter: crate::kcrypto_lifecycle::async_adapter::AdapterStats::default(),
             reducer: ReducerStats::default(),
             kernel_loss,
+            setkey_drops: [0; 2],
             agg_accepted: [0; 22],
             retained_dropped: 0,
             view_valid: true,

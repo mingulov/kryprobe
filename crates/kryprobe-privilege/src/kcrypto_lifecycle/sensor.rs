@@ -84,6 +84,9 @@ mod activity_wait_tests {
                     loss: bad_fd(),
                     agg: bad_fd(),
                     ctr: bad_fd(),
+                    setkey: bad_fd(),
+                    setkey_tok: bad_fd(),
+                    setkey_loss: bad_fd(),
                 },
                 progs: Vec::new(),
             },
@@ -368,6 +371,10 @@ pub struct LifecycleLedger {
     /// Kernel `LLOSS` per-class totals
     /// (reserve/disabled/badkey/fret/noslot).
     pub kernel_loss: [u64; 5],
+    /// `LSETKLOSS` per-CPU-summed setkey-map pressure totals
+    /// `[presence_full, token_full]` (P4; absolute post-ingest —
+    /// the map is created empty and only armed runs bump it).
+    pub setkey_drops: [u64; 2],
     /// Kernel `LAGG` per-hook accepted totals in `LAGG_*` lane
     /// order (post-gate, pre-reserve). After a quiet drain with an
     /// empty close ring, `sum(agg_accepted) == sum(edge_hits) +
@@ -661,7 +668,11 @@ impl SensorCore {
                         .admit_first_seen(raw.tfm, &raw.drv, raw.truncated, aead);
                     let tfm_id = self.tfm.generation_for_frontend(raw.tfm, aead);
                     let epoch = self.tfm.epoch_for_frontend(raw.tfm, aead);
-                    self.decoder.join_with_tfm(raw, tfm_id, epoch)
+                    // P1/P4 submit pin: allocation-time flags +
+                    // setkey presence of the bound generation, at
+                    // submit (later rekeys/destroys never rewrite).
+                    let tfm_meta = self.tfm.op_evidence_for_frontend(raw.tfm, aead);
+                    self.decoder.join_with_tfm(raw, tfm_id, epoch, tfm_meta)
                 }
             } else {
                 self.decoder.join(raw)
@@ -709,6 +720,7 @@ impl SensorCore {
     pub fn ledger(
         &self,
         kernel_loss: [u64; 5],
+        setkey_drops: [u64; 2],
         agg_accepted: [u64; 22],
         miss_current: Vec<ProgMisses>,
         ctx: SessionContext,
@@ -721,6 +733,7 @@ impl SensorCore {
             adapter: self.decoder.adapter_stats(),
             reducer: self.reducer.stats(),
             kernel_loss,
+            setkey_drops,
             agg_accepted,
             retained_dropped: self.retained_dropped,
             view_valid: ctx.view_valid,
@@ -1028,6 +1041,15 @@ impl LifecycleSensor {
         let _ = self.verify_identity();
         let (kernel_loss, agg_accepted) =
             read_kernel_counters(&self.configured).map_err(LedgerError::Counters)?;
+        let mut setkey_drops = [0u64; 2];
+        for (idx, slot) in setkey_drops.iter_mut().enumerate() {
+            *slot = map_lookup_percpu_sum(
+                &self.configured.loaded.maps.setkey_loss,
+                idx as u32,
+                "lifecycle_sensor/lsetkloss",
+            )
+            .map_err(LedgerError::Counters)?;
+        }
         let miss_current =
             snapshot_prog_misses(&self.configured.loaded).map_err(LedgerError::Misses)?;
         // T07-09: the bring-up snapshot outcome reaches the
@@ -1038,6 +1060,7 @@ impl LifecycleSensor {
         self.core
             .ledger(
                 kernel_loss,
+                setkey_drops,
                 agg_accepted,
                 miss_current,
                 SessionContext {
