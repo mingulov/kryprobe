@@ -168,7 +168,7 @@ class ReleaseInputs(unittest.TestCase):
                 with self.assertRaises(REL.ReleaseError):
                     REL.verify_staging(staging, pins, version)
 
-    def test_unpinned_or_wrong_source_refuses(self):
+    def test_unpinned_source_refuses(self):
         for version in self.VERSIONS:
             with self.subTest(version=version):
                 binary, vendor, pins = fixtures(version)
@@ -176,7 +176,41 @@ class ReleaseInputs(unittest.TestCase):
                 pins["source_commit"] = None
                 with self.assertRaises(REL.ReleaseError):
                     REL.verify_staging(staging, pins, version)
-                pins["source_commit"] = "a" * 40
+
+    def test_wrong_source_identity_refuses(self):
+        # The payload is otherwise valid: staging verifies against these
+        # pins before the source identity pins go wrong. The wrong
+        # commit/tree pins stay wrong (never restored) and the refusal
+        # must name identity enforcement, proving git_identity compares
+        # the checkout against the pins instead of passing shape alone.
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"],
+                                       cwd=ROOT, text=True).strip()
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"],
+                                       cwd=ROOT, text=True).strip()
+        for version in self.VERSIONS:
+            with self.subTest(version=version):
+                binary, vendor, pins = fixtures(version)
+                staging = self.write_inputs(version, binary, vendor)
+                got_binary, _ = REL.verify_staging(staging, pins, version)
+                self.assertEqual(got_binary, binary)
+                pins["source_commit"] = "c" * 40
+                pins["source_tree"] = "d" * 40
+                self.assertNotEqual(head, pins["source_commit"])
+                self.assertNotEqual(tree, pins["source_tree"])
+                with self.assertRaisesRegex(
+                        REL.ReleaseError,
+                        "source checkout differs from exact source pins"):
+                    REL.git_identity(ROOT, pins, version)
+                with self.assertRaisesRegex(
+                        REL.ReleaseError,
+                        "source checkout differs from exact source pins"):
+                    REL.verify_only(ROOT, staging, pins, f"v{version}")
+
+    def test_wrong_payload_digest_refuses(self):
+        for version in self.VERSIONS:
+            with self.subTest(version=version):
+                binary, vendor, pins = fixtures(version)
+                staging = self.write_inputs(version, binary, vendor)
                 pins["payload"]["bin/kryprobe-workload-helper"] = "c" * 64
                 with self.assertRaises(REL.ReleaseError):
                     REL.verify_staging(staging, pins, version)
