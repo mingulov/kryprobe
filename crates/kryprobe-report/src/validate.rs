@@ -348,14 +348,37 @@ fn validate_and_render_file_with_schema(
             );
         }
     };
-    match resolve_schema_at(schema_path).bytes() {
-        Some(bytes) => {
-            validate_and_render_reader_with_max_findings(BufReader::new(file), bytes, max_findings)
-        }
+    let resolved = resolve_schema_at(schema_path);
+    validate_and_render_reader_with_resolved(BufReader::new(file), resolved, max_findings)
+}
+
+/// [`validate_and_render_reader`] with the crate-resolved schema bytes
+/// (dev-tree tripwire when present, embed-only for installed binaries,
+/// fail-closed drift when present-but-unreadable): the same tail as
+/// [`validate_and_render_file`], over a caller-held reader. Exists for
+/// single-open dispatch — `report FILE` sniffs its one open handle,
+/// then replays the consumed prefix through this seam.
+pub fn validate_and_render_reader_resolved(
+    reader: impl BufRead,
+) -> (Vec<ValidationFinding>, Option<String>) {
+    let resolved = resolve_schema();
+    validate_and_render_reader_with_resolved(reader, resolved, DEFAULT_MAX_FINDINGS)
+}
+
+/// Shared [`validate_and_render_file`] tail over an open reader: the
+/// drift tripwire, the embed-only fallback, and the fail-closed
+/// unreadable-schema finding.
+fn validate_and_render_reader_with_resolved(
+    reader: impl BufRead,
+    resolved: ResolvedSchema,
+    max_findings: usize,
+) -> (Vec<ValidationFinding>, Option<String>) {
+    match resolved.bytes() {
+        Some(bytes) => validate_and_render_reader_with_max_findings(reader, bytes, max_findings),
         None => {
             // Fail-closed: a present-but-unreadable file cannot prove no drift.
             let (mut findings, summary) = validate_and_render_reader_with_max_findings(
-                BufReader::new(file),
+                reader,
                 EMBEDDED_SCHEMA.as_bytes(),
                 max_findings,
             );
