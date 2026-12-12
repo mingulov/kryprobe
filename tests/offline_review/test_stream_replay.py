@@ -39,6 +39,9 @@ class StreamReplay(unittest.TestCase):
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertFalse(p.stdout)
         self.assertIn(b"session", p.stderr.lower())
+        for file in (IMPORT, DEMO):
+            session = json.loads(file.read_bytes().splitlines()[0])["session_id"]
+            self.assertNotIn(session.encode(), p.stderr)
 
     def test_control_repeated_session_clock_reset_is_still_rejected(self):
         p = replay(DEMO.read_bytes() * 2)
