@@ -67,6 +67,11 @@ impl WorkloadReport {
     /// ledger's per-context sum (parent/child non-additivity holds by
     /// construction — ancestor associations never form groups). Groups
     /// sort by key with [`GroupKey::Unknown`] last.
+    ///
+    /// CHANGE-TOGETHER with [`group_key_for_row`](Self::group_key_for_row):
+    /// the per-row bucket rule there must mirror this fold exactly (same
+    /// `Unknown` conditions, same [`normalize_lifetime`] handling) — the
+    /// `bucket_rule_agreement_across_group_by` test pins the agreement.
     #[must_use]
     pub fn grouped_totals(&self) -> Vec<(GroupKey, u64)> {
         match self.group_by {
@@ -144,6 +149,10 @@ impl WorkloadReport {
     /// per-row bucket rule behind [`grouped_totals`](Self::grouped_totals),
     /// so reservation and grouping can never disagree about which rows
     /// a group line covers.
+    ///
+    /// CHANGE-TOGETHER with [`grouped_totals`](Self::grouped_totals): any
+    /// bucket-rule change there must land here too (and vice versa) — the
+    /// `bucket_rule_agreement_across_group_by` test pins the agreement.
     fn group_key_for_row(&self, row: &ReportRow) -> GroupKey {
         match self.group_by {
             GroupBy::None => GroupKey::Observed,
@@ -606,5 +615,179 @@ fn render_group(key: &GroupKey) -> String {
             render_lifetime(lifetime),
         ),
         GroupKey::Unknown => "unknown".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::{
+        CoverageLevel, MetadataAvailability, NativeIdentity, ReportCoverage, ReportInterval,
+        ReportLedger, ReportScope, ReportSession, WorkloadSelector,
+    };
+    use super::*;
+    use kryprobe_core::workload::{
+        ContextIdentity, ExecutionKind, ObservationBoundary, ScopePartition,
+    };
+
+    const TEST_RUNTIME: &str = "docker://host-a";
+    const TEST_RUNTIME_B: &str = "docker://host-b";
+    const TEST_CID_A: &str = "70f16eb35cd4991d07a1545beb8522e7f3f59b6642aa2f2afecff68f2be2eb57";
+    const TEST_CID_B: &str = "9c4d2f7a8b1e4a6c9d0f3b5a7c8e1d2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b1c3d";
+
+    fn agreement_row(cgroup: u64, workload: Option<WorkloadIdentity>, calls: u64) -> ReportRow {
+        ReportRow {
+            context: ContextIdentity::new(7, cgroup, 1000, 1000, 150, ExecutionKind::Proc),
+            calls,
+            native: NativeIdentity::new(1, 2, 0, 1, "cbc(aes)", Some("cbc-aes-aesni")),
+            workload,
+            evidence: None,
+        }
+    }
+
+    fn agreement_report(group_by: GroupBy, rows: Vec<ReportRow>) -> WorkloadReport {
+        let sum: u64 = rows.iter().map(|row| row.calls).sum();
+        WorkloadReport {
+            session: ReportSession {
+                session_id: "0123456789abcdef0123456789abcdef".to_string(),
+                kernel_identity: "test".to_string(),
+            },
+            interval: ReportInterval {
+                start_ns: 100,
+                end_ns: 200,
+                consistency: SnapshotConsistency::Quiescent,
+            },
+            profile: "test".to_string(),
+            boundary: ObservationBoundary::ApiReturn,
+            rows,
+            ledger: ReportLedger {
+                system_total: sum,
+                per_context_sum: sum,
+                unknown: 0,
+                consistency: SnapshotConsistency::Quiescent,
+                gap_unreconciled: false,
+                system_saturated: false,
+                per_context_saturated: false,
+                refused_inserts: 0,
+            },
+            partition: ScopePartition::from_counts(sum, 0, 0).expect("valid partition"),
+            selector: WorkloadSelector::None,
+            scope: ReportScope::Unscoped,
+            group_by,
+            metadata: MetadataAvailability::Available,
+            coverage: ReportCoverage {
+                capture: CoverageLevel::Complete,
+                attribution: CoverageLevel::Complete,
+                metadata: CoverageLevel::Complete,
+                correlation: CoverageLevel::Complete,
+            },
+        }
+    }
+
+    /// Two-copy bucket rule: every row's [`WorkloadReport::group_key_for_row`]
+    /// must match the [`WorkloadReport::grouped_totals`] bucket it folds
+    /// into, across all [`GroupBy`] variants — including the overflow
+    /// shapes no other test pins (`None` vs `Some`-without-container
+    /// workloads, `None` vs empty vs lifetime-mixed container lifetimes).
+    #[test]
+    fn bucket_rule_agreement_across_group_by() {
+        let rows = vec![
+            // Unknown cgroup, no workload at all.
+            agreement_row(0, None, 10),
+            // Unknown cgroup, workload present but containerless.
+            agreement_row(0, Some(WorkloadIdentity::none()), 20),
+            // Known cgroup, no workload: splits across grouping axes.
+            agreement_row(42, None, 30),
+            // Unobserved lifetime.
+            agreement_row(
+                42,
+                Some(WorkloadIdentity::container(TEST_RUNTIME, TEST_CID_A, None)),
+                40,
+            ),
+            // Empty lifetime: normalizes to unobserved, same bucket.
+            agreement_row(
+                42,
+                Some(WorkloadIdentity::container(
+                    TEST_RUNTIME,
+                    TEST_CID_A,
+                    Some(""),
+                )),
+                50,
+            ),
+            // Lifetime-mixed pair: distinct buckets.
+            agreement_row(
+                42,
+                Some(WorkloadIdentity::container(
+                    TEST_RUNTIME,
+                    TEST_CID_A,
+                    Some("lifetime-a"),
+                )),
+                60,
+            ),
+            agreement_row(
+                42,
+                Some(WorkloadIdentity::container(
+                    TEST_RUNTIME,
+                    TEST_CID_A,
+                    Some("lifetime-b"),
+                )),
+                70,
+            ),
+            // Distinct runtime/id, unobserved lifetime.
+            agreement_row(
+                43,
+                Some(WorkloadIdentity::container(
+                    TEST_RUNTIME_B,
+                    TEST_CID_B,
+                    None,
+                )),
+                80,
+            ),
+            // Unknown cgroup but known container: unknown under cgroup
+            // grouping, named under container grouping.
+            agreement_row(
+                0,
+                Some(WorkloadIdentity::container(
+                    TEST_RUNTIME,
+                    TEST_CID_A,
+                    Some("lifetime-a"),
+                )),
+                90,
+            ),
+        ];
+        for (group_by, bucket_count) in [
+            (GroupBy::None, 1),
+            (GroupBy::Cgroup, 3),
+            (GroupBy::Container, 5),
+        ] {
+            let report = agreement_report(group_by, rows.clone());
+            let totals = report.grouped_totals();
+            assert_eq!(
+                totals.len(),
+                bucket_count,
+                "group_by {group_by:?}: fixture must hold its buckets"
+            );
+            let mut expected: BTreeMap<GroupKey, u64> = BTreeMap::new();
+            for row in &report.rows {
+                let key = report.group_key_for_row(row);
+                assert!(
+                    totals.iter().any(|(bucket, _)| *bucket == key),
+                    "group_by {group_by:?}: row key {key:?} has no bucket"
+                );
+                let total = expected.entry(key).or_insert(0);
+                *total = total
+                    .checked_add(row.calls)
+                    .expect("fixture calls sum without overflow");
+            }
+            let actual: BTreeMap<GroupKey, u64> = totals.iter().cloned().collect();
+            assert_eq!(
+                actual, expected,
+                "group_by {group_by:?}: per-row keys must fold to grouped_totals"
+            );
+            let ordered: Vec<(GroupKey, u64)> = expected.into_iter().collect();
+            assert_eq!(
+                totals, ordered,
+                "group_by {group_by:?}: grouped_totals sorts by key"
+            );
+        }
     }
 }
