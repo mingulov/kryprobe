@@ -880,55 +880,37 @@ def _bounded_int(value: int) -> str:
     """Render an int for a verdict reason without ever str()-ing a
     giant int. CPython refuses str() past 4300 digits
     (ValueError); a hostile t_end_ns reaches the R22 window
-    reason with thousands of digits, so exact rendering is
-    capped by bit length (13000 bits hold at most ~3914
-    decimal digits, safely under the cap) and anything larger
-    degrades to sign + exact digit count (counted by
-    _decimal_digit_count, never by string conversion —
-    e.g. `-<int with 4301 digits>`). Exact rendering runs
+    reason with thousands of digits, so exact rendering runs
     only when the bit length proves the digit count fits the
     live int-string cap (log10(2) < 1/3, so bits <=
     3 * (limit - 1) proves digits <= limit; limit 0 disables
     the cap) and the 13000-bit output bound, so the helper
-    never raises under any limit setting. The window side
-    stays directly rendered: it is a small Decimal
-    (`meas_window_s` passed the frozen -1/+5 gate). Reason
-    keeps the `window` substring; threshold and boundary
-    behavior untouched."""
+    never raises under any limit setting. Anything larger
+    degrades to sign + an O(1) magnitude bucket derived from
+    bit_length() alone — a decimal-digit lower bound plus the
+    exact bit length, e.g. `-<int ~4300+ digits; 14285
+    bits>` — with no str(), no Decimal(), no power-of-ten
+    construction, and no division by anything wider than a
+    machine word (the 30102/100000 factor strictly
+    underestimates log10(2), so the bucket never overclaims;
+    "~" marks it approximate).
+    The small-int check is a chained comparison, never
+    abs(), so the huge path copies no big int either. The
+    window side stays directly rendered: it is a small
+    Decimal (`meas_window_s` passed the frozen -1/+5 gate).
+    Reason keeps the `window` substring; threshold and
+    boundary behavior untouched."""
     bits = value.bit_length()
     try:
         limit = sys.get_int_max_str_digits()
     except AttributeError:  # Python < 3.11: no cap API, assume 4300.
         limit = 4300
     if bits < 13000 and (limit == 0 or bits <= 3 * (limit - 1)
-                         or abs(value) < 10):
+                         or -10 < value < 10):
         return str(value)
-    return (f"{'-' if value < 0 else '+'}<int with "
-            f"{_decimal_digit_count(abs(value))} digits>")
-
-
-def _decimal_digit_count(magnitude: int) -> int:
-    """Exact decimal digit count of a non-negative int, without str().
-
-    A bit_length estimate (log10(2) < 0.30103, pure integer
-    arithmetic — no float to overflow, no string conversion
-    to trip the digit cap) lands within a digit or two, then
-    at most a couple of exact power-of-10 compares settle
-    it. O(log d) big-int ops: even a million-digit hostile
-    t_end_ns counts in well under a second, where the
-    per-digit //= 10 loop is quadratic and stalls past ~1M
-    digits with the conversion cap disabled."""
-    if magnitude < 10:
-        return 1
-    estimate = ((magnitude.bit_length() - 1) * 30103) // 100000 + 1
-    threshold = 10 ** (estimate - 1)
-    while magnitude < threshold:
-        estimate -= 1
-        threshold //= 10
-    while magnitude >= threshold * 10:
-        estimate += 1
-        threshold *= 10
-    return estimate
+    dec_low = (bits - 1) * 30102 // 100000 + 1
+    return (f"{'-' if value < 0 else '+'}<int ~{dec_low}+ "
+            f"digits; {bits} bits>")
 
 
 def check_leg_timing(summary: dict, warmup_s: float,

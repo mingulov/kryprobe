@@ -283,6 +283,8 @@ class MeasuredExtras(unittest.TestCase):
                 self.assertTrue(reasons, result["reasons"])
                 for reason in reasons:
                     self.assertLess(len(reason), 1000, reason)
+                    self.assertIn(f"{label}<int ~", reason, reason)
+                    self.assertIn("bits>", reason, reason)
 
     def test_fractional_window_over_one_ms_refused(self):
         # No truncation: |29.999 - 30.0000000005|s =
@@ -317,6 +319,8 @@ class MeasuredExtras(unittest.TestCase):
                     self.assertTrue(reasons, result["reasons"])
                     for reason in reasons:
                         self.assertLess(len(reason), 1000, reason)
+                        self.assertIn(f"{label}<int ~", reason, reason)
+                        self.assertIn("bits>", reason, reason)
         finally:
             sys.set_int_max_str_digits(previous)
 
@@ -337,6 +341,8 @@ class MeasuredExtras(unittest.TestCase):
                     self.assertTrue(reasons, result["reasons"])
                     for reason in reasons:
                         self.assertLess(len(reason), 1000, reason)
+                        self.assertIn(f"{label}<int ~", reason, reason)
+                        self.assertIn("bits>", reason, reason)
         finally:
             sys.set_int_max_str_digits(previous)
 
@@ -355,6 +361,8 @@ class MeasuredExtras(unittest.TestCase):
                 self.assertTrue(reasons, result["reasons"])
                 for reason in reasons:
                     self.assertLess(len(reason), 1000, reason)
+                    self.assertIn(f"{label}<int ~", reason, reason)
+                    self.assertIn("bits>", reason, reason)
         end = fixture._summary()["t_meas_start_ns"] + 1_000_000_000
         result = disabled_leg({"t_end_ns": end})
         self.assertFalse(result["valid"], result)
@@ -364,9 +372,13 @@ class MeasuredExtras(unittest.TestCase):
 
     def test_million_digit_t_end_rejected_fast(self):
         # The re-gate's 1,000,001-digit input with the cap
-        # disabled: invalid, fast — the exact Decimal compare and
-        # the per-digit loop each stall past ~1M digits (the old
-        # code exceeded 30 s). Generous <10 s bound against flake.
+        # disabled: invalid, fast, bucket-carrying reason. The
+        # O(1) bucket formats in microseconds; the ~1.6 s
+        # end-to-end cost is the sealed fixture's own JSON
+        # round-trip of the 1M-digit int (serde, not verdict
+        # logic — profiled, this box), so the <5 s bound
+        # keeps ~3x headroom instead of claiming the 0.66 s
+        # pre-regression baseline the serde floor cannot earn.
         previous = sys.get_int_max_str_digits()
         sys.set_int_max_str_digits(0)
         try:
@@ -376,10 +388,14 @@ class MeasuredExtras(unittest.TestCase):
         finally:
             sys.set_int_max_str_digits(previous)
         self.assertFalse(result["valid"], result)
-        self.assertTrue(any("window" in reason
-                            for reason in result["reasons"]),
-                        result["reasons"])
-        self.assertLess(elapsed, 10, elapsed)
+        reasons = [reason for reason in result["reasons"]
+                   if "window" in reason]
+        self.assertTrue(reasons, result["reasons"])
+        for reason in reasons:
+            self.assertLess(len(reason), 1000, reason)
+            self.assertIn("-<int ~", reason, reason)
+            self.assertIn("bits>", reason, reason)
+        self.assertLess(elapsed, 5, elapsed)
 
 
 class M1ManifestV4Tests(unittest.TestCase):
