@@ -3,8 +3,10 @@
 staging-to-publish flow with attestation, for any tag."""
 
 import importlib.util
+import os
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -189,22 +191,28 @@ class PublishFlowWiringTest(unittest.TestCase):
         # Full ref names compared for equality, never substring or
         # suffix match: ls-remote patterns can return decoys such as
         # refs/original/refs/heads/main for refs/heads/main.
-        self.assertIn("$2 == want", run_script)
-        self.assertIn('$2 == want"^{}"', run_script)
-        self.assertIn("$2 == tag", run_script)
-        self.assertIn("$2 == branch", run_script)
+        self.assertIn('$2 == ENVIRON["WANT"]', run_script)
+        self.assertIn('$2 == ENVIRON["WANT"]"^{}"', run_script)
+        self.assertIn('$2 == ENVIRON["WANT_TAG"]', run_script)
+        self.assertIn('$2 == ENVIRON["WANT_BRANCH"]', run_script)
         # Fail closed on zero or multiple exact hits.
         self.assertIn("c_plain > 1 || c_peeled > 1", run_script)
         self.assertIn("tag_hit && branch_hit", run_script)
         # Functional: the documented rule against a fixture carrying a
         # refs/original/ decoy, in both orders; the exact ref wins.
         rule = (
-            "$2 == want {plain=$1; c_plain++} "
-            '$2 == want"^{}" {peeled=$1; c_peeled++} '
+            '$2 == ENVIRON["WANT"] {plain=$1; c_plain++} '
+            '$2 == ENVIRON["WANT"]"^{}" {peeled=$1; c_peeled++} '
             "END { if (c_plain > 1 || c_peeled > 1) exit 1; "
             'if (peeled != "") print peeled; '
             'else if (plain != "") print plain; else exit 1 }'
         )
+
+        def run_rule(want, body):
+            return subprocess.run(
+                ["awk", rule], input=body, capture_output=True, text=True,
+                env={**os.environ, "WANT": want})
+
         exact, decoy = "b" * 40, "a" * 40
         fixtures = (
             f"{decoy}\trefs/original/refs/heads/main\n"
@@ -213,23 +221,94 @@ class PublishFlowWiringTest(unittest.TestCase):
             f"{decoy}\trefs/original/refs/heads/main\n",
         )
         for body in fixtures:
-            proc = subprocess.run(
-                ["awk", "-v", "want=refs/heads/main", rule],
-                input=body, capture_output=True, text=True)
+            proc = run_rule("refs/heads/main", body)
             self.assertEqual(proc.returncode, 0)
             self.assertEqual(proc.stdout.strip(), exact)
         # Peeled ^{} wins when present; zero hits fail closed.
-        proc = subprocess.run(
-            ["awk", "-v", "want=refs/tags/v0.4.0", rule],
-            input=f"{'c' * 40}\trefs/tags/v0.4.0\n"
-                  f"{'d' * 40}\trefs/tags/v0.4.0^{{}}\n",
-            capture_output=True, text=True)
+        proc = run_rule(
+            "refs/tags/v0.4.0",
+            f"{'c' * 40}\trefs/tags/v0.4.0\n"
+            f"{'d' * 40}\trefs/tags/v0.4.0^{{}}\n")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout.strip(), "d" * 40)
-        proc = subprocess.run(
-            ["awk", "-v", "want=refs/heads/missing", rule],
-            input=fixtures[0], capture_output=True, text=True)
+        proc = run_rule("refs/heads/missing", fixtures[0])
         self.assertNotEqual(proc.returncode, 0)
+
+    def test_tooling_ref_format_validated_before_ls_remote(self):
+        run_script = self._tooling_run_script()
+        # The exact queried names are ref-format-validated before any
+        # ls-remote runs: TOOLS_REF for the refs/ spelling, the
+        # refs/tags/ + refs/heads/ constructions for short names.
+        self.assertIn('git check-ref-format "$WANT"', run_script)
+        self.assertIn('git check-ref-format "$WANT_TAG"', run_script)
+        self.assertIn('git check-ref-format "$WANT_BRANCH"', run_script)
+        self.assertIn("tooling ref invalid", run_script)
+        # Each validation precedes its own query (comment-stripped code:
+        # rationale comments name ls-remote too).
+        code = self._tooling_code()
+        first_remote = code.index("ls-remote")
+        second_remote = code.index(
+            "ls-remote", first_remote + len("ls-remote"))
+        self.assertLess(
+            code.index('git check-ref-format "$WANT"'),
+            first_remote)
+        self.assertLess(
+            code.index('git check-ref-format "$WANT_TAG"'),
+            second_remote)
+        self.assertLess(
+            code.index('git check-ref-format "$WANT_BRANCH"'),
+            second_remote)
+        # Functional: the shipped validation accepts real ref names and
+        # refuses traversal and escape spellings.
+
+        def valid(*args):
+            return subprocess.run(
+                ["git", "check-ref-format", *args],
+                capture_output=True).returncode == 0
+
+        for good in ("refs/heads/main", "refs/tags/v0.4.0",
+                     "refs/heads/feature/qualify"):
+            with self.subTest(ref=good):
+                self.assertTrue(valid(good))
+        for bad in ("refs/tags/../escape", "refs/heads/a b",
+                    "refs/heads/a\\b", "refs/tags/v0.4.0^{}",
+                    "refs/heads/a..b", "refs/heads/@{u}",
+                    "refs/heads/a:b", "refs/tags/v0.4.0.lock"):
+            with self.subTest(ref=bad):
+                self.assertFalse(valid(bad))
+        # Probe-validated short-name form: --allow-onelevel accepts a
+        # plain tag name and rejects escapes and traversal.
+        self.assertTrue(valid("--allow-onelevel", "v0.4.0"))
+        for bad in ("^{}", "../x", "a\\b", "a b", "a..b"):
+            with self.subTest(short=bad):
+                self.assertFalse(valid("--allow-onelevel", bad))
+
+    def test_tooling_awk_uses_environ_not_dash_v(self):
+        run_script = self._tooling_run_script()
+        # Values reach awk via the environment, never -v: -v interprets
+        # backslash escapes in the value, so a crafted tools_ref could
+        # corrupt the exact-match comparison (and mawk/gawk differ).
+        self.assertNotIn("awk -v", self._tooling_code())
+        self.assertIn('WANT="$WANT" awk', run_script)
+        self.assertIn(
+            'WANT_TAG="$WANT_TAG" WANT_BRANCH="$WANT_BRANCH" awk',
+            run_script)
+        # Functional: a literal backslash in the value matches literally
+        # -- ENVIRON performs no escape interpretation, unlike -v.
+        rule = (
+            '$2 == ENVIRON["WANT"] {plain=$1; c_plain++} '
+            '$2 == ENVIRON["WANT"]"^{}" {peeled=$1; c_peeled++} '
+            "END { if (c_plain > 1 || c_peeled > 1) exit 1; "
+            'if (peeled != "") print peeled; '
+            'else if (plain != "") print plain; else exit 1 }'
+        )
+        want = "refs/heads/a\\tb"
+        proc = subprocess.run(
+            ["awk", rule], input=f"{'e' * 40}\t{want}\n",
+            capture_output=True, text=True,
+            env={**os.environ, "WANT": want})
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "e" * 40)
 
     def test_tooling_rejects_multiline_input_first(self):
         run_script = self._tooling_run_script()
@@ -450,6 +529,107 @@ class PublishFlowWiringTest(unittest.TestCase):
             '"${{ steps.tooling.outputs.tooling_sha }}"',
             self.require_green)
 
+    def test_tooling_ancestry_gated_before_verifier(self):
+        # A dedicated require-green step gates TOOLING_SHA into main
+        # history before the verifier executes.
+        gate_step = "- name: require tooling from main history"
+        wait_step = "- name: wait for green ci.yml on the tag commit"
+        self.assertIn(gate_step, self.require_green)
+        gate_at = self.require_green.index(gate_step)
+        wait_at = self.require_green.index(wait_step)
+        self.assertLess(gate_at, wait_at)
+        self.assertIn("verify-release-ci.py", self.require_green[wait_at:])
+        gate = self._step_run_script("require tooling from main history")
+        # Exact refs/heads/main resolution with the equality rule...
+        self.assertIn('WANT_MAIN="refs/heads/main"', gate)
+        self.assertIn('$2 == ENVIRON["WANT_MAIN"]', gate)
+        self.assertIn("main has no single exact ref", gate)
+        # ...whole-value MAIN_SHA validation...
+        self.assertIn("?" * 40 + ") ;;", gate)
+        self.assertIn("*[!0-9a-f]*)", gate)
+        # ...both SHAs fetched, then the ancestry gate, fail closed...
+        self.assertIn('"$TOOLING_SHA" "$MAIN_SHA"', gate)
+        self.assertLess(
+            gate.index("git -C toolhist fetch"),
+            gate.index(
+                'merge-base --is-ancestor "$TOOLING_SHA" "$MAIN_SHA"'))
+        self.assertIn("tooling is not in main history", gate)
+        # ...and TOOLING_SHA arrives via env indirection, never
+        # interpolated into the run script.
+        self.assertIn(
+            "TOOLING_SHA: ${{ steps.tooling.outputs.tooling_sha }}",
+            self.require_green)
+        self.assertNotIn("${{ steps.", gate)
+        self.assertNotIn("${{ inputs", gate)
+        # Functional: exact-main resolution beats a refs/original decoy;
+        # zero or duplicate exact hits fail closed.
+        main_rule = (
+            '$2 == ENVIRON["WANT_MAIN"] {sha=$1; c++} '
+            "END { if (c != 1) exit 1; print sha }"
+        )
+
+        def run_main(want, body):
+            return subprocess.run(
+                ["awk", main_rule], input=body, capture_output=True,
+                text=True, env={**os.environ, "WANT_MAIN": want})
+
+        exact, decoy = "b" * 40, "a" * 40
+        body = (f"{decoy}\trefs/original/refs/heads/main\n"
+                f"{exact}\trefs/heads/main\n")
+        proc = run_main("refs/heads/main", body)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), exact)
+        proc = run_main("refs/heads/missing", body)
+        self.assertNotEqual(proc.returncode, 0)
+        proc = run_main(
+            "refs/heads/main",
+            f"{exact}\trefs/heads/main\n{decoy}\trefs/heads/main\n")
+        self.assertNotEqual(proc.returncode, 0)
+        # Functional: the ancestry rule against a fixture repo (no
+        # network) -- a main-history commit passes, a side-branch
+        # commit is refused.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = str(Path(tmp) / "hist")
+            subprocess.run(["git", "init", "-q", "-b", "main", repo],
+                           check=True)
+            subprocess.run(
+                ["git", "-C", repo, "config", "user.email", "t@example.com"],
+                check=True)
+            subprocess.run(
+                ["git", "-C", repo, "config", "user.name", "t"],
+                check=True)
+            (Path(repo) / "f").write_text("a")
+            subprocess.run(["git", "-C", repo, "add", "f"], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-qm", "a"],
+                           check=True)
+            base = subprocess.run(
+                ["git", "-C", repo, "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=True).stdout.strip()
+            (Path(repo) / "f").write_text("b")
+            subprocess.run(["git", "-C", repo, "commit", "-qam", "b"],
+                           check=True)
+            main = subprocess.run(
+                ["git", "-C", repo, "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=True).stdout.strip()
+            subprocess.run(
+                ["git", "-C", repo, "checkout", "-qb", "side", base],
+                check=True)
+            (Path(repo) / "f").write_text("s")
+            subprocess.run(["git", "-C", repo, "commit", "-qam", "s"],
+                           check=True)
+            side = subprocess.run(
+                ["git", "-C", repo, "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=True).stdout.strip()
+
+            def is_ancestor(tooling, main_sha):
+                return subprocess.run(
+                    ["git", "-C", repo, "merge-base", "--is-ancestor",
+                     tooling, main_sha]).returncode == 0
+
+            self.assertTrue(is_ancestor(base, main))
+            self.assertTrue(is_ancestor(main, main))
+            self.assertFalse(is_ancestor(side, main))
+
     def test_single_verifier_with_tag_tree_ci_yml(self):
         self.assertIn("verify-release-ci.py", self.text)
         self.assertIn("--ci-yml tagci/.github/workflows/ci.yml", self.text)
@@ -475,6 +655,45 @@ class PublishFlowWiringTest(unittest.TestCase):
         self.assertIn("--pins \"${{ steps.names.outputs.pins_file }}\"",
                       self.publish)
         self.assertNotIn("--pins \"tools/", self.publish)
+
+    def test_pins_object_type_checked_after_fetch(self):
+        # The fetched pins SHA is type-checked as a commit object before
+        # the ancestry gate: only commit objects reach merge-base.
+        check = 'test "$(git -C src cat-file -t "$PINS_SHA")" = commit'
+        self.assertIn(check, self.publish)
+        fetch = self.publish.index(
+            'git -C src fetch --no-tags origin "$PINS_SHA"')
+        self.assertLess(fetch, self.publish.index(check))
+        self.assertLess(self.publish.index(check),
+                        self.publish.index("merge-base --is-ancestor"))
+        # Functional: commit objects pass the type check while tag and
+        # tree objects fail it.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = str(Path(tmp) / "pins")
+            subprocess.run(["git", "init", "-q", "-b", "main", repo],
+                           check=True)
+            subprocess.run(
+                ["git", "-C", repo, "config", "user.email", "t@example.com"],
+                check=True)
+            subprocess.run(
+                ["git", "-C", repo, "config", "user.name", "t"],
+                check=True)
+            (Path(repo) / "f").write_text("a")
+            subprocess.run(["git", "-C", repo, "add", "f"], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-qm", "a"],
+                           check=True)
+            subprocess.run(
+                ["git", "-C", repo, "tag", "-a", "-m", "v", "vtest"],
+                check=True)
+
+            def obj_type(obj):
+                return subprocess.run(
+                    ["git", "-C", repo, "cat-file", "-t", obj],
+                    capture_output=True, text=True).stdout.strip()
+
+            self.assertEqual(obj_type("HEAD"), "commit")
+            self.assertEqual(obj_type("vtest"), "tag")
+            self.assertEqual(obj_type("HEAD^{tree}"), "tree")
 
     def test_publish_flow_order(self):
         steps = [
