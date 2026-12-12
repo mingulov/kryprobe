@@ -3,26 +3,34 @@
 //! live output and replay.
 //!
 //! Bounded: at most [`WORKLOAD_RENDER_MAX_ROWS`] detail rows and
-//! [`WORKLOAD_RENDER_MAX_GROUPS`] group lines render; the rest collapse
-//! into `+N more` trailers while every total still covers every row.
+//! [`WORKLOAD_RENDER_MAX_GROUPS`] group lines render; reservation keeps
+//! the first selector-matched row and (in the group block) the
+//! [`GroupKey::Unknown`] line plus the matched row's group inside the
+//! caps, and the rest collapse into trailers naming the displaced
+//! populations while every total still covers every row.
 //! Deterministic: rows render in accounting-key order, groups in key
-//! order. Unknown attribution renders as explicit `unknown` cells and an
-//! explicit `unknown` group — never a host row, never blank. Ancestor
-//! associations render as row context only: grouping counts each row
-//! exactly once, so parent/child totals never add.
+//! order, reservation never reorders. Unknown attribution renders as
+//! explicit `unknown` cells and an explicit `unknown` group — never a
+//! host row, never blank. Ancestor associations render as row context
+//! only: grouping counts each row exactly once, so parent/child totals
+//! never add.
 
 use super::codec::WorkloadWriteError;
-use super::model::{GroupBy, WorkloadReport, WorkloadSelector};
-use kryprobe_core::workload::{AttributionStatus, SnapshotConsistency};
-use std::collections::BTreeMap;
+use super::model::{GroupBy, ReportRow, WorkloadReport, WorkloadSelector};
+use kryprobe_core::workload::{
+    AttributionEvidence, AttributionStatus, Relationship, ScopeDecision, SnapshotConsistency,
+    WorkloadIdentity, decide_workload_scope,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
-/// Max detail rows rendered; the rest collapse into a `+N more` trailer
-/// (the totals below always cover every row — the cap bounds text, never
-/// the counts).
+/// Max detail rows rendered; the rest collapse into a trailer naming the
+/// displaced calls (the totals below always cover every row — the cap
+/// bounds text, never the counts).
 pub const WORKLOAD_RENDER_MAX_ROWS: usize = 64;
 
-/// Max group lines rendered; the rest collapse into a `+N more` trailer.
+/// Max group lines rendered; the rest collapse into a trailer naming the
+/// displaced calls.
 pub const WORKLOAD_RENDER_MAX_GROUPS: usize = 64;
 
 /// One grouping bucket. There is deliberately no host bucket: rows whose
@@ -132,6 +140,117 @@ impl WorkloadReport {
         }
     }
 
+    /// Grouping key for one row under this report's [`GroupBy`]: the
+    /// per-row bucket rule behind [`grouped_totals`](Self::grouped_totals),
+    /// so reservation and grouping can never disagree about which rows
+    /// a group line covers.
+    fn group_key_for_row(&self, row: &ReportRow) -> GroupKey {
+        match self.group_by {
+            GroupBy::None => GroupKey::Observed,
+            GroupBy::Cgroup => {
+                if row.context.cgroup == 0 {
+                    GroupKey::Unknown
+                } else {
+                    GroupKey::Cgroup(row.context.cgroup)
+                }
+            }
+            GroupBy::Container => match row.workload.as_ref().and_then(|w| w.container.as_ref()) {
+                Some(container) => GroupKey::Container {
+                    runtime: container.runtime.clone(),
+                    id: container.id.clone(),
+                    lifetime: normalize_lifetime(&container.lifetime),
+                },
+                None => GroupKey::Unknown,
+            },
+        }
+    }
+
+    /// The shared core selector behind this report's stored selector:
+    /// `CgroupId` maps to `cgroup`, `ContainerId{runtime, id}` maps to
+    /// `container` (the report lifetime never narrows the selection —
+    /// D10), and unscoped reports map to nothing (they reserve nothing).
+    /// An unmappable stored selector maps to nothing too (defensive:
+    /// assembly and decode refuse those before render).
+    fn shared_selector(&self) -> Option<kryprobe_core::workload::WorkloadSelector> {
+        match &self.selector {
+            WorkloadSelector::None => None,
+            WorkloadSelector::CgroupId(id) => {
+                kryprobe_core::workload::WorkloadSelector::cgroup(*id).ok()
+            }
+            WorkloadSelector::ContainerId { runtime, id, .. } => {
+                kryprobe_core::workload::WorkloadSelector::container(runtime, id, None).ok()
+            }
+        }
+    }
+
+    /// One scope decision per row, in row order, from the shared core
+    /// classifier: match decisions reuse
+    /// [`decide_workload_scope`](kryprobe_core::workload::decide_workload_scope)
+    /// so stale or unknown attribution can never become a match through
+    /// display logic. Classifier inputs reconstruct exactly as the codec
+    /// does (absent workload → [`WorkloadIdentity::none`], absent
+    /// evidence → unresolved `HookContext`). Unscoped reports match
+    /// their whole observed population (the assembly/decode rule); a
+    /// defensively-unmappable scoped selector decides every row
+    /// `Unknown` (match-ness unestablished — never a reservation).
+    fn scope_decisions(&self) -> Vec<ScopeDecision> {
+        match (self.shared_selector(), &self.selector) {
+            (Some(shared), _) => self
+                .rows
+                .iter()
+                .map(|row| {
+                    let identity = row.workload.clone().unwrap_or_else(WorkloadIdentity::none);
+                    let evidence = row.evidence.clone().unwrap_or_else(|| {
+                        AttributionEvidence::unresolved(Relationship::HookContext)
+                    });
+                    decide_workload_scope(&shared, &row.context, &identity, &evidence)
+                })
+                .collect(),
+            (None, WorkloadSelector::None) => {
+                vec![ScopeDecision::Match; self.rows.len()]
+            }
+            (None, _) => vec![ScopeDecision::Unknown; self.rows.len()],
+        }
+    }
+
+    /// Index of the first row in accounting-key order whose decision is
+    /// `Match` — the single reserved row slot. `None` for unscoped
+    /// reports and when no row matches; `Unknown`-decision rows can
+    /// never reserve.
+    fn first_match_row(&self, decisions: &[ScopeDecision]) -> Option<usize> {
+        self.shared_selector()?;
+        decisions
+            .iter()
+            .position(|decision| *decision == ScopeDecision::Match)
+    }
+
+    /// Reserved group-line indices (at most two slots): the
+    /// [`GroupKey::Unknown`] line when present, plus the first matched
+    /// row's group. A collision (the matched row's group IS `Unknown`)
+    /// dedups to one slot.
+    fn reserved_group_indices(
+        &self,
+        groups: &[(GroupKey, u64)],
+        decisions: &[ScopeDecision],
+    ) -> Vec<usize> {
+        let mut reserved_keys: Vec<GroupKey> = Vec::with_capacity(2);
+        if groups.iter().any(|(key, _)| *key == GroupKey::Unknown) {
+            reserved_keys.push(GroupKey::Unknown);
+        }
+        if let Some(matched) = self.first_match_row(decisions) {
+            let key = self.group_key_for_row(&self.rows[matched]);
+            if !reserved_keys.contains(&key) {
+                reserved_keys.push(key);
+            }
+        }
+        groups
+            .iter()
+            .enumerate()
+            .filter(|(_, (key, _))| reserved_keys.contains(key))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     /// Render this report as bounded deterministic human text (see the
     /// module docs for the bounding, ordering, and unknown-row rules).
     #[must_use]
@@ -201,11 +320,39 @@ impl WorkloadReport {
             coverage_word(self.coverage.metadata),
             coverage_word(self.coverage.correlation),
         ));
+        // Reservation inputs: one scope decision per row (shared
+        // classifier, codec-identical inputs) plus the first matched
+        // row's index. Unscoped reports reserve nothing.
+        let decisions = self.scope_decisions();
+        let first_match = self.first_match_row(&decisions);
         text.push_str(&format!("rows ({}):\n", self.rows.len()));
         text.push_str(
             "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR\n",
         );
-        for row in self.rows.iter().take(WORKLOAD_RENDER_MAX_ROWS) {
+        let chosen_rows = choose_bounded(
+            self.rows.len(),
+            WORKLOAD_RENDER_MAX_ROWS,
+            &first_match.into_iter().collect::<Vec<_>>(),
+        );
+        let chosen_rows: BTreeSet<usize> = chosen_rows.into_iter().collect();
+        let (mut omitted_rows, mut omitted_calls) = (0usize, 0u64);
+        let (mut omitted_matched, mut omitted_nonmatched, mut omitted_unknown) = (0u64, 0u64, 0u64);
+        for (index, row) in self.rows.iter().enumerate() {
+            if !chosen_rows.contains(&index) {
+                omitted_rows += 1;
+                omitted_calls = omitted_calls
+                    .checked_add(row.calls)
+                    .expect("omitted rows are a validated subset");
+                let bucket = match decisions[index] {
+                    ScopeDecision::Match => &mut omitted_matched,
+                    ScopeDecision::NonMatch => &mut omitted_nonmatched,
+                    ScopeDecision::Unknown => &mut omitted_unknown,
+                };
+                *bucket = bucket
+                    .checked_add(row.calls)
+                    .expect("omitted rows are a validated subset");
+                continue;
+            }
             text.push_str(&format!(
                 "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
                 row.context.kh,
@@ -226,10 +373,9 @@ impl WorkloadReport {
                 render_ancestor(row),
             ));
         }
-        if self.rows.len() > WORKLOAD_RENDER_MAX_ROWS {
+        if omitted_rows > 0 {
             text.push_str(&format!(
-                "+{} more\n",
-                self.rows.len() - WORKLOAD_RENDER_MAX_ROWS
+                "+{omitted_rows} more rows omitted ({omitted_calls} calls; matched={omitted_matched} nonmatched={omitted_nonmatched} unknown_match={omitted_unknown})\n",
             ));
         }
         let groups = self.grouped_totals();
@@ -237,13 +383,26 @@ impl WorkloadReport {
             "groups (group_by={group_by}, {}):\n",
             groups.len()
         ));
-        for (key, calls) in groups.iter().take(WORKLOAD_RENDER_MAX_GROUPS) {
+        let chosen_groups = choose_bounded(
+            groups.len(),
+            WORKLOAD_RENDER_MAX_GROUPS,
+            &self.reserved_group_indices(&groups, &decisions),
+        );
+        let chosen_groups: BTreeSet<usize> = chosen_groups.into_iter().collect();
+        let (mut omitted_groups, mut omitted_group_calls) = (0usize, 0u64);
+        for (index, (key, calls)) in groups.iter().enumerate() {
+            if !chosen_groups.contains(&index) {
+                omitted_groups += 1;
+                omitted_group_calls = omitted_group_calls
+                    .checked_add(*calls)
+                    .expect("omitted groups are a validated subset");
+                continue;
+            }
             text.push_str(&format!("{} calls={calls}\n", render_group(key)));
         }
-        if groups.len() > WORKLOAD_RENDER_MAX_GROUPS {
+        if omitted_groups > 0 {
             text.push_str(&format!(
-                "+{} more\n",
-                groups.len() - WORKLOAD_RENDER_MAX_GROUPS
+                "+{omitted_groups} more groups omitted ({omitted_group_calls} calls)\n",
             ));
         }
         text.push_str(&format!(
@@ -266,6 +425,36 @@ impl WorkloadReport {
         writer.flush().map_err(WorkloadWriteError::Io)?;
         Ok(())
     }
+}
+
+/// Choose `cap` indices out of `total` with `reserved` always
+/// chosen: reserved indices (deduped, in-range) win, the remainder
+/// fills in original order, and the chosen render in original relative
+/// order (no move-to-front). `total <= cap` returns every index, so
+/// reports that fit render byte-identically with no trailer. The cap is
+/// never exceeded.
+fn choose_bounded(total: usize, cap: usize, reserved: &[usize]) -> Vec<usize> {
+    if total <= cap {
+        return (0..total).collect();
+    }
+    let mut seen = BTreeSet::new();
+    let mut chosen = Vec::with_capacity(cap);
+    for &index in reserved {
+        if index < total && seen.insert(index) {
+            chosen.push(index);
+        }
+    }
+    for index in 0..total {
+        if chosen.len() == cap {
+            break;
+        }
+        if seen.insert(index) {
+            chosen.push(index);
+        }
+    }
+    chosen.sort_unstable();
+    chosen.truncate(cap);
+    chosen
 }
 
 fn kind_word(kind: kryprobe_core::workload::ExecutionKind) -> &'static str {
