@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Historical v0.1.0 publication pipeline. The v0.2.0 candidate path is
-# release-v020.yml and does not publish without a separate owner decision.
+# General KryProbe publication pipeline for any vX.Y.Z tag.
 #
 # Trust model: the pipeline never trusts staging bytes. It downloads the
-# staging draft, verifies every byte against packaging/release-pins.json
+# staging draft, verifies every byte against the reviewed pins commit
 # (hashes pinned in public git), assembles deterministically (double-build
 # byte comparison), uploads the pipeline-built bytes over the staging draft,
-# downloads them back, verifies, and only then publishes. A human couriers
-# measured bytes into the staging draft; the pipeline enforces the pins.
+# downloads them back, verifies, attests (Sigstore), and only then
+# publishes. A human couriers measured bytes into the staging draft; the
+# pipeline enforces the pins.
 #
-# v0.1.0 bootstrap: the tag predates this workflow, so v0.1.0 runs via
-# workflow_dispatch with tools_ref set to the main commit that carries the
-# release tooling. The run logs both SHAs. This workflow is v0.1.0-only.
+# One releaser for any tag: packaging/release/release.py derives stage and
+# asset names, the notes path and the pins filename from the tag, and
+# packaging/release/verify-release-ci.py gates on the required lanes parsed
+# from the tag tree's own ci.yml. The pins commit must be a descendant of
+# the tag peel changing ONLY the tag's pins file, so the tooling tree it
+# carries is the tag tree's reviewed tooling.
 name: release
 
 on:
@@ -20,19 +23,15 @@ on:
       tag:
         description: Release tag to publish (must already exist)
         required: true
-        default: v0.1.0
-      tools_ref:
-        description: 'Ref carrying packaging/release/* (default: the tag itself)'
-        required: false
-        default: ''
-  push:
-    tags:
-      - 'v0.1.0'
+        default: v0.4.0
+      pins_sha:
+        description: Full commit SHA containing reviewed pins only, on top of the tag
+        required: true
 
 permissions: {}
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -46,51 +45,50 @@ jobs:
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       peel: ${{ steps.resolve.outputs.peel }}
-      tooling_sha: ${{ steps.tooling.outputs.tooling_sha }}
+      pins_sha: ${{ steps.pins.outputs.pins_sha }}
       ci_run: ${{ steps.wait.outputs.run_id }}
     steps:
       - name: resolve tag
         id: resolve
         env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           TAG="$RELEASE_TAG"
-          test "$TAG" = v0.1.0 || { echo 'this workflow supports only v0.1.0' >&2; exit 1; }
-          PEEL="$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '/\^\{\}$/{print $1}')"
-          test -n "$PEEL" || { echo "tag $TAG has no peeled commit" >&2; exit 1; }
+          printf '%s' "$TAG" | grep -Eq '^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
+          PEEL="$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '/\^\{\}$/{peeled=$1} !/\^\{\}$/{plain=$1} END{if (peeled != "") print peeled; else print plain}')"
+          printf '%s' "$PEEL" | grep -Eq '^[0-9a-f]{40}$' || { echo "tag has no peeled commit" >&2; exit 1; }
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "peel=$PEEL" >> "$GITHUB_OUTPUT"
           echo "tag $TAG peels to $PEEL"
-      - name: resolve tooling ref
-        id: tooling
+      - name: validate pins ref
+        id: pins
         env:
-          GH_TOKEN: ${{ github.token }}
-          TOOLS_REF_INPUT: ${{ inputs.tools_ref || steps.resolve.outputs.tag }}
+          PINS_SHA_INPUT: ${{ inputs.pins_sha }}
         run: |
           set -euo pipefail
-          TOOLS_REF="$TOOLS_REF_INPUT"
-          if printf '%s' "$TOOLS_REF" | grep -Eq '^[0-9a-f]{40}$'; then
-            TOOLING_SHA="$TOOLS_REF"
-          elif printf '%s' "$TOOLS_REF" | grep -Eq '^refs/'; then
-            TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$TOOLS_REF" "$TOOLS_REF^{}" | awk '/\^\{\}$/{peeled=$1} !/\^\{\}$/{plain=$1} END{if (peeled != "") print peeled; else print plain}')"
-          else
-            TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/tags/$TOOLS_REF" "refs/tags/$TOOLS_REF^{}" "refs/heads/$TOOLS_REF" | awk '/\^\{\}$/{peeled=$1} !/\^\{\}$/{plain=$1} END{if (peeled != "") print peeled; else print plain}')"
-          fi
-          test -n "$TOOLING_SHA" || { echo "tooling ref has no commit" >&2; exit 1; }
-          printf '%s' "$TOOLING_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "tooling SHA malformed" >&2; exit 1; }
-          echo "tooling_sha=$TOOLING_SHA" >> "$GITHUB_OUTPUT"
-          echo "tooling $TOOLS_REF resolves to $TOOLING_SHA"
+          PINS_SHA="$PINS_SHA_INPUT"
+          printf '%s' "$PINS_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo 'pins ref is not a full commit SHA' >&2; exit 1; }
+          echo "pins_sha=$PINS_SHA" >> "$GITHUB_OUTPUT"
+          echo "pins $PINS_SHA"
       - name: checkout release tooling
         # Pinned: actions/checkout v4.2.2 (release pipelines pin actions).
-        # The verifier below runs from this trusted checkout at the resolved
-        # full tooling SHA, never from the tag tree or the dispatch default.
+        # The verifier below runs from this trusted checkout at the reviewed
+        # pins SHA, never from the tag tree or the dispatch default.
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ steps.tooling.outputs.tooling_sha }}
+          ref: ${{ steps.pins.outputs.pins_sha }}
           path: tools
           fetch-depth: 1
+      - name: checkout tag ci.yml
+        # The required lane set comes from the tag tree's own ci.yml: each
+        # tag is gated on the lanes its own tree ran. Sparse: one file.
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ steps.resolve.outputs.peel }}
+          path: tagci
+          fetch-depth: 1
+          sparse-checkout: .github/workflows/ci.yml
       - name: wait for green ci.yml on the tag commit
         id: wait
         env:
@@ -98,13 +96,17 @@ jobs:
         run: |
           set -euo pipefail
           PEEL="${{ steps.resolve.outputs.peel }}"
+          test "$(git -C tagci rev-parse HEAD)" = "$PEEL"
+          test "$(git -C tools rev-parse HEAD)" = "${{ steps.pins.outputs.pins_sha }}"
+          test -f tools/packaging/release/verify-release-ci.py
+          test -f tagci/.github/workflows/ci.yml
           for _ in $(seq 1 60); do
             ROW="$(gh run list --repo "${{ github.repository }}" --workflow ci.yml --event push --commit "$PEEL" --limit 1 --json databaseId,status,conclusion --jq '.[0] | "\(.databaseId) \(.status) \(.conclusion)"')"
             set -- $ROW
             if [ -n "${1:-}" ] && [ "$2" = completed ]; then
               test "$3" = success || { echo "CI $1 concluded $3; refusing release" >&2; exit 1; }
               gh run view "$1" --repo "${{ github.repository }}" --json headSha,status,conclusion,jobs > run.json
-              python3 tools/packaging/release/verify-ci.py --expected-sha "$PEEL" --run-json run.json
+              python3 tools/packaging/release/verify-release-ci.py --expected-sha "$PEEL" --run-json run.json --ci-yml tagci/.github/workflows/ci.yml
               echo "run_id=$1" >> "$GITHUB_OUTPUT"
               echo "exact-commit CI green: $1"
               exit 0
@@ -121,41 +123,67 @@ jobs:
     timeout-minutes: 240
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       TAG: ${{ needs.require-green.outputs.tag }}
       PEEL: ${{ needs.require-green.outputs.peel }}
-      TOOLS_REF: ${{ needs.require-green.outputs.tooling_sha }}
+      PINS_SHA: ${{ needs.require-green.outputs.pins_sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: checkout tag sources
         # Pinned: actions/checkout v4.2.2 (release pipelines pin actions).
+        # Full history: the v0.1.0 path diffs runtime build inputs against
+        # the measured T14 commit.
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ env.TAG }}
           path: src
           fetch-depth: 0
-      - name: checkout release tooling
-        # Bootstrap note: v0.1.0 dispatches with tools_ref set to the reviewed
-        # main commit carrying packaging/release/*, because the tag predates
-        # the tooling. require-green resolves that ref (or the tag itself for
-        # later releases) to a full immutable tooling SHA, and publish
-        # consumes the same SHA: this checkout cannot drift from the tree
-        # the verifier ran from. Audit the dispatch against that SHA.
+      - name: checkout reviewed pins commit
+        # The pins commit carries the release tooling: the pins-only check
+        # below proves this tree is the tag tree plus the pins file, so the
+        # tooling cannot drift from the reviewed tag tree. Audit the
+        # dispatch against the pins SHA.
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ env.TOOLS_REF }}
+          ref: ${{ env.PINS_SHA }}
           path: tools
-          fetch-depth: 1
+          fetch-depth: 0
+      - name: derive release names
+        id: names
+        run: |
+          set -euo pipefail
+          printf '%s' "$TAG" | grep -Eq '^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
+          VER="${TAG#v}"
+          case "$VER" in
+            0.1.0) PINS_FILE="packaging/release-pins.json" ;;
+            0.2.0) PINS_FILE="packaging/release-pins-v020.json" ;;
+            *) PINS_FILE="packaging/release-pins-$VER.json" ;;
+          esac
+          echo "pins_file=$PINS_FILE" >> "$GITHUB_OUTPUT"
+          echo "bin_asset=kryprobe-$TAG-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "src_asset=kryprobe-$TAG-source.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "pins $PINS_FILE assets kryprobe-$TAG-{linux-x86_64,source}.tar.gz"
+      - name: require pins-only descendant
+        run: |
+          set -euo pipefail
+          printf '%s' "$PINS_SHA" | grep -Eq '^[0-9a-f]{40}$'
+          test "$(git -C src rev-parse HEAD)" = "$PEEL"
+          test "$(git -C tools rev-parse HEAD)" = "$PINS_SHA"
+          git -C tools merge-base --is-ancestor "$PEEL" "$PINS_SHA"
+          test "$(git -C tools diff --name-only "$PEEL" "$PINS_SHA")" = \
+            "${{ steps.names.outputs.pins_file }}" || \
+            { echo 'pins commit changes source or tooling' >&2; exit 1; }
       - name: record identities
         run: |
           set -euo pipefail
-          test "$(git -C src rev-parse HEAD)" = "$PEEL"
-          test "$(git -C tools rev-parse HEAD)" = "$TOOLS_REF"
           echo "sources: tag $TAG peel $PEEL tree $(git -C src rev-parse 'HEAD^{tree}')"
-          echo "tooling: $TOOLS_REF sha $(git -C tools rev-parse HEAD)"
-          test -f tools/packaging/release-pins.json
-          test -f tools/packaging/release/verify-inputs.py
-          test -f tools/packaging/release/assemble.py
+          echo "pins: $PINS_SHA $(git -C tools rev-parse HEAD)"
+          test -f "tools/${{ steps.names.outputs.pins_file }}"
+          test -f tools/packaging/release/release.py
+          test -f tools/packaging/release/verify-release-ci.py
+          test -f tools/packaging/release/archive_guard.py
           command -v readelf python3 gh
       - name: download staging draft
         run: |
@@ -165,9 +193,9 @@ jobs:
           gh release download "$TAG" --repo "${{ github.repository }}" --dir staging
           ls -la staging
       - name: verify staging against git pins
-        run: python3 tools/packaging/release/verify-inputs.py --pins tools/packaging/release-pins.json --staging staging --out verified-inputs.json
+        run: python3 tools/packaging/release/release.py --verify-only --tag "$TAG" --src src --staging staging --pins "tools/${{ steps.names.outputs.pins_file }}"
       - name: assemble release deterministically
-        run: python3 tools/packaging/release/assemble.py --tag "$TAG" --src src --pins tools/packaging/release-pins.json --staging staging --work work --out dist
+        run: python3 tools/packaging/release/release.py --tag "$TAG" --src src --staging staging --pins "tools/${{ steps.names.outputs.pins_file }}" --work work --out dist
       - name: replace staging bytes with pipeline bytes
         # ADR-0012: releases publish exactly these five assets. Uploads only
         # overwrite same-name draft files, so a stray draft asset (e.g. an
@@ -177,7 +205,7 @@ jobs:
         # The pipeline never auto-deletes; the operator cleans the draft.
         run: |
           set -euo pipefail
-          printf '%s\n' RELEASE-MANIFEST.json RELEASE-NOTES.md SHA256SUMS kryprobe-v0.1.0-linux-x86_64.tar.gz kryprobe-v0.1.0-source.tar.gz > asset-allowlist.txt
+          printf '%s\n' RELEASE-MANIFEST.json RELEASE-NOTES.md SHA256SUMS "${{ steps.names.outputs.bin_asset }}" "${{ steps.names.outputs.src_asset }}" > asset-allowlist.txt
           ls -A dist | LC_ALL=C sort > dist-have.txt
           LC_ALL=C sort asset-allowlist.txt -o asset-allowlist.txt
           diff asset-allowlist.txt dist-have.txt || { echo "dist/ is not exactly the 5-asset allowlist" >&2; exit 1; }
@@ -201,7 +229,7 @@ jobs:
             echo "## Release $TAG"
             echo ""
             echo "- tag peel: \`$PEEL\`"
-            echo "- tooling ref: \`$TOOLS_REF\` ($(git -C tools rev-parse HEAD))"
+            echo "- pins ref: \`$PINS_SHA\` ($(git -C tools rev-parse HEAD))"
             echo "- exact-commit CI: ${{ needs.require-green.outputs.ci_run }}"
             echo "- outer seal: \`$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)\`"
             echo ""
@@ -209,6 +237,15 @@ jobs:
             cat dist/SHA256SUMS
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: attest release assets
+        # Sigstore provenance over the pipeline-final bytes: dist/ is
+        # already proven identical to the draft bytes by the readback step,
+        # so attesting all five dist assets attests exactly what publish
+        # releases, binding notes and manifest alongside the archives.
+        # Pinned: actions/attest-build-provenance v4.2.2.
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: 'dist/*'
       - name: publish
         run: |
           set -euo pipefail

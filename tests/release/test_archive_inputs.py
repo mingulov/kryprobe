@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -14,13 +15,13 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "packaging/release/verify-inputs.py"
+SCRIPT = ROOT / "packaging/release/release.py"
 sys.path.insert(0, str(SCRIPT.parent))
 from archive_guard import ArchiveError, regular_files
 
-SPEC = importlib.util.spec_from_file_location("verify_inputs", SCRIPT)
-VERIFY = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(VERIFY)
+SPEC = importlib.util.spec_from_file_location("release_under_test", SCRIPT)
+RELEASE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(RELEASE)
 TOP = "kryprobe-v0.1.0-linux-x86_64"
 
 
@@ -35,6 +36,14 @@ def add_file(tar, name, data, mode=0o644):
     tar.addfile(member, io.BytesIO(data))
 
 
+def root_identity():
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                                   text=True, timeout=60).strip()
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT,
+                                   text=True, timeout=60).strip()
+    return head, tree
+
+
 class ArchiveInputs(unittest.TestCase):
     def test_staging_archive_symlink_refused(self):
         with tempfile.TemporaryDirectory(prefix="release-archive-") as scratch:
@@ -43,15 +52,24 @@ class ArchiveInputs(unittest.TestCase):
             staging.mkdir()
             outside = root / "outside.tar.gz"
             outside.write_bytes(b"not a tar")
-            (staging / f"{TOP}.tar.gz").symlink_to(outside)
-            (staging / "kryprobe-v0.1.0-source.tar.gz").write_bytes(b"not a tar")
-            pins = root / "pins.json"
-            pins.write_text("{}")
-            with mock.patch.object(sys, "argv", [
-                str(SCRIPT), "--pins", str(pins), "--staging", str(staging),
-                "--out", str(root / "verified.json"),
-            ]), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(VERIFY.main(), 1)
+            (staging / RELEASE.binary_stage_v2("0.4.0")).symlink_to(outside)
+            (staging / RELEASE.binary_stage_v2("0.4.0").replace(
+                "linux-x86_64", "source")).write_bytes(b"not a tar")
+            head, tree = root_identity()
+            pins = {"$schema": "kryprobe/release-pins-2", "release": "0.4.0",
+                    "source_commit": head, "source_tree": tree,
+                    "payload": {rel: "a" * 64
+                                for rel in RELEASE.PAYLOAD_ORDER_V2},
+                    "vendor_tree_sha256": "b" * 64, "vendor_tree_files": 2}
+            pin_file = root / "release-pins-0.4.0.json"
+            pin_file.write_text(json.dumps(pins))
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--verify-only",
+                 "--tag", "v0.4.0", "--src", str(ROOT),
+                 "--staging", str(staging), "--pins", str(pin_file)],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("REFUSED", proc.stderr)
 
     def test_regular_archive_positive_control(self):
         with tempfile.TemporaryDirectory(prefix="release-archive-") as scratch:
@@ -127,13 +145,20 @@ class ArchiveInputs(unittest.TestCase):
                 "bpf_api": b"api-object",
                 "bpf_lifecycle": b"lifecycle-object",
             }
+            vendor_blob = b"vendored"
+            vendor_listing = f"{sha(vendor_blob)}  vendor/f.txt\n"
             pins = {
+                "$schema": "kryprobe/release-pins-1",
+                "release": "0.1.0",
                 "payload": {key: sha(data) for key, data in payload.items()},
-                "vendor_tree_files": 0,
-                "vendor_tree_sha256": sha(b""),
+                "measured_checkpoints": {"t14": "d" * 40, "demo": "e" * 40},
+                "counts": {"tracked_source_files": 407,
+                           "binary_archive_members": 134,
+                           "source_archive_members": 3383},
+                "vendor_tree_files": 1,
+                "vendor_tree_sha256": sha(vendor_listing.encode()),
+                "gpl2_text_sha256": "f" * 64,
             }
-            pin_file = root / "pins.json"
-            pin_file.write_text(json.dumps(pins))
             manifest = json.dumps({
                 "binary": {"sha256": pins["payload"]["cli"]},
                 "objects": [
@@ -155,15 +180,13 @@ class ArchiveInputs(unittest.TestCase):
                 add_file(tar, f"{TOP}/bin/kryprobe-bpf/kcrypto.bpf.o", payload["bpf_api"])
                 add_file(tar, f"{TOP}/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o", payload["bpf_lifecycle"])
                 add_file(tar, f"{TOP}/manifest.json", manifest)
-            with tarfile.open(staging / "kryprobe-v0.1.0-source.tar.gz", "w:gz"):
-                pass
-            with mock.patch.object(sys, "argv", [
-                str(SCRIPT), "--pins", str(pin_file), "--staging", str(staging),
-                "--out", str(root / "verified.json"),
-            ]), mock.patch.object(VERIFY.subprocess, "run", side_effect=AssertionError(
+            with tarfile.open(staging / "kryprobe-v0.1.0-source.tar.gz", "w:gz") as tar:
+                add_file(tar, "kryprobe-v0.1.0-source/vendor/f.txt", vendor_blob)
+            with mock.patch.object(RELEASE.subprocess, "run", side_effect=AssertionError(
                 "untrusted executable was reached"
             )) as execute, contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(VERIFY.main(), 1)
+                with self.assertRaises(RELEASE.ReleaseError):
+                    RELEASE.verify_staging_v1(staging, pins, "0.1.0")
                 execute.assert_not_called()
 
 
