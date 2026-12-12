@@ -1423,7 +1423,7 @@ class LabOracleTests(unittest.TestCase):
         traffic = SimpleNamespace(pid=123)
         partial = SimpleNamespace(
             returncode=3,
-            stdout="TOTAL - - - 7 70 7 0 0\n"
+            stdout="TOTAL(api-returns) - - - 7 70 7 0 0\n"
                    "PARTIAL: capture-integrity,completion\n",
         )
         usage = SimpleNamespace(returncode=2, stdout="")
@@ -1438,9 +1438,9 @@ class LabOracleTests(unittest.TestCase):
             self.assertEqual(a25.journey_watch(args), 0)
             for code, text in [
                 (0, partial.stdout),
-                (3, "TOTAL - - - 7 70 7 0 0\nCOMPLETE\n"),
-                (3, "TOTAL - - - 7 70 7 0 0\nPARTIAL: attachment\n"),
-                (3, "TOTAL - - - 0 0 0 0 0\nPARTIAL: capture-integrity,completion\n"),
+                (3, "TOTAL(api-returns) - - - 7 70 7 0 0\nCOMPLETE\n"),
+                (3, "TOTAL(api-returns) - - - 7 70 7 0 0\nPARTIAL: attachment\n"),
+                (3, "TOTAL(api-returns) - - - 0 0 0 0 0\nPARTIAL: capture-integrity,completion\n"),
             ]:
                 run.side_effect = [SimpleNamespace(returncode=code, stdout=text)]
                 with self.assertRaises(a25.LabError):
