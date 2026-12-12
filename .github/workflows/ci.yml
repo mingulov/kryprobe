@@ -46,14 +46,12 @@ jobs:
       - name: merge gate
         run: cargo xtask check
       - name: campaign, performance, demo and release tests
-        env:
-          KRYPROBE: ${{ github.workspace }}/target/debug/kryprobe
         run: |
           python3 -B -m unittest discover -s tests/kcrypto_campaign -p 'test_*.py' -v
           python3 -B -m unittest discover -s tests/kcrypto_perf -p 'test_*.py' -v
           python3 -B -m unittest discover -s tests/kcrypto_qemu_demo -p 'test_*.py' -v
           python3 -B -m unittest discover -s tests/release -p 'test_*.py' -v
-          python3 -B -m unittest discover -s tests/offline_review -p 'test_*.py' -v
+          KRYPROBE=${{ github.workspace }}/target/debug/kryprobe python3 -B -m unittest discover -s tests/offline_review -p 'test_*.py' -v
       - name: pin strict gate (fail-closed proof)
         # No pins are baked in CI: with KRYPROBE_REQUIRE_PINS=1 the
         # privilege build must refuse an unpinned binary. `!` inverts:
