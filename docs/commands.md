@@ -65,18 +65,29 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   concurrent BPF activity on the host — ambient teardown mid-lane is
   tolerated (extras-only leak comparison), but any map/program loaded
   by another process during the roundtrip reports `Leaked` honestly.
-- `report FILE` validates a JSONL stream against the frozen schema
-  (exit 2 on corrupt input) and renders phase tables, coverage, and
-  integrity. It dispatches on exact schema ids: stored
-  `kryprobe.workload-report.v2`/`v3` bytes replay the typed workload
-  report with exits on the stored evidence (0 asserted-complete, 3
-  on stored gaps or raw IDs — with no helper and no host queries,
-  so replay-after-exit renders workloads that are long gone); v1
-  bytes render the legacy workload view; anything else streams as
-  legacy JSONL byte-identically. Replay describes stored coverage:
-  a stored interrupted window (v3) renders a `window: interrupted
-  by SIGINT (partial window)` line and exits 3, while the original
-  command's exit/stderr carried the stop reason.
+- `report FILE` opens once and sniffs the first non-blank line
+  (leading blanks replay verbatim; there is no `-` spelling —
+  `/dev/stdin` is the pipe path, replaying exactly like a file with
+  no peek/re-read window). A `kryprobe.workload-report.v1`/`v2`/`v3`
+  marker replays the declared doc over the same handle (past 1 MiB
+  the codec's `TooLarge` refuses, exit 2, never legacy);
+  `kryprobe.event/v0` and anything else without a marker buffer up
+  to 1 MiB+1 — a single JSON doc with a workload marker replays,
+  everything else streams legacy byte-identically (a pretty
+  workload doc past 1 MiB surfaces the legacy diagnostic, which
+  differs from `TooLarge`; a first line past 1 MiB fails closed
+  with `line too large`, exit 2, empty stdout). A
+  `kryprobe.kcrypto.lifecycle-session/v1` marker routes to the
+  lifecycle reader (replay lands next on this same chain — until
+  then the legacy reader fails closed on the marker, exit 2, as
+  before). Replayed workload reports exit on the stored evidence
+  (0 asserted-complete, 3 on stored gaps or raw IDs — with no
+  helper and no host queries, so replay-after-exit renders
+  workloads that are long gone); v1 bytes render the legacy
+  workload view. Replay describes stored coverage: a stored
+  interrupted window (v3) renders a `window: interrupted by SIGINT
+  (partial window)` line and exits 3, while the original command's
+  exit/stderr carried the stop reason.
 - `watch --system`, `report --system`, and `check --system` are the
   system-wide kcrypto commands (kp2 §2–§3): `--system` select-all is
   the only v0.1 scope, so fork/exec, new containers, and module loads

@@ -25,19 +25,21 @@ use kryprobe_privilege::kcrypto_lifecycle::sensor::EnrichmentStatus;
 use kryprobe_report::workload::{GroupBy, WorkloadWindow, render_legacy_v1, report_from_bytes};
 use kryprobe_report::{
     KCRYPTO_LIFECYCLE_SESSION_V1, ReportError, SessionWriteError, SessionWriter,
-    lifecycle_v1_payload, validate_and_render_file, write_str_atomic,
+    lifecycle_v1_payload, write_str_atomic,
 };
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
 /// Default live window when `--duration` is absent (brief-exact).
 const DEFAULT_REPORT_SECS: u64 = 60;
 
-/// `report FILE` peek budget: the frozen v2 report budget plus one
-/// probe byte. Files beyond the v2 budget are never v2 (the codec
-/// refuses them) and route to the streaming legacy path, which has
-/// no size cap.
-const FILE_PEEK_BUDGET: usize = kryprobe_core::workload::MAX_REPORT_V2_BYTES + 1;
+/// `report FILE` sniff budget: the first-non-blank-line prefix
+/// (leading blanks replayed verbatim + first line with terminator)
+/// never exceeds the streaming line cap plus the newline probe.
+/// Exhaustion before a non-blank line completes routes Legacy — the
+/// reader replays the prefix and fails closed on the overlong line
+/// itself (`line too large`, exit 2, empty stdout).
+const SNIFF_BUDGET: usize = kryprobe_report::MAX_VALIDATE_LINE_BYTES + 2;
 
 /// Saved-human interruption marker (v0.4.0 B3): a cmd_report-owned
 /// suffix for saved human surfaces (live `--out` human text and
@@ -45,69 +47,291 @@ const FILE_PEEK_BUDGET: usize = kryprobe_core::workload::MAX_REPORT_V2_BYTES + 1
 /// `watch` and `render_text` stay byte-identical.
 const INTERRUPTED_WINDOW_LINE: &str = "window: interrupted by SIGINT (partial window)\n";
 
-/// `report FILE` dispatch: exact `schema` markers route to the typed
-/// workload paths; anything else (JSONL streams, unreadable files,
-/// over-budget files) keeps the legacy streaming path byte-identical.
-enum FileKind {
-    /// JSONL stream (or unreadable/over-budget): legacy path.
-    Legacy,
-    /// Stored `workload-report-v2` bytes: typed replay.
-    WorkloadV2(Vec<u8>),
-    /// Stored `workload-report-v3` bytes: typed replay.
-    WorkloadV3(Vec<u8>),
-    /// Stored `workload-report-v1` doc: legacy render.
-    WorkloadV1(serde_json::Value),
+/// `report FILE` dispatch: the first non-blank line's exact
+/// `schema` marker routes to its typed reader; anything else defers
+/// to the whole-doc probe, then the legacy streaming path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SniffClass {
+    /// `kryprobe.kcrypto.lifecycle-session/v1`: lifecycle replay.
+    Lifecycle,
+    /// `kryprobe.event/v0`: legacy streaming reader.
+    EventV0,
+    /// `kryprobe.workload-report.v1`: declared workload doc.
+    WorkloadV1,
+    /// `kryprobe.workload-report.v2`: declared workload doc.
+    WorkloadV2,
+    /// `kryprobe.workload-report.v3`: declared workload doc.
+    WorkloadV3,
+    /// No marker (unparsable line, missing schema, unknown id, EOF
+    /// with only blanks, or sniff-budget exhaustion): the whole-doc
+    /// probe decides, else the legacy stream.
+    Other,
 }
 
-/// Peek one file for a workload schema marker (bounded read, no
-/// streaming side effects — the legacy path re-reads the file
-/// itself, so the peek never disturbs it).
-fn peek_report_file(file: &Path) -> FileKind {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(file).and_then(|f| {
-        f.take(FILE_PEEK_BUDGET as u64).read_to_end(&mut bytes)?;
-        Ok(())
-    });
-    if read.is_err() || bytes.len() > kryprobe_core::workload::MAX_REPORT_V2_BYTES {
-        return FileKind::Legacy;
+/// Short version tag for workload diagnostics (`v1`/`v2`/`v3`).
+fn workload_version_tag(class: SniffClass) -> &'static str {
+    match class {
+        SniffClass::WorkloadV1 => "v1",
+        SniffClass::WorkloadV2 => "v2",
+        SniffClass::WorkloadV3 => "v3",
+        _ => "v2",
     }
-    // A JSONL stream never parses as one JSON value (trailing
-    // records); a single JSON doc routes only on the exact schema
-    // marker — misroutes are impossible by construction.
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return FileKind::Legacy;
-    };
+}
+
+/// Per-version workload-document budget (v1 shares the v2 budget —
+/// it has no codec const of its own; the old whole-file peek used
+/// the same bound for every version).
+fn workload_doc_budget(class: SniffClass) -> usize {
+    match class {
+        SniffClass::WorkloadV3 => kryprobe_core::workload::MAX_REPORT_V3_BYTES,
+        _ => kryprobe_core::workload::MAX_REPORT_V2_BYTES,
+    }
+}
+
+/// Whole-doc probe budget for UNDECLARED streams: the larger codec
+/// budget, so neither doc version is cut early (equal today; the
+/// routed codec re-checks its own bound before parsing).
+fn undecided_doc_budget() -> usize {
+    kryprobe_core::workload::MAX_REPORT_V2_BYTES.max(kryprobe_core::workload::MAX_REPORT_V3_BYTES)
+}
+
+/// The whole-doc `schema` marker, when the buffered doc carries a
+/// workload id (the authoritative route — the first line only
+/// declares; the doc decides).
+fn workload_schema_of(value: &serde_json::Value) -> Option<SniffClass> {
     match value.get("schema").and_then(serde_json::Value::as_str) {
+        Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
+            Some(SniffClass::WorkloadV1)
+        }
         Some(schema) if schema == kryprobe_report::validate::workload_v2::SCHEMA_ID => {
-            FileKind::WorkloadV2(bytes)
+            Some(SniffClass::WorkloadV2)
         }
         Some(schema) if schema == kryprobe_report::validate::workload_v3::SCHEMA_ID => {
-            FileKind::WorkloadV3(bytes)
+            Some(SniffClass::WorkloadV3)
         }
-        Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
-            FileKind::WorkloadV1(value)
-        }
-        _ => FileKind::Legacy,
+        _ => None,
     }
+}
+
+/// Classifies one raw first-non-blank line (terminator included or
+/// not): an exact schema-id match routes, anything else defers.
+fn classify_first_line(line: &[u8]) -> SniffClass {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return SniffClass::Other;
+    };
+    match value.get("schema").and_then(serde_json::Value::as_str) {
+        Some(schema) if schema == kryprobe_report::KCRYPTO_LIFECYCLE_SESSION_V1 => {
+            SniffClass::Lifecycle
+        }
+        Some(schema) if schema == kryprobe_report::EVENT_SCHEMA_V0 => SniffClass::EventV0,
+        Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
+            SniffClass::WorkloadV1
+        }
+        Some(schema) if schema == kryprobe_report::validate::workload_v2::SCHEMA_ID => {
+            SniffClass::WorkloadV2
+        }
+        Some(schema) if schema == kryprobe_report::validate::workload_v3::SCHEMA_ID => {
+            SniffClass::WorkloadV3
+        }
+        _ => SniffClass::Other,
+    }
+}
+
+/// ASCII blank probe over one raw sniff line (terminator included):
+/// spaces, tabs, and carriage returns around the newline carry no
+/// record.
+fn is_blank_line(line: &[u8]) -> bool {
+    line.iter()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+/// Single-open prefix sniff: consumes leading blank lines verbatim
+/// plus the first non-blank line (terminator retained) up to
+/// [`SNIFF_BUDGET`] bytes, then classifies. Returns the retained
+/// prefix — every downstream route replays it first, so no byte is
+/// ever lost or re-read. I/O failure refuses with its detail.
+fn sniff_report_stream(reader: &mut impl BufRead) -> Result<(Vec<u8>, SniffClass), String> {
+    let mut prefix = Vec::new();
+    loop {
+        if prefix.len() >= SNIFF_BUDGET {
+            return Ok((prefix, SniffClass::Other));
+        }
+        let mut line = Vec::new();
+        let allowance = (SNIFF_BUDGET - prefix.len()) as u64 + 1;
+        match reader.by_ref().take(allowance).read_until(b'\n', &mut line) {
+            Ok(0) => return Ok((prefix, SniffClass::Other)),
+            Ok(_) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        // Complete when the newline landed or EOF cut the read short
+        // (unterminated last line); a full allowance without a
+        // newline means the line continues past budget.
+        let complete = line.ends_with(b"\n") || (line.len() as u64) < allowance;
+        prefix.extend_from_slice(&line);
+        if !complete {
+            return Ok((prefix, SniffClass::Other));
+        }
+        if is_blank_line(&line) {
+            continue;
+        }
+        let class = classify_first_line(&line);
+        return Ok((prefix, class));
+    }
+}
+
+/// Drains `prefix + rest` up to `cap + 1` bytes: the buffered bytes
+/// plus whether the stream exceeded the cap (rest pending) or hit
+/// EOF (rest exhausted). I/O failure refuses with its detail.
+fn buffer_report_prefix(
+    prefix: Vec<u8>,
+    reader: &mut impl BufRead,
+    cap: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut buf = prefix;
+    if buf.len() > cap {
+        return Ok((buf, true));
+    }
+    let mut rest = Vec::new();
+    let allowance = (cap - buf.len()) as u64 + 1;
+    if let Err(err) = reader.by_ref().take(allowance).read_to_end(&mut rest) {
+        return Err(err.to_string());
+    }
+    buf.extend_from_slice(&rest);
+    let over_budget = buf.len() > cap;
+    Ok((buf, over_budget))
+}
+
+/// Fail-closed unreadable listing (exit 2, empty stdout): the exact
+/// historical shape, used for open/sniff/buffer I/O failures alike.
+fn unreadable_report(file: &Path, detail: impl std::fmt::Display, stderr: &mut dyn Write) -> i32 {
+    let _ = writeln!(stderr, "report: 1 finding(s) in {}:", file.display());
+    let _ = writeln!(stderr, "  unreadable stream: {detail}");
+    2
 }
 
 /// Runs `report`: findings (or an unreadable file) exit 2 with detail.
 ///
-/// One streaming pass feeds both validation and rendering, so
-/// million-record sessions render with bounded memory and the summary
-/// always describes exactly the bytes validated (no TOCTOU window).
+/// Single-open: the handle below serves the sniff AND the routed
+/// reader (the consumed prefix replays via `Chain`) — never
+/// reopened, so pipes (`/dev/stdin`) replay exactly like files and
+/// the peek-then-reread TOCTOU window is closed by construction.
+/// There is no `-` stdin spelling; `/dev/stdin` is the pipe path.
 ///
-/// Stored workload reports dispatch on their schema marker: v2/v3
-/// bytes replay through the common typed report (render + 0/3 on the
-/// stored evidence — complete is 0, named gaps are 3), v1 docs render
-/// their stored partition plus limitations (3) or refuse (2).
+/// Ordered sniff on the first non-blank line: (1) lifecycle-session
+/// → lifecycle replay over the chain (total size irrelevant);
+/// (2) event-v0 → legacy streaming reader; (3) workload v1/v2/v3
+/// marker → declared workload doc over the chain (past 1 MiB the
+/// codec's `TooLarge` refuses, exit 2); (4) anything else buffers
+/// prefix+rest up to 1 MiB+1 — EOF in budget with a single JSON
+/// value carrying a workload marker replays, everything else
+/// streams legacy over the chain.
+///
+/// Stored workload reports replay through the common typed report
+/// (render + 0/3 on the stored evidence — complete is 0, named gaps
+/// are 3), v1 docs render their stored partition plus limitations
+/// (3) or refuse (2).
 pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    match peek_report_file(file) {
-        FileKind::WorkloadV2(bytes) => run_report_file_workload(&bytes, "v2", stdout, stderr),
-        FileKind::WorkloadV3(bytes) => run_report_file_workload(&bytes, "v3", stdout, stderr),
-        FileKind::WorkloadV1(value) => run_report_file_v1(&value, stdout, stderr),
-        FileKind::Legacy => run_report_file_legacy(file, stdout, stderr),
+    let handle = match std::fs::File::open(file) {
+        Ok(handle) => handle,
+        Err(err) => return unreadable_report(file, err, stderr),
+    };
+    let mut reader = std::io::BufReader::new(handle);
+    let (prefix, class) = match sniff_report_stream(&mut reader) {
+        Ok(sniffed) => sniffed,
+        Err(detail) => return unreadable_report(file, detail, stderr),
+    };
+    match class {
+        // B4 lands the probe; the lifecycle arm rides the legacy
+        // reader until B1 wires replay on this same chain (the same
+        // exit-2 family as before — no new contract in between).
+        SniffClass::Lifecycle | SniffClass::EventV0 => run_report_file_legacy(
+            std::io::Cursor::new(prefix).chain(reader),
+            file,
+            stdout,
+            stderr,
+        ),
+        SniffClass::WorkloadV1 | SniffClass::WorkloadV2 | SniffClass::WorkloadV3 => {
+            run_report_file_declared_workload(prefix, reader, class, file, stdout, stderr)
+        }
+        SniffClass::Other => run_report_file_undecided(prefix, reader, file, stdout, stderr),
+    }
+}
+
+/// Replays a declared workload doc (first-line marker): past its
+/// budget the codec's `TooLarge` refuses (exit 2, never Legacy);
+/// EOF in budget parses as one JSON value — a workload marker
+/// replays, anything else (a JSONL stream opening on a workload
+/// marker) falls back to the legacy reader over the buffered bytes.
+fn run_report_file_declared_workload(
+    prefix: Vec<u8>,
+    mut reader: impl BufRead,
+    class: SniffClass,
+    file: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let cap = workload_doc_budget(class);
+    let (buf, over_budget) = match buffer_report_prefix(prefix, &mut reader, cap) {
+        Ok(buffered) => buffered,
+        Err(detail) => return unreadable_report(file, detail, stderr),
+    };
+    if over_budget {
+        let detail = kryprobe_report::WorkloadDecodeError::TooLarge;
+        let tag = workload_version_tag(class);
+        if class == SniffClass::WorkloadV1 {
+            let _ = writeln!(stderr, "report: workload-report-v1 refused: {detail}");
+        } else {
+            let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
+        }
+        return 2;
+    }
+    match serde_json::from_slice::<serde_json::Value>(&buf) {
+        Ok(value) => match workload_schema_of(&value) {
+            Some(SniffClass::WorkloadV1) => run_report_file_v1(&value, stdout, stderr),
+            Some(found) => {
+                run_report_file_workload(&buf, workload_version_tag(found), stdout, stderr)
+            }
+            None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+        },
+        Err(_) => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+    }
+}
+
+/// Resolves an undeclared stream: buffers prefix+rest up to 1 MiB+1
+/// — EOF in budget with a single JSON value carrying a workload
+/// marker replays, everything else streams legacy over the chain
+/// (bounded line reads, no size cap on streams). A pretty workload
+/// doc past 1 MiB lands here: its diagnostic is the legacy one,
+/// which differs from `TooLarge` (documented in `commands.md`).
+fn run_report_file_undecided(
+    prefix: Vec<u8>,
+    mut reader: impl BufRead,
+    file: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let (buf, over_budget) = match buffer_report_prefix(prefix, &mut reader, undecided_doc_budget())
+    {
+        Ok(buffered) => buffered,
+        Err(detail) => return unreadable_report(file, detail, stderr),
+    };
+    if over_budget {
+        return run_report_file_legacy(
+            std::io::Cursor::new(buf).chain(reader),
+            file,
+            stdout,
+            stderr,
+        );
+    }
+    match serde_json::from_slice::<serde_json::Value>(&buf) {
+        Ok(value) => match workload_schema_of(&value) {
+            Some(SniffClass::WorkloadV1) => run_report_file_v1(&value, stdout, stderr),
+            Some(found) => {
+                run_report_file_workload(&buf, workload_version_tag(found), stdout, stderr)
+            }
+            None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+        },
+        Err(_) => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
     }
 }
 
@@ -161,9 +385,16 @@ fn run_report_file_v1(
     }
 }
 
-/// The historical streaming JSONL path, byte-identical.
-fn run_report_file_legacy(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    let (findings, summary) = validate_and_render_file(file);
+/// The historical streaming JSONL path over an open reader,
+/// byte-identical (same findings, same render gate, same drift
+/// checks — the file form only ever opened, then read).
+fn run_report_file_legacy(
+    reader: impl BufRead,
+    file: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let (findings, summary) = kryprobe_report::validate_and_render_reader_resolved(reader);
     if !findings.is_empty() {
         let _ = writeln!(
             stderr,
@@ -849,6 +1080,94 @@ mod tests {
             assert!(stdout.is_empty(), "invalid input must not render a report");
             assert!(String::from_utf8(stderr).unwrap().contains("empty"));
         }
+    }
+
+    #[test]
+    fn sniff_classification_table() {
+        // First-non-blank-line marker → route class. Exact schema ids
+        // route; every misshapen or foreign marker defers (Other).
+        let cases = [
+            (
+                "{\"schema\":\"kryprobe.kcrypto.lifecycle-session/v1\"}\n",
+                SniffClass::Lifecycle,
+            ),
+            ("{\"schema\":\"kryprobe.event/v0\"}\n", SniffClass::EventV0),
+            (
+                "{\"schema\":\"kryprobe.workload-report.v1\"}",
+                SniffClass::WorkloadV1,
+            ),
+            (
+                "{\"schema\":\"kryprobe.workload-report.v2\"}\r\n",
+                SniffClass::WorkloadV2,
+            ),
+            (
+                "  {\"schema\" : \"kryprobe.workload-report.v3\"}  \n",
+                SniffClass::WorkloadV3,
+            ),
+            (
+                "{\"schema\":\"kryprobe.workload-report.v9\"}\n",
+                SniffClass::Other,
+            ),
+            ("{\"schema\":\"KRYPROBE.EVENT/V0\"}\n", SniffClass::Other),
+            ("{\"kind\":\"session_start\"}\n", SniffClass::Other),
+            ("{\"schema\":42}\n", SniffClass::Other),
+            ("{\"schema\":null}\n", SniffClass::Other),
+            ("{not json}\n", SniffClass::Other),
+            ("{\n", SniffClass::Other),
+            ("", SniffClass::Other),
+            ("\n", SniffClass::Other),
+        ];
+        for (line, want) in cases {
+            assert_eq!(classify_first_line(line.as_bytes()), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn sniff_skips_blanks_and_retains_prefix_verbatim() {
+        // Leading blanks replay verbatim ahead of the first line; the
+        // sniff consumes nothing past its terminator.
+        let input = b"\n  \n\t\n{\"schema\":\"kryprobe.event/v0\"}\n{\"tail\":true}\n";
+        let mut reader = std::io::BufReader::new(&input[..]);
+        let (prefix, class) = sniff_report_stream(&mut reader).expect("sniff reads");
+        assert_eq!(class, SniffClass::EventV0);
+        assert_eq!(
+            prefix, b"\n  \n\t\n{\"schema\":\"kryprobe.event/v0\"}\n",
+            "blanks + first line, terminator retained"
+        );
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).expect("rest reads");
+        assert_eq!(rest, b"{\"tail\":true}\n", "sniff stops at the terminator");
+    }
+
+    #[test]
+    fn sniff_exhaustion_defers_to_other() {
+        // No newline within budget: the prefix defers (the legacy
+        // reader replays it and fails closed on the overlong line).
+        let input = vec![b'x'; SNIFF_BUDGET + 64];
+        let mut reader = std::io::BufReader::new(&input[..]);
+        let (prefix, class) = sniff_report_stream(&mut reader).expect("sniff reads");
+        assert_eq!(class, SniffClass::Other);
+        assert_eq!(prefix.len(), SNIFF_BUDGET + 1, "capped prefix retained");
+        // Clean EOF with only blanks defers with the blanks retained.
+        let mut reader = std::io::BufReader::new(&b" \n\n"[..]);
+        let (prefix, class) = sniff_report_stream(&mut reader).expect("sniff reads");
+        assert_eq!((prefix, class), (b" \n\n".to_vec(), SniffClass::Other));
+    }
+
+    #[test]
+    fn missing_report_file_keeps_unreadable_shape() {
+        let scratch = kryprobe_testkit::TempDir::named("missing-report").expect("temp dir");
+        let file = scratch.path().join("absent.jsonl");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run(&file, &mut stdout, &mut stderr);
+        assert_eq!(code, 2);
+        assert!(stdout.is_empty(), "unreadable input renders nothing");
+        let stderr = String::from_utf8(stderr).expect("stderr is UTF-8");
+        assert!(
+            stderr.contains("1 finding(s)") && stderr.contains("unreadable stream:"),
+            "historical shape: {stderr}"
+        );
     }
     use crate::cmd_watch::fixtures::*;
     use kryprobe_testkit::assert_golden;
