@@ -5,8 +5,8 @@
 
 | Version | Status |
 |---|---|
-| 0.3.0 | Current published release; security reports are triaged. No fix-time guarantee is promised. |
-| 0.1.0 | Prior published release; security reports are triaged. No fix-time guarantee is promised. |
+| 0.3.0 | Prepared release; tag and publication are separate owner actions. Security reports are triaged. No fix-time guarantee is promised. |
+| 0.1.0 | Current published release; security reports are triaged. No fix-time guarantee is promised. |
 | 0.2.0 | Never published or tagged; absorbed into 0.3.0. |
 | Earlier development builds | No public support commitment. |
 
