@@ -48,9 +48,13 @@ pub(super) fn total_calls(observations: &[Value]) -> u64 {
 /// attach): verdict, coverage statuses, attachment equality +
 /// floor, quiescence markers, per-row shape, positive operation
 /// evidence. Loss counters are SKIPPED here (asserted in the loss
-/// half) so a loss defect fires there with its required-list
-/// message, never here as an "unexpected counter".
-fn assert_report_shape(doc: &Value) {
+/// half) so a loss defect fires there (tier-1 round-23 U9:
+/// via its `_` arm for arm-less counters, required-list
+/// otherwise), never here as an "unexpected counter".
+// Shared support module: only some including test targets use
+// every helper (cli_e2e uses just `assert_report`).
+#[allow(dead_code)]
+pub(super) fn assert_report_shape(doc: &Value) {
     let observations = doc["observations"].as_array().expect("observations");
     assert_eq!(
         observations
