@@ -83,8 +83,9 @@ pub(super) fn assert_report_shape(doc: &Value) {
     // `fence: null` shape belongs to lifecycle-profile
     // aggregates, never asserted by this function).
     // The stamp is rendered evidence too (tier-1 round-25 U-B2):
-    // quiescent always carries decimal `fence_ns`, pending never
-    // does (`cmd_report.rs` render).
+    // quiescent always carries canonical-decimal `fence_ns`
+    // (`u64::to_string`, never leading zeros — tier-1 round-26
+    // U-B2), pending never does (`cmd_report.rs` render).
     let fence_pending = match doc["fence"]["state"].as_str() {
         Some("pending") => {
             assert!(
@@ -100,8 +101,8 @@ pub(super) fn assert_report_shape(doc: &Value) {
             assert!(
                 stamp
                     .as_str()
-                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
-                "quiescent fence_ns is a decimal stamp, got {stamp}"
+                    .is_some_and(|s| s.parse::<u64>().is_ok_and(|value| value.to_string() == s)),
+                "quiescent fence_ns is a canonical u64 stamp, got {stamp}"
             );
             false
         }
@@ -719,7 +720,9 @@ fn quiescent_fence_drops_not_quiescent_pins() {
         "stamped pending accepted"
     );
     // Marker injected into a non-emitting dim → fails in BOTH
-    // halves (tier-1 round-25 U-B1).
+    // halves (tier-1 round-25 U-B1), each pinned standalone
+    // (tier-1 round-26 U-B1: the full report proves only the
+    // disjunction).
     let mut wrong_dim = pending_base_doc();
     wrong_dim["coverage"]["completion"]["counters"]
         .as_array_mut()
@@ -732,5 +735,24 @@ fn quiescent_fence_drops_not_quiescent_pins() {
     assert!(
         std::panic::catch_unwind(|| assert_report_loss_free(&wrong_dim)).is_err(),
         "wrong-dim marker accepted by loss half"
+    );
+    assert!(
+        std::panic::catch_unwind(|| assert_report_shape(&wrong_dim)).is_err(),
+        "wrong-dim marker accepted by shape half"
+    );
+    // Non-canonical stamp → fails (tier-1 round-26 U-B2): the
+    // render emits `u64::to_string`, never leading zeros.
+    let mut padded = pending_base_doc();
+    padded["fence"]["state"] = json!("quiescent");
+    padded["fence"]["fence_ns"] = json!("007");
+    for dim in ["aggregate_counts", "detailed_events"] {
+        padded["coverage"][dim]["counters"]
+            .as_array_mut()
+            .expect("counters")
+            .retain(|entry| entry["name"] != "uncovered:aggregate_snapshot_not_quiescent");
+    }
+    assert!(
+        std::panic::catch_unwind(|| assert_report(&padded)).is_err(),
+        "padded stamp accepted"
     );
 }
