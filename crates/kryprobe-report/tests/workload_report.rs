@@ -1255,3 +1255,184 @@ fn container_selector_matches_both_lifetimes() {
     assert_eq!(report.partition.nonmatched(), 0);
     assert_eq!(report.partition.unknown_match(), 0);
 }
+
+/// A4+B2 helper: one asserted nonmatch row with a distinct container id
+/// (valid full-hex shape, never the selected key).
+fn asserted_other(index: usize, calls: u64) -> ReportRowInput {
+    let id = format!("{:064x}", index + 1);
+    assert_ne!(id, CID_A, "other rows must not match the selector");
+    let (identity, evidence) = (
+        WorkloadIdentity::container(RUNTIME, &id, Some("lifetime-b")),
+        AttributionEvidence::asserted_metadata(
+            Relationship::HookContext,
+            METHOD_METADATA_FILE,
+            Some(ValidityInterval::monotonic(100, 200)),
+        ),
+    );
+    row(
+        7,
+        42000 + index as u64,
+        2000 + index as u32,
+        150,
+        calls,
+        native(),
+        identity,
+        evidence,
+    )
+}
+
+/// A4+B2 collision: the first matched row's group IS `Unknown` (a
+/// cgroup-selector match with no container association under container
+/// grouping — the only coherent shape: SEM02 bars resolved identities
+/// on cgroup 0, so a cgroup-grouped match can never land there), so the
+/// two group reservations dedup to one slot — the unknown line renders
+/// once and the cap still holds.
+#[test]
+fn reservation_collision_dedups_to_one_group_slot() {
+    let (matched_identity, matched_evidence) = unresolved();
+    let mut rows: Vec<ReportRowInput> = (0..64).map(|i| asserted_other(i, 10)).collect();
+    // Late accounting key (kh 9): without reservation this row and its
+    // group both fall off the 64-cap.
+    rows.push(row(
+        9,
+        43812,
+        1000,
+        150,
+        20,
+        native(),
+        matched_identity,
+        matched_evidence,
+    ));
+    let mut input = base_input(rows, 660);
+    input.selector = WorkloadSelector::CgroupId(43812);
+    input.partition = ScopePartition::from_counts(20, 640, 0).expect("valid partition");
+    input.group_by = GroupBy::Container;
+    let report = assemble(input).expect("assembles");
+    assert_eq!(report.partition.matched(), 20);
+    let text = report.render_text();
+    // The matched row is reserved despite its late key.
+    assert!(
+        text.lines().any(|line| line.starts_with("9 43812 ")),
+        "matched row renders:\n{text}"
+    );
+    assert!(
+        text.lines().any(|line| line
+            == "+1 more rows omitted (10 calls; matched=0 nonmatched=10 unknown_match=0)"),
+        "row trailer partitions the displaced row:\n{text}"
+    );
+    // The unknown group renders exactly once (deduped reservation) and
+    // the group cap still holds: 64 lines + a 1-group trailer.
+    assert_eq!(
+        text.lines()
+            .filter(|line| *line == "unknown calls=20")
+            .count(),
+        1,
+        "unknown group renders once:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line == "+1 more groups omitted (10 calls)"),
+        "one named group displaced:\n{text}"
+    );
+    let group_lines = text
+        .lines()
+        .skip_while(|line| !line.starts_with("groups ("))
+        .skip(1)
+        .take_while(|line| !line.starts_with('+') && !line.starts_with("total:"))
+        .count();
+    assert_eq!(group_lines, 64, "group cap holds:\n{text}");
+}
+
+/// B2 guard: a row with unresolved evidence (hence no established key —
+/// coherence bars a keyed identity there) decides `Unknown` under the
+/// shared classifier, so it can never reserve — the overflow drops it
+/// and the trailer says so.
+#[test]
+fn unresolved_evidence_never_reserves_a_row() {
+    let (no_identity, no_evidence) = unresolved();
+    let mut rows: Vec<ReportRowInput> = (0..64).map(|i| asserted_other(i, 10)).collect();
+    // Same late key slot as a match would take, but no association.
+    rows.push(row(
+        9,
+        43812,
+        1000,
+        150,
+        20,
+        native(),
+        no_identity,
+        no_evidence,
+    ));
+    let mut input = base_input(rows, 660);
+    input.selector = WorkloadSelector::ContainerId {
+        runtime: RUNTIME.to_string(),
+        id: CID_A.to_string(),
+        lifetime: None,
+    };
+    input.partition = ScopePartition::from_counts(0, 640, 20).expect("valid partition");
+    input.group_by = GroupBy::None;
+    let report = assemble(input).expect("assembles");
+    assert_eq!(report.partition.unknown_match(), 20);
+    let text = report.render_text();
+    assert!(
+        !text.lines().any(|line| line.starts_with("9 ")),
+        "unresolved late row is not reserved:\n{text}"
+    );
+    assert!(
+        text.lines().any(|line| line
+            == "+1 more rows omitted (20 calls; matched=0 nonmatched=0 unknown_match=20)"),
+        "row trailer carries the unknown displacement:\n{text}"
+    );
+    assert!(
+        !text.contains("more groups omitted"),
+        "single group fits, no group trailer:\n{text}"
+    );
+}
+
+/// A4 unscoped rule: no selector means no row reservation, but the
+/// `Unknown` group is still reserved — and the unscoped row trailer
+/// counts every displaced call as matched (the whole-population rule).
+#[test]
+fn unscoped_overflow_reserves_only_the_unknown_group() {
+    let (no_identity, no_evidence) = unresolved();
+    let mut rows: Vec<ReportRowInput> = (0..64)
+        .map(|i| {
+            row(
+                7,
+                43812 + i as u64,
+                1001 + i as u32,
+                150,
+                10,
+                native(),
+                WorkloadIdentity::none(),
+                AttributionEvidence::unresolved(Relationship::HookContext),
+            )
+        })
+        .collect();
+    rows.push(row(9, 0, 1000, 0, 720, native(), no_identity, no_evidence));
+    let mut input = base_input(rows, 1360);
+    input.group_by = GroupBy::Cgroup;
+    let report = assemble(input).expect("assembles");
+    let text = report.render_text();
+    assert!(
+        !text.lines().any(|line| line.starts_with("9 ")),
+        "unscoped overflow reserves no row:\n{text}"
+    );
+    assert!(
+        text.lines().any(|line| line
+            == "+1 more rows omitted (720 calls; matched=720 nonmatched=0 unknown_match=0)"),
+        "unscoped trailer matches the whole displaced population:\n{text}"
+    );
+    assert!(
+        text.lines().any(|line| line == "unknown calls=720"),
+        "unknown group reserved:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line == "+1 more groups omitted (10 calls)"),
+        "one named group displaced:\n{text}"
+    );
+    assert!(
+        text.contains("total: 1360 calls across 65 rows"),
+        "total line unchanged:\n{text}"
+    );
+}
