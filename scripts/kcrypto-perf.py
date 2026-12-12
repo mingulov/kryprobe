@@ -884,15 +884,51 @@ def _bounded_int(value: int) -> str:
     capped by bit length (13000 bits hold at most ~3914
     decimal digits, safely under the cap) and anything larger
     degrades to sign + exact digit count (counted by
-    division, never by string conversion)."""
-    if value.bit_length() < 13000:
+    _decimal_digit_count, never by string conversion —
+    e.g. `-<int with 4301 digits>`). Exact rendering runs
+    only when the bit length proves the digit count fits the
+    live int-string cap (log10(2) < 1/3, so bits <=
+    3 * (limit - 1) proves digits <= limit; limit 0 disables
+    the cap) and the 13000-bit output bound, so the helper
+    never raises under any limit setting. The window side
+    stays directly rendered: it is a small Decimal
+    (`meas_window_s` passed the frozen -1/+5 gate). Reason
+    keeps the `window` substring; threshold and boundary
+    behavior untouched."""
+    bits = value.bit_length()
+    try:
+        limit = sys.get_int_max_str_digits()
+    except AttributeError:  # Python < 3.11: no cap API, assume 4300.
+        limit = 4300
+    if bits < 13000 and (limit == 0 or bits <= 3 * (limit - 1)
+                         or abs(value) < 10):
         return str(value)
-    magnitude = abs(value)
-    digits = 1
-    while magnitude >= 10:
-        magnitude //= 10
-        digits += 1
-    return f"{'-' if value < 0 else '+'}<int with {digits} digits>"
+    return (f"{'-' if value < 0 else '+'}<int with "
+            f"{_decimal_digit_count(abs(value))} digits>")
+
+
+def _decimal_digit_count(magnitude: int) -> int:
+    """Exact decimal digit count of a non-negative int, without str().
+
+    A bit_length estimate (log10(2) < 0.30103, pure integer
+    arithmetic — no float to overflow, no string conversion
+    to trip the digit cap) lands within a digit or two, then
+    at most a couple of exact power-of-10 compares settle
+    it. O(log d) big-int ops: even a million-digit hostile
+    t_end_ns counts in well under a second, where the
+    per-digit //= 10 loop is quadratic and stalls past ~1M
+    digits with the conversion cap disabled."""
+    if magnitude < 10:
+        return 1
+    estimate = ((magnitude.bit_length() - 1) * 30103) // 100000 + 1
+    threshold = 10 ** (estimate - 1)
+    while magnitude < threshold:
+        estimate -= 1
+        threshold //= 10
+    while magnitude >= threshold * 10:
+        estimate += 1
+        threshold *= 10
+    return estimate
 
 
 def check_leg_timing(summary: dict, warmup_s: float,
@@ -1074,7 +1110,21 @@ def judge_leg(cell_dir: Path, leg: dict, kernel: str,
                 "window: derived window unreadable "
                 "(t_end_ns out of range)"], outcome="invalid")
             return out
-        if abs(Decimal(delta_ns) - window_ns) > 1000000:
+        if abs(delta_ns) > int(abs(window_ns)) + 1000000:
+            # Fast path: Decimal(int) is quadratic in the digit
+            # count (and overflows past ~1M digits), so a delta
+            # past |window| + 1e6 ns short-circuits to invalid —
+            # the triangle inequality proves the exact compare
+            # would refuse it (|d-w| >= |d|-|w| > 1e6). Same
+            # verdict, same threshold; the exact Decimal compare
+            # still judges every delta small enough to reach it.
+            # (window_ns is a small finite Decimal here:
+            # meas_window_s passed the frozen -1/+5 gate, so
+            # int() is exact and instant.)
+            over = True
+        else:
+            over = abs(Decimal(delta_ns) - window_ns) > 1000000
+        if over:
             # The derived delta is unbounded (a hostile
             # t_end_ns carries thousands of digits), so the
             # reason renders it via _bounded_int — never an
