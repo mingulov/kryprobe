@@ -442,12 +442,15 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 /// tier-2 T2b finding 2): JSON children carry the D4.2 attach
 /// audit (`{"audit":"attach","hooks":[...]}`) on stderr, and the
 /// skip requires every needed symbol to read refused-or-unconfigured
-/// there — a needed `loaded+attached` the gate never saw is a
-/// harness miss and panics, as does a seen-but-refused
-/// contradiction, a satisfied trip predicate over audited outcomes
-/// (T3 finding 2), or a missing/malformed audit. The JSON path is
-/// purely outcome-authorized: the audit is per-hook ground truth,
-/// so a blind gate over a genuinely-refused session skips honestly.
+/// there — or attached-and-seen with the trip predicate over
+/// audited outcomes unsatisfied (tier-1 round-36: an attached leg
+/// whose siblings keep the gate untripped). A needed
+/// `loaded+attached` the gate never saw is a harness miss and
+/// panics, as does a seen-but-refused contradiction, a satisfied
+/// trip predicate over audited outcomes (T3 finding 2), or a
+/// missing/malformed audit. The JSON path is purely
+/// outcome-authorized: the audit is per-hook ground truth, so a
+/// blind gate over a genuinely-refused session skips honestly.
 /// Text children (no audit channel) authorize by CONJUNCTION: a
 /// needed leg with fired rows panics (fired ⟹ attached ⟹ the gate
 /// missed it — poll-independent proof); otherwise the skip needs
@@ -1411,6 +1414,16 @@ mod gate_outcome_tests {
     }
 
     #[test]
+    #[should_panic(expected = "no @bytgid map printed")]
+    fn bytgid_absent_map_with_hits_panics() {
+        // Tier-1 round-36: @c > 0 with a wholly absent map skips
+        // the cell-sum check unless the empty branch asserts it —
+        // a healthy oracle prints both non-empty maps.
+        let out = dump(&["Attaching 2 probes..."]);
+        gate_bytgid_cell("t", &out, &[], 222, 50);
+    }
+
+    #[test]
     fn bytgid_other_pids_only_reads_zero() {
         let out = dump(&["@bytgid[111]: 7"]);
         assert_eq!(gate_bytgid_cell("t", &out, &[], 222, 7), 0);
@@ -1472,6 +1485,9 @@ mod gate_outcome_tests {
         assert_eq!(tgid_gate_decision(50, 50, 50, 49), PanicTgid);
         // System divergence preserved when TGID agrees.
         assert_eq!(tgid_gate_decision(48, 49, 48, 48), PanicDivergence);
+        // TGID-over-divergence precedence (tier-1 round-36): both
+        // arms panic, but TGID-first must win the message.
+        assert_eq!(tgid_gate_decision(48, 49, 0, 1), PanicTgid);
         // System mismatch with agreeing TGID proceeds here (the
         // system-wide exact below reds it — quiet-lane contract).
         assert_eq!(tgid_gate_decision(50, 49, 50, 50), Proceed);
@@ -1510,7 +1526,7 @@ fn hash_traffic(test: &str) -> u32 {
     // nothing.
     assert!(
         !stdout.is_empty(),
-        "{test}: generator stdout captured (tgid={tgid})"
+        "{test}: generator stdout must be non-empty (tgid={tgid}): empty capture means broken pipes"
     );
     println!("{test}: traffic done (tgid={tgid}):\n{stdout}");
     tgid
@@ -2723,9 +2739,11 @@ fn parse_bytgid_line(line: &str) -> Option<(u32, u64)> {
 /// oracle fault). A `@bytgid` mention on stderr with no parsed
 /// stdout map is drift (same round-19 argument as `@c`); stderr
 /// noise beside a valid stdout map is ignored (a warning echoing
-/// the script must not red a good map), as are mid-line stdout
-/// mentions (only prefix-shaped lines are entries). Panics on any
-/// drift shape (fail loud); pure over inputs for tests.
+/// the script must not red a good map). Mid-line stdout mentions
+/// are not entries (only prefix-shaped lines are) and are ignored
+/// once a map parses — but with NO parsed map they still trip the
+/// drift detector below (tier-1 round-36). Panics on any drift
+/// shape (fail loud); pure over inputs for tests.
 fn gate_bytgid_cell(
     test: &'static str,
     stdout_lines: &[String],
@@ -2755,6 +2773,13 @@ fn gate_bytgid_cell(
             "{test}: oracle emitted @bytgid but none parsed (format drift?): stdout={:?} stderr={:?}",
             stdout_lines.join("\n"),
             stderr_lines.join("\n")
+        );
+        // Empty-map sum check (tier-1 round-36): both maps increment
+        // per firing, so @c > 0 with a wholly absent map is oracle
+        // fault (a healthy oracle prints both non-empty maps).
+        assert_eq!(
+            oracle_count, 0,
+            "{test}: @c total {oracle_count} but no @bytgid map printed (oracle fault): {stdout_lines:?}"
         );
         println!("{test}: oracle printed no @bytgid map — zero digest hits on a clean exit");
         return 0;
