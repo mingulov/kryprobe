@@ -976,6 +976,14 @@ mod gate_outcome_tests {
             gate_audit_fate(&words(&["kcrypto_alloc"]), "crypto_ahash_digest"),
             GateAuditFate::Unconfigured
         );
+        // A bare ROUTE-program word is Unknown too (tier-1
+        // round-34: pins the route_symbol_for_program guard arm —
+        // `kcrypto_ahashfinal` is the program for
+        // `crypto_ahash_final`).
+        assert_eq!(
+            gate_audit_fate(&words(&["kcrypto_ahashfinal"]), "crypto_ahash_final"),
+            GateAuditFate::Unknown("kcrypto_ahashfinal".to_owned())
+        );
         // Malformed words for OTHER symbols are not ours.
         assert_eq!(
             gate_audit_fate(&words(&["garbage-without-equals"]), "crypto_ahash_digest"),
