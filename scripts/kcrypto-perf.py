@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1030,10 +1031,30 @@ def judge_leg(cell_dir: Path, leg: dict, kernel: str,
                 "driver summary member t_end_ns: want int, "
                 f"got {t_end!r}"], outcome="invalid")
             return out
-        derived_s = (t_end - summary["t_meas_start_ns"]) / 1e9
-        if abs(derived_s - summary["meas_window_s"]) > 0.001:
+        try:
+            # Integer-ns comparison: the float form rejects an
+            # exact 0.001s deviation (binary overshoot), while
+            # the rule refuses iff strictly over 0.001s (1ms =
+            # 1e6 ns). meas_window_s is a validated non-bool
+            # number here; str() round-trips its decimal
+            # digits, so Decimal pins the window exactly.
+            delta_ns = t_end - summary["t_meas_start_ns"]
+            window_ns = int(Decimal(str(summary["meas_window_s"]))
+                            * 1000000000)
+        except ArithmeticError:
+            # Absurd magnitudes (e.g. a 400-digit t_end_ns)
+            # are a named invalid verdict, never
+            # OverflowError (defense in depth mirroring
+            # check_leg_timing; the integer path above
+            # already keeps the huge-int delta exact).
             out.update(valid=False, reasons=[
-                f"window: derived {derived_s:.6f}s != "
+                "window: derived window unreadable "
+                "(t_end_ns out of range)"], outcome="invalid")
+            return out
+        if abs(delta_ns - window_ns) > 1000000:
+            out.update(valid=False, reasons=[
+                f"window: derived {delta_ns}ns vs window "
+                f"{window_ns}ns from "
                 f"meas_window_s={summary['meas_window_s']!r} "
                 "(>0.001s)"], outcome="invalid")
             return out
@@ -1113,6 +1134,17 @@ def judge_leg(cell_dir: Path, leg: dict, kernel: str,
             return out
         ops_meas = summary.get("ops_meas")
         ops_total = summary.get("ops_total")
+        if type(ops_total) is not int:
+            # ops_meas <= ops_total cannot hold without an
+            # honestly typed total: a missing member fails
+            # closed here (it would otherwise pass a
+            # disabled leg silently or KeyError a
+            # full-details leg below).
+            out.update(valid=False, reasons=[
+                f"summary ops_total={ops_total!r} "
+                "missing/non-int (measured epoch requires "
+                "ops_meas <= ops_total)"], outcome="invalid")
+            return out
         if type(ops_meas) is int and type(ops_total) is int \
                 and ops_meas > ops_total:
             out.update(valid=False, reasons=[
@@ -2667,9 +2699,9 @@ def _propagated_rules(items: list) -> str:
     leg/pair stamp, else legacy v1 — never claim v2 without
     unanimous v2 evidence (unstamped or mixed inputs predate
     versioning)."""
-    stamps = {item.get("verdict_rules") for item in items} - {None}
-    if len(stamps) == 1:
-        return stamps.pop()
+    stamps = {item.get("verdict_rules") for item in items}
+    if stamps == {VERDICT_RULES_V2}:
+        return VERDICT_RULES_V2
     return VERDICT_RULES_V1
 
 
@@ -2768,7 +2800,7 @@ def judge_set(set_id: str, cell_verdicts: list, manifest: dict) -> dict:
                 for leg in verdict.get("legs", [])]
         out["legs"] = [{key: leg.get(key) for key in
                         ("leg_id", "valid", "outcome", "reasons", "stats",
-                         "observer")} for leg in legs]
+                         "observer", "verdict_rules")} for leg in legs]
         out.update(verdict="ENVELOPE",
                    reasons=["cost-only: no pairs by design"])
         return out
@@ -3047,7 +3079,7 @@ def judge_m1_diag(diag_id: str, entry: dict, cell_verdict: dict) -> dict:
     leg = legs[0]
     out["leg"] = {key: leg.get(key) for key in
                   ("leg_id", "valid", "outcome", "reasons", "stats",
-                   "observer", "ctx")}
+                   "observer", "ctx", "verdict_rules")}
     out["leg"]["frozen_shape"] = {"valid": leg.get("valid"),
                                   "reasons": leg.get("reasons", [])}
     reasons = []
