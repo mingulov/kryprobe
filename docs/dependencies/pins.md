@@ -35,7 +35,7 @@ are the policy; the lockfiles are the receipt.
 ## Install / verify
 
 ```sh
-rustup toolchain install nightly-2026-09-16 -c rust-src --profile minimal
+rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
 rustc +nightly-2026-09-16 --version   # want 1.100.0-nightly (215a8af4b 2026-09-15)
 bpf-linker --version                  # want 0.10.4
 cargo xtask build --bpf               # builds + copies both objects
