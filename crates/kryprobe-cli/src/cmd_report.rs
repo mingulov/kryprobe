@@ -682,17 +682,41 @@ fn finish_report_live_with_privacy(
     }
 }
 
-/// Pre-flight `--out` check (P6-N8): the parent directory must
-/// exist and be a directory BEFORE any capture — a write that is
-/// certain to fail refuses here (exit 1, the write seam's own
-/// message family), deterministically on every host, instead of
-/// burning a capture first. Bare filenames (no parent) and existing
-/// parents pass through to the write seam, which reports real
-/// failures (TOCTOU-safe: the seam still owns the write). Links
-/// resolve: a parent symlinking to a directory passes (the seam
-/// would succeed), anything else refuses. Returns the refusal
-/// detail, if any.
+/// Pre-flight `--out` check (P6-N8, hardened v0.4.0 A6): the
+/// destination must name a non-empty file that is not an actual
+/// directory, and the parent directory must exist and be a
+/// directory — all BEFORE any capture. A write that is certain to
+/// fail refuses here (exit 1, the write seam's own message family),
+/// deterministically on every host, instead of burning a capture
+/// first. Bare filenames (no parent) and existing parents pass
+/// through to the write seam, which reports real failures
+/// (TOCTOU-safe: the seam still owns the write). No probe-writes:
+/// every check is a stat. The destination entry is checked with
+/// `symlink_metadata` (never following): a symlink to a directory
+/// PASSES (the atomic rename replaces the link itself), as do a
+/// missing destination and a broken symlink; only an ACTUAL
+/// directory refuses. Parent links resolve: a parent symlinking to
+/// a directory passes (the seam would succeed), anything else
+/// refuses. Returns the refusal detail, if any.
 fn preflight_out_writable(out: &Path) -> Option<String> {
+    match out.file_name() {
+        Some(name) if !name.is_empty() => {}
+        _ => {
+            return Some(format!(
+                "cannot write {}: destination has no file name",
+                out.display()
+            ));
+        }
+    }
+    match std::fs::symlink_metadata(out) {
+        Ok(meta) if meta.is_dir() => {
+            return Some(format!(
+                "cannot write {}: destination is a directory",
+                out.display()
+            ));
+        }
+        Ok(_) | Err(_) => {}
+    }
     let parent = out
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())?;
@@ -1853,6 +1877,116 @@ mod tests {
         );
         assert!(detail.contains("no-such-dir"), "names the path: {detail}");
         assert!(!missing.exists());
+    }
+
+    // Offline tests: compare preflight to the same writer and scripted CLI
+    // output path. Never invoke a capture to exercise a destination.
+    #[test]
+    fn review_output_absent_parent_control() {
+        let tmp = kryprobe_testkit::TempDir::named("output-parent").unwrap();
+        let file = tmp.path().join("missing/report.jsonl");
+        assert!(preflight_out_writable(&file).is_some());
+        assert!(write_str_atomic(&file, "sample").is_err());
+    }
+
+    #[test]
+    fn review_output_existing_directory_is_a_known_failure() {
+        let tmp = kryprobe_testkit::TempDir::named("output-dir").unwrap();
+        let folder = tmp.path().join("reports");
+        std::fs::create_dir(&folder).unwrap();
+        let before = preflight_out_writable(&folder);
+        assert!(write_str_atomic(&folder, "sample").is_err());
+        assert!(folder.is_dir());
+        assert!(before.is_some(), "directory is not a report destination");
+    }
+
+    #[test]
+    fn review_output_missing_basename_is_a_known_failure() {
+        let file = Path::new("");
+        let before = preflight_out_writable(file);
+        assert!(write_str_atomic(file, "sample").is_err());
+        assert!(before.is_some(), "empty path has no file name");
+    }
+
+    fn assert_synthetic_replaces_existing_file(len: usize) {
+        let tmp = kryprobe_testkit::TempDir::named("output-name").unwrap();
+        let name = "a".repeat(len - 6) + ".jsonl";
+        let file = tmp.path().join(name);
+        // Verify the exact target is a legal, writable name on this filesystem.
+        std::fs::write(&file, b"old").expect("test requires legal target basename");
+        assert!(preflight_out_writable(&file).is_none());
+        let mut reference = Vec::new();
+        assert_eq!(
+            crate::selftest_synth::run(None, &mut reference, &mut Vec::new()),
+            0
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = crate::selftest_synth::run(Some(&file), &mut stdout, &mut stderr);
+        let after = std::fs::read(&file).unwrap();
+        if code != 0 {
+            assert_eq!(
+                after, b"old",
+                "old artifact must survive a failed replacement"
+            );
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert!(stdout.is_empty());
+        assert_eq!(code, 0, "valid {len}-byte filename should work for --out");
+        assert_eq!(after, reference);
+    }
+
+    #[test]
+    fn review_output_ordinary_file_control() {
+        assert_synthetic_replaces_existing_file(64);
+    }
+
+    #[test]
+    fn review_output_long_legal_basename() {
+        assert_synthetic_replaces_existing_file(250);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn review_output_symlink_to_directory_passes_preflight() {
+        // A6: a destination symlinking to a directory PASSES preflight
+        // (the atomic rename replaces the link itself); only an
+        // ACTUAL directory refuses. The writer agrees offline.
+        let tmp = kryprobe_testkit::TempDir::named("output-symlink-dir").unwrap();
+        let target = tmp.path().join("real");
+        std::fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            preflight_out_writable(&link),
+            None,
+            "symlink-to-dir destination passes"
+        );
+        write_str_atomic(&link, "sample").expect("writer replaces the link");
+        assert!(target.is_dir(), "link target dir must survive");
+        assert_eq!(std::fs::read(&link).unwrap(), b"sample");
+        assert!(
+            !std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+            "the link itself was replaced"
+        );
+    }
+
+    #[test]
+    fn review_output_mint_receipt_long_basename_control() {
+        // A7(e): the mint receipt commit shares `write_str_atomic`
+        // (the cmd_token receipt closure), so a legal long receipt
+        // basename must commit through the same seam — no capture
+        // and no privileged mint involved.
+        let tmp = kryprobe_testkit::TempDir::named("output-receipt").unwrap();
+        let name = "r".repeat(250 - ".receipt.json".len()) + ".receipt.json";
+        assert_eq!(name.len(), 250);
+        let file = tmp.path().join(&name);
+        std::fs::write(&file, b"old").expect("test requires legal target basename");
+        assert!(preflight_out_writable(&file).is_none());
+        let receipt = "{\"kind\":\"mint-receipt\"}\n";
+        write_str_atomic(&file, receipt).expect("long receipt basename must commit");
+        assert_eq!(std::fs::read(&file).unwrap(), receipt.as_bytes());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]
