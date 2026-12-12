@@ -158,7 +158,9 @@ class V020Inputs(unittest.TestCase):
                 ROOT, head, tree, self.pins, b"{}", self.binary, self.vendor,
                 self.staging / "work")
         notes = (binary / "RELEASE-NOTES.md").read_text()
-        for target in ("docs/kcrypto-quickstart-v0.2.0.md",
+        # The absorbed v0.2.0 notes point at the successor v0.3.0
+        # quick start (the v0.2.0 file was renamed on absorption).
+        for target in ("docs/kcrypto-quickstart-v0.3.0.md",
                        "docs/deployment.md", "docs/releases/v0.1.0.md"):
             self.assertIn(
                 f"https://github.com/mingulov/kryprobe/blob/{head}/{target}", notes)

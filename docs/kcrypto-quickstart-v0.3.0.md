@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # KryProbe v0.3.0 quick start
 
-**Released scope.** These commands
+**Prepared for the v0.3.0 release.** These commands
 are for an owned Linux x86-64 test host with the pinned toolchains and
 a kernel that passes the live capability probes. Read the
 [release limits](releases/v0.3.0.md) before using results.
@@ -12,7 +12,7 @@ From a clean release checkout, choose an absent or empty owned stage:
 
 ```sh
 mkdir -p .artifacts
-stage="$PWD/.artifacts/v020-stage"
+stage="$PWD/.artifacts/v030-stage"
 mise exec -- packaging/build-release.sh --dest "$stage"
 (cd "$stage" && sha256sum -c sha256sums.txt)
 "$stage/bin/kryprobe" doctor --versions
