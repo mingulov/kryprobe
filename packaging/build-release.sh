@@ -79,6 +79,34 @@ if [ ! -d "$DEST_PARENT" ]; then
     exit 1
 fi
 DEST="$(CDPATH='' cd "$DEST_PARENT" && pwd)/$(basename -- "$DEST")"
+# Caller-relative cargo: a $CARGO/--cargo spelling containing `/`
+# resolves against the caller's directory, but both build phases and
+# verification run after `cd` — absolutize the parent now, before the
+# existence check below, so the executed binary is the validated one.
+# Bare names stay PATH-resolved; a hit through a relative PATH entry
+# is anchored textually against the caller directory. No symlink
+# resolution anywhere: the spelling is preserved exactly so the
+# invoked file is the named one.
+case "$CARGO_BIN" in
+    */*)
+        CARGO_PARENT=$(dirname -- "$CARGO_BIN")
+        CARGO_BASE=$(basename -- "$CARGO_BIN")
+        CARGO_PARENT_ABS=$(CDPATH='' cd "$CARGO_PARENT" 2>/dev/null && pwd) || {
+            echo "build-release.sh: cargo dir missing: $CARGO_PARENT" >&2
+            exit 1
+        }
+        CARGO_BIN="$CARGO_PARENT_ABS/$CARGO_BASE"
+        ;;
+    *)
+        CARGO_FOUND=$(command -v "$CARGO_BIN" 2>/dev/null) || CARGO_FOUND=
+        if [ -n "$CARGO_FOUND" ] && [ -f "$CARGO_FOUND" ]; then
+            case "$CARGO_FOUND" in
+                /*) CARGO_BIN="$CARGO_FOUND" ;;
+                *) CARGO_BIN="$(pwd)/$CARGO_FOUND" ;;
+            esac
+        fi
+        ;;
+esac
 if ! command -v "$CARGO_BIN" >/dev/null 2>&1; then
     echo "build-release.sh: cargo not found: $CARGO_BIN" >&2
     exit 1
