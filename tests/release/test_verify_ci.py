@@ -291,10 +291,13 @@ class ReleaseWorkflowWiringTest(unittest.TestCase):
             return [publish_text[bounds[i]:bounds[i + 1]]
                     for i in range(len(steps))]
 
-        # Hardened split: every step bullet, named or unnamed
-        # (`- name:`, `- run:`, `- uses:`), so a TAG read hidden in an
-        # unnamed step cannot slip past the index assertions.
-        blocks = split_blocks(self.publish, r"^      - ")
+        # Hardened split: every valid-YAML block-sequence step spelling
+        # at step indent: `- name:`, `- run:`, `- uses:` AND a bare `-`
+        # at end-of-line followed by an indented mapping. Per the YAML
+        # spec a `-` not followed by space/EOL is a plain scalar, never
+        # a sequence entry — so `-(?:\s|$)` is exhaustive here.
+        hardened_pat = r"^      -(?:\s|$)"
+        blocks = split_blocks(self.publish, hardened_pat)
         refusal_idx = next(
             i for i, block in enumerate(blocks) if refusal in block)
         self.assertEqual(
@@ -318,10 +321,10 @@ class ReleaseWorkflowWiringTest(unittest.TestCase):
                  '          echo "probe $TAG"\n')
         first_step = next(
             match.start() for match in
-            re.finditer(r"^      - ", self.publish, re.M))
+            re.finditer(hardened_pat, self.publish, re.M))
         mutated = (self.publish[:first_step] + probe
                    + self.publish[first_step:])
-        hardened = split_blocks(mutated, r"^      - ")
+        hardened = split_blocks(mutated, hardened_pat)
         hardened_refusal_idx = next(
             i for i, block in enumerate(hardened) if refusal in block)
         self.assertNotEqual(
@@ -333,6 +336,27 @@ class ReleaseWorkflowWiringTest(unittest.TestCase):
         self.assertEqual(
             legacy_refusal_idx, 0,
             "negative-control sanity: named-only split misses the probe")
+        # Second probe: bare-dash form (`-` at EOL + indented mapping).
+        # The hardened split must flag it; the old space-requiring split
+        # stays blind, proving the probe exercises the gap it closed.
+        bare_probe = ('      -\n'
+                      '        run: echo "probe $TAG"\n')
+        mutated_bare = (self.publish[:first_step] + bare_probe
+                        + self.publish[first_step:])
+        hardened_bare = split_blocks(mutated_bare, hardened_pat)
+        hardened_bare_refusal_idx = next(
+            i for i, block in enumerate(hardened_bare)
+            if refusal in block)
+        self.assertNotEqual(
+            hardened_bare_refusal_idx, 0,
+            "hardened split must flag a bare-dash TAG read before refusal")
+        legacy_space = split_blocks(mutated_bare, r"^      - ")
+        legacy_space_refusal_idx = next(
+            i for i, block in enumerate(legacy_space) if refusal in block)
+        self.assertEqual(
+            legacy_space_refusal_idx, 0,
+            "negative-control sanity: space-requiring split misses the "
+            "bare-dash probe")
 
     def test_checkouts_do_not_persist_credentials(self):
         import re
