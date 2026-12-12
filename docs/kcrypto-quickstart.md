@@ -7,7 +7,7 @@ kernel. This page goes from a release bundle to a first verified
 capture in five steps; `docs/deployment.md` is the full privilege
 runbook and `docs/kcrypto-support.md` is the support table with
 the release's measured limits. Section 6 describes M1 workload
-views shipped in v0.3.0; those recipes are not part of the
+views prepared for v0.3.0; those recipes are not part of the
 published v0.1.0 support claim.
 
 The [first-release notes](releases/v0.1.0.md) state the owner-approved
