@@ -722,9 +722,11 @@ fn quiescent_fence_drops_not_quiescent_pins() {
     // Marker injected into a non-emitting dim → fails in BOTH
     // halves (tier-1 round-25 U-B1), each pinned standalone
     // (tier-1 round-26 U-B1: the full report proves only the
-    // disjunction). Value 0 (tier-1 round-27 U-M1): the default
-    // unexpected-counter arms tolerate 0, so only the dedicated
-    // dimension guards can reject this injection.
+    // disjunction). Value 0 (tier-1 round-27 U-M1): value-neutral
+    // injection — the dedicated arms intercept by name before
+    // the defaults (tier-1 round-28 U-M1), so the injected value
+    // never reaches a default arm here; 0 records that the
+    // rejection is placement-driven, not value-driven.
     let mut wrong_dim = pending_base_doc();
     wrong_dim["coverage"]["completion"]["counters"]
         .as_array_mut()
