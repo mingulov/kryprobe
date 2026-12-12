@@ -16,6 +16,23 @@ const KERNEL_CRYPTO_SOURCE: &str = "kernel-crypto";
 /// The maximum user-requested capture window is 24 hours.
 const MAX_DURATION_SECS: u64 = 86_400;
 
+/// Exactly-once guard for single-value flags (A8+B6): a repeated
+/// flag is a usage error even when both values agree — silently
+/// keeping the last value risks a wrong-process snapshot (`--pid`)
+/// or a misdirected output (`--out`, token mint operands), so
+/// document-last-wins stays rejected. Call sites: `parse_inspect`
+/// (`--pid`), the three `--out` sites (`parse_out_only`, selftest
+/// bpf, live report), and `parse_token` (`mint --bin`/`--receipt`,
+/// `status --bin`). Other single-value flags (`--token`,
+/// `--duration`, …) are NOT covered here; the parser-wide audit is
+/// deferred.
+fn reject_repeat<T>(slot: &Option<T>, flag: &str, what: &str) -> Result<(), ArgsError> {
+    if slot.is_some() {
+        return Err(usage(format!("{what}: {flag} may occur only once")));
+    }
+    Ok(())
+}
+
 /// Parses `inspect --pid N [--json]` (requires exactly one pid).
 pub(crate) fn parse_inspect(args: &[String], json: bool) -> Result<Command, ArgsError> {
     let mut pid: Option<u32> = None;
@@ -31,6 +48,7 @@ pub(crate) fn parse_inspect(args: &[String], json: bool) -> Result<Command, Args
                 let Some((value, tail)) = tail.split_first() else {
                     return Err(usage("inspect: --pid needs a value"));
                 };
+                reject_repeat(&pid, "--pid", "inspect")?;
                 pid = Some(value.parse().map_err(|_| usage("inspect: invalid --pid"))?);
                 rest = tail;
             }
@@ -75,6 +93,7 @@ pub(crate) fn parse_selftest(args: &[String]) -> Result<Command, ArgsError> {
                         let Some((value, tail)) = tail.split_first() else {
                             return Err(usage("selftest bpf: --out needs a value"));
                         };
+                        reject_repeat(&out, "--out", "selftest bpf")?;
                         out = Some(PathBuf::from(value));
                         rest = tail;
                     }
@@ -104,6 +123,7 @@ fn parse_out_only(args: &[String], what: &str) -> Result<Option<PathBuf>, ArgsEr
         let Some((value, tail)) = tail.split_first() else {
             return Err(usage(format!("{what}: --out needs a value")));
         };
+        reject_repeat(&out, "--out", what)?;
         out = Some(PathBuf::from(value));
         rest = tail;
     }
@@ -452,6 +472,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             }
             "--out" => {
                 let (value, next) = take_value(tail, "--out", "report")?;
+                reject_repeat(&out, "--out", "report")?;
                 out = Some(PathBuf::from(value));
                 rest = next;
             }
@@ -651,11 +672,13 @@ pub(crate) fn parse_token(args: &[String]) -> Result<Command, ArgsError> {
                 match arg.as_str() {
                     "--bin" => {
                         let (value, next) = take_value(tail, "--bin", "token mint")?;
+                        reject_repeat(&bin, "--bin", "token mint")?;
                         bin = Some(PathBuf::from(value));
                         rest = next;
                     }
                     "--receipt" => {
                         let (value, next) = take_value(tail, "--receipt", "token mint")?;
+                        reject_repeat(&receipt, "--receipt", "token mint")?;
                         receipt = Some(PathBuf::from(value));
                         rest = next;
                     }
@@ -679,6 +702,7 @@ pub(crate) fn parse_token(args: &[String]) -> Result<Command, ArgsError> {
                 match arg.as_str() {
                     "--bin" => {
                         let (value, next) = take_value(tail, "--bin", "token status")?;
+                        reject_repeat(&bin, "--bin", "token status")?;
                         bin = Some(PathBuf::from(value));
                         rest = next;
                     }
