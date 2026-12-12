@@ -3,6 +3,7 @@
 staging-to-publish flow with attestation, for any tag."""
 
 import importlib.util
+import re
 import unittest
 from pathlib import Path
 
@@ -13,7 +14,7 @@ CI = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CI)
 SHA = "a" * 40
 
-V010_JOBS = ("host gate", "BPF lane (unprivileged)", "supply chain")
+THREE_LANE_JOBS = ("host gate", "BPF lane (unprivileged)", "supply chain")
 CURRENT_JOBS = ("host gate", "BPF lane (unprivileged)",
                 "privileged sudo lane", "supply chain")
 
@@ -24,7 +25,7 @@ def run(jobs, sha=SHA, status="completed", conclusion="success"):
 
 
 class ReleaseCI(unittest.TestCase):
-    SETS = {"v0.1.0-tag": V010_JOBS, "current": CURRENT_JOBS}
+    SETS = {"three-lane": THREE_LANE_JOBS, "current": CURRENT_JOBS}
 
     def test_all_jobs_on_exact_commit_accept(self):
         for label, required in self.SETS.items():
@@ -150,6 +151,12 @@ class DeletedModulesGoneTest(unittest.TestCase):
                "packaging/release/verify-ci.py",
                "packaging/release/verify-ci-v020.py")
 
+    # Version-locked releaser module names must never come back: one
+    # releaser serves every tag. Only the grandfathered notices tool
+    # keeps a versioned name (renaming it is a pending owner decision).
+    VERSION_LOCKED_NAME = re.compile(r"v0[12]0|0\.[12]\.0|[-_]v1[-_.]|schema[-_]?1")
+    VERSIONED_GRANDFATHERED = {"make-notices-v020.py"}
+
     def test_deleted_files_absent(self):
         for rel in self.DELETED:
             with self.subTest(module=rel):
@@ -178,6 +185,18 @@ class DeletedModulesGoneTest(unittest.TestCase):
                         hits.append(f"{path.relative_to(ROOT)}: {name}")
                 if "v020.py" in scrubbed and "make-notices-v020" not in scrubbed:
                     hits.append(f"{path.relative_to(ROOT)}: v020.py")
+        self.assertEqual(hits, [])
+
+    def test_no_version_locked_releaser_modules(self):
+        release_dir = ROOT / "packaging" / "release"
+        hits = []
+        for path in sorted(release_dir.rglob("*")):
+            if not path.is_file() or path.suffix == ".pyc":
+                continue
+            if path.name in self.VERSIONED_GRANDFATHERED:
+                continue
+            if self.VERSION_LOCKED_NAME.search(path.name):
+                hits.append(str(path.relative_to(ROOT)))
         self.assertEqual(hits, [])
 
 

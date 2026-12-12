@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: a verified release tar must be rejected before execution."""
 
-import contextlib
 import hashlib
 import importlib.util
 import io
@@ -12,7 +11,6 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "packaging/release/release.py"
@@ -22,7 +20,7 @@ from archive_guard import ArchiveError, regular_files
 SPEC = importlib.util.spec_from_file_location("release_under_test", SCRIPT)
 RELEASE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RELEASE)
-TOP = "kryprobe-v0.1.0-linux-x86_64"
+TOP = "kryprobe-stage-linux-x86_64"
 
 
 def sha(data):
@@ -52,14 +50,14 @@ class ArchiveInputs(unittest.TestCase):
             staging.mkdir()
             outside = root / "outside.tar.gz"
             outside.write_bytes(b"not a tar")
-            (staging / RELEASE.binary_stage_v2("0.4.0")).symlink_to(outside)
-            (staging / RELEASE.binary_stage_v2("0.4.0").replace(
+            (staging / RELEASE.binary_stage("0.4.0")).symlink_to(outside)
+            (staging / RELEASE.binary_stage("0.4.0").replace(
                 "linux-x86_64", "source")).write_bytes(b"not a tar")
             head, tree = root_identity()
             pins = {"$schema": "kryprobe/release-pins-2", "release": "0.4.0",
                     "source_commit": head, "source_tree": tree,
                     "payload": {rel: "a" * 64
-                                for rel in RELEASE.PAYLOAD_ORDER_V2},
+                                for rel in RELEASE.PAYLOAD_ORDER},
                     "vendor_tree_sha256": "b" * 64, "vendor_tree_files": 2}
             pin_file = root / "release-pins-0.4.0.json"
             pin_file.write_text(json.dumps(pins))
@@ -134,61 +132,6 @@ class ArchiveInputs(unittest.TestCase):
                 regular_files(path, TOP, allowed_files={"bin/kryprobe"},
                               max_members=1, max_bytes=len(payload)),
                 {f"{TOP}/bin/kryprobe": payload})
-
-    def test_later_symlink_cannot_replace_verified_cli_before_execution(self):
-        with tempfile.TemporaryDirectory(prefix="release-archive-") as scratch:
-            root = Path(scratch)
-            staging = root / "staging"
-            staging.mkdir()
-            payload = {
-                "cli": b"verified-cli",
-                "bpf_api": b"api-object",
-                "bpf_lifecycle": b"lifecycle-object",
-            }
-            vendor_blob = b"vendored"
-            vendor_listing = f"{sha(vendor_blob)}  vendor/f.txt\n"
-            pins = {
-                "$schema": "kryprobe/release-pins-1",
-                "release": "0.1.0",
-                "payload": {key: sha(data) for key, data in payload.items()},
-                "measured_checkpoints": {"t14": "d" * 40, "demo": "e" * 40},
-                "counts": {"tracked_source_files": 407,
-                           "binary_archive_members": 134,
-                           "source_archive_members": 3383},
-                "vendor_tree_files": 1,
-                "vendor_tree_sha256": sha(vendor_listing.encode()),
-                "gpl2_text_sha256": "f" * 64,
-            }
-            manifest = json.dumps({
-                "binary": {"sha256": pins["payload"]["cli"]},
-                "objects": [
-                    {"sha256": pins["payload"]["bpf_api"]},
-                    {"sha256": pins["payload"]["bpf_lifecycle"]},
-                ],
-                "pin_digests": [
-                    pins["payload"]["bpf_api"],
-                    pins["payload"]["bpf_lifecycle"],
-                ],
-            }).encode()
-            with tarfile.open(staging / f"{TOP}.tar.gz", "w:gz") as tar:
-                add_file(tar, f"{TOP}/bin/kryprobe", payload["cli"], 0o755)
-                add_file(tar, f"{TOP}/README.txt", b"replacement")
-                link = tarfile.TarInfo(f"{TOP}/bin/kryprobe")
-                link.type = tarfile.SYMTYPE
-                link.linkname = "../README.txt"
-                tar.addfile(link)
-                add_file(tar, f"{TOP}/bin/kryprobe-bpf/kcrypto.bpf.o", payload["bpf_api"])
-                add_file(tar, f"{TOP}/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o", payload["bpf_lifecycle"])
-                add_file(tar, f"{TOP}/manifest.json", manifest)
-            with tarfile.open(staging / "kryprobe-v0.1.0-source.tar.gz", "w:gz") as tar:
-                add_file(tar, "kryprobe-v0.1.0-source/vendor/f.txt", vendor_blob)
-            with mock.patch.object(RELEASE.subprocess, "run", side_effect=AssertionError(
-                "untrusted executable was reached"
-            )) as execute, contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(RELEASE.ReleaseError):
-                    RELEASE.verify_staging_v1(staging, pins, "0.1.0")
-                execute.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

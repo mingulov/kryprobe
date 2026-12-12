@@ -56,9 +56,6 @@ jobs:
           set -euo pipefail
           TAG="$RELEASE_TAG"
           printf '%s' "$TAG" | grep -Eq '^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
-          # v0.1.0 is already published: the workflow refuses it outright.
-          # Local-only reproduction via release.py (schema-1 path) remains.
-          if [ "$TAG" = v0.1.0 ]; then echo 'v0.1.0 is already published; the release workflow refuses v0.1.0' >&2; exit 1; fi
           PEEL="$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '/\^\{\}$/{peeled=$1} !/\^\{\}$/{plain=$1} END{if (peeled != "") print peeled; else print plain}')"
           printf '%s' "$PEEL" | grep -Eq '^[0-9a-f]{40}$' || { echo "tag has no peeled commit" >&2; exit 1; }
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -136,14 +133,10 @@ jobs:
       PINS_SHA: ${{ needs.require-green.outputs.pins_sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: refuse already-published v0.1.0
-        run: |
-          set -euo pipefail
-          if [ "$TAG" = v0.1.0 ]; then echo 'v0.1.0 is already published; the release workflow refuses v0.1.0' >&2; exit 1; fi
       - name: checkout tag sources
         # Pinned: actions/checkout v4.2.2 (release pipelines pin actions).
-        # Full history: the v0.1.0 path diffs runtime build inputs against
-        # the measured T14 commit.
+        # Full history: the pins-descendant gate diffs the pins commit
+        # against the tag peel.
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ env.TAG }}
@@ -166,13 +159,8 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$TAG" | grep -Eq '^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
-          # v0.1.0 was already refused by the first step, before any checkout.
           VER="${TAG#v}"
-          case "$VER" in
-            0.1.0) PINS_FILE="packaging/release-pins.json" ;;
-            0.2.0) PINS_FILE="packaging/release-pins-v020.json" ;;
-            *) PINS_FILE="packaging/release-pins-$VER.json" ;;
-          esac
+          PINS_FILE="packaging/release-pins-$VER.json"
           echo "pins_file=$PINS_FILE" >> "$GITHUB_OUTPUT"
           echo "bin_asset=kryprobe-$TAG-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
           echo "src_asset=kryprobe-$TAG-source.tar.gz" >> "$GITHUB_OUTPUT"

@@ -1,49 +1,50 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # KryProbe release packaging (any tag)
 
-One releaser for any `vX.Y.Z` tag: `packaging/release/release.py`
-derives stage and asset names (`kryprobe-vX.Y.Z-*`), the notes path
-(`docs/releases/vX.Y.Z.md`, which must exist in the pinned source) and
-the pins filename from `--tag`. There are no per-version code copies.
+One schema-2-only releaser for any `vX.Y.Z` tag:
+`packaging/release/release.py` derives stage and asset names
+(`kryprobe-vX.Y.Z-*`), the notes path (`docs/releases/vX.Y.Z.md`, which
+must exist in the pinned source) and the pins filename from `--tag`.
+There are no per-version code copies.
 
 The release consumes an exact source commit, staged payloads, and
 vendored dependency sources with their notices. It produces five files:
 the binary archive, corresponding source archive, release notes, manifest,
 and `SHA256SUMS`. No measurement telemetry or VM files enter either archive.
 
-Safety properties, enforced for every tag: pins-shape validation
-including `release == tag version`; exact source commit/tree enforcement
-(schema 2) or tag-peel plus zero-T14-delta enforcement (historical
-v0.1.0); untrusted-staging archive guards (`archive_guard.py`, shared);
-deterministic double-build byte comparison; an installed-consumer check
-including the release version; portable-notes link resolution against the
-pinned source; readback discipline on every delivered byte. Raw
-measurement evidence is never a release asset or staging input (ADR-0012);
-unexpected staging files are refused and the pipeline never auto-deletes
-stray draft assets — the operator cleans the draft.
+Safety properties, enforced for every tag: schema-2 pins-shape
+validation including `release == tag version`; exact source
+commit/tree enforcement; untrusted-staging archive guards
+(`archive_guard.py`, shared); deterministic double-build byte
+comparison; an installed-consumer check including the release version;
+portable-notes link resolution against the pinned source; readback
+discipline on every delivered byte. Raw measurement evidence is never
+a release asset or staging input (ADR-0012); unexpected staging files
+are refused and the pipeline never auto-deletes stray draft assets —
+the operator cleans the draft.
 
 ## Pins files: data, not code
 
-Per-release measured values live in per-release pins files, one shared
-schema each:
+Each release carries exactly one pins file with its measured values,
+under one shared schema (`kryprobe/release-pins-2`: exact source
+commit/tree, four payload digests, vendor-tree count and hash):
 
-- `packaging/release-pins.json` — v0.1.0 historical record (schema 1:
-  three payloads, T14 checkpoints, member counts, GPL-2 text pin).
-  Only runs for tag `v0.1.0`.
-- `packaging/release-pins-v020.json` — v0.2.0 bootstrap placeholder
-  (schema 2, nulls; the candidate was absorbed unpublished).
-- `packaging/release-pins-<ver>.json` — every newer release, dotted
-  version (schema 2: exact source commit/tree, four payload digests,
-  vendor-tree count and hash).
-
-The dotted pattern matches the tag, archive and notes names
-(`vX.Y.Z`, `kryprobe-vX.Y.Z-*`, `vX.Y.Z.md`) without ambiguity; the two
-older names are grandfathered and `release.py` enforces the mapping, so
-a mislabeled or cross-release pins file is refused before anything else.
+- `packaging/release-pins-<ver>.json` — the pins file for release
+  `<ver>`, dotted to match the tag, archive and notes names (`vX.Y.Z`,
+  `kryprobe-vX.Y.Z-*`, `vX.Y.Z.md`) without ambiguity. `release.py`
+  enforces the mapping, so a mislabeled or cross-release pins file is
+  refused before anything else.
 
 A pins file in the source commit is always a null template: a Git commit
 cannot contain its own hash. Filled pins land later on a pins-only
 descendant commit (below), never in the source commit itself.
+`release.py` refuses null pins, so a bootstrap pins file can never
+assemble or publish — and any tag without valid schema-2 pins is
+refused outright, with no version-specific code.
+
+The older `packaging/release-pins.json` and
+`packaging/release-pins-v020.json` files are preserved historical data
+records only; the schema-2-only releaser refuses them.
 
 ## Prepare inputs locally
 
@@ -107,11 +108,6 @@ for top, inputs in names:
 PY
 ```
 
-The historical v0.1.0 staging names carry no `-stage-` infix
-(`kryprobe-v0.1.0-linux-x86_64.tar.gz`,
-`kryprobe-v0.1.0-source.tar.gz`); `release.py` selects staging names by
-pins schema.
-
 After source and payload qualification, derive and independently review
 the source commit/tree, all four payload SHA-256 values, and the
 vendor/notice file count and canonical listing hash
@@ -152,11 +148,9 @@ draft. Dispatch example:
 gh workflow run release.yml -f tag=v0.4.0 -f pins_sha=<pins-only-descendant-sha>
 ```
 
-`v0.1.0` is already published, so the workflow refuses it outright in
-both jobs (`v0.1.0 is already published; the release workflow refuses
-v0.1.0`). Local-only reproduction of `v0.1.0` via `release.py`
-(schema-1 path: `--tag v0.1.0` with `packaging/release-pins.json`)
-remains and is covered by the release test suite.
+A tag without valid schema-2 pins is refused by `release.py` itself
+(missing, null or wrong-schema pins file), so the workflow carries no
+per-version gating.
 
 Follow-ups explicitly not done here: the sparse-checkout single-file
 semantics need a first-dispatch smoke check, and splitting the
