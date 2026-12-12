@@ -62,10 +62,73 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          # Multiline guard first: reject any newline in the input before
+          # any other check, so a crafted tag cannot smuggle extra
+          # lines into $GITHUB_OUTPUT.
+          case "${RELEASE_TAG:-}" in
+          *'
+          '*) echo 'tag must be a single line' >&2; exit 1 ;;
+          esac
           TAG="$RELEASE_TAG"
-          printf '%s' "$TAG" | grep -Eq '^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
-          PEEL="$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '/\^\{\}$/{peeled=$1} !/\^\{\}$/{plain=$1} END{if (peeled != "") print peeled; else print plain}')"
-          printf '%s' "$PEEL" | grep -Eq '^[0-9a-f]{40}$' || { echo "tag has no peeled commit" >&2; exit 1; }
+          # Whole-value tag check: vX.Y.Z shape via case patterns only.
+          # Never line-oriented grep here: grep passes when ANY line
+          # matches, so a multiline value would slip through.
+          is_release_tag() {
+            case "$1" in
+              v*) ;;
+              *) return 1 ;;
+            esac
+            rest="${1#v}"
+            case "$rest" in
+              *[!0-9.]*) return 1 ;;
+            esac
+            part1="${rest%%.*}"
+            tail1="${rest#*.}"
+            case "$rest" in *.*) ;; *) return 1 ;; esac
+            case "$tail1" in *.*) ;; *) return 1 ;; esac
+            part2="${tail1%%.*}"
+            part3="${tail1#*.}"
+            case "$part3" in *.*) return 1 ;; esac
+            case "$part1" in ""|*[!0-9]*) return 1 ;; esac
+            case "$part2" in ""|*[!0-9]*) return 1 ;; esac
+            case "$part3" in ""|*[!0-9]*) return 1 ;; esac
+          }
+          is_release_tag "$TAG" || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
+          # Whole-value SHA check: exactly 40 chars, all lowercase hex.
+          is_full_sha() {
+            case "$1" in
+              ????????????????????????????????????????) ;;
+              *) return 1 ;;
+            esac
+            case "$1" in
+              *[!0-9a-f]*) return 1 ;;
+            esac
+          }
+          # Exact-match rule: git ls-remote patterns match suffixes, so
+          # the output may carry decoys (requesting refs/tags/v0.4.0 can
+          # also return refs/original/refs/tags/v0.4.0). Full ref names
+          # are compared for equality ($2 == want); zero or multiple
+          # exact hits fail closed. Exactly one logical ref: prefer the
+          # peeled ^{} line when present (annotated tags), else the
+          # plain hit.
+          WANT="refs/tags/$TAG"
+          PEEL="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$WANT" "$WANT^{}" | awk -v want="$WANT" '
+            $2 == want {plain=$1; c_plain++}
+            $2 == want"^{}" {peeled=$1; c_peeled++}
+            END {
+              if (c_plain > 1 || c_peeled > 1) exit 1
+              if (peeled != "") print peeled
+              else if (plain != "") print plain
+              else exit 1
+            }')" || { echo "tag has no peeled commit" >&2; exit 1; }
+          # The peel comes from ls-remote output: refuse any newline
+          # before validating, so a crafted ref cannot smuggle extra
+          # lines into $GITHUB_OUTPUT.
+          case "${PEEL:-}" in
+          *'
+          '*) echo "tag has no peeled commit" >&2; exit 1 ;;
+          esac
+          is_full_sha "$PEEL" || { echo "tag has no peeled commit" >&2; exit 1; }
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "peel=$PEEL" >> "$GITHUB_OUTPUT"
           echo "tag $TAG peels to $PEEL"
@@ -75,8 +138,27 @@ jobs:
           PINS_SHA_INPUT: ${{ inputs.pins_sha }}
         run: |
           set -euo pipefail
+          # Multiline guard first: reject any newline in the input before
+          # any other check, so a crafted pins_sha cannot smuggle extra
+          # lines into $GITHUB_OUTPUT.
+          case "${PINS_SHA_INPUT:-}" in
+          *'
+          '*) echo 'pins ref must be a single line' >&2; exit 1 ;;
+          esac
           PINS_SHA="$PINS_SHA_INPUT"
-          printf '%s' "$PINS_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo 'pins ref is not a full commit SHA' >&2; exit 1; }
+          # Whole-value SHA check: exactly 40 chars, all lowercase hex.
+          # Never line-oriented grep here: grep passes when ANY line
+          # matches, so a multiline value would slip through.
+          is_full_sha() {
+            case "$1" in
+              ????????????????????????????????????????) ;;
+              *) return 1 ;;
+            esac
+            case "$1" in
+              *[!0-9a-f]*) return 1 ;;
+            esac
+          }
+          is_full_sha "$PINS_SHA" || { echo 'pins ref is not a full commit SHA' >&2; exit 1; }
           echo "pins_sha=$PINS_SHA" >> "$GITHUB_OUTPUT"
           echo "pins $PINS_SHA"
       - name: resolve tooling ref

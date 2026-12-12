@@ -93,6 +93,28 @@ class PublishFlowWiringTest(unittest.TestCase):
             line for line in self._tooling_run_script().splitlines()
             if not line.strip().startswith("#"))
 
+    def _step_run_script(self, name):
+        step_start = self.require_green.index(f"- name: {name}")
+        step_end = self.require_green.index(
+            "- name:", step_start + len(f"- name: {name}"))
+        step = self.require_green[step_start:step_end]
+        return step[step.index("run: |"):]
+
+    def _step_code(self, name):
+        # Full-line comments stripped: rationale comments name the
+        # anti-patterns (grep, ls-remote) they forbid.
+        return "\n".join(
+            line for line in self._step_run_script(name).splitlines()
+            if not line.strip().startswith("#"))
+
+    def _sh_function(self, run_script, name):
+        lines = run_script.splitlines()
+        start = next(i for i, line in enumerate(lines)
+                     if line.strip() == f"{name}() {{")
+        end = next(i for i in range(start + 1, len(lines))
+                   if lines[i].strip() == "}")
+        return "\n".join(lines[start:end + 1])
+
     def test_tools_ref_input_defaults_to_tag(self):
         self.assertIn("tools_ref:", self.text)
         # tools_ref input must reach the script via env indirection,
@@ -131,7 +153,12 @@ class PublishFlowWiringTest(unittest.TestCase):
         self.assertIn("echo \"tooling_sha=$TOOLING_SHA\" >> \"$GITHUB_OUTPUT\"",
                       self.require_green)
         # Full-SHA fast path plus tag/branch/refs spellings, hex-validated.
-        self.assertIn("grep -Eq '^[0-9a-f]{40}$'", self.require_green)
+        # require-green validates whole values (case patterns), never
+        # line-oriented grep: grep passes when ANY line matches.
+        require_green_code = "\n".join(
+            line for line in self.require_green.splitlines()
+            if not line.strip().startswith("#"))
+        self.assertNotIn("grep", require_green_code)
         self.assertIn('"refs/tags/$TOOLS_REF"', self.require_green)
         self.assertIn('"refs/heads/$TOOLS_REF"', self.require_green)
         self.assertIn("tooling SHA malformed", self.require_green)
@@ -253,6 +280,159 @@ class PublishFlowWiringTest(unittest.TestCase):
                     "a" * 40 + "\n" + "b" * 40, " a" * 20):
             with self.subTest(value=repr(bad)):
                 self.assertFalse(accepts(bad))
+
+    def test_tag_pins_use_env_indirection(self):
+        self.assertIn(
+            "RELEASE_TAG: ${{ inputs.tag }}",
+            self.require_green)
+        self.assertIn(
+            "PINS_SHA_INPUT: ${{ inputs.pins_sha }}",
+            self.require_green)
+        for name in ("resolve tag", "validate pins ref"):
+            with self.subTest(step=name):
+                self.assertNotIn(
+                    "${{ inputs", self._step_run_script(name))
+
+    def test_tag_pins_reject_multiline_input_first(self):
+        # A literal-newline case arm refuses multiline input before any
+        # other check, so a crafted tag or pins_sha cannot smuggle
+        # extra lines into $GITHUB_OUTPUT.
+        resolve = self._step_run_script("resolve tag")
+        self.assertRegex(resolve, r"\*'\n\s+'\*\)")
+        self.assertIn("tag must be a single line", resolve)
+        tag_guard = resolve.index("tag must be a single line")
+        self.assertLess(tag_guard, resolve.index("is_release_tag() {"))
+        self.assertLess(tag_guard, resolve.index('is_release_tag "$TAG"'))
+        self.assertLess(tag_guard, resolve.index("ls-remote"))
+        # The ls-remote-derived peel is newline-guarded too, before its
+        # own validation; both guards fail closed with static messages.
+        self.assertIn('case "${PEEL:-}" in', resolve)
+        peel_guard = resolve.index('case "${PEEL:-}" in')
+        self.assertLess(peel_guard, resolve.index('is_full_sha "$PEEL"'))
+        pins = self._step_run_script("validate pins ref")
+        self.assertRegex(pins, r"\*'\n\s+'\*\)")
+        self.assertIn("pins ref must be a single line", pins)
+        pins_guard = pins.index("pins ref must be a single line")
+        self.assertLess(pins_guard, pins.index("is_full_sha() {"))
+        self.assertLess(
+            pins_guard, pins.index('is_full_sha "$PINS_SHA"'))
+        # No line-oriented matching left in either step: grep passes
+        # when ANY line matches.
+        self.assertNotIn("grep", self._step_code("resolve tag"))
+        self.assertNotIn("grep", self._step_code("validate pins ref"))
+        # Functional: the guard arm refuses a newline-bearing value.
+        guard_arm = "case \"$1\" in *'\n'*) exit 1 ;; esac; exit 0"
+        proc = subprocess.run(
+            ["sh", "-c", guard_arm, "guard", "v0.4.0\nv9.9.9"])
+        self.assertNotEqual(proc.returncode, 0)
+        proc = subprocess.run(
+            ["sh", "-c", guard_arm, "guard", "v0.4.0"])
+        self.assertEqual(proc.returncode, 0)
+
+    def test_tag_check_is_whole_value(self):
+        run_script = self._step_run_script("resolve tag")
+        # vX.Y.Z shape as whole-value case patterns; the step never
+        # pipes the tag to grep.
+        self.assertIn("is_release_tag() {", run_script)
+        self.assertIn('is_release_tag "$TAG"', run_script)
+        self.assertIn("tag is not a vX.Y.Z release tag", run_script)
+        self.assertIn("*[!0-9.]*)", run_script)
+        # Functional: the shipped function accepts valid tags and
+        # refuses malformed and multiline values.
+        func = self._sh_function(run_script, "is_release_tag")
+
+        def accepts(value):
+            return subprocess.run(
+                ["sh", "-c", func + '; is_release_tag "$1"',
+                 "check", value],
+                capture_output=True).returncode == 0
+
+        for good in ("v0.4.0", "v10.20.30", "v0.0.0", "v1.2.300"):
+            with self.subTest(value=good):
+                self.assertTrue(accepts(good))
+        for bad in ("", "v1.2", "v1.2.3.4", "1.2.3", "v1.2.x",
+                    "v1..3", "vv1.2.3", "v.2.3", "v1.2.", "V1.2.3",
+                    "v1.2.3a", " v1.2.3", "v1.2.3 ",
+                    "v1.2.3\nv9.9.9", "v1.2.3\n"):
+            with self.subTest(value=repr(bad)):
+                self.assertFalse(accepts(bad))
+
+    def test_pins_sha_check_is_whole_value(self):
+        run_script = self._step_run_script("validate pins ref")
+        # Length 40 plus lowercase-hex charset as whole-value case
+        # patterns; the step never pipes the value to grep.
+        self.assertIn("?" * 40 + ") ;;", run_script)
+        self.assertIn("*[!0-9a-f]*)", run_script)
+        self.assertIn("pins ref is not a full commit SHA", run_script)
+        self.assertIn('is_full_sha "$PINS_SHA"', run_script)
+        # Functional: the shipped function accepts valid SHAs and
+        # refuses malformed and multiline values.
+        func = self._sh_function(run_script, "is_full_sha")
+
+        def accepts(value):
+            return subprocess.run(
+                ["sh", "-c", func + '; is_full_sha "$1"',
+                 "check", value],
+                capture_output=True).returncode == 0
+
+        self.assertTrue(accepts("a" * 40))
+        self.assertTrue(accepts("0123456789abcdef" * 2 + "01234567"))
+        for bad in ("", "a" * 39, "a" * 41, "g" * 40, "A" * 40,
+                    "a" * 40 + "\n" + "b" * 40, " a" * 20):
+            with self.subTest(value=repr(bad)):
+                self.assertFalse(accepts(bad))
+
+    def test_tag_exact_match_beats_decoy(self):
+        run_script = self._step_run_script("resolve tag")
+        # Full ref names compared for equality, never substring or
+        # suffix match: ls-remote patterns can return decoys such as
+        # refs/original/refs/tags/v0.4.0 for refs/tags/v0.4.0.
+        self.assertIn('WANT="refs/tags/$TAG"', run_script)
+        self.assertIn("$2 == want", run_script)
+        self.assertIn('$2 == want"^{}"', run_script)
+        # Fail closed on zero or multiple exact hits.
+        self.assertIn("c_plain > 1 || c_peeled > 1", run_script)
+        # Functional: the documented rule against a fixture carrying a
+        # refs/original/ decoy, in both orders; the exact ref wins.
+        rule = (
+            "$2 == want {plain=$1; c_plain++} "
+            '$2 == want"^{}" {peeled=$1; c_peeled++} '
+            "END { if (c_plain > 1 || c_peeled > 1) exit 1; "
+            'if (peeled != "") print peeled; '
+            'else if (plain != "") print plain; else exit 1 }'
+        )
+        exact, decoy = "b" * 40, "a" * 40
+        fixtures = (
+            f"{decoy}\trefs/original/refs/tags/v0.4.0\n"
+            f"{exact}\trefs/tags/v0.4.0\n",
+            f"{exact}\trefs/tags/v0.4.0\n"
+            f"{decoy}\trefs/original/refs/tags/v0.4.0\n",
+        )
+        for body in fixtures:
+            proc = subprocess.run(
+                ["awk", "-v", "want=refs/tags/v0.4.0", rule],
+                input=body, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout.strip(), exact)
+        # Peeled ^{} wins when present; zero hits and duplicate exact
+        # hits fail closed.
+        proc = subprocess.run(
+            ["awk", "-v", "want=refs/tags/v0.4.0", rule],
+            input=f"{'c' * 40}\trefs/tags/v0.4.0\n"
+                  f"{'d' * 40}\trefs/tags/v0.4.0^{{}}\n",
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "d" * 40)
+        proc = subprocess.run(
+            ["awk", "-v", "want=refs/tags/v9.9.9", rule],
+            input=fixtures[0], capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        proc = subprocess.run(
+            ["awk", "-v", "want=refs/tags/v0.4.0", rule],
+            input=f"{exact}\trefs/tags/v0.4.0\n"
+                  f"{decoy}\trefs/tags/v0.4.0\n",
+            capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
 
     def test_publish_consumes_resolved_tooling_sha(self):
         # Publish checks out and asserts the same SHA require-green
