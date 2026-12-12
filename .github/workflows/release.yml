@@ -83,19 +83,83 @@ jobs:
         id: tooling
         env:
           TOOLS_REF_INPUT: ${{ inputs.tools_ref }}
-          RESOLVED_TAG: ${{ steps.resolve.outputs.tag }}
+          RESOLVED_PEEL: ${{ steps.resolve.outputs.peel }}
         run: |
           set -euo pipefail
-          TOOLS_REF="${TOOLS_REF_INPUT:-$RESOLVED_TAG}"
-          if printf '%s' "$TOOLS_REF" | grep -Eq '^[0-9a-f]{40}$'; then
-            TOOLING_SHA="$TOOLS_REF"
-          elif printf '%s' "$TOOLS_REF" | grep -Eq '^refs/'; then
-            TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$TOOLS_REF" "$TOOLS_REF^{}" | awk '/\^\{\}$/{peeled=$1} !/\^\{\}$/{plain=$1} END{if (peeled != "") print peeled; else print plain}')"
+          # Multiline guard first: reject any newline in the input before
+          # any other check, so a crafted tools_ref cannot smuggle extra
+          # lines into $GITHUB_OUTPUT.
+          case "${TOOLS_REF_INPUT:-}" in
+          *'
+          '*) echo 'tools_ref must be a single line' >&2; exit 1 ;;
+          esac
+          # Whole-value SHA check: exactly 40 chars, all lowercase hex.
+          # Never line-oriented grep here: grep passes when ANY line
+          # matches, so a multiline value would slip through.
+          is_full_sha() {
+            case "$1" in
+              ????????????????????????????????????????) ;;
+              *) return 1 ;;
+            esac
+            case "$1" in
+              *[!0-9a-f]*) return 1 ;;
+            esac
+          }
+          # Default-equals-tag via the already-resolved, CI-gated tag peel:
+          # an empty/unset tools_ref reuses PEEL directly. ls-remote runs
+          # ONLY when tools_ref is explicitly given, so default tooling can
+          # never come from a different commit than the gated peel.
+          if [ -z "${TOOLS_REF_INPUT:-}" ]; then
+            TOOLING_SHA="$RESOLVED_PEEL"
+            TOOLS_REF='(default: tag peel)'
           else
-            TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/tags/$TOOLS_REF" "refs/tags/$TOOLS_REF^{}" "refs/heads/$TOOLS_REF" | awk '/\^\{\}$/{peeled=$1} !/\^\{\}$/{plain=$1} END{if (peeled != "") print peeled; else print plain}')"
+            TOOLS_REF="$TOOLS_REF_INPUT"
+            if is_full_sha "$TOOLS_REF"; then
+              TOOLING_SHA="$TOOLS_REF"
+            elif [ "${TOOLS_REF#refs/}" != "$TOOLS_REF" ]; then
+              # Exact-match rule: git ls-remote patterns match suffixes, so
+              # the output may carry decoys (requesting refs/heads/main can
+              # also return refs/original/refs/heads/main). Full ref names
+              # are compared for equality ($2 == want); zero or multiple
+              # exact hits fail closed. Exactly one logical ref: prefer the
+              # peeled ^{} line when present (annotated tags), else the
+              # plain hit.
+              WANT="$TOOLS_REF"
+              TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$WANT" "$WANT^{}" | awk -v want="$WANT" '
+                $2 == want {plain=$1; c_plain++}
+                $2 == want"^{}" {peeled=$1; c_peeled++}
+                END {
+                  if (c_plain > 1 || c_peeled > 1) exit 1
+                  if (peeled != "") print peeled
+                  else if (plain != "") print plain
+                  else exit 1
+                }')" || { echo "tooling ref has no commit" >&2; exit 1; }
+            else
+              # Short-name rule: exact-match refs/tags/<name> and
+              # refs/heads/<name> for equality; zero hits, duplicate lines
+              # for one ref, or a tag+branch name collision all fail closed.
+              # Exactly one logical ref: prefer the tag peeled ^{} line when
+              # present, else the tag plain hit, else the branch hit.
+              WANT_TAG="refs/tags/$TOOLS_REF"
+              WANT_BRANCH="refs/heads/$TOOLS_REF"
+              TOOLING_SHA="$(git ls-remote "https://github.com/${{ github.repository }}.git" "$WANT_TAG" "$WANT_TAG^{}" "$WANT_BRANCH" | awk -v tag="$WANT_TAG" -v branch="$WANT_BRANCH" '
+                $2 == tag {tag_plain=$1; c_tag++}
+                $2 == tag"^{}" {tag_peeled=$1; c_tagpeeled++}
+                $2 == branch {branch_sha=$1; c_branch++}
+                END {
+                  if (c_tag > 1 || c_tagpeeled > 1 || c_branch > 1) exit 1
+                  tag_hit = (tag_plain != "" || tag_peeled != "")
+                  branch_hit = (branch_sha != "")
+                  if (tag_hit && branch_hit) exit 1
+                  if (tag_peeled != "") print tag_peeled
+                  else if (tag_plain != "") print tag_plain
+                  else if (branch_sha != "") print branch_sha
+                  else exit 1
+                }')" || { echo "tooling ref has no commit" >&2; exit 1; }
+            fi
           fi
-          test -n "$TOOLING_SHA" || { echo "tooling ref has no commit" >&2; exit 1; }
-          printf '%s' "$TOOLING_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "tooling SHA malformed" >&2; exit 1; }
+          test -n "${TOOLING_SHA:-}" || { echo "tooling ref has no commit" >&2; exit 1; }
+          is_full_sha "$TOOLING_SHA" || { echo "tooling SHA malformed" >&2; exit 1; }
           echo "tooling_sha=$TOOLING_SHA" >> "$GITHUB_OUTPUT"
           echo "tooling $TOOLS_REF resolves to $TOOLING_SHA"
       - name: checkout release tooling
