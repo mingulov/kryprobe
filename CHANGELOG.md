@@ -5,20 +5,26 @@ All notable user-facing changes to the KryProbe thin spine. The
 `kryprobe.event/v0` session schema is frozen and never appears here;
 any schema change requires an ADR plus a version bump.
 
-## 0.2.0 — in development, unreleased
+## 0.3.0
 
-- Workload-level kernel-crypto views, policy evaluation and coverage
-  reporting are being qualified on the final source and installed
-  artifacts. The supported performance/detail envelope is pending
-  fresh measurements under the owner-accepted GO rule.
-- Staged installation now carries the matching workload helper, records
+- Absorbs the unreleased 0.2.0 candidate scope; 0.2.0 was never
+  published or tagged.
+- Workload-level kernel-crypto views group observed API-return counts
+  by cgroup or container and can narrow a capture to one exact cgroup.
+- Staged installation carries the matching workload helper, records
   four measured payloads, supports bounded receipt-based uninstall and
   reports incomplete live installation with exit 3.
-- Duration, policy verdict, evidence-exit and privilege boundaries have
-  scoped host regressions; final live and release gates remain open.
-- New live JSON reports redact sampled kernel stack IPs by default;
+- Scoped policy checks, report and watch exits preserve incomplete
+  coverage and unevaluable rules as `INCONCLUSIVE` (exit 3) instead of
+  a false `CLEAN`. `--duration` is bounded to 1–86400 seconds.
+- Live JSON reports redact sampled kernel stack IPs by default;
   `--expose-stack-ips` explicitly includes them for local diagnosis.
   Historical stored files retain their original bytes.
+
+## 0.2.0 — absorbed into 0.3.0, never released
+
+See 0.3.0 above; the candidate notes are kept at
+docs/releases/v0.2.0.md as the absorbed scope record.
 
 ## 0.1.0 — first public release
 

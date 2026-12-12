@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """AF_ALG hash workload mirroring kryprobe-testkit hash_digest (single-shot).
 
 One op socket, N x (send 64B 0xAA + read digest). Ground truth comes

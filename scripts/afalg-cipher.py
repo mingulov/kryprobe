@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """AF_ALG skcipher workload mirroring kryprobe-testkit skcipher_roundtrip.
 
 key 16B 0x42, IV 16B 0x11, pt 32B 0xAA, accept per op.
