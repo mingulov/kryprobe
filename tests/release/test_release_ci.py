@@ -68,6 +68,8 @@ class PublishFlowWiringTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.text = (ROOT / ".github/workflows/release.yml").read_text()
+        cls.require_green = cls.text[cls.text.index("  require-green:"):
+                                     cls.text.index("\n  publish:")]
         cls.publish = cls.text[cls.text.index("\n  publish:"):]
 
     def test_manual_dispatch_with_tag_and_pins(self):
@@ -75,6 +77,41 @@ class PublishFlowWiringTest(unittest.TestCase):
         self.assertIn("tag:", self.text)
         self.assertIn("pins_sha:", self.text)
         self.assertNotIn("  push:\n", self.text)
+
+    def test_tools_ref_input_defaults_to_tag(self):
+        self.assertIn("tools_ref:", self.text)
+        self.assertIn(
+            "TOOLS_REF=\"${{ inputs.tools_ref || "
+            "steps.resolve.outputs.tag }}\"",
+            self.require_green)
+
+    def test_tooling_resolution_pins_full_sha(self):
+        self.assertIn("- name: resolve tooling ref", self.require_green)
+        self.assertIn("tooling_sha: ${{ steps.tooling.outputs.tooling_sha }}",
+                      self.require_green)
+        self.assertIn("echo \"tooling_sha=$TOOLING_SHA\" >> \"$GITHUB_OUTPUT\"",
+                      self.require_green)
+        # Full-SHA fast path plus tag/branch/refs spellings, hex-validated.
+        self.assertIn("grep -Eq '^[0-9a-f]{40}$'", self.require_green)
+        self.assertIn('"refs/tags/$TOOLS_REF"', self.require_green)
+        self.assertIn('"refs/heads/$TOOLS_REF"', self.require_green)
+        self.assertIn("tooling SHA malformed", self.require_green)
+
+    def test_publish_consumes_resolved_tooling_sha(self):
+        # Publish checks out and asserts the same SHA require-green
+        # resolved: the tooling cannot drift from the tree the verifier
+        # ran from.
+        self.assertIn(
+            "TOOLING_SHA: ${{ needs.require-green.outputs.tooling_sha }}",
+            self.publish)
+        self.assertIn("ref: ${{ env.TOOLING_SHA }}", self.publish)
+        self.assertIn(
+            'test "$(git -C tools rev-parse HEAD)" = "$TOOLING_SHA"',
+            self.publish)
+        self.assertIn(
+            'test "$(git -C tools rev-parse HEAD)" = '
+            '"${{ steps.tooling.outputs.tooling_sha }}"',
+            self.require_green)
 
     def test_single_verifier_with_tag_tree_ci_yml(self):
         self.assertIn("verify-release-ci.py", self.text)
@@ -91,8 +128,16 @@ class PublishFlowWiringTest(unittest.TestCase):
     def test_pins_only_descendant_wiring(self):
         self.assertIn("merge-base --is-ancestor", self.publish)
         self.assertIn("diff --name-only", self.publish)
-        self.assertIn("--pins \"tools/${{ steps.names.outputs.pins_file }}\"",
+        # The pins commit is fetched into the tag checkout, gated there,
+        # and its reviewed pins file extracted under the derived name.
+        self.assertIn('git -C src fetch --no-tags origin "$PINS_SHA"',
                       self.publish)
+        self.assertIn(
+            'git -C src show "$PINS_SHA:${{ steps.names.outputs.pins_file }}"',
+            self.publish)
+        self.assertIn("--pins \"${{ steps.names.outputs.pins_file }}\"",
+                      self.publish)
+        self.assertNotIn("--pins \"tools/", self.publish)
 
     def test_publish_flow_order(self):
         steps = [

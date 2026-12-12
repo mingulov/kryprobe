@@ -135,17 +135,28 @@ python3 -B packaging/release/release.py --tag "v$VER" \
 
 ## Publish via the release workflow
 
-The manually dispatched `release.yml` takes any `vX.Y.Z` tag plus the
-pins-only descendant SHA. It requires an existing owner-approved tag and
-staging draft, exact-commit CI green on the tag peel (lanes parsed from
-the tag tree's own `ci.yml`, so each tag is gated on the lanes its own
-tree ran), then verifies staging, assembles deterministically, uploads
-the pipeline bytes over the draft, downloads them back and verifies,
-attests every dist asset with Sigstore provenance, and publishes the
-draft. Dispatch example:
+The manually dispatched `release.yml` takes any `vX.Y.Z` tag, the
+pins-only descendant SHA, and an optional `tools_ref` naming the ref
+that carries `packaging/release/*`. It requires an existing
+owner-approved tag and staging draft, exact-commit CI green on the tag
+peel (lanes parsed from the tag tree's own `ci.yml`, so each tag is
+gated on the lanes its own tree ran), then verifies staging, assembles
+deterministically, uploads the pipeline bytes over the draft, downloads
+them back and verifies, attests every dist asset with Sigstore
+provenance, and publishes the draft.
+
+`tools_ref` defaults to the tag itself, which is correct for any tag
+cut after this releaser merged: `require-green` resolves the ref
+(full SHA, `refs/...`, tag or branch spelling) to a full immutable
+SHA, and `publish` checks out and asserts that same SHA, so the
+tooling cannot drift from the tree the verifier ran from. Tags cut
+before the releaser merged cannot use the default: the v0.4.0 tag
+tree has no `release.py`, and its pins-only descendant may add only
+the pins file, so the owner dispatches `tools_ref` at the reviewed
+main commit that carries the release tooling:
 
 ```sh
-gh workflow run release.yml -f tag=v0.4.0 -f pins_sha=<pins-only-descendant-sha>
+gh workflow run release.yml -f tag=v0.4.0 -f pins_sha=<pins-only-descendant-sha> -f tools_ref=<reviewed-main-sha>
 ```
 
 A tag without valid schema-2 pins is refused by `release.py` itself
