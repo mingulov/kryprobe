@@ -914,6 +914,57 @@ fn rule_source_must_match_observation_source() {
 }
 
 #[test]
+fn dry_capture_zero_call_totals_is_not_deny_evidence() {
+    // Codex T1 BLOCKER: a dry capture still emits its totals
+    // carrier (KTOT reads, zero calls) — a vacuous "deny any
+    // activity" rule must not violate on it. Unevaluable (not
+    // Clean): no activity evidence answers the rule.
+    let mut dry = totals_obs(1);
+    dry.backend_payload["counts"]["calls"] = serde_json::json!(0);
+    dry.backend_payload["counts"]["ok"] = serde_json::json!(0);
+    let text = policy_yaml(
+        &deny_rule("deny-all", "kernel-crypto", "", "deny")
+            .replace("    match:\n", "    match: {}\n"),
+    );
+    let policy = parse_policy(&text).expect("parses");
+    match evaluate(&policy, &[dry], &complete_coverage()) {
+        PolicyVerdict::Violation { .. } => {
+            panic!("dry capture must not violate a vacuous deny");
+        }
+        PolicyVerdict::Inconclusive { missing_dims } => {
+            assert!(
+                missing_dims.iter().any(|dim| dim == "evidence-shape"),
+                "dry capture is unevaluable: {missing_dims:?}"
+            );
+        }
+        other => panic!("dry capture reads Inconclusive, got {other:?}"),
+    }
+}
+
+#[test]
+fn nonzero_totals_carrier_still_counts_as_activity() {
+    // Positive-traffic control for the dry BLOCKER pin: a totals
+    // carrier WITH calls is activity evidence — the vacuous deny
+    // still fires on it.
+    let text = policy_yaml(
+        &deny_rule("deny-all", "kernel-crypto", "", "deny")
+            .replace("    match:\n", "    match: {}\n"),
+    );
+    let policy = parse_policy(&text).expect("parses");
+    match evaluate(
+        &policy,
+        std::slice::from_ref(&totals_obs(1)),
+        &complete_coverage(),
+    ) {
+        PolicyVerdict::Violation { rule, obs_ids, .. } => {
+            assert_eq!(rule, "deny-all");
+            assert_eq!(obs_ids.len(), 1);
+        }
+        other => panic!("active totals must violate a vacuous deny, got {other:?}"),
+    }
+}
+
+#[test]
 fn empty_match_matches_every_observation_of_source() {
     let observations = vec![
         agg_obs(

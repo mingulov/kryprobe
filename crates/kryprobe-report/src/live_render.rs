@@ -561,18 +561,22 @@ pub fn render_lifecycle_histograms(obs: &[NativeObservation]) -> String {
 /// (cumulative snapshots), then classes/contexts sum; idents never
 /// render as rows; `TOTAL(api-returns)` comes from the latest totals
 /// carrier (column sums when totals are absent — the coverage
-/// trailer separately attests the gap). A lifecycle-only render
-/// skips the agg section entirely (no header, no
-/// `TOTAL(api-returns)`); idle api-returns keeps its zero table.
-/// No filter line (unfiltered sessions keep their exact bytes — use
-/// [`render_watch_tables_filtered`] for filtered views).
+/// trailer separately attests the gap). A lifecycle render skips
+/// the agg section entirely (no header, no `TOTAL(api-returns)` —
+/// the LIFECYCLE block is the totals carrier there); idle
+/// api-returns keeps its zero table. The caller passes the session
+/// profile (`is_lifecycle`) — row presence cannot identify it (a
+/// zero-row lifecycle session has no rows to infer from — codex T1
+/// MAJOR). No filter line (unfiltered sessions keep their exact
+/// bytes — use [`render_watch_tables_filtered`] for filtered views).
 #[must_use]
 pub fn render_watch_tables(
     observations: &[NativeObservation],
     coverage: &CoverageSummary,
     fence: Option<&str>,
+    is_lifecycle: bool,
 ) -> String {
-    render_watch_tables_filtered(observations, coverage, None, fence)
+    render_watch_tables_filtered(observations, coverage, None, fence, is_lifecycle)
 }
 
 /// Filtered watch tables (P6-N3): the same tables over the admitted
@@ -582,15 +586,18 @@ pub fn render_watch_tables(
 /// unfiltered tables byte-identically. `fence` renders the exact
 /// `FENCE ...` line after TOTAL when `Some` (D4.3: the terminal
 /// kernel-fence outcome — `None` where no kcrypto fence closed).
-/// A lifecycle-only render skips the agg section entirely (no
-/// header, no `TOTAL(api-returns)` — the LIFECYCLE block is the
-/// totals carrier there); idle api-returns keeps its zero table.
+/// A lifecycle render (`is_lifecycle`, passed by the CLI from the
+/// session profile — never inferred from rows) skips the agg
+/// section entirely (no header, no `TOTAL(api-returns)` — the
+/// LIFECYCLE block is the totals carrier there); idle api-returns
+/// keeps its zero table.
 #[must_use]
 pub fn render_watch_tables_filtered(
     observations: &[NativeObservation],
     coverage: &CoverageSummary,
     filter: Option<FilterCounts>,
     fence: Option<&str>,
+    is_lifecycle: bool,
 ) -> String {
     // M4: one projection pass builds the agg latest-map AND the
     // totals slot (last totals in vec order wins — the `rev().find`
@@ -619,20 +626,15 @@ pub fn render_watch_tables_filtered(
         .or_default()
         .add(acc);
     }
-    // Tier-1 MAJOR: a lifecycle-only render carries no agg evidence,
-    // so the agg section (header + TOTAL(api-returns)) is skipped —
-    // the LIFECYCLE block below is the totals carrier there. Idle
+    // The session profile (codex T1 MAJOR, replacing the Tier-1
+    // MAJOR row inference): a lifecycle render carries no agg
+    // evidence, so the agg section (header + TOTAL(api-returns))
+    // is skipped — the LIFECYCLE block below is the totals carrier
+    // there. Row presence cannot drive this: a zero-row lifecycle
+    // session would otherwise print an api-returns total. Idle
     // api-returns (no observations at all) keeps its zero table.
-    let lifecycle_only = totals_slot.is_none()
-        && rows.is_empty()
-        && observations.iter().any(|obs| {
-            obs.backend_payload
-                .get(K::ROW)
-                .and_then(serde_json::Value::as_str)
-                == Some("lifecycle")
-        });
     let mut text = String::new();
-    if !lifecycle_only {
+    if !is_lifecycle {
         text.push_str(HEADER);
         text.push('\n');
         if filter.is_some() {

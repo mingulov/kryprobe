@@ -490,6 +490,10 @@ fn gate_needed_links(
     }
     let start = Instant::now();
     let mut bpftool_polls = 0u32;
+    // Last successful poll (codex T1 finding 3): successful polls
+    // prove window visibility only when they cover the window — 3
+    // early successes plus a missed window is harness blindness.
+    let mut last_poll_success = None::<Instant>;
     // Log the first poll immediately (evidence progress trail).
     let mut last_log = Instant::now() - Duration::from_secs(10);
     loop {
@@ -509,12 +513,24 @@ fn gate_needed_links(
                 // refused them — the traffic phase never ran, so the
                 // test skips (tier-1 round-14 U-MAJOR-1). A gate
                 // with ~no successful polls cannot prove that —
-                // harness blindness fails loudly instead.
+                // harness blindness fails loudly instead. Nor can
+                // stale successes: links persist for the whole
+                // session and every lane window exceeds 5s, so a
+                // success within 5s of exit proves in-window
+                // visibility (codex T1 finding 3) — an older last
+                // success means the harness missed the window.
+                // (Above-base sightings trip immediately, so the
+                // skip path is unreachable with a needed hook
+                // recorded as attached.)
                 assert!(
                     bpftool_polls >= 3,
                     "{test}: child exited 3 with bpftool answering {bpftool_polls}x — harness failure, not a refusal:\nstdout: {}\nstderr: {}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    last_poll_success.is_some_and(|at| at.elapsed() < Duration::from_secs(5)),
+                    "{test}: child exited 3 with last successful bpftool poll stale — harness missed the window, not a refusal"
                 );
                 println!(
                     "{test}: SKIP — needed legs refused (completed-partial exit 3, needed ids never observed)\nstdout: {}\nstderr: {}",
@@ -531,6 +547,7 @@ fn gate_needed_links(
         }
         if let Some(ids) = link_target_ids_or_none() {
             bpftool_polls += 1;
+            last_poll_success = Some(Instant::now());
             let counts = count_ids(&ids);
             let fresh = |id: u32| counts.get(&id).copied().unwrap_or(0);
             let based = |id: u32| base.get(&id).copied().unwrap_or(0);
@@ -956,9 +973,11 @@ fn hex_bytes(bytes: &[u8]) -> String {
 /// sessions — a non-gated validated leg refused at load/attach,
 /// or a family layout-darkened. Those shapes trip honestly and
 /// exit 3, then would red on the attachment pins instead of
-/// skipping. Waives the shape half on exactly the
+/// skipping. Waives the FULL shape half on exactly the
 /// supported-degradation shapes (refused legs, darkened
-/// families, below-floor expectation);
+/// families, below-floor expectation) — callers run the
+/// degraded-shape wrapper instead (same unconditional core:
+/// verdict, fence, row shapes — codex T1 finding 4);
 /// any other Attachment state — including a novel `Partial`
 /// cause, absent counters, or a present-but-unparsable relevant
 /// counter (tier-1 round-20 U-MINOR-3) — returns false and stays
@@ -1023,7 +1042,7 @@ fn report_proves_degraded_attach(test: &str, doc: &serde_json::Value) -> bool {
         && (attached < expected || darkened > 0 || expected < 9);
     if degraded {
         println!(
-            "{test}: DEGRADED-ATTACH (assert_report waived, downstream asserts still run): attached={attached}, expected={expected}, families_darkened={darkened}"
+            "{test}: DEGRADED-ATTACH (full shape waived for degraded-shape, downstream asserts still run): attached={attached}, expected={expected}, families_darkened={darkened}"
         );
     }
     degraded
@@ -1532,8 +1551,20 @@ fn attribution_golden_python() {
     }
     let python_calls: u64 = python_who.values().sum();
     let kryprobe_digest: u64 = digest_agg.values().sum();
+    // Digest-scoped attribution (codex T1 finding 6): `python_calls`
+    // sums every python3 who row including alloc — 49 attributed
+    // digests plus one alloc would meet a 50 threshold while a
+    // digest goes unattributed. Join who rows to digest agg rows on
+    // `key_hash` (same FNV bytes both sides) so only
+    // digest-attributed calls count toward the burst threshold.
+    let digest_hashes: BTreeSet<u64> = digest_agg.keys().map(|(_, key_hash)| *key_hash).collect();
+    let python_digest_calls: u64 = python_who
+        .iter()
+        .filter(|((key_hash, _), _)| digest_hashes.contains(key_hash))
+        .map(|(_, calls)| *calls)
+        .sum();
     println!(
-        "{TEST}: python3 who rows={} calls={python_calls}; kryprobe digest agg={kryprobe_digest}; oracle={oracle_count}; totals_latest={totals_latest}",
+        "{TEST}: python3 who rows={} calls={python_calls} digest_calls={python_digest_calls}; kryprobe digest agg={kryprobe_digest}; oracle={oracle_count}; totals_latest={totals_latest}",
         python_who.len()
     );
     // Measured loss is asserted BEFORE the premise gate (tier-1
@@ -1544,9 +1575,9 @@ fn attribution_golden_python() {
     api_return::assert_report_loss_free(&doc);
     // Premise gate (tier-1 round-13 S-MINOR-4, corrected round-14,
     // moved before the who asserts round-15 R15-M1 — as placed it
-    // could only fire after `python_calls >= 50` already passed, so
-    // the skip was unreachable for its stated purpose; tightened
-    // round-23 U1). Without this the equality below passes
+    // could only fire after the python threshold already passed,
+    // so the skip was unreachable for its stated purpose;
+    // tightened round-23 U1). Without this the equality below passes
     // vacuously at 0==0 when traffic never fired. The floor is
     // 50, not 100: round-14 bpftrace re-measured the burst legs
     // as 1× alloc + 50× ahash + 0–50× shash (shash fallback is
@@ -1593,8 +1624,13 @@ fn attribution_golden_python() {
     // past the premise gate the window holds real digest traffic,
     // so the positive-operation-evidence requirement applies —
     // oracle >= 50 with zero kryprobe ops still fails loudly here.
+    // Degraded sessions run the degraded-shape wrapper (same core,
+    // relaxed attachment pins — codex T1 finding 4), still with
+    // traffic required (the premise proves it).
     if !degraded_attach {
         api_return::assert_report_shape(&doc);
+    } else {
+        api_return::assert_report_shape_degraded(&doc, true);
     }
     // Exact equality runs BEFORE the python-specific asserts
     // (tier-1 round-20 U-MINOR-6): the premise gate is global
@@ -1613,14 +1649,14 @@ fn attribution_golden_python() {
         "{TEST}: EXACT oracle equality (kryprobe filtered agg == bpftrace @c); totals_latest={totals_latest}"
     );
     // Post-skip invariant (tier-1 round-23 U2): past this branch
-    // `python_who` is non-empty with `python_calls >= 50` (the
-    // branch negation), so no separate who asserts remain. The
-    // round-21 `who_drops` guard lived here and was deleted: the
-    // loss half runs pre-premise on every path now and already
+    // `python_who` is non-empty with `python_digest_calls >= 50`
+    // (the branch negation), so no separate who asserts remain.
+    // The round-21 `who_drops` guard lived here and was deleted:
+    // the loss half runs pre-premise on every path now and already
     // requires `who_drops == 0`, making the guard unfireable.
-    if python_who.is_empty() || python_calls < 50 {
+    if python_who.is_empty() || python_digest_calls < 50 {
         println!(
-            "{TEST}: SKIP — observers agree ({kryprobe_digest} == {oracle_count}) but python3 short ({python_calls} < 50): test traffic routed around digest ops, ambient firings only"
+            "{TEST}: SKIP — observers agree ({kryprobe_digest} == {oracle_count}) but python3 digest attribution short ({python_digest_calls} < 50): test traffic routed around digest ops, ambient firings only"
         );
         return;
     }
@@ -1819,6 +1855,11 @@ fn stack_symbol_smoke() {
         api_return::assert_report(&doc);
     } else {
         api_return::assert_report_loss_free(&doc);
+        // Degraded shape (codex T1 finding 4): verdict, fence and
+        // row shapes hold on degraded sessions too — only
+        // attachment/traffic expectations relax (traffic optional:
+        // the dry leg below legitimately has none).
+        api_return::assert_report_shape_degraded(&doc, false);
         if api_return::total_calls(observations) == 0 {
             // U-M9: who rows ⟹ KTOT>0 ⟹ total_calls>0, so a
             // healthy dry report carries no who rows — non-empty

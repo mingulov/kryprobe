@@ -390,7 +390,7 @@ fn watch_tables_carry_lifecycle_sessions() {
         serde_json::json!(0),
         serde_json::json!("50"),
     )];
-    let text = render_watch_tables(&obs, &healthy_coverage(), None);
+    let text = render_watch_tables(&obs, &healthy_coverage(), None, true);
     assert!(
         text.contains("LIFECYCLE TOTAL n=1 sync=1 callback=0 unknown=0"),
         "lifecycle activity reported:\n{text}"
@@ -408,13 +408,31 @@ fn watch_tables_carry_lifecycle_sessions() {
 
 #[test]
 fn idle_api_returns_keeps_zero_table() {
-    // The lifecycle-only skip must not swallow the idle api-returns
+    // The lifecycle skip must not swallow the idle api-returns
     // table: no observations at all still renders the zero TOTAL.
-    let text = render_watch_tables(&[], &healthy_coverage(), None);
+    let text = render_watch_tables(&[], &healthy_coverage(), None, false);
     assert!(
         text.contains("TOTAL(api-returns) - - - 0 0 0 0 0\n"),
         "idle zero table kept:\n{text}"
     );
+}
+
+#[test]
+fn zero_row_lifecycle_skips_api_returns_table() {
+    // Codex T1 MAJOR: the session profile drives the lifecycle
+    // render — a zero-row lifecycle session has no rows to infer
+    // from, so row inference would print an api-returns total for
+    // a sensor that never ran.
+    let text = render_watch_tables(&[], &healthy_coverage(), None, true);
+    assert!(
+        !text.contains("TOTAL("),
+        "no api-returns TOTAL on a zero-row lifecycle render:\n{text}"
+    );
+    assert!(
+        !text.contains("FAMILY OP ALGORITHM"),
+        "no agg header on a zero-row lifecycle render:\n{text}"
+    );
+    assert!(text.ends_with("COMPLETE\n"), "trailer intact:\n{text}");
 }
 
 #[test]
@@ -509,7 +527,7 @@ fn histograms_cover_collapsed_details_and_announce_sampling() {
         "mode change announced:\n{text}"
     );
     // And the tables carry the block ahead of the trailer.
-    let tables = render_watch_tables(&obs, &healthy_coverage(), None);
+    let tables = render_watch_tables(&obs, &healthy_coverage(), None, true);
     assert!(
         tables.contains("HISTOGRAM population=terminal_latency_ns"),
         "tables publish histograms:\n{tables}"
@@ -528,13 +546,13 @@ fn filtered_tables_carry_exact_filter_line() {
         serde_json::json!(0),
         serde_json::json!("50"),
     )];
-    let plain = render_watch_tables(&obs, &healthy_coverage(), None);
+    let plain = render_watch_tables(&obs, &healthy_coverage(), None, true);
     assert!(
         !plain.contains("FILTER admitted="),
         "unfiltered tables carry no FILTER line:\n{plain}"
     );
     assert_eq!(
-        render_watch_tables_filtered(&obs, &healthy_coverage(), None, None),
+        render_watch_tables_filtered(&obs, &healthy_coverage(), None, None, true),
         plain,
         "None is byte-identical"
     );
@@ -547,6 +565,7 @@ fn filtered_tables_carry_exact_filter_line() {
             unknown: 3,
         }),
         None,
+        true,
     );
     assert!(
         filtered.contains("FILTER admitted=1 filtered=2 unknown=3\n"),
@@ -569,12 +588,17 @@ fn watch_tables_carry_exact_fence_line() {
         serde_json::json!(0),
         serde_json::json!("50"),
     )];
-    let plain = render_watch_tables(&obs, &healthy_coverage(), None);
+    let plain = render_watch_tables(&obs, &healthy_coverage(), None, true);
     assert!(
         !plain.contains("FENCE "),
         "no fence closed, no FENCE line:\n{plain}"
     );
-    let quiescent = render_watch_tables(&obs, &healthy_coverage(), Some("quiescent fence_ns=7"));
+    let quiescent = render_watch_tables(
+        &obs,
+        &healthy_coverage(),
+        Some("quiescent fence_ns=7"),
+        true,
+    );
     assert!(
         quiescent.contains("FENCE quiescent fence_ns=7\n"),
         "exact FENCE line:\n{quiescent}"
@@ -587,6 +611,7 @@ fn watch_tables_carry_exact_fence_line() {
         &obs,
         &healthy_coverage(),
         Some("pending (drain deadline exhausted; terminal sample non-atomic)"),
+        true,
     );
     assert!(
         pending.contains("FENCE pending (drain deadline exhausted; terminal sample non-atomic)\n"),
