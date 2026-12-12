@@ -397,7 +397,8 @@ usage: kryprobe selftest synthetic [--out F]
 Deterministic scripted session (synthetic), BPF pipeline against
 spine_fixture (bpf, default 200 calls), or root token roundtrip.
 
-exits: 0 ok; 1 internal failure; 2 usage/invalid input.
+exits: 0 ok; 1 internal failure; 2 usage/invalid input;
+  3 partial (bpf lane); 4 unavailable (bpf and token-smoke lanes).
 ";
 
 const TOKEN_HELP: &str = "\
