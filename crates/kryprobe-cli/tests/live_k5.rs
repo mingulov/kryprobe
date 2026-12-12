@@ -472,6 +472,7 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 fn gate_needed_links(
     test: &'static str,
     mut guard: ChildGuard,
+    spawned_at: Instant,
     needs: &[&'static str],
     any: bool,
     base: HashMap<u32, usize>,
@@ -490,12 +491,15 @@ fn gate_needed_links(
     // freshness bound are satisfiable by polls entirely outside
     // the capture window (pre-attach successes, post-detach empty
     // poll — the child stays alive after detach). The JSON path
-    // ignores this — the audit is ground truth there. Seeded here,
-    // before the gate's first blocking operation, so the first
-    // record measures its head gap too (codex tier-2 T6 finding 1:
-    // a first poll blocking past detach must latch, not release
-    // fail-closed into covered).
-    let mut outage = poll_outage::PollOutage::new(Instant::now());
+    // ignores this — the audit is ground truth there. Seeded from
+    // the caller's pre-spawn instant (codex tier-2 T6 finding 1,
+    // placement refined by T7 finding 1): the seed must predate
+    // gate entry, or a harness pause between spawn and entry hides
+    // the whole capture behind a short measured gap — so the first
+    // record measures spawn-to-record, and a first poll landing
+    // past detach latches instead of releasing fail-closed into
+    // covered.
+    let mut outage = poll_outage::PollOutage::new(spawned_at);
     // Needed BTF ids from live coverage (same id space the session
     // attaches with). A needed symbol unvalidated here never
     // observes — the require gates normally exclude this, but
@@ -1783,6 +1787,11 @@ fn setcap_roundtrip_unpriv() {
         Some(0),
         "{TEST}: lane must start clean (no kryprobe-owned trace_fexit links)"
     );
+    // Outage-tracker seed (codex tier-2 T7 finding 1): captured
+    // immediately before spawn and passed into the gate — the seed
+    // must predate gate entry, or a harness pause between spawn and
+    // entry hides the whole capture behind a short measured gap.
+    let spawned_at = Instant::now();
     let guard = ChildGuard::new(
         TEST,
         spawn_as_nobody(
@@ -1813,6 +1822,7 @@ fn setcap_roundtrip_unpriv() {
     let Some(mut guard) = gate_needed_links(
         TEST,
         guard,
+        spawned_at,
         &["crypto_alloc_tfm_node", "crypto_ahash_digest"],
         true,
         HashMap::new(),
@@ -2299,6 +2309,9 @@ fn attribution_golden_python() {
     let base = snapshot_link_ids(TEST);
 
     // Bounded capture (JSON carries the who rows via live decode).
+    // Outage-tracker seed (codex tier-2 T7 finding 1): pre-spawn
+    // instant, passed into the gate (see the setcap site above).
+    let spawned_at = Instant::now();
     let guard = ChildGuard::new(
         TEST,
         Command::new(kryprobe())
@@ -2320,6 +2333,7 @@ fn attribution_golden_python() {
     let Some(guard) = gate_needed_links(
         TEST,
         guard,
+        spawned_at,
         &[
             "crypto_alloc_tfm_node",
             "crypto_ahash_digest",
@@ -2893,6 +2907,9 @@ fn stack_symbol_smoke() {
         Some(0),
         "{TEST}: lane must start clean (no kryprobe-owned trace_fexit links)"
     );
+    // Outage-tracker seed (codex tier-2 T7 finding 1): pre-spawn
+    // instant, passed into the gate (see the setcap site above).
+    let spawned_at = Instant::now();
     let guard = ChildGuard::new(
         TEST,
         Command::new(kryprobe())
@@ -2952,6 +2969,7 @@ fn stack_symbol_smoke() {
     let Some(guard) = gate_needed_links(
         TEST,
         guard,
+        spawned_at,
         &["crypto_ahash_digest"],
         false,
         HashMap::new(),

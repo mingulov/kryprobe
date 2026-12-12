@@ -1145,21 +1145,6 @@ fn live_capture_proves_session() {
         "crypto_shash_digest",
         "crypto_shash_finup",
     ];
-    // Window-coverage proof for the exit authorizer (codex
-    // tier-2 T3 finding 1, mechanism T4 finding 1): the weak-dim
-    // skip conjoins session evidence with this outage tracker,
-    // ruling out harness blindness (a blind gate over attached
-    // needs + an unrelated refusal would otherwise skip).
-    // Coverage, not magnitude or recency: pre-attach successes and
-    // a post-detach sliver poll satisfy any fixed count or
-    // freshness bound while missing the whole capture window — the
-    // child stays alive after detach, and this loop polls before
-    // checking session end. Seeded here, before the gate's first
-    // blocking operation, so the first record measures its head
-    // gap too (codex tier-2 T6 finding 1: a first poll blocking
-    // past detach must latch, not release fail-closed into
-    // covered).
-    let mut outage = poll_outage::PollOutage::new(std::time::Instant::now());
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
         Err(err) => {
@@ -1199,6 +1184,23 @@ fn live_capture_proves_session() {
         workload: false,
     };
     let runtime = lane_runtime();
+    // Window-coverage proof for the exit authorizer (codex
+    // tier-2 T3 finding 1, mechanism T4 finding 1): the weak-dim
+    // skip conjoins session evidence with this outage tracker,
+    // ruling out harness blindness (a blind gate over attached
+    // needs + an unrelated refusal would otherwise skip).
+    // Coverage, not magnitude or recency: pre-attach successes and
+    // a post-detach sliver poll satisfy any fixed count or
+    // freshness bound while missing the whole capture window — the
+    // child stays alive after detach, and this loop polls before
+    // checking session end. Seeded here, immediately before
+    // spawning the worker and after all pre-launch setup (codex
+    // tier-2 T6 finding 1, placement refined by T7 finding 2):
+    // pre-spawn setup time is not window time (nothing can attach
+    // before the session exists), so measuring it could only latch
+    // a slow setup into false blindness — while post-spawn time
+    // must be measured, since the worker runs concurrently.
+    let mut outage = poll_outage::PollOutage::new(std::time::Instant::now());
     let session = std::thread::spawn(move || kryprobe_cli::live::run_live_capture(&cfg, &runtime));
     let start = std::time::Instant::now();
     // Needed ids ever observed (codex tier-2 T2b finding 2): the

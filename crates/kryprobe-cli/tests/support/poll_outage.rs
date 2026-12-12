@@ -305,16 +305,51 @@ mod tests {
 
     #[test]
     fn first_success_after_detach_latches_head_gap() {
-        // Tier-2 T6 finding 1 regression: the tracker is seeded at
-        // creation, so a FIRST poll that blocks past detach (empty
-        // post-detach snapshot) latches the head gap instead of
-        // releasing fail-closed into covered. Unseeded, this exact
-        // timeline read covered: the success set saw_success with
-        // no predecessor to measure against.
+        // Tier-2 T6 finding 1 regression (wiring refined by T7
+        // finding 1: the seed IS the pre-spawn instant — live_k5
+        // passes it into the gate, live_session seeds just above
+        // thread::spawn — so this seed-to-first-record shape is
+        // exactly a spawn-to-first-poll delay outlasting detach):
+        // a FIRST poll that blocks past detach (empty post-detach
+        // snapshot) latches the head gap instead of releasing
+        // fail-closed into covered. Unseeded, this exact timeline
+        // read covered: the success set saw_success with no
+        // predecessor to measure against.
         let t0 = Instant::now();
         let mut outage = PollOutage::new(t0);
         outage.note_success(at(t0, 16));
         assert!(outage.blind(at(t0, 17)));
+    }
+
+    #[test]
+    fn slow_setup_before_seed_stays_covered() {
+        // Tier-2 T7 finding 2 contract: the seed is taken
+        // immediately before spawn (after BTF resolve + setup), so
+        // pre-launch setup time is OUTSIDE the measured window —
+        // however slow it was, healthy polling from the seed reads
+        // covered. (The placement itself lives at the live call
+        // sites; this pins the tracker side of the contract.)
+        let spawn_at = Instant::now();
+        let mut outage = PollOutage::new(spawn_at);
+        outage.note_success(at(spawn_at, 1));
+        outage.note_success(at(spawn_at, 2));
+        assert!(!outage.blind(at(spawn_at, 3)));
+    }
+
+    #[test]
+    fn head_gap_latch_survives_healthy_polling() {
+        // Tier-2 T7 finding 2 companion invariant: a ≥5s head gap
+        // latches PERMANENTLY — later healthy polling cannot clear
+        // it. Hence the seed must sit immediately before spawn: had
+        // pre-launch setup been measured, one slow setup would
+        // blind an otherwise healthy capture. (Pins pre-existing
+        // latch stickiness, relied upon by the placement fix.)
+        let t0 = Instant::now();
+        let mut outage = PollOutage::new(t0);
+        outage.note_success(at(t0, 16));
+        outage.note_success(at(t0, 17));
+        outage.note_success(at(t0, 18));
+        assert!(outage.blind(at(t0, 19)));
     }
 
     #[test]
