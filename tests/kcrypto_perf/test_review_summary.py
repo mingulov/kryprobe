@@ -264,6 +264,38 @@ class MeasuredExtras(unittest.TestCase):
                             for reason in result["reasons"]),
                         result["reasons"])
 
+    def test_giant_t_end_either_sign_invalid_without_raise(self):
+        # A 4300-digit t_end passes JSON decoding (exactly
+        # at the conversion cap); the negative sign pushes
+        # the derived delta to 4301 digits, past the cap,
+        # so the old reason format raised ValueError
+        # instead of judging invalid. Both signs are named
+        # invalid verdicts with a bounded window reason,
+        # never a raise.
+        for label, t_end in (("+", 10**4300 - 1),
+                             ("-", -(10**4300 - 1))):
+            with self.subTest(sign=label):
+                result = disabled_leg({"t_end_ns": t_end})
+                self.assertFalse(result["valid"], result)
+                reasons = [reason for reason in result["reasons"]
+                           if "window" in reason]
+                self.assertTrue(reasons, result["reasons"])
+                for reason in reasons:
+                    self.assertLess(len(reason), 1000, reason)
+
+    def test_fractional_window_over_one_ms_refused(self):
+        # No truncation: |29.999 - 30.0000000005|s =
+        # 1,000,000.5ns > 1e6 ns, so the strict §1 rule
+        # refuses (the old int() window accepted it).
+        end = fixture._summary()["t_meas_start_ns"] \
+            + 29_999_000_000
+        result = disabled_leg({"t_end_ns": end,
+                               "meas_window_s": 30.0000000005})
+        self.assertFalse(result["valid"], result)
+        self.assertTrue(any("window" in reason
+                            for reason in result["reasons"]),
+                        result["reasons"])
+
 
 class M1ManifestV4Tests(unittest.TestCase):
     """M1 loader accepts {1, 2, 3, 4} type-strict; v4 requires the v2
