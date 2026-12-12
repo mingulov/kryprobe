@@ -865,6 +865,16 @@ def _is_positive_int(value) -> bool:
         and value > 0
 
 
+# Task12 (v0.4.0 QA versioning, owner decision 6): the
+# verdict-rules ids stamped on every judged verdict. v1 is the
+# frozen legacy rules; v2 adds the QA #19 (measurement ledger) +
+# #22 (recorded summary) measured rules. The judging epoch is
+# manifest-only (see _measured_epoch) — filed verdicts are never
+# re-stamped (see the --out-dir discipline in cmd_verify).
+VERDICT_RULES_V1 = "kcrypto-perf-verdicts/v1"
+VERDICT_RULES_V2 = "kcrypto-perf-verdicts/v2"
+
+
 def check_leg_timing(summary: dict, warmup_s: float,
                      measure_s: float) -> list:
     """Enforce the frozen 10 s warm-up + 30 s measurement (P9R1A-N7).
@@ -897,7 +907,8 @@ def check_leg_timing(summary: dict, warmup_s: float,
 
 
 def judge_leg(cell_dir: Path, leg: dict, kernel: str,
-              windows: tuple, successor: bool = False) -> dict:
+              windows: tuple, successor: bool = False,
+              measured: bool = False) -> dict:
     """Judge one staged leg from sealed files (stats + validity).
 
     ``windows`` is the frozen (warmup_s, measure_s) pair from the
@@ -908,12 +919,20 @@ def judge_leg(cell_dir: Path, leg: dict, kernel: str,
     construction); driver/receipt/timing/loss gates are
     unchanged. Default False keeps every frozen/M1-v2 call
     byte-identical.
+    ``measured`` selects the v2 measured epoch (Task12): the QA
+    #19 (measurement ledger) + #22 (recorded summary) rules run
+    on top of the frozen gates; the verdict is stamped v2 (else
+    v1). verify_cell derives it from the bound manifest — there
+    is no CLI flag. Default False keeps every legacy call
+    byte-identical.
     """
     legs_dir = cell_dir / "legs"
     leg_id = leg["leg_id"]
     out = {"leg_id": leg_id, "side": leg["side"], "mode": leg["mode"],
            "cls": leg["cls"], "workload": leg["workload"],
-           "bulk": leg["bulk"], "threads": leg["threads"]}
+           "bulk": leg["bulk"], "threads": leg["threads"],
+           "verdict_rules": VERDICT_RULES_V2 if measured
+           else VERDICT_RULES_V1}
     if leg["mode"] == "attached-idle":
         return judge_idle_leg(cell_dir, leg, out)
     summary_path = legs_dir / f"{leg_id}-driver.csv.summary.json"
@@ -985,6 +1004,53 @@ def judge_leg(cell_dir: Path, leg: dict, kernel: str,
             f"threads summary={summary.get('threads')} spec="
             f"{leg.get('threads')}"], outcome="invalid")
         return out
+    if measured:
+        # Task12 R22 (measured, bulk + per-op): the recorded
+        # driver summary must agree with the sealed leg spec and
+        # with itself. Runs after the type/rc/threads gates
+        # above; the frozen -1/+5 scheduling gate
+        # (check_leg_timing) is untouched and the derived-window
+        # check lives here, outside it.
+        derived_cls = "async" if leg["driver"] == "async" \
+            else leg["driver"]
+        if summary.get("class") != derived_cls:
+            out.update(valid=False, reasons=[
+                f"summary class={summary.get('class')!r} != "
+                f"derived {derived_cls!r}"], outcome="invalid")
+            return out
+        size = summary.get("size")
+        if type(size) is not int or size != leg["size"]:
+            out.update(valid=False, reasons=[
+                f"summary size={size!r} != "
+                f"leg size={leg['size']!r}"], outcome="invalid")
+            return out
+        t_end = summary.get("t_end_ns")
+        if type(t_end) is not int:
+            out.update(valid=False, reasons=[
+                "driver summary member t_end_ns: want int, "
+                f"got {t_end!r}"], outcome="invalid")
+            return out
+        derived_s = (t_end - summary["t_meas_start_ns"]) / 1e9
+        if abs(derived_s - summary["meas_window_s"]) > 0.001:
+            out.update(valid=False, reasons=[
+                f"window: derived {derived_s:.6f}s != "
+                f"meas_window_s={summary['meas_window_s']!r} "
+                "(>0.001s)"], outcome="invalid")
+            return out
+        fails = summary.get("fails")
+        if type(fails) is int:
+            if fails < 0:
+                out.update(valid=False, reasons=[
+                    f"fails={fails} < 0"], outcome="invalid")
+                return out
+            if fails > 0:
+                # The rc gate above already established clean
+                # rc==0, driver_rc==0, timeout==0.
+                out.update(valid=False, reasons=[
+                    f"fails={fails} with clean rc=0 driver_rc=0 "
+                    "timeout=0 (failure count conflicts with "
+                    "success)"], outcome="invalid")
+                return out
     if leg["bulk"]:
         judge_bulk_leg(summary, out)
         if not out["valid"]:
@@ -998,6 +1064,22 @@ def judge_leg(cell_dir: Path, leg: dict, kernel: str,
     except kparsers.ParseError as err:
         out.update(valid=False, reasons=[str(err)], outcome="invalid")
         return out
+    if measured:
+        # Task12 R19: reconcile phase and component durations
+        # BEFORE anything consumes the rows (a warm row or a
+        # negative component can never be a measurement).
+        for seq, phase, _op, _dt in rows:
+            if phase != "meas":
+                out.update(valid=False, reasons=[
+                    f"ledger phase: seq={seq} phase={phase!r} "
+                    "is not meas"], outcome="invalid")
+                return out
+        for seq, _phase, op, dt in rows:
+            if dt < 0:
+                out.update(valid=False, reasons=[
+                    f"ledger dt_ns: seq={seq} op={op} dt_ns={dt} "
+                    "< 0 (negative component)"], outcome="invalid")
+                return out
     if len(rows) != summary.get("rows_meas"):
         out.update(valid=False, reasons=[
             f"csv rows={len(rows)} summary rows_meas="
@@ -1009,6 +1091,44 @@ def judge_leg(cell_dir: Path, leg: dict, kernel: str,
     except ValueError as err:
         out.update(valid=False, reasons=[str(err)], outcome="invalid")
         return out
+    if not trips:
+        # All-epoch crash guard (Task12): an empty measurement
+        # is a verdict, never percentile() on empty. No verdict
+        # exists for these inputs today (they raise), so no
+        # historical verdict changes.
+        out.update(valid=False, reasons=[
+            "empty measurement: no roundtrips (verdict, never "
+            "statistics)"], outcome="invalid")
+        return out
+    if measured:
+        # Task12 R19 order: trips-vs-ops_meas, then ops_meas <=
+        # ops_total (strict > only), then async-only seq
+        # uniqueness (order/contiguity-free). Bulk/idle legs
+        # never reach here.
+        if len(trips) != summary.get("ops_meas"):
+            out.update(valid=False, reasons=[
+                f"ledger trips={len(trips)} != summary "
+                f"ops_meas={summary.get('ops_meas')!r}"],
+                       outcome="invalid")
+            return out
+        ops_meas = summary.get("ops_meas")
+        ops_total = summary.get("ops_total")
+        if type(ops_meas) is int and type(ops_total) is int \
+                and ops_meas > ops_total:
+            out.update(valid=False, reasons=[
+                f"summary ops_meas={ops_meas} > "
+                f"ops_total={ops_total}"], outcome="invalid")
+            return out
+        if cls == "async":
+            seen = set()
+            for seq, _phase, _op, _dt in rows:
+                if seq in seen:
+                    out.update(valid=False, reasons=[
+                        f"async seq={seq} repeated (measured "
+                        "epoch requires unique sequence "
+                        "numbers)"], outcome="invalid")
+                    return out
+                seen.add(seq)
     del rows
     out["stats"] = {
         "throughput": kstats.throughput(summary["ops_meas"],
@@ -1866,7 +1986,10 @@ def verify_cell(cell_dir: Path, manifest: dict, check_imported: bool = False,
     reconciles the sealed spec to the declared manifest entry
     before judging (imported/resealed-cell boundary)."""
     cell_dir = Path(cell_dir)
-    verdict: dict = {"cell": cell_dir.name, "errors": []}
+    measured = _measured_epoch(manifest)
+    verdict: dict = {"cell": cell_dir.name, "errors": [],
+                     "verdict_rules": VERDICT_RULES_V2 if measured
+                     else VERDICT_RULES_V1}
     seal_ok, seal_info = _CLI.verify_cell_seal(cell_dir)
     verdict["seal_ok"] = seal_ok
     verdict["seal_info"] = seal_info
@@ -1964,7 +2087,7 @@ def verify_cell(cell_dir: Path, manifest: dict, check_imported: bool = False,
         successor = m1 and m1_entry is not None and _successor_leg(
             manifest, leg, m1_entry)
         judged = judge_leg(cell_dir, leg, kernel, windows,
-                           successor=successor)
+                           successor=successor, measured=measured)
         judged["order"] = idx
         if m1:
             judged = apply_m1_ctx_overlay(cell_dir, judged, leg, m1_entry,
@@ -2114,6 +2237,24 @@ def _m1_leg_obs(leg: dict, entry: dict):
     return None
 
 
+def _is_successor_manifest(manifest: dict) -> bool:
+    """True on the successor manifest epoch (Task12: v3 + v4 —
+    v4 is the measured epoch on the same successor matrix, so
+    every v3 successor gate runs on v4 too)."""
+    return manifest.get("manifest_version") in (3, 4)
+
+
+def _measured_epoch(manifest: dict) -> bool:
+    """True when one cell judges under the v2 measured epoch
+    (Task12): frozen ``manifest_version 2`` or M1 v4 — by the
+    manifest only, never a CLI flag. Everything else (incl.
+    test manifests without the key, and the M1 v2 legacy
+    matrix) judges legacy."""
+    if is_m1_manifest(manifest):
+        return manifest.get("manifest_version") == 4
+    return manifest.get("manifest_version") == 2
+
+
 def _successor_leg(manifest: dict, leg: dict, entry: dict) -> bool:
     """True when one leg judges under the successor epoch: v3
     manifest and a C/M pairs role. R legs keep frozen per-op
@@ -2121,7 +2262,7 @@ def _successor_leg(manifest: dict, leg: dict, entry: dict) -> bool:
     surfacing, and frozen exactness is the stricter gate —
     any R-side miss fails it); diag kinds keep their frozen
     adjudication."""
-    if manifest.get("manifest_version") != 3:
+    if not _is_successor_manifest(manifest):
         return False
     return _m1_leg_obs(leg, entry) in ("C", "M")
 
@@ -2146,7 +2287,7 @@ def apply_m1_ctx_overlay(cell_dir: Path, judged: dict, leg: dict,
         # disabled baseline: v3 pairs-D summaries
         # re-validate strictly (diag fallbacks and v1/v2
         # keep frozen decoder behavior).
-        if manifest.get("manifest_version") == 3 and \
+        if _is_successor_manifest(manifest) and \
                 entry.get("kind") == "m1-pairs":
             try:
                 ksucc.load_strict_json(
@@ -2176,7 +2317,7 @@ def apply_m1_ctx_overlay(cell_dir: Path, judged: dict, leg: dict,
         # D2 miss-surface checks below. The endswith match
         # keeps a hostile ctx value echoing the absence
         # phrase fail-closed.
-        strict_r = manifest.get("manifest_version") == 3 and \
+        strict_r = _is_successor_manifest(manifest) and \
             entry.get("kind") == "m1-pairs"
         parse_ctx = ksucc.parse_ctx_telemetry_strict if strict_r \
             else km1validity.parse_ctx_telemetry
@@ -2196,7 +2337,7 @@ def apply_m1_ctx_overlay(cell_dir: Path, judged: dict, leg: dict,
             # R1 bytes cannot emit one, so presence is an
             # anomaly (wrong bytes staged as R, or future
             # R-side loss that frozen exactness must see).
-            if manifest.get("manifest_version") == 3 and \
+            if _is_successor_manifest(manifest) and \
                     entry.get("kind") == "m1-pairs":
                 surfaces = []
                 report_path = legs_dir / f"{leg['leg_id']}-report.json"
@@ -2521,6 +2662,17 @@ def expected_first_side(pair_key: str):
     return None
 
 
+def _propagated_rules(items: list) -> str:
+    """The verdict-rules id flowing upward (Task12): the unanimous
+    leg/pair stamp, else legacy v1 — never claim v2 without
+    unanimous v2 evidence (unstamped or mixed inputs predate
+    versioning)."""
+    stamps = {item.get("verdict_rules") for item in items} - {None}
+    if len(stamps) == 1:
+        return stamps.pop()
+    return VERDICT_RULES_V1
+
+
 def form_pairs(cell_verdicts: list) -> list:
     """Form ordered pairs across a set's cells (spares continue)."""
     by_pair: dict = {}
@@ -2542,7 +2694,9 @@ def form_pairs(cell_verdicts: list) -> list:
             pairs.append({"pair": key, "valid": False,
                           "reasons": [f"sides present {sorted(slot)}"],
                           "legs": {side: slot[side]["leg_id"]
-                                   for side in slot}})
+                                   for side in slot},
+                          "verdict_rules": _propagated_rules(
+                              list(slot.values()))})
             continue
         leg_a, leg_b = slot["A"], slot["B"]
         check = kvalidity.check_pair(leg_a["valid"], leg_b["valid"])
@@ -2551,7 +2705,8 @@ def form_pairs(cell_verdicts: list) -> list:
         pair = {"pair": key, "valid": check["valid"],
                 "reasons": list(check["reasons"]),
                 "legs": {"A": leg_a["leg_id"], "B": leg_b["leg_id"]},
-                "order": order}
+                "order": order,
+                "verdict_rules": _propagated_rules([leg_a, leg_b])}
         if not leg_a.get("bulk"):
             # P9R1A-N7: the frozen protocol runs alternating
             # pairs; a non-alternating order is never a valid
@@ -2563,13 +2718,31 @@ def form_pairs(cell_verdicts: list) -> list:
                     f"order {order} violates frozen alternation: "
                     f"pair {key} must start with {want}")
         if pair["valid"] and not leg_a.get("bulk"):
-            pair["ratios"] = {
-                "throughput": (leg_b["stats"]["throughput"] /
-                               leg_a["stats"]["throughput"]),
-                "p50": leg_b["stats"]["p50_ns"] / leg_a["stats"]["p50_ns"],
-                "p99": leg_b["stats"]["p99_ns"] / leg_a["stats"]["p99_ns"],
-            }
-            pair["observer_b"] = leg_b.get("observer")
+            stats_a = leg_a.get("stats") or {}
+            zero = [name for name in ("throughput", "p50_ns",
+                                      "p99_ns")
+                    if stats_a.get(name) == 0]
+            if zero:
+                # All-epoch crash guard (Task12): a zero A-side
+                # baseline leaves the ratio undefined — the pair
+                # is invalid with a naming reason (never
+                # ZeroDivisionError, never epsilon). No verdict
+                # exists for these inputs today (they raise), so
+                # no historical verdict changes.
+                pair["valid"] = False
+                pair["reasons"].append(
+                    f"zero A-side baseline {leg_a['leg_id']}: "
+                    f"{'+'.join(zero)}=0 (no ratio)")
+            else:
+                pair["ratios"] = {
+                    "throughput": (leg_b["stats"]["throughput"] /
+                                   leg_a["stats"]["throughput"]),
+                    "p50": leg_b["stats"]["p50_ns"] /
+                    leg_a["stats"]["p50_ns"],
+                    "p99": leg_b["stats"]["p99_ns"] /
+                    leg_a["stats"]["p99_ns"],
+                }
+                pair["observer_b"] = leg_b.get("observer")
         pairs.append(pair)
     return pairs
 
@@ -2582,7 +2755,9 @@ def judge_set(set_id: str, cell_verdicts: list, manifest: dict) -> dict:
     out: dict = {"set": set_id, "class": entry["class"],
                  "mode": entry["mode"], "kernel": entry["kernel"],
                  "budgeted": entry["budgeted"],
-                 "kind": entry.get("kind", "pairs")}
+                 "kind": entry.get("kind", "pairs"),
+                 "verdict_rules": VERDICT_RULES_V2
+                 if _measured_epoch(manifest) else VERDICT_RULES_V1}
     for verdict in cell_verdicts:
         if verdict.get("errors"):
             out.update(verdict="INVALID",
@@ -2714,7 +2889,9 @@ def judge_m1_set(set_id: str, entry: dict, cell_verdicts: list,
                  "mode": f"{entry['obs_a']}/{entry['mode_a']} "
                          f"vs {entry['obs_b']}/{entry['mode_b']}",
                  "kernel": entry["kernel"], "budgeted": entry["budgeted"],
-                 "kind": "m1-pairs", "workload": entry["workload"]}
+                 "kind": "m1-pairs", "workload": entry["workload"],
+                 "verdict_rules": VERDICT_RULES_V2
+                 if _measured_epoch(manifest) else VERDICT_RULES_V1}
     for verdict in cell_verdicts:
         if verdict.get("errors"):
             out.update(verdict="INVALID",
@@ -2859,9 +3036,10 @@ def judge_m1_diag(diag_id: str, entry: dict, cell_verdict: dict) -> dict:
     INVALID. The frozen shape verdict is copied through for
     transparency.
     """
-    out: dict = {"diag": diag_id, "kind": entry["kind"],
-                 "kernel": entry["kernel"]}
     legs = cell_verdict.get("legs", [])
+    out: dict = {"diag": diag_id, "kind": entry["kind"],
+                 "kernel": entry["kernel"],
+                 "verdict_rules": _propagated_rules(legs)}
     if len(legs) != 1:
         out.update(verdict="INVALID",
                    reasons=[f"want exactly 1 leg, have {len(legs)}"])
@@ -2950,7 +3128,9 @@ def judge_m1_diag(diag_id: str, entry: dict, cell_verdict: dict) -> dict:
 def judge_diag(diag_id: str, cell_verdict: dict, manifest: dict) -> dict:
     entry = find_diag(manifest, diag_id)
     out: dict = {"diag": diag_id, "kind": entry["kind"],
-                 "kernel": entry["kernel"]}
+                 "kernel": entry["kernel"],
+                 "verdict_rules": VERDICT_RULES_V2
+                 if _measured_epoch(manifest) else VERDICT_RULES_V1}
     if cell_verdict.get("errors"):
         out.update(verdict="INVALID",
                    reasons=cell_verdict["errors"])

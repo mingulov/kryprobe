@@ -19,6 +19,12 @@ from pathlib import Path
 
 SCHEMA = "kryprobe-perf-campaign-m1/v1"
 
+# Task12 (v0.4.0 QA versioning): the measured-epoch verdict-rules id
+# (same value as manifest.py's; the v4 M1 epoch is the measured
+# epoch on the successor matrix). Sync pinned by
+# tests/kcrypto_perf/test_review_ledger.py.
+VERDICT_RULES_V2 = "kcrypto-perf-verdicts/v2"
+
 REQUIRED_TOP_KEYS = frozenset({
     "$schema",
     "campaign",
@@ -114,21 +120,29 @@ def load_manifest(path: Path) -> dict:
     # per-program lane-surface pin the successor judge gates
     # on (miss telemetry ``programs``, 9 on the kcrypto
     # spine; a v3 manifest without it is not a successor
-    # manifest).
+    # manifest). Task12: v4 is the measured epoch on the same
+    # successor matrix — same shape, same pin, plus the v2
+    # verdict-rules id.
     if type(manifest["manifest_version"]) is not int or \
-            manifest["manifest_version"] not in (1, 2, 3):
-        raise InputError("manifest_version must be 1, 2, or 3")
+            manifest["manifest_version"] not in (1, 2, 3, 4):
+        raise InputError("manifest_version must be 1, 2, 3, or 4")
     if not isinstance(manifest["global"], dict):
         raise InputError("manifest global must be an object")
     missing = REQUIRED_GLOBAL_KEYS - manifest["global"].keys()
     if missing:
         raise InputError(f"manifest global lacks {sorted(missing)}")
-    if manifest["manifest_version"] == 3:
+    if manifest["manifest_version"] in (3, 4):
         pin = manifest["global"].get("expected_programs")
         if type(pin) is not int or pin <= 0:
-            raise InputError("v3 manifest needs global "
-                             f"expected_programs (positive int), "
-                             f"got {pin!r}")
+            raise InputError(
+                f"v{manifest['manifest_version']} manifest needs "
+                f"global expected_programs (positive int), "
+                f"got {pin!r}")
+    if manifest["manifest_version"] == 4 and \
+            manifest["global"].get("verdict_rules") != VERDICT_RULES_V2:
+        raise InputError("v4 manifest needs global verdict_rules "
+                         f"{VERDICT_RULES_V2!r}, got "
+                         f"{manifest['global'].get('verdict_rules')!r}")
     # H-C guest-local shard transport (A12 item 4): optional
     # on any epoch (transport, not judging) — when present it
     # must be a guest-absolute path (never relative, never
