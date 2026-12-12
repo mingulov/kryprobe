@@ -70,7 +70,7 @@ Remove only an installation with a matching receipt:
 sudo sh packaging/install.sh --uninstall
 ```
 
-The rootless stage smoke (`bash scripts/first-run-smoke.sh`) checks
+The rootless stage smoke (`bash scripts/first-run-smoke.sh --stage "$stage"`) checks
 install, synthetic report and uninstall on a private prefix. It exits
 3 to mark capability mint, live capture, policy and helper lookup as
 not run. The separate privileged first-run receipt is still required
