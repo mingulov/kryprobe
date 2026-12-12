@@ -46,6 +46,13 @@ pub enum StreamFinding {
         /// Current (smaller) `monotonic_ns` digit string.
         current: String,
     },
+    /// `session_id` differs from the stream's first one (values
+    /// withheld, mirroring `SessionMismatch`): one summary must
+    /// describe exactly one session, so mixed sessions are rejected.
+    SessionChanged {
+        /// 1-based physical line number.
+        line: usize,
+    },
     /// Retention cap reached: this many further findings were counted
     /// but not retained. Always last, at most one, no line number.
     /// The count saturates at `u64::MAX` (a lower bound past that).
@@ -72,6 +79,9 @@ impl fmt::Display for StreamFinding {
                 f,
                 "line {line}: clock went backwards: {current} < {previous}"
             ),
+            StreamFinding::SessionChanged { line } => {
+                write!(f, "line {line}: session differs from the stream")
+            }
             StreamFinding::Truncated { dropped } => {
                 write!(f, "+{dropped} further finding(s) truncated")
             }
@@ -96,9 +106,10 @@ const STRING_KEYS: &[&str] = &["schema", "kind", "session_id", "record_id", "mon
 ///
 /// Findings are in line order: envelope keys, string types, `monotonic_ns`
 /// digit-string shape (`^(0|[1-9][0-9]*)$`), `session_id`/`record_id`
-/// prefixed-ID shape, per-kind required payload keys from `kinds`, and
-/// non-decreasing `monotonic_ns`. Blank lines are skipped. Retention is
-/// capped at [`DEFAULT_MAX_FINDINGS`] (see [`StreamChecker`).
+/// prefixed-ID shape, per-kind required payload keys from `kinds`,
+/// non-decreasing `monotonic_ns`, and constant `session_id`. Blank
+/// lines are skipped. Retention is capped at [`DEFAULT_MAX_FINDINGS`]
+/// (see [`StreamChecker`).
 pub fn check_stream(text: &str, kinds: &[(&str, &[&str])]) -> Vec<StreamFinding> {
     check_stream_with_max_findings(text, kinds, DEFAULT_MAX_FINDINGS)
 }
@@ -117,7 +128,8 @@ pub fn check_stream_with_max_findings(
 }
 
 /// Incremental [`check_stream`]: one `push_line` per physical line, then
-/// [`finish`](Self::finish). Holds only the previous clock plus findings.
+/// [`finish`](Self::finish). Holds only the previous clock, the first
+/// session id, plus findings.
 ///
 /// Retention contract (audit X2-A): at most `max_findings` findings are
 /// kept, in line order, plus exactly one [`StreamFinding::Truncated`]
@@ -129,6 +141,7 @@ pub fn check_stream_with_max_findings(
 pub struct StreamChecker<'a> {
     kinds: &'a [(&'a str, &'a [&'a str])],
     previous: Option<String>,
+    first_session: Option<String>,
     sink: Sink,
 }
 
@@ -146,6 +159,7 @@ impl<'a> StreamChecker<'a> {
         Self {
             kinds,
             previous: None,
+            first_session: None,
             sink: Sink {
                 kept: Vec::new(),
                 dropped: 0,
@@ -165,6 +179,7 @@ impl<'a> StreamChecker<'a> {
             line_no,
             self.kinds,
             &mut self.previous,
+            &mut self.first_session,
             &mut self.sink,
         );
     }
@@ -210,6 +225,7 @@ fn check_record(
     line_no: usize,
     kinds: &[(&str, &[&str])],
     previous: &mut Option<String>,
+    first_session: &mut Option<String>,
     sink: &mut Sink,
 ) {
     let record: Value = match serde_json::from_str(line) {
@@ -237,6 +253,7 @@ fn check_record(
     check_string_shapes(object, line_no, sink);
     check_payload_keys(object, line_no, kinds, sink);
     check_clock(object, line_no, previous, sink);
+    check_session(object, line_no, first_session, sink);
 }
 
 fn check_string_shapes(object: &serde_json::Map<String, Value>, line_no: usize, sink: &mut Sink) {
@@ -317,6 +334,29 @@ fn check_clock(
         });
     }
     *previous = Some(current.to_string());
+}
+
+/// Rejects mixed sessions: the first string `session_id` anchors the
+/// stream, and every later one must match it. Missing or non-string
+/// ids already carry their own findings, so they neither anchor nor
+/// compare here; malformed-but-string ids still compare (mirroring
+/// `SessionMismatch`, which withholds values but never skips the row).
+fn check_session(
+    object: &serde_json::Map<String, Value>,
+    line_no: usize,
+    first_session: &mut Option<String>,
+    sink: &mut Sink,
+) {
+    let Some(session) = object.get("session_id").and_then(Value::as_str) else {
+        return;
+    };
+    match first_session {
+        None => *first_session = Some(session.to_string()),
+        Some(first) if first == session => {}
+        Some(_) => {
+            sink.push(|| StreamFinding::SessionChanged { line: line_no });
+        }
+    }
 }
 
 fn bad_shape(line: usize, key: &str, value: &str) -> StreamFinding {
