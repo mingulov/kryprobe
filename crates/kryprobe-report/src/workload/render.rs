@@ -528,11 +528,10 @@ fn render_workload(row: &super::model::ReportRow) -> String {
         ));
     }
     if let Some(pod) = &workload.pod {
-        cells.push(format!(
-            "pod:{}:{}",
-            crate::sanitize_cell(&pod.cluster),
-            crate::sanitize_cell(&pod.uid)
-        ));
+        // Debug-quote the ORIGINAL validated fields: quoting survives
+        // `:` in either field, while sanitize-first would collapse
+        // controls to `?` before quoting and leave a second collision.
+        cells.push(format!("pod:{:?}:{:?}", pod.cluster, pod.uid));
     }
     if let Some(node) = &workload.node {
         cells.push(format!("node:{}", crate::sanitize_cell(node)));
@@ -559,7 +558,9 @@ fn render_status(row: &super::model::ReportRow) -> &'static str {
 }
 
 /// Ancestor-container context for one row (informational only — grouping
-/// never counts it, so parent/child totals never add).
+/// never counts it, so parent/child totals never add). Mirrors the
+/// primary's lifetime rule via [`render_lifetime`]: quoted when observed,
+/// bare `unknown` when not.
 fn render_ancestor(row: &super::model::ReportRow) -> String {
     match row
         .workload
@@ -567,9 +568,10 @@ fn render_ancestor(row: &super::model::ReportRow) -> String {
         .and_then(|w| w.ancestor_container.as_ref())
     {
         Some(ancestor) => format!(
-            "container:{}:{}",
+            "container:{}:{}:{}",
             crate::sanitize_cell(&ancestor.runtime),
-            crate::sanitize_cell(&ancestor.id)
+            crate::sanitize_cell(&ancestor.id),
+            render_lifetime(&ancestor.lifetime),
         ),
         None => "-".to_string(),
     }
