@@ -52,6 +52,11 @@ fn run_with_schema(
         return 1;
     }
     let _ = write!(stderr, "{}", render_summary(&text));
+    // B8: the producer names its scripted detail loss on stderr;
+    // exit stays 0 and the JSONL bytes are untouched.
+    if let Some(line) = run.scripted_loss_line() {
+        let _ = writeln!(stderr, "{line}");
+    }
     match out {
         Some(path) => match write_str_atomic(path, &text) {
             Ok(()) => {
