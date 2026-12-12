@@ -10,9 +10,9 @@ historical names grandfathered: release-pins.json for v0.1.0,
 release-pins-v020.json for v0.2.0).
 
 Pins dispatch on "$schema". Schema kryprobe/release-pins-2 (four payloads:
-CLI, two BPF objects, workload helper) serves any tag; schema
-kryprobe/release-pins-1 is the historical v0.1.0 record and only runs for
-tag v0.1.0. Both paths
+CLI, two BPF objects, workload helper) serves any tag except v0.1.0;
+schema kryprobe/release-pins-1 is the historical v0.1.0 record and only
+runs for tag v0.1.0. Both paths
 fail closed: pins-shape validation including release==version, exact
 source commit/tree enforcement, untrusted-staging archive guards (shared
 archive_guard.py), deterministic double-build byte comparison, an
@@ -51,7 +51,9 @@ from archive_guard import (
     regular_files,
 )
 
-TAG_RE = re.compile(r"v(\d+\.\d+\.\d+)\Z")
+# [0-9], not \d: Python \d matches non-ASCII decimal digits that the
+# workflow grep gate ([0-9]) rejects, so \d would accept tags CI refuses.
+TAG_RE = re.compile(r"v([0-9]+\.[0-9]+\.[0-9]+)\Z")
 SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 SHA64 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -166,9 +168,10 @@ def sums_bytes(digests):
 def verified_pins(pins, version):
     """Validate pins shape including release==version; return the schema.
 
-    Schema 2 serves any tag. Schema 1 is the historical v0.1.0 record
-    and only runs for that tag. Null placeholder pins are refused here,
-    so a bootstrap pins file can never assemble or publish.
+    Schema 2 serves any tag except the historical v0.1.0. Schema 1 is
+    the historical v0.1.0 record and only runs for that tag. Null
+    placeholder pins are refused here, so a bootstrap pins file can
+    never assemble or publish.
     """
     if not isinstance(pins, dict):
         raise ReleaseError("release pins are not an object")
@@ -213,6 +216,8 @@ def _verified_pins_v1(pins, version):
 
 
 def _verified_pins_v2(pins, version):
+    if version == "0.1.0" or pins.get("release") == "0.1.0":
+        raise ReleaseError("schema-2 pins are refused for the historical v0.1.0 record")
     if pins.get("release") != version:
         raise ReleaseError("release pins do not match the release tag")
     if (not isinstance(pins.get("source_commit"), str)
@@ -248,6 +253,17 @@ def verify_staging(staging, pins, version):
 
 
 def verify_staging_v2(staging, pins, version):
+    """Schema-2 staging check: two pinned inputs, rebuilt outputs ignored.
+
+    Every staging input is untrusted until it matches pins exactly. Raw
+    measurement evidence is never a release input (ADR-0012): any
+    evidence-shaped or otherwise unexpected staging file is refused.
+    Only the five rebuilt outputs are ignored, never trusted: a
+    re-dispatch after a post-upload failure re-downloads the draft with
+    the pipeline's own outputs alongside the staging inputs, and the v2
+    stage names carry a -stage- infix, so the rebuilt archives land
+    under distinct names.
+    """
     verified_pins(pins, version)
     staging = Path(staging)
     if not staging.is_dir() or staging.is_symlink():
@@ -256,9 +272,17 @@ def verify_staging_v2(staging, pins, version):
     source_stage = source_stage_v2(version)
     expected = {binary_stage, source_stage}
     members = list(staging.iterdir())
-    if ({p.name for p in members} != expected
-            or any(p.is_symlink() or not p.is_file() for p in members)):
-        raise ReleaseError("staging must contain exactly two regular archives")
+    nonfiles = sorted(p.name for p in members if not p.is_file() or p.is_symlink())
+    if nonfiles:
+        raise ReleaseError("refusing non-regular staging entries")
+    have = {p.name for p in members}
+    if not expected <= have:
+        raise ReleaseError("staging inputs are missing")
+    rebuilt = {binary_asset(version), source_asset(version)} | REBUILT_NON_INPUTS
+    refused = sorted(extra for extra in have - expected
+                     if extra not in rebuilt)
+    if refused:
+        raise ReleaseError("refusing unexpected staging files")
     try:
         top = binary_stage.removesuffix(".tar.gz")
         binary = {name[len(top) + 1:]: data for name, data in regular_files(

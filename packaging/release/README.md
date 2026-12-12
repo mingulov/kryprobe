@@ -152,6 +152,16 @@ draft. Dispatch example:
 gh workflow run release.yml -f tag=v0.4.0 -f pins_sha=<pins-only-descendant-sha>
 ```
 
+`v0.1.0` is already published, so the workflow refuses it outright in
+both jobs (`v0.1.0 is already published; the release workflow refuses
+v0.1.0`). Local-only reproduction of `v0.1.0` via `release.py`
+(schema-1 path: `--tag v0.1.0` with `packaging/release-pins.json`)
+remains and is covered by the release test suite.
+
+Follow-ups explicitly not done here: the sparse-checkout single-file
+semantics need a first-dispatch smoke check, and splitting the
+assemble/attest steps into separate jobs to narrow token scope.
+
 ## Consumer verification
 
 Verify checksums, then the Sigstore attestation GitHub recorded at

@@ -56,6 +56,9 @@ jobs:
           set -euo pipefail
           TAG="$RELEASE_TAG"
           printf '%s' "$TAG" | grep -Eq '^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
+          # v0.1.0 is already published: the workflow refuses it outright.
+          # Local-only reproduction via release.py (schema-1 path) remains.
+          if [ "$TAG" = v0.1.0 ]; then echo 'v0.1.0 is already published; the release workflow refuses v0.1.0' >&2; exit 1; fi
           PEEL="$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '/\^\{\}$/{peeled=$1} !/\^\{\}$/{plain=$1} END{if (peeled != "") print peeled; else print plain}')"
           printf '%s' "$PEEL" | grep -Eq '^[0-9a-f]{40}$' || { echo "tag has no peeled commit" >&2; exit 1; }
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -80,6 +83,7 @@ jobs:
           ref: ${{ steps.pins.outputs.pins_sha }}
           path: tools
           fetch-depth: 1
+          persist-credentials: false
       - name: checkout tag ci.yml
         # The required lane set comes from the tag tree's own ci.yml: each
         # tag is gated on the lanes its own tree ran. Sparse: one file.
@@ -89,6 +93,7 @@ jobs:
           path: tagci
           fetch-depth: 1
           sparse-checkout: .github/workflows/ci.yml
+          persist-credentials: false
       - name: wait for green ci.yml on the tag commit
         id: wait
         env:
@@ -140,6 +145,7 @@ jobs:
           ref: ${{ env.TAG }}
           path: src
           fetch-depth: 0
+          persist-credentials: false
       - name: checkout reviewed pins commit
         # The pins commit carries the release tooling: the pins-only check
         # below proves this tree is the tag tree plus the pins file, so the
@@ -150,11 +156,15 @@ jobs:
           ref: ${{ env.PINS_SHA }}
           path: tools
           fetch-depth: 0
+          persist-credentials: false
       - name: derive release names
         id: names
         run: |
           set -euo pipefail
           printf '%s' "$TAG" | grep -Eq '^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
+          # Defense in depth: require-green already refused v0.1.0, but the
+          # publish job must not depend on that gate alone.
+          if [ "$TAG" = v0.1.0 ]; then echo 'v0.1.0 is already published; the release workflow refuses v0.1.0' >&2; exit 1; fi
           VER="${TAG#v}"
           case "$VER" in
             0.1.0) PINS_FILE="packaging/release-pins.json" ;;

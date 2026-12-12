@@ -264,9 +264,27 @@ class ReleaseWorkflowWiringTest(unittest.TestCase):
         self.assertIn("diff --name-only", self.publish)
 
     def test_no_version_refusal(self):
+        # No per-version gating language: the workflow serves any tag.
+        # The v0.1.0 already-published refusal is the one exception,
+        # pinned by test_v010_refused_as_already_published.
         self.assertNotIn("only v0.1.0", self.text)
         self.assertNotIn("only v0.2.0", self.text)
         self.assertIn(r"^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$", self.text)
+
+    def test_v010_refused_as_already_published(self):
+        refusal = ("v0.1.0 is already published; "
+                   "the release workflow refuses v0.1.0")
+        self.assertIn(refusal, self.require_green)
+        self.assertIn(refusal, self.publish)
+
+    def test_checkouts_do_not_persist_credentials(self):
+        import re
+        checkouts = [match.start() for match in
+                     re.finditer(r"uses: actions/checkout@", self.text)]
+        self.assertEqual(len(checkouts), 4)
+        for start in checkouts:
+            window = self.text[start:start + 400]
+            self.assertIn("persist-credentials: false", window)
 
     def test_pins_filename_derivation_arms(self):
         self.assertIn('0.1.0) PINS_FILE="packaging/release-pins.json"',
