@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Offline CLI contracts. Parse only, never dispatch an inspection or report.
 //!
-//! Promoted from `pr-16` (A8+B6 exactly-once guard): the A11 selftest-help
-//! method stays unpromoted for its own task.
+//! Promoted from `pr-16` (A8+B6 exactly-once guard); the A11 selftest-help
+//! exits method + helpers promoted with the A11 help-text fix.
 use kryprobe_cli::args::{self, ArgsError};
 
 fn parse(words: &[&str]) -> Result<args::Args, ArgsError> {
@@ -110,4 +110,31 @@ fn duplicate_mint_receipt_is_ambiguous() {
 #[test]
 fn duplicate_status_bin_is_ambiguous() {
     expect_usage(&["token", "status", "--bin", "first", "--bin", "second"]);
+}
+
+fn lists_exit(command: &str, code: u8) -> bool {
+    let help = args::subcommand_help(command).expect("documented command");
+    let section = help.split_once("exits:").expect("exit code list").1;
+    section.split_whitespace().any(|token| {
+        token
+            .trim_matches(|c: char| !c.is_ascii_digit())
+            .parse::<u8>()
+            == Ok(code)
+    })
+}
+
+#[test]
+fn existing_help_exit_controls() {
+    assert!(lists_exit("doctor", 3));
+    assert!(lists_exit("check", 10));
+    assert!(lists_exit("selftest", 2));
+}
+
+#[test]
+fn selftest_help_lists_partial_and_unavailable_exits() {
+    let missing: Vec<_> = [3, 4]
+        .into_iter()
+        .filter(|n| !lists_exit("selftest", *n))
+        .collect();
+    assert!(missing.is_empty(), "selftest help omits exits {missing:?}");
 }
