@@ -27,7 +27,7 @@ _SPEC.loader.exec_module(VERIFY_CI)
 SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER_SHA = "ffffffffffffffffffffffffffffffffffffffff"
 
-V010_JOBS = ("host gate", "BPF lane (unprivileged)", "supply chain")
+THREE_LANE_JOBS = ("host gate", "BPF lane (unprivileged)", "supply chain")
 CURRENT_JOBS = ("host gate", "BPF lane (unprivileged)",
                 "privileged sudo lane", "supply chain")
 
@@ -47,7 +47,7 @@ def green(required):
 class ValidateRequiredJobsTest(unittest.TestCase):
     """Pure verifier fixtures; every case runs under both lane sets."""
 
-    SETS = {"v0.1.0-tag": V010_JOBS, "current": CURRENT_JOBS}
+    SETS = {"three-lane": THREE_LANE_JOBS, "current": CURRENT_JOBS}
 
     def test_all_green_accepts(self):
         for label, required in self.SETS.items():
@@ -137,11 +137,6 @@ class RequiredSetFromTagTreeTest(unittest.TestCase):
             ["git", "show", tag + ":.github/workflows/ci.yml"],
             cwd=ROOT, text=True, timeout=60)
 
-    def test_v010_tag_parses_to_three_lanes(self):
-        self.assertEqual(
-            VERIFY_CI.required_jobs_from_ci_yml(self.tag_ci("v0.1.0")),
-            V010_JOBS)
-
     def test_newer_tags_parse_to_four_lanes(self):
         for tag in ("v0.3.0", "v0.4.0"):
             with self.subTest(tag=tag):
@@ -164,20 +159,21 @@ class RequiredSetFromTagTreeTest(unittest.TestCase):
                 "  b:\n    name: host gate\n")
 
     def test_each_tag_gated_on_its_own_lanes(self):
-        """P1 oracle: a 3-lane all-green run ACCEPTS under the v0.1.0 tag
-        set and REFUSES under the v0.4.0 tag set (missing privileged lane);
-        a 4-lane all-green run ACCEPTS under v0.4.0."""
-        v010 = VERIFY_CI.required_jobs_from_ci_yml(self.tag_ci("v0.1.0"))
-        v040 = VERIFY_CI.required_jobs_from_ci_yml(self.tag_ci("v0.4.0"))
+        """P1 oracle: a 3-lane all-green run ACCEPTS under the 3-lane set
+        and REFUSES under the 4-lane set (missing privileged lane); a
+        4-lane all-green run ACCEPTS under the 4-lane set parsed from a
+        tag tree."""
+        three = THREE_LANE_JOBS
+        four = VERIFY_CI.required_jobs_from_ci_yml(self.tag_ci("v0.4.0"))
         self.assertEqual(
             VERIFY_CI.validate_required_jobs(
-                SHA, run_doc(), green(v010), v010), [])
+                SHA, run_doc(), green(three), three), [])
         self.assertTrue(
             VERIFY_CI.validate_required_jobs(
-                SHA, run_doc(), green(v010), v040))
+                SHA, run_doc(), green(three), four))
         self.assertEqual(
             VERIFY_CI.validate_required_jobs(
-                SHA, run_doc(), green(v040), v040), [])
+                SHA, run_doc(), green(four), four), [])
 
 
 def require_green_section(release_yml):
@@ -264,99 +260,13 @@ class ReleaseWorkflowWiringTest(unittest.TestCase):
         self.assertIn("diff --name-only", self.publish)
 
     def test_no_version_refusal(self):
-        # No per-version gating language: the workflow serves any tag.
-        # The v0.1.0 already-published refusal is the one exception,
-        # pinned by test_v010_refused_as_already_published.
+        # No per-version gating language: the workflow serves any tag,
+        # and release.py refuses unknown tags via pins, not versions.
         self.assertNotIn("only v0.1.0", self.text)
         self.assertNotIn("only v0.2.0", self.text)
+        self.assertNotIn("already published", self.text)
+        self.assertNotIn("v0.1.0", self.text)
         self.assertIn(r"^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$", self.text)
-
-    def test_v010_refused_as_already_published(self):
-        refusal = ("v0.1.0 is already published; "
-                   "the release workflow refuses v0.1.0")
-        self.assertIn(refusal, self.require_green)
-        self.assertIn(refusal, self.publish)
-
-    def test_v010_refusal_precedes_first_tag_use_in_publish(self):
-        import re
-        refusal = ("v0.1.0 is already published; "
-                   "the release workflow refuses v0.1.0")
-
-        def split_blocks(publish_text, pattern):
-            steps = [match.start() for match in
-                     re.finditer(pattern, publish_text, re.M)]
-            self.assertGreaterEqual(len(steps), 2,
-                                    "publish job must have steps")
-            bounds = steps + [len(publish_text)]
-            return [publish_text[bounds[i]:bounds[i + 1]]
-                    for i in range(len(steps))]
-
-        # Hardened split: every valid-YAML block-sequence step spelling
-        # at step indent: `- name:`, `- run:`, `- uses:` AND a bare `-`
-        # at end-of-line followed by an indented mapping. Per the YAML
-        # spec a `-` not followed by space/EOL is a plain scalar, never
-        # a sequence entry — so `-(?:\s|$)` is exhaustive here.
-        hardened_pat = r"^      -(?:\s|$)"
-        blocks = split_blocks(self.publish, hardened_pat)
-        refusal_idx = next(
-            i for i, block in enumerate(blocks) if refusal in block)
-        self.assertEqual(
-            refusal_idx, 0,
-            "v0.1.0 refusal must be the first publish step")
-        tag_use_idx = next(
-            i for i, block in enumerate(blocks) if "env.TAG" in block)
-        checkout_idx = next(
-            i for i, block in enumerate(blocks)
-            if "actions/checkout@" in block)
-        self.assertLess(refusal_idx, tag_use_idx)
-        self.assertLess(refusal_idx, checkout_idx)
-        refusal_pos = self.publish.index(refusal)
-        self.assertLess(refusal_pos, self.publish.index("env.TAG"))
-        self.assertLess(refusal_pos,
-                        self.publish.index("actions/checkout@"))
-        # Negative control: an unnamed TAG-reading run step smuggled
-        # before the refusal must trip the hardened idx-0 gate while the
-        # legacy named-only split stays blind to it.
-        probe = ('      - run: |\n'
-                 '          echo "probe $TAG"\n')
-        first_step = next(
-            match.start() for match in
-            re.finditer(hardened_pat, self.publish, re.M))
-        mutated = (self.publish[:first_step] + probe
-                   + self.publish[first_step:])
-        hardened = split_blocks(mutated, hardened_pat)
-        hardened_refusal_idx = next(
-            i for i, block in enumerate(hardened) if refusal in block)
-        self.assertNotEqual(
-            hardened_refusal_idx, 0,
-            "hardened split must flag an unnamed TAG read before refusal")
-        legacy = split_blocks(mutated, r"^      - name: ")
-        legacy_refusal_idx = next(
-            i for i, block in enumerate(legacy) if refusal in block)
-        self.assertEqual(
-            legacy_refusal_idx, 0,
-            "negative-control sanity: named-only split misses the probe")
-        # Second probe: bare-dash form (`-` at EOL + indented mapping).
-        # The hardened split must flag it; the old space-requiring split
-        # stays blind, proving the probe exercises the gap it closed.
-        bare_probe = ('      -\n'
-                      '        run: echo "probe $TAG"\n')
-        mutated_bare = (self.publish[:first_step] + bare_probe
-                        + self.publish[first_step:])
-        hardened_bare = split_blocks(mutated_bare, hardened_pat)
-        hardened_bare_refusal_idx = next(
-            i for i, block in enumerate(hardened_bare)
-            if refusal in block)
-        self.assertNotEqual(
-            hardened_bare_refusal_idx, 0,
-            "hardened split must flag a bare-dash TAG read before refusal")
-        legacy_space = split_blocks(mutated_bare, r"^      - ")
-        legacy_space_refusal_idx = next(
-            i for i, block in enumerate(legacy_space) if refusal in block)
-        self.assertEqual(
-            legacy_space_refusal_idx, 0,
-            "negative-control sanity: space-requiring split misses the "
-            "bare-dash probe")
 
     def test_checkouts_do_not_persist_credentials(self):
         import re
@@ -367,13 +277,13 @@ class ReleaseWorkflowWiringTest(unittest.TestCase):
             window = self.text[start:start + 400]
             self.assertIn("persist-credentials: false", window)
 
-    def test_pins_filename_derivation_arms(self):
-        self.assertIn('0.1.0) PINS_FILE="packaging/release-pins.json"',
-                      self.publish)
-        self.assertIn('0.2.0) PINS_FILE="packaging/release-pins-v020.json"',
-                      self.publish)
+    def test_pins_filename_derivation(self):
+        # One dotted derivation for every tag; no per-version arms.
         self.assertIn('PINS_FILE="packaging/release-pins-$VER.json"',
                       self.publish)
+        self.assertNotIn("case \"$VER\" in", self.publish)
+        self.assertNotIn("release-pins.json\"", self.publish)
+        self.assertNotIn("release-pins-v020.json", self.publish)
 
     def test_no_unexpected_inputs_tag_injection(self):
         self.assertIn("RELEASE_TAG: ${{ inputs.tag }}", self.text)
@@ -414,7 +324,7 @@ class TagScopeTest(unittest.TestCase):
             capture_output=True, text=True, timeout=60)
 
     def test_any_version_tag_passes_tag_gate(self):
-        for tag in ("v0.1.0", "v0.2.0", "v0.4.0", "v9.9.9"):
+        for tag in ("v0.4.0", "v9.9.9"):
             with self.subTest(tag=tag):
                 proc = self.run_release(tag)
                 self.assertNotEqual(proc.returncode, 0)
