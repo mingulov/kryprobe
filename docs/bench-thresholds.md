@@ -185,3 +185,51 @@ unchanged.
 The R1 judge tree (`scripts/` at the freeze commit) is frozen
 with the manifest (SHA recorded in the freeze receipt); T14
 reproduction keeps its own PINNED judge and is unaffected.
+
+## v0.4.0 versioned verdict rules (v2 epoch)
+
+Versioned QA verdict rules for the v0.4.0 campaign (owner
+decision 6: QA #19 + #22 in scope, versioned; #11 out). The P9/R1
+sections above stay frozen — filed verdicts are never rewritten
+(`verify` judges into an explicit `--out-dir`, never into the
+sealed evidence).
+
+Epoch by manifest only (no CLI flag): frozen `manifest_version
+2` (`tests/kcrypto_perf/cells-v2.json`) or M1 v4
+(`tests/kcrypto_perf/cells-m1-v4.json`) judges under
+`kcrypto-perf-verdicts/v2`; everything else (v1, M1 v1/v2/v3,
+keyless test manifests) judges legacy under
+`kcrypto-perf-verdicts/v1`. Every leg, cell, pair, set, and diag
+verdict carries its `verdict_rules` id. The v2 loaders require
+`global.verdict_rules == kcrypto-perf-verdicts/v2` (M1 v4 also
+carries the `expected_programs` pin forward); `cells.json` and
+`cells-m1-v3.json` are byte-frozen.
+
+v2 measurement-ledger rules (#19, per-op legs only; bulk/idle
+legs unchanged), in order: ledger rows must all carry phase
+`meas` (no warmup in the measurement); no negative `dt_ns`
+component; trip count must equal `ops_meas` (the row-count check
+stays too); `ops_meas <= ops_total` (strict `>` only); async
+legs need unique sequence numbers (order/contiguity-free).
+
+v2 recorded-summary rules (#22, bulk + per-op, after the
+type/rc/threads gates; the frozen -1/+5 scheduling gate is
+untouched): `class` must equal the derived class (`async` iff
+the leg driver is `async`, else the driver; missing invalid);
+`size` must be a strict int equal to the leg size
+(missing/mismatch invalid); the derived window
+`|(t_end - t_meas_start)/1e9 - meas_window_s| > 0.001` invalidates
+(`t_end_ns` is strict-int in the measured epoch); `fails > 0`
+with clean `rc == 0 and driver_rc == 0 and timeout == 0`
+invalidates, as does `fails < 0`.
+
+Crash guards (ALL epochs — these inputs have no verdict today,
+they raise, so no historical verdict changes): an empty
+measurement is invalid (never `percentile()` on empty); a zero
+A-side baseline makes the pair invalid with a naming reason
+(never `ZeroDivisionError`, never epsilon).
+
+Out of scope (pinned by negative control, not implemented): QA
+#11 (successor-checker boundaries — null ledger, nondecimal
+digit, floating expected count) stays exactly as today; no core
+(`successorvalidity.py`) or `stats.py` change.
