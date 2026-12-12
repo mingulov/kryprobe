@@ -51,6 +51,11 @@ pub(super) fn total_calls(observations: &[Value]) -> u64 {
 /// half) so a loss defect fires there (tier-1 round-23 U9:
 /// via its `_` arm for arm-less counters, required-list
 /// otherwise), never here as an "unexpected counter".
+/// The quiescence marker tracks the report's own fence state
+/// (tier-1 round-24 U-B1): production emits
+/// `uncovered:aggregate_snapshot_not_quiescent` ONLY on Pending
+/// close and removes it on Quiescent — an unconditional ==1 pin
+/// reds healthy quiescent sessions.
 // Shared support module: only some including test targets use
 // every helper (cli_e2e uses just `assert_report`).
 #[allow(dead_code)]
@@ -72,6 +77,16 @@ pub(super) fn assert_report_shape(doc: &Value) {
     );
     let coverage: CoverageSummary =
         serde_json::from_value(doc["coverage"].clone()).expect("typed coverage");
+    // Fence outcome drives the quiescence-marker expectation
+    // (tier-1 round-24 U-B1). `null`/other is malformed here:
+    // api-returns sessions always close a real fence (the
+    // `fence: null` shape belongs to lifecycle-profile
+    // aggregates, never asserted by this function).
+    let fence_pending = match doc["fence"]["state"].as_str() {
+        Some("pending") => true,
+        Some("quiescent") => false,
+        other => panic!("report fence state must be pending or quiescent, got {other:?}"),
+    };
     for kind in CoverageDimension::ALL {
         let dim = coverage.dimension(kind);
         let expected = match kind {
@@ -98,11 +113,11 @@ pub(super) fn assert_report_shape(doc: &Value) {
             match name {
                 "probes_attached" => attached = Some(value),
                 "probes_expected" => expected = Some(value),
-                "uncovered:kernel_delivery_unmeasured"
-                | "uncovered:completion_unobserved"
-                | "uncovered:aggregate_snapshot_not_quiescent" => {
+                "uncovered:kernel_delivery_unmeasured" | "uncovered:completion_unobserved" => {
                     assert_eq!(value, 1);
                 }
+                // Fence-checked below (U-B1), not here.
+                "uncovered:aggregate_snapshot_not_quiescent" => {}
                 "observations_decoded" => assert!(value > 0),
                 // Loss-owned (asserted in the loss half — see its
                 // docstring for the ownership rule).
@@ -123,7 +138,16 @@ pub(super) fn assert_report_shape(doc: &Value) {
                 | "predrop_chase_fail"
                 | "predrop_name_fail"
                 | "predrop_spare_6"
-                | "predrop_spare_7" => {}
+                | "predrop_spare_7"
+                // Always-emitted loss signals (tier-1 round-24 U-M1):
+                // either >0 forces Partial.
+                | "ctx_overflow_identities"
+                | "queued_omissions"
+                // Conditional absent-measurement markers (present on
+                // defect paths): loss-owned too, not shape.
+                | "snapshot_agg_sum_overflow"
+                | "snapshot_gap_unavailable"
+                | "uncovered:ktot_baseline_missing" => {}
                 "predrop_destroy_skip" => {} // documented destroy-only inventory
                 _ => assert_eq!(value, 0, "unexpected counter {name} in {kind:?}"),
             }
@@ -140,19 +164,36 @@ pub(super) fn assert_report_shape(doc: &Value) {
         }
         let required: &[(&str, u64)] = match kind {
             CoverageDimension::Attachment => &[],
-            CoverageDimension::AggregateCounts => {
-                &[("uncovered:aggregate_snapshot_not_quiescent", 1)]
-            }
-            CoverageDimension::DetailedEvents => &[
-                ("uncovered:aggregate_snapshot_not_quiescent", 1),
-                ("uncovered:kernel_delivery_unmeasured", 1),
-            ],
+            CoverageDimension::AggregateCounts => &[],
+            CoverageDimension::DetailedEvents => &[("uncovered:kernel_delivery_unmeasured", 1)],
             CoverageDimension::Attribution => &[],
             CoverageDimension::Completion => &[("uncovered:completion_unobserved", 1)],
             _ => &[],
         };
         for (name, value) in required {
             assert_eq!(counters.get(name), Some(value), "required {kind:?}/{name}");
+        }
+        // Quiescence marker tracks the fence (tier-1 round-24
+        // U-B1): pending ⇒ present-and-1 in both dims; quiescent
+        // ⇒ absent in both (production removes it on Quiescent
+        // close — an unconditional pin reds healthy sessions).
+        if matches!(
+            kind,
+            CoverageDimension::AggregateCounts | CoverageDimension::DetailedEvents
+        ) {
+            let marker = counters.get("uncovered:aggregate_snapshot_not_quiescent");
+            if fence_pending {
+                assert_eq!(
+                    marker,
+                    Some(&1),
+                    "pending close must carry the not_quiescent marker in {kind:?}"
+                );
+            } else {
+                assert!(
+                    marker.is_none(),
+                    "quiescent close must remove the not_quiescent marker in {kind:?}"
+                );
+            }
         }
     }
     let mut operations = 0;
@@ -289,11 +330,14 @@ pub(super) fn assert_report_loss_free(doc: &Value) {
             CoverageDimension::DetailedEvents => &[
                 ("ring_drops", 0),
                 ("overflow_identities", 0),
+                // Always emitted (tier-1 round-24 U-M7).
+                ("ctx_overflow_identities", 0),
                 ("user_queue_drops", 0),
                 ("terminal_backlog_bytes", 0),
                 ("terminal_busy", 0),
             ],
-            CoverageDimension::Attribution => &[("who_drops", 0)],
+            // Both always emitted (U-M7): absence is a defect shape.
+            CoverageDimension::Attribution => &[("who_drops", 0), ("queued_omissions", 0)],
             _ => &[],
         };
         for (name, value) in required {
@@ -358,11 +402,12 @@ fn loss_free_half_pins_loss_not_shape() {
     coverage["detailed_events"]["counters"] = counters(&[
         ("ring_drops", 0),
         ("overflow_identities", 0),
+        ("ctx_overflow_identities", 0),
         ("user_queue_drops", 0),
         ("terminal_backlog_bytes", 0),
         ("terminal_busy", 0),
     ]);
-    coverage["attribution"]["counters"] = counters(&[("who_drops", 0)]);
+    coverage["attribution"]["counters"] = counters(&[("who_drops", 0), ("queued_omissions", 0)]);
     let doc = json!({
         "coverage": coverage,
         "integrity": IntegritySummary::default(),
@@ -382,6 +427,12 @@ fn loss_free_half_pins_loss_not_shape() {
         ("/coverage/detailed_events/counters/0/value", json!("1")),
         ("/coverage/aggregate_counts/counters/4/value", json!("1")),
         ("/integrity/user_queue_drops", json!("1")),
+        // Representative pins for the remaining required names
+        // (tier-1 round-24 U-M7): predrop, skew, terminal, ctx.
+        ("/coverage/aggregate_counts/counters/5/value", json!("1")),
+        ("/coverage/aggregate_counts/counters/3/value", json!("1")),
+        ("/coverage/detailed_events/counters/5/value", json!("1")),
+        ("/coverage/detailed_events/counters/2/value", json!("1")),
     ] {
         let mut bad = doc.clone();
         *bad.pointer_mut(pointer).expect("mutation target") = value;
@@ -400,8 +451,10 @@ fn loss_free_half_pins_loss_not_shape() {
     );
 }
 
-#[test]
-fn partial_acceptance_rejects_loss_and_fabricated_completeness() {
+/// Healthy Pending-close fixture shared by the acceptance tests
+/// (tier-1 round-24 U-B1): realistic Pending shape (quiescence
+/// markers present-and-1, fence pending) with rows (ops>0).
+fn pending_base_doc() -> Value {
     use kryprobe_core::evidence::{DimensionCounter, DimensionCoverage, ValidityInterval};
     let dim = DimensionCoverage::new(
         CoverageStatus::CompleteForDeclaredBoundary,
@@ -450,9 +503,12 @@ fn partial_acceptance_rejects_loss_and_fabricated_completeness() {
                 ("terminal_busy", 0),
                 ("uncovered:aggregate_snapshot_not_quiescent", 1),
                 ("uncovered:kernel_delivery_unmeasured", 1),
+                // Always emitted (tier-1 round-24 U-M7); appended
+                // last so the partial test's index pins keep meaning.
+                ("ctx_overflow_identities", 0),
             ],
         ),
-        ("attribution", &[("who_drops", 0)]),
+        ("attribution", &[("who_drops", 0), ("queued_omissions", 0)]),
         (
             "completion",
             &[
@@ -476,8 +532,9 @@ fn partial_acceptance_rejects_loss_and_fabricated_completeness() {
         )
         .unwrap();
     }
-    let doc = json!({
+    json!({
         "coverage": coverage,
+        "fence": {"state": "pending"},
         "integrity": IntegritySummary::default(),
         "verdict": {"status": "partial", "missing": ["capture-integrity", "completion"]},
         "observations": [{"phase": "returned", "backend_payload": {
@@ -492,7 +549,12 @@ fn partial_acceptance_rejects_loss_and_fabricated_completeness() {
             "row": "totals", "capture_profile": "api-returns", "count_unit": "api_invocation_return",
             "completion_coverage": "unobserved", "counts": {"calls": 2},
         }}],
-    });
+    })
+}
+
+#[test]
+fn partial_acceptance_rejects_loss_and_fabricated_completeness() {
+    let doc = pending_base_doc();
     assert_report(&doc);
     for (pointer, value) in [
         ("/integrity/user_queue_drops", json!("1")),
@@ -554,5 +616,46 @@ fn partial_acceptance_rejects_loss_and_fabricated_completeness() {
     assert!(
         std::panic::catch_unwind(|| assert_report(&inventory_only)).is_err(),
         "inventory and totals alone cannot prove positive operation evidence"
+    );
+}
+
+#[test]
+fn quiescent_fence_drops_not_quiescent_pins() {
+    // Healthy quiescent close: markers absent in both dims, fence
+    // quiescent → full acceptance passes (tier-1 round-24 U-B1).
+    let mut doc = pending_base_doc();
+    doc["fence"]["state"] = json!("quiescent");
+    for dim in ["aggregate_counts", "detailed_events"] {
+        doc["coverage"][dim]["counters"]
+            .as_array_mut()
+            .expect("counters")
+            .retain(|entry| entry["name"] != "uncovered:aggregate_snapshot_not_quiescent");
+    }
+    assert_report(&doc);
+    // Quiescent close WITH the markers present → fails.
+    let mut present = pending_base_doc();
+    present["fence"]["state"] = json!("quiescent");
+    assert!(
+        std::panic::catch_unwind(|| assert_report(&present)).is_err(),
+        "quiescent close carrying markers accepted"
+    );
+    // Pending close with the markers absent → fails.
+    let mut absent = pending_base_doc();
+    for dim in ["aggregate_counts", "detailed_events"] {
+        absent["coverage"][dim]["counters"]
+            .as_array_mut()
+            .expect("counters")
+            .retain(|entry| entry["name"] != "uncovered:aggregate_snapshot_not_quiescent");
+    }
+    assert!(
+        std::panic::catch_unwind(|| assert_report(&absent)).is_err(),
+        "pending close missing markers accepted"
+    );
+    // Malformed fence state → fails loud.
+    let mut malformed = pending_base_doc();
+    malformed["fence"] = Value::Null;
+    assert!(
+        std::panic::catch_unwind(|| assert_report(&malformed)).is_err(),
+        "null fence accepted"
     );
 }
