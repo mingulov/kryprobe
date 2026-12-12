@@ -14,6 +14,9 @@
 #                    objects' named pins, installed files re-hashed after copy.
 #                    Default sources are the worktree target dirs (dev
 #                    flow, explicitly unverified — never a release).
+#                    The dev flow installs one complete profile pair
+#                    (release preferred, else debug) and refuses mixed
+#                    or partial pairs before touching the destination.
 #                    The matching workload helper is included in the
 #                    manifest, checksums, and installation.
 #   --uninstall      remove only the four receipt-verified payload files;
@@ -312,12 +315,32 @@ else
     # CWD). BPF objects stay at the xtask lane path — xtask ignores
     # CARGO_TARGET_DIR, so worktree-local isolation never moves them.
     TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-    BIN_SRC="$TARGET_DIR/debug/kryprobe"
-    HELPER_SRC="$TARGET_DIR/debug/kryprobe-workload-helper"
     OBJ_SRC="$ROOT/target/kryprobe-bpf/kcrypto.bpf.o"
     LIFECYCLE_SRC="$ROOT/target/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
-    [ -f "$TARGET_DIR/release/kryprobe" ] && BIN_SRC="$TARGET_DIR/release/kryprobe"
-    [ -f "$TARGET_DIR/release/kryprobe-workload-helper" ] && HELPER_SRC="$TARGET_DIR/release/kryprobe-workload-helper"
+    # Pair-coherent profile selection: one complete release pair,
+    # else one complete debug pair, else refuse before touching the
+    # destination. Never a mixed pair — independent per-binary
+    # promotion installs an untested combination.
+    RELEASE_BIN="$TARGET_DIR/release/kryprobe"
+    RELEASE_HELPER="$TARGET_DIR/release/kryprobe-workload-helper"
+    DEBUG_BIN="$TARGET_DIR/debug/kryprobe"
+    DEBUG_HELPER="$TARGET_DIR/debug/kryprobe-workload-helper"
+    if [ -f "$RELEASE_BIN" ] && [ -f "$RELEASE_HELPER" ]; then
+        BIN_SRC=$RELEASE_BIN
+        HELPER_SRC=$RELEASE_HELPER
+    elif [ -f "$DEBUG_BIN" ] && [ -f "$DEBUG_HELPER" ]; then
+        BIN_SRC=$DEBUG_BIN
+        HELPER_SRC=$DEBUG_HELPER
+    else
+        MISSING_PAIR_PART=
+        for candidate in "$RELEASE_BIN" "$RELEASE_HELPER" "$DEBUG_BIN" "$DEBUG_HELPER"; do
+            if [ ! -f "$candidate" ]; then
+                MISSING_PAIR_PART="$MISSING_PAIR_PART $candidate"
+            fi
+        done
+        echo "install.sh: no complete release or debug pair; missing:$MISSING_PAIR_PART" >&2
+        exit 1
+    fi
 fi
 
 if [ ! -f "$BIN_SRC" ]; then
