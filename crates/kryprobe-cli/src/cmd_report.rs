@@ -22,7 +22,7 @@ use crate::workload::{
 };
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::kcrypto_lifecycle::sensor::EnrichmentStatus;
-use kryprobe_report::workload::{GroupBy, render_legacy_v1, report_from_bytes};
+use kryprobe_report::workload::{GroupBy, WorkloadWindow, render_legacy_v1, report_from_bytes};
 use kryprobe_report::{
     KCRYPTO_LIFECYCLE_SESSION_V1, ReportError, SessionWriteError, SessionWriter,
     lifecycle_v1_payload, validate_and_render_file, write_str_atomic,
@@ -39,6 +39,12 @@ const DEFAULT_REPORT_SECS: u64 = 60;
 /// no size cap.
 const FILE_PEEK_BUDGET: usize = kryprobe_core::workload::MAX_REPORT_V2_BYTES + 1;
 
+/// Saved-human interruption marker (v0.4.0 B3): a cmd_report-owned
+/// suffix for saved human surfaces (live `--out` human text and
+/// replayed interrupted reports) — never in the shared renderers, so
+/// `watch` and `render_text` stay byte-identical.
+const INTERRUPTED_WINDOW_LINE: &str = "window: interrupted by SIGINT (partial window)\n";
+
 /// `report FILE` dispatch: exact `schema` markers route to the typed
 /// workload paths; anything else (JSONL streams, unreadable files,
 /// over-budget files) keeps the legacy streaming path byte-identical.
@@ -47,6 +53,8 @@ enum FileKind {
     Legacy,
     /// Stored `workload-report-v2` bytes: typed replay.
     WorkloadV2(Vec<u8>),
+    /// Stored `workload-report-v3` bytes: typed replay.
+    WorkloadV3(Vec<u8>),
     /// Stored `workload-report-v1` doc: legacy render.
     WorkloadV1(serde_json::Value),
 }
@@ -74,6 +82,9 @@ fn peek_report_file(file: &Path) -> FileKind {
         Some(schema) if schema == kryprobe_report::validate::workload_v2::SCHEMA_ID => {
             FileKind::WorkloadV2(bytes)
         }
+        Some(schema) if schema == kryprobe_report::validate::workload_v3::SCHEMA_ID => {
+            FileKind::WorkloadV3(bytes)
+        }
         Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
             FileKind::WorkloadV1(value)
         }
@@ -87,36 +98,50 @@ fn peek_report_file(file: &Path) -> FileKind {
 /// million-record sessions render with bounded memory and the summary
 /// always describes exactly the bytes validated (no TOCTOU window).
 ///
-/// Stored workload reports dispatch on their schema marker: v2 bytes
-/// replay through the common typed report (render + 0/3 on the stored
-/// evidence — complete is 0, named gaps are 3), v1 docs render their
-/// stored partition plus limitations (3) or refuse (2).
+/// Stored workload reports dispatch on their schema marker: v2/v3
+/// bytes replay through the common typed report (render + 0/3 on the
+/// stored evidence — complete is 0, named gaps are 3), v1 docs render
+/// their stored partition plus limitations (3) or refuse (2).
 pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     match peek_report_file(file) {
-        FileKind::WorkloadV2(bytes) => run_report_file_v2(&bytes, stdout, stderr),
+        FileKind::WorkloadV2(bytes) => run_report_file_workload(&bytes, "v2", stdout, stderr),
+        FileKind::WorkloadV3(bytes) => run_report_file_workload(&bytes, "v3", stdout, stderr),
         FileKind::WorkloadV1(value) => run_report_file_v1(&value, stdout, stderr),
         FileKind::Legacy => run_report_file_legacy(file, stdout, stderr),
     }
 }
 
-/// Replays stored v2 bytes: invalid bytes exit 2 (nothing renders),
+/// Replays stored v2/v3 bytes: invalid bytes exit 2 (nothing renders),
 /// valid reports render exactly as live and exit on the stored
-/// evidence. No host queries — replay works after workloads exit.
-fn run_report_file_v2(bytes: &[u8], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+/// evidence. A stored interrupted window (v3) renders the
+/// cmd_report-owned suffix and exits 3 even with otherwise-complete
+/// coverage — replay describes stored coverage while the original
+/// command's exit/stderr carried the stop reason. No host queries —
+/// replay works after workloads exit.
+fn run_report_file_workload(
+    bytes: &[u8],
+    version: &str,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     let report = match report_from_bytes(bytes) {
         Ok(report) => report,
         Err(err) => {
-            let _ = writeln!(stderr, "report: workload-report-v2 invalid: {err}");
+            let _ = writeln!(stderr, "report: workload-report-{version} invalid: {err}");
             return 2;
         }
     };
-    let text = report.render_text();
+    let interrupted = report.window == Some(WorkloadWindow::Interrupted);
+    let mut text = report.render_text();
+    if interrupted {
+        text.push_str(INTERRUPTED_WINDOW_LINE);
+    }
     emit_stdout_text(
         stdout,
         stderr,
         "report",
         &text,
-        workload_exit_code(&report, false),
+        workload_exit_code(&report, interrupted),
     )
 }
 
@@ -454,7 +479,16 @@ fn finish_report_workload(
         // Human renders workload text in workload mode (the argument
         // layer refused json/jsonl pairings, so no other format
         // reaches here).
-        _ => render_workload_text(outcome, &finished),
+        _ => {
+            let mut text = render_workload_text(outcome, &finished);
+            // v0.4.0 B3: a saved workload-human report marks an
+            // interrupted window — a cmd_report-owned suffix, never in
+            // the shared renderer (`watch` stays byte-identical).
+            if outcome.interrupted && out.is_some() {
+                text.push_str(INTERRUPTED_WINDOW_LINE);
+            }
+            text
+        }
     };
     let code = workload_exit_code(&finished.report, outcome.interrupted);
     match out {
@@ -519,6 +553,12 @@ fn finish_report_live_with_privacy(
             return err.exit_code();
         }
     };
+    // v0.4.0 A5: the interruption notice is hoisted above the workload
+    // dispatch (one site, every format): both workload formats name the
+    // SIGINT cut. Output failure still controls the final exit below.
+    if outcome.interrupted {
+        let _ = writeln!(stderr, "report: interrupted by SIGINT — partial window");
+    }
     if let Some(opts) = workload {
         return finish_report_workload(&outcome, opts, format, out, stdout, stderr);
     }
@@ -546,10 +586,8 @@ fn finish_report_live_with_privacy(
         });
     }
     // 4B-M5: an interrupted window is partial evidence even when
-    // every measured dimension held.
-    if outcome.interrupted {
-        let _ = writeln!(stderr, "report: interrupted by SIGINT — partial window");
-    }
+    // every measured dimension held (the notice itself moved above the
+    // workload dispatch — v0.4.0 A5).
     let code = if !outcome.interrupted
         && kryprobe_report::live_render::trailer_dims(&outcome.coverage).is_empty()
     {
@@ -574,6 +612,12 @@ fn finish_report_live_with_privacy(
             // T07-R2-09: the enrichment verdict trailers the human
             // report (same line as `watch` — one shared renderer).
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
+            // v0.4.0 B3: a saved human report outlives its stderr, so an
+            // interrupted window marks the saved bytes (stdout keeps the
+            // stderr notice only).
+            if outcome.interrupted && out.is_some() {
+                text.push_str(INTERRUPTED_WINDOW_LINE);
+            }
             text
         }
         ReportFormat::Json => match render_report_json_with_privacy(&outcome, expose_stack_ips) {
@@ -1902,6 +1946,257 @@ mod tests {
         }
     }
 
+    // Offline finalization contract: existing scripted outcomes only.
+    // The workload fixture has NoPrincipal and never launches a helper.
+    fn report_stop_case(
+        outcome: LiveOutcome,
+        format: ReportFormat,
+        workload: bool,
+        save: bool,
+        expected: i32,
+    ) -> (String, String) {
+        let temp = kryprobe_testkit::TempDir::named("stop-fidelity").expect("temporary output");
+        let file = temp.path().join("saved");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let opts = report_workload_opts();
+        let code = finish_report_live(
+            Ok(outcome),
+            format,
+            save.then_some(file.as_path()),
+            &FilterArgs::default(),
+            workload.then_some(&opts),
+            &mut stdout,
+            &mut stderr,
+        );
+        let diagnostic = String::from_utf8(stderr).expect("diagnostic text");
+        assert_eq!(code, expected, "{diagnostic}");
+        let text = if save {
+            assert!(stdout.is_empty());
+            std::fs::read_to_string(&file).expect("saved report")
+        } else {
+            String::from_utf8(stdout).expect("report text")
+        };
+        assert!(!text.is_empty());
+        (text, diagnostic)
+    }
+
+    fn mentions_stop(text: &str) -> bool {
+        text.contains("SIGINT") || text.to_lowercase().contains("interrupt")
+    }
+
+    #[test]
+    fn review_stop_regular_human_control() {
+        let (body, diag) = report_stop_case(json_fixture(), ReportFormat::Human, false, true, 0);
+        assert!(body.contains("COMPLETE"));
+        assert!(!mentions_stop(&body) && !mentions_stop(&diag));
+    }
+
+    #[test]
+    fn review_stop_workload_not_interrupted_control() {
+        for format in [ReportFormat::Human, ReportFormat::WorkloadJson] {
+            let (_, diag) = report_stop_case(workload_outcome(), format, true, false, 3);
+            assert!(!mentions_stop(&diag));
+        }
+    }
+
+    #[test]
+    fn review_stop_ordinary_partial_control() {
+        let mut outcome = partial_fixture();
+        outcome.interrupted = true;
+        let (_, diag) = report_stop_case(outcome, ReportFormat::Human, false, false, 3);
+        assert!(mentions_stop(&diag));
+    }
+
+    #[test]
+    fn review_stop_workload_human_names_interruption() {
+        let mut outcome = workload_outcome();
+        outcome.interrupted = true;
+        let (_, diag) = report_stop_case(outcome, ReportFormat::Human, true, false, 3);
+        assert!(
+            mentions_stop(&diag),
+            "workload text mode: no interruption notice"
+        );
+    }
+
+    #[test]
+    fn review_stop_workload_json_names_interruption() {
+        let mut outcome = workload_outcome();
+        outcome.interrupted = true;
+        let (_, diag) = report_stop_case(outcome, ReportFormat::WorkloadJson, true, true, 3);
+        assert!(
+            mentions_stop(&diag),
+            "saved workload JSON: no interruption notice"
+        );
+    }
+
+    #[test]
+    fn review_stop_saved_human_preserves_interruption() {
+        let normal = partial_fixture();
+        let mut cut = normal.clone();
+        cut.interrupted = true;
+        let (original, _) = report_stop_case(normal, ReportFormat::Human, false, true, 3);
+        let (saved, diag) = report_stop_case(cut, ReportFormat::Human, false, true, 3);
+        assert!(mentions_stop(&diag));
+        assert!(
+            saved != original && mentions_stop(&saved),
+            "saved text loses interruption when stderr is not retained"
+        );
+    }
+
+    #[test]
+    fn review_stop_saved_human_distinguishes_complete_dimensions_and_short_window() {
+        let mut outcome = json_fixture();
+        outcome.interrupted = true;
+        let (saved, diag) = report_stop_case(outcome, ReportFormat::Human, false, true, 3);
+        assert!(mentions_stop(&diag));
+        assert!(
+            mentions_stop(&saved) || saved.contains("PARTIAL"),
+            "synthetic fully measured cut window has no partial marker: {saved}"
+        );
+    }
+
+    #[test]
+    fn live_interrupted_workload_emits_v3_with_window_state() {
+        // v0.4.0 B3: an interrupted live workload finish emits v3 bytes
+        // (v3 const + window.state = interrupted), and the saved human
+        // text carries the cmd_report-owned suffix.
+        let mut outcome = workload_outcome();
+        outcome.interrupted = true;
+        let finished = crate::workload::finish_workload_report(&outcome, &report_workload_opts())
+            .expect("assembles");
+        assert_eq!(finished.report.window, Some(WorkloadWindow::Interrupted));
+        let bytes = finished.report.to_json_bytes().expect("encodes");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            value["schema"],
+            kryprobe_report::validate::workload_v3::SCHEMA_ID
+        );
+        assert_eq!(value["window"]["state"], "interrupted");
+        let (saved, diag) = report_stop_case(outcome, ReportFormat::Human, true, true, 3);
+        assert!(mentions_stop(&diag));
+        assert!(
+            saved.contains("window: interrupted by SIGINT (partial window)"),
+            "saved workload-human marks the cut window:\n{saved}"
+        );
+    }
+
+    #[test]
+    fn producer_emits_v2_when_clean() {
+        // v0.4.0 B3: an uninterrupted live workload finish emits v2
+        // bytes with no window claim — identical to today.
+        let finished =
+            crate::workload::finish_workload_report(&workload_outcome(), &report_workload_opts())
+                .expect("assembles");
+        assert_eq!(finished.report.window, None);
+        let bytes = finished.report.to_json_bytes().expect("encodes");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            value["schema"],
+            kryprobe_report::validate::workload_v2::SCHEMA_ID
+        );
+        assert!(value.get("window").is_none());
+        assert!(
+            !String::from_utf8(bytes).expect("utf-8").contains("window"),
+            "clean v2 bytes carry no window wording at all"
+        );
+    }
+
+    #[test]
+    fn replay_interrupted_v3_suffix_and_exit() {
+        // v0.4.0 B3: replay of an interrupted doc renders the window
+        // suffix and exits 3 even with otherwise-complete coverage —
+        // replay describes stored coverage while the original command's
+        // exit/stderr carried the stop reason (replay stderr silent).
+        use kryprobe_core::workload::{ScopePartition, SnapshotConsistency};
+        use kryprobe_report::workload::{
+            CoverageLevel, MetadataAvailability, ReportCoverage, ReportInterval, ReportLedger,
+            ReportScope, ReportSession, WorkloadReport, WorkloadSelector,
+        };
+        let report = WorkloadReport {
+            session: ReportSession {
+                session_id: "0123456789abcdef0123456789abcdef".to_string(),
+                kernel_identity: "test-release/test-boot-id".to_string(),
+            },
+            interval: ReportInterval {
+                start_ns: 100,
+                end_ns: 1000,
+                consistency: SnapshotConsistency::Quiescent,
+            },
+            profile: "api-returns".to_string(),
+            boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
+            rows: Vec::new(),
+            ledger: ReportLedger {
+                system_total: 0,
+                per_context_sum: 0,
+                unknown: 0,
+                consistency: SnapshotConsistency::Quiescent,
+                gap_unreconciled: false,
+                system_saturated: false,
+                per_context_saturated: false,
+                refused_inserts: 0,
+            },
+            partition: ScopePartition::from_counts(0, 0, 0).expect("partition"),
+            selector: WorkloadSelector::None,
+            scope: ReportScope::Unscoped,
+            group_by: GroupBy::None,
+            metadata: MetadataAvailability::Available,
+            coverage: ReportCoverage {
+                capture: CoverageLevel::Complete,
+                attribution: CoverageLevel::Complete,
+                metadata: CoverageLevel::Complete,
+                correlation: CoverageLevel::Complete,
+            },
+            window: Some(WorkloadWindow::Interrupted),
+        };
+        let bytes = report.to_json_bytes().expect("encodes");
+        let scratch = kryprobe_testkit::TempDir::named("k3-file-v3").expect("scratch");
+        let path = write_file(scratch.path(), "interrupted.json", &bytes);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert!(
+            text.contains("window: interrupted by SIGINT (partial window)"),
+            "replay marks the stored cut window:\n{text}"
+        );
+        assert!(
+            stderr.is_empty(),
+            "replay stderr stays silent: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    #[test]
+    fn shared_workload_renderer_ignores_window_state() {
+        // v0.4.0 B3: the window line never enters the shared renderer —
+        // `watch` output is byte-identical with or without interruption.
+        let finished =
+            crate::workload::finish_workload_report(&workload_outcome(), &report_workload_opts())
+                .expect("assembles");
+        let plain = workload_outcome();
+        let mut cut = plain.clone();
+        cut.interrupted = true;
+        assert_eq!(
+            render_workload_text(&plain, &finished),
+            render_workload_text(&cut, &finished),
+            "shared renderer ignores outcome.interrupted"
+        );
+        assert!(
+            !render_workload_text(&cut, &finished).contains("window:"),
+            "no window line in the shared renderer"
+        );
+        let finished_cut = crate::workload::finish_workload_report(&cut, &report_workload_opts())
+            .expect("assembles");
+        let mut unmarked = finished_cut.report.clone();
+        unmarked.window = None;
+        assert_eq!(
+            finished_cut.report.render_text(),
+            unmarked.render_text(),
+            "typed render ignores the window claim"
+        );
+    }
+
     #[test]
     fn workload_report_finish_exits_on_evidence() {
         // M1: live workload finishes render text (human) or bytes
@@ -2062,6 +2357,7 @@ mod tests {
                 metadata: CoverageLevel::Complete,
                 correlation: CoverageLevel::Complete,
             },
+            window: None,
         };
         let bytes = report.to_json_bytes().expect("encodes");
         let scratch = kryprobe_testkit::TempDir::named("k3-file-v2c").expect("scratch");

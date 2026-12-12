@@ -33,6 +33,7 @@ LOSS_COUNTERS = (
 )
 
 WORKLOAD_REPORT_SCHEMA = "kryprobe.workload-report.v2"
+WORKLOAD_REPORT_SCHEMA_V3 = "kryprobe.workload-report.v3"
 
 _U64_MAX = 2 ** 64 - 1
 
@@ -86,20 +87,26 @@ def _wire_bool(doc: dict, path: Path, *keys: str) -> bool:
 
 
 def parse_workload_report(path: Path) -> dict:
-    """Parse one workload-report-v2 ``workload-json`` document (M legs).
+    """Parse one workload-report ``workload-json`` document (M legs).
 
-    Strict shape parse (required keys + wire types); campaign-value
-    pins (profile, scope, ledger disposition, coverage, metadata)
-    live in ``m1validity.check_m_report``, not here. Every failure
-    raises :class:`ParseError` (loud, never a partial parse).
+    Accepts v2 and v3; exposes the capture-window state (``window``:
+    ``None`` for v2, which carries no claim, else ``complete`` or
+    ``interrupted``). Strict shape parse (required keys + wire
+    types); campaign-value pins (profile, scope, ledger
+    disposition, coverage, metadata) live in
+    ``m1validity.check_m_report``, not here. Every failure raises
+    :class:`ParseError` (loud, never a partial parse).
     """
     doc = _read_json(path)
     if not isinstance(doc, dict):
         raise ParseError(f"{path} is not a workload report")
-    if doc.get("schema") != WORKLOAD_REPORT_SCHEMA:
+    schema = doc.get("schema")
+    if schema not in (WORKLOAD_REPORT_SCHEMA,
+                      WORKLOAD_REPORT_SCHEMA_V3):
         raise ParseError(
-            f"{path}: schema {doc.get('schema')!r} is not "
-            f"{WORKLOAD_REPORT_SCHEMA}")
+            f"{path}: schema {schema!r} is not "
+            f"{WORKLOAD_REPORT_SCHEMA} or "
+            f"{WORKLOAD_REPORT_SCHEMA_V3}")
     for key in ("session", "interval", "profile", "boundary",
                 "dictionary", "contexts", "ledger", "partition",
                 "selectors", "scope", "metadata", "coverage"):
@@ -134,7 +141,20 @@ def parse_workload_report(path: Path) -> dict:
     if reason is not None and not isinstance(reason, str):
         raise ParseError(
             f"{path}: workload metadata.reason={reason!r} not str")
+    if schema == WORKLOAD_REPORT_SCHEMA_V3:
+        window = doc.get("window")
+        if not isinstance(window, dict):
+            raise ParseError(
+                f"{path}: workload v3 report lacks window")
+        state = window.get("state")
+        if state not in ("complete", "interrupted"):
+            raise ParseError(
+                f"{path}: workload window.state={state!r} not "
+                "complete/interrupted")
+    else:
+        state = None
     return {
+        "window": state,
         "profile": _wire_str(doc, path, "profile"),
         "boundary": _wire_str(doc, path, "boundary"),
         "interval_consistency": _wire_str(doc, path, "interval",

@@ -3,7 +3,7 @@
 //! byte-identical while the new workload-report schemas dispatch
 //! alongside.
 
-use kryprobe_report::validate::{validate_str, workload_v1, workload_v2};
+use kryprobe_report::validate::{validate_str, workload_v1, workload_v2, workload_v3};
 use std::path::PathBuf;
 
 fn golden_path(name: &str) -> PathBuf {
@@ -73,4 +73,26 @@ fn old_formats_remain_unchanged() {
             "v0 golden line lost its schema marker"
         );
     }
+}
+
+/// v0.4.0 B3: the v3 vehicle dispatches on its own const only, pins its
+/// own schema bytes, and refuses every other schema exactly like its
+/// frozen siblings.
+#[test]
+fn v3_dispatch_pins_schema_and_refuses_others() {
+    assert_eq!(workload_v3::SCHEMA_ID, "kryprobe.workload-report.v3");
+    assert_eq!(
+        workload_v3::schema_fnv1a_hex(),
+        workload_v3::WORKLOAD_V3_SCHEMA_FNV1A
+    );
+    assert!(workload_v3::dispatch_schema("kryprobe.workload-report.v3").is_ok());
+    assert!(workload_v3::dispatch_schema("kryprobe.workload-report.v2").is_err());
+    assert!(workload_v3::dispatch_schema("kryprobe.event/v0").is_err());
+    // A sibling's bytes are not v3 bytes: the v0 golden refuses as v3.
+    let writer_v0 = std::fs::read(golden_path("writer_v0.jsonl")).expect("v0 golden present");
+    let err = workload_v3::validate_bytes(&writer_v0).expect_err("v0 bytes are not v3");
+    assert!(
+        err.contains("schema"),
+        "refusal must name the schema mismatch, got: {err}"
+    );
 }

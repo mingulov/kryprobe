@@ -310,6 +310,7 @@ fn f04_assembly_input(
             metadata: CoverageLevel::Complete,
             correlation: CoverageLevel::Complete,
         },
+        window: None,
     }
 }
 

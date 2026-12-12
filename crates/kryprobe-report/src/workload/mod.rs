@@ -27,6 +27,6 @@ pub use legacy::{LegacyV1Error, render_legacy_v1};
 pub use model::{
     AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
     ReportInterval, ReportLedger, ReportRow, ReportRowInput, ReportScope, ReportSession,
-    WorkloadBuildError, WorkloadReport, WorkloadSelector,
+    WorkloadBuildError, WorkloadReport, WorkloadSelector, WorkloadWindow,
 };
 pub use render::{GroupKey, WORKLOAD_RENDER_MAX_GROUPS, WORKLOAD_RENDER_MAX_ROWS};

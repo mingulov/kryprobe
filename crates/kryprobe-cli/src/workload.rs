@@ -37,7 +37,7 @@ use kryprobe_report::sanitize_cell;
 use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
     ReportRowInput, WorkloadBuildError, WorkloadReport, WorkloadSelector as ReportSelector,
-    assemble,
+    WorkloadWindow, assemble,
 };
 use std::collections::HashMap;
 
@@ -487,6 +487,9 @@ pub struct LiveAssembly {
     pub metadata: MetadataAvailability,
     /// Independent coverage.
     pub coverage: ReportCoverage,
+    /// Capture-window state (`None` = v2 bytes; `Some(Interrupted)` =
+    /// v3 bytes — set from `outcome.interrupted` at live finish).
+    pub window: Option<WorkloadWindow>,
 }
 
 /// Assemble one live typed report through the frozen entry point.
@@ -514,6 +517,7 @@ pub fn assemble_live(input: LiveAssembly) -> Result<WorkloadReport, WorkloadErro
         group_by: input.group_by,
         metadata: input.metadata,
         coverage: input.coverage,
+        window: input.window,
     })
     .map_err(WorkloadError::Build)
 }
@@ -870,6 +874,10 @@ fn finish_with_response(
             scope_for_filter(&rows, &outcome.observations, id)?,
         ),
     };
+    // v0.4.0 B3: the live finish emits v2 bytes when the window ran
+    // uninterrupted, v3 bytes (window.state = interrupted) when SIGINT
+    // cut it short.
+    let window = outcome.interrupted.then_some(WorkloadWindow::Interrupted);
     let report = assemble_live(LiveAssembly {
         session_id,
         kernel_scope: kernel_scope.to_string(),
@@ -881,6 +889,7 @@ fn finish_with_response(
         group_by: opts.group_by,
         metadata: *availability,
         coverage,
+        window,
     })?;
     Ok(WorkloadFinish {
         report,
@@ -1191,6 +1200,7 @@ mod tests {
                 metadata: CoverageLevel::Unavailable,
                 correlation: CoverageLevel::Complete,
             },
+            window: None,
         })
         .expect("assembles")
     }
@@ -1610,6 +1620,7 @@ mod tests {
                 metadata: CoverageLevel::Complete,
                 correlation: CoverageLevel::Complete,
             },
+            window: None,
         };
         assert_eq!(workload_exit_code(&complete, false), 0);
         assert_eq!(workload_exit_code(&complete, true), 3);

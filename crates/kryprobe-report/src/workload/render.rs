@@ -680,6 +680,7 @@ mod tests {
                 metadata: CoverageLevel::Complete,
                 correlation: CoverageLevel::Complete,
             },
+            window: None,
         }
     }
 
