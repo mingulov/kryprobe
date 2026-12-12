@@ -432,6 +432,66 @@ class VerdictRulesPropagation(unittest.TestCase):
         self.assertEqual(judged["legs"][0]["verdict_rules"], V2,
                          judged["legs"])
 
+    def test_cost_only_measured_invalid_leg_flips_set(self):
+        # F3 (final gate): in the measured epoch a leg carrying
+        # outcome="invalid" (the verified Task-12 failure signal —
+        # R19/R22 refuse before the observer stage, so no stats
+        # exist to publish) flips the cost-only set to INVALID
+        # naming the leg and its reasons.
+        manifest = fixture.CLI.kmanifest.load_manifest(
+            HERE / "cells-v2.json")
+        bad = dict(self._leg("leg00B", "B", 0, V2), valid=False,
+                   outcome="invalid",
+                   reasons=["async seq=2 repeated (measured epoch "
+                            "requires unique sequence numbers)"])
+        judged = fixture.CLI.judge_set(
+            "perf-P-ASYNC-det-paced-7014",
+            [{"cell": "c", "errors": [], "legs": [bad]}],
+            manifest)
+        self.assertEqual(judged["verdict"], "INVALID", judged)
+        self.assertTrue(any("leg00B" in reason
+                            for reason in judged["reasons"]),
+                        judged["reasons"])
+        self.assertTrue(any("seq" in reason
+                            for reason in judged["reasons"]),
+                        judged["reasons"])
+
+    def test_cost_only_legacy_invalid_leg_stays_envelope(self):
+        # F3 pin: the legacy epoch never re-judges (filed R1/P9
+        # verdicts stand) — the same invalid-signal leg still
+        # yields ENVELOPE under cells.json.
+        manifest = fixture.CLI.kmanifest.load_manifest(
+            HERE / "cells.json")
+        bad = dict(self._leg("leg00B", "B", 0, V1), valid=False,
+                   outcome="invalid",
+                   reasons=["async seq=2 repeated (measured epoch "
+                            "requires unique sequence numbers)"])
+        judged = fixture.CLI.judge_set(
+            "perf-P-ASYNC-det-paced-7014",
+            [{"cell": "c", "errors": [], "legs": [bad]}],
+            manifest)
+        self.assertEqual(judged["verdict"], "ENVELOPE", judged)
+
+    def test_cost_only_healthy_envelope_both_epochs(self):
+        # F3 pin: a healthy async leg (valid=False,
+        # outcome="envelope", non-empty terminals reason — the
+        # observed judge_leg shape) yields ENVELOPE in both
+        # epochs; the gate keys on the outcome value, never the
+        # bare valid flag or reason non-emptiness.
+        for name, rules in (("cells-v2.json", V2),
+                            ("cells.json", V1)):
+            manifest = fixture.CLI.kmanifest.load_manifest(
+                HERE / name)
+            leg = dict(self._leg("leg00B", "B", 0, rules),
+                       valid=False, outcome="envelope",
+                       reasons=["async terminals unknown: "
+                                "unfinished=0 terms={'done': 4}"])
+            judged = fixture.CLI.judge_set(
+                "perf-P-ASYNC-det-paced-7014",
+                [{"cell": "c", "errors": [], "legs": [leg]}],
+                manifest)
+            self.assertEqual(judged["verdict"], "ENVELOPE", judged)
+
     def test_m1_diag_projection_carries_rules_stamp(self):
         entry = {"kind": "m1-612-ctx", "kernel": "6.12.111"}
         stamped = dict(self._leg("leg00B", "B", 0, V2),

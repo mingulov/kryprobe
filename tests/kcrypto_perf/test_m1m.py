@@ -933,6 +933,40 @@ class QuietMTests(unittest.TestCase):
         judged = CLI.judge_m1_quiet(cell, "M")
         self.assertTrue(judged["valid"], judged["reasons"])
 
+    def test_m_quiet_interrupted_window_invalid(self):
+        # F2 (final gate): a v3 interrupted window is a partial
+        # capture, never a quiet measurement — invalid even with
+        # zero calls. The verdict names the window it gated on.
+        report = _wreport(system=0, perctx=0, calls=(),
+                          status="unavailable",
+                          reason="parse_failed",
+                          metadata_cov="unavailable",
+                          attribution="complete")
+        report["schema"] = "kryprobe.workload-report.v3"
+        report["window"] = {"state": "interrupted"}
+        cell = self._cell(m_quiet=report)
+        judged = CLI.judge_m1_quiet(cell, "M")
+        self.assertFalse(judged["valid"], judged)
+        self.assertTrue(any("interrupted" in reason
+                            for reason in judged["reasons"]),
+                        judged["reasons"])
+        self.assertEqual(judged.get("window"), "interrupted", judged)
+
+    def test_m_quiet_v3_complete_clean(self):
+        # F2 pin: v3-complete judges exactly like v2 (valid, no
+        # window key in the verdict — that path is byte-unchanged).
+        report = _wreport(system=0, perctx=0, calls=(),
+                          status="unavailable",
+                          reason="parse_failed",
+                          metadata_cov="unavailable",
+                          attribution="complete")
+        report["schema"] = "kryprobe.workload-report.v3"
+        report["window"] = {"state": "complete"}
+        cell = self._cell(m_quiet=report)
+        judged = CLI.judge_m1_quiet(cell, "M")
+        self.assertTrue(judged["valid"], judged.get("reasons"))
+        self.assertNotIn("window", judged)
+
     def test_m_quiet_ambient_invalid(self):
         report = _wreport(system=7, perctx=7, calls=(7,))
         cell = self._cell(m_quiet=report)

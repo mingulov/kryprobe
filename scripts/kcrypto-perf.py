@@ -2045,6 +2045,17 @@ def judge_m1_quiet(cell_dir: Path, obs_b: str) -> dict:
         except kparsers.ParseError as err:
             return {"valid": False,
                     "reasons": [f"quiet leg: {err}"]}
+        if parsed["window"] == "interrupted":
+            # F2 (final gate): a v3 interrupted window is a
+            # partial capture, never a quiet measurement — the
+            # B3 parser exposes window.state for exactly this
+            # gate. v2 (no window) and v3-complete verdicts below
+            # are byte-unchanged.
+            return {"valid": False,
+                    "window": parsed["window"],
+                    "reasons": ["M quiet window interrupted "
+                                "(partial window: not a quiet "
+                                "measurement)"]}
         system = parsed["ledger"]["system_total"]
         out = {"system_total": system,
                "metadata": parsed["metadata"],
@@ -2863,6 +2874,28 @@ def judge_set(set_id: str, cell_verdicts: list, manifest: dict) -> dict:
         out["legs"] = [{key: leg.get(key) for key in
                         ("leg_id", "valid", "outcome", "reasons", "stats",
                          "observer", "verdict_rules")} for leg in legs]
+        if _measured_epoch(manifest):
+            # F3 (final gate): a driver-gate failure (Task-12
+            # R19/R22 or an older rc/threads/timing gate) is
+            # outcome="invalid" with no stats — publishing it as
+            # an envelope data point silently drops the failure.
+            # Healthy async legs are outcome="envelope"
+            # (valid=False, reasons non-empty) by construction,
+            # so the gate keys on the outcome value, never the
+            # bare valid flag. Legacy epoch: ENVELOPE as filed.
+            bad = [leg for leg in legs
+                   if leg.get("outcome") == "invalid"]
+            if bad:
+                reasons = []
+                for leg in bad:
+                    detail = "; ".join(
+                        str(reason)
+                        for reason in leg.get("reasons", []))
+                    reasons.append(
+                        f"cost-only {leg.get('leg_id')} "
+                        f"invalid: {detail}")
+                out.update(verdict="INVALID", reasons=reasons)
+                return out
         out.update(verdict="ENVELOPE",
                    reasons=["cost-only: no pairs by design"])
         return out
