@@ -120,6 +120,10 @@ LIFECYCLE_EXPECTED = LIFECYCLE_REQUIRED + LIFECYCLE_CALLBACKS
 ENV_GATED_BODIES = {
     ("kryprobe-cli", "live_k5", "attribution_golden_python"): "bpftrace",
     ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): "nogroup",
+    ("kryprobe-privilege", "kcrypto_agg",
+     "akcipher_sync_terminal_error_is_err_with_first_errno"): "keyutils-and-ENOSYS-pkey-decrypt",
+    ("kryprobe-privilege", "kcrypto_agg",
+     "unproven_params_yield_rows_without_params"): "unproven-params-host",
 }
 ENV_GATE_DOC = "docs/lane-environment.md"
 _CANCEL_REQUESTED = False
