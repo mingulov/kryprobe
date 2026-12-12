@@ -848,22 +848,28 @@ fn live_proof_fired(
 }
 
 /// In-process completed-outcome authorizer (codex tier-2 T2b
-/// finding 2): the outcome carries the session's own evidence, so
-/// the skip needs no poll health. A needed leg with fired rows
-/// the gate never saw panics (rows ⟹ the link existed ⟹ a
-/// harness miss); otherwise a weak Attachment dimension skips
-/// (the session admits attach shortfall: attached < expected or a
-/// darkened family) while a complete one panics (an
-/// attach-complete session holds every expected link, so unseen
-/// needs are a gate miss — vmlinux BTF is immutable, so the
-/// gate's validation cannot drift from the session's). Returns
-/// only on an honest skip. Residual one-sidedness (documented,
-/// same as the text authorizer): an attached-but-dry needed leg
-/// with no ambient rows skips instead of asserting.
+/// finding 2): the outcome carries the session's own evidence. A
+/// needed leg with fired rows the gate never saw panics (rows ⟹
+/// the link existed ⟹ a harness miss — poll-independent proof,
+/// checked first); otherwise the skip needs BOTH a weak Attachment
+/// dimension (the session admits attach shortfall: attached <
+/// expected or a darkened family) AND the poll-health floor
+/// (`successes >= 3`, last success within 5s of exit). The floor
+/// rules out total harness blindness (codex tier-2 T3 finding 1):
+/// a blind gate over attached needs plus an UNRELATED refusal
+/// yields exactly the dry + weak-Attachment shape. A complete
+/// dimension — or a missed floor — panics (vmlinux BTF is
+/// immutable, so the gate's validation cannot drift from the
+/// session's). Returns only on an honest skip. Residual
+/// one-sidedness (documented, same as the text authorizer): an
+/// attached-but-dry needed leg with no ambient rows skips instead
+/// of asserting.
 fn authorize_live_proof_skip(
     outcome: &kryprobe_cli::live::LiveOutcome,
     need_ids: &[(&str, u32)],
     seen: &std::collections::HashSet<u32>,
+    successes: u32,
+    last_success: Option<std::time::Instant>,
 ) {
     for (symbol, id) in need_ids {
         if live_proof_fired(&outcome.observations, symbol) {
@@ -877,6 +883,20 @@ fn authorize_live_proof_skip(
             );
         }
     }
+    // Poll-health floor (codex tier-2 T3 finding 1): the weak-dim
+    // skip below additionally needs window-visibility proof — a
+    // blind gate over attached needs plus an UNRELATED refusal
+    // yields exactly the dry + weak-Attachment shape, so the
+    // dimension alone cannot authorize it. Fired rows above stay
+    // poll-independent proof (checked first).
+    assert!(
+        successes >= 3,
+        "live_capture_proves_session: exit-3 skip needs window-visibility proof — bpftool answered {successes}x (< 3): harness blindness, and the weak Attachment dim may name unrelated legs, not a refusal"
+    );
+    assert!(
+        last_success.is_some_and(|at| { at.elapsed() < std::time::Duration::from_secs(5) }),
+        "live_capture_proves_session: exit-3 skip needs a fresh window view — last successful bpftool poll is stale: harness missed the window, not a refusal"
+    );
     let attach_complete = outcome
         .coverage
         .dimension(kryprobe_core::evidence::CoverageDimension::Attachment)
@@ -945,11 +965,24 @@ mod live_proof_outcome_tests {
         }
     }
 
+    /// Healthy window view for authorizer tests (proves the polls
+    /// covered the window, isolating the outcome branches).
+    fn fresh_polls() -> (u32, Option<std::time::Instant>) {
+        (3, Some(std::time::Instant::now()))
+    }
+
     #[test]
     fn authorizer_skips_on_dry_weak_attach() {
         let outcome = dry_outcome(kryprobe_core::enums::CoverageStatus::Partial);
         let seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        authorize_live_proof_skip(&outcome, &[("crypto_ahash_digest", 2)], &seen);
+        let (successes, last) = fresh_polls();
+        authorize_live_proof_skip(
+            &outcome,
+            &[("crypto_ahash_digest", 2)],
+            &seen,
+            successes,
+            last,
+        );
     }
 
     #[test]
@@ -958,7 +991,42 @@ mod live_proof_outcome_tests {
         let outcome =
             dry_outcome(kryprobe_core::enums::CoverageStatus::CompleteForDeclaredBoundary);
         let seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        authorize_live_proof_skip(&outcome, &[("crypto_ahash_digest", 2)], &seen);
+        let (successes, last) = fresh_polls();
+        authorize_live_proof_skip(
+            &outcome,
+            &[("crypto_ahash_digest", 2)],
+            &seen,
+            successes,
+            last,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "harness blindness")]
+    fn authorizer_panics_on_blind_weak_attach() {
+        // Tier-2 T3 finding 1 regression case: dry + weak Attachment
+        // with zero successful polls is exactly the blind-gate /
+        // unrelated-refusal shape — the weak dim may name legs this
+        // test never needed, so the skip is unauthorized.
+        let outcome = dry_outcome(kryprobe_core::enums::CoverageStatus::Partial);
+        let seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        authorize_live_proof_skip(&outcome, &[("crypto_ahash_digest", 2)], &seen, 0, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "stale")]
+    fn authorizer_panics_on_stale_polls() {
+        // Count alone is not coverage: early successes plus a
+        // missed window are still blindness.
+        let outcome = dry_outcome(kryprobe_core::enums::CoverageStatus::Partial);
+        let seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        authorize_live_proof_skip(
+            &outcome,
+            &[("crypto_ahash_digest", 2)],
+            &seen,
+            3,
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(30)),
+        );
     }
 
     #[test]
@@ -1123,9 +1191,18 @@ fn live_capture_proves_session() {
     // outcome's own rows — fired-but-unseen is a harness miss.
     // (`missing` below is the per-poll trip variable, not this.)
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // Window-visibility proof for the exit authorizer (codex
+    // tier-2 T3 finding 1): the weak-dim skip conjoins session
+    // evidence with this floor, ruling out total harness blindness
+    // (a blind gate over attached needs + an unrelated refusal
+    // would otherwise skip).
+    let mut bpftool_successes = 0u32;
+    let mut last_poll_success = None::<std::time::Instant>;
     let mut last_log = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let gate_wait = loop {
         if let Some(ids) = link_target_ids_or_none() {
+            bpftool_successes += 1;
+            last_poll_success = Some(std::time::Instant::now());
             for (_, id) in &need_ids {
                 if ids.contains(id) {
                     seen.insert(*id);
@@ -1157,9 +1234,12 @@ fn live_capture_proves_session() {
             // `Internal` (a kryprobe defect) fails loudly. A
             // completed outcome authorizes its own skip via its
             // rows + Attachment dimension (codex tier-2 T2b
-            // finding 2) — poll health no longer authorizes
-            // anything (counters deleted as superseded: polls
-            // prove window visibility, never attach truth).
+            // finding 2) CONJOINED with the poll-health floor
+            // (codex tier-2 T3 finding 1): polls prove window
+            // visibility, never attach truth — but outcomes alone
+            // cannot distinguish needed-refused from
+            // attached-but-blind plus an unrelated refusal, so the
+            // floor rules out total blindness.
             match session
                 .join()
                 .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
@@ -1174,7 +1254,13 @@ fn live_capture_proves_session() {
                     return;
                 }
                 Ok(outcome) => {
-                    authorize_live_proof_skip(&outcome, &need_ids, &seen);
+                    authorize_live_proof_skip(
+                        &outcome,
+                        &need_ids,
+                        &seen,
+                        bpftool_successes,
+                        last_poll_success,
+                    );
                     let unseen: Vec<&str> = need_ids
                         .iter()
                         .filter(|(_, id)| !seen.contains(id))
