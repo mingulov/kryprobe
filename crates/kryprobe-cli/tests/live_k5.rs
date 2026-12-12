@@ -590,7 +590,7 @@ fn gate_needed_links(
             );
         }
         if let Some(ids) = link_target_ids_or_none() {
-            outage.note_success();
+            outage.note_success(Instant::now());
             let counts = count_ids(&ids);
             let fresh = |id: u32| counts.get(&id).copied().unwrap_or(0);
             let based = |id: u32| base.get(&id).copied().unwrap_or(0);
@@ -1383,12 +1383,12 @@ mod gate_outcome_tests {
         // count or freshness bound sees this shape).
         let t0 = Instant::now();
         let mut outage = poll_outage::PollOutage::new();
-        outage.note_success();
-        outage.note_success();
-        outage.note_success();
+        outage.note_success(t0);
+        outage.note_success(t0);
+        outage.note_success(t0);
         outage.note_failure(t0);
         outage.note_failure(t0 + Duration::from_secs(16));
-        outage.note_success();
+        outage.note_success(t0 + Duration::from_secs(16));
         authorize_gate_skip_text(
             "t",
             &[("crypto_alloc_tfm_node", 101), ("crypto_ahash_digest", 102)],

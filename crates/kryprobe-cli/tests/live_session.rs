@@ -1013,12 +1013,12 @@ mod live_proof_outcome_tests {
         // the latched outage must refuse the skip.
         let t0 = std::time::Instant::now();
         let mut outage = poll_outage::PollOutage::new();
-        outage.note_success();
-        outage.note_success();
-        outage.note_success();
+        outage.note_success(t0);
+        outage.note_success(t0);
+        outage.note_success(t0);
         outage.note_failure(t0);
         outage.note_failure(t0 + std::time::Duration::from_secs(16));
-        outage.note_success();
+        outage.note_success(t0 + std::time::Duration::from_secs(16));
         let outcome = dry_outcome(kryprobe_core::enums::CoverageStatus::Partial);
         let seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
         authorize_live_proof_skip(
@@ -1205,7 +1205,7 @@ fn live_capture_proves_session() {
     let mut last_log = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let gate_wait = loop {
         if let Some(ids) = link_target_ids_or_none() {
-            outage.note_success();
+            outage.note_success(std::time::Instant::now());
             for (_, id) in &need_ids {
                 if ids.contains(id) {
                     seen.insert(*id);
