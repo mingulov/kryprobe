@@ -722,12 +722,14 @@ fn quiescent_fence_drops_not_quiescent_pins() {
     // Marker injected into a non-emitting dim → fails in BOTH
     // halves (tier-1 round-25 U-B1), each pinned standalone
     // (tier-1 round-26 U-B1: the full report proves only the
-    // disjunction).
+    // disjunction). Value 0 (tier-1 round-27 U-M1): the default
+    // unexpected-counter arms tolerate 0, so only the dedicated
+    // dimension guards can reject this injection.
     let mut wrong_dim = pending_base_doc();
     wrong_dim["coverage"]["completion"]["counters"]
         .as_array_mut()
         .expect("counters")
-        .push(json!({"name": "uncovered:aggregate_snapshot_not_quiescent", "value": "7"}));
+        .push(json!({"name": "uncovered:aggregate_snapshot_not_quiescent", "value": "0"}));
     assert!(
         std::panic::catch_unwind(|| assert_report(&wrong_dim)).is_err(),
         "wrong-dim marker accepted by full report"
