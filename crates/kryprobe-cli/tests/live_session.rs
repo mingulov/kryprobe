@@ -1012,7 +1012,7 @@ mod live_proof_outcome_tests {
         // before checking session end), blind during capture —
         // the latched outage must refuse the skip.
         let t0 = std::time::Instant::now();
-        let mut outage = poll_outage::PollOutage::new();
+        let mut outage = poll_outage::PollOutage::new(t0);
         outage.note_success(t0);
         outage.note_success(t0);
         outage.note_success(t0);
@@ -1145,6 +1145,21 @@ fn live_capture_proves_session() {
         "crypto_shash_digest",
         "crypto_shash_finup",
     ];
+    // Window-coverage proof for the exit authorizer (codex
+    // tier-2 T3 finding 1, mechanism T4 finding 1): the weak-dim
+    // skip conjoins session evidence with this outage tracker,
+    // ruling out harness blindness (a blind gate over attached
+    // needs + an unrelated refusal would otherwise skip).
+    // Coverage, not magnitude or recency: pre-attach successes and
+    // a post-detach sliver poll satisfy any fixed count or
+    // freshness bound while missing the whole capture window — the
+    // child stays alive after detach, and this loop polls before
+    // checking session end. Seeded here, before the gate's first
+    // blocking operation, so the first record measures its head
+    // gap too (codex tier-2 T6 finding 1: a first poll blocking
+    // past detach must latch, not release fail-closed into
+    // covered).
+    let mut outage = poll_outage::PollOutage::new(std::time::Instant::now());
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
         Err(err) => {
@@ -1191,17 +1206,6 @@ fn live_capture_proves_session() {
     // outcome's own rows — fired-but-unseen is a harness miss.
     // (`missing` below is the per-poll trip variable, not this.)
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    // Window-coverage proof for the exit authorizer (codex
-    // tier-2 T3 finding 1, mechanism T4 finding 1): the weak-dim
-    // skip conjoins session evidence with this outage tracker,
-    // ruling out harness blindness (a blind gate over attached
-    // needs + an unrelated refusal would otherwise skip).
-    // Coverage, not magnitude or recency: pre-attach successes and
-    // a post-detach sliver poll satisfy any fixed count or
-    // freshness bound while missing the whole capture window — the
-    // child stays alive after detach, and this loop polls before
-    // checking session end.
-    let mut outage = poll_outage::PollOutage::new();
     let mut last_log = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let gate_wait = loop {
         if let Some(ids) = link_target_ids_or_none() {
@@ -1231,6 +1235,12 @@ fn live_capture_proves_session() {
             outage.note_failure(std::time::Instant::now());
         }
         if session.is_finished() {
+            // Coverage cutoff frozen at completion detection
+            // (codex tier-2 T6 finding 2): the exit authorizer
+            // below evaluates the tracker at THIS instant, not
+            // after joining the worker — a scheduling pause during
+            // result handling must not flip a covered window.
+            let completed_at = std::time::Instant::now();
             // Session ended without a trip: attach is synchronous
             // at startup, so a completed session refused the
             // untripped legs — traffic never fired, so the proof
@@ -1264,7 +1274,7 @@ fn live_capture_proves_session() {
                         &outcome,
                         &need_ids,
                         &seen,
-                        outage.blind(std::time::Instant::now()),
+                        outage.blind(completed_at),
                     );
                     let unseen: Vec<&str> = need_ids
                         .iter()
