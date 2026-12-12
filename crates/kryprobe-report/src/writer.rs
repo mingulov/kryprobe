@@ -525,20 +525,45 @@ impl SessionWriter {
     }
 }
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Bounded `AlreadyExists` retry budget while claiming a temp
+/// sibling: collisions (a stale sibling, a racing writer) move to
+/// the next candidate instead of failing the commit.
+const TMP_OPEN_RETRIES: u32 = 16;
+
+/// Test seam: pins the temp-candidate counter so collision tests can
+/// name the exact candidate the writer tries first. Test-only; the
+/// production counter only ever advances.
+#[cfg(test)]
+pub(crate) fn test_reset_tmp_counter(value: u64) {
+    TMP_COUNTER.store(value, Ordering::Relaxed);
+}
+
 /// Atomically commits `text` to `path`: temp file + fsync + rename +
 /// dir fsync. New files are private (at most `0600`); replacement of
 /// an existing regular file preserves any stricter owner permissions.
-/// The one commit site: [`JsonlWriter::write_file_atomic`]
-/// and the selftest `--out` paths share it, so no plain `fs::write`
-/// can leave a torn file behind.
+/// The one commit site: [`JsonlWriter::write_file_atomic`],
+/// the selftest `--out` paths, and the mint receipt commit share it,
+/// so no plain `fs::write` can leave a torn file behind.
 ///
-/// A failed commit removes its temp file (best-effort): callers never
-/// inherit `.tmp` litter from an error path.
+/// The temp file is a short namespaced sibling
+/// (`.kryprobe-{pid}-{n}.tmp`), independent of the target length, so
+/// legal long basenames commit; any candidate equal to the
+/// destination basename is skipped (in-progress bytes must never
+/// appear AT the destination). `AlreadyExists` collisions retry on
+/// the next candidate, bounded; any other open failure returns
+/// without unlinking anything. Cleanup arms only after `create_new`
+/// succeeds: a failed commit removes its own temp file
+/// (best-effort — callers never inherit `.tmp` litter), and every
+/// pre-rename failure preserves the old destination content
+/// untouched. Past the rename the bytes are committed, so a
+/// directory-sync failure reports uncertain durability rather than a
+/// lost write.
 pub fn write_str_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -552,33 +577,66 @@ pub fn write_str_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o600,
         Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
     };
-    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id(),
-        unique
-    ));
-    let outcome: anyhow::Result<()> = (|| {
-        let mut file = std::fs::OpenOptions::new()
+    let pid = std::process::id();
+    let mut retries = 0u32;
+    let (tmp, mut file) = loop {
+        let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!(".kryprobe-{pid}-{unique}.tmp");
+        // Never create a temp AT the destination: skip a candidate
+        // equal to the destination basename (absent target would
+        // expose in-progress bytes; present target collides).
+        if std::ffi::OsStr::new(&candidate) == name {
+            continue;
+        }
+        let tmp = parent.join(&candidate);
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
             .open(&tmp)
-            .with_context(|| format!("create temp {}", tmp.display()))?;
+        {
+            Ok(file) => break (tmp, file),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    && retries < TMP_OPEN_RETRIES =>
+            {
+                retries += 1;
+                continue;
+            }
+            Err(err) => {
+                // No cleanup armed: `create_new` never succeeded, so
+                // `tmp` is not ours to unlink (a colliding entry
+                // survives; a failed create left nothing behind).
+                return Err(err).with_context(|| format!("create temp {}", tmp.display()));
+            }
+        }
+    };
+    let outcome: anyhow::Result<()> = (|| {
         file.write_all(text.as_bytes())
             .with_context(|| format!("write temp {}", tmp.display()))?;
         file.sync_all()
             .with_context(|| format!("fsync temp {}", tmp.display()))?;
         drop(file);
+        // The rename is the only mutation of `path`: every failure
+        // above (and a failed rename itself) preserves the old
+        // destination content untouched.
         std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
-        let dir = std::fs::File::open(parent)
-            .with_context(|| format!("open dir {}", parent.display()))?;
-        dir.sync_all()
-            .with_context(|| format!("fsync dir {}", parent.display()))?;
+        // Past the rename the bytes are committed: a directory-sync
+        // failure reports uncertain durability, not a lost write.
+        if let Err(err) = (|| -> std::io::Result<()> {
+            let dir = std::fs::File::open(parent)?;
+            dir.sync_all()
+        })() {
+            return Err(anyhow::anyhow!(
+                "rename to {} succeeded but durability is uncertain: {err:#}",
+                path.display()
+            ));
+        }
         Ok(())
     })();
     if outcome.is_err() {
+        // Armed at `create_new` above: `tmp` is ours. (Past the
+        // rename the path dangles and this is a silent no-op.)
         let _ = std::fs::remove_file(&tmp);
     }
     outcome
@@ -616,5 +674,67 @@ mod tests {
         );
         // The failed emit appended nothing: no torn record.
         assert_eq!(writer.finish(), "");
+    }
+
+    /// Serializes the counter-pinning tests: they share the global
+    /// temp-candidate counter, so they must not run concurrently.
+    static COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn atomic_writer_skips_dest_equal_candidate() {
+        // A7: a candidate equal to the destination basename is
+        // skipped without an open attempt — otherwise an absent
+        // destination would expose in-progress bytes AT the
+        // destination. The skip consumes no retry budget: exactly a
+        // full budget of colliding siblings follows the skipped
+        // candidate, so treating it as a collision (retry) instead
+        // of a skip would exhaust the budget and fail.
+        let _guard = COUNTER_TEST_LOCK.lock().unwrap();
+        let scratch = kryprobe_testkit::TempDir::named("atomic-dest-equal").expect("temp dir");
+        let pid = std::process::id();
+        let n = 41u64;
+        test_reset_tmp_counter(n);
+        let dest = scratch.path().join(format!(".kryprobe-{pid}-{n}.tmp"));
+        std::fs::write(&dest, b"old").expect("seed destination");
+        for i in 1..=TMP_OPEN_RETRIES {
+            std::fs::write(
+                scratch
+                    .path()
+                    .join(format!(".kryprobe-{pid}-{}.tmp", n + i as u64)),
+                b"stale sibling",
+            )
+            .expect("seed colliding sibling");
+        }
+        write_str_atomic(&dest, "new\n").expect("dest-equal candidate must be skipped");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new\n");
+        assert_eq!(
+            std::fs::read_dir(scratch.path()).unwrap().count(),
+            1 + TMP_OPEN_RETRIES as usize,
+            "no temp litter beside the destination and its siblings"
+        );
+    }
+
+    #[test]
+    fn atomic_writer_failed_open_unlinks_nothing() {
+        // A7: cleanup arms only after `create_new` succeeds — a
+        // colliding pre-existing entry survives (bounded retry moves
+        // on) instead of being unlinked by the error path.
+        let _guard = COUNTER_TEST_LOCK.lock().unwrap();
+        let scratch = kryprobe_testkit::TempDir::named("atomic-no-unlink").expect("temp dir");
+        let n = 7u64;
+        test_reset_tmp_counter(n);
+        let collider = scratch
+            .path()
+            .join(format!(".kryprobe-{}-{n}.tmp", std::process::id()));
+        std::fs::write(&collider, b"someone else").expect("seed colliding entry");
+        let dest = scratch.path().join("report.jsonl");
+        write_str_atomic(&dest, "new\n").expect("retry must move past the collision");
+        assert_eq!(
+            std::fs::read(&collider).unwrap(),
+            b"someone else",
+            "failed open must not unlink the colliding entry"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new\n");
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 2);
     }
 }
