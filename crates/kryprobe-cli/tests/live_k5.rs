@@ -412,9 +412,11 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 /// holds a fresh link (any unvalidated symbol skips). `base`
 /// carries the pre-held per-id counts (a pre-verified empty base,
 /// or the oracle test's snapshot) — trips on fresh links above
-/// it. Callers assert start-clean BEFORE spawning (tier-1
-/// round-21 U-MINOR-4); the gate takes the base by value (tier-1
-/// round-22 U4). Returns the guard on success (still owning the
+/// it. Empty-base callers assert start-clean BEFORE spawning
+/// (tier-1 round-21 U-MINOR-4; the oracle test asserts clean
+/// before spawning the oracle and passes a snapshot base to the
+/// guarded spawn — tier-1 round-24 U-M8); the gate takes the
+/// base by value (tier-1 round-22 U4). Returns the guard on success (still owning the
 /// child), `None` on an honest skip (child dropped with it).
 ///
 /// Why observed ids, not validation counts (tier-1 round-14
@@ -828,14 +830,20 @@ fn setcap_roundtrip_unpriv() {
     // {alloc, ahash} and skips when both refuse — but attach ≠
     // fire (tier-1 round-22 U1): on update→final-routing kernels
     // (el9) an attached ahash leg stays dry, so TOTAL>0 holds only
-    // when a gated leg actually fires. The PARTIAL+0 shape passes
-    // below (honest dry session); COMPLETE+0 stays red (row loss).
+    // when some observed leg fires (quiet-lane: the gated legs
+    // or their routed completion — tier-1 round-24 U-M3). The
+    // PARTIAL+0 shape passes below (honest dry session);
+    // COMPLETE is unreachable for this spawn (the three trailer
+    // dims never complete — tier-1 round-24 U-M2), so the
+    // else-branch below is a defensive render-shape assert and
+    // its COMPLETE+0 arm would stay red as row loss.
     // shash is excluded: it fires 0x for this burst on
     // native-ahash kernels, so a shash-only trip contributes no
     // signal (tier-1 round-23 U7: post-U1 it would pass via the
-    // PARTIAL+0 dry note — red needs COMPLETE+0 with alloc+ahash
-    // missing-from-BTF, practically unreachable). The exclusion
-    // is conservative (proven firing legs only), not protective.
+    // PARTIAL+0 dry note — red would need COMPLETE+0, which is
+    // unreachable for this spawn regardless of BTF shape). The
+    // exclusion is conservative (proven firing legs only), not
+    // protective.
     let Some(mut guard) = gate_needed_links(
         TEST,
         guard,
@@ -871,9 +879,11 @@ fn setcap_roundtrip_unpriv() {
     // legs — el9 update→final routing with final refused — plus
     // an unavailable alloc), so TOTAL==0 is the honest
     // observation and passes with this note (no skip token: a
-    // degraded pass is a lane PASS). COMPLETE+0 stays red (row
-    // loss — or the init-only-observable Franken-shape, the same
-    // known-loud limitation test-3 records). RECORDED WINDOW
+    // degraded pass is a lane PASS). COMPLETE is unreachable for
+    // this spawn (U-M2), so the dry condition degenerates to
+    // TOTAL==0; the COMPLETE+0 arm stays as a fail-closed guard
+    // (row loss — or the init-only-observable Franken-shape, the
+    // same known-loud limitation test-3 records). RECORDED WINDOW
     // (tier-1 round-23 U5): this test reads only the `watch`
     // human table, so it has no loss visibility — PARTIAL is
     // also forced by measured loss, and a defect eating ALL
@@ -946,8 +956,9 @@ fn hex_bytes(bytes: &[u8]) -> String {
 /// sessions — a non-gated validated leg refused at load/attach,
 /// or a family layout-darkened. Those shapes trip honestly and
 /// exit 3, then would red on the attachment pins instead of
-/// skipping. Skips on exactly the supported-degradation shapes
-/// (refused legs, darkened families, below-floor expectation);
+/// skipping. Waives the shape half on exactly the
+/// supported-degradation shapes (refused legs, darkened
+/// families, below-floor expectation);
 /// any other Attachment state — including a novel `Partial`
 /// cause, absent counters, or a present-but-unparsable relevant
 /// counter (tier-1 round-20 U-MINOR-3) — returns false and stays
@@ -1001,7 +1012,15 @@ fn report_proves_degraded_attach(test: &str, doc: &serde_json::Value) -> bool {
     // when another disjunct (darkened, below-floor) is genuinely
     // true — e.g. `(attached=10, expected=8)` must not waive via
     // the floor.
-    let degraded = attached <= expected && (attached < expected || darkened > 0 || expected < 9);
+    // The `expected >= 1` conjunct (tier-1 round-24 U-M5): a
+    // (0,0) report is a malformed counting-bug shape (same class
+    // as over-attached) and must stay loud — production cannot
+    // emit it (zero-validated hooks refuse at bring-up, exit 4),
+    // while the `attached>=1/expected==0` soft-fail shape stays
+    // loud via `attached <= expected`.
+    let degraded = attached <= expected
+        && expected >= 1
+        && (attached < expected || darkened > 0 || expected < 9);
     if degraded {
         println!(
             "{test}: DEGRADED-ATTACH (assert_report waived, downstream asserts still run): attached={attached}, expected={expected}, families_darkened={darkened}"
@@ -1050,6 +1069,9 @@ fn degraded_attach_skip_pins_supported_shapes() {
     assert!(!report_proves_degraded_attach("t", &doc(pair(9, 9))));
     assert!(report_proves_degraded_attach("t", &doc(pair(8, 8))));
     assert!(report_proves_degraded_attach("t", &doc(pair(7, 7))));
+    // (0,0) is a malformed counting-bug shape, not a refusal:
+    // stays loud (tier-1 round-24 U-M5).
+    assert!(!report_proves_degraded_attach("t", &doc(pair(0, 0))));
     // Half-present malformed (expected present, attached
     // missing): stays loud.
     assert!(!report_proves_degraded_attach(
@@ -1579,7 +1601,8 @@ fn attribution_golden_python() {
     // while the who asserts are python3-specific, so routed-around
     // test traffic plus >= 50 ambient firings would proceed
     // (O >= 50) and red below. Past this point K == O >= 50 (the
-    // premise gate returned every both-<50 shape), so exact
+    // premise gate and divergence assert disposed of every
+    // both-<50 shape — tier-1 round-24 U-M6), so exact
     // agreement proves both observers saw the same digest set:
     // python truly fired short, the test traffic never flowed
     // through digest ops, and the premise — not the product —
@@ -1718,15 +1741,20 @@ fn stack_symbol_smoke() {
     // this test calls `assert_report` before the who asserts, and
     // `assert_report` requires positive operation evidence — alloc
     // rows decode as family-"any" inventory and never increment
-    // `operations`. An alloc-alone trip (ahash refused) would
-    // therefore red a correctly-degraded session at
-    // `operations > 0`. ahash alone satisfies every assert below
-    // (who rows via `who_record` on every attributed `observe()`
-    // return — tier-1 round-23 U3 — with who-loss mechanisms
-    // loss-pinned upstream; operations via digest rows), so the
-    // gate trips on the observed ahash link and skips when ahash
-    // refuses. shash stays excluded (fires 0x for this burst on
-    // native-ahash kernels). Full-attach
+    // `operations`. An alloc-alone trip (ahash refused) red a
+    // correctly-degraded session at `operations > 0` before the
+    // degraded fall-through landed (pre-tier-1-round-20 history —
+    // tier-1 round-24 U-M4); post-fall-through such a session
+    // waives shape and reaches the who asserts, which alloc
+    // `observe()` rows satisfy — but the ahash-alone gate stays
+    // as the conservative trip (proven firing legs only). ahash
+    // alone satisfies every assert below (who rows via
+    // `who_record` on every attributed `observe()` return —
+    // tier-1 round-23 U3 — with who-loss mechanisms loss-pinned
+    // upstream; operations via completion-class rows — tier-1
+    // round-24 U-M10), so the gate trips on the observed ahash
+    // link and skips when ahash refuses. shash stays excluded
+    // (fires 0x for this burst on native-ahash kernels). Full-attach
     // zero-ops needs no premise guard on measured hosts (tier-1
     // round-20 U-MINOR-7, rebased round-21 U-MAJOR-1): completion
     // requires a completion-class call, and the observable
@@ -1767,26 +1795,17 @@ fn stack_symbol_smoke() {
     // admits sessions with other legs refused or families
     // darkened; measured loss is still asserted, and the
     // who/stack asserts below hold on every degraded shape with
-    // observable rows (rows observed ⟹ some leg fired —
-    // attach alone never satisfies them), so they still run.
+    // who rows (who rows observed ⟹ some leg fired — attach
+    // alone never satisfies them), so they still run.
     // Fully-dry degraded (zero agg+totals calls — a dry
     // ahash leg, e.g. el9 digest-dry with final refused, plus a
-    // dry remainder) passes with a note (U2): zero observable
-    // rows is the honest outcome there. Nonzero calls with empty
-    // whos stays loud below (who-loss, not dryness).
+    // dry remainder) passes with a note (U2): zero observed
+    // calls is the honest outcome there (the zero-call totals
+    // row still renders — KTOT always reads, tier-1 round-24
+    // U-M9). Nonzero calls with empty whos stays loud below
+    // (who-loss, not dryness).
     let degraded_attach = report_proves_degraded_attach(TEST, &doc);
     let observations = doc["observations"].as_array().expect("observations array");
-    if !degraded_attach {
-        api_return::assert_report(&doc);
-    } else {
-        api_return::assert_report_loss_free(&doc);
-        if api_return::total_calls(observations) == 0 {
-            println!(
-                "{TEST}: DEGRADED-DRY NOTE — degraded attach with zero agg+totals calls (dry ahash leg + dry remainder): zero observable rows is the honest outcome, pass by design"
-            );
-            return;
-        }
-    }
     let whos: Vec<&serde_json::Value> = observations
         .iter()
         .filter(|obs| {
@@ -1796,6 +1815,21 @@ fn stack_symbol_smoke() {
                 == Some("who")
         })
         .collect();
+    if !degraded_attach {
+        api_return::assert_report(&doc);
+    } else {
+        api_return::assert_report_loss_free(&doc);
+        if api_return::total_calls(observations) == 0 {
+            // U-M9: who rows ⟹ KTOT>0 ⟹ total_calls>0, so a
+            // healthy dry report carries no who rows — non-empty
+            // whos here is a defect, not dryness.
+            assert!(whos.is_empty(), "{TEST}: dry report carries who rows");
+            println!(
+                "{TEST}: DEGRADED-DRY NOTE — degraded attach with zero agg+totals calls (dry ahash leg + dry remainder): zero observed calls is the honest outcome, pass by design"
+            );
+            return;
+        }
+    }
     assert!(!whos.is_empty(), "{TEST}: traffic yields who rows");
 
     // Shape on every row: stack.frames array; ip numeric; sym null|string.
