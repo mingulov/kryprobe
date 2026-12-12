@@ -747,7 +747,8 @@ fn gate_attach_hooks(test: &'static str, stderr: &str) -> Vec<String> {
 /// JSON exit-3 authorizer (codex tier-2 T2b finding 2): the stderr
 /// attach audit must carry exactly one `{"audit":"attach"}`
 /// line with the D4.2 `hooks` words; every needed symbol must read
-/// refused-or-unconfigured there, joined against the gate's own
+/// refused-or-unconfigured there — or attached-and-seen with the
+/// trip predicate unsatisfied — joined against the gate's own
 /// sightings. Returns only on an honest skip — every other shape
 /// panics (fail loud, never assume refusal). `any` replays the
 /// gate's trip mode over the AUDITED outcomes (codex tier-2 T3
