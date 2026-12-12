@@ -3241,6 +3241,7 @@ mod tests {
             cryptlen: Some(16),
             req_flags: Some(0),
             epoch: Some(0),
+            tfm_meta: None,
             aead: None,
         }
     }
@@ -3262,6 +3263,7 @@ mod tests {
             cryptlen: Some(cryptlen),
             req_flags: Some(flags),
             epoch: Some(epoch),
+            tfm_meta: None,
             aead: Some(kryprobe_core::kcrypto::AeadMeta {
                 assoclen: Some(assoc),
                 authsize: Some(authsize),
@@ -3385,6 +3387,8 @@ mod tests {
             configs: 1,
             last_config_site: LTFM_SITE_SETKEY_SK,
             last_config_len: 16,
+            tfm_flags: None,
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::NoObservedSetkey,
             last_config_errno: 0,
         }
     }
@@ -3664,6 +3668,8 @@ mod tests {
             configs: 3,
             last_config_site: LTFM_SITE_SETAUTHSIZE,
             last_config_len: 64,
+            tfm_flags: None,
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::NoObservedSetkey,
             last_config_errno: -22,
             ..sync_gen()
         }];
@@ -3927,6 +3933,8 @@ mod tests {
             configs: 2,
             last_config_site: LTFM_SITE_SETKEY_SK,
             last_config_len: 7,
+            tfm_flags: None,
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::NoObservedSetkey,
             last_config_errno: -22,
             ..sync_gen()
         }];
@@ -5295,6 +5303,8 @@ mod tests {
             configs: 4,
             last_config_site: LTFM_SITE_SETAUTHSIZE,
             last_config_len: 8,
+            tfm_flags: None,
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::NoObservedSetkey,
             last_config_errno: 0,
             ..sync_gen()
         }];
@@ -5496,6 +5506,8 @@ mod tests {
             configs: 2,
             last_config_site: LTFM_SITE_SETAUTHSIZE,
             last_config_len: 16,
+            tfm_flags: None,
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::NoObservedSetkey,
             last_config_errno: 0,
             ..sync_gen()
         }];
@@ -5618,6 +5630,8 @@ mod tests {
             configs: 2,
             last_config_site: LTFM_SITE_SETAUTHSIZE,
             last_config_len: 16,
+            tfm_flags: None,
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::NoObservedSetkey,
             last_config_errno: 0,
             ..sync_gen()
         }];
@@ -5718,6 +5732,8 @@ mod tests {
             configs: 2,
             last_config_site: LTFM_SITE_SETAUTHSIZE,
             last_config_len: 16,
+            tfm_flags: None,
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::NoObservedSetkey,
             last_config_errno: 0,
             ..sync_gen()
         }];
@@ -5836,6 +5852,8 @@ mod tests {
             configs: 2,
             last_config_site: LTFM_SITE_SETAUTHSIZE,
             last_config_len: 16,
+            tfm_flags: None,
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::NoObservedSetkey,
             last_config_errno: 0,
             ..sync_gen()
         }];
@@ -5963,6 +5981,8 @@ mod tests {
             configs: 4,
             last_config_site: LTFM_SITE_SETAUTHSIZE,
             last_config_len: 8,
+            tfm_flags: None,
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::NoObservedSetkey,
             last_config_errno: 0,
             ..sync_gen()
         }];

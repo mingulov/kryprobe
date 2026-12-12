@@ -515,6 +515,7 @@ fn output_record(id: u64, terminal: Terminal) -> RequestRecord {
             cryptlen: Some(16),
             req_flags: Some(0),
             epoch: Some(0),
+            tfm_meta: None,
             aead: None,
         },
     }
@@ -536,6 +537,7 @@ fn output_ledger(admitted: u64, emitted: u64, unfinished: u64) -> LifecycleLedge
         },
         adapter: AdapterStats::default(),
         kernel_loss: [0; 5],
+        setkey_drops: [0; 2],
         agg_accepted: [0; 22],
         retained_dropped: 0,
         view_valid: true,

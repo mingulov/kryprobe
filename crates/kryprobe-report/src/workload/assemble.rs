@@ -9,8 +9,9 @@
 
 use super::model::{
     AssemblyInput, ReportInterval, ReportLedger, ReportRow, ReportScope, ReportSession,
-    WorkloadBuildError, WorkloadReport, WorkloadSelector,
+    ReportVersion, WorkloadBuildError, WorkloadReport, WorkloadSelector,
 };
+use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, MAX_KERNEL_IDENTITY_BYTES, MAX_STRING_FIELD_BYTES, MAX_V2_CONTEXT_ROWS,
     METHOD_CAPTURED_CGROUP, METHOD_CGROUP_INODE_BIND, METHOD_METADATA_FILE, METHOD_METADATA_LABEL,
@@ -81,7 +82,34 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
         metadata,
         coverage,
         window,
+        version,
     } = input;
+    // Version coherence (v0.5.0): v2 carries no window and only
+    // absent-default evidence rows; v3 requires the window and
+    // absent-default rows; v4 requires the window and carries
+    // explicit evidence. Known evidence under v2/v3 refuses —
+    // never silently dropped from stored bytes.
+    let evidence_absent = |row: &super::model::ReportRowInput| {
+        row.tfm_flags == TfmFlagsState::unknown_default()
+            && row.setkey_presence == SetkeyPresence::UnknownLifetime
+    };
+    match version {
+        ReportVersion::V2 => {
+            if window.is_some() || rows.iter().any(|row| !evidence_absent(row)) {
+                return Err(WorkloadBuildError::BadVersion);
+            }
+        }
+        ReportVersion::V3 => {
+            if window.is_none() || rows.iter().any(|row| !evidence_absent(row)) {
+                return Err(WorkloadBuildError::BadVersion);
+            }
+        }
+        ReportVersion::V4 => {
+            if window.is_none() {
+                return Err(WorkloadBuildError::BadVersion);
+            }
+        }
+    }
     for row in &rows {
         row.native.validate()?;
         check_identity(&row.identity)?;
@@ -159,6 +187,7 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
         metadata,
         coverage,
         window,
+        version,
     })
 }
 
@@ -236,6 +265,8 @@ fn split_row(row: super::model::ReportRowInput) -> ReportRow {
         context: row.context,
         calls: row.calls,
         native: row.native,
+        tfm_flags: row.tfm_flags,
+        setkey_presence: row.setkey_presence,
         workload: carries.then(|| row.identity.clone()),
         evidence: (!bare_default).then(|| row.evidence.clone()),
     }

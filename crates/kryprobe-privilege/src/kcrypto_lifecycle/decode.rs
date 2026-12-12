@@ -51,6 +51,7 @@ use kryprobe_abi::kcrypto_lifecycle::{
 };
 use kryprobe_core::kcrypto::{
     AeadMeta, Edge, GapReason, LifecycleFamily, OpDirection, RequestMeta, ReturnDisposition,
+    TfmMeta,
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -641,7 +642,7 @@ impl LifecycleDecoder {
     /// Compatibility entry (P3): carries no transform binding — the
     /// sensor resolves submit lifetimes through [`Self::join_with_tfm`].
     pub fn join(&mut self, raw: RawEdge) -> Vec<Edge> {
-        self.join_inner(raw, None, None)
+        self.join_inner(raw, None, None, None)
     }
 
     /// Join one validated raw edge with its submit-lifetime binding
@@ -653,19 +654,32 @@ impl LifecycleDecoder {
     /// generation is not expressible and coerces to `None` (a caller
     /// slip must not mint phantom keying eras). Returns ignore both
     /// (the binding rode the submit).
+    ///
+    /// `tfm_meta` (v0.5.0 P1/P4 contract v3) pins the bound
+    /// generation's allocation-time flags + setkey-presence states
+    /// AT SUBMIT under the same coercion: evidence without a bound
+    /// generation coerces to `None` (never a phantom association).
     pub fn join_with_tfm(
         &mut self,
         raw: RawEdge,
         tfm_id: Option<u64>,
         epoch: Option<u64>,
+        tfm_meta: Option<TfmMeta>,
     ) -> Vec<Edge> {
         let epoch = if tfm_id.is_none() { None } else { epoch };
-        self.join_inner(raw, tfm_id, epoch)
+        let tfm_meta = if tfm_id.is_none() { None } else { tfm_meta };
+        self.join_inner(raw, tfm_id, epoch, tfm_meta)
     }
 
     /// Shared join body: taint refusal, then
     /// submit/complete/callback dispatch.
-    fn join_inner(&mut self, raw: RawEdge, tfm_id: Option<u64>, epoch: Option<u64>) -> Vec<Edge> {
+    fn join_inner(
+        &mut self,
+        raw: RawEdge,
+        tfm_id: Option<u64>,
+        epoch: Option<u64>,
+        tfm_meta: Option<TfmMeta>,
+    ) -> Vec<Edge> {
         if raw.tainted {
             // Callback halves from bytes are never tainted (the twin
             // pins `flags == 0`); a hand-built tainted callback lands
@@ -678,7 +692,7 @@ impl LifecycleDecoder {
             return Vec::new();
         }
         if raw.edge == LEDGE_SUBMIT {
-            self.submit(raw, tfm_id, epoch)
+            self.submit(raw, tfm_id, epoch, tfm_meta)
         } else if raw.edge == LEDGE_CALLBACK {
             self.callback(raw)
         } else {
@@ -835,7 +849,13 @@ impl LifecycleDecoder {
     /// join) — or, past live capacity, retain refusal contention
     /// (a later callback naming that key gaps instead of joining
     /// the wrong token).
-    fn submit(&mut self, raw: RawEdge, tfm_id: Option<u64>, epoch: Option<u64>) -> Vec<Edge> {
+    fn submit(
+        &mut self,
+        raw: RawEdge,
+        tfm_id: Option<u64>,
+        epoch: Option<u64>,
+        tfm_meta: Option<TfmMeta>,
+    ) -> Vec<Edge> {
         let mut out = Vec::new();
         if let Some(old) = self.outstanding.remove(&raw.invoc) {
             self.stats.gaps_synthesized += 1;
@@ -906,6 +926,7 @@ impl LifecycleDecoder {
                     assoclen: raw.assoclen,
                     authsize: raw.authsize,
                 }),
+                tfm_meta,
             },
         });
         out

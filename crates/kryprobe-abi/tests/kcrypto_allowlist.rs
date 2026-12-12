@@ -116,6 +116,8 @@ const LCONFIG_WANT: &[&str] = &[
     "aead_base",
     "aead_authsize",
     "reserved",
+    "tfm_flags_off",
+    "tfm_flags_present",
 ];
 
 /// Workspace `docs/kcrypto-capture-allowlist.md` (absolute via the
@@ -423,6 +425,8 @@ fn field_lists_match_declarations() {
         aead_base,
         aead_authsize,
         reserved,
+        tfm_flags_off,
+        tfm_flags_present,
     } = LConfig {
         magic: 0,
         version: 0,
@@ -444,6 +448,8 @@ fn field_lists_match_declarations() {
         aead_base: 0,
         aead_authsize: 0,
         reserved: [0; 4],
+        tfm_flags_off: 0,
+        tfm_flags_present: 0,
     };
     let _ = (
         magic,
@@ -466,5 +472,7 @@ fn field_lists_match_declarations() {
         aead_base,
         aead_authsize,
         reserved,
+        tfm_flags_off,
+        tfm_flags_present,
     );
 }

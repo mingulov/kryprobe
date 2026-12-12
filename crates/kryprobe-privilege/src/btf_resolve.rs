@@ -725,6 +725,15 @@ pub struct LifecycleOffsets {
     /// `crypto_aead.authsize` (exact 4-byte scalar — the tag width
     /// the AEAD op programs chase off the submit's frontend).
     pub aead_authsize: u32,
+    /// `crypto_tfm.crt_flags` (exact 4-byte scalar; 0 when absent).
+    /// The allocation-time transform-flags word the alloc programs
+    /// snapshot at return (P1).
+    pub tfm_flags_off: u32,
+    /// The kernel carries `crypto_tfm.crt_flags` (soft like
+    /// `refcnt_present`: absence means flags evidence stays
+    /// layout-unavailable — the member sits at offset 0 on current
+    /// kernels, so presence is never inferred from the offset).
+    pub tfm_flags_present: bool,
 }
 
 /// Process-lifetime vmlinux BTF image (H1(a)): the sysfs image is
@@ -2642,6 +2651,16 @@ fn lifecycle_offsets_from_btf(btf: &Btf) -> Result<LifecycleOffsets, BtfError> {
     let aead_req_cryptlen = btf.member_counter_in(adreq_entry, "aead_request", "cryptlen")?;
     let aead_req_assoclen = btf.member_counter_in(adreq_entry, "aead_request", "assoclen")?;
     let aead_authsize = btf.member_counter_in(aead_entry, "crypto_aead", "authsize")?;
+    // P1 allocation-time flags word (soft like refcnt: absence
+    // resolves to layout-unavailable evidence, never a refusal;
+    // present-but-misshapen refuses — a lying type would snapshot
+    // unrelated storage as flags).
+    let (tfm_flags_off, tfm_flags_present) =
+        match btf.member_counter_in(tfm_entry, "crypto_tfm", "crt_flags") {
+            Ok(off) => (off, true),
+            Err(BtfError::MissingMember { .. } | BtfError::MissingType { .. }) => (0, false),
+            Err(other) => return Err(other),
+        };
     let (refcnt_off, refcnt_present) =
         match btf.member_counter_in(tfm_entry, "crypto_tfm", "refcnt") {
             Ok(off) => (off, true),
@@ -2668,6 +2687,8 @@ fn lifecycle_offsets_from_btf(btf: &Btf) -> Result<LifecycleOffsets, BtfError> {
         aead_req_assoclen,
         aead_base,
         aead_authsize,
+        tfm_flags_off,
+        tfm_flags_present,
     })
 }
 
@@ -3289,11 +3310,16 @@ mod tests {
         }
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
-        // [7] STRUCT crypto_tfm { __crt_alg: [6] @32, refcnt: [3] @40 }.
+        // [7] STRUCT crypto_tfm { crt_flags: [1] @0, __crt_alg: [6]
+        // @32, refcnt: [3] @40 }.
         let o_tfm = b.str("crypto_tfm");
         let o_crt = b.str("__crt_alg");
+        let o_crtflags = b.str("crt_flags");
         let o_refcnt = b.str("refcnt");
         let mut tfm: Vec<(u32, u32, u32)> = Vec::new();
+        if let Some(ty) = shape("crypto_tfm", "crt_flags", 1) {
+            tfm.push((o_crtflags, ty, 0));
+        }
         if let Some(ty) = shape("crypto_tfm", "__crt_alg", 6) {
             tfm.push((o_crt, ty, 32 * 8));
         }
@@ -3415,8 +3441,33 @@ mod tests {
                 aead_req_assoclen: 4,
                 aead_base: 8,
                 aead_authsize: 0,
+                tfm_flags_off: 0,
+                tfm_flags_present: true,
             }
         );
+    }
+
+    #[test]
+    fn synthetic_lifecycle_tfmflags_absence_is_soft_but_shape_is_hard() {
+        // P1: `crypto_tfm.crt_flags` absence resolves soft (flags
+        // evidence stays layout-unavailable, never a zero-chase);
+        // present-but-misshapen (PTR/array where the 4-byte scalar
+        // belongs) is drift and fails closed. A 4-byte struct
+        // wrapper with a proven counter word at 0 qualifies under
+        // the shared `member_counter_in` proof (the refcnt
+        // precedent in this same resolver) — the flags word read
+        // is the same storage either way.
+        let bytes = lifecycle_fixture(None, Some(("crypto_tfm", "crt_flags")));
+        let off = resolve_lifecycle_offsets_from(&bytes).expect("absence is soft");
+        assert!(!off.tfm_flags_present);
+        assert_eq!(off.tfm_flags_off, 0);
+        for bad_ty in [6u32, 4u32] {
+            let bytes = lifecycle_fixture(Some(("crypto_tfm", "crt_flags", bad_ty)), None);
+            assert!(
+                resolve_lifecycle_offsets_from(&bytes).is_err(),
+                "crt_flags type {bad_ty} must refuse"
+            );
+        }
     }
 
     #[test]
@@ -3633,6 +3684,8 @@ mod tests {
                 req_flags: 40,
                 refcnt_off: 40,
                 refcnt_present: true,
+                tfm_flags_off: 0,
+                tfm_flags_present: false,
                 aead_req_base: 32,
                 aead_req_cryptlen: 0,
                 aead_req_assoclen: 4,
@@ -5569,6 +5622,8 @@ mod tests {
                 req_flags: 40,
                 refcnt_off: 40,
                 refcnt_present: true,
+                tfm_flags_off: 0,
+                tfm_flags_present: false,
                 aead_req_base: 32,
                 aead_req_cryptlen: 0,
                 aead_req_assoclen: 4,

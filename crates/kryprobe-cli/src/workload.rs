@@ -23,6 +23,7 @@
 use crate::live::LiveOutcome;
 use kryprobe_core::evidence::NativeObservation;
 use kryprobe_core::ids::ObservationId;
+use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, ExecutionKind,
     MAX_SNAPSHOT_ASSOCIATIONS, MetadataUnavailable, Relationship, ScopePartition,
@@ -36,8 +37,8 @@ use kryprobe_privilege::workload_launch::{
 use kryprobe_report::sanitize_cell;
 use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
-    ReportRowInput, WorkloadBuildError, WorkloadReport, WorkloadSelector as ReportSelector,
-    WorkloadWindow, assemble,
+    ReportRowInput, ReportVersion, WorkloadBuildError, WorkloadReport,
+    WorkloadSelector as ReportSelector, WorkloadWindow, assemble,
 };
 use std::collections::HashMap;
 
@@ -419,6 +420,13 @@ pub fn input_rows(
                 native: row.native.clone(),
                 identity,
                 evidence,
+                // P1/P4: the api-returns aggregate path carries
+                // no per-transform pointer, so no association is
+                // proven per row — absent-default evidence (never
+                // a guessed word). Proven evidence enters typed
+                // assembly only through a bound generation.
+                tfm_flags: TfmFlagsState::unknown_default(),
+                setkey_presence: SetkeyPresence::UnknownLifetime,
             }
         })
         .collect()
@@ -518,6 +526,14 @@ pub fn assemble_live(input: LiveAssembly) -> Result<WorkloadReport, WorkloadErro
         metadata: input.metadata,
         coverage: input.coverage,
         window: input.window,
+        // Live bytes stay frozen-shape: interrupted captures emit
+        // v3, complete captures v2 (v4 is reserved for
+        // evidence-bearing typed assembly).
+        version: if input.window.is_some() {
+            ReportVersion::V3
+        } else {
+            ReportVersion::V2
+        },
     })
     .map_err(WorkloadError::Build)
 }
@@ -1489,6 +1505,8 @@ mod tests {
             native: native(1, "cbc(aes)", Some("aesni")),
             identity: WorkloadIdentity::none(),
             evidence: AttributionEvidence::unresolved(Relationship::HookContext),
+            tfm_flags: TfmFlagsState::unknown_default(),
+            setkey_presence: SetkeyPresence::UnknownLifetime,
         };
         let mut template = agg_obs(
             1, "skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process", 100, 409600, 100, 0, 2,
@@ -1621,6 +1639,7 @@ mod tests {
                 correlation: CoverageLevel::Complete,
             },
             window: None,
+            version: ReportVersion::V2,
         };
         assert_eq!(workload_exit_code(&complete, false), 0);
         assert_eq!(workload_exit_code(&complete, true), 3);

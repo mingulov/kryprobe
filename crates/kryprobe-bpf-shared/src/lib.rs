@@ -121,6 +121,45 @@ pub fn kerr_for_res(res: u8, ret: i32) -> i32 {
     if res == KRES_ERR { ret } else { 0 }
 }
 
+/// `LTfm.flags` bit 2: the alloc-return `aux` word carries the
+/// allocation-time `crypto_tfm.crt_flags` snapshot (v0.5.0 P1).
+/// Twin of `kryprobe_abi::kcrypto_lifecycle::LTFM_TFMFLAGS_OK`
+/// (value-pinned below).
+pub const LTFM_TFMFLAGS_OK: u16 = 0x0004;
+
+/// `KSETKEY` map value: the transform was allocated (or first
+/// observed) with no setkey outcome recorded in the map yet.
+pub const KSETKEY_NONE: u8 = 1;
+/// `KSETKEY` map value: a setkey succeeded on this transform
+/// (sticky — a later failed rekey never downgrades it, mirroring
+/// the host tracker's presence semantics).
+pub const KSETKEY_SUCCESS: u8 = 2;
+/// `KSETKEY` map value: setkey attempts were observed in the map
+/// and none succeeded since attachment.
+pub const KSETKEY_FAILED: u8 = 3;
+
+/// Next `KSETKEY` map value after one setkey outcome (v0.5.0 P4):
+/// success is sticky; any non-success previous value (including
+/// absent/zero and unrecognized bytes) resolves by the new
+/// outcome alone — success proves presence, failure records that
+/// no map-observed success stands. The map is kernel-side
+/// observed-since-attach inventory; the host tracker's
+/// `PreAttach` overlay (creation boundary) stays authoritative
+/// for rendered evidence.
+///
+/// SINGLE SOURCE (same non-twinning rationale as
+/// [`classify_sync_ret`]: the BPF setkey exit legs call this
+/// function; host tests pin the shipped code itself).
+#[inline(always)]
+#[must_use]
+pub fn setkey_map_next(prev: u8, success: bool) -> u8 {
+    if success || prev == KSETKEY_SUCCESS {
+        KSETKEY_SUCCESS
+    } else {
+        KSETKEY_FAILED
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +177,35 @@ mod tests {
             (KRES_OK, KRES_ERR, KRES_QUEUED, KRES_UNOBSERVED),
             (0, 1, 2, 3)
         );
+    }
+
+    #[test]
+    fn tfmflags_and_setkey_twins_match_abi_values() {
+        // `LTFM_TFMFLAGS_OK` twins
+        // `kryprobe_abi::kcrypto_lifecycle::LTFM_TFMFLAGS_OK`;
+        // the `KSETKEY_*` values twin the ABI map-value table.
+        // Pin literally so drift fails loudly here.
+        assert_eq!(LTFM_TFMFLAGS_OK, 0x0004);
+        assert_eq!((KSETKEY_NONE, KSETKEY_SUCCESS, KSETKEY_FAILED), (1, 2, 3));
+    }
+
+    #[test]
+    fn setkey_map_next_is_sticky_on_success() {
+        // v0.5.0 P4 deterministic pin (same source the BPF setkey
+        // exit legs call): a proven success is sticky across a
+        // failed rekey; absence (0) and NONE resolve by outcome;
+        // FAILED upgrades on success; unrecognized previous bytes
+        // never masquerade as success.
+        assert_eq!(setkey_map_next(KSETKEY_NONE, true), KSETKEY_SUCCESS);
+        assert_eq!(setkey_map_next(KSETKEY_NONE, false), KSETKEY_FAILED);
+        assert_eq!(setkey_map_next(KSETKEY_SUCCESS, false), KSETKEY_SUCCESS);
+        assert_eq!(setkey_map_next(KSETKEY_SUCCESS, true), KSETKEY_SUCCESS);
+        assert_eq!(setkey_map_next(KSETKEY_FAILED, true), KSETKEY_SUCCESS);
+        assert_eq!(setkey_map_next(KSETKEY_FAILED, false), KSETKEY_FAILED);
+        assert_eq!(setkey_map_next(0, true), KSETKEY_SUCCESS);
+        assert_eq!(setkey_map_next(0, false), KSETKEY_FAILED);
+        assert_eq!(setkey_map_next(99, true), KSETKEY_SUCCESS);
+        assert_eq!(setkey_map_next(99, false), KSETKEY_FAILED);
     }
 
     #[test]

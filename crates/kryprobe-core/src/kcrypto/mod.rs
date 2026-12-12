@@ -3,8 +3,12 @@
 
 pub mod aead;
 mod reducer;
+pub mod tfm_meta;
 
 pub use reducer::{
     AeadMeta, CallbackDisposition, Edge, GapReason, LifecycleFamily, LifecycleReducer, OpDirection,
     ReducerStats, RequestMeta, RequestRecord, ReturnDisposition, Terminal,
+};
+pub use tfm_meta::{
+    FipsBitError, FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason,
 };

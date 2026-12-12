@@ -9,7 +9,9 @@
 //! other profile's cap.
 
 use crate::bpfloader::{LoaderError, MapDims, PointStatus};
-use kryprobe_abi::kcrypto_lifecycle::{LCONFIG_DISABLED, LCONFIG_MAGIC, LCONFIG_VERSION};
+use kryprobe_abi::kcrypto_lifecycle::{
+    KSETKEY_ENTRIES, KTOK_ENTRIES, LCONFIG_DISABLED, LCONFIG_MAGIC, LCONFIG_VERSION,
+};
 
 pub use crate::bpfloader::parse::parse_lifecycle_object;
 
@@ -259,7 +261,7 @@ pub const LIFECYCLE_MAPS: &[(&str, MapDims)] = &[
         MapDims {
             map_type: 2,
             key_size: 4,
-            value_size: 80,
+            value_size: 88,
             max_entries: 1,
         },
     ),
@@ -297,6 +299,33 @@ pub const LIFECYCLE_MAPS: &[(&str, MapDims)] = &[
             key_size: 4,
             value_size: 8,
             max_entries: 10,
+        },
+    ),
+    (
+        "KSETKEY",
+        MapDims {
+            map_type: 1,
+            key_size: 8,
+            value_size: 1,
+            max_entries: KSETKEY_ENTRIES,
+        },
+    ),
+    (
+        "KTOK",
+        MapDims {
+            map_type: 1,
+            key_size: 8,
+            value_size: 8,
+            max_entries: KTOK_ENTRIES,
+        },
+    ),
+    (
+        "LSETKLOSS",
+        MapDims {
+            map_type: 6,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 2,
         },
     ),
 ];
@@ -476,7 +505,7 @@ pub fn required_gate_error(
     }
 }
 
-/// LCFG v6 arm bytes: magic/version/flags plus the BTF-resolved
+/// LCFG v7 arm bytes: magic/version/flags plus the BTF-resolved
 /// chase offsets the transform programs need (`crypto_tfm.__crt_alg`
 /// at 12, `crypto_alg.cra_driver_name` at 16, `crypto_skcipher.base`
 /// at 20, `crypto_tfm.refcnt` at 24 + its presence word at 28,
@@ -485,20 +514,23 @@ pub fn required_gate_error(
 /// at 44, fixture `op->req` at 48 + its presence word at 52,
 /// `aead_request.base` at 56, `aead_request.cryptlen` at 60,
 /// `aead_request.assoclen` at 64, `crypto_aead.base` at 68,
-/// `crypto_aead.authsize` at 72); the reserved tail stays zero. The
-/// arm refuses before writing when resolution fails — these words
-/// are never zeroed guesses (a zero offset is only written when BTF
-/// resolved zero, `refcnt_present` 0 is the honest 7.2 verdict, and
-/// `op_req_present` 0 is the honest fixture-absent verdict — never
-/// gaps). The loader reads the map back after writing and refuses
+/// `crypto_aead.authsize` at 72; v7 adds `crypto_tfm.crt_flags`
+/// at 80 (`tfm_flags_off`) + its presence word at 84
+/// (`tfm_flags_present`), the reserved word at 76 stays zero).
+/// The arm refuses before writing when resolution fails — these
+/// words are never zeroed guesses (a zero offset is only written
+/// when BTF resolved zero, `refcnt_present` 0 is the honest 7.2
+/// verdict, `tfm_flags_present` 0 is the honest flags-absent
+/// verdict, and `op_req_present` 0 is the honest fixture-absent
+/// verdict — never gaps). The loader reads the map back after writing and refuses
 /// startup on mismatch (zeroed/unwritten configs fail closed).
 #[must_use]
 pub fn lifecycle_config_bytes(
     off: &crate::btf_resolve::LifecycleOffsets,
     op_req_off: u32,
     op_req_present: bool,
-) -> [u8; 80] {
-    let mut out = [0u8; 80];
+) -> [u8; 88] {
+    let mut out = [0u8; 88];
     out[0..4].copy_from_slice(&LCONFIG_MAGIC.to_le_bytes());
     out[4..8].copy_from_slice(&LCONFIG_VERSION.to_le_bytes());
     out[12..16].copy_from_slice(&off.tfm_alg.to_le_bytes());
@@ -517,6 +549,8 @@ pub fn lifecycle_config_bytes(
     out[64..68].copy_from_slice(&off.aead_req_assoclen.to_le_bytes());
     out[68..72].copy_from_slice(&off.aead_base.to_le_bytes());
     out[72..76].copy_from_slice(&off.aead_authsize.to_le_bytes());
+    out[80..84].copy_from_slice(&off.tfm_flags_off.to_le_bytes());
+    out[84..88].copy_from_slice(&u32::from(off.tfm_flags_present).to_le_bytes());
     out
 }
 
@@ -569,7 +603,7 @@ pub fn validate_lifecycle_config(magic: u32, version: u32, flags: u32) -> Result
 /// LCFG value width: the read-back buffer must hold exactly this many
 /// bytes (the manifest `LCFG.value_size`; a short buffer is a kernel
 /// overwrite of the stack tail — round-1 sol-M1/astra-M1).
-pub const LCFG_VALUE_LEN: usize = 80;
+pub const LCFG_VALUE_LEN: usize = 88;
 
 /// Full read-back refusal: length plus every config word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

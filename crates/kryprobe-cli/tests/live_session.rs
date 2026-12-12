@@ -3478,6 +3478,7 @@ fn lifecycle_record(
             cryptlen: Some(16),
             req_flags: Some(0),
             epoch: Some(0),
+            tfm_meta: None,
             aead: None,
         },
     }
@@ -3505,6 +3506,7 @@ fn lifecycle_test_ledger(
             ..kryprobe_core::kcrypto::ReducerStats::default()
         },
         kernel_loss: [0; 5],
+        setkey_drops: [0; 2],
         agg_accepted: [
             2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ],

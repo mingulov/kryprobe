@@ -385,6 +385,7 @@ fn f8c_lifecycle_event_builder_round_trips() {
             cryptlen: Some(16),
             req_flags: Some(0),
             epoch: Some(0),
+            tfm_meta: None,
             aead: None,
         },
     };
@@ -462,6 +463,7 @@ fn n9_skcipher_lengths_project_to_row() {
         cryptlen: Some(16),
         req_flags: Some(0),
         epoch: Some(0),
+        tfm_meta: None,
         aead: None,
     }));
     let p = n9_decode(&payload);
@@ -481,6 +483,7 @@ fn n9_aead_lengths_project_to_row() {
         cryptlen: Some(1040),
         req_flags: Some(0),
         epoch: Some(2),
+        tfm_meta: None,
         aead: Some(kryprobe_core::kcrypto::AeadMeta {
             assoclen: Some(32),
             authsize: Some(16),
@@ -502,6 +505,7 @@ fn n9_unknown_lengths_stay_null() {
         cryptlen: None,
         req_flags: None,
         epoch: None,
+        tfm_meta: None,
         aead: None,
     }));
     let p = n9_decode(&payload);

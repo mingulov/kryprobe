@@ -505,6 +505,15 @@ pub struct LifecycleMaps {
     /// `LCTR` (per-CPU per-program invocation sequences, 2 lanes;
     /// BPF-owned — userspace keeps the fd, never reads it).
     pub ctr: OwnedFd,
+    /// `KSETKEY` (bounded per-transform setkey-presence map, P4;
+    /// BPF-written — userspace keeps the fd; keys never render).
+    pub setkey: OwnedFd,
+    /// `KTOK` (bounded transient token→frontend scratch, P4;
+    /// BPF-owned — userspace keeps the fd, never reads it).
+    pub setkey_tok: OwnedFd,
+    /// `LSETKLOSS` (per-CPU setkey-map pressure counters, P4;
+    /// userspace sums at ledger time).
+    pub setkey_loss: OwnedFd,
 }
 
 /// Loaded lifecycle object: maps + programs as (section, handle)

@@ -98,7 +98,7 @@ fn ingest_paired_edges_complete_grounded_record() {
     ];
     assert_eq!(core.ingest_records(&records), 1);
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.completed.len(), 1);
     let rec = &ledger.completed[0];
@@ -124,20 +124,20 @@ fn ingest_queued_return_stays_pending() {
     ];
     assert_eq!(core.ingest_records(&records), 0);
     assert!(
-        core.ledger([0; 5], [0; 22], Vec::new(), ctx())
+        core.ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
             .expect("empty miss join")
             .completed
             .is_empty()
     );
     assert_eq!(
-        core.ledger([0; 5], [0; 22], Vec::new(), ctx())
+        core.ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
             .expect("empty miss join")
             .decode
             .admitted,
         1
     );
     assert_eq!(
-        core.ledger([0; 5], [0; 22], Vec::new(), ctx())
+        core.ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
             .expect("empty miss join")
             .edge_hits,
         [
@@ -156,7 +156,7 @@ fn ingest_loss_counts_without_phantoms() {
     ];
     assert_eq!(core.ingest_records(&records), 0);
     let ledger = core
-        .ledger([7, 0, 0, 0, 0], [0; 22], Vec::new(), ctx())
+        .ledger([7, 0, 0, 0, 0], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert!(ledger.completed.is_empty());
     assert_eq!(ledger.decode.unknown_invoc_returns, 1);
@@ -173,14 +173,14 @@ fn finish_drains_pending_truthless() {
     let mut core = SensorCore::new(16, 16, 16, 8, 8, true);
     core.ingest_records(&[edge_bytes(1, 1, 0xabc, 100, 0, 0)]);
     assert!(
-        core.ledger([0; 5], [0; 22], Vec::new(), ctx())
+        core.ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
             .expect("empty miss join")
             .completed
             .is_empty()
     );
     core.finish(200);
     assert_eq!(
-        core.ledger([0; 5], [0; 22], Vec::new(), ctx())
+        core.ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
             .expect("empty miss join")
             .completed
             .len(),
@@ -209,7 +209,7 @@ fn f7_completed_retention_is_bounded_and_counted() {
         assert_eq!(core.ingest_records(&records), 1);
     }
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.completed.len(), 2);
     assert_eq!(ledger.retained_dropped, 1);
@@ -234,7 +234,7 @@ fn f7_take_completed_drains_and_releases_the_bound() {
     ];
     assert_eq!(core.ingest_records(&two), 1);
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.completed.len(), 1);
     assert_eq!(ledger.retained_dropped, 0);
@@ -249,6 +249,7 @@ fn w8_ledger_carries_session_context() {
     let ledger = core
         .ledger(
             [1, 2, 3, 4, 5],
+            [9, 8],
             [
                 6, 7, 8, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
@@ -318,6 +319,7 @@ fn w9_ledger_joins_prog_miss_deltas_from_absolutes() {
     let ledger = core
         .ledger(
             [0; 5],
+            [0; 2],
             [0; 22],
             cur.clone(),
             SessionContext {
@@ -359,6 +361,7 @@ fn w10_ledger_refuses_untrustworthy_miss_join() {
     let err = core
         .ledger(
             [0; 5],
+            [0; 2],
             [0; 22],
             cur,
             SessionContext {
@@ -488,10 +491,10 @@ fn mixed_inventory_destroys_green_through_production_ingest() {
     core.finish(600);
     // Lossless ring: accepted == consumed on every lane.
     let probe = core
-        .ledger([0; 5], [0; 22], Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("probe ledger");
     let ledger = core
-        .ledger([0; 5], probe.edge_hits, Vec::new(), ctx())
+        .ledger([0; 5], [0; 2], probe.edge_hits, Vec::new(), ctx())
         .expect("mixed ledger");
     assert_eq!(
         ledger.tfm_stats.unknown_releases, 2,
@@ -568,7 +571,7 @@ fn ledger_carries_enrichment_status_both_arms() {
         truncated: true,
     };
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), available)
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), available)
         .expect("empty miss join");
     assert_eq!(
         ledger.enrichment,
@@ -582,7 +585,7 @@ fn ledger_carries_enrichment_status_both_arms() {
         reason: "No such file or directory (os error 2)".to_owned(),
     };
     let ledger = core
-        .ledger([0; 5], [0; 22], Vec::new(), missing)
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), missing)
         .expect("empty miss join");
     assert_eq!(
         ledger.enrichment,

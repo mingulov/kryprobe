@@ -94,7 +94,7 @@ fn tfm_edge(
 ) -> Vec<u8> {
     let mut out = vec![0u8; 112];
     out[0..2].copy_from_slice(&0x544cu16.to_le_bytes());
-    out[2] = 1;
+    out[2] = 2; // LTfm v2 (P1 flags-ok bit; v1 refuses)
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -273,6 +273,7 @@ fn skcipher_submits_carry_no_aead_extension() {
         cryptlen: Some(1040),
         req_flags: Some(0),
         epoch: Some(1),
+        tfm_meta: None,
         aead: Some(kryprobe_core::kcrypto::AeadMeta {
             assoclen: Some(32),
             authsize: Some(16),

@@ -6,6 +6,7 @@
 //! errno alone. Durations span submit to the edge that carried
 //! terminal truth — never invented.
 
+use super::tfm_meta::TfmMeta;
 use std::collections::{HashMap, VecDeque};
 
 /// How the qualified adapter classifies a function return.
@@ -93,6 +94,13 @@ pub struct RequestMeta {
     /// AEAD submit extension (P5 contract v2): `Some` exactly when
     /// `family` is [`LifecycleFamily::Aead`].
     pub aead: Option<AeadMeta>,
+    /// Transform-evidence extension (v0.5.0 P1/P4 contract v3):
+    /// `Some` exactly when the submit bound a live generation
+    /// (proven transform association); the contained states may
+    /// still be explicit unknowns (stale/pre-attach/layout). `None`
+    /// pairs with an unbound submit exactly (no frontend, no live
+    /// generation) — never a fabricated association.
+    pub tfm_meta: Option<TfmMeta>,
 }
 
 /// One observed lifecycle edge, in per-source arrival order.

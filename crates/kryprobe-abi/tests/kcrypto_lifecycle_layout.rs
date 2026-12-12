@@ -4,17 +4,19 @@
 //! Any drift between BPF bytes and these mirrors must fail here.
 
 use kryprobe_abi::kcrypto_lifecycle::{
-    LAGG_AEADDEC_RET, LAGG_AEADDEC_SUB, LAGG_AEADENC_RET, LAGG_AEADENC_SUB, LAGG_ALLOCAEAD_RET,
-    LAGG_ALLOCAEAD_SUB, LAGG_ALLOCSK_RET, LAGG_ALLOCSK_SUB, LAGG_CB_CRYPTD, LAGG_CB_KXC,
-    LAGG_DEC_RET, LAGG_DEC_SUB, LAGG_DESTROY_RET, LAGG_DESTROY_SUB, LAGG_ENC_RET, LAGG_ENC_SUB,
-    LAGG_SETAUTH_RET, LAGG_SETAUTH_SUB, LAGG_SETKEYAEAD_RET, LAGG_SETKEYAEAD_SUB,
-    LAGG_SETKEYSK_RET, LAGG_SETKEYSK_SUB, LCONFIG_MAGIC, LCONFIG_VERSION, LConfig, LDIR_DEC,
-    LDIR_ENC, LEDGE_INVOC_POISON, LEDGE_MAGIC, LEDGE_RETURN, LEDGE_SUBMIT, LEDGE_TAINTED,
-    LEDGE_VERSION, LEdge, LFAM_AEAD, LFAM_SK, LLOSS_BADKEY, LLOSS_DISABLED, LLOSS_FRET,
-    LLOSS_NOSLOT, LLOSS_RESERVE, LMETA_ASSOCLEN_OK, LMETA_AUTHSIZE_OK, LMETA_CRYPTLEN_OK,
-    LMETA_REQFLAGS_OK, LSITE_AEAD_DEC, LSITE_AEAD_ENC, LSITE_DEC, LSITE_ENC, LTFM_MAGIC,
-    LTFM_SITE_ALLOC_AEAD, LTFM_SITE_ALLOC_SK, LTFM_SITE_DESTROY, LTFM_SITE_SETAUTHSIZE,
-    LTFM_SITE_SETKEY_AEAD, LTFM_SITE_SETKEY_SK, LTFM_TRUNCATED, LTFM_VERSION, LTfm,
+    KSETKEY_ENTRIES, KSETKEY_FAILED, KSETKEY_NONE, KSETKEY_SUCCESS, KTOK_ENTRIES, LAGG_AEADDEC_RET,
+    LAGG_AEADDEC_SUB, LAGG_AEADENC_RET, LAGG_AEADENC_SUB, LAGG_ALLOCAEAD_RET, LAGG_ALLOCAEAD_SUB,
+    LAGG_ALLOCSK_RET, LAGG_ALLOCSK_SUB, LAGG_CB_CRYPTD, LAGG_CB_KXC, LAGG_DEC_RET, LAGG_DEC_SUB,
+    LAGG_DESTROY_RET, LAGG_DESTROY_SUB, LAGG_ENC_RET, LAGG_ENC_SUB, LAGG_SETAUTH_RET,
+    LAGG_SETAUTH_SUB, LAGG_SETKEYAEAD_RET, LAGG_SETKEYAEAD_SUB, LAGG_SETKEYSK_RET,
+    LAGG_SETKEYSK_SUB, LCONFIG_MAGIC, LCONFIG_VERSION, LConfig, LDIR_DEC, LDIR_ENC,
+    LEDGE_INVOC_POISON, LEDGE_MAGIC, LEDGE_RETURN, LEDGE_SUBMIT, LEDGE_TAINTED, LEDGE_VERSION,
+    LEdge, LFAM_AEAD, LFAM_SK, LLOSS_BADKEY, LLOSS_DISABLED, LLOSS_FRET, LLOSS_NOSLOT,
+    LLOSS_RESERVE, LMETA_ASSOCLEN_OK, LMETA_AUTHSIZE_OK, LMETA_CRYPTLEN_OK, LMETA_REQFLAGS_OK,
+    LSETKLOSS_PRESENCE_FULL, LSETKLOSS_TOKEN_FULL, LSITE_AEAD_DEC, LSITE_AEAD_ENC, LSITE_DEC,
+    LSITE_ENC, LTFM_MAGIC, LTFM_SITE_ALLOC_AEAD, LTFM_SITE_ALLOC_SK, LTFM_SITE_DESTROY,
+    LTFM_SITE_SETAUTHSIZE, LTFM_SITE_SETKEY_AEAD, LTFM_SITE_SETKEY_SK, LTFM_TFMFLAGS_OK,
+    LTFM_TRUNCATED, LTFM_VERSION, LTfm,
 };
 use std::mem::{offset_of, size_of};
 
@@ -87,7 +89,15 @@ fn ltfm_is_112_bytes_with_pinned_offsets() {
 #[test]
 fn ltfm_enum_values_are_frozen() {
     assert_eq!(LTFM_MAGIC, 0x544c);
-    assert_eq!(LTFM_VERSION, 1);
+    assert_eq!(LTFM_VERSION, 2);
+    assert_eq!(LTFM_TFMFLAGS_OK, 0x0004);
+    assert_eq!(KSETKEY_NONE, 1);
+    assert_eq!(KSETKEY_SUCCESS, 2);
+    assert_eq!(KSETKEY_FAILED, 3);
+    assert_eq!(KSETKEY_ENTRIES, 1024);
+    assert_eq!(KTOK_ENTRIES, 4096);
+    assert_eq!(LSETKLOSS_PRESENCE_FULL, 0);
+    assert_eq!(LSETKLOSS_TOKEN_FULL, 1);
     assert_eq!(LTFM_TRUNCATED, 0x0002);
     assert_eq!(LTFM_SITE_ALLOC_SK, 1);
     assert_eq!(LTFM_SITE_DESTROY, 2);
@@ -127,8 +137,8 @@ fn ltfm_debug_redacts_kernel_key_but_shows_name() {
 }
 
 #[test]
-fn lconfig_is_80_bytes_with_pinned_offsets() {
-    assert_eq!(size_of::<LConfig>(), 80);
+fn lconfig_is_88_bytes_with_pinned_offsets() {
+    assert_eq!(size_of::<LConfig>(), 88);
     assert_eq!(offset_of!(LConfig, magic), 0);
     assert_eq!(offset_of!(LConfig, version), 4);
     assert_eq!(offset_of!(LConfig, flags), 8);
@@ -149,12 +159,14 @@ fn lconfig_is_80_bytes_with_pinned_offsets() {
     assert_eq!(offset_of!(LConfig, aead_base), 68);
     assert_eq!(offset_of!(LConfig, aead_authsize), 72);
     assert_eq!(offset_of!(LConfig, reserved), 76);
+    assert_eq!(offset_of!(LConfig, tfm_flags_off), 80);
+    assert_eq!(offset_of!(LConfig, tfm_flags_present), 84);
 }
 
 #[test]
 fn lconfig_magic_version_are_frozen() {
     assert_eq!(LCONFIG_MAGIC, 0x3143_4c4b);
-    assert_eq!(LCONFIG_VERSION, 6);
+    assert_eq!(LCONFIG_VERSION, 7);
 }
 
 #[test]

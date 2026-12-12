@@ -93,9 +93,12 @@ pub const LMETA_AUTHSIZE_OK: u16 = 0x0008;
 
 /// `LTfm.magic`: `LT` (little-endian u16).
 pub const LTFM_MAGIC: u16 = 0x544c;
-/// `LTfm.version` the T07 tracker understands (v1: 112-byte
-/// transform edge; versions never mix with `LEdge` v3).
-pub const LTFM_VERSION: u8 = 1;
+/// `LTfm.version` the T07 tracker understands (v2: 112-byte
+/// transform edge; the alloc-return success `aux` word carries
+/// the allocation-time `crypto_tfm.crt_flags` snapshot when
+/// [`LTFM_TFMFLAGS_OK`] is set — v1 records refuse, versions
+/// never mix with `LEdge` v7).
+pub const LTFM_VERSION: u8 = 2;
 
 /// `LTfm.site`: `crypto_alloc_skcipher` (T07.2).
 pub const LTFM_SITE_ALLOC_SK: u16 = 1;
@@ -114,6 +117,36 @@ pub const LTFM_SITE_SETKEY_AEAD: u16 = 6;
 /// NUL (the kernel string ran longer; provenance is partial —
 /// recorded, never refused, never silently complete).
 pub const LTFM_TRUNCATED: u16 = 0x0002;
+/// `LTfm.flags` bit 2 (v2): the alloc-return SUCCESS half's `aux`
+/// word carries the allocation-time `crypto_tfm.crt_flags`
+/// snapshot read at the `LCFG`-pinned offset (P1). Set ONLY on
+/// alloc-return success halves whose flags read landed; clear
+/// everywhere else (entries, failures, destroy/config halves),
+/// where the corresponding `aux` words keep their v1 meanings.
+pub const LTFM_TFMFLAGS_OK: u16 = 0x0004;
+
+/// `KSETKEY` map value: allocated / first observed, no setkey
+/// outcome recorded in the map yet (P4). Twin of
+/// `kryprobe_bpf_shared::KSETKEY_NONE` (value-pinned there).
+pub const KSETKEY_NONE: u8 = 1;
+/// `KSETKEY` map value: a setkey succeeded on this transform
+/// (sticky across failed rekeys).
+pub const KSETKEY_SUCCESS: u8 = 2;
+/// `KSETKEY` map value: setkey attempts observed in-map, none
+/// succeeded since attachment.
+pub const KSETKEY_FAILED: u8 = 3;
+/// `KSETKEY` bounded entries (P4): per-transform presence state
+/// keyed by the frontend pointer; inserts past the bound refuse
+/// and count in `LSETKLOSS` (never silent).
+pub const KSETKEY_ENTRIES: u32 = 1024;
+/// `KTOK` bounded entries (P4): transient setkey token →
+/// frontend scratch (entry writes, exit reads + removes).
+pub const KTOK_ENTRIES: u32 = 4096;
+/// `LSETKLOSS[0]`: `KSETKEY` inserts refused (map full).
+pub const LSETKLOSS_PRESENCE_FULL: u32 = 0;
+/// `LSETKLOSS[1]`: `KTOK` inserts refused, or exit lookups that
+/// missed (entry insert refused or never ran).
+pub const LSETKLOSS_TOKEN_FULL: u32 = 1;
 
 /// `LEdge.flags` bit 0: BPF pairing taint (W8). Set on a return
 /// emitted over a zero session cookie — the entry run never executed
@@ -131,12 +164,12 @@ pub const LEDGE_TRUNCATED: u16 = 0x0002;
 
 /// `LConfig.magic`: `KLC1` (little-endian u32).
 pub const LCONFIG_MAGIC: u32 = 0x3143_4c4b;
-/// `LConfig.version` the P5 sensor understands (v6: the v5 chase
-/// words plus the AEAD words `aead_req_base` / `aead_req_cryptlen` /
-/// `aead_req_assoclen` / `aead_base` / `aead_authsize`, 80 bytes
-/// total; older versions refuse — versions never mix, so a v6 BPF
-/// never chases AEAD through a v5 config's zeroed tail).
-pub const LCONFIG_VERSION: u32 = 6;
+/// `LConfig.version` the sensor understands (v7: the v6 chase
+/// words plus `tfm_flags_off` / `tfm_flags_present` for the
+/// allocation-time `crypto_tfm.crt_flags` read, 88 bytes total;
+/// older versions refuse — versions never mix, so a v7 BPF never
+/// chases flags through a v6 config's absent tail).
+pub const LCONFIG_VERSION: u32 = 7;
 /// `LConfig.flags` bit 0: disarmed (D1). The disarm writes the armed
 /// value back with ONLY this bit set — magic, version, offsets and
 /// tail preserved bit-for-bit — so a hook racing the disarm reads
@@ -407,9 +440,11 @@ impl LEdge {
 ///   type, `aux2` = requested alg mask, `token` the fresh attempt
 ///   id, `name` the requested algorithm name.
 /// - alloc return: `key` = frontend transform pointer (success)
-///   or 0 (failure), `status` 0 or the native errno, `aux`/`aux2`
-///   0, `token` the entry's id, `name` the resolved driver name
-///   (success) or empty (failure).
+///   or 0 (failure), `status` 0 or the native errno, `aux` = the
+///   allocation-time `crypto_tfm.crt_flags` snapshot iff
+///   [`LTFM_TFMFLAGS_OK`] is set (success only; v2) else 0,
+///   `aux2` 0, `token` the entry's id, `name` the resolved driver
+///   name (success) or empty (failure).
 /// - destroy/config halves: T07.3/T07.4 define their words; until
 ///   then the tracker refuses those sites.
 ///
@@ -446,7 +481,9 @@ pub struct LTfm {
     pub ts_ns: u64,
     /// Native status (return edges) or 0 (entry edges).
     pub status: i32,
-    /// Site/edge word: alloc-entry alg type, else 0 (T07.2).
+    /// Site/edge word: alloc-entry alg type; alloc-return success
+    /// flags snapshot iff [`LTFM_TFMFLAGS_OK`] (v2); destroy refcnt
+    /// / config length on those sites (T07.3/T07.4); else 0.
     pub aux: u32,
     /// Site/edge word: alloc-entry alg mask, else 0 (T07.2).
     pub aux2: u32,
@@ -487,7 +524,7 @@ impl LTfm {
     ];
 }
 
-/// Lifecycle sensor config in `LCFG` (80 bytes, key 0).
+/// Lifecycle sensor config in `LCFG` (88 bytes, key 0).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LConfig {
@@ -559,6 +596,16 @@ pub struct LConfig {
     pub aead_authsize: u32,
     /// Reserved (loader writes 0).
     pub reserved: [u8; 4],
+    /// `crypto_tfm.crt_flags` byte offset (BTF-resolved at arm;
+    /// meaningful only when `tfm_flags_present` is 1 — the member
+    /// sits at offset 0 on current kernels, so presence is never
+    /// inferred from the offset value).
+    pub tfm_flags_off: u32,
+    /// 1 when `crypto_tfm.crt_flags` resolved as an exact 4-byte
+    /// scalar at arm (the alloc programs read it), 0 when absent
+    /// (flags evidence stays unknown — layout unavailable, never
+    /// a zero-chase).
+    pub tfm_flags_present: u32,
 }
 
 impl LConfig {
@@ -585,5 +632,7 @@ impl LConfig {
         "aead_base",
         "aead_authsize",
         "reserved",
+        "tfm_flags_off",
+        "tfm_flags_present",
     ];
 }
