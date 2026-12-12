@@ -12,6 +12,7 @@ import unittest
 DEMO = Path("tests/fixtures/session-v0.jsonl")
 IMPORT = Path("crates/kryprobe-report/tests/fixtures/import-shell-v1.jsonl")
 V2 = Path("crates/kryprobe-report/tests/fixtures/workload-v2/asserted-metadata.json")
+V1 = Path("tests/fixtures/workload_report_v1_sample.json")
 LIFECYCLE = Path("crates/kryprobe-cli/tests/goldens/lifecycle_session.jsonl")
 
 
@@ -76,6 +77,27 @@ class StreamReplay(unittest.TestCase):
 
     def test_declared_workload_over_budget_refuses_too_large(self):
         compact = (json.dumps(json.loads(V2.read_bytes())) + "\n").encode()
+        payload = compact + b"0" * (1_048_577 - len(compact) + 1024)
+        self.assertGreater(len(payload), 1_048_577)
+        p = replay(payload)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertFalse(p.stdout)
+        self.assertIn(b"exceeds 1048576", p.stderr)
+
+    def test_pretty_workload_over_budget_routes_to_legacy(self):
+        pretty = V2.read_bytes()
+        self.assertNotIn(b"schema", pretty.splitlines()[0])
+        payload = pretty + b"0" * (1_048_577 - len(pretty) + 1024)
+        self.assertGreater(len(payload), 1_048_577)
+        p = replay(payload)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertFalse(p.stdout)
+        self.assertIn(b"finding(s)", p.stderr)
+        self.assertNotIn(b"exceeds 1048576", p.stderr)
+
+    def test_declared_workload_v1_over_budget_refuses_too_large(self):
+        compact = (json.dumps(json.loads(V1.read_bytes())) + "\n").encode()
+        self.assertIn(b"kryprobe.workload-report.v1", compact.splitlines()[0])
         payload = compact + b"0" * (1_048_577 - len(compact) + 1024)
         self.assertGreater(len(payload), 1_048_577)
         p = replay(payload)
