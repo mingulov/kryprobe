@@ -336,7 +336,7 @@ fn token_path_allowlist_denies_unlisted_object() {
 /// oracle outcome — refuses the gate, oracle `token-create` EPERM
 /// confirms it. Root-only, mint-only (no fixtures, no BPF loads); on
 /// a capable host this exercises the DISAGREEMENT arm (stipulated
-/// product EPERM + genuine oracle success → no gate), on el9 the
+/// product EPERM + proven raw-oracle success → no gate), on el9 the
 /// agreement arm. Registered lane body (the sudo lane reconciles the
 /// full `--ignored --list` inventory exactly) and euid-gated for
 /// unprivileged runs.
@@ -344,7 +344,8 @@ fn token_path_allowlist_denies_unlisted_object() {
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn refused_gate_matches_live_oracle() {
     use kryprobe_privilege::token::{
-        TokenError, confirm_mint_refused, is_token_create_eperm, mint_smoke_token,
+        TokenError, confirm_mint_refused, is_token_create_eperm, mint_oracle_token_for_test,
+        mint_smoke_token,
     };
     // SAFETY: idempotent getter.
     if unsafe { libc::geteuid() } != 0 {
@@ -356,10 +357,22 @@ fn refused_gate_matches_live_oracle() {
         errno: libc::EPERM,
     };
     match mint_smoke_token() {
-        Ok(_) => assert!(
-            confirm_mint_refused(&stipulated).is_none(),
-            "oracle success must refuse the gate (disagreement stays loud)"
-        ),
+        Ok(_) => {
+            // Tier-2 F1: prove the RAW oracle minted too. The gate
+            // check below alone cannot: `confirm_mint_refused`
+            // returns `None` both when the oracle succeeds and when
+            // it malfunctions before the mint (fork/protocol failure
+            // never reaches `BPF_TOKEN_CREATE`), so a broken oracle
+            // would record a silent PASS here. An oracle that
+            // malfunctions on a capable host FAILS loudly instead.
+            mint_oracle_token_for_test().expect(
+                "capable host: raw oracle mint must succeed (oracle malfunction fails loud)",
+            );
+            assert!(
+                confirm_mint_refused(&stipulated).is_none(),
+                "oracle success must refuse the gate (disagreement stays loud)"
+            );
+        }
         Err(err) if is_token_create_eperm(&err) => {
             let refusal = confirm_mint_refused(&stipulated)
                 .expect("oracle token-create EPERM must confirm the gate");
