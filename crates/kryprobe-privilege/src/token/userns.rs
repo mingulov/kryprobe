@@ -599,6 +599,101 @@ pub(crate) struct MintOutput {
     pub obs: MintObservation,
 }
 
+/// `BPF_MAP_GET_NEXT_ID` command id (stable UAPI): the dispatch
+/// control for the unknown-command differential (see
+/// [`confirm_token_create_absent`]).
+const BPF_MAP_GET_NEXT_ID: u32 = 12;
+
+/// Confirms a child `token-create EINVAL` is really "unknown
+/// command" (tier-2 J2), parent-side. A bare `EINVAL` is ambiguous:
+/// a capable kernel answers `EINVAL` when FD/attr VALIDATION
+/// rejects, and seccomp can answer `EINVAL` before the syscall
+/// runs. Two probes, both from THIS (parent) context — the
+/// `EINVAL`-vs-not question is context-independent (same kernel,
+/// same dispatch); only WHICH non-`EINVAL` varies with creds:
+///
+/// - Retry (a) reissues `BPF_TOKEN_CREATE` with an invalid fd. A
+///   kernel that KNOWS the command answers `EBADF`/`EPERM`
+///   (validation runs — measured `EBADF` as root AND unprivileged)
+///   and reports `token-create-known` (LOUD); `EINVAL` again means
+///   the command itself is unknown — or the dispatch never ran.
+/// - Control (b) runs a known-good command (`BPF_MAP_GET_NEXT_ID`,
+///   zero attr) through the same dispatch. Any non-`EINVAL`
+///   outcome (measured: success as root, `EPERM` unprivileged)
+///   proves the dispatch genuinely runs, so the command is unknown
+///   (absence); `EINVAL` here means the dispatch itself is
+///   intercepted/broken and reports `token-create-unproven` (LOUD).
+///
+/// Runs ONLY on a child `token-create EINVAL` — every other child
+/// outcome returns as before, with no extra syscalls.
+fn confirm_token_create_absent() -> TokenError {
+    let mut attr = TokenAttr {
+        flags: 0,
+        bpffs_fd: u32::MAX,
+    };
+    // SAFETY: `attr` is a live stack struct; size matches its type.
+    let retry_rc = unsafe {
+        bpf(
+            BPF_TOKEN_CREATE,
+            (&raw mut attr).cast::<c_void>(),
+            size_of::<TokenAttr>() as u32,
+        )
+    };
+    let retry = if retry_rc < 0 {
+        Err(last_errno())
+    } else {
+        // Impossible (no fd was passed) — but a returned fd proves
+        // the command EXISTS; close it and classify as known.
+        if let Ok(fd) = RawFd::try_from(retry_rc) {
+            // SAFETY: `fd` is open and owned here.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        Ok(())
+    };
+    let mut probe = [0u8; 16];
+    // SAFETY: `probe` is a live 16-byte attr (all-zero `GET_NEXT_ID`:
+    // start 0, flags 0, no token fd — a valid query shape).
+    let control_rc = unsafe { bpf(BPF_MAP_GET_NEXT_ID, probe.as_mut_ptr().cast::<c_void>(), 16) };
+    let control = if control_rc < 0 {
+        Err(last_errno())
+    } else {
+        Ok(())
+    };
+    classify_token_create_inval(retry, control)
+}
+
+/// Pure `token-create` `EINVAL` classification (tier-2 J2): `retry`
+/// is probe (a)'s outcome, `control` probe (b)'s. Only "retry
+/// unknown AND dispatch genuine" proves absence (`token-create` +
+/// `EINVAL`, the historic shape); every other shape is loud.
+fn classify_token_create_inval(retry: Result<(), i32>, control: Result<(), i32>) -> TokenError {
+    match retry {
+        Err(errno) if errno == libc::EINVAL => {}
+        // The command EXISTS — the original `EINVAL` was FD/attr
+        // validation (or an impossible success). LOUD.
+        _ => {
+            return TokenError::Denied {
+                stage: "token-create-known",
+                errno: libc::EINVAL,
+            };
+        }
+    }
+    match control {
+        // The dispatch itself never ran (seccomp-shaped). LOUD.
+        Err(errno) if errno == libc::EINVAL => TokenError::Denied {
+            stage: "token-create-unproven",
+            errno,
+        },
+        // Dispatch genuine + command unknown: absence PROVEN.
+        _ => TokenError::Denied {
+            stage: "token-create",
+            errno: libc::EINVAL,
+        },
+    }
+}
+
 /// Parent side of the split flow: handshake, id maps, mount the
 /// child's fs context, collect the token + mint observation. `sock`
 /// is the parent's socketpair end; `pid` the mint child.
@@ -641,6 +736,15 @@ fn parent_protocol(sock: RawFd, pid: i32) -> Result<(OwnedFd, OwnedFd, u64), Tok
     // `K` + token fd + mint-userns inode.
     let dg = recv_msg(sock)?;
     if let Some(err) = child_error(&dg) {
+        // Tier-2 J2: a child `token-create EINVAL` proves absence
+        // ONLY via the unknown-command differential — a bare
+        // `EINVAL` (FD/attr validation, seccomp) stays loud.
+        if let TokenError::Denied { stage, errno } = &err
+            && *stage == "token-create"
+            && *errno == libc::EINVAL
+        {
+            return Err(confirm_token_create_absent());
+        }
         return Err(err);
     }
     if dg.len != TOKEN_MSG_LEN || dg.bytes[0] != KIND_TOKEN || dg.fd < 0 {
@@ -790,6 +894,55 @@ mod tests {
             ),
             (b'U', b'G', b'P', b'F', b'S', b'D', b'N', b'T'),
         );
+    }
+
+    /// Tier-2 J2: the `token-create` `EINVAL` decision table — only
+    /// "retry unknown AND dispatch genuine" proves absence; every
+    /// other shape is a loud stage (never the absence gate).
+    #[test]
+    fn token_create_inval_classification_cases() {
+        use super::super::denial_proves_no_token_support as proven;
+        use super::classify_token_create_inval as classify;
+        // Retry drew non-`EINVAL` (or the impossible success): the
+        // command EXISTS, the original `EINVAL` was validation —
+        // LOUD (whatever the control says).
+        for retry in [
+            Ok(()),
+            Err(libc::EBADF),
+            Err(libc::EPERM),
+            Err(libc::EACCES),
+            Err(libc::EOPNOTSUPP),
+        ] {
+            for control in [Ok(()), Err(libc::EINVAL), Err(libc::EPERM)] {
+                let err = classify(retry, control);
+                assert!(
+                    matches!(err, TokenError::Denied { stage: "token-create-known", errno } if errno == libc::EINVAL),
+                    "retry {retry:?} must be token-create-known, got {err}"
+                );
+                assert!(!proven(&err), "token-create-known must never skip");
+            }
+        }
+        // Retry unknown + control `EINVAL`: dispatch suspect — LOUD.
+        let err = classify(Err(libc::EINVAL), Err(libc::EINVAL));
+        assert!(
+            matches!(err, TokenError::Denied { stage: "token-create-unproven", errno } if errno == libc::EINVAL),
+            "control EINVAL must be token-create-unproven, got {err}"
+        );
+        assert!(!proven(&err), "token-create-unproven must never skip");
+        // Retry unknown + dispatch genuine: absence PROVEN (historic shape).
+        for control in [
+            Ok(()),
+            Err(libc::EPERM),
+            Err(libc::ENOENT),
+            Err(libc::EACCES),
+        ] {
+            let err = classify(Err(libc::EINVAL), control);
+            assert!(
+                matches!(err, TokenError::Denied { stage: "token-create", errno } if errno == libc::EINVAL),
+                "control {control:?} must prove absence, got {err}"
+            );
+            assert!(proven(&err), "proven shape must feed the absence gate");
+        }
     }
 
     /// Payload + fd roundtrip over the seqpacket pair (unprivileged).

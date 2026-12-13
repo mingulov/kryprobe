@@ -19,21 +19,31 @@ use core::ffi::{c_long, c_void};
 use std::os::fd::RawFd;
 
 /// `linux/mount.h`: set a string mount parameter.
-const FSCONFIG_SET_STRING: c_long = 1;
+///
+/// `pub(crate)`: the oracle's context cross-check pins these values.
+pub(crate) const FSCONFIG_SET_STRING: c_long = 1;
 /// `linux/mount.h`: create (or reuse) the superblock.
-const FSCONFIG_CMD_CREATE: c_long = 6;
+///
+/// `pub(crate)`: the oracle's context cross-check pins these values.
+pub(crate) const FSCONFIG_CMD_CREATE: c_long = 6;
 /// `linux/mount.h`: close-on-exec mount fd.
-const FSMOUNT_CLOEXEC: c_long = 1;
+///
+/// `pub(crate)`: the oracle's context cross-check pins these values.
+pub(crate) const FSMOUNT_CLOEXEC: c_long = 1;
 /// `linux/mount.h`: close-on-exec fs-context fd (the sole `fsopen`
 /// flag; unknown flags are `EINVAL`). Present since `fsopen` itself
 /// (5.1), so safe on every kernel this product supports (no release
 /// floor; support is capability-probed).
-const FSOPEN_CLOEXEC: c_long = 1;
+///
+/// `pub(crate)`: the oracle's context cross-check pins these values.
+pub(crate) const FSOPEN_CLOEXEC: c_long = 1;
 
 /// Smoke-lane delegation: trailing atoms use the kernel's lowercase
 /// enum-name suffixes (`map_create`, `array`, `kprobe`, `trace_uprobe_multi`).
 /// `percpu_array`/`ringbuf` follow the same rule (T12 root run confirms).
-const DELEGATES: [(&[u8], &[u8]); 4] = [
+///
+/// `pub(crate)`: the oracle's context cross-check pins these values.
+pub(crate) const DELEGATES: [(&[u8], &[u8]); 4] = [
     (b"delegate_cmds\0", b"map_create:prog_load\0"),
     (b"delegate_maps\0", b"array:percpu_array:ringbuf\0"),
     (b"delegate_progs\0", b"kprobe\0"),
@@ -42,6 +52,118 @@ const DELEGATES: [(&[u8], &[u8]); 4] = [
 
 fn syscall_fd(stage: &'static str, ret: c_long) -> Result<OwnedFd, TokenError> {
     fd_or_errno(ret).map_err(|errno| TokenError::Denied { stage, errno })
+}
+
+/// One `fsconfig(SET_STRING)` call; `Ok(())` iff the kernel accepted it.
+fn fsconfig_set(fs_fd: RawFd, key: &[u8], value: &[u8]) -> Result<(), i32> {
+    // SAFETY: NUL-terminated key/value, copied in synchronously.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_fsconfig,
+            c_long::from(fs_fd),
+            FSCONFIG_SET_STRING,
+            key.as_ptr(),
+            value.as_ptr(),
+            0,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(last_errno()) }
+}
+
+/// One `fsconfig(CREATE)` call (no key/value); `Ok(())` iff the
+/// kernel created the superblock.
+fn fsconfig_create(fs_fd: RawFd) -> Result<(), i32> {
+    // SAFETY: CREATE takes no key/value pointers.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_fsconfig,
+            c_long::from(fs_fd),
+            FSCONFIG_CMD_CREATE,
+            0,
+            0,
+            0,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(last_errno()) }
+}
+
+/// Minimal `delegate_cmds` value for the unknown-key probe (tier-2
+/// J2): the single most basic upstream delegation atom. A kernel
+/// that knows the `delegate_*` keys accepts this even when it
+/// rejected our full value — which is exactly the tell.
+const CONFIRM_CMDS_KEY: &[u8] = b"delegate_cmds\0";
+const CONFIRM_CMDS_VALUE: &[u8] = b"map_create\0";
+
+/// Confirms an `fsconfig(SET_STRING)` `EINVAL` is really "unknown
+/// key" (tier-2 J2). A bare `EINVAL` is ambiguous: a capable kernel
+/// answers `EINVAL` when VALUE-parsing rejects (measured: unknown
+/// bpf-fs keys are IGNORED with rc 0 on 7.3.8 while a bogus value
+/// for a known key draws `EINVAL`), and seccomp can answer `EINVAL`
+/// before the syscall runs. Two sequenced probes (minimal value
+/// FIRST — `CREATE` locks the context against further `SET_STRING`,
+/// so the order is load-bearing):
+///
+/// - Probe 1 runs the minimal value on the SAME fs fd. Success
+///   proves the kernel KNOWS the key — our value was the problem —
+///   and reports `fsconfig-value` (LOUD, never a skip).
+/// - Control 2 runs only when the minimal value is ALSO unknown:
+///   a parameterless `CREATE` succeeds when `fsconfig` dispatch
+///   genuinely runs against the fresh context (measured rc 0 on bpf
+///   AND tmpfs contexts). Success proves the `EINVAL`s came from
+///   the kernel (absence); any failure means the syscalls may never
+///   have run (seccomp-shaped) and reports `fsconfig-unproven`
+///   (LOUD).
+///
+/// Both probes can MUTATE the fs context (a successful minimal
+/// value sticks; a successful `CREATE` builds the superblock) — but
+/// the caller discards the context on EVERY error return, so no
+/// continuation can observe either mutation.
+fn confirm_fsconfig_absent(fs: &OwnedFd) -> TokenError {
+    let minimal = fsconfig_set(fs.as_raw_fd(), CONFIRM_CMDS_KEY, CONFIRM_CMDS_VALUE);
+    let create = if minimal == Err(libc::EINVAL) {
+        Some(fsconfig_create(fs.as_raw_fd()))
+    } else {
+        None
+    };
+    classify_fsconfig_inval(minimal, create)
+}
+
+/// Pure `fsconfig` `EINVAL` classification (tier-2 J2): `minimal` is
+/// probe 1's outcome, `create` control 2's (`None` unless probe 1
+/// drew `EINVAL`). Only "minimal unknown AND create ran" proves
+/// absence (`fsconfig` + `EINVAL`, the historic shape); a `None`
+/// control with an `EINVAL` minimal is a caller bug and fails closed
+/// (`EPROTO` marks the missing control).
+fn classify_fsconfig_inval(
+    minimal: Result<(), i32>,
+    create: Option<Result<(), i32>>,
+) -> TokenError {
+    match minimal {
+        // The key EXISTS — our value was rejected. LOUD.
+        Ok(()) => TokenError::Denied {
+            stage: "fsconfig-value",
+            errno: libc::EINVAL,
+        },
+        Err(errno) if errno != libc::EINVAL => TokenError::Denied {
+            stage: "fsconfig-unproven",
+            errno,
+        },
+        Err(_) => match create {
+            // Dispatch genuinely runs + key unknown: absence PROVEN.
+            Some(Ok(())) => TokenError::Denied {
+                stage: "fsconfig",
+                errno: libc::EINVAL,
+            },
+            Some(Err(errno)) => TokenError::Denied {
+                stage: "fsconfig-unproven",
+                errno,
+            },
+            None => TokenError::Denied {
+                stage: "fsconfig-unproven",
+                errno: libc::EPROTO,
+            },
+        },
+    }
 }
 
 /// Opens the `bpf` fs context for the split flow. Child-safe
@@ -67,39 +189,23 @@ pub(crate) fn fsopen_bpf() -> Result<OwnedFd, TokenError> {
 /// opener's namespace, and an init-ns context would EPERM the mint.
 pub(crate) fn instantiate_bpffs(fs: &OwnedFd) -> Result<OwnedFd, TokenError> {
     for (key, value) in DELEGATES {
-        // SAFETY: NUL-terminated key/value, copied in synchronously.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_fsconfig,
-                c_long::from(fs.as_raw_fd()),
-                FSCONFIG_SET_STRING,
-                key.as_ptr(),
-                value.as_ptr(),
-                0,
-            )
-        };
-        if rc != 0 {
+        if let Err(errno) = fsconfig_set(fs.as_raw_fd(), key, value) {
+            // Tier-2 J2: a bare `EINVAL` is ambiguous (value-parse
+            // vs unknown key vs seccomp) — confirm the shape before
+            // reporting; any other errno is loud as before.
+            if errno == libc::EINVAL {
+                return Err(confirm_fsconfig_absent(fs));
+            }
             return Err(TokenError::Denied {
                 stage: "fsconfig",
-                errno: last_errno(),
+                errno,
             });
         }
     }
-    // SAFETY: CREATE takes no key/value pointers.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_fsconfig,
-            c_long::from(fs.as_raw_fd()),
-            FSCONFIG_CMD_CREATE,
-            0,
-            0,
-            0,
-        )
-    };
-    if rc != 0 {
+    if let Err(errno) = fsconfig_create(fs.as_raw_fd()) {
         return Err(TokenError::Denied {
             stage: "fsconfig-create",
-            errno: last_errno(),
+            errno,
         });
     }
     // SAFETY: fsmount takes fds/flags only.
@@ -440,6 +546,99 @@ mod tests {
         assert!(
             !settled_maps.is_empty() || !settled_progs.is_empty(),
             "lapsed settle must report the live sets, not the want"
+        );
+    }
+
+    /// The confirm probe's key/value are NUL-terminated (same raw
+    /// `fsconfig` contract as `DELEGATES`).
+    #[test]
+    fn confirm_probe_nul_terminated_case() {
+        assert_eq!(CONFIRM_CMDS_KEY.last(), Some(&0), "confirm key NUL");
+        assert_eq!(CONFIRM_CMDS_VALUE.last(), Some(&0), "confirm value NUL");
+    }
+
+    /// Tier-2 J2: the `fsconfig` `EINVAL` decision table — only
+    /// "minimal unknown AND create ran" proves absence; every other
+    /// shape is a loud stage (never the absence gate).
+    #[test]
+    fn fsconfig_inval_classification_cases() {
+        use super::super::denial_proves_no_token_support as proven;
+        use super::classify_fsconfig_inval as classify;
+        // Minimal value ACCEPTED: the key exists, our value was
+        // rejected — LOUD (whatever the unused control says).
+        for create in [None, Some(Ok(())), Some(Err(libc::EINVAL))] {
+            let err = classify(Ok(()), create);
+            assert!(
+                matches!(err, TokenError::Denied { stage: "fsconfig-value", errno } if errno == libc::EINVAL),
+                "minimal-accepted must be fsconfig-value, got {err}"
+            );
+            assert!(!proven(&err), "fsconfig-value must never skip");
+        }
+        // Minimal drew a non-`EINVAL` errno: unproven — LOUD.
+        for errno in [libc::EPERM, libc::EACCES, libc::ENOSYS, libc::EBUSY] {
+            let err = classify(Err(errno), None);
+            assert!(
+                matches!(err, TokenError::Denied { stage: "fsconfig-unproven", errno: e } if e == errno),
+                "minimal errno {errno} must be fsconfig-unproven, got {err}"
+            );
+            assert!(!proven(&err), "fsconfig-unproven must never skip");
+        }
+        // Minimal unknown + `CREATE` ran: absence PROVEN (historic shape).
+        let err = classify(Err(libc::EINVAL), Some(Ok(())));
+        assert!(
+            matches!(err, TokenError::Denied { stage: "fsconfig", errno } if errno == libc::EINVAL),
+            "unknown-key + create-ok must prove absence, got {err}"
+        );
+        assert!(proven(&err), "proven shape must feed the absence gate");
+        // Minimal unknown + `CREATE` failed: seccomp-shaped — LOUD.
+        for errno in [libc::EINVAL, libc::EPERM, libc::ENOSYS] {
+            let err = classify(Err(libc::EINVAL), Some(Err(errno)));
+            assert!(
+                matches!(err, TokenError::Denied { stage: "fsconfig-unproven", errno: e } if e == errno),
+                "create errno {errno} must be fsconfig-unproven, got {err}"
+            );
+            assert!(!proven(&err), "fsconfig-unproven must never skip");
+        }
+        // Missing control: caller bug, fails closed — LOUD.
+        let err = classify(Err(libc::EINVAL), None);
+        assert!(
+            matches!(err, TokenError::Denied { stage: "fsconfig-unproven", errno } if errno == libc::EPROTO),
+            "missing control must be fsconfig-unproven, got {err}"
+        );
+        assert!(!proven(&err), "fsconfig-unproven must never skip");
+    }
+
+    /// Tier-2 J2, live: the full unknown-key confirm chain against a
+    /// REAL `fsconfig` dispatch — a tmpfs context knows no
+    /// `delegate_*` keys (strict `EINVAL`), so `instantiate_bpffs`
+    /// must run probe 1 (minimal value → `EINVAL`) + control 2
+    /// (`CREATE` → rc 0) and report the proven-absence shape.
+    /// Root-only (`fsopen` denies unprivileged); every other outcome
+    /// fails.
+    #[test]
+    fn fsconfig_absence_confirm_live_case() {
+        // SAFETY: idempotent getter.
+        if unsafe { libc::geteuid() } != 0 {
+            println!("SKIP: fsconfig confirm proof needs euid == 0");
+            return;
+        }
+        // SAFETY: fsopen("tmpfs", CLOEXEC) takes no out-params; the
+        // fd is owned below on success.
+        let ret = unsafe { libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), FSOPEN_CLOEXEC) };
+        if ret < 0 {
+            println!("SKIP: tmpfs fsopen denied (errno {})", last_errno());
+            return;
+        }
+        // SAFETY: freshly returned owned fd.
+        let fs = unsafe { OwnedFd::from_raw_fd(ret as RawFd) };
+        let err = instantiate_bpffs(&fs).expect_err("tmpfs knows no delegate keys");
+        assert!(
+            matches!(err, TokenError::Denied { stage: "fsconfig", errno } if errno == libc::EINVAL),
+            "tmpfs confirm chain must prove absence, got {err}"
+        );
+        assert!(
+            super::super::denial_proves_no_token_support(&err),
+            "proven shape must feed the absence gate"
         );
     }
 }
