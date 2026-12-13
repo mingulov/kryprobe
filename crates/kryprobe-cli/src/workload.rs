@@ -43,9 +43,10 @@ use kryprobe_privilege::workload_launch::{
 };
 use kryprobe_report::sanitize_cell;
 use kryprobe_report::workload::{
-    AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
-    ReportRowInput, ReportVersion, WorkloadBuildError, WorkloadReport,
-    WorkloadSelector as ReportSelector, WorkloadWindow, assemble,
+    AssemblyInput, CoverageLevel, GroupBy, LifecycleEvidenceError, LifecycleEvidenceKey,
+    MetadataAvailability, NativeIdentity, ReportCoverage, ReportRowInput, ReportVersion,
+    WorkloadBuildError, WorkloadReport, WorkloadSelector as ReportSelector, WorkloadWindow,
+    assemble, attach_proven_lifecycle_evidence, proven_lifecycle_evidence,
 };
 use std::collections::HashMap;
 
@@ -245,6 +246,10 @@ pub enum WorkloadError {
     Build(WorkloadBuildError),
     /// Scoped partition computation failed.
     Scope(String),
+    /// Proven lifecycle pairing refused (incoherent evidence, a
+    /// partial/mistyped carried tuple, or a duplicated claim).
+    /// Diagnostics are static: they name the rule, never input bytes.
+    LifecycleEvidence(LifecycleEvidenceError),
 }
 
 impl std::fmt::Display for WorkloadError {
@@ -262,6 +267,7 @@ impl std::fmt::Display for WorkloadError {
             Self::SessionMintFailed => write!(f, "cannot mint a workload session id"),
             Self::Build(err) => write!(f, "workload report refused: {err}"),
             Self::Scope(detail) => write!(f, "scoped partition failed: {detail}"),
+            Self::LifecycleEvidence(err) => write!(f, "proven lifecycle pairing refused: {err}"),
         }
     }
 }
@@ -581,6 +587,39 @@ pub fn input_rows_joined(
             }
         })
         .collect()
+}
+
+/// Attach PROVED lifecycle transform evidence onto assembly rows
+/// (round-3 I1 new caller): `lifecycle_obs` are decoded lifecycle
+/// observations; only observations whose capture record carried the
+/// full accounting tuple pair, by exact accounting-key equality
+/// (mechanism `capture_accounting_key` in the report layer).
+/// Observations without a carried tuple join nothing — their rows
+/// keep the explicit unknown defaults. Returns the accounting keys
+/// that gained evidence, in row order.
+pub fn attach_proven_tfm_evidence(
+    rows: &mut [ReportRowInput],
+    lifecycle_obs: &[NativeObservation],
+) -> Result<Vec<LifecycleEvidenceKey>, WorkloadError> {
+    let evidence =
+        proven_lifecycle_evidence(lifecycle_obs).map_err(WorkloadError::LifecycleEvidence)?;
+    Ok(attach_proven_lifecycle_evidence(rows, &evidence))
+}
+
+/// Fold joined rows plus resolutions into typed assembly rows with
+/// length evidence AND proved lifecycle evidence: the
+/// [`input_rows_joined`] fold, then [`attach_proven_tfm_evidence`].
+/// An empty `lifecycle_obs` slice is the honest no-capture shape
+/// (every row keeps its absent-default unknowns).
+pub fn input_rows_paired(
+    rows: &[JoinedRow],
+    resolutions: &HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)>,
+    join: Option<&LenJoin>,
+    lifecycle_obs: &[NativeObservation],
+) -> Result<Vec<ReportRowInput>, WorkloadError> {
+    let mut out = input_rows_joined(rows, resolutions, join);
+    attach_proven_tfm_evidence(&mut out, lifecycle_obs)?;
+    Ok(out)
 }
 
 /// Metadata coverage for one session: unavailable availability
@@ -1422,6 +1461,96 @@ mod tests {
         let text = report.render_text();
         assert!(text.contains("gap unreconciled"), "{text}");
         assert!(text.contains("unavailable (no_principal)"), "{text}");
+    }
+
+    fn paired_lifecycle_obs(pair: Option<(u64, u64, u32, u32, u64)>) -> NativeObservation {
+        use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
+        use kryprobe_core::evidence::{IntegrityRef, NativeResult};
+        use kryprobe_core::ids::ObservationId;
+        let (kh, cgroup, tgid, uid, start_ns) = match pair {
+            Some((kh, cgroup, tgid, uid, start_ns)) => (
+                serde_json::json!(kh),
+                serde_json::json!(cgroup),
+                serde_json::json!(tgid),
+                serde_json::json!(uid),
+                serde_json::json!(start_ns),
+            ),
+            None => (
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+            ),
+        };
+        NativeObservation {
+            id: ObservationId::new(1),
+            backend: BackendId::KCrypto,
+            target: None,
+            object: None,
+            implementation: None,
+            phase: EvidencePhase::Completed,
+            call_kind: CallKind::Operation,
+            operation_class: OperationClass::Unknown,
+            native_name: None,
+            native_code: None,
+            native_result: NativeResult::KCrypto { status: 0 },
+            started_ns: None,
+            ended_ns: None,
+            correlation: None,
+            integrity: IntegrityRef::new(0),
+            backend_payload: serde_json::json!({
+                "row": "lifecycle",
+                "tfm_flags": 0,
+                "tfm_flags_state": "known_fips_false",
+                "setkey_presence": "successful",
+                "pair_kh": kh,
+                "pair_cgroup": cgroup,
+                "pair_tgid": tgid,
+                "pair_uid": uid,
+                "pair_start_ns": start_ns,
+            }),
+        }
+    }
+
+    #[test]
+    fn proven_pairing_attaches_only_carried_tuple_rows() {
+        let (capture, _) = capture_two_rows();
+        let plain = input_rows(&capture.rows, &HashMap::new());
+        let key0 = plain[0].context.accounting_key();
+        let paired = paired_lifecycle_obs(Some(key0));
+        let unprovable = paired_lifecycle_obs(None);
+        let out = input_rows_paired(
+            &capture.rows,
+            &HashMap::new(),
+            None,
+            &[paired.clone(), unprovable],
+        )
+        .expect("proven pairing folds");
+        assert_eq!(
+            out[0].tfm_flags,
+            TfmFlagsState::Known {
+                flags: 0,
+                fips_compliance: Some(false),
+            },
+            "measured zero arrives via the new caller"
+        );
+        assert_eq!(out[0].setkey_presence, SetkeyPresence::Successful);
+        assert_eq!(out[1].tfm_flags, TfmFlagsState::unknown_default());
+        assert_eq!(out[1].setkey_presence, SetkeyPresence::UnknownLifetime);
+
+        let mut bad = paired;
+        bad.backend_payload["pair_kh"] = serde_json::json!("sekrit-pairing-canary-91c2");
+        let err = input_rows_paired(&capture.rows, &HashMap::new(), None, &[bad])
+            .expect_err("mistyped pairing tuple refuses");
+        assert_eq!(
+            err,
+            WorkloadError::LifecycleEvidence(LifecycleEvidenceError::BadPairingKey)
+        );
+        assert!(
+            !format!("{err}").contains("sekrit-pairing-canary-91c2"),
+            "refusal leaves no input bytes: {err}"
+        );
     }
 
     fn asserted_response() -> SnapshotResponse {

@@ -49,6 +49,11 @@ pub enum LifecycleEvidenceError {
     /// Two lifecycle observations claim one row key (the pairing
     /// would silently pick a winner — refused instead).
     DuplicateKey,
+    /// A capture-carried pairing tuple is partial or mistyped
+    /// (some components present, others absent/null, or a word
+    /// outside its integer width) — a half-proved association is
+    /// refused typed, never completed by guessing a component.
+    BadPairingKey,
 }
 
 impl std::fmt::Display for LifecycleEvidenceError {
@@ -66,6 +71,9 @@ impl std::fmt::Display for LifecycleEvidenceError {
             }
             Self::DuplicateKey => {
                 write!(f, "two lifecycle observations claim one report row")
+            }
+            Self::BadPairingKey => {
+                write!(f, "lifecycle pairing tuple is partial or not integer words")
             }
         }
     }
@@ -224,6 +232,146 @@ pub fn attach_lifecycle_evidence(
             row.tfm_flags = meta.flags;
             row.setkey_presence = meta.setkey;
             attached += 1;
+        }
+    }
+    attached
+}
+
+/// How one lifecycle observation is proved to belong to one report
+/// row. Closed vocabulary: every joined row names its mechanism;
+/// an association with no named mechanism never joins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvenAssociation {
+    /// The capture record carried the row's full accounting
+    /// 5-tuple (the `pair_*` words) and pairing is exact tuple
+    /// equality with the row's accounting key — the key was
+    /// captured with the call, never derived from session
+    /// correlation, timing, or elimination.
+    CaptureAccountingKey,
+}
+
+impl ProvenAssociation {
+    /// Stable lowercase mechanism name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CaptureAccountingKey => "capture_accounting_key",
+        }
+    }
+}
+
+/// Submit-pinned evidence plus the mechanism proving which row it
+/// belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenLifecycleEvidence {
+    /// The submit-pinned transform evidence.
+    pub meta: TfmMeta,
+    /// The association proof for the row keying this evidence.
+    pub association: ProvenAssociation,
+}
+
+/// Extract the capture-carried accounting tuple from one decoded
+/// lifecycle observation payload (`pair_kh` / `pair_cgroup` /
+/// `pair_tgid` / `pair_uid` / `pair_start_ns`).
+///
+/// - All-absent or all-null: `Ok(None)` — capture proved no tuple;
+///   the observation is unprovable and joins nothing.
+/// - All five integer words: `Ok(Some(key))` — zero components are
+///   data (the unreadable-context populations), never absence.
+/// - Partial (some words, others absent/null) or mistyped: typed
+///   [`LifecycleEvidenceError::BadPairingKey`] refusal — a
+///   half-proved association is never completed by guessing the
+///   missing components. Diagnostics name the rule, never bytes.
+pub fn lifecycle_pairing_key(
+    payload: &serde_json::Value,
+) -> Result<Option<LifecycleEvidenceKey>, LifecycleEvidenceError> {
+    let word = |key: &str| -> Result<Option<u64>, LifecycleEvidenceError> {
+        match payload.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or(LifecycleEvidenceError::BadPairingKey),
+        }
+    };
+    let word_u32 = |key: &str| -> Result<Option<u32>, LifecycleEvidenceError> {
+        match word(key)? {
+            None => Ok(None),
+            Some(n) => u32::try_from(n)
+                .map(Some)
+                .map_err(|_| LifecycleEvidenceError::BadPairingKey),
+        }
+    };
+    let kh = word(K::PAIR_KH)?;
+    let cgroup = word(K::PAIR_CGROUP)?;
+    let tgid = word_u32(K::PAIR_TGID)?;
+    let uid = word_u32(K::PAIR_UID)?;
+    let start_ns = word(K::PAIR_START_NS)?;
+    match (kh, cgroup, tgid, uid, start_ns) {
+        (None, None, None, None, None) => Ok(None),
+        (Some(kh), Some(cgroup), Some(tgid), Some(uid), Some(start_ns)) => {
+            Ok(Some((kh, cgroup, tgid, uid, start_ns)))
+        }
+        _ => Err(LifecycleEvidenceError::BadPairingKey),
+    }
+}
+
+/// Collect PROVED submit-pinned evidence from decoded lifecycle
+/// observations: each observation joins only under the accounting
+/// tuple its capture record carried (mechanism
+/// [`ProvenAssociation::CaptureAccountingKey`]). Observations
+/// without a carried tuple are unprovable and excluded (their rows
+/// keep explicit unknowns); non-lifecycle observations are skipped.
+/// One incoherent lifecycle row, one bad pairing tuple, or two
+/// observations claiming one key refuses the whole collection —
+/// never a silent winner, never a guessed join.
+pub fn proven_lifecycle_evidence(
+    observations: &[NativeObservation],
+) -> Result<BTreeMap<LifecycleEvidenceKey, ProvenLifecycleEvidence>, LifecycleEvidenceError> {
+    // Only capture-carried tuples enter the staged collector: the
+    // collector itself (skip/duplicate/coherence semantics) is
+    // reused verbatim, so proved and staged evidence cannot drift.
+    let mut pairs: Vec<(&NativeObservation, LifecycleEvidenceKey)> = Vec::new();
+    for obs in observations {
+        if lifecycle_tfm_meta_for_observation(obs)?.is_none() {
+            continue;
+        }
+        if let Some(key) = lifecycle_pairing_key(&obs.backend_payload)? {
+            pairs.push((obs, key));
+        }
+    }
+    let staged = lifecycle_evidence_by_key(&pairs)?;
+    Ok(staged
+        .into_iter()
+        .map(|(key, meta)| {
+            (
+                key,
+                ProvenLifecycleEvidence {
+                    meta,
+                    association: ProvenAssociation::CaptureAccountingKey,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Attach PROVED evidence onto assembly rows by accounting key and
+/// return the keys that gained evidence (row order; each names its
+/// mechanism through the evidence map). Rows absent from the map
+/// keep their caller defaults — unpaired rows stay explicitly
+/// unknown with their named reasons, never guessed.
+#[must_use]
+pub fn attach_proven_lifecycle_evidence(
+    rows: &mut [ReportRowInput],
+    evidence: &BTreeMap<LifecycleEvidenceKey, ProvenLifecycleEvidence>,
+) -> Vec<LifecycleEvidenceKey> {
+    let mut attached = Vec::new();
+    for row in rows {
+        let key = row.context.accounting_key();
+        if let Some(proven) = evidence.get(&key) {
+            row.tfm_flags = proven.meta.flags;
+            row.setkey_presence = proven.meta.setkey;
+            attached.push(key);
         }
     }
     attached

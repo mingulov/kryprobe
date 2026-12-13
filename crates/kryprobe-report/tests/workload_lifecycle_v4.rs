@@ -317,9 +317,22 @@ fn lifecycle_boundary_refuses_under_frozen_versions() {
     .expect("v4 lifecycle assembles");
     let mut value = report.to_json_value();
     value["boundary"] = serde_json::json!("banana");
-    assert!(
-        !workload_v4::validate_workload_v4(&value).is_empty(),
-        "undeclared boundary refuses"
+    // M1 (round-3): exactly one finding — the string-only check must
+    // not fall through to the v3 subset and double-report.
+    assert_eq!(
+        workload_v4::validate_workload_v4(&value).len(),
+        1,
+        "undeclared boundary refuses with a single finding"
+    );
+    let mut missing = report.to_json_value();
+    missing
+        .as_object_mut()
+        .expect("report object")
+        .remove("boundary");
+    assert_eq!(
+        workload_v4::validate_workload_v4(&missing).len(),
+        1,
+        "missing boundary refuses with a single (subset) finding"
     );
     let rendered = format!("{:?}", workload_v4::validate_workload_v4(&value));
     assert!(!rendered.contains("banana"), "findings name no input bytes");
@@ -520,4 +533,43 @@ fn profile_boundary_coherence_refuses_at_assembly() {
             "profile/boundary coherence refuses as BadVersion"
         );
     }
+}
+
+#[test]
+fn producer_skip_duplicate_and_partial_attach_branches() {
+    // M2 (round-3): the three fail-closed producer branches —
+    // non-lifecycle skip, duplicate whole-collection refusal, and
+    // partial-map attach leaving unmapped rows untouched.
+    let mut aggregate = lifecycle_obs(
+        1,
+        serde_json::json!(0),
+        serde_json::json!("known_fips_false"),
+        serde_json::json!("successful"),
+    );
+    aggregate.backend_payload["row"] = serde_json::json!("aggregate");
+    let lifecycle = lifecycle_obs(
+        2,
+        serde_json::json!(0),
+        serde_json::json!("known_fips_false"),
+        serde_json::json!("successful"),
+    );
+    let mut rows = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
+    let key0 = rows[0].context.accounting_key();
+    let evidence = lifecycle_evidence_by_key(&[(&aggregate, key0), (&lifecycle, key0)])
+        .expect("non-lifecycle observation skips");
+    assert_eq!(evidence.len(), 1, "only the lifecycle observation pairs");
+    let err = lifecycle_evidence_by_key(&[(&lifecycle, key0), (&lifecycle, key0)])
+        .expect_err("duplicate key refuses the whole collection");
+    assert_eq!(err, LifecycleEvidenceError::DuplicateKey);
+    assert_eq!(attach_lifecycle_evidence(&mut rows, &evidence), 1);
+    assert_eq!(
+        rows[0].tfm_flags,
+        TfmFlagsState::Known {
+            flags: 0,
+            fips_compliance: Some(false),
+        }
+    );
+    assert_eq!(rows[0].setkey_presence, SetkeyPresence::Successful);
+    assert_eq!(rows[1].tfm_flags, TfmFlagsState::unknown_default());
+    assert_eq!(rows[1].setkey_presence, SetkeyPresence::UnknownLifetime);
 }

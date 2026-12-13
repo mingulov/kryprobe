@@ -158,6 +158,20 @@ pub const TFM_FLAGS_STATE: &str = "tfm_flags_state";
 /// Per-transform setkey-presence wire word (null when no transform
 /// evidence bound the row at all).
 pub const SETKEY_PRESENCE: &str = "setkey_presence";
+/// Proven-pairing capture words (v0.5.0 Phase 1 round 3, I1): the
+/// accounting 5-tuple of the row this lifecycle call belongs to,
+/// carried on the capture record itself (number per word; all null
+/// when capture proved no tuple — never a guessed component). Pairing
+/// is exact tuple equality with a report row's accounting key.
+pub const PAIR_KH: &str = "pair_kh";
+/// Carried cgroup component of the pairing tuple (see [`PAIR_KH`]).
+pub const PAIR_CGROUP: &str = "pair_cgroup";
+/// Carried tgid component of the pairing tuple (see [`PAIR_KH`]).
+pub const PAIR_TGID: &str = "pair_tgid";
+/// Carried uid component of the pairing tuple (see [`PAIR_KH`]).
+pub const PAIR_UID: &str = "pair_uid";
+/// Carried start-ns component of the pairing tuple (see [`PAIR_KH`]).
+pub const PAIR_START_NS: &str = "pair_start_ns";
 
 /// Agg rows: always emitted.
 pub const AGG_KEYS: &[&str] = &[
@@ -238,7 +252,10 @@ pub const WHO_OPTIONAL_KEYS: &[&str] = &[
 /// Lifecycle rows: always emitted, nothing optional (T06; P6r2/N9
 /// adds the family + qualified length words — null when unknown;
 /// P1/P4 adds the submit-pinned tfm evidence words — null when no
-/// transform evidence bound the row).
+/// transform evidence bound the row; round-3 I1 adds the carried
+/// pairing tuple words — all null when capture proved no tuple).
+/// Backend-payload dispatch set only: the frozen payload-v1/v2
+/// projection never carries the pairing words.
 pub const LIFECYCLE_KEYS: &[&str] = &[
     ROW,
     CAPTURE_PROFILE,
@@ -257,6 +274,11 @@ pub const LIFECYCLE_KEYS: &[&str] = &[
     TFM_FLAGS,
     TFM_FLAGS_STATE,
     SETKEY_PRESENCE,
+    PAIR_KH,
+    PAIR_CGROUP,
+    PAIR_TGID,
+    PAIR_UID,
+    PAIR_START_NS,
 ];
 
 /// `counts` block keys.
@@ -335,4 +357,9 @@ pub const VOCAB: &[&str] = &[
     TFM_FLAGS,
     TFM_FLAGS_STATE,
     SETKEY_PRESENCE,
+    PAIR_KH,
+    PAIR_CGROUP,
+    PAIR_TGID,
+    PAIR_UID,
+    PAIR_START_NS,
 ];
