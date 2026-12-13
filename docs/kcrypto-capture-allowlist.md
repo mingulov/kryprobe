@@ -484,6 +484,26 @@ The privileged `lifecycle_canary_no_secret_bytes_in_views` lane
 test keys a live transform with a `KPROBE-CANARY-*` marker and
 scans every generation/ledger render for zero occurrences.
 
+## v0.5.0 Phase 1 spikes: no new capture (round 3)
+
+The P5 XFRM + P6 async + P6 timestamps spikes add NO capture: no
+struct changed, no `FIELDS` list moved, no new map/ring/event field
+(the allowlist pin test is untouched and green). The P5/P6-async
+verdicts are documented-infeasible, so the surveyed-but-rejected
+reads stay out by construction: skb bytes and the skb-extension
+walk, `xfrm_state` words, callback `data` pointers, and any
+packet↔operation join. The P6 timestamp prototype is userspace-only
+(`crates/kryprobe-privilege/src/spike_timestamps.rs` — no BPF, no
+probe reads; its render/JSON take integers and emit digits plus
+fixed punctuation, pinned by test) and needs zero new BPF reads on
+the lifecycle path (both stamps already ride the allowlisted
+`LEdge.ts_ns`). Privacy reasoning for the touched surfaces: verdict
+tables carry kernel layout FACTS (names, arities, sizes — public
+inventory, never contents); the prototype carries integers only;
+the el10 survey fixture carries extracted BTF facts, never traffic.
+The `canary_kcrypto` byte-scan surface is unchanged (no new dump
+bytes exist to scan).
+
 ## NEVER list
 
 The sensor NEVER reads, stores, or emits: keys, IVs, nonces,
