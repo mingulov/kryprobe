@@ -17,10 +17,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent / "scripts"))
 
-from kcrypto_perf.fields import (CONFIGS, FieldConfigError, check_conformance,
-                                 evidence_line, isolation_verdict, mask_for,
-                                 parse_config, parse_evidence_line,
-                                 twin_contract, validate_v050_manifest)
+from kcrypto_perf.fields import (CONFIGS, FIELD_AGG_CAPTURE,
+                                 FIELD_LIFECYCLE_CAPTURE, FieldConfigError,
+                                 check_conformance, evidence_line,
+                                 isolation_verdict, mask_for, parse_config,
+                                 parse_evidence_line, twin_contract,
+                                 validate_v050_manifest)
 from kcrypto_perf.manifest import load_manifest
 
 
@@ -94,6 +96,18 @@ class IsolationProofTest(unittest.TestCase):
                 config, "request-lifecycle")
             self.assertFalse(isolated, config)
             self.assertIn("ungated", reason)
+
+    def test_inventory_pins_gateable_capture(self):
+        # Aggregate path: exactly p2/p3 own gates; p1/p4 have no
+        # aggregate-path capture (their inventory is empty).
+        self.assertEqual(FIELD_AGG_CAPTURE["p2"]["gates"], ("setkey_ok",))
+        self.assertEqual(FIELD_AGG_CAPTURE["p3"]["gates"], ("aead_len_ok",))
+        self.assertEqual(FIELD_AGG_CAPTURE["p1"]["gates"], ())
+        self.assertEqual(FIELD_AGG_CAPTURE["p4"]["gates"], ())
+        # Lifecycle path: p1 is the only gateable field.
+        gateable = [f for f, inv in FIELD_LIFECYCLE_CAPTURE.items()
+                    if inv["gateable"]]
+        self.assertEqual(gateable, ["p1"])
 
     def test_capture_sets_disjoint_per_config(self):
         # Per-config capture-set proof: the gates each aggregate

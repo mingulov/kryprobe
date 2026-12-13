@@ -129,5 +129,10 @@ mod tests {
             by_name("p4-only")["profiles"]["api-returns"]["isolated"],
             false
         );
+        // The H3 timestamp focus never claims isolation (prototype uncalled).
+        assert_eq!(
+            by_name("p6-timestamp-focus")["profiles"]["request-lifecycle"]["isolated"],
+            false
+        );
     }
 }

@@ -21,9 +21,11 @@
 //!
 //! Honest skips: the privileged tests are `#[ignore]`d lane tests
 //! (`cargo xtask test bpf`) and return early when not root or when BTF
-//! is missing (`kcrypto_agg` idiom). No suite mutex: neither test
-//! asserts totals, and the canary matches rows by identity, so the two
-//! sensors cannot race each other's assertions.
+//! is missing (`kcrypto_agg` idiom). The two pre-H2 bodies take no
+//! suite mutex (neither asserts totals, and the canary matches rows
+//! by identity). The H2 live legs assert EXACT totals on system-wide
+//! sensors, so they serialize on `H2_SUITE_LOCK` (the lane
+//! additionally serializes bodies via its lock file).
 
 use kryprobe_abi::kcrypto_agg::{
     KConfig, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_RNG, KFAM_SHASH, KFAM_SK, KOP_DEC, KOP_ENC,
@@ -1944,6 +1946,20 @@ fn h2_aad_marker_pins_needle_prefix_and_width() {
     assert!(H2_CANARY_AAD.starts_with(NEEDLE));
 }
 
+/// H2 suite serialization lock: the H2 live legs assert EXACT
+/// totals on system-wide sensors, so they hold this across their
+/// whole body (bring-up through final dump), making sensor lifetimes
+/// disjoint under manual parallel runs too (the lane additionally
+/// serializes bodies via its lock file). The two pre-H2 bodies keep
+/// their no-mutex discipline (they assert no totals). Poison-tolerant.
+static H2_SUITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn h2_suite_guard() -> std::sync::MutexGuard<'static, ()> {
+    H2_SUITE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
 /// H2 bring-up: lane gate + BPF load + attach, requiring the named
 /// route/core symbols validated AND attached (anything less is an
 /// inapplicable control — `SKIP:` loud, existing idiom).
@@ -1982,6 +1998,7 @@ fn h2_bringup(test: &str, symbols: &[&str]) -> Option<ConfiguredKcrypto> {
 #[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
 fn issue5_akcipher_live_encrypt_decrypt() {
     const TEST: &str = "issue5_akcipher_live_encrypt_decrypt";
+    let _guard = h2_suite_guard();
     const PREREQ: &str = "keyutils-working-pkey";
     let Some(sensor) = h2_bringup(
         TEST,
@@ -2029,6 +2046,12 @@ fn issue5_akcipher_live_encrypt_decrypt() {
         dec.errors,
         dec.queued
     );
+    for row in rows.iter().filter(|r| r.fam == KFAM_AKCIPHER) {
+        println!(
+            "ROW: akcipher op={} res={} alg={} calls={} bytes={}",
+            row.op, row.res, row.alg, row.val.calls, row.val.bytes
+        );
+    }
     assert_eq!(enc.calls, 1, "exactly one akcipher encrypt observed");
     assert_eq!(enc.bytes, H2_PDATA.len() as u64, "encrypt slen-exact bytes");
     assert_eq!((enc.ok, enc.errors, enc.queued), (1, 0, 0));
@@ -2055,6 +2078,7 @@ fn issue5_akcipher_live_encrypt_decrypt() {
 #[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
 fn issue5_akcipher_verify_via_decrypt() {
     const TEST: &str = "issue5_akcipher_verify_via_decrypt";
+    let _guard = h2_suite_guard();
     const PREREQ: &str = "keyutils-working-pkey";
     let Some(sensor) = h2_bringup(TEST, &["crypto_akcipher_sync_decrypt"]) else {
         return;
@@ -2130,6 +2154,7 @@ fn issue5_akcipher_verify_via_decrypt() {
 #[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
 fn issue5_pcspkr_module_case() {
     const TEST: &str = "issue5_pcspkr_module_case";
+    let _guard = h2_suite_guard();
     const PREREQ: &str = "owner-pcspkr-module";
     let ko = match std::env::var("KRYPROBE_PCSPKR_KO") {
         Ok(path) if std::fs::metadata(&path).is_ok() => path,
@@ -2256,6 +2281,7 @@ fn issue5_pcspkr_module_case() {
 #[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
 fn issue5_rng_reset_live() {
     const TEST: &str = "issue5_rng_reset_live";
+    let _guard = h2_suite_guard();
     const PREREQ: &str = "afalg-rng-std";
     const N: u64 = 50;
     const M: u64 = 50;
@@ -2319,6 +2345,12 @@ fn issue5_rng_reset_live() {
         "OBSERVED: (rng,reset,ok) calls={} bytes={} ok={}, family calls={rng_calls} queued={rng_queued} errors={rng_errors}",
         reset.calls, reset.bytes, reset.ok
     );
+    for row in rows.iter().filter(|r| r.fam == KFAM_RNG) {
+        println!(
+            "ROW: rng op={} res={} alg={} calls={} bytes={}",
+            row.op, row.res, row.alg, row.val.calls, row.val.bytes
+        );
+    }
     assert_eq!(reset.calls, N, "exactly N reset rows");
     assert_eq!(reset.bytes, N * 32, "slen-exact reset bytes");
     assert_eq!(reset.ok, N, "all resets ok");
@@ -2442,6 +2474,7 @@ const H2_CANARY_AAD: &[u8; 32] = b"KPROBE-CANARY-AD-BUFFER-01234567";
 #[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
 fn canary_kcrypto_extended_markers() {
     const TEST: &str = "canary_kcrypto_extended_markers";
+    let _guard = h2_suite_guard();
     assert!(
         H2_CANARY_AAD.starts_with(NEEDLE),
         "AAD marker must start with the needle"
@@ -2649,6 +2682,15 @@ fn canary_kcrypto_extended_markers() {
         .map(|r| r.val.calls)
         .sum();
     assert!(hash_calls > 0, "digest-leg hash ops observed: {hash_calls}");
+    for row in rows.iter().filter(|r| {
+        (r.fam == KFAM_AEAD && r.alg == "gcm(aes)")
+            || ((r.fam == KFAM_AHASH || r.fam == KFAM_SHASH) && r.alg == "sha256")
+    }) {
+        println!(
+            "ROW: fam={} op={} res={} alg={} calls={}",
+            row.fam, row.op, row.res, row.alg, row.val.calls
+        );
+    }
     println!("ORACLE: 5 AAD roundtrips + 5 sha256 digests + 1 RSA sign + 1 RNG read, all rc 0");
     // --- Per-marker zero-occurrence scans (lengths in the message;
     // digest/signature/RNG-output are pseudorandom — collisions ≈ 0).
