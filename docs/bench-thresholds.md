@@ -135,24 +135,32 @@ reconciliation, zero gaps/drops): a field that fails its isolated or
 combined frozen budget stays out of v0.5.0 (the harness must make
 that verdict unambiguous). The campaign driver exports
 `KRYPROBE_PERF_FIELDS` per observed leg (`p1-only` / `p2-only` /
-`p3-only` / `p4-only` / `combined`); the loader masks the KCFG/LCFG
-gate words it resolves and prints the input-free
-`kryprobe_perf_fields:` evidence line at bring-up, which the
-conformance judge (`scripts/kcrypto_perf/fields.py`) binds back to
-each set's `field_config`.
+`p3-only` / `p4-only` / `combined` / `p6-timestamp-focus`); the
+loader masks the KCFG/LCFG gate words it resolves and prints the
+input-free `kryprobe_perf_fields:` evidence line at bring-up, which
+the conformance judge (`scripts/kcrypto_perf/fields.py`) binds back
+to each set's `field_config`.
 
 Isolation (proven per config, never assumed): `p2-only` and
 `p3-only` genuinely isolate on the aggregate path (own KCFG gate
-resolved, the other forced to 0; P1/P4 are structurally absent from
-the api-returns object); `combined` enables every gateable capture
-by definition. `p1-only`/`p4-only` have no aggregate-path capture
-in this tree, and lifecycle co-capture (P2/P3 edges, P4
-KSETKEY/KTOK) is ungated — their request-lifecycle legs run as
-honestly-non-isolated envelopes (never budgeted), and the judge
-stamps the typed isolation verdict onto every receipt. Budgeted
-v050 sets are aggregate 4 KiB / 1 MiB on 7.0.14 + 7.2.6 for
-`p2-only`, `p3-only`, and `combined`; floor (6.12) and detail sets
-publish envelopes.
+resolved, the other forced to 0; masked gates stop their BPF legs
+before any capture — the setkey None-arm and the AEAD twin early
+gate — and P1/P4 are structurally absent from the api-returns
+object); `combined` enables every gateable capture by definition.
+`p1-only`/`p4-only` have no aggregate-path capture in this tree,
+and lifecycle co-capture (P2/P3 edges, P4 KSETKEY/KTOK) is ungated
+— their request-lifecycle legs run as honestly-non-isolated
+envelopes (never budgeted), and the judge stamps the typed
+isolation verdict onto every receipt. Per ruling R-P14, P1/P4 are
+lifecycle-only fields with inapplicable isolated aggregate
+budgets: their focus receipts carry `budgeted=false`,
+`isolated=false`, and a typed `isolation_reason`, and neither a
+lifecycle-envelope conformance nor an aggregate combined PASS
+grants them budget credit. A leg whose own effective gate reads 0
+is judged `UNPROVEN-GATE` (wiring conformant, capture unproven,
+budget-ineligible), never `CONFORMANT`. Budgeted v050 sets are
+aggregate 4 KiB / 1 MiB on 7.0.14 + 7.2.6 for `p2-only`, `p3-only`,
+and `combined`; floor (6.12) and detail sets publish envelopes.
 
 ## R1 frozen performance budgets (FROZEN 2026-10-01T14:27:42Z — no edits after first R1 sampling boot)
 
