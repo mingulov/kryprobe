@@ -9,7 +9,7 @@
 //! expectation, and the doc fails the build. The friction is deliberate
 //! (brief Step 2): the field set, the doc, and the canary move as one.
 
-use kryprobe_abi::kcrypto_agg::{KAgg, KConfig, KCtl, KWhoKey, VAgg, VParams, VWho};
+use kryprobe_abi::kcrypto_agg::{KAgg, KConfig, KCtl, KWhoKey, VAgg, VKeyLen, VParams, VWho};
 use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_abi::kcrypto_lifecycle::{LConfig, LEdge, LTfm};
 use std::path::PathBuf;
@@ -45,6 +45,13 @@ const KCONFIG_WANT: &[&str] = &[
     "alg_name_len",
     "alg_drv_len",
     "type_tfmsize_off",
+    "aead_assoclen_off",
+    "aead_authsize_off",
+    "aead_base_off",
+    "sk_base_off",
+    "aead_len_ok",
+    "setkey_ok",
+    "_pad5",
 ];
 const KAGG_WANT: &[&str] = &["fam", "op", "res", "ctx", "alg", "drv"];
 const VAGG_WANT: &[&str] = &[
@@ -69,7 +76,29 @@ const VWHO_WANT: &[&str] = &[
 const VPARAMS_WANT: &[&str] = &["blocksize", "ivsize", "min_keysize", "max_keysize"];
 const KCTXKEY_WANT: &[&str] = &["kh", "cgroup", "tgid", "uid", "start_ns"];
 const VCTX_WANT: &[&str] = &[
-    "calls", "bytes", "ok", "errors", "queued", "first_ns", "last_ns",
+    "calls",
+    "bytes",
+    "ok",
+    "errors",
+    "queued",
+    "first_ns",
+    "last_ns",
+    "assoclen_bytes",
+    "assoclen_unknown",
+    "cryptlen_bytes",
+    "cryptlen_unknown",
+    "authsize_value",
+    "authsize_mixed",
+    "authsize_known",
+    "authsize_unknown",
+];
+const VKEYLEN_WANT: &[&str] = &[
+    "success_obs",
+    "failed_obs",
+    "first_len",
+    "last_len",
+    "mixed",
+    "last_status",
 ];
 const LEDGE_WANT: &[&str] = &[
     "magic",
@@ -145,6 +174,7 @@ fn allowlist_field_set_matches_docs() {
     assert_eq!(KWhoKey::FIELDS, KWHOKEY_WANT, "KWhoKey fields drifted");
     assert_eq!(VWho::FIELDS, VWHO_WANT, "VWho fields drifted");
     assert_eq!(VParams::FIELDS, VPARAMS_WANT, "VParams fields drifted");
+    assert_eq!(VKeyLen::FIELDS, VKEYLEN_WANT, "VKeyLen fields drifted");
     assert_eq!(KCtxKey::FIELDS, KCTXKEY_WANT, "KCtxKey fields drifted");
     assert_eq!(VCtx::FIELDS, VCTX_WANT, "VCtx fields drifted");
     assert_eq!(LEdge::FIELDS, LEDGE_WANT, "LEdge fields drifted");
@@ -161,6 +191,7 @@ fn allowlist_field_set_matches_docs() {
         ("KWhoKey", KWhoKey::FIELDS),
         ("VWho", VWho::FIELDS),
         ("VParams", VParams::FIELDS),
+        ("VKeyLen", VKeyLen::FIELDS),
         ("KCtxKey", KCtxKey::FIELDS),
         ("VCtx", VCtx::FIELDS),
         ("LEdge", LEdge::FIELDS),
@@ -222,6 +253,13 @@ fn field_lists_match_declarations() {
         alg_name_len,
         alg_drv_len,
         type_tfmsize_off,
+        aead_assoclen_off,
+        aead_authsize_off,
+        aead_base_off,
+        sk_base_off,
+        aead_len_ok,
+        setkey_ok,
+        _pad5,
     } = KConfig::default();
     let _ = (
         sk_req_base,
@@ -254,6 +292,13 @@ fn field_lists_match_declarations() {
         alg_name_len,
         alg_drv_len,
         type_tfmsize_off,
+        aead_assoclen_off,
+        aead_authsize_off,
+        aead_base_off,
+        sk_base_off,
+        aead_len_ok,
+        setkey_ok,
+        _pad5,
     );
     let KAgg {
         fam,
@@ -466,5 +511,55 @@ fn field_lists_match_declarations() {
         aead_base,
         aead_authsize,
         reserved,
+    );
+    let VCtx {
+        calls,
+        bytes,
+        ok,
+        errors,
+        queued,
+        first_ns,
+        last_ns,
+        assoclen_bytes,
+        assoclen_unknown,
+        cryptlen_bytes,
+        cryptlen_unknown,
+        authsize_value,
+        authsize_mixed,
+        authsize_known,
+        authsize_unknown,
+    } = VCtx::default();
+    let _ = (
+        calls,
+        bytes,
+        ok,
+        errors,
+        queued,
+        first_ns,
+        last_ns,
+        assoclen_bytes,
+        assoclen_unknown,
+        cryptlen_bytes,
+        cryptlen_unknown,
+        authsize_value,
+        authsize_mixed,
+        authsize_known,
+        authsize_unknown,
+    );
+    let VKeyLen {
+        success_obs,
+        failed_obs,
+        first_len,
+        last_len,
+        mixed,
+        last_status,
+    } = VKeyLen::default();
+    let _ = (
+        success_obs,
+        failed_obs,
+        first_len,
+        last_len,
+        mixed,
+        last_status,
     );
 }

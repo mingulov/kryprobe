@@ -279,6 +279,7 @@ pub fn load_kcrypto(
                 stack: take("KSTACK")?,
                 err: take("KERR")?,
                 params: take("KPARAMS")?,
+                keylen: take("KKEYLEN")?,
                 drops: take("KDROPS")?,
                 ctx: take("KCTX")?,
                 ctx_drops: take("KCTX_DROPS")?,

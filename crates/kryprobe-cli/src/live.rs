@@ -3334,6 +3334,9 @@ mod tests {
             kstack: Some(1),
             kerr: Some(0),
             kparams: Some(1),
+            // `kkeylen` rides the struct for snapshot consumers; the
+            // v1 telemetry line stays frozen (twinned consumer).
+            kkeylen: None,
             kdrops_slots: Some(8),
             kctx: Some(3),
         };

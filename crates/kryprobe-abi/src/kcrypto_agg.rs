@@ -52,6 +52,12 @@ pub const KOP_UPDATE: u8 = 7;
 pub const KOP_FINAL: u8 = 8;
 /// Operation: ahash init (`crypto_ahash_init`; per-request setup).
 pub const KOP_INIT: u8 = 9;
+/// Identity-hash domain tag: setkey state (v0.5.0 P2). Never carried
+/// by a `KAGG` row (setkey emits none); exists only inside
+/// [`setkey_ident_hash`] so `KKEYLEN` keys can neither collide with an
+/// op identity nor leak one row's result/context into another's key
+/// length.
+pub const KOP_SETKEY: u8 = 10;
 
 /// Result `KAgg.res`: return 0 (or a valid pointer on the alloc path).
 pub const KRES_OK: u8 = 0;
@@ -136,8 +142,22 @@ pub const KPROG_AKCIPHERENC: u32 = 15;
 /// `crypto_akcipher_sync_decrypt` exit (route hook: same
 /// presence as its encrypt twin).
 pub const KPROG_AKCIPHERDEC: u32 = 16;
+/// `crypto_skcipher_setkey` exit (v0.5.0 P2: scalar key-length capture;
+/// emits no aggregate row — state lands in `KKEYLEN` only).
+pub const KPROG_SETKEY_SK: u32 = 17;
+/// `crypto_aead_setkey` exit (v0.5.0 P2: same discipline as its
+/// skcipher twin).
+pub const KPROG_SETKEY_AEAD: u32 = 18;
+/// `crypto_aead_encrypt` exit, lengths twin (v0.5.0 P3: folds the
+/// observation's AEAD lengths into the row the main leg owns — own
+/// 512B frame, own `_len`-suffixed section — same-named link
+/// sections merge, so sharing the main leg's section is impossible).
+pub const KPROG_AEADENC_LEN: u32 = 19;
+/// `crypto_aead_decrypt` exit, lengths twin (v0.5.0 P3: same
+/// discipline as its encrypt twin).
+pub const KPROG_AEADDEC_LEN: u32 = 20;
 /// Program count: sizes every per-program lane map.
-pub const N_KPROGS: u32 = 17;
+pub const N_KPROGS: u32 = 21;
 
 /// `KTOT` slots: one [`VAgg`] lane per program (was 1 shared slot —
 /// cross-program interleavings on one CPU lost increments).
@@ -168,6 +188,11 @@ pub const KCTL_HEALTH: u8 = 5;
 /// A real identity hash colliding here (2^-64) would miscount, never
 /// corrupt (the value only ever saturates upward).
 pub const KIDN_DROPS: u64 = u64::MAX;
+
+/// `KKEYLEN` capacity: per-identity setkey-length rows (v0.5.0 P2 —
+/// the `KERR`/`KPARAMS` 256-entry precedent: identity-scoped state,
+/// not per-operation data).
+pub const KKEYLEN_MAX_ENTRIES: u32 = 256;
 
 /// `KATTRLOSS` slots: one per fexit program ordinal (F02/BPF2 —
 /// the K5 attribution-insert-failure flag lives in its own
@@ -242,7 +267,8 @@ pub const KWHO_IDENTITY_PRESENT: u32 = 1;
 /// lifetime offset with `start_ok` and pad (84B); the ctx-v1
 /// group-leader offset with `gl_ok` and pad (92B); the R4-M1
 /// name-scan bounds and the `crypto_type.tfmsize` member offset
-/// (104B total).
+/// (104B); the v0.5.0 P2/P3 AEAD-length + frontend-base offsets with
+/// their resolution gates and pad (124B total).
 ///
 /// Append-only: the K1/K5/ctx-v1 field offsets are unchanged. Twin:
 /// `KConfig` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
@@ -330,6 +356,32 @@ pub struct KConfig {
     /// so the alloc chase reads the frontend's `tfmsize` at this
     /// offset before the tfm→alg step).
     pub type_tfmsize_off: u32,
+    /// `aead_request.assoclen` (bytes; v0.5.0 P3 — the AEAD
+    /// associated-data length read at encrypt/decrypt fexit).
+    pub aead_assoclen_off: u32,
+    /// `crypto_aead.authsize` (bytes, frontend-relative; v0.5.0 P3 —
+    /// the tag-width read off the submit's frontend). Zero is a
+    /// legitimate offset (`authsize` is the first member), so
+    /// resolution rides [`KConfig::aead_len_ok`], never this word.
+    pub aead_authsize_off: u32,
+    /// `crypto_aead.base` (bytes; v0.5.0 P2/P3 — base→frontend
+    /// denormalization: the request chase lands on the `crypto_tfm`
+    /// base, and the frontend sits this far below it).
+    pub aead_base_off: u32,
+    /// `crypto_skcipher.base` (bytes; v0.5.0 P2 — the skcipher
+    /// twin of [`KConfig::aead_base_off`], for the setkey
+    /// frontend→base chase).
+    pub sk_base_off: u32,
+    /// Nonzero iff the three P3 words resolved (BPF gates the AEAD
+    /// length reads on this; userspace renders lengths unknown with
+    /// `layout_unresolved` when false).
+    pub aead_len_ok: u8,
+    /// Nonzero iff both frontend-base words resolved (BPF gates the
+    /// setkey identity chase on this; userspace renders key length
+    /// unknown with `layout_unresolved` when false).
+    pub setkey_ok: u8,
+    /// Reserved, zero.
+    pub _pad5: [u8; 2],
 }
 
 impl KConfig {
@@ -369,12 +421,19 @@ impl KConfig {
         "alg_name_len",
         "alg_drv_len",
         "type_tfmsize_off",
+        "aead_assoclen_off",
+        "aead_authsize_off",
+        "aead_base_off",
+        "sk_base_off",
+        "aead_len_ok",
+        "setkey_ok",
+        "_pad5",
     ];
 
     /// Little-endian wire bytes for the `KCFG` map update (x86-64 target).
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 104] {
-        let mut out = [0u8; 104];
+    pub fn to_bytes(&self) -> [u8; 124] {
+        let mut out = [0u8; 124];
         out[0..4].copy_from_slice(&self.sk_req_base.to_le_bytes());
         out[4..8].copy_from_slice(&self.async_tfm.to_le_bytes());
         out[8..12].copy_from_slice(&self.tfm_alg.to_le_bytes());
@@ -405,6 +464,13 @@ impl KConfig {
         out[92..96].copy_from_slice(&self.alg_name_len.to_le_bytes());
         out[96..100].copy_from_slice(&self.alg_drv_len.to_le_bytes());
         out[100..104].copy_from_slice(&self.type_tfmsize_off.to_le_bytes());
+        out[104..108].copy_from_slice(&self.aead_assoclen_off.to_le_bytes());
+        out[108..112].copy_from_slice(&self.aead_authsize_off.to_le_bytes());
+        out[112..116].copy_from_slice(&self.aead_base_off.to_le_bytes());
+        out[116..120].copy_from_slice(&self.sk_base_off.to_le_bytes());
+        out[120] = self.aead_len_ok;
+        out[121] = self.setkey_ok;
+        out[122..124].copy_from_slice(&self._pad5);
         out
     }
 }
@@ -699,6 +765,49 @@ impl VParams {
     pub const FIELDS: &[&str] = &["blocksize", "ivsize", "min_keysize", "max_keysize"];
 }
 
+/// `KKEYLEN` value: per-identity setkey-length state (32B, v0.5.0 P2).
+///
+/// Keyed by [`setkey_ident_hash`] (identity-scoped: family + names,
+/// never result/context). Last-writer scalar state over the setkey
+/// fexit observations for one algorithm identity: success/failed
+/// tallies, the first and last successful lengths, the rekey flag,
+/// and the last failed errno. First-ness rides `success_obs == 0`
+/// (never `first_len == 0` — a zero length must stay expressible).
+/// The key buffer is never read, stored, or hashed: lengths only.
+///
+/// Twin: `VKeyLen` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(C)]
+pub struct VKeyLen {
+    /// Successful setkey observations (`status == 0`).
+    pub success_obs: u64,
+    /// Failed setkey observations (`status != 0`).
+    pub failed_obs: u64,
+    /// First successful key length (meaningful iff `success_obs > 0`).
+    pub first_len: u32,
+    /// Last successful key length (meaningful iff `success_obs > 0`).
+    pub last_len: u32,
+    /// Nonzero iff two distinct successful lengths were observed
+    /// (a rekey with a different length — no single length is valid).
+    pub mixed: u32,
+    /// Native errno of the last failed setkey (meaningful iff
+    /// `failed_obs > 0`).
+    pub last_status: i32,
+}
+
+impl VKeyLen {
+    /// Manually-maintained field list (allowlist tripwire, declaration
+    /// order — see [`KConfig::FIELDS`]).
+    pub const FIELDS: &[&str] = &[
+        "success_obs",
+        "failed_obs",
+        "first_len",
+        "last_len",
+        "mixed",
+        "last_status",
+    ];
+}
+
 /// Pack a `KCtl.val0` attribution head: `fam | op<<8 | res<<16 | ctx<<24`
 /// (userspace helper; the BPF inlines the same shifts).
 #[must_use]
@@ -783,6 +892,39 @@ pub fn kcrypto_ident_hash(fam: u8, op: u8, alg: &[u64; 16], drv: &[u64; 16]) -> 
         }
     }
     hash
+}
+
+/// Setkey identity hash: the `KKEYLEN` key (v0.5.0 P2).
+///
+/// [`kcrypto_ident_hash`] under the dedicated [`KOP_SETKEY`] op tag:
+/// identity-scoped (`fam` + canonical names, no result/context), so
+/// one key-length record serves every op row of the identity, and
+/// domain-separated from every op hash (a setkey key can never alias
+/// an op identity, even for identical names).
+#[must_use]
+pub fn setkey_ident_hash(fam: u8, alg: &[u64; 16], drv: &[u64; 16]) -> u64 {
+    kcrypto_ident_hash(fam, KOP_SETKEY, alg, drv)
+}
+
+/// Rebuild one 128B NUL-padded name lane from a report-side string
+/// (v0.5.0 P2 host join): the first 128 bytes land verbatim, the rest
+/// pads zero — exactly the lane content the BPF hashed, so
+/// [`setkey_ident_hash`] over these words joins `KKEYLEN` rows to op
+/// rows. Overlong input truncates (kernel `cra_name`/`cra_driver_name`
+/// are 128B arrays, so real names never trigger this arm).
+#[must_use]
+pub fn setkey_ident_words(name: &str) -> [u64; 16] {
+    let bytes = name.as_bytes();
+    let mut lane = [0u8; 128];
+    let take = bytes.len().min(128);
+    lane[..take].copy_from_slice(&bytes[..take]);
+    let mut words = [0u64; 16];
+    for (w, word) in words.iter_mut().enumerate() {
+        let mut slot = [0u8; 8];
+        slot.copy_from_slice(&lane[w * 8..(w + 1) * 8]);
+        *word = u64::from_le_bytes(slot);
+    }
+    words
 }
 
 /// Row hash: `KWHO`/`KERR`/`KPARAMS` key (`kh`).
@@ -1093,6 +1235,22 @@ pub fn vwho_from_bytes(bytes: &[u8]) -> Option<VWho> {
         last_ns: lane_word(bytes, 72)?,
         identity_present: lane_u32(bytes, 80)?,
         _rsv: lane_u32(bytes, 84)?,
+    })
+}
+
+/// Decode a `VKeyLen` map value from exactly 32 bytes (`None` otherwise).
+#[must_use]
+pub fn vkeylen_from_bytes(bytes: &[u8]) -> Option<VKeyLen> {
+    if bytes.len() != 32 {
+        return None;
+    }
+    Some(VKeyLen {
+        success_obs: lane_word(bytes, 0)?,
+        failed_obs: lane_word(bytes, 8)?,
+        first_len: lane_u32(bytes, 16)?,
+        last_len: lane_u32(bytes, 20)?,
+        mixed: lane_u32(bytes, 24)?,
+        last_status: lane_i32(bytes, 28)?,
     })
 }
 
@@ -1503,13 +1661,15 @@ mod tests {
     }
 
     #[test]
-    fn kconfig_wire_is_104_with_scan_bounds_tail() {
+    fn kconfig_wire_is_124_with_p2p3_tail() {
         // K1 head bytes unchanged (append-only extension); the K5 tail
         // carries the new offsets + flags, the ctx-v1 tail carries
         // the start-time offset + flag (ADR-0008 wire §wire), the F5
         // tail carries the group-leader offset + flag, the R4-M1
-        // tail carries the name-scan bounds, and the D3 tail word
-        // carries the `crypto_type.tfmsize` member offset.
+        // tail carries the name-scan bounds, the D3 tail word
+        // carries the `crypto_type.tfmsize` member offset, and the
+        // v0.5.0 P2/P3 tail carries the AEAD length + frontend-base
+        // offsets with their resolution gates.
         let cfg = KConfig {
             sk_req_base: 32,
             task_real_parent: 1232,
@@ -1528,10 +1688,16 @@ mod tests {
             alg_name_len: 128,
             alg_drv_len: 64,
             type_tfmsize_off: 68,
+            aead_assoclen_off: 40,
+            aead_authsize_off: 0,
+            aead_base_off: 8,
+            sk_base_off: 24,
+            aead_len_ok: 1,
+            setkey_ok: 1,
             ..KConfig::default()
         };
         let wire = cfg.to_bytes();
-        assert_eq!(wire.len(), 104);
+        assert_eq!(wire.len(), 124);
         assert_eq!(u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]), 32);
         assert_eq!(
             u32::from_le_bytes([wire[44], wire[45], wire[46], wire[47]]),
@@ -1568,6 +1734,30 @@ mod tests {
             u32::from_le_bytes([wire[100], wire[101], wire[102], wire[103]]),
             68
         );
+        // v0.5.0 P2/P3 tail: the AEAD length + frontend-base offsets
+        // with their resolution gates (a zero `aead_authsize_off` is
+        // legit — `crypto_aead.authsize` is the first member — so the
+        // gates, not the words, carry resolution; same discipline as
+        // `start_ok`/`gl_ok`).
+        assert_eq!(
+            u32::from_le_bytes([wire[104], wire[105], wire[106], wire[107]]),
+            40
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[108], wire[109], wire[110], wire[111]]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[112], wire[113], wire[114], wire[115]]),
+            8
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[116], wire[117], wire[118], wire[119]]),
+            24
+        );
+        assert_eq!(wire[120], 1);
+        assert_eq!(wire[121], 1);
+        assert_eq!(&wire[122..124], &[0, 0]);
     }
 
     #[test]
@@ -1582,4 +1772,77 @@ mod tests {
     // NOTE (tier-2 C3 license MAJOR): the verdict truth-table
     // tests moved with their functions to `kryprobe-bpf-shared`
     // (owner-approved option A) — see that crate.
+
+    #[test]
+    fn vkeylen_codec_roundtrips_and_rejects_short() {
+        // v0.5.0 P2: per-identity setkey-length state (last-writer
+        // scalar state, never key bytes): success/failed tallies,
+        // first/last success lengths, the rekey flag, and the last
+        // failed errno.
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&3u64.to_le_bytes());
+        bytes[8..16].copy_from_slice(&1u64.to_le_bytes());
+        bytes[16..20].copy_from_slice(&16u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&32u32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&(-22i32).to_le_bytes());
+        let state = vkeylen_from_bytes(&bytes).expect("32B decodes");
+        assert_eq!(state.success_obs, 3);
+        assert_eq!(state.failed_obs, 1);
+        assert_eq!(state.first_len, 16);
+        assert_eq!(state.last_len, 32);
+        assert_eq!(state.mixed, 1);
+        assert_eq!(state.last_status, -22);
+        assert!(vkeylen_from_bytes(&bytes[..31]).is_none());
+        assert!(vkeylen_from_bytes(&[0u8; 33]).is_none());
+    }
+
+    #[test]
+    fn setkey_ident_hash_is_identity_scoped_and_disjoint() {
+        // v0.5.0 P2: the KKEYLEN key is identity-scoped (fam + names,
+        // like `kcrypto_ident_hash`) under the dedicated `KOP_SETKEY`
+        // op tag — never an op hash, never a row hash — so setkey
+        // state can neither collide with an op identity nor leak one
+        // row's result/context into another's key length.
+        let mut alg = [0u64; 16];
+        alg[0] = u64::from_le_bytes(*b"cbc(aes)");
+        let drv = [0u64; 16];
+        let key = setkey_ident_hash(KFAM_SK, &alg, &drv);
+        assert_eq!(key, setkey_ident_hash(KFAM_SK, &alg, &drv));
+        assert_ne!(key, kcrypto_ident_hash(KFAM_SK, KOP_ENC, &alg, &drv));
+        assert_ne!(key, kcrypto_ident_hash(KFAM_SK, KOP_DEC, &alg, &drv));
+        assert_ne!(key, kh_of(KFAM_SK, KOP_ENC, KRES_OK, KCTX_PROC, &alg, &drv));
+        assert_ne!(key, setkey_ident_hash(KFAM_AEAD, &alg, &drv));
+        let mut alg2 = alg;
+        alg2[0] ^= 1;
+        assert_ne!(key, setkey_ident_hash(KFAM_SK, &alg2, &drv));
+    }
+
+    #[test]
+    fn setkey_ident_words_pad_canonical_and_truncate() {
+        // v0.5.0 P2 host join: report-side algorithm/driver strings
+        // rebuild the exact 128B NUL-padded lanes the BPF hashed
+        // (canonical past the NUL, like the BPF twin); overlong
+        // input truncates to the lane (kernel names never exceed
+        // 127+NUL — the truncation arm is hostile-input-only).
+        let words = setkey_ident_words("cbc(aes)");
+        assert_eq!(words[0], u64::from_le_bytes(*b"cbc(aes)"));
+        assert_eq!(&words[1..], &[0u64; 15]);
+        let empty = setkey_ident_words("");
+        assert_eq!(empty, [0u64; 16]);
+        // A full-width 128B name with no NUL hashes the full width.
+        let full = "a".repeat(128);
+        assert_eq!(setkey_ident_words(&full), [0x6161_6161_6161_6161u64; 16]);
+        // Overlong input truncates (never panics, never over-reads).
+        let long = "b".repeat(300);
+        assert_eq!(setkey_ident_words(&long), [0x6262_6262_6262_6262u64; 16]);
+        // The join agrees with the word-level hash on padded lanes.
+        let mut alg = [0u64; 16];
+        alg[0] = u64::from_le_bytes(*b"xts(aes)");
+        let drv = [0u64; 16];
+        assert_eq!(
+            setkey_ident_hash(KFAM_SK, &setkey_ident_words("xts(aes)"), &drv),
+            setkey_ident_hash(KFAM_SK, &alg, &drv)
+        );
+    }
 }

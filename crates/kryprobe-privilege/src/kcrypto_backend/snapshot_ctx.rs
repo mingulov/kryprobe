@@ -12,7 +12,7 @@ use super::SnapshotError;
 use crate::btf_resolve::ConfiguredKcrypto;
 use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
 use kryprobe_abi::kcrypto_ctx::{
-    KCTX_DROPS_SLOTS, KCtxKey, VCtx, kctx_key_from_bytes, try_fold_vctx, vctx_from_bytes,
+    KCTX_DROPS_SLOTS, KCtxKey, VCTX_SIZE, VCtx, kctx_key_from_bytes, try_fold_vctx, vctx_from_bytes,
 };
 
 /// One snapshotted context row: the folded `KCTX` value for its key.
@@ -29,7 +29,7 @@ pub struct CtxSnapshot {
 /// Structural failures (unverified topology, walk errors, undecodable
 /// lanes) fail the whole snapshot as [`SnapshotError::Map`].
 pub fn snapshot_ctx(maps: &ConfiguredKcrypto) -> Result<(Vec<CtxSnapshot>, u64), SnapshotError> {
-    let (ncpu, value_len) = percpu_buffer_len(56)?;
+    let (ncpu, value_len) = percpu_buffer_len(VCTX_SIZE)?;
     let mut out = Vec::new();
     let mut lanes: Vec<VCtx> = Vec::with_capacity(ncpu);
     let mut key: Option<Vec<u8>> = None;
@@ -49,14 +49,14 @@ pub fn snapshot_ctx(maps: &ConfiguredKcrypto) -> Result<(Vec<CtxSnapshot>, u64),
             stage: "snapshot/ctx-key".to_owned(),
             errno: libc::EBADMSG,
         })?;
-        // SAFETY: KCTX is PerCpuHashMap<KCtxKey, VCtx>; VCtx is 56B
-        // (vctx_from_bytes); ncpu is possible_cpus.
+        // SAFETY: KCTX is PerCpuHashMap<KCtxKey, VCtx>; VCtx is
+        // VCTX_SIZE bytes (vctx_from_bytes); ncpu is possible_cpus.
         let raw =
             unsafe { map_lookup_bytes(&maps.loaded.maps.ctx, &k, value_len, "snapshot/ctx-val") }?;
         lanes.clear();
         for c in 0..ncpu {
             let lane = raw
-                .get(c * 56..(c + 1) * 56)
+                .get(c * VCTX_SIZE..(c + 1) * VCTX_SIZE)
                 .and_then(vctx_from_bytes)
                 .ok_or_else(|| MapOpsError::LookupFailed {
                     stage: "snapshot/ctx-lane".to_owned(),

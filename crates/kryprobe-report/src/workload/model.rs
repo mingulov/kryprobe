@@ -11,6 +11,7 @@
 //! and it encodes/decodes through the frozen v2 validator — never around
 //! it.
 
+use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState};
 use kryprobe_core::workload::{
     AttributionEvidence, ContextIdentity, CountOperand, DifferenceError, MetadataUnavailable,
     ObservationBoundary, ScopePartition, SnapshotConsistency, WorkloadIdentity,
@@ -34,6 +35,13 @@ pub struct ReportRowInput {
     pub identity: WorkloadIdentity,
     /// Evidence for the association.
     pub evidence: AttributionEvidence,
+    /// Per-row AEAD length evidence (v0.5.0 P3; v4 only — v2/v3
+    /// assembly requires the absent default,
+    /// [`AeadRowEvidence::absent_default`]).
+    pub aead_lengths: AeadRowEvidence,
+    /// Per-row scalar key-length evidence (v0.5.0 P2; v4 only —
+    /// same absent-default rule).
+    pub key_length: KeyLenState,
 }
 
 /// Full native operation identity: the `(family, op, result, context)`
@@ -118,6 +126,13 @@ pub struct ReportRow {
     pub workload: Option<WorkloadIdentity>,
     /// Association evidence, if any claim rides the row.
     pub evidence: Option<AttributionEvidence>,
+    /// Per-row AEAD length evidence (absent default on v2/v3
+    /// rows; explicit on v4 rows — a measured zero sum stays
+    /// distinguishable from unknown in every surface).
+    pub aead_lengths: AeadRowEvidence,
+    /// Per-row scalar key-length evidence (absent default on
+    /// v2/v3 rows; explicit on v4 rows).
+    pub key_length: KeyLenState,
 }
 
 /// Report session envelope: session id plus execution-kernel identity.
@@ -240,6 +255,21 @@ pub enum CoverageLevel {
     Unavailable,
 }
 
+/// Workload-report wire version (v0.5.0): v2 (frozen, no window,
+/// no length evidence), v3 (frozen shape + `window.state`), v4
+/// (v3 shape + explicit per-row P2/P3 length evidence). The
+/// version is explicit typed state — decode preserves it, encode
+/// never silently downgrades evidence-bearing rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportVersion {
+    /// Frozen v2 bytes.
+    V2,
+    /// Frozen v3 bytes (`window.state` required).
+    V3,
+    /// v4 bytes (window required + per-row length evidence).
+    V4,
+}
+
 /// Capture-window state (v0.4.0 B3): whether the capture window ran
 /// to its full length or was cut short by SIGINT. v2 reports carry
 /// no claim (`None`); v3 reports always carry one (`Some`).
@@ -299,6 +329,9 @@ pub struct WorkloadReport {
     /// Capture-window state: `None` encodes v2 bytes (identical to
     /// today), `Some` encodes v3 bytes with `window.state`.
     pub window: Option<WorkloadWindow>,
+    /// Wire version (`V2`/`V3` frozen shapes; `V4` carries the
+    /// per-row length evidence).
+    pub version: ReportVersion,
 }
 
 /// Assembly/encode input for one report: captured rows plus the session,
@@ -340,6 +373,10 @@ pub struct AssemblyInput {
     pub coverage: ReportCoverage,
     /// Capture-window state (`None` = v2 bytes, `Some` = v3 bytes).
     pub window: Option<WorkloadWindow>,
+    /// Wire version to encode (coherence-checked at assembly:
+    /// v2 = no window + absent-default evidence rows; v3 = window
+    /// + absent-default rows; v4 = window + explicit evidence).
+    pub version: ReportVersion,
 }
 
 /// Typed assembly/encode refusal. Diagnostics are static: they name the
@@ -386,6 +423,10 @@ pub enum WorkloadBuildError {
     PartitionMismatch,
     /// Encoded bytes exceed the 1 MiB report budget.
     ReportTooLarge,
+    /// Version/window/evidence coherence refuses (known evidence
+    /// in a v2/v3 report, a window claim missing where the
+    /// version requires one, or a window present under v2).
+    BadVersion,
 }
 
 /// Whether an identity carries any association at all — keyed or
@@ -428,6 +469,9 @@ impl std::fmt::Display for WorkloadBuildError {
                 write!(f, "partition observed disagrees with summed context calls")
             }
             Self::ReportTooLarge => write!(f, "encoded report exceeds 1048576 bytes"),
+            Self::BadVersion => {
+                write!(f, "report version contradicts window or row evidence")
+            }
         }
     }
 }

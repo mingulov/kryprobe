@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! v0.5.0 P2/P3 workload-report-v4 evidence suite (Task B):
+//! explicit known/partial/unknown length evidence in stored bytes
+//! and human render, version coherence (v2/v3 frozen shapes refuse
+//! joined evidence), validator mutations, privacy canaries, and
+//! v2/v3 decode preservation.
+
+use kryprobe_core::kcrypto::{
+    AeadRowEvidence, KeyLenState, KeyLenUnknownReason, LenState, LenUnknownReason,
+};
+use kryprobe_core::workload::{
+    AttributionEvidence, ContextIdentity, CountOperand, ExecutionKind, Relationship,
+    ScopePartition, SnapshotConsistency, WorkloadIdentity,
+};
+use kryprobe_report::validate::{workload_v2, workload_v3, workload_v4};
+use kryprobe_report::workload::{
+    AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
+    ReportRowInput, ReportVersion, WorkloadBuildError, WorkloadWindow, assemble, report_from_bytes,
+};
+
+const SESSION: &str = "0123456789abcdef0123456789abcdef";
+
+fn known_lens(assoc: u64, crypt: u64, auth: u64) -> AeadRowEvidence {
+    AeadRowEvidence {
+        assoclen: LenState::Known { bytes: assoc },
+        cryptlen: LenState::Known { bytes: crypt },
+        authsize: LenState::Known { bytes: auth },
+    }
+}
+
+fn row(aead: AeadRowEvidence, key_length: KeyLenState) -> ReportRowInput {
+    ReportRowInput {
+        context: ContextIdentity::new(7, 43812, 1000, 1000, 150, ExecutionKind::Proc),
+        calls: 50,
+        native: NativeIdentity::new(2, 3, 0, 0, "gcm(aes)", Some("gcm-aes-aesni")),
+        identity: WorkloadIdentity::none(),
+        evidence: AttributionEvidence::unresolved(Relationship::HookContext),
+        aead_lengths: aead,
+        key_length,
+    }
+}
+
+fn input(
+    rows: Vec<ReportRowInput>,
+    version: ReportVersion,
+    window: Option<WorkloadWindow>,
+) -> AssemblyInput {
+    let observed: u64 = rows.iter().map(|r| r.calls).sum();
+    AssemblyInput {
+        session_id: SESSION.to_string(),
+        kernel_identity: "7.0.0-38-generic/boot-A".to_string(),
+        interval_start_ns: 100,
+        interval_end_ns: 200,
+        consistency: SnapshotConsistency::Quiescent,
+        profile: "api-returns".to_string(),
+        system_total: CountOperand {
+            value: observed,
+            saturated: false,
+            population: "global".to_string(),
+        },
+        per_context_saturated: false,
+        refused_inserts: 0,
+        rows,
+        partition: ScopePartition::from_counts(observed, 0, 0).expect("valid partition"),
+        selector: kryprobe_report::workload::WorkloadSelector::None,
+        group_by: GroupBy::None,
+        metadata: MetadataAvailability::Available,
+        coverage: ReportCoverage {
+            capture: CoverageLevel::Complete,
+            attribution: CoverageLevel::Complete,
+            metadata: CoverageLevel::Complete,
+            correlation: CoverageLevel::Complete,
+        },
+        window,
+        version,
+    }
+}
+
+#[test]
+fn v4_round_trip_preserves_evidence_and_version() {
+    let report = assemble(input(
+        vec![row(
+            known_lens(100, 1120, 16),
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        )],
+        ReportVersion::V4,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect("v4 assembles");
+    let bytes = report.to_json_bytes().expect("encodes");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(value["schema"], workload_v4::SCHEMA_ID);
+    assert_eq!(
+        value["contexts"][0]["aead_lengths"]["cryptlen"]["state"],
+        "known"
+    );
+    assert_eq!(
+        value["contexts"][0]["aead_lengths"]["cryptlen"]["bytes"],
+        "1120"
+    );
+    assert_eq!(
+        value["contexts"][0]["aead_lengths"]["authsize"]["bytes"],
+        "16"
+    );
+    assert_eq!(value["contexts"][0]["key_length"]["state"], "known");
+    assert_eq!(value["contexts"][0]["key_length"]["length"], 32);
+    assert!(
+        workload_v4::validate_workload_v4(&value).is_empty(),
+        "v4 wrapper accepts v4 bytes"
+    );
+    let replay = report_from_bytes(&bytes).expect("replays");
+    assert_eq!(replay.version, ReportVersion::V4);
+    assert_eq!(replay, report, "typed report survives the round trip");
+    assert_eq!(
+        replay.to_json_bytes().expect("re-encodes"),
+        bytes,
+        "v4 re-encode is byte-identical"
+    );
+}
+
+#[test]
+fn v4_measured_zero_is_known_and_distinct_from_unknown() {
+    // Zero-length AEAD controls: every lens Known(0).
+    let zero = assemble(input(
+        vec![row(
+            known_lens(0, 0, 0),
+            KeyLenState::Failed {
+                errno: -22,
+                attempts: 1,
+            },
+        )],
+        ReportVersion::V4,
+        Some(WorkloadWindow::Interrupted),
+    ))
+    .expect("assembles");
+    let bytes = zero.to_json_bytes().expect("encodes");
+    let text = String::from_utf8(bytes.clone()).expect("utf8");
+    assert!(
+        text.contains("\"bytes\":\"0\""),
+        "measured zero encodes as data: {text}"
+    );
+    let replay = report_from_bytes(&bytes).expect("replays");
+    assert_eq!(replay.rows[0].aead_lengths, known_lens(0, 0, 0));
+    assert_ne!(
+        replay.rows[0].aead_lengths,
+        AeadRowEvidence::absent_default()
+    );
+    let rendered = replay.render_text();
+    assert!(
+        rendered.contains("assoc=0,crypt=0,auth=0"),
+        "render shows measured zeros, not unknown: {rendered}"
+    );
+    assert!(
+        rendered.contains("failed(errno=-22,attempts=1)"),
+        "failed key renders: {rendered}"
+    );
+}
+
+#[test]
+fn v4_partial_unknown_and_not_aead_stay_explicit() {
+    let mut second = row(
+        AeadRowEvidence {
+            assoclen: LenState::Unknown(LenUnknownReason::NotAead),
+            cryptlen: LenState::Unknown(LenUnknownReason::NotAead),
+            authsize: LenState::Unknown(LenUnknownReason::NotAead),
+        },
+        KeyLenState::Unknown(KeyLenUnknownReason::NoSetkey),
+    );
+    second.context = ContextIdentity::new(9, 43813, 1001, 1000, 150, ExecutionKind::Proc);
+    second.native = NativeIdentity::new(1, 3, 0, 0, "cbc(aes)", Some("cbc-aes-aesni"));
+    let report = assemble(input(
+        vec![
+            row(
+                AeadRowEvidence {
+                    assoclen: LenState::Known { bytes: 100 },
+                    cryptlen: LenState::Partial {
+                        bytes: 1120,
+                        unknown_events: 2,
+                        reason: LenUnknownReason::ChaseUnreadable,
+                    },
+                    authsize: LenState::Unknown(LenUnknownReason::MixedAuthsize),
+                },
+                KeyLenState::Known {
+                    length: 16,
+                    successes: 1,
+                    failures: 3,
+                },
+            ),
+            second,
+        ],
+        ReportVersion::V4,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect("assembles");
+    let bytes = report.to_json_bytes().expect("encodes");
+    let replay = report_from_bytes(&bytes).expect("replays");
+    assert_eq!(
+        replay.rows[0].aead_lengths.cryptlen,
+        LenState::Partial {
+            bytes: 1120,
+            unknown_events: 2,
+            reason: LenUnknownReason::ChaseUnreadable,
+        }
+    );
+    assert_eq!(
+        replay.rows[0].aead_lengths.authsize,
+        LenState::Unknown(LenUnknownReason::MixedAuthsize)
+    );
+    assert_eq!(
+        replay.rows[1].key_length,
+        KeyLenState::Unknown(KeyLenUnknownReason::NoSetkey)
+    );
+    let rendered = replay.render_text();
+    assert!(
+        rendered.starts_with("workload-report v4 "),
+        "v4 header: {rendered}"
+    );
+    assert!(
+        rendered.contains("AEAD_LENGTHS KEY_LENGTH"),
+        "v4 columns: {rendered}"
+    );
+    assert!(
+        rendered.contains("1120+2?(chase_unreadable)"),
+        "partial renders sum plus unknown count: {rendered}"
+    );
+    assert!(
+        rendered.contains("unknown(mixed_authsize)"),
+        "mixed width renders unknown: {rendered}"
+    );
+    assert!(
+        rendered.contains("16B(1ok,3failed)"),
+        "key length renders with tallies: {rendered}"
+    );
+    assert!(
+        rendered.contains("unknown(not_aead)"),
+        "non-AEAD row renders inapplicable: {rendered}"
+    );
+    assert!(
+        rendered.contains("unknown(no_setkey)"),
+        "missing setkey renders: {rendered}"
+    );
+}
+
+#[test]
+fn v4_all_unknown_rows_still_encode_v4() {
+    // Explicit unknowns are evidence too: version is typed state,
+    // never inferred away on re-encode.
+    let report = assemble(input(
+        vec![row(
+            AeadRowEvidence::absent_default(),
+            KeyLenState::unknown_default(),
+        )],
+        ReportVersion::V4,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect("assembles");
+    let bytes = report.to_json_bytes().expect("encodes");
+    let replay = report_from_bytes(&bytes).expect("replays");
+    assert_eq!(replay.version, ReportVersion::V4);
+    assert_eq!(replay.to_json_bytes().expect("re-encodes"), bytes);
+}
+
+#[test]
+fn version_coherence_refuses_evidence_misplacement() {
+    let ev = vec![row(
+        known_lens(100, 1120, 16),
+        KeyLenState::Known {
+            length: 32,
+            successes: 2,
+            failures: 0,
+        },
+    )];
+    // Known evidence under frozen v2 refuses (never dropped).
+    let err = assemble(input(ev.clone(), ReportVersion::V2, None)).expect_err("v2 refuses");
+    assert_eq!(err, WorkloadBuildError::BadVersion);
+    // Known evidence under v3 refuses.
+    let err = assemble(input(
+        ev.clone(),
+        ReportVersion::V3,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect_err("v3 refuses");
+    assert_eq!(err, WorkloadBuildError::BadVersion);
+    // v4 without a window refuses.
+    let err = assemble(input(ev.clone(), ReportVersion::V4, None)).expect_err("v4 needs window");
+    assert_eq!(err, WorkloadBuildError::BadVersion);
+    // v2 with a window refuses.
+    let plain = vec![row(
+        AeadRowEvidence::absent_default(),
+        KeyLenState::unknown_default(),
+    )];
+    let err = assemble(input(
+        plain,
+        ReportVersion::V2,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect_err("v2 window refuses");
+    assert_eq!(err, WorkloadBuildError::BadVersion);
+}
+
+#[test]
+fn v2_and_v3_decode_unchanged_with_default_evidence() {
+    // v2: frozen bytes decode to version V2 + absent-default rows,
+    // re-encode byte-identical, render without evidence columns.
+    let v2 = assemble(input(
+        vec![row(
+            AeadRowEvidence::absent_default(),
+            KeyLenState::unknown_default(),
+        )],
+        ReportVersion::V2,
+        None,
+    ))
+    .expect("v2 assembles");
+    let v2_bytes = v2.to_json_bytes().expect("encodes");
+    let v2_value: serde_json::Value = serde_json::from_slice(&v2_bytes).expect("json");
+    assert_eq!(v2_value["schema"], workload_v2::SCHEMA_ID);
+    assert!(workload_v2::validate_workload_v2(&v2_value).is_empty());
+    let v2_replay = report_from_bytes(&v2_bytes).expect("v2 replays");
+    assert_eq!(v2_replay.version, ReportVersion::V2);
+    assert_eq!(v2_replay, v2);
+    assert_eq!(v2_replay.to_json_bytes().expect("re-encodes"), v2_bytes);
+    let v2_text = v2_replay.render_text();
+    assert!(
+        v2_text.starts_with("workload-report v2 "),
+        "v2 header kept: {v2_text}"
+    );
+    assert!(
+        !v2_text.contains("AEAD_LENGTHS"),
+        "v2 render unchanged: {v2_text}"
+    );
+
+    // v3: same preservation with the window claim.
+    let v3 = assemble(input(
+        vec![row(
+            AeadRowEvidence::absent_default(),
+            KeyLenState::unknown_default(),
+        )],
+        ReportVersion::V3,
+        Some(WorkloadWindow::Interrupted),
+    ))
+    .expect("v3 assembles");
+    let v3_bytes = v3.to_json_bytes().expect("encodes");
+    let v3_value: serde_json::Value = serde_json::from_slice(&v3_bytes).expect("json");
+    assert_eq!(v3_value["schema"], workload_v3::SCHEMA_ID);
+    let v3_replay = report_from_bytes(&v3_bytes).expect("v3 replays");
+    assert_eq!(v3_replay.version, ReportVersion::V3);
+    assert_eq!(v3_replay, v3);
+    assert_eq!(v3_replay.to_json_bytes().expect("re-encodes"), v3_bytes);
+}
+
+#[test]
+fn v4_mutations_refuse_at_decode() {
+    let report = assemble(input(
+        vec![row(
+            known_lens(100, 1120, 16),
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        )],
+        ReportVersion::V4,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect("assembles");
+    let good: serde_json::Value =
+        serde_json::from_slice(&report.to_json_bytes().expect("encodes")).expect("json");
+    let refuse = |mutate: &dyn Fn(&mut serde_json::Value), what: &str| {
+        let mut value = good.clone();
+        mutate(&mut value);
+        let bytes = serde_json::to_vec(&value).expect("serializes");
+        assert!(
+            report_from_bytes(&bytes).is_err(),
+            "{what} must refuse decode"
+        );
+        assert!(
+            !workload_v4::validate_workload_v4(&value).is_empty(),
+            "{what} must produce validator findings"
+        );
+    };
+    refuse(
+        &|v| {
+            v["contexts"][0]
+                .as_object_mut()
+                .expect("row")
+                .remove("aead_lengths");
+        },
+        "missing aead_lengths",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["key_length"]["reason"] =
+                serde_json::Value::String("bogus_reason".to_string());
+            v["contexts"][0]["key_length"]["state"] = serde_json::json!("unknown");
+        },
+        "bogus unknown reason",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["aead_lengths"]["cryptlen"]["bytes"] = serde_json::json!(-1);
+        },
+        "negative lens bytes",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["key_length"]["extra"] = serde_json::json!(1);
+        },
+        "extra key_length key",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["aead_lengths"]["assoclen"]["unknown_events"] =
+                serde_json::Value::String("two".to_string());
+            v["contexts"][0]["aead_lengths"]["assoclen"]["state"] = serde_json::json!("partial");
+            v["contexts"][0]["aead_lengths"]["assoclen"]["reason"] =
+                serde_json::Value::String("chase_unreadable".to_string());
+        },
+        "string unknown_events",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["key_length"]["state"] =
+                serde_json::Value::String("key_bytes_present".to_string());
+        },
+        "bogus key_length state",
+    );
+}
+
+#[test]
+fn v4_surfaces_carry_no_canary_material() {
+    // Privacy canaries (brief): key/IV/plaintext/AAD/tag/digest/
+    // signature/RNG markers must appear in NO touched surface —
+    // encoded bytes, human render, or refusal diagnostics.
+    let canaries = [
+        "KPROBE-CANARY-KEY-00112233",
+        "KPROBE-CANARY-IV-44556677",
+        "KPROBE-CANARY-PLAINTEXT-8899AABB",
+        "KPROBE-CANARY-AAD-CCDD",
+        "KPROBE-CANARY-TAG-EEFF0011",
+        "KPROBE-CANARY-DIGEST-22334455",
+        "KPROBE-CANARY-SIGNATURE-66778899",
+        "KPROBE-CANARY-RNG-AABBCCDD",
+    ];
+    let report = assemble(input(
+        vec![row(
+            known_lens(100, 1120, 16),
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        )],
+        ReportVersion::V4,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect("assembles");
+    let bytes = report.to_json_bytes().expect("encodes");
+    let text = String::from_utf8(bytes.clone()).expect("utf8");
+    let rendered = report.render_text();
+    for canary in canaries {
+        assert!(!text.contains(canary), "canary in stored bytes: {canary}");
+        assert!(!rendered.contains(canary), "canary in render: {canary}");
+    }
+    // Hostile evidence object smuggling a canary: decode refuses
+    // and the diagnostic never echoes it.
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    value["contexts"][0]["key_length"]["reason"] =
+        serde_json::Value::String(canaries[0].to_string());
+    value["contexts"][0]["key_length"]["state"] = serde_json::json!("unknown");
+    // (known-word keys remain -> closed-shape refusal)
+    let hostile = serde_json::to_vec(&value).expect("serializes");
+    let err = report_from_bytes(&hostile).expect_err("hostile evidence refuses");
+    let shown = format!("{err}");
+    for canary in canaries {
+        assert!(!shown.contains(canary), "canary in diagnostic: {canary}");
+    }
+}

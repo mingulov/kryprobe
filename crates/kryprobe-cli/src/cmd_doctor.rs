@@ -18,8 +18,8 @@ use crate::token::{DEFAULT_TOKEN_PIN, PinState, probe_selected_pin};
 use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredPoint, HookCoverage, KCRYPTO_ROUTE_PROGRAMS,
-    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, core_symbol_for_program, load_kcrypto_configured,
-    resolve_hook_coverage, route_symbol_for_program,
+    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, core_symbol_for_program, is_aeadlen_twin,
+    load_kcrypto_configured, resolve_hook_coverage, route_symbol_for_program,
 };
 use kryprobe_privilege::probe::{ProbeOutcome, ProbeRow};
 use kryprobe_privilege::run_probe_matrix;
@@ -402,6 +402,11 @@ fn attach_stage(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> 
     let is_core = |point: &&ConfiguredPoint| {
         !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str())
             && !KCRYPTO_ROUTE_SYMBOLS.contains(&point.name.as_str())
+            // v0.5.0 P3: the AEAD lengths twins are auxiliary
+            // recorders sharing their main legs' hooks — the
+            // headline counts hooks, never recorders (a twin failure
+            // still surfaces by program name in the words list).
+            && !is_aeadlen_twin(&point.name)
     };
     let core_attached = points
         .iter()
@@ -426,9 +431,13 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
     let is_route = |point: &&ConfiguredPoint| KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str());
     let attached = |point: &&ConfiguredPoint| matches!(point.attach, Some(AttachOutcome::Attached));
     let missing_load = |point: &&ConfiguredPoint| matches!(point.load, PointStatus::Missing { .. });
+    // v0.5.0 P3: twins excluded (auxiliary recorders — the headline
+    // counts hooks; see the words-path twin note above).
+    let is_counted_core =
+        |point: &&ConfiguredPoint| !is_route(point) && !is_aeadlen_twin(&point.name);
     let core_attached = points
         .iter()
-        .filter(|point| !is_route(point) && attached(point))
+        .filter(|point| is_counted_core(point) && attached(point))
         .count();
     let route_attached = points
         .iter()
@@ -452,9 +461,17 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
     let skipped_core: Vec<(String, bool)> = points
         .iter()
         .filter(|point| !is_route(point) && missing_load(point))
-        .map(|point| match core_symbol_for_program(&point.name) {
-            Some(symbol) => (symbol.to_owned(), true),
-            None => (point.name.clone(), false),
+        .map(|point| {
+            // v0.5.0 P3: a missing twin renders by program name
+            // (mapping it to its shared symbol would duplicate the
+            // main leg's skip entry).
+            if is_aeadlen_twin(&point.name) {
+                return (point.name.clone(), false);
+            }
+            match core_symbol_for_program(&point.name) {
+                Some(symbol) => (symbol.to_owned(), true),
+                None => (point.name.clone(), false),
+            }
         })
         .collect();
     let skipped: Vec<(String, bool)> = points

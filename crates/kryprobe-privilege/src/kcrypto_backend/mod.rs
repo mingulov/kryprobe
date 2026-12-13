@@ -28,6 +28,7 @@ pub use session::AggregateTerminalSample;
 use session::{ConfiguredSession, SessionPhase};
 pub(crate) mod snapshot_ctx;
 pub(crate) mod snapshot_drops;
+pub(crate) mod snapshot_keylen;
 pub(crate) mod snapshot_misses;
 pub(crate) mod snapshot_who;
 
@@ -47,6 +48,7 @@ pub use snapshot_ctx::{CtxSnapshot, snapshot_ctx, snapshot_ctx_terminal};
 pub use snapshot_drops::{
     KDROP_DESTROY, KDROP_SITES, SnapshotError, fold_drop_lanes, snapshot_drops,
 };
+pub use snapshot_keylen::{KeyLenSnapshot, snapshot_keylen};
 pub use snapshot_misses::{
     AggProgMissAbs, AggProgMissDelta, MissError, MissTerminal, join_agg_miss_deltas,
     miss_sections_for_object, miss_terminal_from_join, miss_terminal_no_baseline,
@@ -1490,6 +1492,7 @@ mod tests {
                     stack: fd(),
                     err: fd(),
                     params: fd(),
+                    keylen: fd(),
                     drops: fd(),
                     ctx: fd(),
                     ctx_drops: fd(),
