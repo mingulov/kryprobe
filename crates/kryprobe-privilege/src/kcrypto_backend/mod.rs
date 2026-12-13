@@ -1816,6 +1816,16 @@ mod tests {
         // (`Resolve`) — so the hammer skips, never fails.
         // `Configure` (production `Internal`), `SessionBusy`, and
         // structural `Load` variants still fail loudly below.
+        // Lower bound BEFORE the first possible attach (the
+        // `started_ns` contract in `session.rs`; production
+        // `configure` records it pre-load likewise): the load
+        // attaches points one by one, and any kernel-crypto event
+        // in that window stamps a row's `first_ns` — reading the
+        // bound after the load made those stamps precede it and
+        // `validate_interval` refused the terminal sample (the L6
+        // el9 `kcrypto_terminal_interval` failure; the 5.14 attach
+        // window measured ~30 s of exposure in-guest).
+        let started = crate::host::monotonic_ns().expect("monotonic clock");
         let sensor = match crate::btf_resolve::load_kcrypto_configured(&object, None) {
             Ok(sensor) => sensor,
             Err(crate::btf_resolve::ConfiguredError::NoPointAttached { points }) => {
@@ -1850,7 +1860,6 @@ mod tests {
         assert!(!sensor.links.is_empty(), "test needs attached links");
         let backend = KCryptoBackend::new();
         let generation = PlanGeneration::new(7);
-        let started = crate::host::monotonic_ns().expect("monotonic clock");
         *backend.state.lock().unwrap() = Some(ConfiguredSession::new(
             generation,
             sensor,
