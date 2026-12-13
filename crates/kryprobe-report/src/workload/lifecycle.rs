@@ -15,6 +15,17 @@
 //! is an unbound submit (unknown with the named
 //! `unproven_association` reason — never a fabricated word);
 //! anything incoherent refuses typed and input-free.
+//!
+//! Row coverage (tier-2 V1): the accounting key buckets calls that
+//! may span transforms and setkey states, so one observation proves
+//! exactly one call. Both attach helpers copy evidence only onto
+//! single-call rows — the only shape whose full population the one
+//! observation covers. Multi-call rows keep their caller defaults
+//! (explicit unknowns) however strong the single sample looks;
+//! observations covering every contributing call is the only way a
+//! multi-call row goes known, and the one-observation-per-key
+//! collector cannot prove that shape yet (a second claim on one key
+//! refuses the whole collection with `DuplicateKey`).
 
 use super::model::ReportRowInput;
 use kryprobe_core::evidence::NativeObservation;
@@ -219,8 +230,14 @@ pub fn lifecycle_evidence_by_key(
 
 /// Attach collected evidence onto assembly rows by accounting key.
 /// Rows absent from the map keep their caller defaults (aggregate
-/// rows stay explicitly unknown — never guessed). Returns the
-/// number of rows that gained lifecycle evidence.
+/// rows stay explicitly unknown — never guessed). Coverage rule
+/// (tier-2 V1): one observation proves exactly one call, so evidence
+/// attaches only to single-call rows — the only shape whose full
+/// population the single observation covers. Multi-call rows keep
+/// their caller defaults however strong the single sample looks:
+/// the accounting key buckets calls across transforms and setkey
+/// states, so one sample cannot speak for the whole row. Returns
+/// the number of rows that gained lifecycle evidence.
 #[must_use]
 pub fn attach_lifecycle_evidence(
     rows: &mut [ReportRowInput],
@@ -228,6 +245,9 @@ pub fn attach_lifecycle_evidence(
 ) -> usize {
     let mut attached = 0;
     for row in rows {
+        if row.calls != 1 {
+            continue;
+        }
         if let Some(meta) = evidence.get(&row.context.accounting_key()) {
             row.tfm_flags = meta.flags;
             row.setkey_presence = meta.setkey;
@@ -359,7 +379,14 @@ pub fn proven_lifecycle_evidence(
 /// return the keys that gained evidence (row order; each names its
 /// mechanism through the evidence map). Rows absent from the map
 /// keep their caller defaults — unpaired rows stay explicitly
-/// unknown with their named reasons, never guessed.
+/// unknown with their named reasons, never guessed. Coverage rule
+/// (tier-2 V1, same as the staged path so the two cannot drift):
+/// one observation proves exactly one call, so evidence attaches
+/// only to single-call rows — the only shape whose full population
+/// the single observation covers. Multi-call rows keep their caller
+/// defaults however strong the single sample looks: the accounting
+/// key buckets calls across transforms and setkey states, so one
+/// sample cannot speak for the whole row.
 #[must_use]
 pub fn attach_proven_lifecycle_evidence(
     rows: &mut [ReportRowInput],
@@ -367,6 +394,9 @@ pub fn attach_proven_lifecycle_evidence(
 ) -> Vec<LifecycleEvidenceKey> {
     let mut attached = Vec::new();
     for row in rows {
+        if row.calls != 1 {
+            continue;
+        }
         let key = row.context.accounting_key();
         if let Some(proven) = evidence.get(&key) {
             row.tfm_flags = proven.meta.flags;

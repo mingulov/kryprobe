@@ -880,7 +880,10 @@ pub fn resolve_route_func_presence() -> Result<HashMap<String, bool>, BtfError> 
 /// core/route tables — the infeasible-verdict cross-checks assert
 /// absence through this (a present FUNC means the kernel
 /// out-of-lined a surveyed operation and the verdict must be
-/// revisited). Unprivileged.
+/// revisited). Vmlinux BTF only: module presence is out of view
+/// here and is recorded per verdict in
+/// [`SpikeRoute::module_routes`](crate::spike_verdicts::SpikeRoute::module_routes),
+/// never inferred from this map. Unprivileged.
 pub fn resolve_func_presence(names: &[&str]) -> Result<HashMap<String, bool>, BtfError> {
     let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
     let btf = Btf::parse(bytes)?;

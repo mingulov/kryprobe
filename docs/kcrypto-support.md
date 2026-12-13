@@ -123,11 +123,19 @@ surveyed builds, the el10 survey fixture
 this doc). Surveyed kernels, for every claim: el10
 `6.12.0-264.16.1.el10_3.x86_64` (target BTF + kallsyms dumped from
 the qualified guest image) and host `7.3.8-300.fc45.x86_64` (live
-BTF + kallsyms). The accepted spike (P6 timestamps) is a userspace
+BTF + kallsyms). Every absence claim below is scoped to that
+sampled configuration — vmlinux BTF plus the running kallsyms on
+each build, with the module set loaded at survey time (the el10
+guest sample carries no loaded-module symbols; the host sample was
+taken with `esp4`/`crypto_engine` unloaded) — never "this symbol
+exists nowhere". Same-name symbols from installed-but-unloaded
+modules are recorded per route with the bar leg that still rejects
+them. The accepted spike (P6 timestamps) is a userspace
 prototype, not a hook — see the last entry.
 
 - P5 op-side (stamp SPI/reqid/direction onto crypto rows via a
-  request→SA chase): no linkage exists on either BTF.
+  request→SA chase): no linkage exists in either surveyed vmlinux
+  BTF.
   `aead_request` is exactly
   `{base, assoclen, cryptlen, iv, src, dst, __ctx}` (80B),
   `skcipher_request` exactly
@@ -136,11 +144,17 @@ prototype, not a hook — see the last entry.
   (48B) — identical sets on both kernels, no xfrm/secpath/sock
   member anywhere. The reverse hop fails too: `xfrm_state.aead` is
   `struct xfrm_alg_aead` params (not the live transform) and
-  `xfrm_state.data` is opaque `void*` with no BTF `esp_data` on
-  either kernel. Lookup boundaries exist with stable shapes
-  (`xfrm_state_lookup`/`_byaddr` 6-arg, `_byspi` 3-arg) but observe
-  lookups, not operations; `esp_output`/`esp_input` and canonical
-  `xfrm_policy_lookup` are absent from BTF + kallsyms on both.
+  `xfrm_state.data` is opaque `void*` with no BTF `esp_data` in
+  the sampled configuration. Lookup boundaries exist with stable
+  shapes (`xfrm_state_lookup`/`_byaddr` 6-arg, `_byspi` 3-arg) but
+  observe lookups, not operations; `esp_output`/`esp_input` and
+  canonical `xfrm_policy_lookup` are absent from the sampled
+  vmlinux BTF + running kallsyms on both builds. Module route
+  analyzed and rejected: the host build's installed `esp4.ko`
+  (`CONFIG_INET_ESP=m`) carries `esp_input`/`esp_output` as
+  module-static text symbols — but they observe ESP packet
+  transforms, unjoinable to crypto API rows (association still
+  fails; load-dependence fails the stable-boundary leg too).
   <!-- anchor: spike-p5-xfrm-op -->
 - P5 packet-side (read SPI/reqid/direction at XFRM packet hooks):
   shapes are stable (`xfrm_input` 4-arg, `xfrm_output` 2-arg,
@@ -164,7 +178,8 @@ prototype, not a hook — see the last entry.
   Per-row proof is impossible — the join would be a guess.
   <!-- anchor: spike-p5-xfrm-sa -->
 - P6 async (general submit-to-completion boundary): no core
-  completion FUNC exists on either BTF + kallsyms
+  completion FUNC exists in the sampled configuration (sampled
+  vmlinux BTF + running kallsyms on both builds)
   (`crypto_request_complete`, `skcipher_request_complete`,
   `aead_request_complete`, `ahash_request_complete`,
   `crypto_async_request_done`, `crypto_finalize_request`,
@@ -181,6 +196,14 @@ prototype, not a hook — see the last entry.
   `cts_cbc_crypt_done`,
   `pkcs1pad_*_complete`, `xts_*_done` on both — full list in the
   typed record) — provider/template-specific by construction.
+  Module route analyzed and rejected: the host build's installed
+  `crypto_engine.ko` (`CONFIG_CRYPTO_ENGINE=m`) carries
+  `crypto_finalize_request` (module-static) plus the exported typed
+  finalizers `crypto_finalize_aead_request`,
+  `crypto_finalize_akcipher_request`, `crypto_finalize_hash_request`,
+  `crypto_finalize_kpp_request`, `crypto_finalize_skcipher_request`
+  — one provider's completion path, same rejected class, so the
+  general-completion limitation stands.
   The one core-named completion FUNC, `crypto_req_done` (BTF
   FUNC on both kernels, `(void *data, int err) -> void`), is
   the `crypto_wait_req` sync-wait callback: async submitters

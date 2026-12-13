@@ -146,6 +146,13 @@ fn capture_to_replay_lifecycle_evidence_round_trips() {
         serde_json::json!(null),
     );
     let mut rows = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
+    // Tier-2 V1: one observation proves exactly one call, so the
+    // known-attach positive path needs single-call rows — the only
+    // fully-covered shape. Multi-call rows stay unknown (the
+    // pairing suite pins the negative control).
+    for row in &mut rows {
+        row.calls = 1;
+    }
     let evidence = lifecycle_evidence_by_key(&[
         (&bound, rows[0].context.accounting_key()),
         (&unbound, rows[1].context.accounting_key()),
@@ -554,6 +561,10 @@ fn producer_skip_duplicate_and_partial_attach_branches() {
         serde_json::json!("successful"),
     );
     let mut rows = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
+    // Tier-2 V1: the attached row is single-call (fully covered);
+    // the unmapped row stays ten-call, proving unmapped multi-call
+    // rows are untouched too.
+    rows[0].calls = 1;
     let key0 = rows[0].context.accounting_key();
     let evidence = lifecycle_evidence_by_key(&[(&aggregate, key0), (&lifecycle, key0)])
         .expect("non-lifecycle observation skips");

@@ -8,7 +8,10 @@
 //! evidence covers exactly the kernels the spike surveyed, and an
 //! unsurveyed kernel must not fail the gate on layout drift it was
 //! never pinned against. The el10 fixture leg runs everywhere (it
-//! reads committed text, not the running kernel).
+//! reads committed text, not the running kernel). Machine-checked
+//! absence is vmlinux-scoped on both legs (live vmlinux BTF here,
+//! dumped vmlinux BTF + guest kallsyms in the fixture); module
+//! routes are recorded in the verdicts, not machine-pinned.
 
 use kryprobe_privilege::btf_resolve::{BtfError, resolve_func_presence, resolve_struct_members};
 use kryprobe_privilege::spike_verdicts::SPIKE_COVERAGE;
@@ -35,9 +38,12 @@ fn pinned_release() -> Option<String> {
     Some(release)
 }
 
-/// Every `absent_funcs` name is absent from pinned live BTF. A present
-/// FUNC means the kernel out-of-lined a surveyed operation and the
-/// verdict must be revisited — fail loud, never drift silent.
+/// Every `absent_funcs` name is absent from pinned live vmlinux BTF
+/// (vmlinux only — module BTF is never consulted, so this leg is
+/// load-independent). A present FUNC means the kernel out-of-lined a
+/// surveyed operation and the verdict must be revisited — fail loud,
+/// never drift silent. Module-local same-name symbols do not trip
+/// this: they are recorded per verdict in `module_routes`.
 #[test]
 fn spike_absent_funcs_absent_on_pinned_btf() {
     let Some(release) = pinned_release() else {
