@@ -1079,8 +1079,10 @@ fn live_capture_proves_session() {
     }
     // Per-hook traffic gate (tier-1 round-11 U2): the strict
     // asserts below need rows from all four op families (skcipher
-    // enc+dec, aead enc+dec+bad-tag, ahash digest, shash
-    // digest+finup) — a degraded kernel the product captures on
+    // enc+dec, aead enc+dec+bad-tag, ahash digest-or-final shape
+    // (G1 — the digest hook attaches on both shapes; only the
+    // firing leg differs), shash digest+finup) — a degraded kernel
+    // the product captures on
     // must skip here, not go red.
     if !require_core_hooks(
         "live_capture_proves_session",
@@ -1432,9 +1434,23 @@ fn live_capture_proves_session() {
         ) >= 18,
         "skcipher decrypt rows decode"
     );
+    // Kernel-shape-aware ahash proof (G1): digest-shaped kernels
+    // (6.12+ routing) land the 8 oneshots in ahash/digest rows;
+    // 5.14 routes them through ahash/final (ok rows, zero bytes by
+    // design). Positive proof on whichever shape the kernel emits
+    // — NEITHER shape at >=8 fails loud (zero coverage never
+    // passes). Shape is read from the decoded rows, never a
+    // kernel-version string. (The attach gate above still keys on
+    // the `crypto_ahash_digest` link: the hook validates and
+    // attaches on final-shaped kernels too — it simply never
+    // fires there, as the el9 FIPS lane proved.)
+    let ahash_digest = sum_obs(&outcome.observations, "ahash", "digest", "ok", "sha512");
+    let ahash_final = sum_obs(&outcome.observations, "ahash", "final", "ok", "sha512");
     assert!(
-        sum_obs(&outcome.observations, "ahash", "digest", "ok", "sha512") >= 8,
-        "ahash digest rows decode"
+        ahash_digest >= 8 || ahash_final >= 8,
+        "ahash rows decode in either kernel shape (digest={ahash_digest}, \
+         final={ahash_final}, need one >= 8); breakdown: {}",
+        breakdown(&outcome.observations)
     );
     assert!(
         sum_obs(&outcome.observations, "shash", "digest", "ok", "sha512") >= 8,
