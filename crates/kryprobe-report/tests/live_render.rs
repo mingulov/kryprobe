@@ -368,15 +368,113 @@ fn lifecycle_block_renders_rows_and_exact_totals() {
     ];
     let text = render_lifecycle_block(&obs);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "ID TERMINAL STATUS DURATION_NS");
-    // Sorted by id, unknowns render `unknown` (never zero-filled).
-    assert_eq!(lines[1], "lc:1 unknown unknown unknown");
-    assert_eq!(lines[2], "lc:2 sync 0 50");
-    assert_eq!(lines[3], "lc:3 callback -5 70");
+    assert_eq!(
+        lines[0],
+        "ID TERMINAL STATUS DURATION_NS TFM_FLAGS SETKEY_PRESENCE"
+    );
+    // Sorted by id, unknowns render `unknown` (never zero-filled);
+    // rows without bound transform evidence render the named
+    // unbound unknown, never a fabricated zero word.
+    assert_eq!(
+        lines[1],
+        "lc:1 unknown unknown unknown unknown(unproven_association) unknown_lifetime"
+    );
+    assert_eq!(
+        lines[2],
+        "lc:2 sync 0 50 unknown(unproven_association) unknown_lifetime"
+    );
+    assert_eq!(
+        lines[3],
+        "lc:3 callback -5 70 unknown(unproven_association) unknown_lifetime"
+    );
     assert_eq!(lines[4], "LIFECYCLE TOTAL n=3 sync=1 callback=1 unknown=1");
     assert_eq!(lines.len(), 5);
     // Empty renders nothing (agg sessions keep exact bytes).
     assert_eq!(render_lifecycle_block(&[]), "");
+}
+
+#[test]
+fn lifecycle_block_renders_submit_pinned_tfm_evidence() {
+    // Tier-2 T2: the lifecycle human renderer carries the
+    // submit-pinned flags + setkey evidence with the workload v4
+    // spellings — measured zero known, successful successful,
+    // unknown reasons named, incoherent never fabricated.
+    let with_evidence =
+        |id: u64, flags: serde_json::Value, state: serde_json::Value, setkey: serde_json::Value| {
+            let mut obs = lifecycle_obs(id, "sync", serde_json::json!(0), serde_json::json!("50"));
+            let payload = obs.backend_payload.as_object_mut().expect("object");
+            payload.insert("tfm_flags".to_owned(), flags);
+            payload.insert("tfm_flags_state".to_owned(), state);
+            payload.insert("setkey_presence".to_owned(), setkey);
+            obs
+        };
+    let obs = [
+        with_evidence(
+            1,
+            serde_json::json!(0),
+            serde_json::json!("known_fips_false"),
+            serde_json::json!("successful"),
+        ),
+        with_evidence(
+            2,
+            serde_json::json!(null),
+            serde_json::json!("stale_association"),
+            serde_json::json!("failed"),
+        ),
+        with_evidence(
+            3,
+            serde_json::json!(null),
+            serde_json::json!("known"),
+            serde_json::json!("successful"),
+        ),
+    ];
+    let text = render_lifecycle_block(&obs);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[1], "lc:1 sync 0 50 0/fips=false successful", "{text}");
+    assert_eq!(
+        lines[2], "lc:2 sync 0 50 unknown(stale_association) failed",
+        "{text}"
+    );
+    assert_eq!(
+        lines[3], "lc:3 sync 0 50 unknown(incoherent) successful",
+        "{text}"
+    );
+}
+
+#[test]
+fn lifecycle_projection_carries_tfm_evidence() {
+    // JSON/JSONL export (payload-v1 projection): the submit-pinned
+    // evidence words ride the artifact instead of being discarded;
+    // absent words stay absent (pre-P1 rows keep six keys).
+    let mut obs = lifecycle_obs(1, "sync", serde_json::json!(0), serde_json::json!("50"));
+    {
+        let payload = obs.backend_payload.as_object_mut().expect("object");
+        payload.insert("tfm_flags".to_owned(), serde_json::json!(0));
+        payload.insert(
+            "tfm_flags_state".to_owned(),
+            serde_json::json!("known_fips_false"),
+        );
+        payload.insert(
+            "setkey_presence".to_owned(),
+            serde_json::json!("successful"),
+        );
+    }
+    let projected = lifecycle_v1_payload(&obs)
+        .expect("lifecycle row projects")
+        .expect("projection validates");
+    assert_eq!(projected["tfm_flags"], 0, "measured zero carried");
+    assert_eq!(projected["tfm_flags_state"], "known_fips_false");
+    assert_eq!(projected["setkey_presence"], "successful");
+    assert!(
+        validate_lifecycle_v1(&projected).is_empty(),
+        "projected evidence validates"
+    );
+    // Incoherent evidence fails the projection closed.
+    obs.backend_payload["tfm_flags"] = serde_json::json!(null);
+    let err = lifecycle_v1_payload(&obs)
+        .expect("lifecycle row projects")
+        .expect_err("incoherent evidence must fail closed");
+    assert!(err.contains("payload-v1"), "names the artifact: {err}");
 }
 
 #[test]

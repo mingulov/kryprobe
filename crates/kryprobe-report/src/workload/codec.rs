@@ -181,9 +181,7 @@ fn unavailability_reason_wire(reason: MetadataUnavailable) -> &'static str {
 }
 
 fn boundary_wire(boundary: ObservationBoundary) -> &'static str {
-    match boundary {
-        ObservationBoundary::ApiReturn => "api_return",
-    }
+    boundary.wire_name()
 }
 
 fn window_wire(window: WorkloadWindow) -> &'static str {
@@ -1193,8 +1191,12 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
             .and_then(Value::as_str)
             .ok_or(WorkloadDecodeError::Inconsistent)?
             .to_string(),
-        boundary: match obj.get("boundary").and_then(Value::as_str) {
-            Some("api_return") => ObservationBoundary::ApiReturn,
+        // The lifecycle boundary word is declared by v4 bytes
+        // only: under the v2/v3 consts it contradicts the frozen
+        // shape (typed conversion refuses, never a partial report).
+        boundary: match (version, obj.get("boundary").and_then(Value::as_str)) {
+            (_, Some("api_return")) => ObservationBoundary::ApiReturn,
+            (ReportVersion::V4, Some("lifecycle")) => ObservationBoundary::Lifecycle,
             _ => return Err(WorkloadDecodeError::Inconsistent),
         },
         rows,

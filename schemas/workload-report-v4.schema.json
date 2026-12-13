@@ -78,9 +78,11 @@
       "maxLength": 256
     },
     "boundary": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 256
+      "description": "Observed boundary the rows were captured at: api_return (kernel crypto API return edge) or lifecycle (request-lifecycle edge carrying submit-pinned transform evidence; declared by lifecycle-backed v4 reports only).",
+      "enum": [
+        "api_return",
+        "lifecycle"
+      ]
     },
     "dictionary": {
       "type": "array",

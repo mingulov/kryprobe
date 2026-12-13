@@ -695,6 +695,10 @@ pub fn assemble_live(input: LiveAssembly) -> Result<WorkloadReport, WorkloadErro
         coverage: input.coverage,
         window: input.window,
         version,
+        // The live aggregate path is an api-returns capture; the
+        // lifecycle boundary enters only through lifecycle-backed
+        // assembly (report crate producer), never here.
+        boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     })
     .map_err(WorkloadError::Build)
 }

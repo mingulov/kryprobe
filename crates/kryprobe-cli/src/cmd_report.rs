@@ -560,8 +560,9 @@ fn render_report_json_with_privacy(
         "partial"
     };
     // Lifecycle rows project to the standalone payload-v1 object
-    // (validated, fail-closed): the report carries exactly the six
-    // schema keys, never the live dispatch envelope.
+    // (validated, fail-closed): the report carries exactly the
+    // schema keys (the six required plus submit-pinned evidence
+    // words when projected), never the live dispatch envelope.
     let mut observations = outcome.observations.clone();
     if !expose_stack_ips {
         crate::privacy::redact_stack_ips(&mut observations);

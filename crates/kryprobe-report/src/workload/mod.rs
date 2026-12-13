@@ -18,12 +18,17 @@
 mod assemble;
 mod codec;
 mod legacy;
+mod lifecycle;
 mod model;
 mod render;
 
 pub use assemble::assemble;
 pub use codec::{WorkloadDecodeError, WorkloadWriteError, report_from_bytes, report_from_reader};
 pub use legacy::{LegacyV1Error, render_legacy_v1};
+pub use lifecycle::{
+    LifecycleEvidenceError, LifecycleEvidenceKey, attach_lifecycle_evidence,
+    lifecycle_evidence_by_key, lifecycle_tfm_meta, lifecycle_tfm_meta_for_observation,
+};
 pub use model::{
     AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
     ReportInterval, ReportLedger, ReportRow, ReportRowInput, ReportScope, ReportSession,

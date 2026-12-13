@@ -1156,6 +1156,7 @@ fn cgroup_zero_identity_refuses_every_ingress() {
             },
             window: None,
             version: kryprobe_report::workload::ReportVersion::V2,
+            boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
         };
         assert!(
             kryprobe_report::workload::assemble(input).is_err(),
@@ -1967,6 +1968,7 @@ fn t1_v4_value() -> serde_json::Value {
         },
         window: Some(WorkloadWindow::Complete),
         version: ReportVersion::V4,
+        boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     };
     let report = assemble(input).expect("v4 assembles");
     assert_eq!(report.version, ReportVersion::V4);
