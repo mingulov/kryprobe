@@ -126,9 +126,11 @@ the qualified guest image) and host `7.3.8-300.fc45.x86_64` (live
 BTF + kallsyms). Every absence claim below is scoped to that
 sampled configuration — vmlinux BTF plus the running kallsyms on
 each build, with the module set loaded at survey time (the el10
-guest sample carries no loaded-module symbols; the host sample was
-taken with `esp4`/`crypto_engine` unloaded) — never "this symbol
-exists nowhere". Same-name symbols from installed-but-unloaded
+guest sample surveys 45,534 tagged module symbols across 47 loaded
+modules — absences are exact-name absences within the sample
+including module tags; the host sample was taken with
+`esp4`/`crypto_engine` unloaded) — never "this symbol exists
+nowhere". Same-name symbols from installed-but-unloaded
 modules are recorded per route with the bar leg that still rejects
 them. The accepted spike (P6 timestamps) is a userspace
 prototype, not a hook — see the last entry.
