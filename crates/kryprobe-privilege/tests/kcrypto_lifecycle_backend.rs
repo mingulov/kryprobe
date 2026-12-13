@@ -387,6 +387,7 @@ fn f8c_lifecycle_event_builder_round_trips() {
             epoch: Some(0),
             tfm_meta: None,
             aead: None,
+            pairing: Default::default(),
         },
     };
     let (header, payload) = lifecycle_event(&record);
@@ -465,6 +466,7 @@ fn n9_skcipher_lengths_project_to_row() {
         epoch: Some(0),
         tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(p[K::FAMILY], serde_json::json!("skcipher"));
@@ -488,6 +490,7 @@ fn n9_aead_lengths_project_to_row() {
             assoclen: Some(32),
             authsize: Some(16),
         }),
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(p[K::FAMILY], serde_json::json!("aead"));
@@ -507,6 +510,7 @@ fn n9_unknown_lengths_stay_null() {
         epoch: None,
         tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(p[K::FAMILY], serde_json::json!("skcipher"));
@@ -535,6 +539,7 @@ fn p1p4_known_tfm_evidence_projects_to_row() {
             setkey: SetkeyPresence::Successful,
         }),
         aead: None,
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(p[K::TFM_FLAGS], serde_json::json!(0x20));
@@ -555,6 +560,7 @@ fn p1p4_known_tfm_evidence_projects_to_row() {
             setkey: SetkeyPresence::NoObservedSetkey,
         }),
         aead: None,
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(
@@ -585,6 +591,7 @@ fn p1p4_unknown_tfm_evidence_projects_reason_to_row() {
             setkey: SetkeyPresence::UnknownLifetime,
         }),
         aead: None,
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(p[K::TFM_FLAGS], serde_json::json!(null));
@@ -604,6 +611,7 @@ fn p1p4_unbound_and_legacy_tfm_evidence_stay_null() {
         epoch: None,
         tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(p[K::TFM_FLAGS], serde_json::json!(null));
@@ -681,6 +689,7 @@ fn pairing_tuple_projects_to_row_and_absent_stays_null() {
         epoch: None,
         tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     };
     let context = ContextIdentity::new(7, 43812, 1000, 1000, 150, ExecutionKind::Proc);
     let (_, payload) = lifecycle_event_paired(&n9_record(meta), Some(&context));

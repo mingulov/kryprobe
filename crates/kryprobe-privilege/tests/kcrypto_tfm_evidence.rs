@@ -11,9 +11,12 @@ use kryprobe_abi::kcrypto_lifecycle::{
     LEDGE_RETURN, LEDGE_SUBMIT, LTFM_MAGIC, LTFM_SITE_ALLOC_SK, LTFM_SITE_DESTROY,
     LTFM_SITE_SETAUTHSIZE, LTFM_SITE_SETKEY_SK, LTFM_TFMFLAGS_OK, LTFM_VERSION,
 };
+use kryprobe_core::kcrypto::Terminal;
 use kryprobe_core::kcrypto::{
     FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason,
 };
+use kryprobe_core::workload::{ContextIdentity, ExecutionKind};
+use kryprobe_privilege::kcrypto_lifecycle::backend::pairing_context_for_record;
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{FipsBitProvenance, SensorCore};
 use kryprobe_privilege::kcrypto_lifecycle::tfm::{TransformTracker, decode_tfm_record};
 
@@ -501,9 +504,9 @@ fn table_pressure_refuses_without_phantom_evidence() {
 /// One 112-byte v7 `LEdge` skcipher encrypt edge (submit carries
 /// cryptlen + driver; return carries the status only).
 fn op_edge(edge: u8, ts: u64, key: u64, invoc: u64, tfm: u64, status: i32) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = edge;
     out[4..6].copy_from_slice(&1u16.to_le_bytes()); // LSITE_ENC
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -660,15 +663,20 @@ fn sensor_ingest_pins_tfm_meta_onto_completed_op() {
 
 #[test]
 fn sensor_bring_up_supplied_fips_bit_derives_compliance() {
-    // I4: a synthetic operator-supplied bit at sensor bring-up is
-    // validated, recorded with provenance, handed to the tracker,
-    // and derives the compliance interpretation on ingest rows.
+    // G3: a candidate bit at sensor bring-up derives compliance
+    // only after per-kernel proof (pinned table for the running
+    // family); provenance records "proven".
     let mut core = SensorCore::new(16, 16, 16, FRONT_OFF, FRONT_OFF, false);
+    let table = [kryprobe_core::kcrypto::PinnedFipsBit {
+        kernel_family: "6.12",
+        bit: 0x20,
+        source: "test fixture (kernel headers, 6.12)",
+    }];
     assert_eq!(
-        core.supply_fips_compliance_bit(Some(0x20)),
+        core.supply_fips_compliance_bit_proven("6.12.0-test", Some(0x20), &table),
         FipsBitProvenance::Supplied { bit: 0x20 }
     );
-    assert_eq!(core.fips_bit_provenance().as_str(), "operator_supplied");
+    assert_eq!(core.fips_bit_provenance().as_str(), "proven");
     core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
     core.ingest_records(&sensor_setkey_success_bytes(0x4004));
     assert_eq!(
@@ -707,6 +715,25 @@ fn sensor_bring_up_unsupplied_fips_bit_warns_and_renders_unknown() {
         FipsBitProvenance::Unsupplied,
         "multi-bit mask refuses validation and falls back unsupplied"
     );
+    // G3: shape-valid but UNPROVEN on the running kernel (the
+    // production pinned table asserts no value) refuses the
+    // interpretation — env shape alone never proves.
+    assert_eq!(
+        core.supply_fips_compliance_bit(Some(0x20)),
+        FipsBitProvenance::Unsupplied,
+        "unproven candidate refuses compliance interpretation"
+    );
+    // Wrong-family pin likewise refuses even with a table present.
+    let table = [kryprobe_core::kcrypto::PinnedFipsBit {
+        kernel_family: "5.15",
+        bit: 0x20,
+        source: "test fixture (other family)",
+    }];
+    assert_eq!(
+        core.supply_fips_compliance_bit_proven("6.12.0-test", Some(0x20), &table),
+        FipsBitProvenance::Unsupplied,
+        "pin for another family never proves this kernel"
+    );
     core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
     assert_eq!(
         core.ingest_records(&[
@@ -739,5 +766,147 @@ fn tracker_views_carry_no_kernel_pointers() {
     assert!(
         !shown.contains("4096"),
         "hex frontend must not render: {shown}"
+    );
+}
+
+/// v8 paired submit: `op_edge` submit + entry-context words
+/// (`LMETA_PAIR_OK`) + algorithm word (`LMETA_ALG_OK`).
+fn paired_submit(key: u64, invoc: u64, tfm: u64) -> Vec<u8> {
+    let mut out = op_edge(LEDGE_SUBMIT, 300, key, invoc, tfm, 0);
+    out[54..56].copy_from_slice(&0x33u16.to_le_bytes());
+    out[112..120].copy_from_slice(&43812u64.to_le_bytes());
+    out[120..128].copy_from_slice(&150u64.to_le_bytes());
+    out[128..132].copy_from_slice(&1000u32.to_le_bytes());
+    out[132..136].copy_from_slice(&1000u32.to_le_bytes());
+    out[136] = 0; // KCTX_PROC
+    out[140..140 + 8].copy_from_slice(b"cbc(aes)");
+    out
+}
+
+fn name_words(name: &str) -> [u64; 16] {
+    let mut padded = [0u8; 128];
+    padded[..name.len()].copy_from_slice(name.as_bytes());
+    let mut words = [0u64; 16];
+    for (i, chunk) in padded.as_chunks::<8>().0.iter().enumerate() {
+        words[i] = u64::from_le_bytes(*chunk);
+    }
+    words
+}
+
+#[test]
+fn paired_live_shape_record_carries_p1_p4_evidence_and_pairing() {
+    // G2 end-to-end (live-shape bytes): alloc + setkey + paired
+    // submit/return through SensorCore — the completed record
+    // carries P1/P4 evidence AND computes the aggregate accounting
+    // key exactly as the aggregate sensor would (`kh_of` twin).
+    let mut core = SensorCore::new(16, 16, 16, FRONT_OFF, FRONT_OFF, false);
+    core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
+    core.ingest_records(&sensor_setkey_success_bytes(0x4004));
+    assert_eq!(
+        core.ingest_records(&[
+            paired_submit(0xabc, 0x9000, FRONT),
+            op_edge(LEDGE_RETURN, 350, 0xabc, 0x9000, 0, 0),
+        ]),
+        1
+    );
+    let done = core.take_completed();
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+        done[0].meta.tfm_meta,
+        Some(TfmMeta {
+            flags: TfmFlagsState::Known {
+                flags: 0x20,
+                fips_compliance: None
+            },
+            setkey: SetkeyPresence::Successful,
+        }),
+        "paired record carries P1/P4 evidence end to end"
+    );
+    let kh = kryprobe_abi::kcrypto_agg::kh_of(
+        1,
+        3,
+        0,
+        0,
+        &name_words("cbc(aes)"),
+        &name_words("aes-xts-plain64"),
+    );
+    assert_eq!(
+        pairing_context_for_record(&done[0]),
+        Some(ContextIdentity::new(
+            kh,
+            43812,
+            1000,
+            1000,
+            150,
+            ExecutionKind::Proc
+        )),
+        "pair_kh equals the aggregate sensor computation"
+    );
+}
+
+#[test]
+fn kh_mismatch_and_incomplete_facts_never_pair() {
+    // G2 negatives: a divergent result class computes a different
+    // kh (never the aggregate row's), and every incomplete fact
+    // set refuses pairing outright (honest unknown, never guessed).
+    let err_kh = kryprobe_abi::kcrypto_agg::kh_of(
+        1,
+        3,
+        1,
+        0,
+        &name_words("cbc(aes)"),
+        &name_words("aes-xts-plain64"),
+    );
+    let mut core = SensorCore::new(16, 16, 16, FRONT_OFF, FRONT_OFF, false);
+    core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
+    core.ingest_records(&sensor_setkey_success_bytes(0x4004));
+    assert_eq!(
+        core.ingest_records(&[
+            paired_submit(0xabe, 0x9002, FRONT),
+            op_edge(LEDGE_RETURN, 350, 0xabe, 0x9002, 0, -5),
+        ]),
+        1
+    );
+    let done = core.take_completed();
+    let paired = pairing_context_for_record(&done[0]).expect("sync error still pairs");
+    assert_eq!(
+        paired.kh, err_kh,
+        "EIO classifies KRES_ERR like the aggregate"
+    );
+    // Callback/unknown terminals never pair (the aggregate keys
+    // the submit return, not the completion).
+    let mut rec = done[0];
+    rec.terminal = Terminal::Callback(0);
+    assert_eq!(
+        pairing_context_for_record(&rec),
+        None,
+        "callback never pairs"
+    );
+    rec.terminal = Terminal::Unknown;
+    assert_eq!(
+        pairing_context_for_record(&rec),
+        None,
+        "unknown never pairs"
+    );
+    rec.terminal = Terminal::Sync(0);
+    rec.meta.pairing.drv_truncated = true;
+    assert_eq!(
+        pairing_context_for_record(&rec),
+        None,
+        "truncated driver name never pairs"
+    );
+    rec.meta.pairing.drv_truncated = false;
+    rec.meta.pairing.alg_ok = false;
+    assert_eq!(
+        pairing_context_for_record(&rec),
+        None,
+        "unchased algorithm never pairs"
+    );
+    rec.meta.pairing.alg_ok = true;
+    rec.meta.pairing.entry = None;
+    assert_eq!(
+        pairing_context_for_record(&rec),
+        None,
+        "unclaimed entry context never pairs"
     );
 }

@@ -41,9 +41,9 @@ fn aead_op(
     authsize: Option<u32>,
     drv: &[u8],
 ) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -111,9 +111,9 @@ fn tfm_edge(
 /// One 112-byte v7 `LEdge` fixture-callback half (accepted async
 /// schedule: key + status + ts, invoc 0, zero metadata).
 fn cb_kxc(key: u64, ts_ns: u64, status: i32) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = CALLBACK;
     out[4..6].copy_from_slice(&CB_KXC.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -238,9 +238,9 @@ fn skcipher_submits_carry_no_aead_extension() {
     let mut core = SensorCore::new(16, 16, 16, 8, 8, true);
     let key = 0xabc_u64;
     let frontend = 0xFFFF_8880_0000_1000_u64;
-    let mut submit = vec![0u8; 112];
+    let mut submit = vec![0u8; 208];
     submit[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    submit[2] = 7;
+    submit[2] = 8;
     submit[3] = 1;
     submit[4..6].copy_from_slice(&1u16.to_le_bytes());
     submit[8..16].copy_from_slice(&key.to_le_bytes());
@@ -252,9 +252,9 @@ fn skcipher_submits_carry_no_aead_extension() {
     submit[52] = 1;
     submit[53] = 1;
     submit[54..56].copy_from_slice(&0x03u16.to_le_bytes());
-    let mut ret = vec![0u8; 112];
+    let mut ret = vec![0u8; 208];
     ret[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    ret[2] = 7;
+    ret[2] = 8;
     ret[3] = 2;
     ret[4..6].copy_from_slice(&1u16.to_le_bytes());
     ret[8..16].copy_from_slice(&key.to_le_bytes());
@@ -278,6 +278,7 @@ fn skcipher_submits_carry_no_aead_extension() {
             assoclen: Some(32),
             authsize: Some(16),
         }),
+        pairing: Default::default(),
     };
     assert_eq!(meta.aead.unwrap().assoclen, Some(32));
     assert_eq!(meta.aead.unwrap().authsize, Some(16));
@@ -574,9 +575,9 @@ fn lagmax_window_bounds_known_staleness() {
     core.reset_lagmax_ns();
     let now = monotonic_ns().expect("monotonic clock");
     let ts = now.saturating_sub(5_000_000);
-    let mut edge = vec![0u8; 112];
+    let mut edge = vec![0u8; 208];
     edge[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    edge[2] = 7;
+    edge[2] = 8;
     edge[3] = 1;
     edge[4..6].copy_from_slice(&1u16.to_le_bytes());
     edge[8..16].copy_from_slice(&0xabc_u64.to_le_bytes());
@@ -588,9 +589,9 @@ fn lagmax_window_bounds_known_staleness() {
     edge[52] = 1;
     edge[53] = 1;
     edge[54..56].copy_from_slice(&0x03u16.to_le_bytes());
-    let mut ret = vec![0u8; 112];
+    let mut ret = vec![0u8; 208];
     ret[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    ret[2] = 7;
+    ret[2] = 8;
     ret[3] = 2;
     ret[4..6].copy_from_slice(&1u16.to_le_bytes());
     ret[8..16].copy_from_slice(&0xabc_u64.to_le_bytes());

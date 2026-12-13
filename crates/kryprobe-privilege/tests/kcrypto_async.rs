@@ -42,6 +42,7 @@ fn meta() -> RequestMeta {
         epoch: Some(0),
         tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     }
 }
 
@@ -793,9 +794,9 @@ fn edge_v7(
     req_flags: Option<u32>,
     drv: &[u8],
 ) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -826,9 +827,9 @@ fn edge_v7(
 /// status + ts; invoc 0 (names no fsession invocation); zero
 /// metadata/tfm/drv (submit owns those facts); flags 0.
 fn cb_v7(site: u16, key: u64, ts_ns: u64, status: i32) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = CALLBACK;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());

@@ -36,7 +36,7 @@ use kryprobe_core::evidence::payload_keys as K;
 use kryprobe_core::evidence::{IntegrityRef, IntegritySummary, NativeObservation, NativeResult};
 use kryprobe_core::ids::{ObservationId, PlanGeneration};
 use kryprobe_core::kcrypto::{
-    LifecycleFamily, RequestRecord, SetkeyPresence, Terminal, TfmFlagsState,
+    LifecycleFamily, OpDirection, RequestRecord, SetkeyPresence, Terminal, TfmFlagsState,
 };
 use kryprobe_core::plan::{CapabilityRequirements, OffsetProbe};
 use kryprobe_core::workload::ContextIdentity;
@@ -808,6 +808,105 @@ pub fn lifecycle_event_paired(
         reserved: 0,
     };
     (header, payload)
+}
+
+/// Canonical 128-byte name words for `kh_of` (NUL-canonicalization
+/// inside `kh_of` makes dirty padding hash as zero — in-bound
+/// names from the v8 words hash exactly as the aggregate sensor's
+/// full-width words do).
+fn pairing_name_words<const N: usize>(bytes: &[u8; N]) -> [u64; 16] {
+    let mut padded = [0u8; 128];
+    padded[..N].copy_from_slice(bytes);
+    let mut words = [0u64; 16];
+    for (i, chunk) in padded.as_chunks::<8>().0.iter().enumerate() {
+        words[i] = u64::from_le_bytes(*chunk);
+    }
+    words
+}
+
+/// Aggregate result-class twin of the BPF `classify_ret`
+/// (`crates/bpf-kcrypto/src/bin/kcrypto.rs`): 0 → ok; `-EINPROGRESS`
+/// (115) / `-EBUSY` (16) → queued; other `<0` → error; positive
+/// returns count as ok. A lifecycle `Sync` terminal classifies
+/// exactly as the aggregate row for the same call — or `kh`
+/// differs and the row honestly never pairs.
+fn pairing_res_class(status: i32) -> u8 {
+    use kryprobe_abi::kcrypto_agg::{KRES_ERR, KRES_OK, KRES_QUEUED};
+    if status == 0 {
+        KRES_OK
+    } else if status == -115 || status == -16 {
+        KRES_QUEUED
+    } else if status < 0 {
+        KRES_ERR
+    } else {
+        KRES_OK
+    }
+}
+
+/// Completion-time pairing computation (Task G2 BPF fill consumer):
+/// derive the aggregate row's accounting key from the submit-pinned
+/// pairing facts + the terminal result class, exactly as the
+/// aggregate sensor computes `kh` (`kh_of` over family/op/result/
+/// context + canonical names). Returns `Some` only on a complete,
+/// sync-terminal, untruncated fact set; every other shape returns
+/// `None` (rows keep explicit unknowns — never a guessed join).
+/// Callback/unknown terminals never pair: the aggregate population
+/// keys the submit return, not the completion callback.
+#[must_use]
+pub fn pairing_context_for_record(record: &RequestRecord) -> Option<ContextIdentity> {
+    use kryprobe_abi::kcrypto_agg::{
+        KCTX_KTHREAD, KCTX_PROC, KCTX_UNKNOWN, KFAM_AEAD, KFAM_SK, KOP_DEC, KOP_ENC, kh_of,
+    };
+    let Terminal::Sync(status) = record.terminal else {
+        return None;
+    };
+    let facts = &record.meta.pairing;
+    let entry = facts.entry?;
+    if !facts.alg_ok || facts.drv_truncated {
+        return None;
+    }
+    // Empty names carry no identity (unreadable chase) — never pair.
+    if facts.alg_name.first() == Some(&0) || facts.drv_name.first() == Some(&0) {
+        return None;
+    }
+    let (kind, ctx_byte) = match entry.ctx {
+        KCTX_PROC => (kryprobe_core::workload::ExecutionKind::Proc, KCTX_PROC),
+        KCTX_KTHREAD => (
+            kryprobe_core::workload::ExecutionKind::Kthread,
+            KCTX_KTHREAD,
+        ),
+        KCTX_UNKNOWN => (
+            kryprobe_core::workload::ExecutionKind::Unknown,
+            KCTX_UNKNOWN,
+        ),
+        _ => return None,
+    };
+    let fam = match record.meta.family {
+        LifecycleFamily::Skcipher => KFAM_SK,
+        LifecycleFamily::Aead => KFAM_AEAD,
+    };
+    let op = match record.meta.direction {
+        OpDirection::Encrypt => KOP_ENC,
+        OpDirection::Decrypt => KOP_DEC,
+    };
+    let alg_words = pairing_name_words(&facts.alg_name);
+    let drv_words = pairing_name_words(&facts.drv_name);
+    let kh = kh_of(
+        fam,
+        op,
+        pairing_res_class(status),
+        ctx_byte,
+        &alg_words,
+        &drv_words,
+    );
+    Some(ContextIdentity::new(
+        kh,
+        entry.cgroup,
+        entry.tgid,
+        entry.uid,
+        entry.start_ns,
+        kind,
+    ))
 }
 
 /// Final-ledger → integrity (every loss counter lands somewhere —

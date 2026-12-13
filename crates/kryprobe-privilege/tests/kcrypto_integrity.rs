@@ -31,6 +31,7 @@ fn meta() -> RequestMeta {
         epoch: Some(0),
         tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     }
 }
 
@@ -182,9 +183,9 @@ fn edge_bytes(
     flags: u16,
     invoc: u64,
 ) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[6..8].copy_from_slice(&flags.to_le_bytes());

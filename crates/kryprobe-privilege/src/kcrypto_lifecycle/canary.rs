@@ -3243,6 +3243,7 @@ mod tests {
             epoch: Some(0),
             tfm_meta: None,
             aead: None,
+            pairing: Default::default(),
         }
     }
 
@@ -3268,6 +3269,7 @@ mod tests {
                 assoclen: Some(assoc),
                 authsize: Some(authsize),
             }),
+            pairing: Default::default(),
         }
     }
 

@@ -46,9 +46,9 @@ fn edge_v7(
     req_flags: Option<u32>,
     drv: &[u8],
 ) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());

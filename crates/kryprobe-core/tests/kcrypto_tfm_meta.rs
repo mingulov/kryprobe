@@ -5,7 +5,8 @@
 //! BPF-side twins are pinned in `kryprobe-bpf-shared`.
 
 use kryprobe_core::kcrypto::{
-    FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason,
+    FipsComplianceBit, FipsProofError, PINNED_FIPS_BITS, PinnedFipsBit, SetkeyPresence,
+    TfmFlagsState, TfmMeta, TfmUnknownReason, kernel_family_of, prove_fips_bit,
 };
 
 #[test]
@@ -26,6 +27,84 @@ fn fips_bit_accepts_single_bits_and_applies() {
         assert!(!validated.applies(0));
         assert!(!validated.applies(bit.wrapping_sub(1) & !bit | (bit >> 1)));
     }
+}
+
+#[test]
+fn fips_proof_accepts_only_the_pinned_bit_for_the_running_family() {
+    // G3: env/shape alone never proves — the candidate must equal
+    // the pinned bit for the running kernel family.
+    let table = [PinnedFipsBit {
+        kernel_family: "6.12",
+        bit: 0x20,
+        source: "test fixture (kernel headers, 6.12)",
+    }];
+    let proven = prove_fips_bit("6.12.0-243.el10.x86_64", 0x20, &table).expect("pinned match");
+    assert!(proven.applies(0x21));
+    assert!(!proven.applies(0x01));
+    // Second target shape proves independently.
+    let table7 = [PinnedFipsBit {
+        kernel_family: "7.3",
+        bit: 0x40,
+        source: "test fixture (kernel headers, 7.3)",
+    }];
+    assert!(prove_fips_bit("7.3.1", 0x40, &table7).is_ok());
+}
+
+#[test]
+fn fips_proof_refuses_unproven_candidates_without_echoing_identity() {
+    let table = [PinnedFipsBit {
+        kernel_family: "6.12",
+        bit: 0x20,
+        source: "test fixture (kernel headers, 6.12)",
+    }];
+    // Wrong family: no pin covers the running kernel.
+    assert_eq!(
+        prove_fips_bit("5.15.0-lts", 0x20, &table),
+        Err(FipsProofError::UnprovenKernel)
+    );
+    // Right family, wrong bit: the pin names a different value.
+    assert_eq!(
+        prove_fips_bit("6.12.9", 0x40, &table),
+        Err(FipsProofError::BitMismatch)
+    );
+    // Empty production table proves nothing (no guessed pins).
+    assert_eq!(
+        prove_fips_bit("6.12.0", 0x20, PINNED_FIPS_BITS),
+        Err(FipsProofError::UnprovenKernel)
+    );
+    // Unparseable identity proves nothing.
+    assert_eq!(
+        prove_fips_bit("custom-kernel", 0x20, &table),
+        Err(FipsProofError::UnprovenKernel)
+    );
+    // Shape refusals precede the table lookup.
+    assert_eq!(
+        prove_fips_bit("6.12.0", 0, &table),
+        Err(FipsProofError::BadShape(
+            FipsComplianceBit::validate(0).unwrap_err()
+        ))
+    );
+    assert_eq!(
+        prove_fips_bit("6.12.0", 0b11, &table),
+        Err(FipsProofError::BadShape(
+            FipsComplianceBit::validate(0b11).unwrap_err()
+        ))
+    );
+    // Diagnostics never echo the running kernel identity spelling.
+    let shown = FipsProofError::UnprovenKernel.to_string();
+    assert!(!shown.contains("5.15"));
+}
+
+#[test]
+fn kernel_family_extracts_major_minor_only() {
+    assert_eq!(kernel_family_of("6.12.0-243.el10.x86_64"), Some("6.12"));
+    assert_eq!(kernel_family_of("7.3.1"), Some("7.3"));
+    assert_eq!(kernel_family_of("7.0.0-38-generic/boot-A"), Some("7.0"));
+    assert_eq!(kernel_family_of("6.12"), Some("6.12"));
+    assert_eq!(kernel_family_of("custom-kernel"), None);
+    assert_eq!(kernel_family_of("6"), None);
+    assert_eq!(kernel_family_of(""), None);
+    assert_eq!(kernel_family_of(".12.0"), None);
 }
 
 #[test]
