@@ -30,7 +30,9 @@
 //! [`register_kcrypto_profile`], so they can never choose different
 //! profiles/decoders.
 
-use crate::workload::{TerminalWorkload, WorkloadCapture, execution_kind_for_ctx, join_capture};
+use crate::workload::{
+    LenJoin, TerminalWorkload, WorkloadCapture, execution_kind_for_ctx, join_capture,
+};
 use kryprobe_abi::kcrypto_agg::kh_of;
 use kryprobe_core::backend::{
     Backend, BackendRegistry, BackendSummary, ConfigureContext, DecodeContext, DetectContext,
@@ -3227,10 +3229,24 @@ fn run_live_session_inner(
                 .workload_terminal
                 .as_ref()
                 .ok_or_else(|| LiveError::Internal("workload terminal missing".to_owned()))?;
-            outcome.workload_capture = Some(
-                join_capture(terminal, &ctx_rows, refused)
-                    .map_err(|err| LiveError::Internal(format!("workload join: {err}")))?,
-            );
+            let mut capture = join_capture(terminal, &ctx_rows, refused)
+                .map_err(|err| LiveError::Internal(format!("workload join: {err}")))?;
+            // v0.5.0 P2/P3 length bundle (same frozen maps, next
+            // read): tails from the walk above plus the auxiliary
+            // snapshot — the v4 join inputs. An unreadable bundle
+            // is unavailable evidence (legacy v2/v3 bytes carry no
+            // evidence claim), never a failed capture.
+            match concrete.session_len_join(generation) {
+                Ok(snap) => {
+                    capture.len_join = Some(LenJoin::from_snapshots(&ctx_rows, snap));
+                }
+                Err(err) => {
+                    eprintln!(
+                        "kryprobe: note: length evidence unavailable ({err}); workload report omits P2/P3 fields"
+                    );
+                }
+            }
+            outcome.workload_capture = Some(capture);
         }
         Ok(outcome)
     })();

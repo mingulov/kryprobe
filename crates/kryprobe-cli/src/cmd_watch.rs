@@ -565,6 +565,7 @@ pub(crate) mod fixtures {
             refused_inserts: 0,
             interval_start_ns: 100,
             interval_end_ns: 1000,
+            len_join: None,
         }
     }
 
