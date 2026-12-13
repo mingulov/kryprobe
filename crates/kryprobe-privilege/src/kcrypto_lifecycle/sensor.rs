@@ -458,6 +458,59 @@ pub struct SessionContext {
     pub enrichment: EnrichmentStatus,
 }
 
+/// Provenance of the per-target FIPS-compliance bit supplied at
+/// sensor bring-up (I4/R-A2): the operator-supplied value validated
+/// by shape, or the explicit unsupplied verdict (warned loudly,
+/// capture never refused — compliance renders unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FipsBitProvenance {
+    /// Operator supplied a bit at bring-up; `bit` is the validated
+    /// single-bit mask (recorded for audit, never assumed).
+    Supplied {
+        /// Validated single-bit mask.
+        bit: u32,
+    },
+    /// No usable bit was supplied (absent or invalid): the FIPS
+    /// interpretation stays unknown on every row.
+    Unsupplied,
+}
+
+impl FipsBitProvenance {
+    /// Stable provenance word.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Supplied { .. } => "operator_supplied",
+            Self::Unsupplied => "bit unsupplied",
+        }
+    }
+}
+
+/// Operator config source for the per-target FIPS-compliance bit
+/// (I4): `KRYPROBE_FIPS_COMPLIANCE_BIT` (decimal, or `0x` hex) at
+/// sensor bring-up. Absent/unparsable yields `None` — the caller
+/// routes through [`SensorCore::supply_fips_compliance_bit`], which
+/// warns and records "bit unsupplied" (never refuses capture).
+#[must_use]
+pub fn fips_compliance_bit_config() -> Option<u32> {
+    let raw = std::env::var("KRYPROBE_FIPS_COMPLIANCE_BIT").ok()?;
+    let text = raw.trim();
+    let parsed = text
+        .strip_prefix("0x")
+        .map_or_else(|| text.parse::<u32>(), |hex| u32::from_str_radix(hex, 16));
+    match parsed {
+        Ok(bit) => Some(bit),
+        Err(_) => {
+            eprintln!(
+                "kryprobe: WARNING: KRYPROBE_FIPS_COMPLIANCE_BIT is not a u32 \
+                 (decimal or 0x hex); treating the FIPS bit as unsupplied \
+                 (fips=unknown on every row)"
+            );
+            None
+        }
+    }
+}
+
 /// Pure ingest core: decoder + reducer + completed records (no fds,
 /// no syscalls — the unit-testable heart of the drain).
 #[derive(Debug)]
@@ -469,6 +522,9 @@ pub struct SensorCore {
     ledger_capacity: usize,
     retained_dropped: u64,
     tfm: TransformTracker,
+    /// FIPS-bit bring-up provenance (I4: supplied-validated vs
+    /// unsupplied — recorded state, consulted by receivers/tests).
+    fips_provenance: FipsBitProvenance,
     /// Window-max ingest lag in ns (R1 drain-lag gap): max over
     /// ingested edges of (ingest `CLOCK_MONOTONIC` − edge `ts_ns`),
     /// saturating. Reset + read per drain window by
@@ -516,6 +572,7 @@ impl SensorCore {
                 aead_frontend_off,
                 refcnt_present,
             ),
+            fips_provenance: FipsBitProvenance::Unsupplied,
             lagmax_ns: None,
         }
     }
@@ -553,6 +610,48 @@ impl SensorCore {
     #[must_use]
     pub fn tfm(&self) -> &TransformTracker {
         &self.tfm
+    }
+
+    /// Supply the per-target FIPS-compliance bit at sensor bring-up
+    /// (I4 arm-path config): validate the operator-supplied mask by
+    /// shape and hand it to the tracker; record the provenance.
+    /// Absent or invalid NEVER refuses capture (R-A2): warn loudly,
+    /// record "bit unsupplied", and every row renders `fips=unknown`
+    /// (fail-closed evidence) until a valid bit is supplied.
+    pub fn supply_fips_compliance_bit(&mut self, raw_bit: Option<u32>) -> FipsBitProvenance {
+        match raw_bit {
+            Some(raw) => match kryprobe_core::kcrypto::FipsComplianceBit::validate(raw) {
+                Ok(bit) => {
+                    self.tfm.set_fips_compliance_bit(Some(bit));
+                    self.fips_provenance = FipsBitProvenance::Supplied { bit: raw };
+                }
+                Err(err) => {
+                    eprintln!(
+                        "kryprobe: WARNING: operator-supplied FIPS-compliance bit \
+                         {raw:#x} refused validation ({err}); treating the bit as \
+                         unsupplied (fips=unknown on every row)"
+                    );
+                    self.tfm.set_fips_compliance_bit(None);
+                    self.fips_provenance = FipsBitProvenance::Unsupplied;
+                }
+            },
+            None => {
+                eprintln!(
+                    "kryprobe: WARNING: no per-target FIPS-compliance bit supplied \
+                     at sensor bring-up (KRYPROBE_FIPS_COMPLIANCE_BIT unset); \
+                     bit unsupplied — fips=unknown on every row"
+                );
+                self.tfm.set_fips_compliance_bit(None);
+                self.fips_provenance = FipsBitProvenance::Unsupplied;
+            }
+        }
+        self.fips_provenance
+    }
+
+    /// Recorded FIPS-bit bring-up provenance (I4).
+    #[must_use]
+    pub fn fips_bit_provenance(&self) -> FipsBitProvenance {
+        self.fips_provenance
     }
 
     /// Retain completions up to the ledger bound; past the bound the
@@ -869,10 +968,25 @@ impl LifecycleSensor {
     /// ring, then arm (M1: arm-after-links). Fails unless the full
     /// profile attaches AND arms (all-or-nothing: a failed arm drops
     /// the attached-but-disarmed sensor with the error, so a returned
-    /// error always means no live sensor).
+    /// error always means no live sensor). No FIPS bit is supplied
+    /// here (provenance "bit unsupplied", warned) — prefer
+    /// [`Self::bring_up_with_fips_bit`] with the operator config.
     pub fn bring_up(
         object_bytes: &[u8],
         token_fd: Option<RawFd>,
+    ) -> Result<(Self, Vec<ConfiguredPoint>), ConfiguredError> {
+        Self::bring_up_with_fips_bit(object_bytes, token_fd, None)
+    }
+
+    /// Bring up with the operator-supplied per-target
+    /// FIPS-compliance bit (I4 arm-path config, raw mask): supplied
+    /// to the ingest core before the sensor arms, validated by
+    /// shape there, provenance recorded. Absent/invalid warns and
+    /// records "bit unsupplied" — never refuses bring-up (R-A2).
+    pub fn bring_up_with_fips_bit(
+        object_bytes: &[u8],
+        token_fd: Option<RawFd>,
+        fips_bit: Option<u32>,
     ) -> Result<(Self, Vec<ConfiguredPoint>), ConfiguredError> {
         // Claim the process share first (no cross-profile capture: a
         // live api-returns session refuses this typed — and no second
@@ -920,19 +1034,25 @@ impl LifecycleSensor {
                 Ok(snap) => (Some(snap), None),
                 Err(err) => (None, Some(err.to_string())),
             };
+        // I4: the operator-supplied FIPS bit enters the tracker at
+        // bring-up (validated + provenance-recorded there; absent
+        // warns, never refuses — this runs after arm so the warn
+        // ordering vs arming is irrelevant to evidence).
+        let mut core = SensorCore::new(
+            4096,
+            4096,
+            4096,
+            offsets.sk_base,
+            offsets.aead_base,
+            offsets.refcnt_present,
+        );
+        core.supply_fips_compliance_bit(fips_bit);
         Ok((
             Self {
                 configured,
                 area,
                 consumer: 0,
-                core: SensorCore::new(
-                    4096,
-                    4096,
-                    4096,
-                    offsets.sk_base,
-                    offsets.aead_base,
-                    offsets.refcnt_present,
-                ),
+                core,
                 session,
                 state: SensorState::Admit,
                 baseline,
@@ -951,6 +1071,13 @@ impl LifecycleSensor {
     #[must_use]
     pub fn sensor_state(&self) -> SensorState {
         self.state
+    }
+
+    /// Recorded FIPS-bit bring-up provenance (I4: operator-supplied
+    /// validated mask vs "bit unsupplied").
+    #[must_use]
+    pub fn fips_bit_provenance(&self) -> FipsBitProvenance {
+        self.core.fips_bit_provenance()
     }
 
     /// Pre-arm identity baseline (M2 receipts: kernel prog/map/link

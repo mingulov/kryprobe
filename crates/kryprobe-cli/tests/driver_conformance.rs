@@ -854,7 +854,8 @@ impl Backend for ConformanceLifecycleBackend {
         for key in obj.keys() {
             match key.as_str() {
                 "request_id" | "terminal" | "status" | "duration_ns" | "tfm_id" | "family"
-                | "cryptlen" | "assoclen" | "authsize" => {}
+                | "cryptlen" | "assoclen" | "authsize" | "tfm_flags" | "tfm_flags_state"
+                | "setkey_presence" => {}
                 _ => return Err(corrupt("envelope_key")),
             }
         }
@@ -952,6 +953,9 @@ impl Backend for ConformanceLifecycleBackend {
                 "cryptlen": get("cryptlen")?,
                 "assoclen": get("assoclen")?,
                 "authsize": get("authsize")?,
+                "tfm_flags": obj.get("tfm_flags").cloned().unwrap_or(serde_json::Value::Null),
+                "tfm_flags_state": obj.get("tfm_flags_state").cloned().unwrap_or(serde_json::Value::Null),
+                "setkey_presence": obj.get("setkey_presence").cloned().unwrap_or(serde_json::Value::Null),
             }),
         })
     }

@@ -17,7 +17,7 @@ use crate::kcrypto_backend::object::lifecycle_object_bytes;
 use crate::kcrypto_backend::{btf_unsupported, charge, configured_error_to_backend};
 use crate::kcrypto_lifecycle::profile::{LIFECYCLE_MAPS, LifecycleProfile, manifest};
 use crate::kcrypto_lifecycle::sensor::{
-    DrainOutcome, LifecycleLedger, LifecycleSensor, QuietOutcome,
+    DrainOutcome, LifecycleLedger, LifecycleSensor, QuietOutcome, fips_compliance_bit_config,
 };
 use crate::kcrypto_lifecycle::view::prog_miss_delta_sum;
 use crate::probe::{ProbeOutcome, fsession_capable};
@@ -35,7 +35,9 @@ use kryprobe_core::error::{
 use kryprobe_core::evidence::payload_keys as K;
 use kryprobe_core::evidence::{IntegrityRef, IntegritySummary, NativeObservation, NativeResult};
 use kryprobe_core::ids::{ObservationId, PlanGeneration};
-use kryprobe_core::kcrypto::{LifecycleFamily, RequestRecord, Terminal};
+use kryprobe_core::kcrypto::{
+    LifecycleFamily, RequestRecord, SetkeyPresence, Terminal, TfmFlagsState,
+};
 use kryprobe_core::plan::{CapabilityRequirements, OffsetProbe};
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -370,8 +372,9 @@ pub fn register_lifecycle_shared(
 /// Strict decode envelope: one completed request lifecycle as JSON
 /// (manual `Value` walk — privilege takes no serde derive; the key
 /// set is closed: unknown fields refuse, never skimmed). The four
-/// size words (P6-N9) are OPTIONAL — pre-N9 5-key envelopes still
-/// decode, with sizes unknown.
+/// size words (P6-N9) and the three P1/P4 tfm-evidence words are
+/// OPTIONAL — pre-N9 5-key and pre-P1 envelopes still decode, with
+/// sizes/evidence unknown.
 struct LifecycleEnvelope {
     request_id: u64,
     terminal: ValidTerminal,
@@ -381,6 +384,39 @@ struct LifecycleEnvelope {
     cryptlen: Option<u32>,
     assoclen: Option<u32>,
     authsize: Option<u32>,
+    tfm_flags: Option<u32>,
+    tfm_flags_state: Option<String>,
+    setkey_presence: Option<String>,
+}
+
+/// Closed `tfm_flags_state` word for one flags state (P1/P4
+/// envelope projection): the known arm encodes the FIPS
+/// interpretation (`known` = interpretation unknown, raw word
+/// known); the unknown arm is the reason's wire name. Null
+/// (absent) is reserved for rows no tfm evidence bound.
+fn tfm_flags_state_word(flags: &TfmFlagsState) -> &'static str {
+    match flags {
+        TfmFlagsState::Known {
+            fips_compliance: Some(true),
+            ..
+        } => "known_fips_true",
+        TfmFlagsState::Known {
+            fips_compliance: Some(false),
+            ..
+        } => "known_fips_false",
+        TfmFlagsState::Known {
+            fips_compliance: None,
+            ..
+        } => "known",
+        TfmFlagsState::Unknown(reason) => reason.wire_name(),
+    }
+}
+
+/// Whether `word` is in the closed `tfm_flags_state` vocabulary
+/// (the three known words plus every unknown-reason wire name).
+fn tfm_flags_state_word_valid(word: &str) -> bool {
+    matches!(word, "known" | "known_fips_true" | "known_fips_false")
+        || kryprobe_core::kcrypto::TfmUnknownReason::from_wire_name(word).is_some()
 }
 
 /// Validated terminal kind plus the exact status.
@@ -405,7 +441,8 @@ fn parse_lifecycle_envelope(payload: &[u8]) -> Result<LifecycleEnvelope, Backend
     for key in obj.keys() {
         match key.as_str() {
             "request_id" | "terminal" | "status" | "duration_ns" | "tfm_id" | "family"
-            | "cryptlen" | "assoclen" | "authsize" => {}
+            | "cryptlen" | "assoclen" | "authsize" | "tfm_flags" | "tfm_flags_state"
+            | "setkey_presence" => {}
             // Input-free (T05 `UnknownKey` precedent): the name is
             // untrusted input and could smuggle key material.
             _ => return Err(input("unknown envelope key present".to_owned())),
@@ -496,6 +533,55 @@ fn parse_lifecycle_envelope(payload: &[u8]) -> Result<LifecycleEnvelope, Backend
         }
     }
     let [cryptlen, assoclen, authsize] = lengths;
+    // P1/P4 tfm-evidence words: optional like the size words
+    // (absent/null on pre-P1 envelopes and unbound rows), validated
+    // when present (u32|null flags; closed state/presence words).
+    let tfm_flags = match obj.get("tfm_flags") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| input("tfm_flags is not a u32|null".to_owned()))?,
+        ),
+    };
+    let tfm_flags_state = match obj.get("tfm_flags_state") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(state)) if tfm_flags_state_word_valid(state) => {
+            Some(state.clone())
+        }
+        _ => {
+            return Err(input(
+                "tfm_flags_state is not a closed word|null".to_owned(),
+            ));
+        }
+    };
+    let setkey_presence = match obj.get("setkey_presence") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(word)) if SetkeyPresence::from_wire_name(word).is_some() => {
+            Some(word.clone())
+        }
+        _ => {
+            return Err(input(
+                "setkey_presence is not a closed word|null".to_owned(),
+            ));
+        }
+    };
+    // Coherence (input-free): a known state carries its measured
+    // word (0 included); an unknown reason never carries one; a
+    // bare word with no state is not evidence.
+    let known_state = matches!(
+        tfm_flags_state.as_deref(),
+        Some("known" | "known_fips_true" | "known_fips_false")
+    );
+    if (known_state && tfm_flags.is_none())
+        || (!known_state && tfm_flags.is_some())
+        || (tfm_flags_state.is_none() && setkey_presence.is_some())
+    {
+        return Err(input(
+            "tfm_flags/tfm_flags_state/setkey_presence incoherent".to_owned(),
+        ));
+    }
     Ok(LifecycleEnvelope {
         request_id,
         terminal,
@@ -505,6 +591,9 @@ fn parse_lifecycle_envelope(payload: &[u8]) -> Result<LifecycleEnvelope, Backend
         cryptlen,
         assoclen,
         authsize,
+        tfm_flags,
+        tfm_flags_state,
+        setkey_presence,
     })
 }
 
@@ -558,6 +647,9 @@ fn observation_for_lifecycle(env: &LifecycleEnvelope, id: ObservationId) -> Nati
         K::CRYPTLEN: env.cryptlen,
         K::ASSOCLEN: env.assoclen,
         K::AUTHSIZE: env.authsize,
+        K::TFM_FLAGS: env.tfm_flags,
+        K::TFM_FLAGS_STATE: env.tfm_flags_state,
+        K::SETKEY_PRESENCE: env.setkey_presence,
     });
     NativeObservation {
         id,
@@ -607,6 +699,17 @@ pub fn lifecycle_event(record: &RequestRecord) -> (RawEventHeader, Vec<u8>) {
         Some(aead) => (aead.assoclen, aead.authsize),
         None => (None, None),
     };
+    // P1/P4: the submit-pinned transform evidence rides the same
+    // envelope (each word separately; all null when no evidence
+    // bound the row — never zeros as data).
+    let (tfm_flags, tfm_flags_state, setkey_presence) = match record.meta.tfm_meta {
+        Some(meta) => (
+            meta.flags.flags_value(),
+            Some(tfm_flags_state_word(&meta.flags)),
+            Some(meta.setkey.wire_name()),
+        ),
+        None => (None, None, None),
+    };
     let payload = serde_json::json!({
         "request_id": record.id,
         "terminal": terminal,
@@ -617,6 +720,9 @@ pub fn lifecycle_event(record: &RequestRecord) -> (RawEventHeader, Vec<u8>) {
         "cryptlen": record.meta.cryptlen,
         "assoclen": assoclen,
         "authsize": authsize,
+        "tfm_flags": tfm_flags,
+        "tfm_flags_state": tfm_flags_state,
+        "setkey_presence": setkey_presence,
     });
     let payload = serde_json::to_vec(&payload).unwrap_or_default();
     let header = RawEventHeader {
@@ -675,7 +781,9 @@ pub fn lifecycle_event(record: &RequestRecord) -> (RawEventHeader, Vec<u8>) {
 /// orphan callbacks → unmatched returns; ambiguity gaps + stale
 /// callbacks → correlation overflows; tombstone FIFO evictions →
 /// state evictions (the field's first input — transform HASH
-/// slots still never evict, single generation driver).
+/// slots still never evict, single generation driver). P4
+/// setkey-map pressure (`LSETKLOSS` presence/token insert
+/// refusals, `ledger.setkey_drops`) → state inserts.
 /// `output_omissions` (driver-reported observation-cap drops) lands
 /// in `budget_omissions`.
 fn integrity_for_lifecycle(ledger: &LifecycleLedger, output_omissions: u64) -> IntegritySummary {
@@ -704,7 +812,10 @@ fn integrity_for_lifecycle(ledger: &LifecycleLedger, output_omissions: u64) -> I
             .saturating_add(tfm.unlinked_ops)
             // P4-N1 (adapter contract §10): refused cover is
             // evidence that failed to enter join state.
-            .saturating_add(adapter.cover_refused),
+            .saturating_add(adapter.cover_refused)
+            // P4: setkey-map insert refusals are evidence that failed to enter kernel join state
+            .saturating_add(ledger.setkey_drops[0])
+            .saturating_add(ledger.setkey_drops[1]),
         // P4-N1 (adapter contract §10): bounded-table eviction
         // finally has an input — adapter tombstone FIFO
         // evictions (transform HASH slots still never evict).
@@ -832,8 +943,16 @@ impl Backend for LifecycleBackend {
         // process guard inside bring_up — mapped like every other
         // ConfiguredError; bring_up is all-or-nothing so a failure
         // stashes nothing).
-        let (sensor, points) = LifecycleSensor::bring_up(&object_bytes, token_fd)
-            .map_err(configured_error_to_backend)?;
+        // I4 arm-path config: the operator-supplied per-target
+        // FIPS bit (`KRYPROBE_FIPS_COMPLIANCE_BIT`) enters at
+        // bring-up; absent/invalid warns + records "bit unsupplied"
+        // inside the sensor — never a configure refusal (R-A2).
+        let (sensor, points) = LifecycleSensor::bring_up_with_fips_bit(
+            &object_bytes,
+            token_fd,
+            fips_compliance_bit_config(),
+        )
+        .map_err(configured_error_to_backend)?;
         // L6 loser (the aggregate idiom): a racing configure for this
         // generation already stashed — drop ours (sensor + guard),
         // report success, never double-charge.
@@ -936,7 +1055,7 @@ mod tests {
     use crate::kcrypto_lifecycle::sensor::EnrichmentStatus;
     use kryprobe_core::kcrypto::ReducerStats;
 
-    fn ledger_with(kernel_loss: [u64; 5]) -> LifecycleLedger {
+    fn ledger_with(kernel_loss: [u64; 5], setkey_drops: [u64; 2]) -> LifecycleLedger {
         LifecycleLedger {
             completed: Vec::new(),
             edge_hits: [0; 22],
@@ -944,7 +1063,7 @@ mod tests {
             adapter: crate::kcrypto_lifecycle::async_adapter::AdapterStats::default(),
             reducer: ReducerStats::default(),
             kernel_loss,
-            setkey_drops: [0; 2],
+            setkey_drops,
             agg_accepted: [0; 22],
             retained_dropped: 0,
             view_valid: true,
@@ -968,7 +1087,7 @@ mod tests {
         // state inserts (evidence that failed to enter backend
         // state), fret→unmatched returns (return observed, value
         // unreadable). Nothing silent, nothing double-counted.
-        let integrity = integrity_for_lifecycle(&ledger_with([7, 1, 2, 3, 4]), 0);
+        let integrity = integrity_for_lifecycle(&ledger_with([7, 1, 2, 3, 4], [0; 2]), 0);
         assert_eq!(integrity.ring_reservation_failures, 7);
         assert_eq!(integrity.state_insert_failures, 1 + 2 + 4);
         assert_eq!(integrity.unmatched_returns, 3);
@@ -978,6 +1097,10 @@ mod tests {
         assert_eq!(integrity.state_evictions, 0);
         assert_eq!(integrity.unknown_generation_events, 0);
         assert_eq!(integrity.budget_omissions, 0);
+        // P4: both LSETKLOSS slots land in state insert failures
+        // (presence + token insert refusals never read as clean).
+        let setkey_integrity = integrity_for_lifecycle(&ledger_with([0; 5], [5, 7]), 0);
+        assert_eq!(setkey_integrity.state_insert_failures, 12);
     }
 
     #[test]
@@ -988,7 +1111,7 @@ mod tests {
         // nothing, ambiguity + stale are correlation overflows,
         // tombstone evictions are state evictions. Nothing silent.
         use crate::kcrypto_lifecycle::async_adapter::AdapterStats;
-        let mut ledger = ledger_with([0; 5]);
+        let mut ledger = ledger_with([0; 5], [0; 2]);
         ledger.adapter = AdapterStats {
             cover_refused: 2,
             callback_orphans: 3,
@@ -1008,10 +1131,10 @@ mod tests {
         // H2: a void M2 identity verdict attests in the integrity
         // summary (unattributed evidence counts as failed-to-enter
         // backend state); a valid session adds nothing.
-        let mut ledger = ledger_with([0; 5]);
+        let mut ledger = ledger_with([0; 5], [0; 2]);
         ledger.view_valid = false;
         assert_eq!(integrity_for_lifecycle(&ledger, 0).state_insert_failures, 1);
-        let ledger = ledger_with([0; 5]);
+        let ledger = ledger_with([0; 5], [0; 2]);
         assert_eq!(integrity_for_lifecycle(&ledger, 0).state_insert_failures, 0);
     }
 
@@ -1021,7 +1144,7 @@ mod tests {
         // session deltas attest in state inserts (the kernel skipped
         // whole runs — refused-to-record); zero deltas add nothing.
         use crate::kcrypto_lifecycle::view::ProgMissDelta;
-        let mut ledger = ledger_with([0; 5]);
+        let mut ledger = ledger_with([0; 5], [0; 2]);
         ledger.prog_misses = vec![
             ProgMissDelta {
                 section: "fsession/a".to_owned(),
@@ -1035,7 +1158,7 @@ mod tests {
             },
         ];
         assert_eq!(integrity_for_lifecycle(&ledger, 0).state_insert_failures, 2);
-        let ledger = ledger_with([0; 5]);
+        let ledger = ledger_with([0; 5], [0; 2]);
         assert_eq!(integrity_for_lifecycle(&ledger, 0).state_insert_failures, 0);
     }
 
@@ -1051,7 +1174,7 @@ mod tests {
         // the bucket must EXCLUDE them — while the 15 colliding
         // ones (live occupant) MUST land in the bucket.)
         use crate::kcrypto_lifecycle::tfm::TfmStats;
-        let mut ledger = ledger_with([0; 5]);
+        let mut ledger = ledger_with([0; 5], [0; 2]);
         ledger.tfm_stats = TfmStats {
             live_full: 3,
             table_full: 1,
@@ -1086,7 +1209,7 @@ mod tests {
         );
         // Truth-only transform traffic keeps every loss bucket at
         // zero (a busy-but-clean session reports clean).
-        let mut ledger = ledger_with([0; 5]);
+        let mut ledger = ledger_with([0; 5], [0; 2]);
         ledger.tfm_stats = TfmStats {
             admitted: 50,
             completed: 50,
@@ -1110,7 +1233,7 @@ mod tests {
     fn w3_output_omissions_land_in_budget_omissions() {
         // Round-3 (sol/astra-M3): driver-reported cap drops surface
         // as `budget_omissions` — counted, never silently omitted.
-        let integrity = integrity_for_lifecycle(&ledger_with([0; 5]), 41);
+        let integrity = integrity_for_lifecycle(&ledger_with([0; 5], [0; 2]), 41);
         assert_eq!(integrity.budget_omissions, 41);
         let backend = LifecycleBackend::new();
         backend.note_output_omissions(40);

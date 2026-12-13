@@ -147,6 +147,17 @@ pub const ASSOCLEN: &str = "assoclen";
 /// AEAD tag width chased at entry off the submit's frontend (number;
 /// null on skcipher rows and when unreadable).
 pub const AUTHSIZE: &str = "authsize";
+/// Allocation-time `crypto_tfm.crt_flags` word pinned at submit
+/// (number; null when the flags state is unknown — the state word
+/// names the reason, never a guessed zero).
+pub const TFM_FLAGS: &str = "tfm_flags";
+/// Flags-evidence state word: `known`/`known_fips_true`/
+/// `known_fips_false`, else the unknown-reason wire name (null when
+/// no transform evidence bound the row at all).
+pub const TFM_FLAGS_STATE: &str = "tfm_flags_state";
+/// Per-transform setkey-presence wire word (null when no transform
+/// evidence bound the row at all).
+pub const SETKEY_PRESENCE: &str = "setkey_presence";
 
 /// Agg rows: always emitted.
 pub const AGG_KEYS: &[&str] = &[
@@ -225,7 +236,9 @@ pub const WHO_OPTIONAL_KEYS: &[&str] = &[
 ];
 
 /// Lifecycle rows: always emitted, nothing optional (T06; P6r2/N9
-/// adds the family + qualified length words — null when unknown).
+/// adds the family + qualified length words — null when unknown;
+/// P1/P4 adds the submit-pinned tfm evidence words — null when no
+/// transform evidence bound the row).
 pub const LIFECYCLE_KEYS: &[&str] = &[
     ROW,
     CAPTURE_PROFILE,
@@ -241,6 +254,9 @@ pub const LIFECYCLE_KEYS: &[&str] = &[
     CRYPTLEN,
     ASSOCLEN,
     AUTHSIZE,
+    TFM_FLAGS,
+    TFM_FLAGS_STATE,
+    SETKEY_PRESENCE,
 ];
 
 /// `counts` block keys.
@@ -316,4 +332,7 @@ pub const VOCAB: &[&str] = &[
     CRYPTLEN,
     ASSOCLEN,
     AUTHSIZE,
+    TFM_FLAGS,
+    TFM_FLAGS_STATE,
+    SETKEY_PRESENCE,
 ];

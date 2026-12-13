@@ -521,6 +521,11 @@ pub struct LifecycleTotals {
     /// Kernel `LLOSS` per-class deltas
     /// (reserve/disabled/badkey/fret/noslot).
     pub kernel_loss: [u64; 5],
+    /// `LSETKLOSS` setkey-map pressure totals
+    /// `[presence_full, token_full]` (P4; the map is created empty
+    /// and only armed runs bump it, so the ledger absolute is the
+    /// session total — no baseline subtraction).
+    pub setkey_drops: [u64; 2],
     /// Completions dropped from retention past the ledger bound.
     pub retained_dropped: u64,
     /// Transform-lifetime loss, one counter per loss field the
@@ -642,6 +647,7 @@ impl LifecycleTotals {
             tombstone_evictions: ledger.adapter.tombstone_evictions,
             stale_callbacks: ledger.adapter.stale_callbacks,
             kernel_loss: kernel_loss_delta,
+            setkey_drops: ledger.setkey_drops,
             retained_dropped: ledger.retained_dropped,
             tfm_submit_refused: ledger.tfm_stats.submit_refused,
             tfm_tainted_refused: ledger.tfm_stats.tainted_refused,
@@ -694,6 +700,8 @@ impl LifecycleTotals {
             ("kernel.badkey", self.kernel_loss[2]),
             ("kernel.fret", self.kernel_loss[3]),
             ("kernel.noslot", self.kernel_loss[4]),
+            ("setkey.presence_full", self.setkey_drops[0]),
+            ("setkey.token_full", self.setkey_drops[1]),
             ("kernel.prog_miss_delta", self.prog_miss_delta),
             ("retained_dropped", self.retained_dropped),
             ("tfm.submit_refused", self.tfm_submit_refused),
@@ -1276,6 +1284,10 @@ fn lifecycle_coverage(
         .iter()
         .fold(0u64, |sum, loss| sum.saturating_add(*loss));
     let count_loss = count_loss
+        // P4: setkey-map insert refusals are counted stage loss,
+        // like every other kernel-side refusal above.
+        .saturating_add(ledger.setkey_drops[0])
+        .saturating_add(ledger.setkey_drops[1])
         .saturating_add(prog_miss_delta_sum(&ledger.prog_misses))
         .saturating_add(ledger.decode.submit_refused)
         .saturating_add(ledger.decode.unknown_invoc_returns)
@@ -4272,6 +4284,27 @@ mod tests {
             );
         }
         assert_eq!(totals.loss_total(), 153, "every field sums");
+    }
+
+    #[test]
+    fn from_ledger_carries_setkey_drops() {
+        // P4 (I2): both LSETKLOSS slots ride their own stages beside
+        // kernel_loss — counted kernel-side pressure must reach the
+        // live render, never vanish between ledger and outcome.
+        let mut ledger = lifecycle_ledger_clean();
+        ledger.setkey_drops = [5, 7];
+        let totals = LifecycleTotals::from_ledger(&ledger, [0; 5], 0, 0, 0);
+        assert_eq!(totals.setkey_drops, [5, 7]);
+        let stages = totals.loss_stages();
+        assert!(
+            stages.contains(&("setkey.presence_full", 5)),
+            "presence stage rides: {stages:?}"
+        );
+        assert!(
+            stages.contains(&("setkey.token_full", 7)),
+            "token stage rides: {stages:?}"
+        );
+        assert_eq!(totals.loss_total(), 12, "both slots sum");
     }
 
     #[test]
