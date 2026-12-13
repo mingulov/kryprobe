@@ -16,6 +16,15 @@
 # vlen counts, offsets). Regenerate by re-running the above; any drift
 # fails `kcrypto_spikes::spike_el10_fixture_matches_verdicts`.
 #
+# Scope (tier-2 V3): every `absent` line below is scoped to the sampled
+# configuration — el10 vmlinux BTF + the fresh-boot guest kallsyms, which
+# carries no loaded-module symbols at all (no `[module]` entries). Same-name
+# symbols in installed-but-unloaded modules (host build: esp4.ko carries
+# esp_input/esp_output; crypto_engine.ko carries crypto_finalize_request plus
+# the five typed finalizers — all confirmed in the module ELFs) are recorded
+# per verdict in `module_routes`, not here; the el10 module tree was not
+# surveyed (the failed legs hold regardless of module contents).
+#
 # Line grammar (strict; anything else fails the test):
 #   func absent|present <name>
 #   struct absent|present <name>
@@ -128,3 +137,7 @@ pin matching the SA's transform pointer against observed crypto
 pin data, tfm, flags} (48B, 5 members) on both kernels
 pin cryptd_hash_complete, seqiv_aead_encrypt_complete present on both
 pin static inline with no BTF entry
+pin carries esp_input/esp_output as module-static text symbols
+pin The installed esp4.ko ELF carries no `esp_data` string either
+pin CONFIG_CRYPTO_ENGINE=m, /boot/config-7.3.8-300.fc45.x86_64:11512
+pin carries crypto_finalize_request as a module-static helper

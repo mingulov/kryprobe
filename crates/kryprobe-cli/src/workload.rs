@@ -595,8 +595,11 @@ pub fn input_rows_joined(
 /// full accounting tuple pair, by exact accounting-key equality
 /// (mechanism `capture_accounting_key` in the report layer).
 /// Observations without a carried tuple join nothing — their rows
-/// keep the explicit unknown defaults. Returns the accounting keys
-/// that gained evidence, in row order.
+/// keep the explicit unknown defaults. Coverage rule (tier-2 V1, in
+/// the report layer): one observation proves exactly one call, so
+/// only single-call rows gain evidence; multi-call rows keep their
+/// explicit unknown defaults. Returns the accounting keys that
+/// gained evidence, in row order.
 pub fn attach_proven_tfm_evidence(
     rows: &mut [ReportRowInput],
     lifecycle_obs: &[NativeObservation],
@@ -1520,11 +1523,29 @@ mod tests {
         let key0 = plain[0].context.accounting_key();
         let paired = paired_lifecycle_obs(Some(key0));
         let unprovable = paired_lifecycle_obs(None);
+        // Tier-2 V1: the capture rows hold 20 and 10 calls, so one
+        // observation proves neither row's population — both stay
+        // explicitly unknown and no key attaches.
+        let mut uncovered = input_rows(&capture.rows, &HashMap::new());
+        let attached = attach_proven_tfm_evidence(&mut uncovered, &[paired.clone(), unprovable])
+            .expect("proven pairing folds");
+        assert!(
+            attached.is_empty(),
+            "multi-call rows gain no evidence: {attached:?}"
+        );
+        for row in &uncovered {
+            assert_eq!(row.tfm_flags, TfmFlagsState::unknown_default());
+            assert_eq!(row.setkey_presence, SetkeyPresence::UnknownLifetime);
+        }
+        // Positive control: the same observation fully covers a
+        // single-call row, so measured zero arrives via the caller.
+        let mut single = capture.rows.clone();
+        single[0].calls = 1;
         let out = input_rows_paired(
-            &capture.rows,
+            &single,
             &HashMap::new(),
             None,
-            &[paired.clone(), unprovable],
+            std::slice::from_ref(&paired),
         )
         .expect("proven pairing folds");
         assert_eq!(

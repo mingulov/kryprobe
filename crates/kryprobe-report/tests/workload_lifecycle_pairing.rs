@@ -161,6 +161,13 @@ fn input(
 #[test]
 fn proven_pairing_round_trips_identically_to_staged_path() {
     let mut rows = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
+    // Tier-2 V1: one observation proves exactly one call, so the
+    // known-attach positive path needs single-call rows — the only
+    // fully-covered shape. Multi-call rows stay unknown (pinned by
+    // `single_observation_never_marks_multi_call_row_known` below).
+    for row in &mut rows {
+        row.calls = 1;
+    }
     let key0 = rows[0].context.accounting_key();
     let key1 = rows[1].context.accounting_key();
     let bound = bound_obs(1, Some(key0));
@@ -232,6 +239,9 @@ fn proven_pairing_round_trips_identically_to_staged_path() {
     // Staged path with the same caller-established keys must yield
     // byte-identical stored evidence and identical rendering.
     let mut staged_rows = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
+    for row in &mut staged_rows {
+        row.calls = 1;
+    }
     let staged = lifecycle_evidence_by_key(&[
         (&bound, staged_rows[0].context.accounting_key()),
         (&unbound, staged_rows[1].context.accounting_key()),
@@ -259,6 +269,104 @@ fn proven_pairing_round_trips_identically_to_staged_path() {
     assert!(
         rendered.contains("unknown(unproven_association)"),
         "unbound named unknown: {rendered}"
+    );
+    assert!(
+        !rendered.contains(SECRET),
+        "canary never rendered: {rendered}"
+    );
+}
+
+#[test]
+fn single_observation_never_marks_multi_call_row_known() {
+    // Tier-2 V1 mixed-transform / partial-coverage negative control:
+    // the accounting key buckets calls that may span transforms and
+    // setkey states, so one bound observation — however strong —
+    // proves nothing about a multi-call row's full population. Both
+    // rows carry bound known evidence for their own keys, with
+    // different flags words (the mixed-transform shape); the
+    // ten-call row and the two-call row (one sample, two calls —
+    // partial coverage) must both stay explicitly unknown.
+    let mut rows = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
+    rows[1].calls = 2;
+    let key0 = rows[0].context.accounting_key();
+    let key1 = rows[1].context.accounting_key();
+    let obs0 = bound_obs(1, Some(key0));
+    let obs1 = lifecycle_obs(
+        2,
+        serde_json::json!(5),
+        serde_json::json!("known_fips_true"),
+        serde_json::json!("successful"),
+        Some(key1),
+    );
+
+    let evidence = proven_lifecycle_evidence(&[obs0.clone(), obs1.clone()])
+        .expect("bound multi-call evidence extracts");
+    assert_eq!(evidence.len(), 2);
+    let attached = attach_proven_lifecycle_evidence(&mut rows, &evidence);
+    assert!(
+        attached.is_empty(),
+        "one observation marks no multi-call row: {attached:?}"
+    );
+    for row in &rows {
+        assert_eq!(row.tfm_flags, TfmFlagsState::unknown_default());
+        assert_eq!(row.setkey_presence, SetkeyPresence::UnknownLifetime);
+    }
+
+    // The staged path agrees (proven/staged coverage cannot drift).
+    let mut staged_rows = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
+    staged_rows[1].calls = 2;
+    let staged = lifecycle_evidence_by_key(&[(&obs0, key0), (&obs1, key1)])
+        .expect("staged evidence extracts");
+    assert_eq!(attach_lifecycle_evidence(&mut staged_rows, &staged), 0);
+    for row in &staged_rows {
+        assert_eq!(row.tfm_flags, TfmFlagsState::unknown_default());
+        assert_eq!(row.setkey_presence, SetkeyPresence::UnknownLifetime);
+    }
+
+    // Positive control in the same test, so the negative cannot pass
+    // vacuously: the identical evidence attaches onto single-call
+    // rows — the only fully-covered shape.
+    let mut covered = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
+    for row in &mut covered {
+        row.calls = 1;
+    }
+    let attached = attach_proven_lifecycle_evidence(&mut covered, &evidence);
+    assert_eq!(attached, vec![key0, key1], "single-call rows attach");
+    assert_eq!(
+        covered[0].tfm_flags,
+        TfmFlagsState::Known {
+            flags: 0,
+            fips_compliance: Some(false),
+        }
+    );
+    assert_eq!(covered[0].setkey_presence, SetkeyPresence::Successful);
+    assert_eq!(
+        covered[1].tfm_flags,
+        TfmFlagsState::Known {
+            flags: 5,
+            fips_compliance: Some(true),
+        }
+    );
+    assert_eq!(covered[1].setkey_presence, SetkeyPresence::Successful);
+
+    // Assembled output agrees: multi-call rows render their caller
+    // defaults with no guessed evidence and no canary.
+    let report = assemble(input(
+        rows,
+        ReportVersion::V4,
+        ObservationBoundary::Lifecycle,
+    ))
+    .expect("uncovered v4 assembles with explicit unknowns");
+    let rendered = report.render_text();
+    assert!(
+        rendered.contains("unknown(missing_lifetime)"),
+        "multi-call rows stay named unknown: {rendered}"
+    );
+    assert!(
+        !rendered.contains("0/fips=false")
+            && !rendered.contains("5/fips=true")
+            && !rendered.contains("successful"),
+        "no single-sample evidence renders onto multi-call rows: {rendered}"
     );
     assert!(
         !rendered.contains(SECRET),

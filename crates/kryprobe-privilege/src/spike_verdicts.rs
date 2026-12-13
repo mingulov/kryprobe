@@ -17,6 +17,23 @@
 //! suite cross-checks every machine-checkable claim against live BTF
 //! on exactly these two builds and skips loudly elsewhere.
 //!
+//! Sampled configuration (tier-2 V3: every absence claim is scoped
+//! to this — never "this symbol exists nowhere"): the vmlinux BTF
+//! plus the running kallsyms on each surveyed build, with the module
+//! set loaded at survey time. The el10 guest sample carries no
+//! loaded-module symbols at all (no `[module]` entries in
+//! `el10-kallsyms.txt`); the host sample shows neither `esp4` nor
+//! `crypto_engine` symbols (both modules unloaded — confirmed again
+//! at the V3 recheck via `lsmod` and the absent
+//! `/sys/kernel/btf/{esp4,crypto_engine}` files), so their
+//! module-local symbols are absent from the sampled kallsyms by load
+//! state, not by nonexistence. Same-name symbols provided by
+//! installed-but-unloaded modules are recorded per route in
+//! [`SpikeRoute::module_routes`] with the bar leg that still rejects
+//! them; the el10 module tree itself was not surveyed (the failed
+//! legs — association for P5, generality for P6 — hold regardless of
+//! module contents).
+//!
 //! Backstops (all unprivileged): infeasible entries must name BTF
 //! FUNCs absent from pinned live BTF plus analyzed-and-rejected
 //! present boundaries (freshness — a vanished boundary means the
@@ -39,9 +56,13 @@ pub enum SpikeReason {
         /// The BTF/layout evidence (surveyed kernels + header facts).
         detail: &'static str,
     },
-    /// No out-of-line function exists for the operation: no BTF FUNC
-    /// and no kallsyms entry on either surveyed kernel. Failed leg:
-    /// stable boundary.
+    /// No out-of-line function exists for the operation in the
+    /// sampled configuration: no BTF FUNC in either surveyed vmlinux
+    /// BTF and no entry in either sampled running kallsyms. Failed
+    /// leg: stable boundary. (Same-name symbols in
+    /// installed-but-unloaded modules do not reopen this: they are
+    /// recorded per route in [`SpikeRoute::module_routes`] with the
+    /// leg that still rejects them.)
     NoOutOfLineBoundary {
         /// The BTF/layout evidence (surveyed kernels + header facts).
         detail: &'static str,
@@ -73,6 +94,29 @@ pub struct MemberClaim {
     pub present: bool,
 }
 
+/// One analyzed-and-rejected module route (tier-2 V3): function
+/// symbols the sampled vmlinux configuration lacks but an installed
+/// module provides. Recording them here — instead of silently
+/// narrowing the absence claim — keeps the verdict honest: the route
+/// was considered and fails a named bar leg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleRoute {
+    /// Module short name (`esp4`, `crypto_engine` — the
+    /// `/sys/kernel/btf/<module>` name when loaded).
+    pub module: &'static str,
+    /// Installed module file carrying the symbols (host build
+    /// `7.3.8-300.fc45.x86_64`, relative to
+    /// `/usr/lib/modules/<release>/`).
+    pub module_file: &'static str,
+    /// Function symbols confirmed in the module ELF (`nm` symtab:
+    /// module-static text vs ksymtab-exported is noted in prose).
+    pub funcs: &'static [&'static str],
+    /// Why the module route still fails the spike bar (names the
+    /// failed leg — association for P5, generality for P6 — so the
+    /// infeasible verdict stands with the module facts on record).
+    pub why_rejected: &'static str,
+}
+
 /// One documented-infeasible spike route: no hook exists by design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpikeRoute {
@@ -82,16 +126,29 @@ pub struct SpikeRoute {
     pub op: &'static str,
     /// Typed refusal + evidence.
     pub reason: SpikeReason,
-    /// BTF FUNC names that must NOT exist (pinned live-BTF +
-    /// kallsyms cross-check; a present FUNC reopens the verdict).
+    /// BTF FUNC names that must NOT exist in the sampled
+    /// configuration (pinned live-vmlinux-BTF cross-check on the two
+    /// surveyed builds plus the el10 fixture; a present vmlinux FUNC
+    /// reopens the verdict). Module-local same-name symbols do NOT
+    /// reopen it — they are recorded in `module_routes`, never
+    /// silently absorbed here.
     pub absent_funcs: &'static [&'static str],
     /// Analyzed-and-rejected present boundaries (pinned live-BTF
     /// freshness: a vanished boundary means re-survey, since the
     /// rejection evidence assumed it).
     pub present_boundaries: &'static [&'static str],
-    /// BTF struct names that must NOT exist (absence proofs that are
-    /// about layouts, e.g. the opaque `xfrm_state.data` hop).
+    /// BTF struct names that must NOT exist in the sampled
+    /// configuration (absence proofs that are about layouts, e.g.
+    /// the opaque `xfrm_state.data` hop — pinned against the
+    /// surveyed vmlinux BTFs, never "no module anywhere defines
+    /// this").
     pub absent_structs: &'static [&'static str],
+    /// Analyzed-and-rejected module routes: same-name symbols an
+    /// installed-but-unloaded module provides (confirmed in the host
+    /// build's module ELFs), each with the bar leg that still
+    /// rejects it. Empty when the survey found no module route for
+    /// this verdict's names.
+    pub module_routes: &'static [ModuleRoute],
     /// Struct-member facts that must hold on pinned live BTF.
     pub member_claims: &'static [MemberClaim],
     /// Full member sets in BTF order: `(struct, members)` pinned
@@ -118,29 +175,51 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
         op: "P5 op-side: SPI/reqid/direction on crypto rows via request→SA chase",
         reason: SpikeReason::NoProvenAssociation {
             detail: "op-side route: stamp SPI/reqid/direction onto crypto API rows by \
-                     chasing request→SA. No linkage exists on either surveyed BTF (el10 \
-                     6.12.0-264.16.1.el10_3.x86_64 target dump + 7.3.8-300.fc45.x86_64 \
-                     host BTF): aead_request carries exactly {base, assoclen, cryptlen, \
-                     iv, src, dst, __ctx} (80B, 7 members), skcipher_request exactly \
-                     {cryptlen, iv, src, dst, base, __ctx} (80B, 6 members), \
-                     crypto_async_request exactly {list, complete, data, tfm, flags} \
-                     (48B, 5 members) — identical member sets on both kernels, no \
-                     xfrm/secpath/sock member anywhere (anonymous carriers descended). \
-                     The reverse hop fails too: xfrm_state.aead points at struct \
-                     xfrm_algo_aead (algorithm params, 72B — not the live crypto_aead), \
-                     and xfrm_state.data is an opaque void pointer with no BTF STRUCT \
-                     esp_data on either kernel to validate the mode-specific hop \
-                     against. State-lookup boundaries exist and are shape-stable \
-                     (xfrm_state_lookup 6-arg (net, mark, daddr, spi, proto, family) \
-                     returning xfrm_state*, xfrm_state_lookup_byaddr 6-arg, \
-                     xfrm_state_lookup_byspi 3-arg (net, spi, family)) but observe \
-                     lookups, not crypto operations. The ESP transform entries \
-                     esp_output/esp_input and the canonical xfrm_policy_lookup have no \
-                     BTF FUNC and no kallsyms entry on either kernel (only \
+                     chasing request→SA. No linkage exists in either surveyed vmlinux \
+                     BTF (el10 6.12.0-264.16.1.el10_3.x86_64 target dump + \
+                     7.3.8-300.fc45.x86_64 host BTF): aead_request carries exactly \
+                     {base, assoclen, cryptlen, iv, src, dst, __ctx} (80B, 7 members), \
+                     skcipher_request exactly {cryptlen, iv, src, dst, base, __ctx} \
+                     (80B, 6 members), crypto_async_request exactly {list, complete, \
+                     data, tfm, flags} (48B, 5 members) — identical member sets on \
+                     both kernels, no xfrm/secpath/sock member anywhere (anonymous \
+                     carriers descended). The reverse hop fails too: xfrm_state.aead \
+                     points at struct xfrm_algo_aead (algorithm params, 72B — not the \
+                     live crypto_aead), and xfrm_state.data is an opaque void pointer \
+                     with no BTF STRUCT esp_data in the sampled configuration (sampled \
+                     vmlinux BTF + sampled running kallsyms on both builds) to validate \
+                     the mode-specific hop against. State-lookup boundaries exist and \
+                     are shape-stable (xfrm_state_lookup 6-arg (net, mark, daddr, spi, \
+                     proto, family) returning xfrm_state*, xfrm_state_lookup_byaddr \
+                     6-arg, xfrm_state_lookup_byspi 3-arg (net, spi, family)) but \
+                     observe lookups, not crypto operations. The ESP transform entries \
+                     esp_output/esp_input and the canonical xfrm_policy_lookup are \
+                     absent from the sampled configuration (sampled vmlinux BTF + \
+                     sampled running kallsyms on both builds: the el10 guest sample \
+                     carries no loaded-module symbols at all, and the host sample \
+                     was taken with esp4 unloaded — only \
                      xfrm_policy_lookup_bytype and xfrm_policy_lookup_inexact_addr \
-                     exist). Failed bar leg: proven association (stable names hold at \
-                     state hooks: x->id.spi __be32, x->props.reqid u32@0, x->dir u8 — \
-                     readable but unjoinable to operations).",
+                     exist in either sampled vmlinux BTF). Module route analyzed \
+                     and rejected: the host build's installed esp4.ko \
+                     (CONFIG_INET_ESP=m; kernel/net/ipv4/esp4.ko.xz) carries \
+                     esp_input/esp_output as module-static text symbols (nm `t`), \
+                     confirmed in the module ELF — but hooking them observes ESP \
+                     packet transforms, not crypto API operations, and no BTF \
+                     linkage joins packet processing to crypto rows (the \
+                     packet-side route's packets≠ops failure restated: any join \
+                     would be barred timestamp correlation, and ESP crypto \
+                     completes asynchronously). Load-dependence fails the \
+                     stable-boundary leg too: with esp4 unloaded the entries exist \
+                     nowhere observable. The installed esp4.ko ELF carries no \
+                     `esp_data` string either, so the opaque-`data` absence holds \
+                     against the surveyed module as well (the el10 module tree was \
+                     not surveyed). El10's vmlinux additionally carries the ESP \
+                     registration symbols esp4_protocol/esp4_handlers (sampled \
+                     kallsyms, no BTF FUNC) but no esp_input/esp_output entries — \
+                     registration, not a crypto-op boundary, so the association \
+                     leg still fails. Failed bar leg: proven association (stable \
+                     names hold at state hooks: x->id.spi __be32, x->props.reqid \
+                     u32@0, x->dir u8 — readable but unjoinable to operations).",
         },
         absent_funcs: &["esp_output", "esp_input", "xfrm_policy_lookup"],
         present_boundaries: &[
@@ -149,6 +228,16 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
             "xfrm_state_lookup_byspi",
         ],
         absent_structs: &["esp_data"],
+        module_routes: &[ModuleRoute {
+            module: "esp4",
+            module_file: "kernel/net/ipv4/esp4.ko.xz",
+            funcs: &["esp_input", "esp_output"],
+            why_rejected: "association still fails (module ESP entries observe packet \
+                           transforms, unjoinable to crypto API rows — packets≠ops, and \
+                           ESP crypto completes asynchronously) and load-dependence fails \
+                           the stable-boundary leg (unloaded in both samples, so the \
+                           entries exist nowhere observable)",
+        }],
         member_claims: &[
             MemberClaim {
                 struct_name: "aead_request",
@@ -308,8 +397,14 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
                      xfrm_output 2-arg (sk, skb) returning int, secpath_set 1-arg (skb), \
                      xfrm_parse_spi 4-arg (skb, nexthdr, spi*, seq*) returning int — \
                      identical shapes on el10 6.12.0-264.16.1.el10_3.x86_64 and \
-                     7.3.8-300.fc45.x86_64). Two independent failures. First, the \
-                     skb→secpath chase has no stable BTF offset on either kernel: \
+                     7.3.8-300.fc45.x86_64). The canonical xfrm_policy_lookup is \
+                     absent from the sampled configuration (sampled vmlinux BTF + \
+                     sampled running kallsyms on both builds) and from the \
+                     decompressed host XFRM-module ELFs surveyed (esp4, \
+                     esp4_offload, ah4, xfrm_interface) — only the \
+                     _bytype/_inexact_addr variants exist. Two independent \
+                     failures. First, the skb→secpath chase has no stable BTF \
+                     offset in either surveyed vmlinux BTF: \
                      sk_buff (232B both; vlen 28 on el10, 29 on host) carries no `sp` \
                      member — the secpath rides the skb-extension walk (`extensions` + \
                      `active_extensions`, SKB_EXT_SEC_PATH=1 on both), an algorithmic \
@@ -336,6 +431,7 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
             "xfrm_policy_lookup_inexact_addr",
         ],
         absent_structs: &[],
+        module_routes: &[],
         member_claims: &[
             MemberClaim {
                 struct_name: "sk_buff",
@@ -384,8 +480,11 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
                      request tfms across the two streams. The SA holds no crypto-tfm \
                      pointer in BTF-validated reach: xfrm_state.aead is struct \
                      xfrm_algo_aead params (not the live transform) and xfrm_state.data \
-                     is opaque void* with no BTF STRUCT esp_data on either kernel, so \
-                     the binding's first hop is unprovable. Even past that hop, \
+                     is opaque void* with no BTF STRUCT esp_data in the sampled \
+                     configuration (sampled vmlinux BTF + sampled running kallsyms \
+                     on both builds; the installed host esp4.ko ELF carries no \
+                     `esp_data` string either), so the binding's first hop is \
+                     unprovable. Even past that hop, \
                      cross-stream pointer matching carries unproven transform lifetime \
                      and pointer-reuse staleness (the P1 hazard class), and ESP's async \
                      dispatch between submit and crypto completion breaks any timing \
@@ -395,6 +494,7 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
         absent_funcs: &[],
         present_boundaries: &["xfrm_state_add", "xfrm_state_delete", "xfrm_alloc_spi"],
         absent_structs: &["esp_data"],
+        module_routes: &[],
         member_claims: &[
             MemberClaim {
                 struct_name: "xfrm_state",
@@ -426,15 +526,18 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
         op: "P6 async: general submit-to-completion attribution boundary",
         reason: SpikeReason::NoOutOfLineBoundary {
             detail: "general async route: attribute completions to submissions through \
-                     a stable core completion boundary. No such boundary exists on \
-                     either surveyed BTF: crypto_request_complete, \
-                     skcipher_request_complete, aead_request_complete, \
-                     ahash_request_complete, crypto_async_request_done, \
-                     crypto_finalize_request, crypto_engine_finalize_request, and \
-                     af_alg_complete have no BTF FUNC and no kallsyms entry on el10 \
-                     6.12.0-264.16.1.el10_3.x86_64 nor 7.3.8-300.fc45.x86_64 \
-                     (consistent with the P4 audit: the request_complete family is \
-                     static inline with no BTF entry). The request layout forces the \
+                     a stable core completion boundary. No such boundary exists in \
+                     the sampled configuration (sampled vmlinux BTF + sampled running \
+                     kallsyms): crypto_request_complete, skcipher_request_complete, \
+                     aead_request_complete, ahash_request_complete, \
+                     crypto_async_request_done, crypto_finalize_request, \
+                     crypto_engine_finalize_request, and af_alg_complete are absent \
+                     from both sampled vmlinux BTFs and both sampled running kallsyms \
+                     (el10 6.12.0-264.16.1.el10_3.x86_64 fresh-boot guest sample with \
+                     no loaded-module symbols; host 7.3.8-300.fc45.x86_64 sample with \
+                     crypto_engine unloaded), consistent with the P4 audit: the \
+                     request_complete family is static inline with no BTF entry. \
+                     The request layout forces the \
                      same conclusion: crypto_async_request is exactly {list, complete, \
                      data, tfm, flags} (48B, 5 members) on both kernels — the \
                      completion callback plus its submitter-private void* data are \
@@ -455,7 +558,23 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
                      pkcs1pad_encrypt_complete_cb, pkcs1pad_decrypt_complete, \
                      pkcs1pad_decrypt_complete_cb, xts_encrypt_done, xts_decrypt_done, \
                      xts_cts_done) — provider/template-specific by construction, an \
-                     explicit v0.5.0 non-goal as a hook inventory. The one core-named \
+                     explicit v0.5.0 non-goal as a hook inventory. Module route \
+                     analyzed and rejected: the host build's installed crypto_engine.ko \
+                     (CONFIG_CRYPTO_ENGINE=m, /boot/config-7.3.8-300.fc45.x86_64:11512; \
+                     kernel/crypto/crypto_engine.ko.xz) carries crypto_finalize_request \
+                     as a module-static helper (nm `t`) plus the exported typed \
+                     finalizers crypto_finalize_aead_request, \
+                     crypto_finalize_akcipher_request, crypto_finalize_hash_request, \
+                     crypto_finalize_kpp_request, and crypto_finalize_skcipher_request \
+                     (nm `T`, ksymtab-exported), confirmed in the module ELF — but \
+                     these are one provider's completion path (the crypto-engine \
+                     queue), provider-specific by construction like the rejected \
+                     cryptd/seqiv entries above: hooking them would start a \
+                     per-provider inventory (explicit non-goal) and still name no \
+                     general submit→completion boundary. The general-completion \
+                     limitation stands. (crypto_engine_finalize_request is absent \
+                     from both sampled configurations and from the decompressed \
+                     host crypto_engine.ko.) The one core-named \
                      completion FUNC, crypto_req_done (BTF FUNC on both kernels, proto \
                      (void *data, int err) -> void), is rejected with them: it is the \
                      crypto_wait_req sync-wait callback — it receives the \
@@ -485,6 +604,24 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
             "crypto_req_done",
         ],
         absent_structs: &[],
+        module_routes: &[ModuleRoute {
+            module: "crypto_engine",
+            module_file: "kernel/crypto/crypto_engine.ko.xz",
+            funcs: &[
+                "crypto_finalize_request",
+                "crypto_finalize_aead_request",
+                "crypto_finalize_akcipher_request",
+                "crypto_finalize_hash_request",
+                "crypto_finalize_kpp_request",
+                "crypto_finalize_skcipher_request",
+            ],
+            why_rejected: "provider-specific completion path (the crypto-engine queue's \
+                           finalizers — the same rejected class as the cryptd/seqiv \
+                           provider entries); hooking them would start a per-provider \
+                           inventory (explicit non-goal) and still name no general \
+                           submit→completion boundary, so the general-completion \
+                           limitation stands",
+        }],
         member_claims: &[
             MemberClaim {
                 struct_name: "crypto_async_request",
@@ -582,11 +719,12 @@ mod tests {
     #[test]
     fn spike_infeasible_routes_have_no_new_hook_code() {
         // No NEW hook code exists for infeasible routes: no absent
-        // FUNC and no present boundary is an fexit/fentry/fsession
-        // attach in either sensor object or a route/core table entry
-        // — EXCEPT the P4 bounded-exception site
-        // `cryptd_skcipher_complete`, whose lifecycle fentry already
-        // ships (it is referenced, not added, by this spike).
+        // FUNC, no present boundary, and no recorded module-route
+        // FUNC is an fexit/fentry/fsession attach in either sensor
+        // object or a route/core table entry — EXCEPT the P4
+        // bounded-exception site `cryptd_skcipher_complete`, whose
+        // lifecycle fentry already ships (it is referenced, not
+        // added, by this spike).
         let agg_src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
         let lc_src = include_str!("../../bpf-kcrypto/src/bin/kcrypto_lifecycle.rs");
         for route in SPIKE_COVERAGE {
@@ -594,6 +732,12 @@ mod tests {
                 .absent_funcs
                 .iter()
                 .chain(route.present_boundaries.iter())
+                .chain(
+                    route
+                        .module_routes
+                        .iter()
+                        .flat_map(|module| module.funcs.iter()),
+                )
                 .collect();
             for name in names {
                 if *name == "cryptd_skcipher_complete" {
@@ -638,6 +782,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Canonical scope marker (tier-2 V3): every absence-claiming
+    /// verdict detail carries this exact span, so the unscoped
+    /// "exists nowhere" phrasing cannot silently return.
+    const SAMPLED_CONFIG_MARKER: &str =
+        "sampled configuration (sampled vmlinux BTF + sampled running kallsyms";
+
+    #[test]
+    fn spike_absence_claims_are_scoped_to_sampled_config() {
+        // Tier-2 V3: every route whose verdict rests on absence
+        // (absent FUNCs or structs) scopes the claim to the sampled
+        // configuration in its detail prose — and the pre-V3
+        // unscoped phrasings are gone from every detail.
+        for route in SPIKE_COVERAGE {
+            if route.absent_funcs.is_empty() && route.absent_structs.is_empty() {
+                continue;
+            }
+            assert!(
+                route.reason.detail().contains(SAMPLED_CONFIG_MARKER),
+                "{} must scope its absence claim to the sampled configuration",
+                route.op,
+            );
+        }
+        for route in SPIKE_COVERAGE {
+            let detail = route.reason.detail();
+            for banned in [
+                "no BTF FUNC and no kallsyms entry on either kernel",
+                "have no BTF FUNC and no kallsyms entry on el10",
+                "No such boundary exists on either surveyed BTF",
+                "with no BTF STRUCT esp_data on either kernel",
+            ] {
+                assert!(
+                    !detail.contains(banned),
+                    "{} carries the unscoped pre-V3 phrasing `{banned}`",
+                    route.op,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spike_module_routes_name_symbols_and_failed_legs() {
+        // Tier-2 V3: the surveyed module routes are on record with
+        // their rejecting legs, and every recorded symbol is named
+        // in its verdict's prose (record and prose cannot drift).
+        // Pinned inventory: esp4's two transform entries plus the
+        // engine's module-static helper and five typed finalizers.
+        let mut module_funcs = 0;
+        for route in SPIKE_COVERAGE {
+            for module in route.module_routes {
+                assert!(!module.module.is_empty(), "{} names its module", route.op);
+                assert!(
+                    !module.module_file.is_empty(),
+                    "{} names its module file",
+                    route.op
+                );
+                assert!(
+                    !module.funcs.is_empty(),
+                    "{} records module symbols",
+                    route.op
+                );
+                assert!(
+                    !module.why_rejected.is_empty(),
+                    "{} names its rejecting leg",
+                    route.op
+                );
+                let detail = route.reason.detail();
+                assert!(
+                    detail.contains(module.module),
+                    "{} prose names module `{}`",
+                    route.op,
+                    module.module,
+                );
+                for func in module.funcs {
+                    module_funcs += 1;
+                    assert!(
+                        detail.contains(func),
+                        "{} prose names module symbol `{func}`",
+                        route.op,
+                    );
+                }
+            }
+        }
+        assert_eq!(module_funcs, 8, "esp4 pair + engine static + 5 typed");
+        let op = SPIKE_COVERAGE
+            .iter()
+            .find(|route| route.doc_anchor == "spike-p5-xfrm-op")
+            .expect("P5 op-side verdict exists");
+        assert_eq!(op.module_routes.len(), 1, "P5 op-side records esp4");
+        assert_eq!(op.module_routes[0].module, "esp4");
+        assert!(
+            op.module_routes[0].why_rejected.contains("association"),
+            "P5 module route still fails association"
+        );
+        let p6 = SPIKE_COVERAGE
+            .iter()
+            .find(|route| route.doc_anchor == "spike-p6-async")
+            .expect("P6 async verdict exists");
+        assert_eq!(p6.module_routes.len(), 1, "P6 records crypto_engine");
+        assert_eq!(p6.module_routes[0].module, "crypto_engine");
+        assert!(
+            p6.module_routes[0]
+                .why_rejected
+                .contains("provider-specific"),
+            "P6 module route is still provider-specific"
+        );
     }
 
     #[test]
