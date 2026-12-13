@@ -26,9 +26,9 @@
 use kryprobe_abi::kcrypto_agg::{
     KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT, KCTL_OVERFLOW, KCTX_PROC, KCTX_SOFTIRQ,
     KConfig, KCtl, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
-    KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_UPDATE, KQSKIP_SLOTS, KRES_ERR,
-    KRES_OK, KRES_QUEUED, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash,
-    kctl_from_bytes, kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
+    KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_UPDATE, KQSKIP_SLOTS,
+    KRES_ERR, KRES_OK, KRES_QUEUED, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes,
+    kcrypto_ident_hash, kctl_from_bytes, kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
 };
 use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
 use kryprobe_core::authority::AttachAuthority;
@@ -1001,7 +1001,12 @@ fn gate_aead(rows: &[AggRow]) -> CaptureVerdict {
 }
 
 fn gate_hash(rows: &[AggRow]) -> CaptureVerdict {
-    const CELLS: &[GateCell] = &[
+    // G1 kernel-shape-aware ahash cell (see `kcrypto_driver`'s
+    // `gate_capture`): digest rows select the digest cell, final-only
+    // rows (5.14 routing, zero bytes by design) select the final
+    // cell, neither shape is `Short`, both together are `Excess`.
+    // Shape is read from the observed rows, never a version string.
+    let mut cells: [GateCell; 3] = [
         GateCell::exact(
             "ahash/digest",
             KFAM_AHASH,
@@ -1039,7 +1044,40 @@ fn gate_hash(rows: &[AggRow]) -> CaptureVerdict {
             0,
         ),
     ];
-    check_cells(CELLS, |c| {
+    let digest = vagg_sums(&sum_rows(rows, KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256"));
+    let fin = vagg_sums(&sum_rows(rows, KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256"));
+    match (digest.0 > 0, fin.0 > 0) {
+        (true, false) => {}
+        (false, true) => {
+            cells[0] = GateCell::exact(
+                "ahash/final",
+                KFAM_AHASH,
+                KOP_FINAL,
+                KRES_OK,
+                "sha256",
+                10,
+                0,
+                10,
+                0,
+                0,
+            );
+        }
+        (false, false) => {
+            return CaptureVerdict::Short(format!(
+                "ahash shape: neither digest nor final rows observed \
+                 (digest {digest:?}, final {fin:?}); one kernel shape must \
+                 appear — zero coverage fails loud"
+            ));
+        }
+        (true, true) => {
+            return CaptureVerdict::Excess(format!(
+                "ahash shape: mixed digest+final rows \
+                 (digest {digest:?}, final {fin:?}); exactly one kernel \
+                 shape may appear"
+            ));
+        }
+    }
+    check_cells(&cells, |c| {
         vagg_sums(&sum_rows(rows, c.fam, c.op, c.res, c.alg))
     })
 }
@@ -1154,6 +1192,33 @@ fn capture_gates_classify_agg_tables() {
     let mut rows = truth.clone();
     rows[2] = agg_row(KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256", 5, 80, 5, 0, 0);
     assert!(matches!(gate_hash(&rows), CaptureVerdict::Short(_)));
+    // G1 final shape (5.14 routing): ahash oneshot in final rows at
+    // zero bytes, digest row absent — clean at exact truth.
+    let final_truth = vec![
+        agg_row(KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 10, 0, 10, 0, 0),
+        agg_row(KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha256", 10, 640, 10, 0, 0),
+        agg_row(KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256", 6, 96, 6, 0, 0),
+    ];
+    assert_eq!(gate_hash(&final_truth), CaptureVerdict::Clean);
+    // Neither shape: loud Short.
+    let mut rows = final_truth.clone();
+    rows.remove(0);
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Short(ref d) if d.contains("neither digest nor final")
+    ));
+    // Final shortfall is Short; mixed shapes are Excess.
+    let mut rows = final_truth.clone();
+    rows[0] = agg_row(KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 9, 0, 9, 0, 0);
+    assert!(matches!(gate_hash(&rows), CaptureVerdict::Short(_)));
+    let mut rows = truth.clone();
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 1, 0, 1, 0, 0,
+    ));
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Excess(ref d) if d.contains("mixed digest+final")
+    ));
 
     // Burst truth at synthetic runtime ops.
     let ops = 150_000u64;
@@ -1686,11 +1751,34 @@ fn hash_points_observed() {
     };
     assert_no_overflow(&sensor, &ring, "hash");
     // Single-shot digest: one ahash + one shash observation per op,
-    // each sized 64B (C2 nbytes / shash len arg).
-    let ahash = sum_rows(&rows, KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256");
-    assert_eq!(ahash.calls, 10, "ahash digest calls");
-    assert_eq!(ahash.bytes, 10 * 64, "ahash digest bytes");
-    assert_eq!(ahash.ok, 10, "ahash digest ok");
+    // each sized 64B (C2 nbytes / shash len arg). The ahash leg is
+    // kernel-shape-aware (G1): digest-shaped kernels (6.12+) land
+    // the 10 oneshots in ahash/digest rows; 5.14 routes them
+    // through ahash/final (0 bytes by design). Exactly one shape
+    // at exact truth, the other absent; shape read from the rows.
+    let ahash_digest = sum_rows(&rows, KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256");
+    let ahash_final = sum_rows(&rows, KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256");
+    if ahash_digest.calls > 0 {
+        assert_eq!(ahash_digest.calls, 10, "ahash digest calls");
+        assert_eq!(ahash_digest.bytes, 10 * 64, "ahash digest bytes");
+        assert_eq!(ahash_digest.ok, 10, "ahash digest ok");
+        assert_eq!(
+            (
+                ahash_final.calls,
+                ahash_final.bytes,
+                ahash_final.ok,
+                ahash_final.errors,
+                ahash_final.queued
+            ),
+            (0, 0, 0, 0, 0),
+            "ahash final rows absent on a digest-shaped kernel"
+        );
+    } else {
+        assert_eq!(ahash_final.calls, 10, "ahash final calls (5.14 shape)");
+        assert_eq!(ahash_final.bytes, 0, "ahash final bytes zero by design");
+        assert_eq!(ahash_final.ok, 10, "ahash final ok");
+        assert_eq!((ahash_final.errors, ahash_final.queued), (0, 0));
+    }
     let shash = sum_rows(&rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha256");
     assert_eq!(shash.calls, 10, "shash digest calls");
     assert_eq!(shash.bytes, 10 * 64, "shash digest bytes (len arg)");
