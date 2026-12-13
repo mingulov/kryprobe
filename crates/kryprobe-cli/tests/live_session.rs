@@ -1459,6 +1459,7 @@ fn live_capture_proves_session() {
             row_kind(o) == "agg"
                 && o.backend_payload["family"] == "shash"
                 && o.backend_payload["op"] == "finup"
+                && o.backend_payload["result"] == "ok"
                 && o.backend_payload["algorithm"] == "sha512"
         })
         .collect();
@@ -1501,6 +1502,15 @@ fn live_capture_proves_session() {
             >= 4 * 16,
         "driven final-arg bytes present (ambient may add)"
     );
+    // Driven attribution (L4 F2 round 2, tier-2 I1): our tgid's
+    // `who.calls` summed across the driven successful finup rows is
+    // EXACTLY the fixture's 4 finups (`prepared.finish(4)` above;
+    // shash is sync so no kworker leg can lose one). Same-key
+    // ambient finups merge into these rows but attribute to foreign
+    // tgids — they can no longer stand in for a missing driven
+    // finup (the `.any()` hole: 3 driven + 1 ambient satisfied both
+    // floors). Who-filter, NOT ctx join (tier-1 decision stands).
+    let mut own_finup_calls: u64 = 0;
     for row in finups {
         // ok-keyed rows (res is in the KAgg key and driven traffic is
         // ok): merged ambient ok traffic adds calls/bytes, never
@@ -1515,15 +1525,11 @@ fn live_capture_proves_session() {
                     && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
             })
             .collect();
-        // Driven attribution (L4 F2): our tgid must claim the row
-        // (implied by the scoping filter; pinned here). Foreign
-        // callers are ambient pollution — allowed, never satisfying.
-        assert!(
-            callers
-                .iter()
-                .any(|o| o.backend_payload["tgid"] == std::process::id()),
-            "driven finup row unattributed to our tgid"
-        );
+        own_finup_calls += callers
+            .iter()
+            .filter(|o| o.backend_payload["tgid"] == std::process::id())
+            .map(|o| o.backend_payload["calls"].as_u64().expect("caller calls"))
+            .sum::<u64>();
         assert_eq!(
             callers
                 .iter()
@@ -1535,6 +1541,10 @@ fn live_capture_proves_session() {
             "finup caller counts reconcile"
         );
     }
+    assert_eq!(
+        own_finup_calls, 4,
+        "fixture tgid finup calls exact (ambient attributes to foreign tgids)"
+    );
     assert!(
         sum_obs(&outcome.observations, "aead", "encrypt", "ok", "gcm(aes)") >= 10,
         "aead encrypt rows decode"

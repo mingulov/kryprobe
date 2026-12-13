@@ -1706,14 +1706,6 @@ fn check_bad_args_exit2_case() {
     }
 }
 
-/// md5 presence in `/proc/crypto` (the exit-10 positive control needs
-/// a drivable md5 path; absent → honest skip, never a fake 10).
-fn md5_available() -> bool {
-    std::fs::read_to_string("/proc/crypto")
-        .map(|text| text.contains("md5"))
-        .unwrap_or(false)
-}
-
 /// Violation trigger pick (L4 F1): the algorithm whose traffic the
 /// deny rule matches, plus its control shape. md5 is the historical
 /// pick; sha256 is the FIPS alternate (md5 listed in `/proc/crypto`
@@ -1792,16 +1784,13 @@ fn check_live_violation_exit10_case() {
     if !lane_ready("check_live_violation_exit10_case") {
         return;
     }
-    if !md5_available() {
-        println!("SKIP: check_live_violation_exit10_case requires md5 in /proc/crypto");
-        return;
-    }
-    // L4 F1: `/proc/crypto` may list md5 while AF_ALG bind refuses it
-    // (FIPS mode: ENOENT on bind — the old code panicked in the
-    // traffic thread here). Probe the bind up front: md5 when
-    // bindable (policy and traffic render exactly as before), else
-    // the FIPS-bindable sha256 alternate; neither bindable fails loud
-    // inside the selector (never a silent zero-coverage pass).
+    // L4 F1 round 2 (tier-2 I2): bindability decides — no
+    // `/proc/crypto` listing gate (it bypassed the selector: md5
+    // absent from the listing skipped before sha256 was even tried,
+    // and before the panic arm). md5 when bindable (policy and
+    // traffic render exactly as before), else the FIPS-bindable
+    // sha256 alternate; neither bindable fails loud inside the
+    // selector (never a silent zero-coverage pass).
     let trigger = select_violation_trigger(
         kryprobe_testkit::alg_fixture::hash_alg_available("md5"),
         kryprobe_testkit::alg_fixture::hash_alg_available("sha256"),
