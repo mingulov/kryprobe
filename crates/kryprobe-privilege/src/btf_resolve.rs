@@ -208,6 +208,29 @@ pub fn is_setkey_leg(program: &str) -> bool {
     matches!(program, "kcrypto_setkey_sk" | "kcrypto_setkey_aead")
 }
 
+/// Expected attach points for an aggregate session over post-darken
+/// coverage: one per validated hook plus one per v0.5.0 P3 AEAD
+/// lengths twin whose main leg validated (L3 Y1: attach counts
+/// programs — links exist per program, twins included — so a
+/// symbol-only expected reads systematic Partial on every fully
+/// attached session). The twin rule mirrors the twin-entries
+/// assembly in [`load_kcrypto_staged`] exactly: each
+/// [`KCRYPTO_TWIN_SECTIONS`] main validated in `core.ids` admits
+/// its twin, so a darkened AEAD family (mains stripped to
+/// `incompatible`) admits none, and a kernel without AEAD hooks
+/// admits none either. Derived from the program↔symbol tables,
+/// never a hardcoded total — and the pin stays loud: expected
+/// derives from validated symbols + this rule, attached from
+/// actual links, and their equality stays the coverage CHECK,
+/// never true by construction.
+pub fn expected_attach_points(coverage: &HookCoverage) -> usize {
+    let twins = KCRYPTO_TWIN_SECTIONS
+        .iter()
+        .filter(|(_, main)| coverage.core.ids.contains_key(*main))
+        .count();
+    coverage.core.ids.len() + coverage.route.ids.len() + twins
+}
+
 /// Drift reason for a program name through post-darken coverage
 /// (tier-1 MINOR): maps the program back to its symbol (core or
 /// route) and returns the `incompatible` reason when the symbol
@@ -5494,6 +5517,98 @@ mod tests {
         );
         assert_eq!(route.ids.len(), 1);
         assert!(route.incompatible.is_empty());
+    }
+
+    #[test]
+    fn expected_attach_points_twin_rule_both_ways() {
+        // L3 Y1: expected counts programs (one link per program,
+        // twins included), so each validated AEAD main admits its
+        // lengths twin — and only validated mains do. Unprivileged:
+        // pure coverage construction, no BTF reads.
+        let coverage_for = |core: &[&str], route: &[&str]| HookCoverage {
+            core: CoreResolution {
+                ids: core
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| ((*name).to_owned(), i as u32 + 1))
+                    .collect(),
+                missing: Vec::new(),
+                incompatible: Vec::new(),
+            },
+            route: RouteResolution {
+                ids: route
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| ((*name).to_owned(), i as u32 + 101))
+                    .collect(),
+                missing: Vec::new(),
+                incompatible: Vec::new(),
+            },
+            darkened: Vec::new(),
+        };
+        // The twin rule derives from the program↔symbol table (never
+        // a hardcoded total): every twin main is a core symbol, so
+        // the `core.ids` lookup keys off the right bucket, and every
+        // twin section is distinct from its main's (no entry
+        // collision in the staged loader).
+        for (twin_section, main) in KCRYPTO_TWIN_SECTIONS {
+            assert!(
+                KCRYPTO_SYMBOLS.contains(main),
+                "twin main {main} is a core symbol"
+            );
+            assert_ne!(*twin_section, *main);
+        }
+        assert_eq!(KCRYPTO_TWIN_SECTIONS.len(), 2);
+        // Full validation: 9 core + 11 route hooks + 2 twins.
+        let full = coverage_for(KCRYPTO_SYMBOLS, KCRYPTO_ROUTE_SYMBOLS);
+        assert_eq!(expected_attach_points(&full), 22);
+        // Validated AEAD mains → twins counted (sparse rest: the
+        // rule keys off the mains alone, not the full table).
+        let aead_only = coverage_for(&["crypto_aead_encrypt", "crypto_aead_decrypt"], &[]);
+        assert_eq!(expected_attach_points(&aead_only), 4);
+        // One validated main → exactly its twin.
+        let one_main = coverage_for(&["crypto_alloc_tfm_node", "crypto_aead_encrypt"], &[]);
+        assert_eq!(expected_attach_points(&one_main), 3);
+        // Missing mains → twins excluded (one side validated here
+        // would still admit one; neither is, so zero).
+        let no_aead = coverage_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"], &[]);
+        assert_eq!(expected_attach_points(&no_aead), 2);
+        // No-AEAD boundary: route-only validation admits no twins.
+        let route_only = coverage_for(&[], &["crypto_ahash_init", "crypto_rng_reset"]);
+        assert_eq!(expected_attach_points(&route_only), 2);
+        // Drifted/darkened mains → twins excluded: the mains sit in
+        // `incompatible` (never `ids`), so the rule admits nothing.
+        let mut dark = coverage_for(&["crypto_alloc_tfm_node", "crypto_aead_encrypt"], &[]);
+        dark.core.incompatible.push(CoreDrift {
+            symbol: "crypto_aead_decrypt".to_owned(),
+            reason: "arity drift".to_owned(),
+        });
+        assert_eq!(expected_attach_points(&dark), 3);
+        // Darkened through the production strip: AEAD validated
+        // admits twins, then the family darken strips the mains and
+        // the twins drop with them (same fate as the staged
+        // loader's twin entries).
+        let mut coverage = coverage_for(
+            &[
+                "crypto_alloc_tfm_node",
+                "crypto_aead_encrypt",
+                "crypto_aead_decrypt",
+            ],
+            &["crypto_rng_reset"],
+        );
+        assert_eq!(expected_attach_points(&coverage), 6);
+        strip_darkened_family(
+            &mut coverage.core,
+            &mut coverage.route,
+            &FamilyDarken {
+                family: CoreFamily::Aead,
+                reason: "aead offsets unproven: boom".to_owned(),
+                error: BtfError::BadBtf {
+                    reason: "boom".to_owned(),
+                },
+            },
+        );
+        assert_eq!(expected_attach_points(&coverage), 2);
     }
 
     #[test]
