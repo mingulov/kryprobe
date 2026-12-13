@@ -1899,3 +1899,162 @@ fn interrupted_finish_joins_length_evidence_as_v4() {
         KeyLenState::Unknown(KeyLenUnknownReason::NoSetkey)
     );
 }
+
+// ---------------------------------------------------------------------------
+// T1: stored v4 replay through `report FILE`
+// ---------------------------------------------------------------------------
+
+/// T1 shared v4 doc: one measured AEAD row assembled as v4 with a
+/// complete window and complete coverage, re-parsed from its own
+/// encoded bytes (so the staged docs are byte-honest producer output).
+fn t1_v4_value() -> serde_json::Value {
+    use kryprobe_core::kcrypto::{
+        AeadRowEvidence, KeyLenState, LenState, SetkeyPresence, TfmFlagsState,
+    };
+    use kryprobe_core::workload::{
+        AttributionEvidence, ContextIdentity, CountOperand, ExecutionKind, Relationship,
+        ScopePartition, SnapshotConsistency, WorkloadIdentity,
+    };
+    use kryprobe_report::workload::{
+        AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity,
+        ReportCoverage, ReportRowInput, ReportVersion, WorkloadWindow, assemble,
+    };
+    let input = AssemblyInput {
+        session_id: "0123456789abcdef0123456789abcdef".to_string(),
+        kernel_identity: "7.0.0-38-generic/boot-A".to_string(),
+        interval_start_ns: 100,
+        interval_end_ns: 200,
+        consistency: SnapshotConsistency::Quiescent,
+        profile: "api-returns".to_string(),
+        system_total: CountOperand {
+            value: 50,
+            saturated: false,
+            population: "global".to_string(),
+        },
+        per_context_saturated: false,
+        refused_inserts: 0,
+        rows: vec![ReportRowInput {
+            context: ContextIdentity::new(7, 43812, 1000, 1000, 150, ExecutionKind::Proc),
+            calls: 50,
+            native: NativeIdentity::new(2, 3, 0, 0, "gcm(aes)", Some("gcm-aes-aesni")),
+            identity: WorkloadIdentity::none(),
+            evidence: AttributionEvidence::unresolved(Relationship::HookContext),
+            tfm_flags: TfmFlagsState::Known {
+                flags: 0x21,
+                fips_compliance: Some(true),
+            },
+            setkey_presence: SetkeyPresence::Successful,
+            aead_lengths: AeadRowEvidence {
+                assoclen: LenState::Known { bytes: 100 },
+                cryptlen: LenState::Known { bytes: 1120 },
+                authsize: LenState::Known { bytes: 16 },
+            },
+            key_length: KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        }],
+        partition: ScopePartition::from_counts(50, 0, 0).expect("valid partition"),
+        selector: kryprobe_report::workload::WorkloadSelector::None,
+        group_by: GroupBy::None,
+        metadata: MetadataAvailability::Available,
+        coverage: ReportCoverage {
+            capture: CoverageLevel::Complete,
+            attribution: CoverageLevel::Complete,
+            metadata: CoverageLevel::Complete,
+            correlation: CoverageLevel::Complete,
+        },
+        window: Some(WorkloadWindow::Complete),
+        version: ReportVersion::V4,
+    };
+    let report = assemble(input).expect("v4 assembles");
+    assert_eq!(report.version, ReportVersion::V4);
+    let bytes = report.to_json_bytes().expect("encodes");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(
+        value["schema"],
+        kryprobe_report::validate::workload_v4::SCHEMA_ID
+    );
+    value
+}
+
+/// T1 staging: raw bytes (compact or pretty) under a scratch file.
+fn t1_stage(name: &str, bytes: &[u8]) -> (kryprobe_testkit::TempDir, String) {
+    let scratch = kryprobe_testkit::TempDir::named(name).expect("scratch");
+    let path = scratch.path().join(format!("{name}.json"));
+    std::fs::write(&path, bytes).expect("staged");
+    let display = path.display().to_string();
+    (scratch, display)
+}
+
+/// T1: a compact stored v4 doc replays through the declared route
+/// (first-line marker): exit on the stored evidence, typed v4 text,
+/// stderr silent.
+#[test]
+fn stored_v4_compact_replays_through_report() {
+    let bytes = serde_json::to_vec(&t1_v4_value()).expect("encodes");
+    let (_scratch, path) = t1_stage("cli-t1-v4-compact", &bytes);
+    let (code, stdout, stderr) = run_cli(&["kryprobe", "report", &path]);
+    assert_eq!(code, 0, "complete v4 replays: {stdout}{stderr}");
+    assert!(
+        stdout.starts_with("workload-report v4 "),
+        "typed v4 header:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH"),
+        "v4 evidence columns:\n{stdout}"
+    );
+    assert!(stderr.is_empty(), "replay stderr silent: {stderr:?}");
+}
+
+/// T1: a pretty-printed stored v4 doc replays through the undecided
+/// whole-doc probe (markerless first line) byte-identically to the
+/// compact form.
+#[test]
+fn stored_v4_pretty_replays_through_report() {
+    let value = t1_v4_value();
+    let pretty = serde_json::to_string_pretty(&value).expect("pretty");
+    assert_eq!(
+        pretty.lines().next(),
+        Some("{"),
+        "pretty first line carries no marker"
+    );
+    let (_scratch, path) = t1_stage("cli-t1-v4-pretty", pretty.as_bytes());
+    let (code, stdout, stderr) = run_cli(&["kryprobe", "report", &path]);
+    assert_eq!(code, 0, "pretty v4 replays: {stdout}{stderr}");
+    let compact = serde_json::to_vec(&value).expect("encodes");
+    let (_scratch, compact_path) = t1_stage("cli-t1-v4-compact-control", &compact);
+    let (compact_code, compact_stdout, _) = run_cli(&["kryprobe", "report", &compact_path]);
+    assert_eq!(code, compact_code);
+    assert_eq!(stdout, compact_stdout, "pretty renders as compact");
+    assert!(stderr.is_empty(), "replay stderr silent: {stderr:?}");
+}
+
+/// T1: a v4 doc with an invalid evidence reason refuses through the
+/// typed decoder (exit 2, nothing renders) and the offending reason
+/// never reaches stderr.
+#[test]
+fn stored_v4_invalid_evidence_reason_withheld_from_stderr() {
+    const MARKER: &str = "t1_withhold_marker_reason";
+    let mut hostile = t1_v4_value();
+    hostile["contexts"][0]["tfm_flags"]["state"] = serde_json::json!("unknown");
+    hostile["contexts"][0]["tfm_flags"]["reason"] = serde_json::json!(MARKER);
+    let bytes = serde_json::to_vec(&hostile).expect("encodes");
+    assert!(
+        kryprobe_report::workload::report_from_bytes(&bytes).is_err(),
+        "bogus reason refuses decode"
+    );
+    let (_scratch, path) = t1_stage("cli-t1-v4-hostile-reason", &bytes);
+    let (code, stdout, stderr) = run_cli(&["kryprobe", "report", &path]);
+    assert_eq!(code, 2, "bogus reason refuses: {stdout}{stderr}");
+    assert!(stdout.is_empty(), "nothing renders on refusal: {stdout}");
+    assert!(
+        stderr.contains("workload-report-v4 invalid"),
+        "typed v4 diagnostic: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains(MARKER),
+        "offending reason withheld: {stderr:?}"
+    );
+}
