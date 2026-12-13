@@ -206,6 +206,54 @@ def isolation_verdict(config: str, profile: str) -> tuple:
 AGG_CONFIGS = ("p2-only", "p3-only", "combined")
 DET_CONFIGS = ("p1-only", "p4-only", "combined", "p6-timestamp-focus")
 
+# Own gates per (config, profile): the effective gate words whose 1
+# proves the config's own capture ran (H-fix I-2,
+# unproven-as-conformant class). A resolved own gate reading 0 is
+# wiring-conformant but capture-unproven (UNPROVEN-GATE,
+# budget-ineligible). Configs with no own gate on a profile (p1/p4
+# aggregate — structurally absent; p2/p3/p4 lifecycle — ungated
+# envelopes; p6 — prototype uncalled) have nothing to prove and keep
+# the wiring verdict.
+OWN_GATES = {
+    ("p2-only", "api-returns"): ("setkey_ok",),
+    ("p3-only", "api-returns"): ("aead_len_ok",),
+    ("combined", "api-returns"): ("setkey_ok", "aead_len_ok"),
+    ("p1-only", "request-lifecycle"): ("tfm_flags_present",),
+    ("combined", "request-lifecycle"): ("tfm_flags_present",),
+}
+
+# Frozen v050 supported kernels (the budgets.applies campaign rule:
+# qualified flat-out aggregate pair-sets run on 7.0.14 + 7.2.6; 6.12
+# is floor envelope). Pinned like the B1/B2 numbers — the prose
+# naming them is not machine-readable.
+QUALIFIED_KERNELS = ("7.0.14", "7.2.6")
+
+# Fields a budgeted receipt on (config, profile) may credit toward
+# v0.5.0 (R-P14): aggregate budgeted configs credit exactly their
+# aggregate-path fields. P1/P4 NEVER appear — they are lifecycle-only
+# fields with inapplicable isolated aggregate budgets, so neither a
+# lifecycle-envelope conformance nor an aggregate combined PASS
+# grants them budget credit.
+BUDGET_CREDIT_FIELDS = {
+    ("p2-only", "api-returns"): ("p2",),
+    ("p3-only", "api-returns"): ("p3",),
+    ("combined", "api-returns"): ("p2", "p3"),
+}
+
+
+def credited_fields(config: str, profile: str, verdict: dict) -> tuple:
+    """Fields a receipt may credit toward v0.5.0 budgets (R-P14).
+
+    Non-empty only when the receipt is budgeted, isolated, and
+    CONFORMANT. Every other shape — envelopes, UNPROVEN-GATE,
+    NO-OBSERVED-LEGS, any refusal — credits nothing.
+    """
+    if verdict.get("verdict") != "CONFORMANT":
+        return ()
+    if not verdict.get("isolated") or not verdict.get("budgeted"):
+        return ()
+    return BUDGET_CREDIT_FIELDS.get((config, profile), ())
+
 
 def validate_v050_manifest(manifest: dict) -> list:
     """Validate v050 field-config wiring on a loaded manifest.
@@ -253,6 +301,33 @@ def validate_v050_manifest(manifest: dict) -> list:
         else:
             problems.append(f"{sid}: v050 set mode must be aggregation or "
                             f"full-details, got {mode!r}")
+    # m-3 (shortfall-reclassified-as-valid class): the per-set wiring
+    # checks above pass vacuously when budgeted sets are deleted, so
+    # require the full budgeted coverage product explicitly. Axes
+    # derived from the manifest mechanism, never a magic count:
+    # budgeted-eligible configs (AGG_CONFIGS), the manifest's own
+    # declared stimulus classes, and the frozen supported kernels.
+    budgeted_agg = {
+        (entry.get("field_config"), entry.get("class"),
+         entry.get("kernel"))
+        for entry in manifest.get("sets", [])
+        if entry.get("budgeted") and entry.get("mode") == "aggregation"
+    }
+    if not budgeted_agg:
+        problems.append("v050 campaign carries no budgeted aggregate "
+                        "sets (coverage matrix empty)")
+    else:
+        expected = {
+            (config, cls, kernel)
+            for config in AGG_CONFIGS
+            for cls in manifest.get("classes", {})
+            for kernel in QUALIFIED_KERNELS
+        }
+        for cell in sorted(expected - budgeted_agg):
+            problems.append(
+                f"budgeted coverage matrix misses {cell}: aggregate "
+                "budgeted sets must cover every eligible config x "
+                "declared class x qualified kernel")
     return problems
 
 
@@ -314,27 +389,42 @@ def check_conformance(cell_dir, set_entry: dict, legs: list) -> dict:
 
     legs: legs.tsv rows (leg_id/mode dicts). Returns a typed verdict:
     CONFORMANT (every observed leg's evidence matches the set config
-    and profile, gates consistent with the mask), or a loud refusal
-    (MISSING-EVIDENCE, CONFIG-MISMATCH, PROFILE-MISMATCH,
-    GATE-MISMATCH, DUPLICATE-EVIDENCE). Disabled-side legs carry no
-    evidence (no observer) and are skipped. The verdict also stamps
-    the isolation proof for the (config, profile).
+    and profile, gates consistent with the mask, and the config's own
+    effective gates read 1), UNPROVEN-GATE (wiring conformant but a
+    resolved own gate read 0 — capture unproven, budget-ineligible),
+    or a loud refusal (MISSING-EVIDENCE, CONFIG-MISMATCH,
+    PROFILE-MISMATCH, GATE-MISMATCH, DUPLICATE-EVIDENCE,
+    NO-OBSERVED-LEGS). Disabled-side legs carry no evidence (no
+    observer) and are skipped. The verdict also stamps the budgeted
+    flag (R-P14) and the isolation proof for the (config, profile).
     """
     config = set_entry.get("field_config")
     want_profile = {"aggregation": "api-returns",
                     "full-details": "request-lifecycle"}.get(
                         set_entry.get("mode"))
     isolated, reason = isolation_verdict(config, want_profile)
+    budgeted = bool(set_entry.get("budgeted", False))
     verdict = {"set": set_entry.get("id"), "field_config": config,
-               "profile": want_profile, "isolated": isolated,
-               "isolation_reason": reason, "legs": {},
-               "verdict": "CONFORMANT"}
+               "profile": want_profile, "budgeted": budgeted,
+               "isolated": isolated, "isolation_reason": reason,
+               "legs": {}, "verdict": "CONFORMANT"}
     mask = mask_for(config, want_profile)
+    own_gates = OWN_GATES.get((config, want_profile), ())
 
     def fail(leg_id, code):
         verdict["legs"][leg_id] = code
         verdict["verdict"] = code
 
+    observed = [leg for leg in legs if leg.get("mode") != "disabled"]
+    if budgeted and not observed:
+        # m-4 (empty-as-success class): a budgeted set with no
+        # observed leg staged proves nothing — refuse loudly.
+        # Envelopes keep the vacuous pass (descriptive, never
+        # budgeted; the driver always stages legs).
+        verdict["verdict"] = "NO-OBSERVED-LEGS"
+        return verdict
+
+    unproven = []
     for leg in legs:
         leg_id = leg["leg_id"]
         if leg.get("mode") == "disabled":
@@ -353,15 +443,31 @@ def check_conformance(cell_dir, set_entry: dict, legs: list) -> dict:
         if evidence["profile"] != want_profile:
             fail(leg_id, "PROFILE-MISMATCH")
             return verdict
-        # Masked gates MUST read 0 (enforced off). Resolved gates may
-        # read 0/1 (the loader resolved them — a 0 is an honest
-        # unproven-layout leg, never a mismatch; the receipt records
-        # it and the field's rows render unknown).
+        # Masked gates MUST read 0 (enforced off — the no-over-fix
+        # control: GATE-MISMATCH still fires exactly as before).
+        # Resolved NON-own gates may read 0/1 (loader-resolved, never
+        # a mismatch). A resolved OWN gate reading 0 is wiring
+        # conformant but capture-unproven (I-2): the leg records
+        # UNPROVEN-GATE and the receipt below turns budget-ineligible
+        # instead of passing.
         for gate in ("aead_len_ok", "setkey_ok", "tfm_flags_present"):
             if mask[gate] == "off" and evidence[gate] != 0:
                 fail(leg_id, "GATE-MISMATCH")
                 return verdict
-        verdict["legs"][leg_id] = "CONFORMANT"
+        zero_own = [gate for gate in own_gates if evidence[gate] != 1]
+        if zero_own:
+            verdict["legs"][leg_id] = "UNPROVEN-GATE"
+            unproven.append((leg_id, zero_own))
+        else:
+            verdict["legs"][leg_id] = "CONFORMANT"
+    if unproven:
+        verdict["verdict"] = "UNPROVEN-GATE"
+        verdict["isolated"] = False
+        detail = ", ".join(f"{leg_id} ({'+'.join(gates)}=0)"
+                           for leg_id, gates in unproven)
+        verdict["isolation_reason"] = (
+            f"{reason}; UNPROVEN-GATE: own gate(s) read 0 on {detail} "
+            "(capture unproven — wiring conformant, budget-ineligible)")
     return verdict
 
 
