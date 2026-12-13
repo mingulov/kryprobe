@@ -7,7 +7,10 @@
 //! itself fails with the definitive absence signal — tier-2 I1, no
 //! release parsing, so backports like RHEL 9.6+ on 5.14 run) exit 4
 //! with the loud F-C3 env-gate marker
-//! (`scripts/sudo_lane.py::SELFTEST_ENV_GATED_BODIES`); other mint
+//! (`scripts/sudo_lane.py::SELFTEST_ENV_GATED_BODIES`); mints the
+//! kernel refuses (`token-create` EPERM) exit 4 with the
+//! `token-mint-refused` marker ONLY when the matched live oracle
+//! agrees (R-AC1) — oracle disagreement stays loud. Other mint
 //! denials also exit 4; worker failures and leaks are exit 1 (never
 //! silent, never unmarked skips).
 
@@ -15,6 +18,27 @@ use crate::cmd_selftest::{locate_bpf_object, sibling_binary};
 use kryprobe_privilege::host as priv_host;
 use kryprobe_privilege::token::{TokenError, denial_proves_no_token_support, run_smoke_roundtrip};
 use std::io::Write;
+
+/// R-AC1 refused-mint gate: on a qualifying product refusal runs the
+/// matched live oracle and, on agreement, writes the proof (both
+/// syscall results + guest profile) plus the exact
+/// `token-mint-refused` env-gate marker. True iff the leg is gated
+/// (the caller exits 4 `unavailable`); false — oracle disagreement,
+/// or any other error — writes nothing and leaves the error for the
+/// loud arms below. (Oracle + classification live behind the
+/// privilege boundary, 1B-M7: no `libc::` here.)
+fn refused_gate(stderr: &mut dyn Write, err: &TokenError) -> bool {
+    use kryprobe_privilege::token::confirm_mint_refused;
+    let Some(refusal) = confirm_mint_refused(err) else {
+        return false;
+    };
+    let _ = writeln!(stderr, "{refusal}");
+    let _ = writeln!(
+        stderr,
+        "SKIP (env-gated): selftest-token-smoke requires token-mint-refused; see docs/lane-environment.md"
+    );
+    true
+}
 
 /// Runs `selftest token-smoke`.
 pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
@@ -56,6 +80,12 @@ pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
             );
             4
         }
+        // Refused-mint env-gate (R-AC1): product token-create EPERM
+        // + agreeing live oracle → proof + marker, exit 4. Before the
+        // refused arm (which would swallow the refusal); disagreement,
+        // and every post-mint failure (worker exit, leaks — the
+        // oracle never runs for those), falls through and stays loud.
+        Err(err) if refused_gate(&mut *stderr, &err) => 4,
         // Refusal classification lives behind the boundary (1B-M7).
         Err(TokenError::Denied { errno, .. }) if priv_host::errno_is_refused(errno) => {
             let _ = writeln!(

@@ -108,12 +108,14 @@ class BodyAccounting(unittest.TestCase):
                 "keyutils-and-ENOSYS-pkey-decrypt",),
             ("kryprobe-privilege", "kcrypto_agg",
              "unproven_params_yield_rows_without_params"): ("unproven-params-host",),
-            ("kryprobe-privilege", "token_plumbing", "smoke"): ("kernel-6.9-token",),
+            ("kryprobe-privilege", "token_plumbing", "smoke"): (
+                "kernel-6.9-token", "token-mint-refused"),
             ("kryprobe-privilege", "token_plumbing",
-             "token_path_allowlist_denies_unlisted_object"): ("kernel-6.9-token",),
+             "token_path_allowlist_denies_unlisted_object"): (
+                "kernel-6.9-token", "token-mint-refused"),
         })
         self.assertEqual(lane.SELFTEST_ENV_GATED_BODIES, {
-            "selftest-token-smoke": ("kernel-6.9-token",),
+            "selftest-token-smoke": ("kernel-6.9-token", "token-mint-refused"),
         })
 
     def test_env_gated_skip_needs_allowlist_marker_and_clean_residual(self):
@@ -151,6 +153,18 @@ class BodyAccounting(unittest.TestCase):
                         "requires kernel-6.9-token; see docs/lane-environment.md")
         marker_digest = ("SKIP (env-gated): attribution_golden_python "
                          "requires digest-emitting-kernel-shape; see docs/lane-environment.md")
+        # R-AC1 refused-mint gate: the exact producer proof lines (both
+        # syscall results + guest profile) plus the per-body marker.
+        marker_smoke_refused = ("SKIP (env-gated): smoke requires token-mint-refused; "
+                                "see docs/lane-environment.md")
+        marker_allow_refused = ("SKIP (env-gated): token_path_allowlist_denies_unlisted_object "
+                                "requires token-mint-refused; see docs/lane-environment.md")
+        refused_proof = ("token mint refused: product token token-create: errno 1; "
+                         "oracle token token-create: errno 1\n"
+                         "token mint refused: guest kernel 5.14.0-741.22.1.el9_9.x86_64 "
+                         "fips=1 selinux=enforcing euid=0 cap_eff=000001ffffffffff "
+                         "context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 "
+                         "maps=0 65534 1\n")
         for case_key, name, output in [
             (key_token, "smoke", marker_smoke + "\n" + PASS),
             (key_token, "smoke",
@@ -158,6 +172,13 @@ class BodyAccounting(unittest.TestCase):
              "(token fsconfig: errno 22)\n" + marker_smoke + "\n" + PASS),
             (key_token, "token_path_allowlist_denies_unlisted_object",
              marker_allow + "\n" + PASS),
+            (key_token, "smoke", marker_smoke_refused + "\n" + PASS),
+            (key_token, "smoke",
+             refused_proof + marker_smoke_refused + "\n" + PASS),
+            (key_token, "smoke",
+             refused_proof + "test smoke ... " + marker_smoke_refused + "\n" + PASS),
+            (key_token, "token_path_allowlist_denies_unlisted_object",
+             refused_proof + marker_allow_refused + "\n" + PASS),
             (key, "attribution_golden_python", marker_digest + "\n" + PASS),
             (key, "attribution_golden_python",
              "attribution_golden_python: oracle saw 0 digest firings (< 50 for 50 "
@@ -180,7 +201,8 @@ class BodyAccounting(unittest.TestCase):
             # allowlisted body printing another body's marker
             (key_agg, "unproven_params_yield_rows_without_params", marker3 + "\n" + PASS),
             # kernel-gated bodies: the mint-denied plain skip texts
-            # (still real producer lines) fail
+            # (still real producer lines — including oracle-disagreed
+            # refusals) fail
             (key_token, "smoke",
              "SKIP: kernel denied token mint (errno 1)\n" + PASS),
             (key_token, "token_path_allowlist_denies_unlisted_object",
@@ -203,6 +225,33 @@ class BodyAccounting(unittest.TestCase):
             # libtest prefix for the wrong body does not gate
             (key_token, "smoke",
              "test smoke2 ... " + marker_smoke + "\n" + PASS),
+            # R-AC1 refused marker mutations: prereq extension and
+            # doc-path mutation must FAIL, bare and libtest-prefixed
+            (key_token, "smoke",
+             "SKIP (env-gated): smoke requires token-mint-refused-disabled; "
+             "see docs/lane-environment.md\n" + PASS),
+            (key_token, "smoke",
+             "SKIP (env-gated): smoke requires token-mint-refused; "
+             "see docs/lane-environment.md.bak\n" + PASS),
+            (key_token, "smoke",
+             "test smoke ... SKIP (env-gated): smoke requires "
+             "token-mint-refused-disabled; see docs/lane-environment.md\n" + PASS),
+            (key_token, "smoke",
+             "test smoke ... SKIP (env-gated): smoke requires token-mint-refused; "
+             "see docs/lane-environment.md.bak\n" + PASS),
+            # libtest prefix for the wrong body does not gate
+            (key_token, "smoke",
+             "test smoke2 ... " + marker_smoke_refused + "\n" + PASS),
+            # refused marker for the wrong body
+            (key_token, "smoke", marker_allow_refused + "\n" + PASS),
+            (key_token, "token_path_allowlist_denies_unlisted_object",
+             marker_smoke_refused + "\n" + PASS),
+            # refused marker plus unexplained skip text
+            (key_token, "smoke",
+             refused_proof + marker_smoke_refused + "\ndecoy: cell denied; skipping\n" + PASS),
+            # both token markers at once: the residual still skips
+            (key_token, "smoke",
+             marker_smoke + "\n" + marker_smoke_refused + "\n" + PASS),
             (key, "attribution_golden_python",
              "attribution_golden_python: SKIP \u2014 oracle saw 0 digest firings "
              "(< 50 for 50 completed digests); kernel routes around digest ops\n" + PASS),
@@ -1328,21 +1377,42 @@ class SelftestBpfVerdict(unittest.TestCase):
                   "see docs/lane-environment.md")
         gated = ("selftest token-smoke: kernel lacks BPF token delegation "
                  "(confirmed: token fsconfig: errno 22)\n" + marker + "\n")
+        # R-AC1 refused-mint gate: the exact producer proof lines (both
+        # syscall results + guest profile) plus the refused marker.
+        marker_refused = ("SKIP (env-gated): selftest-token-smoke requires "
+                          "token-mint-refused; see docs/lane-environment.md")
+        refused_proof = ("token mint refused: product token token-create: errno 1; "
+                         "oracle token token-create: errno 1\n"
+                         "token mint refused: guest kernel 5.14.0-741.22.1.el9_9.x86_64 "
+                         "fips=1 selinux=enforcing euid=0 cap_eff=000001ffffffffff "
+                         "context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 "
+                         "maps=0 65534 1\n")
+        gated_refused = refused_proof + marker_refused + "\n"
         self.assertEqual(
             lane.selftest_verdict(4, gated, "selftest-token-smoke", 20000),
             "ENV_GATED_SKIP")
         self.assertEqual(
             lane.selftest_verdict(4, marker + "\n", "selftest-token-smoke", 20000),
             "ENV_GATED_SKIP")
+        self.assertEqual(
+            lane.selftest_verdict(4, gated_refused, "selftest-token-smoke", 20000),
+            "ENV_GATED_SKIP")
+        self.assertEqual(
+            lane.selftest_verdict(4, marker_refused + "\n", "selftest-token-smoke", 20000),
+            "ENV_GATED_SKIP")
         bad = [
             # exit 4 without the loud marker (the absence proof alone)
             (4, "selftest token-smoke: kernel lacks BPF token delegation "
              "(confirmed: token fsconfig: errno 22)\n",
              "selftest-token-smoke"),
+            # exit 4 without the loud marker (the refusal proof alone)
+            (4, refused_proof, "selftest-token-smoke"),
             # marker at the wrong exit
             (0, gated, "selftest-token-smoke"),
             (3, gated, "selftest-token-smoke"),
             (1, gated, "selftest-token-smoke"),
+            (0, gated_refused, "selftest-token-smoke"),
+            (1, gated_refused, "selftest-token-smoke"),
             # tier-2 I2 mutations: prereq extension and doc-path
             # mutation must FAIL (bare substring used to gate these)
             (4, "SKIP (env-gated): selftest-token-smoke requires "
@@ -1351,18 +1421,29 @@ class SelftestBpfVerdict(unittest.TestCase):
             (4, "SKIP (env-gated): selftest-token-smoke requires kernel-6.9-token; "
              "see docs/lane-environment.md.bak\n",
              "selftest-token-smoke"),
+            # R-AC1 refused marker mutations: same two must FAIL
+            (4, "SKIP (env-gated): selftest-token-smoke requires "
+             "token-mint-refused-disabled; see docs/lane-environment.md\n",
+             "selftest-token-smoke"),
+            (4, "SKIP (env-gated): selftest-token-smoke requires token-mint-refused; "
+             "see docs/lane-environment.md.bak\n",
+             "selftest-token-smoke"),
             # marker plus unexplained skip text
             (4, gated + "decoy: cell denied; skipping\n", "selftest-token-smoke"),
+            (4, gated_refused + "decoy: cell denied; skipping\n", "selftest-token-smoke"),
             # marker for the wrong body or the wrong prerequisite
             (4, "SKIP (env-gated): smoke requires kernel-6.9-token; "
              "see docs/lane-environment.md\n", "selftest-token-smoke"),
             (4, "SKIP (env-gated): selftest-token-smoke requires bpftrace; "
              "see docs/lane-environment.md\n", "selftest-token-smoke"),
+            (4, "SKIP (env-gated): smoke requires token-mint-refused; "
+             "see docs/lane-environment.md\n", "selftest-token-smoke"),
             # marker on a non-allowlisted selftest body
             (4, gated, "selftest-bpf"),
             # unidentified caller: any skip fails
             (4, gated, None),
-            # other exit-4 texts still fail (mint denial, missing fixtures)
+            # other exit-4 texts still fail (mint denial — including
+            # an oracle-disagreed refusal — missing fixtures)
             (4, "selftest token-smoke: kernel denied mint (errno 1)\n",
              "selftest-token-smoke"),
             (4, "selftest token-smoke: missing token_worker sibling\n",

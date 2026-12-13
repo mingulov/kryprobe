@@ -240,6 +240,23 @@ fn print_env_gate_skip(test: &str, prereq: &str) {
     println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
 }
 
+/// R-AC1 refused-mint gate: on a qualifying product refusal runs the
+/// matched live oracle and, on agreement, prints the proof (both
+/// syscall results + guest profile) plus the exact
+/// `token-mint-refused` env-gate marker. True iff the leg is gated
+/// (the caller returns a skip); false — oracle disagreement, or any
+/// other error — prints nothing and leaves the error for the loud
+/// arms below.
+fn refused_gate(test: &str, err: &kryprobe_privilege::token::TokenError) -> bool {
+    use kryprobe_privilege::token::confirm_mint_refused;
+    let Some(refusal) = confirm_mint_refused(err) else {
+        return false;
+    };
+    println!("{refusal}");
+    print_env_gate_skip(test, "token-mint-refused");
+    true
+}
+
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn smoke() {
@@ -256,8 +273,9 @@ fn smoke() {
 /// so empty bytes plus a real minted token suffice — no BPF load is
 /// attempted. Root + token-capable kernel + fixtures; proven-incapable
 /// hosts env-gate on the mint absence signal (F-C3, tier-2 I1 — the
-/// mint attempt is the capability probe, backports run), other hosts
-/// skip via the euid gate or mint `Denied`.
+/// mint attempt is the capability probe, backports run), refused
+/// mints env-gate on live-oracle agreement (R-AC1), other hosts skip
+/// via the euid gate or mint `Denied`.
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn token_path_allowlist_denies_unlisted_object() {
@@ -281,6 +299,13 @@ fn token_path_allowlist_denies_unlisted_object() {
             );
             return;
         }
+        // Refused-mint env-gate (R-AC1): product token-create EPERM
+        // + agreeing live oracle → proof + marker. Before the plain
+        // SKIP arm (which would swallow the refusal); disagreement
+        // falls through to it and stays loud.
+        Err(err) if refused_gate("token_path_allowlist_denies_unlisted_object", &err) => {
+            return;
+        }
         Err(TokenError::Denied { errno, .. })
             if [libc::EPERM, libc::EACCES, libc::EOPNOTSUPP].contains(&errno) =>
         {
@@ -302,6 +327,47 @@ fn token_path_allowlist_denies_unlisted_object() {
         matches!(err, LoaderError::NotAllowed { id } if id == ProgramId::UprobeMultiP11Probe),
         "token-path denial must be typed NotAllowed, got {err}"
     );
+}
+
+/// Refused-mint gate agrees with the live oracle (R-AC1): with the
+/// product refusal STIPULATED, the gate decision must match a direct
+/// mint's reality. Oracle success — or any non-`token-create`-EPERM
+/// oracle outcome — refuses the gate; oracle `token-create` EPERM
+/// confirms it. Root-only, mint-only (no fixtures, no BPF loads); on
+/// a capable host this exercises the DISAGREEMENT arm (stipulated
+/// product EPERM + genuine oracle success → no gate), on el9 the
+/// agreement arm. Invisible to lane accounting (the sudo lane runs
+/// `--exact` bodies only) and to unprivileged runs (euid gate).
+#[test]
+#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+fn refused_gate_matches_live_oracle() {
+    use kryprobe_privilege::token::{
+        TokenError, confirm_mint_refused, is_token_create_eperm, mint_smoke_token,
+    };
+    // SAFETY: idempotent getter.
+    if unsafe { libc::geteuid() } != 0 {
+        println!("SKIP: refused-gate oracle proof needs euid == 0");
+        return;
+    }
+    let stipulated = TokenError::Denied {
+        stage: "token-create",
+        errno: libc::EPERM,
+    };
+    match mint_smoke_token() {
+        Ok(_) => assert!(
+            confirm_mint_refused(&stipulated).is_none(),
+            "oracle success must refuse the gate (disagreement stays loud)"
+        ),
+        Err(err) if is_token_create_eperm(&err) => {
+            let refusal = confirm_mint_refused(&stipulated)
+                .expect("oracle token-create EPERM must confirm the gate");
+            println!("refused-gate oracle agreement:\n{refusal}");
+        }
+        Err(_) => assert!(
+            confirm_mint_refused(&stipulated).is_none(),
+            "oracle non-refusal must refuse the gate"
+        ),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -332,6 +398,12 @@ fn run_roundtrip(test: &str) {
             println!("token delegation unavailable: kernel lacks BPF token support ({err})");
             print_env_gate_skip(test, "kernel-6.9-token");
         }
+        // Refused-mint env-gate (R-AC1): product token-create EPERM
+        // + agreeing live oracle → proof + marker. Before the plain
+        // SKIP arm (which would swallow the refusal); disagreement,
+        // and every post-mint failure (worker exit, leaks — the
+        // oracle never runs for those), falls through and stays loud.
+        Err(err) if refused_gate(test, &err) => {}
         Err(TokenError::Denied { errno, .. })
             if [libc::EPERM, libc::EACCES, libc::EOPNOTSUPP].contains(&errno) =>
         {

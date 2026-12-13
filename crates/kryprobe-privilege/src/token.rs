@@ -7,12 +7,14 @@
 //! and again at receive time; any mismatch fails closed.
 
 pub mod mint;
+pub mod refused;
 mod scm;
 pub mod smoke;
 mod spawn;
 mod userns;
 
 pub use mint::{MintedToken, live_bpf_ids, mint_smoke_token};
+pub use refused::{confirm_mint_refused, is_token_create_eperm};
 pub use smoke::run_smoke_roundtrip;
 pub use spawn::spawn_smoke_worker;
 
