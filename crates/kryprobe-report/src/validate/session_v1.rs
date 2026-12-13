@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! kcrypto lifecycle session-v1 stream validator.
+//! kcrypto lifecycle session stream validator (envelope v1 + v2).
 //!
 //! Enforces the T11/P6 session envelope (ADR draft under
 //! `evidence/kcrypto-t11/adr-draft.md`) on a JSONL stream: every line
-//! carries `schema == kryprobe.kcrypto.lifecycle-session/v1`, `session`
+//! carries one constant envelope schema (`lifecycle-session/v1`
+//! pinning payload-v1 — the released pairing — or, tier-2 U2,
+//! `lifecycle-session/v2` pinning payload-v2), `session`
 //! is constant, `seq` is dense 1-based, `session_start` is first, exactly
 //! one `session_receipt` is last, and every embedded observation `record`
-//! validates against payload-v1 BEFORE the envelope admits it.
+//! validates against its declared payload version BEFORE the envelope
+//! admits it.
 //!
 //! Fail-closed: any defect means the stream must not be evaluated as
 //! clean. A stream without a receipt is TRUNCATED (never clean, never
@@ -17,8 +20,11 @@
 
 use crate::checker::DEFAULT_MAX_FINDINGS;
 use crate::validate::MAX_VALIDATE_LINE_BYTES;
-use crate::validate::lifecycle_v1::validate_lifecycle_v1;
-use crate::{KCRYPTO_CONTEXT_V1, KCRYPTO_LIFECYCLE_SESSION_V1};
+use crate::validate::lifecycle_v1::validate_lifecycle_payload;
+use crate::{
+    KCRYPTO_CONTEXT_V1, KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_SESSION_V2,
+    KCRYPTO_LIFECYCLE_V1, KCRYPTO_LIFECYCLE_V2,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read};
@@ -405,6 +411,8 @@ pub struct SessionValidator {
     last_coverage: Option<CoverageCounters>,
     receipt_loss: Option<BTreeMap<String, u64>>,
     replay_receipt: Option<(LifecycleVerdict, ReceiptCounters)>,
+    envelope_schema: Option<&'static str>,
+    pinned_payload: Option<&'static str>,
 }
 
 impl SessionValidator {
@@ -432,6 +440,8 @@ impl SessionValidator {
             last_coverage: None,
             receipt_loss: None,
             replay_receipt: None,
+            envelope_schema: None,
+            pinned_payload: None,
         }
     }
 
@@ -494,9 +504,28 @@ impl SessionValidator {
             });
             return;
         };
-        // Header layer: version, kind, session, seq.
+        // Header layer: version, kind, session, seq. Tier-2 U2:
+        // one constant envelope version per stream — v1 (pinning
+        // payload-v1) or v2 (pinning payload-v2); mixing refuses.
         match obj.get("schema") {
-            Some(Value::String(found)) if found == KCRYPTO_LIFECYCLE_SESSION_V1 => {}
+            Some(Value::String(found))
+                if found == KCRYPTO_LIFECYCLE_SESSION_V1
+                    || found == KCRYPTO_LIFECYCLE_SESSION_V2 =>
+            {
+                let env: &'static str = if found == KCRYPTO_LIFECYCLE_SESSION_V2 {
+                    KCRYPTO_LIFECYCLE_SESSION_V2
+                } else {
+                    KCRYPTO_LIFECYCLE_SESSION_V1
+                };
+                match self.envelope_schema {
+                    None => self.envelope_schema = Some(env),
+                    Some(seen) if seen == env => {}
+                    Some(_) => {
+                        out.push(SessionFinding::UnknownVersion { line: no });
+                        return;
+                    }
+                }
+            }
             _ => {
                 out.push(SessionFinding::UnknownVersion { line: no });
                 return;
@@ -583,18 +612,29 @@ impl SessionValidator {
                     out.push(SessionFinding::DuplicateStart { line: no });
                     return;
                 }
-                // The envelope validates observations against payload-v1
-                // and nothing else: a start record declaring any other
-                // payload schema contradicts the envelope's own check.
+                // The envelope validates observations against its
+                // pinned payload version and nothing else: a start
+                // record declaring any other payload schema
+                // contradicts the envelope's own check (tier-2 U2:
+                // envelope v1 pins payload-v1, envelope v2 pins
+                // payload-v2).
+                let (want, want_str) = if self.envelope_schema == Some(KCRYPTO_LIFECYCLE_SESSION_V2)
+                {
+                    (KCRYPTO_LIFECYCLE_V2, "kryprobe.kcrypto.lifecycle/v2")
+                } else {
+                    (KCRYPTO_LIFECYCLE_V1, "kryprobe.kcrypto.lifecycle/v1")
+                };
                 let pinned = obj
                     .get("payload_schema")
                     .and_then(Value::as_str)
-                    .is_some_and(|schema| schema == crate::KCRYPTO_LIFECYCLE_V1);
-                if !pinned {
+                    .is_some_and(|schema| schema == want);
+                if pinned {
+                    self.pinned_payload = Some(want);
+                } else {
                     out.push(SessionFinding::BadShape {
                         line: no,
                         key: "payload_schema".to_owned(),
-                        expected: "kryprobe.kcrypto.lifecycle/v1".to_owned(),
+                        expected: want_str.to_owned(),
                     });
                 }
                 // P6-N2: start identity/config fields are typed
@@ -614,11 +654,18 @@ impl SessionValidator {
             }
             "observation" => {
                 let record = &obj["record"];
-                let nested = validate_lifecycle_v1(record);
-                if !nested.is_empty() {
+                let nested = validate_lifecycle_payload(record);
+                // The record's declared version must be the
+                // stream's pin (tier-2 U2 homogeneity): a v2 record
+                // in a v1-pinned stream (or vice versa) refuses
+                // even when individually well-shaped.
+                let mismatch = self
+                    .pinned_payload
+                    .is_some_and(|pin| record.get("schema").and_then(Value::as_str) != Some(pin));
+                if !nested.is_empty() || mismatch {
                     out.push(SessionFinding::BadObservation {
                         line: no,
-                        nested: nested.len(),
+                        nested: nested.len().max(usize::from(mismatch)),
                     });
                 }
             }
@@ -1270,7 +1317,12 @@ mod tests {
     fn clean_stream() -> String {
         let mut writer = SessionWriter::new("session:unit");
         writer
-            .session_start("request-lifecycle", "evidence:v1", "rule:v1")
+            .session_start(
+                "request-lifecycle",
+                "evidence:v1",
+                "rule:v1",
+                crate::KCRYPTO_LIFECYCLE_V1,
+            )
             .expect("start emits");
         writer
             .coverage(2, 2, 0, vec![], 0, 0)
@@ -1423,11 +1475,156 @@ mod tests {
         assert_eq!(clean_stream(), clean_stream());
     }
 
+    /// Enriched payload-v2 twin of `observation_record()` (tier-2 U2).
+    fn observation_record_v2() -> Value {
+        let mut record = observation_record();
+        let obj = record.as_object_mut().expect("object");
+        obj.insert("schema".to_string(), json!("kryprobe.kcrypto.lifecycle/v2"));
+        obj.insert("tfm_flags".to_string(), json!(0));
+        obj.insert("tfm_flags_state".to_string(), json!("known_fips_false"));
+        obj.insert("setkey_presence".to_string(), json!("successful"));
+        record
+    }
+
+    #[test]
+    fn envelope_v2_stream_validates_and_v1_stream_stays_clean() {
+        // Dual replay coverage (tier-2 U2): the released v1 pairing
+        // and the enriched v2 pairing both validate clean.
+        assert!(
+            validate_lifecycle_session(&clean_stream()).is_empty(),
+            "v1 envelope + v1 record stays clean"
+        );
+        let mut writer = SessionWriter::new("session:unit-v2");
+        writer
+            .session_start(
+                "request-lifecycle",
+                "evidence:v1",
+                "rule:v1",
+                crate::KCRYPTO_LIFECYCLE_V2,
+            )
+            .expect("v2 start emits");
+        writer
+            .observation(&observation_record_v2())
+            .expect("v2 observation emits");
+        writer
+            .coverage(1, 1, 0, vec![], 0, 0)
+            .expect("coverage emits");
+        writer.receipt(true, 1, 1, 0).expect("receipt emits");
+        let text = writer.into_string();
+        assert!(
+            text.contains("\"schema\":\"kryprobe.kcrypto.lifecycle-session/v2\""),
+            "v2 envelope const rides every record:\n{text}"
+        );
+        assert!(
+            text.contains("\"payload_schema\":\"kryprobe.kcrypto.lifecycle/v2\""),
+            "v2 pin declared at start:\n{text}"
+        );
+        assert!(
+            validate_lifecycle_session(&text).is_empty(),
+            "v2 envelope + v2 record validates clean:\n{text}"
+        );
+    }
+
+    #[test]
+    fn cross_version_pins_and_records_refuse() {
+        // Writer layer: a record whose version contradicts the
+        // stream pin refuses, in both directions; bogus pins
+        // refuse before the stream opens.
+        let mut writer_v2 = SessionWriter::new("session:cross-v2");
+        writer_v2
+            .session_start(
+                "request-lifecycle",
+                "evidence:v1",
+                "rule:v1",
+                crate::KCRYPTO_LIFECYCLE_V2,
+            )
+            .expect("v2 start emits");
+        assert!(matches!(
+            writer_v2.observation(&observation_record()),
+            Err(crate::SessionWriteError::InvalidObservation { .. })
+        ));
+        let mut writer_v1 = SessionWriter::new("session:cross-v1");
+        writer_v1
+            .session_start(
+                "request-lifecycle",
+                "evidence:v1",
+                "rule:v1",
+                crate::KCRYPTO_LIFECYCLE_V1,
+            )
+            .expect("v1 start emits");
+        assert!(matches!(
+            writer_v1.observation(&observation_record_v2()),
+            Err(crate::SessionWriteError::InvalidObservation { .. })
+        ));
+        let mut writer_bogus = SessionWriter::new("session:cross-bogus");
+        assert!(matches!(
+            writer_bogus.session_start(
+                "request-lifecycle",
+                "evidence:v1",
+                "rule:v1",
+                "kryprobe.kcrypto.lifecycle/v9",
+            ),
+            Err(crate::SessionWriteError::UnsupportedPayloadSchema)
+        ));
+        // Validator layer (stored-stream replay): a v2 envelope
+        // pinning payload-v1 refuses at the start record.
+        let mut writer = SessionWriter::new("session:cross-text-v2");
+        writer
+            .session_start(
+                "request-lifecycle",
+                "evidence:v1",
+                "rule:v1",
+                crate::KCRYPTO_LIFECYCLE_V2,
+            )
+            .expect("v2 start emits");
+        writer
+            .observation(&observation_record_v2())
+            .expect("v2 observation emits");
+        writer
+            .coverage(1, 1, 0, vec![], 0, 0)
+            .expect("coverage emits");
+        writer.receipt(true, 1, 1, 0).expect("receipt emits");
+        let v2_text = writer.into_string();
+        let lied_pin = v2_text.replace(
+            "\"payload_schema\":\"kryprobe.kcrypto.lifecycle/v2\"",
+            "\"payload_schema\":\"kryprobe.kcrypto.lifecycle/v1\"",
+        );
+        assert!(
+            !validate_lifecycle_session(&lied_pin).is_empty(),
+            "v2 envelope pinning payload-v1 refuses"
+        );
+        // A v1 record inside the v2 stream refuses (pin mismatch).
+        let lied_record = v2_text.replace(
+            "\"schema\":\"kryprobe.kcrypto.lifecycle/v2\"",
+            "\"schema\":\"kryprobe.kcrypto.lifecycle/v1\"",
+        );
+        assert!(
+            !validate_lifecycle_session(&lied_record).is_empty(),
+            "v1 record in a v2 stream refuses"
+        );
+        // An enriched record under the v1 const inside a v1 stream
+        // refuses (the released six-key contract, tier-2 U2).
+        let enriched_v1 = clean_stream().replacen(
+            "\"duration_ns\":\"120\"",
+            "\"duration_ns\":\"120\",\"tfm_flags\":0,\"tfm_flags_state\":\"known\",\"setkey_presence\":\"successful\"",
+            1,
+        );
+        assert!(
+            !validate_lifecycle_session(&enriched_v1).is_empty(),
+            "enriched keys under the v1 const refuse"
+        );
+    }
+
     #[test]
     fn invalid_observation_refuses_at_writer() {
         let mut writer = SessionWriter::new("session:refuse");
         writer
-            .session_start("request-lifecycle", "evidence:v1", "rule:v1")
+            .session_start(
+                "request-lifecycle",
+                "evidence:v1",
+                "rule:v1",
+                crate::KCRYPTO_LIFECYCLE_V1,
+            )
             .expect("start emits");
         let before = writer.finish().to_owned();
         let mut bad = observation_record();
@@ -1526,7 +1723,12 @@ mod tests {
     fn clean_verdict_requires_zero_loss_and_no_unfinished() {
         let mut writer = SessionWriter::new("session:lossy");
         writer
-            .session_start("request-lifecycle", "evidence:v1", "rule:v1")
+            .session_start(
+                "request-lifecycle",
+                "evidence:v1",
+                "rule:v1",
+                crate::KCRYPTO_LIFECYCLE_V1,
+            )
             .expect("start emits");
         writer
             .receipt_partial(2, 2, 1, vec![("reserve", 3)])

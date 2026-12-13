@@ -11,7 +11,7 @@ use kryprobe_report::live_render::{
     LIFECYCLE_MAX_ROWS, render_lifecycle_block, render_lifecycle_histograms, render_watch_tables,
     trailer_dims,
 };
-use kryprobe_report::{lifecycle_v1_payload, validate_lifecycle_v1};
+use kryprobe_report::{lifecycle_payload, validate_lifecycle_v1};
 
 fn complete_dim() -> DimensionCoverage {
     DimensionCoverage::new(
@@ -294,7 +294,7 @@ fn lifecycle_projection_emits_valid_v1() {
         ("unknown", serde_json::json!(null), serde_json::json!(null)),
     ] {
         let obs = lifecycle_obs(1, terminal, status, duration);
-        let projected = lifecycle_v1_payload(&obs)
+        let projected = lifecycle_payload(&obs)
             .expect("lifecycle row projects")
             .expect("projection validates");
         let mut keys: Vec<&str> = projected
@@ -327,7 +327,7 @@ fn lifecycle_projection_emits_valid_v1() {
     let mut agg = lifecycle_obs(2, "sync", serde_json::json!(0), serde_json::json!("50"));
     agg.backend_payload["row"] = serde_json::json!("agg");
     assert!(
-        lifecycle_v1_payload(&agg).is_none(),
+        lifecycle_payload(&agg).is_none(),
         "non-lifecycle rows do not project"
     );
 }
@@ -343,10 +343,10 @@ fn lifecycle_projection_fails_closed_on_drift() {
         serde_json::json!(null),
         serde_json::json!("50"),
     );
-    let err = lifecycle_v1_payload(&obs)
+    let err = lifecycle_payload(&obs)
         .expect("lifecycle row projects")
         .expect_err("unknown+duration must fail");
-    assert!(err.contains("payload-v1"), "names the artifact: {err}");
+    assert!(err.contains("invalid payload"), "names the artifact: {err}");
 }
 
 #[test]
@@ -443,9 +443,10 @@ fn lifecycle_block_renders_submit_pinned_tfm_evidence() {
 
 #[test]
 fn lifecycle_projection_carries_tfm_evidence() {
-    // JSON/JSONL export (payload-v1 projection): the submit-pinned
-    // evidence words ride the artifact instead of being discarded;
-    // absent words stay absent (pre-P1 rows keep six keys).
+    // JSON/JSONL export (tier-2 U2): the submit-pinned evidence
+    // words ride the enriched payload-v2 artifact instead of
+    // being discarded; absent words stay absent (pre-P1 rows keep
+    // the six-key v1 contract — see lifecycle_projection_emits_valid_v1).
     let mut obs = lifecycle_obs(1, "sync", serde_json::json!(0), serde_json::json!("50"));
     {
         let payload = obs.backend_payload.as_object_mut().expect("object");
@@ -459,22 +460,30 @@ fn lifecycle_projection_carries_tfm_evidence() {
             serde_json::json!("successful"),
         );
     }
-    let projected = lifecycle_v1_payload(&obs)
+    let projected = lifecycle_payload(&obs)
         .expect("lifecycle row projects")
         .expect("projection validates");
+    assert_eq!(
+        projected["schema"], "kryprobe.kcrypto.lifecycle/v2",
+        "enriched rows ride payload-v2"
+    );
     assert_eq!(projected["tfm_flags"], 0, "measured zero carried");
     assert_eq!(projected["tfm_flags_state"], "known_fips_false");
     assert_eq!(projected["setkey_presence"], "successful");
     assert!(
-        validate_lifecycle_v1(&projected).is_empty(),
+        kryprobe_report::validate_lifecycle_payload(&projected).is_empty(),
         "projected evidence validates"
+    );
+    assert!(
+        !validate_lifecycle_v1(&projected).is_empty(),
+        "enriched payload refuses under the released v1 contract"
     );
     // Incoherent evidence fails the projection closed.
     obs.backend_payload["tfm_flags"] = serde_json::json!(null);
-    let err = lifecycle_v1_payload(&obs)
+    let err = lifecycle_payload(&obs)
         .expect("lifecycle row projects")
         .expect_err("incoherent evidence must fail closed");
-    assert!(err.contains("payload-v1"), "names the artifact: {err}");
+    assert!(err.contains("invalid payload"), "names the artifact: {err}");
 }
 
 #[test]

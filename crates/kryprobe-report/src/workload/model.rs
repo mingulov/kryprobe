@@ -394,8 +394,9 @@ pub struct AssemblyInput {
     pub version: ReportVersion,
     /// Observed boundary the rows were captured at
     /// (coherence-checked at assembly: frozen v2/v3 require
-    /// `ApiReturn`; v4 additionally declares `Lifecycle` for
-    /// lifecycle-backed reports carrying submit-pinned evidence).
+    /// `ApiReturn`; v4 pairs `ApiReturn` with the `api-returns`
+    /// profile and `Lifecycle` with `request-lifecycle`, and
+    /// lifecycle rows carry skcipher/AEAD requests only — tier-2 U1).
     pub boundary: ObservationBoundary,
 }
 

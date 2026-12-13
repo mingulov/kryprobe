@@ -24,8 +24,8 @@ use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::kcrypto_lifecycle::sensor::EnrichmentStatus;
 use kryprobe_report::workload::{GroupBy, WorkloadWindow, render_legacy_v1, report_from_bytes};
 use kryprobe_report::{
-    KCRYPTO_LIFECYCLE_SESSION_V1, ReportError, SessionWriteError, SessionWriter,
-    lifecycle_v1_payload, write_str_atomic,
+    KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1, KCRYPTO_LIFECYCLE_V2, ReportError,
+    SessionWriteError, SessionWriter, lifecycle_payload, write_str_atomic,
 };
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
@@ -559,16 +559,17 @@ fn render_report_json_with_privacy(
     } else {
         "partial"
     };
-    // Lifecycle rows project to the standalone payload-v1 object
+    // Lifecycle rows project to the standalone payload object
     // (validated, fail-closed): the report carries exactly the
-    // schema keys (the six required plus submit-pinned evidence
-    // words when projected), never the live dispatch envelope.
+    // schema keys (the six required under payload-v1, plus
+    // submit-pinned evidence words under payload-v2 when
+    // projected — tier-2 U2), never the live dispatch envelope.
     let mut observations = outcome.observations.clone();
     if !expose_stack_ips {
         crate::privacy::redact_stack_ips(&mut observations);
     }
     for obs in &mut observations {
-        if let Some(projected) = kryprobe_report::lifecycle_v1_payload(obs) {
+        if let Some(projected) = kryprobe_report::lifecycle_payload(obs) {
             obs.backend_payload = projected?;
         }
     }
@@ -714,16 +715,14 @@ pub fn render_lifecycle_session_with_id(
             detail: other.to_string(),
         },
     };
-    let mut writer = SessionWriter::new(session_id);
-    writer
-        .session_start(
-            profile.as_str(),
-            EVIDENCE_VERSION,
-            KCRYPTO_LIFECYCLE_SESSION_V1,
-        )
-        .map_err(session)?;
+    // Project first (tier-2 U2): the stream pin versions the
+    // envelope, so the payload version must be chosen before
+    // session_start. Any enriched record pins the stream to
+    // payload-v2 (envelope v2); bare six-key records upgrade by
+    // const alone (still valid v2 — evidence words stay absent).
+    let mut projected_records = Vec::new();
     for obs in &outcome.observations {
-        let projected = match lifecycle_v1_payload(obs) {
+        let projected = match lifecycle_payload(obs) {
             Some(Ok(record)) => record,
             Some(Err(defect)) => {
                 return Err(ReportError::UnprojectableRow { detail: defect });
@@ -734,7 +733,35 @@ pub fn render_lifecycle_session_with_id(
                 });
             }
         };
-        writer.observation(&projected).map_err(session)?;
+        projected_records.push(projected);
+    }
+    let payload_schema = if projected_records.iter().any(|record| {
+        record.get("schema").and_then(serde_json::Value::as_str) == Some(KCRYPTO_LIFECYCLE_V2)
+    }) {
+        KCRYPTO_LIFECYCLE_V2
+    } else {
+        KCRYPTO_LIFECYCLE_V1
+    };
+    if payload_schema == KCRYPTO_LIFECYCLE_V2 {
+        for record in &mut projected_records {
+            if record.get("schema").and_then(serde_json::Value::as_str)
+                == Some(KCRYPTO_LIFECYCLE_V1)
+            {
+                record["schema"] = serde_json::json!(KCRYPTO_LIFECYCLE_V2);
+            }
+        }
+    }
+    let mut writer = SessionWriter::new(session_id);
+    writer
+        .session_start(
+            profile.as_str(),
+            EVIDENCE_VERSION,
+            KCRYPTO_LIFECYCLE_SESSION_V1,
+            payload_schema,
+        )
+        .map_err(session)?;
+    for record in &projected_records {
+        writer.observation(record).map_err(session)?;
     }
     // P6-N3: without a filter the unknown population is the
     // driver's own unknown-terminal count and `filtered` is honestly
@@ -1633,7 +1660,7 @@ mod tests {
         );
         assert_eq!(payload["schema"], "kryprobe.kcrypto.lifecycle/v1");
         assert!(
-            kryprobe_report::validate_lifecycle_v1(payload).is_empty(),
+            kryprobe_report::validate_lifecycle_payload(payload).is_empty(),
             "projected payload validates"
         );
     }

@@ -349,12 +349,16 @@ fn aggregate_rows_without_lifecycle_evidence_stay_explicitly_unknown() {
     // No attach: the aggregate row keeps its absent-default unknown
     // (named missing-lifetime reason) — distinguishable from the
     // lifecycle unbound reason and from measured zero.
-    let report = assemble(input(
+    // Tier-2 U1: the api-return boundary pairs with the
+    // api-returns profile (the helper's request-lifecycle default
+    // would now refuse as incoherent).
+    let mut aggregate_input = input(
         vec![scaffold_row(7, 43812, 1000)],
         ReportVersion::V4,
         ObservationBoundary::ApiReturn,
-    ))
-    .expect("v4 aggregate assembles");
+    );
+    aggregate_input.profile = "api-returns".to_string();
+    let report = assemble(aggregate_input).expect("v4 aggregate assembles");
     let rendered = report.render_text();
     assert!(
         rendered.contains("unknown(missing_lifetime)"),
@@ -364,4 +368,156 @@ fn aggregate_rows_without_lifecycle_evidence_stay_explicitly_unknown() {
         !rendered.contains("boundary=lifecycle"),
         "api-return render unchanged: {rendered}"
     );
+}
+
+/// RNG reset row (KAGG family 6 / op 11 — an API-return-only
+/// operation the request-lifecycle sensor never produces).
+fn rng_reset_row() -> ReportRowInput {
+    let mut row = scaffold_row(7, 43812, 1000);
+    row.calls = 50;
+    row.native = NativeIdentity::new(6, 11, 0, 0, "rng-reseed", None);
+    row
+}
+
+#[test]
+fn rng_reset_replays_under_api_return() {
+    // Tier-2 U1 named coverage: RNG reset is honest api-return
+    // evidence and replays clean under its own boundary/profile.
+    let mut api_input = input(
+        vec![rng_reset_row()],
+        ReportVersion::V4,
+        ObservationBoundary::ApiReturn,
+    );
+    api_input.profile = "api-returns".to_string();
+    let report = assemble(api_input).expect("RNG reset assembles under api_return");
+    let bytes = report.to_json_bytes().expect("encodes");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(value["profile"], "api-returns");
+    assert_eq!(value["boundary"], "api_return");
+    assert!(
+        workload_v4::validate_workload_v4(&value).is_empty(),
+        "RNG reset validates under api_return"
+    );
+    let replay = report_from_bytes(&bytes).expect("RNG reset replays under api_return");
+    assert_eq!(replay.rows[0].native.family, 6);
+    assert_eq!(replay.rows[0].native.op, 11);
+    assert_eq!(replay.rows[0].calls, 50);
+}
+
+#[test]
+fn rng_reset_relabeled_as_lifecycle_refuses_everywhere() {
+    // The tier-2 U1 reproduction: relabeling the boundary (the
+    // profile kept, or the profile changed to match) must refuse
+    // at validation/replay — the encoder emits dictionary refs,
+    // so this also pins dictionary-resolved operation checks.
+    let mut api_input = input(
+        vec![rng_reset_row()],
+        ReportVersion::V4,
+        ObservationBoundary::ApiReturn,
+    );
+    api_input.profile = "api-returns".to_string();
+    let report = assemble(api_input).expect("api-return original assembles");
+    let value = report.to_json_value();
+
+    let mut relabeled = value.clone();
+    relabeled["boundary"] = serde_json::json!("lifecycle");
+    let findings = workload_v4::validate_workload_v4(&relabeled);
+    assert!(!findings.is_empty(), "api-returns + lifecycle refuses");
+    assert!(
+        findings
+            .iter()
+            .any(|f| format!("{f:?}").contains("profile")),
+        "profile incoherence named: {findings:?}"
+    );
+    let bytes = serde_json::to_vec(&relabeled).expect("serializes");
+    assert!(
+        report_from_bytes(&bytes).is_err(),
+        "relabeled boundary refuses on replay"
+    );
+
+    // Coherent pair (request-lifecycle + lifecycle) still refuses:
+    // RNG reset is not a lifecycle-sensor operation.
+    let mut coherent_relabel = relabeled.clone();
+    coherent_relabel["profile"] = serde_json::json!("request-lifecycle");
+    let findings = workload_v4::validate_workload_v4(&coherent_relabel);
+    assert!(
+        findings
+            .iter()
+            .any(|f| format!("{f:?}").contains("contexts[0].native")),
+        "dictionary-resolved RNG op refused under lifecycle: {findings:?}"
+    );
+    let bytes = serde_json::to_vec(&coherent_relabel).expect("serializes");
+    assert!(
+        report_from_bytes(&bytes).is_err(),
+        "coherent relabel still refuses on replay (operation)"
+    );
+
+    // Inline-native spelling of the same row refuses identically.
+    let mut inline_relabel = coherent_relabel.clone();
+    let dict_entry = inline_relabel["dictionary"][0].clone();
+    let row_obj = inline_relabel["contexts"][0]
+        .as_object_mut()
+        .expect("row object");
+    let native_ref = row_obj
+        .remove("native_ref")
+        .expect("encoder emits native_ref");
+    assert_eq!(native_ref, dict_entry["dict_id"]);
+    let mut native = serde_json::Map::new();
+    for key in ["family", "op", "result", "context", "algorithm", "driver"] {
+        if let Some(field) = dict_entry.get(key) {
+            native.insert(key.to_string(), field.clone());
+        }
+    }
+    row_obj.insert("native".to_string(), serde_json::Value::Object(native));
+    assert!(
+        !workload_v4::validate_workload_v4(&inline_relabel).is_empty(),
+        "inline RNG native refused under lifecycle"
+    );
+}
+
+#[test]
+fn profile_boundary_coherence_refuses_at_assembly() {
+    // Tier-2 U1: mismatched pairs and lifecycle rows carrying
+    // API-return-only operations refuse typed at assembly.
+    let cases: Vec<(String, ObservationBoundary, Vec<ReportRowInput>)> = vec![
+        // api-returns profile under the lifecycle boundary.
+        (
+            "api-returns".to_string(),
+            ObservationBoundary::Lifecycle,
+            vec![scaffold_row(7, 43812, 1000)],
+        ),
+        // request-lifecycle profile under the api-return boundary.
+        (
+            "request-lifecycle".to_string(),
+            ObservationBoundary::ApiReturn,
+            vec![scaffold_row(7, 43812, 1000)],
+        ),
+        // Coherent lifecycle pair carrying an RNG reset row.
+        (
+            "request-lifecycle".to_string(),
+            ObservationBoundary::Lifecycle,
+            vec![rng_reset_row()],
+        ),
+        // Unknown profiles pair with neither boundary.
+        (
+            "custom-profile".to_string(),
+            ObservationBoundary::ApiReturn,
+            vec![scaffold_row(7, 43812, 1000)],
+        ),
+        (
+            "custom-profile".to_string(),
+            ObservationBoundary::Lifecycle,
+            vec![scaffold_row(7, 43812, 1000)],
+        ),
+    ];
+    for (profile, boundary, rows) in cases {
+        let mut incoherent = input(rows, ReportVersion::V4, boundary);
+        incoherent.profile = profile;
+        let err = assemble(incoherent).expect_err("incoherent v4 assembly refuses");
+        assert_eq!(
+            err,
+            WorkloadBuildError::BadVersion,
+            "profile/boundary coherence refuses as BadVersion"
+        );
+    }
 }

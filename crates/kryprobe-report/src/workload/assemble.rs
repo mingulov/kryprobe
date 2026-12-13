@@ -116,7 +116,23 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
             }
         }
         ReportVersion::V4 => {
-            if window.is_none() {
+            // Tier-2 U1 coherence: the profile pairs with the
+            // boundary exactly (`api-returns`↔`api_return`,
+            // `request-lifecycle`↔`lifecycle`), and lifecycle rows
+            // carry only lifecycle-capable operations (the
+            // request-lifecycle sensor produces skcipher/AEAD
+            // request records only — API-return-only operations
+            // such as RNG reset refuse here, never relabeled).
+            let coherent = match boundary {
+                ObservationBoundary::ApiReturn => profile == "api-returns",
+                ObservationBoundary::Lifecycle => {
+                    profile == "request-lifecycle"
+                        && rows
+                            .iter()
+                            .all(|row| lifecycle_capable(row.native.family, row.native.op))
+                }
+            };
+            if window.is_none() || !coherent {
                 return Err(WorkloadBuildError::BadVersion);
             }
         }
@@ -406,6 +422,24 @@ fn check_evidence(evidence: &AttributionEvidence) -> Result<(), WorkloadBuildErr
         return Err(WorkloadBuildError::BadEvidence);
     }
     Ok(())
+}
+
+/// KAGG family words (twinned with `kryprobe-abi` `kcrypto_agg`):
+/// skcipher / AEAD — the only families the request-lifecycle
+/// sensor produces records for.
+const KFAM_SK: u8 = 1;
+const KFAM_AEAD: u8 = 2;
+/// KAGG operation words: encrypt / decrypt requests.
+const KOP_ENC: u8 = 3;
+const KOP_DEC: u8 = 4;
+
+/// Whether one native `(family, op)` can appear in a
+/// lifecycle-boundary row: skcipher/AEAD encrypt/decrypt requests
+/// only (tier-2 U1). API-return-only operations (alloc/destroy,
+/// the hash digest chain, akcipher, RNG reset) refuse under the
+/// lifecycle boundary; they still assemble under `api_return`.
+fn lifecycle_capable(family: u8, op: u8) -> bool {
+    matches!(family, KFAM_SK | KFAM_AEAD) && matches!(op, KOP_ENC | KOP_DEC)
 }
 
 /// Selector wire-shape check: container selectors carry full identities.

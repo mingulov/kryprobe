@@ -73,6 +73,7 @@
       "additionalProperties": false
     },
     "profile": {
+      "description": "Capture profile name, coherent with boundary (top-level allOf): api-returns pairs with api_return, request-lifecycle pairs with lifecycle. Any other pairing refuses.",
       "type": "string",
       "minLength": 1,
       "maxLength": 256
@@ -1055,5 +1056,47 @@
       "additionalProperties": false
     }
   },
+  "allOf": [
+    {
+      "description": "The lifecycle boundary is declared only by the request-lifecycle capture profile (tier-2 U1 coherence).",
+      "if": {
+        "properties": {
+          "boundary": {
+            "const": "lifecycle"
+          }
+        },
+        "required": [
+          "boundary"
+        ]
+      },
+      "then": {
+        "properties": {
+          "profile": {
+            "const": "request-lifecycle"
+          }
+        }
+      }
+    },
+    {
+      "description": "The api-return boundary is declared only by the api-returns capture profile (tier-2 U1 coherence).",
+      "if": {
+        "properties": {
+          "boundary": {
+            "const": "api_return"
+          }
+        },
+        "required": [
+          "boundary"
+        ]
+      },
+      "then": {
+        "properties": {
+          "profile": {
+            "const": "api-returns"
+          }
+        }
+      }
+    }
+  ],
   "additionalProperties": false
 }
