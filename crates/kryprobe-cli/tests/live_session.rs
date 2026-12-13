@@ -1452,6 +1452,11 @@ fn live_capture_proves_session() {
         "driven finups present (ambient may add); breakdown: {}",
         breakdown(&outcome.observations)
     );
+    // Round-3 scope (tier-2 re-review): NO result filter here — scope
+    // by TGID first via `who` rows below, then assert `result == "ok"`
+    // on every driven row before counting. The round-2 ok filter hid
+    // separately keyed error/queued rows for our tgid from the
+    // zero-errors scrutiny round 1 had.
     let all_finups: Vec<_> = outcome
         .observations
         .iter()
@@ -1459,7 +1464,6 @@ fn live_capture_proves_session() {
             row_kind(o) == "agg"
                 && o.backend_payload["family"] == "shash"
                 && o.backend_payload["op"] == "finup"
-                && o.backend_payload["result"] == "ok"
                 && o.backend_payload["algorithm"] == "sha512"
         })
         .collect();
@@ -1488,6 +1492,17 @@ fn live_capture_proves_session() {
         "live_capture_proves_session: {} driven finup rows (own tgid)",
         finups.len()
     );
+    // Assert-then-count (round 3, tier-2 re-review): every driven row
+    // for our tgid is ok — restores round 1's zero-errors scrutiny
+    // for the fixture TGID before the byte floor and the exact
+    // who.calls count below. A separately keyed error/queued row for
+    // our tgid fails here, never slips past the count.
+    for row in &finups {
+        assert_eq!(
+            row.backend_payload["result"], "ok",
+            "driven finup row for our tgid is error-free"
+        );
+    }
     // Lower bound (L4 F2, merged-ambient case): the driven rows hold
     // our exact 64 final-arg bytes, but same-key ambient finups (same
     // family/op/result/ctx/alg/driver — the KAgg key carries no tgid)
@@ -1512,9 +1527,9 @@ fn live_capture_proves_session() {
     // floors). Who-filter, NOT ctx join (tier-1 decision stands).
     let mut own_finup_calls: u64 = 0;
     for row in finups {
-        // ok-keyed rows (res is in the KAgg key and driven traffic is
-        // ok): merged ambient ok traffic adds calls/bytes, never
-        // errors/queued.
+        // Ok-keyed rows (pinned by the round-3 assert above; res is in
+        // the KAgg key): merged ambient ok traffic adds calls/bytes,
+        // never errors/queued.
         assert_eq!(row.backend_payload["counts"]["errors"], 0);
         assert_eq!(row.backend_payload["counts"]["queued"], 0);
         let callers: Vec<_> = outcome
