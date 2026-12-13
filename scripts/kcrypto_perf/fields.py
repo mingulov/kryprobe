@@ -170,8 +170,9 @@ def isolation_verdict(config: str, profile: str) -> tuple:
                 "capture exists; envelope reserves the Phase-1-exit "
                 "P6 SHIP/LIMITATION cell, never a budget verdict")
     if profile == "api-returns":
-        own = {"p1-only": (), "p2-only": ("setkey_ok",),
-               "p3-only": ("aead_len_ok",), "p4-only": ()}[config]
+        field = {"p1-only": "p1", "p2-only": "p2", "p3-only": "p3",
+                 "p4-only": "p4"}[config]
+        own = FIELD_AGG_CAPTURE[field]["gates"]
         if not own:
             return (False, f"{config} has no api-returns-path capture in "
                     "this tree (p1/p4 live on request-lifecycle) — "
