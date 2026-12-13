@@ -516,6 +516,147 @@ fn n9_unknown_lengths_stay_null() {
 }
 
 #[test]
+fn p1p4_known_tfm_evidence_projects_to_row() {
+    // I3 (P6-N9 precedent): submit-pinned known flags + FIPS
+    // interpretation + setkey presence ride the envelope onto the
+    // projected row — evidence never dies in the RequestRecord.
+    use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmMeta};
+    let (_, payload) = lifecycle_event(&n9_record(kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: Some(1),
+        tfm_meta: Some(TfmMeta {
+            flags: TfmFlagsState::Known {
+                flags: 0x20,
+                fips_compliance: Some(true),
+            },
+            setkey: SetkeyPresence::Successful,
+        }),
+        aead: None,
+    }));
+    let p = n9_decode(&payload);
+    assert_eq!(p[K::TFM_FLAGS], serde_json::json!(0x20));
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!("known_fips_true"));
+    assert_eq!(p[K::SETKEY_PRESENCE], serde_json::json!("successful"));
+    // FIPS interpretation unknown: raw word known, state plain known.
+    let (_, payload) = lifecycle_event(&n9_record(kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: Some(1),
+        tfm_meta: Some(TfmMeta {
+            flags: TfmFlagsState::Known {
+                flags: 0,
+                fips_compliance: None,
+            },
+            setkey: SetkeyPresence::NoObservedSetkey,
+        }),
+        aead: None,
+    }));
+    let p = n9_decode(&payload);
+    assert_eq!(
+        p[K::TFM_FLAGS],
+        serde_json::json!(0),
+        "measured zero stays known"
+    );
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!("known"));
+    assert_eq!(
+        p[K::SETKEY_PRESENCE],
+        serde_json::json!("no_observed_setkey")
+    );
+}
+
+#[test]
+fn p1p4_unknown_tfm_evidence_projects_reason_to_row() {
+    // Unknown flags project the reason word with a null flags word
+    // (never a guessed zero); presence rides beside it.
+    use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason};
+    let (_, payload) = lifecycle_event(&n9_record(kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: Some(1),
+        tfm_meta: Some(TfmMeta {
+            flags: TfmFlagsState::Unknown(TfmUnknownReason::Destroyed),
+            setkey: SetkeyPresence::UnknownLifetime,
+        }),
+        aead: None,
+    }));
+    let p = n9_decode(&payload);
+    assert_eq!(p[K::TFM_FLAGS], serde_json::json!(null));
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!("destroyed"));
+    assert_eq!(p[K::SETKEY_PRESENCE], serde_json::json!("unknown_lifetime"));
+}
+
+#[test]
+fn p1p4_unbound_and_legacy_tfm_evidence_stay_null() {
+    // No bound evidence: all three words null. A pre-P1 envelope
+    // without the keys decodes the same way (never refused).
+    let (_, payload) = lifecycle_event(&n9_record(kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: None,
+        tfm_meta: None,
+        aead: None,
+    }));
+    let p = n9_decode(&payload);
+    assert_eq!(p[K::TFM_FLAGS], serde_json::json!(null));
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!(null));
+    assert_eq!(p[K::SETKEY_PRESENCE], serde_json::json!(null));
+    let legacy =
+        br#"{"request_id":9,"terminal":"sync","status":0,"duration_ns":"50","tfm_id":null}"#
+            .to_vec();
+    let p = n9_decode(&legacy);
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!(null));
+    assert_eq!(p[K::SETKEY_PRESENCE], serde_json::json!(null));
+}
+
+#[test]
+fn p1p4_malformed_tfm_evidence_refuses() {
+    // Closed words + coherence fail closed: a smuggled state,
+    // presence, or flags-without-known mismatch refuses corrupt.
+    let (backend, _shared) = register_lifecycle_shared_for_test();
+    let integrity = IntegritySummary::default();
+    let issuer = issuer();
+    let ctx = decode_ctx(&integrity, &issuer);
+    for (name, payload) in [
+        (
+            "bad-state",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"tfm_flags":null,"tfm_flags_state":"guessed","setkey_presence":"successful"}"#.to_vec(),
+        ),
+        (
+            "bad-presence",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"tfm_flags":32,"tfm_flags_state":"known","setkey_presence":"keyed_SECRET"}"#.to_vec(),
+        ),
+        (
+            "flags-without-known",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"tfm_flags":32,"tfm_flags_state":"destroyed","setkey_presence":"unknown_lifetime"}"#.to_vec(),
+        ),
+        (
+            "known-without-flags",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"tfm_flags":null,"tfm_flags_state":"known","setkey_presence":"successful"}"#.to_vec(),
+        ),
+    ] {
+        let header = header_for(payload.len());
+        let err = backend
+            .decode(&ctx, RawEvent { header, payload: &payload })
+            .expect_err("must reject");
+        assert!(
+            matches!(err, BackendError::CorruptInput(_)),
+            "{name} must be corrupt_input"
+        );
+        let text = format!("{err:?}");
+        assert!(!text.contains("SECRET"), "{name} rejection leaks input: {text}");
+    }
+}
+
+#[test]
 fn n9_legacy_envelope_decodes_sizes_unknown() {
     // Backward compat: the pre-N9 5-key envelope still decodes —
     // sizes read unknown (null), never refused, never zero-filled.

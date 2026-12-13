@@ -666,6 +666,16 @@ struct Generation {
 /// Destroyed (never a guessed association); past the retained
 /// window the entry flips to `Evicted` (still distinguishable);
 /// past the window again it is forgotten (`None` evidence).
+///
+/// Sensor-path caveat (I1): retired-history evidence is shadowed
+/// by first-seen admission on the `SensorCore` ingest path — a
+/// post-destroy op re-admits a live first-seen generation BEFORE
+/// [`TransformTracker::op_evidence_for_frontend`] is consulted, so
+/// `Destroyed`/`Evicted` never reach a production `RequestRecord`
+/// (the op renders `PreAttachAllocation`/`PreAttach` instead).
+/// The history legs remain reachable only via direct tracker
+/// queries; deleting the history is a coordinator decision (R-A1:
+/// minimal fix is test + this documentation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BaseHistory {
     /// A proved retire (final-free or forced) ended a lifetime here.
@@ -1440,6 +1450,10 @@ impl TransformTracker {
     /// forgotten — every transition explicit, nothing silent.
     /// A base that becomes live again keeps its history entry
     /// (shadowed by the live lookup) until it retires afresh.
+    /// Sensor-path caveat (I1): on the `SensorCore` ingest path a
+    /// later op on this base first-seen re-admits it live, so this
+    /// history entry is shadowed there and its `Destroyed`/
+    /// `Evicted` rendering never reaches a production record.
     fn record_retired_base(&mut self, base: u64) {
         if self.capacity == 0 {
             return;
@@ -1478,6 +1492,14 @@ impl TransformTracker {
     /// (Evicted). `None` = no lifetime evidence at all (0
     /// frontend, wrapping offset, never-admitted base): callers
     /// render unproven/missing — never zeros as data.
+    ///
+    /// Sensor-path caveat (I1): `SensorCore` admits first-seen
+    /// BEFORE calling this, so on the production ingest path the
+    /// retired-history legs below (`Destroyed`/`Evicted`) are
+    /// shadowed by the fresh live first-seen generation and a
+    /// post-destroy op renders `PreAttachAllocation`/`PreAttach`.
+    /// The retired legs are reachable only via direct tracker
+    /// queries (tests pin both behaviors).
     #[must_use]
     pub fn op_evidence_for_frontend(&self, frontend: u64, aead: bool) -> Option<TfmMeta> {
         if frontend == 0 {

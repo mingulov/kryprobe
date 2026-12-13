@@ -11,7 +11,10 @@ use kryprobe_abi::kcrypto_lifecycle::{
     LEDGE_RETURN, LEDGE_SUBMIT, LTFM_MAGIC, LTFM_SITE_ALLOC_SK, LTFM_SITE_DESTROY,
     LTFM_SITE_SETAUTHSIZE, LTFM_SITE_SETKEY_SK, LTFM_TFMFLAGS_OK, LTFM_VERSION,
 };
-use kryprobe_core::kcrypto::{FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmUnknownReason};
+use kryprobe_core::kcrypto::{
+    FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason,
+};
+use kryprobe_privilege::kcrypto_lifecycle::sensor::{FipsBitProvenance, SensorCore};
 use kryprobe_privilege::kcrypto_lifecycle::tfm::{TransformTracker, decode_tfm_record};
 
 const FRONT_OFF: u32 = 8;
@@ -492,6 +495,235 @@ fn table_pressure_refuses_without_phantom_evidence() {
         tr.stats().table_full >= 1,
         "capacity 0 refuses at the pending table: {:?}",
         tr.stats()
+    );
+}
+
+/// One 112-byte v7 `LEdge` skcipher encrypt edge (submit carries
+/// cryptlen + driver; return carries the status only).
+fn op_edge(edge: u8, ts: u64, key: u64, invoc: u64, tfm: u64, status: i32) -> Vec<u8> {
+    let mut out = vec![0u8; 112];
+    out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
+    out[2] = 7;
+    out[3] = edge;
+    out[4..6].copy_from_slice(&1u16.to_le_bytes()); // LSITE_ENC
+    out[8..16].copy_from_slice(&key.to_le_bytes());
+    out[16..24].copy_from_slice(&ts.to_le_bytes());
+    out[24..28].copy_from_slice(&status.to_le_bytes());
+    if edge == LEDGE_SUBMIT {
+        out[28..32].copy_from_slice(&16u32.to_le_bytes()); // cryptlen
+        out[52] = 1; // LFAM_SK
+        out[53] = 1; // dir encrypt == site
+        out[54..56].copy_from_slice(&0x03u16.to_le_bytes()); // mflags
+        let drv = b"aes-xts-plain64";
+        out[64..64 + drv.len()].copy_from_slice(drv);
+    }
+    out[32..40].copy_from_slice(&invoc.to_le_bytes());
+    out[40..48].copy_from_slice(&tfm.to_le_bytes());
+    out
+}
+
+fn sensor_alloc_bytes(token: u64, flags_word: u32) -> Vec<Vec<u8>> {
+    vec![
+        tfm_bytes(
+            LEDGE_SUBMIT,
+            LTFM_SITE_ALLOC_SK,
+            0,
+            0,
+            100,
+            0,
+            1,
+            0,
+            token,
+            b"cbc(aes)",
+        ),
+        tfm_bytes(
+            LEDGE_RETURN,
+            LTFM_SITE_ALLOC_SK,
+            LTFM_TFMFLAGS_OK,
+            FRONT,
+            150,
+            0,
+            flags_word,
+            0,
+            token,
+            b"aes-xts-plain64",
+        ),
+    ]
+}
+
+fn sensor_setkey_success_bytes(token: u64) -> Vec<Vec<u8>> {
+    vec![
+        tfm_bytes(
+            LEDGE_SUBMIT,
+            LTFM_SITE_SETKEY_SK,
+            0,
+            FRONT,
+            200,
+            0,
+            16,
+            0,
+            token,
+            b"",
+        ),
+        tfm_bytes(
+            LEDGE_RETURN,
+            LTFM_SITE_SETKEY_SK,
+            0,
+            0,
+            250,
+            0,
+            0,
+            0,
+            token,
+            b"",
+        ),
+    ]
+}
+
+#[test]
+fn sensor_ingest_pins_tfm_meta_onto_completed_op() {
+    // I1(a): end-to-end sensor pin path — alloc-return (flags
+    // 0x20, OK bit) + setkey success + op submit/return through
+    // `SensorCore::ingest_records` lands the proven evidence on
+    // the completed record (no FIPS bit supplied yet: raw word
+    // known, interpretation unknown).
+    let mut core = SensorCore::new(16, 16, 16, FRONT_OFF, FRONT_OFF, false);
+    core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
+    core.ingest_records(&sensor_setkey_success_bytes(0x4004));
+    let done_count = core.ingest_records(&[
+        op_edge(LEDGE_SUBMIT, 300, 0xabc, 0x9000, FRONT, 0),
+        op_edge(LEDGE_RETURN, 350, 0xabc, 0x9000, 0, 0),
+    ]);
+    assert_eq!(done_count, 1, "op completes one record");
+    let done = core.take_completed();
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+        done[0].meta.tfm_meta,
+        Some(TfmMeta {
+            flags: TfmFlagsState::Known {
+                flags: 0x20,
+                fips_compliance: None
+            },
+            setkey: SetkeyPresence::Successful,
+        })
+    );
+    // Post-destroy leg: the ACTUAL production rendering. The
+    // submit first-seen re-admits the retired base live (I1
+    // shadowing), so the record renders PreAttach — NOT the
+    // tracker's Destroyed history leg (direct-query only).
+    core.ingest_records(&[
+        tfm_bytes(
+            LEDGE_SUBMIT,
+            LTFM_SITE_DESTROY,
+            0,
+            BASE,
+            400,
+            0,
+            0,
+            0,
+            0x4006,
+            b"",
+        ),
+        tfm_bytes(
+            LEDGE_RETURN,
+            LTFM_SITE_DESTROY,
+            0,
+            0,
+            450,
+            0,
+            0,
+            0,
+            0x4006,
+            b"",
+        ),
+    ]);
+    let done_count = core.ingest_records(&[
+        op_edge(LEDGE_SUBMIT, 500, 0xabd, 0x9002, FRONT, 0),
+        op_edge(LEDGE_RETURN, 550, 0xabd, 0x9002, 0, 0),
+    ]);
+    assert_eq!(done_count, 1, "post-destroy op completes one record");
+    let done = core.take_completed();
+    assert_eq!(done.len(), 1);
+    assert!(
+        done[0].tfm_id.is_some(),
+        "shadowed op binds the fresh first-seen generation"
+    );
+    assert_eq!(
+        done[0].meta.tfm_meta,
+        Some(TfmMeta {
+            flags: TfmFlagsState::Unknown(TfmUnknownReason::PreAttachAllocation),
+            setkey: SetkeyPresence::PreAttach,
+        }),
+        "production post-destroy rendering is the shadowed PreAttach leg"
+    );
+}
+
+#[test]
+fn sensor_bring_up_supplied_fips_bit_derives_compliance() {
+    // I4: a synthetic operator-supplied bit at sensor bring-up is
+    // validated, recorded with provenance, handed to the tracker,
+    // and derives the compliance interpretation on ingest rows.
+    let mut core = SensorCore::new(16, 16, 16, FRONT_OFF, FRONT_OFF, false);
+    assert_eq!(
+        core.supply_fips_compliance_bit(Some(0x20)),
+        FipsBitProvenance::Supplied { bit: 0x20 }
+    );
+    assert_eq!(core.fips_bit_provenance().as_str(), "operator_supplied");
+    core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
+    core.ingest_records(&sensor_setkey_success_bytes(0x4004));
+    assert_eq!(
+        core.ingest_records(&[
+            op_edge(LEDGE_SUBMIT, 300, 0xabc, 0x9000, FRONT, 0),
+            op_edge(LEDGE_RETURN, 350, 0xabc, 0x9000, 0, 0),
+        ]),
+        1
+    );
+    let done = core.take_completed();
+    assert_eq!(
+        done[0].meta.tfm_meta,
+        Some(TfmMeta {
+            flags: TfmFlagsState::Known {
+                flags: 0x20,
+                fips_compliance: Some(true)
+            },
+            setkey: SetkeyPresence::Successful,
+        })
+    );
+}
+
+#[test]
+fn sensor_bring_up_unsupplied_fips_bit_warns_and_renders_unknown() {
+    // I4/R-A2: absent or invalid bit NEVER refuses capture — the
+    // core records "bit unsupplied", warns (stderr), and rows
+    // render fips=unknown with the raw word still known.
+    let mut core = SensorCore::new(16, 16, 16, FRONT_OFF, FRONT_OFF, false);
+    assert_eq!(
+        core.supply_fips_compliance_bit(None),
+        FipsBitProvenance::Unsupplied
+    );
+    assert_eq!(core.fips_bit_provenance().as_str(), "bit unsupplied");
+    assert_eq!(
+        core.supply_fips_compliance_bit(Some(0b11)),
+        FipsBitProvenance::Unsupplied,
+        "multi-bit mask refuses validation and falls back unsupplied"
+    );
+    core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
+    assert_eq!(
+        core.ingest_records(&[
+            op_edge(LEDGE_SUBMIT, 300, 0xabc, 0x9000, FRONT, 0),
+            op_edge(LEDGE_RETURN, 350, 0xabc, 0x9000, 0, 0),
+        ]),
+        1,
+        "unsupplied bit never refuses the op"
+    );
+    let done = core.take_completed();
+    assert_eq!(
+        done[0].meta.tfm_meta.expect("bound evidence").flags,
+        TfmFlagsState::Known {
+            flags: 0x20,
+            fips_compliance: None
+        },
+        "raw flags known, compliance unknown (fail-closed)"
     );
 }
 
