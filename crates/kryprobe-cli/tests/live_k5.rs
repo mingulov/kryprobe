@@ -2602,8 +2602,9 @@ fn attribution_golden_python() {
         ),
         TgidGate::SkipPremise => {
             println!(
-                "{TEST}: SKIP — oracle saw {oracle_count} digest firings (< 50 for 50 completed digests); kernel routes around digest ops on this host"
+                "{TEST}: oracle saw {oracle_count} digest firings (< 50 for 50 completed digests); kernel routes around digest ops on this host"
             );
+            print_env_gate_skip(TEST, "digest-emitting-kernel-shape");
             return;
         }
         TgidGate::PanicDivergence => panic!(
@@ -2670,8 +2671,9 @@ fn attribution_golden_python() {
     // guard unfireable.
     if python_tgid_digest < 50 {
         println!(
-            "{TEST}: SKIP — burst-TGID observers agree ({oracle_tgid_count} == {python_tgid_digest}) but below the burst floor (< 50 for 50 completed digests): test traffic routed around digest ops, ambient firings only"
+            "{TEST}: burst-TGID observers agree ({oracle_tgid_count} == {python_tgid_digest}) but below the burst floor (< 50 for 50 completed digests): test traffic routed around digest ops, ambient firings only"
         );
+        print_env_gate_skip(TEST, "digest-emitting-kernel-shape");
         return;
     }
     // Single-kh-per-alloc-identity pin (fix wave, G-I1): post-NUL
@@ -2717,7 +2719,7 @@ enum TgidGate {
     /// divergence: proceed to the shape asserts.
     Proceed,
     /// Below 50 on both system observers with oracle >= kryprobe:
-    /// the kernel routed around digest ops — honest skip.
+    /// the kernel routed around digest ops — honest env-gated skip (F-C3).
     SkipPremise,
     /// oracle < kryprobe system-wide: observer divergence, loud.
     PanicDivergence,

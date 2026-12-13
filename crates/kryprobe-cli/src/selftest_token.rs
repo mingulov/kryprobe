@@ -3,8 +3,10 @@
 //!
 //! Non-root exits 4 (`needs root`) before touching anything; root runs
 //! the shared [`run_smoke_roundtrip`](kryprobe_privilege::token::run_smoke_roundtrip)
-//! path. Mint denials on incapable kernels also exit 4; worker failures
-//! and leaks are exit 1 (never silent, never skips).
+//! path. Pre-6.9 kernels exit 4 with the loud F-C3 env-gate marker
+//! (`scripts/sudo_lane.py::SELFTEST_ENV_GATED_BODIES`); mint denials
+//! on incapable kernels also exit 4; worker failures and leaks are
+//! exit 1 (never silent, never unmarked skips).
 
 use crate::cmd_selftest::{locate_bpf_object, sibling_binary};
 use kryprobe_privilege::host as priv_host;
@@ -24,6 +26,10 @@ pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         let _ = writeln!(
             stderr,
             "selftest token-smoke: needs kernel 6.9+, have {release:?}"
+        );
+        let _ = writeln!(
+            stderr,
+            "SKIP (env-gated): selftest-token-smoke requires kernel-6.9-token; see docs/lane-environment.md"
         );
         return 4;
     }
