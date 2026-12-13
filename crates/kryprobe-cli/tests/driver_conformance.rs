@@ -855,7 +855,8 @@ impl Backend for ConformanceLifecycleBackend {
             match key.as_str() {
                 "request_id" | "terminal" | "status" | "duration_ns" | "tfm_id" | "family"
                 | "cryptlen" | "assoclen" | "authsize" | "tfm_flags" | "tfm_flags_state"
-                | "setkey_presence" => {}
+                | "setkey_presence" | "pair_kh" | "pair_cgroup" | "pair_tgid" | "pair_uid"
+                | "pair_start_ns" => {}
                 _ => return Err(corrupt("envelope_key")),
             }
         }

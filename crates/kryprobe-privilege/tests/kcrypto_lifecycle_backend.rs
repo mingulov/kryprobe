@@ -19,7 +19,7 @@ use kryprobe_privilege::kcrypto_backend::{
     ProfileBackend, register_kcrypto, register_kcrypto_profile, register_kcrypto_shared,
 };
 use kryprobe_privilege::kcrypto_lifecycle::backend::{
-    lifecycle_event, register_lifecycle, register_lifecycle_shared,
+    lifecycle_event, lifecycle_event_paired, register_lifecycle, register_lifecycle_shared,
 };
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 
@@ -668,4 +668,82 @@ fn n9_legacy_envelope_decodes_sizes_unknown() {
     assert_eq!(p[K::CRYPTLEN], serde_json::json!(null));
     assert_eq!(p[K::ASSOCLEN], serde_json::json!(null));
     assert_eq!(p[K::AUTHSIZE], serde_json::json!(null));
+}
+
+#[test]
+fn pairing_tuple_projects_to_row_and_absent_stays_null() {
+    use kryprobe_core::workload::{ContextIdentity, ExecutionKind};
+    let meta = kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: None,
+        tfm_meta: None,
+        aead: None,
+    };
+    let context = ContextIdentity::new(7, 43812, 1000, 1000, 150, ExecutionKind::Proc);
+    let (_, payload) = lifecycle_event_paired(&n9_record(meta), Some(&context));
+    let p = n9_decode(&payload);
+    assert_eq!(p[K::PAIR_KH], serde_json::json!(7));
+    assert_eq!(p[K::PAIR_CGROUP], serde_json::json!(43812));
+    assert_eq!(p[K::PAIR_TGID], serde_json::json!(1000));
+    assert_eq!(p[K::PAIR_UID], serde_json::json!(1000));
+    assert_eq!(p[K::PAIR_START_NS], serde_json::json!(150));
+    // Unclaimed capture: all-null words, never fabricated zeros.
+    let (_, payload) = lifecycle_event(&n9_record(meta));
+    let p = n9_decode(&payload);
+    for key in [
+        K::PAIR_KH,
+        K::PAIR_CGROUP,
+        K::PAIR_TGID,
+        K::PAIR_UID,
+        K::PAIR_START_NS,
+    ] {
+        assert_eq!(
+            p[key],
+            serde_json::json!(null),
+            "{key} unclaimed stays null"
+        );
+    }
+    // Pre-pairing envelopes (no pair keys) decode the same way.
+    let legacy =
+        br#"{"request_id":9,"terminal":"sync","status":0,"duration_ns":"50","tfm_id":null}"#
+            .to_vec();
+    let p = n9_decode(&legacy);
+    assert_eq!(p[K::PAIR_KH], serde_json::json!(null));
+    assert_eq!(p[K::PAIR_START_NS], serde_json::json!(null));
+}
+
+#[test]
+fn pairing_partial_or_mistyped_envelope_refuses_input_free() {
+    let (backend, _shared) = register_lifecycle_shared_for_test();
+    let integrity = IntegritySummary::default();
+    let issuer = issuer();
+    let ctx = decode_ctx(&integrity, &issuer);
+    for (name, payload) in [
+        (
+            "partial",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"pair_kh":7}"#.to_vec(),
+        ),
+        (
+            "mistyped",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"pair_kh":"SECRET","pair_cgroup":43812,"pair_tgid":1000,"pair_uid":1000,"pair_start_ns":150}"#.to_vec(),
+        ),
+        (
+            "overflow",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"pair_kh":7,"pair_cgroup":43812,"pair_tgid":4294967296,"pair_uid":1000,"pair_start_ns":150}"#.to_vec(),
+        ),
+    ] {
+        let header = header_for(payload.len());
+        let err = backend
+            .decode(&ctx, RawEvent { header, payload: &payload })
+            .expect_err("must reject");
+        assert!(
+            matches!(err, BackendError::CorruptInput(_)),
+            "{name} must be corrupt_input"
+        );
+        let text = format!("{err:?}");
+        assert!(!text.contains("SECRET"), "{name} rejection leaks input: {text}");
+    }
 }

@@ -26,8 +26,10 @@ pub use assemble::assemble;
 pub use codec::{WorkloadDecodeError, WorkloadWriteError, report_from_bytes, report_from_reader};
 pub use legacy::{LegacyV1Error, render_legacy_v1};
 pub use lifecycle::{
-    LifecycleEvidenceError, LifecycleEvidenceKey, attach_lifecycle_evidence,
-    lifecycle_evidence_by_key, lifecycle_tfm_meta, lifecycle_tfm_meta_for_observation,
+    LifecycleEvidenceError, LifecycleEvidenceKey, ProvenAssociation, ProvenLifecycleEvidence,
+    attach_lifecycle_evidence, attach_proven_lifecycle_evidence, lifecycle_evidence_by_key,
+    lifecycle_pairing_key, lifecycle_tfm_meta, lifecycle_tfm_meta_for_observation,
+    proven_lifecycle_evidence,
 };
 pub use model::{
     AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,

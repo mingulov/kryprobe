@@ -39,6 +39,7 @@ use kryprobe_core::kcrypto::{
     LifecycleFamily, RequestRecord, SetkeyPresence, Terminal, TfmFlagsState,
 };
 use kryprobe_core::plan::{CapabilityRequirements, OffsetProbe};
+use kryprobe_core::workload::ContextIdentity;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
@@ -387,6 +388,11 @@ struct LifecycleEnvelope {
     tfm_flags: Option<u32>,
     tfm_flags_state: Option<String>,
     setkey_presence: Option<String>,
+    /// Capture-carried accounting tuple (round-3 I1 proven
+    /// pairing): `Some` exactly when all five `pair_*` words ride
+    /// the envelope as numbers; `None` when capture proved no
+    /// tuple (all absent/null — pre-pairing envelopes included).
+    pairing: Option<(u64, u64, u32, u32, u64)>,
 }
 
 /// Closed `tfm_flags_state` word for one flags state (P1/P4
@@ -442,7 +448,8 @@ fn parse_lifecycle_envelope(payload: &[u8]) -> Result<LifecycleEnvelope, Backend
         match key.as_str() {
             "request_id" | "terminal" | "status" | "duration_ns" | "tfm_id" | "family"
             | "cryptlen" | "assoclen" | "authsize" | "tfm_flags" | "tfm_flags_state"
-            | "setkey_presence" => {}
+            | "setkey_presence" | "pair_kh" | "pair_cgroup" | "pair_tgid" | "pair_uid"
+            | "pair_start_ns" => {}
             // Input-free (T05 `UnknownKey` precedent): the name is
             // untrusted input and could smuggle key material.
             _ => return Err(input("unknown envelope key present".to_owned())),
@@ -582,6 +589,40 @@ fn parse_lifecycle_envelope(payload: &[u8]) -> Result<LifecycleEnvelope, Backend
             "tfm_flags/tfm_flags_state/setkey_presence incoherent".to_owned(),
         ));
     }
+    // Pairing tuple (round-3 I1): optional like the tfm words
+    // (absent/null on pre-pairing envelopes), but all-or-nothing —
+    // a partial tuple is a half-proved association and refuses;
+    // the report layer never completes it by guessing. Zero
+    // components are data (unreadable-context populations).
+    let pair_word = |key: &str| -> Result<Option<u64>, BackendError> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| input(format!("{key} is not a u64|null"))),
+        }
+    };
+    let pair_u32 = |key: &str| -> Result<Option<u32>, BackendError> {
+        match pair_word(key)? {
+            None => Ok(None),
+            Some(n) => u32::try_from(n)
+                .map(Some)
+                .map_err(|_| input(format!("{key} is not a u32|null"))),
+        }
+    };
+    let pair_kh = pair_word(K::PAIR_KH)?;
+    let pair_cgroup = pair_word(K::PAIR_CGROUP)?;
+    let pair_tgid = pair_u32(K::PAIR_TGID)?;
+    let pair_uid = pair_u32(K::PAIR_UID)?;
+    let pair_start_ns = pair_word(K::PAIR_START_NS)?;
+    let pairing = match (pair_kh, pair_cgroup, pair_tgid, pair_uid, pair_start_ns) {
+        (Some(kh), Some(cgroup), Some(tgid), Some(uid), Some(start_ns)) => {
+            Some((kh, cgroup, tgid, uid, start_ns))
+        }
+        (None, None, None, None, None) => None,
+        _ => return Err(input("pairing tuple is partial".to_owned())),
+    };
     Ok(LifecycleEnvelope {
         request_id,
         terminal,
@@ -594,6 +635,7 @@ fn parse_lifecycle_envelope(payload: &[u8]) -> Result<LifecycleEnvelope, Backend
         tfm_flags,
         tfm_flags_state,
         setkey_presence,
+        pairing,
     })
 }
 
@@ -650,6 +692,11 @@ fn observation_for_lifecycle(env: &LifecycleEnvelope, id: ObservationId) -> Nati
         K::TFM_FLAGS: env.tfm_flags,
         K::TFM_FLAGS_STATE: env.tfm_flags_state,
         K::SETKEY_PRESENCE: env.setkey_presence,
+        K::PAIR_KH: env.pairing.map(|(kh, ..)| kh),
+        K::PAIR_CGROUP: env.pairing.map(|(_, cgroup, ..)| cgroup),
+        K::PAIR_TGID: env.pairing.map(|(_, _, tgid, ..)| tgid),
+        K::PAIR_UID: env.pairing.map(|(.., uid, _)| uid),
+        K::PAIR_START_NS: env.pairing.map(|(.., start_ns)| start_ns),
     });
     NativeObservation {
         id,
@@ -682,6 +729,21 @@ fn observation_for_lifecycle(env: &LifecycleEnvelope, id: ObservationId) -> Nati
 /// sensor: zeros are documented-unknown per C10, never fabricated).
 #[must_use]
 pub fn lifecycle_event(record: &RequestRecord) -> (RawEventHeader, Vec<u8>) {
+    lifecycle_event_paired(record, None)
+}
+
+/// [`lifecycle_event`] with a capture-proved accounting tuple
+/// (round-3 I1): `Some` writes all five `pair_*` words (the
+/// observation's proven row association, exact accounting-key
+/// equality downstream); `None` writes the all-null unclaimed
+/// shape. Production capture fills this only when the submit edge
+/// carried the tuple — absent stays absent, never guessed.
+#[must_use]
+pub fn lifecycle_event_paired(
+    record: &RequestRecord,
+    pairing: Option<&ContextIdentity>,
+) -> (RawEventHeader, Vec<u8>) {
+    let pair = pairing.map(ContextIdentity::accounting_key);
     let (terminal, status) = match record.terminal {
         Terminal::Sync(status) => ("sync", Some(status)),
         Terminal::Callback(status) => ("callback", Some(status)),
@@ -723,6 +785,11 @@ pub fn lifecycle_event(record: &RequestRecord) -> (RawEventHeader, Vec<u8>) {
         "tfm_flags": tfm_flags,
         "tfm_flags_state": tfm_flags_state,
         "setkey_presence": setkey_presence,
+        "pair_kh": pair.map(|(kh, ..)| kh),
+        "pair_cgroup": pair.map(|(_, cgroup, ..)| cgroup),
+        "pair_tgid": pair.map(|(_, _, tgid, ..)| tgid),
+        "pair_uid": pair.map(|(.., uid, _)| uid),
+        "pair_start_ns": pair.map(|(.., start_ns)| start_ns),
     });
     let payload = serde_json::to_vec(&payload).unwrap_or_default();
     let header = RawEventHeader {
