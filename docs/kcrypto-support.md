@@ -34,6 +34,8 @@ low-level loader status for both is program-`Missing`):
   `crypto_ahash_update`
 - `crypto_shash_update`, `crypto_shash_final`
 - `crypto_akcipher_sync_encrypt`, `crypto_akcipher_sync_decrypt`
+- `crypto_rng_reset` (v0.5.0 Issue 5; the v0.5.0 P2
+  `crypto_*_setkey` pair rides the same table)
 
 `crypto_ahash_update` is the sixth route hook (D3): out-of-line
 on 6.12+ (BTF FUNC) but a static inline on 5.14, where it stays
@@ -53,6 +55,61 @@ the session). Sync returns classify by sign: any negative is a
 terminal error (the wrappers wait away `-EINPROGRESS`/`-EBUSY`
 via `crypto_wait_req`), zero/positive (decrypt's output length)
 is ok.
+<!-- anchor: issue5-akcipher-sync -->
+
+`crypto_rng_reset` is the eleventh route hook (v0.5.0 Issue 5):
+the out-of-line RNG reseed entry, present on the 6.12 target and
+7.3 (BTF FUNC, 3-argument `(tfm, seed, slen)` + `int` errno
+return). Its fexit reads `nbytes` from the `slen` scalar word
+and chases the alg through the `crypto_rng.base` first-member
+link — the BPF adds no offset, so the loader admits the hook
+only on a proven offset of exactly 0 (an unproven or moved link
+darkens exactly this hook as `incompatible`, never the session).
+The seed buffer is never read (pointer-shaped validation only).
+Returns classify by sign: 0 ok, any negative a terminal error
+(the entry is synchronous — no async completion exists).
+<!-- anchor: issue5-rng-reset -->
+
+Issue 5 verdicts (v0.5.0): every other surveyed akcipher/KPP/RNG
+route is documented-infeasible — no hook exists, and the
+operation stays unknown (never measured-zero) wherever its only
+call path is listed below. The typed record is
+`ISSUE5_COVERAGE` in
+`crates/kryprobe-privilege/src/op_coverage.rs` (reason + BTF
+evidence per route, pinned by tests against live BTF and this
+doc).
+
+- akcipher verify, as exercised by the owner's `pcspkr` module
+  case, has no out-of-line boundary: no
+  `crypto_akcipher_verify`/`sync_verify`/`sign`/`sync_sign` FUNC
+  on the 6.12 target BTF or 7.3, no verify/sign member in
+  `akcipher_alg`, no verify declaration in
+  `include/crypto/akcipher.h`. No separate hook can exist. RSA
+  verify dispatched through `crypto_akcipher_sync_decrypt`
+  (verify-via-decrypt, e.g. `public_key_verify_signature`) IS
+  observed by the existing sync-decrypt hook; verify on the
+  inline async path is unobservable.
+  <!-- anchor: issue5-akcipher-verify -->
+- The akcipher async request path (`crypto_akcipher_encrypt`/
+  `decrypt`) is static-inline dispatch over the provider
+  `akcipher_alg` pointers — no core FUNC on either surveyed BTF.
+  Provider entry points are provider-specific by construction,
+  so no hook can cover this path.
+  <!-- anchor: issue5-akcipher-async -->
+- KPP ops (`crypto_kpp_set_secret`,
+  `crypto_kpp_generate_public_key`,
+  `crypto_kpp_compute_shared_secret`) are all static inline in
+  `include/crypto/kpp.h` over the provider `kpp_alg` pointers
+  (`set_secret`, `generate_public_key`, `compute_shared_secret`);
+  no KPP op FUNC exists on either surveyed BTF. Provider-only
+  dispatch admits no stable hook.
+  <!-- anchor: issue5-kpp -->
+- RNG generate (`crypto_rng_generate`, `crypto_rng_get_bytes`)
+  is static inline in `include/crypto/rng.h` over the provider
+  `rng_alg->generate` pointer; no generate FUNC exists on either
+  surveyed BTF. Provider-entry alternatives are additionally
+  barred: RNG-output capture is a v0.5.0 non-goal.
+  <!-- anchor: issue5-rng-generate -->
 
 request-lifecycle (fsession required + fentry callbacks,
 `LIFECYCLE_REQUIRED`/`LIFECYCLE_CALLBACKS` in
@@ -84,6 +141,8 @@ a static inline).
 | ahash | `digest` (core: BTF-missing refuses startup via the resolve gate; loaded-but-unattachable runs the session with partial coverage when another point attaches — only zero-attached refuses) + `finup` + `final` + `init` + `update` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `finup`/`update` bytes sum observed `req->nbytes`, except queued returns charge 0 (input length unavailable — the kernel skips the `*_finish` restore on the queued path); `final`/`init` bytes 0 (no length exists — never guessed) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
 | shash | `digest` + `finup` (core: same gate as ahash — BTF-missing refuses startup, attach-failed runs partial when another point attaches) + `update` + `final` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
 | alloc | Transform selection + requested names; destroy counted as skip only (no exit-edge read — C7) | Failed setup (incl. early ENOKEY) claims no provider entry, no work | supported | supported | supported | `kcrypto_agg`, `kcrypto_canary` |
+| rng | `reset` returns (v0.5.0 Issue 5 route hook: optional after BTF validation + the `crypto_rng.base` first-member link proof; absent-link drift lands `incompatible`) | Same provider limits as skcipher; bytes sum the `slen` scalar word; the seed buffer is never read; sync returns classify by sign (0 ok, any negative terminal-error); live-verify via AF_ALG `rng` `ALG_SET_KEY` reseed traffic | route (attach-if-present) | route (attach-if-present) | route (attach-if-present) | `kcrypto_attach`, `kcrypto_canary`, `op_coverage` |
+| KPP / RNG-generate / akcipher-verify,async | NOT OBSERVED (documented-infeasible Issue 5 verdicts — inline-only or provider-only dispatch, no out-of-line boundary; see the verdict list above) | — | — | — | — | `op_coverage` (typed verdicts + live-BTF absence) |
 
 Route note 1 (6.12.111, SUPERSEDED by the route hooks —
 multipart update/final/finup now hook where the kernel provides

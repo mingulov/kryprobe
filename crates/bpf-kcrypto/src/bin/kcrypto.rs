@@ -89,6 +89,7 @@ const KFAM_AEAD: u8 = 2;
 const KFAM_AHASH: u8 = 3;
 const KFAM_SHASH: u8 = 4;
 const KFAM_AKCIPHER: u8 = 5;
+const KFAM_RNG: u8 = 6;
 
 const KOP_ALLOC: u8 = 1;
 // Op 2 (destroy) stays reserved: its exit cannot establish a live transform.
@@ -103,6 +104,7 @@ const KOP_INIT: u8 = 9;
 /// by a `KAGG` row (setkey emits none); mixed as the op byte by
 /// `setkey_hash` only, twinned with the ABI `setkey_ident_hash`.
 const KOP_SETKEY: u8 = 10;
+const KOP_RESET: u8 = 11;
 
 const KRES_OK: u8 = 0;
 const KRES_ERR: u8 = 1;
@@ -189,7 +191,8 @@ const KPROG_SETKEY_SK: u32 = 17;
 const KPROG_SETKEY_AEAD: u32 = 18;
 const KPROG_AEADENC_LEN: u32 = 19;
 const KPROG_AEADDEC_LEN: u32 = 20;
-const N_KPROGS: u32 = 21;
+const KPROG_RNGRESET: u32 = 21;
+const N_KPROGS: u32 = 22;
 
 /// `BPF_NOEXIST` (`enum bpf_map_update_elem_flags`, UAPI `linux/bpf.h`).
 const BPF_NOEXIST: u64 = 1;
@@ -2083,7 +2086,7 @@ fn load_cfg() -> Option<Cfg> {
 }
 
 // ---------------------------------------------------------------------------
-// Programs (21 fexit points: 9 core + 10 route + 2 aeadlen twins;
+// Programs (22 fexit points: 9 core + 11 route + 2 aeadlen twins;
 // section suffix = attach entry; each twin carries its own
 // `_len`-suffixed section (same-named sections merge at link time),
 // matched to its main leg's validated symbol by the loader)
@@ -3058,6 +3061,65 @@ fn kcrypto_akcipherdec_inner(ctx: FExitContext) -> i32 {
         KPROG_AKCIPHERDEC,
         KFAM_AKCIPHER,
         KOP_DEC,
+        classify_sync_ret(ret as i32),
+        slen,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        &ctx,
+    )
+}
+
+/// `crypto_rng_reset(tfm, seed, slen)` exit (v0.5.0 Issue 5):
+/// `nbytes` is the `slen` input word (low 32 bits, R2-M2 — same
+/// u32-arg rule as the akcipher legs); the alg chase reads the
+/// `tfm` argument as a `crypto_tfm` with NO added offset — the
+/// loader's route gate admits this hook only on a proven
+/// `crypto_rng.base` first-member link (@0 on 6.12 and 7.3, where
+/// `crypto_rng` is a bare single-member frontend). The seed
+/// buffer (arg1) is never read: only arg0 (identity) and arg2
+/// (scalar length) enter the observation.
+#[fexit(function = "crypto_rng_reset")]
+pub fn kcrypto_rngreset(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_RNGRESET) {
+        return 0;
+    }
+    let rc = kcrypto_rngreset_inner(ctx);
+    fence_release(KPROG_RNGRESET);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_rngreset_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_RNGRESET, KDROPS_CFG);
+        return 0;
+    };
+    let tfm: u64 = ctx.arg(0);
+    if tfm == 0 {
+        drop_inc(KPROG_RNGRESET, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_RNGRESET, KDROPS_FRET);
+        return 0;
+    };
+    // Low 32 bits are the `unsigned int` slen (R2-M2).
+    let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
+    // First-member link, proven by the route gate (a nonzero or
+    // unproven `crypto_rng.base` darkens this hook, so the direct
+    // chase below cannot misread a moved frontend).
+    let alg = chase_tfm(tfm, cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_RNGRESET, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_RNGRESET,
+        KFAM_RNG,
+        KOP_RESET,
         classify_sync_ret(ret as i32),
         slen,
         alg.wrapping_add(cfg.alg_name as u64),

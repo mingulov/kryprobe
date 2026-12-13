@@ -1332,7 +1332,7 @@ fn assert_snapshot_fold_matches_raw_maps(sensor: &ConfiguredKcrypto, rows: &[Sna
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 21,
+        KTOT_SLOTS, 22,
         "KTOT per-program slot count drifted; update the oracle fold"
     );
 }

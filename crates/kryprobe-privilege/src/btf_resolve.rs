@@ -76,7 +76,7 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
     "crypto_shash_finup",
 ];
 
-/// The 10 route symbols: alternate entry points whose
+/// The 11 route symbols: alternate entry points whose
 /// out-of-line presence varies by kernel (e.g. `crypto_ahash_final`
 /// exists on 5.14/6.12 but not 7.3/7.4; `crypto_ahash_init` exists
 /// on 6.12/7.3/7.4 but not 5.14; `crypto_shash_update`/
@@ -91,7 +91,11 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
 /// (D3 guest re-run; rc6 pins never admit 7.4 final); the two
 /// `crypto_*_setkey` sites (v0.5.0 P2) are out-of-line on 6.12+ but
 /// route-scoped all the same — a kernel without them reports key
-/// length unknown with `hook_missing`, never a refusal).
+/// length unknown with `hook_missing`, never a refusal;
+/// `crypto_rng_reset` (v0.5.0 Issue 5) is the out-of-line RNG
+/// reseed entry on 6.12+ and 7.3 — a kernel without it, or with
+/// an unproven `crypto_rng.base` first-member link, reports RNG
+/// reseed unknown with the hook named in coverage, never a refusal).
 /// Resolved best-effort by
 /// [`resolve_route_btf_ids`]: a missing one skips its program
 /// (`Missing`, never gating) and is named in coverage; a present
@@ -108,6 +112,7 @@ pub const KCRYPTO_ROUTE_SYMBOLS: &[&str] = &[
     "crypto_akcipher_sync_decrypt",
     "crypto_skcipher_setkey",
     "crypto_aead_setkey",
+    "crypto_rng_reset",
 ];
 
 /// Program-name side of the route mapping, index-parallel to
@@ -127,6 +132,7 @@ pub const KCRYPTO_ROUTE_PROGRAMS: &[&str] = &[
     "kcrypto_akcipherdec",
     "kcrypto_setkey_sk",
     "kcrypto_setkey_aead",
+    "kcrypto_rngreset",
 ];
 
 /// The v0.5.0 P3 AEAD lengths-twin sections: `(twin section suffix,
@@ -238,9 +244,10 @@ pub struct RouteDrift {
     pub symbol: String,
     /// Why the prototype refuses: the [`BtfError::BadPrototype`]
     /// reason (expected vs actual shape), a rival-root refusal
-    /// (R2-M1), an unreadable-prototype note (R2-m1), or — for the
-    /// two akcipher hooks only — an unproven `crypto_akcipher.base`
-    /// link (tier-2 MAJOR#2).
+    /// (R2-M1), an unreadable-prototype note (R2-m1), an unproven
+    /// `crypto_akcipher.base` link (the two akcipher hooks only —
+    /// tier-2 MAJOR#2), or an unproven `crypto_rng.base`
+    /// first-member link (the RNG reset hook only — v0.5.0 Issue 5).
     pub reason: String,
 }
 
@@ -868,6 +875,22 @@ pub fn resolve_route_func_presence() -> Result<HashMap<String, bool>, BtfError> 
     Ok(out)
 }
 
+/// Raw FUNC presence for ARBITRARY names (v0.5.0 Issue 5 survey
+/// seam): the unvalidated counterpart for names OUTSIDE the
+/// core/route tables — the infeasible-verdict cross-checks assert
+/// absence through this (a present FUNC means the kernel
+/// out-of-lined a surveyed operation and the verdict must be
+/// revisited). Unprivileged.
+pub fn resolve_func_presence(names: &[&str]) -> Result<HashMap<String, bool>, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    let mut out = HashMap::with_capacity(names.len());
+    for name in names {
+        out.insert((*name).to_owned(), btf.func_id(name)?.is_some());
+    }
+    Ok(out)
+}
+
 /// Raw FUNC presence for the core symbols (D4.2 test seam): the
 /// unvalidated counterpart to [`resolve_core_btf_ids`] — tests
 /// cross-check bucketing against it (a raw FUNC validates or
@@ -925,6 +948,44 @@ pub fn resolve_akcipher_base() -> Result<u32, BtfError> {
     akcipher_base_from_btf(&btf)
 }
 
+/// The RNG reset route symbol: the only hook whose fexit reads the
+/// reset `tfm` as a `crypto_tfm` with NO added offset, hence the
+/// only one the first-member link proof gates. Keep in sync with
+/// the reset dispatch arm of [`Btf::route_proto_id`] (btf.rs): a
+/// symbol gated here must validate there, and vice versa.
+fn is_rng_route(name: &str) -> bool {
+    matches!(name, "crypto_rng_reset")
+}
+
+/// Prove the RNG frontend link over an already-parsed image:
+/// `crypto_rng.base` is an embedded STRUCT `crypto_tfm` (with
+/// nonzero extent, contained in its parent) rooted in THE bound
+/// `crypto_tfm` entry — the akcipher tier-2 MAJOR#2 proof at
+/// route scope. Unlike the akcipher link, the offset is NOT
+/// carried in KCFG: the reset fexit adds nothing, so the ROUTE
+/// gate (below) admits the hook only on a proven offset of
+/// exactly 0 (@0 on 6.12 and 7.3 — `crypto_rng` is a bare
+/// single-member frontend there).
+fn rng_base_from_btf(btf: &Btf) -> Result<u32, BtfError> {
+    let rng_entry = btf.find_struct("crypto_rng")?;
+    let (base, tfm_id) =
+        btf.member_embedded_target_in(rng_entry, "crypto_rng", "base", "crypto_tfm")?;
+    let tfm_entry = btf.find_struct("crypto_tfm")?;
+    require_proto_root("crypto_tfm", tfm_entry, tfm_id, "crypto_rng.base")?;
+    Ok(base)
+}
+
+/// Resolve the RNG frontend-link offset (`crypto_rng.base`) from
+/// vmlinux BTF. Unprivileged. Gate-only (no KCFG word — the reset
+/// fexit adds nothing): the ROUTE resolver calls the `_from_btf`
+/// core per hook, and anything but a proven 0 darkens the reset
+/// hook via [`RouteResolution::incompatible`].
+pub fn resolve_rng_base() -> Result<u32, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    rng_base_from_btf(&btf)
+}
+
 /// Best-effort validated resolution over an already-parsed image
 /// for the route symbols (M6): a present symbol still has to prove
 /// the shape its fexit reads — a drifted prototype is
@@ -932,7 +993,10 @@ pub fn resolve_akcipher_base() -> Result<u32, BtfError> {
 /// skipped), not [`RouteResolution::missing`]. The two akcipher
 /// hooks additionally prove the `crypto_akcipher.base` link they
 /// add (tier-2 MAJOR#2): an unproven link darkens exactly those
-/// two hooks, never the session.
+/// two hooks, never the session. The RNG reset hook additionally
+/// proves the `crypto_rng.base` FIRST-MEMBER link (v0.5.0 Issue 5):
+/// its fexit adds no offset, so anything but a proven 0 darkens
+/// exactly that hook, never the session.
 fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
     let mut ids = HashMap::with_capacity(KCRYPTO_ROUTE_SYMBOLS.len());
     let mut missing = Vec::new();
@@ -954,6 +1018,34 @@ fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
                         reason: format!("crypto_akcipher.base link unproven: {err}"),
                     });
                     continue;
+                }
+                // RNG link gate: the reset fexit reads the `tfm`
+                // argument as a `crypto_tfm` with NO added offset,
+                // so a validated prototype alone must not attach
+                // it — only a proven first-member link admits it.
+                // Any link refusal, or a proven-but-nonzero
+                // offset, lands the hook in `incompatible` with
+                // the refusal text (loud, never attached).
+                if is_rng_route(name) {
+                    match rng_base_from_btf(btf) {
+                        Ok(0) => {}
+                        Ok(off) => {
+                            incompatible.push(RouteDrift {
+                                symbol: (*name).to_owned(),
+                                reason: format!(
+                                    "crypto_rng.base link unproven: want first-member offset 0, BTF proves {off}"
+                                ),
+                            });
+                            continue;
+                        }
+                        Err(err) => {
+                            incompatible.push(RouteDrift {
+                                symbol: (*name).to_owned(),
+                                reason: format!("crypto_rng.base link unproven: {err}"),
+                            });
+                            continue;
+                        }
+                    }
                 }
                 ids.insert((*name).to_owned(), id);
             }
@@ -5027,6 +5119,157 @@ mod tests {
             "arity-specific reason: {}",
             alloc.reason
         );
+    }
+
+    /// RNG route fixture: exact `crypto_rng_reset` FUNC (3-arg
+    /// `(tfm, seed, slen)` + s32 return) plus STRUCT `crypto_rng`
+    /// whose `base` member shape follows `link`: `Some(bits)` puts
+    /// an embedded STRUCT `crypto_tfm` at that bit offset, `None`
+    /// leaves the frontend memberless. All other route symbols
+    /// absent. Ids: [1] frontend, [2] tfm entry, [3] PTR→[1],
+    /// [4] u8, [5] PTR→[4], [6] u32, [7] s32, [8] proto, [9] FUNC.
+    fn rng_reset_gate_fixture(link: Option<u32>) -> Vec<u8> {
+        let mut b = BtfBuild::new();
+        let o_rng = b.str("crypto_rng");
+        let o_base = b.str("base");
+        let o_tfm = b.str("crypto_tfm");
+        let o_reset = b.str("crypto_rng_reset");
+        match link {
+            Some(bits) => {
+                b.rec(o_rng, KIND_STRUCT, 1, false, 32); // [1]
+                b.member(o_base, 2, bits);
+            }
+            None => {
+                b.rec(o_rng, KIND_STRUCT, 0, false, 32); // [1]
+            }
+        }
+        b.rec(o_tfm, KIND_STRUCT, 0, false, 32); // [2] entry
+        b.rec(0, KIND_PTR, 0, false, 1); // [3]
+        b.int_enc("unsigned char", 1, 8, 0, 0); // [4]
+        b.rec(0, KIND_PTR, 0, false, 4); // [5]
+        b.int_enc("unsigned int", 4, 32, 0, 0); // [6]
+        b.int_enc("int", 4, 32, 0, 1); // [7]
+        b.rec(0, KIND_FUNC_PROTO, 3, false, 7); // [8]
+        for ty in [3u32, 5, 6] {
+            b.word(0);
+            b.word(ty);
+        }
+        b.rec(o_reset, KIND_FUNC, 1, false, 8); // [9]
+        b.finish()
+    }
+
+    #[test]
+    fn rng_base_link_proves_zero_offset() {
+        // v0.5.0 Issue 5: `crypto_rng.base` is a first-member
+        // embedded STRUCT `crypto_tfm` — the gate proves offset 0.
+        let bytes = rng_reset_gate_fixture(Some(0));
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert_eq!(rng_base_from_btf(&btf).expect("link proves"), 0);
+    }
+
+    #[test]
+    fn rng_base_gate_validates_proven_link() {
+        // A proven first-member link admits the reset hook: the
+        // validated prototype + the link proof land it in `ids`.
+        let bytes = rng_reset_gate_fixture(Some(0));
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert_eq!(route.ids.get("crypto_rng_reset"), Some(&9));
+        assert!(!route.missing.iter().any(|n| n == "crypto_rng_reset"));
+        assert!(
+            !route
+                .incompatible
+                .iter()
+                .any(|d| d.symbol == "crypto_rng_reset"),
+            "proven link attaches: {:?}",
+            route.incompatible
+        );
+    }
+
+    #[test]
+    fn rng_base_gate_darkens_moved_link() {
+        // The BPF chases the reset `tfm` as `crypto_tfm` with no
+        // added offset, so a `base` at any nonzero offset darkens
+        // the hook (loud `incompatible`, never attached, never
+        // mislabeled `missing`).
+        let bytes = rng_reset_gate_fixture(Some(64));
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert!(!route.ids.contains_key("crypto_rng_reset"));
+        assert!(!route.missing.iter().any(|n| n == "crypto_rng_reset"));
+        let drift = route
+            .incompatible
+            .iter()
+            .find(|d| d.symbol == "crypto_rng_reset")
+            .expect("moved link darkens, not missing");
+        assert!(
+            drift.reason.contains("crypto_rng.base"),
+            "link-specific reason: {}",
+            drift.reason
+        );
+    }
+
+    #[test]
+    fn rng_base_gate_darkens_missing_link() {
+        // A frontend without the `base` member proves nothing —
+        // same loud darken as a moved link.
+        let bytes = rng_reset_gate_fixture(None);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert!(!route.ids.contains_key("crypto_rng_reset"));
+        assert!(!route.missing.iter().any(|n| n == "crypto_rng_reset"));
+        assert!(
+            route
+                .incompatible
+                .iter()
+                .any(|d| d.symbol == "crypto_rng_reset"),
+            "missing link darkens: {:?}",
+            route.incompatible
+        );
+    }
+
+    #[test]
+    fn route_tables_carry_rng_reset_index_parallel() {
+        // The accepted reset route rides the route tables: symbol
+        // and program entries exist and map back index-parallel.
+        let pos = KCRYPTO_ROUTE_SYMBOLS
+            .iter()
+            .position(|n| *n == "crypto_rng_reset")
+            .expect("reset symbol in route table");
+        assert_eq!(
+            KCRYPTO_ROUTE_PROGRAMS[pos], "kcrypto_rngreset",
+            "program entry index-parallel with symbol"
+        );
+        assert_eq!(
+            route_symbol_for_program("kcrypto_rngreset"),
+            Some("crypto_rng_reset")
+        );
+    }
+
+    #[test]
+    fn route_buckets_cover_reset_exactly_once_live() {
+        // Unknown-vs-zero on live BTF (unprivileged): the reset
+        // route lands in exactly one bucket — validated, absent,
+        // or drifted — never silent, never double-counted. Loud
+        // skip when BTF is unreadable (nothing to prove).
+        let bytes = match vmlinux_btf_bytes() {
+            Ok(bytes) => bytes,
+            Err(detail) => {
+                println!("SKIP: live BTF unreadable ({detail}) — no bucket to prove");
+                return;
+            }
+        };
+        let btf = Btf::parse(bytes).expect("live BTF parses");
+        let route = btf_route_ids_from_btf(&btf);
+        let hits = u32::from(route.ids.contains_key("crypto_rng_reset"))
+            + u32::from(route.missing.iter().any(|n| n == "crypto_rng_reset"))
+            + u32::from(
+                route
+                    .incompatible
+                    .iter()
+                    .any(|d| d.symbol == "crypto_rng_reset"),
+            );
+        assert_eq!(hits, 1, "reset lands in exactly one bucket");
     }
 
     /// Core bucket fixture: exact `crypto_skcipher_encrypt`
