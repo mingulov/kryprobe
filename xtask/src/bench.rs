@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `cargo xtask bench`: receipt suites (attach/drain/elf/e2e) + machine line.
+//! `cargo xtask bench`: receipt suites (attach/drain/elf/e2e/kcrypto-fields) + machine line.
 //!
 //! Values are recorded, never asserted: every suite prints one row (or
 //! `DENIED <stage>` when it produced no numbers), and the command exits
@@ -10,6 +10,7 @@ mod attach;
 mod drain;
 mod e2e;
 mod elf;
+mod kfields;
 
 use std::path::PathBuf;
 
@@ -31,7 +32,7 @@ pub(crate) enum SuiteStatus {
 
 /// Named suite receipt.
 pub(crate) struct SuiteResult {
-    /// Suite name (`attach`, `drain`, `elf`, `e2e`).
+    /// Suite name (`attach`, `drain`, `elf`, `e2e`, `kcrypto-fields`).
     pub(crate) name: &'static str,
     /// Receipt or denial.
     pub(crate) status: SuiteStatus,
@@ -136,7 +137,13 @@ pub(crate) fn locate_fixture() -> Option<PathBuf> {
 /// Runs all suites; 0 when all ran, 4 when any was denied.
 pub(crate) fn bench(json: bool) -> i32 {
     let machine = machine();
-    let results = [attach::run(), drain::run(), elf::run(), e2e::run()];
+    let results = [
+        attach::run(),
+        drain::run(),
+        elf::run(),
+        e2e::run(),
+        kfields::run(),
+    ];
     if json {
         let suites: Vec<serde_json::Value> = results
             .iter()
