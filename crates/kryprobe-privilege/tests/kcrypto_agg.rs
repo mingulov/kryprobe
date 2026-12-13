@@ -40,11 +40,11 @@ use kryprobe_privilege::LocalPrivilegedAuthority;
 use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, LoaderError, PointStatus, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
-    FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
-    RouteResolution, core_symbol_for_program, resolve_akcipher_base, resolve_core_btf_ids,
-    resolve_core_func_presence, resolve_kcrypto_bringup, resolve_kcrypto_offsets,
-    resolve_member_offset, resolve_route_btf_ids, resolve_route_func_presence,
-    route_symbol_for_program,
+    FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, KCRYPTO_TWIN_SECTIONS,
+    PF_KTHREAD, RouteResolution, core_symbol_for_program, is_aeadlen_twin, resolve_akcipher_base,
+    resolve_core_btf_ids, resolve_core_func_presence, resolve_kcrypto_bringup,
+    resolve_kcrypto_offsets, resolve_member_offset, resolve_route_btf_ids,
+    resolve_route_func_presence, route_symbol_for_program,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::kcrypto_fence::{CloseOutcome, close_kernel_fence};
@@ -304,7 +304,17 @@ impl Sensor {
             }
             Err(err) => panic!("{test}: sensor load failed: {err}"),
         };
-        assert_eq!(statuses.len(), 21);
+        // Pin, literal on purpose (never computed from the symbol
+        // tables, so object drift fails loud): `load_kcrypto`
+        // emits one status per parsed program, and the true
+        // 22-prog object is the 9 core + 11 route symbol
+        // programs plus the 2 v0.5.0 P3 AEAD lengths twins
+        // (`kcrypto_aeadenc_len` / `kcrypto_aeaddec_len`, own
+        // `fexit/crypto_aead_{encrypt,decrypt}_len` sections).
+        // The twins share their mains' BTF ids and have no
+        // symbol-table row (`KCRYPTO_TWIN_SECTIONS`):
+        // 22 = 9 + 11 + 2.
+        assert_eq!(statuses.len(), 22);
         // Refused points degrade like production (tier-1 MAJOR): an
         // entry is never silently Missing (entries were supplied),
         // and refused programs record loudly for the per-test load
@@ -317,11 +327,27 @@ impl Sensor {
                 // Tier-1 round-14 U-MINOR-1: `Missing` carries the
                 // program name while `entries` carry kernel symbols —
                 // compare through the prog→symbol map (comparing a
-                // symbol to a program name never fires).
+                // symbol to a program name never fires). Twins are
+                // the exception: they key off their own `_len`
+                // section (no symbol-table row) and these helpers
+                // supply symbols only, so a Missing twin is
+                // expected even when its main's symbol entry is
+                // present — for a twin, "supplied" means a `_len`
+                // section entry (never the main symbol).
                 PointStatus::Missing { name } => {
-                    let supplied = core_symbol_for_program(name)
-                        .or_else(|| route_symbol_for_program(name))
-                        .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol));
+                    let supplied = if is_aeadlen_twin(name) {
+                        let main = core_symbol_for_program(name);
+                        KCRYPTO_TWIN_SECTIONS
+                            .iter()
+                            .find(|(_, m)| Some(*m) == main)
+                            .is_some_and(|(section, _)| {
+                                entries.iter().any(|(entry, _)| entry == section)
+                            })
+                    } else {
+                        core_symbol_for_program(name)
+                            .or_else(|| route_symbol_for_program(name))
+                            .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol))
+                    };
                     assert!(!supplied, "supplied entry skipped missing: {name}");
                 }
                 PointStatus::Unsupported { name, detail } => {
@@ -1814,8 +1840,9 @@ fn kcfg_roundtrip_matches_resolver() {
     if !lane_ready("kcfg_roundtrip_matches_resolver") {
         return;
     }
-    // Load only (no attach, no traffic): the 104B KCFG row the loader
-    // path writes must read back byte-identical (pin + codec + dims).
+    // Load only (no attach, no traffic): the KCFG row
+    // (`KConfig::WIRE_SIZE` bytes) the loader path writes must
+    // read back byte-identical (pin + codec + dims).
     let bytes = kcrypto_bytes();
     // Same bringup the production loader computes (tier-1: the
     // test oracle must not be a second legacy resolution chain).
@@ -1934,12 +1961,18 @@ fn kcfg_roundtrip_matches_resolver() {
         "kcfg/roundtrip",
     )
     .expect("KCFG write");
-    // SAFETY: KCFG wire is exactly 104B (asserted above).
+    // SAFETY: the buffer is exactly `KConfig::WIRE_SIZE` — the
+    // `KCFG` map value size (loader `KCRYPTO_MAPS` `value_size`
+    // 124 + BPF `size_of::<KConfig>() == 124` static assert),
+    // pinned to `cfg.to_bytes().len()` by the assert above.
+    // Symbolic, never a literal: a wire growth must not stale
+    // this read into a short-buffer heap overwrite (L-SEC-02;
+    // the stale 104B literal here SIGABRT'd under the 124B wire).
     let got = unsafe {
         map_lookup_bytes(
             &loaded.maps.config,
             &0u32.to_le_bytes(),
-            104,
+            KConfig::WIRE_SIZE,
             "kcfg/roundtrip",
         )
     }
