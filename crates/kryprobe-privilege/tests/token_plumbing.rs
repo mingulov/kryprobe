@@ -331,8 +331,9 @@ fn token_path_allowlist_denies_unlisted_object() {
 
 /// Refused-mint gate agrees with the live oracle (R-AC1): with the
 /// product refusal STIPULATED, the gate decision must match a direct
-/// mint's reality. Oracle success — or any non-`token-create`-EPERM
-/// oracle outcome — refuses the gate; oracle `token-create` EPERM
+/// mint's reality. The gate consults the independent raw oracle
+/// (tier-2 J1); oracle success — or any non-`token-create`-EPERM
+/// oracle outcome — refuses the gate, oracle `token-create` EPERM
 /// confirms it. Root-only, mint-only (no fixtures, no BPF loads); on
 /// a capable host this exercises the DISAGREEMENT arm (stipulated
 /// product EPERM + genuine oracle success → no gate), on el9 the

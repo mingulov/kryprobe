@@ -24,15 +24,18 @@ use std::io::Write;
 /// syscall results + guest profile) plus the exact
 /// `token-mint-refused` env-gate marker. True iff the leg is gated
 /// (the caller exits 4 `unavailable`); false — oracle disagreement,
-/// or any other error — writes nothing and leaves the error for the
-/// loud arms below. (Oracle + classification live behind the
-/// privilege boundary, 1B-M7: no `libc::` here.)
+/// a failed proof write (tier-2 J4: NO marker after it), or any
+/// other error — leaves the error for the loud arms below. (Both the
+/// oracle and the classification live behind the privilege boundary,
+/// 1B-M7: no `libc::` here.)
 fn refused_gate(stderr: &mut dyn Write, err: &TokenError) -> bool {
     use kryprobe_privilege::token::confirm_mint_refused;
     let Some(refusal) = confirm_mint_refused(err) else {
         return false;
     };
-    let _ = writeln!(stderr, "{refusal}");
+    if writeln!(stderr, "{refusal}").is_err() {
+        return false;
+    }
     let _ = writeln!(
         stderr,
         "SKIP (env-gated): selftest-token-smoke requires token-mint-refused; see docs/lane-environment.md"

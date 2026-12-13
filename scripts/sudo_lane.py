@@ -442,21 +442,89 @@ def selftest_env_gate_markers(name):
 
 
 def _env_gate_line(output, body, markers):
-    """First allowlisted marker matched by a COMPLETE line, else None.
+    """First allowlisted marker matched by a COMPLETE line, else (None, None).
 
     Tier-2 I2: a bare substring lets a prereq extension
     (`kernel-6.9-token-disabled`) or a doc-path mutation
     (`lane-environment.md.bak`) gate. A line matches only when it IS
     the marker, or the marker under the known libtest pretty prefix
-    (`test <body> ... `, same body — observed on fedora). The
-    returned marker is the one the caller strips for the skip-free
-    residual check.
+    (`test <body> ... `, same body — observed on fedora). Returns the
+    (marker, line) pair: the caller strips the complete matched LINE
+    for the skip-free residual check (tier-2 J3), and reads the
+    marker's prereq for the receipt rule (tier-2 J4).
     """
     for line in output.splitlines():
         for marker in markers:
             if line == marker or line == f"test {body} ... {marker}":
-                return marker
-    return None
+                return marker, line
+    return None, None
+
+
+def _strip_first_line(output, line):
+    """`output` minus the FIRST line equal to `line` (tier-2 J3).
+
+    Line-exact removal for the skip-free residual check: a global
+    substring replace would also erase the marker text from a
+    malformed sibling line (a `.bak` or wrong-body line still
+    containing the marker), gating a log that must fail. Any second
+    copy of the matched line stays in the residual and fails (a
+    doubled marker is a producer anomaly, fail-closed).
+    """
+    lines = output.splitlines()
+    try:
+        lines.remove(line)
+    except ValueError:
+        return output
+    return "\n".join(lines)
+
+
+# R-AC1 refusal receipt (tier-2 J4): the exact producer proof lines
+# (`token::refused::MintRefusal` rendering). The syscall-results line
+# is fully exact (the gate fires ONLY on product+oracle
+# `token-create EPERM`, errno 1); the guest-profile line pins every
+# fixed field and constrains the variable ones to their producer
+# shapes (`GuestProfile::collect` + `ID_MAP`).
+_REFUSED_SYSCALLS_LINE = ("token mint refused: product token token-create: errno 1; "
+                         "oracle token token-create: errno 1")
+_REFUSED_GUEST_RE = re.compile(
+    r"^token mint refused: guest kernel \S+ fips=(?:0|1|unknown) "
+    r"selinux=(?:enforcing|permissive|disabled|unknown) euid=\d+ "
+    r"cap_eff=(?:[0-9a-fA-F]+|unknown) context=\S+ maps=0 65534 1$")
+
+
+def _marker_needs_refused_receipt(marker):
+    """True when `marker` gates on `token-mint-refused` (tier-2 J4)."""
+    return "requires token-mint-refused;" in marker
+
+
+def _refused_receipt_present(output, body):
+    """Both R-AC1 proof lines present as complete lines, else False.
+
+    Tier-2 J4: the syscall-results line and the guest-profile line
+    must each match whole, bare or under the known libtest pretty
+    prefix (`test <body> ... `, same body — the harness prefix lands
+    on the first proof line of lane bodies, see the el9 logs). A
+    same-body prefix on either line is accepted; any other framing,
+    a wrong-body prefix, or a mutated field fails.
+    """
+    prefix = f"test {body} ... "
+    syscall_seen = False
+    guest_seen = False
+    for line in output.splitlines():
+        text = line[len(prefix):] if line.startswith(prefix) else line
+        if text == _REFUSED_SYSCALLS_LINE:
+            syscall_seen = True
+        elif _REFUSED_GUEST_RE.match(text):
+            guest_seen = True
+    return syscall_seen and guest_seen
+
+
+def _marker_receipt_ok(marker, output, body):
+    """Tier-2 J4: the `token-mint-refused` marker gates ONLY with its
+    refusal receipt (both syscall results + guest profile) on the
+    log; every other prereq is receipt-free (unchanged)."""
+    return (not _marker_needs_refused_receipt(marker)
+            or _refused_receipt_present(output, body))
 
 
 def body_verdict(code, output, key=None, body=None):
@@ -471,9 +539,12 @@ def body_verdict(code, output, key=None, body=None):
     # Complete-line match (tier-2 I2): libtest pretty framing prefixes
     # the body's line ("test <body> ... <marker>"), so that one shape
     # is allowed — everything besides the exact marker must still be
-    # skip-free.
-    marker = _env_gate_line(output, body, env_gate_markers(key, body))
-    if marker is not None and not skipped(output.replace(marker, "")):
+    # skip-free. Line-exact residual strip (tier-2 J3) + the refused
+    # receipt rule (tier-2 J4: `token-mint-refused` gates only with
+    # both syscall results + the guest profile on the log).
+    marker, line = _env_gate_line(output, body, env_gate_markers(key, body))
+    if (marker is not None and not skipped(_strip_first_line(output, line))
+            and _marker_receipt_ok(marker, output, body)):
         return "ENV_GATED_SKIP"
     return "FAIL"
 
@@ -809,12 +880,16 @@ def selftest_verdict(code, output, name, calls):
     reports ENV_GATED_SKIP, but ONLY at exit 4 with a skip-free
     residual — the producer prints the marker only on its
     `unavailable` path, so any other exit with the marker fails
-    closed. Everything else — defects, marker/exit mismatches,
-    unparsable logs, skips at any exit, other bodies — fails closed.
+    closed. The residual strip removes only the complete matched line
+    (tier-2 J3), and the `token-mint-refused` marker additionally
+    requires its refusal receipt on the log (tier-2 J4). Everything
+    else — defects, marker/exit mismatches, unparsable logs, skips at
+    any exit, other bodies — fails closed.
     """
-    marker = _env_gate_line(output, name, selftest_env_gate_markers(name))
+    marker, line = _env_gate_line(output, name, selftest_env_gate_markers(name))
     if marker is not None:
-        if code == 4 and not skipped(output.replace(marker, "")):
+        if (code == 4 and not skipped(_strip_first_line(output, line))
+                and _marker_receipt_ok(marker, output, name)):
             return "ENV_GATED_SKIP"
         return "FAIL"
     if skipped(output):

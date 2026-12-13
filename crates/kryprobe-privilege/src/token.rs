@@ -7,6 +7,7 @@
 //! and again at receive time; any mismatch fails closed.
 
 pub mod mint;
+mod oracle;
 pub mod refused;
 mod scm;
 pub mod smoke;
@@ -114,18 +115,26 @@ impl fmt::Display for TokenError {
 impl std::error::Error for TokenError {}
 
 /// True when a mint denial PROVES the kernel cannot run our token
-/// operation path (tier-2 I1): the delegation half fails `EINVAL` at
-/// `fsconfig` (the bpf fs does not know the `delegate_*` params) or
-/// the mint itself fails `EINVAL` at `token-create` (the `bpf()`
-/// syscall does not know `BPF_TOKEN_CREATE`). Both stages carry our
-/// fixed upstream-ABI constants, so on a genuinely token-capable
-/// kernel — 6.9+ or a backport such as RHEL 9.6+ on 5.14 — they
-/// succeed, and `EINVAL` there means the path is unsupported, never
-/// a malformed request. Every other denial (refusals, `ENOSYS`
-/// which seccomp can also produce, userns/mount failures) is
-/// ambiguous and must NEVER skip — the caller fails loud instead.
-/// Unreadable release strings cannot reach this: callers probe by
-/// attempting the mint, they never parse the release.
+/// operation path (tier-2 I1, narrowed by J2): the delegation half
+/// fails `EINVAL` at `fsconfig` (the bpf fs does not know the
+/// `delegate_*` params) or the mint itself fails `EINVAL` at
+/// `token-create` (the `bpf()` syscall does not know
+/// `BPF_TOKEN_CREATE`). These shapes arrive here ONLY via the mint
+/// path's confirm differentials — `mint::instantiate_bpffs`
+/// reclassifies value-parse/seccomp-shaped `fsconfig` `EINVAL` to
+/// the loud `fsconfig-value`/`fsconfig-unproven` stages, and the
+/// split flow reclassifies validation/seccomp-shaped `token-create`
+/// `EINVAL` to `token-create-known`/`token-create-unproven` — so a
+/// bare ambiguous `EINVAL` can never reach this predicate from a
+/// real mint. Lenient kernels (unknown bpf-fs keys IGNORED with rc
+/// 0, measured on 7.3.8) sail the delegation half with nothing
+/// applied and surface absence at `token-create` instead; strict
+/// kernels fail at `fsconfig` — both shapes are confirmed before
+/// they can skip. Every other denial (refusals, `ENOSYS` which
+/// seccomp can also produce, userns/mount failures) is ambiguous
+/// and must NEVER skip — the caller fails loud instead. Unreadable
+/// release strings cannot reach this: callers probe by attempting
+/// the mint, they never parse the release.
 #[must_use]
 pub fn denial_proves_no_token_support(err: &TokenError) -> bool {
     match err {
@@ -328,6 +337,12 @@ mod tests {
             ("fsconfig", libc::EACCES),
             ("fsconfig", libc::ENOSYS),
             ("fsconfig", libc::EOPNOTSUPP),
+            // Tier-2 J2 loud stages: reclassified ambiguous `EINVAL`.
+            ("fsconfig-value", libc::EINVAL),
+            ("fsconfig-unproven", libc::EINVAL),
+            ("fsconfig-unproven", libc::EPERM),
+            ("token-create-known", libc::EINVAL),
+            ("token-create-unproven", libc::EINVAL),
             ("token-create", libc::EPERM),
             ("token-create", libc::EOPNOTSUPP),
             ("token-create", libc::ENOSYS),

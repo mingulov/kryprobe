@@ -30,6 +30,13 @@ const SYS_ALLOW: &[&str] = &[
     "crates/kryprobe-privilege/src/probe/bpf_sys.rs",
     "crates/kryprobe-privilege/src/inspect.rs",
     "crates/kryprobe-privilege/src/token/mint.rs",
+    // Tier-2 J1 (R-AC1 oracle): the independently-implemented raw
+    // mint — the second spelling of the allowlisted token mount
+    // flow. Raw `fsopen`/`fsconfig`/`fsmount`/`bpf` sites are
+    // unavoidable here (sharing the `mint.rs` helpers would defeat
+    // the independence the finding requires); same privilege
+    // boundary, same broker move.
+    "crates/kryprobe-privilege/src/token/oracle.rs",
     // M1 Stage 3 (worker E2): the confined helper child clears its
     // own capabilities with raw SYS_capset (libc 0.2 has no capset
     // binding) plus no-new-privs — the launch boundary that moves

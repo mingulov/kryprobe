@@ -159,12 +159,13 @@ class BodyAccounting(unittest.TestCase):
                                 "see docs/lane-environment.md")
         marker_allow_refused = ("SKIP (env-gated): token_path_allowlist_denies_unlisted_object "
                                 "requires token-mint-refused; see docs/lane-environment.md")
-        refused_proof = ("token mint refused: product token token-create: errno 1; "
-                         "oracle token token-create: errno 1\n"
-                         "token mint refused: guest kernel 5.14.0-741.22.1.el9_9.x86_64 "
+        refused_syscalls = ("token mint refused: product token token-create: errno 1; "
+                            "oracle token token-create: errno 1\n")
+        refused_guest = ("token mint refused: guest kernel 5.14.0-741.22.1.el9_9.x86_64 "
                          "fips=1 selinux=enforcing euid=0 cap_eff=000001ffffffffff "
                          "context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 "
                          "maps=0 65534 1\n")
+        refused_proof = refused_syscalls + refused_guest
         for case_key, name, output in [
             (key_token, "smoke", marker_smoke + "\n" + PASS),
             (key_token, "smoke",
@@ -172,11 +173,15 @@ class BodyAccounting(unittest.TestCase):
              "(token fsconfig: errno 22)\n" + marker_smoke + "\n" + PASS),
             (key_token, "token_path_allowlist_denies_unlisted_object",
              marker_allow + "\n" + PASS),
-            (key_token, "smoke", marker_smoke_refused + "\n" + PASS),
             (key_token, "smoke",
              refused_proof + marker_smoke_refused + "\n" + PASS),
             (key_token, "smoke",
              refused_proof + "test smoke ... " + marker_smoke_refused + "\n" + PASS),
+            # J4 real shape (verbatim el9 log): the libtest prefix
+            # lands on the FIRST proof line, the marker stays bare.
+            (key_token, "smoke",
+             "test smoke ... " + refused_proof
+             + marker_smoke_refused + "\n" + PASS),
             (key_token, "token_path_allowlist_denies_unlisted_object",
              refused_proof + marker_allow_refused + "\n" + PASS),
             (key, "attribution_golden_python", marker_digest + "\n" + PASS),
@@ -252,6 +257,43 @@ class BodyAccounting(unittest.TestCase):
             # both token markers at once: the residual still skips
             (key_token, "smoke",
              marker_smoke + "\n" + marker_smoke_refused + "\n" + PASS),
+            # J4: the refused marker WITHOUT its receipt fails (this
+            # used to gate) — syscall results, guest profile, or both
+            # missing, or either proof line mutated.
+            (key_token, "smoke", marker_smoke_refused + "\n" + PASS),
+            (key_token, "smoke",
+             refused_syscalls + marker_smoke_refused + "\n" + PASS),
+            (key_token, "smoke",
+             refused_guest + marker_smoke_refused + "\n" + PASS),
+            (key_token, "smoke",
+             refused_syscalls.replace("errno 1", "errno 22")
+             + refused_guest + marker_smoke_refused + "\n" + PASS),
+            (key_token, "smoke",
+             refused_syscalls
+             + refused_guest.replace("maps=0 65534 1", "maps=0 0 1")
+             + marker_smoke_refused + "\n" + PASS),
+            # J4: the receipt's libtest prefix must be the SAME body
+            (key_token, "smoke",
+             "test smoke2 ... " + refused_proof
+             + marker_smoke_refused + "\n" + PASS),
+            # J3 replays: a valid marker PLUS a `.bak` or wrong-body
+            # sibling line fails (the global replace used to erase
+            # the marker text from the sibling and gate).
+            (key_token, "smoke",
+             refused_proof + marker_smoke_refused + "\n"
+             + marker_smoke_refused + ".bak\n" + PASS),
+            (key_token, "smoke",
+             refused_proof + marker_smoke_refused + "\n"
+             "test smoke2 ... " + marker_smoke_refused + "\n" + PASS),
+            (key_token, "smoke",
+             marker_smoke + "\n" + marker_smoke + ".bak\n" + PASS),
+            (key_token, "smoke",
+             marker_smoke + "\ntest smoke2 ... " + marker_smoke + "\n" + PASS),
+            # J3: a doubled marker fails (only the first matched line
+            # is stripped; the copy stays in the residual).
+            (key_token, "smoke",
+             refused_proof + marker_smoke_refused + "\n"
+             + marker_smoke_refused + "\n" + PASS),
             (key, "attribution_golden_python",
              "attribution_golden_python: SKIP \u2014 oracle saw 0 digest firings "
              "(< 50 for 50 completed digests); kernel routes around digest ops\n" + PASS),
@@ -1381,12 +1423,13 @@ class SelftestBpfVerdict(unittest.TestCase):
         # syscall results + guest profile) plus the refused marker.
         marker_refused = ("SKIP (env-gated): selftest-token-smoke requires "
                           "token-mint-refused; see docs/lane-environment.md")
-        refused_proof = ("token mint refused: product token token-create: errno 1; "
-                         "oracle token token-create: errno 1\n"
-                         "token mint refused: guest kernel 5.14.0-741.22.1.el9_9.x86_64 "
+        refused_syscalls = ("token mint refused: product token token-create: errno 1; "
+                            "oracle token token-create: errno 1\n")
+        refused_guest = ("token mint refused: guest kernel 5.14.0-741.22.1.el9_9.x86_64 "
                          "fips=1 selinux=enforcing euid=0 cap_eff=000001ffffffffff "
                          "context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 "
                          "maps=0 65534 1\n")
+        refused_proof = refused_syscalls + refused_guest
         gated_refused = refused_proof + marker_refused + "\n"
         self.assertEqual(
             lane.selftest_verdict(4, gated, "selftest-token-smoke", 20000),
@@ -1397,10 +1440,32 @@ class SelftestBpfVerdict(unittest.TestCase):
         self.assertEqual(
             lane.selftest_verdict(4, gated_refused, "selftest-token-smoke", 20000),
             "ENV_GATED_SKIP")
-        self.assertEqual(
-            lane.selftest_verdict(4, marker_refused + "\n", "selftest-token-smoke", 20000),
-            "ENV_GATED_SKIP")
         bad = [
+            # J4: the refused marker WITHOUT its receipt fails (this
+            # used to gate) — both missing, either half missing, or
+            # either proof line mutated.
+            (4, marker_refused + "\n", "selftest-token-smoke"),
+            (4, refused_syscalls + marker_refused + "\n",
+             "selftest-token-smoke"),
+            (4, refused_guest + marker_refused + "\n",
+             "selftest-token-smoke"),
+            (4, refused_syscalls.replace("errno 1", "errno 22")
+             + refused_guest + marker_refused + "\n",
+             "selftest-token-smoke"),
+            (4, refused_syscalls
+             + refused_guest.replace("maps=0 65534 1", "maps=0 0 1")
+             + marker_refused + "\n",
+             "selftest-token-smoke"),
+            # J3 replays: a valid marker PLUS a `.bak` or wrong-body
+            # sibling line fails (the global replace used to erase
+            # the marker text from the sibling and gate).
+            (4, gated_refused + marker_refused + ".bak\n",
+             "selftest-token-smoke"),
+            (4, gated_refused + "test selftest-bpf ... " + marker_refused + "\n",
+             "selftest-token-smoke"),
+            (4, gated + marker + ".bak\n", "selftest-token-smoke"),
+            (4, gated + "test selftest-bpf ... " + marker + "\n",
+             "selftest-token-smoke"),
             # exit 4 without the loud marker (the absence proof alone)
             (4, "selftest token-smoke: kernel lacks BPF token delegation "
              "(confirmed: token fsconfig: errno 22)\n",

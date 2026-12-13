@@ -15,29 +15,42 @@
 //!   `EPERM` ([`is_token_create_eperm`]). No other product outcome —
 //!   absence-signal `EINVAL`, other errnos, setup failures, post-mint
 //!   failures (worker exit, leaks, axes mismatch) — may enter the gate.
-//! - The ORACLE is an independent [`mint_smoke_token`](super::mint_smoke_token)
-//!   run in the SAME process: a fresh child userns, fresh delegated
-//!   bpffs instance, fresh `BPF_TOKEN_CREATE` syscall. It confirms the
-//!   gate ONLY when it too fails `token-create` + `EPERM`. Oracle
-//!   success, any other errno, or any inconclusive outcome (setup
-//!   failure, axes mismatch) leaves the product failure LOUD.
+//! - The ORACLE is an INDEPENDENT raw mint (see `super::oracle`):
+//!   separately-implemented userns setup, bpffs configure + mount,
+//!   and `BPF_TOKEN_CREATE` syscall in the SAME process — a fresh
+//!   child userns, fresh delegated bpffs instance, fresh raw
+//!   syscall. It confirms the gate ONLY when it too fails
+//!   `token-create` + `EPERM`. Oracle success, any other errno, or
+//!   any inconclusive outcome (setup failure) leaves the product
+//!   failure LOUD.
 //!
-//! WHY the identical code path satisfies the ruling's caller-context
-//! matching: the oracle runs the same [`mint_smoke_token`](super::mint_smoke_token)
-//! the product ran, so the child userns setup (`CLONE_NEWUSER` +
-//! `CLONE_NEWNS`), the UID/GID mappings (parent-written `"0 65534 1"`
-//! after `setgroups` deny), the setgid/setuid drop to in-ns root
-//! (outer nobody), and the mint arguments (`TokenAttr { flags: 0,
-//! bpffs_fd }`) are identical BY CONSTRUCTION — including the setuid
-//! drop the round-2 standalone probe omitted. The oracle executes in
-//! the same parent process with no exec between the runs, so the
-//! effective creds/caps and the SELinux context are identical too.
-//! And the oracle's stage-qualified `token-create` error is itself a
-//! traversal proof: reaching that stage means the oracle child passed
-//! the unshare, the id-map handshake, the drop, the in-ns `fsopen`,
-//! and the parent's delegated-bpffs configure + mount (which is the
-//! ruling's "confirm delegated bpffs setup" half — a delegation-half
-//! failure would surface as `fsconfig`/`fsmount`, never `token-create`).
+//! WHY an independent path (tier-2 J1): an oracle that merely
+//! re-runs the product helper repeats any shared setup defect —
+//! e.g. Linux answers `EPERM` when the bpffs owner namespace differs
+//! from the minter's namespace, BEFORE checking the delegation
+//! masks, so a helper that opened the context in the wrong namespace
+//! would draw matching `EPERM`s and confirm a false skip. The oracle
+//! therefore shares NO mint code with the product (own transport,
+//! own protocol, own fsopen/configure/mount sequence, own raw
+//! syscall site — not even the `bpf()` trampoline) while reaching
+//! the SAME caller context the ruling requires: the child userns
+//! setup (`CLONE_NEWUSER` + `CLONE_NEWNS`), the UID/GID mappings
+//! (parent-written `"0 65534 1"` after `setgroups` deny), the
+//! setgid/setuid drop to in-ns root (outer nobody), the mint
+//! arguments (`flags: 0, bpffs_fd`), the same-process creds/caps,
+//! and the SELinux context. Shared ABI VOCABULARY (syscall numbers,
+//! mount constants, delegate names, the id map) is spelled out
+//! separately in the oracle but MUST be identical — it IS the caller
+//! context (pinned by the oracle's cross-check test) — and a wrong
+//! ABI constant fails loud (an oracle setup error, never
+//! `token-create EPERM`), never a skip. And the oracle's
+//! stage-qualified `token-create` error is itself a traversal proof:
+//! reaching that stage means the oracle child passed the unshare,
+//! the id-map handshake, the drop, the in-ns `fsopen`, and the
+//! parent's delegated-bpffs configure + mount (which is the ruling's
+//! "confirm delegated bpffs setup" half — a delegation-half failure
+//! would surface as `oracle-fsconfig`/`oracle-fsmount`, never
+//! `token-create`).
 //!
 //! The recorded [`MintRefusal`] carries both syscall results plus the
 //! guest profile for the log; its rendering is skip-word-free (the
@@ -186,8 +199,8 @@ impl fmt::Display for MintRefusal {
 
 /// Confirms a refused mint (R-AC1): `Some` ONLY when `product` is the
 /// refused-mint signal ([`is_token_create_eperm`]) AND the independent
-/// live oracle — a second [`mint_smoke_token`](super::mint_smoke_token)
-/// in this process — fails the same way. Oracle success, any other
+/// raw oracle (`token::oracle::mint_oracle_token`) in this process
+/// fails the same way. Oracle success, any other
 /// oracle errno, and any inconclusive oracle outcome return `None`:
 /// the product failure STAYS LOUD. The oracle runs ONLY on a
 /// qualifying product error; every other input returns `None`
@@ -197,11 +210,11 @@ pub fn confirm_mint_refused(product: &TokenError) -> Option<MintRefusal> {
     if !is_token_create_eperm(product) {
         return None;
     }
-    let oracle = match super::mint_smoke_token() {
+    let oracle = match super::oracle::mint_oracle_token() {
         // A working mint route stays visible: the product failure is
-        // NOT an environmental refusal — stays loud. (The minted
-        // token + pinned ns drop here, never escape.)
-        Ok(_) => return None,
+        // NOT an environmental refusal — stays loud. (The oracle
+        // token is closed inside the oracle, never escapes.)
+        Ok(()) => return None,
         Err(err) => err,
     };
     if !is_token_create_eperm(&oracle) {
@@ -246,6 +259,11 @@ mod tests {
             "userns-send-token",
             "userns-child",
             "userns-order",
+            // Tier-2 J2 loud stages (ambiguous `EINVAL`, never a refusal).
+            "fsconfig-value",
+            "fsconfig-unproven",
+            "token-create-known",
+            "token-create-unproven",
             "axes-mismatch",
             "fdinfo",
             "socketpair",
