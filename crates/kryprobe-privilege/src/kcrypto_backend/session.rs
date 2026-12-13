@@ -440,6 +440,35 @@ impl KCryptoBackend {
         }
     }
 
+    /// Terminal length-join bundle (v0.5.0 P2/P3, I-3): the
+    /// `KKEYLEN` walk, the `KCFG` resolution gates, the
+    /// twin/setkey attach verdicts, and the twin-skip floor — the
+    /// auxiliary inputs the CLI joins against the
+    /// [`session_ctx_rows`](Self::session_ctx_rows) tails for one
+    /// live v4 report. Same F-01 gate and loud structural
+    /// failures; the CLI treats an unreadable bundle as
+    /// unavailable evidence (legacy bytes), never a failed
+    /// capture.
+    pub fn session_len_join(
+        &self,
+        generation: PlanGeneration,
+    ) -> Result<LenJoinSnapshot, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = configured(&mut guard, generation)?;
+        match state.fence_outcome {
+            Some(outcome) if !outcome.is_pending() => snapshot_len_join(&state.sensor)
+                .map_err(|err| protocol("kcrypto_len_join", &err.to_string())),
+            Some(_) => Err(protocol(
+                "kcrypto_lenjoin_pending_fence",
+                "fence close pending: terminal length join unproven",
+            )),
+            None => Err(protocol(
+                "kcrypto_lenjoin_unfenced",
+                "terminal length join read before fence close",
+            )),
+        }
+    }
+
     /// Terminal program-miss account from one post-finish read (M1
     /// Stage 1): per-program guard-skip deltas joined by (`section`,
     /// `program_id`) bijection against the pre-attach baseline.

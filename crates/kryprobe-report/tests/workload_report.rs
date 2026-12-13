@@ -6,7 +6,7 @@
 //! [`report_from_reader`] rebuild the identical typed report from stored
 //! bytes with no host queries, and the same renderer serves both paths.
 
-use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState};
+use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, ExecutionKind,
     MAX_REPORT_V2_BYTES, MAX_V2_CONTEXT_ROWS, METHOD_METADATA_FILE, Relationship, ScopePartition,
@@ -83,6 +83,8 @@ fn row(
         evidence,
         tfm_flags: TfmFlagsState::unknown_default(),
         setkey_presence: SetkeyPresence::UnknownLifetime,
+        aead_lengths: AeadRowEvidence::absent_default(),
+        key_length: KeyLenState::unknown_default(),
     }
 }
 
@@ -246,6 +248,8 @@ fn parent_child_totals_are_not_additive() {
             evidence: child_evidence,
             tfm_flags: TfmFlagsState::unknown_default(),
             setkey_presence: SetkeyPresence::UnknownLifetime,
+            aead_lengths: AeadRowEvidence::absent_default(),
+            key_length: KeyLenState::unknown_default(),
         },
         row(7, 200, 1001, 151, 30, native(), parent_id, parent_ev),
     ];

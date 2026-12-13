@@ -23,7 +23,7 @@
 //!
 //! K1 Task 3 adds the CONFIG injection: [`kconfig_from_offsets`] (pure
 //! 11-offsets + K5 attribution offsets + ctx-v1 pairs + R4-M1 scan
-//! bounds → 104B projection) and
+//! bounds + v0.5.0 P2/P3 tail → 124B projection) and
 //! [`load_kcrypto_configured`] (the single resolve → load → write-KCFG
 //! → attach entry; F03 splits it into [`load_kcrypto_staged`] +
 //! [`attach_kcrypto_staged`] so K2 reads the miss baseline between
@@ -76,7 +76,7 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
     "crypto_shash_finup",
 ];
 
-/// The 8 route symbols: alternate entry points whose
+/// The 10 route symbols: alternate entry points whose
 /// out-of-line presence varies by kernel (e.g. `crypto_ahash_final`
 /// exists on 5.14/6.12 but not 7.3/7.4; `crypto_ahash_init` exists
 /// on 6.12/7.3/7.4 but not 5.14; `crypto_shash_update`/
@@ -88,7 +88,10 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
 /// incompatible; el9 stays 4/8 with `init`, `update` and both
 /// sync wrappers missing; el10 validates 8/8; 7.4-rc6
 /// validates 5/8 with sync fired via `keyctl pkey_encrypt`
-/// (D3 guest re-run; rc6 pins never admit 7.4 final).
+/// (D3 guest re-run; rc6 pins never admit 7.4 final); the two
+/// `crypto_*_setkey` sites (v0.5.0 P2) are out-of-line on 6.12+ but
+/// route-scoped all the same — a kernel without them reports key
+/// length unknown with `hook_missing`, never a refusal).
 /// Resolved best-effort by
 /// [`resolve_route_btf_ids`]: a missing one skips its program
 /// (`Missing`, never gating) and is named in coverage; a present
@@ -103,6 +106,8 @@ pub const KCRYPTO_ROUTE_SYMBOLS: &[&str] = &[
     "crypto_ahash_update",
     "crypto_akcipher_sync_encrypt",
     "crypto_akcipher_sync_decrypt",
+    "crypto_skcipher_setkey",
+    "crypto_aead_setkey",
 ];
 
 /// Program-name side of the route mapping, index-parallel to
@@ -120,6 +125,21 @@ pub const KCRYPTO_ROUTE_PROGRAMS: &[&str] = &[
     "kcrypto_ahashupdate",
     "kcrypto_akcipherenc",
     "kcrypto_akcipherdec",
+    "kcrypto_setkey_sk",
+    "kcrypto_setkey_aead",
+];
+
+/// The v0.5.0 P3 AEAD lengths-twin sections: `(twin section suffix,
+/// main core symbol)` pairs. Twins need DISTINCT sections
+/// (same-named link sections merge — the twin code would land dead
+/// after the main leg's exit and trip the reachability gate), so
+/// each twin section is its main leg's section plus the `_len`
+/// suffix (no dots, R3); the staged loader matches each twin
+/// section to its main leg's validated BTF id per-program (see the
+/// twin-entries assembly in [`load_kcrypto_staged`]).
+pub const KCRYPTO_TWIN_SECTIONS: &[(&str, &str)] = &[
+    ("crypto_aead_encrypt_len", "crypto_aead_encrypt"),
+    ("crypto_aead_decrypt_len", "crypto_aead_decrypt"),
 ];
 
 /// Route symbol for a route program name (`None` for core/other
@@ -151,12 +171,35 @@ pub const KCRYPTO_CORE_PROGRAMS: &[&str] = &[
 
 /// Core symbol for a core program name (`None` for route/other
 /// programs): index-parallel lookup over [`KCRYPTO_CORE_PROGRAMS`]
-/// into [`KCRYPTO_SYMBOLS`].
+/// into [`KCRYPTO_SYMBOLS`], plus the two v0.5.0 P3 AEAD lengths
+/// twins (explicit arms — twins ride their own `_len` sections and
+/// share only their mains' symbols, so they sit outside the
+/// index-parallel tables by design).
 pub fn core_symbol_for_program(program: &str) -> Option<&'static str> {
+    match program {
+        "kcrypto_aeadenc_len" => return Some("crypto_aead_encrypt"),
+        "kcrypto_aeaddec_len" => return Some("crypto_aead_decrypt"),
+        _ => {}
+    }
     KCRYPTO_CORE_PROGRAMS
         .iter()
         .position(|name| *name == program)
         .map(|index| KCRYPTO_SYMBOLS[index])
+}
+
+/// True iff the program is a v0.5.0 P3 AEAD lengths twin: an
+/// auxiliary recorder sharing its main leg's hook (doctor counts
+/// hooks, not recorders — twins never inflate the attached
+/// fraction, and a failed twin surfaces by program name in the
+/// unattached list plus the per-row v4 evidence reasons).
+pub fn is_aeadlen_twin(program: &str) -> bool {
+    matches!(program, "kcrypto_aeadenc_len" | "kcrypto_aeaddec_len")
+}
+
+/// True iff the program is a v0.5.0 P2 setkey-length leg (one per
+/// frontend family — the length join reads `hooks_ok` off both).
+pub fn is_setkey_leg(program: &str) -> bool {
+    matches!(program, "kcrypto_setkey_sk" | "kcrypto_setkey_aead")
 }
 
 /// Drift reason for a program name through post-darken coverage
@@ -571,6 +614,32 @@ pub struct KcryptoOffsets {
     pub task_group_leader_off: u32,
     /// True iff the group-leader member resolved.
     pub gl_ok: bool,
+    /// `aead_request.assoclen` (bytes; v0.5.0 P3 AEAD length read).
+    /// Exact-u32 scalar, group-atomic with the AEAD-LEN flag.
+    pub aead_assoclen_off: u32,
+    /// `crypto_aead.authsize` (bytes, frontend-relative; v0.5.0 P3
+    /// tag-width read). Exact-u32 scalar, group-atomic with the
+    /// AEAD-LEN flag.
+    pub aead_authsize_off: u32,
+    /// `crypto_aead.base` (bytes; v0.5.0 P2/P3 base→frontend
+    /// denormalization). Embedded `crypto_tfm`, carried whenever
+    /// the base leg proves (the shared leg — gated per consumer:
+    /// inert for the twins behind `aead_len_ok`, live for the
+    /// setkey leg behind `setkey_ok`).
+    pub aead_base_off: u32,
+    /// `crypto_skcipher.base` (bytes; v0.5.0 P2 setkey chase).
+    /// Embedded `crypto_tfm`, group-atomic with the setkey flag.
+    pub sk_base_off: u32,
+    /// True iff all three AEAD-LEN legs resolved (else the two
+    /// scalar words are 0 and the BPF reads no lengths; the
+    /// shared base word is still carried when proven — see
+    /// [`KcryptoOffsets::aead_base_off`]).
+    pub aead_len_ok: bool,
+    /// True iff both frontend-base legs resolved (else the
+    /// skcipher word is 0 and the BPF chases no setkey identity;
+    /// the shared AEAD base word rides its own proof — see
+    /// [`KcryptoOffsets::aead_base_off`]).
+    pub setkey_ok: bool,
 }
 
 /// K5 attribution-offset resolution failure: the BTF image itself is
@@ -1268,6 +1337,54 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
         Some(off) => (true, off),
         None => (false, 0),
     };
+    // v0.5.0 P2/P3 groups (fail-soft, lifecycle shape proofs): the
+    // AEAD scalars prove exact 4-byte width (`member_counter_in` —
+    // a lying offset would mis-chase) and the frontend bases prove
+    // embedded `crypto_tfm` bound to THE `crypto_tfm` root
+    // (rival-def refusal, lifecycle precedent). Any unproven leg
+    // fails its group (an unproven AEAD base fails BOTH groups —
+    // the shared leg) — the BPF then gates that consumer off and
+    // userspace renders the field unknown, never zero. The shared
+    // base WORD is still carried when proven (below), so a scalar
+    // failure never starves the setkey leg.
+    let tfm_entry = btf.find_struct("crypto_tfm").ok();
+    let aead_entry = btf.find_struct("crypto_aead").ok();
+    let assoclen = btf.find_struct("aead_request").ok().and_then(|adreq| {
+        btf.member_counter_in(adreq, "aead_request", "assoclen")
+            .ok()
+    });
+    let authsize =
+        aead_entry.and_then(|root| btf.member_counter_in(root, "crypto_aead", "authsize").ok());
+    let aead_base = match (aead_entry, tfm_entry) {
+        (Some(root), Some(tfm)) => btf
+            .member_embedded_target_in(root, "crypto_aead", "base", "crypto_tfm")
+            .ok()
+            .and_then(|(off, tgt)| (tgt == tfm).then_some(off)),
+        _ => None,
+    };
+    let sk_base = match (btf.find_struct("crypto_skcipher").ok(), tfm_entry) {
+        (Some(root), Some(tfm)) => btf
+            .member_embedded_target_in(root, "crypto_skcipher", "base", "crypto_tfm")
+            .ok()
+            .and_then(|(off, tgt)| (tgt == tfm).then_some(off)),
+        _ => None,
+    };
+    // The shared base word rides independently of the AEAD-LEN
+    // group: on group failure the scalar words zero (the twins
+    // gate on `aead_len_ok` and read nothing) while a proven base
+    // is still carried for the setkey leg (live behind
+    // `setkey_ok`). Zeroing it here would chase
+    // `tfm = frontend + 0` in the AEAD setkey leg while reporting
+    // a proven layout — dropping every AEAD setkey observation.
+    let (aead_len_ok, (aead_assoclen_off, aead_authsize_off, aead_base_off)) =
+        match (assoclen, authsize, aead_base) {
+            (Some(a), Some(t), Some(b)) => (true, (a, t, b)),
+            _ => (false, (0, 0, aead_base.unwrap_or(0))),
+        };
+    let (setkey_ok, sk_base_off) = match (sk_base, aead_base) {
+        (Some(s), Some(_)) => (true, s),
+        _ => (false, 0),
+    };
     KcryptoOffsets {
         task_real_parent,
         task_tgid,
@@ -1283,15 +1400,21 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
         start_ok,
         task_group_leader_off,
         gl_ok,
+        aead_assoclen_off,
+        aead_authsize_off,
+        aead_base_off,
+        sk_base_off,
+        aead_len_ok,
+        setkey_ok,
     }
 }
 
 /// Pure CONFIG projection (K1 Task 3 head, K5 Task 3 tail, ctx-v1
-/// lifetime pairs, R4-M1 name-scan bounds): the aggregate offsets
-/// plus the route-scoped akcipher link
+/// lifetime pairs, R4-M1 name-scan bounds, v0.5.0 P2/P3 tail): the
+/// aggregate offsets plus the route-scoped akcipher link
 /// ([`resolve_akcipher_base`] — 0 when the link proof fails, then
 /// unread since the route gate darkened both akcipher hooks) plus
-/// [`PF_KTHREAD`] project to the 104B [`KConfig`] in
+/// [`PF_KTHREAD`] project to the 124B [`KConfig`] in
 /// C2 word order, with the 8 K5 attribution offsets plus flags
 /// (`parent_ok`/`params_ok` nonzero iff the group resolved — a false
 /// flag pairs with group zeros by [`resolve_kcrypto_offsets`]), the
@@ -1338,6 +1461,13 @@ pub fn kconfig_from_offsets(
         alg_name_len: off.alg_name_len.min(128),
         alg_drv_len: off.alg_drv_len.min(128),
         type_tfmsize_off: k5.type_tfmsize_off,
+        aead_assoclen_off: k5.aead_assoclen_off,
+        aead_authsize_off: k5.aead_authsize_off,
+        aead_base_off: k5.aead_base_off,
+        sk_base_off: k5.sk_base_off,
+        aead_len_ok: u8::from(k5.aead_len_ok),
+        setkey_ok: u8::from(k5.setkey_ok),
+        _pad5: [0, 0],
     }
 }
 
@@ -1573,10 +1703,22 @@ pub fn load_kcrypto_staged(
     // from this kernel — or drifted, or layout-darkened —
     // supplies no entry, so its program loads as `Missing`
     // (never gating) and coverage names it.
-    let mut entries: Vec<(String, u32)> = Vec::with_capacity(core.ids.len() + route.ids.len());
+    let mut entries: Vec<(String, u32)> =
+        Vec::with_capacity(core.ids.len() + route.ids.len() + KCRYPTO_TWIN_SECTIONS.len());
     for name in KCRYPTO_SYMBOLS.iter().chain(KCRYPTO_ROUTE_SYMBOLS.iter()) {
         if let Some(id) = core.ids.get(*name).or_else(|| route.ids.get(*name)) {
             entries.push(((*name).to_owned(), *id));
+        }
+    }
+    // v0.5.0 P3 twin entries: each validated AEAD core symbol also
+    // supplies its lengths twin's `_len`-suffixed section entry
+    // (same BTF id — the kernel attaches both programs to the one
+    // symbol). Twins ride their mains' validation: a darkened AEAD
+    // family supplies no twin entries, so the twins load as
+    // `Missing` (never gating) and coverage names the mains.
+    for (twin_section, main) in KCRYPTO_TWIN_SECTIONS {
+        if let Some(id) = core.ids.get(*main) {
+            entries.push(((*twin_section).to_owned(), *id));
         }
     }
     if entries.is_empty() {
@@ -4059,7 +4201,7 @@ mod tests {
         // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 9
         // aggregate head offsets + the route-scoped akcipher link
         // (8, the live value — passed separately since tier-2
-        // MAJOR#2) + PF_KTHREAD → the 104B KCFG wire layout in C2
+        // MAJOR#2) + PF_KTHREAD → the 124B KCFG wire layout in C2
         // word order, with the K5
         // attribution offsets + flags
         // verbatim in the tail (a false flag pairs with group zeros
@@ -4100,9 +4242,15 @@ mod tests {
             start_ok: true,
             task_group_leader_off: 1392,
             gl_ok: true,
+            aead_assoclen_off: 40,
+            aead_authsize_off: 0,
+            aead_base_off: 8,
+            sk_base_off: 24,
+            aead_len_ok: true,
+            setkey_ok: true,
         };
         let cfg = kconfig_from_offsets(off, k5, 8);
-        let mut want = [0u8; 104];
+        let mut want = [0u8; 124];
         for (i, word) in [
             32u32, 32, 32, 60, 188, 44, PF_KTHREAD, 52, 48, 8, 8, 1432, 1424, 1648, 0, 0, 0, 0,
         ]
@@ -4120,6 +4268,15 @@ mod tests {
         want[92..96].copy_from_slice(&128u32.to_le_bytes());
         want[96..100].copy_from_slice(&64u32.to_le_bytes());
         want[100..104].copy_from_slice(&68u32.to_le_bytes());
+        // v0.5.0 P2/P3 tail: the AEAD-length + frontend-base words
+        // with their gates (verbatim projection, like the K5 legs —
+        // only the resolver pairs flags with group zeros).
+        want[104..108].copy_from_slice(&40u32.to_le_bytes());
+        want[108..112].copy_from_slice(&0u32.to_le_bytes());
+        want[112..116].copy_from_slice(&8u32.to_le_bytes());
+        want[116..120].copy_from_slice(&24u32.to_le_bytes());
+        want[120] = 1;
+        want[121] = 1;
         assert_eq!(cfg.to_bytes(), want);
     }
 
@@ -4232,8 +4389,165 @@ mod tests {
                 start_ok: true,
                 task_group_leader_off: 1392,
                 gl_ok: true,
+                // The K5 fixture carries no P2/P3 types: both groups
+                // fail soft (flags false, words zero) without
+                // disturbing the resolved groups.
+                aead_assoclen_off: 0,
+                aead_authsize_off: 0,
+                aead_base_off: 0,
+                sk_base_off: 0,
+                aead_len_ok: false,
+                setkey_ok: false,
             }
         );
+    }
+
+    /// Synthetic P2/P3 image: `crypto_tfm` (bare STRUCT root),
+    /// `crypto_aead` (`authsize` exact-u32 @ 0 + `base` embedded
+    /// `crypto_tfm` @ 8), `crypto_skcipher` (`base` embedded
+    /// `crypto_tfm` @ 24), `aead_request` (`assoclen` exact-u32 @ 40).
+    /// `drop` omits one member entirely (group fail-soft proof);
+    /// `retype` swaps one member's type id (shape fail-soft proof —
+    /// e.g. a PTR where the proof needs an embedded STRUCT).
+    fn p2p3_fixture(drop: Option<(&str, &str)>, retype: Option<(&str, &str, u32)>) -> Vec<u8> {
+        let mut b = BtfBuild::new();
+        // [1] INT (shared exact-u32 member type).
+        b.rec(0, KIND_INT, 0, false, 4);
+        b.word(0x0100_0020);
+        // [2] PTR (retype target: a pointer where a scalar or an
+        // embedded struct belongs must fail the shape proof).
+        b.rec(0, KIND_PTR, 0, false, 1);
+        let mut named = |name: &str, size: u32, members: &[(&str, u32, u32)]| {
+            let o_name = b.str(name);
+            let kept: Vec<(&str, u32, u32)> = members
+                .iter()
+                .copied()
+                .filter(|(member, _, _)| drop != Some((name, *member)))
+                .map(|(member, ty, byte)| {
+                    let ty = match retype {
+                        Some((t, m, swap)) if t == name && m == member => swap,
+                        _ => ty,
+                    };
+                    (member, ty, byte)
+                })
+                .collect();
+            b.rec(o_name, KIND_STRUCT, kept.len() as u32, false, size);
+            for (member, ty, byte) in kept {
+                let o_member = b.str(member);
+                b.member(o_member, ty, byte * 8);
+            }
+        };
+        named("crypto_tfm", 64, &[]);
+        named("crypto_skcipher", 88, &[("base", 3, 24)]);
+        named("crypto_aead", 72, &[("authsize", 1, 0), ("base", 3, 8)]);
+        named("aead_request", 64, &[("assoclen", 1, 40)]);
+        b.finish()
+    }
+
+    #[test]
+    fn synthetic_p2p3_offsets_resolve_exact() {
+        let bytes = p2p3_fixture(None, None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("P2/P3 fixture resolves");
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off,
+                off.sk_base_off,
+                off.aead_len_ok,
+                off.setkey_ok,
+            ),
+            (40, 0, 8, 24, true, true)
+        );
+    }
+
+    #[test]
+    fn synthetic_p2p3_missing_member_fails_soft_per_group() {
+        // One missing AEAD scalar fails the AEAD-LEN group only
+        // (flag false, scalar words zero — the twins read nothing)
+        // while the proven shared base word is still carried for
+        // the setkey leg; the setkey group still resolves.
+        let bytes = p2p3_fixture(Some(("aead_request", "assoclen")), None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off
+            ),
+            (0, 0, 8)
+        );
+        assert!(off.setkey_ok);
+        assert_eq!(off.sk_base_off, 24);
+        // Symmetric case: a missing `authsize` carries the proven
+        // base the same way (the setkey leg never depends on the
+        // scalar legs).
+        let bytes = p2p3_fixture(Some(("crypto_aead", "authsize")), None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off
+            ),
+            (0, 0, 8)
+        );
+        assert!(off.setkey_ok);
+        assert_eq!(off.sk_base_off, 24);
+        // One missing base zeroes the SETKEY group only; the AEAD-LEN
+        // group still resolves (the AEAD legs need only the AEAD
+        // base, never the skcipher one).
+        let bytes = p2p3_fixture(Some(("crypto_skcipher", "base")), None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.setkey_ok);
+        assert_eq!(off.sk_base_off, 0);
+        assert!(off.aead_len_ok);
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off
+            ),
+            (40, 0, 8)
+        );
+        // A missing AEAD base zeroes BOTH groups (shared leg).
+        let bytes = p2p3_fixture(Some(("crypto_aead", "base")), None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        assert!(!off.setkey_ok);
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn synthetic_p2p3_wrong_shapes_fail_soft() {
+        // A PTR where the proof needs an exact-u32 scalar: the AEAD
+        // scalar at a lying offset must not resolve (reading through
+        // it would mis-chase).
+        let bytes = p2p3_fixture(None, Some(("aead_request", "assoclen", 2)));
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        // A PTR where the proof needs an embedded `crypto_tfm`: both
+        // groups fail soft (the AEAD base is the shared leg).
+        let bytes = p2p3_fixture(None, Some(("crypto_aead", "base", 2)));
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        assert!(!off.setkey_ok);
+        // An embedded STRUCT of the wrong TYPE (skcipher base bound
+        // to `crypto_aead` instead of `crypto_tfm`): the setkey
+        // group fails soft (rival-def refusal, lifecycle precedent).
+        let bytes = p2p3_fixture(None, Some(("crypto_skcipher", "base", 5)));
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.setkey_ok);
+        assert!(off.aead_len_ok);
     }
 
     #[test]

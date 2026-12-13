@@ -11,7 +11,7 @@
 //! and it encodes/decodes through the frozen v2 validator — never around
 //! it.
 
-use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState};
+use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, ContextIdentity, CountOperand, DifferenceError, MetadataUnavailable,
     ObservationBoundary, ScopePartition, SnapshotConsistency, WorkloadIdentity,
@@ -42,6 +42,13 @@ pub struct ReportRowInput {
     /// Per-transform setkey-presence evidence for this row
     /// (v0.5.0 P4; v4 only — same absent-default rule).
     pub setkey_presence: SetkeyPresence,
+    /// Per-row AEAD length evidence (v0.5.0 P3; v4 only — v2/v3
+    /// assembly requires the absent default,
+    /// [`AeadRowEvidence::absent_default`]).
+    pub aead_lengths: AeadRowEvidence,
+    /// Per-row scalar key-length evidence (v0.5.0 P2; v4 only —
+    /// same absent-default rule).
+    pub key_length: KeyLenState,
 }
 
 /// Full native operation identity: the `(family, op, result, context)`
@@ -133,6 +140,13 @@ pub struct ReportRow {
     /// Per-transform setkey-presence evidence (absent default
     /// `UnknownLifetime` on v2/v3 rows; explicit on v4 rows).
     pub setkey_presence: SetkeyPresence,
+    /// Per-row AEAD length evidence (absent default on v2/v3
+    /// rows; explicit on v4 rows — a measured zero sum stays
+    /// distinguishable from unknown in every surface).
+    pub aead_lengths: AeadRowEvidence,
+    /// Per-row scalar key-length evidence (absent default on
+    /// v2/v3 rows; explicit on v4 rows).
+    pub key_length: KeyLenState,
 }
 
 /// Report session envelope: session id plus execution-kernel identity.
@@ -256,8 +270,9 @@ pub enum CoverageLevel {
 }
 
 /// Workload-report wire version (v0.5.0): v2 (frozen, no window,
-/// no transform evidence), v3 (frozen shape + `window.state`), v4
-/// (v3 shape + explicit per-row P1/P4 transform evidence). The
+/// no row evidence), v3 (frozen shape + `window.state`), v4
+/// (v3 shape + explicit per-row P1/P4 transform evidence and
+/// P2/P3 length evidence). The
 /// version is explicit typed state — decode preserves it, encode
 /// never silently downgrades evidence-bearing rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +281,7 @@ pub enum ReportVersion {
     V2,
     /// Frozen v3 bytes (`window.state` required).
     V3,
-    /// v4 bytes (window required + per-row transform evidence).
+    /// v4 bytes (window required + per-row transform and length evidence).
     V4,
 }
 
@@ -330,7 +345,7 @@ pub struct WorkloadReport {
     /// today), `Some` encodes v3 bytes with `window.state`.
     pub window: Option<WorkloadWindow>,
     /// Wire version (`V2`/`V3` frozen shapes; `V4` carries the
-    /// per-row transform evidence).
+    /// per-row transform and length evidence).
     pub version: ReportVersion,
 }
 

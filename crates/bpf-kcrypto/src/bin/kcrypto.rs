@@ -99,6 +99,10 @@ const KOP_FINUP: u8 = 6;
 const KOP_UPDATE: u8 = 7;
 const KOP_FINAL: u8 = 8;
 const KOP_INIT: u8 = 9;
+/// Identity-hash domain tag: setkey state (v0.5.0 P2). Never carried
+/// by a `KAGG` row (setkey emits none); mixed as the op byte by
+/// `setkey_hash` only, twinned with the ABI `setkey_ident_hash`.
+const KOP_SETKEY: u8 = 10;
 
 const KRES_OK: u8 = 0;
 const KRES_ERR: u8 = 1;
@@ -181,7 +185,11 @@ const KPROG_SHASHFINAL: u32 = 13;
 const KPROG_AHASHUPDATE: u32 = 14;
 const KPROG_AKCIPHERENC: u32 = 15;
 const KPROG_AKCIPHERDEC: u32 = 16;
-const N_KPROGS: u32 = 17;
+const KPROG_SETKEY_SK: u32 = 17;
+const KPROG_SETKEY_AEAD: u32 = 18;
+const KPROG_AEADENC_LEN: u32 = 19;
+const KPROG_AEADDEC_LEN: u32 = 20;
+const N_KPROGS: u32 = 21;
 
 /// `BPF_NOEXIST` (`enum bpf_map_update_elem_flags`, UAPI `linux/bpf.h`).
 const BPF_NOEXIST: u64 = 1;
@@ -213,9 +221,10 @@ const MAX_ERRNO: u64 = 4095;
 /// attribution offsets with
 /// `parent_ok`/`params_ok` and pad (76B), the ctx-v1 lifetime offset
 /// with `start_ok` and pad (84B), the ctx-v1 group-leader offset
-/// with `gl_ok` and pad (92B), the R4-M1 name-scan bounds, and the
-/// `crypto_type.tfmsize` member offset (104B total). Append-only:
-/// every earlier offset is unchanged.
+/// with `gl_ok` and pad (92B), the R4-M1 name-scan bounds, the
+/// `crypto_type.tfmsize` member offset (104B), and the v0.5.0 P2/P3
+/// AEAD-length + frontend-base offsets with their resolution gates
+/// (124B total). Append-only: every earlier offset is unchanged.
 #[repr(C)]
 pub struct KConfig {
     pub sk_req_base: u32,
@@ -269,6 +278,23 @@ pub struct KConfig {
     /// is the frontend-tfm start, `tfmsize` bytes before the
     /// `crypto_tfm`).
     pub type_tfmsize_off: u32,
+    /// `aead_request.assoclen` (bytes; v0.5.0 P3).
+    pub aead_assoclen_off: u32,
+    /// `crypto_aead.authsize`, frontend-relative (bytes; v0.5.0 P3).
+    /// Zero is legitimate (first member) — resolution rides
+    /// `aead_len_ok`.
+    pub aead_authsize_off: u32,
+    /// `crypto_aead.base` (bytes; v0.5.0 P2/P3 — base→frontend
+    /// denormalization).
+    pub aead_base_off: u32,
+    /// `crypto_skcipher.base` (bytes; v0.5.0 P2 — the skcipher twin).
+    pub sk_base_off: u32,
+    /// Nonzero iff the three P3 words resolved.
+    pub aead_len_ok: u8,
+    /// Nonzero iff both frontend-base words resolved.
+    pub setkey_ok: u8,
+    /// Reserved, zero.
+    pub _pad5: [u8; 2],
 }
 
 /// `KAGG` key: attribution head + 128B alg + 128B drv, 260B packed.
@@ -363,8 +389,11 @@ pub struct KCtxKey {
     pub start_ns: u64,
 }
 
-/// Context counters (56B): `KCTX` value. Same fold semantics as
-/// `VAgg` minus the always-zero `lat` histogram.
+/// Context counters (112B): `KCTX` value. Same fold semantics as
+/// `VAgg` minus the always-zero `lat` histogram, plus the v0.5.0 P3
+/// AEAD tail (byte sums + unknown-tallies + the tag-width
+/// value/mixed/known/unknown words — the AEAD legs are the only tail
+/// writers).
 /// Twin: `VCtx` in `crates/kryprobe-abi/src/kcrypto_ctx.rs`.
 #[repr(C)]
 pub struct VCtx {
@@ -375,11 +404,32 @@ pub struct VCtx {
     pub queued: u64,
     pub first_ns: u64,
     pub last_ns: u64,
+    pub assoclen_bytes: u64,
+    pub assoclen_unknown: u64,
+    pub cryptlen_bytes: u64,
+    pub cryptlen_unknown: u64,
+    pub authsize_value: u32,
+    pub authsize_mixed: u32,
+    pub authsize_known: u64,
+    pub authsize_unknown: u64,
+}
+
+/// `KKEYLEN` value: per-identity setkey-length state (32B, v0.5.0
+/// P2). Lengths and tallies only — the key buffer is never read.
+/// Twin: `VKeyLen` in `crates/kryprobe-abi/src/kcrypto_agg.rs`.
+#[repr(C)]
+pub struct VKeyLen {
+    pub success_obs: u64,
+    pub failed_obs: u64,
+    pub first_len: u32,
+    pub last_len: u32,
+    pub mixed: u32,
+    pub last_status: i32,
 }
 
 // SAME numbers as the ABI mirrors + loader KCRYPTO_MAPS (duplication
 // deliberate + cited: a dims drift must fail here AND at load).
-const _: () = assert!(size_of::<KConfig>() == 104);
+const _: () = assert!(size_of::<KConfig>() == 124);
 const _: () = assert!(size_of::<KAgg>() == 260);
 const _: () = assert!(size_of::<VAgg>() == 120);
 const _: () = assert!(size_of::<KCtl>() == 48);
@@ -387,7 +437,8 @@ const _: () = assert!(size_of::<KWhoKey>() == 16);
 const _: () = assert!(size_of::<VWho>() == 88);
 const _: () = assert!(size_of::<VParams>() == 16);
 const _: () = assert!(size_of::<KCtxKey>() == 32);
-const _: () = assert!(size_of::<VCtx>() == 56);
+const _: () = assert!(size_of::<VCtx>() == 112);
+const _: () = assert!(size_of::<VKeyLen>() == 32);
 
 #[map]
 static KCFG: Array<KConfig> = Array::with_max_entries(1, 0);
@@ -407,6 +458,11 @@ static KSTACK: StackTrace = StackTrace::with_max_entries(1024, 0);
 static KERR: HashMap<u64, i32> = HashMap::with_max_entries(256, 0);
 #[map]
 static KPARAMS: HashMap<u64, VParams> = HashMap::with_max_entries(256, 0);
+// v0.5.0 P2: per-identity setkey-length state, written by the setkey
+// fexit legs only (insert-zero + in-place update; a full map counts
+// `KATTRLOSS` like any other caller-map insert failure).
+#[map]
+static KKEYLEN: HashMap<u64, VKeyLen> = HashMap::with_max_entries(256, 0);
 #[map]
 static KDROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS * 8, 0);
 // ctx-v1 maps (ADR-0008): per-context accounting + fence + overflow gate.
@@ -439,6 +495,24 @@ static KQSKIP: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS, 0);
 // ---------------------------------------------------------------------------
 // Helpers (all #[inline(always)]: R4 call-free)
 // ---------------------------------------------------------------------------
+
+/// One observation's AEAD lengths (v0.5.0 P3, 16B stack-only):
+/// each scalar rides with its own validity bit (`valid`) — an
+/// invalid scalar is unknown, never 0-as-data, while a valid zero
+/// sums as data. Lives inside the AEAD phase-2 update only (the
+/// 512B frame cannot carry it through `observe`, LLVM-proven —
+/// phase 2 runs after `observe` returns and reuses its dead frame).
+#[derive(Clone, Copy)]
+struct AeadLens {
+    cryptlen: u32,
+    assoclen: u32,
+    authsize: u32,
+    valid: u8,
+}
+/// `AeadLens.valid` bits: which scalars carry chased data.
+const AEAD_CRYPTLEN_VALID: u8 = 1;
+const AEAD_ASSOCLEN_VALID: u8 = 2;
+const AEAD_AUTHSIZE_VALID: u8 = 4;
 
 /// Probe-read one word; faults fold to 0 (callers treat 0 as "skip").
 #[inline(always)]
@@ -651,6 +725,165 @@ fn chase_tfm(tfm: u64, tfm_alg: u32) -> u64 {
         return 0;
     }
     read_u64(tfm.wrapping_add(tfm_alg as u64))
+}
+
+/// Chase `req -> base -> tfm` (the `crypto_tfm` base pointer) for
+/// request-shaped args (v0.5.0 P3: the AEAD legs need the base
+/// itself — for the base→frontend authsize denormalization — not
+/// just the `__crt_alg` [`chase_req`] returns). Same link, same
+/// first-member `base` @ 0 contract as [`chase_req`]. 0 = skip.
+#[inline(always)]
+fn chase_req_tfm(req: u64, async_tfm: u32) -> u64 {
+    read_u64(req.wrapping_add(async_tfm as u64))
+}
+
+/// P2 frontend-base words from `KCFG` (own lookup — the per-event
+/// `Cfg` stays 56B, same K5-tail precedent as the ctx-v1 lifetime
+/// pair): `(sk_base_off, aead_base_off)`. `None` unless `setkey_ok`
+/// (unresolved layout chases nothing — the legs record unknown).
+#[inline(always)]
+fn setkey_base_offs() -> Option<(u32, u32)> {
+    match KCFG.get(0) {
+        Some(row) if row.setkey_ok != 0 => Some((row.sk_base_off, row.aead_base_off)),
+        _ => None,
+    }
+}
+
+/// Read one observation's AEAD lengths (v0.5.0 P3): the API input
+/// length off the request, the associated-data length off the
+/// request, and the tag width off the submit's frontend (the request
+/// chase lands on the `crypto_tfm` base; the frontend sits
+/// `aead_base_off` below it). Each scalar is independently
+/// validity-gated (`try_read_u32` — a fault clears its bit, never a
+/// folded zero); a null frontend skips the authsize chase (unknown,
+/// never chased off null). Callers run this only off-QUEUED (same
+/// tier-2 C5 lifetime rule as the length/chase pins — the request
+/// lifetime at fexit is unproven on the queued path). The `KCFG`
+/// tail reads inline here (no intermediate tuple — the AEAD legs
+/// sit ~30B under the 512B frame and a tuple spills them over), and
+/// lengths land directly in the caller's `into` (no return copy —
+/// same budget).
+#[inline(always)]
+fn read_aead_lens(into: &mut AeadLens, req: u64, tfm: u64, cryptlen_off: u32) {
+    if let Some(v) = try_read_u32(req.wrapping_add(cryptlen_off as u64)) {
+        into.cryptlen = v;
+        into.valid |= AEAD_CRYPTLEN_VALID;
+    }
+    let row = match KCFG.get(0) {
+        Some(row) if row.aead_len_ok != 0 => row,
+        _ => return,
+    };
+    if let Some(v) = try_read_u32(req.wrapping_add(row.aead_assoclen_off as u64)) {
+        into.assoclen = v;
+        into.valid |= AEAD_ASSOCLEN_VALID;
+    }
+    // Base→frontend denormalization without underflow: `tfm` is a
+    // live kernel pointer (nonzero past the chase gate) and the base
+    // offset is small, so `tfm > base` proves the subtraction safe
+    // (a zero frontend would skip the chase anyway).
+    let base = row.aead_base_off as u64;
+    if tfm > base {
+        let frontend = tfm - base;
+        if let Some(v) = try_read_u32(frontend.wrapping_add(row.aead_authsize_off as u64)) {
+            into.authsize = v;
+            into.valid |= AEAD_AUTHSIZE_VALID;
+        }
+    }
+}
+
+/// Setkey identity hash (v0.5.0 P2): FNV-1a over `fam`, the
+/// [`KOP_SETKEY`] domain tag, then the 128 canonical `alg` bytes +
+/// 128 canonical `drv` bytes — twinned byte order with the ABI
+/// `setkey_ident_hash`: callers canonicalize both lanes with
+/// [`canon_len`] first, so heap padding never splits an identity
+/// (same G-I1 discipline as [`ident_hash`]).
+#[inline(always)]
+fn setkey_hash(fam: u8, alg: *const u8, drv: *const u8) -> u64 {
+    let mut hash = FNV_BASIS;
+    hash ^= fam as u64;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    hash ^= KOP_SETKEY as u64;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    let mut i = 0u32;
+    while i < 128 {
+        hash ^= unsafe { *alg.add(i as usize) } as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    let mut j = 0u32;
+    while j < 128 {
+        hash ^= unsafe { *drv.add(j as usize) } as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        j += 1;
+    }
+    hash
+}
+
+/// In-place `KKEYLEN` slot update (v0.5.0 P2): successes bump the
+/// tally and refresh the last length (first-ness rides
+/// `success_obs == 0`, never the value — a zero length stays
+/// expressible; a length differing from the last sets the rekey
+/// flag); failures bump the failed tally and refresh the errno.
+/// Saturating tallies, never wrap.
+///
+/// # Safety
+///
+/// `slot` must be a live plain-hash map value pointer.
+#[inline(always)]
+unsafe fn update_keylen_slot(slot: *mut VKeyLen, keylen: u32, status: i32) {
+    unsafe {
+        if status == 0 {
+            let obs = core::ptr::addr_of_mut!((*slot).success_obs);
+            if *obs == 0 {
+                core::ptr::addr_of_mut!((*slot).first_len).write(keylen);
+            } else if *core::ptr::addr_of_mut!((*slot).last_len) != keylen {
+                core::ptr::addr_of_mut!((*slot).mixed).write(1);
+            }
+            core::ptr::addr_of_mut!((*slot).last_len).write(keylen);
+            *obs = (*obs).saturating_add(1);
+        } else {
+            let failed = core::ptr::addr_of_mut!((*slot).failed_obs);
+            *failed = (*failed).saturating_add(1);
+            core::ptr::addr_of_mut!((*slot).last_status).write(status);
+        }
+    }
+}
+
+/// Record one setkey observation under its identity hash (v0.5.0 P2):
+/// insert-zero + in-place update (the `KAGG` insert discipline — a
+/// concurrent winner's row is found by the re-lookup and updated
+/// normally). A full map counts `who_drops` (`KATTRLOSS` covers
+/// `KKEYLEN` insert failures like any other caller-map loss — never
+/// silent, never an exact lost count).
+#[inline(always)]
+fn record_keylen(prog: u32, key: u64, keylen: u32, status: i32) {
+    if let Some(found) = KKEYLEN.get_ptr_mut(key) {
+        unsafe {
+            update_keylen_slot(found, keylen, status);
+        }
+        return;
+    }
+    let mut slot = MaybeUninit::<VKeyLen>::uninit();
+    let base = slot.as_mut_ptr();
+    unsafe {
+        core::ptr::addr_of_mut!((*base).success_obs).write_volatile(0);
+        core::ptr::addr_of_mut!((*base).failed_obs).write_volatile(0);
+        core::ptr::addr_of_mut!((*base).first_len).write_volatile(0);
+        core::ptr::addr_of_mut!((*base).last_len).write_volatile(0);
+        core::ptr::addr_of_mut!((*base).mixed).write_volatile(0);
+        core::ptr::addr_of_mut!((*base).last_status).write_volatile(0);
+    }
+    // SAFETY: fully zeroed above.
+    let zero_ref: &VKeyLen = unsafe { &*base };
+    let _ = KKEYLEN.insert(key, zero_ref, BPF_NOEXIST);
+    match KKEYLEN.get_ptr_mut(key) {
+        Some(filled) => unsafe {
+            update_keylen_slot(filled, keylen, status);
+        },
+        None => {
+            who_drops_inc(prog);
+        }
+    }
 }
 
 /// In-place per-CPU slot update (current CPU's copy, exclusive).
@@ -1016,7 +1249,10 @@ fn fence_release(prog: u32) {
 
 /// In-place per-CPU ctx-lane update (current CPU's copy, exclusive):
 /// same classification/stamp discipline as [`update_slot`] over the
-/// 7-word `VCtx` (no `lat`: C4 admits no durations from one edge).
+/// 7-word `VCtx` head (no `lat`: C4 admits no durations from one
+/// edge). The v0.5.0 P3 AEAD tail folds separately
+/// ([`update_aead_tail`], AEAD phase 2 — after `observe` returns,
+/// never through its frame).
 ///
 /// # Safety
 ///
@@ -1057,6 +1293,14 @@ fn vctx_zero_slot(slot: *mut VCtx) {
         core::ptr::addr_of_mut!((*slot).queued).write_volatile(0);
         core::ptr::addr_of_mut!((*slot).first_ns).write_volatile(0);
         core::ptr::addr_of_mut!((*slot).last_ns).write_volatile(0);
+        core::ptr::addr_of_mut!((*slot).assoclen_bytes).write_volatile(0);
+        core::ptr::addr_of_mut!((*slot).assoclen_unknown).write_volatile(0);
+        core::ptr::addr_of_mut!((*slot).cryptlen_bytes).write_volatile(0);
+        core::ptr::addr_of_mut!((*slot).cryptlen_unknown).write_volatile(0);
+        core::ptr::addr_of_mut!((*slot).authsize_value).write_volatile(0);
+        core::ptr::addr_of_mut!((*slot).authsize_mixed).write_volatile(0);
+        core::ptr::addr_of_mut!((*slot).authsize_known).write_volatile(0);
+        core::ptr::addr_of_mut!((*slot).authsize_unknown).write_volatile(0);
     }
 }
 
@@ -1080,49 +1324,29 @@ fn ctx_overflow_path(prog: u32, kh: u64, head: u64, lens: u64, now: u64) {
     }
 }
 
-/// Record one context-qualified observation (row hash `kh`,
-/// precomputed): build the 32B `KCtxKey` (event-time cgroup, tgid,
-/// uid, kernel lifetime discriminator — zeros when unreadable, each
-/// its own bucket) and update-or-insert `KCTX` with the KAGG
-/// insert-zero/`BPF_NOEXIST` discipline. Runs after the `KAGG` update
-/// (never disturbs `KTOT`/`KAGG`); refusal counts `KCTX_DROPS` only.
-///
-/// The key AND the `VCtx` zero both carve from the shared init
-/// scratch (`VCtx` @ 0..56, `KCtxKey` @ 64..96 — a separate 32B slot
-/// overflows the 512B frame): disjoint regions, both 8-aligned.
+/// Build the 32B `KCtxKey` for row hash `kh` (event-time cgroup,
+/// tgid, uid, kernel lifetime discriminator — zeros when unreadable,
+/// each its own bucket). Single definition shared by [`ctx_record`]
+/// (phase 1) and the AEAD phase-2 tail update (v0.5.0 P3 —
+/// rebuilding the key after `observe` returns is what keeps the
+/// 512B frame intact: the task reads re-run instead of crossing
+/// `observe`'s frame). F5: the contract wants the PROCESS-group
+/// start (`task_struct.group_leader->start_time`), not the current
+/// thread's. The lifetime offsets come from `KCFG` here (same lookup
+/// shape as `chase_parent`; per-event because `start_ns` is key
+/// material, and `Cfg` has no room for them). Flags-off, a 0 leader,
+/// or an unreadable row degrades to the unknown-lifetime bucket —
+/// never a thread start masquerading as a process start.
 ///
 /// # Safety
 ///
-/// `aux` must span the shared 120B init scratch whose `VAgg` zero is
-/// dead (copied into the map by the insert, or never built on the
-/// hit path).
+/// `key_slot` must span 32 exclusive, 8-aligned stack bytes.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn ctx_record(
-    prog: u32,
-    kh: u64,
-    now: u64,
-    nbytes: u64,
-    res: u8,
-    head: u64,
-    lens: u64,
-    aux: *mut u8,
-) {
-    // SAFETY: `aux` spans 120 bytes; the carves below (0..56, 64..96)
-    // are inside it, disjoint, and 8-aligned.
-    let key_slot = unsafe { aux.add(64) } as *mut KCtxKey;
+fn build_ctx_key(kh: u64, key_slot: *mut KCtxKey) {
     let pid_tgid = bpf_get_current_pid_tgid();
     // SAFETY: raw helper, no pointer arguments (same call as `who_upsert`).
     let cgroup = unsafe { bpf_get_current_cgroup_id() };
     let uid = bpf_get_current_uid_gid() as u32;
-    // F5: the contract wants the PROCESS-group start
-    // (`task_struct.group_leader->start_time`), not the current
-    // thread's. The lifetime offsets come from `KCFG` here (same
-    // lookup shape as `chase_parent`; per-event because `start_ns`
-    // is key material, and `Cfg` has no room for them). Flags-off, a
-    // 0 leader, or an unreadable row degrades to the
-    // unknown-lifetime bucket — never a thread start masquerading
-    // as a process start.
     let start_ns = match KCFG.get(0) {
         Some(row) if row.start_ok != 0 && row.gl_ok != 0 => {
             // SAFETY: helper with no pointer arguments.
@@ -1147,6 +1371,43 @@ fn ctx_record(
         core::ptr::addr_of_mut!((*key_slot).uid).write(uid);
         core::ptr::addr_of_mut!((*key_slot).start_ns).write(start_ns);
     }
+}
+
+/// Record one context-qualified observation (row hash `kh`,
+/// precomputed): build the 32B `KCtxKey` and update-or-insert `KCTX`
+/// with the KAGG insert-zero/`BPF_NOEXIST` discipline. Runs after
+/// the `KAGG` update (never disturbs `KTOT`/`KAGG`); refusal counts
+/// `KCTX_DROPS` only.
+///
+/// The key AND the `VCtx` zero both carve from the caller scratch
+/// (`VCtx` @ 0..112, `KCtxKey` @ 112..144): disjoint regions, both
+/// 8-aligned. The caller passes its dead 260B key slot (the `KAGG`
+/// key bytes are dead once the aggregate update lands — reusing the
+/// slot keeps the 112B value frame-neutral instead of growing the
+/// 120B init scratch past the 512B frame).
+///
+/// # Safety
+///
+/// `scratch` must span at least 144 exclusive, 8-aligned stack bytes
+/// with no live borrow anywhere inside (the caller proves deadness:
+/// `observe` passes a fresh `slot.as_mut_ptr()`, which cannot
+/// compile while its `key_ref` borrow lives).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn ctx_record(
+    prog: u32,
+    kh: u64,
+    now: u64,
+    nbytes: u64,
+    res: u8,
+    head: u64,
+    lens: u64,
+    scratch: *mut u8,
+) {
+    // SAFETY: `scratch` spans 144+ bytes; the carves below (0..112,
+    // 112..144) are inside it, disjoint, and 8-aligned.
+    let key_slot = unsafe { scratch.add(112) } as *mut KCtxKey;
+    build_ctx_key(kh, key_slot);
     // SAFETY: fully initialized above.
     let key_ref: &KCtxKey = unsafe { &*key_slot };
     if let Some(found) = KCTX.get_ptr_mut(key_ref) {
@@ -1154,12 +1415,11 @@ fn ctx_record(
             update_ctx_slot(found, nbytes, now, res);
         }
     } else {
-        // SAFETY: `aux` spans 120 bytes; the `VAgg` zero above is dead
-        // (copied into the map by the insert, or never built on the
-        // hit path).
-        vctx_zero_slot(aux as *mut VCtx);
+        // SAFETY: `scratch` @ 0..112 is the `VCtx` carve (disjoint
+        // from the key carve @ 112..144 above).
+        vctx_zero_slot(scratch as *mut VCtx);
         // SAFETY: fully zeroed above.
-        let zero_ref: &VCtx = unsafe { &*(aux as *const VCtx) };
+        let zero_ref: &VCtx = unsafe { &*(scratch as *const VCtx) };
         let _ = KCTX.insert(key_ref, zero_ref, BPF_NOEXIST);
         match KCTX.get_ptr_mut(key_ref) {
             Some(filled) => unsafe {
@@ -1168,6 +1428,49 @@ fn ctx_record(
             None => {
                 ctx_overflow_path(prog, kh, head, lens, now);
             }
+        }
+    }
+}
+
+/// Fold one observation's AEAD lengths into a live `VCtx` lane
+/// (v0.5.0 P3 phase 2): each valid length folds its sum/known tally,
+/// each invalid one folds its unknown tally (a valid zero sums as
+/// data — only the chase failure counts unknown). The tag width
+/// rides the first valid width per lane; a later distinct width sets
+/// the lane mixed flag (the host fold OR-agrees across lanes, so any
+/// disagreement renders unknown downstream).
+///
+/// # Safety
+///
+/// `slot` must be a live per-CPU map value pointer for this CPU.
+#[inline(always)]
+unsafe fn update_aead_tail(slot: *mut VCtx, lens: &AeadLens) {
+    unsafe {
+        if lens.valid & AEAD_ASSOCLEN_VALID != 0 {
+            let sum = core::ptr::addr_of_mut!((*slot).assoclen_bytes);
+            *sum = (*sum).saturating_add(lens.assoclen as u64);
+        } else {
+            let unk = core::ptr::addr_of_mut!((*slot).assoclen_unknown);
+            *unk = (*unk).saturating_add(1);
+        }
+        if lens.valid & AEAD_CRYPTLEN_VALID != 0 {
+            let sum = core::ptr::addr_of_mut!((*slot).cryptlen_bytes);
+            *sum = (*sum).saturating_add(lens.cryptlen as u64);
+        } else {
+            let unk = core::ptr::addr_of_mut!((*slot).cryptlen_unknown);
+            *unk = (*unk).saturating_add(1);
+        }
+        if lens.valid & AEAD_AUTHSIZE_VALID != 0 {
+            let known = core::ptr::addr_of_mut!((*slot).authsize_known);
+            if *known == 0 {
+                core::ptr::addr_of_mut!((*slot).authsize_value).write(lens.authsize);
+            } else if *core::ptr::addr_of_mut!((*slot).authsize_value) != lens.authsize {
+                core::ptr::addr_of_mut!((*slot).authsize_mixed).write(1);
+            }
+            *known = (*known).saturating_add(1);
+        } else {
+            let unk = core::ptr::addr_of_mut!((*slot).authsize_unknown);
+            *unk = (*unk).saturating_add(1);
         }
     }
 }
@@ -1495,39 +1798,38 @@ fn observe_queued_unattributed(prog: u32, nbytes: u64) -> i32 {
     0
 }
 
-/// Record one attributed observation: build the key (volatile-zeroed,
-/// then filled), update `KTOT` always, update-or-insert `KAGG` (overflow
-/// path on map-full), then the first-seen `KIDN` gate + `IDENT` event.
-/// A full `KIDN` stays SILENT by design (C9): a per-observation `OVERFLOW`
-/// here would flood the ring (kp2 S7: rare control events only).
-/// Observable instead via the `KTOT`-vs-sum gap (K2 publishes as
-/// `attribution_overflow`) + the `KIDN` dump showing full; totals preserved.
+/// Fill the 260B `KAgg` key bytes at `base` (volatile-zeroed,
+/// then head + names, then canonicalized): the single key-build
+/// discipline shared by `observe` and the AEAD `_len` twins
+/// (v0.5.0 P3 — the twins recompute `kh` in their own 512B frames,
+/// so the fill, the canonicalization, and the hash inputs stay
+/// identical by construction). Returns the canonical
+/// `(alg_len, drv_len)` pair (the overflow record's `lens` word
+/// inputs); `None` — after counting `KDROPS_NAME` — when a name
+/// read fails.
 ///
-/// `cra_src` = 128B name source (`cra_name`, or the requested alloc
-/// name); `drv_src` = `cra_driver_name` source, or 0 on the alloc path
-/// (driver unknown yet — the pre-zeroed bytes stay). `drv_src == 0`
-/// is the alloc-path signal: the requested name is a caller C
-/// string, not a `cra_name` read, so it is copied with the
-/// NUL-stopping helper over the full 128B lane (R6-M1; R5-m1 kept
-/// the full lane but still raw-copied it) while `cra_name` reads
-/// stop at the resolved extent (R5-M1).
+/// `drv_src == 0` is the alloc-path signal (see `observe`): the
+/// requested name is a caller C string, not a `cra_name` read.
+/// `ctx_class` arrives precomputed (classifying before the name
+/// reads is value-identical — `PF_KTHREAD` is immutable per task,
+/// so the verdict cannot differ from a post-read classification).
+///
+/// # Safety
+///
+/// `base` must span 260 exclusive stack bytes.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn observe(
+fn fill_row_key(
     prog: u32,
     fam: u8,
     op: u8,
     res: u8,
-    nbytes: u64,
+    ctx_class: u8,
     cra_src: u64,
     drv_src: u64,
     cfg: &Cfg,
-    alg: u64,
-    kerr: i32,
-    ctx: &FExitContext,
-) -> i32 {
-    let mut slot = MaybeUninit::<KAgg>::uninit();
-    let base = slot.as_mut_ptr().cast::<u8>();
+    base: *mut u8,
+) -> Option<(u32, u32)> {
     let mut p = base;
     let mut i = 0u32;
     while i < 260 {
@@ -1552,13 +1854,12 @@ fn observe(
     };
     if !alg_ok {
         drop_inc(prog, KDROPS_NAME);
-        return 0;
+        return None;
     }
     if drv_src != 0 && !read_name(drv_src, unsafe { base.add(132) }, cfg.alg_drv_len) {
         drop_inc(prog, KDROPS_NAME);
-        return 0;
+        return None;
     }
-    let ctx_class = classify_ctx(cfg.task_flags, cfg.pf_kthread);
     unsafe {
         *base = fam;
         *base.add(1) = op;
@@ -1569,21 +1870,72 @@ fn observe(
     // yields one range state, so the rewritten bytes stay single-state
     // through them — see `ident_hash`). The alloc path's drv bytes are
     // pre-zeroed, so its length is 0 without a wasted scan. Runs before
-    // the `key_ref` borrow below (no shared borrow live across the
-    // mutation).
+    // any `key_ref` borrow of the slot (no shared borrow live across
+    // the mutation).
     let alg_len = canon_len(unsafe { base.add(4) }, alg_bound);
     let drv_len = if drv_src != 0 {
         canon_len(unsafe { base.add(132) }, cfg.alg_drv_len)
     } else {
         0
     };
+    Some((alg_len, drv_len))
+}
+
+/// Record one attributed observation: build the key (volatile-zeroed,
+/// then filled), update `KTOT` always, update-or-insert `KAGG` (overflow
+/// path on map-full), then the first-seen `KIDN` gate + `IDENT` event.
+/// A full `KIDN` stays SILENT by design (C9): a per-observation `OVERFLOW`
+/// here would flood the ring (kp2 S7: rare control events only).
+/// Observable instead via the `KTOT`-vs-sum gap (K2 publishes as
+/// `attribution_overflow`) + the `KIDN` dump showing full; totals preserved.
+///
+/// `cra_src` = 128B name source (`cra_name`, or the requested alloc
+/// name); `drv_src` = `cra_driver_name` source, or 0 on the alloc path
+/// (driver unknown yet — the pre-zeroed bytes stay). `drv_src == 0`
+/// is the alloc-path signal: the requested name is a caller C
+/// string, not a `cra_name` read, so it is copied with the
+/// NUL-stopping helper over the full 128B lane (R6-M1; R5-m1 kept
+/// the full lane but still raw-copied it) while `cra_name` reads
+/// stop at the resolved extent (R5-M1).
+///
+/// Returns 0 (fexit programs return an ignored status; the row
+/// hash stays internal — the AEAD `_len` twins recompute it in
+/// their own frames).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn observe(
+    prog: u32,
+    fam: u8,
+    op: u8,
+    res: u8,
+    nbytes: u64,
+    cra_src: u64,
+    drv_src: u64,
+    cfg: &Cfg,
+    alg: u64,
+    kerr: i32,
+    ctx: &FExitContext,
+) -> i32 {
+    // 264B 8-aligned key slot (the 260B `KAgg` bytes + 4 slack):
+    // every access below goes through byte pointers (as before),
+    // and the 8-alignment lets `ctx_record` carve its `VCtx` zero +
+    // `KCtxKey` from the dead slot (frame-neutral — no new stack).
+    let mut slot = MaybeUninit::<[u64; 33]>::uninit();
+    let base = slot.as_mut_ptr().cast::<u8>();
+    let ctx_class = classify_ctx(cfg.task_flags, cfg.pf_kthread);
+    let Some((alg_len, drv_len)) =
+        fill_row_key(prog, fam, op, res, ctx_class, cra_src, drv_src, cfg, base)
+    else {
+        return 0;
+    };
     // Borrow the slot directly (no `assume_init` copy: a second 260B
     // key on the 512B frame overflows it).
     //
     // SAFETY: all 260 bytes initialized above (zeroed, then filled head
     // + names, now canonical; the alloc path's drv bytes stay zero by
-    // construction).
-    let key_ref: &KAgg = unsafe { &*slot.as_ptr() };
+    // construction). The slot is 8-aligned; `KAgg` is packed
+    // (align 1), so the cast-up is sound.
+    let key_ref: &KAgg = unsafe { &*slot.as_ptr().cast::<KAgg>() };
     let hash = ident_hash(key_ref);
     let kh = kh_of(key_ref);
     let head =
@@ -1630,10 +1982,11 @@ fn observe(
     }
     // ctx-v1 context accounting: after the `KAGG` update (never
     // disturbs `KTOT`/`KAGG` — a ctx-path refusal counts `KCTX_DROPS`
-    // only and the observation still lands in the aggregates).
-    // SAFETY: `aux` spans 120 exclusive stack bytes, 8-aligned; the
-    // `VAgg` zero above is dead (copied into the map by the insert,
-    // or never built on the hit path).
+    // only and the observation still lands in the aggregates). The
+    // scratch is the dead 260B key slot (the `KAGG` update above is
+    // `key_ref`'s last use — the fresh `slot.as_mut_ptr()` cannot
+    // compile while that borrow lives, so deadness is borrowcked,
+    // not merely commented).
     ctx_record(
         prog,
         kh,
@@ -1642,7 +1995,7 @@ fn observe(
         res,
         head,
         lens,
-        aux.as_mut_ptr() as *mut u8,
+        slot.as_mut_ptr().cast::<u8>(),
     );
     // First-seen gate: exactly one `IDENT` per identity (the `is_ok`
     // resolves the concurrent-inserter race). A full `KIDN` (insert
@@ -1730,7 +2083,10 @@ fn load_cfg() -> Option<Cfg> {
 }
 
 // ---------------------------------------------------------------------------
-// Programs (17 fexit points: 9 core + 8 route; section suffix = attach symbol)
+// Programs (21 fexit points: 9 core + 10 route + 2 aeadlen twins;
+// section suffix = attach entry; each twin carries its own
+// `_len`-suffixed section (same-named sections merge at link time),
+// matched to its main leg's validated symbol by the loader)
 // ---------------------------------------------------------------------------
 
 /// `crypto_alloc_tfm_node(alg_name, ...)` exit: requested-name identity
@@ -2711,6 +3067,296 @@ fn kcrypto_akcipherdec_inner(ctx: FExitContext) -> i32 {
         ret as i32,
         &ctx,
     )
+}
+
+/// Shared setkey observation (v0.5.0 P2): chase the frontend to
+/// its `crypto_alg` (`frontend + base_off -> tfm -> __crt_alg`),
+/// read both names into stack lanes, canonicalize, hash the identity,
+/// and record the scalar length + status in `KKEYLEN`. Emits no
+/// aggregate row and touches no aggregate lane — `KKEYLEN` (+ the
+/// program's drop sites on skip paths) is the only record. The key
+/// buffer (setkey arg1) is unreachable here by construction: the legs
+/// pass scalars only, never the context.
+///
+/// `base_off` is the family frontend→base offset (`sk_base_off` /
+/// `aead_base_off`, pre-gated on `setkey_ok` by the caller).
+#[inline(always)]
+fn setkey_observe(
+    prog: u32,
+    fam: u8,
+    frontend: u64,
+    keylen: u32,
+    ret: i32,
+    base_off: u32,
+    cfg: &Cfg,
+) -> i32 {
+    let tfm = frontend.wrapping_add(base_off as u64);
+    let alg = chase_tfm(tfm, cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(prog, KDROPS_CHASE);
+        return 0;
+    }
+    let mut lanes = MaybeUninit::<[u64; 32]>::uninit();
+    let lane = lanes.as_mut_ptr().cast::<u8>();
+    let mut p = lane;
+    let mut i = 0u32;
+    while i < 256 {
+        unsafe {
+            p.write_volatile(0);
+        }
+        p = unsafe { p.add(1) };
+        i += 1;
+    }
+    if !read_name(
+        alg.wrapping_add(cfg.alg_name as u64),
+        lane,
+        cfg.alg_name_len,
+    ) {
+        drop_inc(prog, KDROPS_NAME);
+        return 0;
+    }
+    if !read_name(
+        alg.wrapping_add(cfg.alg_drv as u64),
+        unsafe { lane.add(128) },
+        cfg.alg_drv_len,
+    ) {
+        drop_inc(prog, KDROPS_NAME);
+        return 0;
+    }
+    canon_len(lane, cfg.alg_name_len);
+    canon_len(unsafe { lane.add(128) }, cfg.alg_drv_len);
+    let key = setkey_hash(fam, lane as *const u8, unsafe {
+        lane.add(128) as *const u8
+    });
+    record_keylen(prog, key, keylen, ret);
+    0
+}
+
+/// `crypto_skcipher_setkey(tfm, key, keylen)` exit: capture ONLY the
+/// scalar length (arg2) + the return status, attributed to the
+/// frontend's algorithm identity. The key buffer (arg1) is never
+/// read, stored, or hashed — the leg references arg0 (identity) and
+/// arg2 (length) only (pinned by the `setkey_legs_*` source test).
+#[fexit(function = "crypto_skcipher_setkey")]
+pub fn kcrypto_setkey_sk(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_SETKEY_SK) {
+        return 0;
+    }
+    let rc = kcrypto_setkey_sk_inner(ctx);
+    fence_release(KPROG_SETKEY_SK);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_setkey_sk_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_SETKEY_SK, KDROPS_CFG);
+        return 0;
+    };
+    let Some((sk_base, _)) = setkey_base_offs() else {
+        drop_inc(KPROG_SETKEY_SK, KDROPS_CHASE);
+        return 0;
+    };
+    let frontend: u64 = ctx.arg(0);
+    if frontend == 0 {
+        drop_inc(KPROG_SETKEY_SK, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_SETKEY_SK, KDROPS_FRET);
+        return 0;
+    };
+    let keylen_arg: u64 = ctx.arg(2);
+    let keylen: u32 = keylen_arg as u32;
+    setkey_observe(
+        KPROG_SETKEY_SK,
+        KFAM_SK,
+        frontend,
+        keylen,
+        ret as i32,
+        sk_base,
+        &cfg,
+    )
+}
+
+/// `crypto_aead_setkey(tfm, key, keylen)` exit: same discipline as
+/// the skcipher twin (scalar length + status only, never the key
+/// buffer).
+#[fexit(function = "crypto_aead_setkey")]
+pub fn kcrypto_setkey_aead(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_SETKEY_AEAD) {
+        return 0;
+    }
+    let rc = kcrypto_setkey_aead_inner(ctx);
+    fence_release(KPROG_SETKEY_AEAD);
+    rc
+}
+
+#[inline(always)]
+fn kcrypto_setkey_aead_inner(ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_SETKEY_AEAD, KDROPS_CFG);
+        return 0;
+    };
+    let Some((_, aead_base)) = setkey_base_offs() else {
+        drop_inc(KPROG_SETKEY_AEAD, KDROPS_CHASE);
+        return 0;
+    };
+    let frontend: u64 = ctx.arg(0);
+    if frontend == 0 {
+        drop_inc(KPROG_SETKEY_AEAD, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(KPROG_SETKEY_AEAD, KDROPS_FRET);
+        return 0;
+    };
+    let keylen_arg: u64 = ctx.arg(2);
+    let keylen: u32 = keylen_arg as u32;
+    setkey_observe(
+        KPROG_SETKEY_AEAD,
+        KFAM_AEAD,
+        frontend,
+        keylen,
+        ret as i32,
+        aead_base,
+        &cfg,
+    )
+}
+
+/// Shared AEAD lengths-twin observation (v0.5.0 P3): recompute
+/// the row hash in this frame (the main leg's `kh` cannot cross
+/// programs — separate 512B frames), read the lengths, and fold them
+/// into the SAME `KCTX` row via the twin insert discipline (update,
+/// else insert a ZERO-HEAD row, else silent — the main leg counts
+/// every refusal exactly, so a twin insert failure is never a new
+/// loss; either attach order is exact, see the program docs).
+#[inline(always)]
+fn aeadlen_observe(prog: u32, op: u8, ctx: FExitContext) -> i32 {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(prog, KDROPS_CFG);
+        return 0;
+    };
+    let req: u64 = ctx.arg(0);
+    if req == 0 {
+        drop_inc(prog, KDROPS_ARGNULL);
+        return 0;
+    }
+    let Some(ret) = func_ret(&ctx) else {
+        drop_inc(prog, KDROPS_FRET);
+        return 0;
+    };
+    // Classify FIRST (same tier-2 C5 rule as the main legs): the
+    // request lifetime at fexit is unproven on the queued path, so
+    // the twin chases and reads nothing there. The main leg records
+    // the queued observation (`KQSKIP` + the row's `queued` tally —
+    // the host derives queued-partial lengths from it); the twin
+    // correctly folds nothing.
+    let res = classify_ret(ret as i32);
+    if res == KRES_QUEUED {
+        return 0;
+    }
+    let tfm = chase_req_tfm(req, cfg.async_tfm);
+    let alg = chase_tfm(tfm, cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(prog, KDROPS_CHASE);
+        return 0;
+    }
+    let ctx_class = classify_ctx(cfg.task_flags, cfg.pf_kthread);
+    let mut slot = MaybeUninit::<[u64; 33]>::uninit();
+    let base = slot.as_mut_ptr().cast::<u8>();
+    let Some(_) = fill_row_key(
+        prog,
+        KFAM_AEAD,
+        op,
+        res,
+        ctx_class,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        base,
+    ) else {
+        return 0;
+    };
+    // SAFETY: filled + canonical by `fill_row_key` (the drv lane is
+    // live — twins never take the alloc path). The slot is
+    // 8-aligned; `KAgg` is packed (align 1), so the cast-up is sound.
+    // The borrow dies at `kh_of` (no `KAGG` ops here), freeing the
+    // slot for the carve below.
+    let agg_ref: &KAgg = unsafe { &*slot.as_ptr().cast::<KAgg>() };
+    let kh = kh_of(agg_ref);
+    let mut lens = AeadLens {
+        cryptlen: 0,
+        assoclen: 0,
+        authsize: 0,
+        valid: 0,
+    };
+    read_aead_lens(&mut lens, req, tfm, cfg.aead_cryptlen_off);
+    // The key bytes are dead (hashed above), so the `VCtx` zero +
+    // `KCtxKey` carve from the dead slot (`VCtx` @ 0..112, `KCtxKey`
+    // @ 112..144 — the same frame-neutral carve as `ctx_record`).
+    // SAFETY: `base` spans the 264B 8-aligned slot; the carves are
+    // inside it, disjoint, and 8-aligned.
+    vctx_zero_slot(base as *mut VCtx);
+    let key_slot = unsafe { base.add(112) } as *mut KCtxKey;
+    build_ctx_key(kh, key_slot);
+    // SAFETY: fully initialized above.
+    let ctx_ref: &KCtxKey = unsafe { &*key_slot };
+    if let Some(found) = KCTX.get_ptr_mut(ctx_ref) {
+        unsafe {
+            update_aead_tail(found, &lens);
+        }
+    } else {
+        // SAFETY: zeroed above (head zeros — the twin NEVER writes
+        // head words, so no attach order double-counts `calls`).
+        let zero_ref: &VCtx = unsafe { &*(base as *const VCtx) };
+        let _ = KCTX.insert(ctx_ref, zero_ref, BPF_NOEXIST);
+        // Insert refused: the main leg counts this observation's
+        // refusal exactly (`KCTX_DROPS`) — the twin counting again
+        // would double-charge. Silent here is correct, not a loss
+        // hiding.
+        if let Some(filled) = KCTX.get_ptr_mut(ctx_ref) {
+            unsafe {
+                update_aead_tail(filled, &lens);
+            }
+        }
+    }
+    0
+}
+
+/// `crypto_aead_encrypt(req)` exit, lengths twin (v0.5.0 P3): fold
+/// one observation's AEAD lengths into the row the main leg owns.
+/// Separate program because no 512B frame carries the lengths
+/// through `observe` (LLVM-proven), in its own `_len`-suffixed
+/// section (same-named link sections MERGE — the twin code would
+/// land dead after the main leg's exit and trip the loader's
+/// reachability gate — so the loader matches the twin section to
+/// the main leg's validated entry per-program). EITHER attach order is
+/// exact: both ends use update-or-insert, the twin inserts zero-head
+/// rows (head words stay the main leg's exclusive property — no
+/// order double-counts `calls`), and twin insert refusals stay
+/// silent (the main leg counts every refusal exactly in
+/// `KCTX_DROPS` — the twin counting again would double-charge).
+#[fexit(function = "crypto_aead_encrypt_len")]
+pub fn kcrypto_aeadenc_len(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_AEADENC_LEN) {
+        return 0;
+    }
+    let rc = aeadlen_observe(KPROG_AEADENC_LEN, KOP_ENC, ctx);
+    fence_release(KPROG_AEADENC_LEN);
+    rc
+}
+
+/// `crypto_aead_decrypt(req)` exit, lengths twin (v0.5.0 P3): same
+/// discipline as the encrypt twin.
+#[fexit(function = "crypto_aead_decrypt_len")]
+pub fn kcrypto_aeaddec_len(ctx: FExitContext) -> i32 {
+    if !fence_admit(KPROG_AEADDEC_LEN) {
+        return 0;
+    }
+    let rc = aeadlen_observe(KPROG_AEADDEC_LEN, KOP_DEC, ctx);
+    fence_release(KPROG_AEADDEC_LEN);
+    rc
 }
 
 #[panic_handler]

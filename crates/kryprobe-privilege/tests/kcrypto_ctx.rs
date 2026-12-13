@@ -139,6 +139,7 @@ fn percpu_fold_preserves_context() {
         queued: 0,
         first_ns: first,
         last_ns: last,
+        ..VCtx::default()
     };
     let dump = vec![
         (key_a, vec![lane(20, 100, 200), VCtx::default()]),
@@ -310,6 +311,7 @@ fn ambiguous_kh_splits_by_full_context() {
         queued: 0,
         first_ns: 1,
         last_ns: 2,
+        ..VCtx::default()
     };
     let dump = vec![
         (keys[0], vec![lane(11)]),
@@ -351,6 +353,7 @@ fn lifetime_reuse_splits_rows_without_rewrite() {
         queued: 0,
         first_ns: first,
         last_ns: last,
+        ..VCtx::default()
     };
     let dump = vec![(old, vec![lane(40, 10, 20)]), (new, vec![lane(7, 30, 40)])];
     let folded = fold_ctx_dump(&dump);

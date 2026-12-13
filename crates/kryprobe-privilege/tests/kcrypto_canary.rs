@@ -6,15 +6,18 @@
 //! pad per C2 plus the K5 attribution tail, from live BTF).
 //! `configured_entry_writes_kcfg_from_
 //! resolver` is the privileged half: `load_kcrypto_configured` writes
-//! the 104B KCFG row the live resolver dictates, attaches each
+//! the 124B KCFG row the live resolver dictates, attaches each
 //! validated hook (missing/incompatible/darkened hooks skip as
 //! `Missing`), and the row reads back byte-identical
 //! (from the map fd, then again after a real bpffs pin).
 //! `canary_kcrypto` plants `KPROBE-CANARY-*`
 //! markers in key, IV, and plaintext fixture buffers and byte-scans
-//! every `KAGG`/`KTOT`/`KIDN`/`KRING`/`KCFG` dump for zero occurrences
-//! (kp2 §9 never-list tripwire: any drift that leaks buffer bytes
-//! fails the build).
+//! every `KAGG`/`KTOT`/`KIDN`/`KRING`/`KCFG`/`KCTX`/`KKEYLEN` dump for
+//! zero occurrences (kp2 §9 never-list tripwire: any drift that
+//! leaks buffer bytes fails the build). v0.5.0 P2/P3 extends the
+//! traffic to AEAD (canary key/IV/plaintext through `gcm(aes)`) so
+//! the `KCTX` AEAD tail and the `KKEYLEN` setkey records hold live
+//! writes under the scan — never vacuous zeros.
 //!
 //! Honest skips: the privileged tests are `#[ignore]`d lane tests
 //! (`cargo xtask test bpf`) and return early when not root or when BTF
@@ -23,18 +26,22 @@
 //! sensors cannot race each other's assertions.
 
 use kryprobe_abi::kcrypto_agg::{
-    KConfig, KFAM_SK, KOP_DEC, KOP_ENC, KRES_OK, VAgg, fold_vagg, kagg_from_bytes, vagg_from_bytes,
+    KConfig, KFAM_AEAD, KFAM_SK, KOP_DEC, KOP_ENC, KRES_OK, VAgg, VKeyLen, fold_vagg,
+    kagg_from_bytes, vagg_from_bytes,
 };
+use kryprobe_abi::kcrypto_ctx::VCTX_SIZE;
 use kryprobe_privilege::bpfloader::{
     KCRYPTO_MAPS, LoaderError, PointStatus, parse_kcrypto_object, pin_fd,
 };
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, CoreFamily,
     KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, RouteResolution,
-    core_symbol_for_program, kconfig_from_offsets, load_kcrypto_configured, resolve_akcipher_base,
-    resolve_core_func_presence, resolve_hook_coverage, resolve_kcrypto_bringup,
-    resolve_route_btf_ids, resolve_route_func_presence, route_symbol_for_program,
+    core_symbol_for_program, is_aeadlen_twin, kconfig_from_offsets, load_kcrypto_configured,
+    resolve_akcipher_base, resolve_core_func_presence, resolve_hook_coverage,
+    resolve_kcrypto_bringup, resolve_route_btf_ids, resolve_route_func_presence,
+    route_symbol_for_program,
 };
+use kryprobe_privilege::kcrypto_backend::{snapshot_ctx, snapshot_keylen};
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
 use std::collections::HashSet;
@@ -362,9 +369,9 @@ fn drain_ring_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
 fn dump_all_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
     let ncpu = possible_cpus().expect("trusted possible CPU topology") as usize;
     let mut out = Vec::new();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (104B:
-    // BPF `size_of::<KConfig>() == 104` static assert + loader
-    // `KCRYPTO_MAPS` KCFG `value_size` 104 + host `to_bytes` `[u8; 104]`;
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (124B:
+    // BPF `size_of::<KConfig>() == 124` static assert + loader
+    // `KCRYPTO_MAPS` KCFG `value_size` 124 + host `to_bytes` `[u8; 124]`;
     // pinned by `kcfg_read_size_matches_wire`).
     out.extend_from_slice(
         &unsafe {
@@ -434,6 +441,67 @@ fn dump_all_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
         key = Some(k);
     }
     out.extend_from_slice(&drain_ring_bytes(sensor));
+    // v0.5.0 P3: the `KCTX` rows, AEAD tail included (only the
+    // AEAD twins write the tail — skcipher rows scan their zero
+    // tails, AEAD traffic its live sums).
+    let mut key: Option<Vec<u8>> = None;
+    loop {
+        // SAFETY: KCTX key is KCtxKey, exactly 32B.
+        let next = unsafe {
+            map_get_next_key(
+                &sensor.loaded.maps.ctx,
+                key.as_deref(),
+                32,
+                "canary/kctx-keys",
+            )
+        }
+        .expect("KCTX iteration");
+        let Some(k) = next else { break };
+        out.extend_from_slice(&k);
+        out.extend_from_slice(
+            // SAFETY: KCTX value is VCtx, VCTX_SIZE × possible_cpus.
+            &unsafe {
+                map_lookup_bytes(
+                    &sensor.loaded.maps.ctx,
+                    &k,
+                    VCTX_SIZE * ncpu,
+                    "canary/kctx-vals",
+                )
+            }
+            .expect("KCTX lookup"),
+        );
+        key = Some(k);
+    }
+    // v0.5.0 P2: the `KKEYLEN` setkey-length records (lengths and
+    // tallies only — the key buffer must never land here).
+    let mut key: Option<Vec<u8>> = None;
+    loop {
+        // SAFETY: KKEYLEN key is u64, exactly 8B.
+        let next = unsafe {
+            map_get_next_key(
+                &sensor.loaded.maps.keylen,
+                key.as_deref(),
+                8,
+                "canary/kkeylen-keys",
+            )
+        }
+        .expect("KKEYLEN iteration");
+        let Some(k) = next else { break };
+        out.extend_from_slice(&k);
+        out.extend_from_slice(
+            // SAFETY: KKEYLEN value is VKeyLen, exactly 32B.
+            &unsafe {
+                map_lookup_bytes(
+                    &sensor.loaded.maps.keylen,
+                    &k,
+                    std::mem::size_of::<VKeyLen>(),
+                    "canary/kkeylen-vals",
+                )
+            }
+            .expect("KKEYLEN lookup"),
+        );
+        key = Some(k);
+    }
     out
 }
 
@@ -493,8 +561,8 @@ fn kconfig_bytes_match_live_resolver() {
     let bytes = kconfig_from_offsets(off, k5, akcipher_base).to_bytes();
     assert_eq!(
         bytes.len(),
-        104,
-        "KCFG wire is 104B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off)"
+        124,
+        "KCFG wire is 124B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words)"
     );
     let word =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
@@ -544,9 +612,9 @@ fn kconfig_bytes_match_live_resolver() {
 }
 
 /// F-B2 regression pin: the KCFG test reads size their kernel
-/// buffer from `size_of::<KConfig>()`, which must equal the 104B wire
-/// (BPF `size_of::<KConfig>() == 104` static assert + host `to_bytes`
-/// `[u8; 104]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
+/// buffer from `size_of::<KConfig>()`, which must equal the 124B wire
+/// (BPF `size_of::<KConfig>() == 124` static assert + host `to_bytes`
+/// `[u8; 124]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
 /// kernel instantiates. Any drift between the type and the manifest
 /// fails here, unprivileged, before a short buffer can reach the
 /// kernel (the stale literal 76 was an L-SEC-02 heap overwrite that
@@ -555,8 +623,8 @@ fn kconfig_bytes_match_live_resolver() {
 fn kcfg_read_size_matches_wire() {
     assert_eq!(
         std::mem::size_of::<KConfig>(),
-        104,
-        "KCFG wire is 104B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off)"
+        124,
+        "KCFG wire is 124B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words)"
     );
     assert_eq!(
         KConfig::default().to_bytes().len(),
@@ -963,9 +1031,9 @@ fn configured_entry_writes_kcfg_from_resolver() {
         akcipher_base_for_canary(&coverage.route),
     )
     .to_bytes();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (104B:
-    // BPF static assert + loader `KCRYPTO_MAPS` `value_size` 104 + host
-    // `to_bytes` `[u8; 104]`; pinned by `kcfg_read_size_matches_wire`).
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (124B:
+    // BPF static assert + loader `KCRYPTO_MAPS` `value_size` 124 + host
+    // `to_bytes` `[u8; 124]`; pinned by `kcfg_read_size_matches_wire`).
     let got = unsafe {
         map_lookup_bytes(
             &sensor.loaded.maps.config,
@@ -995,7 +1063,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
         pin_fd(&sensor.loaded.maps.config, &dir, "KCFG")
             .unwrap_or_else(|err| panic!("pin KCFG failed: {err}"));
         assert!(dir.join("KCFG").exists(), "pin file must exist after pin");
-        // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (104B:
+        // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (124B:
         // same provenance as the fd read-back above).
         let pinned = unsafe {
             map_lookup_bytes(
@@ -1173,6 +1241,65 @@ fn canary_kcrypto() {
             alg_fixture::skcipher_canary_roundtrip("cbc(aes)", 20).expect("canary traffic");
         assert_eq!((counts.enc, counts.dec), (20, 20));
     }
+    // v0.5.0 P2/P3: AEAD traffic plants canary key/IV/plaintext
+    // through `gcm(aes)` so the `KCTX` tail scan covers live twin
+    // writes (the skcipher traffic above already ran its canary
+    // setkey, so `KKEYLEN` holds a live record wherever the setkey
+    // path is live).
+    let aead_usable = ["crypto_aead_encrypt", "crypto_aead_decrypt"]
+        .iter()
+        .all(|symbol| coverage.core.ids.contains_key(*symbol) && attached(symbol))
+        && alg_fixture::aead_alg_available("gcm(aes)");
+    if aead_usable {
+        let counts =
+            alg_fixture::aead_canary_roundtrip("gcm(aes)", 20).expect("canary AEAD traffic");
+        assert_eq!((counts.enc, counts.dec), (20, 20));
+        // Anti-vacuity for the tail scan: the sensor SAW the canary
+        // AEAD ops (exactness is the acceptance gate's job — here any
+        // observation proves live twin writes under the scan).
+        let rows = dump_kagg_rows(&sensor);
+        for (op, what) in [(KOP_ENC, "enc"), (KOP_DEC, "dec")] {
+            let mut calls = 0u64;
+            for row in rows.iter().filter(|r| {
+                r.fam == KFAM_AEAD && r.op == op && r.res == KRES_OK && r.alg == "gcm(aes)"
+            }) {
+                calls = calls.saturating_add(row.val.calls);
+            }
+            assert!(calls > 0, "canary AEAD {what} observed: {calls}");
+        }
+    } else {
+        println!(
+            "SKIP: AEAD hooks unvalidated/darkened or gcm(aes) unavailable — tail scan covers sk-only rows"
+        );
+    }
+    // v0.5.0 P2/P3 anti-vacuity: where the path is live (hook
+    // attached + offsets resolved), the maps hold live writes —
+    // a silent path fails here, never passes an empty scan.
+    let k5_live = resolve_kcrypto_bringup().map(|bringup| bringup.k5).ok();
+    if attached("crypto_skcipher_setkey") && k5_live.as_ref().is_some_and(|k5| k5.setkey_ok) {
+        let keylen = snapshot_keylen(&sensor).expect("KKEYLEN snapshot");
+        assert!(
+            !keylen.is_empty(),
+            "live setkey path must record the canary setkey"
+        );
+    }
+    let twin_live = sensor.links.iter().any(|(name, _)| is_aeadlen_twin(name))
+        && k5_live.as_ref().is_some_and(|k5| k5.aead_len_ok);
+    if twin_live && aead_usable {
+        let (rows, _) = snapshot_ctx(&sensor).expect("KCTX snapshot");
+        assert!(
+            rows.iter().any(|row| {
+                let tail = &row.val;
+                tail.assoclen_bytes > 0
+                    || tail.assoclen_unknown > 0
+                    || tail.cryptlen_bytes > 0
+                    || tail.cryptlen_unknown > 0
+                    || tail.authsize_known > 0
+                    || tail.authsize_unknown > 0
+            }),
+            "live twin path must write tail words under AEAD traffic"
+        );
+    }
     // The ring dump path is live (alloc IDENT at minimum).
     let ring = drain_ring_bytes(&sensor);
     assert!(!ring.is_empty(), "ring must carry canary IDENTs");
@@ -1184,7 +1311,7 @@ fn canary_kcrypto() {
     );
     assert!(
         !contains_bytes(&hay, NEEDLE),
-        "canary marker leaked into KAGG/KTOT/KIDN/KRING/KCFG dumps ({} bytes scanned)",
+        "canary marker leaked into KAGG/KTOT/KIDN/KRING/KCFG/KCTX/KKEYLEN dumps ({} bytes scanned)",
         hay.len()
     );
 }

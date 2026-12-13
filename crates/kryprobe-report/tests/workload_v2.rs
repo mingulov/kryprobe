@@ -3,7 +3,7 @@
 //! Stage 2B/2C/2D and later installed tests. Every fixture validates clean
 //! under `workload_v2` and carries its scenario's exact frozen values.
 
-use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState};
+use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, ExecutionKind,
     Relationship, ScopePartition, SnapshotConsistency, ValidityInterval, WorkloadIdentity,
@@ -272,6 +272,8 @@ fn f04_row(
         evidence,
         tfm_flags: TfmFlagsState::unknown_default(),
         setkey_presence: SetkeyPresence::UnknownLifetime,
+        aead_lengths: AeadRowEvidence::absent_default(),
+        key_length: KeyLenState::unknown_default(),
     }
 }
 

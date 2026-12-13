@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://kryprobe.local/schemas/workload-report-v4.schema.json",
   "title": "kryprobe workload-report v4",
-  "description": "Standalone versioned workload-context report v4 (v0.5.0 Phase 1): the v3 shape plus per-row transform evidence \u2014 allocation-time tfm flags (known word incl. measured zero, or unknown with a coverage reason; FIPS-compliance interpretation only under a target-validated bit) and per-transform setkey presence \u2014 each explicit on every context row so unknown never reads as zero. Full native operation identity, authoritative ledger, typed metadata, independent coverage.",
+  "description": "Standalone versioned workload-context report v4 (v0.5.0 Phase 1): the v3 shape plus per-row transform evidence \u2014 allocation-time tfm flags (known word incl. measured zero, or unknown with a coverage reason; FIPS-compliance interpretation only under a target-validated bit) and per-transform setkey presence \u2014 and per-row length evidence \u2014 scalar setkey key length (known with tallies, failed with errno, or unknown with a coverage reason) and AEAD assoclen/cryptlen/authsize lenses (known sums incl. measured zero, partial sums with the unknown-event count, or unknown with a coverage reason) \u2014 each explicit on every context row so unknown never reads as zero. Full native operation identity, authoritative ledger, typed metadata, independent coverage.",
   "type": "object",
   "required": [
     "schema",
@@ -154,7 +154,9 @@
           "execution_kind",
           "calls",
           "tfm_flags",
-          "setkey_presence"
+          "setkey_presence",
+          "aead_lengths",
+          "key_length"
         ],
         "properties": {
           "kh": {
@@ -499,6 +501,337 @@
               }
             },
             "additionalProperties": false
+          },
+          "aead_lengths": {
+            "type": "object",
+            "required": [
+              "assoclen",
+              "cryptlen",
+              "authsize"
+            ],
+            "properties": {
+              "assoclen": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "state",
+                      "bytes"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "known"
+                      },
+                      "bytes": {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "state",
+                      "bytes",
+                      "unknown_events",
+                      "reason"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "partial"
+                      },
+                      "bytes": {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      },
+                      "unknown_events": {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      },
+                      "reason": {
+                        "enum": [
+                          "layout_unavailable",
+                          "twins_missing",
+                          "chase_unreadable",
+                          "queued_unobserved",
+                          "no_observations",
+                          "mixed_authsize",
+                          "not_aead",
+                          "not_joined"
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "state",
+                      "reason"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "unknown"
+                      },
+                      "reason": {
+                        "enum": [
+                          "layout_unavailable",
+                          "twins_missing",
+                          "chase_unreadable",
+                          "queued_unobserved",
+                          "no_observations",
+                          "mixed_authsize",
+                          "not_aead",
+                          "not_joined"
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "cryptlen": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "state",
+                      "bytes"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "known"
+                      },
+                      "bytes": {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "state",
+                      "bytes",
+                      "unknown_events",
+                      "reason"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "partial"
+                      },
+                      "bytes": {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      },
+                      "unknown_events": {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      },
+                      "reason": {
+                        "enum": [
+                          "layout_unavailable",
+                          "twins_missing",
+                          "chase_unreadable",
+                          "queued_unobserved",
+                          "no_observations",
+                          "mixed_authsize",
+                          "not_aead",
+                          "not_joined"
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "state",
+                      "reason"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "unknown"
+                      },
+                      "reason": {
+                        "enum": [
+                          "layout_unavailable",
+                          "twins_missing",
+                          "chase_unreadable",
+                          "queued_unobserved",
+                          "no_observations",
+                          "mixed_authsize",
+                          "not_aead",
+                          "not_joined"
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "authsize": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "state",
+                      "bytes"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "known"
+                      },
+                      "bytes": {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "state",
+                      "bytes",
+                      "unknown_events",
+                      "reason"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "partial"
+                      },
+                      "bytes": {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      },
+                      "unknown_events": {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      },
+                      "reason": {
+                        "enum": [
+                          "layout_unavailable",
+                          "twins_missing",
+                          "chase_unreadable",
+                          "queued_unobserved",
+                          "no_observations",
+                          "mixed_authsize",
+                          "not_aead",
+                          "not_joined"
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "state",
+                      "reason"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "unknown"
+                      },
+                      "reason": {
+                        "enum": [
+                          "layout_unavailable",
+                          "twins_missing",
+                          "chase_unreadable",
+                          "queued_unobserved",
+                          "no_observations",
+                          "mixed_authsize",
+                          "not_aead",
+                          "not_joined"
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          "key_length": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": [
+                  "state",
+                  "length",
+                  "successes",
+                  "failures"
+                ],
+                "properties": {
+                  "state": {
+                    "const": "known"
+                  },
+                  "length": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294967295
+                  },
+                  "successes": {
+                    "type": "string",
+                    "pattern": "^[0-9]+$"
+                  },
+                  "failures": {
+                    "type": "string",
+                    "pattern": "^[0-9]+$"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": [
+                  "state",
+                  "errno",
+                  "attempts"
+                ],
+                "properties": {
+                  "state": {
+                    "const": "failed"
+                  },
+                  "errno": {
+                    "type": "integer",
+                    "minimum": -2147483648,
+                    "maximum": 2147483647
+                  },
+                  "attempts": {
+                    "type": "string",
+                    "pattern": "^[0-9]+$"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": [
+                  "state",
+                  "reason"
+                ],
+                "properties": {
+                  "state": {
+                    "const": "unknown"
+                  },
+                  "reason": {
+                    "enum": [
+                      "layout_unavailable",
+                      "hook_missing",
+                      "no_setkey",
+                      "rekey_mixed",
+                      "not_joined"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "additionalProperties": false
