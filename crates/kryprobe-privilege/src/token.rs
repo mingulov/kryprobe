@@ -115,32 +115,32 @@ impl fmt::Display for TokenError {
 impl std::error::Error for TokenError {}
 
 /// True when a mint denial PROVES the kernel cannot run our token
-/// operation path (tier-2 I1, narrowed by J2): the delegation half
-/// fails `EINVAL` at `fsconfig` (the bpf fs does not know the
-/// `delegate_*` params) or the mint itself fails `EINVAL` at
-/// `token-create` (the `bpf()` syscall does not know
-/// `BPF_TOKEN_CREATE`). These shapes arrive here ONLY via the mint
-/// path's confirm differentials — `mint::instantiate_bpffs`
-/// reclassifies value-parse/seccomp-shaped `fsconfig` `EINVAL` to
-/// the loud `fsconfig-value`/`fsconfig-unproven` stages, and the
-/// split flow reclassifies validation/seccomp-shaped `token-create`
-/// `EINVAL` to `token-create-known`/`token-create-unproven` — so a
-/// bare ambiguous `EINVAL` can never reach this predicate from a
-/// real mint. Lenient kernels (unknown bpf-fs keys IGNORED with rc
-/// 0, measured on 7.3.8) sail the delegation half with nothing
-/// applied and surface absence at `token-create` instead; strict
-/// kernels fail at `fsconfig` — both shapes are confirmed before
-/// they can skip. Every other denial (refusals, `ENOSYS` which
-/// seccomp can also produce, userns/mount failures) is ambiguous
-/// and must NEVER skip — the caller fails loud instead. Unreadable
-/// release strings cannot reach this: callers probe by attempting
-/// the mint, they never parse the release.
+/// operation path (tier-2 I1, narrowed by J2 and K2): ONLY the mint
+/// itself failing `EINVAL` at `token-create` (the `bpf()` syscall
+/// does not know `BPF_TOKEN_CREATE`), and ONLY as classified by the
+/// split flow's strengthened differential (invalid-fd retry still
+/// `EINVAL`, `BPF_MAP_GET_NEXT_ID` callable, AND the NULL-attr
+/// dispatch probe drawing `EFAULT` — see `token::userns`). Every
+/// other `token-create` `EINVAL` shape reclassifies to the loud
+/// `token-create-known`/`token-create-unproven` stages, so a bare
+/// ambiguous `EINVAL` can never reach this predicate from a real
+/// mint. NO `fsconfig` outcome proves absence (tier-2 K2): an
+/// unknown key and unparseable delegation values draw the identical
+/// `EINVAL` (the enum-metadata shape), so the delegation half
+/// reports the loud `fsconfig-value`/`fsconfig-ambiguous`/
+/// `fsconfig-unproven` stages instead. Lenient kernels (unknown
+/// bpf-fs keys IGNORED with rc 0, measured on 7.3.8) sail the
+/// delegation half with nothing applied and surface absence at
+/// `token-create` instead; strict kernels fail loud at `fsconfig`.
+/// Every other denial (refusals, `ENOSYS` which seccomp can also
+/// produce, userns/mount failures) is ambiguous and must NEVER skip
+/// — the caller fails loud instead. Unreadable release strings
+/// cannot reach this: callers probe by attempting the mint, they
+/// never parse the release.
 #[must_use]
 pub fn denial_proves_no_token_support(err: &TokenError) -> bool {
     match err {
-        TokenError::Denied { stage, errno } => {
-            *errno == libc::EINVAL && (*stage == "fsconfig" || *stage == "token-create")
-        }
+        TokenError::Denied { stage, errno } => *errno == libc::EINVAL && *stage == "token-create",
         _ => false,
     }
 }
@@ -317,32 +317,35 @@ mod tests {
     use super::parse_id_map_outer;
 
     #[test]
-    fn absence_proof_is_exactly_the_two_einval_stages() {
+    fn absence_proof_is_only_token_create_einval() {
         use super::TokenError;
         use super::denial_proves_no_token_support as proven;
-        // Definitive: our fixed constants rejected — the kernel
-        // does not implement this half of the token path.
-        for stage in ["fsconfig", "token-create"] {
-            assert!(
-                proven(&TokenError::Denied {
-                    stage,
-                    errno: libc::EINVAL
-                }),
-                "{stage} EINVAL must prove absence"
-            );
-        }
+        // Definitive: the mint differential proved the `bpf()`
+        // syscall does not know `BPF_TOKEN_CREATE`.
+        assert!(
+            proven(&TokenError::Denied {
+                stage: "token-create",
+                errno: libc::EINVAL
+            }),
+            "token-create EINVAL must prove absence"
+        );
         // Everything else is ambiguous — never a skip.
         for (stage, errno) in [
+            // Tier-2 K2: NO fsconfig outcome proves absence (the
+            // enum-metadata shape is identical to an unknown key).
+            ("fsconfig", libc::EINVAL),
             ("fsconfig", libc::EPERM),
             ("fsconfig", libc::EACCES),
             ("fsconfig", libc::ENOSYS),
             ("fsconfig", libc::EOPNOTSUPP),
-            // Tier-2 J2 loud stages: reclassified ambiguous `EINVAL`.
+            // Tier-2 J2/K2 loud stages: reclassified ambiguous `EINVAL`.
             ("fsconfig-value", libc::EINVAL),
+            ("fsconfig-ambiguous", libc::EINVAL),
             ("fsconfig-unproven", libc::EINVAL),
             ("fsconfig-unproven", libc::EPERM),
             ("token-create-known", libc::EINVAL),
             ("token-create-unproven", libc::EINVAL),
+            ("token-create-unproven", libc::EPERM),
             ("token-create", libc::EPERM),
             ("token-create", libc::EOPNOTSUPP),
             ("token-create", libc::ENOSYS),
