@@ -99,17 +99,44 @@ shared-machine mutation); operators satisfy them out of band.
   is unimplemented; the log carries the stage and errno as proof).
   Backports count: RHEL 9.6+ ships token delegation on Linux 5.14,
   so those kernels RUN the bodies. Any other mint outcome —
-  refusal errnos, `ENOSYS` (ambiguous: seccomp can also produce
-  it), userns/mount failures — fails loud, never skips. No release
-  string is read at all, so an unreadable release cannot skip
-  either: the probe runs unconditionally. Nothing to install; run
-  the lane on a token-capable host to execute them. (The
-  `kernel-6.9-token` token name is historic — 6.9 is where upstream
-  gained delegation — and stays pinned as the classifier marker.)
+  `ENOSYS` (ambiguous: seccomp can also produce it), userns/mount
+  failures, other errnos — fails loud, never skips. The one
+  exception is a `token-create EPERM` confirmed by the matched live
+  oracle, which env-skips under the separate `token-mint-refused`
+  prerequisite below. No gate branches on a release string — the
+  refusal proof records it, but an unreadable release renders
+  `unknown` and can neither skip nor block: the probes run
+  unconditionally. Nothing to install; run the lane on a
+  token-capable host to execute them. (The `kernel-6.9-token` token
+  name is historic — 6.9 is where upstream gained delegation — and
+  stays pinned as the classifier marker.)
+- `smoke` and `token_path_allowlist_denies_unlisted_object`
+  (`token_plumbing`) require `token-mint-refused` on kernels that
+  HAVE delegation but refuse the child-userns mint. The reported
+  profile is Rocky 9.9 (kernel 5.14.0-741.22.1.el9_9, FIPS mode,
+  SELinux Enforcing): the delegation `fsconfig` half is accepted,
+  yet `BPF_TOKEN_CREATE` answers `EPERM` for every minter
+  identity. The gate fires ONLY when the product reaches
+  `BPF_TOKEN_CREATE` and receives `EPERM`, AND an independent live
+  oracle in the SAME run — the identical split-flow mint (fresh
+  child userns, same `"0 65534 1"` id maps, same setuid drop to
+  in-ns root, same delegated-bpffs configure + mount, same mint
+  arguments, same process creds/caps/SELinux context) — also fails
+  `token-create` + `EPERM`. Oracle success, any other oracle errno,
+  or an inconclusive oracle leaves the product failure LOUD, as do
+  setup failures (missing fixtures) and post-mint failures (worker
+  exit, leaks, axes mismatch — the oracle never runs for those).
+  The log carries both syscall results plus the guest profile
+  (kernel release, FIPS, SELinux mode, caller context). These legs
+  report `ENV_GATED_SKIP`, excluded from the token pass count —
+  never `PASS`. Nothing to install; run the lane on a mint-capable
+  host to execute them. (The vendor-kernel refusal cause remains
+  open per codex ruling R-AC1.)
 - `selftest-token-smoke` requires `kernel-6.9-token` (the same
-  probe-based property as the `token_plumbing` bodies; exit 4 with
-  the marker instead of exit 0, keeping the selftest `unavailable`
-  contract).
+  probe-based property as the `token_plumbing` bodies) and
+  `token-mint-refused` (the same oracle rule); exit 4 with the
+  marker instead of exit 0, keeping the selftest `unavailable`
+  contract.
 
 ## What is NOT pinned (ambient, record in evidence)
 

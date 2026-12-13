@@ -128,16 +128,18 @@ ENV_GATED_BODIES = {
         "keyutils-and-ENOSYS-pkey-decrypt",),
     ("kryprobe-privilege", "kcrypto_agg",
      "unproven_params_yield_rows_without_params"): ("unproven-params-host",),
-    ("kryprobe-privilege", "token_plumbing", "smoke"): ("kernel-6.9-token",),
+    ("kryprobe-privilege", "token_plumbing", "smoke"): (
+        "kernel-6.9-token", "token-mint-refused"),
     ("kryprobe-privilege", "token_plumbing",
-     "token_path_allowlist_denies_unlisted_object"): ("kernel-6.9-token",),
+     "token_path_allowlist_denies_unlisted_object"): (
+        "kernel-6.9-token", "token-mint-refused"),
 }
 # F-C3 selftest support bodies (same marker shape, gated in
 # `selftest_verdict` below): the version-gated producer exits 4
 # (`unavailable`), so the marker is accepted ONLY at exit 4 — exit 0
 # with a marker, or exit 4 without one, still FAILs.
 SELFTEST_ENV_GATED_BODIES = {
-    "selftest-token-smoke": ("kernel-6.9-token",),
+    "selftest-token-smoke": ("kernel-6.9-token", "token-mint-refused"),
 }
 ENV_GATE_DOC = "docs/lane-environment.md"
 _CANCEL_REQUESTED = False
