@@ -369,5 +369,17 @@ mod tests {
             doc.contains("spike-p6-timestamps"),
             "docs/kcrypto-support.md must carry anchor `spike-p6-timestamps`"
         );
+        // The benchmark pass condition states the frozen tolerant
+        // loss rule verbatim (tombstone-tolerant, never zero-loss):
+        // a future edit reintroducing a zero-tombstone bar under the
+        // "frozen" label fails here.
+        assert!(
+            doc.contains("carries ONLY `adapter.tombstone_evictions`"),
+            "benchmark protocol must state the frozen tolerant loss rule verbatim"
+        );
+        assert!(
+            doc.contains("any other loss key invalidates the leg"),
+            "benchmark protocol must invalidate non-tombstone loss per the frozen rule"
+        );
     }
 }
