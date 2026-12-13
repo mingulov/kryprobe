@@ -396,7 +396,7 @@ fn attach_stage(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> 
     // 9 — darkened families parse but never load); route points are
     // listed by word. Tier-1 MINOR: the zero-validated refusal names
     // SYMBOLS (no program loaded to name), so route membership
-    // excludes route symbols too — otherwise 0 attached reads 0/17,
+    // excludes route symbols too — otherwise 0 attached reads 0/20,
     // not 0/9; with coverage present it reads 0/0 (none validated,
     // none attached).
     let is_core = |point: &&ConfiguredPoint| {
@@ -1084,7 +1084,7 @@ mod tests {
     fn attach_stage_counts_symbols_in_zero_validated_space() {
         // Tier-1 MINOR: the zero-validated refusal names SYMBOLS (no
         // program loaded to name) — route symbols must not inflate
-        // the core denominator (0 attached reads 0/9, not 0/17).
+        // the core denominator (0 attached reads 0/9, not 0/20).
         let points: Vec<ConfiguredPoint> = KCRYPTO_SYMBOLS
             .iter()
             .chain(KCRYPTO_ROUTE_SYMBOLS.iter())

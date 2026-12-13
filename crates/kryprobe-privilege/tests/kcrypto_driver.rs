@@ -489,7 +489,7 @@ fn register_kcrypto_detects_system_instance() {
         && coverage.darkened.is_empty()
     {
         assert_eq!(
-            instances[0].detail, "system kcrypto sensor (9/9 core + 8/8 route fexit points)",
+            instances[0].detail, "system kcrypto sensor (9/9 core + 11/11 route fexit points)",
             "full-host detail shape exact"
         );
     }
@@ -553,7 +553,7 @@ fn plan_proposes_validated_ordinal_probes() {
             assert_eq!(
                 plan.probes.len(),
                 KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
-                "full host plans all 17 probes in {mode:?} mode"
+                "full host plans all 20 probes in {mode:?} mode"
             );
         }
         for (i, probe) in plan.probes.iter().enumerate() {
