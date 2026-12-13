@@ -698,7 +698,16 @@ fn attach_all_points() {
         }
         Err(err) => panic!("sensor load failed: {err}"),
     };
-    assert_eq!(statuses.len(), 21);
+    // Pin, literal on purpose (never computed from the symbol
+    // tables, so object drift fails loud): `load_kcrypto` emits
+    // one status per parsed program, and the true 22-prog
+    // object is the 9 core + 11 route symbol programs plus the
+    // 2 v0.5.0 P3 AEAD lengths twins (`kcrypto_aeadenc_len` /
+    // `kcrypto_aeaddec_len`, own
+    // `fexit/crypto_aead_{encrypt,decrypt}_len` sections). The
+    // twins share their mains' BTF ids and have no
+    // symbol-table row (`KCRYPTO_TWIN_SECTIONS`): 22 = 9+11+2.
+    assert_eq!(statuses.len(), 22);
     // Refused points degrade like production (tier-1 round-13
     // S-MAJOR-2): `Unsupported` records loudly for the survivor
     // audit below instead of failing the matrix; a supplied entry
@@ -711,11 +720,27 @@ fn attach_all_points() {
             // Tier-1 round-14 U-MINOR-1: `Missing` carries the
             // program name while `entries` carry kernel symbols —
             // compare through the prog→symbol map (comparing a
-            // symbol to a program name never fires).
+            // symbol to a program name never fires). Twins are
+            // the exception: they key off their own `_len`
+            // section (no symbol-table row) and these helpers
+            // supply symbols only, so a Missing twin is expected
+            // even when its main's symbol entry is present — for
+            // a twin, "supplied" means a `_len` section entry
+            // (never the main symbol).
             PointStatus::Missing { name } => {
-                let supplied = core_symbol_for_program(name)
-                    .or_else(|| route_symbol_for_program(name))
-                    .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol));
+                let supplied = if is_aeadlen_twin(name) {
+                    let main = core_symbol_for_program(name);
+                    KCRYPTO_TWIN_SECTIONS
+                        .iter()
+                        .find(|(_, m)| Some(*m) == main)
+                        .is_some_and(|(section, _)| {
+                            entries.iter().any(|(entry, _)| entry == section)
+                        })
+                } else {
+                    core_symbol_for_program(name)
+                        .or_else(|| route_symbol_for_program(name))
+                        .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol))
+                };
                 assert!(!supplied, "supplied entry skipped missing: {name}");
             }
             PointStatus::Unsupported { name, detail } => {

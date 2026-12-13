@@ -35,11 +35,11 @@ use kryprobe_privilege::bpfloader::{
 };
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, CoreFamily,
-    KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, RouteResolution,
-    core_symbol_for_program, is_aeadlen_twin, kconfig_from_offsets, load_kcrypto_configured,
-    resolve_akcipher_base, resolve_core_func_presence, resolve_func_presence,
-    resolve_hook_coverage, resolve_kcrypto_bringup, resolve_rng_base, resolve_route_btf_ids,
-    resolve_route_func_presence, route_symbol_for_program,
+    KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, RouteResolution, core_symbol_for_program,
+    is_aeadlen_twin, kconfig_from_offsets, load_kcrypto_configured, resolve_akcipher_base,
+    resolve_core_func_presence, resolve_func_presence, resolve_hook_coverage,
+    resolve_kcrypto_bringup, resolve_rng_base, resolve_route_btf_ids, resolve_route_func_presence,
+    route_symbol_for_program,
 };
 use kryprobe_privilege::kcrypto_backend::{snapshot_ctx, snapshot_keylen};
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
@@ -1005,16 +1005,24 @@ fn configured_entry_writes_kcfg_from_resolver() {
         return;
     };
     let points = &sensor.points;
-    // M1: the 22-prog object carries 9 core points and 11 route
-    // points, each checked independently against live BTF
-    // (post-darken coverage): validated hooks load + attach or
-    // refuse loudly at exactly one staged point
+    // M1: the 22-prog object carries 9 core mains + 11 route
+    // points plus the 2 v0.5.0 P3 AEAD lengths twins
+    // (`kcrypto_aeadenc_len` / `kcrypto_aeaddec_len`, own
+    // `fexit/crypto_aead_{encrypt,decrypt}_len` sections), each
+    // checked independently against live BTF (post-darken
+    // coverage): validated hooks load + attach or refuse loudly
+    // at exactly one staged point
     // ([`assert_validated_point_shape`]); missing/incompatible/
-    // darkened ones skip as `Missing` (never attached).
+    // darkened ones skip as `Missing` (never attached). The
+    // count is a literal pin (never computed from the symbol
+    // tables): configured points ride the staged per-program
+    // statuses, and the twins share their mains' BTF ids with
+    // no symbol-table row (`KCRYPTO_TWIN_SECTIONS`), so
+    // 22 = 9 + 11 + 2 — the symbol tables alone sum to 20.
     assert_eq!(
         points.len(),
-        KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
-        "the matrix is 9 core + 11 route points"
+        22,
+        "the matrix is 9 core + 11 route + 2 AEAD twins = 22 programs"
     );
     // R2-m3: exact identity sets BEFORE outcome checks — duplicates
     // rejected first (a duplicate must never substitute for an
@@ -1044,7 +1052,9 @@ fn configured_entry_writes_kcfg_from_resolver() {
     let core_names: HashSet<&str> = unique.difference(&route_names).copied().collect();
     let want_core: HashSet<&str> = object_programs.difference(&want_route).copied().collect();
     assert_eq!(core_names, want_core, "exact core identity set");
-    assert_eq!(core_names.len(), KCRYPTO_SYMBOLS.len(), "9 core points");
+    // Core side = 9 mains + the 2 AEAD lengths twins (twins
+    // classify core: no route symbol; see the 22 pin above).
+    assert_eq!(core_names.len(), 11, "9 core mains + 2 AEAD lengths twins");
     // Tier-1 MAJOR: post-darken coverage drives BOTH arms — core
     // hooks validate per-hook and darken per-family (D4.1), so a
     // drifted/darkened kernel the product supports must pass here,
@@ -1140,7 +1150,9 @@ fn configured_entry_writes_kcfg_from_resolver() {
             }
         }
     }
-    assert_eq!(core, KCRYPTO_SYMBOLS.len(), "9 core points");
+    // Same core-side decomposition as `core_names` above:
+    // 9 mains + 2 AEAD lengths twins = 11 non-route points.
+    assert_eq!(core, 11, "9 core mains + 2 AEAD lengths twins");
     // Survivor-derived counts (tier-1 round-13 S-MAJOR-2): on a
     // refusing kernel fewer than the validated hooks attach — the
     // links pin the `Attached` points and the progs pin the
