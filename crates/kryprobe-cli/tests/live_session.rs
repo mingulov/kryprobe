@@ -1408,8 +1408,9 @@ fn live_capture_proves_session() {
     // skcipher bounds are 18, not 20 (G9 kworker-miss finding: cbc(aes)
     // is cryptd-async here and ~1% of kworker completions never reach
     // BPF — see the driver test comment + evidence/review-remain/
-    // g9-kworker-miss/). Sync families below stay at full fixture
-    // counts (no kworker leg, exact every run).
+    // g9-kworker-miss/). Other sync families pin full fixture counts
+    // (no kworker leg); shash finup is a lower bound instead (L4 F2:
+    // ambient variance — see the assert comment).
     assert!(
         sum_obs(
             &outcome.observations,
@@ -1439,12 +1440,19 @@ fn live_capture_proves_session() {
         sum_obs(&outcome.observations, "shash", "digest", "ok", "sha512") >= 8,
         "shash digest rows decode"
     );
-    assert_eq!(
-        sum_obs(&outcome.observations, "shash", "finup", "ok", "sha512"),
-        4,
-        "one shash finup per prepared clone"
+    // Ambient-proof lower bound (L4 F2): identical FIPS-guest runs
+    // observed 4, 7, and 34 shash-finup calls — ambient-system
+    // sha512-finup pollution lands in these agg rows, which carry no
+    // tgid, so driven-only exactness here would need a ctx join
+    // (disproportionate; the ctx suites already prove per-process
+    // exactness). Byte/caller exactness below stays exact by scoping
+    // to the rows our own tgid claims via `who` rows.
+    assert!(
+        sum_obs(&outcome.observations, "shash", "finup", "ok", "sha512") >= 4,
+        "driven finups present (ambient may add); breakdown: {}",
+        breakdown(&outcome.observations)
     );
-    let finups: Vec<_> = outcome
+    let all_finups: Vec<_> = outcome
         .observations
         .iter()
         .filter(|o| {
@@ -1454,6 +1462,31 @@ fn live_capture_proves_session() {
                 && o.backend_payload["algorithm"] == "sha512"
         })
         .collect();
+    println!(
+        "live_capture_proves_session: {} shash-finup agg rows total",
+        all_finups.len()
+    );
+    // Driven-only scoping (L4 F2 companion): agg rows carry no tgid,
+    // so the byte/caller exactness below applies to the rows our own
+    // tgid claims via `who` rows; ambient finup rows (the pollution
+    // behind the 4/7/34 variance) are covered only by the lower bound
+    // above. An empty driven set fails loud at the bytes assert
+    // (0 != 64), never a silent pass.
+    let own = std::process::id();
+    let finups: Vec<_> = all_finups
+        .into_iter()
+        .filter(|row| {
+            outcome.observations.iter().any(|o| {
+                row_kind(o) == "who"
+                    && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
+                    && o.backend_payload["tgid"] == own
+            })
+        })
+        .collect();
+    println!(
+        "live_capture_proves_session: {} driven finup rows (own tgid)",
+        finups.len()
+    );
     assert_eq!(
         finups
             .iter()
