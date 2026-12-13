@@ -337,8 +337,9 @@ fn token_path_allowlist_denies_unlisted_object() {
 /// confirms it. Root-only, mint-only (no fixtures, no BPF loads); on
 /// a capable host this exercises the DISAGREEMENT arm (stipulated
 /// product EPERM + genuine oracle success → no gate), on el9 the
-/// agreement arm. Invisible to lane accounting (the sudo lane runs
-/// `--exact` bodies only) and to unprivileged runs (euid gate).
+/// agreement arm. Registered lane body (the sudo lane reconciles the
+/// full `--ignored --list` inventory exactly) and euid-gated for
+/// unprivileged runs.
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn refused_gate_matches_live_oracle() {

@@ -82,7 +82,8 @@ EXPECTED = {
         "kcrypto_backend::tests::finish_session_quiescent_under_hammer_freezes_terminal",
     ],
     ("kryprobe-privilege", "token_plumbing"): [
-        "smoke", "token_path_allowlist_denies_unlisted_object"],
+        "smoke", "token_path_allowlist_denies_unlisted_object",
+        "refused_gate_matches_live_oracle"],
     ("kryprobe-testkit", "guest_ledger"): ["guest_ledger_matches_scenario_contract"],
 }
 LAB_SUITE = ("kryprobe-testkit", "guest_ledger")
