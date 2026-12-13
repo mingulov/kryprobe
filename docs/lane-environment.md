@@ -119,6 +119,16 @@ shared-machine mutation); operators satisfy them out of band.
   token-capable host to execute them. (The `kernel-6.9-token` token
   name is historic — 6.9 is where upstream gained delegation — and
   stays pinned as the classifier marker.)
+  KNOWN LIMITATION (accepted residual per codex ruling R-AC2): on a
+  token-capable kernel, a command-selective LSM that returns `EINVAL`
+  for both the real `BPF_TOKEN_CREATE` call and its invalid-fd retry
+  — while `BPF_MAP_GET_NEXT_ID` remains callable and the NULL probe
+  returns pre-hook `EFAULT` — produces a false `ENV_GATED_SKIP`.
+  No supported lane has an identified instance of that denial
+  (standard LSM denials are `EACCES`/`EPERM` and stay loud), and the
+  probes produce the same observations on a genuinely token-less
+  kernel, so the shapes cannot be distinguished without audit
+  scraping.
 - `smoke` and `token_path_allowlist_denies_unlisted_object`
   (`token_plumbing`) require `token-mint-refused` on kernels that
   HAVE delegation but refuse the child-userns mint. The reported
