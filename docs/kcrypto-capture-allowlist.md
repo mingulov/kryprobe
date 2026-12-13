@@ -30,7 +30,7 @@ counts, return/error class, timestamps, PID/TGID/comm/cgroup metadata,
 and kernel/build metadata. Every field below cites the §9 category it
 falls under (plus the sharper kp2 section where one exists).
 
-## `KCFG`: loader-written config, not observations (104B `KConfig`)
+## `KCFG`: loader-written config, not observations (124B `KConfig`)
 
 Written once by `load_kcrypto_configured` from live-BTF resolution
 (`kconfig_from_offsets`); never touched by traffic. WHY: kernel/build
@@ -69,6 +69,13 @@ the BPF cannot chase request→tfm→algorithm.
 | `alg_name_len` | u32 | BTF `crypto_alg.cra_name` array extent, clamped to 128 (R5-M1) | kernel layout metadata (read bound + scan backstop, not an observation) |
 | `alg_drv_len` | u32 | BTF `crypto_alg.cra_driver_name` array extent, clamped to 128 (R5-M1) | kernel layout metadata (read bound + scan backstop, not an observation) |
 | `type_tfmsize_off` | u32 | BTF `crypto_type.tfmsize` member offset | kernel layout metadata (alloc-chase fix: the alloc return is `tfmsize` bytes before the `crypto_tfm`) |
+| `aead_assoclen_off` | u32 | BTF `aead_request.assoclen` (v0.5.0 P3) | kernel layout metadata |
+| `aead_authsize_off` | u32 | BTF `crypto_aead.authsize`, frontend-relative (v0.5.0 P3) | kernel layout metadata (zero is a legitimate offset — resolution rides `aead_len_ok`) |
+| `aead_base_off` | u32 | BTF `crypto_aead.base` (v0.5.0 P2/P3) | kernel layout metadata (base→frontend denormalization) |
+| `sk_base_off` | u32 | BTF `crypto_skcipher.base` (v0.5.0 P2) | kernel layout metadata (base→frontend denormalization) |
+| `aead_len_ok` | u8 | nonzero iff the three P3 words resolved (v0.5.0 P3) | resolution flag, not an observation |
+| `setkey_ok` | u8 | nonzero iff both frontend-base words resolved (v0.5.0 P2) | resolution flag, not an observation |
+| `_pad5` | 2B | zero | reserved, always 0 |
 
 ## `KAGG` key: attribution head + identity (260B `KAgg`)
 
@@ -214,7 +221,33 @@ faults.
 | `min_keysize` | u32 | per-family min-keysize member | kernel/build metadata (a bound, never key bytes) |
 | `max_keysize` | u32 | per-family max-keysize member | kernel/build metadata (a bound, never key bytes) |
 
-## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 17 program slots)
+## `KKEYLEN`: per-identity setkey-length state (32B `VKeyLen`, v0.5.0 P2)
+
+Plain hash `u64 → VKeyLen`, 256 entries (`KERR`/`KPARAMS`
+precedent), written by the skcipher/AEAD setkey fexit legs only.
+The key is the setkey identity hash (family + canonical
+`cra_name`/`cra_driver_name` under the dedicated setkey domain tag —
+identity-scoped, never result/context). The value is last-writer
+scalar state: success/failed tallies, first/last successful lengths,
+the rekey flag, and the last failed errno. Setkey emits no `KAGG`
+row and touches no aggregate lane — this map is its only record.
+
+The legs read arg0 (the frontend transform, for the identity chase)
+and arg2 (the scalar key length — the capture) and never arg1 (the
+key buffer): no read in the setkey path touches key bytes, so no
+key material can land here by construction. A missing row means
+"no setkey observed" (userspace renders unknown — never zero).
+
+| Field | Bytes | Source | WHY (kp2 §9) |
+|---|---|---|---|
+| `success_obs` | u64 | successful setkey observations (`status == 0`) | return/error class tallies (kp2 §9) |
+| `failed_obs` | u64 | failed setkey observations (`status != 0`) | return/error class tallies (kp2 §9) |
+| `first_len` | u32 | first successful key length | scalar byte count (kp2 §9; a length, never key bytes) |
+| `last_len` | u32 | last successful key length | scalar byte count (kp2 §9; a length, never key bytes) |
+| `mixed` | u32 | nonzero iff two distinct successful lengths were observed | coverage flag (kp2 §8: rekeyed lengths render unknown, never a guess) |
+| `last_status` | i32 | native errno of the last failed setkey | return/error class (kp2 §9) |
+
+## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 19 program slots)
 
 `KWHO`/`KERR`/`KPARAMS` insert-failure flag: each failure bumps the
 failing program's slot on the current CPU, each increment saturating
@@ -228,7 +261,7 @@ insertion loss), and it is a flag, never an exact lost-call count —
 unreadable map refuses measurement (never healthy-zero).
 (Insert failures only — queued chase-skips ride `KQSKIP` below.)
 
-## `KQSKIP`: queued-omission counter (tier-2 C5; exact per-CPU `u64` x 17 program slots)
+## `KQSKIP`: queued-omission counter (tier-2 C5; exact per-CPU `u64` x 19 program slots)
 
 Deliberate-omission counter: each time a gated raw leg skips its
 length/chase/name reads on a queued return, it bumps its own
@@ -255,12 +288,15 @@ Zeros mean unreadable (own explicit bucket, never merged).
 | `uid` | u32 | event-time uid (low 32) | uid metadata (kp2 §9) |
 | `start_ns` | u64 | `task_struct.group_leader->start_time` via BTF offsets, iff `start_ok` + `gl_ok` (0 = unreadable) | process-lifetime discriminator (kp2 §9) |
 
-## `KCTX` value: context counters (56B `VCtx`, ctx-v1)
+## `KCTX` value: context counters (112B `VCtx`, ctx-v1)
 
 Per-CPU lanes, userspace-folded (`fold_vctx`: saturating sums, min
 `first_ns` over busy lanes, max `last_ns`). Same discipline as
 `VAgg` minus the always-zero `lat` histogram (C4: no durations from a
-single edge).
+single edge). The v0.5.0 P3 AEAD tail folds alongside (sums and
+unknown-tallies saturate; the tag width rides the unique agreed
+value, any disagreement folds to mixed with a zeroed value). The
+AEAD legs are the only tail writers — non-AEAD rows hold zeros.
 
 | Field | Bytes | Source | WHY (kp2 §9) |
 |---|---|---|---|
@@ -271,6 +307,14 @@ single edge).
 | `queued` | u64 | `-EINPROGRESS`/`-EBUSY` return | return/error class tallies (kp2 §9) |
 | `first_ns` | u64 | first seen-edge `ktime` per lane | timestamps (kp2 §9) |
 | `last_ns` | u64 | last seen-edge `ktime` per lane | timestamps (kp2 §9) |
+| `assoclen_bytes` | u64 | summed `aead_request.assoclen` over assoclen-valid AEAD observations (v0.5.0 P3) | scalar byte counts (kp2 §9; lengths, never AAD bytes) |
+| `assoclen_unknown` | u64 | AEAD observations whose `assoclen` chase failed (v0.5.0 P3) | scalar omission count (kp2 §8 capture integrity) |
+| `cryptlen_bytes` | u64 | summed `aead_request.cryptlen` over cryptlen-valid AEAD observations (v0.5.0 P3) | scalar byte counts (kp2 §9; validity-gated, unlike the legacy `bytes` head word) |
+| `cryptlen_unknown` | u64 | AEAD observations whose `cryptlen` chase failed (v0.5.0 P3) | scalar omission count (kp2 §8) |
+| `authsize_value` | u32 | tag width while unmixed (v0.5.0 P3) | scalar byte count (kp2 §9; a width, never tag bytes) |
+| `authsize_mixed` | u32 | nonzero iff distinct tag widths were observed (v0.5.0 P3) | coverage flag (kp2 §8: mixed widths render unknown, never a guess) |
+| `authsize_known` | u64 | AEAD observations with a valid `authsize` chase (v0.5.0 P3) | scalar observation count (kp2 §8) |
+| `authsize_unknown` | u64 | AEAD observations whose `authsize` chase failed (v0.5.0 P3) | scalar omission count (kp2 §8) |
 
 ## `KCTX_DROPS` / `KCTLCLOSED` / `KCTLCOUNT` / `KCTXOVF` (ctx-v1 control)
 

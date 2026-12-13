@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! v0.5.0 P2/P3 twin + privacy backstops (unprivileged).
+//!
+//! The BPF sensor owns the `KConfig`/`VCtx`/`VKeyLen` originals; the
+//! host mirrors in `kryprobe_abi` duplicate them. The layout pins
+//! (`kcrypto_layout.rs`, `ctx_layout.rs`) pin the host side; these
+//! tests pin the BPF side by source inspection (same
+//! `include_str!` discipline as `kprog_lanes.rs`), plus the P2
+//! privacy proof: the setkey legs read the scalar length argument
+//! and never the key buffer (positive control: `arg(0)` + `arg(2)`
+//! present; `arg(1)` absent).
+
+/// Extract the top-level function body starting at `marker` (the `fn
+/// name` line): brace-match from the signature's opening brace to its
+/// balance. Panics when the marker or the balance is missing (the
+/// sensor moved — the test must move with it, loudly).
+fn fn_body<'a>(src: &'a str, marker: &str) -> &'a str {
+    let start = src
+        .find(marker)
+        .unwrap_or_else(|| panic!("BPF twin missing `{marker}`"));
+    let open = src[start..]
+        .find('{')
+        .unwrap_or_else(|| panic!("BPF twin `{marker}` has no body"));
+    let mut depth = 0u32;
+    let mut end = start + open;
+    for (i, byte) in src[start + open..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + open + i + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(depth, 0, "BPF twin `{marker}` body never balances");
+    &src[start..end]
+}
+
+#[test]
+fn bpf_kconfig_carries_p2p3_tail_in_order() {
+    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
+    let body = fn_body(src, "struct KConfig");
+    let mut at = 0usize;
+    for field in [
+        "pub aead_assoclen_off: u32,",
+        "pub aead_authsize_off: u32,",
+        "pub aead_base_off: u32,",
+        "pub sk_base_off: u32,",
+        "pub aead_len_ok: u8,",
+        "pub setkey_ok: u8,",
+        "pub _pad5: [u8; 2],",
+    ] {
+        let found = body[at..]
+            .find(field)
+            .unwrap_or_else(|| panic!("BPF KConfig twin missing `{field}`"));
+        at += found + field.len();
+    }
+    assert!(
+        src.contains("const _: () = assert!(size_of::<KConfig>() == 124);"),
+        "BPF twin must pin KConfig at 124B"
+    );
+}
+
+#[test]
+fn bpf_vctx_carries_aead_tail_in_order() {
+    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
+    let body = fn_body(src, "struct VCtx");
+    let mut at = 0usize;
+    for field in [
+        "pub assoclen_bytes: u64,",
+        "pub assoclen_unknown: u64,",
+        "pub cryptlen_bytes: u64,",
+        "pub cryptlen_unknown: u64,",
+        "pub authsize_value: u32,",
+        "pub authsize_mixed: u32,",
+        "pub authsize_known: u64,",
+        "pub authsize_unknown: u64,",
+    ] {
+        let found = body[at..]
+            .find(field)
+            .unwrap_or_else(|| panic!("BPF VCtx twin missing `{field}`"));
+        at += found + field.len();
+    }
+    assert!(
+        src.contains("const _: () = assert!(size_of::<VCtx>() == 112);"),
+        "BPF twin must pin VCtx at 112B"
+    );
+}
+
+#[test]
+fn bpf_vkeylen_mirror_matches_host_layout() {
+    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
+    let body = fn_body(src, "struct VKeyLen");
+    let mut at = 0usize;
+    for field in [
+        "pub success_obs: u64,",
+        "pub failed_obs: u64,",
+        "pub first_len: u32,",
+        "pub last_len: u32,",
+        "pub mixed: u32,",
+        "pub last_status: i32,",
+    ] {
+        let found = body[at..]
+            .find(field)
+            .unwrap_or_else(|| panic!("BPF VKeyLen twin missing `{field}`"));
+        at += found + field.len();
+    }
+    assert!(
+        src.contains("const _: () = assert!(size_of::<VKeyLen>() == 32);"),
+        "BPF twin must pin VKeyLen at 32B"
+    );
+}
+
+#[test]
+fn setkey_legs_read_len_arg_and_never_the_key_buffer() {
+    // P2 privacy proof (unprivileged half; the privileged
+    // `canary_kcrypto` byte-scan is the live half): each setkey leg
+    // reads arg0 (the frontend transform, for identity) and arg2
+    // (the scalar key length — the capture) and provably never
+    // references arg1 (the key buffer). The positive controls
+    // (`arg(0)` + `arg(2)` present) keep the test honest: an empty
+    // or mis-extracted body fails instead of passing vacuously.
+    // The shared `setkey_observe` helper takes scalars only (no
+    // `.arg(` call at all), so the buffer is unreachable there by
+    // construction, not just by inspection.
+    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
+    for leg in ["fn kcrypto_setkey_sk_inner", "fn kcrypto_setkey_aead_inner"] {
+        let body = fn_body(src, leg);
+        assert!(
+            body.contains("arg(0)"),
+            "{leg} must read the transform argument"
+        );
+        assert!(
+            body.contains("arg(2)"),
+            "{leg} must read the scalar key-length argument"
+        );
+        assert!(
+            !body.contains("arg(1)"),
+            "{leg} must never reference the key buffer argument"
+        );
+    }
+    let shared = fn_body(src, "fn setkey_observe");
+    assert!(
+        !shared.contains(".arg("),
+        "setkey_observe must take scalars only (no argument reads)"
+    );
+}
+
+#[test]
+fn aead_twins_fold_assoclen_and_authsize() {
+    // P3 twin proof: the AEAD lengths twins (`kcrypto_aeadenc_len` /
+    // `kcrypto_aeaddec_len` — separate 512B frames, since no frame
+    // carries the lengths through `observe`, LLVM-proven) recompute
+    // the row hash via the shared `fill_row_key` discipline, route
+    // their reads through `read_aead_lens` (validity-gated
+    // `try_read_u32` per scalar — faults are unknown, never folded
+    // zeros), and fold into the live lane. A twin that stopped
+    // folding lengths fails here.
+    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
+    for twin in ["fn kcrypto_aeadenc_len", "fn kcrypto_aeaddec_len"] {
+        let body = fn_body(src, twin);
+        assert!(
+            body.contains("aeadlen_observe("),
+            "{twin} must run the shared twin observation"
+        );
+        assert!(
+            body.contains("fence_admit(") && body.contains("fence_release("),
+            "{twin} must fence its KCTX writes like every program"
+        );
+    }
+    let shared = fn_body(src, "fn aeadlen_observe");
+    assert!(
+        shared.contains("fill_row_key("),
+        "aeadlen_observe must recompute kh via the shared key fill"
+    );
+    assert!(
+        shared.contains("read_aead_lens(&mut lens, req, tfm,"),
+        "aeadlen_observe must route reads through read_aead_lens"
+    );
+    assert!(
+        shared.contains("update_aead_tail(found, &lens)"),
+        "aeadlen_observe must fold into the live lane"
+    );
+    let reader = fn_body(src, "fn read_aead_lens");
+    assert!(
+        reader.contains("try_read_u32"),
+        "read_aead_lens must validity-gate every scalar"
+    );
+    // The tail words read inline (no tuple — frame budget), gated
+    // on `aead_len_ok`.
+    for word in [
+        "aead_assoclen_off",
+        "aead_authsize_off",
+        "aead_base_off",
+        "aead_len_ok",
+    ] {
+        assert!(reader.contains(word), "read_aead_lens must use `{word}`");
+    }
+}

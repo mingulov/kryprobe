@@ -17,7 +17,7 @@
 
 use super::codec::WorkloadWriteError;
 use super::model::{GroupBy, ReportRow, ReportVersion, WorkloadReport, WorkloadSelector};
-use kryprobe_core::kcrypto::TfmFlagsState;
+use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, LenState, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, Relationship, ScopeDecision, SnapshotConsistency,
     WorkloadIdentity, decide_workload_scope,
@@ -343,7 +343,7 @@ impl WorkloadReport {
         text.push_str(&format!("rows ({}):\n", self.rows.len()));
         if self.version == ReportVersion::V4 {
             text.push_str(
-                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY\n",
+                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH\n",
             );
         } else {
             text.push_str(
@@ -376,7 +376,7 @@ impl WorkloadReport {
             }
             if self.version == ReportVersion::V4 {
                 text.push_str(&format!(
-                    "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                    "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
                     row.context.kh,
                     row.context.cgroup,
                     row.context.tgid,
@@ -395,6 +395,8 @@ impl WorkloadReport {
                     render_ancestor(row),
                     render_tfm_flags(&row.tfm_flags),
                     row.setkey_presence.wire_name(),
+                    render_aead_lengths(&row.aead_lengths),
+                    render_key_length(&row.key_length),
                 ));
             } else {
                 text.push_str(&format!(
@@ -519,6 +521,51 @@ fn render_tfm_flags(state: &TfmFlagsState) -> String {
             format!("{flags}/fips={fips}")
         }
         TfmFlagsState::Unknown(reason) => format!("unknown({})", reason.wire_name()),
+    }
+}
+
+/// One v4 AEAD lens cell: the exact sum when known (a genuine
+/// zero reads `0`, never `unknown`), `<sum>+<n>?(<reason>)` when
+/// partial, `unknown(<reason>)` otherwise — matching the stored
+/// v4 evidence exactly.
+fn render_len_state(state: &LenState) -> String {
+    match state {
+        LenState::Known { bytes } => bytes.to_string(),
+        LenState::Partial {
+            bytes,
+            unknown_events,
+            reason,
+        } => format!("{bytes}+{unknown_events}?({})", reason.wire_name()),
+        LenState::Unknown(reason) => format!("unknown({})", reason.wire_name()),
+    }
+}
+
+/// One v4 `AEAD_LENGTHS` cell: the three lens cells (comma
+/// joins — the row is space-separated, so no lens cell may
+/// contain a space).
+fn render_aead_lengths(evidence: &AeadRowEvidence) -> String {
+    format!(
+        "assoc={},crypt={},auth={}",
+        render_len_state(&evidence.assoclen),
+        render_len_state(&evidence.cryptlen),
+        render_len_state(&evidence.authsize),
+    )
+}
+
+/// One v4 `KEY_LENGTH` cell: `<len>B(<ok>ok,<fail>failed)` when a
+/// setkey succeeded, `failed(errno=<e>,attempts=<n>)` when none
+/// did, `unknown(<reason>)` otherwise.
+fn render_key_length(state: &KeyLenState) -> String {
+    match state {
+        KeyLenState::Known {
+            length,
+            successes,
+            failures,
+        } => format!("{length}B({successes}ok,{failures}failed)"),
+        KeyLenState::Failed { errno, attempts } => {
+            format!("failed(errno={errno},attempts={attempts})")
+        }
+        KeyLenState::Unknown(reason) => format!("unknown({})", reason.wire_name()),
     }
 }
 
@@ -701,6 +748,8 @@ mod tests {
             evidence: None,
             tfm_flags: TfmFlagsState::unknown_default(),
             setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::UnknownLifetime,
+            aead_lengths: AeadRowEvidence::absent_default(),
+            key_length: KeyLenState::unknown_default(),
         }
     }
 

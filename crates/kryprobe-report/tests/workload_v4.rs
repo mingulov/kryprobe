@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! v0.5.0 P1/P4 workload-report-v4 evidence suite (Task A):
-//! explicit known/unknown transform evidence in stored bytes and
-//! human render, version coherence (v2/v3 frozen shapes refuse
-//! known evidence), validator mutations, privacy canaries, and
-//! v2/v3 decode preservation.
+//! v0.5.0 workload-report-v4 evidence suite (Phase 1, round-1 merge):
+//! explicit known/partial/unknown transform (P1/P4) and length (P2/P3)
+//! evidence in stored bytes and human render, version coherence
+//! (v2/v3 frozen shapes refuse joined evidence), validator
+//! mutations, privacy canaries, and v2/v3 decode preservation.
 
-use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmUnknownReason};
+use kryprobe_core::kcrypto::{
+    AeadRowEvidence, KeyLenState, KeyLenUnknownReason, LenState, LenUnknownReason, SetkeyPresence,
+    TfmFlagsState, TfmUnknownReason,
+};
 use kryprobe_core::workload::{
     AttributionEvidence, ContextIdentity, CountOperand, ExecutionKind, Relationship,
     ScopePartition, SnapshotConsistency, WorkloadIdentity,
@@ -18,15 +21,37 @@ use kryprobe_report::workload::{
 
 const SESSION: &str = "0123456789abcdef0123456789abcdef";
 
-fn row(flags: TfmFlagsState, setkey: SetkeyPresence) -> ReportRowInput {
+fn known_lens(assoc: u64, crypt: u64, auth: u64) -> AeadRowEvidence {
+    AeadRowEvidence {
+        assoclen: LenState::Known { bytes: assoc },
+        cryptlen: LenState::Known { bytes: crypt },
+        authsize: LenState::Known { bytes: auth },
+    }
+}
+
+fn known(word: u32, fips: Option<bool>) -> TfmFlagsState {
+    TfmFlagsState::Known {
+        flags: word,
+        fips_compliance: fips,
+    }
+}
+
+fn row(
+    flags: TfmFlagsState,
+    setkey: SetkeyPresence,
+    aead: AeadRowEvidence,
+    key_length: KeyLenState,
+) -> ReportRowInput {
     ReportRowInput {
         context: ContextIdentity::new(7, 43812, 1000, 1000, 150, ExecutionKind::Proc),
         calls: 50,
-        native: NativeIdentity::new(1, 3, 0, 0, "cbc(aes)", Some("cbc-aes-aesni")),
+        native: NativeIdentity::new(2, 3, 0, 0, "gcm(aes)", Some("gcm-aes-aesni")),
         identity: WorkloadIdentity::none(),
         evidence: AttributionEvidence::unresolved(Relationship::HookContext),
         tfm_flags: flags,
         setkey_presence: setkey,
+        aead_lengths: aead,
+        key_length,
     }
 }
 
@@ -66,17 +91,19 @@ fn input(
     }
 }
 
-fn known(word: u32, fips: Option<bool>) -> TfmFlagsState {
-    TfmFlagsState::Known {
-        flags: word,
-        fips_compliance: fips,
-    }
-}
-
 #[test]
 fn v4_round_trip_preserves_evidence_and_version() {
     let report = assemble(input(
-        vec![row(known(0x21, Some(true)), SetkeyPresence::Successful)],
+        vec![row(
+            known(0x21, Some(true)),
+            SetkeyPresence::Successful,
+            known_lens(100, 1120, 16),
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        )],
         ReportVersion::V4,
         Some(WorkloadWindow::Complete),
     ))
@@ -94,6 +121,20 @@ fn v4_round_trip_preserves_evidence_and_version() {
         value["contexts"][0]["setkey_presence"]["state"],
         "successful"
     );
+    assert_eq!(
+        value["contexts"][0]["aead_lengths"]["cryptlen"]["state"],
+        "known"
+    );
+    assert_eq!(
+        value["contexts"][0]["aead_lengths"]["cryptlen"]["bytes"],
+        "1120"
+    );
+    assert_eq!(
+        value["contexts"][0]["aead_lengths"]["authsize"]["bytes"],
+        "16"
+    );
+    assert_eq!(value["contexts"][0]["key_length"]["state"], "known");
+    assert_eq!(value["contexts"][0]["key_length"]["length"], 32);
     assert!(
         workload_v4::validate_workload_v4(&value).is_empty(),
         "v4 wrapper accepts v4 bytes"
@@ -111,7 +152,15 @@ fn v4_round_trip_preserves_evidence_and_version() {
 #[test]
 fn v4_measured_zero_is_known_and_distinct_from_unknown() {
     let zero = assemble(input(
-        vec![row(known(0, Some(false)), SetkeyPresence::Failed)],
+        vec![row(
+            known(0, Some(false)),
+            SetkeyPresence::Failed,
+            known_lens(0, 0, 0),
+            KeyLenState::Failed {
+                errno: -22,
+                attempts: 1,
+            },
+        )],
         ReportVersion::V4,
         Some(WorkloadWindow::Interrupted),
     ))
@@ -122,9 +171,18 @@ fn v4_measured_zero_is_known_and_distinct_from_unknown() {
         text.contains("\"flags\":0"),
         "measured zero encodes as data: {text}"
     );
+    assert!(
+        text.contains("\"bytes\":\"0\""),
+        "measured zero encodes as data: {text}"
+    );
     let replay = report_from_bytes(&bytes).expect("replays");
     assert_eq!(replay.rows[0].tfm_flags, known(0, Some(false)));
     assert_ne!(replay.rows[0].tfm_flags, TfmFlagsState::unknown_default());
+    assert_eq!(replay.rows[0].aead_lengths, known_lens(0, 0, 0));
+    assert_ne!(
+        replay.rows[0].aead_lengths,
+        AeadRowEvidence::absent_default()
+    );
     let rendered = replay.render_text();
     assert!(
         rendered.contains("0/fips=false"),
@@ -134,6 +192,14 @@ fn v4_measured_zero_is_known_and_distinct_from_unknown() {
         rendered.contains("failed"),
         "setkey cell renders: {rendered}"
     );
+    assert!(
+        rendered.contains("assoc=0,crypt=0,auth=0"),
+        "render shows measured zeros, not unknown: {rendered}"
+    );
+    assert!(
+        rendered.contains("failed(errno=-22,attempts=1)"),
+        "failed key renders: {rendered}"
+    );
 }
 
 #[test]
@@ -141,11 +207,18 @@ fn v4_unknown_reasons_and_unvalidated_fips_stay_explicit() {
     let mut second = row(
         TfmFlagsState::Unknown(TfmUnknownReason::StaleAssociation),
         SetkeyPresence::PreAttach,
+        AeadRowEvidence::absent_default(),
+        KeyLenState::unknown_default(),
     );
     second.context = ContextIdentity::new(9, 43813, 1001, 1000, 150, ExecutionKind::Proc);
     let report = assemble(input(
         vec![
-            row(known(32, None), SetkeyPresence::NoObservedSetkey),
+            row(
+                known(32, None),
+                SetkeyPresence::NoObservedSetkey,
+                AeadRowEvidence::absent_default(),
+                KeyLenState::unknown_default(),
+            ),
             second,
         ],
         ReportVersion::V4,
@@ -166,7 +239,7 @@ fn v4_unknown_reasons_and_unvalidated_fips_stay_explicit() {
         "v4 header: {rendered}"
     );
     assert!(
-        rendered.contains("TFM_FLAGS SETKEY"),
+        rendered.contains("TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH"),
         "v4 columns: {rendered}"
     );
     assert!(
@@ -188,6 +261,95 @@ fn v4_unknown_reasons_and_unvalidated_fips_stay_explicit() {
 }
 
 #[test]
+fn v4_partial_unknown_and_not_aead_stay_explicit() {
+    let mut second = row(
+        TfmFlagsState::unknown_default(),
+        SetkeyPresence::UnknownLifetime,
+        AeadRowEvidence {
+            assoclen: LenState::Unknown(LenUnknownReason::NotAead),
+            cryptlen: LenState::Unknown(LenUnknownReason::NotAead),
+            authsize: LenState::Unknown(LenUnknownReason::NotAead),
+        },
+        KeyLenState::Unknown(KeyLenUnknownReason::NoSetkey),
+    );
+    second.context = ContextIdentity::new(9, 43813, 1001, 1000, 150, ExecutionKind::Proc);
+    second.native = NativeIdentity::new(1, 3, 0, 0, "cbc(aes)", Some("cbc-aes-aesni"));
+    let report = assemble(input(
+        vec![
+            row(
+                TfmFlagsState::unknown_default(),
+                SetkeyPresence::UnknownLifetime,
+                AeadRowEvidence {
+                    assoclen: LenState::Known { bytes: 100 },
+                    cryptlen: LenState::Partial {
+                        bytes: 1120,
+                        unknown_events: 2,
+                        reason: LenUnknownReason::ChaseUnreadable,
+                    },
+                    authsize: LenState::Unknown(LenUnknownReason::MixedAuthsize),
+                },
+                KeyLenState::Known {
+                    length: 16,
+                    successes: 1,
+                    failures: 3,
+                },
+            ),
+            second,
+        ],
+        ReportVersion::V4,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect("assembles");
+    let bytes = report.to_json_bytes().expect("encodes");
+    let replay = report_from_bytes(&bytes).expect("replays");
+    assert_eq!(
+        replay.rows[0].aead_lengths.cryptlen,
+        LenState::Partial {
+            bytes: 1120,
+            unknown_events: 2,
+            reason: LenUnknownReason::ChaseUnreadable,
+        }
+    );
+    assert_eq!(
+        replay.rows[0].aead_lengths.authsize,
+        LenState::Unknown(LenUnknownReason::MixedAuthsize)
+    );
+    assert_eq!(
+        replay.rows[1].key_length,
+        KeyLenState::Unknown(KeyLenUnknownReason::NoSetkey)
+    );
+    let rendered = replay.render_text();
+    assert!(
+        rendered.starts_with("workload-report v4 "),
+        "v4 header: {rendered}"
+    );
+    assert!(
+        rendered.contains("TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH"),
+        "v4 columns: {rendered}"
+    );
+    assert!(
+        rendered.contains("1120+2?(chase_unreadable)"),
+        "partial renders sum plus unknown count: {rendered}"
+    );
+    assert!(
+        rendered.contains("unknown(mixed_authsize)"),
+        "mixed width renders unknown: {rendered}"
+    );
+    assert!(
+        rendered.contains("16B(1ok,3failed)"),
+        "key length renders with tallies: {rendered}"
+    );
+    assert!(
+        rendered.contains("unknown(not_aead)"),
+        "non-AEAD row renders inapplicable: {rendered}"
+    );
+    assert!(
+        rendered.contains("unknown(no_setkey)"),
+        "missing setkey renders: {rendered}"
+    );
+}
+
+#[test]
 fn v4_all_unknown_rows_still_encode_v4() {
     // Explicit unknowns are evidence too: version is typed state,
     // never inferred away on re-encode.
@@ -195,6 +357,8 @@ fn v4_all_unknown_rows_still_encode_v4() {
         vec![row(
             TfmFlagsState::unknown_default(),
             SetkeyPresence::UnknownLifetime,
+            AeadRowEvidence::absent_default(),
+            KeyLenState::unknown_default(),
         )],
         ReportVersion::V4,
         Some(WorkloadWindow::Complete),
@@ -208,7 +372,16 @@ fn v4_all_unknown_rows_still_encode_v4() {
 
 #[test]
 fn version_coherence_refuses_evidence_misplacement() {
-    let ev = vec![row(known(0x20, Some(true)), SetkeyPresence::Successful)];
+    let ev = vec![row(
+        known(0x20, Some(true)),
+        SetkeyPresence::Successful,
+        known_lens(100, 1120, 16),
+        KeyLenState::Known {
+            length: 32,
+            successes: 2,
+            failures: 0,
+        },
+    )];
     // Known evidence under frozen v2 refuses (never dropped).
     let err = assemble(input(ev.clone(), ReportVersion::V2, None)).expect_err("v2 refuses");
     assert_eq!(err, WorkloadBuildError::BadVersion);
@@ -220,6 +393,32 @@ fn version_coherence_refuses_evidence_misplacement() {
     ))
     .expect_err("v3 refuses");
     assert_eq!(err, WorkloadBuildError::BadVersion);
+    // Single-family evidence under frozen shapes refuses too.
+    let tfm_only = vec![row(
+        known(0x20, Some(true)),
+        SetkeyPresence::Successful,
+        AeadRowEvidence::absent_default(),
+        KeyLenState::unknown_default(),
+    )];
+    let err = assemble(input(tfm_only, ReportVersion::V2, None)).expect_err("v2 refuses tfm");
+    assert_eq!(err, WorkloadBuildError::BadVersion);
+    let len_only = vec![row(
+        TfmFlagsState::unknown_default(),
+        SetkeyPresence::UnknownLifetime,
+        known_lens(100, 1120, 16),
+        KeyLenState::Known {
+            length: 32,
+            successes: 2,
+            failures: 0,
+        },
+    )];
+    let err = assemble(input(
+        len_only,
+        ReportVersion::V3,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect_err("v3 refuses lengths");
+    assert_eq!(err, WorkloadBuildError::BadVersion);
     // v4 without a window refuses.
     let err = assemble(input(ev.clone(), ReportVersion::V4, None)).expect_err("v4 needs window");
     assert_eq!(err, WorkloadBuildError::BadVersion);
@@ -227,6 +426,8 @@ fn version_coherence_refuses_evidence_misplacement() {
     let plain = vec![row(
         TfmFlagsState::unknown_default(),
         SetkeyPresence::UnknownLifetime,
+        AeadRowEvidence::absent_default(),
+        KeyLenState::unknown_default(),
     )];
     let err = assemble(input(
         plain,
@@ -245,6 +446,8 @@ fn v2_and_v3_decode_unchanged_with_default_evidence() {
         vec![row(
             TfmFlagsState::unknown_default(),
             SetkeyPresence::UnknownLifetime,
+            AeadRowEvidence::absent_default(),
+            KeyLenState::unknown_default(),
         )],
         ReportVersion::V2,
         None,
@@ -267,12 +470,18 @@ fn v2_and_v3_decode_unchanged_with_default_evidence() {
         !v2_text.contains("TFM_FLAGS"),
         "v2 render unchanged: {v2_text}"
     );
+    assert!(
+        !v2_text.contains("AEAD_LENGTHS"),
+        "v2 render unchanged: {v2_text}"
+    );
 
     // v3: same preservation with the window claim.
     let v3 = assemble(input(
         vec![row(
             TfmFlagsState::unknown_default(),
             SetkeyPresence::UnknownLifetime,
+            AeadRowEvidence::absent_default(),
+            KeyLenState::unknown_default(),
         )],
         ReportVersion::V3,
         Some(WorkloadWindow::Interrupted),
@@ -290,7 +499,16 @@ fn v2_and_v3_decode_unchanged_with_default_evidence() {
 #[test]
 fn v4_mutations_refuse_at_decode() {
     let report = assemble(input(
-        vec![row(known(0x20, Some(true)), SetkeyPresence::Successful)],
+        vec![row(
+            known(0x20, Some(true)),
+            SetkeyPresence::Successful,
+            known_lens(100, 1120, 16),
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        )],
         ReportVersion::V4,
         Some(WorkloadWindow::Complete),
     ))
@@ -353,6 +571,52 @@ fn v4_mutations_refuse_at_decode() {
         },
         "bogus setkey state",
     );
+    refuse(
+        &|v| {
+            v["contexts"][0]
+                .as_object_mut()
+                .expect("row")
+                .remove("aead_lengths");
+        },
+        "missing aead_lengths",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["key_length"]["reason"] =
+                serde_json::Value::String("bogus_reason".to_string());
+            v["contexts"][0]["key_length"]["state"] = serde_json::json!("unknown");
+        },
+        "bogus unknown reason",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["aead_lengths"]["cryptlen"]["bytes"] = serde_json::json!(-1);
+        },
+        "negative lens bytes",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["key_length"]["extra"] = serde_json::json!(1);
+        },
+        "extra key_length key",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["aead_lengths"]["assoclen"]["unknown_events"] =
+                serde_json::Value::String("two".to_string());
+            v["contexts"][0]["aead_lengths"]["assoclen"]["state"] = serde_json::json!("partial");
+            v["contexts"][0]["aead_lengths"]["assoclen"]["reason"] =
+                serde_json::Value::String("chase_unreadable".to_string());
+        },
+        "string unknown_events",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["key_length"]["state"] =
+                serde_json::Value::String("key_bytes_present".to_string());
+        },
+        "bogus key_length state",
+    );
 }
 
 #[test]
@@ -371,7 +635,16 @@ fn v4_surfaces_carry_no_canary_material() {
         "KPROBE-CANARY-RNG-AABBCCDD",
     ];
     let report = assemble(input(
-        vec![row(known(0x20, Some(true)), SetkeyPresence::Successful)],
+        vec![row(
+            known(0x20, Some(true)),
+            SetkeyPresence::Successful,
+            known_lens(100, 1120, 16),
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        )],
         ReportVersion::V4,
         Some(WorkloadWindow::Complete),
     ))
@@ -383,17 +656,21 @@ fn v4_surfaces_carry_no_canary_material() {
         assert!(!text.contains(canary), "canary in stored bytes: {canary}");
         assert!(!rendered.contains(canary), "canary in render: {canary}");
     }
-    // Hostile evidence object smuggling a canary: decode refuses
-    // and the diagnostic never echoes it.
-    let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-    value["contexts"][0]["tfm_flags"]["reason"] =
-        serde_json::Value::String(canaries[0].to_string());
-    value["contexts"][0]["tfm_flags"]["state"] = serde_json::json!("unknown");
-    // (known-word keys remain -> closed-shape refusal)
-    let hostile = serde_json::to_vec(&value).expect("serializes");
-    let err = report_from_bytes(&hostile).expect_err("hostile evidence refuses");
-    let shown = format!("{err}");
-    for canary in canaries {
-        assert!(!shown.contains(canary), "canary in diagnostic: {canary}");
+    // Hostile evidence objects smuggling a canary: decode refuses
+    // and the diagnostic never echoes it — one leg per family.
+    for (key, what) in [("tfm_flags", "tfm"), ("key_length", "keylen")] {
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        value["contexts"][0][key]["reason"] = serde_json::Value::String(canaries[0].to_string());
+        value["contexts"][0][key]["state"] = serde_json::json!("unknown");
+        // (known-word keys remain -> closed-shape refusal)
+        let hostile = serde_json::to_vec(&value).expect("serializes");
+        let err = report_from_bytes(&hostile).expect_err("hostile evidence refuses");
+        let shown = format!("{err}");
+        for canary in canaries {
+            assert!(
+                !shown.contains(canary),
+                "canary in {what} diagnostic: {canary}"
+            );
+        }
     }
 }

@@ -4,7 +4,9 @@
 
 use crate::btf_resolve::ConfiguredKcrypto;
 use crate::mapops::{MapOpsError, map_lookup_bytes, percpu_buffer_len};
-use kryprobe_abi::kcrypto_agg::{KDROPS_SITES_PER_PROG, N_KPROGS};
+use kryprobe_abi::kcrypto_agg::{
+    KDROPS_SITES_PER_PROG, KPROG_AEADDEC_LEN, KPROG_AEADENC_LEN, N_KPROGS,
+};
 /// Attribution-snapshot failure: an underlying map walk/read failure
 /// (stage + errno preserved). Per-row join misses degrade instead (empty
 /// `stack_ips`, `None` errno/params — the snapshot caller rule: unjoined
@@ -69,6 +71,47 @@ pub fn fold_drop_lanes(raw: &[u8], ncpu: usize) -> Option<u64> {
         total = total.saturating_add(u64::from_le_bytes(word));
     }
     Some(total)
+}
+
+/// `KDROPS` site index of the chase-failure skip (twins to the
+/// BPF `KDROPS_CHASE`; pinned by [`KDROP_SITES`] order).
+const SITE_CHASE: u32 = 3;
+/// `KDROPS` site index of the name-fill-failure skip (twins to the
+/// BPF `KDROPS_NAME`; pinned by [`KDROP_SITES`] order).
+const SITE_NAME: u32 = 4;
+
+/// Snapshot the twin-skip floor (v0.5.0 P3, I-2): the folded
+/// `KDROPS_CHASE` + `KDROPS_NAME` tallies of the two AEAD lengths
+/// twins (programs 19/20) — post-classification skips where the
+/// main leg counted a call but the twin folded nothing. The live
+/// length join feeds this capture-wide count into every row's
+/// derivation as an unknown-events floor (fail-closed toward
+/// `Partial`/`Unknown` — unattributed skips forbid `Known`).
+/// Structural failures fail loud (same discipline as
+/// [`snapshot_drops`]).
+pub fn snapshot_twin_drops(sensor: &ConfiguredKcrypto) -> Result<u64, SnapshotError> {
+    let (ncpu, value_len) = percpu_buffer_len(8)?;
+    let mut total = 0u64;
+    for prog in [KPROG_AEADENC_LEN, KPROG_AEADDEC_LEN] {
+        for site in [SITE_CHASE, SITE_NAME] {
+            // SAFETY: KDROPS is PerCpuArray<u64> (bpf-kcrypto map def);
+            // 8B × possible_cpus matches the kernel's write.
+            let raw = unsafe {
+                map_lookup_bytes(
+                    &sensor.loaded.maps.drops,
+                    &(prog * KDROPS_SITES_PER_PROG + site).to_le_bytes(),
+                    value_len,
+                    "snapshot/twin-drops",
+                )
+            }?;
+            let folded = fold_drop_lanes(&raw, ncpu).ok_or_else(|| MapOpsError::LookupFailed {
+                stage: "snapshot/twin-drops-lane".to_owned(),
+                errno: libc::EBADMSG,
+            })?;
+            total = total.saturating_add(folded);
+        }
+    }
+    Ok(total)
 }
 
 /// Snapshot the `KDROPS` pre-`KTOT` drop sites of a configured sensor:

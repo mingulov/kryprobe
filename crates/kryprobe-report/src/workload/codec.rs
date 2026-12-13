@@ -20,7 +20,10 @@ use super::model::{
     ReportLedger, ReportRow, ReportScope, ReportSession, ReportVersion, WorkloadBuildError,
     WorkloadReport, WorkloadSelector, WorkloadWindow,
 };
-use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmUnknownReason};
+use kryprobe_core::kcrypto::{
+    AeadRowEvidence, KeyLenState, KeyLenUnknownReason, LenState, LenUnknownReason, SetkeyPresence,
+    TfmFlagsState, TfmUnknownReason,
+};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContainerRef, ContextIdentity, ExecutionKind,
     MAX_REPORT_V2_BYTES, MAX_V2_CONTEXT_ROWS, MAX_V2_DICTIONARY_ENTRIES, MetadataUnavailable,
@@ -294,9 +297,72 @@ fn encode_tfm_flags(state: &TfmFlagsState) -> Value {
     }
 }
 
+/// One v4 AEAD lens object (P3): known sums (a genuine zero stays
+/// `{"state":"known","bytes":"0"}`), partial sums with the exact
+/// unknown-event count, or unknown with the coverage reason.
+/// Closed shapes (schema-pinned); u64 magnitudes ride digit
+/// strings like every other report count.
+fn encode_len_state(state: &LenState) -> Value {
+    match state {
+        LenState::Known { bytes } => serde_json::json!({
+            "state": "known",
+            "bytes": bytes.to_string(),
+        }),
+        LenState::Partial {
+            bytes,
+            unknown_events,
+            reason,
+        } => serde_json::json!({
+            "state": "partial",
+            "bytes": bytes.to_string(),
+            "unknown_events": unknown_events.to_string(),
+            "reason": reason.wire_name(),
+        }),
+        LenState::Unknown(reason) => serde_json::json!({
+            "state": "unknown",
+            "reason": reason.wire_name(),
+        }),
+    }
+}
+
 /// v4 `setkey_presence` evidence object (P4).
 fn encode_setkey_presence(state: &SetkeyPresence) -> Value {
     serde_json::json!({ "state": state.wire_name() })
+}
+
+/// v4 `aead_lengths` evidence object (P3): the three lenses.
+fn encode_aead_lengths(evidence: &AeadRowEvidence) -> Value {
+    serde_json::json!({
+        "assoclen": encode_len_state(&evidence.assoclen),
+        "cryptlen": encode_len_state(&evidence.cryptlen),
+        "authsize": encode_len_state(&evidence.authsize),
+    })
+}
+
+/// v4 `key_length` evidence object (P2): the successful (known),
+/// failed (errno), and unknown states. Closed shapes.
+fn encode_key_length(state: &KeyLenState) -> Value {
+    match state {
+        KeyLenState::Known {
+            length,
+            successes,
+            failures,
+        } => serde_json::json!({
+            "state": "known",
+            "length": length,
+            "successes": successes.to_string(),
+            "failures": failures.to_string(),
+        }),
+        KeyLenState::Failed { errno, attempts } => serde_json::json!({
+            "state": "failed",
+            "errno": errno,
+            "attempts": attempts.to_string(),
+        }),
+        KeyLenState::Unknown(reason) => serde_json::json!({
+            "state": "unknown",
+            "reason": reason.wire_name(),
+        }),
+    }
 }
 
 fn encode_native(native: &NativeIdentity) -> Map<String, Value> {
@@ -377,6 +443,11 @@ impl WorkloadReport {
                     "setkey_presence".to_string(),
                     encode_setkey_presence(&row.setkey_presence),
                 );
+                obj.insert(
+                    "aead_lengths".to_string(),
+                    encode_aead_lengths(&row.aead_lengths),
+                );
+                obj.insert("key_length".to_string(), encode_key_length(&row.key_length));
             }
             contexts.push(Value::Object(obj));
         }
@@ -687,9 +758,59 @@ fn decode_tfm_flags(value: &Value) -> Option<TfmFlagsState> {
     }
 }
 
+/// Parse one validated v4 AEAD lens object (validator shapes
+/// are the contract; conversion stays defensive).
+fn decode_len_state(value: &Value) -> Option<LenState> {
+    let obj = value.as_object()?;
+    match obj.get("state")?.as_str()? {
+        "known" => Some(LenState::Known {
+            bytes: parse_digit(obj.get("bytes"))?,
+        }),
+        "partial" => Some(LenState::Partial {
+            bytes: parse_digit(obj.get("bytes"))?,
+            unknown_events: parse_digit(obj.get("unknown_events"))?,
+            reason: LenUnknownReason::from_wire_name(obj.get("reason")?.as_str()?)?,
+        }),
+        "unknown" => Some(LenState::Unknown(LenUnknownReason::from_wire_name(
+            obj.get("reason")?.as_str()?,
+        )?)),
+        _ => None,
+    }
+}
+
 /// Parse one validated v4 `setkey_presence` object.
 fn decode_setkey_presence(value: &Value) -> Option<SetkeyPresence> {
     SetkeyPresence::from_wire_name(value.as_object()?.get("state")?.as_str()?)
+}
+
+/// Parse one validated v4 `aead_lengths` object.
+fn decode_aead_lengths(value: &Value) -> Option<AeadRowEvidence> {
+    let obj = value.as_object()?;
+    Some(AeadRowEvidence {
+        assoclen: decode_len_state(obj.get("assoclen")?)?,
+        cryptlen: decode_len_state(obj.get("cryptlen")?)?,
+        authsize: decode_len_state(obj.get("authsize")?)?,
+    })
+}
+
+/// Parse one validated v4 `key_length` object.
+fn decode_key_length(value: &Value) -> Option<KeyLenState> {
+    let obj = value.as_object()?;
+    match obj.get("state")?.as_str()? {
+        "known" => Some(KeyLenState::Known {
+            length: u32::try_from(obj.get("length")?.as_u64()?).ok()?,
+            successes: parse_digit(obj.get("successes"))?,
+            failures: parse_digit(obj.get("failures"))?,
+        }),
+        "failed" => Some(KeyLenState::Failed {
+            errno: i32::try_from(obj.get("errno")?.as_i64()?).ok()?,
+            attempts: parse_digit(obj.get("attempts"))?,
+        }),
+        "unknown" => Some(KeyLenState::Unknown(KeyLenUnknownReason::from_wire_name(
+            obj.get("reason")?.as_str()?,
+        )?)),
+        _ => None,
+    }
 }
 
 fn decode_native(obj: &Map<String, Value>) -> Option<NativeIdentity> {
@@ -969,12 +1090,33 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
                 SetkeyPresence::UnknownLifetime,
             )
         };
+        let (aead_lengths, key_length) = if version == ReportVersion::V4 {
+            (
+                decode_aead_lengths(
+                    row.get("aead_lengths")
+                        .ok_or(WorkloadDecodeError::Inconsistent)?,
+                )
+                .ok_or(WorkloadDecodeError::Inconsistent)?,
+                decode_key_length(
+                    row.get("key_length")
+                        .ok_or(WorkloadDecodeError::Inconsistent)?,
+                )
+                .ok_or(WorkloadDecodeError::Inconsistent)?,
+            )
+        } else {
+            (
+                AeadRowEvidence::absent_default(),
+                KeyLenState::unknown_default(),
+            )
+        };
         rows.push(ReportRow {
             context: context_id,
             calls,
             native,
             tfm_flags,
             setkey_presence,
+            aead_lengths,
+            key_length,
             workload: super::model::identity_has_association(&identity).then(|| identity.clone()),
             evidence: (!bare_default).then(|| evidence.clone()),
         });

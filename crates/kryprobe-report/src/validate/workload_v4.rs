@@ -1,21 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! workload-report-v4 validator (v0.5.0 Phase 1, Task A): a thin
+//! workload-report-v4 validator (v0.5.0 Phase 1, round-1 merge): a thin
 //! wrapper over the frozen v3 core — never a fork of it.
 //!
-//! v4 is the v3 shape plus two REQUIRED closed per-row evidence
+//! v4 is the v3 shape plus four REQUIRED closed per-row evidence
 //! objects on every context row: `tfm_flags` (allocation-time
 //! transform flags: known word — measured zero included — or
 //! unknown with a named coverage reason, plus a FIPS-compliance
 //! interpretation that is present-known only under a validated
-//! bit) and `setkey_presence` (per-transform setkey state).
-//! Validation strips both objects, presents the v3 subset (with
-//! the v3 schema const restored) to the v3 validator, then checks
-//! the evidence shapes. Findings reuse [`V2Finding`] (positions
-//! and rule names only, never untrusted input bytes). v2/v3 bytes
-//! and decoders are untouched.
+//! bit), `setkey_presence` (per-transform setkey state),
+//! `aead_lengths` (the three fexit-folded AEAD lenses — known sums
+//! with genuine zero, partial sums with the exact unknown-event
+//! count, or unknown with a named coverage reason) and
+//! `key_length` (the scalar setkey length: known with tallies,
+//! failed with the native errno, or unknown with a named
+//! coverage reason). Validation strips all four objects, presents
+//! the v3 subset (with the v3 schema const restored) to the v3
+//! validator, then checks the evidence shapes. Findings reuse
+//! [`V2Finding`] (positions and rule names only, never untrusted
+//! input bytes). v2/v3 bytes and decoders are untouched.
 
 use super::workload_v2::V2Finding;
-use kryprobe_core::kcrypto::{SetkeyPresence, TfmUnknownReason};
+use kryprobe_core::kcrypto::{
+    KeyLenUnknownReason, LenUnknownReason, SetkeyPresence, TfmUnknownReason,
+};
 use kryprobe_core::workload::MAX_REPORT_V2_BYTES;
 use serde_json::Value;
 
@@ -27,7 +34,7 @@ const EMBEDDED_SCHEMA: &str = include_str!("../../../../schemas/workload-report-
 
 /// Freeze pin (FNV-1a 64 hex) over the v4 schema bytes: any schema
 /// edit must update this pin deliberately.
-pub const WORKLOAD_V4_SCHEMA_FNV1A: &str = "963e05777d9cb7c4";
+pub const WORKLOAD_V4_SCHEMA_FNV1A: &str = "710e52bf6a236978";
 
 /// FNV-1a 64 over bytes (drift detection, not security).
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -150,6 +157,86 @@ fn setkey_shape_ok(value: &Value) -> bool {
             .is_some_and(|s| SetkeyPresence::from_wire_name(s).is_some())
 }
 
+/// Whether a value is a digit string (u64 magnitude spelling).
+fn is_digit_string(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// One AEAD lens object shape (closed; see schema).
+fn lens_shape_ok(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    match obj.get("state").and_then(Value::as_str) {
+        Some("known") => obj.len() == 2 && obj.get("bytes").is_some_and(is_digit_string),
+        Some("partial") => {
+            obj.len() == 4
+                && obj.get("bytes").is_some_and(is_digit_string)
+                && obj.get("unknown_events").is_some_and(is_digit_string)
+                && obj
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| LenUnknownReason::from_wire_name(r).is_some())
+        }
+        Some("unknown") => {
+            obj.len() == 2
+                && obj
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| LenUnknownReason::from_wire_name(r).is_some())
+        }
+        _ => false,
+    }
+}
+
+/// One `aead_lengths` evidence object shape (closed): exactly the
+/// three lenses.
+fn aead_lengths_shape_ok(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.len() == 3
+        && obj.get("assoclen").is_some_and(lens_shape_ok)
+        && obj.get("cryptlen").is_some_and(lens_shape_ok)
+        && obj.get("authsize").is_some_and(lens_shape_ok)
+}
+
+/// One `key_length` evidence object shape (closed; see schema).
+fn key_length_shape_ok(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    match obj.get("state").and_then(Value::as_str) {
+        Some("known") => {
+            obj.len() == 4
+                && obj
+                    .get("length")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n <= u64::from(u32::MAX))
+                && obj.get("successes").is_some_and(is_digit_string)
+                && obj.get("failures").is_some_and(is_digit_string)
+        }
+        Some("failed") => {
+            obj.len() == 3
+                && obj
+                    .get("errno")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|n| n >= i64::from(i32::MIN) && n <= i64::from(i32::MAX))
+                && obj.get("attempts").is_some_and(is_digit_string)
+        }
+        Some("unknown") => {
+            obj.len() == 2
+                && obj
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| KeyLenUnknownReason::from_wire_name(r).is_some())
+        }
+        _ => false,
+    }
+}
+
 /// Validates one workload-report-v4 value: the v4 schema const,
 /// the REQUIRED closed per-row evidence objects, then the whole
 /// v3 subset (evidence stripped, v3 const restored) through the
@@ -167,6 +254,8 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
         for (index, row) in contexts.iter().enumerate() {
             let flags_key = format!("contexts[{index}].tfm_flags");
             let setkey_key = format!("contexts[{index}].setkey_presence");
+            let lens_key = format!("contexts[{index}].aead_lengths");
+            let keylen_key = format!("contexts[{index}].key_length");
             match row.get("tfm_flags") {
                 None => findings.push(V2Finding::MissingKey { key: flags_key }),
                 Some(shape) if !tfm_flags_shape_ok(shape) => {
@@ -184,6 +273,26 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
                 }
                 Some(_) => {}
             }
+            match row.get("aead_lengths") {
+                None => findings.push(V2Finding::MissingKey { key: lens_key }),
+                Some(shape) if !aead_lengths_shape_ok(shape) => {
+                    findings.push(bad_shape(
+                        &lens_key,
+                        "{\"assoclen\":lens,\"cryptlen\":lens,\"authsize\":lens}",
+                    ));
+                }
+                Some(_) => {}
+            }
+            match row.get("key_length") {
+                None => findings.push(V2Finding::MissingKey { key: keylen_key }),
+                Some(shape) if !key_length_shape_ok(shape) => {
+                    findings.push(bad_shape(
+                        &keylen_key,
+                        "{\"state\":\"known\",\"length\":uint32,\"successes\":digits,\"failures\":digits}|{\"state\":\"failed\",\"errno\":int32,\"attempts\":digits}|{\"state\":\"unknown\",\"reason\":enum}",
+                    ));
+                }
+                Some(_) => {}
+            }
         }
     }
     // The v3 subset (evidence stripped, v3 const restored).
@@ -194,6 +303,8 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
                 if let Some(row_obj) = row.as_object_mut() {
                     row_obj.remove("tfm_flags");
                     row_obj.remove("setkey_presence");
+                    row_obj.remove("aead_lengths");
+                    row_obj.remove("key_length");
                 }
             }
         }
