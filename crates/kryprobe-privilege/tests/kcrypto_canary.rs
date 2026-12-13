@@ -1946,6 +1946,119 @@ fn h2_aad_marker_pins_needle_prefix_and_width() {
     assert!(H2_CANARY_AAD.starts_with(NEEDLE));
 }
 
+/// Calls delta for rows matching `pred` across a pre/post snapshot
+/// pair (H-fix m-1/m-2): pre-existing ambient rows cancel, so only
+/// window rows count. Saturating: a shrinking counter renders 0
+/// (fail-closed under the callers' lower-bound asserts), never wraps.
+fn calls_delta_where(
+    before: &[Row],
+    after: &[Row],
+    mut pred: impl FnMut(&Row) -> bool,
+) -> u64 {
+    let mut sum = |rows: &[Row]| {
+        rows.iter()
+            .filter(|row| pred(row))
+            .map(|row| row.val.calls)
+            .sum::<u64>()
+    };
+    sum(after).saturating_sub(sum(before))
+}
+
+#[test]
+fn h2_calls_delta_cancels_ambient_and_detects_shortfall() {
+    let row = |fam: u8, op: u8, alg: &str, calls: u64| Row {
+        fam,
+        op,
+        res: KRES_OK,
+        alg: alg.to_owned(),
+        val: VAgg {
+            calls,
+            ..VAgg::default()
+        },
+    };
+    // Ambient-only rows cancel: zero oracle ops observed reads 0
+    // (the m-2 ROW1 vector: foreign rows satisfied `> 0` before).
+    let before = vec![row(KFAM_AEAD, KOP_ENC, "gcm(aes)", 3)];
+    let after = vec![row(KFAM_AEAD, KOP_ENC, "gcm(aes)", 3)];
+    assert_eq!(
+        calls_delta_where(&before, &after, |r| r.fam == KFAM_AEAD
+            && r.alg == "gcm(aes)"),
+        0
+    );
+    // Window rows count exactly; foreign rows never leak in.
+    let after = vec![
+        row(KFAM_AEAD, KOP_ENC, "gcm(aes)", 8),
+        row(KFAM_AEAD, KOP_ENC, "cbc(aes)", 99),
+    ];
+    assert_eq!(
+        calls_delta_where(&before, &after, |r| r.fam == KFAM_AEAD
+            && r.op == KOP_ENC
+            && r.alg == "gcm(aes)"),
+        5
+    );
+    // Shortfall is visible: 1-of-10 reads 1 (the m-2 ROW7 vector).
+    let short = vec![row(KFAM_AEAD, KOP_ENC, "gcm(aes)", 4)];
+    assert_eq!(
+        calls_delta_where(&before, &short, |r| r.fam == KFAM_AEAD
+            && r.alg == "gcm(aes)"),
+        1
+    );
+    // Shrinking counters saturate to 0 (fail-closed), never wrap.
+    assert_eq!(calls_delta_where(&short, &before, |_| true), 0);
+}
+
+#[test]
+fn h2_absent_funcs_pinned_exact() {
+    // m-5 closest pin (oracle-shares-table-with-product): a typo in
+    // `absent_funcs` would look up a nonexistent BTF name, read
+    // absent, and pass the resurvey — so the lists are pinned
+    // verbatim here and any spelling change must update both places
+    // under review. The semantic check stays the privileged resurvey
+    // leg (with its hooked-present positive control); see the fix
+    // report for why no unprivileged positive check exists.
+    let mut got: Vec<(&str, Vec<&str>)> = Vec::new();
+    for verdict in ISSUE5_COVERAGE {
+        let OpCoverageVerdict::Infeasible(route) = verdict else {
+            continue;
+        };
+        got.push((route.op, route.absent_funcs.to_vec()));
+    }
+    assert_eq!(
+        got,
+        vec![
+            (
+                "akcipher verify (owner pcspkr module case)",
+                vec![
+                    "crypto_akcipher_verify",
+                    "crypto_akcipher_sync_verify",
+                    "crypto_akcipher_sign",
+                    "crypto_akcipher_sync_sign",
+                ],
+            ),
+            (
+                "akcipher async request path",
+                vec!["crypto_akcipher_encrypt", "crypto_akcipher_decrypt"],
+            ),
+            (
+                "KPP ops (set_secret, generate_public_key, compute_shared_secret)",
+                vec![
+                    "crypto_kpp_set_secret",
+                    "crypto_kpp_generate_public_key",
+                    "crypto_kpp_compute_shared_secret",
+                ],
+            ),
+            (
+                "RNG generate (crypto_rng_generate, crypto_rng_get_bytes)",
+                vec![
+                    "crypto_rng_generate",
+                    "crypto_rng_get_bytes",
+                    "crypto_rng_seed",
+                ],
+            ),
+        ]
+    );
+}
+
 /// H2 suite serialization lock: the H2 live legs assert EXACT
 /// totals on system-wide sensors, so they hold this across their
 /// whole body (bring-up through final dump), making sensor lifetimes
@@ -2071,9 +2184,11 @@ fn issue5_akcipher_live_encrypt_decrypt() {
 /// pkey_sign` + `keyctl pkey_verify` (both rc 0). Success-via-decrypt
 /// dispatch observes exactly one FURTHER `(akcipher,decrypt,ok)` row
 /// across the verify leg; a 0-row verify proves async-path dispatch
-/// and reports DARK (the documented shape), never clean. Anything
-/// else (extra rows, wrong-alg rows) contradicts the dispatch model
-/// and fails.
+/// and reports DARK (the documented shape), never clean — but only
+/// when the live-sensor positive control passes (the rc-0 sign leg
+/// observed rows, so the sensor was alive; H-fix m-1). Anything else
+/// (extra rows, wrong-alg rows) contradicts the dispatch model and
+/// fails.
 #[test]
 #[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
 fn issue5_akcipher_verify_via_decrypt() {
@@ -2086,6 +2201,10 @@ fn issue5_akcipher_verify_via_decrypt() {
     let Some(km) = h2_keymat(TEST, PREREQ) else {
         return;
     };
+    // m-1 liveness baseline: snapshot BEFORE the sign leg so the
+    // DARK arm below can prove the sensor was alive (sign-leg rows
+    // observed) rather than blind.
+    let pre_sign = dump_kagg_rows(&sensor);
     // $1 private blob, $2 pdata, $3 scratch dir.
     let sign = "P=$(keyctl padd asymmetric kp @s < \"$1\") || exit 14; \
          keyctl pkey_sign \"$P\" 0 \"$2\" enc=pkcs1 > \"$3/sig.bin\" || exit 17";
@@ -2133,6 +2252,25 @@ fn issue5_akcipher_verify_via_decrypt() {
         "verify dispatches only via pkcs1pad(rsa) decrypt-ok"
     );
     if delta == 0 {
+        // Live-sensor positive control (H-fix m-1,
+        // malfunction-as-success class): the sign leg ran rc 0 under
+        // this sensor — if it observed nothing either, the sensor may
+        // be blind and a 0-row verify proves nothing, so fail with a
+        // typed reason instead of DARK-passing.
+        let sign_rows = calls_delta_where(&pre_sign, &before, |row| {
+            row.fam == KFAM_AKCIPHER
+                && (row.op == KOP_ENC || row.op == KOP_DEC)
+                && row.res == KRES_OK
+                && row.alg == "pkcs1pad(rsa)"
+        });
+        println!(
+            "OBSERVED: sign-leg pkcs1pad(rsa) rows={sign_rows} (sensor-liveness control)"
+        );
+        assert!(
+            sign_rows > 0,
+            "SENSOR-LIVENESS-UNPROVEN: 0 rows across rc-0 sign AND rc-0 verify \
+             (blind sensor indistinguishable from async dispatch)"
+        );
         println!(
             "DARK: akcipher-verify async-path dispatch (0 rows across a rc-0 verify; verify-via-decrypt unobserved on this kernel)"
         );
@@ -2510,6 +2648,9 @@ fn canary_kcrypto_extended_markers() {
         println!("SKIP: {TEST}: no digest-path hook usable — digest leg inapplicable");
         return;
     }
+    // m-2 pre-leg snapshot: the positive controls below assert
+    // pre/post DELTAS, so pre-existing ambient rows cancel.
+    let rows_pre = dump_kagg_rows(&sensor);
     // --- AAD leg: gcm(aes) with NEEDLE-prefixed associated data.
     let tfm = match h2_alg_bind("aead", "gcm(aes)") {
         Ok(tfm) => tfm,
@@ -2619,6 +2760,9 @@ fn canary_kcrypto_extended_markers() {
             Err((stage, errno)) => panic!("h2 digest leg: hash {i} failed ({stage} errno={errno})"),
         }
     }
+    // m-2 post-leg snapshot: closes the AEAD+digest observation
+    // window (signature/RNG legs run unobserved by design).
+    let rows_post = dump_kagg_rows(&sensor);
     // --- Signature leg: RSA pkey_sign, keep the signature bytes (the
     // sign path itself is unhooked — the SCAN is this leg).
     let sig = {
@@ -2669,20 +2813,37 @@ fn canary_kcrypto_extended_markers() {
     };
     // --- Positive controls: the sensor SAW the AEAD + digest legs
     // (an unconfigured sensor would pass the scan trivially).
-    let rows = dump_kagg_rows(&sensor);
-    let aead_calls: u64 = rows
-        .iter()
-        .filter(|r| r.fam == KFAM_AEAD && r.alg == "gcm(aes)")
-        .map(|r| r.val.calls)
-        .sum();
-    assert!(aead_calls > 0, "AAD-leg AEAD ops observed: {aead_calls}");
-    let hash_calls: u64 = rows
-        .iter()
-        .filter(|r| (r.fam == KFAM_AHASH || r.fam == KFAM_SHASH) && r.alg == "sha256")
-        .map(|r| r.val.calls)
-        .sum();
-    assert!(hash_calls > 0, "digest-leg hash ops observed: {hash_calls}");
-    for row in rows.iter().filter(|r| {
+    // Pre/post deltas bound to the oracle op counts (H-fix m-2,
+    // ambient-satisfies-count class): pre-existing ambient rows
+    // cancel, so foreign rows satisfy nothing with zero oracle ops
+    // observed. Lower bounds — ambient rows inside the window can
+    // only add: the oracle ran 5 encrypts + 5 decrypts + 5 digests,
+    // all rc 0.
+    let enc_delta = calls_delta_where(&rows_pre, &rows_post, |r| {
+        r.fam == KFAM_AEAD && r.op == KOP_ENC && r.alg == "gcm(aes)"
+    });
+    let dec_delta = calls_delta_where(&rows_pre, &rows_post, |r| {
+        r.fam == KFAM_AEAD && r.op == KOP_DEC && r.alg == "gcm(aes)"
+    });
+    let hash_delta = calls_delta_where(&rows_pre, &rows_post, |r| {
+        (r.fam == KFAM_AHASH || r.fam == KFAM_SHASH) && r.alg == "sha256"
+    });
+    println!(
+        "OBSERVED: AAD-leg gcm(aes) enc delta={enc_delta} dec delta={dec_delta}, digest-leg sha256 delta={hash_delta}"
+    );
+    assert!(
+        enc_delta >= 5,
+        "AAD-leg encrypt ops observed: {enc_delta} (oracle ran 5)"
+    );
+    assert!(
+        dec_delta >= 5,
+        "AAD-leg decrypt ops observed: {dec_delta} (oracle ran 5)"
+    );
+    assert!(
+        hash_delta >= 5,
+        "digest-leg hash ops observed: {hash_delta} (oracle ran 5)"
+    );
+    for row in rows_post.iter().filter(|r| {
         (r.fam == KFAM_AEAD && r.alg == "gcm(aes)")
             || ((r.fam == KFAM_AHASH || r.fam == KFAM_SHASH) && r.alg == "sha256")
     }) {
