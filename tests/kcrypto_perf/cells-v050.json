@@ -415,6 +415,26 @@
       "budgeted": false,
       "kind": "pairs",
       "field_config": "combined"
+    },
+    {
+      "id": "v050-timestamp-P-4K-det-7014",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p6-timestamp-focus"
+    },
+    {
+      "id": "v050-timestamp-P-1M-det-7014",
+      "class": "P-1M",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p6-timestamp-focus"
     }
   ],
   "diagnostics": [

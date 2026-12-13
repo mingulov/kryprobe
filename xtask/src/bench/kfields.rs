@@ -59,9 +59,9 @@ pub(crate) fn run() -> SuiteResult {
     let tag = manifest_tag();
     let human = match &tag {
         Some(tag) => {
-            format!("5 configs (p1-only p2-only p3-only p4-only combined), manifest {tag}")
+            format!("6 configs (p1-only p2-only p3-only p4-only combined p6-timestamp-focus), manifest {tag}")
         }
-        None => "5 configs (p1-only p2-only p3-only p4-only combined), manifest absent".to_owned(),
+        None => "6 configs (p1-only p2-only p3-only p4-only combined p6-timestamp-focus), manifest absent".to_owned(),
     };
     SuiteResult {
         name: "kcrypto-fields",
@@ -94,14 +94,21 @@ mod tests {
             panic!("detail must be an object");
         };
         let configs = detail["configs"].as_array().expect("configs array");
-        assert_eq!(configs.len(), 5);
+        assert_eq!(configs.len(), 6);
         let names: Vec<&str> = configs
             .iter()
             .map(|row| row["config"].as_str().expect("config name"))
             .collect();
         assert_eq!(
             names,
-            ["p1-only", "p2-only", "p3-only", "p4-only", "combined"]
+            [
+                "p1-only",
+                "p2-only",
+                "p3-only",
+                "p4-only",
+                "combined",
+                "p6-timestamp-focus"
+            ]
         );
         // The isolation proof rides the receipt: p2/p3 genuinely
         // isolate on aggregate, p1/p4 refuse loudly there.

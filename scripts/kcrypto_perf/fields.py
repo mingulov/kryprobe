@@ -40,9 +40,13 @@ from pathlib import Path
 # (or empty) means legacy behavior: every resolved gate stays on.
 ENV_VAR = "KRYPROBE_PERF_FIELDS"
 
-# Brief-pinned config names (manifest set ids use the unhyphenated
-# spelling: p1only/p2only/p3only/p4only/combined).
-CONFIGS = ("p1-only", "p2-only", "p3-only", "p4-only", "combined")
+# H1 field configs (manifest set ids use the unhyphenated spelling:
+# p1only/p2only/p3only/p4only/combined) plus the H3 P6 timestamp
+# focus (cell definition only — the spike_timestamps prototype is
+# uncalled, so its legs run as NOT_MEASURABLE envelopes feeding the
+# Phase-1-exit SHIP/LIMITATION decision, never as budget verdicts).
+CONFIGS = ("p1-only", "p2-only", "p3-only", "p4-only", "combined",
+           "p6-timestamp-focus")
 
 PROFILES = ("api-returns", "request-lifecycle")
 
@@ -111,6 +115,15 @@ _MASKS = {
     ("combined", "request-lifecycle"): {
         "aead_len_ok": "resolved", "setkey_ok": "resolved",
         "tfm_flags_present": "resolved"},
+    # H3: nothing masked — the timestamp prototype is uncalled, so
+    # there is no timestamp capture to isolate; the legs reserve the
+    # cell shape and document the uncalled state (envelope only).
+    ("p6-timestamp-focus", "api-returns"): {
+        "aead_len_ok": "resolved", "setkey_ok": "resolved",
+        "tfm_flags_present": "resolved"},
+    ("p6-timestamp-focus", "request-lifecycle"): {
+        "aead_len_ok": "resolved", "setkey_ok": "resolved",
+        "tfm_flags_present": "resolved"},
 }
 
 
@@ -151,6 +164,11 @@ def isolation_verdict(config: str, profile: str) -> tuple:
     if config == "combined":
         return (True, "combined enables every gateable new-field capture "
                 "on this profile by definition; nothing to exclude")
+    if config == "p6-timestamp-focus":
+        return (False, "p6-timestamp-focus: the spike_timestamps "
+                "prototype is uncalled — no isolatable timestamp "
+                "capture exists; envelope reserves the Phase-1-exit "
+                "P6 SHIP/LIMITATION cell, never a budget verdict")
     if profile == "api-returns":
         own = {"p1-only": (), "p2-only": ("setkey_ok",),
                "p3-only": ("aead_len_ok",), "p4-only": ()}[config]
@@ -185,7 +203,7 @@ def isolation_verdict(config: str, profile: str) -> tuple:
 # configs; lifecycle detail sets carry the focus configs as
 # (honestly non-isolated) envelopes.
 AGG_CONFIGS = ("p2-only", "p3-only", "combined")
-DET_CONFIGS = ("p1-only", "p4-only", "combined")
+DET_CONFIGS = ("p1-only", "p4-only", "combined", "p6-timestamp-focus")
 
 
 def validate_v050_manifest(manifest: dict) -> list:

@@ -4,7 +4,8 @@
     "p2-only",
     "p3-only",
     "p4-only",
-    "combined"
+    "combined",
+    "p6-timestamp-focus"
   ],
   "env_var": "KRYPROBE_PERF_FIELDS",
   "isolation": {
@@ -47,6 +48,14 @@
     "p4-only/request-lifecycle": [
       false,
       "p4-only lifecycle: p4 KSETKEY/KTOK capture is ungated (always on) and p2/p3 lifecycle co-capture is ungated \u2014 isolation unprovable; envelope only"
+    ],
+    "p6-timestamp-focus/api-returns": [
+      false,
+      "p6-timestamp-focus: the spike_timestamps prototype is uncalled \u2014 no isolatable timestamp capture exists; envelope reserves the Phase-1-exit P6 SHIP/LIMITATION cell, never a budget verdict"
+    ],
+    "p6-timestamp-focus/request-lifecycle": [
+      false,
+      "p6-timestamp-focus: the spike_timestamps prototype is uncalled \u2014 no isolatable timestamp capture exists; envelope reserves the Phase-1-exit P6 SHIP/LIMITATION cell, never a budget verdict"
     ]
   },
   "masks": {
@@ -99,6 +108,16 @@
       "aead_len_ok": "off",
       "setkey_ok": "off",
       "tfm_flags_present": "off"
+    },
+    "p6-timestamp-focus/api-returns": {
+      "aead_len_ok": "resolved",
+      "setkey_ok": "resolved",
+      "tfm_flags_present": "resolved"
+    },
+    "p6-timestamp-focus/request-lifecycle": {
+      "aead_len_ok": "resolved",
+      "setkey_ok": "resolved",
+      "tfm_flags_present": "resolved"
     }
   },
   "profiles": [
