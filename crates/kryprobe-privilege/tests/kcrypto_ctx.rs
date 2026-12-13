@@ -28,14 +28,38 @@ use kryprobe_privilege::kcrypto_snapshot::fold_ctx_dump;
 /// read from `KAGG` — never from the `KCTX` rows under test and
 /// never from a fixed row-count assumption (an outer-only kernel
 /// shape and a cryptd-wrapped shape both satisfy the partition
-/// equalities below). Each identity must carry its exact phase
-/// count in the corresponding owned cgroup under one shared
+/// equalities below). The two owned cgroup IDs are resolved
+/// fixture-side from the owned directories (directory inode, the
+/// ID `bpf_get_current_cgroup_id` reports), independently of the
+/// `KCTX` rows under test, and the phase-A map must sit at A's ID
+/// and phase-B at B's exactly — a swapped-ID control must fail.
+/// Each identity must carry its exact phase count in the
+/// corresponding owned cgroup under one shared
 /// nonzero lifetime. System-wide background traffic lands in other
 /// rows (filtered by tgid), so the oracle asserts OUR rows exactly
 /// and the system total as a lower bound. Per-identity capture
 /// exactness against fixture truth stays in `kcrypto_agg`.
 /// Privileged: needs the true object + own cgroups; SKIPs (runs +
 /// prints) when unprivileged.
+/// Exact phase-map-at-ID correspondence (Y2 directive 4): phase
+/// A's map at A's independently resolved cgroup ID and phase B's
+/// at B's, with no other partition present. Swapping the IDs (or
+/// the maps) fails; unrelated nonzero IDs fail.
+fn migration_phase_maps_at_ids(
+    partitions: &std::collections::HashMap<u64, std::collections::HashMap<u64, u64>>,
+    cgroup_a: u64,
+    cgroup_b: u64,
+    expected_a: &std::collections::HashMap<u64, u64>,
+    expected_b: &std::collections::HashMap<u64, u64>,
+) -> bool {
+    cgroup_a != 0
+        && cgroup_b != 0
+        && cgroup_a != cgroup_b
+        && partitions.len() == 2
+        && partitions.get(&cgroup_a) == Some(expected_a)
+        && partitions.get(&cgroup_b) == Some(expected_b)
+}
+
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn same_process_cgroup_migration_splits_counts() {
@@ -73,11 +97,11 @@ fn same_process_cgroup_migration_splits_counts() {
         "start matches /proc within 2 ticks: skew {skew}ns"
     );
     // Split shape: partition our rows by cgroup into kh -> calls
-    // maps. Exactly two owned cgroups; each partition must equal
-    // EXACTLY one control expectation (phase A counts in the
-    // cgroup the phase ran in, phase B counts in the other), and
-    // no rows may exist outside the two partitions — every fixture
-    // identity carries its exact phase count in its phase cgroup.
+    // maps. Exactly two owned cgroups, and the phase maps must sit
+    // at their own independently resolved IDs (fixture-side, never
+    // read back from the `KCTX` rows), with no rows outside the
+    // two partitions — every fixture identity carries its exact
+    // phase count in its phase cgroup.
     let euid = unsafe { libc::geteuid() };
     let mut partitions: std::collections::HashMap<u64, std::collections::HashMap<u64, u64>> =
         Default::default();
@@ -104,13 +128,43 @@ fn same_process_cgroup_migration_splits_counts() {
         outcome.rows_for_self.len(),
         "no row escapes the cgroup partitions"
     );
-    let mut parts: Vec<&std::collections::HashMap<u64, u64>> = partitions.values().collect();
-    let (part0, part1) = (parts.pop().unwrap(), parts.pop().unwrap());
+    // Exact ID correspondence: phase A at A's ID, phase B at B's.
+    assert_ne!(outcome.cgroup_a, 0, "fixture resolved phase A cgroup ID");
+    assert_ne!(outcome.cgroup_b, 0, "fixture resolved phase B cgroup ID");
+    assert_ne!(
+        outcome.cgroup_a, outcome.cgroup_b,
+        "owned fixture cgroups are distinct"
+    );
+    assert_ne!(
+        expected_a, expected_b,
+        "phase expectations distinct, so the swapped-ID control discriminates"
+    );
     assert!(
-        (*part0 == expected_a && *part1 == expected_b)
-            || (*part0 == expected_b && *part1 == expected_a),
-        "per-cgroup kh->calls partitions must equal the control \
-         phase expectations exactly: {part0:?} / {part1:?}"
+        migration_phase_maps_at_ids(
+            &partitions,
+            outcome.cgroup_a,
+            outcome.cgroup_b,
+            &expected_a,
+            &expected_b,
+        ),
+        "phase A map at A's independently resolved ID and phase B \
+         at B's exactly: partitions={partitions:?} ids=({}, {})",
+        outcome.cgroup_a,
+        outcome.cgroup_b
+    );
+    // Swapped-ID negative control, exercised here on the live rows:
+    // exchanging the IDs must NOT satisfy the correspondence. (The
+    // unprivileged `migration_swapped_id_control_fails` body pins
+    // the same predicate against swapped maps and unrelated IDs.)
+    assert!(
+        !migration_phase_maps_at_ids(
+            &partitions,
+            outcome.cgroup_b,
+            outcome.cgroup_a,
+            &expected_a,
+            &expected_b,
+        ),
+        "swapped-ID control must fail: phase maps bind to their own cgroup IDs"
     );
     let expected_total: u64 = expected_a.values().sum::<u64>() + expected_b.values().sum::<u64>();
     let ours: u64 = outcome.rows_for_self.iter().map(|row| row.calls).sum();
@@ -119,6 +173,45 @@ fn same_process_cgroup_migration_splits_counts() {
         outcome.system_total >= ours,
         "system total covers our rows (background adds more): {}",
         outcome.system_total
+    );
+}
+
+/// Swapped-ID negative control for the migration correspondence
+/// (unprivileged half): the correct ID binding passes, while swapped
+/// IDs, swapped maps (phase A under B, phase B under A), and two
+/// unrelated nonzero IDs all fail the exact predicate.
+#[test]
+fn migration_swapped_id_control_fails() {
+    use std::collections::HashMap;
+    let (id_a, id_b) = (1_001u64, 2_002u64);
+    let map_a: HashMap<u64, u64> = [(11, 20), (12, 20)].into_iter().collect();
+    let map_b: HashMap<u64, u64> = [(11, 30), (12, 30)].into_iter().collect();
+    let at_ids: HashMap<u64, HashMap<u64, u64>> = [(id_a, map_a.clone()), (id_b, map_b.clone())]
+        .into_iter()
+        .collect();
+    assert!(
+        migration_phase_maps_at_ids(&at_ids, id_a, id_b, &map_a, &map_b),
+        "correct phase-at-ID correspondence passes"
+    );
+    assert!(
+        !migration_phase_maps_at_ids(&at_ids, id_b, id_a, &map_a, &map_b),
+        "swapped IDs must fail"
+    );
+    assert!(
+        !migration_phase_maps_at_ids(&at_ids, id_a, id_b, &map_b, &map_a),
+        "swapped expectations must fail"
+    );
+    let swapped_maps: HashMap<u64, HashMap<u64, u64>> =
+        [(id_a, map_b.clone()), (id_b, map_a.clone())]
+            .into_iter()
+            .collect();
+    assert!(
+        !migration_phase_maps_at_ids(&swapped_maps, id_a, id_b, &map_a, &map_b),
+        "phase A under B and phase B under A must fail"
+    );
+    assert!(
+        !migration_phase_maps_at_ids(&at_ids, 9_001, 9_002, &map_a, &map_b),
+        "two unrelated nonzero IDs must fail"
     );
 }
 
@@ -535,6 +628,10 @@ struct MigrationOutcome {
     rows_for_self: Vec<CtxRowSummary>,
     own_start: u64,
     system_total: u64,
+    /// Owned fixture cgroup IDs resolved fixture-side from the
+    /// owned directories — never read from the `KCTX` rows.
+    cgroup_a: u64,
+    cgroup_b: u64,
 }
 
 /// Owned-cgroup fixture: create `$CGROUP_BASE/kprobe-t02-$PID-{a,b}`,
@@ -574,6 +671,16 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcom
     };
     std::fs::create_dir(&dir_a).map_err(|e| format!("mkdir A: {e}"))?;
     std::fs::create_dir(&dir_b).map_err(|e| format!("mkdir B: {e}"))?;
+    // Independent fixture-side resolution of the owned cgroup IDs
+    // (directory inode = the ID `bpf_get_current_cgroup_id`
+    // reports), taken before any traffic and never from `KCTX`.
+    let cgroup_a = cgroup_dir_id(&dir_a)?;
+    let cgroup_b = cgroup_dir_id(&dir_b)?;
+    if cgroup_a == cgroup_b {
+        return Err(format!(
+            "owned cgroup dirs resolved to the same ID {cgroup_a}"
+        ));
+    }
     let move_self = |dir: &std::path::Path| -> Result<(), String> {
         std::fs::write(dir.join("cgroup.procs"), pid.to_string())
             .map_err(|e| format!("move self to {}: {e}", dir.display()))
@@ -602,10 +709,16 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcom
 
     // Phase A: 2*ops_a ops (enc+dec pairs) in cgroup A.
     move_self(&dir_a)?;
+    if current_cgroup_id(&base)? != cgroup_a {
+        return Err("phase A membership did not land in owned cgroup A".to_string());
+    }
     let counts_a = kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", ops_a)
         .map_err(|e| format!("phase A traffic: {e:?}"))?;
     // Phase B: migrate self, then 2*ops_b ops in cgroup B.
     move_self(&dir_b)?;
+    if current_cgroup_id(&base)? != cgroup_b {
+        return Err("phase B membership did not land in owned cgroup B".to_string());
+    }
     let counts_b = kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", ops_b)
         .map_err(|e| format!("phase B traffic: {e:?}"))?;
     assert_eq!((counts_a.enc, counts_a.dec), (ops_a, ops_a));
@@ -645,7 +758,41 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcom
         rows_for_self,
         own_start,
         system_total,
+        cgroup_a,
+        cgroup_b,
     }))
+}
+
+/// Fixture-side cgroup ID resolution: the owned directory's inode,
+/// which is the ID `bpf_get_current_cgroup_id` reports for a task
+/// in that cgroup. Independent of any `KCTX` row under test.
+fn cgroup_dir_id(dir: &std::path::Path) -> Result<u64, String> {
+    use std::os::unix::fs::MetadataExt;
+    let ino = std::fs::metadata(dir)
+        .map_err(|e| format!("stat owned cgroup {}: {e}", dir.display()))?
+        .ino();
+    if ino == 0 {
+        return Err(format!("owned cgroup {} resolved to ID 0", dir.display()));
+    }
+    Ok(ino)
+}
+
+/// Current task's cgroup ID, resolved fixture-side via
+/// `/proc/self/cgroup` (membership proof for each migration phase).
+fn current_cgroup_id(base: &std::path::Path) -> Result<u64, String> {
+    let text = std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| format!("read /proc/self/cgroup: {e}"))?;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("0::"))
+        .ok_or("no cgroup-v2 line in /proc/self/cgroup")?;
+    let rel = line[3..].trim_start_matches('/');
+    let dir = if rel.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(rel)
+    };
+    cgroup_dir_id(&dir)
 }
 
 /// Our task start time (boot-time ns) from `/proc/<pid>/stat` field
@@ -957,7 +1104,10 @@ fn agg_name_words(words: &[u64; 16]) -> String {
 /// and the wrapped alloc driver). The basis for every Y2 fixture
 /// control: `KAGG` is independent of the `KCTX` rows under test,
 /// and the lane is serial/quiet, so a before/after delta over a
-/// window containing only fixture traffic attributes exactly.
+/// window containing only fixture traffic attributes exactly. The
+/// delta itself cannot tell fixture calls from an ambient call to
+/// an existing `cbc` identity — that separation rests on the
+/// serial/quiet window, not on this filter or the delta.
 fn kagg_cbc_calls(
     sensor: &kryprobe_privilege::btf_resolve::ConfiguredKcrypto,
 ) -> Result<std::collections::HashMap<u64, u64>, String> {
@@ -989,8 +1139,12 @@ fn kagg_cbc_calls(
 
 /// Per-identity delta between two `KAGG` control snapshots
 /// (zero deltas dropped). Counters are monotonic on a fresh
-/// sensor, so a saturating difference is exact here; any window
-/// pollution still fails the callers' shape asserts loudly.
+/// sensor, so a saturating difference is exact here. Pollution
+/// limit: an ambient call to an identity already in both snapshots
+/// inflates that identity's delta without changing any identity
+/// set (see `fixture_control_counts`); the delta alone does not
+/// detect it — callers catch it only via exact downstream
+/// equalities (migration phase-at-ID maps, capacity exactly-once).
 fn kagg_cbc_delta(
     before: &std::collections::HashMap<u64, u64>,
     after: &std::collections::HashMap<u64, u64>,
@@ -1036,6 +1190,12 @@ fn fixture_control_counts(
     );
     let keys_a: std::collections::HashSet<u64> = expected_a.keys().copied().collect();
     let keys_b: std::collections::HashSet<u64> = expected_b.keys().copied().collect();
+    // This identity-set equality detects only shape drift between
+    // the windows (an identity present in just one). It does NOT
+    // detect an ambient call to an existing `cbc` identity: that
+    // inflates one window's count while both sets stay equal. Such
+    // inflation is caught downstream by the migration body's exact
+    // phase-at-ID equality, not by this assertion.
     assert_eq!(
         keys_a, keys_b,
         "both control windows discover the same fixture identities"
