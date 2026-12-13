@@ -91,12 +91,24 @@ shared-machine mutation); operators satisfy them out of band.
   Nothing to install; run the lane on a fail-soft host to execute it.
 - `smoke` and `token_path_allowlist_denies_unlisted_object`
   (`token_plumbing`) require `kernel-6.9-token`: a kernel with BPF
-  token delegation (6.9+). Older kernels can never provide token
-  delegation, so those bodies env-skip there. Nothing to install;
-  run the lane on a 6.9+ host to execute them.
+  token delegation. The gate is a capability probe, NOT a release
+  comparison: each body attempts the real mint path and env-skips
+  ONLY on its definitive absence signal (the delegation `fsconfig`
+  or the `token-create` step failing `EINVAL` — our fixed
+  upstream-ABI constants rejected, so that half of the token path
+  is unimplemented; the log carries the stage and errno as proof).
+  Backports count: RHEL 9.6+ ships token delegation on Linux 5.14,
+  so those kernels RUN the bodies. Any other mint outcome —
+  refusal errnos, `ENOSYS` (ambiguous: seccomp can also produce
+  it), userns/mount failures — fails loud, never skips. No release
+  string is read at all, so an unreadable release cannot skip
+  either: the probe runs unconditionally. Nothing to install; run
+  the lane on a token-capable host to execute them. (The
+  `kernel-6.9-token` token name is historic — 6.9 is where upstream
+  gained delegation — and stays pinned as the classifier marker.)
 - `selftest-token-smoke` requires `kernel-6.9-token` (the same
-  kernel property as the `token_plumbing` bodies; exit 4 with the
-  marker instead of exit 0, keeping the selftest `unavailable`
+  probe-based property as the `token_plumbing` bodies; exit 4 with
+  the marker instead of exit 0, keeping the selftest `unavailable`
   contract).
 
 ## What is NOT pinned (ambient, record in evidence)

@@ -3,14 +3,17 @@
 //!
 //! Non-root exits 4 (`needs root`) before touching anything; root runs
 //! the shared [`run_smoke_roundtrip`](kryprobe_privilege::token::run_smoke_roundtrip)
-//! path. Pre-6.9 kernels exit 4 with the loud F-C3 env-gate marker
-//! (`scripts/sudo_lane.py::SELFTEST_ENV_GATED_BODIES`); mint denials
-//! on incapable kernels also exit 4; worker failures and leaks are
-//! exit 1 (never silent, never unmarked skips).
+//! path. Kernels PROVEN to lack token delegation (the mint attempt
+//! itself fails with the definitive absence signal — tier-2 I1, no
+//! release parsing, so backports like RHEL 9.6+ on 5.14 run) exit 4
+//! with the loud F-C3 env-gate marker
+//! (`scripts/sudo_lane.py::SELFTEST_ENV_GATED_BODIES`); other mint
+//! denials also exit 4; worker failures and leaks are exit 1 (never
+//! silent, never unmarked skips).
 
 use crate::cmd_selftest::{locate_bpf_object, sibling_binary};
 use kryprobe_privilege::host as priv_host;
-use kryprobe_privilege::token::{TokenError, run_smoke_roundtrip};
+use kryprobe_privilege::token::{TokenError, denial_proves_no_token_support, run_smoke_roundtrip};
 use std::io::Write;
 
 /// Runs `selftest token-smoke`.
@@ -18,19 +21,6 @@ pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     // Root gate via the privilege boundary (1B-M7: no `libc::` here).
     if !priv_host::euid_is_root() {
         let _ = writeln!(stderr, "selftest token-smoke: needs root (euid != 0)");
-        return 4;
-    }
-    let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let release = kryprobe_privilege::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
-    if release < (6, 9) {
-        let _ = writeln!(
-            stderr,
-            "selftest token-smoke: needs kernel 6.9+, have {release:?}"
-        );
-        let _ = writeln!(
-            stderr,
-            "SKIP (env-gated): selftest-token-smoke requires kernel-6.9-token; see docs/lane-environment.md"
-        );
         return 4;
     }
     let Some(worker) = sibling_binary("token_worker", "KRYPROBE_TOKEN_WORKER") else {
@@ -52,6 +42,20 @@ pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
             "token-smoke: pass\n",
             0,
         ),
+        // Proven-absence env-gate (tier-2 I1): the mint attempt
+        // itself is the capability probe — skip ONLY on its
+        // definitive absence signal, with the proof on the log.
+        Err(err) if denial_proves_no_token_support(&err) => {
+            let _ = writeln!(
+                stderr,
+                "selftest token-smoke: kernel lacks BPF token delegation (confirmed: {err})"
+            );
+            let _ = writeln!(
+                stderr,
+                "SKIP (env-gated): selftest-token-smoke requires kernel-6.9-token; see docs/lane-environment.md"
+            );
+            4
+        }
         // Refusal classification lives behind the boundary (1B-M7).
         Err(TokenError::Denied { errno, .. }) if priv_host::errno_is_refused(errno) => {
             let _ = writeln!(

@@ -127,19 +127,17 @@ fn worker_direct_without_marker() {
 /// token-less socket (peer closed) and a bogus object, the worker
 /// must sail past the outer-identity gate (not 3) and the userns
 /// stage (not 6) and fail honestly at token receive (5). Root +
-/// 6.9 + fixtures; incapable kernels skip via mint `Denied`.
+/// token-capable kernel (capability-probed, tier-2 I1 — backports
+/// run) + fixtures; proven-incapable kernels skip via the absence
+/// signal, other mint denials skip via mint `Denied`.
 #[test]
 fn worker_in_mint_ns_skips_unshare() {
-    use kryprobe_privilege::token::{TokenError, mint_smoke_token, spawn_smoke_worker};
+    use kryprobe_privilege::token::{
+        TokenError, denial_proves_no_token_support, mint_smoke_token, spawn_smoke_worker,
+    };
     // SAFETY: idempotent getter.
     if unsafe { libc::geteuid() } != 0 {
         println!("SKIP: in-ns worker proof needs euid == 0");
-        return;
-    }
-    let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let release = kryprobe_privilege::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
-    if release < (6, 9) {
-        println!("SKIP: token delegation needs kernel 6.9+, have {release:?}");
         return;
     }
     let exe = worker_path();
@@ -149,6 +147,10 @@ fn worker_in_mint_ns_skips_unshare() {
     }
     let minted = match mint_smoke_token() {
         Ok(minted) => minted,
+        Err(err) if denial_proves_no_token_support(&err) => {
+            println!("SKIP: kernel lacks BPF token delegation (confirmed: {err})");
+            return;
+        }
         Err(TokenError::Denied { errno, .. })
             if [libc::EPERM, libc::EACCES, libc::EOPNOTSUPP].contains(&errno) =>
         {
@@ -252,9 +254,10 @@ fn smoke() {
 /// Token-path allowlist denial (X16): an unlisted program id is refused
 /// with typed `LoaderError::NotAllowed` before the object bytes parse,
 /// so empty bytes plus a real minted token suffice — no BPF load is
-/// attempted. Root + 6.9 + fixtures; incapable
-/// hosts skip via the euid gate, env-gate on the kernel version
-/// (F-C3), or mint `Denied`.
+/// attempted. Root + token-capable kernel + fixtures; proven-incapable
+/// hosts env-gate on the mint absence signal (F-C3, tier-2 I1 — the
+/// mint attempt is the capability probe, backports run), other hosts
+/// skip via the euid gate or mint `Denied`.
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn token_path_allowlist_denies_unlisted_object() {
@@ -262,24 +265,22 @@ fn token_path_allowlist_denies_unlisted_object() {
     use kryprobe_privilege::LocalPrivilegedAuthority;
     use kryprobe_privilege::ProgramId;
     use kryprobe_privilege::bpfloader::LoaderError;
-    use kryprobe_privilege::token::{TokenError, mint_smoke_token};
+    use kryprobe_privilege::token::{TokenError, denial_proves_no_token_support, mint_smoke_token};
     // SAFETY: idempotent getter.
     if unsafe { libc::geteuid() } != 0 {
         println!("SKIP: token-path allowlist proof needs euid == 0");
         return;
     }
-    let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let release = kryprobe_privilege::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
-    if release < (6, 9) {
-        println!("token delegation needs kernel 6.9+, have {release:?}");
-        print_env_gate_skip(
-            "token_path_allowlist_denies_unlisted_object",
-            "kernel-6.9-token",
-        );
-        return;
-    }
     let minted = match mint_smoke_token() {
         Ok(minted) => minted,
+        Err(err) if denial_proves_no_token_support(&err) => {
+            println!("token delegation unavailable: kernel lacks BPF token support ({err})");
+            print_env_gate_skip(
+                "token_path_allowlist_denies_unlisted_object",
+                "kernel-6.9-token",
+            );
+            return;
+        }
         Err(TokenError::Denied { errno, .. })
             if [libc::EPERM, libc::EACCES, libc::EOPNOTSUPP].contains(&errno) =>
         {
@@ -305,7 +306,9 @@ fn token_path_allowlist_denies_unlisted_object() {
 
 #[cfg(target_os = "linux")]
 fn run_roundtrip(test: &str) {
-    use kryprobe_privilege::token::{TokenError, run_smoke_roundtrip};
+    use kryprobe_privilege::token::{
+        TokenError, denial_proves_no_token_support, run_smoke_roundtrip,
+    };
 
     let object = spine_object_path();
     assert!(
@@ -313,14 +316,6 @@ fn run_roundtrip(test: &str) {
         "missing BPF spine object at {} — run `cargo xtask test bpf`",
         object.display()
     );
-    // Token delegation needs 6.9+; older kernels env-gate the lane (F-C3).
-    let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let release = kryprobe_privilege::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
-    if release < (6, 9) {
-        println!("token delegation needs kernel 6.9+, have {release:?}");
-        print_env_gate_skip(test, "kernel-6.9-token");
-        return;
-    }
     let exe = worker_path();
     assert!(
         exe.is_file(),
@@ -330,6 +325,13 @@ fn run_roundtrip(test: &str) {
     match run_smoke_roundtrip(&exe, &object) {
         // Phase A authority gate: exact expected delegation axes.
         Ok(axes) => assert_eq!(axes, TokenAxes::smoke_expected(), "smoke axes"),
+        // Proven-absence env-gate (F-C3, tier-2 I1): the roundtrip's
+        // own mint attempt is the capability probe — skip ONLY on
+        // its definitive absence signal, with the proof on the log.
+        Err(err) if denial_proves_no_token_support(&err) => {
+            println!("token delegation unavailable: kernel lacks BPF token support ({err})");
+            print_env_gate_skip(test, "kernel-6.9-token");
+        }
         Err(TokenError::Denied { errno, .. })
             if [libc::EPERM, libc::EACCES, libc::EOPNOTSUPP].contains(&errno) =>
         {

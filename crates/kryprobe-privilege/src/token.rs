@@ -111,6 +111,29 @@ impl fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
+/// True when a mint denial PROVES the kernel cannot run our token
+/// operation path (tier-2 I1): the delegation half fails `EINVAL` at
+/// `fsconfig` (the bpf fs does not know the `delegate_*` params) or
+/// the mint itself fails `EINVAL` at `token-create` (the `bpf()`
+/// syscall does not know `BPF_TOKEN_CREATE`). Both stages carry our
+/// fixed upstream-ABI constants, so on a genuinely token-capable
+/// kernel — 6.9+ or a backport such as RHEL 9.6+ on 5.14 — they
+/// succeed, and `EINVAL` there means the path is unsupported, never
+/// a malformed request. Every other denial (refusals, `ENOSYS`
+/// which seccomp can also produce, userns/mount failures) is
+/// ambiguous and must NEVER skip — the caller fails loud instead.
+/// Unreadable release strings cannot reach this: callers probe by
+/// attempting the mint, they never parse the release.
+#[must_use]
+pub fn denial_proves_no_token_support(err: &TokenError) -> bool {
+    match err {
+        TokenError::Denied { stage, errno } => {
+            *errno == libc::EINVAL && (*stage == "fsconfig" || *stage == "token-create")
+        }
+        _ => false,
+    }
+}
+
 /// Parses the four `allowed_*` fdinfo lines; missing/malformed fails closed.
 pub fn parse_token_fdinfo(text: &str) -> Result<TokenAxes, TokenError> {
     fn field(text: &str, key: &'static str) -> Result<u64, TokenError> {
@@ -281,6 +304,57 @@ pub fn obj_get(path: &Path) -> Result<std::fs::File, i32> {
 mod tests {
     use super::obj_get;
     use super::parse_id_map_outer;
+
+    #[test]
+    fn absence_proof_is_exactly_the_two_einval_stages() {
+        use super::TokenError;
+        use super::denial_proves_no_token_support as proven;
+        // Definitive: our fixed constants rejected — the kernel
+        // does not implement this half of the token path.
+        for stage in ["fsconfig", "token-create"] {
+            assert!(
+                proven(&TokenError::Denied {
+                    stage,
+                    errno: libc::EINVAL
+                }),
+                "{stage} EINVAL must prove absence"
+            );
+        }
+        // Everything else is ambiguous — never a skip.
+        for (stage, errno) in [
+            ("fsconfig", libc::EPERM),
+            ("fsconfig", libc::EACCES),
+            ("fsconfig", libc::ENOSYS),
+            ("fsconfig", libc::EOPNOTSUPP),
+            ("token-create", libc::EPERM),
+            ("token-create", libc::EOPNOTSUPP),
+            ("token-create", libc::ENOSYS),
+            ("userns-unshare", libc::EINVAL),
+            ("userns-fsopen", libc::ENOSYS),
+            ("fsmount", libc::EINVAL),
+            ("axes-mismatch", libc::EPROTO),
+            ("socketpair", libc::EMFILE),
+        ] {
+            assert!(
+                !proven(&TokenError::Denied { stage, errno }),
+                "{stage} errno {errno} must NOT prove absence"
+            );
+        }
+        for err in [
+            TokenError::BadFd,
+            TokenError::Parse {
+                field: "allowed_cmds",
+            },
+            TokenError::WorkerExit { code: 5 },
+            TokenError::Leaked { kind: "maps" },
+            TokenError::ScanAborted {
+                stage: "scan",
+                reason: "churn",
+            },
+        ] {
+            assert!(!proven(&err), "{err} must NOT prove absence");
+        }
+    }
 
     #[test]
     fn obj_get_nul_path_is_inval_without_syscall() {

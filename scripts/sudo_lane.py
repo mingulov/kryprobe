@@ -416,19 +416,45 @@ def reconcile(observed, expected=EXPECTED):
 
 
 def env_gate_markers(key, body):
-    """The loud env-gate markers an allowlisted body may print (one per prereq)."""
+    """The loud env-gate markers an allowlisted body may print (one per prereq).
+
+    Complete marker lines (tier-2 I2): the doc pointer is part of the
+    marker, and `body_verdict` matches whole lines, so prereq
+    extensions and doc-path mutations fail instead of gating.
+    """
     if key is None or body is None:
         return []
-    return [f"SKIP (env-gated): {body} requires {prereq}"
+    return [f"SKIP (env-gated): {body} requires {prereq}; see {ENV_GATE_DOC}"
             for prereq in ENV_GATED_BODIES.get((*key, body), ())]
 
 
 def selftest_env_gate_markers(name):
-    """The loud env-gate markers an allowlisted selftest body may print."""
+    """The loud env-gate markers an allowlisted selftest body may print.
+
+    Complete marker lines (tier-2 I2), like `env_gate_markers`.
+    """
     if name is None:
         return []
-    return [f"SKIP (env-gated): {name} requires {prereq}"
+    return [f"SKIP (env-gated): {name} requires {prereq}; see {ENV_GATE_DOC}"
             for prereq in SELFTEST_ENV_GATED_BODIES.get(name, ())]
+
+
+def _env_gate_line(output, body, markers):
+    """First allowlisted marker matched by a COMPLETE line, else None.
+
+    Tier-2 I2: a bare substring lets a prereq extension
+    (`kernel-6.9-token-disabled`) or a doc-path mutation
+    (`lane-environment.md.bak`) gate. A line matches only when it IS
+    the marker, or the marker under the known libtest pretty prefix
+    (`test <body> ... `, same body — observed on fedora). The
+    returned marker is the one the caller strips for the skip-free
+    residual check.
+    """
+    for line in output.splitlines():
+        for marker in markers:
+            if line == marker or line == f"test {body} ... {marker}":
+                return marker
+    return None
 
 
 def body_verdict(code, output, key=None, body=None):
@@ -440,12 +466,13 @@ def body_verdict(code, output, key=None, body=None):
         return "FAIL"
     if not skipped(output):
         return "PASS"
-    # Substring match: libtest pretty framing prefixes the body's line
-    # ("test <body> ... <marker>"), so the marker rarely starts a line.
-    # Everything besides the exact marker must still be skip-free.
-    for marker in env_gate_markers(key, body):
-        if marker in output and not skipped(output.replace(marker, "")):
-            return "ENV_GATED_SKIP"
+    # Complete-line match (tier-2 I2): libtest pretty framing prefixes
+    # the body's line ("test <body> ... <marker>"), so that one shape
+    # is allowed — everything besides the exact marker must still be
+    # skip-free.
+    marker = _env_gate_line(output, body, env_gate_markers(key, body))
+    if marker is not None and not skipped(output.replace(marker, "")):
+        return "ENV_GATED_SKIP"
     return "FAIL"
 
 
@@ -783,11 +810,11 @@ def selftest_verdict(code, output, name, calls):
     closed. Everything else — defects, marker/exit mismatches,
     unparsable logs, skips at any exit, other bodies — fails closed.
     """
-    for marker in selftest_env_gate_markers(name):
-        if marker in output:
-            if code == 4 and not skipped(output.replace(marker, "")):
-                return "ENV_GATED_SKIP"
-            return "FAIL"
+    marker = _env_gate_line(output, name, selftest_env_gate_markers(name))
+    if marker is not None:
+        if code == 4 and not skipped(output.replace(marker, "")):
+            return "ENV_GATED_SKIP"
+        return "FAIL"
     if skipped(output):
         return "FAIL"
     if code == 0:
