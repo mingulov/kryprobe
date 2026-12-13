@@ -93,15 +93,19 @@ shared-machine mutation); operators satisfy them out of band.
   (`token_plumbing`) require `kernel-6.9-token`: a kernel with BPF
   token delegation. The gate is a capability probe, NOT a release
   comparison: each body attempts the real mint path and env-skips
-  ONLY on its definitive absence signal — the delegation `fsconfig`
-  failing `EINVAL` on an unknown key (confirmed: the minimal
-  delegate value is unknown too, and a parameterless `CREATE`
-  proves the dispatch ran), or the `token-create` step failing
-  `EINVAL` on an unknown command (confirmed: an invalid-fd retry
-  still draws `EINVAL` while a known-good command proves the
-  dispatch ran). Value-parse, FD-validation, and seccomp-shaped
-  `EINVAL` report loud stages, never skip; the log carries the
-  stage and errno as proof.
+  ONLY on its definitive absence signal — the `token-create` step
+  failing `EINVAL` on an unknown command (confirmed three ways: an
+  invalid-fd retry still draws `EINVAL`, a known-good command
+  proves other-command dispatch runs, and a NULL-attr
+  `BPF_TOKEN_CREATE` draws `EFAULT`, proving this command's
+  dispatch genuinely reached the kernel body rather than a
+  command-selective filter). NO `fsconfig` outcome skips: an
+  unknown delegation key and unparseable delegation values draw the
+  identical `EINVAL`, so the delegation half always reports loud
+  stages (`fsconfig-value`, `fsconfig-ambiguous`,
+  `fsconfig-unproven`). Value-parse, FD-validation, and
+  seccomp-shaped `EINVAL` report loud stages, never skip; the log
+  carries the stage and errno as proof.
   Backports count: RHEL 9.6+ ships token delegation on Linux 5.14,
   so those kernels RUN the bodies. Any other mint outcome —
   `ENOSYS` (ambiguous: seccomp can also produce it), userns/mount

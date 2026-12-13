@@ -94,8 +94,8 @@ fn fsconfig_create(fs_fd: RawFd) -> Result<(), i32> {
 const CONFIRM_CMDS_KEY: &[u8] = b"delegate_cmds\0";
 const CONFIRM_CMDS_VALUE: &[u8] = b"map_create\0";
 
-/// Confirms an `fsconfig(SET_STRING)` `EINVAL` is really "unknown
-/// key" (tier-2 J2). A bare `EINVAL` is ambiguous: a capable kernel
+/// Runs the `fsconfig` probes and classifies a `SET_STRING`
+/// `EINVAL` (tier-2 J2, narrowed by K2). A bare `EINVAL` is ambiguous: a capable kernel
 /// answers `EINVAL` when VALUE-parsing rejects (measured: unknown
 /// bpf-fs keys are IGNORED with rc 0 on 7.3.8 while a bogus value
 /// for a known key draws `EINVAL`), and seccomp can answer `EINVAL`
@@ -109,16 +109,26 @@ const CONFIRM_CMDS_VALUE: &[u8] = b"map_create\0";
 /// - Control 2 runs only when the minimal value is ALSO unknown:
 ///   a parameterless `CREATE` succeeds when `fsconfig` dispatch
 ///   genuinely runs against the fresh context (measured rc 0 on bpf
-///   AND tmpfs contexts). Success proves the `EINVAL`s came from
-///   the kernel (absence); any failure means the syscalls may never
+///   AND tmpfs contexts). Any failure means the syscalls may never
 ///   have run (seccomp-shaped) and reports `fsconfig-unproven`
 ///   (LOUD).
+///
+/// Tier-2 K2: even "minimal unknown AND create ran" proves NOTHING —
+/// on upstream bpffs, unavailable delegation enum metadata fails
+/// value-parsing for EVERY value (full AND minimal) while `CREATE`
+/// still succeeds, which is observationally IDENTICAL to an unknown
+/// key (the kernel answers the same `EINVAL` from key lookup and
+/// from value parsing, and no value-based probe can separate them
+/// without assuming unmeasured parser behavior on that exact
+/// kernel). That shape reports `fsconfig-ambiguous` (LOUD, never a
+/// skip): NO `fsconfig` outcome proves absence anymore — absence is
+/// provable only at `token-create` (see `userns.rs`, tier-2 K2).
 ///
 /// Both probes can MUTATE the fs context (a successful minimal
 /// value sticks; a successful `CREATE` builds the superblock) — but
 /// the caller discards the context on EVERY error return, so no
 /// continuation can observe either mutation.
-fn confirm_fsconfig_absent(fs: &OwnedFd) -> TokenError {
+fn resolve_fsconfig_inval(fs: &OwnedFd) -> TokenError {
     let minimal = fsconfig_set(fs.as_raw_fd(), CONFIRM_CMDS_KEY, CONFIRM_CMDS_VALUE);
     let create = if minimal == Err(libc::EINVAL) {
         Some(fsconfig_create(fs.as_raw_fd()))
@@ -128,12 +138,13 @@ fn confirm_fsconfig_absent(fs: &OwnedFd) -> TokenError {
     classify_fsconfig_inval(minimal, create)
 }
 
-/// Pure `fsconfig` `EINVAL` classification (tier-2 J2): `minimal` is
-/// probe 1's outcome, `create` control 2's (`None` unless probe 1
-/// drew `EINVAL`). Only "minimal unknown AND create ran" proves
-/// absence (`fsconfig` + `EINVAL`, the historic shape); a `None`
-/// control with an `EINVAL` minimal is a caller bug and fails closed
-/// (`EPROTO` marks the missing control).
+/// Pure `fsconfig` `EINVAL` classification (tier-2 J2, narrowed by
+/// K2): `minimal` is probe 1's outcome, `create` control 2's
+/// (`None` unless probe 1 drew `EINVAL`). EVERY cell is loud — no
+/// `fsconfig` shape proves absence (the enum-metadata shape is
+/// indistinguishable from an unknown key); a `None` control with an
+/// `EINVAL` minimal is a caller bug and fails closed (`EPROTO`
+/// marks the missing control).
 fn classify_fsconfig_inval(
     minimal: Result<(), i32>,
     create: Option<Result<(), i32>>,
@@ -149,9 +160,11 @@ fn classify_fsconfig_inval(
             errno,
         },
         Err(_) => match create {
-            // Dispatch genuinely runs + key unknown: absence PROVEN.
+            // Minimal unknown AND create ran: unknown key XOR
+            // unparseable values (tier-2 K2 enum-metadata shape) —
+            // LOUD, never a skip.
             Some(Ok(())) => TokenError::Denied {
-                stage: "fsconfig",
+                stage: "fsconfig-ambiguous",
                 errno: libc::EINVAL,
             },
             Some(Err(errno)) => TokenError::Denied {
@@ -194,7 +207,7 @@ pub(crate) fn instantiate_bpffs(fs: &OwnedFd) -> Result<OwnedFd, TokenError> {
             // vs unknown key vs seccomp) — confirm the shape before
             // reporting; any other errno is loud as before.
             if errno == libc::EINVAL {
-                return Err(confirm_fsconfig_absent(fs));
+                return Err(resolve_fsconfig_inval(fs));
             }
             return Err(TokenError::Denied {
                 stage: "fsconfig",
@@ -557,9 +570,10 @@ mod tests {
         assert_eq!(CONFIRM_CMDS_VALUE.last(), Some(&0), "confirm value NUL");
     }
 
-    /// Tier-2 J2: the `fsconfig` `EINVAL` decision table — only
-    /// "minimal unknown AND create ran" proves absence; every other
-    /// shape is a loud stage (never the absence gate).
+    /// Tier-2 J2, narrowed by K2: the `fsconfig` `EINVAL` decision
+    /// table — EVERY cell is loud, none feeds the absence gate. In
+    /// particular the enum-metadata shape (minimal unknown AND
+    /// create ran) reports `fsconfig-ambiguous`, never a skip.
     #[test]
     fn fsconfig_inval_classification_cases() {
         use super::super::denial_proves_no_token_support as proven;
@@ -583,13 +597,15 @@ mod tests {
             );
             assert!(!proven(&err), "fsconfig-unproven must never skip");
         }
-        // Minimal unknown + `CREATE` ran: absence PROVEN (historic shape).
+        // Tier-2 K2 enum-metadata shape (minimal unknown +
+        // `CREATE` ran): unknown key XOR unparseable values — LOUD,
+        // never a skip.
         let err = classify(Err(libc::EINVAL), Some(Ok(())));
         assert!(
-            matches!(err, TokenError::Denied { stage: "fsconfig", errno } if errno == libc::EINVAL),
-            "unknown-key + create-ok must prove absence, got {err}"
+            matches!(err, TokenError::Denied { stage: "fsconfig-ambiguous", errno } if errno == libc::EINVAL),
+            "unknown-key + create-ok must be fsconfig-ambiguous, got {err}"
         );
-        assert!(proven(&err), "proven shape must feed the absence gate");
+        assert!(!proven(&err), "fsconfig-ambiguous must never skip");
         // Minimal unknown + `CREATE` failed: seccomp-shaped — LOUD.
         for errno in [libc::EINVAL, libc::EPERM, libc::ENOSYS] {
             let err = classify(Err(libc::EINVAL), Some(Err(errno)));
@@ -608,18 +624,19 @@ mod tests {
         assert!(!proven(&err), "fsconfig-unproven must never skip");
     }
 
-    /// Tier-2 J2, live: the full unknown-key confirm chain against a
-    /// REAL `fsconfig` dispatch — a tmpfs context knows no
+    /// Tier-2 K2, live: the enum-metadata counterexample shape
+    /// against a REAL `fsconfig` dispatch — a tmpfs context knows no
     /// `delegate_*` keys (strict `EINVAL`), so `instantiate_bpffs`
-    /// must run probe 1 (minimal value → `EINVAL`) + control 2
-    /// (`CREATE` → rc 0) and report the proven-absence shape.
-    /// Root-only (`fsopen` denies unprivileged); every other outcome
-    /// fails.
+    /// runs probe 1 (minimal value → `EINVAL`) + control 2 (`CREATE`
+    /// → rc 0): the exact shape an enum-metadata-broken bpffs also
+    /// produces. Indistinguishable shapes stay LOUD —
+    /// `fsconfig-ambiguous`, never the absence gate. Root-only
+    /// (`fsopen` denies unprivileged); every other outcome fails.
     #[test]
-    fn fsconfig_absence_confirm_live_case() {
+    fn fsconfig_ambiguous_shape_stays_loud_live_case() {
         // SAFETY: idempotent getter.
         if unsafe { libc::geteuid() } != 0 {
-            println!("SKIP: fsconfig confirm proof needs euid == 0");
+            println!("SKIP: fsconfig ambiguous-shape proof needs euid == 0");
             return;
         }
         // SAFETY: fsopen("tmpfs", CLOEXEC) takes no out-params; the
@@ -633,12 +650,12 @@ mod tests {
         let fs = unsafe { OwnedFd::from_raw_fd(ret as RawFd) };
         let err = instantiate_bpffs(&fs).expect_err("tmpfs knows no delegate keys");
         assert!(
-            matches!(err, TokenError::Denied { stage: "fsconfig", errno } if errno == libc::EINVAL),
-            "tmpfs confirm chain must prove absence, got {err}"
+            matches!(err, TokenError::Denied { stage: "fsconfig-ambiguous", errno } if errno == libc::EINVAL),
+            "tmpfs confirm chain must stay loud (fsconfig-ambiguous), got {err}"
         );
         assert!(
-            super::super::denial_proves_no_token_support(&err),
-            "proven shape must feed the absence gate"
+            !super::super::denial_proves_no_token_support(&err),
+            "ambiguous shape must never feed the absence gate"
         );
     }
 }

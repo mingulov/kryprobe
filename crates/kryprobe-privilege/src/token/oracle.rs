@@ -33,9 +33,18 @@
 //! The oracle runs NO absence-confirm probes: its errors never feed
 //! the absence gate, so every oracle failure mode is just "not EPERM".
 //!
-//! Transport: a `SOCK_DGRAM` unix socketpair (datagram boundaries
-//! preserved, like the product's `SEQPACKET` — a different socket
-//! type on purpose) with `SCM_RIGHTS` fd passing. Wire kinds are one
+//! Transport: a `SOCK_SEQPACKET` unix socketpair (datagram
+//! boundaries preserved, `SCM_RIGHTS` fd passing). The socket type
+//! MUST be connection-oriented: tier-2 K1 showed a `SOCK_DGRAM`
+//! oracle channel hangs on setup failure — peer close delivers no
+//! EOF on Linux `SOCK_DGRAM`, so a parent that closed its socket
+//! after an id-map write failure waited forever while the child
+//! stayed blocked in `recvmsg` (and a child exiting early left the
+//! parent blocked likewise). On `SEQPACKET` either side observes
+//! peer teardown as EOF and every setup-failure path terminates.
+//! Independence from the product lives in the CODE (own wire bytes,
+//! own stages, own syscall sites below), not the socket type. Wire
+//! kinds are one
 //! leading lowercase byte (visibly distinct from the product's
 //! uppercase `KIND_*`): `r` ready, `g` go, `f` +fs fd, `d` +dir fd,
 //! `t` +token fd, `e` +errno +stage (child errors). Oracle error
@@ -155,7 +164,7 @@ fn oracle_send(sock: RawFd, payload: &[u8], fd: RawFd) -> Result<(), TokenError>
     }
     // SAFETY: msg borrows live iov/cmsg/payload; copied synchronously.
     let rc = unsafe { libc::sendmsg(sock, &msg, 0) };
-    // Datagram sockets send whole datagrams or fail: a short count
+    // `SOCK_SEQPACKET` sends whole datagrams or fails: a short count
     // is a protocol violation, never a partial send to resume.
     let ok = usize::try_from(rc).is_ok_and(|n| n == payload.len());
     if !ok {
@@ -211,11 +220,13 @@ fn close_truncated_fds(cmsg: &[u8; CMSG_SPACE], controllen: usize) {
     }
 }
 
-/// Receives one datagram. Stack buffers only; child-safe like
+/// Receives one message. Stack buffers only; child-safe like
 /// [`oracle_send`]. Truncation and peer-EOF fail closed (never a
-/// short datagram to accept, never a hang): a vanished peer reports
-/// `oracle-eof`, and installed fds on a truncated datagram are
-/// closed via [`close_truncated_fds`], never leaked.
+/// short message to accept, never a hang): a vanished peer reports
+/// `oracle-eof` — `SOCK_SEQPACKET` delivers EOF on peer close/exit
+/// (tier-2 K1: `SOCK_DGRAM` never did, which hung setup failure) —
+/// and installed fds on a truncated message are closed via
+/// [`close_truncated_fds`], never leaked.
 fn oracle_recv(sock: RawFd) -> Result<OracleDatagram, TokenError> {
     let mut cmsg = [0u8; CMSG_SPACE];
     let mut bytes = [0u8; MAX_PAYLOAD];
@@ -529,15 +540,18 @@ fn oracle_write_map(
     Ok(())
 }
 
-/// `SOCK_DGRAM` unix pair: datagram boundaries preserved, `CLOEXEC`
-/// so no later exec can inherit these.
+/// `SOCK_SEQPACKET` unix pair: datagram boundaries preserved,
+/// `CLOEXEC` so no later exec can inherit these. `SEQPACKET` (not
+/// `DGRAM`) is load-bearing: only the connection-oriented type
+/// delivers EOF on peer teardown, so both directions terminate on
+/// every setup-failure path (tier-2 K1).
 fn oracle_socketpair() -> Result<(OwnedFd, OwnedFd), TokenError> {
     let mut pair = [0; 2];
     // SAFETY: valid out-param pair; both fds owned on success.
     let rc = unsafe {
         libc::socketpair(
             libc::AF_UNIX,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
             0,
             pair.as_mut_ptr(),
         )
@@ -742,7 +756,8 @@ pub(crate) fn mint_oracle_token() -> Result<(), TokenError> {
     drop(child_end);
     let result = oracle_parent(parent_end.as_raw_fd(), pid);
     // Drop the socket BEFORE the wait: a still-blocked child observes
-    // EOF and exits, so the reap below cannot hang.
+    // EOF and exits, so the reap below cannot hang (`SEQPACKET`
+    // delivers it — tier-2 K1; `DGRAM` never did).
     drop(parent_end);
     let reaped = reap_child(pid);
     match (result, reaped) {
@@ -835,7 +850,7 @@ mod tests {
         }
     }
 
-    /// Wire roundtrip over the dgram pair (unprivileged): every plain
+    /// Wire roundtrip over the seqpacket pair (unprivileged): every plain
     /// kind, an fd-carrying message, and the error fold.
     #[test]
     fn wire_roundtrip_unprivileged_case() {
@@ -1032,5 +1047,159 @@ mod tests {
             }
             Err(err) => panic!("oracle failed before the mint: {err}"),
         }
+    }
+
+    /// Upper bound for a peer-teardown observation: `SEQPACKET` EOF
+    /// delivery is immediate (no scheduler dependency beyond wakeup),
+    /// so seconds of grace can only expire on a regressed transport.
+    const TEARDOWN_DEADLINE_MS: u64 = 10_000;
+
+    /// Reaps `pid`, polling `WNOHANG` until `TEARDOWN_DEADLINE_MS`.
+    /// Returns the exit code on a clean exit; `SIGKILL`s + panics on
+    /// deadline expiry (the hang tier-2 K1 reported).
+    fn reap_bounded(pid: i32, what: &str) -> i32 {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let budget = Duration::from_millis(TEARDOWN_DEADLINE_MS);
+        loop {
+            let mut status = 0;
+            // SAFETY: waits for the direct child above; `WNOHANG`
+            // only polls.
+            let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if rc == pid {
+                if libc::WIFEXITED(status) {
+                    println!("{what}: child exited in {}ms", start.elapsed().as_millis());
+                    return libc::WEXITSTATUS(status);
+                }
+                panic!("{what}: child died by signal, want a clean exit");
+            }
+            if rc < 0 {
+                let errno = oracle_errno();
+                assert_eq!(errno, libc::EINTR, "{what}: waitpid failed ({errno})");
+            }
+            if start.elapsed() > budget {
+                // SAFETY: `pid` is our live child; `SIGKILL` ends the
+                // regressed hang, then the blocking reap below.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                let mut status = 0;
+                // SAFETY: reaps the killed child above.
+                unsafe {
+                    libc::waitpid(pid, &mut status, 0);
+                }
+                panic!("{what}: child still alive after {TEARDOWN_DEADLINE_MS}ms (K1 hang)");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Tier-2 K1, child direction (unprivileged): the exact
+    /// setup-failure interleaving — the REAL oracle child sends
+    /// `READY`, the parent closes its socket WITHOUT writing the id
+    /// maps or answering `GO` (the id-map-write-failure shape), and
+    /// the child must still terminate. On the regressed `DGRAM`
+    /// transport the child stays blocked in `recvmsg` forever (no
+    /// EOF) and this test fails at the deadline; on `SEQPACKET` the
+    /// child observes EOF and `_exit(1)`s via the handshake error
+    /// path. The child runs the real `oracle_child_main` (real
+    /// `unshare`, which needs no privilege): where the sandbox
+    /// denies userns creation the child reports `W_ERROR` instead of
+    /// `READY` and still exits — also accepted.
+    #[test]
+    fn setup_failure_close_terminates_child_case() {
+        let (parent_end, child_end) = oracle_socketpair().expect("socketpair");
+        // SAFETY: fork; parent runs the close-before-maps protocol,
+        // child enters the real `oracle_child_main` or `_exit`s.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            drop(parent_end);
+            oracle_child_main(child_end.as_raw_fd());
+        }
+        drop(child_end);
+        let dg = oracle_recv(parent_end.as_raw_fd()).expect("first message arrives");
+        let ready = oracle_is_plain(&dg, W_READY);
+        let early_error =
+            dg.len == ERROR_MSG_LEN && dg.bytes[0] == W_ERROR && dg.bytes[5] == E_UNSHARE;
+        close_attached(dg.fd);
+        assert!(
+            ready || early_error,
+            "first message must be READY or an unshare error"
+        );
+        // The setup failure: close WITHOUT maps, WITHOUT `GO`.
+        let start = std::time::Instant::now();
+        drop(parent_end);
+        let code = reap_bounded(pid, "setup-failure close");
+        println!(
+            "setup-failure close: parent close to child exit {}ms",
+            start.elapsed().as_millis()
+        );
+        if ready {
+            // EOF in the `GO` await → handshake error → `_exit(1)`:
+            // the mechanism, not just termination.
+            assert_eq!(
+                code, 1,
+                "READY child must exit 1 via the EOF handshake error"
+            );
+        }
+    }
+
+    /// Tier-2 K1, parent direction (unprivileged): a child that exits
+    /// before sending its next message must not leave the parent
+    /// blocked. The stub sends `READY` then `_exit(0)`s at once; the
+    /// parent's first `oracle_recv` drains `READY`, and the second —
+    /// guarded by `poll` so a regressed transport fails at the
+    /// deadline instead of hanging the suite — must report
+    /// `oracle-eof`, never block. On `DGRAM` the poll expires (no
+    /// EOF is ever delivered) and the test fails.
+    #[test]
+    fn early_child_exit_terminates_parent_case() {
+        let (parent_end, child_end) = oracle_socketpair().expect("socketpair");
+        // SAFETY: fork; parent runs the two-recv protocol, child
+        // sends READY and exits at once.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            drop(parent_end);
+            let _ = oracle_send(child_end.as_raw_fd(), &[W_READY], -1);
+            // SAFETY: terminal child exit; no cleanup runs.
+            unsafe { libc::_exit(0) };
+        }
+        drop(child_end);
+        let dg = oracle_recv(parent_end.as_raw_fd()).expect("READY arrives");
+        oracle_expect_plain(&dg, W_READY, "test-ready").expect("READY well-formed");
+        // The child already exited; EOF must be observable now. The
+        // poll bounds the proof: a transport that never delivers EOF
+        // fails here instead of hanging inside `oracle_recv`.
+        let mut pfd = libc::pollfd {
+            fd: parent_end.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a live single-entry array; the timeout
+        // bounds the wait.
+        let ready = unsafe { libc::poll(&mut pfd, 1, TEARDOWN_DEADLINE_MS as i32) };
+        assert!(
+            ready > 0,
+            "parent must observe child teardown within {TEARDOWN_DEADLINE_MS}ms (K1 hang)"
+        );
+        let start = std::time::Instant::now();
+        let err = oracle_recv(parent_end.as_raw_fd()).expect_err("post-exit recv must fail");
+        println!(
+            "early child exit: parent EOF observed in {}ms",
+            start.elapsed().as_micros() as f64 / 1000.0
+        );
+        assert!(
+            matches!(
+                err,
+                TokenError::Denied {
+                    stage: "oracle-eof",
+                    ..
+                }
+            ),
+            "post-exit recv must be oracle-eof, got {err}"
+        );
+        reap_child(pid).expect("reap stub");
     }
 }
