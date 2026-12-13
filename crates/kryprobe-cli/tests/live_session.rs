@@ -1487,15 +1487,24 @@ fn live_capture_proves_session() {
         "live_capture_proves_session: {} driven finup rows (own tgid)",
         finups.len()
     );
-    assert_eq!(
+    // Lower bound (L4 F2, merged-ambient case): the driven rows hold
+    // our exact 64 final-arg bytes, but same-key ambient finups (same
+    // family/op/result/ctx/alg/driver — the KAgg key carries no tgid)
+    // merge INTO these rows and add their own bytes. Per-process byte
+    // exactness lives in the ctx suites; quiet runs still observe
+    // exactly 64 here. An empty driven set fails loud (0 < 64).
+    assert!(
         finups
             .iter()
             .map(|o| o.backend_payload["bytes"].as_u64().expect("bytes"))
-            .sum::<u64>(),
-        4 * 16,
-        "only final-argument bytes, not full input"
+            .sum::<u64>()
+            >= 4 * 16,
+        "driven final-arg bytes present (ambient may add)"
     );
     for row in finups {
+        // ok-keyed rows (res is in the KAgg key and driven traffic is
+        // ok): merged ambient ok traffic adds calls/bytes, never
+        // errors/queued.
         assert_eq!(row.backend_payload["counts"]["errors"], 0);
         assert_eq!(row.backend_payload["counts"]["queued"], 0);
         let callers: Vec<_> = outcome
@@ -1506,11 +1515,14 @@ fn live_capture_proves_session() {
                     && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
             })
             .collect();
+        // Driven attribution (L4 F2): our tgid must claim the row
+        // (implied by the scoping filter; pinned here). Foreign
+        // callers are ambient pollution — allowed, never satisfying.
         assert!(
             callers
                 .iter()
-                .all(|o| o.backend_payload["tgid"] == std::process::id()),
-            "foreign finup cannot satisfy the fixture"
+                .any(|o| o.backend_payload["tgid"] == std::process::id()),
+            "driven finup row unattributed to our tgid"
         );
         assert_eq!(
             callers
