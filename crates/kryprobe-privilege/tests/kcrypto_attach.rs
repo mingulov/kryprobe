@@ -5,7 +5,7 @@
 //! Pure tests (parse, pin gate, resolver) run everywhere, including
 //! `cargo xtask check`. The two `#[ignore]`d lane tests need root +
 //! objects (`cargo xtask test bpf`) and skip honestly otherwise
-//! (`token_plumbing` idiom). The attach matrix loads the true 17-prog
+//! (`token_plumbing` idiom). The attach matrix loads the true 22-prog
 //! fexit object ONCE (each program binds its own section suffix) and
 //! asserts a live link for every loaded point through the loader's
 //! own handles plus procfs fd kinds (no bpftool oracle).
@@ -95,16 +95,16 @@ fn parse_reports_kcrypto_dims() {
 }
 
 #[test]
-fn parse_finds_twenty_one_fexit_programs() {
+fn parse_finds_twenty_two_fexit_programs() {
     let bytes = kcrypto_bytes();
     let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
-    // The sensor: 9 core fexit programs + 10 route programs (route
+    // The sensor: 9 core fexit programs + 11 route programs (route
     // programs load as Missing where the kernel lacks the out-of-line
     // function) + the 2 v0.5.0 P3 AEAD lengths twins in their own
     // `_len`-suffixed sections (same-named sections would merge at
     // link time — one section per program, always).
-    assert_eq!(parsed.programs.len(), 21);
-    let mut suffixes: Vec<&str> = Vec::with_capacity(21);
+    assert_eq!(parsed.programs.len(), 22);
+    let mut suffixes: Vec<&str> = Vec::with_capacity(22);
     for prog in &parsed.programs {
         let suffix = prog.section.strip_prefix("fexit/").unwrap_or_else(|| {
             panic!("section must be fexit/*, got {}", prog.section);
@@ -120,7 +120,7 @@ fn parse_finds_twenty_one_fexit_programs() {
     want.sort_unstable();
     assert_eq!(
         suffixes, want,
-        "fexit sections must cover the 9 core + 10 route symbols + the 2 AEAD twin sections"
+        "fexit sections must cover the 9 core + 11 route symbols + the 2 AEAD twin sections"
     );
 }
 
@@ -161,6 +161,68 @@ fn route_programs_pin_sections() {
         route_symbol_for_program("kcrypto_skenc"),
         None,
         "core programs map to no route symbol"
+    );
+}
+
+/// Body of a BPF `*_inner` leg: from its `fn` line through the
+/// closing brace at column 0 (inner legs are top-level fns, so
+/// the first `\n}\n` after the signature ends the body).
+fn inner_leg_body<'a>(src: &'a str, inner_fn: &str) -> &'a str {
+    let sig = format!("fn {inner_fn}(");
+    let start = src
+        .find(&sig)
+        .unwrap_or_else(|| panic!("BPF source must define {inner_fn}"));
+    let rest = &src[start..];
+    let end = rest
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{inner_fn} body must close at column 0"));
+    &rest[..end]
+}
+
+/// True iff a leg body reads exactly the identity register
+/// (`arg(0)`) and the scalar length word (`arg(2)`, plain or
+/// turbofish) — and no payload-buffer register (`arg(1)`/`arg(3)`
+/// in any spelling).
+fn leg_reads_only_identity_and_len(body: &str) -> bool {
+    let reads_identity = body.contains("arg(0)");
+    let reads_len = body.contains("arg(2)") || body.contains(">(2)");
+    let reads_payload = ["arg(1)", "arg(3)", ">(1)", ">(3)"]
+        .iter()
+        .any(|needle| body.contains(needle));
+    reads_identity && reads_len && !reads_payload
+}
+
+#[test]
+fn sync_and_reset_legs_never_read_payload_buffers() {
+    // Privacy tripwire (v0.5.0 Issue 5 reverify + reset): the
+    // akcipher sync legs and the RNG reset leg observe the
+    // transform handle (arg0) and the scalar length word (arg2)
+    // only — the src/dst/seed buffers (arg1/arg3) must never be
+    // read, so no plaintext/ciphertext/seed bytes can land in any
+    // map or ring record by construction. The negative control
+    // below proves the predicate is not vacuous.
+    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
+    for inner_fn in [
+        "kcrypto_akcipherenc_inner",
+        "kcrypto_akcipherdec_inner",
+        "kcrypto_rngreset_inner",
+    ] {
+        let body = inner_leg_body(src, inner_fn);
+        assert!(
+            leg_reads_only_identity_and_len(body),
+            "{inner_fn} must read arg(0)+arg(2) only, never arg(1)/arg(3)"
+        );
+    }
+    // Negative control: a violating snippet fails the predicate.
+    let bad = "let tfm: u64 = ctx.arg(0);\nlet seed: u64 = ctx.arg(1);\n";
+    assert!(
+        !leg_reads_only_identity_and_len(bad),
+        "a leg reading arg(1) must trip the predicate"
+    );
+    let bad_turbo = "let x: u64 = ctx.arg::<u64>(3) & 0xffff_ffff;\n";
+    assert!(
+        !leg_reads_only_identity_and_len(bad_turbo),
+        "a leg reading arg(3) must trip the predicate"
     );
 }
 
@@ -603,7 +665,7 @@ fn attach_all_points() {
             return;
         }
     };
-    // ONE load of the true 17-prog object with the validated core +
+    // ONE load of the true 22-prog object with the validated core +
     // route ids; every program binds its own section suffix,
     // unvalidated sections skip as Missing.
     let entries = all_attach_ids(&bringup.core.ids, &bringup.route.ids);

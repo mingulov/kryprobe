@@ -81,8 +81,8 @@ the BPF cannot chase request→tfm→algorithm.
 
 | Field | Bytes | Source | WHY (kp2 §9) |
 |---|---|---|---|
-| `fam` | u8 | probe site (skcipher/AEAD/ahash/shash/alloc) | family (kp2 §9: family and operation) |
-| `op` | u8 | probe site (alloc/enc/dec/digest/finup; destroy — see below) | operation (kp2 §9: family and operation) |
+| `fam` | u8 | probe site (skcipher/AEAD/ahash/shash/akcipher/RNG/alloc) | family (kp2 §9: family and operation) |
+| `op` | u8 | probe site (alloc/enc/dec/digest/finup/reset; destroy — see below) | operation (kp2 §9: family and operation) |
 | `res` | u8 | classified return value (`KRES_OK/ERR/QUEUED/UNOBSERVED`) | return/error class (kp2 §9; semantics kp2 §5) |
 | `ctx` | u8 | current-task flags vs `pf_kthread` (proc/kthread/unknown) | coarse process-vs-kthread attribution (kp2 §9 PID/TGID/comm/cgroup category, hardened: no raw IDs — see Attribution) |
 | `alg` | 128B | `cra_name` (or requested alloc name), NUL-padded whole; the probe read stops at the resolved extent (R5-M1; the alloc lane copies the caller string with the NUL-stopping helper, R6-M1) | bounded algorithm name (kp2 §9) |
@@ -104,7 +104,7 @@ Per-CPU lanes, userspace-folded (`fold_vagg`: saturating sums, min
 | Field | Bytes | Source | WHY (kp2 §9) |
 |---|---|---|---|
 | `calls` | u64 | observations attributed to this row | return/error class tallies (kp2 §9; kp2 §5 `immediate_results`) |
-| `bytes` | u64 | request `cryptlen`/`nbytes`, shash `len` arg (sizes only) | scalar byte counts (kp2 §9; kp2 §6 request size) |
+| `bytes` | u64 | request `cryptlen`/`nbytes`, shash `len` arg, akcipher sync `slen` word, RNG reset `slen` word (sizes only) | scalar byte counts (kp2 §9; kp2 §6 request size) |
 | `ok` | u64 | return 0 / valid alloc pointer | return/error class tallies (kp2 §9; kp2 §5) |
 | `errors` | u64 | other-negative return / `ERR_PTR` (bad-tag decrypt proven live) | return/error class tallies (kp2 §9; kp2 §5) |
 | `queued` | u64 | `-EINPROGRESS`/`-EBUSY` return | return/error class tallies (kp2 §9; kp2 §5). Honest zero on sync hosts (no async source; same gap as K0 P4) |
@@ -247,7 +247,7 @@ key material can land here by construction. A missing row means
 | `mixed` | u32 | nonzero iff two distinct successful lengths were observed | coverage flag (kp2 §8: rekeyed lengths render unknown, never a guess) |
 | `last_status` | i32 | native errno of the last failed setkey | return/error class (kp2 §9) |
 
-## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 19 program slots)
+## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 22 program slots)
 
 `KWHO`/`KERR`/`KPARAMS` insert-failure flag: each failure bumps the
 failing program's slot on the current CPU, each increment saturating
@@ -261,7 +261,7 @@ insertion loss), and it is a flag, never an exact lost-call count —
 unreadable map refuses measurement (never healthy-zero).
 (Insert failures only — queued chase-skips ride `KQSKIP` below.)
 
-## `KQSKIP`: queued-omission counter (tier-2 C5; exact per-CPU `u64` x 19 program slots)
+## `KQSKIP`: queued-omission counter (tier-2 C5; exact per-CPU `u64` x 22 program slots)
 
 Deliberate-omission counter: each time a gated raw leg skips its
 length/chase/name reads on a queued return, it bumps its own
@@ -465,8 +465,14 @@ The sensor NEVER reads, stores, or emits: keys, IVs, nonces,
 plaintext, ciphertext, AAD, digest outputs, signatures, RNG output,
 scatterlist contents, arbitrary buffers, callback private data, or
 request/tfm/task pointers (kp2 §9 never-list + request pointers).
-Length scalars (`cryptlen`/`nbytes`/shash `len`) ARE captured — sizes,
-not contents (kp2 §9: scalar byte counts). The `canary_kcrypto`
+Length scalars (`cryptlen`/`nbytes`/shash `len`/akcipher sync
+`slen`/RNG reset `slen`) ARE captured — sizes, not contents (kp2
+§9: scalar byte counts). The RNG reset leg reads the `slen` word
+only and never the seed buffer (arg1); the akcipher sync legs
+likewise never read the src/dst buffers — pinned by the
+`sync_and_reset_legs_never_read_payload_buffers` source tripwire,
+so no seed/plaintext bytes can land in any map or ring record by
+construction. The `canary_kcrypto`
 privileged test plants `KPROBE-CANARY-*` markers in key, IV, AND plaintext
 fixture buffers and byte-scans every `KAGG`/`KTOT`/`KIDN`/`KRING`/
 `KCFG` dump for zero occurrences: any allowlist drift that leaks

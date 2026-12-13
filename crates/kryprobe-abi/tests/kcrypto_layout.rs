@@ -9,10 +9,10 @@
 use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_CAP, KATTRLOSS_SLOTS, KAgg, KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT,
     KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KConfig, KCtl, KFAM_AEAD,
-    KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KKEYLEN_MAX_ENTRIES,
-    KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_SETKEY, KQSKIP_SLOTS,
-    KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS,
-    VAgg, VKeyLen, VParams, VWho, kattrloss_fold,
+    KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
+    KKEYLEN_MAX_ENTRIES, KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP,
+    KOP_RESET, KOP_SETKEY, KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED,
+    KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VAgg, VKeyLen, VParams, VWho, kattrloss_fold,
 };
 
 #[test]
@@ -176,11 +176,11 @@ fn kattrloss_flag_pins() {
     // lost-call count. The fold units below pin the cap contract the
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
-    assert_eq!(KATTRLOSS_SLOTS, 21);
+    assert_eq!(KATTRLOSS_SLOTS, 22);
     // Tier-2 C5 twin: the separate omission counter sizes
     // identically (one slot per program ordinal).
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
-    assert_eq!(KQSKIP_SLOTS, 21);
+    assert_eq!(KQSKIP_SLOTS, 22);
     assert_eq!(KATTRLOSS_CAP, 255);
     assert_eq!(kattrloss_fold(&[]), 0);
     assert_eq!(kattrloss_fold(&[0, 0, 0]), 0);
@@ -203,6 +203,8 @@ fn kcrypto_enum_values_pinned() {
     assert_eq!(KFAM_AHASH, 3);
     assert_eq!(KFAM_SHASH, 4);
     assert_eq!(KFAM_AKCIPHER, 5);
+    // v0.5.0 Issue 5: RNG reseed rows (the reset hook only).
+    assert_eq!(KFAM_RNG, 6);
     // Ops: one per attach point, digest shared by ahash/shash.
     assert_eq!(KOP_ALLOC, 1);
     assert_eq!(KOP_DESTROY, 2);
@@ -210,6 +212,8 @@ fn kcrypto_enum_values_pinned() {
     assert_eq!(KOP_DEC, 4);
     assert_eq!(KOP_DIGEST, 5);
     assert_eq!(KOP_FINUP, 6);
+    // v0.5.0 Issue 5: the RNG reseed op (reset rows carry it).
+    assert_eq!(KOP_RESET, 11);
     // v0.5.0 P2: the setkey identity-hash domain tag (KKEYLEN keys
     // only — setkey emits no KAGG row, so no row ever carries it).
     assert_eq!(KOP_SETKEY, 10);

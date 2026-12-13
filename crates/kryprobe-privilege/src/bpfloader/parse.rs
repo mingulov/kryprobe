@@ -8,7 +8,7 @@
 //!
 //! K1 adds [`parse_kcrypto_object`]: same machinery, fexit shape — the
 //! section allowlist is the `fexit/` prefix (Task-1 fentry migrated per
-//! ruling C1), 1..=21 programs, `.text` optional (stripped objects lack
+//! ruling C1), 1..=22 programs, `.text` optional (stripped objects lack
 //! it per R4), dims asserted against
 //! [`KCRYPTO_MAPS`](crate::bpfloader::KCRYPTO_MAPS).
 
@@ -234,9 +234,10 @@ pub fn parse_spine_object(bytes: &[u8]) -> Result<ParsedSpine, LoaderError> {
     })
 }
 
-/// Maximum kcrypto programs in one object (1..=21: the D3 M4 batch outgrew the brief's
-/// 16; v0.5.0 P2/P3 adds the 2 setkey legs + the 2 AEAD lengths twins).
-const KCRYPTO_PROG_MAX: usize = 21;
+/// Maximum kcrypto programs in one object (1..=22: the D3 M4 batch outgrew the brief's
+/// 16; v0.5.0 P2/P3 adds the 2 setkey legs + the 2 AEAD lengths twins; v0.5.0
+/// Issue 5 adds the RNG reset leg).
+const KCRYPTO_PROG_MAX: usize = 22;
 
 /// Parse a kcrypto object: license, KCRYPTO dims, one insn stream per
 /// `fexit/*` section (main section ++ `.text` when present), relocs
@@ -270,7 +271,7 @@ pub fn parse_kcrypto_object(bytes: &[u8]) -> Result<ParsedKcrypto, LoaderError> 
     }
     if sections.is_empty() || sections.len() > KCRYPTO_PROG_MAX {
         return Err(bad(format!(
-            "want 1..=21 programs in `fexit/*` sections, found {}",
+            "want 1..=22 programs in `fexit/*` sections, found {}",
             sections.len()
         )));
     }

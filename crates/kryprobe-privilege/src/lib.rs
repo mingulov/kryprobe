@@ -32,6 +32,7 @@ pub mod kcrypto_lifecycle;
 pub mod kcrypto_snapshot;
 pub mod local;
 pub mod mapops;
+pub mod op_coverage;
 pub mod probe;
 pub mod refused;
 pub mod token;

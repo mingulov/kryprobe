@@ -28,7 +28,7 @@ pub const KRES_QUEUED: u8 = 2;
 /// Twin of `kryprobe_abi::kcrypto_agg::KRES_UNOBSERVED` (value-pinned below).
 pub const KRES_UNOBSERVED: u8 = 3;
 
-/// Classify a SYNC akcipher wrapper return by sign: the
+/// Classify a SYNC crypto return by sign: the
 /// `crypto_akcipher_sync_*` wrappers run the op through
 /// `crypto_wait_req` — which waits away BOTH `-EINPROGRESS` and
 /// `-EBUSY` (`include/linux/crypto.h`) — and free the request
@@ -36,7 +36,10 @@ pub const KRES_UNOBSERVED: u8 = 3;
 /// (including a terminal `-EBUSY` from the completion callback) is
 /// a terminal error, while zero (encrypt ok) and positive
 /// (decrypt's output length, `?: data.dlen` in `crypto/akcipher.c`)
-/// are ok.
+/// are ok. `crypto_rng_reset` (v0.5.0 Issue 5) shares the
+/// decision: it returns a synchronous errno with no async
+/// completion (`include/crypto/rng.h`: 0 ok, negative error),
+/// so negatives are terminal errors and zero is ok.
 ///
 /// SINGLE SOURCE (tier-2 C2, relocated tier-2 C3): the BPF sync
 /// legs call this function — it is NOT twinned like the identity
