@@ -20,9 +20,12 @@
 //! Sampled configuration (tier-2 V3: every absence claim is scoped
 //! to this — never "this symbol exists nowhere"): the vmlinux BTF
 //! plus the running kallsyms on each surveyed build, with the module
-//! set loaded at survey time. The el10 guest sample carries no
-//! loaded-module symbols at all (no `[module]` entries in
-//! `el10-kallsyms.txt`); the host sample shows neither `esp4` nor
+//! set loaded at survey time. The el10 guest sample surveys 45,534
+//! tagged module symbols across 47 loaded modules (first `[isofs]`
+//! at `el10-kallsyms.txt:220506`; tier-2 W1 correction — the V3
+//! prose wrongly claimed zero), so absences are exact-name absences
+//! within that sample (vmlinux BTF + running kallsyms including
+//! module tags). The host sample shows neither `esp4` nor
 //! `crypto_engine` symbols (both modules unloaded — confirmed again
 //! at the V3 recheck via `lsmod` and the absent
 //! `/sys/kernel/btf/{esp4,crypto_engine}` files), so their
@@ -195,9 +198,11 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
                      observe lookups, not crypto operations. The ESP transform entries \
                      esp_output/esp_input and the canonical xfrm_policy_lookup are \
                      absent from the sampled configuration (sampled vmlinux BTF + \
-                     sampled running kallsyms on both builds: the el10 guest sample \
-                     carries no loaded-module symbols at all, and the host sample \
-                     was taken with esp4 unloaded — only \
+                     sampled running kallsyms on both builds — exact-name absences \
+                     within each sample including module tags: the el10 guest sample \
+                     surveys 45,534 tagged module symbols across 47 loaded modules \
+                     ([isofs] first), and the host sample was taken with esp4 \
+                     unloaded — only \
                      xfrm_policy_lookup_bytype and xfrm_policy_lookup_inexact_addr \
                      exist in either sampled vmlinux BTF). Module route analyzed \
                      and rejected: the host build's installed esp4.ko \
@@ -215,7 +220,8 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
                      against the surveyed module as well (the el10 module tree was \
                      not surveyed). El10's vmlinux additionally carries the ESP \
                      registration symbols esp4_protocol/esp4_handlers (sampled \
-                     kallsyms, no BTF FUNC) but no esp_input/esp_output entries — \
+                     kallsyms, no BTF FUNC) but no esp_input/esp_output entries \
+                     anywhere in the sample (vmlinux + all 47 loaded modules' tags) — \
                      registration, not a crypto-op boundary, so the association \
                      leg still fails. Failed bar leg: proven association (stable \
                      names hold at state hooks: x->id.spi __be32, x->props.reqid \
@@ -533,9 +539,11 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
                      crypto_async_request_done, crypto_finalize_request, \
                      crypto_engine_finalize_request, and af_alg_complete are absent \
                      from both sampled vmlinux BTFs and both sampled running kallsyms \
-                     (el10 6.12.0-264.16.1.el10_3.x86_64 fresh-boot guest sample with \
-                     no loaded-module symbols; host 7.3.8-300.fc45.x86_64 sample with \
-                     crypto_engine unloaded), consistent with the P4 audit: the \
+                     (exact-name absences within each sample including module tags: \
+                     el10 6.12.0-264.16.1.el10_3.x86_64 fresh-boot guest sample surveying \
+                     45,534 tagged module symbols across 47 loaded modules; host \
+                     7.3.8-300.fc45.x86_64 sample with crypto_engine unloaded), \
+                     consistent with the P4 audit: the \
                      request_complete family is static inline with no BTF entry. \
                      The request layout forces the \
                      same conclusion: crypto_async_request is exactly {list, complete, \
@@ -813,6 +821,11 @@ mod tests {
                 "have no BTF FUNC and no kallsyms entry on el10",
                 "No such boundary exists on either surveyed BTF",
                 "with no BTF STRUCT esp_data on either kernel",
+                // Tier-2 W1: the V3 zero-module misstatement of the
+                // el10 sample must not return in any detail.
+                "carries no loaded-module symbols at all",
+                "with no loaded-module symbols",
+                "no `[module]` entries",
             ] {
                 assert!(
                     !detail.contains(banned),
@@ -820,6 +833,28 @@ mod tests {
                     route.op,
                 );
             }
+        }
+    }
+
+    /// Corrected el10 module-symbol account (tier-2 W1): the el10
+    /// kallsyms sample surveys loaded-module symbols — 45,534 tagged
+    /// entries across 47 modules — so the verdict details that
+    /// describe the el10 sample state that account, and the V3
+    /// zero-module misstatement cannot silently return.
+    const EL10_MODULE_ACCOUNT: &str = "45,534 tagged module symbols across 47 loaded modules";
+
+    #[test]
+    fn spike_el10_sample_module_account_matches_dump() {
+        for anchor in ["spike-p5-xfrm-op", "spike-p6-async"] {
+            let route = SPIKE_COVERAGE
+                .iter()
+                .find(|route| route.doc_anchor == anchor)
+                .unwrap_or_else(|| panic!("{anchor} verdict exists"));
+            assert!(
+                route.reason.detail().contains(EL10_MODULE_ACCOUNT),
+                "{} must state the corrected el10 module-symbol account",
+                route.op,
+            );
         }
     }
 

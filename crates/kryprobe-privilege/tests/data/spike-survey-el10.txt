@@ -16,10 +16,12 @@
 # vlen counts, offsets). Regenerate by re-running the above; any drift
 # fails `kcrypto_spikes::spike_el10_fixture_matches_verdicts`.
 #
-# Scope (tier-2 V3): every `absent` line below is scoped to the sampled
-# configuration — el10 vmlinux BTF + the fresh-boot guest kallsyms, which
-# carries no loaded-module symbols at all (no `[module]` entries). Same-name
-# symbols in installed-but-unloaded modules (host build: esp4.ko carries
+# Scope (tier-2 V3, module account corrected tier-2 W1): every `absent`
+# line below is scoped to the sampled configuration — el10 vmlinux BTF +
+# the fresh-boot guest kallsyms, which surveys 45,534 tagged module symbols
+# across 47 loaded modules ([isofs] first, el10-kallsyms.txt:220506), so
+# absences are exact-name absences within that sample including module tags.
+# Same-name symbols in installed-but-unloaded modules (host build: esp4.ko carries
 # esp_input/esp_output; crypto_engine.ko carries crypto_finalize_request plus
 # the five typed finalizers — all confirmed in the module ELFs) are recorded
 # per verdict in `module_routes`, not here; the el10 module tree was not
@@ -115,6 +117,8 @@ members-exact crypto_async_request list complete data tfm flags
 members-exact xfrm_id daddr spi proto
 
 # --- Number pins (each verbatim in some verdict detail).
+pin 45,534 tagged module symbols across 47 loaded modules
+pin ([isofs] first)
 pin 6.12.0-264.16.1.el10_3.x86_64 target dump + 7.3.8-300.fc45.x86_64
 pin (80B, 7 members), skcipher_request exactly
 pin {cryptlen, iv, src, dst, base, __ctx} (80B, 6 members),
