@@ -730,6 +730,21 @@ fn oracle_parent(sock: RawFd, pid: i32) -> Result<(), TokenError> {
     Ok(())
 }
 
+/// Test hook for the `refused_gate_matches_live_oracle` lane body
+/// (tier-2 F1): runs the independent raw oracle mint and reports its
+/// outcome UNCOLLAPSED — `Ok(())` iff the raw `BPF_TOKEN_CREATE`
+/// SUCCEEDED. [`confirm_mint_refused`](super::refused::confirm_mint_refused)
+/// folds oracle success and oracle malfunction (fork/protocol failure
+/// before the mint) into the same `None`, so the disagreement arm
+/// cannot prove oracle success through it; this hook is that proof.
+/// Behavior-neutral: it only exposes the existing oracle outcome to
+/// integration tests — no product path calls it, no product behavior
+/// changes (`Result` is already must-use: dropping the outcome
+/// warns, so the silent PASS cannot creep back unnoticed).
+pub fn mint_oracle_token_for_test() -> Result<(), TokenError> {
+    mint_oracle_token()
+}
+
 /// Runs the independent raw oracle mint (tier-2 J1): `Ok(())` iff a
 /// RAW `BPF_TOKEN_CREATE` through the independently-implemented
 /// split flow SUCCEEDED (the token fd is closed inside — oracle

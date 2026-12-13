@@ -15,6 +15,7 @@ mod spawn;
 mod userns;
 
 pub use mint::{MintedToken, live_bpf_ids, mint_smoke_token};
+pub use oracle::mint_oracle_token_for_test;
 pub use refused::{confirm_mint_refused, is_token_create_eperm};
 pub use smoke::run_smoke_roundtrip;
 pub use spawn::spawn_smoke_worker;
