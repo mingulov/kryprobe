@@ -35,6 +35,7 @@ flips ok→denied across runs alerts as an environment regression
 | `elf` | `still_fastest` | `false` alerts (loader-path order flip; the parse hot path changed shape) |
 | `elf` | `fixtures` medians | informational per-cell medians (ms) for triage |
 | `e2e` | `median_ms` | +3x over the rolling median of the last 10 ok runs (full-pipeline drift) |
+| `kcrypto-fields` | `configs` | informational (the v0.5.0 perf field-selector receipt: per-config gate masks + isolation verdicts; no alert) |
 
 Rolling medians use ok-status rows only; the first 10 ok runs per
 runner seed the baseline and never alert.
@@ -124,6 +125,34 @@ stack-attribution observables reported from the aggregation
 cells plus one separately-named many-submitter diagnostic probe.
 Attached-idle is an observer-footprint leg (session live,
 workload idle), not a workload pair.
+
+## v0.5.0 field configs (isolated + combined five-pair receipts)
+
+The v0.5.0 campaign (`tests/kcrypto_perf/cells-v050.json`) reuses
+the frozen numbers and verdict rule above unchanged (B1 ≥ 0.95, B2 ≤
+1.10, ≥5 valid alternating pairs, 4-of-first-5, exact ledger
+reconciliation, zero gaps/drops): a field that fails its isolated or
+combined frozen budget stays out of v0.5.0 (the harness must make
+that verdict unambiguous). The campaign driver exports
+`KRYPROBE_PERF_FIELDS` per observed leg (`p1-only` / `p2-only` /
+`p3-only` / `p4-only` / `combined`); the loader masks the KCFG/LCFG
+gate words it resolves and prints the input-free
+`kryprobe_perf_fields:` evidence line at bring-up, which the
+conformance judge (`scripts/kcrypto_perf/fields.py`) binds back to
+each set's `field_config`.
+
+Isolation (proven per config, never assumed): `p2-only` and
+`p3-only` genuinely isolate on the aggregate path (own KCFG gate
+resolved, the other forced to 0; P1/P4 are structurally absent from
+the api-returns object); `combined` enables every gateable capture
+by definition. `p1-only`/`p4-only` have no aggregate-path capture
+in this tree, and lifecycle co-capture (P2/P3 edges, P4
+KSETKEY/KTOK) is ungated — their request-lifecycle legs run as
+honestly-non-isolated envelopes (never budgeted), and the judge
+stamps the typed isolation verdict onto every receipt. Budgeted
+v050 sets are aggregate 4 KiB / 1 MiB on 7.0.14 + 7.2.6 for
+`p2-only`, `p3-only`, and `combined`; floor (6.12) and detail sets
+publish envelopes.
 
 ## R1 frozen performance budgets (FROZEN 2026-10-01T14:27:42Z — no edits after first R1 sampling boot)
 

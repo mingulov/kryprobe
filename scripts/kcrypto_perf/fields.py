@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""v0.5.0 perf field configs (Task H1): isolated + combined five-pair receipts.
+
+The frozen five-pair protocol (docs/bench-thresholds.md, the T14
+campaign) measures the observer with all resolved capture on. The
+v0.5.0 release decision needs PER-FIELD receipts: each isolated new
+field configuration and the final combined configuration must meet
+the frozen budgets, and a field that fails its isolated or combined
+frozen budget stays out of v0.5.0 (the harness must make that verdict
+unambiguous).
+
+This module is the harness half of that decision:
+
+* the canonical field-config table (CONFIGS): what each config turns
+  ON (and, equally, what it forces OFF) per capture profile;
+* the isolation prover (isolation_verdict): per (config, profile),
+  whether the config genuinely isolates (no other new field's capture
+  active), with a typed reason — never a silent assumption;
+* the loader contract (mask_for, evidence_line): the KCFG/LCFG gate
+  masks the loader enforces from KRYPROBE_PERF_FIELDS, and the
+  input-free stderr evidence line the loader prints at bring-up;
+* the judge half (check_conformance): a staged cell's observed legs
+  carry that evidence line on their capture stderr; the conformance
+  check binds each leg back to its set's field_config and stamps the
+  isolation verdict onto the receipt.
+
+Rust twin: crates/kryprobe-privilege/src/perf_fields.rs (the loader
+reads the same table). tests/kcrypto_perf/fields-twin.json pins the
+shared contract; both sides' tests fail on drift.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+# The single knob the campaign driver exports per observed leg. Unset
+# (or empty) means legacy behavior: every resolved gate stays on.
+ENV_VAR = "KRYPROBE_PERF_FIELDS"
+
+# Brief-pinned config names (manifest set ids use the unhyphenated
+# spelling: p1only/p2only/p3only/p4only/combined).
+CONFIGS = ("p1-only", "p2-only", "p3-only", "p4-only", "combined")
+
+PROFILES = ("api-returns", "request-lifecycle")
+
+# Per-field aggregate-path (api-returns) capture inventory: the KCFG
+# gates and BPF programs that exist ONLY for that field. P1
+# (transform flags) and P4 (setkey presence) have NO api-returns-path
+# capture in this tree (their capture lives on the request-lifecycle
+# profile: LTfm/LCFG tfm_flags_present + KSETKEY/KTOK + the tracker
+# joins) — their aggregate inventory is structurally empty, which the
+# isolation prover treats as honestly-absent, never as silently-off.
+FIELD_AGG_CAPTURE = {
+    "p1": {"gates": (), "programs": ()},
+    "p2": {"gates": ("setkey_ok",),
+           "programs": ("kcrypto_setkey_sk", "kcrypto_setkey_aead")},
+    "p3": {"gates": ("aead_len_ok",),
+           "programs": ("kcrypto_aeadenc", "kcrypto_aeaddec")},
+    "p4": {"gates": (), "programs": ()},
+}
+
+# Lifecycle-path (request-lifecycle) capture inventory. Only P1 is
+# loader-gateable here (LCFG tfm_flags_present); the P2 setkey edges,
+# P3 request scalars, and P4 KSETKEY/KTOK writes have no per-field
+# gate in this tree (adding one is a BPF change, out of scope here),
+# so lifecycle legs cannot exclude them — the prover says so loudly.
+FIELD_LIFECYCLE_CAPTURE = {
+    "p1": {"gates": ("tfm_flags_present",), "gateable": True},
+    "p2": {"gates": (), "gateable": False},
+    "p3": {"gates": (), "gateable": False},
+    "p4": {"gates": (), "gateable": False},
+}
+
+# Gate mask per (config, profile): "resolved" keeps the loader's
+# resolved value (field capture ON where the layout proved), "off"
+# forces the gate word to 0 (capture OFF, offsets retained as
+# evidence of what was masked). Aggregate legs never consult LCFG
+# words and lifecycle legs never consult KCFG words; both profiles'
+# masks are still total so the evidence line is uniform.
+_MASKS = {
+    ("p1-only", "api-returns"): {
+        "aead_len_ok": "off", "setkey_ok": "off",
+        "tfm_flags_present": "off"},
+    ("p2-only", "api-returns"): {
+        "aead_len_ok": "off", "setkey_ok": "resolved",
+        "tfm_flags_present": "off"},
+    ("p3-only", "api-returns"): {
+        "aead_len_ok": "resolved", "setkey_ok": "off",
+        "tfm_flags_present": "off"},
+    ("p4-only", "api-returns"): {
+        "aead_len_ok": "off", "setkey_ok": "off",
+        "tfm_flags_present": "off"},
+    ("combined", "api-returns"): {
+        "aead_len_ok": "resolved", "setkey_ok": "resolved",
+        "tfm_flags_present": "resolved"},
+    ("p1-only", "request-lifecycle"): {
+        "aead_len_ok": "off", "setkey_ok": "off",
+        "tfm_flags_present": "resolved"},
+    ("p2-only", "request-lifecycle"): {
+        "aead_len_ok": "off", "setkey_ok": "off",
+        "tfm_flags_present": "off"},
+    ("p3-only", "request-lifecycle"): {
+        "aead_len_ok": "off", "setkey_ok": "off",
+        "tfm_flags_present": "off"},
+    ("p4-only", "request-lifecycle"): {
+        "aead_len_ok": "off", "setkey_ok": "off",
+        "tfm_flags_present": "off"},
+    ("combined", "request-lifecycle"): {
+        "aead_len_ok": "resolved", "setkey_ok": "resolved",
+        "tfm_flags_present": "resolved"},
+}
+
+
+class FieldConfigError(ValueError):
+    """Fail-closed refusal: unknown config/profile/gate request."""
+
+
+def parse_config(value: str) -> str:
+    """Validate a KRYPROBE_PERF_FIELDS value (fail-closed)."""
+    if value in CONFIGS:
+        return value
+    raise FieldConfigError(
+        f"unknown {ENV_VAR}={value!r}, want one of {list(CONFIGS)}")
+
+
+def mask_for(config: str, profile: str) -> dict:
+    """Gate mask for a (config, profile) pair (fail-closed)."""
+    try:
+        return dict(_MASKS[(parse_config(config), profile)])
+    except KeyError:
+        raise FieldConfigError(
+            f"unknown profile {profile!r}, want one of {list(PROFILES)}"
+        ) from None
+
+
+def isolation_verdict(config: str, profile: str) -> tuple:
+    """Prove (or refuse) genuine isolation for a (config, profile).
+
+    Returns (isolated: bool, reason: str). isolated=True means: the
+    config's own new-field capture is active AND no other new field's
+    capture is active AND the receipt evidence can confirm both. Any
+    gap returns False with a typed reason — never a silent pass.
+    """
+    parse_config(config)
+    if profile not in PROFILES:
+        raise FieldConfigError(
+            f"unknown profile {profile!r}, want one of {list(PROFILES)}")
+    if config == "combined":
+        return (True, "combined enables every gateable new-field capture "
+                "on this profile by definition; nothing to exclude")
+    if profile == "api-returns":
+        own = {"p1-only": (), "p2-only": ("setkey_ok",),
+               "p3-only": ("aead_len_ok",), "p4-only": ()}[config]
+        if not own:
+            return (False, f"{config} has no api-returns-path capture in "
+                    "this tree (p1/p4 live on request-lifecycle) — "
+                    "an aggregate leg cannot activate it; use the "
+                    "request-lifecycle focus sets")
+        others = [g for g in ("aead_len_ok", "setkey_ok") if g not in own]
+        return (True, f"{config} aggregate: own gate {own[0]}=resolved, "
+                f"other gate {others[0]}=0 (masked), p1/p4 structurally "
+                "absent from the api-returns object")
+    # request-lifecycle legs: only P1 is gateable; P2/P3/P4 lifecycle
+    # capture (setkey edges, request scalars, KSETKEY/KTOK) has no
+    # per-field gate, so no focus config can exclude co-capture.
+    if config == "p1-only":
+        return (False, "p1-only lifecycle: tfm_flags_present=resolved but "
+                "p2/p3/p4 lifecycle co-capture is ungated in this tree "
+                "(setkey edges, request scalars, KSETKEY/KTOK) — "
+                "isolation unprovable; envelope only")
+    if config == "p4-only":
+        return (False, "p4-only lifecycle: p4 KSETKEY/KTOK capture is "
+                "ungated (always on) and p2/p3 lifecycle co-capture is "
+                "ungated — isolation unprovable; envelope only")
+    return (False, f"{config} lifecycle: p2/p3 have no focus meaning on "
+            "the lifecycle path (their isolated configs are aggregate) "
+            "and lifecycle co-capture is ungated — envelope only")
+
+
+# Manifest set family rule: which configs may pair with which leg
+# mode. Aggregate budgeted sets carry the genuinely-isolatable
+# configs; lifecycle detail sets carry the focus configs as
+# (honestly non-isolated) envelopes.
+AGG_CONFIGS = ("p2-only", "p3-only", "combined")
+DET_CONFIGS = ("p1-only", "p4-only", "combined")
+
+
+def validate_v050_manifest(manifest: dict) -> list:
+    """Validate v050 field-config wiring on a loaded manifest.
+
+    Returns the list of set problems (empty == valid). Checks: every
+    set carries a known field_config; aggregate sets use AGG_CONFIGS
+    and are the only budgeted sets; detail sets use DET_CONFIGS and
+    are never budgeted; budgets are the frozen numbers.
+    """
+    problems = []
+    budgets = manifest.get("budgets", {})
+    if budgets.get("B1_throughput_ratio_min") != 0.95:
+        problems.append("budgets.B1_throughput_ratio_min must be 0.95")
+    if budgets.get("B2_p99_ratio_max") != 1.1:
+        problems.append("budgets.B2_p99_ratio_max must be 1.1")
+    for entry in manifest.get("sets", []):
+        sid = entry.get("id", "?")
+        config = entry.get("field_config")
+        if config not in CONFIGS:
+            problems.append(f"{sid}: unknown field_config {config!r}")
+            continue
+        mode = entry.get("mode")
+        budgeted = entry.get("budgeted")
+        if mode == "aggregation":
+            if config not in AGG_CONFIGS:
+                problems.append(
+                    f"{sid}: aggregate set with non-aggregate config "
+                    f"{config!r} (want one of {list(AGG_CONFIGS)})")
+            if entry.get("kernel") == "6.12.111":
+                if budgeted:
+                    problems.append(
+                        f"{sid}: floor (6.12) aggregate sets stay "
+                        "envelope (budgeted false)")
+            elif not budgeted:
+                problems.append(f"{sid}: aggregate v050 set must be budgeted")
+        elif mode == "full-details":
+            if config not in DET_CONFIGS:
+                problems.append(
+                    f"{sid}: detail set with non-detail config {config!r} "
+                    f"(want one of {list(DET_CONFIGS)})")
+            if budgeted:
+                problems.append(
+                    f"{sid}: detail v050 set must be envelope (budgeted "
+                    "false) — flat detail legs truncate by construction")
+        else:
+            problems.append(f"{sid}: v050 set mode must be aggregation or "
+                            f"full-details, got {mode!r}")
+    return problems
+
+
+# Loader evidence line (input-free: config/profile/gate words only, no
+# captured bytes, no paths). Printed once per sensor bring-up on
+# stderr; the judge binds each observed leg back to its set config.
+EVIDENCE_RE = re.compile(
+    r"^kryprobe_perf_fields: config=(\S+) profile=(\S+) "
+    r"aead_len_ok=(0|1) setkey_ok=(0|1) tfm_flags_present=(0|1)$")
+
+
+def evidence_line(config: str, profile: str, gates: dict) -> str:
+    """Render the canonical loader evidence line."""
+    parse_config(config)
+    if profile not in PROFILES:
+        raise FieldConfigError(f"unknown profile {profile!r}")
+    for gate in ("aead_len_ok", "setkey_ok", "tfm_flags_present"):
+        if gates.get(gate) not in (0, 1):
+            raise FieldConfigError(
+                f"gate {gate} must be 0/1, got {gates.get(gate)!r}")
+    return (f"kryprobe_perf_fields: config={config} profile={profile} "
+            f"aead_len_ok={gates['aead_len_ok']} "
+            f"setkey_ok={gates['setkey_ok']} "
+            f"tfm_flags_present={gates['tfm_flags_present']}")
+
+
+def parse_evidence_line(line: str):
+    """Parse an evidence line, or None when it is not one."""
+    match = EVIDENCE_RE.match(line.strip())
+    if not match:
+        return None
+    config, profile, aead, setkey, flags = match.groups()
+    if config not in CONFIGS or profile not in PROFILES:
+        return None
+    return {"config": config, "profile": profile,
+            "aead_len_ok": int(aead), "setkey_ok": int(setkey),
+            "tfm_flags_present": int(flags)}
+
+
+def find_leg_evidence(cell_dir: Path, leg_id: str):
+    """Read a leg's evidence line from its capture stderr (or None)."""
+    path = Path(cell_dir) / "legs" / f"{leg_id}-capture.stderr.log"
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    seen = None
+    for line in text.splitlines():
+        parsed = parse_evidence_line(line)
+        if parsed is not None:
+            if seen is not None:
+                return {"error": "duplicate-evidence-line"}
+            seen = parsed
+    return seen
+
+
+def check_conformance(cell_dir, set_entry: dict, legs: list) -> dict:
+    """Bind a staged cell's observed legs to its set field_config.
+
+    legs: legs.tsv rows (leg_id/mode dicts). Returns a typed verdict:
+    CONFORMANT (every observed leg's evidence matches the set config
+    and profile, gates consistent with the mask), or a loud refusal
+    (MISSING-EVIDENCE, CONFIG-MISMATCH, PROFILE-MISMATCH,
+    GATE-MISMATCH, DUPLICATE-EVIDENCE). Disabled-side legs carry no
+    evidence (no observer) and are skipped. The verdict also stamps
+    the isolation proof for the (config, profile).
+    """
+    config = set_entry.get("field_config")
+    want_profile = {"aggregation": "api-returns",
+                    "full-details": "request-lifecycle"}.get(
+                        set_entry.get("mode"))
+    isolated, reason = isolation_verdict(config, want_profile)
+    verdict = {"set": set_entry.get("id"), "field_config": config,
+               "profile": want_profile, "isolated": isolated,
+               "isolation_reason": reason, "legs": {},
+               "verdict": "CONFORMANT"}
+    mask = mask_for(config, want_profile)
+
+    def fail(leg_id, code):
+        verdict["legs"][leg_id] = code
+        verdict["verdict"] = code
+
+    for leg in legs:
+        leg_id = leg["leg_id"]
+        if leg.get("mode") == "disabled":
+            verdict["legs"][leg_id] = "BASELINE-NO-OBSERVER"
+            continue
+        evidence = find_leg_evidence(cell_dir, leg_id)
+        if evidence is None:
+            fail(leg_id, "MISSING-EVIDENCE")
+            return verdict
+        if "error" in evidence:
+            fail(leg_id, "DUPLICATE-EVIDENCE")
+            return verdict
+        if evidence["config"] != config:
+            fail(leg_id, "CONFIG-MISMATCH")
+            return verdict
+        if evidence["profile"] != want_profile:
+            fail(leg_id, "PROFILE-MISMATCH")
+            return verdict
+        # Masked gates MUST read 0 (enforced off). Resolved gates may
+        # read 0/1 (the loader resolved them — a 0 is an honest
+        # unproven-layout leg, never a mismatch; the receipt records
+        # it and the field's rows render unknown).
+        for gate in ("aead_len_ok", "setkey_ok", "tfm_flags_present"):
+            if mask[gate] == "off" and evidence[gate] != 0:
+                fail(leg_id, "GATE-MISMATCH")
+                return verdict
+        verdict["legs"][leg_id] = "CONFORMANT"
+    return verdict
+
+
+def twin_contract() -> dict:
+    """The Rust-twin contract (pinned by fields-twin.json)."""
+    return {
+        "env_var": ENV_VAR,
+        "configs": list(CONFIGS),
+        "profiles": list(PROFILES),
+        "masks": {f"{c}/{p}": mask_for(c, p)
+                  for c in CONFIGS for p in PROFILES},
+        "isolation": {f"{c}/{p}": list(isolation_verdict(c, p))
+                      for c in CONFIGS for p in PROFILES},
+    }
