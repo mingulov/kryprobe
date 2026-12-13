@@ -317,6 +317,7 @@ fn f04_assembly_input(
         },
         window: None,
         version: ReportVersion::V2,
+        boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     }
 }
 

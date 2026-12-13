@@ -124,6 +124,7 @@ fn base_input(rows: Vec<ReportRowInput>, observed: u64) -> AssemblyInput {
         coverage: coverage_complete(),
         window: None,
         version: ReportVersion::V2,
+        boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     }
 }
 

@@ -19,8 +19,8 @@ use super::codec::WorkloadWriteError;
 use super::model::{GroupBy, ReportRow, ReportVersion, WorkloadReport, WorkloadSelector};
 use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, LenState, TfmFlagsState};
 use kryprobe_core::workload::{
-    AttributionEvidence, AttributionStatus, Relationship, ScopeDecision, SnapshotConsistency,
-    WorkloadIdentity, decide_workload_scope,
+    AttributionEvidence, AttributionStatus, ObservationBoundary, Relationship, ScopeDecision,
+    SnapshotConsistency, WorkloadIdentity, decide_workload_scope,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -276,13 +276,20 @@ impl WorkloadReport {
             _ => "v2",
         };
         text.push_str(&format!(
-            "workload-report {version_word} session {} kernel {} interval {}..{}ns {} profile {}\n",
+            "workload-report {version_word} session {} kernel {} interval {}..{}ns {} profile {}{}\n",
             crate::sanitize_cell(&self.session.session_id),
             crate::sanitize_cell(&self.session.kernel_identity),
             self.interval.start_ns,
             self.interval.end_ns,
             consistency,
             crate::sanitize_cell(&self.profile),
+            // The lifecycle boundary is declared only where it
+            // applies: api-return renders stay byte-identical.
+            if self.boundary == ObservationBoundary::Lifecycle {
+                " boundary=lifecycle"
+            } else {
+                ""
+            },
         ));
         text.push_str(&format!(
             "ledger: system={} per_context={} unknown={} refused={} gap={} saturated={}/{}\n",

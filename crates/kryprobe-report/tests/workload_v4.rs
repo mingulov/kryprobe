@@ -88,6 +88,7 @@ fn input(
         },
         window,
         version,
+        boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     }
 }
 

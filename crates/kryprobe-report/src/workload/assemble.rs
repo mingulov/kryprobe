@@ -83,12 +83,15 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
         coverage,
         window,
         version,
+        boundary,
     } = input;
     // Version coherence (v0.5.0): v2 carries no window and only
     // absent-default evidence rows; v3 requires the window and
     // absent-default rows; v4 requires the window and carries
     // explicit evidence. Known evidence under v2/v3 refuses —
-    // never silently dropped from stored bytes.
+    // never silently dropped from stored bytes. The lifecycle
+    // boundary is declared by v4 only: frozen v2/v3 bytes keep
+    // their api-return boundary exactly.
     let evidence_absent = |row: &super::model::ReportRowInput| {
         row.tfm_flags == TfmFlagsState::unknown_default()
             && row.setkey_presence == SetkeyPresence::UnknownLifetime
@@ -97,12 +100,18 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
     };
     match version {
         ReportVersion::V2 => {
-            if window.is_some() || rows.iter().any(|row| !evidence_absent(row)) {
+            if window.is_some()
+                || boundary != ObservationBoundary::ApiReturn
+                || rows.iter().any(|row| !evidence_absent(row))
+            {
                 return Err(WorkloadBuildError::BadVersion);
             }
         }
         ReportVersion::V3 => {
-            if window.is_none() || rows.iter().any(|row| !evidence_absent(row)) {
+            if window.is_none()
+                || boundary != ObservationBoundary::ApiReturn
+                || rows.iter().any(|row| !evidence_absent(row))
+            {
                 return Err(WorkloadBuildError::BadVersion);
             }
         }
@@ -175,7 +184,7 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
             consistency,
         },
         profile,
-        boundary: ObservationBoundary::ApiReturn,
+        boundary,
         rows: typed_rows,
         ledger,
         partition,

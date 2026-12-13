@@ -23,6 +23,14 @@ const REQUIRED: &[&str] = &[
     "duration_ns",
 ];
 
+/// Optional top-level keys (v0.5.0 Phase 1, tier-2 finding T2): the
+/// submit-pinned transform-evidence words the lifecycle backend
+/// projects since P1/P4. Absent reads as null (pre-P1 records and
+/// unbound submits); when present they are shape- and
+/// coherence-checked like every other key — the JSON/JSONL export
+/// no longer discards them.
+const OPTIONAL: &[&str] = &["tfm_flags", "tfm_flags_state", "setkey_presence"];
+
 /// Maximum ID string length, per the schema.
 const MAX_ID_LEN: usize = 96;
 
@@ -93,7 +101,10 @@ pub fn validate_lifecycle_v1(payload: &Value) -> Vec<LifecycleFinding> {
     }
     // One input-free finding per extra key (count preserved, names
     // withheld: property names are untrusted input).
-    for _ in obj.keys().filter(|key| !REQUIRED.contains(&key.as_str())) {
+    for _ in obj
+        .keys()
+        .filter(|key| !REQUIRED.contains(&key.as_str()) && !OPTIONAL.contains(&key.as_str()))
+    {
         out.push(LifecycleFinding::UnknownKey);
     }
     if !out.is_empty() {
@@ -114,10 +125,95 @@ pub fn validate_lifecycle_v1(payload: &Value) -> Vec<LifecycleFinding> {
     let terminal_ok = check_terminal(obj, &mut out);
     let status = check_status(obj, &mut out);
     let duration = check_duration(obj, &mut out);
+    let tfm_evidence = check_tfm_evidence(obj, &mut out);
     if terminal_ok && status.is_some() && duration.is_some() {
         check_combination(obj, &mut out);
     }
+    if tfm_evidence {
+        check_tfm_combination(obj, &mut out);
+    }
     out
+}
+
+/// Validates the optional submit-pinned transform-evidence words
+/// (`tfm_flags` u32|null, `tfm_flags_state` closed word|null,
+/// `setkey_presence` closed word|null; absent reads as null).
+/// Returns whether every present word is well-shaped (the
+/// coherence check runs only then, mirroring the other layers).
+fn check_tfm_evidence(
+    obj: &serde_json::Map<String, Value>,
+    out: &mut Vec<LifecycleFinding>,
+) -> bool {
+    use kryprobe_core::kcrypto::{SetkeyPresence, TfmUnknownReason};
+    let mut ok = true;
+    match obj.get("tfm_flags") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v <= u64::from(u32::MAX)) => {}
+        Some(_) => {
+            ok = false;
+            out.push(LifecycleFinding::BadShape {
+                key: "tfm_flags".to_string(),
+                expected: "JSON integer in u32 range or null".to_string(),
+            });
+        }
+    }
+    match obj.get("tfm_flags_state") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(word))
+            if matches!(
+                word.as_str(),
+                "known" | "known_fips_true" | "known_fips_false"
+            ) || TfmUnknownReason::from_wire_name(word).is_some() => {}
+        Some(_) => {
+            ok = false;
+            out.push(LifecycleFinding::BadShape {
+                key: "tfm_flags_state".to_string(),
+                expected: "closed tfm flags state word or null".to_string(),
+            });
+        }
+    }
+    match obj.get("setkey_presence") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(word)) if SetkeyPresence::from_wire_name(word).is_some() => {}
+        Some(_) => {
+            ok = false;
+            out.push(LifecycleFinding::BadShape {
+                key: "setkey_presence".to_string(),
+                expected: "closed setkey presence word or null".to_string(),
+            });
+        }
+    }
+    ok
+}
+
+/// Cross-field rules over well-shaped evidence words (the backend
+/// envelope coherence, mirrored): a known state carries its
+/// measured word (0 included); an unknown/absent state carries
+/// none; a setkey word never rides without a flags state. Absent
+/// reads as null. Details are static rule names, never values.
+fn check_tfm_combination(obj: &serde_json::Map<String, Value>, out: &mut Vec<LifecycleFinding>) {
+    let flags_null = obj.get("tfm_flags").is_none_or(Value::is_null);
+    let state = obj.get("tfm_flags_state").and_then(Value::as_str);
+    let setkey_null = obj.get("setkey_presence").is_none_or(Value::is_null);
+    let known = matches!(
+        state,
+        Some("known" | "known_fips_true" | "known_fips_false")
+    );
+    if known && flags_null {
+        out.push(LifecycleFinding::InvalidCombination {
+            detail: "known tfm_flags_state requires its measured tfm_flags word".to_string(),
+        });
+    }
+    if !known && !flags_null {
+        out.push(LifecycleFinding::InvalidCombination {
+            detail: "tfm_flags word requires a known tfm_flags_state".to_string(),
+        });
+    }
+    if state.is_none() && !setkey_null {
+        out.push(LifecycleFinding::InvalidCombination {
+            detail: "setkey_presence requires a tfm_flags_state".to_string(),
+        });
+    }
 }
 
 /// Validates a prefixed-ID key; `nullable` allows explicit null.
@@ -295,14 +391,18 @@ fn check_combination(obj: &serde_json::Map<String, Value>, out: &mut Vec<Lifecyc
 /// payload-v1 object (`None` for non-lifecycle rows). The live
 /// backend payload is a pinned dispatch envelope (`LIFECYCLE_KEYS`:
 /// row/profile/evidence/coverage keys the renderers and policy read);
-/// the report artifact carries exactly the six schema keys instead —
-/// validated here, fail-closed, so a drifting producer breaks the
-/// report (exit 1) rather than emitting a schema-violating document.
+/// the report artifact carries exactly the six required schema keys
+/// plus the optional submit-pinned transform-evidence words when
+/// the backend projected them — validated here, fail-closed, so a
+/// drifting producer breaks the report (exit 1) rather than
+/// emitting a schema-violating document.
 ///
 /// Shape map: `id` passes through (the `lc:{n}` spelling already
 /// matches the prefixed-id pattern); numeric `tfm_id` becomes
 /// `kcrypto:tfm-{n}` per the T05 spelling (null stays null);
-/// terminal/status/duration pass through untouched.
+/// terminal/status/duration pass through untouched; the
+/// `tfm_flags`/`tfm_flags_state`/`setkey_presence` words pass
+/// through when present (absent stays absent — pre-P1 rows).
 pub fn lifecycle_v1_payload(
     obs: &kryprobe_core::evidence::NativeObservation,
 ) -> Option<Result<Value, String>> {
@@ -330,14 +430,26 @@ pub fn lifecycle_v1_payload(
                 .ok_or_else(|| "defect: lifecycle `tfm_id` is not a u64".to_owned())?,
             _ => return Err("defect: lifecycle `tfm_id` is not u64|null".to_owned()),
         };
-        Ok(serde_json::json!({
+        let mut projected = serde_json::json!({
             "schema": KCRYPTO_LIFECYCLE_V1,
             "request_id": request_id,
             "tfm_id": tfm_id,
             "terminal": get(K::TERMINAL)?,
             "status": get(K::STATUS)?,
             "duration_ns": get(K::DURATION_NS)?,
-        }))
+        });
+        // Submit-pinned transform evidence (P1/P4): pass through
+        // when the backend projected the word (null included);
+        // absent stays absent. The validator below checks shapes
+        // and coherence fail-closed.
+        if let Some(obj) = projected.as_object_mut() {
+            for key in [K::TFM_FLAGS, K::TFM_FLAGS_STATE, K::SETKEY_PRESENCE] {
+                if let Some(value) = payload.get(key) {
+                    obj.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        Ok(projected)
     })();
     let projected = match projected {
         Ok(value) => value,
@@ -413,6 +525,19 @@ mod tests {
                 .and_then(|s| s.get("const")),
             Some(&serde_json::json!("kryprobe.kcrypto.lifecycle/v1")),
         );
+        // Optional submit-pinned evidence words (P1/P4): declared
+        // in the schema, never required (absent reads as null).
+        let properties = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties object");
+        for key in ["tfm_flags", "tfm_flags_state", "setkey_presence"] {
+            assert!(properties.contains_key(key), "property {key}");
+            assert!(
+                !required.iter().any(|k| k.as_str() == Some(key)),
+                "evidence key {key} stays optional"
+            );
+        }
         // Numeric bounds the validator enforces exactly: i32 status
         // range, canonical-decimal duration capped at 20 digits (u64
         // needs no more; the validator enforces the exact range).
@@ -814,6 +939,86 @@ mod tests {
                     [LifecycleFinding::BadShape { .. }]
                 ),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_and_checks_tfm_evidence_words() {
+        // Bound: measured zero (known word) + successful setkey.
+        let mut bound = base();
+        bound.as_object_mut().expect("object").extend([
+            ("tfm_flags".to_string(), json!(0)),
+            ("tfm_flags_state".to_string(), json!("known_fips_false")),
+            ("setkey_presence".to_string(), json!("successful")),
+        ]);
+        assert!(validate_lifecycle_v1(&bound).is_empty(), "bound validates");
+        // Explicit unknown: reason word, no flags word, null setkey.
+        let mut unknown = base();
+        unknown.as_object_mut().expect("object").extend([
+            ("tfm_flags".to_string(), Value::Null),
+            (
+                "tfm_flags_state".to_string(),
+                json!("pre_attach_allocation"),
+            ),
+            ("setkey_presence".to_string(), Value::Null),
+        ]);
+        assert!(
+            validate_lifecycle_v1(&unknown).is_empty(),
+            "explicit unknown validates"
+        );
+        // Unbound null triple validates (absent reads the same).
+        let mut unbound = base();
+        unbound.as_object_mut().expect("object").extend([
+            ("tfm_flags".to_string(), Value::Null),
+            ("tfm_flags_state".to_string(), Value::Null),
+            ("setkey_presence".to_string(), Value::Null),
+        ]);
+        assert!(validate_lifecycle_v1(&unbound).is_empty());
+        // Incoherent combinations refuse (backend coherence mirror).
+        for (key, value, _why) in [
+            ("tfm_flags_state", json!("known"), "known without word"),
+            ("tfm_flags", json!(3), "word without known state"),
+            (
+                "setkey_presence",
+                json!("successful"),
+                "setkey without state",
+            ),
+        ] {
+            let mut payload = base();
+            payload
+                .as_object_mut()
+                .expect("object")
+                .insert(key.to_string(), value);
+            let findings = validate_lifecycle_v1(&payload);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| matches!(f, LifecycleFinding::InvalidCombination { .. })),
+                "{key}: {findings:?}"
+            );
+        }
+        // Bad shapes refuse with input-free findings (canary words).
+        const SECRET: &str = "sekrit-tfm-canary";
+        for (key, value) in [
+            ("tfm_flags", json!(SECRET)),
+            ("tfm_flags", json!(4294967296u64)),
+            ("tfm_flags_state", json!(SECRET)),
+            ("setkey_presence", json!(SECRET)),
+        ] {
+            let mut payload = base();
+            payload
+                .as_object_mut()
+                .expect("object")
+                .insert(key.to_string(), value);
+            let findings = validate_lifecycle_v1(&payload);
+            assert!(
+                matches!(findings[..], [LifecycleFinding::BadShape { .. }]),
+                "{key}: {findings:?}"
+            );
+            assert!(
+                !format!("{findings:?}").contains(SECRET),
+                "no input bytes in findings: {findings:?}"
             );
         }
     }

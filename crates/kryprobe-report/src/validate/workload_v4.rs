@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! workload-report-v4 validator (v0.5.0 Phase 1, round-1 merge): a thin
-//! wrapper over the frozen v3 core — never a fork of it.
+//! workload-report-v4 validator (v0.5.0 Phase 1, round-1 merge; the
+//! lifecycle boundary declaration landed in round 2): a thin wrapper
+//! over the frozen v3 core — never a fork of it.
 //!
 //! v4 is the v3 shape plus four REQUIRED closed per-row evidence
 //! objects on every context row: `tfm_flags` (allocation-time
@@ -34,7 +35,7 @@ const EMBEDDED_SCHEMA: &str = include_str!("../../../../schemas/workload-report-
 
 /// Freeze pin (FNV-1a 64 hex) over the v4 schema bytes: any schema
 /// edit must update this pin deliberately.
-pub const WORKLOAD_V4_SCHEMA_FNV1A: &str = "710e52bf6a236978";
+pub const WORKLOAD_V4_SCHEMA_FNV1A: &str = "7f7d9d2c571720bc";
 
 /// FNV-1a 64 over bytes (drift detection, not security).
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -250,6 +251,16 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
         return vec![V2Finding::UnknownVersion];
     }
     let mut findings = Vec::new();
+    // Boundary declaration (v0.5.0 round 2): v4 declares exactly
+    // `api_return` (the v3 subset boundary) or `lifecycle` (the
+    // lifecycle-backed path). A present-but-undeclared string word
+    // refuses here; a missing/non-string boundary is the v3
+    // subset's finding below (single report).
+    if let Some(word) = obj.get("boundary").and_then(Value::as_str)
+        && !matches!(word, "api_return" | "lifecycle")
+    {
+        findings.push(bad_shape("boundary", "\"api_return\"|\"lifecycle\""));
+    }
     if let Some(contexts) = obj.get("contexts").and_then(Value::as_array) {
         for (index, row) in contexts.iter().enumerate() {
             let flags_key = format!("contexts[{index}].tfm_flags");
@@ -312,6 +323,16 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
             "schema".to_string(),
             Value::String(super::workload_v3::SCHEMA_ID.to_string()),
         );
+        // The lifecycle boundary word maps onto the v3 subset's
+        // api-return boundary for the delegated check (the word
+        // itself was validated above); anything else passes
+        // through untouched and fails there or above.
+        if map.get("boundary").and_then(Value::as_str) == Some("lifecycle") {
+            map.insert(
+                "boundary".to_string(),
+                Value::String("api_return".to_string()),
+            );
+        }
     }
     findings.extend(super::workload_v3::validate_workload_v3(&subset));
     findings

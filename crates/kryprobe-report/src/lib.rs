@@ -39,12 +39,13 @@ pub use validate::{
     validate_str_with_max_findings,
 };
 pub use workload::{
-    AssemblyInput, CoverageLevel, GroupBy, GroupKey, LegacyV1Error, MetadataAvailability,
-    NativeIdentity, ReportCoverage, ReportInterval, ReportLedger, ReportRow, ReportRowInput,
-    ReportScope, ReportSession, ReportVersion, WORKLOAD_RENDER_MAX_GROUPS,
-    WORKLOAD_RENDER_MAX_ROWS, WorkloadBuildError, WorkloadDecodeError, WorkloadReport,
-    WorkloadSelector, WorkloadWriteError, assemble, render_legacy_v1, report_from_bytes,
-    report_from_reader,
+    AssemblyInput, CoverageLevel, GroupBy, GroupKey, LegacyV1Error, LifecycleEvidenceError,
+    LifecycleEvidenceKey, MetadataAvailability, NativeIdentity, ReportCoverage, ReportInterval,
+    ReportLedger, ReportRow, ReportRowInput, ReportScope, ReportSession, ReportVersion,
+    WORKLOAD_RENDER_MAX_GROUPS, WORKLOAD_RENDER_MAX_ROWS, WorkloadBuildError, WorkloadDecodeError,
+    WorkloadReport, WorkloadSelector, WorkloadWriteError, assemble, attach_lifecycle_evidence,
+    lifecycle_evidence_by_key, lifecycle_tfm_meta, lifecycle_tfm_meta_for_observation,
+    render_legacy_v1, report_from_bytes, report_from_reader,
 };
 pub use writer::{JsonlWriter, ReportError, SessionWriteError, SessionWriter, write_str_atomic};
 

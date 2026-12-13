@@ -287,7 +287,7 @@ pub enum ReportVersion {
 
 /// Capture-window state (v0.4.0 B3): whether the capture window ran
 /// to its full length or was cut short by SIGINT. v2 reports carry
-/// no claim (`None`); v3 reports always carry one (`Some`).
+/// no claim (`None`); v3/v4 reports always carry one (`Some`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkloadWindow {
     /// The window completed its full length.
@@ -392,6 +392,11 @@ pub struct AssemblyInput {
     /// v2 = no window + absent-default evidence rows; v3 = window
     /// + absent-default rows; v4 = window + explicit evidence).
     pub version: ReportVersion,
+    /// Observed boundary the rows were captured at
+    /// (coherence-checked at assembly: frozen v2/v3 require
+    /// `ApiReturn`; v4 additionally declares `Lifecycle` for
+    /// lifecycle-backed reports carrying submit-pinned evidence).
+    pub boundary: ObservationBoundary,
 }
 
 /// Typed assembly/encode refusal. Diagnostics are static: they name the
@@ -438,9 +443,10 @@ pub enum WorkloadBuildError {
     PartitionMismatch,
     /// Encoded bytes exceed the 1 MiB report budget.
     ReportTooLarge,
-    /// Version/window/evidence coherence refuses (known evidence
-    /// in a v2/v3 report, a window claim missing where the
-    /// version requires one, or a window present under v2).
+    /// Version/window/evidence/boundary coherence refuses (known
+    /// evidence in a v2/v3 report, a window claim missing where the
+    /// version requires one, a window present under v2, or a
+    /// lifecycle boundary under a frozen version).
     BadVersion,
 }
 
