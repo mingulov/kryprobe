@@ -173,10 +173,19 @@ prototype, not a hook — see the last entry.
   the P4 audit). `crypto_async_request` is exactly
   `{list, complete, data, tfm, flags}` on both: the callback plus
   its submitter-private `void* data` are generic and
-  unqualifiable. Completions exist only as scattered
+  unqualifiable. Completions otherwise exist only as rejected
   provider/template entries (`cryptd_*_complete`,
-  `seqiv_aead_encrypt_complete` on both) — provider-specific by
-  construction. Bounded exception already shipped: the two P4
+  `seqiv_aead_encrypt_complete`/`seqiv_aead_encrypt_complete2`,
+  `crypto_authenc/ccm/cts_*_done`, `authenc_*_done`,
+  `ahash_def_finup_done1/2`, `gcm_encrypt/decrypt_done`,
+  `cts_cbc_crypt_done`,
+  `pkcs1pad_*_complete`, `xts_*_done` on both — full list in the
+  typed record) — provider/template-specific by construction.
+  The one core-named completion FUNC, `crypto_req_done` (BTF
+  FUNC on both kernels, `(void *data, int err) -> void`), is
+  the `crypto_wait_req` sync-wait callback: async submitters
+  never install it, so it names no submit. Bounded exception
+  already shipped: the two P4
   qualified fentry sites (`cryptd_skcipher_complete` +
   `kxc_complete`); unqualified paths stay `Queued`/`Unknown`.
   <!-- anchor: spike-p6-async -->
@@ -207,10 +216,14 @@ stamps vs without, alternating A/B pairs (10 s warm-up + 30 s
 measurement), at least five valid pairs; pass needs the frozen
 disabled-to-observed ≥0.95 and workload-p99 ≤1.10 medians with ≥4
 of the first 5 pairs inside both, exact driver-ledger
-reconciliation, and zero `ktot_gap`, `ring_drops`,
-`overflow_identities`, loss-site counts, spares, and
-`tombstone_evictions`. Workload: 75,000 skcipher encrypt ops per
-leg (the Phase 1 skcipher gate population + driver ledger).
+reconciliation, zero `ktot_gap`, `ring_drops`,
+`overflow_identities`, loss-site counts, and spares, and the
+frozen tolerant loss rule for detail legs: the receipt loss dict
+carries ONLY `adapter.tombstone_evictions` (counts reported per
+leg, unbounded); any other loss key invalidates the leg
+(`docs/bench-thresholds.md` R1 rule). Workload: 75,000
+skcipher encrypt ops per leg (the Phase 1 skcipher gate
+population + driver ledger).
 Privileged commands for the integrator: `scripts/sudo-lane.sh`
 (full lane incl. every `#[ignore]`d suite), the el10 pinned-leg
 run below, then the five-pair cells per `docs/bench-thresholds.md`.

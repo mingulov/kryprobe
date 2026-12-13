@@ -439,11 +439,30 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
                      data, tfm, flags} (48B, 5 members) on both kernels — the \
                      completion callback plus its submitter-private void* data are \
                      generic and unqualifiable (P4 contract: generic void* data is \
-                     never treated as a request pointer). Completions exist ONLY as \
-                     scattered provider/template entries (cryptd_skcipher_complete, \
+                     never treated as a request pointer). Completions otherwise exist \
+                     only as rejected provider/template entries (cryptd_skcipher_complete, \
                      cryptd_hash_complete, seqiv_aead_encrypt_complete present on both \
-                     BTFs) — provider-specific by construction, an explicit v0.5.0 \
-                     non-goal as a hook inventory. Failed bar leg: stable boundary \
+                     BTFs, plus the same-class remainder on both BTFs: \
+                     seqiv_aead_encrypt_complete2, crypto_authenc_encrypt_done, \
+                     crypto_authenc_esn_encrypt_done, crypto_ccm_encrypt_done, \
+                     crypto_ccm_decrypt_done, crypto_cts_encrypt_done, \
+                     crypto_cts_decrypt_done, authenc_decrypt_tail_done, \
+                     authenc_geniv_ahash_done, authenc_geniv_ahash_done2, \
+                     authenc_verify_ahash_done, authenc_esn_geniv_ahash_done, \
+                     authenc_esn_verify_ahash_done, ahash_def_finup_done1, \
+                     ahash_def_finup_done2, gcm_encrypt_done, gcm_decrypt_done, \
+                     cts_cbc_crypt_done, pkcs1pad_encrypt_complete, \
+                     pkcs1pad_encrypt_complete_cb, pkcs1pad_decrypt_complete, \
+                     pkcs1pad_decrypt_complete_cb, xts_encrypt_done, xts_decrypt_done, \
+                     xts_cts_done) — provider/template-specific by construction, an \
+                     explicit v0.5.0 non-goal as a hook inventory. The one core-named \
+                     completion FUNC, crypto_req_done (BTF FUNC on both kernels, proto \
+                     (void *data, int err) -> void), is rejected with them: it is the \
+                     crypto_wait_req sync-wait callback — it receives the \
+                     submitter-private wait adapter through data, never a request \
+                     pointer, and async submitters never install it (sync-wait \
+                     submitters already complete through the API return), so it names \
+                     no submit. Failed bar leg: stable boundary \
                      (association fails with it: no core site names the submit). \
                      Bounded exception already shipped: the two P4 qualified fentry \
                      sites (cryptd_skcipher_complete + kxc_complete, LIFECYCLE_CALLBACKS) \
@@ -463,6 +482,7 @@ pub const SPIKE_COVERAGE: &[SpikeRoute] = &[
             "cryptd_skcipher_complete",
             "cryptd_hash_complete",
             "seqiv_aead_encrypt_complete",
+            "crypto_req_done",
         ],
         absent_structs: &[],
         member_claims: &[
