@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! K1 Task 2: kcrypto sensor exactness — privileged P4-method proof.
 //!
-//! Each test loads the true 17-prog fexit object, inits `KCFG` from the
+//! Each test loads the true 22-prog fexit object, inits `KCFG` from the
 //! live resolver, attaches, runs committed fixture traffic
 //! ([`kryprobe_testkit::alg_fixture`]), and compares sensor deltas
 //! against fixture-reported truth (never against requested inputs).
@@ -747,7 +747,7 @@ fn core_buckets_partition_live_btf() {
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 21,
+        KTOT_SLOTS, 22,
         "KTOT per-program slot count drifted; update dump_ktot"
     );
 }

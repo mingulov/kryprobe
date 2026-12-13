@@ -37,12 +37,13 @@ use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, CoreFamily,
     KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, RouteResolution,
     core_symbol_for_program, is_aeadlen_twin, kconfig_from_offsets, load_kcrypto_configured,
-    resolve_akcipher_base, resolve_core_func_presence, resolve_hook_coverage,
-    resolve_kcrypto_bringup, resolve_route_btf_ids, resolve_route_func_presence,
-    route_symbol_for_program,
+    resolve_akcipher_base, resolve_core_func_presence, resolve_func_presence,
+    resolve_hook_coverage, resolve_kcrypto_bringup, resolve_rng_base, resolve_route_btf_ids,
+    resolve_route_func_presence, route_symbol_for_program,
 };
 use kryprobe_privilege::kcrypto_backend::{snapshot_ctx, snapshot_keylen};
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
+use kryprobe_privilege::op_coverage::{ISSUE5_COVERAGE, OpCoverageVerdict};
 use kryprobe_testkit::alg_fixture;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -699,14 +700,18 @@ const PINNED_ROUTE_RELEASES: &[&str] = &[
 /// outcomes, all zero incompatible):
 ///
 /// - `7.3.8-300.fc45.x86_64`: host; `finup` + `init` + `update`
-///   plus both akcipher sync wrappers (D3 batch, 5/8 live).
+///   plus both akcipher sync wrappers (D3 batch, 5/8 live) plus
+///   the RNG reset hook (v0.5.0 Issue 5: FUNC + 3-arg shape +
+///   first-member link re-proven on live BTF).
 /// - `5.14.0-741.22.1.el9_9.x86_64`: el9 guest; the other four
 ///   route hooks validate (`init`, `update` and both sync
 ///   wrappers have no BTF there — out-of-line absence, not
-///   drift).
+///   drift; reset unlisted — no el9 evidence either way).
 /// - `6.12.0-264.16.1.el10_3.x86_64`: el10 guest; all eight
 ///   route hooks validated (D3 re-run: doctor 8/8 + attach 8/8
-///   live).
+///   live) plus the RNG reset hook (v0.5.0 Issue 5: FUNC +
+///   3-arg shape + first-member link read from the target BTF
+///   image).
 /// - `7.4.0-rc6-virtme`: 7.4-rc6 guest; `finup` + `init` +
 ///   `update` plus both sync wrappers (D3 re-run: doctor 5/8 +
 ///   attach 5/5 live, sync fired via `keyctl pkey_encrypt`;
@@ -721,6 +726,7 @@ const PINNED_VALIDATED_BY_BUILD: &[(&str, &[&str])] = &[
             "crypto_ahash_update",
             "crypto_akcipher_sync_encrypt",
             "crypto_akcipher_sync_decrypt",
+            "crypto_rng_reset",
         ],
     ),
     (
@@ -743,6 +749,7 @@ const PINNED_VALIDATED_BY_BUILD: &[(&str, &[&str])] = &[
             "crypto_ahash_update",
             "crypto_akcipher_sync_encrypt",
             "crypto_akcipher_sync_decrypt",
+            "crypto_rng_reset",
         ],
     ),
     (
@@ -833,6 +840,160 @@ fn route_hooks_validate_clean_on_pinned_kernels() {
     }
 }
 
+/// v0.5.0 Issue 5: the infeasible verdicts' absent FUNCs have no
+/// BTF FUNC on pinned builds (unprivileged live-BTF read). A
+/// present FUNC here means the kernel out-of-lined a surveyed
+/// operation — the verdict must be revisited, never silently
+/// kept. Loud skip off-pinned or when BTF is unreadable.
+#[test]
+fn issue5_absent_funcs_missing_from_live_btf() {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .expect("issue5 absence pin cannot read kernel release");
+    let admitted = PINNED_ROUTE_RELEASES.iter().any(|prefix| {
+        if prefix.ends_with('.') {
+            release.starts_with(prefix)
+        } else {
+            release.trim() == *prefix
+        }
+    });
+    if !admitted {
+        println!(
+            "SKIP: issue5 absence pin covers {PINNED_ROUTE_RELEASES:?}, host runs {}",
+            release.trim()
+        );
+        return;
+    }
+    if !btf_available() {
+        println!("SKIP: issue5 absence pin needs live BTF, host has none");
+        return;
+    }
+    let mut absent = Vec::new();
+    for verdict in ISSUE5_COVERAGE {
+        let OpCoverageVerdict::Infeasible(route) = verdict else {
+            continue;
+        };
+        absent.extend(route.absent_funcs.iter());
+    }
+    let presence = resolve_func_presence(&absent).expect("presence reads live BTF");
+    for func in absent {
+        assert_eq!(
+            presence.get(func),
+            Some(&false),
+            "infeasible {func} must have no BTF FUNC on {}",
+            release.trim()
+        );
+    }
+}
+
+/// v0.5.0 Issue 5 akcipher reverify (unprivileged live-BTF read):
+/// on a proven build the two sync hooks validate exactly when the
+/// build's pin set lists them (el9 skips both as `Missing` —
+/// out-of-line absence, not drift), and a validated pair always
+/// resolves the `crypto_akcipher.base` link the fexits add.
+#[test]
+fn akcipher_sync_hooks_reverify_on_pinned() {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .expect("akcipher reverify cannot read kernel release");
+    let Some((_, hooks)) = PINNED_VALIDATED_BY_BUILD
+        .iter()
+        .find(|(build, _)| *build == release.trim())
+    else {
+        println!(
+            "SKIP: akcipher reverify proven on {:?}, host runs {}",
+            PINNED_VALIDATED_BY_BUILD
+                .iter()
+                .map(|(build, _)| *build)
+                .collect::<Vec<_>>(),
+            release.trim()
+        );
+        return;
+    };
+    assert!(
+        btf_available(),
+        "akcipher reverify on {}: live BTF unreadable — cannot re-prove",
+        release.trim()
+    );
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    let want_validated = hooks.contains(&"crypto_akcipher_sync_encrypt")
+        && hooks.contains(&"crypto_akcipher_sync_decrypt");
+    for symbol in [
+        "crypto_akcipher_sync_encrypt",
+        "crypto_akcipher_sync_decrypt",
+    ] {
+        if want_validated {
+            assert!(
+                route.ids.contains_key(symbol),
+                "pinned build validates {symbol}: missing={:?} incompatible={:?}",
+                route.missing,
+                route.incompatible
+            );
+        } else {
+            assert!(
+                route.missing.iter().any(|n| n == symbol),
+                "unproven build skips {symbol} as Missing: ids={:?} incompatible={:?}",
+                route.ids.keys().collect::<Vec<_>>(),
+                route.incompatible
+            );
+        }
+    }
+    if want_validated {
+        let link = resolve_akcipher_base().expect("validated pair resolves its link");
+        assert!(
+            link > 0,
+            "akcipher link is a nonzero route-scoped offset, got {link}"
+        );
+    }
+}
+
+/// v0.5.0 Issue 5 RNG reset reverify (unprivileged live-BTF read):
+/// the reset hook validates exactly on the proven builds whose
+/// pin set lists it, and a validated hook always resolves the
+/// `crypto_rng.base` first-member link (offset 0 — the fexit adds
+/// nothing, so any other value would misread).
+#[test]
+fn rng_reset_hook_reverify_on_pinned() {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .expect("reset reverify cannot read kernel release");
+    let Some((_, hooks)) = PINNED_VALIDATED_BY_BUILD
+        .iter()
+        .find(|(build, _)| *build == release.trim())
+    else {
+        println!(
+            "SKIP: reset reverify proven on {:?}, host runs {}",
+            PINNED_VALIDATED_BY_BUILD
+                .iter()
+                .map(|(build, _)| *build)
+                .collect::<Vec<_>>(),
+            release.trim()
+        );
+        return;
+    };
+    assert!(
+        btf_available(),
+        "reset reverify on {}: live BTF unreadable — cannot re-prove",
+        release.trim()
+    );
+    let route = resolve_route_btf_ids().expect("route resolve reads BTF");
+    if hooks.contains(&"crypto_rng_reset") {
+        assert!(
+            route.ids.contains_key("crypto_rng_reset"),
+            "pinned build validates crypto_rng_reset: missing={:?} incompatible={:?}",
+            route.missing,
+            route.incompatible
+        );
+        assert_eq!(
+            resolve_rng_base().expect("validated reset resolves its link"),
+            0,
+            "reset link is the proven first-member offset 0"
+        );
+    } else {
+        assert!(
+            !route.ids.contains_key("crypto_rng_reset"),
+            "unproven build must not validate crypto_rng_reset"
+        );
+    }
+}
+
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn configured_entry_writes_kcfg_from_resolver() {
@@ -844,7 +1005,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
         return;
     };
     let points = &sensor.points;
-    // M1: the 17-prog object carries 9 core points and 8 route
+    // M1: the 22-prog object carries 9 core points and 11 route
     // points, each checked independently against live BTF
     // (post-darken coverage): validated hooks load + attach or
     // refuse loudly at exactly one staged point
@@ -853,7 +1014,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
     assert_eq!(
         points.len(),
         KCRYPTO_SYMBOLS.len() + KCRYPTO_ROUTE_SYMBOLS.len(),
-        "the matrix is 9 core + 8 route points"
+        "the matrix is 9 core + 11 route points"
     );
     // R2-m3: exact identity sets BEFORE outcome checks — duplicates
     // rejected first (a duplicate must never substitute for an

@@ -102,6 +102,8 @@ averaged):
 - ahash digest/finup/update: `ahash_request.nbytes`.
 - shash digest/finup/update: the `len` argument word.
 - akcipher sync encrypt/decrypt: the `slen` argument word.
+- RNG reset: the `slen` argument word (seed bytes offered, never
+  read).
 - Zero-byte legs (operand literal `0`, never measured): ahash and
   shash `final` (finalization consumes prior state — charging
   `nbytes` there would double-count the update leg, and shash

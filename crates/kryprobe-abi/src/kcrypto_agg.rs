@@ -31,6 +31,9 @@ pub const KFAM_SHASH: u8 = 4;
 /// Algorithm family: asymmetric cipher (`crypto_akcipher_sync_*`;
 /// D3 M4 route hooks, attach-if-present).
 pub const KFAM_AKCIPHER: u8 = 5;
+/// Algorithm family: RNG reseed (`crypto_rng_reset`; v0.5.0 Issue 5
+/// route hook, attach-if-present).
+pub const KFAM_RNG: u8 = 6;
 
 /// Operation `KAgg.op`: `crypto_alloc_tfm_node`.
 pub const KOP_ALLOC: u8 = 1;
@@ -58,6 +61,9 @@ pub const KOP_INIT: u8 = 9;
 /// op identity nor leak one row's result/context into another's key
 /// length.
 pub const KOP_SETKEY: u8 = 10;
+/// Operation: RNG reseed (`crypto_rng_reset`; v0.5.0 Issue 5 route
+/// hook — reset rows carry it, unlike the setkey domain tag).
+pub const KOP_RESET: u8 = 11;
 
 /// Result `KAgg.res`: return 0 (or a valid pointer on the alloc path).
 pub const KRES_OK: u8 = 0;
@@ -156,8 +162,12 @@ pub const KPROG_AEADENC_LEN: u32 = 19;
 /// `crypto_aead_decrypt` exit, lengths twin (v0.5.0 P3: same
 /// discipline as its encrypt twin).
 pub const KPROG_AEADDEC_LEN: u32 = 20;
+/// `crypto_rng_reset` exit (v0.5.0 Issue 5 route hook:
+/// attach-if-present, gated on the proven `crypto_rng.base`
+/// first-member link).
+pub const KPROG_RNGRESET: u32 = 21;
 /// Program count: sizes every per-program lane map.
-pub const N_KPROGS: u32 = 21;
+pub const N_KPROGS: u32 = 22;
 
 /// `KTOT` slots: one [`VAgg`] lane per program (was 1 shared slot —
 /// cross-program interleavings on one CPU lost increments).
