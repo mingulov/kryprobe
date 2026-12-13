@@ -57,7 +57,10 @@ EXPECTED = {
     ("kryprobe-privilege", "kcrypto_attach"): [
         "attach_all_points", "pin_roundtrip_proves_r2_and_cleanup"],
     ("kryprobe-privilege", "kcrypto_canary"): [
-        "configured_entry_writes_kcfg_from_resolver", "canary_kcrypto"],
+        "configured_entry_writes_kcfg_from_resolver", "canary_kcrypto",
+        "issue5_akcipher_live_encrypt_decrypt", "issue5_akcipher_verify_via_decrypt",
+        "issue5_pcspkr_module_case", "issue5_rng_reset_live",
+        "issue5_infeasible_routes_resurvey_live", "canary_kcrypto_extended_markers"],
     ("kryprobe-privilege", "kcrypto_ctx"): [
         "ctx_first_over_capacity_is_exact",
         "ctx_map_full_refuse_new_is_exact",
@@ -75,7 +78,7 @@ EXPECTED = {
         "guest_sync_meta_matches_fixture_truth"],
     ("kryprobe-privilege", "kcrypto_tfm_lifecycle"): [
         "host_alloc_capture_assigns_generations", "lifecycle_canary_no_secret_bytes_in_views",
-        "host_op_first_seen_carries_selected_driver"],
+        "host_op_first_seen_carries_selected_driver", "lifecycle_canary_extended_markers"],
     # M1 Stage 1: the hammer oracle lives in the lib unit tests
     # (backend internals); inventoried exactly like suites.
     ("kryprobe-privilege", "kryprobe_privilege"): [
@@ -129,6 +132,20 @@ ENV_GATED_BODIES = {
         "keyutils-and-ENOSYS-pkey-decrypt",),
     ("kryprobe-privilege", "kcrypto_agg",
      "unproven_params_yield_rows_without_params"): ("unproven-params-host",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "issue5_akcipher_live_encrypt_decrypt"): ("keyutils-working-pkey",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "issue5_akcipher_verify_via_decrypt"): ("keyutils-working-pkey",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "issue5_pcspkr_module_case"): ("owner-pcspkr-module",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "issue5_rng_reset_live"): ("afalg-rng-std",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "canary_kcrypto_extended_markers"): (
+        "keyutils-working-pkey", "afalg-rng-std"),
+    ("kryprobe-privilege", "kcrypto_tfm_lifecycle",
+     "lifecycle_canary_extended_markers"): (
+        "keyutils-working-pkey", "afalg-rng-std"),
     ("kryprobe-privilege", "token_plumbing", "smoke"): (
         "kernel-6.9-token", "token-mint-refused"),
     ("kryprobe-privilege", "token_plumbing",

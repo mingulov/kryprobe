@@ -108,6 +108,20 @@ class BodyAccounting(unittest.TestCase):
                 "keyutils-and-ENOSYS-pkey-decrypt",),
             ("kryprobe-privilege", "kcrypto_agg",
              "unproven_params_yield_rows_without_params"): ("unproven-params-host",),
+            ("kryprobe-privilege", "kcrypto_canary",
+             "issue5_akcipher_live_encrypt_decrypt"): ("keyutils-working-pkey",),
+            ("kryprobe-privilege", "kcrypto_canary",
+             "issue5_akcipher_verify_via_decrypt"): ("keyutils-working-pkey",),
+            ("kryprobe-privilege", "kcrypto_canary",
+             "issue5_pcspkr_module_case"): ("owner-pcspkr-module",),
+            ("kryprobe-privilege", "kcrypto_canary",
+             "issue5_rng_reset_live"): ("afalg-rng-std",),
+            ("kryprobe-privilege", "kcrypto_canary",
+             "canary_kcrypto_extended_markers"): (
+                "keyutils-working-pkey", "afalg-rng-std"),
+            ("kryprobe-privilege", "kcrypto_tfm_lifecycle",
+             "lifecycle_canary_extended_markers"): (
+                "keyutils-working-pkey", "afalg-rng-std"),
             ("kryprobe-privilege", "token_plumbing", "smoke"): (
                 "kernel-6.9-token", "token-mint-refused"),
             ("kryprobe-privilege", "token_plumbing",
