@@ -154,7 +154,8 @@ class BodyAccounting(unittest.TestCase):
         for case_key, name, output in [
             (key_token, "smoke", marker_smoke + "\n" + PASS),
             (key_token, "smoke",
-             "token delegation needs kernel 6.9+, have (5, 14)\n" + marker_smoke + "\n" + PASS),
+             "token delegation unavailable: kernel lacks BPF token support "
+             "(token fsconfig: errno 22)\n" + marker_smoke + "\n" + PASS),
             (key_token, "token_path_allowlist_denies_unlisted_object",
              marker_allow + "\n" + PASS),
             (key, "attribution_golden_python", marker_digest + "\n" + PASS),
@@ -178,11 +179,30 @@ class BodyAccounting(unittest.TestCase):
             (key, "stack_symbol_smoke", marker + "\n" + PASS),
             # allowlisted body printing another body's marker
             (key_agg, "unproven_params_yield_rows_without_params", marker3 + "\n" + PASS),
-            # kernel-gated bodies: the pre-gate plain skip texts still fail
+            # kernel-gated bodies: the mint-denied plain skip texts
+            # (still real producer lines) fail
             (key_token, "smoke",
-             "SKIP: token delegation needs kernel 6.9+, have (5, 14)\n" + PASS),
+             "SKIP: kernel denied token mint (errno 1)\n" + PASS),
             (key_token, "token_path_allowlist_denies_unlisted_object",
-             "SKIP: token delegation needs kernel 6.9+, have (5, 14)\n" + PASS),
+             "SKIP: kernel denied split-flow mint (errno 1)\n" + PASS),
+            # tier-2 I2 mutations: prereq extension and doc-path
+            # mutation must FAIL (bare substring used to gate these)
+            (key_token, "smoke",
+             "SKIP (env-gated): smoke requires kernel-6.9-token-disabled; "
+             "see docs/lane-environment.md\n" + PASS),
+            (key_token, "smoke",
+             "SKIP (env-gated): smoke requires kernel-6.9-token; "
+             "see docs/lane-environment.md.bak\n" + PASS),
+            # same mutations under the libtest pretty prefix still fail
+            (key_token, "smoke",
+             "test smoke ... SKIP (env-gated): smoke requires "
+             "kernel-6.9-token-disabled; see docs/lane-environment.md\n" + PASS),
+            (key_token, "smoke",
+             "test smoke ... SKIP (env-gated): smoke requires kernel-6.9-token; "
+             "see docs/lane-environment.md.bak\n" + PASS),
+            # libtest prefix for the wrong body does not gate
+            (key_token, "smoke",
+             "test smoke2 ... " + marker_smoke + "\n" + PASS),
             (key, "attribution_golden_python",
              "attribution_golden_python: SKIP \u2014 oracle saw 0 digest firings "
              "(< 50 for 50 completed digests); kernel routes around digest ops\n" + PASS),
@@ -1306,7 +1326,8 @@ class SelftestBpfVerdict(unittest.TestCase):
     def test_token_smoke_env_gate_needs_marker_at_exit_4(self):
         marker = ("SKIP (env-gated): selftest-token-smoke requires kernel-6.9-token; "
                   "see docs/lane-environment.md")
-        gated = ("selftest token-smoke: needs kernel 6.9+, have (5, 14)\n" + marker + "\n")
+        gated = ("selftest token-smoke: kernel lacks BPF token delegation "
+                 "(confirmed: token fsconfig: errno 22)\n" + marker + "\n")
         self.assertEqual(
             lane.selftest_verdict(4, gated, "selftest-token-smoke", 20000),
             "ENV_GATED_SKIP")
@@ -1314,13 +1335,22 @@ class SelftestBpfVerdict(unittest.TestCase):
             lane.selftest_verdict(4, marker + "\n", "selftest-token-smoke", 20000),
             "ENV_GATED_SKIP")
         bad = [
-            # exit 4 without the loud marker (the pre-gate text)
-            (4, "selftest token-smoke: needs kernel 6.9+, have (5, 14)\n",
+            # exit 4 without the loud marker (the absence proof alone)
+            (4, "selftest token-smoke: kernel lacks BPF token delegation "
+             "(confirmed: token fsconfig: errno 22)\n",
              "selftest-token-smoke"),
             # marker at the wrong exit
             (0, gated, "selftest-token-smoke"),
             (3, gated, "selftest-token-smoke"),
             (1, gated, "selftest-token-smoke"),
+            # tier-2 I2 mutations: prereq extension and doc-path
+            # mutation must FAIL (bare substring used to gate these)
+            (4, "SKIP (env-gated): selftest-token-smoke requires "
+             "kernel-6.9-token-disabled; see docs/lane-environment.md\n",
+             "selftest-token-smoke"),
+            (4, "SKIP (env-gated): selftest-token-smoke requires kernel-6.9-token; "
+             "see docs/lane-environment.md.bak\n",
+             "selftest-token-smoke"),
             # marker plus unexplained skip text
             (4, gated + "decoy: cell denied; skipping\n", "selftest-token-smoke"),
             # marker for the wrong body or the wrong prerequisite

@@ -1010,18 +1010,14 @@ mod tests {
 
     /// Regression pin for T17: the mint syscall must be observed
     /// outside the caller's userns. Root-only (needs the id maps);
-    /// incapable kernels skip honestly via `Denied`.
+    /// proven-incapable kernels skip via the absence signal
+    /// (capability-probed, tier-2 I1 — backports run), other
+    /// denials skip honestly via `Denied`.
     #[test]
     fn mint_observed_outside_caller_userns_case() {
         // SAFETY: idempotent getter.
         if unsafe { libc::geteuid() } != 0 {
             println!("SKIP: userns-mint ordering proof needs euid == 0");
-            return;
-        }
-        let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-        let release = crate::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
-        if release < (6, 9) {
-            println!("SKIP: token delegation needs kernel 6.9+, have {release:?}");
             return;
         }
         match mint_token_via_userns() {
@@ -1052,6 +1048,9 @@ mod tests {
                     output.obs.mint_userns, output.obs.caller_userns
                 );
                 drop(output);
+            }
+            Err(err) if crate::token::denial_proves_no_token_support(&err) => {
+                println!("SKIP: kernel lacks BPF token delegation (confirmed: {err})");
             }
             Err(TokenError::Denied { errno, stage }) => {
                 println!("SKIP: kernel denied split-flow mint at {stage} (errno {errno})");

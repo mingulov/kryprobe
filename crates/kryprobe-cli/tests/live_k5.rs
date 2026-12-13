@@ -1515,6 +1515,52 @@ mod gate_outcome_tests {
         // system-wide exact below reds it — quiet-lane contract).
         assert_eq!(tgid_gate_decision(50, 49, 50, 50), Proceed);
     }
+
+    #[test]
+    fn burst_proof_requires_the_exact_50_ack() {
+        // The proven generator's one-round hash-only output.
+        assert!(burst_proof_ok(
+            "hash: 50 digests done\ngenerator finished\n"
+        ));
+        assert!(burst_proof_ok("hash: 50 digests done\n"));
+        // Tier-2 I3 control: a status line with no traffic proves
+        // nothing — exit 0 + nonempty used to pass this.
+        for unproven in [
+            "",
+            "generator ready\n",
+            "generator finished\n",
+            "hash: 0 digests done\n",
+            "hash: 49 digests done\n",
+            "hash: 51 digests done\n",
+            "hash: fifty digests done\n",
+            "hash: 50 digests done (cached)\n",
+            "  hash: 50 digests done\n",
+            "xhash: 50 digests done\n",
+            "hash: 50 digests\n",
+        ] {
+            assert!(!burst_proof_ok(unproven), "must reject {unproven:?}");
+        }
+    }
+}
+
+/// True when the generator log proves a COMPLETE 50-digest burst
+/// (tier-2 I3): the `hash: <n> digests done` ack line with `n == 50
+/// exactly. Exit 0 plus a status line is not proof — a misconfigured
+/// `--traffic-generator` printing chatter with no hash traffic would
+/// otherwise let both observers agree at zero on a digest-emitting
+/// kernel and take a kernel-shape skip for traffic that never
+/// fired. A generator that cannot prove its burst fails loud in
+/// [`hash_traffic`], never skips.
+fn burst_proof_ok(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("hash: ") else {
+            return false;
+        };
+        let Some(count) = rest.strip_suffix(" digests done") else {
+            return false;
+        };
+        count.parse::<u32>().is_ok_and(|n| n == 50)
+    })
 }
 
 /// One hash-traffic round through the proven generator (default mode is
@@ -1550,6 +1596,17 @@ fn hash_traffic(test: &str) -> u32 {
     assert!(
         !stdout.is_empty(),
         "{test}: generator stdout must be non-empty (tgid={tgid}): empty capture means broken pipes"
+    );
+    // Burst completion BEFORE any skip branch (tier-2 I3): both
+    // attribution skip branches below assume 50 completed digests,
+    // so the burst proof is asserted here — where every caller
+    // passes through — and an unproven burst reds instead of
+    // letting the observers agree at zero.
+    assert!(
+        burst_proof_ok(&stdout),
+        "{test}: generator must prove its 50-digest burst (tgid={tgid}): \
+         no `hash: 50 digests done` ack — misconfigured generator, traffic never verified\n\
+         stdout: {stdout}\nstderr: {stderr}"
     );
     println!("{test}: traffic done (tgid={tgid}):\n{stdout}");
     tgid
