@@ -151,6 +151,71 @@ fn setkey_legs_read_len_arg_and_never_the_key_buffer() {
 }
 
 #[test]
+fn aeadlen_twin_drops_before_capture_when_gate_off() {
+    // H-fix I-1 (gate-without-execution-drop class): under p2-only
+    // the loader masks `aead_len_ok` to 0, and the P3 twin must stop
+    // BEFORE any chase, hash, read, or KCTX-tail write — mirroring
+    // the setkey None-arm (`setkey_base_offs`), which is the
+    // no-leak control. The skip is counted exactly on the twin's own
+    // `KDROPS_CHASE` lane, never silent. Positive controls keep the
+    // test honest: the gate call, the counted drop, the early return,
+    // and every capture anchor must all be present AND ordered.
+    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
+    let gate_fn = fn_body(src, "fn aeadlen_gate_ok");
+    assert!(
+        gate_fn.contains("aead_len_ok"),
+        "aeadlen_gate_ok must consult the aead_len_ok gate word"
+    );
+    let shared = fn_body(src, "fn aeadlen_observe");
+    let gate_call = shared
+        .find("aeadlen_gate_ok()")
+        .expect("aeadlen_observe must consult the twin gate");
+    // Every capture anchor must exist (positive controls) and must
+    // sit AFTER the gate call: no chase, hash, read, or tail write
+    // runs gate-off.
+    for anchor in [
+        "ctx.arg(0)",
+        "chase_req_tfm",
+        "fill_row_key(",
+        "read_aead_lens(",
+        "update_aead_tail(",
+    ] {
+        let at = shared
+            .find(anchor)
+            .unwrap_or_else(|| panic!("aeadlen_observe body lost `{anchor}`"));
+        assert!(
+            gate_call < at,
+            "twin gate must precede `{anchor}` (gate-without-execution-drop)"
+        );
+    }
+    // The gate-off arm counts the skip exactly, then returns: the
+    // counted drop precedes the arm's return, both before any anchor.
+    let arm = &shared[gate_call..];
+    let drop = arm
+        .find("drop_inc(prog, KDROPS_CHASE)")
+        .expect("gate-off arm must count the skip exactly");
+    let ret = arm.find("return 0").expect("gate-off arm must return");
+    assert!(
+        drop < ret,
+        "gate-off arm must count before it returns (never silent)"
+    );
+    // No-over-fix control: the resolved path still reads cryptlen
+    // FIRST (before the assoclen/authsize gate section), exactly as
+    // before the fix — p3-only and combined keep the twin running.
+    let reader = fn_body(src, "fn read_aead_lens");
+    let crypt = reader
+        .find("AEAD_CRYPTLEN_VALID")
+        .expect("read_aead_lens must still read cryptlen");
+    let gate = reader
+        .find("aead_len_ok")
+        .expect("read_aead_lens must still consult aead_len_ok");
+    assert!(
+        crypt < gate,
+        "resolved path must keep cryptlen-first order (no-over-fix)"
+    );
+}
+
+#[test]
 fn aead_twins_fold_assoclen_and_authsize() {
     // P3 twin proof: the AEAD lengths twins (`kcrypto_aeadenc_len` /
     // `kcrypto_aeaddec_len` — separate 512B frames, since no frame

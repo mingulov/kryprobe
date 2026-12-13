@@ -752,6 +752,17 @@ fn setkey_base_offs() -> Option<(u32, u32)> {
     }
 }
 
+/// P3 lengths-twin gate (v0.5.0 H-fix I-1, gate-without-execution-drop
+/// class): `false` when `aead_len_ok` reads 0 — the loader masked it
+/// (p2-only) or the layout never proved (unresolved) — in which case
+/// the twin must drop BEFORE any chase, hash, read, or KCTX write.
+/// The twin's twin of [`setkey_base_offs`]'s `None` arm: masked gates
+/// stop the program, not just the data word.
+#[inline(always)]
+fn aeadlen_gate_ok() -> bool {
+    matches!(KCFG.get(0), Some(row) if row.aead_len_ok != 0)
+}
+
 /// Read one observation's AEAD lengths (v0.5.0 P3): the API input
 /// length off the request, the associated-data length off the
 /// request, and the tag width off the submit's frontend (the request
@@ -765,7 +776,9 @@ fn setkey_base_offs() -> Option<(u32, u32)> {
 /// tail reads inline here (no intermediate tuple — the AEAD legs
 /// sit ~30B under the 512B frame and a tuple spills them over), and
 /// lengths land directly in the caller's `into` (no return copy —
-/// same budget).
+/// same budget). The twin's early `aeadlen_gate_ok` return (H-fix
+/// I-1) already dropped gate-off observations before this runs; the
+/// `aead_len_ok` check below stays as defense-in-depth.
 #[inline(always)]
 fn read_aead_lens(into: &mut AeadLens, req: u64, tfm: u64, cryptlen_off: u32) {
     if let Some(v) = try_read_u32(req.wrapping_add(cryptlen_off as u64)) {
@@ -3299,6 +3312,16 @@ fn aeadlen_observe(prog: u32, op: u8, ctx: FExitContext) -> i32 {
         drop_inc(prog, KDROPS_CFG);
         return 0;
     };
+    // P3 isolation gate (H-fix I-1): gate-off drops BEFORE any
+    // chase, hash, read, or KCTX write — mirroring the setkey
+    // None-arm discipline (`setkey_base_offs`). The skip rides
+    // `KDROPS_CHASE` exactly on this twin's own lane (never silent;
+    // the main leg counts nothing for a gated twin, so no
+    // double-charge). The resolved path below is unchanged.
+    if !aeadlen_gate_ok() {
+        drop_inc(prog, KDROPS_CHASE);
+        return 0;
+    }
     let req: u64 = ctx.arg(0);
     if req == 0 {
         drop_inc(prog, KDROPS_ARGNULL);
