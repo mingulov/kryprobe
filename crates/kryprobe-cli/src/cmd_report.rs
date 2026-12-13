@@ -62,18 +62,21 @@ enum SniffClass {
     WorkloadV2,
     /// `kryprobe.workload-report.v3`: declared workload doc.
     WorkloadV3,
+    /// `kryprobe.workload-report.v4`: declared workload doc.
+    WorkloadV4,
     /// No marker (unparsable line, missing schema, unknown id, EOF
     /// with only blanks, or sniff-budget exhaustion): the whole-doc
     /// probe decides, else the legacy stream.
     Other,
 }
 
-/// Short version tag for workload diagnostics (`v1`/`v2`/`v3`).
+/// Short version tag for workload diagnostics (`v1`/`v2`/`v3`/`v4`).
 fn workload_version_tag(class: SniffClass) -> &'static str {
     match class {
         SniffClass::WorkloadV1 => "v1",
         SniffClass::WorkloadV2 => "v2",
         SniffClass::WorkloadV3 => "v3",
+        SniffClass::WorkloadV4 => "v4",
         _ => "v2",
     }
 }
@@ -84,15 +87,18 @@ fn workload_version_tag(class: SniffClass) -> &'static str {
 fn workload_doc_budget(class: SniffClass) -> usize {
     match class {
         SniffClass::WorkloadV3 => kryprobe_core::workload::MAX_REPORT_V3_BYTES,
+        SniffClass::WorkloadV4 => kryprobe_core::workload::MAX_REPORT_V4_BYTES,
         _ => kryprobe_core::workload::MAX_REPORT_V2_BYTES,
     }
 }
 
-/// Whole-doc probe budget for UNDECLARED streams: the larger codec
-/// budget, so neither doc version is cut early (equal today; the
+/// Whole-doc probe budget for UNDECLARED streams: the largest codec
+/// budget, so no doc version is cut early (equal today; the
 /// routed codec re-checks its own bound before parsing).
 fn undecided_doc_budget() -> usize {
-    kryprobe_core::workload::MAX_REPORT_V2_BYTES.max(kryprobe_core::workload::MAX_REPORT_V3_BYTES)
+    kryprobe_core::workload::MAX_REPORT_V2_BYTES
+        .max(kryprobe_core::workload::MAX_REPORT_V3_BYTES)
+        .max(kryprobe_core::workload::MAX_REPORT_V4_BYTES)
 }
 
 /// The whole-doc `schema` marker, when the buffered doc carries a
@@ -108,6 +114,9 @@ fn workload_schema_of(value: &serde_json::Value) -> Option<SniffClass> {
         }
         Some(schema) if schema == kryprobe_report::validate::workload_v3::SCHEMA_ID => {
             Some(SniffClass::WorkloadV3)
+        }
+        Some(schema) if schema == kryprobe_report::validate::workload_v4::SCHEMA_ID => {
+            Some(SniffClass::WorkloadV4)
         }
         _ => None,
     }
@@ -132,6 +141,9 @@ fn classify_first_line(line: &[u8]) -> SniffClass {
         }
         Some(schema) if schema == kryprobe_report::validate::workload_v3::SCHEMA_ID => {
             SniffClass::WorkloadV3
+        }
+        Some(schema) if schema == kryprobe_report::validate::workload_v4::SCHEMA_ID => {
+            SniffClass::WorkloadV4
         }
         _ => SniffClass::Other,
     }
@@ -219,7 +231,7 @@ fn unreadable_report(file: &Path, detail: impl std::fmt::Display, stderr: &mut d
 ///
 /// Ordered sniff on the first non-blank line: (1) lifecycle-session
 /// → lifecycle replay over the chain (total size irrelevant);
-/// (2) event-v0 → legacy streaming reader; (3) workload v1/v2/v3
+/// (2) event-v0 → legacy streaming reader; (3) workload v1/v2/v3/v4
 /// marker → declared workload doc over the chain (past 1 MiB the
 /// codec's `TooLarge` refuses, exit 2); (4) anything else buffers
 /// prefix+rest up to 1 MiB+1 — EOF in budget with a single JSON
@@ -253,7 +265,10 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
             stdout,
             stderr,
         ),
-        SniffClass::WorkloadV1 | SniffClass::WorkloadV2 | SniffClass::WorkloadV3 => {
+        SniffClass::WorkloadV1
+        | SniffClass::WorkloadV2
+        | SniffClass::WorkloadV3
+        | SniffClass::WorkloadV4 => {
             run_report_file_declared_workload(prefix, reader, class, file, stdout, stderr)
         }
         SniffClass::Other => run_report_file_undecided(prefix, reader, file, stdout, stderr),
@@ -360,7 +375,7 @@ fn run_report_file_undecided(
     }
 }
 
-/// Replays stored v2/v3 bytes: invalid bytes exit 2 (nothing renders),
+/// Replays stored v2/v3/v4 bytes: invalid bytes exit 2 (nothing renders),
 /// valid reports render exactly as live and exit on the stored
 /// evidence. A stored interrupted window (v3) renders the
 /// cmd_report-owned suffix and exits 3 even with otherwise-complete
@@ -1190,6 +1205,10 @@ mod tests {
             (
                 "  {\"schema\" : \"kryprobe.workload-report.v3\"}  \n",
                 SniffClass::WorkloadV3,
+            ),
+            (
+                "{\"schema\":\"kryprobe.workload-report.v4\"}\n",
+                SniffClass::WorkloadV4,
             ),
             (
                 "{\"schema\":\"kryprobe.workload-report.v9\"}\n",
