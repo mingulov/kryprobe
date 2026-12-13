@@ -43,19 +43,31 @@ deviations in the lane evidence.
 
 ## Test-body prerequisites (env-gated, F-C3)
 
-Four bodies need host prerequisites beyond root + BTF (two `live_k5`,
-two `kcrypto_agg`). When a prerequisite is missing the body skips
-LOUDLY — it prints `SKIP (env-gated): <body> requires <prereq>; see
-docs/lane-environment.md` and exits 0 with its 1-passed summary. The
-sudo runner accepts ONLY these four bodies' markers
-(`scripts/sudo_lane.py::ENV_GATED_BODIES`); any other skip text, on
-any body, still FAILs. The lane never installs prerequisites (no
+Six lane bodies need host prerequisites beyond root + BTF (two
+`live_k5`, two `kcrypto_agg`, two `token_plumbing`), plus the
+`selftest-token-smoke` support body. When a prerequisite is missing
+the body skips LOUDLY — it prints `SKIP (env-gated): <body> requires
+<prereq>; see docs/lane-environment.md` and exits 0 with its
+1-passed summary (`selftest-token-smoke` exits 4 `unavailable`,
+keeping its CLI contract — the runner accepts its marker only at
+exit 4). The sudo runner accepts ONLY these bodies' markers, one
+exact marker per (body, prereq)
+(`scripts/sudo_lane.py::ENV_GATED_BODIES` and
+`SELFTEST_ENV_GATED_BODIES`); any other skip text, on any body,
+still FAILs. The lane never installs prerequisites (no
 shared-machine mutation); operators satisfy them out of band.
 
 - `attribution_golden_python` requires `bpftrace` (the live oracle
   that counts digest returns alongside kryprobe for the EXACT
   equality golden). Debian/Ubuntu: `apt install bpftrace`;
   Fedora: `dnf install bpftrace`.
+- `attribution_golden_python` additionally requires
+  `digest-emitting-kernel-shape`: a kernel where the burst hash
+  traffic fires the digest entry points the oracle counts. Kernels
+  routing that traffic around digest ops (el9 5.14 routes
+  single-shot hash via final — both observers agree below the
+  burst floor) env-skip. Nothing to install; run the lane on a
+  digest-emitting host to execute it.
 - `setcap_roundtrip_unpriv` requires the `nogroup` group: the
   unprivileged leg drops via
   `setpriv --reuid nobody --regid nogroup --clear-groups`.
@@ -77,6 +89,15 @@ shared-machine mutation); operators satisfy them out of band.
   resolve, so the alloc chase runs fail-soft. Params-bearing kernels
   (the chase is proven there and this contract is vacuous) env-skip.
   Nothing to install; run the lane on a fail-soft host to execute it.
+- `smoke` and `token_path_allowlist_denies_unlisted_object`
+  (`token_plumbing`) require `kernel-6.9-token`: a kernel with BPF
+  token delegation (6.9+). Older kernels can never provide token
+  delegation, so those bodies env-skip there. Nothing to install;
+  run the lane on a 6.9+ host to execute them.
+- `selftest-token-smoke` requires `kernel-6.9-token` (the same
+  kernel property as the `token_plumbing` bodies; exit 4 with the
+  marker instead of exit 0, keeping the selftest `unavailable`
+  contract).
 
 ## What is NOT pinned (ambient, record in evidence)
 

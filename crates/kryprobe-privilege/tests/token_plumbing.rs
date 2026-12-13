@@ -226,6 +226,18 @@ fn worker_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/token_worker")
 }
 
+/// Loud env-gate marker (F-C3): the sudo runner accepts a skip ONLY
+/// from an allowlisted body printing this exact line
+/// (`scripts/sudo_lane.py::ENV_GATED_BODIES`; prerequisites in
+/// `docs/lane-environment.md`). Byte-identical to the helpers in
+/// `kryprobe-cli/tests/live_k5.rs` and
+/// `kryprobe-privilege/tests/kcrypto_agg.rs` (separate test targets
+/// cannot share it — keep the format strings in sync by review).
+/// Never silent, never general.
+fn print_env_gate_skip(test: &str, prereq: &str) {
+    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
+}
+
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn smoke() {
@@ -234,14 +246,15 @@ fn smoke() {
         println!("SKIP: token smoke lane requires root (euid != 0)");
         return;
     }
-    run_roundtrip();
+    run_roundtrip("smoke");
 }
 
 /// Token-path allowlist denial (X16): an unlisted program id is refused
 /// with typed `LoaderError::NotAllowed` before the object bytes parse,
 /// so empty bytes plus a real minted token suffice — no BPF load is
 /// attempted. Root + 6.9 + fixtures; incapable
-/// hosts skip via the euid/kernel gates or mint `Denied`.
+/// hosts skip via the euid gate, env-gate on the kernel version
+/// (F-C3), or mint `Denied`.
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn token_path_allowlist_denies_unlisted_object() {
@@ -258,7 +271,11 @@ fn token_path_allowlist_denies_unlisted_object() {
     let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     let release = kryprobe_privilege::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
     if release < (6, 9) {
-        println!("SKIP: token delegation needs kernel 6.9+, have {release:?}");
+        println!("token delegation needs kernel 6.9+, have {release:?}");
+        print_env_gate_skip(
+            "token_path_allowlist_denies_unlisted_object",
+            "kernel-6.9-token",
+        );
         return;
     }
     let minted = match mint_smoke_token() {
@@ -287,7 +304,7 @@ fn token_path_allowlist_denies_unlisted_object() {
 }
 
 #[cfg(target_os = "linux")]
-fn run_roundtrip() {
+fn run_roundtrip(test: &str) {
     use kryprobe_privilege::token::{TokenError, run_smoke_roundtrip};
 
     let object = spine_object_path();
@@ -296,11 +313,12 @@ fn run_roundtrip() {
         "missing BPF spine object at {} — run `cargo xtask test bpf`",
         object.display()
     );
-    // Token delegation needs 6.9+; older kernels skip the lane honestly.
+    // Token delegation needs 6.9+; older kernels env-gate the lane (F-C3).
     let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     let release = kryprobe_privilege::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
     if release < (6, 9) {
-        println!("SKIP: token delegation needs kernel 6.9+, have {release:?}");
+        println!("token delegation needs kernel 6.9+, have {release:?}");
+        print_env_gate_skip(test, "kernel-6.9-token");
         return;
     }
     let exe = worker_path();
@@ -322,6 +340,6 @@ fn run_roundtrip() {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_roundtrip() {
+fn run_roundtrip(_test: &str) {
     println!("SKIP: token smoke lane is Linux-only");
 }

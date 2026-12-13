@@ -5,8 +5,9 @@
 Python standard library only. Staged files are presented read-only at Cargo's
 compiled-in fixture paths inside a private mount namespace. No source or host
 mount is replaced. Build failures, missing bodies and unexplained skips fail.
-Skips are accepted only from the documented env-gate allowlist
-(ENV_GATED_BODIES), each with its exact loud marker; those bodies report
+Skips are accepted only from the documented env-gate allowlists
+(ENV_GATED_BODIES, plus SELFTEST_ENV_GATED_BODIES for the selftest
+support bodies), each with its exact loud marker; those bodies report
 ENV_GATED_SKIP (recorded in results/summary counts, never silent).
 """
 import argparse
@@ -111,19 +112,32 @@ LIFECYCLE_REQUIRED = 10
 LIFECYCLE_CALLBACKS = 2
 LIFECYCLE_EXPECTED = LIFECYCLE_REQUIRED + LIFECYCLE_CALLBACKS
 # F-C3: environment-gated bodies. Each entry maps (package, target,
-# body) to the prerequisite token the body's loud env-gate marker
-# must name. ONLY these bodies may skip, and ONLY by printing the
-# exact `SKIP (env-gated): <body> requires <prereq>` marker (with the
-# doc pointer); any other skip text, on any body, still FAILs.
+# body) to the tuple of prerequisite tokens the body's loud env-gate
+# markers may name — one exact `SKIP (env-gated): <body> requires
+# <prereq>` marker per (body, prereq) (with the doc pointer). ONLY
+# these bodies may skip, and ONLY by printing one of their exact
+# markers; any other skip text, on any body, still FAILs.
 # Prerequisites live in docs/lane-environment.md; the lane never
 # installs them (no shared-machine mutation).
 ENV_GATED_BODIES = {
-    ("kryprobe-cli", "live_k5", "attribution_golden_python"): "bpftrace",
-    ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): "nogroup",
+    ("kryprobe-cli", "live_k5", "attribution_golden_python"): (
+        "bpftrace", "digest-emitting-kernel-shape"),
+    ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): ("nogroup",),
     ("kryprobe-privilege", "kcrypto_agg",
-     "akcipher_sync_terminal_error_is_err_with_first_errno"): "keyutils-and-ENOSYS-pkey-decrypt",
+     "akcipher_sync_terminal_error_is_err_with_first_errno"): (
+        "keyutils-and-ENOSYS-pkey-decrypt",),
     ("kryprobe-privilege", "kcrypto_agg",
-     "unproven_params_yield_rows_without_params"): "unproven-params-host",
+     "unproven_params_yield_rows_without_params"): ("unproven-params-host",),
+    ("kryprobe-privilege", "token_plumbing", "smoke"): ("kernel-6.9-token",),
+    ("kryprobe-privilege", "token_plumbing",
+     "token_path_allowlist_denies_unlisted_object"): ("kernel-6.9-token",),
+}
+# F-C3 selftest support bodies (same marker shape, gated in
+# `selftest_verdict` below): the version-gated producer exits 4
+# (`unavailable`), so the marker is accepted ONLY at exit 4 — exit 0
+# with a marker, or exit 4 without one, still FAILs.
+SELFTEST_ENV_GATED_BODIES = {
+    "selftest-token-smoke": ("kernel-6.9-token",),
 }
 ENV_GATE_DOC = "docs/lane-environment.md"
 _CANCEL_REQUESTED = False
@@ -401,14 +415,20 @@ def reconcile(observed, expected=EXPECTED):
         raise ValueError(f"privileged body inventory drift: {differences}")
 
 
-def env_gate_marker(key, body):
-    """The loud env-gate marker an allowlisted body must print, or None."""
+def env_gate_markers(key, body):
+    """The loud env-gate markers an allowlisted body may print (one per prereq)."""
     if key is None or body is None:
-        return None
-    prereq = ENV_GATED_BODIES.get((*key, body))
-    if prereq is None:
-        return None
-    return f"SKIP (env-gated): {body} requires {prereq}"
+        return []
+    return [f"SKIP (env-gated): {body} requires {prereq}"
+            for prereq in ENV_GATED_BODIES.get((*key, body), ())]
+
+
+def selftest_env_gate_markers(name):
+    """The loud env-gate markers an allowlisted selftest body may print."""
+    if name is None:
+        return []
+    return [f"SKIP (env-gated): {name} requires {prereq}"
+            for prereq in SELFTEST_ENV_GATED_BODIES.get(name, ())]
 
 
 def body_verdict(code, output, key=None, body=None):
@@ -420,15 +440,13 @@ def body_verdict(code, output, key=None, body=None):
         return "FAIL"
     if not skipped(output):
         return "PASS"
-    marker = env_gate_marker(key, body)
     # Substring match: libtest pretty framing prefixes the body's line
     # ("test <body> ... <marker>"), so the marker rarely starts a line.
     # Everything besides the exact marker must still be skip-free.
-    if marker is None or marker not in output:
-        return "FAIL"
-    if skipped(output.replace(marker, "")):
-        return "FAIL"
-    return "ENV_GATED_SKIP"
+    for marker in env_gate_markers(key, body):
+        if marker in output and not skipped(output.replace(marker, "")):
+            return "ENV_GATED_SKIP"
+    return "FAIL"
 
 
 def skipped(output):
@@ -757,10 +775,19 @@ def selftest_verdict(code, output, name, calls):
     Exit 0 passes when skip-free. `selftest-bpf` exit 3 passes only for
     a fully-accounted partial (P7/T12: receipted coverage gaps are not
     defects): `partial_receipt` must re-derive full accounting from
-    the entries line against `calls`. Everything else — defects,
-    marker/exit mismatches, unparsable logs, skips at any exit, other
-    bodies — fails closed.
+    the entries line against `calls`. An allowlisted selftest body
+    (SELFTEST_ENV_GATED_BODIES) printing its exact env-gate marker
+    reports ENV_GATED_SKIP, but ONLY at exit 4 with a skip-free
+    residual — the producer prints the marker only on its
+    `unavailable` path, so any other exit with the marker fails
+    closed. Everything else — defects, marker/exit mismatches,
+    unparsable logs, skips at any exit, other bodies — fails closed.
     """
+    for marker in selftest_env_gate_markers(name):
+        if marker in output:
+            if code == 4 and not skipped(output.replace(marker, "")):
+                return "ENV_GATED_SKIP"
+            return "FAIL"
     if skipped(output):
         return "FAIL"
     if code == 0:
