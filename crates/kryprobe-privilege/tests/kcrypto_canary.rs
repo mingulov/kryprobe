@@ -1950,11 +1950,7 @@ fn h2_aad_marker_pins_needle_prefix_and_width() {
 /// pair (H-fix m-1/m-2): pre-existing ambient rows cancel, so only
 /// window rows count. Saturating: a shrinking counter renders 0
 /// (fail-closed under the callers' lower-bound asserts), never wraps.
-fn calls_delta_where(
-    before: &[Row],
-    after: &[Row],
-    mut pred: impl FnMut(&Row) -> bool,
-) -> u64 {
+fn calls_delta_where(before: &[Row], after: &[Row], mut pred: impl FnMut(&Row) -> bool) -> u64 {
     let mut sum = |rows: &[Row]| {
         rows.iter()
             .filter(|row| pred(row))
@@ -2263,9 +2259,7 @@ fn issue5_akcipher_verify_via_decrypt() {
                 && row.res == KRES_OK
                 && row.alg == "pkcs1pad(rsa)"
         });
-        println!(
-            "OBSERVED: sign-leg pkcs1pad(rsa) rows={sign_rows} (sensor-liveness control)"
-        );
+        println!("OBSERVED: sign-leg pkcs1pad(rsa) rows={sign_rows} (sensor-liveness control)");
         assert!(
             sign_rows > 0,
             "SENSOR-LIVENESS-UNPROVEN: 0 rows across rc-0 sign AND rc-0 verify \
