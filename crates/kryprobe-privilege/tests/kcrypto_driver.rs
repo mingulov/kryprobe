@@ -1378,8 +1378,12 @@ fn sum_rows(
 /// a kernel-version string: digest rows present selects the digest
 /// cells, final-only rows select the final cells (shash legs
 /// exact-zero), neither shape is `Short` (zero coverage fails
-/// loud, never a silent pass), and both shapes together are
-/// `Excess` (contamination-shaped).
+/// loud, never a silent pass). Both shapes together are `Excess`
+/// (contamination-shaped, retryable) only when one shape's
+/// required counts — and every shape-independent count — are
+/// satisfied; mixed rows with a shortfall anywhere are `Short`,
+/// so a sensor miss fails immediately instead of hiding behind a
+/// retry (e63454d semantics).
 fn gate_capture(snap: &SnapshotRows) -> CaptureVerdict {
     let mut cells: [GateCell; 9] = [
         GateCell::bounded(
@@ -1519,6 +1523,33 @@ fn gate_capture(snap: &SnapshotRows) -> CaptureVerdict {
             ));
         }
         (true, true) => {
+            // Mixed rows are retryable contamination (`Excess`)
+            // only when one kernel shape's required counts are
+            // satisfied (the other shape's rows are then the
+            // stray) and no shape-independent count is short. Any
+            // shortfall — digest 7/8 + a stray final, final 11/12
+            // + a stray digest, a companion shash leg, or a
+            // non-hash cell — is `Short` and fails immediately,
+            // never a retry that could hide an intermittent miss
+            // (e63454d semantics). Cells 3..6 are the
+            // shape-dependent hash cells; the rest are identical
+            // under either shape.
+            let shash_digest = sum_rows(&snap.rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha512");
+            let shash_finup = sum_rows(&snap.rows, KFAM_SHASH, KOP_FINUP, KRES_OK, "sha512");
+            let digest_satisfied = digest.0 >= 8 && shash_digest.0 >= 8 && shash_finup.0 >= 4;
+            let final_satisfied = fin.0 >= 12;
+            let other_short = cells.iter().enumerate().any(|(i, c)| {
+                !(3..=5).contains(&i)
+                    && sum_rows(&snap.rows, c.fam, c.op, c.res, c.alg).0 < c.min_calls
+            });
+            if other_short || (!digest_satisfied && !final_satisfied) {
+                return CaptureVerdict::Short(format!(
+                    "ahash shape: mixed digest+final rows with capture \
+                     shortfall (digest {digest:?}, final {fin:?}); \
+                     required counts unmet — shortfall fails loud, \
+                     never a retry"
+                ));
+            }
             return CaptureVerdict::Excess(format!(
                 "ahash shape: mixed digest+final rows \
                  (digest {digest:?}, final {fin:?}); exactly one kernel \
@@ -1685,6 +1716,76 @@ fn capture_gate_classifies_clean_excess_short() {
         gate_capture(&gate_snap(rows)),
         CaptureVerdict::Excess(ref d) if d.contains("mixed digest+final")
     ));
+    // Mixed rows with a capture shortfall are Short, never a retry
+    // (a 7/8 digest miss + stray final failed immediately at
+    // e63454d): digest shortfall, and a non-hash shortfall (aead
+    // enc 10/11) under mixed rows, both fail loud.
+    let mut rows = gate_truth_rows();
+    rows[3] = RowBytes::new(agg_payload_counts(
+        KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha512", 7, 448, 7, 0, 0,
+    ))
+    .expect("row");
+    rows.push(
+        RowBytes::new(agg_payload_counts(
+            KFAM_AHASH, KOP_FINAL, KRES_OK, "sha512", 1, 0, 1, 0, 0,
+        ))
+        .expect("row"),
+    );
+    assert!(matches!(
+        gate_capture(&gate_snap(rows)),
+        CaptureVerdict::Short(ref d)
+            if d.contains("mixed digest+final") && d.contains("shortfall")
+    ));
+    let mut rows = gate_truth_rows();
+    rows[6] = RowBytes::new(agg_payload_counts(
+        KFAM_AEAD, KOP_ENC, KRES_OK, "gcm(aes)", 10, 320, 10, 0, 0,
+    ))
+    .expect("row");
+    rows.push(
+        RowBytes::new(agg_payload_counts(
+            KFAM_AHASH, KOP_FINAL, KRES_OK, "sha512", 1, 0, 1, 0, 0,
+        ))
+        .expect("row"),
+    );
+    assert!(matches!(
+        gate_capture(&gate_snap(rows)),
+        CaptureVerdict::Short(ref d) if d.contains("shortfall")
+    ));
+    // Final-shape mirror: exact 12 finals + stray digest is genuine
+    // contamination (Excess); 11/12 finals + stray digest is Short.
+    for (calls, excess) in [(12, true), (11, false)] {
+        let mut rows = gate_truth_rows();
+        rows[3] = RowBytes::new(agg_payload_counts(
+            KFAM_AHASH, KOP_FINAL, KRES_OK, "sha512", calls, 0, calls, 0, 0,
+        ))
+        .expect("row");
+        rows[4] = RowBytes::new(agg_payload_counts(
+            KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha512", 0, 0, 0, 0, 0,
+        ))
+        .expect("row");
+        rows[5] = RowBytes::new(agg_payload_counts(
+            KFAM_SHASH, KOP_FINUP, KRES_OK, "sha512", 0, 0, 0, 0, 0,
+        ))
+        .expect("row");
+        rows.push(
+            RowBytes::new(agg_payload_counts(
+                KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha512", 1, 64, 1, 0, 0,
+            ))
+            .expect("row"),
+        );
+        let verdict = gate_capture(&gate_snap(rows));
+        if excess {
+            assert!(matches!(
+                verdict,
+                CaptureVerdict::Excess(ref d) if d.contains("mixed digest+final")
+            ));
+        } else {
+            assert!(matches!(
+                verdict,
+                CaptureVerdict::Short(ref d) if d.contains("shortfall")
+            ));
+        }
+    }
 }
 
 fn words_to_bytes(words: &[u64; 16]) -> [u8; 128] {
@@ -2109,10 +2210,16 @@ fn driver_e2e_matches_fixture_truth() {
             "shash finup absent on a final-shaped kernel"
         );
     }
+    // Caller reconciliation covers every leg that can carry the
+    // fixture proof: shash/finup on a digest-shaped kernel and
+    // ahash/final on a final-shaped kernel (12 calls there; final
+    // rows exact-zero/absent on the digest shape, so the final leg
+    // is vacuous there) — foreign traffic must not substitute for
+    // a missed fixture final (agg mirror).
     for observation in observations.iter().filter(|o| {
         o.backend_payload["row"] == "agg"
-            && o.backend_payload["family"] == "shash"
-            && o.backend_payload["op"] == "finup"
+            && ((o.backend_payload["family"] == "shash" && o.backend_payload["op"] == "finup")
+                || (o.backend_payload["family"] == "ahash" && o.backend_payload["op"] == "final"))
             && o.backend_payload["algorithm"] == "sha512"
     }) {
         let hash = observation.backend_payload["key_hash"]
@@ -2121,14 +2228,14 @@ fn driver_e2e_matches_fixture_truth() {
         let callers: Vec<_> = who.iter().filter(|w| w.key.kh == hash).collect();
         assert!(
             callers.iter().all(|w| w.key.tgid == std::process::id()),
-            "foreign finup cannot satisfy the fixture"
+            "foreign traffic cannot satisfy the fixture"
         );
         assert_eq!(
             callers.iter().map(|w| w.val.calls).sum::<u64>(),
             observation.backend_payload["counts"]["calls"]
                 .as_u64()
                 .expect("calls"),
-            "finup caller counts reconcile"
+            "caller counts reconcile"
         );
     }
     // AEAD: 10 clean + bad-tag setup enc + failed dec.

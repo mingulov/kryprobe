@@ -1006,8 +1006,13 @@ fn gate_hash(rows: &[AggRow]) -> CaptureVerdict {
     // final-only rows (5.14 routing, zero bytes by design; clone
     // finalize lands there too, shash legs absent) select the
     // final cells with shash legs exact-zero, neither shape is
-    // `Short`, both together are `Excess`. Shape is read from the
-    // observed rows, never a version string.
+    // `Short`. Both together are `Excess` only when one shape's
+    // required counts are satisfied (the other shape's rows are
+    // then genuine contamination); mixed rows with neither shape
+    // satisfied are `Short`, so a capture shortfall fails
+    // immediately instead of hiding behind a retry (e63454d
+    // semantics). Shape is read from the observed rows, never a
+    // version string.
     let mut cells: [GateCell; 3] = [
         GateCell::exact(
             "ahash/digest",
@@ -1098,6 +1103,27 @@ fn gate_hash(rows: &[AggRow]) -> CaptureVerdict {
             ));
         }
         (true, true) => {
+            // Mixed rows are retryable contamination (`Excess`)
+            // only when one shape's required counts are satisfied
+            // and the other shape's rows are the stray. When
+            // neither shape meets its required counts the capture
+            // is short (e.g. 9/10 digest calls + a stray final):
+            // `Short` fails immediately, never a retry that could
+            // hide an intermittent miss (e63454d semantics).
+            let shash_digest =
+                vagg_sums(&sum_rows(rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha256"));
+            let shash_finup = vagg_sums(&sum_rows(rows, KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256"));
+            let digest_satisfied = digest.0 >= 10 && shash_digest.0 >= 10 && shash_finup.0 >= 6;
+            let final_satisfied = fin.0 >= 16;
+            if !digest_satisfied && !final_satisfied {
+                return CaptureVerdict::Short(format!(
+                    "ahash shape: mixed digest+final rows with capture \
+                     shortfall (digest {digest:?}, final {fin:?}, \
+                     shash_digest {shash_digest:?}, shash_finup \
+                     {shash_finup:?}); neither shape meets its required \
+                     counts — shortfall fails loud, never a retry"
+                ));
+            }
             return CaptureVerdict::Excess(format!(
                 "ahash shape: mixed digest+final rows \
                  (digest {digest:?}, final {fin:?}); exactly one kernel \
@@ -1243,6 +1269,46 @@ fn capture_gates_classify_agg_tables() {
     let mut rows = truth.clone();
     rows.push(agg_row(
         KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 1, 0, 1, 0, 0,
+    ));
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Excess(ref d) if d.contains("mixed digest+final")
+    ));
+    // Mixed rows with a capture shortfall are Short, never a retry:
+    // 9/10 digest calls + a stray final failed immediately at
+    // e63454d and must not hide behind re-capture now. A
+    // companion-leg shortfall (finup 5/6) under mixed rows is
+    // likewise Short.
+    let mut rows = truth.clone();
+    rows[0] = agg_row(KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256", 9, 576, 9, 0, 0);
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 1, 0, 1, 0, 0,
+    ));
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Short(ref d)
+            if d.contains("mixed digest+final") && d.contains("shortfall")
+    ));
+    let mut rows = truth.clone();
+    rows[2] = agg_row(KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256", 5, 80, 5, 0, 0);
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 1, 0, 1, 0, 0,
+    ));
+    assert!(matches!(gate_hash(&rows), CaptureVerdict::Short(_)));
+    // Final-shape mirror: 15/16 finals + a stray digest is Short;
+    // exact 16 finals + a stray digest is genuine contamination.
+    let mut rows = final_truth.clone();
+    rows[0] = agg_row(KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 15, 0, 15, 0, 0);
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256", 1, 64, 1, 0, 0,
+    ));
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Short(ref d) if d.contains("shortfall")
+    ));
+    let mut rows = final_truth.clone();
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256", 1, 64, 1, 0, 0,
     ));
     assert!(matches!(
         gate_hash(&rows),
@@ -1862,11 +1928,16 @@ fn hash_points_observed() {
         );
     }
     // Global counts cannot be satisfied by foreign traffic replacing a
-    // missing owned call. Join each finup row to its full KWHO identity.
-    for row in rows
-        .iter()
-        .filter(|r| r.fam == KFAM_SHASH && r.op == KOP_FINUP && r.alg == "sha256")
-    {
+    // missing owned call. Join each fixture-proof row to its full KWHO
+    // identity: shash/finup carries the proof on a digest-shaped
+    // kernel, ahash/final on a final-shaped kernel (16 calls there;
+    // final rows exact-zero/absent on the digest shape, so the final
+    // leg is vacuous there) — a missed fixture final plus one foreign
+    // final of the same algorithm must not pass counts + conservation.
+    for row in rows.iter().filter(|r| {
+        ((r.fam == KFAM_SHASH && r.op == KOP_FINUP) || (r.fam == KFAM_AHASH && r.op == KOP_FINAL))
+            && r.alg == "sha256"
+    }) {
         use kryprobe_abi::kcrypto_agg::{kh_of, kwho_key_from_bytes, vwho_from_bytes};
         let hash = kh_of(
             row.fam,
@@ -1908,7 +1979,11 @@ fn hash_points_observed() {
                 assert_eq!(
                     identity.tgid,
                     std::process::id(),
-                    "foreign finup traffic cannot satisfy the fixture"
+                    "foreign traffic cannot satisfy the fixture \
+                     (fam={} op={} alg={:?})",
+                    row.fam,
+                    row.op,
+                    row.alg
                 );
                 owned_calls += calls;
             }
@@ -1916,7 +1991,8 @@ fn hash_points_observed() {
         }
         assert_eq!(
             owned_calls, row.val.calls,
-            "finup callers reconcile to aggregate"
+            "caller counts reconcile to aggregate (fam={} op={} alg={:?})",
+            row.fam, row.op, row.alg
         );
     }
     assert_conservation(&rows, "hash");
