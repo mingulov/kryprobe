@@ -1133,6 +1133,8 @@ fn cgroup_zero_identity_refuses_every_ingress() {
                 ),
                 identity: identity.clone(),
                 evidence: evidence.clone(),
+                aead_lengths: kryprobe_core::kcrypto::AeadRowEvidence::absent_default(),
+                key_length: kryprobe_core::kcrypto::KeyLenState::unknown_default(),
             }],
             partition: kryprobe_core::workload::ScopePartition::from_counts(50, 0, 0)
                 .expect("valid"),
@@ -1146,6 +1148,7 @@ fn cgroup_zero_identity_refuses_every_ingress() {
                 correlation: kryprobe_report::workload::CoverageLevel::Complete,
             },
             window: None,
+            version: kryprobe_report::workload::ReportVersion::V2,
         };
         assert!(
             kryprobe_report::workload::assemble(input).is_err(),
@@ -1260,6 +1263,8 @@ fn f05_row(
         evidence: kryprobe_core::workload::AttributionEvidence::unresolved(
             kryprobe_core::workload::Relationship::HookContext,
         ),
+        aead_lengths: kryprobe_core::kcrypto::AeadRowEvidence::absent_default(),
+        key_length: kryprobe_core::kcrypto::KeyLenState::unknown_default(),
     }
 }
 

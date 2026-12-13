@@ -304,7 +304,7 @@ impl Sensor {
             }
             Err(err) => panic!("{test}: sensor load failed: {err}"),
         };
-        assert_eq!(statuses.len(), 17);
+        assert_eq!(statuses.len(), 21);
         // Refused points degrade like production (tier-1 MAJOR): an
         // entry is never silently Missing (entries were supplied),
         // and refused programs record loudly for the per-test load
@@ -382,6 +382,13 @@ impl Sensor {
             // zero would zero every name in the BPF scan).
             alg_name_len: off.alg_name_len.min(128),
             alg_drv_len: off.alg_drv_len.min(128),
+            aead_assoclen_off: k5.aead_assoclen_off,
+            aead_authsize_off: k5.aead_authsize_off,
+            aead_base_off: k5.aead_base_off,
+            sk_base_off: k5.sk_base_off,
+            aead_len_ok: u8::from(k5.aead_len_ok),
+            setkey_ok: u8::from(k5.setkey_ok),
+            _pad5: [0, 0],
         };
         map_update_bytes(
             &loaded.maps.config,
@@ -740,7 +747,7 @@ fn core_buckets_partition_live_btf() {
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 17,
+        KTOT_SLOTS, 21,
         "KTOT per-program slot count drifted; update dump_ktot"
     );
 }
@@ -1906,12 +1913,19 @@ fn kcfg_roundtrip_matches_resolver() {
         alg_drv_len: off.alg_drv_len.min(128),
         // Chase-layout leg (tier-2 C2): rides K5 fail-soft.
         type_tfmsize_off: k5.type_tfmsize_off,
+        aead_assoclen_off: k5.aead_assoclen_off,
+        aead_authsize_off: k5.aead_authsize_off,
+        aead_base_off: k5.aead_base_off,
+        sk_base_off: k5.sk_base_off,
+        aead_len_ok: u8::from(k5.aead_len_ok),
+        setkey_ok: u8::from(k5.setkey_ok),
+        _pad5: [0, 0],
     };
     let want = cfg.to_bytes();
     assert_eq!(
         want.len(),
-        104,
-        "KCFG wire is 104B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds + type_tfmsize_off)"
+        124,
+        "KCFG wire is 124B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words)"
     );
     map_update_bytes(
         &loaded.maps.config,

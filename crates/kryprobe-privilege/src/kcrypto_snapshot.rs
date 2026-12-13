@@ -958,6 +958,8 @@ pub struct AggOccupancy {
     pub kerr: Option<u64>,
     /// Resident `KPARAMS` rows.
     pub kparams: Option<u64>,
+    /// Resident `KKEYLEN` rows (v0.5.0 P2).
+    pub kkeylen: Option<u64>,
     /// `KDROPS` counter slots by construction (programs × 8 sites,
     /// ADR-0013). Slot count, NOT drops observed — loss accounting
     /// rides the snapshot `drops` + integrity fields.
@@ -1072,6 +1074,7 @@ pub fn snapshot_occupancy(sensor: &ConfiguredKcrypto) -> AggOccupancy {
         kstack: count_map_entries(&maps.stack, 4, "snapshot/occ-kstack"),
         kerr: count_map_entries(&maps.err, 8, "snapshot/occ-kerr"),
         kparams: count_map_entries(&maps.params, 8, "snapshot/occ-kparams"),
+        kkeylen: count_map_entries(&maps.keylen, 8, "snapshot/occ-kkeylen"),
         kdrops_slots: Some(u64::from(KDROPS_SLOTS)),
         kctx: count_map_entries(&maps.ctx, 32, "snapshot/occ-kctx"),
     }

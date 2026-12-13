@@ -23,8 +23,9 @@ use kryprobe_privilege::bpfloader::{
 };
 use kryprobe_privilege::btf_resolve::{
     KCRYPTO_CORE_PROGRAMS, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
-    core_symbol_for_program, resolve_core_btf_ids, resolve_core_func_presence,
-    resolve_kcrypto_bringup, resolve_lifecycle_offsets, route_symbol_for_program,
+    KCRYPTO_TWIN_SECTIONS, core_symbol_for_program, is_aeadlen_twin, resolve_core_btf_ids,
+    resolve_core_func_presence, resolve_kcrypto_bringup, resolve_lifecycle_offsets,
+    route_symbol_for_program,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -89,19 +90,21 @@ fn parse_reports_kcrypto_dims() {
         assert_eq!(got.dims, *want_dims, "dims drifted for {want_name}");
     }
     // 10 pre-ctx maps + 5 ctx-v1 maps (ADR-0009) + KATTRLOSS (F02)
-    // + KQSKIP (tier-2 C5).
-    assert_eq!(parsed.maps.len(), 17);
+    // + KQSKIP (tier-2 C5) + KKEYLEN (v0.5.0 P2).
+    assert_eq!(parsed.maps.len(), 18);
 }
 
 #[test]
-fn parse_finds_seventeen_fexit_programs() {
+fn parse_finds_twenty_one_fexit_programs() {
     let bytes = kcrypto_bytes();
     let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
-    // The sensor: 9 core fexit programs + 8 route programs, one
-    // per symbol (route programs load as Missing where the kernel
-    // lacks the out-of-line function).
-    assert_eq!(parsed.programs.len(), 17);
-    let mut suffixes: Vec<&str> = Vec::with_capacity(17);
+    // The sensor: 9 core fexit programs + 10 route programs (route
+    // programs load as Missing where the kernel lacks the out-of-line
+    // function) + the 2 v0.5.0 P3 AEAD lengths twins in their own
+    // `_len`-suffixed sections (same-named sections would merge at
+    // link time — one section per program, always).
+    assert_eq!(parsed.programs.len(), 21);
+    let mut suffixes: Vec<&str> = Vec::with_capacity(21);
     for prog in &parsed.programs {
         let suffix = prog.section.strip_prefix("fexit/").unwrap_or_else(|| {
             panic!("section must be fexit/*, got {}", prog.section);
@@ -113,10 +116,11 @@ fn parse_finds_seventeen_fexit_programs() {
     suffixes.sort_unstable();
     let mut want: Vec<&str> = KCRYPTO_SYMBOLS.to_vec();
     want.extend(KCRYPTO_ROUTE_SYMBOLS.iter());
+    want.extend(KCRYPTO_TWIN_SECTIONS.iter().map(|(twin, _)| *twin));
     want.sort_unstable();
     assert_eq!(
         suffixes, want,
-        "fexit sections must cover the 9 core + 8 route symbols"
+        "fexit sections must cover the 9 core + 10 route symbols + the 2 AEAD twin sections"
     );
 }
 
@@ -191,6 +195,35 @@ fn core_programs_pin_sections() {
         core_symbol_for_program("kcrypto_ahashupdate"),
         None,
         "route programs map to no core symbol"
+    );
+    // v0.5.0 P3: the AEAD lengths twins sit outside the
+    // index-parallel tables (explicit lookup arms) and pin to their
+    // own `_len`-suffixed sections (same-named sections would merge
+    // at link time).
+    for (twin, (section, symbol)) in [
+        ("kcrypto_aeadenc_len", KCRYPTO_TWIN_SECTIONS[0]),
+        ("kcrypto_aeaddec_len", KCRYPTO_TWIN_SECTIONS[1]),
+    ] {
+        let found = parsed
+            .programs
+            .iter()
+            .find(|p| p.name == twin)
+            .unwrap_or_else(|| panic!("twin program {twin} missing from object"));
+        assert_eq!(
+            found.section,
+            format!("fexit/{section}"),
+            "twin {twin} must own its `_len` section"
+        );
+        assert_eq!(
+            core_symbol_for_program(twin),
+            Some(symbol),
+            "lookup must map twin {twin} back to {symbol}"
+        );
+        assert!(is_aeadlen_twin(twin), "{twin} must classify as a twin");
+    }
+    assert!(
+        !is_aeadlen_twin("kcrypto_aeadenc"),
+        "main legs are not twins"
     );
 }
 
@@ -373,6 +406,29 @@ fn resolve_offsets_are_structural() {
     assert!(
         off.alg_drv > off.alg_name,
         "driver name sits past the name: {off:?}"
+    );
+    // v0.5.0 P2/P3: the fail-soft chase words resolve
+    // structurally on this host (exactness pinned by the
+    // synthetic unit tests in `btf_resolve`; a soft miss reads
+    // zero with its flag clear — zeros pass the range, and the
+    // flags print for target-kernel qualification records).
+    let k5 = &bringup.k5;
+    for (name, value) in [
+        ("aead_assoclen_off", k5.aead_assoclen_off),
+        ("aead_authsize_off", k5.aead_authsize_off),
+        ("aead_base_off", k5.aead_base_off),
+        ("sk_base_off", k5.sk_base_off),
+    ] {
+        assert!(value < 4096, "{name}={value} out of range");
+    }
+    println!(
+        "P2/P3 words: assoclen_off={} authsize_off={} aead_base_off={} sk_base_off={} aead_len_ok={} setkey_ok={}",
+        k5.aead_assoclen_off,
+        k5.aead_authsize_off,
+        k5.aead_base_off,
+        k5.sk_base_off,
+        k5.aead_len_ok,
+        k5.setkey_ok,
     );
 }
 
@@ -580,7 +636,7 @@ fn attach_all_points() {
         }
         Err(err) => panic!("sensor load failed: {err}"),
     };
-    assert_eq!(statuses.len(), 17);
+    assert_eq!(statuses.len(), 21);
     // Refused points degrade like production (tier-1 round-13
     // S-MAJOR-2): `Unsupported` records loudly for the survivor
     // audit below instead of failing the matrix; a supplied entry

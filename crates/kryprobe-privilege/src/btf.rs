@@ -899,6 +899,21 @@ impl<'a> Btf<'a> {
                 let (id, pointee) = self.akcipher_sync_proto_id(name)?;
                 (id, pointee, "crypto_akcipher")
             }
+            // v0.5.0 P2: setkey shape (T07.4 `setkey_proto_id` —
+            // arg0 frontend identity, arg1 POINTER-SHAPED ONLY
+            // (the key buffer address pins the register shape; its
+            // pointee is never read, never blessed), arg2 the
+            // scalar length, signed-int errno return). The R2-M1
+            // root check below binds each frontend to THE bound
+            // entry (rival same-named defs refuse).
+            "crypto_skcipher_setkey" => {
+                let (id, pointee) = self.setkey_proto_id(name, "crypto_skcipher")?;
+                (id, pointee, "crypto_skcipher")
+            }
+            "crypto_aead_setkey" => {
+                let (id, pointee) = self.setkey_proto_id(name, "crypto_aead")?;
+                (id, pointee, "crypto_aead")
+            }
             _ => {
                 return Err(bad(format!(
                     "route validator programmed with non-route symbol {name}"
@@ -2684,6 +2699,68 @@ mod tests {
         let btf = Btf::parse(&bytes).expect("fixture parses");
         assert!(matches!(
             btf.route_proto_id("crypto_ahash_init"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_setkey_accepts_exact_shape() {
+        // v0.5.0 P2: the 3-param fixture IS the setkey shape
+        // `(frontend *, key *, len)` — both setkey symbols dispatch
+        // to the T07.4 setkey proof and bind their frontend root
+        // (R2-M1: the pointee must be THE bound entry).
+        for (symbol, frontend) in [
+            ("crypto_skcipher_setkey", "crypto_skcipher"),
+            ("crypto_aead_setkey", "crypto_aead"),
+        ] {
+            let bytes = shash_route_image(symbol, 3, frontend, "int", ("unsigned int", 4));
+            let btf = Btf::parse(&bytes).expect("fixture parses");
+            let id = btf
+                .route_proto_id(symbol)
+                .expect("exact setkey shape dispatches");
+            assert!(id > 0);
+        }
+    }
+
+    #[test]
+    fn route_dispatch_setkey_refuses_drift() {
+        // Wrong frontend STRUCT (each hook binds its own), wrong
+        // arity, and a key buffer that is not a pointer all refuse
+        // (BadPrototype — loud, never attached, never `missing`).
+        let bytes = shash_route_image(
+            "crypto_skcipher_setkey",
+            3,
+            "crypto_aead",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_skcipher_setkey"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+        let bytes = shash_route_image(
+            "crypto_aead_setkey",
+            2,
+            "crypto_aead",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_aead_setkey"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+        let bytes = shash_route_image(
+            "crypto_skcipher_setkey",
+            3,
+            "crypto_skcipher",
+            "void",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_skcipher_setkey"),
             Err(BtfError::BadPrototype { .. })
         ));
     }
