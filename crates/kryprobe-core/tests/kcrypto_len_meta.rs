@@ -80,7 +80,8 @@ fn absent_defaults_are_explicit_unknowns() {
 // `aead_evidence_from_fold` inputs mirror the folded `VCtx` tail +
 // head words positionally: (assoc_bytes, assoc_unknown,
 // crypt_bytes, crypt_unknown, auth_value, auth_mixed, auth_known,
-// auth_unknown, calls, queued, layout_ok, twins_ok).
+// auth_unknown, calls, queued, layout_ok, twins_ok, is_aead,
+// twin_drops).
 
 #[allow(clippy::too_many_arguments)]
 fn derive(
@@ -95,7 +96,7 @@ fn derive(
     calls: u64,
     queued: u64,
 ) -> AeadRowEvidence {
-    aead_evidence_from_fold(
+    derive_full(
         assoc_bytes,
         assoc_unknown,
         crypt_bytes,
@@ -108,6 +109,43 @@ fn derive(
         queued,
         true,
         true,
+        true,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_full(
+    assoc_bytes: u64,
+    assoc_unknown: u64,
+    crypt_bytes: u64,
+    crypt_unknown: u64,
+    auth_value: u32,
+    auth_mixed: u32,
+    auth_known: u64,
+    auth_unknown: u64,
+    calls: u64,
+    queued: u64,
+    layout_ok: bool,
+    twins_ok: bool,
+    is_aead: bool,
+    twin_drops: u64,
+) -> AeadRowEvidence {
+    aead_evidence_from_fold(
+        assoc_bytes,
+        assoc_unknown,
+        crypt_bytes,
+        crypt_unknown,
+        auth_value,
+        auth_mixed,
+        auth_known,
+        auth_unknown,
+        calls,
+        queued,
+        layout_ok,
+        twins_ok,
+        is_aead,
+        twin_drops,
     )
 }
 
@@ -242,7 +280,7 @@ fn mixed_tag_widths_have_no_single_width() {
 
 #[test]
 fn global_outages_blanket_every_lens() {
-    let layout_out = aead_evidence_from_fold(100, 0, 1120, 0, 16, 0, 5, 0, 5, 0, false, true);
+    let layout_out = derive_full(100, 0, 1120, 0, 16, 0, 5, 0, 5, 0, false, true, true, 0);
     assert_eq!(
         layout_out.assoclen,
         LenState::Unknown(LenUnknownReason::LayoutUnavailable)
@@ -255,18 +293,84 @@ fn global_outages_blanket_every_lens() {
         layout_out.authsize,
         LenState::Unknown(LenUnknownReason::LayoutUnavailable)
     );
-    let twins_out = aead_evidence_from_fold(100, 0, 1120, 0, 16, 0, 5, 0, 5, 0, true, false);
+    let twins_out = derive_full(100, 0, 1120, 0, 16, 0, 5, 0, 5, 0, true, false, true, 0);
     assert_eq!(
         twins_out.assoclen,
         LenState::Unknown(LenUnknownReason::TwinsMissing)
     );
     // Layout outage wins when both are out (resolution precedes
     // attachment).
-    let both_out = aead_evidence_from_fold(100, 0, 1120, 0, 16, 0, 5, 0, 5, 0, false, false);
+    let both_out = derive_full(100, 0, 1120, 0, 16, 0, 5, 0, 5, 0, false, false, true, 0);
     assert_eq!(
         both_out.assoclen,
         LenState::Unknown(LenUnknownReason::LayoutUnavailable)
     );
+}
+
+#[test]
+fn twin_skips_forbid_exact_known() {
+    // I-2: twin skips are unattributed, so the capture-wide skip
+    // count floors every lens's unknown tally — a fully folded
+    // zero-sum row with 3 counted calls and 3 twin skips must not
+    // read Known (the zeros are unwitnessed).
+    let ev = derive_full(0, 0, 0, 0, 0, 0, 0, 0, 3, 0, true, true, true, 3);
+    assert_eq!(
+        ev.assoclen,
+        LenState::Unknown(LenUnknownReason::ChaseUnreadable)
+    );
+    assert_eq!(
+        ev.cryptlen,
+        LenState::Unknown(LenUnknownReason::ChaseUnreadable)
+    );
+    assert_eq!(
+        ev.authsize,
+        LenState::Unknown(LenUnknownReason::ChaseUnreadable)
+    );
+    // A partial floor degrades to Partial (the valid subset sum
+    // stands, the skips join the unknown count — never queued).
+    let ev = derive_full(100, 0, 1120, 0, 16, 0, 5, 0, 7, 0, true, true, true, 1);
+    assert_eq!(
+        ev.assoclen,
+        LenState::Partial {
+            bytes: 100,
+            unknown_events: 1,
+            reason: LenUnknownReason::ChaseUnreadable,
+        }
+    );
+    assert_eq!(
+        ev.cryptlen,
+        LenState::Partial {
+            bytes: 1120,
+            unknown_events: 1,
+            reason: LenUnknownReason::ChaseUnreadable,
+        }
+    );
+    assert_eq!(
+        ev.authsize,
+        LenState::Partial {
+            bytes: 16,
+            unknown_events: 1,
+            reason: LenUnknownReason::ChaseUnreadable,
+        }
+    );
+}
+
+#[test]
+fn non_aead_rows_read_not_aead_on_all_lenses() {
+    // M-3: a non-AEAD row pins Unknown(NotAead) on all three
+    // lenses — even over a full-coverage fold, and even under a
+    // global outage (inapplicable beats outage: the row never
+    // needed the twins).
+    let not_aead = LenState::Unknown(LenUnknownReason::NotAead);
+    let ev = derive_full(100, 0, 1120, 0, 16, 0, 5, 0, 5, 0, true, true, false, 0);
+    assert_eq!(ev.assoclen, not_aead);
+    assert_eq!(ev.cryptlen, not_aead);
+    assert_eq!(ev.authsize, not_aead);
+    let ev = derive_full(100, 0, 1120, 0, 16, 0, 5, 0, 5, 0, false, false, false, 0);
+    assert_eq!(ev.assoclen, not_aead);
+    assert_eq!(ev.cryptlen, not_aead);
+    assert_eq!(ev.authsize, not_aead);
+    assert_eq!(AeadRowEvidence::not_aead(), ev);
 }
 
 // Key-length tallies derivation ------------------------------------------

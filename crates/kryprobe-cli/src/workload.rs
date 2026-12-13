@@ -21,16 +21,22 @@
 //! [`WorkloadReport`]: kryprobe_report::workload::WorkloadReport
 
 use crate::live::LiveOutcome;
+use kryprobe_abi::kcrypto_agg::{KFAM_AEAD, setkey_ident_hash, setkey_ident_words};
+use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_core::evidence::NativeObservation;
 use kryprobe_core::ids::ObservationId;
-use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState};
+use kryprobe_core::kcrypto::{
+    AeadRowEvidence, KeyLenState, aead_evidence_from_fold, keylen_state_from_tallies,
+};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, ExecutionKind,
     MAX_SNAPSHOT_ASSOCIATIONS, MetadataUnavailable, Relationship, ScopePartition,
     SnapshotConsistency, SnapshotInterval, SnapshotKey, SnapshotRequest, SnapshotResponse,
     WorkloadIdentity, encode_request,
 };
-use kryprobe_privilege::kcrypto_backend::{CtxSnapshot, MissTerminal};
+use kryprobe_privilege::kcrypto_backend::{
+    CtxSnapshot, KeyLenSnapshot, LenJoinSnapshot, MissTerminal,
+};
 use kryprobe_privilege::workload_launch::{
     HELPER_ATTEMPT_TIMEOUT, HelperDiagnostics, PinnedHelper, serve_pinned_snapshot_with_diagnostics,
 };
@@ -99,6 +105,123 @@ pub struct WorkloadCapture {
     pub interval_start_ns: u64,
     /// Capture interval end (monotonic boot-time ns, inclusive).
     pub interval_end_ns: u64,
+    /// Length-join inputs (v0.5.0 P2/P3): folded `VCtx` tails plus
+    /// the auxiliary bundle behind one live v4 report. `None`
+    /// keeps the legacy path (absent-default rows, frozen v2/v3
+    /// bytes — no evidence claim).
+    pub len_join: Option<LenJoin>,
+}
+
+/// Length-join inputs (v0.5.0 P2/P3, I-3): folded `VCtx` tails
+/// keyed by context row plus the auxiliary
+/// [`LenJoinSnapshot`] bundle (key-length rows, resolution gates,
+/// attach verdicts, twin-skip floor). The live driver builds one
+/// from the terminal post-fence reads; [`input_rows_joined`]
+/// derives per-row evidence from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LenJoin {
+    /// Folded `KCTX` values by context key (tails + head words).
+    pub tails: HashMap<KCtxKey, VCtx>,
+    /// Resident `KKEYLEN` rows (identity hash → key-length state).
+    pub keylen: Vec<KeyLenSnapshot>,
+    /// The `KCFG` P3 gate: the AEAD-LEN layout resolved.
+    pub aead_len_ok: bool,
+    /// The `KCFG` P2 gate: both frontend bases resolved.
+    pub setkey_ok: bool,
+    /// Both AEAD lengths twins attached.
+    pub twins_ok: bool,
+    /// Both setkey-length legs attached.
+    pub hooks_ok: bool,
+    /// Capture-wide twin chase/name skip count (the
+    /// unknown-events floor for every row's derivation).
+    pub twin_drops: u64,
+}
+
+impl LenJoin {
+    /// Bundle one terminal `KCTX` walk with its auxiliary
+    /// snapshot: tails keyed by context key, everything else
+    /// passed through.
+    #[must_use]
+    pub fn from_snapshots(ctx: &[CtxSnapshot], snap: LenJoinSnapshot) -> Self {
+        Self {
+            tails: ctx.iter().map(|row| (row.key, row.val)).collect(),
+            keylen: snap.keylen,
+            aead_len_ok: snap.aead_len_ok,
+            setkey_ok: snap.setkey_ok,
+            twins_ok: snap.twins_ok,
+            hooks_ok: snap.hooks_ok,
+            twin_drops: snap.twin_drops,
+        }
+    }
+
+    /// Derive one joined row's length evidence: the folded tail
+    /// through [`aead_evidence_from_fold`] (AEAD-family rows only —
+    /// every other family reads explicit `NotAead`), and the
+    /// `KKEYLEN` row at this row's [`setkey_ident_hash`] (family +
+    /// native names) through [`keylen_state_from_tallies`]. A row
+    /// with no tail (only a hand-built capture can do this — live
+    /// bundles tails from the same walk as the rows) falls back to
+    /// the absent defaults.
+    #[must_use]
+    pub fn evidence_for(&self, row: &JoinedRow) -> (AeadRowEvidence, KeyLenState) {
+        let key = KCtxKey {
+            kh: row.context.kh,
+            cgroup: row.context.cgroup,
+            tgid: row.context.tgid,
+            uid: row.context.uid,
+            start_ns: row.context.start_ns,
+        };
+        let Some(tail) = self.tails.get(&key) else {
+            return (
+                AeadRowEvidence::absent_default(),
+                KeyLenState::unknown_default(),
+            );
+        };
+        let aead_lengths = aead_evidence_from_fold(
+            tail.assoclen_bytes,
+            tail.assoclen_unknown,
+            tail.cryptlen_bytes,
+            tail.cryptlen_unknown,
+            tail.authsize_value,
+            tail.authsize_mixed,
+            tail.authsize_known,
+            tail.authsize_unknown,
+            tail.calls,
+            tail.queued,
+            self.aead_len_ok,
+            self.twins_ok,
+            row.native.family == KFAM_AEAD,
+            self.twin_drops,
+        );
+        // An omitted driver hashes the zero lane — exactly what the
+        // BPF hashed for zero driver bytes (allocation captures
+        // carry no driver name).
+        let ident = setkey_ident_hash(
+            row.native.family,
+            &setkey_ident_words(&row.native.algorithm),
+            &setkey_ident_words(row.native.driver.as_deref().unwrap_or("")),
+        );
+        let key_length = match self.keylen.iter().find(|snap| snap.ident == ident) {
+            Some(snap) => {
+                let state = snap.state;
+                keylen_state_from_tallies(
+                    true,
+                    state.success_obs,
+                    state.failed_obs,
+                    state.first_len,
+                    state.last_len,
+                    state.mixed,
+                    state.last_status,
+                    self.setkey_ok,
+                    self.hooks_ok,
+                )
+            }
+            None => {
+                keylen_state_from_tallies(false, 0, 0, 0, 0, 0, 0, self.setkey_ok, self.hooks_ok)
+            }
+        };
+        (aead_lengths, key_length)
+    }
 }
 
 /// Typed workload-assembly failure. Every variant is an internal
@@ -216,6 +339,10 @@ pub fn join_capture(
         refused_inserts,
         interval_start_ns: terminal.interval_start_ns,
         interval_end_ns: terminal.interval_end_ns,
+        // The length bundle attaches separately (the live driver
+        // snapshots it next to this walk); the bare join carries
+        // no evidence inputs.
+        len_join: None,
     })
 }
 
@@ -403,9 +530,23 @@ fn status_is_attributed(status: AttributionStatus) -> bool {
 /// Fold joined rows plus resolutions into typed assembly input rows.
 /// Rows without a resolution stay explicitly unresolved in their own
 /// context rows — never promoted, never merged, never host rows.
+/// Without a length bundle every row carries the absent default
+/// (frozen v2/v3 bytes — never a guessed sum).
 pub fn input_rows(
     rows: &[JoinedRow],
     resolutions: &HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)>,
+) -> Vec<ReportRowInput> {
+    input_rows_joined(rows, resolutions, None)
+}
+
+/// Fold joined rows plus resolutions into typed assembly input rows
+/// with P2/P3 evidence: `Some` join derives per-row AEAD lengths
+/// and key length through [`LenJoin::evidence_for`] (the live v4
+/// wiring); `None` stamps the absent defaults (frozen v2/v3 bytes).
+pub fn input_rows_joined(
+    rows: &[JoinedRow],
+    resolutions: &HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)>,
+    join: Option<&LenJoin>,
 ) -> Vec<ReportRowInput> {
     rows.iter()
         .map(|row| {
@@ -414,19 +555,21 @@ pub fn input_rows(
                 .get(&triple)
                 .cloned()
                 .unwrap_or_else(unresolved_row);
+            let (aead_lengths, key_length) = match join {
+                Some(join) => join.evidence_for(row),
+                None => (
+                    AeadRowEvidence::absent_default(),
+                    KeyLenState::unknown_default(),
+                ),
+            };
             ReportRowInput {
                 context: row.context,
                 calls: row.calls,
                 native: row.native.clone(),
                 identity,
                 evidence,
-                // P2/P3: round-1 live assembly emits v2/v3 bytes,
-                // so rows carry the absent default (the length
-                // join never runs here — never a guessed sum).
-                // Joined evidence enters typed assembly only
-                // through a v4 live wiring (future work).
-                aead_lengths: AeadRowEvidence::absent_default(),
-                key_length: KeyLenState::unknown_default(),
+                aead_lengths,
+                key_length,
             }
         })
         .collect()
@@ -505,6 +648,21 @@ pub struct LiveAssembly {
 /// disposition: no fence soundness proof, so the ledger exports
 /// `gap_unreconciled` with unknown 0 — never an exact unknown).
 pub fn assemble_live(input: LiveAssembly) -> Result<WorkloadReport, WorkloadError> {
+    // Live bytes stay frozen-shape unless length evidence joined:
+    // complete captures emit v2, interrupted captures without a
+    // length bundle emit v3, and interrupted captures with joined
+    // evidence emit v4 (BadVersion-coherent: v4 requires the
+    // window, v2/v3 require absent-default rows).
+    let version = if input.window.is_none() {
+        ReportVersion::V2
+    } else if input.rows.iter().any(|row| {
+        row.aead_lengths != AeadRowEvidence::absent_default()
+            || row.key_length != KeyLenState::unknown_default()
+    }) {
+        ReportVersion::V4
+    } else {
+        ReportVersion::V3
+    };
     assemble(AssemblyInput {
         session_id: input.session_id,
         kernel_identity: input.kernel_scope,
@@ -526,14 +684,7 @@ pub fn assemble_live(input: LiveAssembly) -> Result<WorkloadReport, WorkloadErro
         metadata: input.metadata,
         coverage: input.coverage,
         window: input.window,
-        // Live bytes stay frozen-shape: interrupted captures emit
-        // v3, complete captures v2 (v4 is reserved for
-        // evidence-bearing typed assembly).
-        version: if input.window.is_some() {
-            ReportVersion::V3
-        } else {
-            ReportVersion::V2
-        },
+        version,
     })
     .map_err(WorkloadError::Build)
 }
@@ -865,7 +1016,18 @@ fn finish_with_response(
     diagnostics: Option<HelperDiagnostics>,
     outcome: &LiveOutcome,
 ) -> Result<WorkloadFinish, WorkloadError> {
-    let rows = input_rows(&capture.rows, resolutions);
+    // v0.4.0 B3: the live finish emits v2 bytes when the window ran
+    // uninterrupted, v3/v4 bytes (window.state = interrupted) when
+    // SIGINT cut it short. The length join runs only behind a
+    // window (v4 requires one) with a snapshotted bundle —
+    // otherwise rows stay absent-default (frozen v2/v3 bytes).
+    let window = outcome.interrupted.then_some(WorkloadWindow::Interrupted);
+    let join = if window.is_some() {
+        capture.len_join.as_ref()
+    } else {
+        None
+    };
+    let rows = input_rows_joined(&capture.rows, resolutions, join);
     // Capture coverage is partial by construction while the ledger
     // is unproven (Stage 1 disposition: the exact unknown is
     // unavailable, so the capture account is incomplete); correlation
@@ -890,10 +1052,6 @@ fn finish_with_response(
             scope_for_filter(&rows, &outcome.observations, id)?,
         ),
     };
-    // v0.4.0 B3: the live finish emits v2 bytes when the window ran
-    // uninterrupted, v3 bytes (window.state = interrupted) when SIGINT
-    // cut it short.
-    let window = outcome.interrupted.then_some(WorkloadWindow::Interrupted);
     let report = assemble_live(LiveAssembly {
         session_id,
         kernel_scope: kernel_scope.to_string(),

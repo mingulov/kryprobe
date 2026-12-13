@@ -430,6 +430,9 @@ impl KConfig {
         "_pad5",
     ];
 
+    /// `KCFG` value size in bytes (the [`KConfig::to_bytes`] wire).
+    pub const WIRE_SIZE: usize = 124;
+
     /// Little-endian wire bytes for the `KCFG` map update (x86-64 target).
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 124] {
@@ -473,6 +476,18 @@ impl KConfig {
         out[122..124].copy_from_slice(&self._pad5);
         out
     }
+}
+
+/// Decode the v0.5.0 P2/P3 resolution gates from `KCFG` wire bytes:
+/// `(aead_len_ok, setkey_ok)` — the exact flags the BPF gated its
+/// length reads and setkey chases on. `None` on any other length
+/// (a short/truncated read is corrupt, never a silent false).
+#[must_use]
+pub fn kconfig_flags_from_bytes(bytes: &[u8]) -> Option<(bool, bool)> {
+    if bytes.len() != KConfig::WIRE_SIZE {
+        return None;
+    }
+    Some((bytes[120] != 0, bytes[121] != 0))
 }
 
 /// `KAGG` key: attribution head + algorithm identity (260B, packed).
@@ -1758,6 +1773,34 @@ mod tests {
         assert_eq!(wire[120], 1);
         assert_eq!(wire[121], 1);
         assert_eq!(&wire[122..124], &[0, 0]);
+    }
+
+    #[test]
+    fn kconfig_flags_decode_round_trips_through_wire() {
+        // The live length join reads its outage gates back from the
+        // `KCFG` bytes the BPF gated on — the decode must track
+        // `to_bytes` exactly (gates, not words, carry resolution).
+        let cfg = KConfig {
+            aead_len_ok: 1,
+            setkey_ok: 0,
+            ..KConfig::default()
+        };
+        let wire = cfg.to_bytes();
+        assert_eq!(wire.len(), KConfig::WIRE_SIZE);
+        assert_eq!(kconfig_flags_from_bytes(&wire), Some((true, false)));
+        let cfg = KConfig {
+            aead_len_ok: 0,
+            setkey_ok: 1,
+            ..KConfig::default()
+        };
+        assert_eq!(
+            kconfig_flags_from_bytes(&cfg.to_bytes()),
+            Some((false, true))
+        );
+        // Any other length refuses (a truncated read is corrupt,
+        // never a silent false).
+        assert_eq!(kconfig_flags_from_bytes(&wire[..123]), None);
+        assert_eq!(kconfig_flags_from_bytes(&[0u8; 125]), None);
     }
 
     #[test]

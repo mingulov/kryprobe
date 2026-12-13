@@ -196,6 +196,12 @@ pub fn is_aeadlen_twin(program: &str) -> bool {
     matches!(program, "kcrypto_aeadenc_len" | "kcrypto_aeaddec_len")
 }
 
+/// True iff the program is a v0.5.0 P2 setkey-length leg (one per
+/// frontend family — the length join reads `hooks_ok` off both).
+pub fn is_setkey_leg(program: &str) -> bool {
+    matches!(program, "kcrypto_setkey_sk" | "kcrypto_setkey_aead")
+}
+
 /// Drift reason for a program name through post-darken coverage
 /// (tier-1 MINOR): maps the program back to its symbol (core or
 /// route) and returns the `incompatible` reason when the symbol
@@ -616,17 +622,23 @@ pub struct KcryptoOffsets {
     /// AEAD-LEN flag.
     pub aead_authsize_off: u32,
     /// `crypto_aead.base` (bytes; v0.5.0 P2/P3 base→frontend
-    /// denormalization). Embedded `crypto_tfm`, group-atomic with
-    /// BOTH new flags (the shared leg).
+    /// denormalization). Embedded `crypto_tfm`, carried whenever
+    /// the base leg proves (the shared leg — gated per consumer:
+    /// inert for the twins behind `aead_len_ok`, live for the
+    /// setkey leg behind `setkey_ok`).
     pub aead_base_off: u32,
     /// `crypto_skcipher.base` (bytes; v0.5.0 P2 setkey chase).
     /// Embedded `crypto_tfm`, group-atomic with the setkey flag.
     pub sk_base_off: u32,
-    /// True iff all three AEAD-LEN legs resolved (else all three
-    /// words are 0 and the BPF reads no lengths).
+    /// True iff all three AEAD-LEN legs resolved (else the two
+    /// scalar words are 0 and the BPF reads no lengths; the
+    /// shared base word is still carried when proven — see
+    /// [`KcryptoOffsets::aead_base_off`]).
     pub aead_len_ok: bool,
-    /// True iff both frontend-base legs resolved (else both words
-    /// are 0 and the BPF chases no setkey identity).
+    /// True iff both frontend-base legs resolved (else the
+    /// skcipher word is 0 and the BPF chases no setkey identity;
+    /// the shared AEAD base word rides its own proof — see
+    /// [`KcryptoOffsets::aead_base_off`]).
     pub setkey_ok: bool,
 }
 
@@ -1321,9 +1333,11 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
     // a lying offset would mis-chase) and the frontend bases prove
     // embedded `crypto_tfm` bound to THE `crypto_tfm` root
     // (rival-def refusal, lifecycle precedent). Any unproven leg
-    // zeroes its group (the AEAD base is the shared leg: it zeroes
-    // both groups) — the BPF then reads nothing and userspace
-    // renders the field unknown, never zero.
+    // fails its group (an unproven AEAD base fails BOTH groups —
+    // the shared leg) — the BPF then gates that consumer off and
+    // userspace renders the field unknown, never zero. The shared
+    // base WORD is still carried when proven (below), so a scalar
+    // failure never starves the setkey leg.
     let tfm_entry = btf.find_struct("crypto_tfm").ok();
     let aead_entry = btf.find_struct("crypto_aead").ok();
     let assoclen = btf.find_struct("aead_request").ok().and_then(|adreq| {
@@ -1346,10 +1360,17 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
             .and_then(|(off, tgt)| (tgt == tfm).then_some(off)),
         _ => None,
     };
+    // The shared base word rides independently of the AEAD-LEN
+    // group: on group failure the scalar words zero (the twins
+    // gate on `aead_len_ok` and read nothing) while a proven base
+    // is still carried for the setkey leg (live behind
+    // `setkey_ok`). Zeroing it here would chase
+    // `tfm = frontend + 0` in the AEAD setkey leg while reporting
+    // a proven layout — dropping every AEAD setkey observation.
     let (aead_len_ok, (aead_assoclen_off, aead_authsize_off, aead_base_off)) =
         match (assoclen, authsize, aead_base) {
             (Some(a), Some(t), Some(b)) => (true, (a, t, b)),
-            _ => (false, (0, 0, 0)),
+            _ => (false, (0, 0, aead_base.unwrap_or(0))),
         };
     let (setkey_ok, sk_base_off) = match (sk_base, aead_base) {
         (Some(s), Some(_)) => (true, s),
@@ -4389,9 +4410,10 @@ mod tests {
 
     #[test]
     fn synthetic_p2p3_missing_member_fails_soft_per_group() {
-        // One missing AEAD scalar zeroes the AEAD-LEN group only
-        // (flag + all three words — group-atomic, even though the
-        // other two legs resolve); the setkey group still resolves.
+        // One missing AEAD scalar fails the AEAD-LEN group only
+        // (flag false, scalar words zero — the twins read nothing)
+        // while the proven shared base word is still carried for
+        // the setkey leg; the setkey group still resolves.
         let bytes = p2p3_fixture(Some(("aead_request", "assoclen")), None);
         let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
         assert!(!off.aead_len_ok);
@@ -4401,7 +4423,23 @@ mod tests {
                 off.aead_authsize_off,
                 off.aead_base_off
             ),
-            (0, 0, 0)
+            (0, 0, 8)
+        );
+        assert!(off.setkey_ok);
+        assert_eq!(off.sk_base_off, 24);
+        // Symmetric case: a missing `authsize` carries the proven
+        // base the same way (the setkey leg never depends on the
+        // scalar legs).
+        let bytes = p2p3_fixture(Some(("crypto_aead", "authsize")), None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off
+            ),
+            (0, 0, 8)
         );
         assert!(off.setkey_ok);
         assert_eq!(off.sk_base_off, 24);

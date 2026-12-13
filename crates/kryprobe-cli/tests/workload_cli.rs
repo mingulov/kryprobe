@@ -236,6 +236,7 @@ fn finish_outcome(
             refused_inserts: 0,
             interval_start_ns: 100,
             interval_end_ns: 1000,
+            len_join: None,
         }),
         workload_misses: None,
     }
@@ -594,6 +595,7 @@ fn byte_budget_splits_snapshot_requests() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     // Resolved (multi-request), not whole-batch refused.
@@ -648,6 +650,7 @@ fn empty_capture_finish_preserves_empty_request_refusal() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     assert_eq!(
@@ -798,6 +801,7 @@ fn one_cgroup_report_counts_launches_per_chunk() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     assert_eq!(
@@ -880,6 +884,7 @@ fn report_pins_launch_budget_with_typed_diagnostics() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     assert_eq!(
@@ -1726,6 +1731,7 @@ fn helper_diagnostics_aggregate_across_chunks() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     let serves = std::fs::read_to_string(scratch.path().join("count"))
@@ -1743,5 +1749,149 @@ fn helper_diagnostics_aggregate_across_chunks() {
     assert!(
         text.contains(&format!("denied={serves}")),
         "completion surfaces the aggregate:\n{text}"
+    );
+}
+
+/// I-3 oracle: an interrupted live finish joins synthetic snapshot
+/// rows — folded `VCtx` tails through the AEAD derivation
+/// (AEAD-family rows only) plus the `KKEYLEN` walk through the
+/// key-length derivation — and emits v4 (unprivileged: no BPF, no
+/// helper serve).
+#[test]
+fn interrupted_finish_joins_length_evidence_as_v4() {
+    use kryprobe_abi::kcrypto_agg::{VKeyLen, setkey_ident_hash, setkey_ident_words};
+    use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
+    use kryprobe_cli::workload::LenJoin;
+    use kryprobe_core::kcrypto::{KeyLenState, KeyLenUnknownReason, LenState, LenUnknownReason};
+    use kryprobe_core::workload::{ContextIdentity, ExecutionKind};
+    use kryprobe_privilege::kcrypto_backend::KeyLenSnapshot;
+    use kryprobe_report::workload::{NativeIdentity, ReportVersion};
+    use std::collections::HashMap;
+
+    let row = |kh: u64, cgroup: u64, tgid: u32, calls: u64, native: NativeIdentity| JoinedRow {
+        context: ContextIdentity::new(kh, cgroup, tgid, 1000, 555, ExecutionKind::Proc),
+        calls,
+        native,
+    };
+    let tail_key = |kh: u64, cgroup: u64, tgid: u32| KCtxKey {
+        kh,
+        cgroup,
+        tgid,
+        uid: 1000,
+        start_ns: 555,
+    };
+    // One AEAD row with a fully folded tail + a setkey record; one
+    // skcipher row (lengths inapplicable, no setkey observed).
+    let rows = vec![
+        row(
+            7,
+            42,
+            100,
+            5,
+            NativeIdentity::new(2, 2, 0, 0, "gcm(aes)", Some("aesni")),
+        ),
+        row(
+            9,
+            43,
+            101,
+            3,
+            NativeIdentity::new(1, 2, 0, 0, "cbc(aes)", None),
+        ),
+    ];
+    let tails: HashMap<KCtxKey, VCtx> = HashMap::from([
+        (
+            tail_key(7, 42, 100),
+            VCtx {
+                calls: 5,
+                assoclen_bytes: 100,
+                cryptlen_bytes: 1120,
+                authsize_value: 16,
+                authsize_known: 5,
+                ..VCtx::default()
+            },
+        ),
+        (
+            tail_key(9, 43, 101),
+            VCtx {
+                calls: 3,
+                ..VCtx::default()
+            },
+        ),
+    ]);
+    let ident = setkey_ident_hash(
+        2,
+        &setkey_ident_words("gcm(aes)"),
+        &setkey_ident_words("aesni"),
+    );
+    let preflight = kryprobe_privilege::workload_launch::WorkloadPreflight {
+        helper: None,
+        helper_identity: None,
+        principal: None,
+        kernel_scope: Some("test-scope".to_string()),
+        unavailable: Some(kryprobe_core::workload::MetadataUnavailable::HelperRefused),
+    };
+    let mut outcome = finish_outcome(preflight);
+    outcome.interrupted = true;
+    outcome.workload_capture = Some(WorkloadCapture {
+        rows,
+        system_total: 8,
+        system_saturated: false,
+        refused_inserts: 0,
+        interval_start_ns: 100,
+        interval_end_ns: 1000,
+        len_join: Some(LenJoin {
+            tails,
+            keylen: vec![KeyLenSnapshot {
+                ident,
+                state: VKeyLen {
+                    success_obs: 2,
+                    failed_obs: 0,
+                    first_len: 32,
+                    last_len: 32,
+                    mixed: 0,
+                    last_status: 0,
+                },
+            }],
+            aead_len_ok: true,
+            setkey_ok: true,
+            twins_ok: true,
+            hooks_ok: true,
+            twin_drops: 0,
+        }),
+    });
+    let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
+    assert_eq!(finished.report.version, ReportVersion::V4);
+    assert_eq!(finished.report.rows.len(), 2);
+    let by_algorithm = |algorithm: &str| {
+        finished
+            .report
+            .rows
+            .iter()
+            .find(|row| row.native.algorithm == algorithm)
+            .unwrap_or_else(|| panic!("{algorithm} row joined"))
+    };
+    // The AEAD row carries measured evidence on both joins.
+    let aead = by_algorithm("gcm(aes)");
+    assert_eq!(aead.aead_lengths.assoclen, LenState::Known { bytes: 100 });
+    assert_eq!(aead.aead_lengths.cryptlen, LenState::Known { bytes: 1120 });
+    assert_eq!(aead.aead_lengths.authsize, LenState::Known { bytes: 16 });
+    assert_eq!(
+        aead.key_length,
+        KeyLenState::Known {
+            length: 32,
+            successes: 2,
+            failures: 0,
+        }
+    );
+    // The skcipher row is explicit everywhere: lengths do not
+    // apply, and no setkey was observed for its identity.
+    let not_aead = LenState::Unknown(LenUnknownReason::NotAead);
+    let sk = by_algorithm("cbc(aes)");
+    assert_eq!(sk.aead_lengths.assoclen, not_aead);
+    assert_eq!(sk.aead_lengths.cryptlen, not_aead);
+    assert_eq!(sk.aead_lengths.authsize, not_aead);
+    assert_eq!(
+        sk.key_length,
+        KeyLenState::Unknown(KeyLenUnknownReason::NoSetkey)
     );
 }

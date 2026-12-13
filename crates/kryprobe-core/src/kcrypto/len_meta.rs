@@ -133,6 +133,17 @@ impl AeadRowEvidence {
             authsize: LenState::Unknown(LenUnknownReason::NotJoined),
         }
     }
+
+    /// The non-AEAD row: lengths do not apply to this row, on all
+    /// three lenses (inapplicable is a state, never an omission).
+    #[must_use]
+    pub fn not_aead() -> Self {
+        Self {
+            assoclen: LenState::Unknown(LenUnknownReason::NotAead),
+            cryptlen: LenState::Unknown(LenUnknownReason::NotAead),
+            authsize: LenState::Unknown(LenUnknownReason::NotAead),
+        }
+    }
 }
 
 /// Why a key length reads unknown for one row.
@@ -273,9 +284,20 @@ fn width_lens(value: u32, mixed: u32, known: u64, chase_unknown: u64, queued: u6
 /// Derive per-row AEAD evidence from the folded `VCtx` words
 /// (positional, same order as the tail + head declarations):
 /// sums and unknown tallies per lens, the tag-width triple,
-/// head `calls`/`queued`, and the global P3 outage flags. Global
-/// outages blanket every lens (layout first); otherwise each
-/// lens derives independently.
+/// head `calls`/`queued`, the global P3 outage flags, the row's
+/// AEAD-ness, and the twin-skip floor. Non-AEAD rows read
+/// [`LenUnknownReason::NotAead`] on all three lenses (inapplicable
+/// beats every outage — the row never needed the twins); global
+/// outages blanket AEAD rows (layout first); otherwise each lens
+/// derives independently.
+///
+/// `twin_drops` is the capture-wide twin chase/name skip count
+/// (the twins' `KDROPS_CHASE` + `KDROPS_NAME` tallies): skips are
+/// unattributed, so they join every lens's unknown count as a
+/// floor — no row can claim `Known` over an unwitnessed fold
+/// (fail-closed toward `Partial`/`Unknown`, reasoned
+/// [`LenUnknownReason::ChaseUnreadable`: a twin skip is a twin-side
+/// read failure, never a queued observation).
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn aead_evidence_from_fold(
@@ -291,7 +313,12 @@ pub fn aead_evidence_from_fold(
     queued: u64,
     layout_ok: bool,
     twins_ok: bool,
+    is_aead: bool,
+    twin_drops: u64,
 ) -> AeadRowEvidence {
+    if !is_aead {
+        return AeadRowEvidence::not_aead();
+    }
     if !layout_ok {
         let unknown = LenState::Unknown(LenUnknownReason::LayoutUnavailable);
         return AeadRowEvidence {
@@ -309,9 +336,25 @@ pub fn aead_evidence_from_fold(
         };
     }
     AeadRowEvidence {
-        assoclen: byte_lens(assoc_bytes, assoc_unknown, calls, queued),
-        cryptlen: byte_lens(crypt_bytes, crypt_unknown, calls, queued),
-        authsize: width_lens(auth_value, auth_mixed, auth_known, auth_unknown, queued),
+        assoclen: byte_lens(
+            assoc_bytes,
+            assoc_unknown.saturating_add(twin_drops),
+            calls,
+            queued,
+        ),
+        cryptlen: byte_lens(
+            crypt_bytes,
+            crypt_unknown.saturating_add(twin_drops),
+            calls,
+            queued,
+        ),
+        authsize: width_lens(
+            auth_value,
+            auth_mixed,
+            auth_known,
+            auth_unknown.saturating_add(twin_drops),
+            queued,
+        ),
     }
 }
 
