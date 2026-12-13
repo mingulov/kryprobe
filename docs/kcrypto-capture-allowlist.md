@@ -406,6 +406,31 @@ obligation: the schema checks ID shape, not provenance — the
 future producer must derive ids opaquely, never from addresses;
 validation cannot prove that.)
 
+### Enriched payload-v2 fields (tier-2 U2)
+
+Payload-v1 (`kryprobe.kcrypto.lifecycle/v1`) keeps exactly the
+six fields above — the contract released at v0.4.0. The three
+submit-pinned evidence words below ride payload-v2 only
+(`kryprobe.kcrypto.lifecycle/v2`,
+`schemas/kcrypto-lifecycle-v2.schema.json`), never v1:
+
+| Field | Source | WHY (kp2 §9) |
+|---|---|---|
+| `tfm_flags` | allocation-time `crypto_tfm.crt_flags` word pinned at submit (the `tfm_flags_off` chase below), u32 or null | transform flags class |
+| `tfm_flags_state` | closed evidence word derived at submit from the flags read (`known`/`known_fips_true`/`known_fips_false`, else the unknown-reason word) or null | evidence-quality class |
+| `setkey_presence` | per-transform setkey state pinned at submit (host tracker join over the `KSETKEY` map + ring errno) or null | setkey state class |
+
+Semantics: all three are optional in v2 and absent reads as
+null. Null means unknown or unbound (no transform evidence bound
+the submit) — never zero-filled: a measured `tfm_flags` of 0
+with a known state is data, distinguishable from null/unknown.
+The validator enforces coherence (a known flags state carries
+its measured word; a word never rides an unknown/absent state; a
+setkey word never rides without a flags state). No v2 field
+carries key material, buffer contents, or pointers — scalars
+and closed-vocabulary words only. Any further field in either
+payload version is a validator finding, not data.
+
 ## `LRING`/`LCFG` lifecycle transport (T07, R6 pin)
 
 Lifecycle edges ride the `LRING` ring as 112B `LEdge` v7 (op

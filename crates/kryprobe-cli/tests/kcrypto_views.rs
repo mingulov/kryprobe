@@ -336,7 +336,12 @@ fn sampled_detail_keeps_exact_aggregate_population() {
 fn session_fixture() -> String {
     let mut writer = SessionWriter::new("session:views");
     writer
-        .session_start("request-lifecycle", "evidence:v1", "rule:v1")
+        .session_start(
+            "request-lifecycle",
+            "evidence:v1",
+            "rule:v1",
+            kryprobe_report::KCRYPTO_LIFECYCLE_V1,
+        )
         .expect("start emits");
     writer
         .observation(&serde_json::json!({

@@ -26,6 +26,7 @@ use kryprobe_core::kcrypto::{
 };
 use kryprobe_core::workload::MAX_REPORT_V2_BYTES;
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// The workload-report-v4 schema id: the dispatch const.
 pub const SCHEMA_ID: &str = "kryprobe.workload-report.v4";
@@ -35,7 +36,7 @@ const EMBEDDED_SCHEMA: &str = include_str!("../../../../schemas/workload-report-
 
 /// Freeze pin (FNV-1a 64 hex) over the v4 schema bytes: any schema
 /// edit must update this pin deliberately.
-pub const WORKLOAD_V4_SCHEMA_FNV1A: &str = "7f7d9d2c571720bc";
+pub const WORKLOAD_V4_SCHEMA_FNV1A: &str = "35234a22ca695451";
 
 /// FNV-1a 64 over bytes (drift detection, not security).
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -94,6 +95,28 @@ pub fn validate_bytes(bytes: &[u8]) -> Result<(), String> {
             "workload-report-v4 schema defects: {}",
             findings.len()
         ))
+    }
+}
+
+/// Whether one wire `(family, op)` can appear in a
+/// lifecycle-boundary row: skcipher (1) / AEAD (2)
+/// encrypt (3) / decrypt (4) requests only (tier-2 U1; twinned
+/// with the assembly check and the `kryprobe-abi` KAGG words).
+fn lifecycle_capable(family: u64, op: u64) -> bool {
+    matches!(family, 1 | 2) && matches!(op, 3 | 4)
+}
+
+/// Resolved `(family, op)` of one context row: the inline `native`
+/// object, or the dictionary entry its `native_ref` names.
+/// `None` when unresolvable (the v3 subset reports that below).
+fn native_family_op(row: &Value, dictionary: &HashMap<&str, (u64, u64)>) -> Option<(u64, u64)> {
+    match (row.get("native"), row.get("native_ref")) {
+        (Some(native), None) => Some((
+            native.get("family").and_then(Value::as_u64)?,
+            native.get("op").and_then(Value::as_u64)?,
+        )),
+        (None, Some(Value::String(id))) => dictionary.get(id.as_str()).copied(),
+        _ => None,
     }
 }
 
@@ -239,9 +262,10 @@ fn key_length_shape_ok(value: &Value) -> bool {
 }
 
 /// Validates one workload-report-v4 value: the v4 schema const,
-/// the REQUIRED closed per-row evidence objects, then the whole
-/// v3 subset (evidence stripped, v3 const restored) through the
-/// v3 validator. Fail-closed.
+/// the tier-2 U1 profile/boundary coherence and lifecycle-row
+/// operation restriction, the REQUIRED closed per-row evidence
+/// objects, then the whole v3 subset (evidence stripped, v3 const
+/// restored) through the v3 validator. Fail-closed.
 #[must_use]
 pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
     let Some(obj) = payload.as_object() else {
@@ -260,6 +284,54 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
         && !matches!(word, "api_return" | "lifecycle")
     {
         findings.push(bad_shape("boundary", "\"api_return\"|\"lifecycle\""));
+    }
+    // Tier-2 U1 coherence: profile pairs with boundary exactly
+    // (`api-returns`↔`api_return`, `request-lifecycle`↔
+    // `lifecycle`) — API-return counts must never replay as
+    // lifecycle evidence under a relabeled boundary. Only a
+    // declared boundary word and a string profile participate;
+    // missing/mistyped fields stay the v3 subset's finding below.
+    let boundary_word = obj.get("boundary").and_then(Value::as_str);
+    match (boundary_word, obj.get("profile").and_then(Value::as_str)) {
+        (Some("lifecycle"), Some(profile)) if profile != "request-lifecycle" => {
+            findings.push(bad_shape("profile", "\"request-lifecycle\""));
+        }
+        (Some("api_return"), Some(profile)) if profile != "api-returns" => {
+            findings.push(bad_shape("profile", "\"api-returns\""));
+        }
+        _ => {}
+    }
+    // Tier-2 U1 operation restriction: under the lifecycle
+    // boundary every row's resolved native identity must be a
+    // skcipher/AEAD request (the only records that sensor
+    // produces). API-return-only operations (RNG reset, alloc,
+    // hash chain, akcipher) refuse — inline or via dictionary
+    // reference alike. Unresolvable rows stay the v3 finding.
+    if boundary_word == Some("lifecycle") {
+        let mut dictionary: HashMap<&str, (u64, u64)> = HashMap::new();
+        if let Some(entries) = obj.get("dictionary").and_then(Value::as_array) {
+            for entry in entries {
+                if let (Some(id), Some(family), Some(op)) = (
+                    entry.get("dict_id").and_then(Value::as_str),
+                    entry.get("family").and_then(Value::as_u64),
+                    entry.get("op").and_then(Value::as_u64),
+                ) {
+                    dictionary.insert(id, (family, op));
+                }
+            }
+        }
+        if let Some(contexts) = obj.get("contexts").and_then(Value::as_array) {
+            for (index, row) in contexts.iter().enumerate() {
+                if let Some((family, op)) = native_family_op(row, &dictionary)
+                    && !lifecycle_capable(family, op)
+                {
+                    findings.push(bad_shape(
+                        &format!("contexts[{index}].native"),
+                        "lifecycle-capable skcipher/aead request (family,op)",
+                    ));
+                }
+            }
+        }
     }
     if let Some(contexts) = obj.get("contexts").and_then(Value::as_array) {
         for (index, row) in contexts.iter().enumerate() {
