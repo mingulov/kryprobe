@@ -1,0 +1,129 @@
+# v0.5.0 Phase 1 Task F spike survey: el10 target-kernel facts.
+#
+# Kernel: 6.12.0-264.16.1.el10_3.x86_64 (Rocky 10 guest, qualified image).
+# Generation (read-only; snapshot overlay, nothing shared mutated):
+#   qemu-img create -f qcow2 -F qcow2 \
+#     -b .artifacts/kcrypto-el10-kernel/Rocky-10-GenericCloud-Base-10.3-20261112.0.x86_64.qcow2 \
+#     /tmp/r3f-el10/fresh.qcow2 30G
+#   qemu-system-x86_64 -enable-kvm ... -drive file=/tmp/r3f-el10/fresh.qcow2 \
+#     -drive file=.artifacts/kcrypto-el10-kernel/seed.iso,media=cdrom,readonly=on ... -serial ...
+#   ssh -p 2281 rocky@localhost 'cat /sys/kernel/btf/vmlinux' > el10-vmlinux.btf
+#   ssh -p 2281 rocky@localhost 'cat /proc/kallsyms' > el10-kallsyms.txt
+#   bpftool btf dump file el10-vmlinux.btf > el10-btf.txt
+# FUNC facts: `grep -c "FUNC '<name>' " el10-btf.txt` (1 = present line,
+# 0 + `grep -ciw <name> el10-kallsyms.txt` == 0 = absent line).
+# Layout facts: STRUCT records from el10-btf.txt (member names, sizes,
+# vlen counts, offsets). Regenerate by re-running the above; any drift
+# fails `kcrypto_spikes::spike_el10_fixture_matches_verdicts`.
+#
+# Line grammar (strict; anything else fails the test):
+#   func absent|present <name>
+#   struct absent|present <name>
+#   member <struct> <member> present|absent
+#   members-exact <struct> <m1> <m2> ...
+#   pin <verbatim substring of some verdict detail>
+
+# --- P5 op-side: state-lookup boundaries present, ESP/policy entries absent.
+func present xfrm_state_lookup
+func present xfrm_state_lookup_byaddr
+func present xfrm_state_lookup_byspi
+func absent esp_output
+func absent esp_input
+func absent xfrm_policy_lookup
+
+# --- P5 packet-side: packet-path boundaries present.
+func present secpath_set
+func present xfrm_input
+func present xfrm_output
+func present xfrm_parse_spi
+func present xfrm_policy_lookup_bytype
+func present xfrm_policy_lookup_inexact_addr
+
+# --- P5 SA-lifecycle: SA add/delete/spi boundaries present.
+func present xfrm_state_add
+func present xfrm_state_delete
+func present xfrm_alloc_spi
+
+# --- P6 async: no core completion boundary; provider entries present.
+func absent crypto_request_complete
+func absent skcipher_request_complete
+func absent aead_request_complete
+func absent ahash_request_complete
+func absent crypto_async_request_done
+func absent crypto_finalize_request
+func absent crypto_engine_finalize_request
+func absent af_alg_complete
+func present cryptd_skcipher_complete
+func present cryptd_hash_complete
+func present seqiv_aead_encrypt_complete
+
+# --- Layouts: request structs carry no xfrm linkage (exact sets below).
+struct present aead_request
+struct present skcipher_request
+struct present crypto_async_request
+struct present xfrm_state
+struct present xfrm_id
+struct present sk_buff
+struct present sec_path
+struct absent esp_data
+
+member aead_request base present
+member aead_request assoclen present
+member aead_request cryptlen present
+member aead_request iv present
+member aead_request src present
+member aead_request dst present
+member aead_request __ctx present
+member skcipher_request cryptlen present
+member skcipher_request iv present
+member skcipher_request src present
+member skcipher_request dst present
+member skcipher_request base present
+member skcipher_request __ctx present
+member crypto_async_request list present
+member crypto_async_request complete present
+member crypto_async_request data present
+member crypto_async_request tfm present
+member crypto_async_request flags present
+member xfrm_state id present
+member xfrm_state props present
+member xfrm_state aead present
+member xfrm_state data present
+member xfrm_state dir present
+member xfrm_id daddr present
+member xfrm_id spi present
+member xfrm_id proto present
+member sk_buff sp absent
+member sk_buff extensions present
+member sk_buff active_extensions present
+member sec_path len present
+member sec_path xvec present
+
+members-exact aead_request base assoclen cryptlen iv src dst __ctx
+members-exact skcipher_request cryptlen iv src dst base __ctx
+members-exact crypto_async_request list complete data tfm flags
+members-exact xfrm_id daddr spi proto
+
+# --- Number pins (each verbatim in some verdict detail).
+pin 6.12.0-264.16.1.el10_3.x86_64 target dump + 7.3.8-300.fc45.x86_64
+pin (80B, 7 members), skcipher_request exactly
+pin {cryptlen, iv, src, dst, base, __ctx} (80B, 6 members),
+pin (48B, 5 members)
+pin xfrm_algo_aead (algorithm params, 72B
+pin xfrm_state_lookup 6-arg (net, mark, daddr, spi, proto, family)
+pin xfrm_state_lookup_byspi 3-arg (net, spi, family)
+pin x->props.reqid u32@0, x->dir u8
+pin xfrm_input 4-arg (skb, nexthdr, spi, encap_type) returning int
+pin xfrm_output 2-arg (sk, skb) returning int
+pin sk_buff (232B both; vlen 28 on el10, 29 on host)
+pin SKB_EXT_SEC_PATH=1 on both
+pin xfrm_state is 760B/54 members on el10
+pin vs 832B/59 on host
+pin dir@752 vs @808
+pin sec_path is 88B on el10
+pin vs 72B on host with different member order
+pin xfrm_state_add 1-arg (xfrm_state*) returning
+pin matching the SA's transform pointer against observed crypto
+pin data, tfm, flags} (48B, 5 members) on both kernels
+pin cryptd_hash_complete, seqiv_aead_encrypt_complete present on both
+pin static inline with no BTF entry
