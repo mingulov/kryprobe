@@ -28,7 +28,8 @@ class ParseTest(unittest.TestCase):
     def test_all_brief_configs_parse(self):
         self.assertEqual(
             [parse_config(c) for c in
-             ("p1-only", "p2-only", "p3-only", "p4-only", "combined")],
+             ("p1-only", "p2-only", "p3-only", "p4-only", "combined",
+              "p6-timestamp-focus")],
             list(CONFIGS))
 
     def test_unknown_config_refuses(self):
@@ -77,6 +78,13 @@ class IsolationProofTest(unittest.TestCase):
             isolated, reason = isolation_verdict(config, "api-returns")
             self.assertFalse(isolated, config)
             self.assertIn("request-lifecycle", reason)
+
+    def test_timestamp_focus_is_envelope_not_isolated(self):
+        for profile in ("api-returns", "request-lifecycle"):
+            isolated, reason = isolation_verdict(
+                "p6-timestamp-focus", profile)
+            self.assertFalse(isolated, profile)
+            self.assertIn("uncalled", reason)
 
     def test_lifecycle_focus_is_envelope_not_isolated(self):
         # P2/P3/P4 lifecycle co-capture is ungated: focus legs run as
@@ -130,8 +138,17 @@ class ManifestTest(unittest.TestCase):
         det = [s for s in self.manifest["sets"]
                if s["mode"] == "full-details"]
         configs = {s["field_config"] for s in det}
-        self.assertEqual(configs, {"p1-only", "p4-only", "combined"})
+        self.assertEqual(configs, {"p1-only", "p4-only", "combined",
+                                   "p6-timestamp-focus"})
         self.assertTrue(all(not s["budgeted"] for s in det))
+
+    def test_timestamp_focus_never_budgeted(self):
+        ts = [s for s in self.manifest["sets"]
+              if s["field_config"] == "p6-timestamp-focus"]
+        self.assertTrue(ts)
+        for entry in ts:
+            self.assertEqual(entry["mode"], "full-details")
+            self.assertFalse(entry["budgeted"])
 
     def test_floor_stays_envelope(self):
         floor = [s for s in self.manifest["sets"] if s["kernel"] == "6.12.111"]

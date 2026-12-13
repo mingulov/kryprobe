@@ -42,6 +42,10 @@ pub enum FieldConfig {
     P4Only,
     /// All accepted fields together.
     Combined,
+    /// H3 P6 timestamp focus (cell definition only — the
+    /// `spike_timestamps` prototype is uncalled, so its legs run as
+    /// NOT_MEASURABLE envelopes, never budget verdicts).
+    P6TimestampFocus,
 }
 
 impl FieldConfig {
@@ -54,16 +58,18 @@ impl FieldConfig {
             Self::P3Only => "p3-only",
             Self::P4Only => "p4-only",
             Self::Combined => "combined",
+            Self::P6TimestampFocus => "p6-timestamp-focus",
         }
     }
 
     /// All configs in canonical order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::P1Only,
         Self::P2Only,
         Self::P3Only,
         Self::P4Only,
         Self::Combined,
+        Self::P6TimestampFocus,
     ];
 }
 
@@ -76,6 +82,7 @@ pub fn parse_config(value: &str) -> Option<FieldConfig> {
         "p3-only" => Some(FieldConfig::P3Only),
         "p4-only" => Some(FieldConfig::P4Only),
         "combined" => Some(FieldConfig::Combined),
+        "p6-timestamp-focus" => Some(FieldConfig::P6TimestampFocus),
         _ => None,
     }
 }
@@ -114,7 +121,7 @@ pub struct GateMask {
 /// Gate mask for a (config, profile) pair (total: every pair masked).
 #[must_use]
 pub fn mask_for(config: FieldConfig, profile: LifecycleProfile) -> GateMask {
-    use FieldConfig::{Combined, P1Only, P2Only, P3Only, P4Only};
+    use FieldConfig::{Combined, P1Only, P2Only, P3Only, P4Only, P6TimestampFocus};
     use LifecycleProfile::{ApiReturns, RequestLifecycle};
     use MaskWord::{Off, Resolved};
     match (config, profile) {
@@ -143,6 +150,12 @@ pub fn mask_for(config: FieldConfig, profile: LifecycleProfile) -> GateMask {
             setkey_ok: Resolved,
             tfm_flags_present: Resolved,
         },
+        // H3: nothing masked — the timestamp prototype is uncalled.
+        (P6TimestampFocus, _) => GateMask {
+            aead_len_ok: Resolved,
+            setkey_ok: Resolved,
+            tfm_flags_present: Resolved,
+        },
         // Focus configs off their home profile, and P4-focus on
         // lifecycle (P4 is ungated there): everything resolves off.
         // The isolation prover refuses these pairs loudly.
@@ -162,12 +175,16 @@ pub fn mask_for(config: FieldConfig, profile: LifecycleProfile) -> GateMask {
 /// the Python twin verbatim (pinned by the twin test).
 #[must_use]
 pub fn isolation_verdict(config: FieldConfig, profile: LifecycleProfile) -> (bool, &'static str) {
-    use FieldConfig::{Combined, P1Only, P2Only, P3Only, P4Only};
+    use FieldConfig::{Combined, P1Only, P2Only, P3Only, P4Only, P6TimestampFocus};
     use LifecycleProfile::{ApiReturns, RequestLifecycle};
     match (config, profile) {
         (Combined, _) => (
             true,
             "combined enables every gateable new-field capture on this profile by definition; nothing to exclude",
+        ),
+        (P6TimestampFocus, _) => (
+            false,
+            "p6-timestamp-focus: the spike_timestamps prototype is uncalled — no isolatable timestamp capture exists; envelope reserves the Phase-1-exit P6 SHIP/LIMITATION cell, never a budget verdict",
         ),
         (P2Only, ApiReturns) => (
             true,
@@ -290,6 +307,7 @@ mod tests {
             ("p3-only", FieldConfig::P3Only),
             ("p4-only", FieldConfig::P4Only),
             ("combined", FieldConfig::Combined),
+            ("p6-timestamp-focus", FieldConfig::P6TimestampFocus),
         ] {
             assert_eq!(parse_config(text), Some(want));
         }
