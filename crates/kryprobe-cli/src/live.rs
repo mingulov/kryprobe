@@ -61,7 +61,9 @@ use kryprobe_privilege::kcrypto_backend::{
     ProfileBackend, WhoSnapshot, observation_for_who, register_kcrypto_profile,
 };
 use kryprobe_privilege::kcrypto_fence::CloseOutcome;
-use kryprobe_privilege::kcrypto_lifecycle::backend::{LifecycleBackend, lifecycle_event};
+use kryprobe_privilege::kcrypto_lifecycle::backend::{
+    LifecycleBackend, lifecycle_event_paired, pairing_context_for_record,
+};
 use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, manifest, max_programs};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
     DrainOutcome, EnrichmentStatus, LifecycleLedger, QuietOutcome,
@@ -2529,7 +2531,12 @@ fn drive_lifecycle_session_inner(
                 integrity: &baseline,
                 id_issuer: issuer,
             };
-            let (header, payload) = lifecycle_event(record);
+            // G2 production pairing: complete submit facts compute
+            // the aggregate accounting key at completion (honest
+            // None — never a guessed join — on any incomplete fact
+            // set, truncations included).
+            let pairing = pairing_context_for_record(record);
+            let (header, payload) = lifecycle_event_paired(record, pairing.as_ref());
             let observation = decode_tick_row(
                 backend,
                 &decode_ctx,

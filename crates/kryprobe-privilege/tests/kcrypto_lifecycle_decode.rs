@@ -30,7 +30,7 @@ fn edge_bytes_invoc(
     status: i32,
     flags: u16,
     invoc: u64,
-) -> [u8; 112] {
+) -> [u8; 208] {
     edge_bytes_tfm(edge, site, key, ts_ns, status, flags, invoc, 0, b"")
 }
 
@@ -51,10 +51,10 @@ fn edge_bytes_tfm(
     invoc: u64,
     tfm: u64,
     drv: &[u8],
-) -> [u8; 112] {
-    let mut out = [0u8; 112];
+) -> [u8; 208] {
+    let mut out = [0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[6..8].copy_from_slice(&flags.to_le_bytes());
@@ -77,7 +77,7 @@ fn edge_bytes_tfm(
 /// use the default 0x4000 so the join hits; tests with two live
 /// calls pass distinct invocations via [`edge_bytes_invoc`]
 /// explicitly, since the join keys by invocation alone).
-fn edge_bytes(edge: u8, site: u16, key: u64, ts_ns: u64, status: i32, flags: u16) -> [u8; 112] {
+fn edge_bytes(edge: u8, site: u16, key: u64, ts_ns: u64, status: i32, flags: u16) -> [u8; 208] {
     edge_bytes_invoc(edge, site, key, ts_ns, status, flags, 0x4000)
 }
 
@@ -731,7 +731,7 @@ fn edge_v7(
     cryptlen: Option<u32>,
     req_flags: Option<u32>,
     drv: &[u8],
-) -> [u8; 112] {
+) -> [u8; 208] {
     edge_v7_aead(
         edge, site, key, ts_ns, status, invoc, cryptlen, req_flags, None, None, drv,
     )
@@ -754,10 +754,10 @@ fn edge_v7_aead(
     assoclen: Option<u32>,
     authsize: Option<u32>,
     drv: &[u8],
-) -> [u8; 112] {
-    let mut out = [0u8; 112];
+) -> [u8; 208] {
+    let mut out = [0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -823,9 +823,9 @@ fn v7_accepts_valid_submit_and_return_with_metadata() {
 
 #[test]
 fn v7_refuses_old_and_future_versions() {
-    // v6 is the retired skcipher-only shape: versions never mix, so
-    // the v7 twin refuses it exactly like older/future versions.
-    for version in [1u8, 2, 3, 4, 5, 6, 8, 0xff] {
+    // v7 is the retired shape: versions never mix, so the v8 twin
+    // refuses it exactly like older/future versions.
+    for version in [1u8, 2, 3, 4, 5, 6, 7, 9, 0xff] {
         let mut bad = edge_v7(1, 1, 9, 1, 0, 0x4000, Some(1), Some(0), b"");
         bad[2] = version;
         assert_eq!(
@@ -1117,4 +1117,69 @@ fn v7_aead_join_binds_aead_extension() {
     assert_eq!(meta.direction, OpDirection::Decrypt);
     let aead = meta.aead.expect("AEAD submit carries the extension");
     assert_eq!((aead.assoclen, aead.authsize), (Some(32), Some(16)));
+}
+
+#[test]
+fn v8_pairing_words_decode_and_twin_drift_refuses() {
+    // G2: submit-only entry-context + algorithm words ride the
+    // twin with validity bits; every drift shape refuses BadMeta.
+    let mut good = edge_v7(
+        1,
+        1,
+        0xabc,
+        100,
+        0,
+        0x4000,
+        Some(16),
+        Some(0),
+        b"aes-xts-plain64",
+    );
+    good[112..120].copy_from_slice(&43812u64.to_le_bytes());
+    good[120..128].copy_from_slice(&150u64.to_le_bytes());
+    good[128..132].copy_from_slice(&1000u32.to_le_bytes());
+    good[132..136].copy_from_slice(&1000u32.to_le_bytes());
+    good[136] = 1; // KCTX_KTHREAD
+    good[140..140 + 8].copy_from_slice(b"cbc(aes)");
+    let mflags = u16::from_le_bytes([good[54], good[55]]) | 0x30;
+    good[54..56].copy_from_slice(&mflags.to_le_bytes());
+    let raw = decode_record(&good).expect("valid v8 paired submit");
+    let entry = raw.pair.expect("pair entry present");
+    assert_eq!(
+        (
+            entry.cgroup,
+            entry.start_ns,
+            entry.tgid,
+            entry.uid,
+            entry.ctx
+        ),
+        (43812, 150, 1000, 1000, 1)
+    );
+    assert!(raw.alg_ok);
+    assert_eq!(raw.alg, "cbc(aes)");
+    // Pair word without PAIR_OK refuses.
+    let mut bad = good;
+    let m = u16::from_le_bytes([bad[54], bad[55]]) & !0x10;
+    bad[54..56].copy_from_slice(&m.to_le_bytes());
+    assert_eq!(decode_record(&bad), Err(DecodeDrop::BadMeta));
+    // Alg word without ALG_OK refuses.
+    let mut bad = good;
+    let m = u16::from_le_bytes([bad[54], bad[55]]) & !0x20;
+    bad[54..56].copy_from_slice(&m.to_le_bytes());
+    assert_eq!(decode_record(&bad), Err(DecodeDrop::BadMeta));
+    // Softirq ctx (never emitted) under PAIR_OK refuses.
+    let mut bad = good;
+    bad[136] = 2;
+    assert_eq!(decode_record(&bad), Err(DecodeDrop::BadMeta));
+    // Nonzero pair pad refuses.
+    let mut bad = good;
+    bad[138] = 1;
+    assert_eq!(decode_record(&bad), Err(DecodeDrop::BadMeta));
+    // Nonzero tail pad refuses on any edge.
+    let mut bad = good;
+    bad[205] = 1;
+    assert_eq!(decode_record(&bad), Err(DecodeDrop::BadMeta));
+    // Returns carry zero pair words only.
+    let mut ret = edge_v7(2, 1, 0xabc, 110, 0, 0x4000, None, None, b"");
+    ret[112] = 1;
+    assert_eq!(decode_record(&ret), Err(DecodeDrop::BadMeta));
 }

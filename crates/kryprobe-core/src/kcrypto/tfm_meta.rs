@@ -253,3 +253,110 @@ impl std::fmt::Display for FipsBitError {
 }
 
 impl std::error::Error for FipsBitError {}
+
+/// One pinned per-target-kernel FIPS-compliance bit definition
+/// (Task G3): the single-bit mask for one kernel family
+/// (`"major.minor"`), qualified from that kernel's headers at
+/// pinning time. `source` cites the qualification evidence; a pin
+/// without a source is a guess and must never land here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PinnedFipsBit {
+    /// Kernel family the pin covers (`"major.minor"`).
+    pub kernel_family: &'static str,
+    /// Proven single-bit mask on that family.
+    pub bit: u32,
+    /// Qualification citation (kernel headers / BTF survey record).
+    pub source: &'static str,
+}
+
+/// Production pinned table (Task G3). Intentionally EMPTY in this
+/// tree: no bit value is asserted without per-target kernel-header
+/// qualification, and `#define` flag values never appear in BTF, so
+/// no BTF-derived proof exists for the value itself (BTF proves
+/// the `crt_flags` member shape at arm; the table proves the
+/// value). Every candidate therefore refuses as unproven —
+/// fail-closed — until the integrator pins qualified entries for
+/// the tested target families. Never guess a pin here.
+pub const PINNED_FIPS_BITS: &[PinnedFipsBit] = &[];
+
+/// Why a FIPS-bit candidate refused per-target proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FipsProofError {
+    /// The candidate is not a single-bit mask (shape refusal).
+    BadShape(FipsBitError),
+    /// No pin covers the running kernel family (or the identity
+    /// carries no parseable family).
+    UnprovenKernel,
+    /// A pin covers the family but names a different bit.
+    BitMismatch,
+}
+
+impl std::fmt::Display for FipsProofError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadShape(err) => write!(f, "FIPS-compliance bit unproven: {err}"),
+            Self::UnprovenKernel => {
+                write!(
+                    f,
+                    "FIPS-compliance bit unproven for the running kernel family"
+                )
+            }
+            Self::BitMismatch => {
+                write!(
+                    f,
+                    "FIPS-compliance bit differs from the pinned per-kernel bit"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for FipsProofError {}
+
+/// The `"major.minor"` family of a kernel identity string
+/// (`"6.12.0-243.el10.x86_64"` -> `"6.12"`), or `None` when the
+/// leading dotted numerics do not parse as two numeric parts.
+#[must_use]
+pub fn kernel_family_of(kernel_identity: &str) -> Option<&str> {
+    let head: String = kernel_identity
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut parts = head.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    if major.is_empty() || minor.is_empty() {
+        return None;
+    }
+    if !major.bytes().all(|b| b.is_ascii_digit()) || !minor.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // The family is a prefix of the identity (major + '.' + minor).
+    let len = major.len() + 1 + minor.len();
+    kernel_identity.get(..len)
+}
+
+/// Per-target proof (Task G3): a candidate bit proves only when
+/// it is a valid single bit AND equals the pinned bit for the
+/// running kernel family. Shape-valid but unpinned candidates
+/// refuse — env-supplied trust alone never interprets compliance.
+pub fn prove_fips_bit(
+    kernel_identity: &str,
+    candidate: u32,
+    table: &[PinnedFipsBit],
+) -> Result<FipsComplianceBit, FipsProofError> {
+    let validated = FipsComplianceBit::validate(candidate).map_err(FipsProofError::BadShape)?;
+    let Some(family) = kernel_family_of(kernel_identity) else {
+        return Err(FipsProofError::UnprovenKernel);
+    };
+    for pin in table {
+        if pin.kernel_family == family {
+            return if pin.bit == candidate {
+                Ok(validated)
+            } else {
+                Err(FipsProofError::BitMismatch)
+            };
+        }
+    }
+    Err(FipsProofError::UnprovenKernel)
+}

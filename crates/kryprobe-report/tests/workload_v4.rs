@@ -675,3 +675,72 @@ fn v4_surfaces_carry_no_canary_material() {
         }
     }
 }
+
+#[test]
+fn v4_canary_scan_trips_on_marked_stored_bytes() {
+    // G4c non-vacuous leg: the scan above asserts clean bytes are
+    // clean (necessary, not sufficient — a scan that can never
+    // fire proves nothing). Mark the stored v4 bytes with canary
+    // material in a data field that replays as data (the verbatim
+    // algorithm name), then require the same scan to TRIP on the
+    // stored bytes and on the replay render.
+    let marker = "KPROBE-CANARY-PLAINTEXT-8899AABB";
+    let report = assemble(input(
+        vec![row(
+            known(0x20, Some(true)),
+            SetkeyPresence::Successful,
+            known_lens(100, 1120, 16),
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        )],
+        ReportVersion::V4,
+        Some(WorkloadWindow::Complete),
+    ))
+    .expect("assembles");
+    let clean = report.to_json_bytes().expect("encodes");
+    let clean_text = String::from_utf8(clean.clone()).expect("utf8");
+    assert!(
+        !clean_text.contains(marker),
+        "positive control failed: clean bytes already carry the marker"
+    );
+    assert!(
+        !report.render_text().contains(marker),
+        "positive control failed: clean render already carries the marker"
+    );
+    // Mark in the stored-bytes surface (dictionary or inline
+    // native — whichever the encoder chose), never via assemble.
+    let mut value: serde_json::Value = serde_json::from_slice(&clean).expect("json");
+    fn mark_algorithm(value: &mut serde_json::Value, marker: &str) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(name)) = map.get_mut("algorithm") {
+                    *name = marker.to_string();
+                    return true;
+                }
+                map.values_mut().any(|v| mark_algorithm(v, marker))
+            }
+            serde_json::Value::Array(items) => items.iter_mut().any(|v| mark_algorithm(v, marker)),
+            _ => false,
+        }
+    }
+    assert!(
+        mark_algorithm(&mut value, marker),
+        "no algorithm field to mark"
+    );
+    let marked = serde_json::to_vec(&value).expect("serializes");
+    let marked_text = String::from_utf8(marked.clone()).expect("utf8");
+    assert!(
+        marked_text.contains(marker),
+        "canary scan did not trip on marked stored bytes"
+    );
+    // Replay accepts the marked name as data (shape-valid) and the
+    // replay render trips the same scan — the leg is not vacuous.
+    let replayed = report_from_bytes(&marked).expect("marked bytes replay as data");
+    assert!(
+        replayed.render_text().contains(marker),
+        "canary scan did not trip on replay render"
+    );
+}

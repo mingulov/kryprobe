@@ -833,6 +833,26 @@ pub struct LifecycleOffsets {
     /// layout-unavailable — the member sits at offset 0 on current
     /// kernels, so presence is never inferred from the offset).
     pub tfm_flags_present: bool,
+    /// `crypto_alg.cra_name` (byte ARRAY ≥ 64 — hard like
+    /// `alg_drv`: the v8 algorithm chase reads it at entry).
+    pub alg_name: u32,
+    /// `task_struct.flags` (exact 4-byte scalar; 0 when the entry
+    /// group is unproven — v8 pairing fill, soft).
+    pub task_flags: u32,
+    /// `PF_KTHREAD` (header constant; written verbatim, the ctx
+    /// classifier word — v8).
+    pub pf_kthread: u32,
+    /// `task_struct.group_leader` (PTR at STRUCT `task_struct`;
+    /// 0 when unproven — v8, soft).
+    pub task_group_leader: u32,
+    /// `task_struct.start_time` (0 when unproven — v8, soft,
+    /// K5-precedent offset proof).
+    pub task_start_time: u32,
+    /// The whole entry-context group resolved (flags proven,
+    /// group_leader bound to THE `task_struct`, start_time
+    /// present): only then do the op programs fill the v8 pair
+    /// words — a partial group never chases.
+    pub entry_present: bool,
 }
 
 /// Process-lifetime vmlinux BTF image (H1(a)): the sysfs image is
@@ -2862,6 +2882,31 @@ fn lifecycle_offsets_from_btf(btf: &Btf) -> Result<LifecycleOffsets, BtfError> {
         "cra_driver_name",
         LIFECYCLE_NAME_BOUND,
     )?;
+    // v8 algorithm word (hard like `alg_drv`): `cra_name` is a
+    // fundamental `crypto_alg` member — absence refuses the arm.
+    let alg_name =
+        btf.member_bytes_in(alg_entry, "crypto_alg", "cra_name", LIFECYCLE_NAME_BOUND)?;
+    // v8 entry-context group (soft, K5 precedent): `flags` proves
+    // exact 4-byte width, `group_leader` proves its pointer target
+    // is THE `task_struct` root, `start_time` proves by offset
+    // (the K5 ctx-v1 precedent). Any leg missing zeroes the group
+    // (`entry_present` false) — the op programs then never fill
+    // pair words (pairing stays honestly unknown, arm proceeds).
+    let task_entry = btf.find_struct("task_struct").ok();
+    let entry_flags =
+        task_entry.and_then(|e| btf.member_counter_in(e, "task_struct", "flags").ok());
+    let entry_leader = task_entry.and_then(|e| {
+        btf.member_ptr_target_in(e, "task_struct", "group_leader", "task_struct")
+            .ok()
+            .filter(|(_, tgt)| *tgt == e)
+            .map(|(off, _)| off)
+    });
+    let entry_start = btf.member_offset("task_struct", "start_time").ok();
+    let (entry_present, (task_flags, task_group_leader, task_start_time)) =
+        match (entry_flags, entry_leader, entry_start) {
+            (Some(f), Some(g), Some(s)) => (true, (f, g, s)),
+            _ => (false, (0, 0, 0)),
+        };
     let (sk_base, sk_tfm_id) =
         btf.member_embedded_target_in(sk_entry, "crypto_skcipher", "base", "crypto_tfm")?;
     if sk_tfm_id != tfm_entry {
@@ -2968,6 +3013,12 @@ fn lifecycle_offsets_from_btf(btf: &Btf) -> Result<LifecycleOffsets, BtfError> {
         aead_authsize,
         tfm_flags_off,
         tfm_flags_present,
+        alg_name,
+        task_flags,
+        pf_kthread: PF_KTHREAD,
+        task_group_leader,
+        task_start_time,
+        entry_present,
     })
 }
 
@@ -3576,10 +3627,15 @@ mod tests {
         b.word(2);
         b.word(1);
         b.word(64);
-        // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
+        // [5] STRUCT crypto_alg { cra_name: [4] @60,
+        // cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
+        let o_aname = b.str("cra_name");
         let o_drv = b.str("cra_driver_name");
         let mut alg: Vec<(u32, u32, u32)> = Vec::new();
+        if let Some(ty) = shape("crypto_alg", "cra_name", 4) {
+            alg.push((o_aname, ty, 60 * 8));
+        }
         if let Some(ty) = shape("crypto_alg", "cra_driver_name", 4) {
             alg.push((o_drv, ty, 188 * 8));
         }
@@ -3722,6 +3778,12 @@ mod tests {
                 aead_authsize: 0,
                 tfm_flags_off: 0,
                 tfm_flags_present: true,
+                alg_name: 60,
+                task_flags: 0,
+                pf_kthread: PF_KTHREAD,
+                task_group_leader: 0,
+                task_start_time: 0,
+                entry_present: false,
             }
         );
     }
@@ -3865,7 +3927,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
@@ -3970,6 +4034,12 @@ mod tests {
                 aead_req_assoclen: 4,
                 aead_base: 8,
                 aead_authsize: 0,
+                alg_name: 60,
+                task_flags: 0,
+                pf_kthread: PF_KTHREAD,
+                task_group_leader: 0,
+                task_start_time: 0,
+                entry_present: false,
             }
         );
     }
@@ -3994,7 +4064,9 @@ mod tests {
         // [4] STRUCT crypto_alg { cra_driver_name: [3] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 3, 60 * 8);
         b.member(o_drv, 3, 188 * 8);
         // [5] PTR -> [4].
         b.rec(0, KIND_PTR, 0, false, 4);
@@ -4071,7 +4143,9 @@ mod tests {
         // [4] STRUCT crypto_alg { cra_driver_name: [3] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 3, 60 * 8);
         b.member(o_drv, 3, 188 * 8);
         // [5] PTR -> [4].
         b.rec(0, KIND_PTR, 0, false, 4);
@@ -5868,7 +5942,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
@@ -5934,7 +6010,9 @@ mod tests {
         // [6] STRUCT crypto_alg { cra_driver_name: [5] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 5, 60 * 8);
         b.member(o_drv, 5, 188 * 8);
         // [7] PTR -> [6].
         b.rec(0, KIND_PTR, 0, false, 6);
@@ -6040,7 +6118,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
@@ -6121,7 +6201,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
@@ -6323,6 +6405,12 @@ mod tests {
                 aead_req_assoclen: 4,
                 aead_base: 8,
                 aead_authsize: 0,
+                alg_name: 60,
+                task_flags: 0,
+                pf_kthread: PF_KTHREAD,
+                task_group_leader: 0,
+                task_start_time: 0,
+                entry_present: false,
             }
         );
     }
@@ -6363,7 +6451,9 @@ mod tests {
         // [6] STRUCT crypto_alg { cra_driver_name: [5] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 5, 60 * 8);
         b.member(o_drv, 5, 188 * 8);
         // [7] PTR -> [6].
         b.rec(0, KIND_PTR, 0, false, 6);
@@ -6436,7 +6526,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);

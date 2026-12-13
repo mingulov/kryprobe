@@ -21,6 +21,7 @@ fn meta() -> RequestMeta {
         epoch: Some(0),
         tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     }
 }
 

@@ -6,6 +6,21 @@
 //! here behind typed/plain-bool APIs, and only real syscall errnos flow
 //! back to renderers — nothing here invents one.
 
+/// Running kernel release (`/proc/sys/kernel/osrelease`, trimmed),
+/// or `None` when unreadable/empty. Used only as the family input
+/// to per-target FIPS-bit proof (Task G3) — never rendered as
+/// evidence identity.
+#[must_use]
+pub fn kernel_release() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// True when the process runs as root (euid 0).
 #[must_use]
 pub fn euid_is_root() -> bool {

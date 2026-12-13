@@ -28,12 +28,14 @@
 
 /// `LEdge.magic`: `LC` (little-endian u16).
 pub const LEDGE_MAGIC: u16 = 0x434c;
-/// `LEdge.version` the P5 decoder understands (v7: the v6
-/// entry-side scalars plus the AEAD words — `assoclen`, `authsize`
-/// — with the driver word narrowed to 48 bytes; v1–v6 records
-/// refuse — versions never mix, so an old decoder misreading the
-/// reshaped record is impossible).
-pub const LEDGE_VERSION: u8 = 7;
+/// `LEdge.version` the decoder understands (v8: the v7 words plus
+/// the appended submit-only entry-context words (`pair_cgroup`,
+/// `pair_start_ns`, `pair_tgid`, `pair_uid`, `pair_ctx`) and the
+/// algorithm-name word (`alg`, 64 bytes + alignment tail) for
+/// the P1/P4 pairing fill — 208 bytes total; v1–v7 records refuse — versions never
+/// mix, so an old decoder misreading the reshaped record is
+/// impossible).
+pub const LEDGE_VERSION: u8 = 8;
 
 /// `LEdge.edge`: function entry (submit-side observation).
 pub const LEDGE_SUBMIT: u8 = 1;
@@ -90,6 +92,17 @@ pub const LMETA_ASSOCLEN_OK: u16 = 0x0004;
 /// (AEAD submits only — clear means unreadable — unknown, with
 /// the value word zero; skcipher submits never set this bit).
 pub const LMETA_AUTHSIZE_OK: u16 = 0x0008;
+/// v8 `LEdge.mflags` bit 4: the appended entry-context words
+/// (`pair_cgroup`/`pair_start_ns`/`pair_tgid`/`pair_uid`/
+/// `pair_ctx`) hold the submit-time caller context (clear means
+/// the entry chase was unavailable — unknown, with every pair
+/// word zero; zero components under a set bit are data, the
+/// unreadable-context populations).
+pub const LMETA_PAIR_OK: u16 = 0x0010;
+/// v8 `LEdge.mflags` bit 5: `alg` holds a complete chased
+/// algorithm name (clear means unreadable, empty, or truncated
+/// at the 64-byte bound — unknown, with the word zero).
+pub const LMETA_ALG_OK: u16 = 0x0020;
 
 /// `LTfm.magic`: `LT` (little-endian u16).
 pub const LTFM_MAGIC: u16 = 0x544c;
@@ -164,12 +177,14 @@ pub const LEDGE_TRUNCATED: u16 = 0x0002;
 
 /// `LConfig.magic`: `KLC1` (little-endian u32).
 pub const LCONFIG_MAGIC: u32 = 0x3143_4c4b;
-/// `LConfig.version` the sensor understands (v7: the v6 chase
-/// words plus `tfm_flags_off` / `tfm_flags_present` for the
-/// allocation-time `crypto_tfm.crt_flags` read, 88 bytes total;
-/// older versions refuse — versions never mix, so a v7 BPF never
-/// chases flags through a v6 config's absent tail).
-pub const LCONFIG_VERSION: u32 = 7;
+/// `LConfig.version` the sensor understands (v8: the v7 chase
+/// words plus `alg_name` and the entry-context group
+/// (`task_flags`, `pf_kthread`, `task_group_leader`,
+/// `task_start_time`, `entry_present`) for the submit-side
+/// pairing fill, 112 bytes total; older versions refuse —
+/// versions never mix, so a v8 BPF never chases entry context
+/// through a v7 config's absent tail).
+pub const LCONFIG_VERSION: u32 = 8;
 /// `LConfig.flags` bit 0: disarmed (D1). The disarm writes the armed
 /// value back with ONLY this bit set — magic, version, offsets and
 /// tail preserved bit-for-bit — so a hook racing the disarm reads
@@ -248,7 +263,7 @@ pub const LAGG_AEADDEC_RET: u32 = 21;
 // Structs (twinned in kcrypto_lifecycle.rs; pinned by layout tests)
 // ---------------------------------------------------------------------------
 
-/// One raw lifecycle edge on `LRING` (112 bytes, v7): site, edge
+/// One raw lifecycle edge on `LRING` (208 bytes, v8): site, edge
 /// kind, pairing key, timestamp, the return status (return edges
 /// only; submit edges carry 0), the entry-side scalar request
 /// metadata (P3: `cryptlen`, `req_flags`, `fam`, `dir`, `mflags`;
@@ -371,6 +386,36 @@ pub struct LEdge {
     /// chase was unreadable — unknown, never fabricated). Submit
     /// edges only (returns carry empty — the twin refuses a name).
     pub drv: [u8; 48],
+    /// Submit-time caller cgroup id (v8 pairing fill;
+    /// `bpf_get_current_cgroup_id` at entry, meaningful only when
+    /// [`LMETA_PAIR_OK`] is set, otherwise 0 with the bit clear =
+    /// unknown; a chased 0 under the bit is data). Submit edges
+    /// only (returns/callbacks carry 0).
+    pub pair_cgroup: u64,
+    /// Submit-time process lifetime discriminator (v8:
+    /// `group_leader->start_time` chased at entry; same validity
+    /// discipline as [`LEdge::pair_cgroup`]).
+    pub pair_start_ns: u64,
+    /// Submit-time thread-group id (v8; same validity discipline).
+    pub pair_tgid: u32,
+    /// Submit-time uid, low 32 (v8; same validity discipline).
+    pub pair_uid: u32,
+    /// Submit-time execution-context class (v8: `KCTX_PROC` 0 /
+    /// `KCTX_KTHREAD` 1 / `KCTX_UNKNOWN` 3 from the current-task
+    /// flags chase; same validity discipline).
+    pub pair_ctx: u8,
+    /// Alignment pad after `pair_ctx` (BPF zeroes it; decoders
+    /// ignore it — submit edges only, returns carry 0).
+    pub pair_pad: [u8; 3],
+    /// Algorithm name behind the submit's transform (v8:
+    /// `cra_name` chased at entry, NUL-terminated, 63 bytes max +
+    /// NUL; meaningful only when [`LMETA_ALG_OK`] is set —
+    /// unreadable/empty/truncated leaves the word zero with the
+    /// bit clear). Submit edges only.
+    pub alg: [u8; 64],
+    /// Tail padding to the 8-byte record alignment (208 total;
+    /// BPF zeroes it, decoders require zero on every edge).
+    pub tail_pad: [u8; 4],
 }
 
 impl core::fmt::Debug for LEdge {
@@ -394,6 +439,12 @@ impl core::fmt::Debug for LEdge {
             .field("assoclen", &self.assoclen)
             .field("authsize", &self.authsize)
             .field("drv", &self.drv)
+            .field("pair_cgroup", &self.pair_cgroup)
+            .field("pair_start_ns", &self.pair_start_ns)
+            .field("pair_tgid", &self.pair_tgid)
+            .field("pair_uid", &self.pair_uid)
+            .field("pair_ctx", &self.pair_ctx)
+            .field("alg", &self.alg)
             .finish()
     }
 }
@@ -423,6 +474,14 @@ impl LEdge {
         "assoclen",
         "authsize",
         "drv",
+        "pair_cgroup",
+        "pair_start_ns",
+        "pair_tgid",
+        "pair_uid",
+        "pair_ctx",
+        "pair_pad",
+        "alg",
+        "tail_pad",
     ];
 }
 
@@ -606,6 +665,26 @@ pub struct LConfig {
     /// (flags evidence stays unknown — layout unavailable, never
     /// a zero-chase).
     pub tfm_flags_present: u32,
+    /// `crypto_alg.cra_name` byte offset (BTF-resolved at arm;
+    /// the op programs' algorithm-name chase — v8).
+    pub alg_name: u32,
+    /// `task_struct.flags` byte offset (BTF-resolved at arm;
+    /// meaningful only when `entry_present` is 1 — v8).
+    pub task_flags: u32,
+    /// `PF_KTHREAD` (`linux/sched.h`; the entry-context ctx
+    /// classifier word — v8).
+    pub pf_kthread: u32,
+    /// `task_struct.group_leader` byte offset (BTF-resolved at
+    /// arm; meaningful only when `entry_present` is 1 — v8).
+    pub task_group_leader: u32,
+    /// `task_struct.start_time` byte offset (BTF-resolved at arm;
+    /// meaningful only when `entry_present` is 1 — v8).
+    pub task_start_time: u32,
+    /// 1 when the whole entry-context group resolved at arm (the
+    /// op programs then fill the v8 pair words + `LMETA_PAIR_OK`;
+    /// 0 = entry context unavailable, pair words stay zero with
+    /// the bit clear — never a partial chase).
+    pub entry_present: u32,
 }
 
 impl LConfig {
@@ -634,5 +713,11 @@ impl LConfig {
         "reserved",
         "tfm_flags_off",
         "tfm_flags_present",
+        "alg_name",
+        "task_flags",
+        "pf_kthread",
+        "task_group_leader",
+        "task_start_time",
+        "entry_present",
     ];
 }

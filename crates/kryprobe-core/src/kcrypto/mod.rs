@@ -12,8 +12,9 @@ pub use len_meta::{
 };
 pub use reducer::{
     AeadMeta, CallbackDisposition, Edge, GapReason, LifecycleFamily, LifecycleReducer, OpDirection,
-    ReducerStats, RequestMeta, RequestRecord, ReturnDisposition, Terminal,
+    PairEntry, PairingFacts, ReducerStats, RequestMeta, RequestRecord, ReturnDisposition, Terminal,
 };
 pub use tfm_meta::{
-    FipsBitError, FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason,
+    FipsBitError, FipsComplianceBit, FipsProofError, PINNED_FIPS_BITS, PinnedFipsBit,
+    SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason, kernel_family_of, prove_fips_bit,
 };

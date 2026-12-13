@@ -211,6 +211,7 @@ fn payload_contract_producer_emits_pinned_shapes() {
                 epoch: Some(0),
                 tfm_meta: None,
                 aead: None,
+                pairing: Default::default(),
             },
         };
         let (header, payload) =
@@ -249,6 +250,7 @@ fn payload_contract_producer_emits_pinned_shapes() {
                 assoclen: Some(32),
                 authsize: Some(16),
             }),
+            pairing: Default::default(),
         },
     };
     let (header, payload) =

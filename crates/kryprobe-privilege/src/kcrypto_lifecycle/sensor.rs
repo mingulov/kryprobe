@@ -38,7 +38,10 @@ use kryprobe_abi::kcrypto_lifecycle::{
     LTFM_SITE_ALLOC_SK, LTFM_SITE_DESTROY, LTFM_SITE_SETAUTHSIZE, LTFM_SITE_SETKEY_AEAD,
     LTFM_SITE_SETKEY_SK,
 };
-use kryprobe_core::kcrypto::{LifecycleFamily, LifecycleReducer, ReducerStats, RequestRecord};
+use kryprobe_core::kcrypto::{
+    LifecycleFamily, LifecycleReducer, PINNED_FIPS_BITS, PinnedFipsBit, ReducerStats,
+    RequestRecord, prove_fips_bit,
+};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -458,20 +461,23 @@ pub struct SessionContext {
     pub enrichment: EnrichmentStatus,
 }
 
-/// Provenance of the per-target FIPS-compliance bit supplied at
-/// sensor bring-up (I4/R-A2): the operator-supplied value validated
-/// by shape, or the explicit unsupplied verdict (warned loudly,
-/// capture never refused — compliance renders unknown).
+/// Provenance of the per-target FIPS-compliance bit at sensor
+/// bring-up (I4/R-A2, hardened by Task G3): a candidate bit that
+/// PROVED against the pinned per-kernel table for the running
+/// kernel family, or the explicit refused/unsupplied verdict
+/// (warned loudly; capture continues — compliance renders unknown,
+/// never a guessed interpretation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FipsBitProvenance {
-    /// Operator supplied a bit at bring-up; `bit` is the validated
-    /// single-bit mask (recorded for audit, never assumed).
+    /// Candidate proved per-target (pinned table); `bit` is the
+    /// validated single-bit mask (recorded for audit).
     Supplied {
-        /// Validated single-bit mask.
+        /// Proven single-bit mask.
         bit: u32,
     },
-    /// No usable bit was supplied (absent or invalid): the FIPS
-    /// interpretation stays unknown on every row.
+    /// No proven bit (absent, invalid shape, or unproven on the
+    /// running kernel): the FIPS interpretation stays unknown on
+    /// every row.
     Unsupplied,
 }
 
@@ -480,7 +486,7 @@ impl FipsBitProvenance {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Supplied { .. } => "operator_supplied",
+            Self::Supplied { .. } => "proven",
             Self::Unsupplied => "bit unsupplied",
         }
     }
@@ -612,23 +618,31 @@ impl SensorCore {
         &self.tfm
     }
 
-    /// Supply the per-target FIPS-compliance bit at sensor bring-up
-    /// (I4 arm-path config): validate the operator-supplied mask by
-    /// shape and hand it to the tracker; record the provenance.
-    /// Absent or invalid NEVER refuses capture (R-A2): warn loudly,
-    /// record "bit unsupplied", and every row renders `fips=unknown`
-    /// (fail-closed evidence) until a valid bit is supplied.
-    pub fn supply_fips_compliance_bit(&mut self, raw_bit: Option<u32>) -> FipsBitProvenance {
+    /// Supply a candidate FIPS-compliance bit at sensor bring-up
+    /// (Task G3): the candidate (env-sourced by the caller) is
+    /// never trusted by shape alone — it must PROVE against
+    /// `table` for `kernel_identity`'s family
+    /// ([`prove_fips_bit`]). Proven hands the bit to the tracker;
+    /// absent, invalid, or unproven REFUSES the interpretation
+    /// (warn loudly, record "bit unsupplied", every row renders
+    /// `fips=unknown`) while capture continues (R-A2). The raw
+    /// flags word is captured regardless.
+    pub fn supply_fips_compliance_bit_proven(
+        &mut self,
+        kernel_identity: &str,
+        raw_bit: Option<u32>,
+        table: &[PinnedFipsBit],
+    ) -> FipsBitProvenance {
         match raw_bit {
-            Some(raw) => match kryprobe_core::kcrypto::FipsComplianceBit::validate(raw) {
+            Some(raw) => match prove_fips_bit(kernel_identity, raw, table) {
                 Ok(bit) => {
                     self.tfm.set_fips_compliance_bit(Some(bit));
                     self.fips_provenance = FipsBitProvenance::Supplied { bit: raw };
                 }
                 Err(err) => {
                     eprintln!(
-                        "kryprobe: WARNING: operator-supplied FIPS-compliance bit \
-                         {raw:#x} refused validation ({err}); treating the bit as \
+                        "kryprobe: WARNING: candidate FIPS-compliance bit \
+                         {raw:#x} refused per-kernel proof ({err}); treating the bit as \
                          unsupplied (fips=unknown on every row)"
                     );
                     self.tfm.set_fips_compliance_bit(None);
@@ -646,6 +660,15 @@ impl SensorCore {
             }
         }
         self.fips_provenance
+    }
+
+    /// Production bring-up supply (Task G3): prove the candidate
+    /// against the running kernel release and the production
+    /// pinned table ([`PINNED_FIPS_BITS`]). The env var is only a
+    /// candidate source, never proof.
+    pub fn supply_fips_compliance_bit(&mut self, raw_bit: Option<u32>) -> FipsBitProvenance {
+        let identity = crate::host::kernel_release().unwrap_or_default();
+        self.supply_fips_compliance_bit_proven(&identity, raw_bit, PINNED_FIPS_BITS)
     }
 
     /// Recorded FIPS-bit bring-up provenance (I4).
@@ -863,7 +886,7 @@ pub struct DrainOutcome {
 }
 
 /// Quiet-drain visit budget per round: 8192 covers a full ring
-/// (262144 B / (112 B v6 edge + 8 B header) ≈ 2184 records) plus margin, still
+/// (262144 B / (208 B v8 edge + 8 B header) ≈ 1213 records) plus margin, still
 /// bounded — one round plays any close backlog the ring can hold.
 pub const QUIET_DRAIN_BUDGET: usize = 8192;
 

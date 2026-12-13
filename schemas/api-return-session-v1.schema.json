@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kryprobe.local/schemas/api-return-session-v1.schema.json",
+  "title": "kryprobe api-return-session v1",
+  "description": "Raw API-return session v1 (v0.5.0): individual rows classified pre_live (before the counted canary declared live) or measured (at/after live_since), plus the readiness receipt and terminal receipt. Pre-live rows are retained verbatim and excluded from every measurement aggregate, policy absence claim, and completeness total; measured rows exist only under a live declaration. This stream never routes through workload-report or event-v0 dispatch.",
+  "type": "object",
+  "required": [
+    "schema",
+    "session",
+    "interval",
+    "readiness",
+    "rows",
+    "terminal"
+  ],
+  "properties": {
+    "schema": {
+      "const": "kryprobe.api-return-session/v1"
+    },
+    "session": {
+      "type": "object",
+      "required": [
+        "session_id",
+        "kernel_identity"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "kernel_identity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false
+    },
+    "interval": {
+      "type": "object",
+      "required": [
+        "start_ns",
+        "end_ns",
+        "consistency",
+        "clock"
+      ],
+      "properties": {
+        "start_ns": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "end_ns": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "consistency": {
+          "enum": [
+            "quiescent",
+            "unproven"
+          ]
+        },
+        "clock": {
+          "const": "monotonic_boot"
+        }
+      },
+      "additionalProperties": false
+    },
+    "readiness": {
+      "type": "object",
+      "required": [
+        "canary_seen",
+        "canary_expected",
+        "counted_family",
+        "counted_op",
+        "counted_algorithm",
+        "attach_coverage",
+        "live_since_ns",
+        "failure_reason"
+      ],
+      "properties": {
+        "canary_seen": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "canary_expected": {
+          "const": 32
+        },
+        "counted_family": {
+          "const": "ahash"
+        },
+        "counted_op": {
+          "const": "digest"
+        },
+        "counted_algorithm": {
+          "const": "sha256"
+        },
+        "attach_coverage": {
+          "enum": [
+            "complete",
+            "partial",
+            "unavailable"
+          ]
+        },
+        "live_since_ns": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "failure_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "rows": {
+      "type": "array",
+      "maxItems": 250000,
+      "items": {
+        "type": "object",
+        "required": [
+          "phase",
+          "ts_ns",
+          "kh",
+          "family",
+          "op",
+          "result",
+          "context",
+          "algorithm",
+          "cgroup_id",
+          "tgid",
+          "uid",
+          "start_ns",
+          "execution_kind",
+          "calls"
+        ],
+        "properties": {
+          "phase": {
+            "enum": [
+              "pre_live",
+              "measured"
+            ]
+          },
+          "ts_ns": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "kh": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "family": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "op": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "result": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "context": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "algorithm": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "driver": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "cgroup_id": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "tgid": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "uid": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "start_ns": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "execution_kind": {
+            "enum": [
+              "proc",
+              "kthread",
+              "softirq",
+              "unknown"
+            ]
+          },
+          "calls": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "terminal": {
+      "type": "object",
+      "required": [
+        "state",
+        "stop_reason",
+        "ended_ns"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "complete",
+            "interrupted",
+            "failed"
+          ]
+        },
+        "stop_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ended_ns": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

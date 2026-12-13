@@ -27,6 +27,10 @@ pub use observe::ObservationExtra;
 pub use render::{render_summary, render_summary_reader, sanitize_cell};
 pub use session::{FinalBarrier, SessionEnd, SessionStart, SessionVerdict};
 pub use snapshot::{SnapshotBarrier, SnapshotParams, SnapshotUnit};
+pub use validate::api_return_session_v1::{
+    ApiReturnRow, ApiReturnSession, ApiSessionTerminal, ApiTerminalState, AttachCoverage,
+    ReadinessReceipt, RowPhase, check_api_return_session_schema_drift,
+};
 pub use validate::{
     LifecycleFinding, LifecycleReplay, LifecycleVerdict, MAX_COVERAGE_LOSS_STAGES,
     MAX_VALIDATE_LINE_BYTES, ResolvedSchema, SessionFinding, SessionValidator, ValidationFinding,
@@ -78,6 +82,13 @@ pub const KCRYPTO_LIFECYCLE_SESSION_V1: &str = "kryprobe.kcrypto.lifecycle-sessi
 
 /// Envelope v2 (tier-2 U2): same record shapes, pinning payload-v2.
 pub const KCRYPTO_LIFECYCLE_SESSION_V2: &str = "kryprobe.kcrypto.lifecycle-session/v2";
+
+/// Raw API-return session stream version (v0.5.0 Task G1): rows
+/// classified `pre_live`/`measured` against the counted-canary
+/// readiness boundary, with readiness + terminal receipts.
+/// Distinct from workload-report dispatch; historical v2/v3 and
+/// event-v0 routing are unchanged.
+pub const API_RETURN_SESSION_V1: &str = "kryprobe.api-return-session/v1";
 
 /// kcrypto context record-profile version (P6r2/N2 ADR amendment:
 /// the closed wire shapes of one request's submitter, execution,

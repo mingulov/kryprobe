@@ -139,7 +139,10 @@
 
 use aya_ebpf::{
     EbpfContext as _,
-    helpers::{bpf_get_func_ret, bpf_ktime_get_ns},
+    helpers::{
+        bpf_get_current_cgroup_id, bpf_get_current_pid_tgid, bpf_get_current_task,
+        bpf_get_current_uid_gid, bpf_get_func_ret, bpf_ktime_get_ns,
+    },
     macros::map,
     maps::{Array, HashMap, PerCpuArray, RingBuf},
     programs::FEntryContext,
@@ -153,7 +156,7 @@ use kryprobe_bpf_shared::{KSETKEY_NONE, setkey_map_next};
 // ---------------------------------------------------------------------------
 
 const LEDGE_MAGIC: u16 = 0x434c;
-const LEDGE_VERSION: u8 = 7;
+const LEDGE_VERSION: u8 = 8;
 
 const LEDGE_SUBMIT: u8 = 1;
 const LEDGE_RETURN: u8 = 2;
@@ -177,6 +180,12 @@ const LMETA_CRYPTLEN_OK: u16 = 0x0001;
 const LMETA_REQFLAGS_OK: u16 = 0x0002;
 const LMETA_ASSOCLEN_OK: u16 = 0x0004;
 const LMETA_AUTHSIZE_OK: u16 = 0x0008;
+const LMETA_PAIR_OK: u16 = 0x0010;
+const LMETA_ALG_OK: u16 = 0x0020;
+/// `KCTX` classes (mirror: aggregate sensor) for the v8 pair word.
+const KCTX_PROC: u8 = 0;
+const KCTX_KTHREAD: u8 = 1;
+const KCTX_UNKNOWN: u8 = 3;
 
 const LTFM_MAGIC: u16 = 0x544c;
 const LTFM_VERSION: u8 = 2;
@@ -190,7 +199,7 @@ const LTFM_TRUNCATED: u16 = 0x0002;
 const LTFM_TFMFLAGS_OK: u16 = 0x0004;
 
 const LCONFIG_MAGIC: u32 = 0x3143_4c4b;
-const LCONFIG_VERSION: u32 = 7;
+const LCONFIG_VERSION: u32 = 8;
 
 const LLOSS_RESERVE: u32 = 0;
 const LLOSS_DISABLED: u32 = 1;
@@ -262,7 +271,7 @@ const KFUNC_COOKIE_SENTINEL: usize = 0x5F4B_0002;
 // Twinned structs (mirror: kryprobe-abi/src/kcrypto_lifecycle.rs)
 // ---------------------------------------------------------------------------
 
-/// Raw lifecycle edge (112 bytes; field order pinned by ABI tests).
+/// Raw lifecycle edge (208 bytes; field order pinned by ABI tests).
 /// `tfm` is the frontend transform pointer behind the op
 /// (`req->base->tfm` chased at the `LCFG` request-link words, minus
 /// the family frontend-base word to the frontend — the tracker
@@ -295,9 +304,18 @@ struct LEdge {
     assoclen: u32,
     authsize: u32,
     drv: [u8; DRV_LEN],
+    pair_cgroup: u64,
+    pair_start_ns: u64,
+    pair_tgid: u32,
+    pair_uid: u32,
+    pair_ctx: u8,
+    pair_pad: [u8; 3],
+    alg: [u8; NAME_LEN],
+    tail_pad: [u8; 4],
 }
 
-/// Sensor config (88 bytes, `LCFG` key 0): v7 adds the
+/// Sensor config (112 bytes, `LCFG` key 0): v8 adds the
+/// `alg_name` word + entry-context group; v7 adds the
 /// `tfm_flags_off`/`tfm_flags_present` words; v4 adds the op
 /// request-metadata words (`req_cryptlen`/`req_flags`) to the v3
 /// chase offsets; v5 adds the fixture `op->req` words
@@ -328,6 +346,12 @@ struct LConfig {
     reserved: [u8; 4],
     tfm_flags_off: u32,
     tfm_flags_present: u32,
+    alg_name: u32,
+    task_flags: u32,
+    pf_kthread: u32,
+    task_group_leader: u32,
+    task_start_time: u32,
+    entry_present: u32,
 }
 
 /// Raw transform edge (112 bytes; field order pinned by ABI tests).
@@ -350,8 +374,8 @@ struct LTfm {
     token: u64,
     name: [u8; 64],
 }
-const _: () = assert!(size_of::<LEdge>() == 112);
-const _: () = assert!(size_of::<LConfig>() == 88);
+const _: () = assert!(size_of::<LEdge>() == 208);
+const _: () = assert!(size_of::<LConfig>() == 112);
 const _: () = assert!(size_of::<LTfm>() == 112);
 
 #[map]
@@ -595,6 +619,126 @@ fn chase_drv_name(slot: *mut NameSlot, tfm: u64, bound: usize, base_off: u32) ->
         return false;
     };
     copy_name(slot, name_at, bound)
+}
+
+/// Algorithm-name chase offsets (`LCFG` words 12/88: `tfm_alg` +
+/// `alg_name` — volatile reads, copied once like [`chase_offsets`]).
+#[inline(always)]
+fn chase_alg_offsets() -> (u32, u32) {
+    let Some(cfg) = LCFG.get(0) else {
+        return (0, 0);
+    };
+    let tfm_alg = unsafe { core::ptr::addr_of!(cfg.tfm_alg).read_volatile() };
+    let alg_name = unsafe { core::ptr::addr_of!(cfg.alg_name).read_volatile() };
+    (tfm_alg, alg_name)
+}
+
+/// Resolve the algorithm name behind a submit's frontend
+/// (`(tfm + base_off)->__crt_alg->cra_name`, the [`chase_drv_name`]
+/// twin at the `alg_name` word). Same discipline: unreadable links
+/// leave the slot empty/unknown. Returns the truncation flag.
+#[inline(always)]
+fn chase_alg_name(slot: *mut NameSlot, tfm: u64, bound: usize, base_off: u32) -> bool {
+    zero_name(slot);
+    if tfm == 0 {
+        return false;
+    }
+    let (tfm_alg, alg_name) = chase_alg_offsets();
+    let Some(base_at) = tfm.checked_add(u64::from(base_off)) else {
+        return false;
+    };
+    let Some(alg_at) = base_at.checked_add(u64::from(tfm_alg)) else {
+        return false;
+    };
+    let mut alg: u64 = 0;
+    if !probe_read(
+        core::ptr::addr_of_mut!(alg).cast(),
+        8,
+        alg_at as *const c_void,
+    ) || alg == 0
+    {
+        return false;
+    }
+    let Some(name_at) = alg.checked_add(u64::from(alg_name)) else {
+        return false;
+    };
+    copy_name(slot, name_at, bound)
+}
+
+/// Entry-context offsets + presence (`LCFG` words 92..112 —
+/// volatile reads, copied once). `entry_present` gates the whole
+/// chase: a partial group never chases (pairing unknown).
+#[inline(always)]
+fn entry_words() -> (u32, u32, u32, u32, bool) {
+    let Some(cfg) = LCFG.get(0) else {
+        return (0, 0, 0, 0, false);
+    };
+    let task_flags = unsafe { core::ptr::addr_of!(cfg.task_flags).read_volatile() };
+    let pf = unsafe { core::ptr::addr_of!(cfg.pf_kthread).read_volatile() };
+    let leader = unsafe { core::ptr::addr_of!(cfg.task_group_leader).read_volatile() };
+    let start = unsafe { core::ptr::addr_of!(cfg.task_start_time).read_volatile() };
+    let present = unsafe { core::ptr::addr_of!(cfg.entry_present).read_volatile() } != 0;
+    (task_flags, pf, leader, start, present)
+}
+
+/// Chase the submit-time caller context (v8 pairing fill):
+/// `(cgroup, start_ns, tgid, uid, ctx, ok)`. `ok` is set exactly
+/// when the entry group resolved at arm (`entry_present`) — the
+/// helpers then always run (a helper zero is data: the
+/// unreadable-context populations the aggregate keeps). The ctx
+/// class mirrors the aggregate classifier (task null → UNKNOWN;
+/// flags fault fail-opens to PROC — a misread ctx simply never
+/// pairs, honest by construction). Submit edges only (R2: never
+/// chased at exit).
+#[inline(always)]
+fn chase_entry_context() -> (u64, u64, u32, u32, u8, bool) {
+    let (task_flags_off, pf, leader_off, start_off, present) = entry_words();
+    if !present {
+        return (0, 0, 0, 0, 0, false);
+    }
+    // SAFETY: helpers with no pointer arguments.
+    let cgroup = unsafe { bpf_get_current_cgroup_id() };
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let uid = bpf_get_current_uid_gid() as u32;
+    let task = unsafe { bpf_get_current_task() };
+    if task == 0 {
+        return (cgroup, 0, tgid, uid, KCTX_UNKNOWN, true);
+    }
+    let mut flags: u32 = 0;
+    let mut flags_tmp: u32 = 0;
+    if probe_read(
+        core::ptr::addr_of_mut!(flags_tmp).cast(),
+        4,
+        task.wrapping_add(u64::from(task_flags_off)) as *const c_void,
+    ) {
+        flags = flags_tmp;
+    }
+    let ctx = if flags & pf != 0 {
+        KCTX_KTHREAD
+    } else {
+        KCTX_PROC
+    };
+    let mut start_ns: u64 = 0;
+    let mut leader: u64 = 0;
+    let mut leader_tmp: u64 = 0;
+    if probe_read(
+        core::ptr::addr_of_mut!(leader_tmp).cast(),
+        8,
+        task.wrapping_add(u64::from(leader_off)) as *const c_void,
+    ) {
+        leader = leader_tmp;
+    }
+    if leader != 0 {
+        let mut tmp: u64 = 0;
+        if probe_read(
+            core::ptr::addr_of_mut!(tmp).cast(),
+            8,
+            leader.wrapping_add(u64::from(start_off)) as *const c_void,
+        ) {
+            start_ns = tmp;
+        }
+    }
+    (cgroup, start_ns, tgid, uid, ctx, true)
 }
 
 /// Request-link offsets (the family request→base word + the
@@ -921,7 +1065,7 @@ fn agg_inc(idx: u32) {
     }
 }
 
-/// Emit one edge record: reserve 112 bytes, fill every field, submit.
+/// Emit one edge record: reserve 208 bytes, fill every field, submit.
 /// Reserve failure feeds `LLOSS_RESERVE` (never silent). `drv` copies
 /// the first `DRV_LEN` bytes from the caller's 8-aligned `NameSlot`
 /// (entry: the chased driver; exit: a zeroed slot — returns carry
@@ -949,6 +1093,12 @@ fn emit_edge(
     authsize: u32,
     drv: &NameSlot,
     truncated: bool,
+    pair_cgroup: u64,
+    pair_start_ns: u64,
+    pair_tgid: u32,
+    pair_uid: u32,
+    pair_ctx: u8,
+    alg: &NameSlot,
     hook: u32,
 ) {
     let Some(mut entry) = LRING.reserve::<LEdge>(0) else {
@@ -996,6 +1146,25 @@ fn emit_edge(
             (core::ptr::addr_of_mut!((*ptr).drv).cast::<u8>().add(i) as *mut u64).write(word);
             i += 8;
         }
+        // v8 pairing words (submit-only values; returns pass zeros).
+        core::ptr::addr_of_mut!((*ptr).pair_cgroup).write_volatile(pair_cgroup);
+        core::ptr::addr_of_mut!((*ptr).pair_start_ns).write_volatile(pair_start_ns);
+        core::ptr::addr_of_mut!((*ptr).pair_tgid).write_volatile(pair_tgid);
+        core::ptr::addr_of_mut!((*ptr).pair_uid).write_volatile(pair_uid);
+        core::ptr::addr_of_mut!((*ptr).pair_ctx).write_volatile(pair_ctx);
+        (core::ptr::addr_of_mut!((*ptr).pair_pad).cast::<u8>().add(0)).write_volatile(0);
+        (core::ptr::addr_of_mut!((*ptr).pair_pad).cast::<u8>().add(1)).write_volatile(0);
+        (core::ptr::addr_of_mut!((*ptr).pair_pad).cast::<u8>().add(2)).write_volatile(0);
+        let mut j = 0usize;
+        while j < NAME_LEN {
+            let word = (alg.0.as_ptr().add(j) as *const u64).read_volatile();
+            (core::ptr::addr_of_mut!((*ptr).alg).cast::<u8>().add(j) as *mut u64).write(word);
+            j += 8;
+        }
+        (core::ptr::addr_of_mut!((*ptr).tail_pad).cast::<u8>().add(0)).write_volatile(0);
+        (core::ptr::addr_of_mut!((*ptr).tail_pad).cast::<u8>().add(1)).write_volatile(0);
+        (core::ptr::addr_of_mut!((*ptr).tail_pad).cast::<u8>().add(2)).write_volatile(0);
+        (core::ptr::addr_of_mut!((*ptr).tail_pad).cast::<u8>().add(3)).write_volatile(0);
     }
     entry.submit(0);
 }
@@ -1220,6 +1389,12 @@ fn site_run(
                 0,
                 empty,
                 false,
+                0,
+                0,
+                0,
+                0,
+                0,
+                empty,
                 ret_hook,
             );
             return 0;
@@ -1251,6 +1426,12 @@ fn site_run(
             0,
             empty,
             false,
+            0,
+            0,
+            0,
+            0,
+            0,
+            empty,
             ret_hook,
         );
         return 0;
@@ -1293,6 +1474,33 @@ fn site_run(
     // SAFETY: `chase_drv_name` keeps the slot fully initialized on
     // every path (pre-zeroed, then helper-overwritten in part).
     let drv = unsafe { &*raw_slot };
+    // v8 pairing fill (entry-only, like the driver chase): the
+    // algorithm name + the submit-time caller context. ALG_OK
+    // requires a complete non-empty chased name (truncated or
+    // empty stays unknown with the word zero); PAIR_OK requires
+    // the whole entry group resolved at arm.
+    let mut alg_slot = MaybeUninit::<NameSlot>::uninit();
+    let raw_alg = alg_slot.as_mut_ptr();
+    zero_name(raw_alg);
+    let alg_truncated = chase_alg_name(raw_alg, tfm, NAME_LEN, front_base_word(aead));
+    // SAFETY: `chase_alg_name` keeps the slot fully initialized.
+    let alg_ok = !alg_truncated && unsafe { (*raw_alg).0[0] } != 0;
+    if !alg_ok {
+        // Unknown names ride zero (the twin refuses nonzero words
+        // without ALG_OK) — never a clipped partial.
+        zero_name(raw_alg);
+    }
+    // SAFETY: fully initialized on every path above.
+    let alg = unsafe { &*raw_alg };
+    let (pair_cgroup, pair_start_ns, pair_tgid, pair_uid, pair_ctx, pair_ok) =
+        chase_entry_context();
+    let mut mflags = mflags;
+    if pair_ok {
+        mflags |= LMETA_PAIR_OK;
+    }
+    if alg_ok {
+        mflags |= LMETA_ALG_OK;
+    }
     let dir = if site == LSITE_ENC || site == LSITE_AEAD_ENC {
         LDIR_ENC
     } else {
@@ -1316,6 +1524,12 @@ fn site_run(
         authsize,
         drv,
         truncated,
+        pair_cgroup,
+        pair_start_ns,
+        pair_tgid,
+        pair_uid,
+        pair_ctx,
+        alg,
         sub_hook,
     );
     0
@@ -1932,6 +2146,12 @@ fn cb_emit(key: u64, err: i32, site: u16, hook: u32) {
         0,
         empty,
         false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        empty,
         hook,
     );
 }

@@ -8,6 +8,7 @@
 //! to the compiled-in copy, else [`ValidationFinding::SchemaDrift`]. An
 //! absent file means an installed binary (embed-only validation).
 
+pub mod api_return_session_v1;
 mod kinds;
 mod lifecycle_v1;
 mod session_v1;
