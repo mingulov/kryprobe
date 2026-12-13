@@ -111,6 +111,132 @@ doc).
   barred: RNG-output capture is a v0.5.0 non-goal.
   <!-- anchor: issue5-rng-generate -->
 
+Phase 1 spikes (v0.5.0 round 3): the three P5 XFRM designs and the
+general P6 async completion boundary are documented-infeasible — no
+hook exists, and SPI/reqid/direction plus unqualified async terminals
+stay unknown (never measured-zero) wherever their only routes are
+listed below. The typed record is `SPIKE_COVERAGE` in
+`crates/kryprobe-privilege/src/spike_verdicts.rs` (reason + BTF
+evidence per route, pinned by tests against live BTF on the two
+surveyed builds, the el10 survey fixture
+`crates/kryprobe-privilege/tests/data/spike-survey-el10.txt`, and
+this doc). Surveyed kernels, for every claim: el10
+`6.12.0-264.16.1.el10_3.x86_64` (target BTF + kallsyms dumped from
+the qualified guest image) and host `7.3.8-300.fc45.x86_64` (live
+BTF + kallsyms). The accepted spike (P6 timestamps) is a userspace
+prototype, not a hook — see the last entry.
+
+- P5 op-side (stamp SPI/reqid/direction onto crypto rows via a
+  request→SA chase): no linkage exists on either BTF.
+  `aead_request` is exactly
+  `{base, assoclen, cryptlen, iv, src, dst, __ctx}` (80B),
+  `skcipher_request` exactly
+  `{cryptlen, iv, src, dst, base, __ctx}` (80B), and
+  `crypto_async_request` exactly `{list, complete, data, tfm, flags}`
+  (48B) — identical sets on both kernels, no xfrm/secpath/sock
+  member anywhere. The reverse hop fails too: `xfrm_state.aead` is
+  `struct xfrm_alg_aead` params (not the live transform) and
+  `xfrm_state.data` is opaque `void*` with no BTF `esp_data` on
+  either kernel. Lookup boundaries exist with stable shapes
+  (`xfrm_state_lookup`/`_byaddr` 6-arg, `_byspi` 3-arg) but observe
+  lookups, not operations; `esp_output`/`esp_input` and canonical
+  `xfrm_policy_lookup` are absent from BTF + kallsyms on both.
+  <!-- anchor: spike-p5-xfrm-op -->
+- P5 packet-side (read SPI/reqid/direction at XFRM packet hooks):
+  shapes are stable (`xfrm_input` 4-arg, `xfrm_output` 2-arg,
+  `secpath_set` 1-arg, `xfrm_parse_spi` 4-arg, both
+  `xfrm_policy_lookup_*` variants) but the skb→secpath chase has no
+  stable BTF offset — `sk_buff` (232B both) carries no `sp`; the
+  secpath rides the skb-extension walk (`SKB_EXT_SEC_PATH=1` both),
+  an algorithmic offset, not a provable chase. Packet events are
+  moreover not crypto operations: joining them is timestamp-based
+  correlation (explicit non-goal), and ESP crypto completes
+  asynchronously. Layout drift (`xfrm_state` 760B/54 el10 vs
+  832B/59 host; `sec_path` 88B len-first vs 72B xvec-first)
+  confirms per-kernel resolution would be needed regardless.
+  <!-- anchor: spike-p5-xfrm-pkt -->
+- P5 SA-lifecycle (track SA→transform bindings via
+  `xfrm_state_add`/`xfrm_state_delete`/`xfrm_alloc_spi` and match
+  transform pointers across streams): the SA holds no crypto-tfm
+  pointer in BTF-validated reach (params + opaque `data`, as
+  above), cross-stream pointer matching carries unproven
+  lifetime/reuse staleness, and async dispatch breaks timing joins.
+  Per-row proof is impossible — the join would be a guess.
+  <!-- anchor: spike-p5-xfrm-sa -->
+- P6 async (general submit-to-completion boundary): no core
+  completion FUNC exists on either BTF + kallsyms
+  (`crypto_request_complete`, `skcipher_request_complete`,
+  `aead_request_complete`, `ahash_request_complete`,
+  `crypto_async_request_done`, `crypto_finalize_request`,
+  `crypto_engine_finalize_request`, `af_alg_complete` — the
+  request_complete family is static inline with no BTF entry, per
+  the P4 audit). `crypto_async_request` is exactly
+  `{list, complete, data, tfm, flags}` on both: the callback plus
+  its submitter-private `void* data` are generic and
+  unqualifiable. Completions otherwise exist only as rejected
+  provider/template entries (`cryptd_*_complete`,
+  `seqiv_aead_encrypt_complete`/`seqiv_aead_encrypt_complete2`,
+  `crypto_authenc/ccm/cts_*_done`, `authenc_*_done`,
+  `ahash_def_finup_done1/2`, `gcm_encrypt/decrypt_done`,
+  `cts_cbc_crypt_done`,
+  `pkcs1pad_*_complete`, `xts_*_done` on both — full list in the
+  typed record) — provider/template-specific by construction.
+  The one core-named completion FUNC, `crypto_req_done` (BTF
+  FUNC on both kernels, `(void *data, int err) -> void`), is
+  the `crypto_wait_req` sync-wait callback: async submitters
+  never install it, so it names no submit. Bounded exception
+  already shipped: the two P4
+  qualified fentry sites (`cryptd_skcipher_complete` +
+  `kxc_complete`); unqualified paths stay `Queued`/`Unknown`.
+  <!-- anchor: spike-p6-async -->
+- P6 timestamps (per-operation start/end stamps on the
+  request-lifecycle detail path): PROTOTYPE ACCEPTED — evidence in
+  `crates/kryprobe-privilege/src/spike_timestamps.rs`, no BPF or v4
+  bytes touched. Cost: +16B per detail row (two `u64` words), zero
+  new BPF reads on the lifecycle path (both stamps already ride
+  `LEdge.ts_ns`; only pairing, validation, and the isolated
+  benchmark remain). Correctness: ordering (`start <= end`, ties
+  join), session-window bounds, refusal (never guess) on reversed
+  or out-of-window pairs, unknown-vs-zero via `Option` (`None` is
+  unknown; measured `(0, 0)` is data). Clock soundness: the
+  `CLOCK_MONOTONIC` domain end to end (`bpf_ktime_get_ns` only —
+  no boot/coarse/wall helper in either sensor; userspace compares
+  via `host::monotonic_ns` with saturating-sub lag semantics, the
+  `lagmax_ns` precedent). Out of scope: api-returns aggregates
+  keep first/last (single-edge fexit cannot build pairs). This
+  evidence feeds the dated SHIP/LIMITATION decision at the Phase 1
+  exit review (no later than 2027-01-16); SHIP additionally
+  requires the isolated benchmark below against the frozen
+  budgets.
+  <!-- anchor: spike-p6-timestamps -->
+
+Timestamp isolated benchmark (NOT_RUN — no privilege lease; frozen
+five-pair protocol per field): lifecycle detail with prototype
+stamps vs without, alternating A/B pairs (10 s warm-up + 30 s
+measurement), at least five valid pairs; pass needs the frozen
+disabled-to-observed ≥0.95 and workload-p99 ≤1.10 medians with ≥4
+of the first 5 pairs inside both, exact driver-ledger
+reconciliation, zero `ktot_gap`, `ring_drops`,
+`overflow_identities`, loss-site counts, and spares, and the
+frozen tolerant loss rule for detail legs: the receipt loss dict
+carries ONLY `adapter.tombstone_evictions` (counts reported per
+leg, unbounded); any other loss key invalidates the leg
+(`docs/bench-thresholds.md` R1 rule). Workload: 75,000
+skcipher encrypt ops per leg (the Phase 1 skcipher gate
+population + driver ledger).
+Privileged commands for the integrator: `scripts/sudo-lane.sh`
+(full lane incl. every `#[ignore]`d suite), the el10 pinned-leg
+run below, then the five-pair cells per `docs/bench-thresholds.md`.
+
+El10 pinned-leg run (NOT_RUN here; proves the spike's live-BTF legs
+on the target build): from the workspace root,
+`cd .artifacts/kcrypto-el10-kernel && ./boot.sh` (boots
+`6.12.0-264.16.1.el10_3.x86_64`, ssh on port 2281), copy the
+worktree into the guest, then
+`ssh -p 2281 rocky@localhost 'cd kryprobe && cargo test -p kryprobe-privilege --test kcrypto_spikes'`
+— the six live legs must pass (not skip) there, exactly as on the
+pinned host.
+
 request-lifecycle (fsession required + fentry callbacks,
 `LIFECYCLE_REQUIRED`/`LIFECYCLE_CALLBACKS` in
 `crates/kryprobe-privilege/src/kcrypto_lifecycle/profile.rs`):

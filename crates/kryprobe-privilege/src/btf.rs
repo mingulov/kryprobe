@@ -1371,6 +1371,73 @@ impl<'a> Btf<'a> {
         self.member_typed(type_name, member).map(|(off, _)| off)
     }
 
+    /// Every named member of struct/union `type_name` in BTF order,
+    /// descending into anonymous members (v0.5.0 Phase 1 spike survey
+    /// seam: the P5/P6 verdicts prove linkage ABSENCE — a member hiding
+    /// inside an anonymous carrier must still be listed, or the absence
+    /// proof is unsound). Same guards as the offset search: TYPEDEF
+    /// names resolve, cycles and over-deep descents are
+    /// [`BtfError::TraversalIncomplete`](crate::btf_resolve::BtfError)
+    /// (never a truncated list), and a genuinely absent name is
+    /// `MissingType`. Names are borrowed strtab slices; bitfields are
+    /// listed (presence, not readability, is the question here).
+    pub(crate) fn member_names(&self, type_name: &str) -> Result<Vec<&str>, BtfError> {
+        let id = self.find_struct(type_name)?;
+        let mut out = Vec::new();
+        let mut path = [0u32; DESCENT_CAP + 1];
+        self.member_names_at(id, type_name, 0, &mut path, &mut out)?;
+        Ok(out)
+    }
+
+    /// Recursive worker for [`Btf::member_names`]: list the named
+    /// members of aggregate `id`, recursing into anonymous carriers.
+    fn member_names_at<'s>(
+        &'s self,
+        id: u32,
+        sought: &str,
+        depth: usize,
+        path: &mut [u32; DESCENT_CAP + 1],
+        out: &mut Vec<&'s str>,
+    ) -> Result<(), BtfError> {
+        if path[..depth].contains(&id) {
+            return Err(BtfError::TraversalIncomplete {
+                sought: sought.to_owned(),
+                detail: format!("anonymous member listing cycles at type id {id}"),
+            });
+        }
+        if depth > DESCENT_CAP {
+            return Err(BtfError::TraversalIncomplete {
+                sought: sought.to_owned(),
+                detail: format!("anonymous member listing exceeds {DESCENT_CAP} levels"),
+            });
+        }
+        path[depth] = id;
+        let rec = self.rec(id)?;
+        if !matches!(rec.kind, KIND_STRUCT | KIND_UNION) {
+            return Ok(());
+        }
+        for m in 0..rec.vlen as usize {
+            let at = rec.aux_at + m * 12;
+            let name_off = read_u32(self.bytes, at, "member name_off")?;
+            let mtype = read_u32(self.bytes, at + 4, "member type")?;
+            if name_off != 0 {
+                // Corrupt string refs fail closed (a skipped name
+                // could hide the member an absence proof must see).
+                let name = self.str_at(name_off)?;
+                let name = core::str::from_utf8(name)
+                    .map_err(|_| bad(format!("member name at {at:#x} is not UTF-8")))?;
+                out.push(name);
+                continue;
+            }
+            if mtype != 0
+                && let Some(tid) = self.anon_target(mtype, sought)?
+            {
+                self.member_names_at(tid, sought, depth + 1, path, out)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Byte offset AND leaf type id of `member` in struct/union
     /// `type_name` (D3: offsets alone don't prove the dereference
     /// contract — the shape validators below chase the type id to
@@ -4726,6 +4793,71 @@ mod tests {
                 Err(BtfError::MissingFunc { .. })
             ),
             "missing func refuses"
+        );
+    }
+
+    /// Hermetic struct image for the `member_names` spike seam: a
+    /// struct with plain members plus (when `with_anon`) one anonymous
+    /// carrier hiding a member (the absence-proof edge: a listing that
+    /// skips anonymous carriers would misreport the hidden member as
+    /// missing).
+    fn member_names_image(with_anon: bool) -> Vec<u8> {
+        let mut img = Img::new();
+        let word = img.int("unsigned int", 4);
+        let mut aux = Vec::new();
+        aux.extend_from_slice(&Img::member_aux(img.str("alpha"), word, 0));
+        if with_anon {
+            let mut carrier_aux = Vec::new();
+            carrier_aux.extend_from_slice(&Img::member_aux(img.str("hidden"), word, 0));
+            carrier_aux.extend_from_slice(&Img::member_aux(img.str("beta"), word, 32));
+            let carrier = img.rec(img.anon(), KIND_STRUCT, 2, 8, &carrier_aux);
+            aux.extend_from_slice(&Img::member_aux(img.anon(), carrier, 32));
+        }
+        aux.extend_from_slice(&Img::member_aux(
+            img.str("omega"),
+            word,
+            if with_anon { 96 } else { 32 },
+        ));
+        let vlen = if with_anon { 3 } else { 2 };
+        let size = if with_anon { 16 } else { 8 };
+        let name_off = img.str("spike_struct");
+        img.rec(name_off, KIND_STRUCT, vlen, size, &aux);
+        img.image()
+    }
+
+    #[test]
+    fn member_names_lists_named_members_in_order() {
+        let bytes = member_names_image(false);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            btf.member_names("spike_struct").expect("lists members"),
+            vec!["alpha", "omega"]
+        );
+    }
+
+    #[test]
+    fn member_names_descends_anonymous_carriers() {
+        // The spike-critical edge: `hidden` lives inside an anonymous
+        // carrier — the listing must surface it (absence proofs that
+        // miss hidden members are unsound).
+        let bytes = member_names_image(true);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            btf.member_names("spike_struct").expect("lists members"),
+            vec!["alpha", "hidden", "beta", "omega"]
+        );
+    }
+
+    #[test]
+    fn member_names_missing_struct_is_missing_type() {
+        let bytes = member_names_image(false);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(
+            matches!(
+                btf.member_names("no_such_struct"),
+                Err(BtfError::MissingType { .. })
+            ),
+            "unknown struct refuses MissingType"
         );
     }
 }

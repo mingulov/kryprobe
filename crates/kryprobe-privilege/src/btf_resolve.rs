@@ -891,6 +891,25 @@ pub fn resolve_func_presence(names: &[&str]) -> Result<HashMap<String, bool>, Bt
     Ok(out)
 }
 
+/// Every named member of struct/union `struct_name` in BTF order,
+/// descending into anonymous carriers (v0.5.0 Phase 1 spike survey
+/// seam: the P5/P6 verdicts prove linkage ABSENCE against this —
+/// `aead_request`/`skcipher_request`/`crypto_async_request` carry no
+/// xfrm member, `sk_buff` carries no `sp`). Live vmlinux BTF,
+/// unprivileged; a genuinely absent struct is
+/// [`BtfError::MissingType`] (the `esp_data` absence proof asserts
+/// on that), a truncated search is `TraversalIncomplete`, never a
+/// shortened list.
+pub fn resolve_struct_members(struct_name: &str) -> Result<Vec<String>, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    Ok(btf
+        .member_names(struct_name)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Raw FUNC presence for the core symbols (D4.2 test seam): the
 /// unvalidated counterpart to [`resolve_core_btf_ids`] — tests
 /// cross-check bucketing against it (a raw FUNC validates or
