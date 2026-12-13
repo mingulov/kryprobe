@@ -14,7 +14,18 @@ the kcrypto row verified against `kcrypto.bpf.o` in-tree.
   floating `nightly`: the floating channel already rolled to a
   different commit).
 - bpf-linker: `0.10.4` (preinstalled;
-  `~/.local/share/mise/shims/bpf-linker` on PATH).
+  `~/.local/share/mise/shims/bpf-linker` on PATH). The affected
+  prebuilt `0.10.4` binaries report `bpf-linker 0.0.0` from
+  `--version`, which can never satisfy the exact version gate in
+  `xtask build --bpf` (`bpf-linker skew: want 0.10.4, got "bpf-linker
+  0.0.0"`): the gate reads the reported version, so no flag or
+  rename makes the prebuilt pass. Install `0.10.4` from source
+  instead (the exact command CI uses):
+
+  ```sh
+  cargo install bpf-linker --version 0.10.4 --locked
+  bpf-linker --version   # want: bpf-linker 0.10.4
+  ```
 - aya-ebpf: `=0.2.1` (exact pin in both
   `crates/bpf-spine/Cargo.toml` and
   `crates/bpf-kcrypto/Cargo.toml`; crates.io latest in the 0.2 line).
