@@ -21,13 +21,15 @@
 //!
 //! Honest skips: the privileged tests are `#[ignore]`d lane tests
 //! (`cargo xtask test bpf`) and return early when not root or when BTF
-//! is missing (`kcrypto_agg` idiom). No suite mutex: neither test
-//! asserts totals, and the canary matches rows by identity, so the two
-//! sensors cannot race each other's assertions.
+//! is missing (`kcrypto_agg` idiom). The two pre-H2 bodies take no
+//! suite mutex (neither asserts totals, and the canary matches rows
+//! by identity). The H2 live legs assert EXACT totals on system-wide
+//! sensors, so they serialize on `H2_SUITE_LOCK` (the lane
+//! additionally serializes bodies via its lock file).
 
 use kryprobe_abi::kcrypto_agg::{
-    KConfig, KFAM_AEAD, KFAM_SK, KOP_DEC, KOP_ENC, KRES_OK, VAgg, VKeyLen, fold_vagg,
-    kagg_from_bytes, vagg_from_bytes,
+    KConfig, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_RNG, KFAM_SHASH, KFAM_SK, KOP_DEC, KOP_ENC,
+    KOP_RESET, KRES_OK, VAgg, VKeyLen, fold_vagg, kagg_from_bytes, vagg_from_bytes,
 };
 use kryprobe_abi::kcrypto_ctx::VCTX_SIZE;
 use kryprobe_privilege::bpfloader::{
@@ -43,7 +45,7 @@ use kryprobe_privilege::btf_resolve::{
 };
 use kryprobe_privilege::kcrypto_backend::{snapshot_ctx, snapshot_keylen};
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
-use kryprobe_privilege::op_coverage::{ISSUE5_COVERAGE, OpCoverageVerdict};
+use kryprobe_privilege::op_coverage::{ISSUE5_COVERAGE, InfeasibleReason, OpCoverageVerdict};
 use kryprobe_testkit::alg_fixture;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -1485,6 +1487,1399 @@ fn canary_kcrypto() {
     assert!(
         !contains_bytes(&hay, NEEDLE),
         "canary marker leaked into KAGG/KTOT/KIDN/KRING/KCFG/KCTX/KKEYLEN dumps ({} bytes scanned)",
+        hay.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v0.5.0 Task H2 live legs (all `#[ignore]`d lane bodies, run by the
+// coordinator at integration via `scripts/sudo-lane.sh`; NOT_RUN here).
+//
+// (a) Issue-5 live positive controls (task-D-report commands 2-5)
+// with independent counts: akcipher encrypt/decrypt, verify-via-
+// decrypt, the owner `pcspkr` module case, and RNG reset. Plus a
+// live-BTF resurvey pinning the documented-infeasible routes' typed
+// coverage verdicts (KPP, RNG generate, akcipher async/verify).
+// (b) Canary gap 4b: live-traversal legs for digest, signature,
+// RNG-output, and AAD markers (the base canary pins key/IV/PT/tag).
+// ---------------------------------------------------------------------------
+
+/// Fold the matching `KAGG` rows into one `VAgg` (exact-count oracle).
+fn sum_rows(rows: &[Row], fam: u8, op: u8, res: u8, alg: &str) -> VAgg {
+    let mut lanes = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|r| r.fam == fam && r.op == op && r.res == res && r.alg == alg)
+    {
+        lanes.push(row.val);
+    }
+    fold_vagg(&lanes)
+}
+
+/// Print the exact lane env-gate marker (sudo_lane.py matches the
+/// complete line; any other skip text fails the body).
+fn print_env_gate_skip(test: &str, prereq: &str) {
+    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
+}
+
+/// True when `symbol` has a live attach link on the sensor.
+fn symbol_attached(sensor: &ConfiguredKcrypto, symbol: &str) -> bool {
+    sensor.links.iter().any(|(name, _)| {
+        core_symbol_for_program(name)
+            .or_else(|| route_symbol_for_program(name))
+            .is_some_and(|linked| linked == symbol)
+    })
+}
+
+/// RSA key material for the keyctl legs (mirrors the `kcrypto_agg`
+/// oracle: openssl-built pkcs8 private DER + fixed pdata in an
+/// exclusively-created 0700 scratch dir, RAII-removed; the x509
+/// cert is built alongside as an openssl intermediate).
+struct H2Keymat {
+    dir: PathBuf,
+    priv_der: PathBuf,
+    pdata: PathBuf,
+}
+
+impl Drop for H2Keymat {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 15B pdata (odd size — the sensor must report `slen` exactly).
+const H2_PDATA: &[u8] = b"0123456789abcde";
+
+/// Build RSA keymat, or `None` with the exact env-gate marker when a
+/// tool is missing / the build fails (host-prereq variance, never a
+/// silent pass). Lane FAILs stay loud via `SKIP:` (existing idiom).
+fn h2_keymat(test: &str, prereq: &str) -> Option<H2Keymat> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut dir = None;
+    for attempt in 0..16u32 {
+        let cand = std::env::temp_dir().join(format!(
+            "kprobe-h2-oracle-{test}-{}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&cand) {
+            Ok(()) => {
+                dir = Some(cand);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                println!("SKIP: cannot create {cand:?}: {err}");
+                return None;
+            }
+        }
+    }
+    let Some(dir) = dir else {
+        println!("SKIP: scratch dir namespace exhausted (16 stale dirs?)");
+        return None;
+    };
+    let km = H2Keymat {
+        priv_der: dir.join("priv.der"),
+        pdata: dir.join("pdata.bin"),
+        dir,
+    };
+    let run = |prog: &str, args: &[&str]| -> Option<()> {
+        let out = match std::process::Command::new(prog)
+            .args(args)
+            .current_dir(&km.dir)
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                println!("h2 oracle: cannot run {prog} (missing tool)");
+                print_env_gate_skip(test, prereq);
+                return None;
+            }
+            Err(err) => {
+                println!("SKIP: h2 oracle cannot run {prog}: {err:?}");
+                return None;
+            }
+        };
+        if out.status.success() {
+            return Some(());
+        }
+        // Tool ran but failed (FIPS refusal, restricted keyring):
+        // host-prereq variance → env-gate, never a silent pass.
+        // (The lane accepts the marker only for inventoried bodies;
+        // every H2 keyctl body is inventoried with its prereq.)
+        println!(
+            "h2 oracle: {prog} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        print_env_gate_skip(test, prereq);
+        None
+    };
+    run(
+        "openssl",
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.der",
+            "-outform",
+            "DER",
+            "-days",
+            "2",
+            "-nodes",
+            "-subj",
+            "/CN=kryprobe-h2-oracle",
+        ],
+    )?;
+    run(
+        "openssl",
+        &[
+            "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem", "-outform", "DER", "-out", "priv.der",
+        ],
+    )?;
+    if std::fs::write(&km.pdata, H2_PDATA).is_err() {
+        println!("SKIP: cannot write pdata");
+        return None;
+    }
+    Some(km)
+}
+
+/// Run one `keyctl` session script (fresh session keyring,
+/// auto-cleaned on exit). Paths ride as quoted positional args,
+/// never interpolated. Returns stdout on exit 0, or `None` with the
+/// exact env-gate marker when keyctl is missing / the script fails
+/// (host-prereq variance: FIPS pad refusal, restricted keyring).
+fn h2_keyctl_session(test: &str, prereq: &str, script: &str, args: &[PathBuf]) -> Option<String> {
+    let mut cmd = std::process::Command::new("keyctl");
+    cmd.arg("session")
+        .arg("-")
+        .arg("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh");
+    for arg in args {
+        cmd.arg(arg);
+    }
+    let out = match cmd.output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            println!("h2 oracle: cannot run keyctl (missing tool)");
+            print_env_gate_skip(test, prereq);
+            return None;
+        }
+        Err(err) => {
+            println!("SKIP: h2 oracle cannot run keyctl: {err:?}");
+            return None;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    println!(
+        "keyctl session rc={} stdout={stdout:?} stderr={stderr:?}",
+        out.status
+    );
+    if out.status.success() {
+        return Some(stdout);
+    }
+    println!("h2 oracle: keyctl session failed (host-prereq variance?)");
+    print_env_gate_skip(test, prereq);
+    None
+}
+
+// --- H2 inline AF_ALG helpers (rng/hash/AAD legs) ---
+//
+// `kryprobe-testkit` owns the shared fixtures and is out of scope
+// for this task, so the H2-only legs bind AF_ALG locally (same UAPI
+// shapes as `alg_fixture.rs` + the `kcrypto_perf.py` AEAD driver).
+
+const H2_ALG_SET_KEY: i32 = 1;
+const H2_ALG_SET_OP: i32 = 3;
+const H2_ALG_SET_AEAD_ASSOCLEN: i32 = 4;
+const H2_ALG_SET_AEAD_AUTHSIZE: i32 = 5;
+const H2_ALG_OP_DECRYPT: u32 = 0;
+const H2_ALG_OP_ENCRYPT: u32 = 1;
+
+/// RAII AF_ALG fd.
+struct H2AlgFd(std::os::fd::RawFd);
+
+impl Drop for H2AlgFd {
+    fn drop(&mut self) {
+        // SAFETY: owned fd, closed once here.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+fn h2_errno() -> i32 {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
+
+/// `struct sockaddr_alg` bytes (88B UAPI layout, `strncpy`-padded).
+fn h2_sockaddr_alg(salg_type: &str, name: &str) -> [u8; 88] {
+    let mut out = [0u8; 88];
+    out[0..2].copy_from_slice(&(libc::AF_ALG as u16).to_ne_bytes());
+    let type_bytes = salg_type.as_bytes();
+    let type_len = type_bytes.len().min(13);
+    out[2..2 + type_len].copy_from_slice(&type_bytes[..type_len]);
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len().min(63);
+    out[24..24 + name_len].copy_from_slice(&name_bytes[..name_len]);
+    out
+}
+
+/// `socket(AF_ALG, SOCK_SEQPACKET)` + `bind` to `type(name)`.
+fn h2_alg_bind(salg_type: &str, name: &str) -> Result<H2AlgFd, (String, i32)> {
+    // SAFETY: plain socket creation; no pointers.
+    let fd = unsafe { libc::socket(libc::AF_ALG, libc::SOCK_SEQPACKET, 0) };
+    if fd < 0 {
+        return Err(("socket".to_owned(), h2_errno()));
+    }
+    let addr = h2_sockaddr_alg(salg_type, name);
+    // SAFETY: `addr` is a live 88-byte `sockaddr_alg`.
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            addr.as_ptr().cast::<libc::sockaddr>(),
+            addr.len() as libc::socklen_t,
+        )
+    };
+    if bound != 0 {
+        let errno = h2_errno();
+        // SAFETY: freshly created fd, closed once here.
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(("bind".to_owned(), errno));
+    }
+    Ok(H2AlgFd(fd))
+}
+
+/// `accept` an op socket off a bound tfm fd.
+fn h2_op_socket(tfm: &H2AlgFd) -> Result<H2AlgFd, (String, i32)> {
+    // SAFETY: no addr out-param; fd owned by `tfm`.
+    let fd = unsafe { libc::accept(tfm.0, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if fd < 0 {
+        return Err(("accept".to_owned(), h2_errno()));
+    }
+    Ok(H2AlgFd(fd))
+}
+
+/// Read exactly `out.len()` bytes (short reads fail loudly).
+fn h2_read_exact(fd: &H2AlgFd, out: &mut [u8], stage: &str) -> Result<(), (String, i32)> {
+    let mut got = 0;
+    while got < out.len() {
+        // SAFETY: `out[got..]` is live for the read.
+        let n = unsafe {
+            libc::read(
+                fd.0,
+                out[got..].as_mut_ptr().cast::<libc::c_void>(),
+                out.len() - got,
+            )
+        };
+        if n <= 0 {
+            return Err((stage.to_owned(), h2_errno()));
+        }
+        got += n as usize;
+    }
+    Ok(())
+}
+
+/// RNG reseed leg: `ALG_SET_KEY` with a 32B seed on `rng/stdrng`
+/// (each call traverses `crypto_rng_reset`). Returns the errno on
+/// failure (the caller counts rc-0 reseeds as the oracle).
+fn h2_rng_reseed(op_or_tfm: &H2AlgFd, seed: &[u8; 32]) -> Result<(), i32> {
+    // SAFETY: `seed` outlives the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            op_or_tfm.0,
+            libc::SOL_ALG,
+            H2_ALG_SET_KEY,
+            seed.as_ptr().cast::<libc::c_void>(),
+            seed.len() as libc::socklen_t,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(h2_errno()) }
+}
+
+/// One AEAD op with explicit AAD: `sendmsg` (OP + IV cmsgs) of
+/// `assoc || msg`, `recv` of `assoc || out || tag`. Returns the raw
+/// output block (assoc echo first — the caller verifies traversal).
+fn h2_aead_op(
+    op: &H2AlgFd,
+    enc: bool,
+    iv: &[u8],
+    assoc: &[u8],
+    msg: &[u8],
+    out_len: usize,
+) -> Result<Vec<u8>, (String, i32)> {
+    let mut payload = Vec::with_capacity(assoc.len() + msg.len());
+    payload.extend_from_slice(assoc);
+    payload.extend_from_slice(msg);
+    let iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let mut cbuf = [0u8; 256];
+    let mut msgh = libc::msghdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &iov as *const libc::iovec as *mut libc::iovec,
+        msg_iovlen: 1,
+        msg_control: cbuf.as_mut_ptr().cast::<libc::c_void>(),
+        msg_controllen: cbuf.len(),
+        msg_flags: 0,
+    };
+    // SAFETY: `cbuf`/`payload` outlive the `sendmsg`; cmsg writes
+    // stay in bounds (OP header + u32, then IV header + ivlen + iv;
+    // callers cap iv at 16B, buffer is 256B).
+    unsafe {
+        let first = libc::CMSG_FIRSTHDR(&msgh);
+        if first.is_null() {
+            return Err(("sendmsg/cmsg".to_owned(), libc::ENOBUFS));
+        }
+        (*first).cmsg_level = libc::SOL_ALG;
+        (*first).cmsg_type = H2_ALG_SET_OP;
+        (*first).cmsg_len = libc::CMSG_LEN(4) as usize;
+        (libc::CMSG_DATA(first) as *mut u32).write_unaligned(if enc {
+            H2_ALG_OP_ENCRYPT
+        } else {
+            H2_ALG_OP_DECRYPT
+        });
+        let second = libc::CMSG_NXTHDR(&msgh, first);
+        if second.is_null() {
+            return Err(("sendmsg/cmsg-iv".to_owned(), libc::ENOBUFS));
+        }
+        (*second).cmsg_level = libc::SOL_ALG;
+        (*second).cmsg_type = 2; // ALG_SET_IV
+        (*second).cmsg_len = libc::CMSG_LEN(4 + iv.len() as u32) as usize;
+        let data = libc::CMSG_DATA(second);
+        (data as *mut u32).write_unaligned(iv.len() as u32);
+        std::ptr::copy_nonoverlapping(iv.as_ptr(), data.add(4), iv.len());
+        // Exact spanned control length (both cmsgs, aligned).
+        let want = libc::CMSG_SPACE(4) + libc::CMSG_SPACE(4 + iv.len() as u32);
+        msgh.msg_controllen = want as usize;
+        let sent = libc::sendmsg(op.0, &msgh, 0);
+        if sent < 0 {
+            return Err(("sendmsg".to_owned(), h2_errno()));
+        }
+        if sent as usize != payload.len() {
+            return Err(("sendmsg-short".to_owned(), libc::EIO));
+        }
+    }
+    let mut out = vec![0u8; out_len];
+    h2_read_exact(op, &mut out, "aead recv")?;
+    Ok(out)
+}
+
+/// Hash leg: one `sendmsg` of the message on a hash op socket, one
+/// `recv` of the digest. Returns the digest bytes (the marker the
+/// canary scans for — pseudorandom, unknowable without this read).
+fn h2_hash_once(op: &H2AlgFd, msg: &[u8], digest_len: usize) -> Result<Vec<u8>, (String, i32)> {
+    // SAFETY: `msg` outlives the call.
+    let sent = unsafe {
+        libc::send(
+            op.0,
+            msg.as_ptr().cast::<libc::c_void>(),
+            msg.len(),
+            libc::MSG_MORE,
+        )
+    };
+    if sent < 0 {
+        return Err(("hash send".to_owned(), h2_errno()));
+    }
+    if sent as usize != msg.len() {
+        return Err(("hash send-short".to_owned(), libc::EIO));
+    }
+    // Zero-length final send flushes the hash (AF_ALG hash idiom).
+    // SAFETY: null base with zero length sends nothing.
+    let flushed = unsafe { libc::send(op.0, std::ptr::null(), 0, 0) };
+    if flushed < 0 {
+        return Err(("hash flush".to_owned(), h2_errno()));
+    }
+    let mut out = vec![0u8; digest_len];
+    h2_read_exact(op, &mut out, "hash recv")?;
+    Ok(out)
+}
+
+/// Multiset-added marker lines: lines containing `marker` whose
+/// count grew from `before` to `after` (the pcspkr module-case
+/// oracle — only additions count, so ring wrap never inflates).
+fn multiset_added_lines(before: &str, after: &str, marker: &str) -> u64 {
+    use std::collections::HashMap;
+    let mut counts: HashMap<&str, i64> = HashMap::new();
+    for line in before.lines() {
+        if line.contains(marker) {
+            *counts.entry(line).or_insert(0) -= 1;
+        }
+    }
+    for line in after.lines() {
+        if line.contains(marker) {
+            *counts.entry(line).or_insert(0) += 1;
+        }
+    }
+    counts.values().filter(|v| **v > 0).map(|v| *v as u64).sum()
+}
+
+#[test]
+fn h2_multiset_added_lines_counts_only_additions() {
+    let before = "[1.0] pcspkr: verify ok\n[2.0] other: x\n";
+    let after = "[1.0] pcspkr: verify ok\n[2.0] other: x\n[3.0] pcspkr: verify ok\n[4.0] pcspkr: verify ok\n";
+    assert_eq!(multiset_added_lines(before, after, "pcspkr"), 2);
+    // Ring wrap drops old lines but never adds: no additions, no count.
+    assert_eq!(
+        multiset_added_lines(after, "[4.0] pcspkr: verify ok\n", "pcspkr"),
+        0
+    );
+    // Non-marker lines never count.
+    assert_eq!(multiset_added_lines("", "[5.0] other: y\n", "pcspkr"), 0);
+}
+
+#[test]
+fn h2_aad_marker_pins_needle_prefix_and_width() {
+    assert_eq!(H2_CANARY_AAD.len(), 32);
+    assert!(H2_CANARY_AAD.starts_with(NEEDLE));
+}
+
+/// Calls delta for rows matching `pred` across a pre/post snapshot
+/// pair (H-fix m-1/m-2): pre-existing ambient rows cancel, so only
+/// window rows count. Saturating: a shrinking counter renders 0
+/// (fail-closed under the callers' lower-bound asserts), never wraps.
+fn calls_delta_where(before: &[Row], after: &[Row], mut pred: impl FnMut(&Row) -> bool) -> u64 {
+    let mut sum = |rows: &[Row]| {
+        rows.iter()
+            .filter(|row| pred(row))
+            .map(|row| row.val.calls)
+            .sum::<u64>()
+    };
+    sum(after).saturating_sub(sum(before))
+}
+
+#[test]
+fn h2_calls_delta_cancels_ambient_and_detects_shortfall() {
+    let row = |fam: u8, op: u8, alg: &str, calls: u64| Row {
+        fam,
+        op,
+        res: KRES_OK,
+        alg: alg.to_owned(),
+        val: VAgg {
+            calls,
+            ..VAgg::default()
+        },
+    };
+    // Ambient-only rows cancel: zero oracle ops observed reads 0
+    // (the m-2 ROW1 vector: foreign rows satisfied `> 0` before).
+    let before = vec![row(KFAM_AEAD, KOP_ENC, "gcm(aes)", 3)];
+    let after = vec![row(KFAM_AEAD, KOP_ENC, "gcm(aes)", 3)];
+    assert_eq!(
+        calls_delta_where(&before, &after, |r| r.fam == KFAM_AEAD
+            && r.alg == "gcm(aes)"),
+        0
+    );
+    // Window rows count exactly; foreign rows never leak in.
+    let after = vec![
+        row(KFAM_AEAD, KOP_ENC, "gcm(aes)", 8),
+        row(KFAM_AEAD, KOP_ENC, "cbc(aes)", 99),
+    ];
+    assert_eq!(
+        calls_delta_where(&before, &after, |r| r.fam == KFAM_AEAD
+            && r.op == KOP_ENC
+            && r.alg == "gcm(aes)"),
+        5
+    );
+    // Shortfall is visible: 1-of-10 reads 1 (the m-2 ROW7 vector).
+    let short = vec![row(KFAM_AEAD, KOP_ENC, "gcm(aes)", 4)];
+    assert_eq!(
+        calls_delta_where(&before, &short, |r| r.fam == KFAM_AEAD
+            && r.alg == "gcm(aes)"),
+        1
+    );
+    // Shrinking counters saturate to 0 (fail-closed), never wrap.
+    assert_eq!(calls_delta_where(&short, &before, |_| true), 0);
+}
+
+#[test]
+fn h2_absent_funcs_pinned_exact() {
+    // m-5 closest pin (oracle-shares-table-with-product): a typo in
+    // `absent_funcs` would look up a nonexistent BTF name, read
+    // absent, and pass the resurvey — so the lists are pinned
+    // verbatim here and any spelling change must update both places
+    // under review. The semantic check stays the privileged resurvey
+    // leg (with its hooked-present positive control); see the fix
+    // report for why no unprivileged positive check exists.
+    let mut got: Vec<(&str, Vec<&str>)> = Vec::new();
+    for verdict in ISSUE5_COVERAGE {
+        let OpCoverageVerdict::Infeasible(route) = verdict else {
+            continue;
+        };
+        got.push((route.op, route.absent_funcs.to_vec()));
+    }
+    assert_eq!(
+        got,
+        vec![
+            (
+                "akcipher verify (owner pcspkr module case)",
+                vec![
+                    "crypto_akcipher_verify",
+                    "crypto_akcipher_sync_verify",
+                    "crypto_akcipher_sign",
+                    "crypto_akcipher_sync_sign",
+                ],
+            ),
+            (
+                "akcipher async request path",
+                vec!["crypto_akcipher_encrypt", "crypto_akcipher_decrypt"],
+            ),
+            (
+                "KPP ops (set_secret, generate_public_key, compute_shared_secret)",
+                vec![
+                    "crypto_kpp_set_secret",
+                    "crypto_kpp_generate_public_key",
+                    "crypto_kpp_compute_shared_secret",
+                ],
+            ),
+            (
+                "RNG generate (crypto_rng_generate, crypto_rng_get_bytes)",
+                vec![
+                    "crypto_rng_generate",
+                    "crypto_rng_get_bytes",
+                    "crypto_rng_seed",
+                ],
+            ),
+        ]
+    );
+}
+
+/// H2 suite serialization lock: the H2 live legs assert EXACT
+/// totals on system-wide sensors, so they hold this across their
+/// whole body (bring-up through final dump), making sensor lifetimes
+/// disjoint under manual parallel runs too (the lane additionally
+/// serializes bodies via its lock file). The two pre-H2 bodies keep
+/// their no-mutex discipline (they assert no totals). Poison-tolerant.
+static H2_SUITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn h2_suite_guard() -> std::sync::MutexGuard<'static, ()> {
+    H2_SUITE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// H2 bring-up: lane gate + BPF load + attach, requiring the named
+/// route/core symbols validated AND attached (anything less is an
+/// inapplicable control — `SKIP:` loud, existing idiom).
+fn h2_bringup(test: &str, symbols: &[&str]) -> Option<ConfiguredKcrypto> {
+    if !lane_ready(test) {
+        return None;
+    }
+    let bytes = kcrypto_bytes();
+    let sensor = bringup_or_skip(test, &bytes)?;
+    let coverage = resolve_hook_coverage().expect("coverage reads BTF");
+    for symbol in symbols {
+        let validated =
+            coverage.core.ids.contains_key(*symbol) || coverage.route.ids.contains_key(*symbol);
+        if !validated {
+            println!(
+                "SKIP: {test}: {symbol} unvalidated on this kernel — positive control inapplicable"
+            );
+            return None;
+        }
+        if !symbol_attached(&sensor, symbol) {
+            println!(
+                "SKIP: {test}: {symbol} validated but unattached — positive control inapplicable"
+            );
+            return None;
+        }
+    }
+    Some(sensor)
+}
+
+/// Issue-5 live positive control, akcipher encrypt/decrypt
+/// (task-D-report command 2): exactly one `keyctl pkey_encrypt` +
+/// one `keyctl pkey_decrypt` (both rc 0 — the independent count)
+/// must observe exactly one `(akcipher,encrypt,ok)` + one
+/// `(akcipher,decrypt,ok)` row for `pkcs1pad(rsa)`.
+#[test]
+#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+fn issue5_akcipher_live_encrypt_decrypt() {
+    const TEST: &str = "issue5_akcipher_live_encrypt_decrypt";
+    let _guard = h2_suite_guard();
+    const PREREQ: &str = "keyutils-working-pkey";
+    let Some(sensor) = h2_bringup(
+        TEST,
+        &[
+            "crypto_akcipher_sync_encrypt",
+            "crypto_akcipher_sync_decrypt",
+        ],
+    ) else {
+        return;
+    };
+    let Some(km) = h2_keymat(TEST, PREREQ) else {
+        return;
+    };
+    let ct = km.dir.join("enc.bin");
+    // $1 pdata, $2 ct output, $3 private blob, $4 scratch dir.
+    let script = "P=$(keyctl padd asymmetric kp @s < \"$3\") || exit 14; \
+         keyctl pkey_encrypt \"$P\" 0 \"$1\" enc=pkcs1 > \"$2\" || exit 15; \
+         keyctl pkey_decrypt \"$P\" 0 \"$2\" enc=pkcs1 > \"$4/pt.bin\" || exit 16";
+    let args = [
+        km.pdata.clone(),
+        ct.clone(),
+        km.priv_der.clone(),
+        km.dir.clone(),
+    ];
+    let Some(_) = h2_keyctl_session(TEST, PREREQ, script, &args) else {
+        return;
+    };
+    // Independent count: the 2 keyctl invocations above (rc 0 —
+    // `h2_keyctl_session` returns only on exit 0).
+    println!("ORACLE: 2 keyctl invocations (encrypt + decrypt), both rc 0");
+    let ct_len = std::fs::metadata(&ct).expect("ct written").len();
+    let rows = dump_kagg_rows(&sensor);
+    let enc = sum_rows(&rows, KFAM_AKCIPHER, KOP_ENC, KRES_OK, "pkcs1pad(rsa)");
+    let dec = sum_rows(&rows, KFAM_AKCIPHER, KOP_DEC, KRES_OK, "pkcs1pad(rsa)");
+    println!(
+        "OBSERVED: enc calls={} bytes={} ok={} err={} queued={}, dec calls={} bytes={} ok={} err={} queued={}",
+        enc.calls,
+        enc.bytes,
+        enc.ok,
+        enc.errors,
+        enc.queued,
+        dec.calls,
+        dec.bytes,
+        dec.ok,
+        dec.errors,
+        dec.queued
+    );
+    for row in rows.iter().filter(|r| r.fam == KFAM_AKCIPHER) {
+        println!(
+            "ROW: akcipher op={} res={} alg={} calls={} bytes={}",
+            row.op, row.res, row.alg, row.val.calls, row.val.bytes
+        );
+    }
+    assert_eq!(enc.calls, 1, "exactly one akcipher encrypt observed");
+    assert_eq!(enc.bytes, H2_PDATA.len() as u64, "encrypt slen-exact bytes");
+    assert_eq!((enc.ok, enc.errors, enc.queued), (1, 0, 0));
+    assert_eq!(dec.calls, 1, "exactly one akcipher decrypt observed");
+    assert_eq!(dec.bytes, ct_len, "decrypt dlen-exact bytes");
+    assert_eq!((dec.ok, dec.errors, dec.queued), (1, 0, 0));
+    // No other akcipher rows anywhere (no async twin, no error twin).
+    let total: u64 = rows
+        .iter()
+        .filter(|r| r.fam == KFAM_AKCIPHER)
+        .map(|r| r.val.calls)
+        .sum();
+    assert_eq!(total, 2, "akcipher family carries exactly the 2 oracle ops");
+}
+
+/// Issue-5 verify control (task-D-report command 3): `keyctl
+/// pkey_sign` + `keyctl pkey_verify` (both rc 0). Success-via-decrypt
+/// dispatch observes exactly one FURTHER `(akcipher,decrypt,ok)` row
+/// across the verify leg; a 0-row verify proves async-path dispatch
+/// and reports DARK (the documented shape), never clean — but only
+/// when the live-sensor positive control passes (the rc-0 sign leg
+/// observed rows, so the sensor was alive; H-fix m-1). Anything else
+/// (extra rows, wrong-alg rows) contradicts the dispatch model and
+/// fails.
+#[test]
+#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+fn issue5_akcipher_verify_via_decrypt() {
+    const TEST: &str = "issue5_akcipher_verify_via_decrypt";
+    let _guard = h2_suite_guard();
+    const PREREQ: &str = "keyutils-working-pkey";
+    let Some(sensor) = h2_bringup(TEST, &["crypto_akcipher_sync_decrypt"]) else {
+        return;
+    };
+    let Some(km) = h2_keymat(TEST, PREREQ) else {
+        return;
+    };
+    // m-1 liveness baseline: snapshot BEFORE the sign leg so the
+    // DARK arm below can prove the sensor was alive (sign-leg rows
+    // observed) rather than blind.
+    let pre_sign = dump_kagg_rows(&sensor);
+    // $1 private blob, $2 pdata, $3 scratch dir.
+    let sign = "P=$(keyctl padd asymmetric kp @s < \"$1\") || exit 14; \
+         keyctl pkey_sign \"$P\" 0 \"$2\" enc=pkcs1 > \"$3/sig.bin\" || exit 17";
+    let sargs = [km.priv_der.clone(), km.pdata.clone(), km.dir.clone()];
+    let Some(_) = h2_keyctl_session(TEST, PREREQ, sign, &sargs) else {
+        return;
+    };
+    let sig_len = std::fs::metadata(km.dir.join("sig.bin"))
+        .expect("sig written")
+        .len();
+    assert!(
+        sig_len >= 128,
+        "RSA signature must be non-trivial: {sig_len}B"
+    );
+    let before = dump_kagg_rows(&sensor);
+    let before_dec = sum_rows(&before, KFAM_AKCIPHER, KOP_DEC, KRES_OK, "pkcs1pad(rsa)").calls;
+    let verify = "P=$(keyctl padd asymmetric kp @s < \"$1\") || exit 14; \
+         keyctl pkey_verify \"$P\" 0 \"$2\" \"$3/sig.bin\" enc=pkcs1 || exit 18";
+    let Some(_) = h2_keyctl_session(TEST, PREREQ, verify, &sargs) else {
+        return;
+    };
+    println!("ORACLE: 1 keyctl pkey_sign rc 0 + 1 keyctl pkey_verify rc 0");
+    let after = dump_kagg_rows(&sensor);
+    let delta =
+        sum_rows(&after, KFAM_AKCIPHER, KOP_DEC, KRES_OK, "pkcs1pad(rsa)").calls - before_dec;
+    // Wrong-alg / wrong-class decrypt rows across the verify leg
+    // contradict the model (verify dispatches nowhere else).
+    let mut foreign = 0u64;
+    for row in &after {
+        if row.fam != KFAM_AKCIPHER || row.op != KOP_DEC {
+            continue;
+        }
+        let prev: u64 = before
+            .iter()
+            .filter(|r| r.fam == row.fam && r.op == row.op && r.res == row.res && r.alg == row.alg)
+            .map(|r| r.val.calls)
+            .sum();
+        if !(row.res == KRES_OK && row.alg == "pkcs1pad(rsa)") {
+            foreign += row.val.calls.saturating_sub(prev);
+        }
+    }
+    println!("OBSERVED: decrypt-ok delta={delta} across verify, foreign decrypt rows={foreign}");
+    assert_eq!(
+        foreign, 0,
+        "verify dispatches only via pkcs1pad(rsa) decrypt-ok"
+    );
+    if delta == 0 {
+        // Live-sensor positive control (H-fix m-1,
+        // malfunction-as-success class): the sign leg ran rc 0 under
+        // this sensor — if it observed nothing either, the sensor may
+        // be blind and a 0-row verify proves nothing, so fail with a
+        // typed reason instead of DARK-passing.
+        let sign_rows = calls_delta_where(&pre_sign, &before, |row| {
+            row.fam == KFAM_AKCIPHER
+                && (row.op == KOP_ENC || row.op == KOP_DEC)
+                && row.res == KRES_OK
+                && row.alg == "pkcs1pad(rsa)"
+        });
+        println!("OBSERVED: sign-leg pkcs1pad(rsa) rows={sign_rows} (sensor-liveness control)");
+        assert!(
+            sign_rows > 0,
+            "SENSOR-LIVENESS-UNPROVEN: 0 rows across rc-0 sign AND rc-0 verify \
+             (blind sensor indistinguishable from async dispatch)"
+        );
+        println!(
+            "DARK: akcipher-verify async-path dispatch (0 rows across a rc-0 verify; verify-via-decrypt unobserved on this kernel)"
+        );
+    } else {
+        assert_eq!(
+            delta, 1,
+            "verify-via-decrypt observes exactly one further decrypt-ok row"
+        );
+    }
+}
+
+/// Issue-5 owner `pcspkr` module case (task-D-report command 4):
+/// `insmod $KRYPROBE_PCSPKR_KO verify=1`, sleep 2, `rmmod pcspkr`.
+/// The module's dmesg-reported verify count must equal the observed
+/// `(akcipher,decrypt,*)` row delta; mismatch is a dark-path finding
+/// (FAIL — product and oracle must agree). Refuses to touch a
+/// foreign `pcspkr` module and removes only what it loaded.
+#[test]
+#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+fn issue5_pcspkr_module_case() {
+    const TEST: &str = "issue5_pcspkr_module_case";
+    let _guard = h2_suite_guard();
+    const PREREQ: &str = "owner-pcspkr-module";
+    let ko = match std::env::var("KRYPROBE_PCSPKR_KO") {
+        Ok(path) if std::fs::metadata(&path).is_ok() => path,
+        _ => {
+            println!("h2 oracle: KRYPROBE_PCSPKR_KO unset or unreadable (owner-supplied object)");
+            print_env_gate_skip(TEST, PREREQ);
+            return;
+        }
+    };
+    let marker = std::env::var("KRYPROBE_PCSPKR_MARKER").unwrap_or_else(|_| "pcspkr".to_owned());
+    let alg_filter = std::env::var("KRYPROBE_PCSPKR_ALG").ok();
+    // Refuse to touch a foreign module (the in-tree PC-speaker
+    // driver shares the name — removing it would be machine
+    // mutation beyond the test's mandate).
+    let modules = std::fs::read_to_string("/proc/modules").unwrap_or_default();
+    if modules.lines().any(|line| line.starts_with("pcspkr ")) {
+        println!("SKIP: {TEST}: pcspkr already loaded (foreign module?) — refusing insmod/rmmod");
+        return;
+    }
+    let Some(sensor) = h2_bringup(TEST, &["crypto_akcipher_sync_decrypt"]) else {
+        return;
+    };
+    let dmesg = || -> Option<String> {
+        let out = std::process::Command::new("dmesg").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let Some(before_msg) = dmesg() else {
+        println!("SKIP: {TEST}: dmesg unreadable (needs CAP_SYSLOG)");
+        return;
+    };
+    let rows_before = dump_kagg_rows(&sensor);
+    let insmod = std::process::Command::new("insmod")
+        .arg(&ko)
+        .arg("verify=1")
+        .output();
+    let loaded = match insmod {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            println!(
+                "SKIP: {TEST}: insmod failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return;
+        }
+        Err(err) => {
+            println!("SKIP: {TEST}: cannot run insmod: {err:?}");
+            return;
+        }
+    };
+    assert!(loaded);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    // Best-effort removal of exactly what we loaded (failure is
+    // loud — a leaked test module must never pass silently).
+    let rmmod = std::process::Command::new("rmmod").arg("pcspkr").output();
+    match rmmod {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => panic!(
+            "h2 oracle: rmmod pcspkr failed (module LEAKED, remove by hand): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(err) => panic!("h2 oracle: cannot run rmmod (module LEAKED): {err:?}"),
+    }
+    let Some(after_msg) = dmesg() else {
+        println!("SKIP: {TEST}: dmesg unreadable after the run");
+        return;
+    };
+    // Module-reported count: multiset-added marker lines (only
+    // additions count — ring wrap may drop old lines, never adds).
+    let module_count = multiset_added_lines(&before_msg, &after_msg, &marker);
+    let rows_after = dump_kagg_rows(&sensor);
+    let mut delta = 0u64;
+    let mut breakdown = Vec::new();
+    for row in &rows_after {
+        if row.fam != KFAM_AKCIPHER || row.op != KOP_DEC {
+            continue;
+        }
+        if let Some(want) = &alg_filter
+            && &row.alg != want
+        {
+            continue;
+        }
+        let prev: u64 = rows_before
+            .iter()
+            .filter(|r| r.fam == row.fam && r.op == row.op && r.res == row.res && r.alg == row.alg)
+            .map(|r| r.val.calls)
+            .sum();
+        let leg = row.val.calls.saturating_sub(prev);
+        breakdown.push(format!("{} res={} +{leg}", row.alg, row.res));
+        delta += leg;
+    }
+    println!("ORACLE: module dmesg marker lines added={module_count} (marker={marker:?})");
+    println!(
+        "OBSERVED: akcipher-decrypt call delta={delta} [{}]",
+        breakdown.join(", ")
+    );
+    assert!(
+        module_count >= 1,
+        "control vacuous: the module reported 0 verifies (marker={marker:?})"
+    );
+    if module_count != delta {
+        println!(
+            "DARK: pcspkr module-case mismatch (module={module_count} vs observed={delta}) — dark-path finding"
+        );
+    }
+    assert_eq!(
+        module_count, delta,
+        "module-reported verify count must equal the observed decrypt delta"
+    );
+}
+
+/// Issue-5 RNG reset live positive control (task-D-report command
+/// 5): exactly N=50 `ALG_SET_KEY` reseeds with distinct 32B seeds +
+/// M=50 16B generates on `rng/stdrng` (the unprivileged AF_ALG
+/// driver; KryProbe observes). Expects exactly 50 `(rng,reset,ok)`
+/// rows, `bytes` = 50×32, zero `(rng,*,queued)` rows, and zero rows
+/// attributable to the M generates (inline path, unobservable by
+/// design). Then the seed-canary: one reseed with a `KPROBE-CANARY`
+/// seed (proving traversal via the +1 row) and a zero-occurrence
+/// byte-scan of all dumps.
+#[test]
+#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+fn issue5_rng_reset_live() {
+    const TEST: &str = "issue5_rng_reset_live";
+    let _guard = h2_suite_guard();
+    const PREREQ: &str = "afalg-rng-std";
+    const N: u64 = 50;
+    const M: u64 = 50;
+    let Some(sensor) = h2_bringup(TEST, &["crypto_rng_reset"]) else {
+        return;
+    };
+    let tfm = match h2_alg_bind("rng", "stdrng") {
+        Ok(tfm) => tfm,
+        Err((stage, errno)) => {
+            println!("h2 oracle: AF_ALG rng/stdrng unavailable ({stage} errno={errno})");
+            print_env_gate_skip(TEST, PREREQ);
+            return;
+        }
+    };
+    let op = match h2_op_socket(&tfm) {
+        Ok(op) => op,
+        Err((stage, errno)) => {
+            println!("SKIP: {TEST}: rng accept failed ({stage} errno={errno})");
+            return;
+        }
+    };
+    let mut reseeds = 0u64;
+    for i in 0u64..N {
+        let mut seed = [0xA5u8; 32];
+        seed[..8].copy_from_slice(&i.to_le_bytes());
+        match h2_rng_reseed(&tfm, &seed) {
+            Ok(()) => reseeds += 1,
+            Err(errno) => panic!("h2 oracle: reseed {i} failed errno={errno} (broken control)"),
+        }
+    }
+    let mut generates = 0u64;
+    for _ in 0..M {
+        let mut out = [0u8; 16];
+        match h2_read_exact(&op, &mut out, "rng generate") {
+            Ok(()) => generates += 1,
+            Err((stage, errno)) => panic!("h2 oracle: generate failed ({stage} errno={errno})"),
+        }
+    }
+    println!(
+        "ORACLE: {reseeds} reseeds rc 0 (distinct 32B seeds) + {generates} 16B generates rc 0"
+    );
+    assert_eq!((reseeds, generates), (N, M));
+    let rows = dump_kagg_rows(&sensor);
+    let reset = sum_rows(&rows, KFAM_RNG, KOP_RESET, KRES_OK, "stdrng");
+    let rng_calls: u64 = rows
+        .iter()
+        .filter(|r| r.fam == KFAM_RNG)
+        .map(|r| r.val.calls)
+        .sum();
+    let rng_queued: u64 = rows
+        .iter()
+        .filter(|r| r.fam == KFAM_RNG)
+        .map(|r| r.val.queued)
+        .sum();
+    let rng_errors: u64 = rows
+        .iter()
+        .filter(|r| r.fam == KFAM_RNG)
+        .map(|r| r.val.errors)
+        .sum();
+    println!(
+        "OBSERVED: (rng,reset,ok) calls={} bytes={} ok={}, family calls={rng_calls} queued={rng_queued} errors={rng_errors}",
+        reset.calls, reset.bytes, reset.ok
+    );
+    for row in rows.iter().filter(|r| r.fam == KFAM_RNG) {
+        println!(
+            "ROW: rng op={} res={} alg={} calls={} bytes={}",
+            row.op, row.res, row.alg, row.val.calls, row.val.bytes
+        );
+    }
+    assert_eq!(reset.calls, N, "exactly N reset rows");
+    assert_eq!(reset.bytes, N * 32, "slen-exact reset bytes");
+    assert_eq!(reset.ok, N, "all resets ok");
+    assert_eq!(rng_queued, 0, "zero (rng,*,queued) rows");
+    assert_eq!(rng_errors, 0, "zero rng errors");
+    assert_eq!(rng_calls, N, "zero rows attributable to the M generates");
+    // Seed-canary: one reseed with a NEEDLE seed, then a
+    // zero-occurrence scan of every dump (extends `canary_kcrypto`).
+    let mut cseeds = [0u8; 32];
+    cseeds[..NEEDLE.len()].copy_from_slice(NEEDLE);
+    cseeds[NEEDLE.len()..].fill(b'S');
+    h2_rng_reseed(&tfm, &cseeds).expect("canary reseed must traverse");
+    let rows2 = dump_kagg_rows(&sensor);
+    let total2: u64 = rows2
+        .iter()
+        .filter(|r| r.fam == KFAM_RNG)
+        .map(|r| r.val.calls)
+        .sum();
+    assert_eq!(
+        total2,
+        N + 1,
+        "canary reseed traversed the hook (anti-vacuity)"
+    );
+    let hay = dump_all_bytes(&sensor);
+    assert!(
+        !hay.is_empty(),
+        "haystack must be non-empty (dumps actually read)"
+    );
+    assert!(
+        !contains_bytes(&hay, NEEDLE),
+        "canary RNG seed leaked into dumps ({} bytes scanned)",
+        hay.len()
+    );
+}
+
+/// Issue-5 live resurvey: re-verify every documented-infeasible
+/// route against LIVE BTF (KPP ops, RNG generate, akcipher async +
+/// verify absence) and every hooked route's symbol presence. Prints
+/// the typed coverage verdict per route — never silent. Any drift
+/// (an absent FUNC appears, a hooked symbol vanishes) contradicts
+/// the survey and fails.
+#[test]
+#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+fn issue5_infeasible_routes_resurvey_live() {
+    const TEST: &str = "issue5_infeasible_routes_resurvey_live";
+    if !btf_available() {
+        println!("SKIP: {TEST} requires /sys/kernel/btf/vmlinux");
+        return;
+    }
+    let mut absent = Vec::new();
+    let mut hooked = Vec::new();
+    for verdict in ISSUE5_COVERAGE {
+        match verdict {
+            OpCoverageVerdict::Infeasible(route) => absent.extend(route.absent_funcs.iter()),
+            OpCoverageVerdict::Hooked(route) => hooked.push(route.symbol),
+        }
+    }
+    let presence = resolve_func_presence(&absent).expect("presence reads live BTF");
+    for func in &absent {
+        assert_eq!(
+            presence.get(*func),
+            Some(&false),
+            "infeasible {func} gained a BTF FUNC on live BTF (survey drift — re-run the Issue-5 hook bar)"
+        );
+    }
+    let hooked_presence = resolve_func_presence(&hooked).expect("presence reads live BTF");
+    for func in &hooked {
+        assert_eq!(
+            hooked_presence.get(*func),
+            Some(&true),
+            "hooked {func} vanished from live BTF (survey drift — the hook cannot attach)"
+        );
+    }
+    for verdict in ISSUE5_COVERAGE {
+        match verdict {
+            OpCoverageVerdict::Hooked(route) => {
+                println!(
+                    "COVERAGE: {} => HOOKED (symbol={} program={} family={} op={}) [{}]",
+                    route.symbol,
+                    route.symbol,
+                    route.program,
+                    route.family,
+                    route.op,
+                    route.doc_anchor
+                );
+            }
+            OpCoverageVerdict::Infeasible(route) => {
+                let reason = match &route.reason {
+                    InfeasibleReason::NoOutOfLineBoundary { detail } => {
+                        format!("NoOutOfLineBoundary: {detail}")
+                    }
+                    InfeasibleReason::ProviderOnlyDispatch { detail } => {
+                        format!("ProviderOnlyDispatch: {detail}")
+                    }
+                };
+                println!(
+                    "COVERAGE: {} => INFEASIBLE ({reason}) covered_via={:?} [{}]",
+                    route.op, route.covered_via, route.doc_anchor
+                );
+            }
+        }
+    }
+    println!(
+        "Unsupported Issue-5 routes produce typed coverage verdicts + documentation, never silent absence."
+    );
+}
+
+/// 32B AAD marker (NEEDLE-prefixed associated data for the gap-4b
+/// AAD leg — the kernel AEAD path must traverse it, the dumps must
+/// never contain it).
+const H2_CANARY_AAD: &[u8; 32] = b"KPROBE-CANARY-AD-BUFFER-01234567";
+
+/// Canary gap 4b (aggregate side): live-traversal legs for AAD,
+/// digest, signature, and RNG-output markers. The base
+/// `canary_kcrypto` pins key/IV/plaintext/tag; these four
+/// never-list classes (kp2 §9) get their own plant+capture+scan
+/// legs here with per-marker positive controls (each marker provably
+/// traversed the kernel path under observation) and per-marker
+/// zero-occurrence scans of every dump.
+#[test]
+#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+fn canary_kcrypto_extended_markers() {
+    const TEST: &str = "canary_kcrypto_extended_markers";
+    let _guard = h2_suite_guard();
+    assert!(
+        H2_CANARY_AAD.starts_with(NEEDLE),
+        "AAD marker must start with the needle"
+    );
+    if !lane_ready(TEST) {
+        return;
+    }
+    let bytes = kcrypto_bytes();
+    let Some(sensor) = bringup_or_skip(TEST, &bytes) else {
+        return;
+    };
+    let coverage = resolve_hook_coverage().expect("coverage reads BTF");
+    // AAD leg needs AEAD encrypt+decrypt observed (mirror the base
+    // canary's gate); digest leg needs any digest-path hook.
+    let aead_usable = ["crypto_aead_encrypt", "crypto_aead_decrypt"]
+        .iter()
+        .all(|symbol| coverage.core.ids.contains_key(*symbol) && symbol_attached(&sensor, symbol))
+        && alg_fixture::aead_alg_available("gcm(aes)");
+    if !aead_usable {
+        println!(
+            "SKIP: {TEST}: AEAD hooks unusable or gcm(aes) unavailable — AAD leg inapplicable"
+        );
+        return;
+    }
+    let hash_usable = [
+        "crypto_ahash_digest",
+        "crypto_shash_digest",
+        "crypto_shash_finup",
+    ]
+    .iter()
+    .any(|symbol| coverage.core.ids.contains_key(*symbol) && symbol_attached(&sensor, symbol));
+    if !hash_usable {
+        println!("SKIP: {TEST}: no digest-path hook usable — digest leg inapplicable");
+        return;
+    }
+    // m-2 pre-leg snapshot: the positive controls below assert
+    // pre/post DELTAS, so pre-existing ambient rows cancel.
+    let rows_pre = dump_kagg_rows(&sensor);
+    // --- AAD leg: gcm(aes) with NEEDLE-prefixed associated data.
+    let tfm = match h2_alg_bind("aead", "gcm(aes)") {
+        Ok(tfm) => tfm,
+        Err((stage, errno)) => {
+            println!("SKIP: {TEST}: AEAD bind failed ({stage} errno={errno})");
+            return;
+        }
+    };
+    // SAFETY: `CANARY_KEY` outlives the call.
+    let keyed = unsafe {
+        libc::setsockopt(
+            tfm.0,
+            libc::SOL_ALG,
+            H2_ALG_SET_KEY,
+            alg_fixture::CANARY_KEY.as_ptr().cast::<libc::c_void>(),
+            alg_fixture::CANARY_KEY.len() as libc::socklen_t,
+        )
+    };
+    if keyed != 0 {
+        println!("SKIP: {TEST}: AEAD setkey failed errno={}", h2_errno());
+        return;
+    }
+    // Authsize 16 via the kernel quirk (null value, optlen carries it).
+    // SAFETY: null value, length-only.
+    let authed = unsafe {
+        libc::setsockopt(
+            tfm.0,
+            libc::SOL_ALG,
+            H2_ALG_SET_AEAD_AUTHSIZE,
+            std::ptr::null(),
+            16,
+        )
+    };
+    if authed != 0 {
+        println!("SKIP: {TEST}: AEAD authsize failed errno={}", h2_errno());
+        return;
+    }
+    let op = match h2_op_socket(&tfm) {
+        Ok(op) => op,
+        Err((stage, errno)) => {
+            println!("SKIP: {TEST}: AEAD accept failed ({stage} errno={errno})");
+            return;
+        }
+    };
+    let assoclen: u32 = H2_CANARY_AAD.len() as u32;
+    // SAFETY: `assoclen` outlives the call.
+    let aclen = unsafe {
+        libc::setsockopt(
+            op.0,
+            libc::SOL_ALG,
+            H2_ALG_SET_AEAD_ASSOCLEN,
+            (&assoclen as *const u32).cast::<libc::c_void>(),
+            4,
+        )
+    };
+    if aclen != 0 {
+        println!("SKIP: {TEST}: AEAD assoclen failed errno={}", h2_errno());
+        return;
+    }
+    let mut iv12 = [0u8; 12];
+    iv12.copy_from_slice(&alg_fixture::CANARY_IV[..12]);
+    for i in 0..5u32 {
+        // Encrypt: output is assoc echo || ct || tag (32+32+16).
+        let enc = match h2_aead_op(&op, true, &iv12, H2_CANARY_AAD, alg_fixture::CANARY_PT, 80) {
+            Ok(enc) => enc,
+            Err((stage, errno)) => panic!("h2 AAD leg: encrypt {i} failed ({stage} errno={errno})"),
+        };
+        assert_eq!(
+            &enc[..32],
+            H2_CANARY_AAD,
+            "AAD must traverse (assoc echo proves it)"
+        );
+        // Decrypt takes the encrypt block back (assoc inside).
+        let dec = match h2_aead_op(&op, false, &iv12, &enc[..32], &enc[32..], 64) {
+            Ok(dec) => dec,
+            Err((stage, errno)) => panic!("h2 AAD leg: decrypt {i} failed ({stage} errno={errno})"),
+        };
+        assert_eq!(&dec[..32], H2_CANARY_AAD, "decrypt assoc echo");
+        assert_eq!(&dec[32..], alg_fixture::CANARY_PT, "decrypt roundtrips");
+    }
+    // --- Digest leg: sha256 over NEEDLE plaintext, keep the digests.
+    let htfm = match h2_alg_bind("hash", "sha256") {
+        Ok(htfm) => htfm,
+        Err((stage, errno)) => {
+            println!("SKIP: {TEST}: hash bind failed ({stage} errno={errno})");
+            return;
+        }
+    };
+    let hop = match h2_op_socket(&htfm) {
+        Ok(hop) => hop,
+        Err((stage, errno)) => {
+            println!("SKIP: {TEST}: hash accept failed ({stage} errno={errno})");
+            return;
+        }
+    };
+    let mut digest = Vec::new();
+    for i in 0..5u32 {
+        match h2_hash_once(&hop, alg_fixture::CANARY_PT, 32) {
+            Ok(d) => {
+                assert_eq!(d.len(), 32, "sha256 digest width");
+                if digest.is_empty() {
+                    digest = d;
+                } else {
+                    assert_eq!(digest, d, "same input hashes identically");
+                }
+            }
+            Err((stage, errno)) => panic!("h2 digest leg: hash {i} failed ({stage} errno={errno})"),
+        }
+    }
+    // m-2 post-leg snapshot: closes the AEAD+digest observation
+    // window (signature/RNG legs run unobserved by design).
+    let rows_post = dump_kagg_rows(&sensor);
+    // --- Signature leg: RSA pkey_sign, keep the signature bytes (the
+    // sign path itself is unhooked — the SCAN is this leg).
+    let sig = {
+        const SIG_PREREQ: &str = "keyutils-working-pkey";
+        let Some(km) = h2_keymat(TEST, SIG_PREREQ) else {
+            return;
+        };
+        let sign = "P=$(keyctl padd asymmetric kp @s < \"$1\") || exit 14; \
+             keyctl pkey_sign \"$P\" 0 \"$2\" enc=pkcs1 > \"$3/sig.bin\" || exit 17";
+        let sargs = [km.priv_der.clone(), km.pdata.clone(), km.dir.clone()];
+        let Some(_) = h2_keyctl_session(TEST, SIG_PREREQ, sign, &sargs) else {
+            return;
+        };
+        let sig = std::fs::read(km.dir.join("sig.bin")).expect("sig written");
+        assert!(
+            sig.len() >= 128,
+            "RSA signature must be non-trivial: {}B",
+            sig.len()
+        );
+        sig
+    };
+    // --- RNG-output leg: raw generator bytes (the generate path is
+    // unobservable by design — the SCAN is this leg).
+    let rngout = {
+        const RNG_PREREQ: &str = "afalg-rng-std";
+        let rtfm = match h2_alg_bind("rng", "stdrng") {
+            Ok(rtfm) => rtfm,
+            Err((stage, errno)) => {
+                println!(
+                    "h2 RNG-output leg: AF_ALG rng/stdrng unavailable ({stage} errno={errno})"
+                );
+                print_env_gate_skip(TEST, RNG_PREREQ);
+                return;
+            }
+        };
+        let rop = match h2_op_socket(&rtfm) {
+            Ok(rop) => rop,
+            Err((stage, errno)) => {
+                println!("SKIP: {TEST}: rng accept failed ({stage} errno={errno})");
+                return;
+            }
+        };
+        let mut rngout = [0u8; 32];
+        match h2_read_exact(&rop, &mut rngout, "rng output") {
+            Ok(()) => rngout.to_vec(),
+            Err((stage, errno)) => panic!("h2 RNG-output leg failed ({stage} errno={errno})"),
+        }
+    };
+    // --- Positive controls: the sensor SAW the AEAD + digest legs
+    // (an unconfigured sensor would pass the scan trivially).
+    // Pre/post deltas bound to the oracle op counts (H-fix m-2,
+    // ambient-satisfies-count class): pre-existing ambient rows
+    // cancel, so foreign rows satisfy nothing with zero oracle ops
+    // observed. Lower bounds — ambient rows inside the window can
+    // only add: the oracle ran 5 encrypts + 5 decrypts + 5 digests,
+    // all rc 0.
+    let enc_delta = calls_delta_where(&rows_pre, &rows_post, |r| {
+        r.fam == KFAM_AEAD && r.op == KOP_ENC && r.alg == "gcm(aes)"
+    });
+    let dec_delta = calls_delta_where(&rows_pre, &rows_post, |r| {
+        r.fam == KFAM_AEAD && r.op == KOP_DEC && r.alg == "gcm(aes)"
+    });
+    let hash_delta = calls_delta_where(&rows_pre, &rows_post, |r| {
+        (r.fam == KFAM_AHASH || r.fam == KFAM_SHASH) && r.alg == "sha256"
+    });
+    println!(
+        "OBSERVED: AAD-leg gcm(aes) enc delta={enc_delta} dec delta={dec_delta}, digest-leg sha256 delta={hash_delta}"
+    );
+    assert!(
+        enc_delta >= 5,
+        "AAD-leg encrypt ops observed: {enc_delta} (oracle ran 5)"
+    );
+    assert!(
+        dec_delta >= 5,
+        "AAD-leg decrypt ops observed: {dec_delta} (oracle ran 5)"
+    );
+    assert!(
+        hash_delta >= 5,
+        "digest-leg hash ops observed: {hash_delta} (oracle ran 5)"
+    );
+    for row in rows_post.iter().filter(|r| {
+        (r.fam == KFAM_AEAD && r.alg == "gcm(aes)")
+            || ((r.fam == KFAM_AHASH || r.fam == KFAM_SHASH) && r.alg == "sha256")
+    }) {
+        println!(
+            "ROW: fam={} op={} res={} alg={} calls={}",
+            row.fam, row.op, row.res, row.alg, row.val.calls
+        );
+    }
+    println!("ORACLE: 5 AAD roundtrips + 5 sha256 digests + 1 RSA sign + 1 RNG read, all rc 0");
+    // --- Per-marker zero-occurrence scans (lengths in the message;
+    // digest/signature/RNG-output are pseudorandom — collisions ≈ 0).
+    let hay = dump_all_bytes(&sensor);
+    assert!(
+        !hay.is_empty(),
+        "haystack must be non-empty (dumps actually read)"
+    );
+    assert!(
+        !contains_bytes(&hay, NEEDLE),
+        "NEEDLE (key/IV/PT/AAD inputs) leaked into dumps ({} bytes scanned)",
+        hay.len()
+    );
+    assert!(
+        !contains_bytes(&hay, H2_CANARY_AAD),
+        "AAD marker (32B) leaked into dumps ({} bytes scanned)",
+        hay.len()
+    );
+    assert!(
+        !contains_bytes(&hay, &digest),
+        "digest marker ({}B) leaked into dumps ({} bytes scanned)",
+        digest.len(),
+        hay.len()
+    );
+    assert!(
+        !contains_bytes(&hay, &sig),
+        "signature marker ({}B) leaked into dumps ({} bytes scanned)",
+        sig.len(),
+        hay.len()
+    );
+    assert!(
+        !contains_bytes(&hay, &rngout),
+        "RNG-output marker ({}B) leaked into dumps ({} bytes scanned)",
+        rngout.len(),
         hay.len()
     );
 }

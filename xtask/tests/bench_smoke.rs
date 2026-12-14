@@ -46,8 +46,8 @@ fn bench_partial_or_clean_case() {
     for key in ["kernel=", "cpu=", "nproc=", "rustc="] {
         assert!(machine.contains(key), "machine line lacks {key}: {machine}");
     }
-    // All four suite rows present, values recorded (never asserted here).
-    for suite in ["attach", "drain", "elf", "e2e"] {
+    // All five suite rows present, values recorded (never asserted here).
+    for suite in ["attach", "drain", "elf", "e2e", "kcrypto-fields"] {
         suite_row(&stdout, suite);
     }
     // Partial exit means attach/drain honestly denied (unprivileged).
@@ -83,12 +83,12 @@ fn bench_json_case() {
             .is_ok()
     );
     let suites = json["suites"].as_array().expect("suites array");
-    assert_eq!(suites.len(), 4);
+    assert_eq!(suites.len(), 5);
     let names: Vec<&str> = suites
         .iter()
         .map(|s| s["name"].as_str().expect("name"))
         .collect();
-    assert_eq!(names, ["attach", "drain", "elf", "e2e"]);
+    assert_eq!(names, ["attach", "drain", "elf", "e2e", "kcrypto-fields"]);
     for suite in suites {
         let status = suite["status"].as_str().expect("status");
         assert!(["ok", "denied"].contains(&status), "bad status {status}");
