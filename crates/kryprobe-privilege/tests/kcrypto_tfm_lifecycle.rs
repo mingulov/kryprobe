@@ -2522,7 +2522,14 @@ const LC_CANARY_AAD: &[u8; 32] = b"KPROBE-CANARY-AD-BUFFER-01234567";
 
 /// Exact lane env-gate marker (sudo_lane.py matches the complete line).
 fn lc_print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
+    println!("{}", lc_env_gate_skip_line(test, prereq));
+}
+
+/// The exact marker line (split from the printer so the R2-I1
+/// no-over-fix test pins the spelling byte-for-byte; mirrors the
+/// canary file's `env_gate_skip_line`).
+fn lc_env_gate_skip_line(test: &str, prereq: &str) -> String {
+    format!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md")
 }
 
 /// `accept` an op socket (asserts — broken control fails loud).
@@ -2700,12 +2707,16 @@ fn lc_keymat(test: &str, prereq: &str) -> Option<LcKeymat> {
         if out.status.success() {
             return Some(());
         }
+        // A failing openssl run is breakage, never host-prereq
+        // variance (R2-I1 mirror of the canary I-2 closure):
+        // openssl touches no keyring, and the lane doc lists no
+        // openssl failure among the env-skip shapes. Loud `SKIP:`
+        // (lane FAIL), never the env-gate marker.
         println!(
-            "h2lc oracle: {prog} {} failed: {}",
+            "SKIP: h2lc oracle: {prog} {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         );
-        lc_print_env_gate_skip(test, prereq);
         None
     };
     run(
@@ -2741,6 +2752,50 @@ fn lc_keymat(test: &str, prereq: &str) -> Option<LcKeymat> {
     Some(km)
 }
 
+/// Recognized prerequisite-absence exit codes for the H2LC
+/// keyctl sign script (tier-1 R2-I1, malfunction-as-skip class —
+/// mirror of the canary `h2_keyctl_prereq_reason`). The sign leg
+/// stages exactly two typed sentinels (`|| exit 14` padd,
+/// `|| exit 17` sign), and docs/lane-environment.md
+/// (`keyutils-working-pkey`) env-skips exactly these host shapes. No
+/// other code is recognized here: 15/16/18 belong to the canary
+/// scripts' encrypt/decrypt/verify stages, never to this leg, so
+/// they stay loud. Returns the lane log reason for a recognized
+/// code, `None` for anything else (sh errors, keyctl usage
+/// failures — all breakage, never a skip).
+fn h2lc_keyctl_prereq_reason(code: i32) -> Option<&'static str> {
+    match code {
+        14 => Some("padd failed (needs pkcs8_key_parser / session keyring)"),
+        17 => Some("sign failed (FIPS pkcs1pad refusal?)"),
+        _ => None,
+    }
+}
+
+/// Classified H2LC keyctl session outcome (R2-I1, mirrors
+/// `H2KeyctlOutcome`): success passes through, `PrereqAbsent`
+/// carries the env-gate reason, and `UnexpectedFailure` carries the
+/// raw status text for the loud lane-FAIL line — a crash/signal/
+/// unrecognized exit is NEVER a skip (the lane FAILs on the `SKIP:`
+/// text, never ENV_GATED_SKIP; see scripts/sudo_lane.py::
+/// body_verdict).
+enum H2lcKeyctlOutcome {
+    Success,
+    PrereqAbsent(&'static str),
+    UnexpectedFailure(String),
+}
+
+fn h2lc_keyctl_outcome(status: &std::process::ExitStatus) -> H2lcKeyctlOutcome {
+    if status.success() {
+        return H2lcKeyctlOutcome::Success;
+    }
+    match status.code().and_then(h2lc_keyctl_prereq_reason) {
+        Some(reason) => H2lcKeyctlOutcome::PrereqAbsent(reason),
+        // Signal death has no code (`code()` is None) and lands
+        // here alongside every unrecognized nonzero.
+        None => H2lcKeyctlOutcome::UnexpectedFailure(status.to_string()),
+    }
+}
+
 /// Index of the first tapped record carrying `needle`, or `None`.
 fn raw_carries_bytes(raw_all: &[Vec<u8>], needle: &[u8]) -> Option<usize> {
     raw_all.iter().position(|record| {
@@ -2767,6 +2822,81 @@ fn h2lc_raw_carries_bytes_trips_on_exact_needles() {
     );
     // A needle longer than the record never trips (no panic).
     assert_eq!(raw_carries_bytes(&[vec![0u8; 8]], &digest), None);
+}
+
+#[test]
+fn h2lc_keyctl_outcome_recognized_absent_is_skip_shaped() {
+    // R2-I1 no-over-fix control: the sign leg's own stage
+    // sentinels (14 padd, 17 sign) still classify prereq-absent
+    // (the marker path), through REAL child statuses.
+    for code in [14, 17] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .output()
+            .expect("sh must run");
+        assert!(!out.status.success());
+        assert!(
+            matches!(
+                h2lc_keyctl_outcome(&out.status),
+                H2lcKeyctlOutcome::PrereqAbsent(_)
+            ),
+            "exit {code} must stay a recognized prereq absence"
+        );
+        assert!(h2lc_keyctl_prereq_reason(code).is_some());
+    }
+    // The marker the prereq-absent arm prints is lane-exact.
+    assert_eq!(
+        lc_env_gate_skip_line("lifecycle_canary_extended_markers", "keyutils-working-pkey"),
+        "SKIP (env-gated): lifecycle_canary_extended_markers requires keyutils-working-pkey; see docs/lane-environment.md"
+    );
+}
+
+#[test]
+fn h2lc_keyctl_outcome_crash_and_stray_nonzero_stay_loud() {
+    // Tier-1 R2-I1 replay: a crashing oracle child (SIGSEGV, the
+    // simulated crash) and a nonzero outside the recognized set must
+    // NEVER classify prereq-absent — both stay loud (lane FAIL,
+    // never skip). 15/16/18 are stray HERE (canary-only stages —
+    // this leg stages no encrypt/decrypt/verify), so they stay loud
+    // too.
+    let segv = std::process::Command::new("sh")
+        .args(["-c", "kill -11 $$"])
+        .output()
+        .expect("sh must run");
+    assert!(
+        segv.status.code().is_none(),
+        "a SIGSEGV death carries no exit code"
+    );
+    assert!(
+        matches!(
+            h2lc_keyctl_outcome(&segv.status),
+            H2lcKeyctlOutcome::UnexpectedFailure(_)
+        ),
+        "a crashed child must stay loud"
+    );
+    for code in [1, 2, 3, 13, 15, 16, 18, 19, 126, 127] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .output()
+            .expect("sh must run");
+        assert!(
+            matches!(
+                h2lc_keyctl_outcome(&out.status),
+                H2lcKeyctlOutcome::UnexpectedFailure(_)
+            ),
+            "exit {code} is outside the recognized set — must stay loud"
+        );
+        assert!(h2lc_keyctl_prereq_reason(code).is_none());
+    }
+    // Exit 0 is success, never either failure arm.
+    let ok = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .output()
+        .expect("sh must run");
+    assert!(matches!(
+        h2lc_keyctl_outcome(&ok.status),
+        H2lcKeyctlOutcome::Success
+    ));
 }
 
 #[test]
@@ -2879,16 +3009,8 @@ fn lifecycle_canary_extended_markers() {
             .arg(&km.pdata)
             .arg(&km.dir)
             .output();
-        match out {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                println!(
-                    "h2lc oracle: keyctl sign failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-                lc_print_env_gate_skip(TEST, SIG_PREREQ);
-                return;
-            }
+        let out = match out {
+            Ok(out) => out,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 println!("h2lc oracle: cannot run keyctl (missing tool)");
                 lc_print_env_gate_skip(TEST, SIG_PREREQ);
@@ -2896,6 +3018,31 @@ fn lifecycle_canary_extended_markers() {
             }
             Err(err) => {
                 println!("SKIP: h2lc oracle cannot run keyctl: {err:?}");
+                return;
+            }
+        };
+        // R2-I1: the exit classifies (canary I-2 mirror) — a
+        // RECOGNIZED prerequisite absence (the 14/17 stage
+        // sentinels) prints the exact env-gate marker, while a
+        // crash, signal death, or unrecognized nonzero prints the
+        // loud `SKIP:` lane-FAIL line (fail, never skip).
+        println!(
+            "keyctl session rc={} stdout={:?} stderr={:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        match h2lc_keyctl_outcome(&out.status) {
+            H2lcKeyctlOutcome::Success => {}
+            H2lcKeyctlOutcome::PrereqAbsent(reason) => {
+                println!("h2lc oracle: keyctl session prereq-absent ({reason})");
+                lc_print_env_gate_skip(TEST, SIG_PREREQ);
+                return;
+            }
+            H2lcKeyctlOutcome::UnexpectedFailure(status) => {
+                println!(
+                    "SKIP: h2lc oracle: keyctl session FAILED unexpectedly (status={status} — crash or unrecognized failure, not a recognized prereq absence; lane FAIL, never a skip)"
+                );
                 return;
             }
         }

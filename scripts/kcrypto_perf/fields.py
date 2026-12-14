@@ -266,18 +266,36 @@ SETKEY_EXERCISE_DRIVERS = ("skcipher", "aead")
 # withheld, never all-or-nothing either way.
 CREDIT_EXERCISE_NEED = {"p2": "setkey_rows", "p3": "aead_rows"}
 
+# Observed leg modes (H-fix NC-C, missing-mode class): the only
+# legs.tsv `mode` values that ran an observer. The campaign driver
+# always emits `mode` (kcrypto-perf.py leg generation), so a row
+# with a missing or unknown mode is a malformed receipt — never an
+# observation. `disabled` legs ran the driver only (no observer);
+# any other unlisted spelling is refused loudly at conformance.
+OBSERVED_LEG_MODES = ("aggregation", "full-details")
+
+
+def leg_observed(leg: dict) -> bool:
+    """True when the legs.tsv row ran an observer (H-fix NC-C).
+
+    Only a known observed mode counts; missing (`mode` key
+    absent) and unknown modes are NOT observed.
+    """
+    return leg.get("mode") in OBSERVED_LEG_MODES
+
 
 def exercise_counts(legs: list) -> dict:
     """Observed-leg exercise counts by capture (H-fix I-1).
 
-    Counts legs.tsv rows over OBSERVED legs only (mode != disabled
-    — a disabled leg ran no observer, so its stimulus proves
-    nothing): `aead_rows` legs ran AEAD traffic, `setkey_rows` legs
-    ran traffic that keys an AF_ALG tfm. Both derive from the
-    receipt's own staged legs (mechanism, never assertion); unknown
-    or missing drivers count for neither.
+    Counts legs.tsv rows over OBSERVED legs only (leg_observed —
+    a disabled leg ran no observer, so its stimulus proves
+    nothing, and a missing/unknown mode is a malformed receipt,
+    never an observation): `aead_rows` legs ran AEAD traffic,
+    `setkey_rows` legs ran traffic that keys an AF_ALG tfm. Both
+    derive from the receipt's own staged legs (mechanism, never
+    assertion); unknown or missing drivers count for neither.
     """
-    observed = [leg for leg in legs if leg.get("mode") != "disabled"]
+    observed = [leg for leg in legs if leg_observed(leg)]
     return {
         "aead_rows": sum(1 for leg in observed
                         if leg.get("driver") in AEAD_EXERCISE_DRIVERS),
@@ -290,12 +308,21 @@ def credited_fields(config: str, profile: str, verdict: dict) -> tuple:
     """Fields a receipt may credit toward v0.5.0 budgets (R-P14).
 
     Non-empty only when the receipt is budgeted, isolated, and
-    CONFORMANT — AND the field's capture was actually exercised by
-    the observed legs (H-fix I-1: gate words prove capture was ON,
-    the exercised counts prove traffic flowed through it). Every
-    other shape — envelopes, UNPROVEN-GATE, NO-OBSERVED-LEGS, any
-    refusal, an unexercised capture, a verdict without the exercised
-    stamp — credits nothing.
+    CONFORMANT — AND the field's capture was exercised per the
+    observed-leg driver stamps (H-fix I-1: gate words prove
+    capture was ON; the exercised counts record that the receipt
+    STAMPS the matching stimulus, i.e. the campaign driver ran
+    that workload class on an observed leg — H-fix NC-B: a stamp,
+    not proof traffic flowed, since the driver column is written
+    before the run and capture rows are not re-derived here). A
+    stamp alone therefore never suffices: the coordinator wiring
+    (U-INT4) MUST conjoin this function's output with the budget
+    PASS and per-leg validity (driver summary class and rc
+    reconciled against the stamp — a leg whose summary shows the
+    stamped workload never ran fails validity even when stamped).
+    Every other shape — envelopes, UNPROVEN-GATE,
+    NO-OBSERVED-LEGS, any refusal, an unexercised capture, a
+    verdict without the exercised stamp — credits nothing.
     """
     if verdict.get("verdict") != "CONFORMANT":
         return ()
@@ -449,12 +476,15 @@ def check_conformance(cell_dir, set_entry: dict, legs: list) -> dict:
     resolved own gate read 0 — capture unproven, budget-ineligible),
     or a loud refusal (MISSING-EVIDENCE, CONFIG-MISMATCH,
     PROFILE-MISMATCH, GATE-MISMATCH, DUPLICATE-EVIDENCE,
-    NO-OBSERVED-LEGS). Disabled-side legs carry no evidence (no
-    observer) and are skipped. The verdict also stamps the budgeted
-    flag (R-P14), the isolation proof for the (config, profile), and
-    the exercised counts (H-fix I-1: observed-leg AEAD/setkey row
-    counts from the receipt's own staged legs — credited_fields
-    withholds credit for unexercised captures).
+    NO-OBSERVED-LEGS, UNKNOWN-LEG-MODE). Disabled-side legs carry
+    no evidence (no observer) and are skipped; legs with a missing
+    or unknown mode are refused loudly (H-fix NC-C — a malformed
+    receipt row, never an observation). The verdict also stamps
+    the budgeted flag (R-P14), the isolation proof for the
+    (config, profile), and the exercised counts (H-fix I-1:
+    observed-leg AEAD/setkey row counts from the receipt's own
+    staged legs — credited_fields withholds credit for
+    unexercised captures).
     """
     config = set_entry.get("field_config")
     want_profile = {"aggregation": "api-returns",
@@ -473,7 +503,7 @@ def check_conformance(cell_dir, set_entry: dict, legs: list) -> dict:
         verdict["legs"][leg_id] = code
         verdict["verdict"] = code
 
-    observed = [leg for leg in legs if leg.get("mode") != "disabled"]
+    observed = [leg for leg in legs if leg_observed(leg)]
     # Stamped before every return (uniform shape on conformant and
     # refusal verdicts alike — refusals credit nothing via the
     # verdict gate, never via a missing stamp).
@@ -492,6 +522,11 @@ def check_conformance(cell_dir, set_entry: dict, legs: list) -> dict:
         if leg.get("mode") == "disabled":
             verdict["legs"][leg_id] = "BASELINE-NO-OBSERVER"
             continue
+        if not leg_observed(leg):
+            # H-fix NC-C: a missing or unknown mode is a malformed
+            # receipt row — refuse loudly, never treat as observed.
+            fail(leg_id, "UNKNOWN-LEG-MODE")
+            return verdict
         evidence = find_leg_evidence(cell_dir, leg_id)
         if evidence is None:
             fail(leg_id, "MISSING-EVIDENCE")

@@ -22,9 +22,9 @@ from kcrypto_perf.fields import (AGG_CONFIGS, CONFIGS, FIELD_AGG_CAPTURE,
                                  FIELD_LIFECYCLE_CAPTURE, FieldConfigError,
                                  QUALIFIED_KERNELS, check_conformance,
                                  credited_fields, evidence_line, exercise_counts,
-                                 isolation_verdict, mask_for, parse_config,
-                                 parse_evidence_line, twin_contract,
-                                 validate_v050_manifest)
+                                 isolation_verdict, leg_observed, mask_for,
+                                 parse_config, parse_evidence_line,
+                                 twin_contract, validate_v050_manifest)
 from kcrypto_perf.manifest import load_manifest
 
 
@@ -633,6 +633,113 @@ class ExerciseCreditTest(unittest.TestCase):
                    "budgeted": True}
         self.assertEqual(
             credited_fields("p3-only", "api-returns", stamped), ())
+
+
+class MissingModeTest(unittest.TestCase):
+    """H-fix NC-C (missing-mode class): a legs.tsv row with a
+    missing or unknown `mode` is a malformed receipt — never an
+    observation."""
+
+    def test_missing_and_unknown_modes_not_observed(self):
+        # Tier-1 NC-C replay verbatim: a no-`mode` aead leg used to
+        # count as observed (aead_rows 1, CONFORMANT, p3 credit).
+        # Now it exercises nothing, like disabled legs.
+        for legs in ([{"leg_id": "leg00B", "driver": "aead"}],
+                     [{"leg_id": "leg00B", "mode": "quantum",
+                       "driver": "aead"}]):
+            self.assertEqual(
+                exercise_counts(legs),
+                {"aead_rows": 0, "setkey_rows": 0}, legs)
+            self.assertFalse(leg_observed(legs[0]), legs)
+        self.assertTrue(leg_observed({"mode": "aggregation"}))
+        self.assertTrue(leg_observed({"mode": "full-details"}))
+        self.assertFalse(leg_observed({"mode": "disabled"}))
+
+    def test_missing_mode_leg_refuses_loudly(self):
+        # The malformed row refuses at conformance (typed refusal,
+        # never a silent pass), so it credits nothing. A healthy
+        # observed leg rides along so the row reaches the per-leg
+        # arm (a lone malformed row refuses one step earlier —
+        # see the empty test below).
+        line = ("kryprobe_perf_fields: config=p3-only "
+                "profile=api-returns aead_len_ok=1 setkey_ok=0 "
+                "tfm_flags_present=0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = _stage_cell(Path(tmp), {"leg00B": line})
+            good = {"leg_id": "leg00B", "mode": "aggregation",
+                    "driver": "aead"}
+            for bad in ({"leg_id": "leg00C", "driver": "aead"},
+                        {"leg_id": "leg00C", "mode": "quantum",
+                         "driver": "aead"}):
+                verdict = check_conformance(
+                    cell, _p3only_set(), [good, bad])
+                self.assertEqual(verdict["verdict"], "UNKNOWN-LEG-MODE",
+                                 bad)
+                self.assertEqual(verdict["legs"]["leg00C"],
+                                 "UNKNOWN-LEG-MODE", bad)
+                self.assertEqual(
+                    credited_fields("p3-only", "api-returns", verdict),
+                    (), bad)
+
+    def test_budgeted_only_malformed_modes_refuses_empty(self):
+        # No observed leg staged at all: the budgeted set refuses
+        # before the per-leg loop (empty-as-success stays closed).
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = _stage_cell(Path(tmp), {})
+            verdict = check_conformance(
+                cell, _p3only_set(),
+                [{"leg_id": "leg00B", "driver": "aead"}])
+        self.assertEqual(verdict["verdict"], "NO-OBSERVED-LEGS")
+
+
+class StampBoundaryTest(unittest.TestCase):
+    """H-fix NC-B (stamp contract): the exercise counts are a
+    driver stamp (planned stimulus), not proof traffic flowed —
+    credit always requires the verdict conjunction here AND the
+    budget/validity conjunction at coordinator wiring (U-INT4).
+    Documents + pins the boundary; no behavior change."""
+
+    def test_stamp_alone_never_credits(self):
+        # An aead-stamped verdict with no traffic anywhere still
+        # requires every conjunct this function enforces: drop any
+        # one and credit vanishes.
+        stamped = {"verdict": "CONFORMANT", "isolated": True,
+                   "budgeted": True,
+                   "exercised": {"aead_rows": 1, "setkey_rows": 1}}
+        self.assertEqual(
+            credited_fields("p3-only", "api-returns", stamped), ("p3",))
+        for drop in ({"verdict": "UNPROVEN-GATE"}, {"isolated": False},
+                     {"budgeted": False},
+                     {"exercised": {"aead_rows": 0, "setkey_rows": 1}}):
+            weakened = dict(stamped, **drop)
+            self.assertEqual(
+                credited_fields("p3-only", "api-returns", weakened),
+                (), drop)
+
+    def test_stamp_only_cell_documents_wiring_conjunct(self):
+        # Tier-1 NC-B probe shape verbatim: a staged cell holding
+        # only the loader evidence line plus an aead-stamped
+        # observed leg — no traffic anywhere in the cell. The
+        # receipt conforms and stamps aead_rows 1 (the stamp is
+        # trusted at this layer by design); the docstring contract
+        # pins that U-INT4 wiring must still conjoin budget PASS +
+        # leg validity before treating p3 as measured.
+        line = ("kryprobe_perf_fields: config=p3-only "
+                "profile=api-returns aead_len_ok=1 setkey_ok=0 "
+                "tfm_flags_present=0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = _stage_cell(Path(tmp), {"leg00B": line})
+            verdict = check_conformance(
+                cell, _p3only_set(),
+                [{"leg_id": "leg00A", "mode": "disabled",
+                  "driver": "aead"},
+                 {"leg_id": "leg00B", "mode": "aggregation",
+                  "driver": "aead"}])
+        self.assertEqual(verdict["verdict"], "CONFORMANT")
+        self.assertEqual(verdict["exercised"],
+                         {"aead_rows": 1, "setkey_rows": 1})
+        self.assertEqual(
+            credited_fields("p3-only", "api-returns", verdict), ("p3",))
 
 
 class InventoryMechanismTest(unittest.TestCase):
