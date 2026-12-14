@@ -2112,8 +2112,11 @@ def fields_set_entry(stage: dict, manifest: dict):
         entry = find_set(manifest, stage["set"])
     except (KeyError, ValueError):
         return None, f"fields conformance: unknown set {stage['set']!r}"
-    if not entry.get("field_config"):
+    if "field_config" not in entry:
         return None, None
+    # N-1: present-but-falsy is not legacy-absent — fail closed.
+    if not entry["field_config"]:
+        return None, "fields conformance: empty field_config"
     return entry, None
 
 
@@ -2263,7 +2266,7 @@ def verify_cell(cell_dir: Path, manifest: dict, check_imported: bool = False,
     if set_entry is not None:
         try:
             conf = kfields.check_conformance(cell_dir, set_entry, spec)
-        except ValueError as err:
+        except (ValueError, TypeError) as err:
             verdict["errors"].append(
                 f"fields conformance refused: {err}")
             return verdict
@@ -3042,7 +3045,7 @@ def judge_set(set_id: str, cell_verdicts: list, manifest: dict) -> dict:
             ratios_p99, lo=None, hi=budgets["B2_p99_ratio_max"])
         out["B1"] = b1
         out["B2"] = b2
-        if b1 == "PASS" and b2 == "PASS" and entry.get("field_config"):
+        if b1 == "PASS" and b2 == "PASS" and "field_config" in entry:
             # U-INT4 NC-B: budget PASS alone is not MEASURED for
             # field sets — conjoin exercised credit + per-leg
             # driver reconciliation (a conjunction failure is

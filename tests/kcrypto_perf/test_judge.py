@@ -609,6 +609,14 @@ class FieldsWiringTest(unittest.TestCase):
             CLI.fields_set_entry(
                 {"kind": "set", "set": "S"}, {"global": {}}),
             (None, None))
+        # N-1: present-but-falsy is loud at the gate, never legacy.
+        for falsy in ("", None, []):
+            got, err = CLI.fields_set_entry(
+                {"kind": "set", "set": "P-4K-agg-001"},
+                self._manifest({"id": "P-4K-agg-001",
+                                "field_config": falsy}))
+            self.assertIsNone(got)
+            self.assertIn("empty field_config", err)
 
     def _cell(self, credited, legs):
         return {"cell": "c0", "errors": [],
@@ -724,6 +732,33 @@ class FieldsWiringTest(unittest.TestCase):
             conf = verdict["fields"]
             self.assertEqual(conf["verdict"], "CONFORMANT")
             self.assertEqual(conf["credited_fields"], ("p2",))
+
+    def test_verify_cell_falsy_config_invalid(self):
+        # N-1 end to end: falsy field_config INVALIDs at verify.
+        for falsy in ("", None, []):
+            with tempfile.TemporaryDirectory(prefix="t14w") as tmp:
+                cell = _observed_cell(tmp, field_config="p2-only")
+                manifest = {
+                    "_manifest_sha256": "MANIFEST",
+                    "global": {"warmup_s": 10.0, "measure_s": 30.0},
+                    "sets": [{"id": "S", "field_config": falsy,
+                              "mode": "aggregation",
+                              "budgeted": True}]}
+                verdict = CLI.verify_cell(cell, manifest)
+                self.assertEqual(len(verdict.get("errors")), 1,
+                                 falsy)
+                self.assertIn("empty field_config",
+                              verdict["errors"][0], falsy)
+
+    def test_conjunction_falsy_config_invalid(self):
+        # N-1 judge side: falsy config reaching the conjunction
+        # fails closed on empty expected (never budget PASS).
+        entry = {"id": "S", "field_config": "",
+                 "mode": "aggregation", "budgeted": True}
+        cell = self._cell(("p2",), [self._leg()])
+        reasons, obs = CLI.check_measured_conjunction(entry, [cell])
+        self.assertTrue(any("not MEASURED" in r for r in reasons))
+        self.assertEqual(obs["expected"], [])
 
     def test_verify_cell_unknown_config_invalid(self):
         # I-2: a bad field_config INVALIDs the cell, never aborts.
