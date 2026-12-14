@@ -598,11 +598,17 @@ class FieldsWiringTest(unittest.TestCase):
             (None, None))
         self.assertEqual(
             CLI.fields_set_entry({"kind": "set"}, man), (None, None))
-        # M-2: a set id absent from the manifest is loud, not a skip.
+        # M-2: a set id absent from a manifest that HAS a set
+        # list is loud, not a skip.
         got, err = CLI.fields_set_entry(
             {"kind": "set", "set": "nope"}, man)
         self.assertIsNone(got)
         self.assertIn("unknown set", err)
+        # Legacy manifest shape (no set list at all): silent skip.
+        self.assertEqual(
+            CLI.fields_set_entry(
+                {"kind": "set", "set": "S"}, {"global": {}}),
+            (None, None))
 
     def _cell(self, credited, legs):
         return {"cell": "c0", "errors": [],
