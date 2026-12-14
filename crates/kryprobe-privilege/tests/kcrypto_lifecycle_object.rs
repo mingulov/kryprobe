@@ -35,6 +35,14 @@ fn test_offsets() -> LifecycleOffsets {
         aead_req_assoclen: 4,
         aead_base: 8,
         aead_authsize: 0,
+        tfm_flags_off: 0,
+        tfm_flags_present: true,
+        alg_name: 0,
+        task_flags: 0,
+        pf_kthread: 0,
+        task_group_leader: 0,
+        task_start_time: 0,
+        entry_present: false,
     }
 }
 use kryprobe_privilege::kcrypto_lifecycle::profile::{
@@ -139,9 +147,21 @@ fn h01_lifecycle_map_table_is_exact_and_dot_free() {
     // T07-final counter shape, P4-grown to 18 lanes, which the BPF
     // object must match byte-for-byte (pairing state is
     // kernel-owned — no slot, quarantine, or overflow tables).
-    assert_eq!(LIFECYCLE_MAPS.len(), 5);
+    assert_eq!(LIFECYCLE_MAPS.len(), 8);
     let names: Vec<&str> = LIFECYCLE_MAPS.iter().map(|(n, _)| *n).collect();
-    assert_eq!(names, ["LCFG", "LRING", "LLOSS", "LAGG", "LCTR"]);
+    assert_eq!(
+        names,
+        [
+            "LCFG",
+            "LRING",
+            "LLOSS",
+            "LAGG",
+            "LCTR",
+            "KSETKEY",
+            "KTOK",
+            "LSETKLOSS"
+        ]
+    );
     for name in &names {
         assert!(!name.contains('.'), "R3 dot-free gate: {name}");
     }
@@ -157,7 +177,7 @@ fn h01_lifecycle_map_table_is_exact_and_dot_free() {
         MapDims {
             map_type: 2,
             key_size: 4,
-            value_size: 80,
+            value_size: 112,
             max_entries: 1,
         }
     );
@@ -211,11 +231,12 @@ fn h01_zeroed_config_fails_closed() {
     assert!(validate_lifecycle_config(0x31434c4b, 2, 0).is_err());
     assert!(validate_lifecycle_config(0x31434c4b, 3, 0).is_err());
     assert!(validate_lifecycle_config(0x31434c4b, 4, 0).is_err());
-    assert!(validate_lifecycle_config(0x31434c4b, 6, 0).is_ok());
+    assert!(validate_lifecycle_config(0x31434c4b, 6, 0).is_err());
+    assert!(validate_lifecycle_config(0x31434c4b, 8, 0).is_ok());
 }
 
 #[test]
-fn f1_lcfg_readback_validates_full_80_bytes() {
+fn f1_lcfg_readback_validates_full_112_bytes() {
     // Round-1 finding (sol-M1/astra-M1): the verify path read the
     // LCFG value into an 8-byte u64 (72-byte stack overwrite at the
     // v6 80-byte width). The read-back verifier takes the full 80
@@ -239,21 +260,29 @@ fn f1_lcfg_readback_validates_full_80_bytes() {
         aead_req_assoclen: 0,
         aead_base: 0,
         aead_authsize: 0,
+        tfm_flags_off: 0,
+        tfm_flags_present: true,
+        alg_name: 0,
+        task_flags: 0,
+        pf_kthread: 0,
+        task_group_leader: 0,
+        task_start_time: 0,
+        entry_present: false,
     };
     let good = lifecycle_config_bytes(&off, 16, true);
-    assert_eq!(good.len(), 80);
+    assert_eq!(good.len(), 112);
     // P4 v5: the fixture op words ride at 48/52 (offset 16 here is
     // the test's arbitrary value — the live arm BTF-resolves it).
     assert_eq!(u32::from_le_bytes(good[48..52].try_into().unwrap()), 16);
     assert_eq!(u32::from_le_bytes(good[52..56].try_into().unwrap()), 1);
-    assert_eq!(u32::from_le_bytes(good[4..8].try_into().unwrap()), 6);
+    assert_eq!(u32::from_le_bytes(good[4..8].try_into().unwrap()), 8);
     assert!(verify_lifecycle_config_bytes(&good, &good).is_ok());
     assert!(matches!(
         verify_lifecycle_config_bytes(&good[..8], &good),
         Err(ConfigVerifyError::BadLength { got: 8 })
     ));
     assert!(matches!(
-        verify_lifecycle_config_bytes(&[0u8; 80], &good),
+        verify_lifecycle_config_bytes(&[0u8; 112], &good),
         Err(ConfigVerifyError::BadMagic)
     ));
     let mut bad_version = good;
@@ -303,6 +332,14 @@ fn t07_lcfg_disarm_flips_flags_word_only() {
         aead_req_assoclen: 0,
         aead_base: 0,
         aead_authsize: 0,
+        tfm_flags_off: 0,
+        tfm_flags_present: true,
+        alg_name: 0,
+        task_flags: 0,
+        pf_kthread: 0,
+        task_group_leader: 0,
+        task_start_time: 0,
+        entry_present: false,
     };
     let armed = lifecycle_config_bytes(&off, 16, true);
     let disarmed = disarm_config_bytes(&armed);
@@ -363,12 +400,20 @@ fn t07_lcfg_v3_carries_chase_offsets() {
         aead_req_assoclen: 64,
         aead_base: 68,
         aead_authsize: 72,
+        tfm_flags_off: 0,
+        tfm_flags_present: true,
+        alg_name: 0,
+        task_flags: 0,
+        pf_kthread: 0,
+        task_group_leader: 0,
+        task_start_time: 0,
+        entry_present: false,
     };
     let bytes = lifecycle_config_bytes(&off, 0, false);
-    assert_eq!(bytes.len(), 80);
+    assert_eq!(bytes.len(), 112);
     let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
     assert_eq!(word(0), 0x31434c4b, "magic");
-    assert_eq!(word(4), 6, "version 6");
+    assert_eq!(word(4), 8, "version 8");
     assert_eq!(word(8), 0, "flags");
     assert_eq!(word(12), 32, "tfm_alg");
     assert_eq!(word(16), 188, "alg_drv");
@@ -384,7 +429,9 @@ fn t07_lcfg_v3_carries_chase_offsets() {
     assert_eq!(word(64), 64, "aead_req_assoclen");
     assert_eq!(word(68), 68, "aead_base");
     assert_eq!(word(72), 72, "aead_authsize");
-    assert!(bytes[76..].iter().all(|b| *b == 0), "reserved tail zero");
+    assert_eq!(word(80), 0, "tfm_flags_off (test offsets resolve 0)");
+    assert_eq!(word(84), 1, "tfm_flags_present");
+    assert!(bytes[76..80].iter().all(|b| *b == 0), "reserved word zero");
 }
 
 #[test]
@@ -408,6 +455,14 @@ fn t07_lcfg_verify_checks_tail_against_written() {
         aead_req_assoclen: 0,
         aead_base: 0,
         aead_authsize: 0,
+        tfm_flags_off: 0,
+        tfm_flags_present: true,
+        alg_name: 0,
+        task_flags: 0,
+        pf_kthread: 0,
+        task_group_leader: 0,
+        task_start_time: 0,
+        entry_present: false,
     };
     let good = lifecycle_config_bytes(&off, 16, true);
     assert!(verify_lifecycle_config_bytes(&good, &good).is_ok());
@@ -671,7 +726,7 @@ fn valid_lifecycle_fixture() -> Vec<u8> {
 fn h02_valid_session_object_parses() {
     let bytes = valid_lifecycle_fixture();
     let parsed = parse_lifecycle_object(&bytes).expect("valid fixture must parse");
-    assert_eq!(parsed.maps.len(), 5);
+    assert_eq!(parsed.maps.len(), 8);
     assert_eq!(parsed.programs.len(), 10);
     for prog in &parsed.programs {
         assert_eq!(prog.insns.len(), 1, "{} stream drifted", prog.name);
@@ -1122,17 +1177,17 @@ fn bringup_gate_passes_only_when_every_required_edge_loaded() {
 
 #[test]
 fn bringup_config_bytes_carry_exact_magic_version() {
-    // The 80 bytes the loader writes to LCFG key 0: magic + version +
+    // The 112 bytes the loader writes to LCFG key 0: magic + version +
     // zero flags + the chase/refcount/request-link/request-metadata
     // words (P3 v4) + fixture-op words (P4 v5) + AEAD words (P5 v6)
     // + zero reserved tail — the exact words the BPF gate checks.
     let bytes = lifecycle_config_bytes(&test_offsets(), 0, false);
-    assert_eq!(bytes.len(), 80);
+    assert_eq!(bytes.len(), 112);
     assert_eq!(
         u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
         0x3143_4c4b
     );
-    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 6);
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 8);
     assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0);
     assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 32);
     assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 188);
@@ -1148,7 +1203,9 @@ fn bringup_config_bytes_carry_exact_magic_version() {
     assert_eq!(u32::from_le_bytes(bytes[64..68].try_into().unwrap()), 4);
     assert_eq!(u32::from_le_bytes(bytes[68..72].try_into().unwrap()), 8);
     assert_eq!(u32::from_le_bytes(bytes[72..76].try_into().unwrap()), 0);
-    assert!(bytes[76..].iter().all(|b| *b == 0));
+    assert!(bytes[76..80].iter().all(|b| *b == 0), "reserved word zero");
+    assert_eq!(u32::from_le_bytes(bytes[80..84].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(bytes[84..88].try_into().unwrap()), 1);
 }
 
 #[test]

@@ -599,6 +599,179 @@ pub(crate) struct MintOutput {
     pub obs: MintObservation,
 }
 
+/// `BPF_MAP_GET_NEXT_ID` command id (stable UAPI): the dispatch
+/// control for the unknown-command differential (see
+/// [`confirm_token_create_absent`]).
+const BPF_MAP_GET_NEXT_ID: u32 = 12;
+
+/// Confirms a child `token-create EINVAL` is really "unknown
+/// command" (tier-2 J2, strengthened by K2), parent-side. A bare
+/// `EINVAL` is ambiguous: a capable kernel answers `EINVAL` when
+/// FD/attr VALIDATION rejects, and seccomp can answer `EINVAL`
+/// before the syscall runs. Three probes, all from THIS (parent)
+/// context — the `EINVAL`-vs-not question is context-independent
+/// (same kernel, same dispatch); only WHICH non-`EINVAL` varies
+/// with creds:
+///
+/// - Retry (a) reissues `BPF_TOKEN_CREATE` with an invalid fd. A
+///   kernel that KNOWS the command answers `EBADF`/`EPERM`
+///   (validation runs — measured `EBADF` as root AND unprivileged)
+///   and reports `token-create-known` (LOUD); `EINVAL` again means
+///   the command itself is unknown — or the dispatch never ran.
+/// - Control (b) runs a known-good command (`BPF_MAP_GET_NEXT_ID`,
+///   zero attr) through the same dispatch. `EINVAL` here means the
+///   dispatch itself is intercepted/broken and reports
+///   `token-create-unproven` (LOUD); any other outcome only proves
+///   OTHER commands dispatch — NOT this one (tier-2 K2: a
+///   command-selective filter answers `EINVAL` for exactly
+///   `BPF_TOKEN_CREATE` while `BPF_MAP_GET_NEXT_ID` stays
+///   callable, so retry-`EINVAL` + control-callable alone must
+///   NEVER skip).
+/// - Dispatch probe (c) runs ONLY when (a) drew `EINVAL` and (b)
+///   drew non-`EINVAL`: `BPF_TOKEN_CREATE` with a NULL attr.
+///   The kernel copies the attr BEFORE validating the command
+///   (measured on 7.3.8 as root AND unprivileged: NULL attr draws
+///   `EFAULT` for a known command, for `BPF_TOKEN_CREATE`, AND for
+///   an unknown command alike — the copy precedes even the
+///   out-of-range command check), so `EFAULT` proves THIS
+///   command's dispatch genuinely reached the kernel body and the
+///   retry `EINVAL` is a genuine unknown-command answer (absence);
+///   anything else (notably `EINVAL` — a selective filter answers
+///   before the body runs) reports `token-create-unproven` (LOUD).
+///   A hypothetical kernel that dispatched before copying would
+///   answer `EINVAL` here and stay loud — fail-closed, never a
+///   false skip.
+///
+/// Runs ONLY on a child `token-create EINVAL` — every other child
+/// outcome returns as before, with no extra syscalls.
+fn confirm_token_create_absent() -> TokenError {
+    let mut attr = TokenAttr {
+        flags: 0,
+        bpffs_fd: u32::MAX,
+    };
+    // SAFETY: `attr` is a live stack struct; size matches its type.
+    let retry_rc = unsafe {
+        bpf(
+            BPF_TOKEN_CREATE,
+            (&raw mut attr).cast::<c_void>(),
+            size_of::<TokenAttr>() as u32,
+        )
+    };
+    let retry = if retry_rc < 0 {
+        Err(last_errno())
+    } else {
+        // Impossible (no fd was passed) — but a returned fd proves
+        // the command EXISTS; close it and classify as known.
+        if let Ok(fd) = RawFd::try_from(retry_rc) {
+            // SAFETY: `fd` is open and owned here.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        Ok(())
+    };
+    let mut probe = [0u8; 16];
+    // SAFETY: `probe` is a live 16-byte attr (all-zero `GET_NEXT_ID`:
+    // start 0, flags 0, no token fd — a valid query shape).
+    let control_rc = unsafe { bpf(BPF_MAP_GET_NEXT_ID, probe.as_mut_ptr().cast::<c_void>(), 16) };
+    let control = if control_rc < 0 {
+        Err(last_errno())
+    } else {
+        Ok(())
+    };
+    // The NULL-attr dispatch probe runs ONLY in the ambiguous cell
+    // (retry `EINVAL`, control non-`EINVAL`) — everywhere else the
+    // first two outcomes already decide, and the odd-shaped syscall
+    // stays out of the trace.
+    let dispatch = if retry == Err(libc::EINVAL) && control != Err(libc::EINVAL) {
+        // SAFETY: a NULL user pointer with a nonzero size faults
+        // inside the kernel's attr copy (`EFAULT`) — no memory is
+        // touched on our side, and the kernel never dereferences
+        // the pointer before the copy fails.
+        let dispatch_rc = unsafe {
+            bpf(
+                BPF_TOKEN_CREATE,
+                core::ptr::null_mut::<c_void>(),
+                size_of::<TokenAttr>() as u32,
+            )
+        };
+        Some(if dispatch_rc < 0 {
+            Err(last_errno())
+        } else {
+            // Impossible (no valid attr was passed) — but a
+            // returned fd must not leak; close it, classify loud.
+            if let Ok(fd) = RawFd::try_from(dispatch_rc) {
+                // SAFETY: `fd` is open and owned here.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            Ok(())
+        })
+    } else {
+        None
+    };
+    classify_token_create_inval(retry, control, dispatch)
+}
+
+/// Pure `token-create` `EINVAL` classification (tier-2 J2,
+/// strengthened by K2): `retry` is probe (a)'s outcome, `control`
+/// probe (b)'s, `dispatch` probe (c)'s (`None` unless the ambiguous
+/// cell needed it). Only "retry unknown AND other-command dispatch
+/// genuine AND this-command dispatch proven (`EFAULT`)" proves
+/// absence (`token-create` + `EINVAL`, the historic shape); every
+/// other shape is loud. A `None` dispatch in the ambiguous cell is
+/// a caller bug and fails closed (`EPROTO` marks it).
+fn classify_token_create_inval(
+    retry: Result<(), i32>,
+    control: Result<(), i32>,
+    dispatch: Option<Result<(), i32>>,
+) -> TokenError {
+    match retry {
+        Err(errno) if errno == libc::EINVAL => {}
+        // The command EXISTS — the original `EINVAL` was FD/attr
+        // validation (or an impossible success). LOUD.
+        _ => {
+            return TokenError::Denied {
+                stage: "token-create-known",
+                errno: libc::EINVAL,
+            };
+        }
+    }
+    if control == Err(libc::EINVAL) {
+        // The dispatch itself never ran (seccomp-shaped). LOUD.
+        return TokenError::Denied {
+            stage: "token-create-unproven",
+            errno: libc::EINVAL,
+        };
+    }
+    match dispatch {
+        // This command's dispatch genuinely reached the kernel body
+        // (`EFAULT` from the attr copy) yet the valid-attr retry
+        // drew `EINVAL`: the command is unknown — absence PROVEN.
+        Some(Err(errno)) if errno == libc::EFAULT => TokenError::Denied {
+            stage: "token-create",
+            errno: libc::EINVAL,
+        },
+        // Selective forgery (`EINVAL` before the body ran) or an
+        // impossible success: this command's dispatch is unproven.
+        // LOUD, carrying the probe's errno as the evidence
+        // (`EPROTO` marks the impossible success).
+        Some(Err(errno)) => TokenError::Denied {
+            stage: "token-create-unproven",
+            errno,
+        },
+        Some(Ok(())) => TokenError::Denied {
+            stage: "token-create-unproven",
+            errno: libc::EPROTO,
+        },
+        None => TokenError::Denied {
+            stage: "token-create-unproven",
+            errno: libc::EPROTO,
+        },
+    }
+}
+
 /// Parent side of the split flow: handshake, id maps, mount the
 /// child's fs context, collect the token + mint observation. `sock`
 /// is the parent's socketpair end; `pid` the mint child.
@@ -641,6 +814,15 @@ fn parent_protocol(sock: RawFd, pid: i32) -> Result<(OwnedFd, OwnedFd, u64), Tok
     // `K` + token fd + mint-userns inode.
     let dg = recv_msg(sock)?;
     if let Some(err) = child_error(&dg) {
+        // Tier-2 J2: a child `token-create EINVAL` proves absence
+        // ONLY via the unknown-command differential — a bare
+        // `EINVAL` (FD/attr validation, seccomp) stays loud.
+        if let TokenError::Denied { stage, errno } = &err
+            && *stage == "token-create"
+            && *errno == libc::EINVAL
+        {
+            return Err(confirm_token_create_absent());
+        }
         return Err(err);
     }
     if dg.len != TOKEN_MSG_LEN || dg.bytes[0] != KIND_TOKEN || dg.fd < 0 {
@@ -790,6 +972,335 @@ mod tests {
             ),
             (b'U', b'G', b'P', b'F', b'S', b'D', b'N', b'T'),
         );
+    }
+
+    /// Tier-2 J2, strengthened by K2: the `token-create` `EINVAL`
+    /// decision table — only "retry unknown AND other-command
+    /// dispatch genuine AND this-command dispatch proven via the
+    /// NULL-attr `EFAULT`" proves absence; every other shape is a
+    /// loud stage (never the absence gate). In particular the K2
+    /// seccomp-differential shape (retry `EINVAL` + control
+    /// callable, dispatch `EINVAL`) stays loud.
+    #[test]
+    fn token_create_inval_classification_cases() {
+        use super::super::denial_proves_no_token_support as proven;
+        use super::classify_token_create_inval as classify;
+        // Retry drew non-`EINVAL` (or the impossible success): the
+        // command EXISTS, the original `EINVAL` was validation —
+        // LOUD (whatever the control/dispatch say).
+        for retry in [
+            Ok(()),
+            Err(libc::EBADF),
+            Err(libc::EPERM),
+            Err(libc::EACCES),
+            Err(libc::EOPNOTSUPP),
+        ] {
+            for control in [Ok(()), Err(libc::EINVAL), Err(libc::EPERM)] {
+                for dispatch in [
+                    None,
+                    Some(Ok(())),
+                    Some(Err(libc::EFAULT)),
+                    Some(Err(libc::EINVAL)),
+                ] {
+                    let err = classify(retry, control, dispatch);
+                    assert!(
+                        matches!(err, TokenError::Denied { stage: "token-create-known", errno } if errno == libc::EINVAL),
+                        "retry {retry:?} must be token-create-known, got {err}"
+                    );
+                    assert!(!proven(&err), "token-create-known must never skip");
+                }
+            }
+        }
+        // Retry unknown + control `EINVAL`: dispatch suspect — LOUD
+        // (whatever the unused dispatch says).
+        for dispatch in [
+            None,
+            Some(Ok(())),
+            Some(Err(libc::EFAULT)),
+            Some(Err(libc::EINVAL)),
+        ] {
+            let err = classify(Err(libc::EINVAL), Err(libc::EINVAL), dispatch);
+            assert!(
+                matches!(err, TokenError::Denied { stage: "token-create-unproven", errno } if errno == libc::EINVAL),
+                "control EINVAL must be token-create-unproven, got {err}"
+            );
+            assert!(!proven(&err), "token-create-unproven must never skip");
+        }
+        // Retry unknown + control callable + dispatch `EFAULT`:
+        // absence PROVEN (historic shape).
+        for control in [
+            Ok(()),
+            Err(libc::EPERM),
+            Err(libc::ENOENT),
+            Err(libc::EACCES),
+        ] {
+            let err = classify(Err(libc::EINVAL), control, Some(Err(libc::EFAULT)));
+            assert!(
+                matches!(err, TokenError::Denied { stage: "token-create", errno } if errno == libc::EINVAL),
+                "control {control:?} + dispatch EFAULT must prove absence, got {err}"
+            );
+            assert!(proven(&err), "proven shape must feed the absence gate");
+        }
+        // Tier-2 K2 seccomp-differential shape: retry unknown +
+        // control callable + dispatch `EINVAL` (selective forgery) —
+        // LOUD, carrying the probe's errno.
+        for control in [Ok(()), Err(libc::EPERM), Err(libc::ENOENT)] {
+            let err = classify(Err(libc::EINVAL), control, Some(Err(libc::EINVAL)));
+            assert!(
+                matches!(err, TokenError::Denied { stage: "token-create-unproven", errno } if errno == libc::EINVAL),
+                "dispatch EINVAL must be token-create-unproven, got {err}"
+            );
+            assert!(!proven(&err), "token-create-unproven must never skip");
+        }
+        // Dispatch anomalies fail closed — LOUD.
+        for dispatch in [Some(Ok(())), Some(Err(libc::EPERM)), None] {
+            let err = classify(Err(libc::EINVAL), Ok(()), dispatch);
+            assert!(
+                matches!(
+                    err,
+                    TokenError::Denied {
+                        stage: "token-create-unproven",
+                        ..
+                    }
+                ),
+                "dispatch {dispatch:?} must be token-create-unproven, got {err}"
+            );
+            assert!(!proven(&err), "token-create-unproven must never skip");
+        }
+    }
+
+    /// Tier-2 K2, live: the command-selective seccomp counterexample
+    /// with a REAL filter. The forked child installs (post-fork, so
+    /// the parent stays unfiltered) a classic-BPF filter that
+    /// answers `EINVAL` for exactly `bpf(BPF_TOKEN_CREATE, …)` and
+    /// allows everything else, asserts the live shape IS the
+    /// counterexample (invalid-fd retry → `EINVAL`, `GET_NEXT_ID`
+    /// → callable — the shape the round-4 rule skipped on), then
+    /// runs the REAL [`confirm_token_create_absent`] and reports
+    /// its verdict via the exit code. The parent passes ONLY on
+    /// `token-create-unproven` (loud, no skip). Unprivileged-safe
+    /// (`PR_SET_NO_NEW_PRIVS` + `SECCOMP_MODE_FILTER` need no
+    /// privilege); a refused filter install or an outer filter that
+    /// already `EINVAL`s the control skips honestly (the selective
+    /// shape cannot form there).
+    ///
+    /// Non-vacuity is self-contained: the child first PROVES the
+    /// counterexample shape is live (retry `EINVAL` + control
+    /// callable — exactly the cell FIX_BASE's table test asserted
+    /// `proven()` for), so a pass means the new rule stayed loud
+    /// where the old rule skipped.
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn token_create_confirm_selective_filter_stays_loud_live_case() {
+        const EXIT_UNPROVEN: i32 = 10;
+        const EXIT_PROVEN: i32 = 11;
+        const EXIT_KNOWN: i32 = 12;
+        const EXIT_NOFILTER: i32 = 13;
+        const EXIT_OUTER_FILTER: i32 = 14;
+
+        /// One `bpf()` call as `(ok, errno)`: `ok` iff rc ≥ 0.
+        /// Child-safe (syscall + errno only, no allocation).
+        fn bpf_outcome(cmd: u32, attr: *mut c_void, size: u32) -> (bool, i32) {
+            // SAFETY: the caller passes a live attr (or NULL for
+            // the dispatch probe shape, which faults as `EFAULT`).
+            let rc = unsafe { bpf(cmd, attr, size) };
+            if rc < 0 {
+                (false, last_errno())
+            } else {
+                // A returned fd proves nothing here and must not
+                // leak (the impossible-success arms).
+                if let Ok(fd) = RawFd::try_from(rc) {
+                    // SAFETY: `fd` is open and owned here.
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+                (true, 0)
+            }
+        }
+
+        /// Installs the selective filter: `EINVAL` for exactly
+        /// `bpf(BPF_TOKEN_CREATE, …)`, `ALLOW` otherwise. Returns
+        /// `true` iff installed. Child-safe (prctls + stack insns).
+        fn install_selective_einval() -> bool {
+            use libc::{
+                BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, sock_filter, sock_fprog,
+            };
+            // Classic-BPF over `struct seccomp_data`: nr at 0,
+            // args[0] (the bpf cmd, low 32 bits) at 16.
+            let prog = [
+                sock_filter {
+                    code: (BPF_LD | BPF_W | BPF_ABS) as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: 0,
+                },
+                sock_filter {
+                    code: (BPF_JMP | BPF_JEQ | BPF_K) as u16,
+                    jt: 0,
+                    jf: 3,
+                    k: libc::SYS_bpf as u32,
+                },
+                sock_filter {
+                    code: (BPF_LD | BPF_W | BPF_ABS) as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: 16,
+                },
+                sock_filter {
+                    code: (BPF_JMP | BPF_JEQ | BPF_K) as u16,
+                    jt: 0,
+                    jf: 1,
+                    k: BPF_TOKEN_CREATE,
+                },
+                sock_filter {
+                    code: (BPF_RET | BPF_K) as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
+                },
+                sock_filter {
+                    code: (BPF_RET | BPF_K) as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: libc::SECCOMP_RET_ALLOW,
+                },
+            ];
+            let fprog = sock_fprog {
+                len: prog.len() as u16,
+                filter: prog.as_ptr().cast_mut(),
+            };
+            // SAFETY: prctls take scalars/the live filter above;
+            // `NO_NEW_PRIVS` first (unprivileged install needs it).
+            // Scalar args are `c_ulong`: exactly what the kernel
+            // reads for each prctl parameter.
+            let nnp = unsafe {
+                libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as core::ffi::c_ulong,
+                    0 as core::ffi::c_ulong,
+                    0 as core::ffi::c_ulong,
+                    0 as core::ffi::c_ulong,
+                )
+            };
+            if nnp != 0 {
+                return false;
+            }
+            // SAFETY: installs the live classic-BPF program above.
+            let rc = unsafe {
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as core::ffi::c_ulong,
+                    &fprog as *const sock_fprog as core::ffi::c_ulong,
+                    0 as core::ffi::c_ulong,
+                    0 as core::ffi::c_ulong,
+                )
+            };
+            rc == 0
+        }
+
+        // SAFETY: fork; the parent reaps and asserts, the child
+        // installs the filter, probes the shape, runs the confirm.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            if !install_selective_einval() {
+                // SAFETY: terminal child exit; no cleanup runs.
+                unsafe { libc::_exit(EXIT_NOFILTER) };
+            }
+            // The counterexample shape must be LIVE: retry forged
+            // to `EINVAL`, control still callable.
+            let mut attr = TokenAttr {
+                flags: 0,
+                bpffs_fd: u32::MAX,
+            };
+            // SAFETY: `attr` is a live stack struct.
+            let (_, retry_errno) = bpf_outcome(
+                BPF_TOKEN_CREATE,
+                (&raw mut attr).cast::<c_void>(),
+                size_of::<TokenAttr>() as u32,
+            );
+            let mut probe = [0u8; 16];
+            // SAFETY: `probe` is a live 16-byte zero attr.
+            let (control_ok, control_errno) =
+                bpf_outcome(BPF_MAP_GET_NEXT_ID, probe.as_mut_ptr().cast::<c_void>(), 16);
+            if !control_ok && control_errno == libc::EINVAL {
+                // An OUTER filter already `EINVAL`s every bpf
+                // command: the selective shape cannot form here.
+                // SAFETY: terminal child exit; no cleanup runs.
+                unsafe { libc::_exit(EXIT_OUTER_FILTER) };
+            }
+            if retry_errno != libc::EINVAL {
+                // Our own filter did not forge the retry — a test
+                // bug (wrong `SYS_bpf`/offsets), never a skip: the
+                // exit code below is unreachable; abort loudly.
+                // SAFETY: terminal child exit; no cleanup runs.
+                unsafe { libc::_exit(EXIT_KNOWN) };
+            }
+            let code = match confirm_token_create_absent() {
+                TokenError::Denied {
+                    stage: "token-create-unproven",
+                    ..
+                } => EXIT_UNPROVEN,
+                TokenError::Denied {
+                    stage: "token-create",
+                    ..
+                } => EXIT_PROVEN,
+                _ => EXIT_KNOWN,
+            };
+            // SAFETY: terminal child exit; no cleanup runs.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: waits for the direct child above.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(rc, pid, "reap filter child");
+        assert!(libc::WIFEXITED(status), "filter child must exit cleanly");
+        match libc::WEXITSTATUS(status) {
+            EXIT_UNPROVEN => {
+                println!(
+                    "selective-filter confirm: retry EINVAL + control callable + dispatch EINVAL → token-create-unproven (loud, no skip)"
+                );
+            }
+            EXIT_NOFILTER => {
+                println!("SKIP: seccomp filter install refused here");
+            }
+            EXIT_OUTER_FILTER => {
+                println!("SKIP: outer filter already EINVALs bpf (selective shape cannot form)");
+            }
+            EXIT_PROVEN => {
+                panic!("selective-filter shape PROVED absence (K2 regression: must stay loud)");
+            }
+            EXIT_KNOWN => {
+                panic!("selective-filter child drew token-create-known (filter/test bug)");
+            }
+            code => panic!("selective-filter child exited {code} (want {EXIT_UNPROVEN})"),
+        }
+    }
+
+    /// Tier-2 K2, live: the `token-create-known` arm against REAL
+    /// dispatch. On a capable host the invalid-fd retry draws
+    /// non-`EINVAL` (measured `EBADF`), so the full
+    /// [`confirm_token_create_absent`] chain reports
+    /// `token-create-known` (loud, never a skip) — this live-covers
+    /// the confirm's syscall sequence on every capable host. On an
+    /// incapable kernel the chain proves absence instead (honest
+    /// skip: the `EFAULT` dispatch proof is live-reachable only
+    /// there); `token-create-unproven` on an unfiltered host fails
+    /// (nothing here forges).
+    #[test]
+    fn token_create_confirm_known_arm_live_case() {
+        match confirm_token_create_absent() {
+            TokenError::Denied { stage, errno }
+                if stage == "token-create-known" && errno == libc::EINVAL =>
+            {
+                println!("capable host: confirm chain reports token-create-known (loud)");
+            }
+            err if super::super::denial_proves_no_token_support(&err) => {
+                println!("SKIP: incapable kernel (confirm chain proved absence: {err})");
+            }
+            err => panic!("unfiltered confirm chain must be known/proven, got {err}"),
+        }
     }
 
     /// Payload + fd roundtrip over the seqpacket pair (unprivileged).
@@ -1010,18 +1521,14 @@ mod tests {
 
     /// Regression pin for T17: the mint syscall must be observed
     /// outside the caller's userns. Root-only (needs the id maps);
-    /// incapable kernels skip honestly via `Denied`.
+    /// proven-incapable kernels skip via the absence signal
+    /// (capability-probed, tier-2 I1 — backports run), other
+    /// denials skip honestly via `Denied`.
     #[test]
     fn mint_observed_outside_caller_userns_case() {
         // SAFETY: idempotent getter.
         if unsafe { libc::geteuid() } != 0 {
             println!("SKIP: userns-mint ordering proof needs euid == 0");
-            return;
-        }
-        let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-        let release = crate::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
-        if release < (6, 9) {
-            println!("SKIP: token delegation needs kernel 6.9+, have {release:?}");
             return;
         }
         match mint_token_via_userns() {
@@ -1052,6 +1559,9 @@ mod tests {
                     output.obs.mint_userns, output.obs.caller_userns
                 );
                 drop(output);
+            }
+            Err(err) if crate::token::denial_proves_no_token_support(&err) => {
+                println!("SKIP: kernel lacks BPF token delegation (confirmed: {err})");
             }
             Err(TokenError::Denied { errno, stage }) => {
                 println!("SKIP: kernel denied split-flow mint at {stage} (errno {errno})");

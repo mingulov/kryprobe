@@ -6,6 +6,7 @@
 //! [`report_from_reader`] rebuild the identical typed report from stored
 //! bytes with no host queries, and the same renderer serves both paths.
 
+use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, ExecutionKind,
     MAX_REPORT_V2_BYTES, MAX_V2_CONTEXT_ROWS, METHOD_METADATA_FILE, Relationship, ScopePartition,
@@ -14,9 +15,9 @@ use kryprobe_core::workload::{
 use kryprobe_report::validate::{workload_v2, workload_v3};
 use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, GroupKey, MetadataAvailability, NativeIdentity,
-    ReportCoverage, ReportRowInput, WorkloadBuildError, WorkloadDecodeError, WorkloadSelector,
-    WorkloadWindow, WorkloadWriteError, assemble, render_legacy_v1, report_from_bytes,
-    report_from_reader,
+    ReportCoverage, ReportRowInput, ReportVersion, WorkloadBuildError, WorkloadDecodeError,
+    WorkloadSelector, WorkloadWindow, WorkloadWriteError, assemble, render_legacy_v1,
+    report_from_bytes, report_from_reader,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -80,6 +81,10 @@ fn row(
         native,
         identity,
         evidence,
+        tfm_flags: TfmFlagsState::unknown_default(),
+        setkey_presence: SetkeyPresence::UnknownLifetime,
+        aead_lengths: AeadRowEvidence::absent_default(),
+        key_length: KeyLenState::unknown_default(),
     }
 }
 
@@ -118,6 +123,8 @@ fn base_input(rows: Vec<ReportRowInput>, observed: u64) -> AssemblyInput {
         metadata: MetadataAvailability::Available,
         coverage: coverage_complete(),
         window: None,
+        version: ReportVersion::V2,
+        boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     }
 }
 
@@ -240,6 +247,10 @@ fn parent_child_totals_are_not_additive() {
             native: native(),
             identity: child_identity,
             evidence: child_evidence,
+            tfm_flags: TfmFlagsState::unknown_default(),
+            setkey_presence: SetkeyPresence::UnknownLifetime,
+            aead_lengths: AeadRowEvidence::absent_default(),
+            key_length: KeyLenState::unknown_default(),
         },
         row(7, 200, 1001, 151, 30, native(), parent_id, parent_ev),
     ];
@@ -1446,6 +1457,7 @@ fn windowed_input(window: WorkloadWindow) -> AssemblyInput {
     let (u1, e1) = unresolved();
     let mut input = base_input(vec![row(7, 43812, 1000, 150, 50, native(), u1, e1)], 50);
     input.window = Some(window);
+    input.version = ReportVersion::V3;
     input
 }
 

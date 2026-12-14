@@ -164,6 +164,9 @@ fn build_bpf_inner(rows: &[(&str, &str, &str, Strip)]) -> i32 {
                     .next()
                     .unwrap_or("")
             );
+            eprintln!(
+                "a prebuilt reporting 0.0.0 cannot satisfy the gate; install from source with: cargo install bpf-linker --version {PINNED_BPF_LINKER} --locked"
+            );
             return 1;
         }
         Err(_) => {

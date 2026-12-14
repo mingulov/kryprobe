@@ -209,7 +209,9 @@ fn payload_contract_producer_emits_pinned_shapes() {
                 cryptlen: Some(16),
                 req_flags: Some(0),
                 epoch: Some(0),
+                tfm_meta: None,
                 aead: None,
+                pairing: Default::default(),
             },
         };
         let (header, payload) =
@@ -243,10 +245,12 @@ fn payload_contract_producer_emits_pinned_shapes() {
             cryptlen: Some(1040),
             req_flags: Some(0),
             epoch: Some(2),
+            tfm_meta: None,
             aead: Some(kryprobe_core::kcrypto::AeadMeta {
                 assoclen: Some(32),
                 authsize: Some(16),
             }),
+            pairing: Default::default(),
         },
     };
     let (header, payload) =

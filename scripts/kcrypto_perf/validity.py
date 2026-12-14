@@ -28,6 +28,13 @@ UNEXPECTED_LOSS = (
 
 FLOOR_ARMS = ("cbc-aes-aesni", "__cbc-aes-aesni")
 
+# v050-e2 epoch (manifest equivalence.floor_aead): the 6.12 floor
+# negotiates a GCM fleet for AEAD workloads, not the CBC skcipher
+# fleet — per (op, arm) rows plus alloc rows, frozen from 12 observed
+# legs (2 sets × 6 legs, zero loss, calls == ops_total each leg).
+FLOOR_AEAD_ARMS = ("generic-gcm-aesni-avx", "__generic-gcm-aesni-avx")
+FLOOR_AEAD_ALLOCS = ["cryptd(__generic-gcm-aesni-avx)", "gcm(aes)"]
+
 AFALG_CLASSES = ("P-64", "P-4K", "P-1M", "P-AEAD")
 AFALG_FAMILY = {"P-64": "skcipher", "P-4K": "skcipher", "P-1M": "skcipher",
                 "P-AEAD": "aead"}
@@ -115,8 +122,13 @@ def _check_flat_counts(parsed: dict, ops: int, family: str,
 
 def _check_floor_counts(parsed: dict, ops: int, family: str) -> list:
     reasons = []
+    if family == "aead":
+        arms, want_allocs = FLOOR_AEAD_ARMS, FLOOR_AEAD_ALLOCS
+    else:
+        arms, want_allocs = FLOOR_ARMS, ["cbc(aes)",
+                                         "cryptd(__cbc-aes-aesni)"]
     for op in ("encrypt", "decrypt"):
-        for arm in FLOOR_ARMS:
+        for arm in arms:
             row = parsed.get("agg", {}).get((family, op, arm))
             if row is None:
                 reasons.append(f"{family} {op} {arm}: row missing")
@@ -124,7 +136,7 @@ def _check_floor_counts(parsed: dict, ops: int, family: str) -> list:
                 reasons.append(f"{family} {op} {arm} calls="
                                f"{row.get('calls')} want {ops}")
     algos = sorted(a.get("algorithm") for a in parsed.get("alloc_rows", []))
-    if algos != ["cbc(aes)", "cryptd(__cbc-aes-aesni)"]:
+    if algos != want_allocs:
         reasons.append(f"floor alloc algorithms={algos}")
     for alloc in parsed.get("alloc_rows", []):
         if alloc.get("calls") != 1:

@@ -1706,18 +1706,54 @@ fn check_bad_args_exit2_case() {
     }
 }
 
-/// md5 presence in `/proc/crypto` (the exit-10 positive control needs
-/// a drivable md5 path; absent → honest skip, never a fake 10).
-fn md5_available() -> bool {
-    std::fs::read_to_string("/proc/crypto")
-        .map(|text| text.contains("md5"))
-        .unwrap_or(false)
+/// Violation trigger pick (L4 F1): the algorithm whose traffic the
+/// deny rule matches, plus its control shape. md5 is the historical
+/// pick; sha256 is the FIPS alternate (md5 listed in `/proc/crypto`
+/// but refused at bind).
+struct ViolationTrigger {
+    alg: &'static str,
+    ops: u64,
+    digest_len: usize,
+    rule_id: &'static str,
 }
 
-/// md5 positive-control traffic, gated on the session sensor fully
-/// attached (the `spawn_traffic` 9-true-link idiom).
-fn spawn_md5_traffic() -> std::thread::JoinHandle<()> {
-    std::thread::spawn(|| {
+/// Pure trigger selection (L4 F1), unit-tested below: md5 when
+/// bindable (path unchanged), else the FIPS-bindable sha256
+/// alternate; loud panic when neither binds — zero violation
+/// coverage must never pass silently.
+fn select_violation_trigger(md5_binds: bool, sha256_binds: bool) -> ViolationTrigger {
+    if md5_binds {
+        ViolationTrigger {
+            alg: "md5",
+            ops: 20,
+            digest_len: 16,
+            rule_id: "no-kernel-md5",
+        }
+    } else if sha256_binds {
+        ViolationTrigger {
+            alg: "sha256",
+            ops: 20,
+            digest_len: 32,
+            rule_id: "no-kernel-sha256",
+        }
+    } else {
+        panic!(
+            "check_live_violation_exit10_case: neither the md5 control nor the sha256 \
+             alternate binds — zero violation coverage, failing loud"
+        );
+    }
+}
+
+/// Hash positive-control traffic, gated on the session sensor fully
+/// attached (the `spawn_traffic` 9-true-link idiom). The algorithm is
+/// the [`select_violation_trigger`] pick; failure messages name it
+/// (md5 renders byte-identical to the historical messages).
+fn spawn_hash_traffic(
+    algorithm: &'static str,
+    ops: u64,
+    digest_len: usize,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
         let start = std::time::Instant::now();
         loop {
             if link_count_or_none().is_some_and(|n| n >= 9) {
@@ -1730,8 +1766,14 @@ fn spawn_md5_traffic() -> std::thread::JoinHandle<()> {
             );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let md5 = kryprobe_testkit::alg_fixture::hash_digest("md5", 20).expect("md5 control");
-        assert_eq!((md5.digests, md5.digest_len), (20, 16), "md5 control");
+        let control = format!("{algorithm} control");
+        let got =
+            kryprobe_testkit::alg_fixture::hash_digest(algorithm, ops).expect(control.as_str());
+        assert_eq!(
+            (got.digests, got.digest_len),
+            (ops, digest_len),
+            "{control}"
+        );
     })
 }
 
@@ -1742,17 +1784,34 @@ fn check_live_violation_exit10_case() {
     if !lane_ready("check_live_violation_exit10_case") {
         return;
     }
-    if !md5_available() {
-        println!("SKIP: check_live_violation_exit10_case requires md5 in /proc/crypto");
-        return;
+    // L4 F1 round 2 (tier-2 I2): bindability decides — no
+    // `/proc/crypto` listing gate (it bypassed the selector: md5
+    // absent from the listing skipped before sha256 was even tried,
+    // and before the panic arm). md5 when bindable (policy and
+    // traffic render exactly as before), else the FIPS-bindable
+    // sha256 alternate; neither bindable fails loud inside the
+    // selector (never a silent zero-coverage pass).
+    let trigger = select_violation_trigger(
+        kryprobe_testkit::alg_fixture::hash_alg_available("md5"),
+        kryprobe_testkit::alg_fixture::hash_alg_available("sha256"),
+    );
+    if trigger.alg != "md5" {
+        println!(
+            "FIPS-LEG: check_live_violation_exit10_case md5 bind refused, \
+             using the sha256 alternate trigger"
+        );
     }
     let scratch = check_scratch("live-10");
     let dir = scratch.path();
     let policy = write_policy(
         dir,
-        "version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: \"*md5*\"\n    decision: deny\n",
+        &format!(
+            "version: 1\nrules:\n  - id: {rule}\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: \"*{alg}*\"\n    decision: deny\n",
+            rule = trigger.rule_id,
+            alg = trigger.alg,
+        ),
     );
-    let traffic = spawn_md5_traffic();
+    let traffic = spawn_hash_traffic(trigger.alg, trigger.ops, trigger.digest_len);
     let output = Command::new(kryprobe())
         .args([
             "check",
@@ -1769,17 +1828,52 @@ fn check_live_violation_exit10_case() {
     assert_eq!(
         output.status.code(),
         Some(10),
-        "live md5 + deny rule exits 10; stderr: {}",
+        "live {} + deny rule exits 10; stderr: {}",
+        trigger.alg,
         stderr_of(&output)
     );
     let stdout = stdout_of(&output);
     assert!(stdout.contains("VIOLATION"), "stdout: {stdout}");
-    assert!(stdout.contains("no-kernel-md5"), "stdout: {stdout}");
+    assert!(stdout.contains(trigger.rule_id), "stdout: {stdout}");
     // kp2 §13 row 12: the detail names algorithm/driver/context/evidence.
     let stderr = stderr_of(&output);
     for marker in ["algorithm=", "driver=", "context=", "evidence="] {
         assert!(stderr.contains(marker), "missing {marker}: {stderr}");
     }
+}
+
+#[test]
+fn violation_trigger_prefers_md5_when_bindable() {
+    let trigger = select_violation_trigger(true, true);
+    assert_eq!(
+        (
+            trigger.alg,
+            trigger.ops,
+            trigger.digest_len,
+            trigger.rule_id
+        ),
+        ("md5", 20, 16, "no-kernel-md5")
+    );
+}
+
+#[test]
+fn violation_trigger_uses_sha256_when_md5_refused() {
+    let trigger = select_violation_trigger(false, true);
+    assert_eq!(
+        (
+            trigger.alg,
+            trigger.ops,
+            trigger.digest_len,
+            trigger.rule_id
+        ),
+        ("sha256", 20, 32, "no-kernel-sha256")
+    );
+}
+
+#[test]
+#[should_panic(expected = "neither the md5 control nor the sha256 alternate")]
+fn violation_trigger_both_dead_fails_loud() {
+    let _trigger = select_violation_trigger(false, false);
 }
 
 #[test]

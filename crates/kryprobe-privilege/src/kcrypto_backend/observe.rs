@@ -10,9 +10,9 @@ const UNOBSERVED_NOTE: &str = "unobserved: void return carries no result class (
 use crate::kallsyms::{SymTable, symbolize_with};
 use kryprobe_abi::kcrypto_agg::{
     KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KCtl,
-    KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KOP_ALLOC, KOP_DEC,
-    KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_ERR,
-    KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, VAgg, kctl_unpack_lens, kh_of,
+    KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KOP_ALLOC,
+    KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_RESET,
+    KOP_UPDATE, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, VAgg, kctl_unpack_lens, kh_of,
 };
 use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
 use kryprobe_core::evidence::{
@@ -26,7 +26,7 @@ use serde_json::json;
 // D8 decode tables (exact).
 // ---------------------------------------------------------------------------
 
-/// `(fam, op) → symbol`: the 17 D8 rows; `None` is honest-unknown (ANY+exec
+/// `(fam, op) → symbol`: the 18 D8 rows; `None` is honest-unknown (ANY+exec
 /// and other live-impossible combos carry no symbol — the inventory marker
 /// keeps them visible, never silent).
 pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
@@ -39,6 +39,7 @@ pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
         KOP_DEC if fam == KFAM_AEAD => Some("crypto_aead_decrypt"),
         KOP_ENC if fam == KFAM_AKCIPHER => Some("crypto_akcipher_sync_encrypt"),
         KOP_DEC if fam == KFAM_AKCIPHER => Some("crypto_akcipher_sync_decrypt"),
+        KOP_RESET if fam == KFAM_RNG => Some("crypto_rng_reset"),
         KOP_DIGEST if fam == KFAM_AHASH => Some("crypto_ahash_digest"),
         KOP_DIGEST if fam == KFAM_SHASH => Some("crypto_shash_digest"),
         KOP_FINUP if fam == KFAM_SHASH => Some("crypto_shash_finup"),
@@ -59,8 +60,8 @@ pub(crate) fn symbol_for(fam: u8, op: u8) -> Option<&'static str> {
 /// Completed). An exec op with an unobserved result stays Entered
 /// (no return observed, no return claimed). DESTROY is the mapped
 /// unreachable arm (unknown, Returned). Out-of-range ops degrade to
-/// (unknown, Entered) — live-impossible (the BPF writes 1–9), never
-/// crash.
+/// (unknown, Entered) — live-impossible (the BPF writes 1–9 and
+/// 11), never crash.
 fn op_call_phase(op: u8, res: u8) -> (CallKind, EvidencePhase) {
     let observed_return = res == KRES_OK || res == KRES_ERR || res == KRES_QUEUED;
     let exec_phase = if observed_return {
@@ -70,7 +71,7 @@ fn op_call_phase(op: u8, res: u8) -> (CallKind, EvidencePhase) {
     };
     match op {
         KOP_ALLOC => (CallKind::Initialization, EvidencePhase::Selected),
-        KOP_INIT => (CallKind::Initialization, exec_phase),
+        KOP_INIT | KOP_RESET => (CallKind::Initialization, exec_phase),
         KOP_ENC | KOP_DEC | KOP_DIGEST | KOP_UPDATE => (CallKind::Operation, exec_phase),
         KOP_FINUP | KOP_FINAL => (CallKind::Finalization, exec_phase),
         KOP_DESTROY => (CallKind::Unknown, EvidencePhase::Returned),
@@ -89,7 +90,7 @@ fn status_for_res(res: u8) -> i32 {
     }
 }
 
-/// `op → operation class`: the frozen-schema 13-variant mapping for the nine
+/// `op → operation class`: the frozen-schema 13-variant mapping for the ten
 /// kcrypto ops (transform lifecycle is key management; anything else is
 /// unknown, never guessed).
 fn class_for_op(op: u8) -> OperationClass {
@@ -97,7 +98,7 @@ fn class_for_op(op: u8) -> OperationClass {
         KOP_ENC => OperationClass::Encrypt,
         KOP_DEC => OperationClass::Decrypt,
         KOP_DIGEST | KOP_FINUP | KOP_UPDATE | KOP_FINAL | KOP_INIT => OperationClass::Digest,
-        KOP_ALLOC | KOP_DESTROY => OperationClass::KeyManagement,
+        KOP_ALLOC | KOP_DESTROY | KOP_RESET => OperationClass::KeyManagement,
         _ => OperationClass::Unknown,
     }
 }
@@ -110,6 +111,7 @@ fn family_name(fam: u8) -> &'static str {
         KFAM_AHASH => "ahash",
         KFAM_SHASH => "shash",
         KFAM_AKCIPHER => "akcipher",
+        KFAM_RNG => "rng",
         _ => "unknown",
     }
 }
@@ -125,6 +127,7 @@ fn op_name(op: u8) -> &'static str {
         KOP_UPDATE => "update",
         KOP_FINAL => "final",
         KOP_INIT => "init",
+        KOP_RESET => "reset",
         _ => "unknown",
     }
 }
@@ -477,6 +480,14 @@ mod tests {
                 queued: 0,
                 first_ns: 11,
                 last_ns: 22,
+                assoclen_bytes: 0,
+                assoclen_unknown: 0,
+                cryptlen_bytes: 0,
+                cryptlen_unknown: 0,
+                authsize_value: 0,
+                authsize_mixed: 0,
+                authsize_known: 0,
+                authsize_unknown: 0,
             },
         }
     }
@@ -502,5 +513,119 @@ mod tests {
             );
             assert_eq!(obs.backend_payload["row"], "ctx");
         }
+    }
+
+    /// Synthetic RNG reset row: `stdrng` reseeded twice with the
+    /// given result class (`KAgg` is packed — construct, never
+    /// mutate — so the class rides the constructor).
+    fn reset_row(res: u8, ok: u64, errors: u64) -> (KAgg, VAgg) {
+        let mut alg = [0u64; 16];
+        alg[0] = u64::from_le_bytes(*b"stdrng\x00\x00");
+        let mut drv = [0u64; 16];
+        drv[0] = u64::from_le_bytes(*b"drbg_nop");
+        drv[1] = u64::from_le_bytes(*b"r_hmac_s");
+        let kagg = KAgg {
+            fam: KFAM_RNG,
+            op: KOP_RESET,
+            res,
+            ctx: KCTX_PROC,
+            alg,
+            drv,
+        };
+        let vagg = VAgg {
+            calls: 2,
+            bytes: 96,
+            ok,
+            errors,
+            queued: 0,
+            first_ns: 11,
+            last_ns: 22,
+            lat: [0; 8],
+        };
+        (kagg, vagg)
+    }
+
+    #[test]
+    fn reset_row_plumbs_family_op_symbol_class() {
+        // v0.5.0 Issue 5 (unprivileged row plumbing): a synthetic
+        // (rng, reset, ok) aggregate row decodes to family `rng`,
+        // op `reset`, the reset symbol, key-management class (a
+        // reseed establishes RNG state, like init establishes hash
+        // state), Initialization kind, and Returned phase with a
+        // neutral status.
+        let (kagg, vagg) = reset_row(KRES_OK, 2, 0);
+        let obs = observation_for_agg(&kagg, &vagg, ObservationId::new(7));
+        assert_eq!(obs.backend_payload["row"], "agg");
+        assert_eq!(obs.backend_payload["family"], "rng");
+        assert_eq!(obs.backend_payload["op"], "reset");
+        assert_eq!(obs.backend_payload["result"], "ok");
+        assert_eq!(obs.backend_payload["algorithm"], "stdrng");
+        assert_eq!(obs.backend_payload["context"], "process");
+        assert_eq!(obs.backend_payload["bytes"], 96u64);
+        assert_eq!(obs.backend_payload["counts"]["calls"], 2u64);
+        assert_eq!(obs.backend_payload["counts"]["ok"], 2u64);
+        assert_eq!(obs.call_kind, CallKind::Initialization);
+        assert_eq!(obs.operation_class, OperationClass::KeyManagement);
+        assert_eq!(obs.phase, EvidencePhase::Returned);
+        assert_eq!(
+            obs.native_name.as_ref().map(|n| n.as_str()),
+            Some("crypto_rng_reset")
+        );
+        assert!(
+            matches!(obs.native_result, NativeResult::KCrypto { status: 0 }),
+            "ok reset carries a neutral status"
+        );
+        assert_eq!(obs.started_ns, Some(11));
+        assert_eq!(obs.ended_ns, Some(22));
+    }
+
+    #[test]
+    fn reset_error_row_carries_canonical_error_status() {
+        // A failed reseed keeps the rng/reset naming with the
+        // canonical error status (D9: the sensor counts result
+        // classes, not codes).
+        let (kagg, vagg) = reset_row(KRES_ERR, 0, 2);
+        let obs = observation_for_agg(&kagg, &vagg, ObservationId::new(8));
+        assert_eq!(obs.backend_payload["family"], "rng");
+        assert_eq!(obs.backend_payload["op"], "reset");
+        assert_eq!(obs.backend_payload["result"], "error");
+        assert_eq!(obs.backend_payload["counts"]["errors"], 2u64);
+        assert_eq!(obs.phase, EvidencePhase::Returned);
+        assert!(
+            matches!(
+                obs.native_result,
+                NativeResult::KCrypto { status } if status == -libc::EIO
+            ),
+            "error reset carries canonical -EIO"
+        );
+    }
+
+    #[test]
+    fn reset_ident_row_names_symbol_without_join() {
+        // The first-seen ring record for a reset identity carries
+        // the same family/op/symbol from its packed head (no map
+        // join — the D8 tables decode it directly).
+        let kctl = KCtl {
+            kind: KCTL_IDENT,
+            _p: [0; 3],
+            key_hash: 0xabcd,
+            val0: u64::from(KFAM_RNG)
+                | (u64::from(KOP_RESET) << 8)
+                | (u64::from(KRES_OK) << 16)
+                | (u64::from(KCTX_PROC) << 24),
+            val1: 6, // alg_len 6 ("stdrng"), drv_len 0
+            val2: 99,
+            val3: 0,
+        };
+        let obs = observation_for_ident(&kctl, ObservationId::new(9));
+        assert_eq!(obs.backend_payload["row"], "ident");
+        assert_eq!(obs.backend_payload["family"], "rng");
+        assert_eq!(obs.backend_payload["op"], "reset");
+        assert_eq!(obs.backend_payload["result"], "ok");
+        assert_eq!(obs.operation_class, OperationClass::KeyManagement);
+        assert_eq!(
+            obs.native_name.as_ref().map(|n| n.as_str()),
+            Some("crypto_rng_reset")
+        );
     }
 }

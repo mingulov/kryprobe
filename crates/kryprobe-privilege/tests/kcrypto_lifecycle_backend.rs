@@ -19,7 +19,7 @@ use kryprobe_privilege::kcrypto_backend::{
     ProfileBackend, register_kcrypto, register_kcrypto_profile, register_kcrypto_shared,
 };
 use kryprobe_privilege::kcrypto_lifecycle::backend::{
-    lifecycle_event, register_lifecycle, register_lifecycle_shared,
+    lifecycle_event, lifecycle_event_paired, register_lifecycle, register_lifecycle_shared,
 };
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 
@@ -385,7 +385,9 @@ fn f8c_lifecycle_event_builder_round_trips() {
             cryptlen: Some(16),
             req_flags: Some(0),
             epoch: Some(0),
+            tfm_meta: None,
             aead: None,
+            pairing: Default::default(),
         },
     };
     let (header, payload) = lifecycle_event(&record);
@@ -462,7 +464,9 @@ fn n9_skcipher_lengths_project_to_row() {
         cryptlen: Some(16),
         req_flags: Some(0),
         epoch: Some(0),
+        tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(p[K::FAMILY], serde_json::json!("skcipher"));
@@ -481,10 +485,12 @@ fn n9_aead_lengths_project_to_row() {
         cryptlen: Some(1040),
         req_flags: Some(0),
         epoch: Some(2),
+        tfm_meta: None,
         aead: Some(kryprobe_core::kcrypto::AeadMeta {
             assoclen: Some(32),
             authsize: Some(16),
         }),
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(p[K::FAMILY], serde_json::json!("aead"));
@@ -502,13 +508,160 @@ fn n9_unknown_lengths_stay_null() {
         cryptlen: None,
         req_flags: None,
         epoch: None,
+        tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     }));
     let p = n9_decode(&payload);
     assert_eq!(p[K::FAMILY], serde_json::json!("skcipher"));
     assert_eq!(p[K::CRYPTLEN], serde_json::json!(null));
     assert_eq!(p[K::ASSOCLEN], serde_json::json!(null));
     assert_eq!(p[K::AUTHSIZE], serde_json::json!(null));
+}
+
+#[test]
+fn p1p4_known_tfm_evidence_projects_to_row() {
+    // I3 (P6-N9 precedent): submit-pinned known flags + FIPS
+    // interpretation + setkey presence ride the envelope onto the
+    // projected row — evidence never dies in the RequestRecord.
+    use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmMeta};
+    let (_, payload) = lifecycle_event(&n9_record(kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: Some(1),
+        tfm_meta: Some(TfmMeta {
+            flags: TfmFlagsState::Known {
+                flags: 0x20,
+                fips_compliance: Some(true),
+            },
+            setkey: SetkeyPresence::Successful,
+        }),
+        aead: None,
+        pairing: Default::default(),
+    }));
+    let p = n9_decode(&payload);
+    assert_eq!(p[K::TFM_FLAGS], serde_json::json!(0x20));
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!("known_fips_true"));
+    assert_eq!(p[K::SETKEY_PRESENCE], serde_json::json!("successful"));
+    // FIPS interpretation unknown: raw word known, state plain known.
+    let (_, payload) = lifecycle_event(&n9_record(kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: Some(1),
+        tfm_meta: Some(TfmMeta {
+            flags: TfmFlagsState::Known {
+                flags: 0,
+                fips_compliance: None,
+            },
+            setkey: SetkeyPresence::NoObservedSetkey,
+        }),
+        aead: None,
+        pairing: Default::default(),
+    }));
+    let p = n9_decode(&payload);
+    assert_eq!(
+        p[K::TFM_FLAGS],
+        serde_json::json!(0),
+        "measured zero stays known"
+    );
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!("known"));
+    assert_eq!(
+        p[K::SETKEY_PRESENCE],
+        serde_json::json!("no_observed_setkey")
+    );
+}
+
+#[test]
+fn p1p4_unknown_tfm_evidence_projects_reason_to_row() {
+    // Unknown flags project the reason word with a null flags word
+    // (never a guessed zero); presence rides beside it.
+    use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason};
+    let (_, payload) = lifecycle_event(&n9_record(kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: Some(1),
+        tfm_meta: Some(TfmMeta {
+            flags: TfmFlagsState::Unknown(TfmUnknownReason::Destroyed),
+            setkey: SetkeyPresence::UnknownLifetime,
+        }),
+        aead: None,
+        pairing: Default::default(),
+    }));
+    let p = n9_decode(&payload);
+    assert_eq!(p[K::TFM_FLAGS], serde_json::json!(null));
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!("destroyed"));
+    assert_eq!(p[K::SETKEY_PRESENCE], serde_json::json!("unknown_lifetime"));
+}
+
+#[test]
+fn p1p4_unbound_and_legacy_tfm_evidence_stay_null() {
+    // No bound evidence: all three words null. A pre-P1 envelope
+    // without the keys decodes the same way (never refused).
+    let (_, payload) = lifecycle_event(&n9_record(kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: None,
+        tfm_meta: None,
+        aead: None,
+        pairing: Default::default(),
+    }));
+    let p = n9_decode(&payload);
+    assert_eq!(p[K::TFM_FLAGS], serde_json::json!(null));
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!(null));
+    assert_eq!(p[K::SETKEY_PRESENCE], serde_json::json!(null));
+    let legacy =
+        br#"{"request_id":9,"terminal":"sync","status":0,"duration_ns":"50","tfm_id":null}"#
+            .to_vec();
+    let p = n9_decode(&legacy);
+    assert_eq!(p[K::TFM_FLAGS_STATE], serde_json::json!(null));
+    assert_eq!(p[K::SETKEY_PRESENCE], serde_json::json!(null));
+}
+
+#[test]
+fn p1p4_malformed_tfm_evidence_refuses() {
+    // Closed words + coherence fail closed: a smuggled state,
+    // presence, or flags-without-known mismatch refuses corrupt.
+    let (backend, _shared) = register_lifecycle_shared_for_test();
+    let integrity = IntegritySummary::default();
+    let issuer = issuer();
+    let ctx = decode_ctx(&integrity, &issuer);
+    for (name, payload) in [
+        (
+            "bad-state",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"tfm_flags":null,"tfm_flags_state":"guessed","setkey_presence":"successful"}"#.to_vec(),
+        ),
+        (
+            "bad-presence",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"tfm_flags":32,"tfm_flags_state":"known","setkey_presence":"keyed_SECRET"}"#.to_vec(),
+        ),
+        (
+            "flags-without-known",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"tfm_flags":32,"tfm_flags_state":"destroyed","setkey_presence":"unknown_lifetime"}"#.to_vec(),
+        ),
+        (
+            "known-without-flags",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"tfm_flags":null,"tfm_flags_state":"known","setkey_presence":"successful"}"#.to_vec(),
+        ),
+    ] {
+        let header = header_for(payload.len());
+        let err = backend
+            .decode(&ctx, RawEvent { header, payload: &payload })
+            .expect_err("must reject");
+        assert!(
+            matches!(err, BackendError::CorruptInput(_)),
+            "{name} must be corrupt_input"
+        );
+        let text = format!("{err:?}");
+        assert!(!text.contains("SECRET"), "{name} rejection leaks input: {text}");
+    }
 }
 
 #[test]
@@ -523,4 +676,83 @@ fn n9_legacy_envelope_decodes_sizes_unknown() {
     assert_eq!(p[K::CRYPTLEN], serde_json::json!(null));
     assert_eq!(p[K::ASSOCLEN], serde_json::json!(null));
     assert_eq!(p[K::AUTHSIZE], serde_json::json!(null));
+}
+
+#[test]
+fn pairing_tuple_projects_to_row_and_absent_stays_null() {
+    use kryprobe_core::workload::{ContextIdentity, ExecutionKind};
+    let meta = kryprobe_core::kcrypto::RequestMeta {
+        family: kryprobe_core::kcrypto::LifecycleFamily::Skcipher,
+        direction: kryprobe_core::kcrypto::OpDirection::Encrypt,
+        cryptlen: Some(16),
+        req_flags: Some(0),
+        epoch: None,
+        tfm_meta: None,
+        aead: None,
+        pairing: Default::default(),
+    };
+    let context = ContextIdentity::new(7, 43812, 1000, 1000, 150, ExecutionKind::Proc);
+    let (_, payload) = lifecycle_event_paired(&n9_record(meta), Some(&context));
+    let p = n9_decode(&payload);
+    assert_eq!(p[K::PAIR_KH], serde_json::json!(7));
+    assert_eq!(p[K::PAIR_CGROUP], serde_json::json!(43812));
+    assert_eq!(p[K::PAIR_TGID], serde_json::json!(1000));
+    assert_eq!(p[K::PAIR_UID], serde_json::json!(1000));
+    assert_eq!(p[K::PAIR_START_NS], serde_json::json!(150));
+    // Unclaimed capture: all-null words, never fabricated zeros.
+    let (_, payload) = lifecycle_event(&n9_record(meta));
+    let p = n9_decode(&payload);
+    for key in [
+        K::PAIR_KH,
+        K::PAIR_CGROUP,
+        K::PAIR_TGID,
+        K::PAIR_UID,
+        K::PAIR_START_NS,
+    ] {
+        assert_eq!(
+            p[key],
+            serde_json::json!(null),
+            "{key} unclaimed stays null"
+        );
+    }
+    // Pre-pairing envelopes (no pair keys) decode the same way.
+    let legacy =
+        br#"{"request_id":9,"terminal":"sync","status":0,"duration_ns":"50","tfm_id":null}"#
+            .to_vec();
+    let p = n9_decode(&legacy);
+    assert_eq!(p[K::PAIR_KH], serde_json::json!(null));
+    assert_eq!(p[K::PAIR_START_NS], serde_json::json!(null));
+}
+
+#[test]
+fn pairing_partial_or_mistyped_envelope_refuses_input_free() {
+    let (backend, _shared) = register_lifecycle_shared_for_test();
+    let integrity = IntegritySummary::default();
+    let issuer = issuer();
+    let ctx = decode_ctx(&integrity, &issuer);
+    for (name, payload) in [
+        (
+            "partial",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"pair_kh":7}"#.to_vec(),
+        ),
+        (
+            "mistyped",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"pair_kh":"SECRET","pair_cgroup":43812,"pair_tgid":1000,"pair_uid":1000,"pair_start_ns":150}"#.to_vec(),
+        ),
+        (
+            "overflow",
+            br#"{"request_id":1,"terminal":"sync","status":0,"duration_ns":"1","tfm_id":null,"pair_kh":7,"pair_cgroup":43812,"pair_tgid":4294967296,"pair_uid":1000,"pair_start_ns":150}"#.to_vec(),
+        ),
+    ] {
+        let header = header_for(payload.len());
+        let err = backend
+            .decode(&ctx, RawEvent { header, payload: &payload })
+            .expect_err("must reject");
+        assert!(
+            matches!(err, BackendError::CorruptInput(_)),
+            "{name} must be corrupt_input"
+        );
+        let text = format!("{err:?}");
+        assert!(!text.contains("SECRET"), "{name} rejection leaks input: {text}");
+    }
 }

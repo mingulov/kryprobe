@@ -17,8 +17,12 @@
 
 use super::model::{
     CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage, ReportInterval,
-    ReportLedger, ReportRow, ReportScope, ReportSession, WorkloadBuildError, WorkloadReport,
-    WorkloadSelector, WorkloadWindow,
+    ReportLedger, ReportRow, ReportScope, ReportSession, ReportVersion, WorkloadBuildError,
+    WorkloadReport, WorkloadSelector, WorkloadWindow,
+};
+use kryprobe_core::kcrypto::{
+    AeadRowEvidence, KeyLenState, KeyLenUnknownReason, LenState, LenUnknownReason, SetkeyPresence,
+    TfmFlagsState, TfmUnknownReason,
 };
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContainerRef, ContextIdentity, ExecutionKind,
@@ -177,9 +181,7 @@ fn unavailability_reason_wire(reason: MetadataUnavailable) -> &'static str {
 }
 
 fn boundary_wire(boundary: ObservationBoundary) -> &'static str {
-    match boundary {
-        ObservationBoundary::ApiReturn => "api_return",
-    }
+    boundary.wire_name()
 }
 
 fn window_wire(window: WorkloadWindow) -> &'static str {
@@ -267,6 +269,100 @@ fn encode_evidence(evidence: &AttributionEvidence) -> Value {
     Value::Object(obj)
 }
 
+/// v4 `tfm_flags` evidence object (P1): known words carry the
+/// verbatim `u32` plus the FIPS interpretation state; unknown
+/// carries the coverage reason. Closed shapes (schema-pinned).
+fn encode_tfm_flags(state: &TfmFlagsState) -> Value {
+    match state {
+        TfmFlagsState::Known {
+            flags,
+            fips_compliance,
+        } => {
+            let fips = match fips_compliance {
+                Some(value) => serde_json::json!({ "state": "known", "value": value }),
+                None => serde_json::json!({ "state": "unknown" }),
+            };
+            serde_json::json!({
+                "state": "known",
+                "flags": flags,
+                "fips_compliance": fips,
+            })
+        }
+        TfmFlagsState::Unknown(reason) => serde_json::json!({
+            "state": "unknown",
+            "reason": reason.wire_name(),
+        }),
+    }
+}
+
+/// One v4 AEAD lens object (P3): known sums (a genuine zero stays
+/// `{"state":"known","bytes":"0"}`), partial sums with the exact
+/// unknown-event count, or unknown with the coverage reason.
+/// Closed shapes (schema-pinned); u64 magnitudes ride digit
+/// strings like every other report count.
+fn encode_len_state(state: &LenState) -> Value {
+    match state {
+        LenState::Known { bytes } => serde_json::json!({
+            "state": "known",
+            "bytes": bytes.to_string(),
+        }),
+        LenState::Partial {
+            bytes,
+            unknown_events,
+            reason,
+        } => serde_json::json!({
+            "state": "partial",
+            "bytes": bytes.to_string(),
+            "unknown_events": unknown_events.to_string(),
+            "reason": reason.wire_name(),
+        }),
+        LenState::Unknown(reason) => serde_json::json!({
+            "state": "unknown",
+            "reason": reason.wire_name(),
+        }),
+    }
+}
+
+/// v4 `setkey_presence` evidence object (P4).
+fn encode_setkey_presence(state: &SetkeyPresence) -> Value {
+    serde_json::json!({ "state": state.wire_name() })
+}
+
+/// v4 `aead_lengths` evidence object (P3): the three lenses.
+fn encode_aead_lengths(evidence: &AeadRowEvidence) -> Value {
+    serde_json::json!({
+        "assoclen": encode_len_state(&evidence.assoclen),
+        "cryptlen": encode_len_state(&evidence.cryptlen),
+        "authsize": encode_len_state(&evidence.authsize),
+    })
+}
+
+/// v4 `key_length` evidence object (P2): the successful (known),
+/// failed (errno), and unknown states. Closed shapes.
+fn encode_key_length(state: &KeyLenState) -> Value {
+    match state {
+        KeyLenState::Known {
+            length,
+            successes,
+            failures,
+        } => serde_json::json!({
+            "state": "known",
+            "length": length,
+            "successes": successes.to_string(),
+            "failures": failures.to_string(),
+        }),
+        KeyLenState::Failed { errno, attempts } => serde_json::json!({
+            "state": "failed",
+            "errno": errno,
+            "attempts": attempts.to_string(),
+        }),
+        KeyLenState::Unknown(reason) => serde_json::json!({
+            "state": "unknown",
+            "reason": reason.wire_name(),
+        }),
+    }
+}
+
 fn encode_native(native: &NativeIdentity) -> Map<String, Value> {
     let mut obj = Map::new();
     obj.insert("family".to_string(), Value::from(native.family));
@@ -339,6 +435,18 @@ impl WorkloadReport {
             if let Some(evidence) = &row.evidence {
                 obj.insert("attribution".to_string(), encode_evidence(evidence));
             }
+            if self.version == ReportVersion::V4 {
+                obj.insert("tfm_flags".to_string(), encode_tfm_flags(&row.tfm_flags));
+                obj.insert(
+                    "setkey_presence".to_string(),
+                    encode_setkey_presence(&row.setkey_presence),
+                );
+                obj.insert(
+                    "aead_lengths".to_string(),
+                    encode_aead_lengths(&row.aead_lengths),
+                );
+                obj.insert("key_length".to_string(), encode_key_length(&row.key_length));
+            }
             contexts.push(Value::Object(obj));
         }
         let mut selectors = Map::new();
@@ -386,9 +494,10 @@ impl WorkloadReport {
         }
         // v0.4.0 B3: no window claim encodes v2 bytes (identical to
         // today); a window claim encodes v3 bytes with `window.state`.
-        let schema = match self.window {
-            None => crate::validate::workload_v2::SCHEMA_ID,
-            Some(_) => crate::validate::workload_v3::SCHEMA_ID,
+        let schema = match self.version {
+            ReportVersion::V2 => crate::validate::workload_v2::SCHEMA_ID,
+            ReportVersion::V3 => crate::validate::workload_v3::SCHEMA_ID,
+            ReportVersion::V4 => crate::validate::workload_v4::SCHEMA_ID,
         };
         let mut value = serde_json::json!({
             "schema": schema,
@@ -506,9 +615,10 @@ pub fn report_from_bytes(bytes: &[u8]) -> Result<WorkloadReport, WorkloadDecodeE
     let value: Value = serde_json::from_slice(bytes).map_err(|_| WorkloadDecodeError::Malformed)?;
     // v0.4.0 B3: decode dispatches on the `schema` const; unknown
     // consts keep the existing v2 refusal (never a partial report).
-    let is_v3 = value.get("schema").and_then(Value::as_str)
-        == Some(crate::validate::workload_v3::SCHEMA_ID);
-    let findings = if is_v3 {
+    let schema_const = value.get("schema").and_then(Value::as_str);
+    let findings = if schema_const == Some(crate::validate::workload_v4::SCHEMA_ID) {
+        crate::validate::workload_v4::validate_workload_v4(&value)
+    } else if schema_const == Some(crate::validate::workload_v3::SCHEMA_ID) {
         crate::validate::workload_v3::validate_workload_v3(&value)
     } else {
         crate::validate::workload_v2::validate_workload_v2(&value)
@@ -617,6 +727,86 @@ fn decode_unavailability(value: Option<&Value>) -> Option<MetadataUnavailable> {
         "budget_exceeded" => Some(MetadataUnavailable::BudgetExceeded),
         "unsupported_environment" => Some(MetadataUnavailable::UnsupportedEnvironment),
         "parse_failed" => Some(MetadataUnavailable::ParseFailed),
+        _ => None,
+    }
+}
+
+/// Parse one validated v4 `tfm_flags` object (validator shapes
+/// are the contract; conversion stays defensive).
+fn decode_tfm_flags(value: &Value) -> Option<TfmFlagsState> {
+    let obj = value.as_object()?;
+    match obj.get("state")?.as_str()? {
+        "known" => {
+            let flags = u32::try_from(obj.get("flags")?.as_u64()?).ok()?;
+            let fips = obj.get("fips_compliance")?.as_object()?;
+            let fips_compliance = match fips.get("state")?.as_str()? {
+                "known" => Some(fips.get("value")?.as_bool()?),
+                "unknown" => None,
+                _ => return None,
+            };
+            Some(TfmFlagsState::Known {
+                flags,
+                fips_compliance,
+            })
+        }
+        "unknown" => Some(TfmFlagsState::Unknown(TfmUnknownReason::from_wire_name(
+            obj.get("reason")?.as_str()?,
+        )?)),
+        _ => None,
+    }
+}
+
+/// Parse one validated v4 AEAD lens object (validator shapes
+/// are the contract; conversion stays defensive).
+fn decode_len_state(value: &Value) -> Option<LenState> {
+    let obj = value.as_object()?;
+    match obj.get("state")?.as_str()? {
+        "known" => Some(LenState::Known {
+            bytes: parse_digit(obj.get("bytes"))?,
+        }),
+        "partial" => Some(LenState::Partial {
+            bytes: parse_digit(obj.get("bytes"))?,
+            unknown_events: parse_digit(obj.get("unknown_events"))?,
+            reason: LenUnknownReason::from_wire_name(obj.get("reason")?.as_str()?)?,
+        }),
+        "unknown" => Some(LenState::Unknown(LenUnknownReason::from_wire_name(
+            obj.get("reason")?.as_str()?,
+        )?)),
+        _ => None,
+    }
+}
+
+/// Parse one validated v4 `setkey_presence` object.
+fn decode_setkey_presence(value: &Value) -> Option<SetkeyPresence> {
+    SetkeyPresence::from_wire_name(value.as_object()?.get("state")?.as_str()?)
+}
+
+/// Parse one validated v4 `aead_lengths` object.
+fn decode_aead_lengths(value: &Value) -> Option<AeadRowEvidence> {
+    let obj = value.as_object()?;
+    Some(AeadRowEvidence {
+        assoclen: decode_len_state(obj.get("assoclen")?)?,
+        cryptlen: decode_len_state(obj.get("cryptlen")?)?,
+        authsize: decode_len_state(obj.get("authsize")?)?,
+    })
+}
+
+/// Parse one validated v4 `key_length` object.
+fn decode_key_length(value: &Value) -> Option<KeyLenState> {
+    let obj = value.as_object()?;
+    match obj.get("state")?.as_str()? {
+        "known" => Some(KeyLenState::Known {
+            length: u32::try_from(obj.get("length")?.as_u64()?).ok()?,
+            successes: parse_digit(obj.get("successes"))?,
+            failures: parse_digit(obj.get("failures"))?,
+        }),
+        "failed" => Some(KeyLenState::Failed {
+            errno: i32::try_from(obj.get("errno")?.as_i64()?).ok()?,
+            attempts: parse_digit(obj.get("attempts"))?,
+        }),
+        "unknown" => Some(KeyLenState::Unknown(KeyLenUnknownReason::from_wire_name(
+            obj.get("reason")?.as_str()?,
+        )?)),
         _ => None,
     }
 }
@@ -751,6 +941,14 @@ fn decode_availability(metadata: &Map<String, Value>) -> Option<MetadataAvailabi
 /// regardless of file row order.
 fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeError> {
     let obj = value.as_object().ok_or(WorkloadDecodeError::Inconsistent)?;
+    // Wire version from the schema const (validator-dispatch
+    // twin): v4 rows carry explicit evidence; v2/v3 rows decode
+    // to the absent default — frozen bytes unchanged.
+    let version = match obj.get("schema").and_then(Value::as_str) {
+        Some(crate::validate::workload_v4::SCHEMA_ID) => ReportVersion::V4,
+        Some(crate::validate::workload_v3::SCHEMA_ID) => ReportVersion::V3,
+        _ => ReportVersion::V2,
+    };
     let session = obj.get("session").and_then(Value::as_object);
     let interval = obj.get("interval").and_then(Value::as_object);
     let ledger = obj.get("ledger").and_then(Value::as_object);
@@ -871,10 +1069,52 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
             .ok_or(WorkloadDecodeError::Inconsistent)?;
         let bare_default = !identity.is_resolved()
             && evidence == AttributionEvidence::unresolved(Relationship::HookContext);
+        let (tfm_flags, setkey_presence) = if version == ReportVersion::V4 {
+            (
+                decode_tfm_flags(
+                    row.get("tfm_flags")
+                        .ok_or(WorkloadDecodeError::Inconsistent)?,
+                )
+                .ok_or(WorkloadDecodeError::Inconsistent)?,
+                decode_setkey_presence(
+                    row.get("setkey_presence")
+                        .ok_or(WorkloadDecodeError::Inconsistent)?,
+                )
+                .ok_or(WorkloadDecodeError::Inconsistent)?,
+            )
+        } else {
+            (
+                TfmFlagsState::unknown_default(),
+                SetkeyPresence::UnknownLifetime,
+            )
+        };
+        let (aead_lengths, key_length) = if version == ReportVersion::V4 {
+            (
+                decode_aead_lengths(
+                    row.get("aead_lengths")
+                        .ok_or(WorkloadDecodeError::Inconsistent)?,
+                )
+                .ok_or(WorkloadDecodeError::Inconsistent)?,
+                decode_key_length(
+                    row.get("key_length")
+                        .ok_or(WorkloadDecodeError::Inconsistent)?,
+                )
+                .ok_or(WorkloadDecodeError::Inconsistent)?,
+            )
+        } else {
+            (
+                AeadRowEvidence::absent_default(),
+                KeyLenState::unknown_default(),
+            )
+        };
         rows.push(ReportRow {
             context: context_id,
             calls,
             native,
+            tfm_flags,
+            setkey_presence,
+            aead_lengths,
+            key_length,
             workload: super::model::identity_has_association(&identity).then(|| identity.clone()),
             evidence: (!bare_default).then(|| evidence.clone()),
         });
@@ -951,8 +1191,12 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
             .and_then(Value::as_str)
             .ok_or(WorkloadDecodeError::Inconsistent)?
             .to_string(),
-        boundary: match obj.get("boundary").and_then(Value::as_str) {
-            Some("api_return") => ObservationBoundary::ApiReturn,
+        // The lifecycle boundary word is declared by v4 bytes
+        // only: under the v2/v3 consts it contradicts the frozen
+        // shape (typed conversion refuses, never a partial report).
+        boundary: match (version, obj.get("boundary").and_then(Value::as_str)) {
+            (_, Some("api_return")) => ObservationBoundary::ApiReturn,
+            (ReportVersion::V4, Some("lifecycle")) => ObservationBoundary::Lifecycle,
             _ => return Err(WorkloadDecodeError::Inconsistent),
         },
         rows,
@@ -984,6 +1228,7 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
         selector,
         group_by,
         metadata: availability,
+        version,
         coverage: ReportCoverage {
             capture: decode_coverage_level(coverage.get("capture"))
                 .ok_or(WorkloadDecodeError::Inconsistent)?,

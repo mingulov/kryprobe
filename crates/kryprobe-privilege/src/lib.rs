@@ -32,8 +32,12 @@ pub mod kcrypto_lifecycle;
 pub mod kcrypto_snapshot;
 pub mod local;
 pub mod mapops;
+pub mod op_coverage;
+pub mod perf_fields;
 pub mod probe;
 pub mod refused;
+pub mod spike_timestamps;
+pub mod spike_verdicts;
 pub mod token;
 pub mod workload_launch;
 

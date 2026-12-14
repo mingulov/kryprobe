@@ -24,9 +24,9 @@
 
 use kryprobe_abi::kcrypto_agg::{
     KCTL_IDENT, KCTL_OVERFLOW, KCtl, KFAM_AEAD, KFAM_AHASH, KFAM_ANY, KFAM_SHASH, KFAM_SK,
-    KIDN_DROPS, KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINUP, KRES_ERR, KRES_OK, KTOT_SLOTS,
-    VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash, kctl_from_bytes, kctl_pack_head,
-    kctl_pack_lens, vagg_from_bytes,
+    KIDN_DROPS, KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KRES_ERR, KRES_OK,
+    KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash, kctl_from_bytes,
+    kctl_pack_head, kctl_pack_lens, vagg_from_bytes,
 };
 use kryprobe_abi::{ABI_VERSION, BACKEND_KCRYPTO, EVENT_OBSERVATION, split_header};
 use kryprobe_core::backend::RawEvent;
@@ -1098,19 +1098,86 @@ fn snapshot_byte_exactness_against_fixture() {
     assert_eq!(alloc.bytes, 0, "alloc carries no bytes");
     // P4 hash exactness: one ahash + one shash observation per
     // single-shot op (each 64B), one finup per prepared clone (16B).
-    let ahash = sum_rows(&rows, KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha512");
-    assert_eq!(ahash.calls, 8, "ahash digest calls");
-    assert_eq!(ahash.bytes, 8 * 64, "ahash digest bytes");
-    assert_eq!(ahash.ok, 8, "ahash digest ok");
-    let shash = sum_rows(&rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha512");
-    assert_eq!(shash.calls, 8, "shash digest calls");
-    assert_eq!(shash.bytes, 8 * 64, "shash digest bytes");
-    assert_eq!(shash.ok, 8, "shash digest ok");
-    let finup = sum_rows(&rows, KFAM_SHASH, KOP_FINUP, KRES_OK, "sha512");
-    assert_eq!(finup.calls, 4, "one finup per clone");
-    assert_eq!(finup.bytes, 4 * 16, "finup argument bytes, not full input");
-    assert_eq!(finup.ok, 4, "finup ok");
-    assert_eq!((finup.errors, finup.queued), (0, 0));
+    // The hash legs are kernel-shape-aware (G1): digest-shaped
+    // kernels (6.12+) land the 8 oneshots in ahash/digest rows
+    // behind sync shash digest/finup legs; 5.14 routes hash
+    // through ahash/final (0 bytes by design), where the 4 clone
+    // finalize also land (12 calls total) and no shash rows fire
+    // (native ahash drivers; guest row dump above). Exactly one
+    // shape at exact truth, other legs exact-zero; shape read
+    // from the rows, never a version string. (The caller
+    // reconciliation loop above already scopes every sha512
+    // ahash/shash row — final rows included — to this tgid.)
+    let ahash_digest = sum_rows(&rows, KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha512");
+    let ahash_final = sum_rows(&rows, KFAM_AHASH, KOP_FINAL, KRES_OK, "sha512");
+    if ahash_digest.calls > 0 {
+        assert_eq!(ahash_digest.calls, 8, "ahash digest calls");
+        assert_eq!(ahash_digest.bytes, 8 * 64, "ahash digest bytes");
+        assert_eq!(ahash_digest.ok, 8, "ahash digest ok");
+        assert_eq!(
+            (
+                ahash_final.calls,
+                ahash_final.bytes,
+                ahash_final.ok,
+                ahash_final.errors,
+                ahash_final.queued
+            ),
+            (0, 0, 0, 0, 0),
+            "ahash final rows absent on a digest-shaped kernel"
+        );
+        let shash = sum_rows(&rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha512");
+        assert_eq!(shash.calls, 8, "shash digest calls");
+        assert_eq!(shash.bytes, 8 * 64, "shash digest bytes");
+        assert_eq!(shash.ok, 8, "shash digest ok");
+        let finup = sum_rows(&rows, KFAM_SHASH, KOP_FINUP, KRES_OK, "sha512");
+        assert_eq!(finup.calls, 4, "one finup per clone");
+        assert_eq!(finup.bytes, 4 * 16, "finup argument bytes, not full input");
+        assert_eq!(finup.ok, 4, "finup ok");
+        assert_eq!((finup.errors, finup.queued), (0, 0));
+    } else {
+        assert_eq!(
+            ahash_final.calls, 12,
+            "ahash final calls (5.14 shape: 8 oneshots + 4 clones)"
+        );
+        assert_eq!(ahash_final.bytes, 0, "ahash final bytes zero by design");
+        assert_eq!(ahash_final.ok, 12, "ahash final ok");
+        assert_eq!((ahash_final.errors, ahash_final.queued), (0, 0));
+        assert_eq!(
+            (
+                ahash_digest.calls,
+                ahash_digest.bytes,
+                ahash_digest.ok,
+                ahash_digest.errors,
+                ahash_digest.queued
+            ),
+            (0, 0, 0, 0, 0),
+            "ahash digest absent on a final-shaped kernel"
+        );
+        let shash = sum_rows(&rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha512");
+        assert_eq!(
+            (
+                shash.calls,
+                shash.bytes,
+                shash.ok,
+                shash.errors,
+                shash.queued
+            ),
+            (0, 0, 0, 0, 0),
+            "shash digest absent on a final-shaped kernel"
+        );
+        let finup = sum_rows(&rows, KFAM_SHASH, KOP_FINUP, KRES_OK, "sha512");
+        assert_eq!(
+            (
+                finup.calls,
+                finup.bytes,
+                finup.ok,
+                finup.errors,
+                finup.queued
+            ),
+            (0, 0, 0, 0, 0),
+            "shash finup absent on a final-shaped kernel"
+        );
+    }
     // P4 AEAD exactness: N=10 clean + bad-tag setup enc + failed dec.
     let aenc = sum_rows(&rows, KFAM_AEAD, KOP_ENC, KRES_OK, "gcm(aes)");
     assert_eq!(aenc.calls, 11, "aead enc calls (10 + bad-tag setup)");
@@ -1332,7 +1399,7 @@ fn assert_snapshot_fold_matches_raw_maps(sensor: &ConfiguredKcrypto, rows: &[Sna
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 17,
+        KTOT_SLOTS, 22,
         "KTOT per-program slot count drifted; update the oracle fold"
     );
 }

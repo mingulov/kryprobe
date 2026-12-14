@@ -30,7 +30,9 @@
 //! [`register_kcrypto_profile`], so they can never choose different
 //! profiles/decoders.
 
-use crate::workload::{TerminalWorkload, WorkloadCapture, execution_kind_for_ctx, join_capture};
+use crate::workload::{
+    LenJoin, TerminalWorkload, WorkloadCapture, execution_kind_for_ctx, join_capture,
+};
 use kryprobe_abi::kcrypto_agg::kh_of;
 use kryprobe_core::backend::{
     Backend, BackendRegistry, BackendSummary, ConfigureContext, DecodeContext, DetectContext,
@@ -49,7 +51,8 @@ use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
 use kryprobe_privilege::btf_resolve::{
-    ConfiguredPoint, HookCoverage, drift_reason_for_program, resolve_hook_coverage,
+    ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points_for,
+    resolve_hook_coverage,
 };
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
@@ -58,7 +61,9 @@ use kryprobe_privilege::kcrypto_backend::{
     ProfileBackend, WhoSnapshot, observation_for_who, register_kcrypto_profile,
 };
 use kryprobe_privilege::kcrypto_fence::CloseOutcome;
-use kryprobe_privilege::kcrypto_lifecycle::backend::{LifecycleBackend, lifecycle_event};
+use kryprobe_privilege::kcrypto_lifecycle::backend::{
+    LifecycleBackend, lifecycle_event_paired, pairing_context_for_record,
+};
 use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, manifest, max_programs};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
     DrainOutcome, EnrichmentStatus, LifecycleLedger, QuietOutcome,
@@ -118,7 +123,14 @@ fn emit_audit(json_audit: bool, line: &str) {
 /// Expected api-returns attach points plus the hook coverage from
 /// a single BTF parse (D4.1/D4.2): validated core + route hooks
 /// post layout-darken (attach-if-validated; missing, incompatible,
-/// and darkened skip, always named). A BTF failure degrades to
+/// and darkened skip, always named) plus the v0.5.0 P3 AEAD
+/// lengths twins whose mains validated (L3 Y1: attach counts
+/// programs — one link per program, twins included — so the
+/// expected counts programs too), minus the AF gate-attach
+/// mask-withheld programs for the active field config (via
+/// [`expected_attach_points_for`] — same rule as the loader entry
+/// filter, so an isolated session still reads Full, never
+/// systematic Partial). A BTF failure degrades to
 /// empty — bring-up already failed closed by then, so this only
 /// feeds counters, never a gate. Session start calls this once
 /// and passes the pieces down; the end-of-session note re-reads
@@ -126,7 +138,8 @@ fn emit_audit(json_audit: bool, line: &str) {
 /// against a minutes-long session.
 fn hook_coverage() -> (usize, HookCoverage) {
     let coverage = resolve_hook_coverage().unwrap_or_default();
-    let expected = coverage.core.ids.len() + coverage.route.ids.len();
+    let expected =
+        expected_attach_points_for(&coverage, kryprobe_privilege::perf_fields::active_config());
     (expected, coverage)
 }
 
@@ -521,6 +534,11 @@ pub struct LifecycleTotals {
     /// Kernel `LLOSS` per-class deltas
     /// (reserve/disabled/badkey/fret/noslot).
     pub kernel_loss: [u64; 5],
+    /// `LSETKLOSS` setkey-map pressure totals
+    /// `[presence_full, token_full]` (P4; the map is created empty
+    /// and only armed runs bump it, so the ledger absolute is the
+    /// session total — no baseline subtraction).
+    pub setkey_drops: [u64; 2],
     /// Completions dropped from retention past the ledger bound.
     pub retained_dropped: u64,
     /// Transform-lifetime loss, one counter per loss field the
@@ -642,6 +660,7 @@ impl LifecycleTotals {
             tombstone_evictions: ledger.adapter.tombstone_evictions,
             stale_callbacks: ledger.adapter.stale_callbacks,
             kernel_loss: kernel_loss_delta,
+            setkey_drops: ledger.setkey_drops,
             retained_dropped: ledger.retained_dropped,
             tfm_submit_refused: ledger.tfm_stats.submit_refused,
             tfm_tainted_refused: ledger.tfm_stats.tainted_refused,
@@ -694,6 +713,8 @@ impl LifecycleTotals {
             ("kernel.badkey", self.kernel_loss[2]),
             ("kernel.fret", self.kernel_loss[3]),
             ("kernel.noslot", self.kernel_loss[4]),
+            ("setkey.presence_full", self.setkey_drops[0]),
+            ("setkey.token_full", self.setkey_drops[1]),
             ("kernel.prog_miss_delta", self.prog_miss_delta),
             ("retained_dropped", self.retained_dropped),
             ("tfm.submit_refused", self.tfm_submit_refused),
@@ -1276,6 +1297,10 @@ fn lifecycle_coverage(
         .iter()
         .fold(0u64, |sum, loss| sum.saturating_add(*loss));
     let count_loss = count_loss
+        // P4: setkey-map insert refusals are counted stage loss,
+        // like every other kernel-side refusal above.
+        .saturating_add(ledger.setkey_drops[0])
+        .saturating_add(ledger.setkey_drops[1])
         .saturating_add(prog_miss_delta_sum(&ledger.prog_misses))
         .saturating_add(ledger.decode.submit_refused)
         .saturating_add(ledger.decode.unknown_invoc_returns)
@@ -2510,7 +2535,12 @@ fn drive_lifecycle_session_inner(
                 integrity: &baseline,
                 id_issuer: issuer,
             };
-            let (header, payload) = lifecycle_event(record);
+            // G2 production pairing: complete submit facts compute
+            // the aggregate accounting key at completion (honest
+            // None — never a guessed join — on any incomplete fact
+            // set, truncations included).
+            let pairing = pairing_context_for_record(record);
+            let (header, payload) = lifecycle_event_paired(record, pairing.as_ref());
             let observation = decode_tick_row(
                 backend,
                 &decode_ctx,
@@ -3227,10 +3257,24 @@ fn run_live_session_inner(
                 .workload_terminal
                 .as_ref()
                 .ok_or_else(|| LiveError::Internal("workload terminal missing".to_owned()))?;
-            outcome.workload_capture = Some(
-                join_capture(terminal, &ctx_rows, refused)
-                    .map_err(|err| LiveError::Internal(format!("workload join: {err}")))?,
-            );
+            let mut capture = join_capture(terminal, &ctx_rows, refused)
+                .map_err(|err| LiveError::Internal(format!("workload join: {err}")))?;
+            // v0.5.0 P2/P3 length bundle (same frozen maps, next
+            // read): tails from the walk above plus the auxiliary
+            // snapshot — the v4 join inputs. An unreadable bundle
+            // is unavailable evidence (legacy v2/v3 bytes carry no
+            // evidence claim), never a failed capture.
+            match concrete.session_len_join(generation) {
+                Ok(snap) => {
+                    capture.len_join = Some(LenJoin::from_snapshots(&ctx_rows, snap));
+                }
+                Err(err) => {
+                    eprintln!(
+                        "kryprobe: note: length evidence unavailable ({err}); workload report omits P2/P3 fields"
+                    );
+                }
+            }
+            outcome.workload_capture = Some(capture);
         }
         Ok(outcome)
     })();
@@ -3334,6 +3378,9 @@ mod tests {
             kstack: Some(1),
             kerr: Some(0),
             kparams: Some(1),
+            // `kkeylen` rides the struct for snapshot consumers; the
+            // v1 telemetry line stays frozen (twinned consumer).
+            kkeylen: None,
             kdrops_slots: Some(8),
             kctx: Some(3),
         };
@@ -4179,6 +4226,7 @@ mod tests {
                 ..ReducerStats::default()
             },
             kernel_loss: [0; 5],
+            setkey_drops: [0; 2],
             agg_accepted: [
                 4, 4, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
@@ -4271,6 +4319,27 @@ mod tests {
             );
         }
         assert_eq!(totals.loss_total(), 153, "every field sums");
+    }
+
+    #[test]
+    fn from_ledger_carries_setkey_drops() {
+        // P4 (I2): both LSETKLOSS slots ride their own stages beside
+        // kernel_loss — counted kernel-side pressure must reach the
+        // live render, never vanish between ledger and outcome.
+        let mut ledger = lifecycle_ledger_clean();
+        ledger.setkey_drops = [5, 7];
+        let totals = LifecycleTotals::from_ledger(&ledger, [0; 5], 0, 0, 0);
+        assert_eq!(totals.setkey_drops, [5, 7]);
+        let stages = totals.loss_stages();
+        assert!(
+            stages.contains(&("setkey.presence_full", 5)),
+            "presence stage rides: {stages:?}"
+        );
+        assert!(
+            stages.contains(&("setkey.token_full", 7)),
+            "token stage rides: {stages:?}"
+        );
+        assert_eq!(totals.loss_total(), 12, "both slots sum");
     }
 
     #[test]

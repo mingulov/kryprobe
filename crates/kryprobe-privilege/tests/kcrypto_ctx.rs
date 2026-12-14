@@ -21,15 +21,45 @@ use kryprobe_privilege::kcrypto_ctx_obs::{CtxBucket, ctx_observation};
 use kryprobe_privilege::kcrypto_fence::{FenceController, bpf_admit_twins};
 use kryprobe_privilege::kcrypto_snapshot::fold_ctx_dump;
 
-/// F01 release gate: one process issuing 20 AF_ALG ops in cgroup A
-/// then 30 in B yields split `KCTX` rows — per crypto class {10, 15}
-/// across A/B, plus one tfm alloc per phase — with a shared nonzero
-/// lifetime, distinct nonzero cgroups, and no other rows for our
-/// tgid (6 rows, cgroup totals 21/31, our sum exactly 52).
-/// System-wide background traffic lands in other rows (filtered by
-/// tgid), so the oracle asserts OUR rows exactly and the system
-/// total as a lower bound. Privileged: needs the true object + own
-/// cgroups; SKIPs (runs + prints) when unprivileged.
+/// F01 release gate (Y2 kernel-independent shape): one process
+/// issuing AF_ALG phases in owned cgroup A then B. The expected
+/// fixture identities (`kh` set + exact per-identity phase counts)
+/// come from an unsaturated fixture control on a separate sensor,
+/// read from `KAGG` — never from the `KCTX` rows under test and
+/// never from a fixed row-count assumption (an outer-only kernel
+/// shape and a cryptd-wrapped shape both satisfy the partition
+/// equalities below). The two owned cgroup IDs are resolved
+/// fixture-side from the owned directories (directory inode, the
+/// ID `bpf_get_current_cgroup_id` reports), independently of the
+/// `KCTX` rows under test, and the phase-A map must sit at A's ID
+/// and phase-B at B's exactly — a swapped-ID control must fail.
+/// Each identity must carry its exact phase count in the
+/// corresponding owned cgroup under one shared
+/// nonzero lifetime. System-wide background traffic lands in other
+/// rows (filtered by tgid), so the oracle asserts OUR rows exactly
+/// and the system total as a lower bound. Per-identity capture
+/// exactness against fixture truth stays in `kcrypto_agg`.
+/// Privileged: needs the true object + own cgroups; SKIPs (runs +
+/// prints) when unprivileged.
+/// Exact phase-map-at-ID correspondence (Y2 directive 4): phase
+/// A's map at A's independently resolved cgroup ID and phase B's
+/// at B's, with no other partition present. Swapping the IDs (or
+/// the maps) fails; unrelated nonzero IDs fail.
+fn migration_phase_maps_at_ids(
+    partitions: &std::collections::HashMap<u64, std::collections::HashMap<u64, u64>>,
+    cgroup_a: u64,
+    cgroup_b: u64,
+    expected_a: &std::collections::HashMap<u64, u64>,
+    expected_b: &std::collections::HashMap<u64, u64>,
+) -> bool {
+    cgroup_a != 0
+        && cgroup_b != 0
+        && cgroup_a != cgroup_b
+        && partitions.len() == 2
+        && partitions.get(&cgroup_a) == Some(expected_a)
+        && partitions.get(&cgroup_b) == Some(expected_b)
+}
+
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn same_process_cgroup_migration_splits_counts() {
@@ -40,16 +70,17 @@ fn same_process_cgroup_migration_splits_counts() {
     if !require_ctx_hooks("same_process_cgroup_migration_splits_counts") {
         return;
     }
+    // Unsaturated fixture control (separate sensor, `KAGG` deltas):
+    // expected identity -> exact calls for a 10-op and a 15-op
+    // window of the same fixture traffic the oracle phases run.
+    let Some((expected_a, expected_b)) =
+        fixture_control_counts("same_process_cgroup_migration_splits_counts")
+    else {
+        return;
+    };
     let Some(outcome) = run_migration_oracle(10, 15).expect("migration oracle runs") else {
         return;
     };
-    // 6 rows: enc/dec × {A, B} plus one tfm alloc per phase (the
-    // fixture binds once per roundtrip call — deterministic).
-    assert_eq!(
-        outcome.rows_for_self.len(),
-        6,
-        "exactly 6 rows for our tgid"
-    );
     // Lifetime: all four rows share one nonzero start, close to our
     // /proc-derived start (within 2 clock ticks — tick granularity).
     let starts: std::collections::HashSet<u64> = outcome
@@ -65,50 +96,122 @@ fn same_process_cgroup_migration_splits_counts() {
         skew < 20_000_000,
         "start matches /proc within 2 ticks: skew {skew}ns"
     );
-    // Split shape: group by kh (enc/dec/alloc, driver-name agnostic).
-    // Each crypto class splits {10, 15} across A and B; the alloc
-    // class splits {1, 1} (one tfm bind per phase). Cgroup totals
-    // are then 21 / 31 and our rows sum to exactly 52.
-    let mut by_kh: std::collections::HashMap<u64, Vec<(u64, u64)>> = Default::default();
+    // Split shape: partition our rows by cgroup into kh -> calls
+    // maps. Exactly two owned cgroups, and the phase maps must sit
+    // at their own independently resolved IDs (fixture-side, never
+    // read back from the `KCTX` rows), with no rows outside the
+    // two partitions — every fixture identity carries its exact
+    // phase count in its phase cgroup.
+    let euid = unsafe { libc::geteuid() };
+    let mut partitions: std::collections::HashMap<u64, std::collections::HashMap<u64, u64>> =
+        Default::default();
     for row in &outcome.rows_for_self {
         assert_ne!(row.cgroup, 0, "migrated rows carry real cgroups");
-        by_kh
-            .entry(row.kh)
+        assert_eq!(row.uid, euid, "migrated rows carry our uid");
+        let prev = partitions
+            .entry(row.cgroup)
             .or_default()
-            .push((row.cgroup, row.calls));
+            .insert(row.kh, row.calls);
+        assert!(
+            prev.is_none(),
+            "duplicate (kh, cgroup) row for kh={:#x}",
+            row.kh
+        );
     }
-    assert_eq!(by_kh.len(), 3, "enc, dec, and alloc classes");
-    let mut by_cgroup: std::collections::HashMap<u64, u64> = Default::default();
-    let mut class_splits = Vec::new();
-    for rows in by_kh.values() {
-        assert_eq!(rows.len(), 2, "each class splits across A and B");
-        assert_ne!(rows[0].0, rows[1].0, "distinct cgroups per class");
-        let mut calls = [rows[0].1, rows[1].1];
-        calls.sort_unstable();
-        class_splits.push(calls);
-        for (cgroup, calls) in rows {
-            *by_cgroup.entry(*cgroup).or_insert(0) += calls;
-        }
-    }
-    class_splits.sort_unstable();
     assert_eq!(
-        class_splits,
-        [[1, 1], [10, 15], [10, 15]],
-        "alloc {{1,1}}, crypto {{10,15}} x2"
+        partitions.len(),
+        2,
+        "exactly the two owned cgroups carry our rows"
     );
-    let mut totals: Vec<u64> = by_cgroup.values().copied().collect();
-    totals.sort_unstable();
     assert_eq!(
-        totals,
-        vec![21, 31],
-        "cgroup totals A=21 B=31 in some order"
+        partitions.values().map(|part| part.len()).sum::<usize>(),
+        outcome.rows_for_self.len(),
+        "no row escapes the cgroup partitions"
     );
-    let ours: u64 = outcome.rows_for_self.iter().map(|row| row.calls).sum();
-    assert_eq!(ours, 52, "our rows sum to exactly 52");
+    // Exact ID correspondence: phase A at A's ID, phase B at B's.
+    assert_ne!(outcome.cgroup_a, 0, "fixture resolved phase A cgroup ID");
+    assert_ne!(outcome.cgroup_b, 0, "fixture resolved phase B cgroup ID");
+    assert_ne!(
+        outcome.cgroup_a, outcome.cgroup_b,
+        "owned fixture cgroups are distinct"
+    );
+    assert_ne!(
+        expected_a, expected_b,
+        "phase expectations distinct, so the swapped-ID control discriminates"
+    );
     assert!(
-        outcome.system_total >= 52,
-        "system total covers our 52 (background adds more): {}",
+        migration_phase_maps_at_ids(
+            &partitions,
+            outcome.cgroup_a,
+            outcome.cgroup_b,
+            &expected_a,
+            &expected_b,
+        ),
+        "phase A map at A's independently resolved ID and phase B \
+         at B's exactly: partitions={partitions:?} ids=({}, {})",
+        outcome.cgroup_a,
+        outcome.cgroup_b
+    );
+    // Swapped-ID negative control, exercised here on the live rows:
+    // exchanging the IDs must NOT satisfy the correspondence. (The
+    // unprivileged `migration_swapped_id_control_fails` body pins
+    // the same predicate against swapped maps and unrelated IDs.)
+    assert!(
+        !migration_phase_maps_at_ids(
+            &partitions,
+            outcome.cgroup_b,
+            outcome.cgroup_a,
+            &expected_a,
+            &expected_b,
+        ),
+        "swapped-ID control must fail: phase maps bind to their own cgroup IDs"
+    );
+    let expected_total: u64 = expected_a.values().sum::<u64>() + expected_b.values().sum::<u64>();
+    let ours: u64 = outcome.rows_for_self.iter().map(|row| row.calls).sum();
+    assert_eq!(ours, expected_total, "our rows sum to the control total");
+    assert!(
+        outcome.system_total >= ours,
+        "system total covers our rows (background adds more): {}",
         outcome.system_total
+    );
+}
+
+/// Swapped-ID negative control for the migration correspondence
+/// (unprivileged half): the correct ID binding passes, while swapped
+/// IDs, swapped maps (phase A under B, phase B under A), and two
+/// unrelated nonzero IDs all fail the exact predicate.
+#[test]
+fn migration_swapped_id_control_fails() {
+    use std::collections::HashMap;
+    let (id_a, id_b) = (1_001u64, 2_002u64);
+    let map_a: HashMap<u64, u64> = [(11, 20), (12, 20)].into_iter().collect();
+    let map_b: HashMap<u64, u64> = [(11, 30), (12, 30)].into_iter().collect();
+    let at_ids: HashMap<u64, HashMap<u64, u64>> = [(id_a, map_a.clone()), (id_b, map_b.clone())]
+        .into_iter()
+        .collect();
+    assert!(
+        migration_phase_maps_at_ids(&at_ids, id_a, id_b, &map_a, &map_b),
+        "correct phase-at-ID correspondence passes"
+    );
+    assert!(
+        !migration_phase_maps_at_ids(&at_ids, id_b, id_a, &map_a, &map_b),
+        "swapped IDs must fail"
+    );
+    assert!(
+        !migration_phase_maps_at_ids(&at_ids, id_a, id_b, &map_b, &map_a),
+        "swapped expectations must fail"
+    );
+    let swapped_maps: HashMap<u64, HashMap<u64, u64>> =
+        [(id_a, map_b.clone()), (id_b, map_a.clone())]
+            .into_iter()
+            .collect();
+    assert!(
+        !migration_phase_maps_at_ids(&swapped_maps, id_a, id_b, &map_a, &map_b),
+        "phase A under B and phase B under A must fail"
+    );
+    assert!(
+        !migration_phase_maps_at_ids(&at_ids, 9_001, 9_002, &map_a, &map_b),
+        "two unrelated nonzero IDs must fail"
     );
 }
 
@@ -139,6 +242,7 @@ fn percpu_fold_preserves_context() {
         queued: 0,
         first_ns: first,
         last_ns: last,
+        ..VCtx::default()
     };
     let dump = vec![
         (key_a, vec![lane(20, 100, 200), VCtx::default()]),
@@ -310,6 +414,7 @@ fn ambiguous_kh_splits_by_full_context() {
         queued: 0,
         first_ns: 1,
         last_ns: 2,
+        ..VCtx::default()
     };
     let dump = vec![
         (keys[0], vec![lane(11)]),
@@ -351,6 +456,7 @@ fn lifetime_reuse_splits_rows_without_rewrite() {
         queued: 0,
         first_ns: first,
         last_ns: last,
+        ..VCtx::default()
     };
     let dump = vec![(old, vec![lane(40, 10, 20)]), (new, vec![lane(7, 30, 40)])];
     let folded = fold_ctx_dump(&dump);
@@ -513,6 +619,7 @@ fn require_ctx_hooks(test: &str) -> bool {
 struct CtxRowSummary {
     kh: u64,
     cgroup: u64,
+    uid: u32,
     start_ns: u64,
     calls: u64,
 }
@@ -521,6 +628,10 @@ struct MigrationOutcome {
     rows_for_self: Vec<CtxRowSummary>,
     own_start: u64,
     system_total: u64,
+    /// Owned fixture cgroup IDs resolved fixture-side from the
+    /// owned directories — never read from the `KCTX` rows.
+    cgroup_a: u64,
+    cgroup_b: u64,
 }
 
 /// Owned-cgroup fixture: create `$CGROUP_BASE/kprobe-t02-$PID-{a,b}`,
@@ -560,6 +671,16 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcom
     };
     std::fs::create_dir(&dir_a).map_err(|e| format!("mkdir A: {e}"))?;
     std::fs::create_dir(&dir_b).map_err(|e| format!("mkdir B: {e}"))?;
+    // Independent fixture-side resolution of the owned cgroup IDs
+    // (directory inode = the ID `bpf_get_current_cgroup_id`
+    // reports), taken before any traffic and never from `KCTX`.
+    let cgroup_a = cgroup_dir_id(&dir_a)?;
+    let cgroup_b = cgroup_dir_id(&dir_b)?;
+    if cgroup_a == cgroup_b {
+        return Err(format!(
+            "owned cgroup dirs resolved to the same ID {cgroup_a}"
+        ));
+    }
     let move_self = |dir: &std::path::Path| -> Result<(), String> {
         std::fs::write(dir.join("cgroup.procs"), pid.to_string())
             .map_err(|e| format!("move self to {}: {e}", dir.display()))
@@ -588,10 +709,16 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcom
 
     // Phase A: 2*ops_a ops (enc+dec pairs) in cgroup A.
     move_self(&dir_a)?;
+    if current_cgroup_id(&base)? != cgroup_a {
+        return Err("phase A membership did not land in owned cgroup A".to_string());
+    }
     let counts_a = kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", ops_a)
         .map_err(|e| format!("phase A traffic: {e:?}"))?;
     // Phase B: migrate self, then 2*ops_b ops in cgroup B.
     move_self(&dir_b)?;
+    if current_cgroup_id(&base)? != cgroup_b {
+        return Err("phase B membership did not land in owned cgroup B".to_string());
+    }
     let counts_b = kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", ops_b)
         .map_err(|e| format!("phase B traffic: {e:?}"))?;
     assert_eq!((counts_a.enc, counts_a.dec), (ops_a, ops_a));
@@ -622,6 +749,7 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcom
         rows_for_self.push(CtxRowSummary {
             kh: row.key.kh,
             cgroup: row.key.cgroup,
+            uid: row.key.uid,
             start_ns: row.key.start_ns,
             calls: row.val.calls,
         });
@@ -630,7 +758,41 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcom
         rows_for_self,
         own_start,
         system_total,
+        cgroup_a,
+        cgroup_b,
     }))
+}
+
+/// Fixture-side cgroup ID resolution: the owned directory's inode,
+/// which is the ID `bpf_get_current_cgroup_id` reports for a task
+/// in that cgroup. Independent of any `KCTX` row under test.
+fn cgroup_dir_id(dir: &std::path::Path) -> Result<u64, String> {
+    use std::os::unix::fs::MetadataExt;
+    let ino = std::fs::metadata(dir)
+        .map_err(|e| format!("stat owned cgroup {}: {e}", dir.display()))?
+        .ino();
+    if ino == 0 {
+        return Err(format!("owned cgroup {} resolved to ID 0", dir.display()));
+    }
+    Ok(ino)
+}
+
+/// Current task's cgroup ID, resolved fixture-side via
+/// `/proc/self/cgroup` (membership proof for each migration phase).
+fn current_cgroup_id(base: &std::path::Path) -> Result<u64, String> {
+    let text = std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| format!("read /proc/self/cgroup: {e}"))?;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("0::"))
+        .ok_or("no cgroup-v2 line in /proc/self/cgroup")?;
+    let rel = line[3..].trim_start_matches('/');
+    let dir = if rel.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(rel)
+    };
+    cgroup_dir_id(&dir)
 }
 
 /// Our task start time (boot-time ns) from `/proc/<pid>/stat` field
@@ -720,18 +882,23 @@ fn fence_close_freezes_our_ctx_rows() {
     };
     let pid = unsafe { libc::getpid() } as u32;
 
-    // Phase 1 (fence open): 5 roundtrips = 5 enc + 5 dec + 1 alloc.
+    // Phase 1 (fence open): 5 roundtrips. Kernel-independent
+    // property (Y2): positive owned capture before close — the
+    // fixture traffic must land in our rows; the exact identity
+    // shape is kernel-dependent and stays in `kcrypto_agg`.
     let counts =
         kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 5).expect("phase 1 traffic");
     assert_eq!((counts.enc, counts.dec), (5, 5));
     let before = our_ctx_rows(&sensor, pid).expect("snapshot before close");
-    assert_eq!(
-        before.len(),
-        3,
-        "alloc + enc + dec rows admitted while open"
+    assert!(
+        !before.is_empty(),
+        "positive owned capture while the fence is open"
     );
     let sum_before: u64 = before.iter().map(|row| row.5).sum();
-    assert_eq!(sum_before, 11, "5 enc + 5 dec + 1 alloc");
+    assert!(
+        sum_before > 0,
+        "owned rows captured calls while open: sum={sum_before}"
+    );
 
     // Close: the drain must quiesce (hook bodies are bounded and we
     // issue no concurrent traffic, so no writer can remain inside).
@@ -920,6 +1087,171 @@ fn decode_ktot(snap: &kryprobe_privilege::kcrypto_snapshot::SnapshotRows) -> Res
     }
 }
 
+/// `KAGG` name words -> string (same decode as the backend
+/// observer): little-endian char words, NUL-terminated.
+fn agg_name_words(words: &[u64; 16]) -> String {
+    let mut bytes = [0u8; 128];
+    for (i, word) in words.iter().enumerate() {
+        bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// One `KAGG` snapshot as `kh -> calls`, restricted to the
+/// fixture's `cbc(aes)` identities (algorithm or driver name
+/// mentions `cbc` — covers the outer name, the cryptd inner name,
+/// and the wrapped alloc driver). The basis for every Y2 fixture
+/// control: `KAGG` is independent of the `KCTX` rows under test,
+/// and the lane is serial/quiet, so a before/after delta over a
+/// window containing only fixture traffic attributes exactly. The
+/// delta itself cannot tell fixture calls from an ambient call to
+/// an existing `cbc` identity — that separation rests on the
+/// serial/quiet window, not on this filter or the delta.
+fn kagg_cbc_calls(
+    sensor: &kryprobe_privilege::btf_resolve::ConfiguredKcrypto,
+) -> Result<std::collections::HashMap<u64, u64>, String> {
+    use kryprobe_abi::kcrypto_agg::kh_of;
+    use kryprobe_privilege::kcrypto_snapshot::{ParsedRow, parse_snapshot_row, snapshot_rows};
+    let snap = snapshot_rows(sensor).map_err(|e| format!("KAGG snapshot: {e:?}"))?;
+    let mut out = std::collections::HashMap::new();
+    for row in &snap.rows {
+        let Ok(ParsedRow::Agg { kagg, vagg }) = parse_snapshot_row(row.as_bytes()) else {
+            continue;
+        };
+        let alg = agg_name_words(&kagg.alg());
+        let drv = agg_name_words(&kagg.drv());
+        if !alg.contains("cbc") && !drv.contains("cbc") {
+            continue;
+        }
+        let kh = kh_of(
+            kagg.fam(),
+            kagg.op(),
+            kagg.res(),
+            kagg.ctx(),
+            &kagg.alg(),
+            &kagg.drv(),
+        );
+        out.insert(kh, vagg.calls);
+    }
+    Ok(out)
+}
+
+/// Per-identity delta between two `KAGG` control snapshots
+/// (zero deltas dropped). Counters are monotonic on a fresh
+/// sensor, so a saturating difference is exact here. Pollution
+/// limit: an ambient call to an identity already in both snapshots
+/// inflates that identity's delta without changing any identity
+/// set (see `fixture_control_counts`); the delta alone does not
+/// detect it — callers catch it only via exact downstream
+/// equalities (migration phase-at-ID maps, capacity exactly-once).
+fn kagg_cbc_delta(
+    before: &std::collections::HashMap<u64, u64>,
+    after: &std::collections::HashMap<u64, u64>,
+) -> std::collections::HashMap<u64, u64> {
+    after
+        .iter()
+        .filter_map(|(kh, calls)| {
+            let delta = calls.saturating_sub(before.get(kh).copied().unwrap_or(0));
+            (delta > 0).then_some((*kh, delta))
+        })
+        .collect()
+}
+
+/// Unsaturated migration fixture control (Y2 directive 4): on a
+/// separate control sensor, two windows of the oracle's own
+/// fixture traffic (10 then 15 roundtrips) read from `KAGG`.
+/// Returns the exact per-identity expectations for both phases;
+/// both windows must discover the SAME identity set (the kernel
+/// shape is measured, never assumed). `None` = staged-refusal
+/// skip (the helper prints the reason).
+fn fixture_control_counts(
+    test: &str,
+) -> Option<(
+    std::collections::HashMap<u64, u64>,
+    std::collections::HashMap<u64, u64>,
+)> {
+    let object = kcrypto_object_bytes().expect("BPF object present");
+    let sensor = bringup_or_skip(test, &object)?;
+    let baseline = kagg_cbc_calls(&sensor).expect("control baseline KAGG");
+    let counts =
+        kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 10).expect("control traffic");
+    assert_eq!((counts.enc, counts.dec), (10, 10));
+    let mid = kagg_cbc_calls(&sensor).expect("control mid KAGG");
+    let expected_a = kagg_cbc_delta(&baseline, &mid);
+    let counts =
+        kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 15).expect("control traffic");
+    assert_eq!((counts.enc, counts.dec), (15, 15));
+    let after = kagg_cbc_calls(&sensor).expect("control after KAGG");
+    let expected_b = kagg_cbc_delta(&mid, &after);
+    assert!(
+        !expected_a.is_empty() && !expected_b.is_empty(),
+        "unsaturated control captured nonempty fixture identities"
+    );
+    let keys_a: std::collections::HashSet<u64> = expected_a.keys().copied().collect();
+    let keys_b: std::collections::HashSet<u64> = expected_b.keys().copied().collect();
+    // This identity-set equality detects only shape drift between
+    // the windows (an identity present in just one). It does NOT
+    // detect an ambient call to an existing `cbc` identity: that
+    // inflates one window's count while both sets stay equal. Such
+    // inflation is caught downstream by the migration body's exact
+    // phase-at-ID equality, not by this assertion.
+    assert_eq!(
+        keys_a, keys_b,
+        "both control windows discover the same fixture identities"
+    );
+    println!(
+        "fixture-control: {} identities, phase sums A={} B={}",
+        expected_a.len(),
+        expected_a.values().sum::<u64>(),
+        expected_b.values().sum::<u64>()
+    );
+    Some((expected_a, expected_b))
+}
+
+/// Unsaturated one-child capacity control (Y2 directive 5): on a
+/// separate control sensor, ONE `child_crypto_once` child against
+/// `KAGG` (independent of the saturated `KCTX` under test)
+/// establishes the number of distinct keys attempted once per
+/// child on this kernel. `None` = staged-refusal skip.
+fn capacity_control_keys_per_child(test: &str) -> Option<u64> {
+    let object = kcrypto_object_bytes().expect("BPF object present");
+    let sensor = bringup_or_skip(test, &object)?;
+    let baseline = kagg_cbc_calls(&sensor).expect("capacity control baseline KAGG");
+    // SAFETY: the child runs raw syscalls only, then `_exit`.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        unsafe { libc::_exit(child_crypto_once()) };
+    }
+    let mut status = 0;
+    // SAFETY: `status` is a live int; blocking wait for our child.
+    let got = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(got, pid, "waitpid reaps the control child");
+    assert!(
+        libc::WIFEXITED(status),
+        "control child exited normally, status {status}"
+    );
+    assert_eq!(
+        libc::WEXITSTATUS(status),
+        0,
+        "control child crypto stages all green (10+stage otherwise)"
+    );
+    let after = kagg_cbc_calls(&sensor).expect("capacity control KAGG");
+    let delta = kagg_cbc_delta(&baseline, &after);
+    assert!(
+        !delta.is_empty(),
+        "one-child control captured nonempty fixture identities"
+    );
+    assert!(
+        delta.values().all(|&calls| calls == 1),
+        "one-child control: each distinct key attempted exactly once: {delta:?}"
+    );
+    let keys = delta.len() as u64;
+    println!("capacity-control: {keys} distinct keys attempted once per child");
+    Some(keys)
+}
+
 /// True-map-full refuse-new exactness: 350 forked children × 3 AF_ALG
 /// keys (alloc + enc + dec, distinct tgids by kernel construction)
 /// exceed the 1024-entry `KCTX`; every attempt is either present or
@@ -1019,19 +1351,23 @@ fn ctx_map_full_refuse_new_is_exact() {
     );
 }
 
-/// Isolated first-over-capacity EQUALITY oracle (M1 Stage 1): 344
-/// forked children x 3 contexts (alloc + enc + dec, distinct tgids by
-/// kernel construction) = 1032 distinct contexts against the
-/// 1024-entry `KCTX` on a FRESH isolated sensor (own bring-up, no
-/// shared state with any other test). Every equality is exact (`==`,
-/// never `>=`): rows == 1024 (the FIRST refusal lands on the 1025th
-/// distinct context — earlier saturation fails), drops == 8,
-/// present == 1024, system == 1032, unknown == 8. The KTOT gate
-/// (system == 1032 exactly) proves zero ambient traffic for the
-/// whole attempt window — any ambient crypto fails loudly (re-run
-/// on a quiet host), never silently. Fenced (`Quiescent` receipt)
-/// and terminal-read. Privileged: needs root + BTF + the true
-/// object; lane-ignored.
+/// Isolated first-over-capacity EQUALITY oracle (M1 Stage 1, Y2
+/// directive 5): an unsaturated one-child control on a separate
+/// sensor (read from `KAGG`, independent of `KCTX`) establishes
+/// the distinct keys attempted once per child on this kernel;
+/// the isolated run is then sized to exactly 1032 attempts
+/// (344 children x 3 keys, or 172 x 6 on a cryptd-wrapped kernel)
+/// against the 1024-entry `KCTX` on a FRESH isolated sensor (own
+/// bring-up, no shared state with any other test). Every equality
+/// is exact (`==`, never `>=`): rows == 1024 (the FIRST refusal
+/// lands on the 1025th distinct context — earlier saturation
+/// fails), drops == 8, present == 1024, system == 1032,
+/// unknown == 8, and exactly 1024 owned admitted keys with one
+/// call each. The KTOT gate (system == 1032 exactly) proves zero
+/// ambient traffic for the whole attempt window — any ambient
+/// crypto fails loudly (re-run on a quiet host), never silently.
+/// Fenced (`Quiescent` receipt) and terminal-read. Privileged:
+/// needs root + BTF + the true object; lane-ignored.
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn ctx_first_over_capacity_is_exact() {
@@ -1045,12 +1381,23 @@ fn ctx_first_over_capacity_is_exact() {
     if !require_ctx_hooks("ctx_first_over_capacity_is_exact") {
         return;
     }
-    const KIDS: usize = 344;
-    const KEYS_PER_KID: u64 = 3;
-    const ATTEMPTED: u64 = KIDS as u64 * KEYS_PER_KID;
+    // Sizing basis from the unsaturated one-child control: this
+    // kernel's per-child key count must tile 1032 exactly
+    // (344 x 3 or 172 x 6); anything else fails loud, never
+    // silently re-sized.
+    let Some(keys_per_kid) = capacity_control_keys_per_child("ctx_first_over_capacity_is_exact")
+    else {
+        return;
+    };
+    assert!(
+        keys_per_kid == 3 || keys_per_kid == 6,
+        "1032 attempts tile only at 3 or 6 keys per child, control found {keys_per_kid}"
+    );
+    const ATTEMPTED: u64 = 1032;
     const OVER: u64 = ATTEMPTED - 1024;
-    assert_eq!(ATTEMPTED, 1032);
     assert_eq!(OVER, 8);
+    let kids_n = (ATTEMPTED / keys_per_kid) as usize;
+    assert_eq!(kids_n as u64 * keys_per_kid, ATTEMPTED);
     let object = kcrypto_object_bytes().expect("BPF object present");
     let Some(sensor) = bringup_or_skip("ctx_first_over_capacity_is_exact", &object) else {
         return;
@@ -1065,8 +1412,8 @@ fn ctx_first_over_capacity_is_exact() {
     );
     assert_eq!(drops0, 0, "ambient drops before our kids void isolation");
 
-    let mut kids = Vec::with_capacity(KIDS);
-    for _ in 0..KIDS {
+    let mut kids = Vec::with_capacity(kids_n);
+    for _ in 0..kids_n {
         // SAFETY: the child runs raw syscalls only, then `_exit` — no
         // allocator, no std locks, no harness return.
         let pid = unsafe { libc::fork() };
@@ -1129,7 +1476,10 @@ fn ctx_first_over_capacity_is_exact() {
         }
     }
     assert_eq!(admitted, 1024, "all 1024 rows are ours");
-    println!("first-over-capacity: rows=1024 present=1024 system=1032 unknown=8 drops=8");
+    println!(
+        "first-over-capacity: kids={kids_n} keys_per_kid={keys_per_kid} \
+         rows=1024 present=1024 system=1032 unknown=8 drops=8"
+    );
 }
 
 /// Controlled second observer (req 5): two live sensors share the
@@ -1172,8 +1522,15 @@ fn second_observer_sees_same_ctx_rows() {
     );
     let rows_a = our_ctx_rows(&a, pid).expect("rows A");
     let rows_b = our_ctx_rows(&b, pid).expect("rows B");
-    assert_eq!(rows_a, rows_b, "both ledgers agree on our rows");
-    assert_eq!(rows_a.len(), 3, "alloc + enc + dec in each ledger");
+    // Kernel-independent property (Y2): exact equality of the
+    // nonempty owned rows — full keys and counts — in both
+    // ledgers. No fixed row count: the identity shape is
+    // kernel-dependent (`kcrypto_agg` owns that exactness).
+    assert_eq!(rows_a, rows_b, "both ledgers agree on our rows exactly");
+    assert!(!rows_a.is_empty(), "owned rows nonempty in each ledger");
     let sum: u64 = rows_a.iter().map(|row| row.5).sum();
-    assert_eq!(sum, 13, "6 enc + 6 dec + 1 alloc per ledger");
+    assert!(
+        sum > 0,
+        "owned rows captured calls in each ledger: sum={sum}"
+    );
 }

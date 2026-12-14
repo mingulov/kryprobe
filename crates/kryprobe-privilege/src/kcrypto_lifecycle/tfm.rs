@@ -28,9 +28,12 @@
 use kryprobe_abi::kcrypto_lifecycle::{
     LEDGE_INVOC_POISON, LEDGE_RETURN, LEDGE_SUBMIT, LEDGE_TAINTED, LTFM_MAGIC,
     LTFM_SITE_ALLOC_AEAD, LTFM_SITE_ALLOC_SK, LTFM_SITE_DESTROY, LTFM_SITE_SETAUTHSIZE,
-    LTFM_SITE_SETKEY_AEAD, LTFM_SITE_SETKEY_SK, LTFM_TRUNCATED, LTFM_VERSION,
+    LTFM_SITE_SETKEY_AEAD, LTFM_SITE_SETKEY_SK, LTFM_TFMFLAGS_OK, LTFM_TRUNCATED, LTFM_VERSION,
 };
-use std::collections::HashMap;
+use kryprobe_core::kcrypto::{
+    FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason,
+};
+use std::collections::{HashMap, VecDeque};
 
 /// Record twin size: `LTfm` is 112 bytes on the ring.
 const RECORD_LEN: usize = 112;
@@ -62,6 +65,11 @@ pub struct RawTfm {
     pub tainted: bool,
     /// [`LTFM_TRUNCATED`] was set (partial name provenance).
     pub truncated: bool,
+    /// [`LTFM_TFMFLAGS_OK`] was set: the `aux` word on an
+    /// alloc-return success carries the allocation-time flags
+    /// snapshot (v2; valid ONLY there — decode refuses the bit
+    /// on every other half).
+    pub tfmflags_ok: bool,
     /// Raw kernel transform pointer (validated pairing-adjacent
     /// material; never leaves the tracker — generations carry
     /// opaque ids).
@@ -89,6 +97,7 @@ impl std::fmt::Debug for RawTfm {
             .field("site", &self.site)
             .field("tainted", &self.tainted)
             .field("truncated", &self.truncated)
+            .field("tfmflags_ok", &self.tfmflags_ok)
             .field("key", &"<redacted>")
             .field("ts_ns", &self.ts_ns)
             .field("status", &self.status)
@@ -169,6 +178,10 @@ pub enum TfmDrop {
     /// Reserved pad (bytes 36–39) nonzero (the BPF zeroes the
     /// alignment gap per record — anything else is wire drift).
     BadReserved,
+    /// `LTFM_TFMFLAGS_OK` set on a half that never carries flags
+    /// (entry, failure, destroy, or config — the bit is valid on
+    /// alloc-return success halves only).
+    BadTfmFlags,
 }
 
 /// Named tracker loss counters (loss ledger feed).
@@ -345,9 +358,10 @@ pub fn decode_tfm_record(bytes: &[u8]) -> Result<RawTfm, TfmDrop> {
         return Err(TfmDrop::BadSite);
     }
     let flags = u16le(6);
-    if flags & !(LEDGE_TAINTED | LTFM_TRUNCATED) != 0 {
+    if flags & !(LEDGE_TAINTED | LTFM_TRUNCATED | LTFM_TFMFLAGS_OK) != 0 {
         return Err(TfmDrop::BadFlags);
     }
+    let tfmflags_ok = flags & LTFM_TFMFLAGS_OK != 0;
     let key = u64le(8);
     let ts_ns = u64le(16);
     let status = i32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
@@ -363,6 +377,15 @@ pub fn decode_tfm_record(bytes: &[u8]) -> Result<RawTfm, TfmDrop> {
     name.copy_from_slice(&bytes[48..48 + NAME_LEN]);
     let tainted = flags & LEDGE_TAINTED != 0;
     let truncated = flags & LTFM_TRUNCATED != 0;
+    // P1 (v2): the flags-ok bit is valid ONLY on alloc-return
+    // success halves — entries, failures, destroy and config
+    // halves carrying it are twin drift.
+    if tfmflags_ok && !(is_alloc_site && edge == LEDGE_RETURN) {
+        return Err(TfmDrop::BadTfmFlags);
+    }
+    if tfmflags_ok && status != 0 {
+        return Err(TfmDrop::BadTfmFlags);
+    }
     if site == LTFM_SITE_DESTROY {
         // T07.3 destroy twin: entry admits ANY key (the canonical
         // base — destroy arg1, including null/ERR — classified at
@@ -446,7 +469,10 @@ pub fn decode_tfm_record(bytes: &[u8]) -> Result<RawTfm, TfmDrop> {
                 return Err(TfmDrop::BadFailureKey);
             }
         }
-        if aux != 0 || aux2 != 0 {
+        // v2: on alloc-return SUCCESS with the flags-ok bit, `aux`
+        // carries the measured flags word (0 is a known zero);
+        // without the bit (and on every failure) `aux` must be 0.
+        if aux2 != 0 || (aux != 0 && !tfmflags_ok) {
             return Err(TfmDrop::BadAux);
         }
         if status != 0 && name.iter().any(|b| *b != 0) {
@@ -465,6 +491,7 @@ pub fn decode_tfm_record(bytes: &[u8]) -> Result<RawTfm, TfmDrop> {
         site,
         tainted,
         truncated,
+        tfmflags_ok,
         key,
         ts_ns,
         status,
@@ -531,6 +558,15 @@ pub struct GenerationInfo {
     /// Errno of the most recent joined config (0 on success;
     /// meaningful only when `configs > 0`).
     pub last_config_errno: i32,
+    /// Allocation-time `crypto_tfm.crt_flags` word when the
+    /// alloc-return read landed (`Some(0)` is a measured zero);
+    /// `None` = unknown (pre-attach lifetime, or the read was
+    /// layout-unavailable — the op-evidence query names which).
+    pub tfm_flags: Option<u32>,
+    /// Per-transform setkey-presence state (P4): starts
+    /// `NoObservedSetkey` (alloc-observed) or `PreAttach`
+    /// (first-seen), transitions on joined setkey attempts only.
+    pub setkey_presence: SetkeyPresence,
 }
 
 /// One pending attempt (entry parked, return outstanding): an
@@ -625,6 +661,29 @@ struct Generation {
     info: GenerationInfo,
 }
 
+/// Retired-base history state (P1/P4 op-evidence): a base whose
+/// lifetime retired keeps a `Retired` entry so later binds render
+/// Destroyed (never a guessed association); past the retained
+/// window the entry flips to `Evicted` (still distinguishable);
+/// past the window again it is forgotten (`None` evidence).
+///
+/// Sensor-path caveat (I1): retired-history evidence is shadowed
+/// by first-seen admission on the `SensorCore` ingest path — a
+/// post-destroy op re-admits a live first-seen generation BEFORE
+/// [`TransformTracker::op_evidence_for_frontend`] is consulted, so
+/// `Destroyed`/`Evicted` never reach a production `RequestRecord`
+/// (the op renders `PreAttachAllocation`/`PreAttach` instead).
+/// The history legs remain reachable only via direct tracker
+/// queries; deleting the history is a coordinator decision (R-A1:
+/// minimal fix is test + this documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseHistory {
+    /// A proved retire (final-free or forced) ended a lifetime here.
+    Retired,
+    /// The retired entry aged out of the fresh window.
+    Evicted,
+}
+
 /// Bounded attempt-token→generation join: alloc entries park
 /// requested provenance (returns assign generations or classify
 /// failures) and destroy entries park the frontend + refcount
@@ -668,6 +727,17 @@ pub struct TransformTracker {
     /// never merge). Indices shift on tombstone eviction (fixed up
     /// there — eviction is rare, lookups are per-op).
     live: HashMap<u64, usize>,
+    /// Target-validated FIPS-compliance bit (arm-supplied; `None`
+    /// keeps the compliance interpretation unknown — never an
+    /// assumed bit). Raw flags words are captured regardless.
+    fips_bit: Option<FipsComplianceBit>,
+    /// Canonical base → retired-history state (P1/P4 evidence for
+    /// binds after a lifetime ended): bounded at 2× capacity
+    /// entries, FIFO with Retired→Evicted flipping (see
+    /// `record_retired_base`).
+    base_history: HashMap<u64, BaseHistory>,
+    /// FIFO order matching `base_history` insertions/flips.
+    base_history_order: VecDeque<u64>,
     /// Loss counters.
     stats: TfmStats,
 }
@@ -707,6 +777,9 @@ impl TransformTracker {
             pending: HashMap::new(),
             generations: Vec::new(),
             live: HashMap::new(),
+            fips_bit: None,
+            base_history: HashMap::new(),
+            base_history_order: VecDeque::new(),
             stats: TfmStats::default(),
         }
     }
@@ -842,6 +915,8 @@ impl TransformTracker {
                 last_config_site: 0,
                 last_config_len: 0,
                 last_config_errno: 0,
+                tfm_flags: None,
+                setkey_presence: SetkeyPresence::PreAttach,
             },
         });
         Some(id)
@@ -1144,6 +1219,7 @@ impl TransformTracker {
             self.generations[old_idx].info.retired = true;
             self.generations[old_idx].info.ambiguous = true;
             self.live.remove(&base);
+            self.record_retired_base(base);
             self.stats.forced_retires += 1;
             self.evict_tombstones();
         }
@@ -1173,6 +1249,12 @@ impl TransformTracker {
                 last_config_site: 0,
                 last_config_len: 0,
                 last_config_errno: 0,
+                // P1: the alloc-return snapshot when the read
+                // landed (measured zero included); presence
+                // starts at no-observed-setkey on this fresh
+                // lifetime — reuse never inherits either.
+                tfm_flags: raw.tfmflags_ok.then_some(raw.aux),
+                setkey_presence: SetkeyPresence::NoObservedSetkey,
             },
         });
         vec![id]
@@ -1246,6 +1328,7 @@ impl TransformTracker {
         if !self.refcnt_present || (observed && refcnt == 1) {
             self.generations[idx].info.retired = true;
             self.live.remove(&base);
+            self.record_retired_base(base);
             self.stats.retired += 1;
             self.evict_tombstones();
         } else {
@@ -1339,10 +1422,121 @@ impl TransformTracker {
         info.last_config_site = site;
         info.last_config_len = len;
         info.last_config_errno = raw.status;
+        // P4: only setkey sites move presence (setauthsize never
+        // does); success is sticky, a post-attach failure never
+        // disproves a pre-attach key (core transition table).
+        let is_setkey = site == LTFM_SITE_SETKEY_SK || site == LTFM_SITE_SETKEY_AEAD;
+        info.setkey_presence = info.setkey_presence.next(is_setkey, raw.status == 0);
         if raw.status == 0 {
             info.epoch = info.epoch.saturating_add(1);
         } else {
             self.stats.configs_failed += 1;
+        }
+    }
+
+    /// Supply (or clear) the target-validated FIPS-compliance
+    /// bit for op-evidence derivation. The bit definition is
+    /// per-target-kernel evidence supplied by the arm path —
+    /// never assumed here; `None` keeps every compliance
+    /// interpretation unknown while raw words stay known.
+    pub fn set_fips_compliance_bit(&mut self, bit: Option<FipsComplianceBit>) {
+        self.fips_bit = bit;
+    }
+
+    /// Record one retired canonical base in the bounded history
+    /// (P1/P4): fresh entries land `Retired`; past 2× capacity
+    /// the oldest entry flips `Retired → Evicted` (requeued at
+    /// the tail) and `Evicted` entries leaving the window are
+    /// forgotten — every transition explicit, nothing silent.
+    /// A base that becomes live again keeps its history entry
+    /// (shadowed by the live lookup) until it retires afresh.
+    /// Sensor-path caveat (I1): on the `SensorCore` ingest path a
+    /// later op on this base first-seen re-admits it live, so this
+    /// history entry is shadowed there and its `Destroyed`/
+    /// `Evicted` rendering never reaches a production record.
+    fn record_retired_base(&mut self, base: u64) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self
+            .base_history
+            .insert(base, BaseHistory::Retired)
+            .is_none()
+        {
+            self.base_history_order.push_back(base);
+        }
+        let limit = self.capacity.saturating_mul(2).max(1);
+        while self.base_history.len() > limit {
+            let Some(oldest) = self.base_history_order.pop_front() else {
+                break;
+            };
+            match self.base_history.get(&oldest) {
+                Some(BaseHistory::Retired) => {
+                    self.base_history.insert(oldest, BaseHistory::Evicted);
+                    self.base_history_order.push_back(oldest);
+                }
+                Some(BaseHistory::Evicted) => {
+                    self.base_history.remove(&oldest);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Resolve transform evidence for an op frontend (P1/P4
+    /// submit pin): `Some` exactly when a lifetime is bound or
+    /// remembered for the base — live generation (flags known /
+    /// layout-unavailable / pre-attach, presence current), an
+    /// ambiguous live generation (stale — never its stale word),
+    /// a retired base (Destroyed), or an evicted history entry
+    /// (Evicted). `None` = no lifetime evidence at all (0
+    /// frontend, wrapping offset, never-admitted base): callers
+    /// render unproven/missing — never zeros as data.
+    ///
+    /// Sensor-path caveat (I1): `SensorCore` admits first-seen
+    /// BEFORE calling this, so on the production ingest path the
+    /// retired-history legs below (`Destroyed`/`Evicted`) are
+    /// shadowed by the fresh live first-seen generation and a
+    /// post-destroy op renders `PreAttachAllocation`/`PreAttach`.
+    /// The retired legs are reachable only via direct tracker
+    /// queries (tests pin both behaviors).
+    #[must_use]
+    pub fn op_evidence_for_frontend(&self, frontend: u64, aead: bool) -> Option<TfmMeta> {
+        if frontend == 0 {
+            return None;
+        }
+        let base = normalize_frontend(frontend, self.front_word(aead))?;
+        if let Some(&idx) = self.live.get(&base) {
+            let info = &self.generations[idx].info;
+            if info.ambiguous {
+                return Some(TfmMeta {
+                    flags: TfmFlagsState::Unknown(TfmUnknownReason::StaleAssociation),
+                    setkey: SetkeyPresence::UnknownLifetime,
+                });
+            }
+            let flags = if info.first_seen {
+                TfmFlagsState::Unknown(TfmUnknownReason::PreAttachAllocation)
+            } else {
+                match info.tfm_flags {
+                    Some(word) => TfmFlagsState::known(word, self.fips_bit),
+                    None => TfmFlagsState::Unknown(TfmUnknownReason::LayoutUnavailable),
+                }
+            };
+            return Some(TfmMeta {
+                flags,
+                setkey: info.setkey_presence,
+            });
+        }
+        match self.base_history.get(&base) {
+            Some(BaseHistory::Retired) => Some(TfmMeta {
+                flags: TfmFlagsState::Unknown(TfmUnknownReason::Destroyed),
+                setkey: SetkeyPresence::UnknownLifetime,
+            }),
+            Some(BaseHistory::Evicted) => Some(TfmMeta {
+                flags: TfmFlagsState::Unknown(TfmUnknownReason::Evicted),
+                setkey: SetkeyPresence::Evicted,
+            }),
+            None => None,
         }
     }
 

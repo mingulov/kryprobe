@@ -28,6 +28,8 @@ pub use session::AggregateTerminalSample;
 use session::{ConfiguredSession, SessionPhase};
 pub(crate) mod snapshot_ctx;
 pub(crate) mod snapshot_drops;
+pub(crate) mod snapshot_keylen;
+pub(crate) mod snapshot_lenjoin;
 pub(crate) mod snapshot_misses;
 pub(crate) mod snapshot_who;
 
@@ -45,8 +47,10 @@ pub use object::{
 pub use observe::{observation_for_ctx, observation_for_who};
 pub use snapshot_ctx::{CtxSnapshot, snapshot_ctx, snapshot_ctx_terminal};
 pub use snapshot_drops::{
-    KDROP_DESTROY, KDROP_SITES, SnapshotError, fold_drop_lanes, snapshot_drops,
+    KDROP_DESTROY, KDROP_SITES, SnapshotError, fold_drop_lanes, snapshot_drops, snapshot_twin_drops,
 };
+pub use snapshot_keylen::{KeyLenSnapshot, snapshot_keylen};
+pub use snapshot_lenjoin::{LenJoinSnapshot, snapshot_len_join};
 pub use snapshot_misses::{
     AggProgMissAbs, AggProgMissDelta, MissError, MissTerminal, join_agg_miss_deltas,
     miss_sections_for_object, miss_terminal_from_join, miss_terminal_no_baseline,
@@ -83,9 +87,9 @@ use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row};
 use crate::mapops::MapOpsError;
 #[cfg(test)]
 use kryprobe_abi::kcrypto_agg::{
-    KCTX_PROC, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KOP_ALLOC,
-    KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_UPDATE, KRES_OK,
-    VParams, VWho,
+    KCTX_PROC, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK,
+    KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT,
+    KOP_RESET, KOP_UPDATE, KRES_OK, VParams, VWho,
 };
 use kryprobe_core::backend::{
     Backend, BackendCapabilities, BackendPlan, BackendRegistry, BackendSummary, ConfigureContext,
@@ -414,8 +418,11 @@ fn points_summary(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -
 /// `Configure → Internal` (post-load map-write failure is a defect marker),
 /// `AttachSetup → Denied`, `NoPointAttached → Unsupported` iff every point
 /// is `Missing` (whole backend unavailable — honest) else `Denied`,
-/// `SessionBusy → Unsafe` (cross-profile exclusion). Shared with the
-/// lifecycle backend (same taxonomy for both profiles' bring-up).
+/// `SessionBusy → Unsafe` (cross-profile exclusion),
+/// `ResolvedGateUnattached → Denied` (resolved gate + validated hook +
+/// unloaded recorder is a link/load failure, never an unavailable
+/// backend). Shared with the lifecycle backend (same taxonomy for both
+/// profiles' bring-up).
 pub(crate) fn configured_error_to_backend(err: ConfiguredError) -> BackendError {
     match err {
         ConfiguredError::Resolve(inner) => btf_unsupported(&inner),
@@ -463,6 +470,9 @@ pub(crate) fn configured_error_to_backend(err: ConfiguredError) -> BackendError 
                 ),
             ))
         }
+        refusal @ ConfiguredError::ResolvedGateUnattached { .. } => BackendError::Denied(
+            DeniedReason::with_detail("kcrypto_resolved_gate_unattached", &refusal.to_string()),
+        ),
     }
 }
 
@@ -765,6 +775,26 @@ mod tests {
         assert_eq!(detail.as_deref(), Some("no cookies"));
     }
 
+    #[test]
+    fn resolved_gate_refusal_maps_to_denied() {
+        // AF round 2: the typed resolved-gate refusal surfaces as
+        // Denied (a link/load failure on a validated hook — never
+        // Unsupported, never swallowed), with program + gate +
+        // symbol in the detail.
+        let err = configured_error_to_backend(ConfiguredError::ResolvedGateUnattached {
+            program: "kcrypto_aeadenc_len".to_owned(),
+            gate: "aead_len_ok".to_owned(),
+            symbol: "crypto_aead_encrypt".to_owned(),
+            status: "missing".to_owned(),
+        });
+        let (reason, detail) = denied_reason(&err);
+        assert_eq!(reason, "kcrypto_resolved_gate_unattached");
+        let detail = detail.expect("detail");
+        assert!(detail.contains("kcrypto_aeadenc_len"), "{detail}");
+        assert!(detail.contains("aead_len_ok"), "{detail}");
+        assert!(detail.contains("crypto_aead_encrypt"), "{detail}");
+    }
+
     fn point(name: &str, load: PointStatus, attach: Option<AttachOutcome>) -> ConfiguredPoint {
         ConfiguredPoint {
             name: name.to_owned(),
@@ -886,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn symbol_table_pins_seventeen_rows() {
+    fn symbol_table_pins_eighteen_rows() {
         let rows = [
             ((KFAM_SK, KOP_ENC), "crypto_skcipher_encrypt"),
             ((KFAM_SK, KOP_DEC), "crypto_skcipher_decrypt"),
@@ -894,6 +924,7 @@ mod tests {
             ((KFAM_AEAD, KOP_DEC), "crypto_aead_decrypt"),
             ((KFAM_AKCIPHER, KOP_ENC), "crypto_akcipher_sync_encrypt"),
             ((KFAM_AKCIPHER, KOP_DEC), "crypto_akcipher_sync_decrypt"),
+            ((KFAM_RNG, KOP_RESET), "crypto_rng_reset"),
             ((KFAM_AHASH, KOP_DIGEST), "crypto_ahash_digest"),
             ((KFAM_SHASH, KOP_DIGEST), "crypto_shash_digest"),
             ((KFAM_SHASH, KOP_FINUP), "crypto_shash_finup"),
@@ -917,6 +948,7 @@ mod tests {
             KFAM_AHASH,
             KFAM_SHASH,
             KFAM_AKCIPHER,
+            KFAM_RNG,
         ] {
             assert_eq!(symbol_for(fam, KOP_ALLOC), Some("crypto_alloc_tfm_node"));
             assert_eq!(symbol_for(fam, KOP_DESTROY), Some("crypto_destroy_tfm"));
@@ -929,6 +961,9 @@ mod tests {
         assert_eq!(symbol_for(KFAM_SHASH, KOP_INIT), None);
         assert_eq!(symbol_for(KFAM_AKCIPHER, KOP_DIGEST), None);
         assert_eq!(symbol_for(KFAM_AKCIPHER, KOP_UPDATE), None);
+        assert_eq!(symbol_for(KFAM_RNG, KOP_DIGEST), None);
+        assert_eq!(symbol_for(KFAM_SK, KOP_RESET), None);
+        assert_eq!(symbol_for(KFAM_RNG, KOP_ENC), None);
     }
 
     /// One `VWho` lane: first `comm` byte, `tid`, `(uid, stack)`
@@ -1490,6 +1525,7 @@ mod tests {
                     stack: fd(),
                     err: fd(),
                     params: fd(),
+                    keylen: fd(),
                     drops: fd(),
                     ctx: fd(),
                     ctx_drops: fd(),
@@ -1806,6 +1842,16 @@ mod tests {
         // (`Resolve`) — so the hammer skips, never fails.
         // `Configure` (production `Internal`), `SessionBusy`, and
         // structural `Load` variants still fail loudly below.
+        // Lower bound BEFORE the first possible attach (the
+        // `started_ns` contract in `session.rs`; production
+        // `configure` records it pre-load likewise): the load
+        // attaches points one by one, and any kernel-crypto event
+        // in that window stamps a row's `first_ns` — reading the
+        // bound after the load made those stamps precede it and
+        // `validate_interval` refused the terminal sample (the L6
+        // el9 `kcrypto_terminal_interval` failure; the 5.14 attach
+        // window measured ~30 s of exposure in-guest).
+        let started = crate::host::monotonic_ns().expect("monotonic clock");
         let sensor = match crate::btf_resolve::load_kcrypto_configured(&object, None) {
             Ok(sensor) => sensor,
             Err(crate::btf_resolve::ConfiguredError::NoPointAttached { points }) => {
@@ -1840,7 +1886,6 @@ mod tests {
         assert!(!sensor.links.is_empty(), "test needs attached links");
         let backend = KCryptoBackend::new();
         let generation = PlanGeneration::new(7);
-        let started = crate::host::monotonic_ns().expect("monotonic clock");
         *backend.state.lock().unwrap() = Some(ConfiguredSession::new(
             generation,
             sensor,

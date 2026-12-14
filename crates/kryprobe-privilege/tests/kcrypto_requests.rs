@@ -46,9 +46,9 @@ fn edge_v7(
     req_flags: Option<u32>,
     drv: &[u8],
 ) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -111,7 +111,7 @@ fn tfm_rec(
 ) -> Vec<u8> {
     let mut out = vec![0u8; 112];
     out[0..2].copy_from_slice(&0x544cu16.to_le_bytes());
-    out[2] = 1;
+    out[2] = 2; // LTfm v2 (P1 flags-ok bit; v1 refuses)
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -220,7 +220,9 @@ fn nested_same_storage_returns_pair_to_own_cookie() {
         assert_eq!(r.terminal, Terminal::Sync(0));
         assert_eq!(r.meta.cryptlen, Some(16));
     }
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.decode.admitted, 2);
     assert_eq!(ledger.decode.unknown_invoc_returns, 0);
 }
@@ -263,7 +265,9 @@ fn migration_preserves_invocation() {
         op_return(key, 250, 0x5002, 0),
     ]);
     assert_eq!(joined, 0, "flipped invocation never binds");
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.decode.unknown_invoc_returns, 1);
     assert_eq!(ledger.decode.admitted, 2);
 }
@@ -277,7 +281,9 @@ fn missing_submit_never_binds_return() {
     assert!(core.take_completed().is_empty());
     assert!(core.tfm().generations().is_empty(), "returns never admit");
     assert_eq!(core.tfm().stats().unlinked_ops, 0);
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.decode.unknown_invoc_returns, 1);
     assert_eq!(ledger.decode.admitted, 0);
     // Submit with no return: binding happens AT SUBMIT, but the missing
@@ -297,7 +303,9 @@ fn missing_submit_never_binds_return() {
         "submit-side binding, return or not"
     );
     assert!(!done[0].evidence_valid());
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.reducer.unfinished, 1);
 }
 

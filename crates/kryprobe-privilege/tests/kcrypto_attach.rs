@@ -5,7 +5,7 @@
 //! Pure tests (parse, pin gate, resolver) run everywhere, including
 //! `cargo xtask check`. The two `#[ignore]`d lane tests need root +
 //! objects (`cargo xtask test bpf`) and skip honestly otherwise
-//! (`token_plumbing` idiom). The attach matrix loads the true 17-prog
+//! (`token_plumbing` idiom). The attach matrix loads the true 22-prog
 //! fexit object ONCE (each program binds its own section suffix) and
 //! asserts a live link for every loaded point through the loader's
 //! own handles plus procfs fd kinds (no bpftool oracle).
@@ -23,8 +23,9 @@ use kryprobe_privilege::bpfloader::{
 };
 use kryprobe_privilege::btf_resolve::{
     KCRYPTO_CORE_PROGRAMS, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
-    core_symbol_for_program, resolve_core_btf_ids, resolve_core_func_presence,
-    resolve_kcrypto_bringup, resolve_lifecycle_offsets, route_symbol_for_program,
+    KCRYPTO_TWIN_SECTIONS, core_symbol_for_program, is_aeadlen_twin, resolve_core_btf_ids,
+    resolve_core_func_presence, resolve_kcrypto_bringup, resolve_lifecycle_offsets,
+    route_symbol_for_program,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -89,19 +90,21 @@ fn parse_reports_kcrypto_dims() {
         assert_eq!(got.dims, *want_dims, "dims drifted for {want_name}");
     }
     // 10 pre-ctx maps + 5 ctx-v1 maps (ADR-0009) + KATTRLOSS (F02)
-    // + KQSKIP (tier-2 C5).
-    assert_eq!(parsed.maps.len(), 17);
+    // + KQSKIP (tier-2 C5) + KKEYLEN (v0.5.0 P2).
+    assert_eq!(parsed.maps.len(), 18);
 }
 
 #[test]
-fn parse_finds_seventeen_fexit_programs() {
+fn parse_finds_twenty_two_fexit_programs() {
     let bytes = kcrypto_bytes();
     let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
-    // The sensor: 9 core fexit programs + 8 route programs, one
-    // per symbol (route programs load as Missing where the kernel
-    // lacks the out-of-line function).
-    assert_eq!(parsed.programs.len(), 17);
-    let mut suffixes: Vec<&str> = Vec::with_capacity(17);
+    // The sensor: 9 core fexit programs + 11 route programs (route
+    // programs load as Missing where the kernel lacks the out-of-line
+    // function) + the 2 v0.5.0 P3 AEAD lengths twins in their own
+    // `_len`-suffixed sections (same-named sections would merge at
+    // link time — one section per program, always).
+    assert_eq!(parsed.programs.len(), 22);
+    let mut suffixes: Vec<&str> = Vec::with_capacity(22);
     for prog in &parsed.programs {
         let suffix = prog.section.strip_prefix("fexit/").unwrap_or_else(|| {
             panic!("section must be fexit/*, got {}", prog.section);
@@ -113,10 +116,11 @@ fn parse_finds_seventeen_fexit_programs() {
     suffixes.sort_unstable();
     let mut want: Vec<&str> = KCRYPTO_SYMBOLS.to_vec();
     want.extend(KCRYPTO_ROUTE_SYMBOLS.iter());
+    want.extend(KCRYPTO_TWIN_SECTIONS.iter().map(|(twin, _)| *twin));
     want.sort_unstable();
     assert_eq!(
         suffixes, want,
-        "fexit sections must cover the 9 core + 8 route symbols"
+        "fexit sections must cover the 9 core + 11 route symbols + the 2 AEAD twin sections"
     );
 }
 
@@ -160,6 +164,68 @@ fn route_programs_pin_sections() {
     );
 }
 
+/// Body of a BPF `*_inner` leg: from its `fn` line through the
+/// closing brace at column 0 (inner legs are top-level fns, so
+/// the first `\n}\n` after the signature ends the body).
+fn inner_leg_body<'a>(src: &'a str, inner_fn: &str) -> &'a str {
+    let sig = format!("fn {inner_fn}(");
+    let start = src
+        .find(&sig)
+        .unwrap_or_else(|| panic!("BPF source must define {inner_fn}"));
+    let rest = &src[start..];
+    let end = rest
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{inner_fn} body must close at column 0"));
+    &rest[..end]
+}
+
+/// True iff a leg body reads exactly the identity register
+/// (`arg(0)`) and the scalar length word (`arg(2)`, plain or
+/// turbofish) — and no payload-buffer register (`arg(1)`/`arg(3)`
+/// in any spelling).
+fn leg_reads_only_identity_and_len(body: &str) -> bool {
+    let reads_identity = body.contains("arg(0)");
+    let reads_len = body.contains("arg(2)") || body.contains(">(2)");
+    let reads_payload = ["arg(1)", "arg(3)", ">(1)", ">(3)"]
+        .iter()
+        .any(|needle| body.contains(needle));
+    reads_identity && reads_len && !reads_payload
+}
+
+#[test]
+fn sync_and_reset_legs_never_read_payload_buffers() {
+    // Privacy tripwire (v0.5.0 Issue 5 reverify + reset): the
+    // akcipher sync legs and the RNG reset leg observe the
+    // transform handle (arg0) and the scalar length word (arg2)
+    // only — the src/dst/seed buffers (arg1/arg3) must never be
+    // read, so no plaintext/ciphertext/seed bytes can land in any
+    // map or ring record by construction. The negative control
+    // below proves the predicate is not vacuous.
+    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
+    for inner_fn in [
+        "kcrypto_akcipherenc_inner",
+        "kcrypto_akcipherdec_inner",
+        "kcrypto_rngreset_inner",
+    ] {
+        let body = inner_leg_body(src, inner_fn);
+        assert!(
+            leg_reads_only_identity_and_len(body),
+            "{inner_fn} must read arg(0)+arg(2) only, never arg(1)/arg(3)"
+        );
+    }
+    // Negative control: a violating snippet fails the predicate.
+    let bad = "let tfm: u64 = ctx.arg(0);\nlet seed: u64 = ctx.arg(1);\n";
+    assert!(
+        !leg_reads_only_identity_and_len(bad),
+        "a leg reading arg(1) must trip the predicate"
+    );
+    let bad_turbo = "let x: u64 = ctx.arg::<u64>(3) & 0xffff_ffff;\n";
+    assert!(
+        !leg_reads_only_identity_and_len(bad_turbo),
+        "a leg reading arg(3) must trip the predicate"
+    );
+}
+
 #[test]
 fn core_programs_pin_sections() {
     // D4.2: the program-name side of the core mapping must match
@@ -191,6 +257,35 @@ fn core_programs_pin_sections() {
         core_symbol_for_program("kcrypto_ahashupdate"),
         None,
         "route programs map to no core symbol"
+    );
+    // v0.5.0 P3: the AEAD lengths twins sit outside the
+    // index-parallel tables (explicit lookup arms) and pin to their
+    // own `_len`-suffixed sections (same-named sections would merge
+    // at link time).
+    for (twin, (section, symbol)) in [
+        ("kcrypto_aeadenc_len", KCRYPTO_TWIN_SECTIONS[0]),
+        ("kcrypto_aeaddec_len", KCRYPTO_TWIN_SECTIONS[1]),
+    ] {
+        let found = parsed
+            .programs
+            .iter()
+            .find(|p| p.name == twin)
+            .unwrap_or_else(|| panic!("twin program {twin} missing from object"));
+        assert_eq!(
+            found.section,
+            format!("fexit/{section}"),
+            "twin {twin} must own its `_len` section"
+        );
+        assert_eq!(
+            core_symbol_for_program(twin),
+            Some(symbol),
+            "lookup must map twin {twin} back to {symbol}"
+        );
+        assert!(is_aeadlen_twin(twin), "{twin} must classify as a twin");
+    }
+    assert!(
+        !is_aeadlen_twin("kcrypto_aeadenc"),
+        "main legs are not twins"
     );
 }
 
@@ -374,6 +469,29 @@ fn resolve_offsets_are_structural() {
         off.alg_drv > off.alg_name,
         "driver name sits past the name: {off:?}"
     );
+    // v0.5.0 P2/P3: the fail-soft chase words resolve
+    // structurally on this host (exactness pinned by the
+    // synthetic unit tests in `btf_resolve`; a soft miss reads
+    // zero with its flag clear — zeros pass the range, and the
+    // flags print for target-kernel qualification records).
+    let k5 = &bringup.k5;
+    for (name, value) in [
+        ("aead_assoclen_off", k5.aead_assoclen_off),
+        ("aead_authsize_off", k5.aead_authsize_off),
+        ("aead_base_off", k5.aead_base_off),
+        ("sk_base_off", k5.sk_base_off),
+    ] {
+        assert!(value < 4096, "{name}={value} out of range");
+    }
+    println!(
+        "P2/P3 words: assoclen_off={} authsize_off={} aead_base_off={} sk_base_off={} aead_len_ok={} setkey_ok={}",
+        k5.aead_assoclen_off,
+        k5.aead_authsize_off,
+        k5.aead_base_off,
+        k5.sk_base_off,
+        k5.aead_len_ok,
+        k5.setkey_ok,
+    );
 }
 
 #[test]
@@ -547,7 +665,7 @@ fn attach_all_points() {
             return;
         }
     };
-    // ONE load of the true 17-prog object with the validated core +
+    // ONE load of the true 22-prog object with the validated core +
     // route ids; every program binds its own section suffix,
     // unvalidated sections skip as Missing.
     let entries = all_attach_ids(&bringup.core.ids, &bringup.route.ids);
@@ -580,7 +698,16 @@ fn attach_all_points() {
         }
         Err(err) => panic!("sensor load failed: {err}"),
     };
-    assert_eq!(statuses.len(), 17);
+    // Pin, literal on purpose (never computed from the symbol
+    // tables, so object drift fails loud): `load_kcrypto` emits
+    // one status per parsed program, and the true 22-prog
+    // object is the 9 core + 11 route symbol programs plus the
+    // 2 v0.5.0 P3 AEAD lengths twins (`kcrypto_aeadenc_len` /
+    // `kcrypto_aeaddec_len`, own
+    // `fexit/crypto_aead_{encrypt,decrypt}_len` sections). The
+    // twins share their mains' BTF ids and have no
+    // symbol-table row (`KCRYPTO_TWIN_SECTIONS`): 22 = 9+11+2.
+    assert_eq!(statuses.len(), 22);
     // Refused points degrade like production (tier-1 round-13
     // S-MAJOR-2): `Unsupported` records loudly for the survivor
     // audit below instead of failing the matrix; a supplied entry
@@ -593,11 +720,27 @@ fn attach_all_points() {
             // Tier-1 round-14 U-MINOR-1: `Missing` carries the
             // program name while `entries` carry kernel symbols —
             // compare through the prog→symbol map (comparing a
-            // symbol to a program name never fires).
+            // symbol to a program name never fires). Twins are
+            // the exception: they key off their own `_len`
+            // section (no symbol-table row) and these helpers
+            // supply symbols only, so a Missing twin is expected
+            // even when its main's symbol entry is present — for
+            // a twin, "supplied" means a `_len` section entry
+            // (never the main symbol).
             PointStatus::Missing { name } => {
-                let supplied = core_symbol_for_program(name)
-                    .or_else(|| route_symbol_for_program(name))
-                    .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol));
+                let supplied = if is_aeadlen_twin(name) {
+                    let main = core_symbol_for_program(name);
+                    KCRYPTO_TWIN_SECTIONS
+                        .iter()
+                        .find(|(_, m)| Some(*m) == main)
+                        .is_some_and(|(section, _)| {
+                            entries.iter().any(|(entry, _)| entry == section)
+                        })
+                } else {
+                    core_symbol_for_program(name)
+                        .or_else(|| route_symbol_for_program(name))
+                        .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol))
+                };
                 assert!(!supplied, "supplied entry skipped missing: {name}");
             }
             PointStatus::Unsupported { name, detail } => {

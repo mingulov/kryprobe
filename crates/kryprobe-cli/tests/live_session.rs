@@ -1079,8 +1079,10 @@ fn live_capture_proves_session() {
     }
     // Per-hook traffic gate (tier-1 round-11 U2): the strict
     // asserts below need rows from all four op families (skcipher
-    // enc+dec, aead enc+dec+bad-tag, ahash digest, shash
-    // digest+finup) — a degraded kernel the product captures on
+    // enc+dec, aead enc+dec+bad-tag, ahash digest-or-final shape
+    // (G1 — the digest hook attaches on both shapes; only the
+    // firing leg differs), shash digest+finup) — a degraded kernel
+    // the product captures on
     // must skip here, not go red.
     if !require_core_hooks(
         "live_capture_proves_session",
@@ -1408,8 +1410,9 @@ fn live_capture_proves_session() {
     // skcipher bounds are 18, not 20 (G9 kworker-miss finding: cbc(aes)
     // is cryptd-async here and ~1% of kworker completions never reach
     // BPF — see the driver test comment + evidence/review-remain/
-    // g9-kworker-miss/). Sync families below stay at full fixture
-    // counts (no kworker leg, exact every run).
+    // g9-kworker-miss/). Other sync families pin full fixture counts
+    // (no kworker leg); shash finup is a lower bound instead (L4 F2:
+    // ambient variance — see the assert comment).
     assert!(
         sum_obs(
             &outcome.observations,
@@ -1431,63 +1434,234 @@ fn live_capture_proves_session() {
         ) >= 18,
         "skcipher decrypt rows decode"
     );
+    // Kernel-shape-aware hash proof (G1): digest-shaped kernels
+    // (6.12+ routing) land the 8 oneshots in ahash/digest rows
+    // behind sync shash digest/finup legs; 5.14 routes hash
+    // through ahash/final (ok rows, zero bytes by design), where
+    // the 4 clone finalize also land and no shash rows fire at
+    // all (native ahash drivers; guest row dump). Positive proof
+    // on whichever shape the kernel emits — NEITHER shape at >=8
+    // fails loud (zero coverage never passes). Shape is read from
+    // the decoded rows, never a kernel-version string. (The
+    // attach gate above still keys on the `crypto_ahash_digest`
+    // link: the hook validates and attaches on final-shaped
+    // kernels too — it simply never fires there, as the el9 FIPS
+    // lane proved.)
+    let ahash_digest = sum_obs(&outcome.observations, "ahash", "digest", "ok", "sha512");
+    let ahash_final = sum_obs(&outcome.observations, "ahash", "final", "ok", "sha512");
     assert!(
-        sum_obs(&outcome.observations, "ahash", "digest", "ok", "sha512") >= 8,
-        "ahash digest rows decode"
+        ahash_digest >= 8 || ahash_final >= 8,
+        "ahash rows decode in either kernel shape (digest={ahash_digest}, \
+         final={ahash_final}, need one >= 8); breakdown: {}",
+        breakdown(&outcome.observations)
     );
-    assert!(
-        sum_obs(&outcome.observations, "shash", "digest", "ok", "sha512") >= 8,
-        "shash digest rows decode"
-    );
-    assert_eq!(
-        sum_obs(&outcome.observations, "shash", "finup", "ok", "sha512"),
-        4,
-        "one shash finup per prepared clone"
-    );
-    let finups: Vec<_> = outcome
-        .observations
-        .iter()
-        .filter(|o| {
-            row_kind(o) == "agg"
-                && o.backend_payload["family"] == "shash"
-                && o.backend_payload["op"] == "finup"
-                && o.backend_payload["algorithm"] == "sha512"
-        })
-        .collect();
-    assert_eq!(
-        finups
-            .iter()
-            .map(|o| o.backend_payload["bytes"].as_u64().expect("bytes"))
-            .sum::<u64>(),
-        4 * 16,
-        "only final-argument bytes, not full input"
-    );
-    for row in finups {
-        assert_eq!(row.backend_payload["counts"]["errors"], 0);
-        assert_eq!(row.backend_payload["counts"]["queued"], 0);
-        let callers: Vec<_> = outcome
+    let digest_shape = ahash_digest >= 8;
+    if digest_shape {
+        assert!(
+            sum_obs(&outcome.observations, "shash", "digest", "ok", "sha512") >= 8,
+            "shash digest rows decode (digest shape)"
+        );
+    }
+    if digest_shape {
+        // Ambient-proof lower bound (L4 F2): identical FIPS-guest runs
+        // observed 4, 7, and 34 shash-finup calls — ambient-system
+        // sha512-finup pollution lands in these agg rows, which carry no
+        // tgid, so driven-only exactness here would need a ctx join
+        // (disproportionate; the ctx suites already prove per-process
+        // exactness). Byte/caller exactness below stays exact by scoping
+        // to the rows our own tgid claims via `who` rows.
+        assert!(
+            sum_obs(&outcome.observations, "shash", "finup", "ok", "sha512") >= 4,
+            "driven finups present (ambient may add); breakdown: {}",
+            breakdown(&outcome.observations)
+        );
+        // Round-3 scope (tier-2 re-review): NO result filter here — scope
+        // by TGID first via `who` rows below, then assert `result == "ok"`
+        // on every driven row before counting. The round-2 ok filter hid
+        // separately keyed error/queued rows for our tgid from the
+        // zero-errors scrutiny round 1 had.
+        let all_finups: Vec<_> = outcome
             .observations
             .iter()
             .filter(|o| {
-                row_kind(o) == "who"
-                    && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
+                row_kind(o) == "agg"
+                    && o.backend_payload["family"] == "shash"
+                    && o.backend_payload["op"] == "finup"
+                    && o.backend_payload["algorithm"] == "sha512"
             })
             .collect();
-        assert!(
-            callers
-                .iter()
-                .all(|o| o.backend_payload["tgid"] == std::process::id()),
-            "foreign finup cannot satisfy the fixture"
+        println!(
+            "live_capture_proves_session: {} shash-finup agg rows total",
+            all_finups.len()
         );
-        assert_eq!(
-            callers
+        // Driven-only scoping (L4 F2 companion): agg rows carry no tgid,
+        // so the byte/caller exactness below applies to the rows our own
+        // tgid claims via `who` rows; ambient finup rows (the pollution
+        // behind the 4/7/34 variance) are covered only by the lower bound
+        // above. An empty driven set fails loud at the bytes assert
+        // (0 != 64), never a silent pass.
+        let own = std::process::id();
+        let finups: Vec<_> = all_finups
+            .into_iter()
+            .filter(|row| {
+                outcome.observations.iter().any(|o| {
+                    row_kind(o) == "who"
+                        && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
+                        && o.backend_payload["tgid"] == own
+                })
+            })
+            .collect();
+        println!(
+            "live_capture_proves_session: {} driven finup rows (own tgid)",
+            finups.len()
+        );
+        // Assert-then-count (round 3, tier-2 re-review): every driven row
+        // for our tgid is ok — restores round 1's zero-errors scrutiny
+        // for the fixture TGID before the byte floor and the exact
+        // who.calls count below. A separately keyed error/queued row for
+        // our tgid fails here, never slips past the count.
+        for row in &finups {
+            assert_eq!(
+                row.backend_payload["result"], "ok",
+                "driven finup row for our tgid is error-free"
+            );
+        }
+        // Lower bound (L4 F2, merged-ambient case): the driven rows hold
+        // our exact 64 final-arg bytes, but same-key ambient finups (same
+        // family/op/result/ctx/alg/driver — the KAgg key carries no tgid)
+        // merge INTO these rows and add their own bytes. Per-process byte
+        // exactness lives in the ctx suites; quiet runs still observe
+        // exactly 64 here. An empty driven set fails loud (0 < 64).
+        assert!(
+            finups
                 .iter()
+                .map(|o| o.backend_payload["bytes"].as_u64().expect("bytes"))
+                .sum::<u64>()
+                >= 4 * 16,
+            "driven final-arg bytes present (ambient may add)"
+        );
+        // Driven attribution (L4 F2 round 2, tier-2 I1): our tgid's
+        // `who.calls` summed across the driven successful finup rows is
+        // EXACTLY the fixture's 4 finups (`prepared.finish(4)` above;
+        // shash is sync so no kworker leg can lose one). Same-key
+        // ambient finups merge into these rows but attribute to foreign
+        // tgids — they can no longer stand in for a missing driven
+        // finup (the `.any()` hole: 3 driven + 1 ambient satisfied both
+        // floors). Who-filter, NOT ctx join (tier-1 decision stands).
+        let mut own_finup_calls: u64 = 0;
+        for row in finups {
+            // Ok-keyed rows (pinned by the round-3 assert above; res is in
+            // the KAgg key): merged ambient ok traffic adds calls/bytes,
+            // never errors/queued.
+            assert_eq!(row.backend_payload["counts"]["errors"], 0);
+            assert_eq!(row.backend_payload["counts"]["queued"], 0);
+            let callers: Vec<_> = outcome
+                .observations
+                .iter()
+                .filter(|o| {
+                    row_kind(o) == "who"
+                        && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
+                })
+                .collect();
+            own_finup_calls += callers
+                .iter()
+                .filter(|o| o.backend_payload["tgid"] == std::process::id())
                 .map(|o| o.backend_payload["calls"].as_u64().expect("caller calls"))
-                .sum::<u64>(),
-            row.backend_payload["counts"]["calls"]
-                .as_u64()
-                .expect("calls"),
-            "finup caller counts reconcile"
+                .sum::<u64>();
+            assert_eq!(
+                callers
+                    .iter()
+                    .map(|o| o.backend_payload["calls"].as_u64().expect("caller calls"))
+                    .sum::<u64>(),
+                row.backend_payload["counts"]["calls"]
+                    .as_u64()
+                    .expect("calls"),
+                "finup caller counts reconcile"
+            );
+        }
+        assert_eq!(
+            own_finup_calls, 4,
+            "fixture tgid finup calls exact (ambient attributes to foreign tgids)"
+        );
+    } else {
+        // Final shape (G1): no shash legs fire (native ahash
+        // drivers); clone finalize lands in ahash/final alongside
+        // the oneshots, so driven proof is the exact own-tgid
+        // final-call count (8 oneshots + 4 clones = 12) via `who`
+        // rows — the same who-filter discipline as the finup block
+        // above, NOT a ctx join. Bytes are 0 by design, so calls
+        // carry the proof. An empty driven set fails loud (0 != 12).
+        let all_finals: Vec<_> = outcome
+            .observations
+            .iter()
+            .filter(|o| {
+                row_kind(o) == "agg"
+                    && o.backend_payload["family"] == "ahash"
+                    && o.backend_payload["op"] == "final"
+                    && o.backend_payload["algorithm"] == "sha512"
+            })
+            .collect();
+        println!(
+            "live_capture_proves_session: {} ahash-final agg rows total",
+            all_finals.len()
+        );
+        let own = std::process::id();
+        let finals: Vec<_> = all_finals
+            .into_iter()
+            .filter(|row| {
+                outcome.observations.iter().any(|o| {
+                    row_kind(o) == "who"
+                        && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
+                        && o.backend_payload["tgid"] == own
+                })
+            })
+            .collect();
+        println!(
+            "live_capture_proves_session: {} driven final rows (own tgid)",
+            finals.len()
+        );
+        for row in &finals {
+            assert_eq!(
+                row.backend_payload["result"], "ok",
+                "driven final row for our tgid is error-free"
+            );
+            assert_eq!(
+                row.backend_payload["bytes"], 0,
+                "final rows carry zero bytes by design"
+            );
+        }
+        let mut own_final_calls: u64 = 0;
+        for row in finals {
+            assert_eq!(row.backend_payload["counts"]["errors"], 0);
+            assert_eq!(row.backend_payload["counts"]["queued"], 0);
+            let callers: Vec<_> = outcome
+                .observations
+                .iter()
+                .filter(|o| {
+                    row_kind(o) == "who"
+                        && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
+                })
+                .collect();
+            own_final_calls += callers
+                .iter()
+                .filter(|o| o.backend_payload["tgid"] == std::process::id())
+                .map(|o| o.backend_payload["calls"].as_u64().expect("caller calls"))
+                .sum::<u64>();
+            assert_eq!(
+                callers
+                    .iter()
+                    .map(|o| o.backend_payload["calls"].as_u64().expect("caller calls"))
+                    .sum::<u64>(),
+                row.backend_payload["counts"]["calls"]
+                    .as_u64()
+                    .expect("calls"),
+                "final caller counts reconcile"
+            );
+        }
+        assert_eq!(
+            own_final_calls, 12,
+            "fixture tgid final calls exact (8 oneshots + 4 clone finalize; \
+             ambient attributes to foreign tgids)"
         );
     }
     assert!(
@@ -3478,7 +3652,9 @@ fn lifecycle_record(
             cryptlen: Some(16),
             req_flags: Some(0),
             epoch: Some(0),
+            tfm_meta: None,
             aead: None,
+            pairing: Default::default(),
         },
     }
 }
@@ -3505,6 +3681,7 @@ fn lifecycle_test_ledger(
             ..kryprobe_core::kcrypto::ReducerStats::default()
         },
         kernel_loss: [0; 5],
+        setkey_drops: [0; 2],
         agg_accepted: [
             2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ],

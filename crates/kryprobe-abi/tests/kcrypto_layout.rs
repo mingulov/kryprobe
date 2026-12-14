@@ -9,9 +9,10 @@
 use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_CAP, KATTRLOSS_SLOTS, KAgg, KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT,
     KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KConfig, KCtl, KFAM_AEAD,
-    KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KOP_ALLOC, KOP_DEC,
-    KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP, KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED,
-    KRES_UNOBSERVED, KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VAgg, VParams, VWho, kattrloss_fold,
+    KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
+    KKEYLEN_MAX_ENTRIES, KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP,
+    KOP_RESET, KOP_SETKEY, KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED,
+    KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VAgg, VKeyLen, VParams, VWho, kattrloss_fold,
 };
 
 #[test]
@@ -23,9 +24,10 @@ fn kconfig_size_align_and_offsets_pinned() {
     // bytes + 2 pad bytes (76B) + ctx-v1 u32 start offset + flag byte +
     // 3 pad bytes (84B) + ctx-v1 u32 group-leader offset + flag byte +
     // 3 pad bytes = 92B + 2 x u32 R4-M1 scan bounds + the D3
-    // `type_tfmsize_off` word (alloc-chase fix) = 104B.
+    // `type_tfmsize_off` word (alloc-chase fix) = 104B + the v0.5.0
+    // P2/P3 tail (4 AEAD/frontend words + 2 gate bytes + 2 pad) = 124B.
     // Append-only: every K1/K5/ctx-v1 offset below is unchanged.
-    assert_eq!(std::mem::size_of::<KConfig>(), 104);
+    assert_eq!(std::mem::size_of::<KConfig>(), 124);
     assert_eq!(std::mem::align_of::<KConfig>(), 4);
     assert_eq!(std::mem::offset_of!(KConfig, sk_req_base), 0);
     assert_eq!(std::mem::offset_of!(KConfig, async_tfm), 4);
@@ -57,6 +59,13 @@ fn kconfig_size_align_and_offsets_pinned() {
     assert_eq!(std::mem::offset_of!(KConfig, alg_name_len), 92);
     assert_eq!(std::mem::offset_of!(KConfig, alg_drv_len), 96);
     assert_eq!(std::mem::offset_of!(KConfig, type_tfmsize_off), 100);
+    assert_eq!(std::mem::offset_of!(KConfig, aead_assoclen_off), 104);
+    assert_eq!(std::mem::offset_of!(KConfig, aead_authsize_off), 108);
+    assert_eq!(std::mem::offset_of!(KConfig, aead_base_off), 112);
+    assert_eq!(std::mem::offset_of!(KConfig, sk_base_off), 116);
+    assert_eq!(std::mem::offset_of!(KConfig, aead_len_ok), 120);
+    assert_eq!(std::mem::offset_of!(KConfig, setkey_ok), 121);
+    assert_eq!(std::mem::offset_of!(KConfig, _pad5), 122);
 }
 
 #[test]
@@ -134,6 +143,21 @@ fn k5_who_mirror_sizes() {
 }
 
 #[test]
+fn p2_keylen_mirror_sizes() {
+    // v0.5.0 P2: 2 x u64 tallies + 3 x u32 lengths/flag + 1 x i32
+    // errno = 32B, align 8, zero padding (tallies first).
+    assert_eq!(std::mem::size_of::<VKeyLen>(), 32);
+    assert_eq!(std::mem::align_of::<VKeyLen>(), 8);
+    assert_eq!(std::mem::offset_of!(VKeyLen, success_obs), 0);
+    assert_eq!(std::mem::offset_of!(VKeyLen, failed_obs), 8);
+    assert_eq!(std::mem::offset_of!(VKeyLen, first_len), 16);
+    assert_eq!(std::mem::offset_of!(VKeyLen, last_len), 20);
+    assert_eq!(std::mem::offset_of!(VKeyLen, mixed), 24);
+    assert_eq!(std::mem::offset_of!(VKeyLen, last_status), 28);
+    assert_eq!(KKEYLEN_MAX_ENTRIES, 256);
+}
+
+#[test]
 fn k5_params_mirror_sizes() {
     // 4 x u32, no padding (16B per-kh crypto params).
     assert_eq!(std::mem::size_of::<VParams>(), 16);
@@ -152,11 +176,11 @@ fn kattrloss_flag_pins() {
     // lost-call count. The fold units below pin the cap contract the
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
-    assert_eq!(KATTRLOSS_SLOTS, 17);
+    assert_eq!(KATTRLOSS_SLOTS, 22);
     // Tier-2 C5 twin: the separate omission counter sizes
     // identically (one slot per program ordinal).
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
-    assert_eq!(KQSKIP_SLOTS, 17);
+    assert_eq!(KQSKIP_SLOTS, 22);
     assert_eq!(KATTRLOSS_CAP, 255);
     assert_eq!(kattrloss_fold(&[]), 0);
     assert_eq!(kattrloss_fold(&[0, 0, 0]), 0);
@@ -179,6 +203,8 @@ fn kcrypto_enum_values_pinned() {
     assert_eq!(KFAM_AHASH, 3);
     assert_eq!(KFAM_SHASH, 4);
     assert_eq!(KFAM_AKCIPHER, 5);
+    // v0.5.0 Issue 5: RNG reseed rows (the reset hook only).
+    assert_eq!(KFAM_RNG, 6);
     // Ops: one per attach point, digest shared by ahash/shash.
     assert_eq!(KOP_ALLOC, 1);
     assert_eq!(KOP_DESTROY, 2);
@@ -186,6 +212,11 @@ fn kcrypto_enum_values_pinned() {
     assert_eq!(KOP_DEC, 4);
     assert_eq!(KOP_DIGEST, 5);
     assert_eq!(KOP_FINUP, 6);
+    // v0.5.0 Issue 5: the RNG reseed op (reset rows carry it).
+    assert_eq!(KOP_RESET, 11);
+    // v0.5.0 P2: the setkey identity-hash domain tag (KKEYLEN keys
+    // only — setkey emits no KAGG row, so no row ever carries it).
+    assert_eq!(KOP_SETKEY, 10);
     // RES per C7: the fexit sensor classifies every int-returning call;
     // void-return destroy lands in UNOBSERVED (alloc via ERR_PTR).
     assert_eq!(KRES_OK, 0);

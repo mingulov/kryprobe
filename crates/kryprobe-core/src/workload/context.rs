@@ -28,6 +28,32 @@ pub enum ExecutionKind {
 pub enum ObservationBoundary {
     /// Kernel crypto API return edge (M1).
     ApiReturn,
+    /// Kernel crypto request-lifecycle edge (v0.5.0 Phase 1: the
+    /// submit-to-terminal boundary whose generation-bound operations
+    /// carry submit-pinned transform evidence into versioned
+    /// workload-report-v4 output). Declared only by v4 bytes.
+    Lifecycle,
+}
+
+impl ObservationBoundary {
+    /// Stable wire spelling (workload-report v4 `boundary`).
+    #[must_use]
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::ApiReturn => "api_return",
+            Self::Lifecycle => "lifecycle",
+        }
+    }
+
+    /// Parse a wire spelling; anything else refuses (`None`).
+    #[must_use]
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "api_return" => Self::ApiReturn,
+            "lifecycle" => Self::Lifecycle,
+            _ => return None,
+        })
+    }
 }
 
 /// Which boundary/context properties were actually established for one

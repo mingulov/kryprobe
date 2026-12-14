@@ -10,11 +10,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const PAYLOAD: [&str; 4] = [
+/// The six manifest-v4 payloads in checksum order (stage paths
+/// equal installed paths for all six).
+const PAYLOAD: [&str; 6] = [
     "bin/kryprobe",
     "bin/kryprobe-bpf/kcrypto.bpf.o",
     "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
     "bin/kryprobe-workload-helper",
+    "bin/spine_fixture",
+    "kryprobe-bpf/spine.bpf.o",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -96,12 +100,25 @@ fn build_pinned_stage(scratch: &Path, name: &str) -> (PathBuf, String) {
     .expect("manifest json");
     assert_eq!(manifest["pins_enforced"], true);
     assert_eq!(manifest["profile_pins_enforced"], true);
-    assert_eq!(manifest["kryprobe_release_manifest"], 3);
+    assert_eq!(manifest["kryprobe_release_manifest"], 4);
     assert_eq!(
         manifest["helper"]["sha256"],
         sha256_file(&stage.join(PAYLOAD[3]))
     );
+    assert_eq!(
+        manifest["fixture"]["sha256"],
+        sha256_file(&stage.join(PAYLOAD[4]))
+    );
+    assert_eq!(
+        manifest["spine_object"]["sha256"],
+        sha256_file(&stage.join(PAYLOAD[5]))
+    );
     assert_eq!(manifest["objects"].as_array().expect("objects").len(), 2);
+    assert_eq!(
+        manifest["pin_digests"].as_array().expect("pins").len(),
+        2,
+        "spine pair stays unpinned"
+    );
     let pin = manifest["pin_digests"][0]
         .as_str()
         .expect("one pin")
@@ -139,8 +156,10 @@ fn rewrite_manifest(stage: &Path) {
     let obj = sha256_file(&stage.join("bin/kryprobe-bpf/kcrypto.bpf.o"));
     let lifecycle = sha256_file(&stage.join("bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"));
     let helper = sha256_file(&stage.join("bin/kryprobe-workload-helper"));
+    let fixture = sha256_file(&stage.join("bin/spine_fixture"));
+    let spine = sha256_file(&stage.join("kryprobe-bpf/spine.bpf.o"));
     let manifest = format!(
-        "{{\"kryprobe_release_manifest\":3,\"binary\":{{\"path\":\"bin/kryprobe\",\"sha256\":\"{bin}\"}},\"helper\":{{\"path\":\"bin/kryprobe-workload-helper\",\"sha256\":\"{helper}\"}},\"objects\":[{{\"name\":\"kcrypto.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto.bpf.o\",\"sha256\":\"{obj}\"}},{{\"name\":\"kcrypto-lifecycle.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\",\"sha256\":\"{lifecycle}\"}}],\"pins_enforced\":true,\"profile_pins_enforced\":true,\"pin_digests\":[\"{obj}\",\"{lifecycle}\"]}}\n"
+        "{{\"kryprobe_release_manifest\":4,\"binary\":{{\"path\":\"bin/kryprobe\",\"sha256\":\"{bin}\"}},\"helper\":{{\"path\":\"bin/kryprobe-workload-helper\",\"sha256\":\"{helper}\"}},\"fixture\":{{\"path\":\"bin/spine_fixture\",\"sha256\":\"{fixture}\"}},\"objects\":[{{\"name\":\"kcrypto.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto.bpf.o\",\"sha256\":\"{obj}\"}},{{\"name\":\"kcrypto-lifecycle.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\",\"sha256\":\"{lifecycle}\"}}],\"spine_object\":{{\"name\":\"spine.bpf.o\",\"path\":\"kryprobe-bpf/spine.bpf.o\",\"sha256\":\"{spine}\"}},\"pins_enforced\":true,\"profile_pins_enforced\":true,\"pin_digests\":[\"{obj}\",\"{lifecycle}\"]}}\n"
     );
     std::fs::write(stage.join("manifest.json"), manifest).expect("manifest");
 }
@@ -159,6 +178,8 @@ fn install_doctor_fixture(doctor: &[u8], status: u8, skip: Option<&str>) -> std:
     copy_file_assert_bytes(&stage.join(PAYLOAD[1]), b"aggregate protocol fixture\n");
     copy_file_assert_bytes(&stage.join(PAYLOAD[2]), b"lifecycle protocol fixture\n");
     copy_file_assert_bytes(&stage.join(PAYLOAD[3]), b"helper protocol fixture\n");
+    copy_file_assert_bytes(&stage.join(PAYLOAD[4]), b"spine fixture protocol fixture\n");
+    copy_file_assert_bytes(&stage.join(PAYLOAD[5]), b"spine object protocol fixture\n");
     let binary = stage.join(PAYLOAD[0]);
     std::fs::write(
         &binary,
@@ -364,7 +385,7 @@ fn installer_skipped_verification_never_claims_capture_verified() {
 
 /// Seed every destination file with sentinel bytes so
 /// the test can prove a refused install changed nothing.
-fn seed_destination(destdir: &Path) -> [Vec<u8>; 4] {
+fn seed_destination(destdir: &Path) -> [Vec<u8>; 6] {
     PAYLOAD.map(|path| {
         let marker = format!("sentinel-{path}-not-overwritten").into_bytes();
         copy_file_assert_bytes(&destdir.join("usr/local").join(path), &marker);
@@ -379,7 +400,7 @@ fn copy_file_assert_bytes(dst: &Path, bytes: &[u8]) {
     std::fs::write(dst, bytes).expect("write");
 }
 
-fn assert_destination_unchanged(destdir: &Path, markers: &[Vec<u8>; 4]) {
+fn assert_destination_unchanged(destdir: &Path, markers: &[Vec<u8>; 6]) {
     for (path, marker) in PAYLOAD.iter().zip(markers) {
         let bytes = std::fs::read(destdir.join("usr/local").join(path)).expect("seeded file");
         assert_eq!(&bytes, marker, "refused install leaves {path} alone");
@@ -427,6 +448,38 @@ fn installer_accepts_valid_pinned_stage() {
         sha256_file(&stage.join(PAYLOAD[3])),
         "installed helper is the staged helper"
     );
+    // Six-payload layout: fixture beside the executable, spine
+    // object at the prefix-root elevated lookup, receipt v2.
+    let fixture = destdir.join("usr/local/bin/spine_fixture");
+    let spine_obj = destdir.join("usr/local/kryprobe-bpf/spine.bpf.o");
+    assert_eq!(
+        sha256_file(&fixture),
+        sha256_file(&stage.join(PAYLOAD[4])),
+        "installed fixture is the staged fixture"
+    );
+    assert_eq!(
+        sha256_file(&spine_obj),
+        sha256_file(&stage.join(PAYLOAD[5])),
+        "installed spine object is the staged object"
+    );
+    assert!(
+        destdir
+            .join("usr/local/bin/../kryprobe-bpf/spine.bpf.o")
+            .is_file(),
+        "elevated lookup resolves the installed spine object"
+    );
+    assert!(
+        !destdir
+            .join("usr/local/bin/kryprobe-bpf/spine.bpf.o")
+            .exists(),
+        "no spine object under the production-object directory"
+    );
+    assert!(
+        destdir
+            .join("usr/local/share/kryprobe/install-receipt.v2")
+            .is_file(),
+        "six-payload install records receipt v2"
+    );
     let neutral = scratch.path().join("neutral");
     std::fs::create_dir_all(&neutral).expect("neutral cwd");
     let versions = installed_versions(&bin, &neutral);
@@ -471,8 +524,16 @@ fn installer_refuses_rehashed_wrong_object() {
         !out.status.success(),
         "wrong object must be refused, stderr: {stderr}"
     );
+    // The wrong-family bytes ARE the spine bytes, and the same bytes
+    // sit at the staged spine location, so the binary legitimately
+    // reports the tampered digest under its spine identity — the
+    // digest fragment check is satisfied by that row and the
+    // refusal comes from the identity-path leg instead: no
+    // `kcrypto` identity exists at the staged path. Still pure pin
+    // enforcement (the path leg binds the binary's trust verdict to
+    // the exact staged location), just a different message.
     assert!(
-        stderr.contains("does not trust the staged object"),
+        stderr.contains("staged identity path mismatch"),
         "refusal comes from pin enforcement: {stderr}"
     );
     assert_destination_unchanged(&destdir, &markers);
@@ -490,10 +551,11 @@ fn installer_refuses_lifecycle_damage_and_profile_swaps() {
         ("modified", "does not trust the staged lifecycle object"),
         ("swapped", "does not trust the staged object"),
         ("omitted-checksum", "do not match the payload files"),
-        ("manifest-nul", "is not manifest v3"),
+        ("manifest-nul", "is not manifest v4"),
     ] {
         let stage = scratch.path().join(variant);
         std::fs::create_dir_all(stage.join("bin/kryprobe-bpf")).expect("mkdir");
+        std::fs::create_dir_all(stage.join("kryprobe-bpf")).expect("mkdir");
         for path in PAYLOAD
             .into_iter()
             .chain(["manifest.json", "sha256sums.txt"])
@@ -626,7 +688,7 @@ fn installer_refuses_invalid_manifest() {
         "invalid manifest must be refused, stderr: {stderr}"
     );
     assert!(
-        stderr.contains("is not manifest v3"),
+        stderr.contains("is not a known manifest version"),
         "refusal comes from manifest validation: {stderr}"
     );
     assert_destination_unchanged(&destdir, &markers);
@@ -656,7 +718,7 @@ fn installer_refuses_manifest_digest_mismatch() {
         "manifest digest mismatch must be refused, stderr: {stderr}"
     );
     assert!(
-        stderr.contains("is not manifest v3"),
+        stderr.contains("is not manifest v4"),
         "refusal comes from manifest validation: {stderr}"
     );
     assert_destination_unchanged(&destdir, &markers);

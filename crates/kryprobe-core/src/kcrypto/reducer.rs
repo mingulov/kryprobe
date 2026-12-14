@@ -6,6 +6,7 @@
 //! errno alone. Durations span submit to the edge that carried
 //! terminal truth — never invented.
 
+use super::tfm_meta::TfmMeta;
 use std::collections::{HashMap, VecDeque};
 
 /// How the qualified adapter classifies a function return.
@@ -59,6 +60,61 @@ pub struct AeadMeta {
     pub authsize: Option<u32>,
 }
 
+/// Submit-time caller context (v8 pairing fill, Task G2): the
+/// entry-observed accounting components minus `kh` (computed at
+/// completion from the terminal result class). Zero components
+/// are data (unreadable-context populations) — presence of the
+/// entry itself is the validity fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PairEntry {
+    /// Event-time cgroup id (0 = unreadable).
+    pub cgroup: u64,
+    /// Process lifetime discriminator (0 = unreadable).
+    pub start_ns: u64,
+    /// Event-time thread-group id.
+    pub tgid: u32,
+    /// Event-time uid (low 32).
+    pub uid: u32,
+    /// Execution-context class (`KCTX_PROC` 0 / `KCTX_KTHREAD` 1 /
+    /// `KCTX_UNKNOWN` 3 — mirrors the aggregate classifier).
+    pub ctx: u8,
+}
+
+/// Pairing facts pinned at submit (v8, Task G2): everything the
+/// completion needs to compute the aggregate row's accounting key
+/// (`pair_kh` via `kh_of` over family/op/result/context plus the
+/// canonical algorithm/driver words). Absent facts stay absent —
+/// pairing never guesses a component. Raw name bytes ride as
+/// fixed arrays (the reducer stays `Copy`); truncation is carried
+/// explicitly so a clipped name can never pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairingFacts {
+    /// Entry context (`None` when the entry chase was unavailable).
+    pub entry: Option<PairEntry>,
+    /// Chased algorithm name bytes (63 max + NUL; meaningful only
+    /// when `alg_ok` — zeroed otherwise).
+    pub alg_name: [u8; 64],
+    /// `alg_name` holds a complete non-empty chased name.
+    pub alg_ok: bool,
+    /// Chased driver name bytes (47 max + NUL; zeroed when the
+    /// driver chase was unreadable).
+    pub drv_name: [u8; 48],
+    /// The driver word filled its bound (clipped — never pairs).
+    pub drv_truncated: bool,
+}
+
+impl Default for PairingFacts {
+    fn default() -> Self {
+        Self {
+            entry: None,
+            alg_name: [0u8; 64],
+            alg_ok: false,
+            drv_name: [0u8; 48],
+            drv_truncated: false,
+        }
+    }
+}
+
 /// Operation direction behind a submitted op (P3 submit metadata).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpDirection {
@@ -93,10 +149,28 @@ pub struct RequestMeta {
     /// AEAD submit extension (P5 contract v2): `Some` exactly when
     /// `family` is [`LifecycleFamily::Aead`].
     pub aead: Option<AeadMeta>,
+    /// Transform-evidence extension (v0.5.0 P1/P4 contract v3):
+    /// `Some` exactly when the submit bound a live generation
+    /// (proven transform association); the contained states may
+    /// still be explicit unknowns (stale/pre-attach/layout). `None`
+    /// pairs with an unbound submit exactly (no frontend, no live
+    /// generation) — never a fabricated association.
+    pub tfm_meta: Option<TfmMeta>,
+    /// Pairing facts pinned at submit (v8, Task G2): entry
+    /// context + algorithm/driver words for the completion-time
+    /// `pair_kh` computation. All-absent on submits whose entry
+    /// chase was unavailable — never a guessed component.
+    pub pairing: PairingFacts,
 }
 
 /// One observed lifecycle edge, in per-source arrival order.
+///
+/// `Submit` carries the full copyable metadata (incl. the v8
+/// pairing name words) by value — edges are transient per-record
+/// values on a low-rate control path, so the variant size is
+/// accepted deliberately (same precedent as `kcrypto_snapshot`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Edge {
     /// Request submitted; opens the id's lifecycle. Submit-first
     /// delivery is an adapter prerequisite: any edge for an id

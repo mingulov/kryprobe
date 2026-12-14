@@ -16,10 +16,11 @@
 //! never add.
 
 use super::codec::WorkloadWriteError;
-use super::model::{GroupBy, ReportRow, WorkloadReport, WorkloadSelector};
+use super::model::{GroupBy, ReportRow, ReportVersion, WorkloadReport, WorkloadSelector};
+use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, LenState, TfmFlagsState};
 use kryprobe_core::workload::{
-    AttributionEvidence, AttributionStatus, Relationship, ScopeDecision, SnapshotConsistency,
-    WorkloadIdentity, decide_workload_scope,
+    AttributionEvidence, AttributionStatus, ObservationBoundary, Relationship, ScopeDecision,
+    SnapshotConsistency, WorkloadIdentity, decide_workload_scope,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -269,14 +270,26 @@ impl WorkloadReport {
             SnapshotConsistency::Quiescent => "quiescent",
             SnapshotConsistency::Unproven => "unproven",
         };
+        let version_word = match self.version {
+            ReportVersion::V4 => "v4",
+            // v2/v3 keep the historical header byte-identical.
+            _ => "v2",
+        };
         text.push_str(&format!(
-            "workload-report v2 session {} kernel {} interval {}..{}ns {} profile {}\n",
+            "workload-report {version_word} session {} kernel {} interval {}..{}ns {} profile {}{}\n",
             crate::sanitize_cell(&self.session.session_id),
             crate::sanitize_cell(&self.session.kernel_identity),
             self.interval.start_ns,
             self.interval.end_ns,
             consistency,
             crate::sanitize_cell(&self.profile),
+            // The lifecycle boundary is declared only where it
+            // applies: api-return renders stay byte-identical.
+            if self.boundary == ObservationBoundary::Lifecycle {
+                " boundary=lifecycle"
+            } else {
+                ""
+            },
         ));
         text.push_str(&format!(
             "ledger: system={} per_context={} unknown={} refused={} gap={} saturated={}/{}\n",
@@ -335,9 +348,15 @@ impl WorkloadReport {
         let decisions = self.scope_decisions();
         let first_match = self.first_match_row(&decisions);
         text.push_str(&format!("rows ({}):\n", self.rows.len()));
-        text.push_str(
-            "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR\n",
-        );
+        if self.version == ReportVersion::V4 {
+            text.push_str(
+                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH\n",
+            );
+        } else {
+            text.push_str(
+                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR\n",
+            );
+        }
         let chosen_rows = choose_bounded(
             self.rows.len(),
             WORKLOAD_RENDER_MAX_ROWS,
@@ -362,25 +381,51 @@ impl WorkloadReport {
                     .expect("omitted rows are a validated subset");
                 continue;
             }
-            text.push_str(&format!(
-                "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
-                row.context.kh,
-                row.context.cgroup,
-                row.context.tgid,
-                row.context.uid,
-                row.context.start_ns,
-                kind_word(row.context.execution_kind),
-                row.calls,
-                row.native.family,
-                row.native.op,
-                row.native.result,
-                row.native.context,
-                crate::sanitize_cell(&row.native.algorithm),
-                render_driver(row),
-                render_workload(row),
-                render_status(row),
-                render_ancestor(row),
-            ));
+            if self.version == ReportVersion::V4 {
+                text.push_str(&format!(
+                    "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                    row.context.kh,
+                    row.context.cgroup,
+                    row.context.tgid,
+                    row.context.uid,
+                    row.context.start_ns,
+                    kind_word(row.context.execution_kind),
+                    row.calls,
+                    row.native.family,
+                    row.native.op,
+                    row.native.result,
+                    row.native.context,
+                    crate::sanitize_cell(&row.native.algorithm),
+                    render_driver(row),
+                    render_workload(row),
+                    render_status(row),
+                    render_ancestor(row),
+                    render_tfm_flags(&row.tfm_flags),
+                    row.setkey_presence.wire_name(),
+                    render_aead_lengths(&row.aead_lengths),
+                    render_key_length(&row.key_length),
+                ));
+            } else {
+                text.push_str(&format!(
+                    "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                    row.context.kh,
+                    row.context.cgroup,
+                    row.context.tgid,
+                    row.context.uid,
+                    row.context.start_ns,
+                    kind_word(row.context.execution_kind),
+                    row.calls,
+                    row.native.family,
+                    row.native.op,
+                    row.native.result,
+                    row.native.context,
+                    crate::sanitize_cell(&row.native.algorithm),
+                    render_driver(row),
+                    render_workload(row),
+                    render_status(row),
+                    render_ancestor(row),
+                ));
+            }
         }
         if omitted_rows > 0 {
             text.push_str(&format!(
@@ -464,6 +509,71 @@ fn choose_bounded(total: usize, cap: usize, reserved: &[usize]) -> Vec<usize> {
     chosen.sort_unstable();
     chosen.truncate(cap);
     chosen
+}
+
+/// One v4 `TFM_FLAGS` cell: `<word>/fips=<true|false|unknown>`
+/// (a measured zero reads `0/fips=false`, never `unknown`), or
+/// `unknown(<reason>)` — known/unknown distinguishable at a
+/// glance, matching the stored v4 evidence exactly.
+fn render_tfm_flags(state: &TfmFlagsState) -> String {
+    match state {
+        TfmFlagsState::Known {
+            flags,
+            fips_compliance,
+        } => {
+            let fips = match fips_compliance {
+                Some(value) => value.to_string(),
+                None => "unknown".to_string(),
+            };
+            format!("{flags}/fips={fips}")
+        }
+        TfmFlagsState::Unknown(reason) => format!("unknown({})", reason.wire_name()),
+    }
+}
+
+/// One v4 AEAD lens cell: the exact sum when known (a genuine
+/// zero reads `0`, never `unknown`), `<sum>+<n>?(<reason>)` when
+/// partial, `unknown(<reason>)` otherwise — matching the stored
+/// v4 evidence exactly.
+fn render_len_state(state: &LenState) -> String {
+    match state {
+        LenState::Known { bytes } => bytes.to_string(),
+        LenState::Partial {
+            bytes,
+            unknown_events,
+            reason,
+        } => format!("{bytes}+{unknown_events}?({})", reason.wire_name()),
+        LenState::Unknown(reason) => format!("unknown({})", reason.wire_name()),
+    }
+}
+
+/// One v4 `AEAD_LENGTHS` cell: the three lens cells (comma
+/// joins — the row is space-separated, so no lens cell may
+/// contain a space).
+fn render_aead_lengths(evidence: &AeadRowEvidence) -> String {
+    format!(
+        "assoc={},crypt={},auth={}",
+        render_len_state(&evidence.assoclen),
+        render_len_state(&evidence.cryptlen),
+        render_len_state(&evidence.authsize),
+    )
+}
+
+/// One v4 `KEY_LENGTH` cell: `<len>B(<ok>ok,<fail>failed)` when a
+/// setkey succeeded, `failed(errno=<e>,attempts=<n>)` when none
+/// did, `unknown(<reason>)` otherwise.
+fn render_key_length(state: &KeyLenState) -> String {
+    match state {
+        KeyLenState::Known {
+            length,
+            successes,
+            failures,
+        } => format!("{length}B({successes}ok,{failures}failed)"),
+        KeyLenState::Failed { errno, attempts } => {
+            format!("failed(errno={errno},attempts={attempts})")
+        }
+        KeyLenState::Unknown(reason) => format!("unknown({})", reason.wire_name()),
+    }
 }
 
 fn kind_word(kind: kryprobe_core::workload::ExecutionKind) -> &'static str {
@@ -643,6 +753,10 @@ mod tests {
             native: NativeIdentity::new(1, 2, 0, 1, "cbc(aes)", Some("cbc-aes-aesni")),
             workload,
             evidence: None,
+            tfm_flags: TfmFlagsState::unknown_default(),
+            setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::UnknownLifetime,
+            aead_lengths: AeadRowEvidence::absent_default(),
+            key_length: KeyLenState::unknown_default(),
         }
     }
 
@@ -683,6 +797,7 @@ mod tests {
                 correlation: CoverageLevel::Complete,
             },
             window: None,
+            version: ReportVersion::V2,
         }
     }
 

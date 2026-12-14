@@ -173,6 +173,72 @@ def _manifest(sha="MANIFEST"):
             "global": {"warmup_s": 10.0, "measure_s": 30.0}}
 
 
+def _observed_cell(tmp, name="cell-A", field_config="p2-only"):
+    """Sealed cell with one disabled + one observed aggregation leg.
+
+    The observed leg carries a real loader evidence line for the
+    given field_config (skcipher stimulus), so verify_cell runs
+    the true check_conformance path (I-1: no fabricated stamp).
+    """
+    gates = {"p2-only": "aead_len_ok=0 setkey_ok=1 tfm_flags_present=0",
+             "combined": "aead_len_ok=1 setkey_ok=1 tfm_flags_present=1"}
+    cell = Path(tmp) / name
+    (cell / "legs").mkdir(parents=True)
+    (cell / "kryprobe-bpf").mkdir(parents=True)
+    (cell / "quiet-report.json").write_text(
+        json.dumps(_quiet_report(0)))
+    rows = ["\t".join(["leg00A", "A", "disabled", "P-64",
+                        "skcipher", "64", "flat", "0", "0", "1"]),
+            "\t".join(["leg00B", "B", "aggregation", "P-64",
+                        "skcipher", "64", "flat", "0", "0", "1"])]
+    (cell / "legs.tsv").write_text("\n".join(rows) + "\n")
+    _write_leg(cell, "leg00A", _summary())
+    _write_leg(cell, "leg00B", _summary())
+    (cell / "legs" / "leg00B-capture.stderr.log").write_text(
+        f"kryprobe_perf_fields: config={field_config} "
+        f"profile=api-returns {gates[field_config]}\n")
+    kryprobe_bytes = b"fake-kryprobe"
+    (cell / "kryprobe").write_bytes(kryprobe_bytes)
+    staged = {
+        "kcrypto_perf.py": b"fake-driver",
+        "kryprobe-bpf/kcrypto.bpf.o": b"fake-obj-agg",
+        "kryprobe-bpf/kcrypto-lifecycle.bpf.o": b"fake-obj-lc",
+        "inner.sh": b"fake-inner",
+        "guest-config": b"fake-config",
+        "head-sha.txt": b"fake-head",
+    }
+    pins = {"kryprobe": hashlib.sha256(kryprobe_bytes).hexdigest(),
+            "kcrypto_fixture.ko": "none",
+            "validity.py": "unshipped-judge-pin"}
+    for rel, blob in staged.items():
+        (cell / rel).write_bytes(blob)
+        pins[rel] = hashlib.sha256(blob).hexdigest()
+    pins["legs.tsv"] = hashlib.sha256(
+        (cell / "legs.tsv").read_bytes()).hexdigest()
+    (cell / "stage.json").write_text(json.dumps(
+        {"kind": "set", "set": "S", "diag": None, "kernel": "7.0.14",
+         "manifest_sha256": "MANIFEST", "sha256": pins}))
+    (cell / "environment.txt").write_text(
+        "ko=\n"
+        f"kryprobe={hashlib.sha256(kryprobe_bytes).hexdigest()}\n"
+        f"driver={pins['kcrypto_perf.py']}\n"
+        f"obj_agg={pins['kryprobe-bpf/kcrypto.bpf.o']}\n"
+        f"obj_lc={pins['kryprobe-bpf/kcrypto-lifecycle.bpf.o']}\n")
+    (cell / "host-receipt.json").write_text(json.dumps(_receipt()))
+    (cell / "done.txt").write_text("step=done\n")
+    (cell / "legs-done.txt").write_text("legs_done=2\n")
+    names = ["quiet-report.json", "legs.tsv", "kryprobe", "stage.json",
+             "environment.txt", "host-receipt.json", "done.txt",
+             "legs-done.txt"] + sorted(staged)
+    for leg_id in ("leg00A", "leg00B"):
+        names += [f"legs/{leg_id}-driver.csv.summary.json",
+                  f"legs/{leg_id}-driver.csv",
+                  f"legs/{leg_id}-driver-rc.txt"]
+    names.append("legs/leg00B-capture.stderr.log")
+    CLI.krecept.seal_artifacts(cell, names, writers_done=True)
+    return cell
+
+
 class DriverExitTests(unittest.TestCase):
     def test_actual_driver_exit_9_invalid_despite_summary_rc_0(self):
         with tempfile.TemporaryDirectory(prefix="t14j") as tmp:
@@ -506,6 +572,232 @@ class OutDirTests(unittest.TestCase):
             rc = CLI.main(["verify", "--manifest", str(manifest_path),
                            "--evidence-dir", str(ev)])
             self.assertEqual(rc, 2)
+
+
+class FieldsWiringTest(unittest.TestCase):
+    """U-INT4 coordinator wiring: gating + measured conjunction."""
+
+    def _manifest(self, entry):
+        return {"sets": [entry]}
+
+    def test_fields_set_entry_gates(self):
+        entry = {"id": "P-4K-agg-001", "field_config": "p2-only"}
+        man = self._manifest(entry)
+        got, err = CLI.fields_set_entry(
+            {"kind": "set", "set": "P-4K-agg-001"}, man)
+        self.assertIs(got, entry)
+        self.assertIsNone(err)
+        self.assertEqual(
+            CLI.fields_set_entry(
+                {"kind": "diag", "set": "P-4K-agg-001"}, man),
+            (None, None))
+        self.assertEqual(
+            CLI.fields_set_entry(
+                {"kind": "set", "set": "P-4K-agg-001"},
+                self._manifest({"id": "P-4K-agg-001"})),
+            (None, None))
+        self.assertEqual(
+            CLI.fields_set_entry({"kind": "set"}, man), (None, None))
+        # M-2: a set id absent from a manifest that HAS a set
+        # list is loud, not a skip.
+        got, err = CLI.fields_set_entry(
+            {"kind": "set", "set": "nope"}, man)
+        self.assertIsNone(got)
+        self.assertIn("unknown set", err)
+        # Legacy manifest shape (no set list at all): silent skip.
+        self.assertEqual(
+            CLI.fields_set_entry(
+                {"kind": "set", "set": "S"}, {"global": {}}),
+            (None, None))
+        # Legacy manifest WITH a set list but no field gating
+        # anywhere (v1/v2 campaigns): unknown stage set keeps its
+        # pre-existing tolerated meaning — the conformance regime
+        # is inactive. (CI regression: test_review_ledger v1/v2
+        # end-to-end cells seal set id "S".)
+        legacy = self._manifest({"id": "perf-P-64-agg-7014"})
+        self.assertEqual(
+            CLI.fields_set_entry(
+                {"kind": "set", "set": "S"}, legacy),
+            (None, None))
+        # N-1: present-but-falsy is loud at the gate, never legacy.
+        for falsy in ("", None, []):
+            got, err = CLI.fields_set_entry(
+                {"kind": "set", "set": "P-4K-agg-001"},
+                self._manifest({"id": "P-4K-agg-001",
+                                "field_config": falsy}))
+            self.assertIsNone(got)
+            self.assertIn("empty field_config", err)
+
+    def _cell(self, credited, legs):
+        return {"cell": "c0", "errors": [],
+                "fields": {"verdict": "CONFORMANT",
+                           "credited_fields": credited},
+                "legs": legs}
+
+    def _leg(self, mode="aggregation", valid=True, ops=100):
+        return {"leg_id": "leg00A", "mode": mode, "valid": valid,
+                "driver": {"ops_meas": ops, "rc": 0}}
+
+    def _entry(self):
+        return {"id": "P-4K-agg-001", "field_config": "p2-only",
+                "mode": "aggregation", "budgeted": True}
+
+    def test_conjunction_holds(self):
+        cell = self._cell(("p2",), [self._leg()])
+        reasons, obs = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(reasons, [])
+        self.assertEqual(obs["expected"], ["p2"])
+        self.assertEqual(obs["legs_checked"], 1)
+
+    def test_conjunction_credit_shortfall(self):
+        cell = self._cell((), [self._leg()])
+        reasons, _ = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("claims ['p2']", reasons[0])
+
+    def test_conjunction_zero_ops_fails(self):
+        cell = self._cell(("p2",), [self._leg(ops=0)])
+        reasons, _ = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("never ran", reasons[0])
+
+    def test_conjunction_invalid_leg_fails(self):
+        cell = self._cell(("p2",), [self._leg(valid=False)])
+        reasons, _ = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(len(reasons), 1)
+
+    def test_conjunction_skips_quiet_legs(self):
+        cell = self._cell(("p2",), [
+            self._leg(mode="disabled", valid=False, ops=0),
+            self._leg(mode="attached-idle"),
+            self._leg(),
+        ])
+        reasons, obs = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(reasons, [])
+        self.assertEqual(obs["legs_checked"], 1)
+
+    def test_conjunction_union_across_cells(self):
+        entry = {"id": "P-4K-agg-726", "field_config": "combined",
+                 "mode": "aggregation", "budgeted": True}
+        cells = [self._cell(("p2",), [self._leg()]),
+                 self._cell(("p3",), [self._leg()])]
+        reasons, obs = CLI.check_measured_conjunction(entry, cells)
+        self.assertEqual(reasons, [])
+        self.assertEqual(obs["credited"], ["p2", "p3"])
+
+    def test_conjunction_empty_expected_fails_closed(self):
+        # I-3: a budgeted lifecycle-combined set claims no
+        # creditable field — PASS-shaped input still INVALID.
+        entry = {"id": "P-4K-lc-726", "field_config": "combined",
+                 "mode": "full-details", "budgeted": True}
+        cell = self._cell((), [self._leg(mode="full-details")])
+        reasons, obs = CLI.check_measured_conjunction(entry, [cell])
+        self.assertTrue(any("not MEASURED" in r for r in reasons))
+        self.assertEqual(obs["expected"], [])
+
+    def test_conjunction_zero_legs_fails_closed(self):
+        # I-3: no observed leg reconciled is not MEASURED.
+        cell = self._cell(("p2",), [
+            self._leg(mode="disabled", valid=False, ops=0)])
+        reasons, obs = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertTrue(any("no observed leg reconciled" in r
+                            for r in reasons))
+        self.assertEqual(obs["legs_checked"], 0)
+
+    def test_verify_cell_stamps_real_credit(self):
+        # I-1: the credit stamp is produced on the real
+        # verify_cell path (no fabricated credited_fields).
+        with tempfile.TemporaryDirectory(prefix="t14w") as tmp:
+            cell = _observed_cell(tmp, field_config="p2-only")
+            manifest = {"_manifest_sha256": "MANIFEST",
+                        "global": {"warmup_s": 10.0,
+                                   "measure_s": 30.0},
+                        "sets": [{"id": "S", "field_config": "p2-only",
+                                  "mode": "aggregation",
+                                  "budgeted": True}]}
+            verdict = CLI.verify_cell(cell, manifest)
+            self.assertEqual(verdict.get("errors"), [])
+            conf = verdict["fields"]
+            self.assertEqual(conf["verdict"], "CONFORMANT")
+            self.assertEqual(conf["credited_fields"], ("p2",))
+
+    def test_verify_cell_withholds_p3_on_skcipher(self):
+        # I-1 control: skcipher-only combined credits p2, never p3.
+        with tempfile.TemporaryDirectory(prefix="t14w") as tmp:
+            cell = _observed_cell(tmp, field_config="combined")
+            manifest = {"_manifest_sha256": "MANIFEST",
+                        "global": {"warmup_s": 10.0,
+                                   "measure_s": 30.0},
+                        "sets": [{"id": "S", "field_config": "combined",
+                                  "mode": "aggregation",
+                                  "budgeted": True}]}
+            verdict = CLI.verify_cell(cell, manifest)
+            self.assertEqual(verdict.get("errors"), [])
+            conf = verdict["fields"]
+            self.assertEqual(conf["verdict"], "CONFORMANT")
+            self.assertEqual(conf["credited_fields"], ("p2",))
+
+    def test_verify_cell_falsy_config_invalid(self):
+        # N-1 end to end: falsy field_config INVALIDs at verify.
+        for falsy in ("", None, []):
+            with tempfile.TemporaryDirectory(prefix="t14w") as tmp:
+                cell = _observed_cell(tmp, field_config="p2-only")
+                manifest = {
+                    "_manifest_sha256": "MANIFEST",
+                    "global": {"warmup_s": 10.0, "measure_s": 30.0},
+                    "sets": [{"id": "S", "field_config": falsy,
+                              "mode": "aggregation",
+                              "budgeted": True}]}
+                verdict = CLI.verify_cell(cell, manifest)
+                self.assertEqual(len(verdict.get("errors")), 1,
+                                 falsy)
+                self.assertIn("empty field_config",
+                              verdict["errors"][0], falsy)
+
+    def test_conjunction_unhashable_invalid_not_crash(self):
+        # N-3: unhashable shapes INVALID, never TypeError.
+        for bad in ({"field_config": [], "mode": "aggregation"},
+                    {"field_config": "p2-only",
+                     "mode": ["aggregation"]}):
+            entry = {"id": "S", "budgeted": True}
+            entry.update(bad)
+            cell = self._cell(("p2",), [self._leg()])
+            reasons, obs = CLI.check_measured_conjunction(
+                entry, [cell])
+            self.assertTrue(any("not MEASURED" in r for r in reasons))
+            self.assertEqual(obs["legs_checked"], 0)
+
+    def test_conjunction_falsy_config_invalid(self):
+        # N-1 judge side: falsy config reaching the conjunction
+        # fails closed on empty expected (never budget PASS).
+        entry = {"id": "S", "field_config": "",
+                 "mode": "aggregation", "budgeted": True}
+        cell = self._cell(("p2",), [self._leg()])
+        reasons, obs = CLI.check_measured_conjunction(entry, [cell])
+        self.assertTrue(any("not MEASURED" in r for r in reasons))
+        self.assertEqual(obs["expected"], [])
+
+    def test_verify_cell_unknown_config_invalid(self):
+        # I-2: a bad field_config INVALIDs the cell, never aborts.
+        with tempfile.TemporaryDirectory(prefix="t14w") as tmp:
+            cell = _observed_cell(tmp, field_config="p2-only")
+            manifest = {"_manifest_sha256": "MANIFEST",
+                        "global": {"warmup_s": 10.0,
+                                   "measure_s": 30.0},
+                        "sets": [{"id": "S", "field_config": "bogus",
+                                  "mode": "aggregation",
+                                  "budgeted": True}]}
+            verdict = CLI.verify_cell(cell, manifest)
+            self.assertEqual(len(verdict.get("errors")), 1)
+            self.assertIn("fields conformance", verdict["errors"][0])
+            # M-1: the judged legs survive on the INVALID verdict.
+            self.assertTrue(verdict["legs"])
 
 
 if __name__ == "__main__":

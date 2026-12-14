@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! kcrypto lifecycle payload-v1 validator.
+//! kcrypto lifecycle payload validators (v1 six-key + v2 enriched).
 //!
-//! Enforces `schemas/kcrypto-lifecycle-v1.schema.json` on a single
-//! standalone report-JSON value: required keys, wire shapes, the
-//! version const, and terminal/status/duration consistency. Unknown
-//! versions fail closed. Schema bytes freeze only after review (no
-//! compiled-in pin yet). Not carried in the v0 event envelope (no
-//! `backend_payload` there); envelope carriage awaits an envelope
-//! ADR.
+//! Payload-v1 (`schemas/kcrypto-lifecycle-v1.schema.json`) is the
+//! six-key contract released at v0.4.0. Payload-v2
+//! (`schemas/kcrypto-lifecycle-v2.schema.json`, tier-2 U2) adds the
+//! three optional submit-pinned transform-evidence words. Enforces
+//! required keys, wire shapes, the version const, and
+//! terminal/status/duration consistency on a single standalone
+//! report-JSON value. Unknown versions fail closed. Schema bytes
+//! freeze only after review (no compiled-in pin yet). Not carried
+//! in the v0 event envelope (no `backend_payload` there); envelope
+//! carriage awaits an envelope ADR.
 
-use crate::KCRYPTO_LIFECYCLE_V1;
 use crate::checker::{is_digit_string, is_prefixed_id};
+use crate::{KCRYPTO_LIFECYCLE_V1, KCRYPTO_LIFECYCLE_V2};
 use serde_json::Value;
 
 /// Required top-level keys, in schema order.
@@ -22,6 +25,14 @@ const REQUIRED: &[&str] = &[
     "status",
     "duration_ns",
 ];
+
+/// Optional top-level keys of payload-v2 only (v0.5.0 Phase 1:
+/// the submit-pinned transform-evidence words the lifecycle
+/// backend projects since P1/P4; tier-2 U2: they ride the new
+/// version, never the released v1). Absent reads as null (pre-P1
+/// records and unbound submits); when present they are shape- and
+/// coherence-checked like every other key.
+const OPTIONAL: &[&str] = &["tfm_flags", "tfm_flags_state", "setkey_presence"];
 
 /// Maximum ID string length, per the schema.
 const MAX_ID_LEN: usize = 96;
@@ -48,7 +59,7 @@ pub enum LifecycleFinding {
         /// What the key must hold (static description, no input).
         expected: String,
     },
-    /// `schema` is present but not `kryprobe.kcrypto.lifecycle/v1`
+    /// `schema` is present but not the expected payload version
     /// (the offered value is withheld: it is untrusted input).
     UnknownVersion,
     /// A key outside the schema is present. Carries nothing:
@@ -64,11 +75,12 @@ pub enum LifecycleFinding {
     },
 }
 
-/// Validates one lifecycle payload-v1 object. Fail-closed: any defect
-/// means the payload must not be evaluated as clean. Checks run in
-/// layers — presence (missing and extra keys together), then
-/// version, then shapes, then combinations — so one defect class
-/// never cascades into another.
+/// Validates one lifecycle payload-v1 object: exactly the six
+/// released keys (tier-2 U2 restored the closed v1 contract; the
+/// evidence words are `UnknownKey` findings here). Fail-closed.
+/// Checks run in layers — presence (missing and extra keys
+/// together), then version, then shapes, then combinations — so
+/// one defect class never cascades into another.
 ///
 /// Parse boundary: the validator sees the parsed
 /// `serde_json::Value`, not the raw JSON lexemes — a fractional
@@ -77,6 +89,33 @@ pub enum LifecycleFinding {
 /// arbitrary-precision parse boundary; the T06+ producer contract
 /// emits plain integers instead.
 pub fn validate_lifecycle_v1(payload: &Value) -> Vec<LifecycleFinding> {
+    validate_lifecycle(payload, KCRYPTO_LIFECYCLE_V1, false)
+}
+
+/// Validates one enriched payload-v2 object: the six required keys
+/// plus the optional submit-pinned evidence words (absent reads as
+/// null), shape- and coherence-checked when present.
+pub fn validate_lifecycle_v2(payload: &Value) -> Vec<LifecycleFinding> {
+    validate_lifecycle(payload, KCRYPTO_LIFECYCLE_V2, true)
+}
+
+/// Dispatches on the payload `schema` const: exact v2 routes to the
+/// enriched validator; everything else routes to the strict v1
+/// validator (which reports `UnknownVersion` for non-v1 strings
+/// after the presence layer, exactly as released).
+pub fn validate_lifecycle_payload(payload: &Value) -> Vec<LifecycleFinding> {
+    let is_v2 = payload
+        .get("schema")
+        .and_then(Value::as_str)
+        .is_some_and(|schema| schema == KCRYPTO_LIFECYCLE_V2);
+    if is_v2 {
+        validate_lifecycle_v2(payload)
+    } else {
+        validate_lifecycle_v1(payload)
+    }
+}
+
+fn validate_lifecycle(payload: &Value, version: &str, enriched: bool) -> Vec<LifecycleFinding> {
     let Some(obj) = payload.as_object() else {
         return vec![LifecycleFinding::BadShape {
             key: "record".to_string(),
@@ -93,14 +132,16 @@ pub fn validate_lifecycle_v1(payload: &Value) -> Vec<LifecycleFinding> {
     }
     // One input-free finding per extra key (count preserved, names
     // withheld: property names are untrusted input).
-    for _ in obj.keys().filter(|key| !REQUIRED.contains(&key.as_str())) {
+    for _ in obj.keys().filter(|key| {
+        !REQUIRED.contains(&key.as_str()) && (!enriched || !OPTIONAL.contains(&key.as_str()))
+    }) {
         out.push(LifecycleFinding::UnknownKey);
     }
     if !out.is_empty() {
         return out;
     }
     match obj.get("schema") {
-        Some(Value::String(found)) if found == KCRYPTO_LIFECYCLE_V1 => {}
+        Some(Value::String(found)) if found == version => {}
         Some(Value::String(_)) => {
             out.push(LifecycleFinding::UnknownVersion);
         }
@@ -114,10 +155,95 @@ pub fn validate_lifecycle_v1(payload: &Value) -> Vec<LifecycleFinding> {
     let terminal_ok = check_terminal(obj, &mut out);
     let status = check_status(obj, &mut out);
     let duration = check_duration(obj, &mut out);
+    let tfm_evidence = enriched && check_tfm_evidence(obj, &mut out);
     if terminal_ok && status.is_some() && duration.is_some() {
         check_combination(obj, &mut out);
     }
+    if tfm_evidence {
+        check_tfm_combination(obj, &mut out);
+    }
     out
+}
+
+/// Validates the optional submit-pinned transform-evidence words
+/// (`tfm_flags` u32|null, `tfm_flags_state` closed word|null,
+/// `setkey_presence` closed word|null; absent reads as null).
+/// Returns whether every present word is well-shaped (the
+/// coherence check runs only then, mirroring the other layers).
+fn check_tfm_evidence(
+    obj: &serde_json::Map<String, Value>,
+    out: &mut Vec<LifecycleFinding>,
+) -> bool {
+    use kryprobe_core::kcrypto::{SetkeyPresence, TfmUnknownReason};
+    let mut ok = true;
+    match obj.get("tfm_flags") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v <= u64::from(u32::MAX)) => {}
+        Some(_) => {
+            ok = false;
+            out.push(LifecycleFinding::BadShape {
+                key: "tfm_flags".to_string(),
+                expected: "JSON integer in u32 range or null".to_string(),
+            });
+        }
+    }
+    match obj.get("tfm_flags_state") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(word))
+            if matches!(
+                word.as_str(),
+                "known" | "known_fips_true" | "known_fips_false"
+            ) || TfmUnknownReason::from_wire_name(word).is_some() => {}
+        Some(_) => {
+            ok = false;
+            out.push(LifecycleFinding::BadShape {
+                key: "tfm_flags_state".to_string(),
+                expected: "closed tfm flags state word or null".to_string(),
+            });
+        }
+    }
+    match obj.get("setkey_presence") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(word)) if SetkeyPresence::from_wire_name(word).is_some() => {}
+        Some(_) => {
+            ok = false;
+            out.push(LifecycleFinding::BadShape {
+                key: "setkey_presence".to_string(),
+                expected: "closed setkey presence word or null".to_string(),
+            });
+        }
+    }
+    ok
+}
+
+/// Cross-field rules over well-shaped evidence words (the backend
+/// envelope coherence, mirrored): a known state carries its
+/// measured word (0 included); an unknown/absent state carries
+/// none; a setkey word never rides without a flags state. Absent
+/// reads as null. Details are static rule names, never values.
+fn check_tfm_combination(obj: &serde_json::Map<String, Value>, out: &mut Vec<LifecycleFinding>) {
+    let flags_null = obj.get("tfm_flags").is_none_or(Value::is_null);
+    let state = obj.get("tfm_flags_state").and_then(Value::as_str);
+    let setkey_null = obj.get("setkey_presence").is_none_or(Value::is_null);
+    let known = matches!(
+        state,
+        Some("known" | "known_fips_true" | "known_fips_false")
+    );
+    if known && flags_null {
+        out.push(LifecycleFinding::InvalidCombination {
+            detail: "known tfm_flags_state requires its measured tfm_flags word".to_string(),
+        });
+    }
+    if !known && !flags_null {
+        out.push(LifecycleFinding::InvalidCombination {
+            detail: "tfm_flags word requires a known tfm_flags_state".to_string(),
+        });
+    }
+    if state.is_none() && !setkey_null {
+        out.push(LifecycleFinding::InvalidCombination {
+            detail: "setkey_presence requires a tfm_flags_state".to_string(),
+        });
+    }
 }
 
 /// Validates a prefixed-ID key; `nullable` allows explicit null.
@@ -292,18 +418,24 @@ fn check_combination(obj: &serde_json::Map<String, Value>, out: &mut Vec<Lifecyc
 }
 
 /// Projects one live lifecycle observation to its standalone
-/// payload-v1 object (`None` for non-lifecycle rows). The live
+/// payload object (`None` for non-lifecycle rows). The live
 /// backend payload is a pinned dispatch envelope (`LIFECYCLE_KEYS`:
 /// row/profile/evidence/coverage keys the renderers and policy read);
-/// the report artifact carries exactly the six schema keys instead —
-/// validated here, fail-closed, so a drifting producer breaks the
-/// report (exit 1) rather than emitting a schema-violating document.
+/// the report artifact carries exactly the six required schema keys
+/// under payload-v1 — or, when the backend projected any
+/// submit-pinned evidence word (null included), the enriched
+/// payload-v2 (tier-2 U2) — validated here, fail-closed, so a
+/// drifting producer breaks the report (exit 1) rather than
+/// emitting a schema-violating document.
 ///
 /// Shape map: `id` passes through (the `lc:{n}` spelling already
 /// matches the prefixed-id pattern); numeric `tfm_id` becomes
 /// `kcrypto:tfm-{n}` per the T05 spelling (null stays null);
-/// terminal/status/duration pass through untouched.
-pub fn lifecycle_v1_payload(
+/// terminal/status/duration pass through untouched; the
+/// `tfm_flags`/`tfm_flags_state`/`setkey_presence` words pass
+/// through when present (absent stays absent — pre-P1 rows ride
+/// the six-key v1 contract).
+pub fn lifecycle_payload(
     obs: &kryprobe_core::evidence::NativeObservation,
 ) -> Option<Result<Value, String>> {
     use kryprobe_core::evidence::payload_keys as K;
@@ -330,33 +462,59 @@ pub fn lifecycle_v1_payload(
                 .ok_or_else(|| "defect: lifecycle `tfm_id` is not a u64".to_owned())?,
             _ => return Err("defect: lifecycle `tfm_id` is not u64|null".to_owned()),
         };
-        Ok(serde_json::json!({
-            "schema": KCRYPTO_LIFECYCLE_V1,
+        // Tier-2 U2 version choice: any projected evidence word
+        // (null included) rides the enriched v2; a backend payload
+        // without the words (pre-P1 rows) keeps the released
+        // six-key v1 contract byte-for-byte.
+        let enriched = [K::TFM_FLAGS, K::TFM_FLAGS_STATE, K::SETKEY_PRESENCE]
+            .iter()
+            .any(|key| payload.get(*key).is_some());
+        let schema_const = if enriched {
+            KCRYPTO_LIFECYCLE_V2
+        } else {
+            KCRYPTO_LIFECYCLE_V1
+        };
+        let mut projected = serde_json::json!({
+            "schema": schema_const,
             "request_id": request_id,
             "tfm_id": tfm_id,
             "terminal": get(K::TERMINAL)?,
             "status": get(K::STATUS)?,
             "duration_ns": get(K::DURATION_NS)?,
-        }))
+        });
+        // Submit-pinned transform evidence (P1/P4): pass through
+        // when the backend projected the word (null included);
+        // absent stays absent. The validator below checks shapes
+        // and coherence fail-closed.
+        if let Some(obj) = projected.as_object_mut() {
+            for key in [K::TFM_FLAGS, K::TFM_FLAGS_STATE, K::SETKEY_PRESENCE] {
+                if let Some(value) = payload.get(key) {
+                    obj.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        Ok(projected)
     })();
     let projected = match projected {
         Ok(value) => value,
         Err(defect) => return Some(Err(defect)),
     };
-    let findings = validate_lifecycle_v1(&projected);
+    let findings = validate_lifecycle_payload(&projected);
     if findings.is_empty() {
         Some(Ok(projected))
     } else {
         // Findings are input-free by validator contract: safe to quote.
         Some(Err(format!(
-            "defect: lifecycle observation projects to invalid payload-v1: {findings:?}"
+            "defect: lifecycle observation projects to invalid payload: {findings:?}"
         )))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LifecycleFinding, validate_lifecycle_v1};
+    use super::{
+        LifecycleFinding, validate_lifecycle_payload, validate_lifecycle_v1, validate_lifecycle_v2,
+    };
     use serde_json::{Value, json};
 
     fn base() -> Value {
@@ -368,6 +526,16 @@ mod tests {
             "status": 0,
             "duration_ns": "20",
         })
+    }
+
+    /// Enriched-payload twin of [`base`] (schema const v2).
+    fn base_v2() -> Value {
+        let mut value = base();
+        value
+            .as_object_mut()
+            .expect("object")
+            .insert("schema".to_string(), json!("kryprobe.kcrypto.lifecycle/v2"));
+        value
     }
 
     /// Prefixed-id pattern the schema must carry (portable strict
@@ -413,6 +581,17 @@ mod tests {
                 .and_then(|s| s.get("const")),
             Some(&serde_json::json!("kryprobe.kcrypto.lifecycle/v1")),
         );
+        // Tier-2 U2: the v1 contract is exactly the six released
+        // keys — the submit-pinned evidence words are NOT declared
+        // here (they ride payload-v2; see the v2 schema test).
+        let properties = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties object");
+        assert_eq!(properties.len(), 6, "v1 declares exactly six keys");
+        for key in ["tfm_flags", "tfm_flags_state", "setkey_presence"] {
+            assert!(!properties.contains_key(key), "v1 must not declare {key}");
+        }
         // Numeric bounds the validator enforces exactly: i32 status
         // range, canonical-decimal duration capped at 20 digits (u64
         // needs no more; the validator enforces the exact range).
@@ -466,6 +645,61 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn schema_v2_file_matches_validator() {
+        // Tier-2 U2: the enriched contract lives in its own schema
+        // file — v2 const, the six required keys, and the three
+        // optional evidence words declared but never required.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/kcrypto-lifecycle-v2.schema.json");
+        let text = std::fs::read_to_string(&path).expect("v2 schema file readable");
+        let schema: Value = serde_json::from_str(&text).expect("v2 schema file parses");
+        let required = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("required array");
+        assert_eq!(required.len(), 6, "v2 requires exactly the six keys");
+        assert_eq!(
+            schema
+                .get("properties")
+                .and_then(|p| p.get("schema"))
+                .and_then(|s| s.get("const")),
+            Some(&serde_json::json!("kryprobe.kcrypto.lifecycle/v2")),
+        );
+        let properties = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties object");
+        assert_eq!(properties.len(), 9, "v2 declares six + three evidence keys");
+        for key in ["tfm_flags", "tfm_flags_state", "setkey_presence"] {
+            assert!(properties.contains_key(key), "v2 property {key}");
+            assert!(
+                !required.iter().any(|k| k.as_str() == Some(key)),
+                "evidence key {key} stays optional in v2"
+            );
+        }
+        // The bare six-key payload validates under BOTH versions
+        // (absent evidence reads as null in v2).
+        assert!(validate_lifecycle_v1(&base()).is_empty());
+        let mut bare_v2 = base();
+        bare_v2
+            .as_object_mut()
+            .expect("object")
+            .insert("schema".to_string(), json!("kryprobe.kcrypto.lifecycle/v2"));
+        assert!(validate_lifecycle_v2(&bare_v2).is_empty());
+        assert!(validate_lifecycle_payload(&bare_v2).is_empty());
+        // Unknown versions fail closed through the dispatch.
+        let mut bogus = base_v2();
+        bogus
+            .as_object_mut()
+            .expect("object")
+            .insert("schema".to_string(), json!("kryprobe.kcrypto.lifecycle/v9"));
+        assert_eq!(
+            validate_lifecycle_payload(&bogus),
+            vec![LifecycleFinding::UnknownVersion]
+        );
     }
 
     #[test]
@@ -814,6 +1048,107 @@ mod tests {
                     [LifecycleFinding::BadShape { .. }]
                 ),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_and_checks_tfm_evidence_words() {
+        // Bound: measured zero (known word) + successful setkey.
+        let mut bound = base_v2();
+        bound.as_object_mut().expect("object").extend([
+            ("tfm_flags".to_string(), json!(0)),
+            ("tfm_flags_state".to_string(), json!("known_fips_false")),
+            ("setkey_presence".to_string(), json!("successful")),
+        ]);
+        assert!(validate_lifecycle_v2(&bound).is_empty(), "bound validates");
+        assert!(
+            validate_lifecycle_payload(&bound).is_empty(),
+            "bound validates via dispatch"
+        );
+        // Tier-2 U2: the same enriched payload under the v1 const
+        // is the released-format violation — the strict v1
+        // validator refuses all three evidence keys.
+        let mut as_v1 = bound.clone();
+        as_v1
+            .as_object_mut()
+            .expect("object")
+            .insert("schema".to_string(), json!("kryprobe.kcrypto.lifecycle/v1"));
+        assert_eq!(
+            validate_lifecycle_v1(&as_v1),
+            vec![
+                LifecycleFinding::UnknownKey,
+                LifecycleFinding::UnknownKey,
+                LifecycleFinding::UnknownKey,
+            ],
+            "v1 validator rejects enriched keys under the v1 const"
+        );
+        // Explicit unknown: reason word, no flags word, null setkey.
+        let mut unknown = base_v2();
+        unknown.as_object_mut().expect("object").extend([
+            ("tfm_flags".to_string(), Value::Null),
+            (
+                "tfm_flags_state".to_string(),
+                json!("pre_attach_allocation"),
+            ),
+            ("setkey_presence".to_string(), Value::Null),
+        ]);
+        assert!(
+            validate_lifecycle_v2(&unknown).is_empty(),
+            "explicit unknown validates"
+        );
+        // Unbound null triple validates (absent reads the same).
+        let mut unbound = base_v2();
+        unbound.as_object_mut().expect("object").extend([
+            ("tfm_flags".to_string(), Value::Null),
+            ("tfm_flags_state".to_string(), Value::Null),
+            ("setkey_presence".to_string(), Value::Null),
+        ]);
+        assert!(validate_lifecycle_v2(&unbound).is_empty());
+        // Incoherent combinations refuse (backend coherence mirror).
+        for (key, value, _why) in [
+            ("tfm_flags_state", json!("known"), "known without word"),
+            ("tfm_flags", json!(3), "word without known state"),
+            (
+                "setkey_presence",
+                json!("successful"),
+                "setkey without state",
+            ),
+        ] {
+            let mut payload = base_v2();
+            payload
+                .as_object_mut()
+                .expect("object")
+                .insert(key.to_string(), value);
+            let findings = validate_lifecycle_v2(&payload);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| matches!(f, LifecycleFinding::InvalidCombination { .. })),
+                "{key}: {findings:?}"
+            );
+        }
+        // Bad shapes refuse with input-free findings (canary words).
+        const SECRET: &str = "sekrit-tfm-canary";
+        for (key, value) in [
+            ("tfm_flags", json!(SECRET)),
+            ("tfm_flags", json!(4294967296u64)),
+            ("tfm_flags_state", json!(SECRET)),
+            ("setkey_presence", json!(SECRET)),
+        ] {
+            let mut payload = base_v2();
+            payload
+                .as_object_mut()
+                .expect("object")
+                .insert(key.to_string(), value);
+            let findings = validate_lifecycle_v2(&payload);
+            assert!(
+                matches!(findings[..], [LifecycleFinding::BadShape { .. }]),
+                "{key}: {findings:?}"
+            );
+            assert!(
+                !format!("{findings:?}").contains(SECRET),
+                "no input bytes in findings: {findings:?}"
             );
         }
     }

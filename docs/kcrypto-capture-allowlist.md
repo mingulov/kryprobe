@@ -30,7 +30,7 @@ counts, return/error class, timestamps, PID/TGID/comm/cgroup metadata,
 and kernel/build metadata. Every field below cites the §9 category it
 falls under (plus the sharper kp2 section where one exists).
 
-## `KCFG`: loader-written config, not observations (104B `KConfig`)
+## `KCFG`: loader-written config, not observations (124B `KConfig`)
 
 Written once by `load_kcrypto_configured` from live-BTF resolution
 (`kconfig_from_offsets`); never touched by traffic. WHY: kernel/build
@@ -69,13 +69,20 @@ the BPF cannot chase request→tfm→algorithm.
 | `alg_name_len` | u32 | BTF `crypto_alg.cra_name` array extent, clamped to 128 (R5-M1) | kernel layout metadata (read bound + scan backstop, not an observation) |
 | `alg_drv_len` | u32 | BTF `crypto_alg.cra_driver_name` array extent, clamped to 128 (R5-M1) | kernel layout metadata (read bound + scan backstop, not an observation) |
 | `type_tfmsize_off` | u32 | BTF `crypto_type.tfmsize` member offset | kernel layout metadata (alloc-chase fix: the alloc return is `tfmsize` bytes before the `crypto_tfm`) |
+| `aead_assoclen_off` | u32 | BTF `aead_request.assoclen` (v0.5.0 P3) | kernel layout metadata |
+| `aead_authsize_off` | u32 | BTF `crypto_aead.authsize`, frontend-relative (v0.5.0 P3) | kernel layout metadata (zero is a legitimate offset — resolution rides `aead_len_ok`) |
+| `aead_base_off` | u32 | BTF `crypto_aead.base` (v0.5.0 P2/P3) | kernel layout metadata (base→frontend denormalization) |
+| `sk_base_off` | u32 | BTF `crypto_skcipher.base` (v0.5.0 P2) | kernel layout metadata (base→frontend denormalization) |
+| `aead_len_ok` | u8 | nonzero iff the three P3 words resolved (v0.5.0 P3) | resolution flag, not an observation |
+| `setkey_ok` | u8 | nonzero iff both frontend-base words resolved (v0.5.0 P2) | resolution flag, not an observation |
+| `_pad5` | 2B | zero | reserved, always 0 |
 
 ## `KAGG` key: attribution head + identity (260B `KAgg`)
 
 | Field | Bytes | Source | WHY (kp2 §9) |
 |---|---|---|---|
-| `fam` | u8 | probe site (skcipher/AEAD/ahash/shash/alloc) | family (kp2 §9: family and operation) |
-| `op` | u8 | probe site (alloc/enc/dec/digest/finup; destroy — see below) | operation (kp2 §9: family and operation) |
+| `fam` | u8 | probe site (skcipher/AEAD/ahash/shash/akcipher/RNG/alloc) | family (kp2 §9: family and operation) |
+| `op` | u8 | probe site (alloc/enc/dec/digest/finup/reset; destroy — see below) | operation (kp2 §9: family and operation) |
 | `res` | u8 | classified return value (`KRES_OK/ERR/QUEUED/UNOBSERVED`) | return/error class (kp2 §9; semantics kp2 §5) |
 | `ctx` | u8 | current-task flags vs `pf_kthread` (proc/kthread/unknown) | coarse process-vs-kthread attribution (kp2 §9 PID/TGID/comm/cgroup category, hardened: no raw IDs — see Attribution) |
 | `alg` | 128B | `cra_name` (or requested alloc name), NUL-padded whole; the probe read stops at the resolved extent (R5-M1; the alloc lane copies the caller string with the NUL-stopping helper, R6-M1) | bounded algorithm name (kp2 §9) |
@@ -97,7 +104,7 @@ Per-CPU lanes, userspace-folded (`fold_vagg`: saturating sums, min
 | Field | Bytes | Source | WHY (kp2 §9) |
 |---|---|---|---|
 | `calls` | u64 | observations attributed to this row | return/error class tallies (kp2 §9; kp2 §5 `immediate_results`) |
-| `bytes` | u64 | request `cryptlen`/`nbytes`, shash `len` arg (sizes only) | scalar byte counts (kp2 §9; kp2 §6 request size) |
+| `bytes` | u64 | request `cryptlen`/`nbytes`, shash `len` arg, akcipher sync `slen` word, RNG reset `slen` word (sizes only) | scalar byte counts (kp2 §9; kp2 §6 request size) |
 | `ok` | u64 | return 0 / valid alloc pointer | return/error class tallies (kp2 §9; kp2 §5) |
 | `errors` | u64 | other-negative return / `ERR_PTR` (bad-tag decrypt proven live) | return/error class tallies (kp2 §9; kp2 §5) |
 | `queued` | u64 | `-EINPROGRESS`/`-EBUSY` return | return/error class tallies (kp2 §9; kp2 §5). Honest zero on sync hosts (no async source; same gap as K0 P4) |
@@ -214,7 +221,33 @@ faults.
 | `min_keysize` | u32 | per-family min-keysize member | kernel/build metadata (a bound, never key bytes) |
 | `max_keysize` | u32 | per-family max-keysize member | kernel/build metadata (a bound, never key bytes) |
 
-## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 17 program slots)
+## `KKEYLEN`: per-identity setkey-length state (32B `VKeyLen`, v0.5.0 P2)
+
+Plain hash `u64 → VKeyLen`, 256 entries (`KERR`/`KPARAMS`
+precedent), written by the skcipher/AEAD setkey fexit legs only.
+The key is the setkey identity hash (family + canonical
+`cra_name`/`cra_driver_name` under the dedicated setkey domain tag —
+identity-scoped, never result/context). The value is last-writer
+scalar state: success/failed tallies, first/last successful lengths,
+the rekey flag, and the last failed errno. Setkey emits no `KAGG`
+row and touches no aggregate lane — this map is its only record.
+
+The legs read arg0 (the frontend transform, for the identity chase)
+and arg2 (the scalar key length — the capture) and never arg1 (the
+key buffer): no read in the setkey path touches key bytes, so no
+key material can land here by construction. A missing row means
+"no setkey observed" (userspace renders unknown — never zero).
+
+| Field | Bytes | Source | WHY (kp2 §9) |
+|---|---|---|---|
+| `success_obs` | u64 | successful setkey observations (`status == 0`) | return/error class tallies (kp2 §9) |
+| `failed_obs` | u64 | failed setkey observations (`status != 0`) | return/error class tallies (kp2 §9) |
+| `first_len` | u32 | first successful key length | scalar byte count (kp2 §9; a length, never key bytes) |
+| `last_len` | u32 | last successful key length | scalar byte count (kp2 §9; a length, never key bytes) |
+| `mixed` | u32 | nonzero iff two distinct successful lengths were observed | coverage flag (kp2 §8: rekeyed lengths render unknown, never a guess) |
+| `last_status` | i32 | native errno of the last failed setkey | return/error class (kp2 §9) |
+
+## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 22 program slots)
 
 `KWHO`/`KERR`/`KPARAMS` insert-failure flag: each failure bumps the
 failing program's slot on the current CPU, each increment saturating
@@ -228,7 +261,7 @@ insertion loss), and it is a flag, never an exact lost-call count —
 unreadable map refuses measurement (never healthy-zero).
 (Insert failures only — queued chase-skips ride `KQSKIP` below.)
 
-## `KQSKIP`: queued-omission counter (tier-2 C5; exact per-CPU `u64` x 17 program slots)
+## `KQSKIP`: queued-omission counter (tier-2 C5; exact per-CPU `u64` x 22 program slots)
 
 Deliberate-omission counter: each time a gated raw leg skips its
 length/chase/name reads on a queued return, it bumps its own
@@ -255,12 +288,15 @@ Zeros mean unreadable (own explicit bucket, never merged).
 | `uid` | u32 | event-time uid (low 32) | uid metadata (kp2 §9) |
 | `start_ns` | u64 | `task_struct.group_leader->start_time` via BTF offsets, iff `start_ok` + `gl_ok` (0 = unreadable) | process-lifetime discriminator (kp2 §9) |
 
-## `KCTX` value: context counters (56B `VCtx`, ctx-v1)
+## `KCTX` value: context counters (112B `VCtx`, ctx-v1)
 
 Per-CPU lanes, userspace-folded (`fold_vctx`: saturating sums, min
 `first_ns` over busy lanes, max `last_ns`). Same discipline as
 `VAgg` minus the always-zero `lat` histogram (C4: no durations from a
-single edge).
+single edge). The v0.5.0 P3 AEAD tail folds alongside (sums and
+unknown-tallies saturate; the tag width rides the unique agreed
+value, any disagreement folds to mixed with a zeroed value). The
+AEAD legs are the only tail writers — non-AEAD rows hold zeros.
 
 | Field | Bytes | Source | WHY (kp2 §9) |
 |---|---|---|---|
@@ -271,6 +307,14 @@ single edge).
 | `queued` | u64 | `-EINPROGRESS`/`-EBUSY` return | return/error class tallies (kp2 §9) |
 | `first_ns` | u64 | first seen-edge `ktime` per lane | timestamps (kp2 §9) |
 | `last_ns` | u64 | last seen-edge `ktime` per lane | timestamps (kp2 §9) |
+| `assoclen_bytes` | u64 | summed `aead_request.assoclen` over assoclen-valid AEAD observations (v0.5.0 P3) | scalar byte counts (kp2 §9; lengths, never AAD bytes) |
+| `assoclen_unknown` | u64 | AEAD observations whose `assoclen` chase failed (v0.5.0 P3) | scalar omission count (kp2 §8 capture integrity) |
+| `cryptlen_bytes` | u64 | summed `aead_request.cryptlen` over cryptlen-valid AEAD observations (v0.5.0 P3) | scalar byte counts (kp2 §9; validity-gated, unlike the legacy `bytes` head word) |
+| `cryptlen_unknown` | u64 | AEAD observations whose `cryptlen` chase failed (v0.5.0 P3) | scalar omission count (kp2 §8) |
+| `authsize_value` | u32 | tag width while unmixed (v0.5.0 P3) | scalar byte count (kp2 §9; a width, never tag bytes) |
+| `authsize_mixed` | u32 | nonzero iff distinct tag widths were observed (v0.5.0 P3) | coverage flag (kp2 §8: mixed widths render unknown, never a guess) |
+| `authsize_known` | u64 | AEAD observations with a valid `authsize` chase (v0.5.0 P3) | scalar observation count (kp2 §8) |
+| `authsize_unknown` | u64 | AEAD observations whose `authsize` chase failed (v0.5.0 P3) | scalar omission count (kp2 §8) |
 
 ## `KCTX_DROPS` / `KCTLCLOSED` / `KCTLCOUNT` / `KCTXOVF` (ctx-v1 control)
 
@@ -362,23 +406,64 @@ obligation: the schema checks ID shape, not provenance — the
 future producer must derive ids opaquely, never from addresses;
 validation cannot prove that.)
 
+### Enriched payload-v2 fields (tier-2 U2)
+
+Payload-v1 (`kryprobe.kcrypto.lifecycle/v1`) keeps exactly the
+six fields above — the contract released at v0.4.0. The three
+submit-pinned evidence words below ride payload-v2 only
+(`kryprobe.kcrypto.lifecycle/v2`,
+`schemas/kcrypto-lifecycle-v2.schema.json`), never v1:
+
+| Field | Source | WHY (kp2 §9) |
+|---|---|---|
+| `tfm_flags` | allocation-time `crypto_tfm.crt_flags` word pinned at submit (the `tfm_flags_off` chase below), u32 or null | transform flags class |
+| `tfm_flags_state` | closed evidence word derived at submit from the flags read (`known`/`known_fips_true`/`known_fips_false`, else the unknown-reason word) or null | evidence-quality class |
+| `setkey_presence` | per-transform setkey state pinned at submit (host tracker join over the `KSETKEY` map + ring errno) or null | setkey state class |
+
+Semantics: all three are optional in v2 and absent reads as
+null. Null means unknown or unbound (no transform evidence bound
+the submit) — never zero-filled: a measured `tfm_flags` of 0
+with a known state is data, distinguishable from null/unknown.
+The validator enforces coherence (a known flags state carries
+its measured word; a word never rides an unknown/absent state; a
+setkey word never rides without a flags state). No v2 field
+carries key material, buffer contents, or pointers — scalars
+and closed-vocabulary words only. Any further field in either
+payload version is a validator finding, not data.
+
 ## `LRING`/`LCFG` lifecycle transport (T07, R6 pin)
 
-Lifecycle edges ride the `LRING` ring as 112B `LEdge` v7 (op
-submit/return — the v6 shape is retired: the API input length
+Lifecycle edges ride the `LRING` ring as 208B `LEdge` v8 (op
+submit/return — the v7 shape is retired: the API input length
 rides at 28..32, the transform word at 40..48, the request flags
 at 48..52, family/direction/validity at 52..56, the AEAD words
-(`assoclen`/`authsize`) at 56..64, the driver name at 64..112)
-and 112B `LTfm` (transform alloc/destroy/config halves); the 80B
+(`assoclen`/`authsize`) at 56..64, the driver name at 64..112,
+and the v8 pairing fill at 112..208: `pair_cgroup` 112..120,
+`pair_start_ns` 120..128, `pair_tgid` 128..132, `pair_uid`
+132..136, `pair_ctx` at 136 (+ `pair_pad` 137..140), `alg` at
+140..204, `tail_pad` at 204..208)
+and 112B `LTfm` (transform alloc/destroy/config halves); the 112B
 `LCFG` row is loader-written config like `KCFG`. All three carry
 `FIELDS` lists pinned by `allowlist_field_set_matches_docs` —
 same tripwire as the aggregate structs.
 
 | Struct | Fields | WHY (kp2 §9) |
 |---|---|---|
-| `LEdge` | `magic`, `version`, `edge`, `site`, `flags`, `key`, `ts_ns`, `status`, `cryptlen`, `invoc`, `tfm`, `req_flags`, `fam`, `dir`, `mflags`, `assoclen`, `authsize`, `drv` | wire tags + pairing pointers (`key`, `tfm` — kernel pairing material, `<redacted>` at every render) + timestamp + native errno + entry-side scalar request metadata (`cryptlen` API input length, `req_flags` request flags — validity-gated by `mflags`, unknown when the entry chase was unreadable — plus wire-pinned `fam`/`dir`; P5 AEAD submits add `assoclen` associated-data length + `authsize` tag width, same validity discipline, skcipher submits carry zero) + invocation id + submit-side selected driver (`drv` — public inventory, 47+NUL); returns carry `tfm` 0 + zero metadata + empty `drv` (R2 extended: never chased); P4 callback halves (`edge` 3, `site` 3/4) carry `key` + `status` + `ts_ns` only (`invoc` 0 — names no fsession invocation — zero metadata/`tfm`/`drv`, `flags` 0 — callbacks never taint) |
+| `LEdge` | `magic`, `version`, `edge`, `site`, `flags`, `key`, `ts_ns`, `status`, `cryptlen`, `invoc`, `tfm`, `req_flags`, `fam`, `dir`, `mflags`, `assoclen`, `authsize`, `drv`, `pair_cgroup`, `pair_start_ns`, `pair_tgid`, `pair_uid`, `pair_ctx`, `pair_pad`, `alg`, `tail_pad` | wire tags + pairing pointers (`key`, `tfm` — kernel pairing material, `<redacted>` at every render) + timestamp + native errno + entry-side scalar request metadata (`cryptlen` API input length, `req_flags` request flags — validity-gated by `mflags`, unknown when the entry chase was unreadable — plus wire-pinned `fam`/`dir`; P5 AEAD submits add `assoclen` associated-data length + `authsize` tag width, same validity discipline, skcipher submits carry zero) + invocation id + submit-side selected driver (`drv` — public inventory, 47+NUL) + v8 submit-side pairing fill (`pair_cgroup` cgroup id, `pair_start_ns` process-lifetime discriminator, `pair_tgid` thread-group id, `pair_uid` uid, `pair_ctx` execution-context class (`KCTX_PROC`/`KCTX_KTHREAD`/`KCTX_UNKNOWN` from the current-task flags chase) — validity-gated by `LMETA_PAIR_OK`, zero components are data; `pair_pad` always zero; `alg` algorithm name (`cra_name`, 63+NUL, public inventory) — validity-gated by `LMETA_ALG_OK`, unreadable/empty/truncated rides zero with the bit clear); returns carry `tfm` 0 + zero metadata + empty `drv` + zero pair/`alg` words (R2 extended: never chased); P4 callback halves (`edge` 3, `site` 3/4) carry `key` + `status` + `ts_ns` only (`invoc` 0 — names no fsession invocation — zero metadata/`tfm`/`drv`/pair words, `flags` 0 — callbacks never taint) |
 | `LTfm` | `magic`, `version`, `edge`, `site`, `flags`, `key`, `ts_ns`, `status`, `aux`, `aux2`, `token`, `name` | wire tags + pairing pointer (`key`, redacted) + timestamp + native errno + site scalars (alg type/mask, refcount snapshot, key length/authsize — sizes, not contents) + attempt token + bounded algorithm/driver name (public inventory) |
-| `LConfig` | `magic`, `version`, `flags`, `tfm_alg`, `alg_drv`, `sk_base`, `refcnt_off`, `refcnt_present`, `req_base`, `req_tfm`, `req_cryptlen`, `req_flags`, `op_req_off`, `op_req_present`, `aead_req_base`, `aead_req_cryptlen`, `aead_req_assoclen`, `aead_base`, `aead_authsize`, `reserved` | arm tags + BTF-resolved struct offsets (loader-computed, no kernel reads — v4 adds the op metadata reads `req_cryptlen`/`req_flags`; v5 adds the fixture `op->req` chase `op_req_off` + `op_req_present`; v6 adds the AEAD chase words `aead_req_base`/`aead_req_cryptlen`/`aead_req_assoclen`/`aead_base`/`aead_authsize`, each shape-proven like the skcipher words) + disarm gate |
+| `LConfig` | `magic`, `version`, `flags`, `tfm_alg`, `alg_drv`, `sk_base`, `refcnt_off`, `refcnt_present`, `req_base`, `req_tfm`, `req_cryptlen`, `req_flags`, `op_req_off`, `op_req_present`, `aead_req_base`, `aead_req_cryptlen`, `aead_req_assoclen`, `aead_base`, `aead_authsize`, `reserved`, `tfm_flags_off`, `tfm_flags_present`, `alg_name`, `task_flags`, `pf_kthread`, `task_group_leader`, `task_start_time`, `entry_present` | arm tags + BTF-resolved struct offsets (loader-computed, no kernel reads — v4 adds the op metadata reads `req_cryptlen`/`req_flags`; v5 adds the fixture `op->req` chase `op_req_off` + `op_req_present`; v6 adds the AEAD chase words `aead_req_base`/`aead_req_cryptlen`/`aead_req_assoclen`/`aead_base`/`aead_authsize`, each shape-proven like the skcipher words; v7 adds `tfm_flags_off` + `tfm_flags_present` for the allocation-time `crypto_tfm.crt_flags` read — soft presence (0 = layout unavailable, never a zero-chase), exactly like `refcnt_present`; v8 adds `alg_name` (`crypto_alg.cra_name` offset — hard, like `alg_drv`) + the entry-context group `task_flags`/`pf_kthread`/`task_group_leader`/`task_start_time`/`entry_present` for the submit-side pairing fill — soft group: any unproven leg zeroes the group (`entry_present` 0 = pair words never filled), never a partial chase) + disarm gate |
+| `KSETKEY` | `key` (frontend pointer), value `1`/`2`/`3` (`KSETKEY_NONE`/`KSETKEY_SUCCESS`/`KSETKEY_FAILED`) | bounded (1024) per-transform setkey-presence map (P4): alloc-return inserts `KSETKEY_NONE`, setkey exits fold the errno via the shared `setkey_map_next` decision (success sticky), destroy entries remove. Keys are kernel pairing pointers — never rendered, never leave the privilege boundary; values are presence classes only (kp2 §9 family/operation/state scalars). Inserts past the bound refuse and count in `LSETKLOSS[0]` (`LSETKLOSS_PRESENCE_FULL`) — explicit eviction accounting, never silent |
+| `KTOK` | `key` (attempt token), value (frontend pointer) | bounded (4096) transient setkey-entry scratch (P4): the setkey entry run records its frontend under the attempt token; the exit run reads + removes it to key the `KSETKEY` update (exit arg registers are never re-read). Insert refusals and exit misses count in `LSETKLOSS[1]` (`LSETKLOSS_TOKEN_FULL`). Pairing material only — values never render |
+| `LSETKLOSS` | two per-CPU `u64` slots (`LSETKLOSS_PRESENCE_FULL`, `LSETKLOSS_TOKEN_FULL`) | scalar map-pressure counts (kp2 §8 capture integrity): the only host-read output of the two maps above in this round; the rendered per-operation presence comes from the host tracker join (ring errno + frontend), which is strictly more proven |
+
+P1 allocation-time flags (v2 `LTfm`): the alloc-return success
+half carries the `crypto_tfm.crt_flags` word in `aux` with
+`flags` bit `LTFM_TFMFLAGS_OK` set exactly when the
+`LCFG`-pinned read landed (clear = unknown, `aux` 0); every
+other half keeps its v1 `aux` meaning with the bit clear. The
+word is a transform-flags scalar (kp2 §9 kernel/build metadata
+category, like `req_flags`) — sizes and flag bits, never key
+material.
 
 P4 callback-site reads (the two `fentry` programs): the cryptd
 site reads arg0 (the request pointer — the half's `key`) and arg1
@@ -390,6 +475,34 @@ wild key). Both are pairing material + errno only — no request
 contents, no callback private data beyond the qualified `req`
 member (BTF-resolved, pointer-to-`skcipher_request`-checked at
 arm, or the arm refuses).
+
+Pairing words (userspace-derived envelope/backend payload, no
+new capture beyond the v8 `LEdge` entry words above): at
+completion the host computes the aggregate row's accounting key
+from the submit-pinned entry facts + the terminal result class
+(`kh_of` twin — family/op/result/context plus canonical
+algorithm/driver words) and stamps it on the observation
+envelope as the five `pair_*` words. They are derived ids of the
+same class the aggregate context already carries — never kernel
+pointers, never payload bytes:
+
+| Field | Source | WHY (kp2 §9) |
+|---|---|---|
+| `pair_kh` | `kh_of(fam, op, res-class, ctx, alg words, drv words)` computed at completion (sync terminals only; callback/unknown never pair) | name-free derived join key (kp2 §7/§8) |
+| `pair_cgroup` | submit-time `pair_cgroup` word (v8 `LEdge`, `LMETA_PAIR_OK`) | cgroup metadata (kp2 §9) |
+| `pair_tgid` | submit-time `pair_tgid` word (v8 `LEdge`) | PID/TGID metadata (kp2 §9) |
+| `pair_uid` | submit-time `pair_uid` word (v8 `LEdge`) | uid metadata (kp2 §9) |
+| `pair_start_ns` | submit-time `pair_start_ns` word (v8 `LEdge`) | process-lifetime discriminator (kp2 §9) |
+
+All five ride together or not at all (all-null when unclaimed):
+any incomplete fact set (missing entry context, unreadable or
+truncated `alg`/`drv` names, callback/unknown terminal) leaves
+the tuple absent and the row's transform evidence honestly
+unknown with its named reason — never a guessed join. A
+computed `kh` that disagrees with the aggregate sensor's (name
+over the v8 bounds, divergent result class) simply never
+matches a row; pairing is exact accounting-key equality,
+downstream.
 
 No lifecycle field carries key material, IVs, plaintext,
 ciphertext, AAD/tag contents, or buffer contents:
@@ -403,14 +516,40 @@ The privileged `lifecycle_canary_no_secret_bytes_in_views` lane
 test keys a live transform with a `KPROBE-CANARY-*` marker and
 scans every generation/ledger render for zero occurrences.
 
+## v0.5.0 Phase 1 spikes: no new capture (round 3)
+
+The P5 XFRM + P6 async + P6 timestamps spikes add NO capture: no
+struct changed, no `FIELDS` list moved, no new map/ring/event field
+(the allowlist pin test is untouched and green). The P5/P6-async
+verdicts are documented-infeasible, so the surveyed-but-rejected
+reads stay out by construction: skb bytes and the skb-extension
+walk, `xfrm_state` words, callback `data` pointers, and any
+packet↔operation join. The P6 timestamp prototype is userspace-only
+(`crates/kryprobe-privilege/src/spike_timestamps.rs` — no BPF, no
+probe reads; its render/JSON take integers and emit digits plus
+fixed punctuation, pinned by test) and needs zero new BPF reads on
+the lifecycle path (both stamps already ride the allowlisted
+`LEdge.ts_ns`). Privacy reasoning for the touched surfaces: verdict
+tables carry kernel layout FACTS (names, arities, sizes — public
+inventory, never contents); the prototype carries integers only;
+the el10 survey fixture carries extracted BTF facts, never traffic.
+The `canary_kcrypto` byte-scan surface is unchanged (no new dump
+bytes exist to scan).
+
 ## NEVER list
 
 The sensor NEVER reads, stores, or emits: keys, IVs, nonces,
 plaintext, ciphertext, AAD, digest outputs, signatures, RNG output,
 scatterlist contents, arbitrary buffers, callback private data, or
 request/tfm/task pointers (kp2 §9 never-list + request pointers).
-Length scalars (`cryptlen`/`nbytes`/shash `len`) ARE captured — sizes,
-not contents (kp2 §9: scalar byte counts). The `canary_kcrypto`
+Length scalars (`cryptlen`/`nbytes`/shash `len`/akcipher sync
+`slen`/RNG reset `slen`) ARE captured — sizes, not contents (kp2
+§9: scalar byte counts). The RNG reset leg reads the `slen` word
+only and never the seed buffer (arg1); the akcipher sync legs
+likewise never read the src/dst buffers — pinned by the
+`sync_and_reset_legs_never_read_payload_buffers` source tripwire,
+so no seed/plaintext bytes can land in any map or ring record by
+construction. The `canary_kcrypto`
 privileged test plants `KPROBE-CANARY-*` markers in key, IV, AND plaintext
 fixture buffers and byte-scans every `KAGG`/`KTOT`/`KIDN`/`KRING`/
 `KCFG` dump for zero occurrences: any allowlist drift that leaks

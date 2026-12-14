@@ -45,24 +45,29 @@
 use crate::kcrypto_lifecycle::async_adapter::{AdapterStats, AsyncAdapter, classify_return};
 use kryprobe_abi::kcrypto_lifecycle::{
     LDIR_DEC, LDIR_ENC, LEDGE_CALLBACK, LEDGE_INVOC_POISON, LEDGE_MAGIC, LEDGE_RETURN,
-    LEDGE_SUBMIT, LEDGE_TAINTED, LEDGE_TRUNCATED, LEDGE_VERSION, LFAM_AEAD, LFAM_SK,
-    LMETA_ASSOCLEN_OK, LMETA_AUTHSIZE_OK, LMETA_CRYPTLEN_OK, LMETA_REQFLAGS_OK, LSITE_AEAD_DEC,
-    LSITE_AEAD_ENC, LSITE_CB_CRYPTD, LSITE_CB_KXC, LSITE_DEC, LSITE_ENC,
+    LEDGE_SUBMIT, LEDGE_TAINTED, LEDGE_TRUNCATED, LEDGE_VERSION, LFAM_AEAD, LFAM_SK, LMETA_ALG_OK,
+    LMETA_ASSOCLEN_OK, LMETA_AUTHSIZE_OK, LMETA_CRYPTLEN_OK, LMETA_PAIR_OK, LMETA_REQFLAGS_OK,
+    LSITE_AEAD_DEC, LSITE_AEAD_ENC, LSITE_CB_CRYPTD, LSITE_CB_KXC, LSITE_DEC, LSITE_ENC,
 };
 use kryprobe_core::kcrypto::{
-    AeadMeta, Edge, GapReason, LifecycleFamily, OpDirection, RequestMeta, ReturnDisposition,
+    AeadMeta, Edge, GapReason, LifecycleFamily, OpDirection, PairEntry, PairingFacts, RequestMeta,
+    ReturnDisposition, TfmMeta,
 };
 use std::collections::{HashMap, VecDeque};
 
-/// Record twin size: `LEdge` is 112 bytes on the ring (v7: the API
-/// input length rides at 28..32, the transform word at 40..48, the
-/// request flags at 48..52, family/dir/validity at 52..56, the AEAD
-/// words (`assoclen`/`authsize`) at 56..64, and the driver name at
-/// 64..112).
-const RECORD_LEN: usize = 112;
+/// Record twin size: `LEdge` is 208 bytes on the ring (v8: the v7
+/// words through `drv` at 64..112, plus the appended submit-only
+/// pairing words — `pair_cgroup` at 112..120, `pair_start_ns` at
+/// 120..128, `pair_tgid` at 128..132, `pair_uid` at 132..136,
+/// `pair_ctx` at 136 (+ pad), the algorithm name at 140..204, and
+/// the alignment tail pad at 204..208).
+const RECORD_LEN: usize = 208;
 
 /// Driver-name field length (v7 `LEdge::drv`: 47 bytes max + NUL).
 const DRV_LEN: usize = 48;
+
+/// Algorithm-name field length (v8 `LEdge::alg`: 63 bytes max + NUL).
+const ALG_LEN: usize = 64;
 
 /// Token-space partition floor (contract §8, P4r4): issued ids live
 /// BELOW this line (`1..REFUSED_FLOOR`); decoder-refusal contention
@@ -139,6 +144,16 @@ pub struct RawEdge {
     /// submits only — `None` when unreadable; `None` on skcipher
     /// submits and returns).
     pub authsize: Option<u32>,
+    /// Submit-time caller context (v8 pairing fill; `Some` exactly
+    /// when `LMETA_PAIR_OK` rode the submit — zero components are
+    /// data. `None` on returns/callbacks and unchased submits).
+    pub pair: Option<PairEntry>,
+    /// Algorithm name chased at entry (v8; empty unless
+    /// `alg_ok` — unreadable/empty/truncated names stay unknown).
+    /// Submit edges only.
+    pub alg: String,
+    /// `alg` holds a complete chased name (`LMETA_ALG_OK`).
+    pub alg_ok: bool,
 }
 
 impl std::fmt::Debug for RawEdge {
@@ -159,6 +174,9 @@ impl std::fmt::Debug for RawEdge {
             .field("direction", &self.direction)
             .field("assoclen", &self.assoclen)
             .field("authsize", &self.authsize)
+            .field("pair", &self.pair)
+            .field("alg", &self.alg)
+            .field("alg_ok", &self.alg_ok)
             .finish()
     }
 }
@@ -166,7 +184,7 @@ impl std::fmt::Debug for RawEdge {
 /// Why one ring record produced no edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeDrop {
-    /// Record is not exactly 112 bytes.
+    /// Record is not exactly 208 bytes.
     BadLength,
     /// Magic is not [`LEDGE_MAGIC`].
     BadMagic,
@@ -179,16 +197,19 @@ pub enum DecodeDrop {
     BadSite,
     /// Flags carry bits outside tainted/truncated.
     BadFlags,
-    /// v7 metadata word violates the contract: nonzero metadata on
+    /// v8 metadata word violates the contract: nonzero metadata on
     /// a return edge (R2 extended — returns are never chased) or a
     /// callback half (callback halves never chase submit-owned
-    /// facts), `mflags` bits outside the four validity bits, a
+    /// facts), `mflags` bits outside the six validity bits, a
     /// nonzero value word without its validity bit, a family that is
     /// neither skcipher nor AEAD or that mismatches the site's
-    /// family, a direction that does not echo the site's class, or a
+    /// family, a direction that does not echo the site's class, a
     /// nonzero AEAD word / AEAD validity bit on a skcipher submit
     /// (populations stay labeled — AEAD lengths never ride a
-    /// skcipher record).
+    /// skcipher record), a nonzero pair word without `PAIR_OK`, a
+    /// `pair_ctx` outside {0,1,3} under `PAIR_OK`, nonzero pair pad
+    /// bytes, or a malformed `alg` word (nonzero without `ALG_OK`,
+    /// no NUL in 64 bytes, invalid UTF-8, or empty under `ALG_OK`).
     BadMeta,
     /// Null pairing key (the BPF `BADKEY` gate should have dropped it).
     NullKey,
@@ -238,7 +259,7 @@ pub struct DecodeStats {
     pub stale_returns: u64,
 }
 
-/// Validate one ring record against the v7 `LEdge` twin: exact length,
+/// Validate one ring record against the v8 `LEdge` twin: exact length,
 /// magic, version, edge kind, site, defined-only flags, non-null
 /// key, zero status on submit edges (ANY status on callback halves —
 /// classification is the adapter's job, never the twin's), the
@@ -337,7 +358,21 @@ pub fn decode_record(bytes: &[u8]) -> Result<RawEdge, DecodeDrop> {
     let mflags = u16le(54);
     let assoclen_word = u32le(56);
     let authsize_word = u32le(60);
-    let (cryptlen, req_flags, assoclen, authsize) = if edge != LEDGE_SUBMIT {
+    // v8 appended pairing words (submit-only, validity-gated).
+    let pair_cgroup = u64le(112);
+    let pair_start_ns = u64le(120);
+    let pair_tgid = u32le(128);
+    let pair_uid = u32le(132);
+    let pair_ctx = bytes[136];
+    let pair_pad_nonzero = bytes[137] != 0 || bytes[138] != 0 || bytes[139] != 0;
+    let mut alg_field = [0u8; ALG_LEN];
+    alg_field.copy_from_slice(&bytes[140..140 + ALG_LEN]);
+    let alg_nonzero = alg_field.iter().any(|b| *b != 0);
+    // Alignment tail pad (204..208): zero on every edge.
+    if bytes[204] != 0 || bytes[205] != 0 || bytes[206] != 0 || bytes[207] != 0 {
+        return Err(DecodeDrop::BadMeta);
+    }
+    let (cryptlen, req_flags, assoclen, authsize, pair, alg, alg_ok) = if edge != LEDGE_SUBMIT {
         if cryptlen_word != 0
             || req_flags_word != 0
             || fam != 0
@@ -345,14 +380,30 @@ pub fn decode_record(bytes: &[u8]) -> Result<RawEdge, DecodeDrop> {
             || mflags != 0
             || assoclen_word != 0
             || authsize_word != 0
+            || pair_cgroup != 0
+            || pair_start_ns != 0
+            || pair_tgid != 0
+            || pair_uid != 0
+            || pair_ctx != 0
+            || pair_pad_nonzero
+            || alg_nonzero
         {
             return Err(DecodeDrop::BadMeta);
         }
-        (None, None, None, None)
+        (None, None, None, None, None, String::new(), false)
     } else {
-        if mflags & !(LMETA_CRYPTLEN_OK | LMETA_REQFLAGS_OK | LMETA_ASSOCLEN_OK | LMETA_AUTHSIZE_OK)
+        if mflags
+            & !(LMETA_CRYPTLEN_OK
+                | LMETA_REQFLAGS_OK
+                | LMETA_ASSOCLEN_OK
+                | LMETA_AUTHSIZE_OK
+                | LMETA_PAIR_OK
+                | LMETA_ALG_OK)
             != 0
         {
+            return Err(DecodeDrop::BadMeta);
+        }
+        if pair_pad_nonzero {
             return Err(DecodeDrop::BadMeta);
         }
         // Family must match the site's family (a skcipher site with
@@ -399,11 +450,59 @@ pub fn decode_record(bytes: &[u8]) -> Result<RawEdge, DecodeDrop> {
                 return Err(DecodeDrop::BadMeta);
             }
         }
+        // v8 pairing words: nonzero without PAIR_OK is drift
+        // (honest BPF zeroes the words when unchased); under
+        // PAIR_OK the ctx class must be one the aggregate
+        // classifier emits (0/1/3 — softirq 2 is never written).
+        let pair = if mflags & LMETA_PAIR_OK == 0 {
+            if pair_cgroup != 0
+                || pair_start_ns != 0
+                || pair_tgid != 0
+                || pair_uid != 0
+                || pair_ctx != 0
+            {
+                return Err(DecodeDrop::BadMeta);
+            }
+            None
+        } else {
+            if !matches!(pair_ctx, 0 | 1 | 3) {
+                return Err(DecodeDrop::BadMeta);
+            }
+            Some(PairEntry {
+                cgroup: pair_cgroup,
+                start_ns: pair_start_ns,
+                tgid: pair_tgid,
+                uid: pair_uid,
+                ctx: pair_ctx,
+            })
+        };
+        // v8 alg word: nonzero without ALG_OK is drift; under
+        // ALG_OK the name must be NUL-terminated UTF-8 within the
+        // bound and non-empty (BPF clears the bit otherwise).
+        let (alg, alg_ok) = if mflags & LMETA_ALG_OK == 0 {
+            if alg_nonzero {
+                return Err(DecodeDrop::BadMeta);
+            }
+            (String::new(), false)
+        } else {
+            let nul = alg_field
+                .iter()
+                .position(|b| *b == 0)
+                .ok_or(DecodeDrop::BadMeta)?;
+            if nul == 0 {
+                return Err(DecodeDrop::BadMeta);
+            }
+            let name = std::str::from_utf8(&alg_field[..nul]).map_err(|_| DecodeDrop::BadMeta)?;
+            (name.to_owned(), true)
+        };
         (
             (mflags & LMETA_CRYPTLEN_OK != 0).then_some(cryptlen_word),
             (mflags & LMETA_REQFLAGS_OK != 0).then_some(req_flags_word),
             (site_aead && mflags & LMETA_ASSOCLEN_OK != 0).then_some(assoclen_word),
             (site_aead && mflags & LMETA_AUTHSIZE_OK != 0).then_some(authsize_word),
+            pair,
+            alg,
+            alg_ok,
         )
     };
     // Callback halves take the else arm (Decrypt) — a placeholder
@@ -449,7 +548,32 @@ pub fn decode_record(bytes: &[u8]) -> Result<RawEdge, DecodeDrop> {
         direction,
         assoclen,
         authsize,
+        pair,
+        alg,
+        alg_ok,
     })
+}
+
+/// Pairing facts for one submit edge (v8 fill): entry context +
+/// canonical name words. Name bytes past the first NUL store as
+/// zero (the decoder already cut at the NUL — `kh_of`
+/// canonicalizes identically, so reconstructed words hash exactly
+/// as the aggregate sensor's full-width words do for in-bound
+/// names; clipped names never pair downstream).
+fn pairing_facts_for(raw: &RawEdge) -> PairingFacts {
+    let mut alg_name = [0u8; 64];
+    if raw.alg_ok {
+        alg_name[..raw.alg.len()].copy_from_slice(raw.alg.as_bytes());
+    }
+    let mut drv_name = [0u8; 48];
+    drv_name[..raw.drv.len()].copy_from_slice(raw.drv.as_bytes());
+    PairingFacts {
+        entry: raw.pair,
+        alg_name,
+        alg_ok: raw.alg_ok,
+        drv_name,
+        drv_truncated: raw.truncated,
+    }
 }
 
 /// One outstanding invocation: the opaque id plus the submit facts
@@ -641,7 +765,7 @@ impl LifecycleDecoder {
     /// Compatibility entry (P3): carries no transform binding — the
     /// sensor resolves submit lifetimes through [`Self::join_with_tfm`].
     pub fn join(&mut self, raw: RawEdge) -> Vec<Edge> {
-        self.join_inner(raw, None, None)
+        self.join_inner(raw, None, None, None)
     }
 
     /// Join one validated raw edge with its submit-lifetime binding
@@ -653,19 +777,32 @@ impl LifecycleDecoder {
     /// generation is not expressible and coerces to `None` (a caller
     /// slip must not mint phantom keying eras). Returns ignore both
     /// (the binding rode the submit).
+    ///
+    /// `tfm_meta` (v0.5.0 P1/P4 contract v3) pins the bound
+    /// generation's allocation-time flags + setkey-presence states
+    /// AT SUBMIT under the same coercion: evidence without a bound
+    /// generation coerces to `None` (never a phantom association).
     pub fn join_with_tfm(
         &mut self,
         raw: RawEdge,
         tfm_id: Option<u64>,
         epoch: Option<u64>,
+        tfm_meta: Option<TfmMeta>,
     ) -> Vec<Edge> {
         let epoch = if tfm_id.is_none() { None } else { epoch };
-        self.join_inner(raw, tfm_id, epoch)
+        let tfm_meta = if tfm_id.is_none() { None } else { tfm_meta };
+        self.join_inner(raw, tfm_id, epoch, tfm_meta)
     }
 
     /// Shared join body: taint refusal, then
     /// submit/complete/callback dispatch.
-    fn join_inner(&mut self, raw: RawEdge, tfm_id: Option<u64>, epoch: Option<u64>) -> Vec<Edge> {
+    fn join_inner(
+        &mut self,
+        raw: RawEdge,
+        tfm_id: Option<u64>,
+        epoch: Option<u64>,
+        tfm_meta: Option<TfmMeta>,
+    ) -> Vec<Edge> {
         if raw.tainted {
             // Callback halves from bytes are never tainted (the twin
             // pins `flags == 0`); a hand-built tainted callback lands
@@ -678,7 +815,7 @@ impl LifecycleDecoder {
             return Vec::new();
         }
         if raw.edge == LEDGE_SUBMIT {
-            self.submit(raw, tfm_id, epoch)
+            self.submit(raw, tfm_id, epoch, tfm_meta)
         } else if raw.edge == LEDGE_CALLBACK {
             self.callback(raw)
         } else {
@@ -835,7 +972,13 @@ impl LifecycleDecoder {
     /// join) — or, past live capacity, retain refusal contention
     /// (a later callback naming that key gaps instead of joining
     /// the wrong token).
-    fn submit(&mut self, raw: RawEdge, tfm_id: Option<u64>, epoch: Option<u64>) -> Vec<Edge> {
+    fn submit(
+        &mut self,
+        raw: RawEdge,
+        tfm_id: Option<u64>,
+        epoch: Option<u64>,
+        tfm_meta: Option<TfmMeta>,
+    ) -> Vec<Edge> {
         let mut out = Vec::new();
         if let Some(old) = self.outstanding.remove(&raw.invoc) {
             self.stats.gaps_synthesized += 1;
@@ -906,6 +1049,8 @@ impl LifecycleDecoder {
                     assoclen: raw.assoclen,
                     authsize: raw.authsize,
                 }),
+                tfm_meta,
+                pairing: pairing_facts_for(&raw),
             },
         });
         out
@@ -1009,6 +1154,9 @@ mod tests {
             direction: OpDirection::Encrypt,
             assoclen: None,
             authsize: None,
+            pair: None,
+            alg: String::new(),
+            alg_ok: false,
         }
     }
 

@@ -9,8 +9,9 @@
 
 use super::model::{
     AssemblyInput, ReportInterval, ReportLedger, ReportRow, ReportScope, ReportSession,
-    WorkloadBuildError, WorkloadReport, WorkloadSelector,
+    ReportVersion, WorkloadBuildError, WorkloadReport, WorkloadSelector,
 };
+use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, MAX_KERNEL_IDENTITY_BYTES, MAX_STRING_FIELD_BYTES, MAX_V2_CONTEXT_ROWS,
     METHOD_CAPTURED_CGROUP, METHOD_CGROUP_INODE_BIND, METHOD_METADATA_FILE, METHOD_METADATA_LABEL,
@@ -81,7 +82,61 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
         metadata,
         coverage,
         window,
+        version,
+        boundary,
     } = input;
+    // Version coherence (v0.5.0): v2 carries no window and only
+    // absent-default evidence rows; v3 requires the window and
+    // absent-default rows; v4 requires the window and carries
+    // explicit evidence. Known evidence under v2/v3 refuses —
+    // never silently dropped from stored bytes. The lifecycle
+    // boundary is declared by v4 only: frozen v2/v3 bytes keep
+    // their api-return boundary exactly.
+    let evidence_absent = |row: &super::model::ReportRowInput| {
+        row.tfm_flags == TfmFlagsState::unknown_default()
+            && row.setkey_presence == SetkeyPresence::UnknownLifetime
+            && row.aead_lengths == AeadRowEvidence::absent_default()
+            && row.key_length == KeyLenState::unknown_default()
+    };
+    match version {
+        ReportVersion::V2 => {
+            if window.is_some()
+                || boundary != ObservationBoundary::ApiReturn
+                || rows.iter().any(|row| !evidence_absent(row))
+            {
+                return Err(WorkloadBuildError::BadVersion);
+            }
+        }
+        ReportVersion::V3 => {
+            if window.is_none()
+                || boundary != ObservationBoundary::ApiReturn
+                || rows.iter().any(|row| !evidence_absent(row))
+            {
+                return Err(WorkloadBuildError::BadVersion);
+            }
+        }
+        ReportVersion::V4 => {
+            // Tier-2 U1 coherence: the profile pairs with the
+            // boundary exactly (`api-returns`↔`api_return`,
+            // `request-lifecycle`↔`lifecycle`), and lifecycle rows
+            // carry only lifecycle-capable operations (the
+            // request-lifecycle sensor produces skcipher/AEAD
+            // request records only — API-return-only operations
+            // such as RNG reset refuse here, never relabeled).
+            let coherent = match boundary {
+                ObservationBoundary::ApiReturn => profile == "api-returns",
+                ObservationBoundary::Lifecycle => {
+                    profile == "request-lifecycle"
+                        && rows
+                            .iter()
+                            .all(|row| lifecycle_capable(row.native.family, row.native.op))
+                }
+            };
+            if window.is_none() || !coherent {
+                return Err(WorkloadBuildError::BadVersion);
+            }
+        }
+    }
     for row in &rows {
         row.native.validate()?;
         check_identity(&row.identity)?;
@@ -145,7 +200,7 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
             consistency,
         },
         profile,
-        boundary: ObservationBoundary::ApiReturn,
+        boundary,
         rows: typed_rows,
         ledger,
         partition,
@@ -159,6 +214,7 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
         metadata,
         coverage,
         window,
+        version,
     })
 }
 
@@ -236,6 +292,10 @@ fn split_row(row: super::model::ReportRowInput) -> ReportRow {
         context: row.context,
         calls: row.calls,
         native: row.native,
+        tfm_flags: row.tfm_flags,
+        setkey_presence: row.setkey_presence,
+        aead_lengths: row.aead_lengths,
+        key_length: row.key_length,
         workload: carries.then(|| row.identity.clone()),
         evidence: (!bare_default).then(|| row.evidence.clone()),
     }
@@ -362,6 +422,24 @@ fn check_evidence(evidence: &AttributionEvidence) -> Result<(), WorkloadBuildErr
         return Err(WorkloadBuildError::BadEvidence);
     }
     Ok(())
+}
+
+/// KAGG family words (twinned with `kryprobe-abi` `kcrypto_agg`):
+/// skcipher / AEAD — the only families the request-lifecycle
+/// sensor produces records for.
+const KFAM_SK: u8 = 1;
+const KFAM_AEAD: u8 = 2;
+/// KAGG operation words: encrypt / decrypt requests.
+const KOP_ENC: u8 = 3;
+const KOP_DEC: u8 = 4;
+
+/// Whether one native `(family, op)` can appear in a
+/// lifecycle-boundary row: skcipher/AEAD encrypt/decrypt requests
+/// only (tier-2 U1). API-return-only operations (alloc/destroy,
+/// the hash digest chain, akcipher, RNG reset) refuse under the
+/// lifecycle boundary; they still assemble under `api_return`.
+fn lifecycle_capable(family: u8, op: u8) -> bool {
+    matches!(family, KFAM_SK | KFAM_AEAD) && matches!(op, KOP_ENC | KOP_DEC)
 }
 
 /// Selector wire-shape check: container selectors carry full identities.
