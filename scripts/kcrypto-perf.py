@@ -2103,6 +2103,11 @@ def fields_set_entry(stage: dict, manifest: dict):
     """
     if stage.get("kind") != "set" or not stage.get("set"):
         return None, None
+    if not isinstance(manifest.get("sets"), list):
+        # Legacy manifest shape (no set list): nothing field-gated
+        # to check — skip silently (manifest tampering still breaks
+        # the seal-sha binding upstream).
+        return None, None
     try:
         entry = find_set(manifest, stage["set"])
     except (KeyError, ValueError):
