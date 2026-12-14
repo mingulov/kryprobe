@@ -1208,9 +1208,9 @@ fn sensor_routes_tfm_records_to_tracker() {
         "tfm pair routes to the tracker"
     );
     // An `LC`-magic op record still routes to the op decoder (magic-routed).
-    let mut op = vec![0u8; 112];
+    let mut op = vec![0u8; 208];
     op[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    op[2] = 7;
+    op[2] = 8;
     op[3] = 1;
     op[4..6].copy_from_slice(&1u16.to_le_bytes());
     op[8..16].copy_from_slice(&0xabcdu64.to_le_bytes());
@@ -1223,6 +1223,7 @@ fn sensor_routes_tfm_records_to_tracker() {
     let ledger = core
         .ledger(
             [0; 5],
+            [0; 2],
             [0; 22],
             Vec::new(),
             SessionContext {
@@ -1263,6 +1264,7 @@ fn sensor_tallies_destroy_pair_on_lanes_6_7_and_retires() {
     let ledger = core
         .ledger(
             [0; 5],
+            [0; 2],
             [0; 22],
             Vec::new(),
             SessionContext {
@@ -1302,6 +1304,7 @@ fn ledger_carries_generations_and_tfm_stats() {
     let ledger = core
         .ledger(
             [0; 5],
+            [0; 2],
             [0; 22],
             Vec::new(),
             SessionContext {
@@ -1345,6 +1348,7 @@ fn public_views_carry_no_kernel_addresses() {
     let ledger = core
         .ledger(
             [0; 5],
+            [0; 2],
             [0; 22],
             Vec::new(),
             SessionContext {
@@ -1442,6 +1446,7 @@ fn sensor_tallies_config_pairs_on_lanes_8_11_14_15_and_bumps_epoch() {
     let ledger = core
         .ledger(
             [0; 5],
+            [0; 2],
             [0; 22],
             Vec::new(),
             SessionContext {
@@ -2488,6 +2493,705 @@ fn lifecycle_canary_no_secret_bytes_in_views() {
         !transport_carries_marker(rendered.as_bytes()),
         "no secret bytes in lifecycle views: {rendered}"
     );
+    for g in &gens {
+        let names = format!("{}\n{}", g.req_name, g.drv_name);
+        assert!(
+            !transport_carries_marker(names.as_bytes()),
+            "no secret bytes in provenance names: {g:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v0.5.0 Task H2(b), canary gap 4b (lifecycle side): live-traversal
+// legs for AAD, digest, signature, and RNG-output markers through
+// the request-lifecycle sensor (NOT_RUN here; coordinator runs via
+// `scripts/sudo-lane.sh`).
+//
+// Only the AAD marker traverses hooked lifecycle edges (the AEAD op
+// lanes chase assoclen/authsize scalars); the digest, signature, and
+// RNG-output paths have no lifecycle hook, so their legs prove
+// kernel traversal under a flowing record window (oracle rc 0 +
+// flowing completions) and the scans prove lifecycle records/views
+// never picked the bytes up (chase confinement).
+// ---------------------------------------------------------------------------
+
+/// 32B AAD marker (twin of the aggregate-side `H2_CANARY_AAD` in
+/// `kcrypto_canary.rs` — same value, separate test crate).
+const LC_CANARY_AAD: &[u8; 32] = b"KPROBE-CANARY-AD-BUFFER-01234567";
+
+/// Exact lane env-gate marker (sudo_lane.py matches the complete line).
+fn lc_print_env_gate_skip(test: &str, prereq: &str) {
+    println!("{}", lc_env_gate_skip_line(test, prereq));
+}
+
+/// The exact marker line (split from the printer so the R2-I1
+/// no-over-fix test pins the spelling byte-for-byte; mirrors the
+/// canary file's `env_gate_skip_line`).
+fn lc_env_gate_skip_line(test: &str, prereq: &str) -> String {
+    format!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md")
+}
+
+/// `accept` an op socket (asserts — broken control fails loud).
+fn lc_accept(fd: i32) -> i32 {
+    let op = unsafe { libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+    assert!(
+        op >= 0,
+        "AF_ALG accept failed: {}",
+        std::io::Error::last_os_error()
+    );
+    op
+}
+
+/// Read exactly `out.len()` bytes (short reads fail loud).
+fn lc_read_exact(fd: i32, out: &mut [u8], stage: &str) {
+    let mut got = 0;
+    while got < out.len() {
+        // SAFETY: `out[got..]` is live for the read.
+        let n = unsafe {
+            libc::read(
+                fd,
+                out[got..].as_mut_ptr().cast::<libc::c_void>(),
+                out.len() - got,
+            )
+        };
+        assert!(n > 0, "{stage} failed: {}", std::io::Error::last_os_error());
+        got += n as usize;
+    }
+}
+
+/// One AEAD op with explicit AAD (`assoc || msg` in, assoc echo
+/// first out). Mirrors the `kcrypto_perf.py` AEAD driver.
+fn lc_aead_op(op: i32, enc: bool, iv: &[u8], assoc: &[u8], msg: &[u8], out_len: usize) -> Vec<u8> {
+    const SOL_ALG: libc::c_int = 279;
+    const ALG_SET_OP: libc::c_int = 3;
+    const ALG_SET_IV: libc::c_int = 2;
+    let mut payload = Vec::with_capacity(assoc.len() + msg.len());
+    payload.extend_from_slice(assoc);
+    payload.extend_from_slice(msg);
+    let iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let mut cbuf = [0u8; 256];
+    let mut msgh = libc::msghdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &iov as *const libc::iovec as *mut libc::iovec,
+        msg_iovlen: 1,
+        msg_control: cbuf.as_mut_ptr().cast::<libc::c_void>(),
+        msg_controllen: cbuf.len(),
+        msg_flags: 0,
+    };
+    // SAFETY: `cbuf`/`payload` outlive the `sendmsg`; cmsg writes
+    // stay in bounds (callers cap iv at 16B, buffer is 256B).
+    unsafe {
+        let first = libc::CMSG_FIRSTHDR(&msgh);
+        assert!(!first.is_null(), "AEAD cmsg space");
+        (*first).cmsg_level = SOL_ALG;
+        (*first).cmsg_type = ALG_SET_OP;
+        (*first).cmsg_len = libc::CMSG_LEN(4) as usize;
+        (libc::CMSG_DATA(first) as *mut u32).write_unaligned(u32::from(enc));
+        let second = libc::CMSG_NXTHDR(&msgh, first);
+        assert!(!second.is_null(), "AEAD cmsg-iv space");
+        (*second).cmsg_level = SOL_ALG;
+        (*second).cmsg_type = ALG_SET_IV;
+        (*second).cmsg_len = libc::CMSG_LEN(4 + iv.len() as u32) as usize;
+        let data = libc::CMSG_DATA(second);
+        (data as *mut u32).write_unaligned(iv.len() as u32);
+        std::ptr::copy_nonoverlapping(iv.as_ptr(), data.add(4), iv.len());
+        msgh.msg_controllen =
+            (libc::CMSG_SPACE(4) + libc::CMSG_SPACE(4 + iv.len() as u32)) as usize;
+        let sent = libc::sendmsg(op, &msgh, 0);
+        assert!(
+            sent >= 0,
+            "AEAD sendmsg failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(sent as usize, payload.len(), "AEAD short sendmsg");
+    }
+    let mut out = vec![0u8; out_len];
+    lc_read_exact(op, &mut out, "AEAD recv");
+    out
+}
+
+/// One hash op; returns the digest bytes (the scan marker).
+fn lc_hash_once(op: i32, msg: &[u8], digest_len: usize) -> Vec<u8> {
+    // SAFETY: `msg` outlives the call.
+    let sent = unsafe {
+        libc::send(
+            op,
+            msg.as_ptr().cast::<libc::c_void>(),
+            msg.len(),
+            libc::MSG_MORE,
+        )
+    };
+    assert!(
+        sent >= 0,
+        "hash send failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_eq!(sent as usize, msg.len(), "hash short send");
+    // SAFETY: null base with zero length sends nothing (flush idiom).
+    let flushed = unsafe { libc::send(op, std::ptr::null(), 0, 0) };
+    assert!(
+        flushed >= 0,
+        "hash flush failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut out = vec![0u8; digest_len];
+    lc_read_exact(op, &mut out, "hash recv");
+    out
+}
+
+/// RSA keymat for the signature leg (openssl pkcs8 DER + pdata in an
+/// exclusively-created 0700 dir, RAII-removed).
+struct LcKeymat {
+    dir: std::path::PathBuf,
+    priv_der: std::path::PathBuf,
+    pdata: std::path::PathBuf,
+}
+
+impl Drop for LcKeymat {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn lc_keymat(test: &str, prereq: &str) -> Option<LcKeymat> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut dir = None;
+    for attempt in 0..16u32 {
+        let cand = std::env::temp_dir().join(format!(
+            "kprobe-h2lc-oracle-{test}-{}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&cand) {
+            Ok(()) => {
+                dir = Some(cand);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                println!("SKIP: cannot create {cand:?}: {err}");
+                return None;
+            }
+        }
+    }
+    let Some(dir) = dir else {
+        println!("SKIP: scratch dir namespace exhausted (16 stale dirs?)");
+        return None;
+    };
+    let km = LcKeymat {
+        priv_der: dir.join("priv.der"),
+        pdata: dir.join("pdata.bin"),
+        dir,
+    };
+    let run = |prog: &str, args: &[&str]| -> Option<()> {
+        let out = match std::process::Command::new(prog)
+            .args(args)
+            .current_dir(&km.dir)
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                println!("h2lc oracle: cannot run {prog} (missing tool)");
+                lc_print_env_gate_skip(test, prereq);
+                return None;
+            }
+            Err(err) => {
+                println!("SKIP: h2lc oracle cannot run {prog}: {err:?}");
+                return None;
+            }
+        };
+        if out.status.success() {
+            return Some(());
+        }
+        // A failing openssl run is breakage, never host-prereq
+        // variance (R2-I1 mirror of the canary I-2 closure):
+        // openssl touches no keyring, and the lane doc lists no
+        // openssl failure among the env-skip shapes. Loud `SKIP:`
+        // (lane FAIL), never the env-gate marker.
+        println!(
+            "SKIP: h2lc oracle: {prog} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        None
+    };
+    run(
+        "openssl",
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.der",
+            "-outform",
+            "DER",
+            "-days",
+            "2",
+            "-nodes",
+            "-subj",
+            "/CN=kryprobe-h2lc-oracle",
+        ],
+    )?;
+    run(
+        "openssl",
+        &[
+            "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem", "-outform", "DER", "-out", "priv.der",
+        ],
+    )?;
+    if std::fs::write(&km.pdata, b"0123456789abcde").is_err() {
+        println!("SKIP: cannot write pdata");
+        return None;
+    }
+    Some(km)
+}
+
+/// Recognized prerequisite-absence exit codes for the H2LC
+/// keyctl sign script (tier-1 R2-I1, malfunction-as-skip class —
+/// mirror of the canary `h2_keyctl_prereq_reason`). The sign leg
+/// stages exactly two typed sentinels (`|| exit 14` padd,
+/// `|| exit 17` sign), and docs/lane-environment.md
+/// (`keyutils-working-pkey`) env-skips exactly these host shapes. No
+/// other code is recognized here: 15/16/18 belong to the canary
+/// scripts' encrypt/decrypt/verify stages, never to this leg, so
+/// they stay loud. Returns the lane log reason for a recognized
+/// code, `None` for anything else (sh errors, keyctl usage
+/// failures — all breakage, never a skip).
+fn h2lc_keyctl_prereq_reason(code: i32) -> Option<&'static str> {
+    match code {
+        14 => Some("padd failed (needs pkcs8_key_parser / session keyring)"),
+        17 => Some("sign failed (FIPS pkcs1pad refusal?)"),
+        _ => None,
+    }
+}
+
+/// Classified H2LC keyctl session outcome (R2-I1, mirrors
+/// `H2KeyctlOutcome`): success passes through, `PrereqAbsent`
+/// carries the env-gate reason, and `UnexpectedFailure` carries the
+/// raw status text for the loud lane-FAIL line — a crash/signal/
+/// unrecognized exit is NEVER a skip (the lane FAILs on the `SKIP:`
+/// text, never ENV_GATED_SKIP; see scripts/sudo_lane.py::
+/// body_verdict).
+enum H2lcKeyctlOutcome {
+    Success,
+    PrereqAbsent(&'static str),
+    UnexpectedFailure(String),
+}
+
+fn h2lc_keyctl_outcome(status: &std::process::ExitStatus) -> H2lcKeyctlOutcome {
+    if status.success() {
+        return H2lcKeyctlOutcome::Success;
+    }
+    match status.code().and_then(h2lc_keyctl_prereq_reason) {
+        Some(reason) => H2lcKeyctlOutcome::PrereqAbsent(reason),
+        // Signal death has no code (`code()` is None) and lands
+        // here alongside every unrecognized nonzero.
+        None => H2lcKeyctlOutcome::UnexpectedFailure(status.to_string()),
+    }
+}
+
+/// Index of the first tapped record carrying `needle`, or `None`.
+fn raw_carries_bytes(raw_all: &[Vec<u8>], needle: &[u8]) -> Option<usize> {
+    raw_all.iter().position(|record| {
+        record.len() >= needle.len() && record.windows(needle.len()).any(|w| w == needle)
+    })
+}
+
+#[test]
+fn h2lc_aad_marker_pins_needle_prefix_and_width() {
+    assert_eq!(LC_CANARY_AAD.len(), 32);
+    assert!(LC_CANARY_AAD.starts_with(b"KPROBE-CANARY"));
+}
+
+#[test]
+fn h2lc_raw_carries_bytes_trips_on_exact_needles() {
+    let digest = vec![0x5Du8; 32];
+    let clean = vec![vec![0u8; 112], vec![1u8; 112]];
+    assert_eq!(raw_carries_bytes(&clean, &digest), None);
+    let mut dirty = vec![0u8; 112];
+    dirty[48..80].copy_from_slice(&digest);
+    assert_eq!(
+        raw_carries_bytes(&[vec![0u8; 112], dirty], &digest),
+        Some(1)
+    );
+    // A needle longer than the record never trips (no panic).
+    assert_eq!(raw_carries_bytes(&[vec![0u8; 8]], &digest), None);
+}
+
+#[test]
+fn h2lc_keyctl_outcome_recognized_absent_is_skip_shaped() {
+    // R2-I1 no-over-fix control: the sign leg's own stage
+    // sentinels (14 padd, 17 sign) still classify prereq-absent
+    // (the marker path), through REAL child statuses.
+    for code in [14, 17] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .output()
+            .expect("sh must run");
+        assert!(!out.status.success());
+        assert!(
+            matches!(
+                h2lc_keyctl_outcome(&out.status),
+                H2lcKeyctlOutcome::PrereqAbsent(_)
+            ),
+            "exit {code} must stay a recognized prereq absence"
+        );
+        assert!(h2lc_keyctl_prereq_reason(code).is_some());
+    }
+    // The marker the prereq-absent arm prints is lane-exact.
+    assert_eq!(
+        lc_env_gate_skip_line("lifecycle_canary_extended_markers", "keyutils-working-pkey"),
+        "SKIP (env-gated): lifecycle_canary_extended_markers requires keyutils-working-pkey; see docs/lane-environment.md"
+    );
+}
+
+#[test]
+fn h2lc_keyctl_outcome_crash_and_stray_nonzero_stay_loud() {
+    // Tier-1 R2-I1 replay: a crashing oracle child (SIGSEGV, the
+    // simulated crash) and a nonzero outside the recognized set must
+    // NEVER classify prereq-absent — both stay loud (lane FAIL,
+    // never skip). 15/16/18 are stray HERE (canary-only stages —
+    // this leg stages no encrypt/decrypt/verify), so they stay loud
+    // too.
+    let segv = std::process::Command::new("sh")
+        .args(["-c", "kill -11 $$"])
+        .output()
+        .expect("sh must run");
+    assert!(
+        segv.status.code().is_none(),
+        "a SIGSEGV death carries no exit code"
+    );
+    assert!(
+        matches!(
+            h2lc_keyctl_outcome(&segv.status),
+            H2lcKeyctlOutcome::UnexpectedFailure(_)
+        ),
+        "a crashed child must stay loud"
+    );
+    for code in [1, 2, 3, 13, 15, 16, 18, 19, 126, 127] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .output()
+            .expect("sh must run");
+        assert!(
+            matches!(
+                h2lc_keyctl_outcome(&out.status),
+                H2lcKeyctlOutcome::UnexpectedFailure(_)
+            ),
+            "exit {code} is outside the recognized set — must stay loud"
+        );
+        assert!(h2lc_keyctl_prereq_reason(code).is_none());
+    }
+    // Exit 0 is success, never either failure arm.
+    let ok = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .output()
+        .expect("sh must run");
+    assert!(matches!(
+        h2lc_keyctl_outcome(&ok.status),
+        H2lcKeyctlOutcome::Success
+    ));
+}
+
+#[test]
+#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+fn lifecycle_canary_extended_markers() {
+    const TEST: &str = "lifecycle_canary_extended_markers";
+    const AEAD_PREREQ: &str = "afalg-aead-gcm";
+    let _guard = suite_guard();
+    use kryprobe_privilege::kcrypto_lifecycle::sensor::LifecycleSensor;
+    use kryprobe_testkit::alg_fixture::{
+        CANARY_IV, CANARY_KEY, CANARY_PT, aead_canary_roundtrip, skcipher_decrypt_once_with,
+        skcipher_encrypt_once_with,
+    };
+    assert!(
+        LC_CANARY_AAD.starts_with(b"KPROBE-CANARY"),
+        "AAD marker must start with the needle"
+    );
+    if unsafe { libc::geteuid() } != 0 {
+        println!("SKIP: lifecycle extended canary needs root (sudo lane)");
+        return;
+    }
+    if std::fs::metadata("/sys/kernel/btf/vmlinux").is_err() {
+        println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
+        return;
+    }
+    let object = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("kryprobe-bpf")
+        .join("kcrypto-lifecycle.bpf.o");
+    if !object.is_file() {
+        println!("SKIP: missing BPF lifecycle object — run `cargo xtask build --bpf`");
+        return;
+    }
+    let bytes = std::fs::read(&object).expect("test fixture must be readable");
+    let (mut sensor, _) = LifecycleSensor::bring_up(&bytes, None).expect("host sensor must attach");
+    let pre = sensor.ledger().expect("pre-canary ledger");
+    assert!(
+        sensor.take_completed().is_empty(),
+        "fresh sensor holds no completions"
+    );
+    // Base traffic (marked skcipher pair — completions + joins flow).
+    let fd = afalg_bind_skcipher("cbc(aes)");
+    afalg_set_key(fd, CANARY_KEY);
+    let ct = skcipher_encrypt_once_with(fd, CANARY_IV, CANARY_PT).expect("marked encrypt");
+    let pt = skcipher_decrypt_once_with(fd, CANARY_IV, &ct).expect("marked decrypt");
+    assert_eq!(pt, *CANARY_PT, "decrypt roundtrips the marked plaintext");
+    unsafe { libc::close(fd) };
+    // AAD leg: gcm(aes) with NEEDLE-prefixed associated data (the
+    // AEAD op lanes chase assoclen/authsize — hooked traversal).
+    let afd = afalg_bind("aead", "gcm(aes)");
+    afalg_set_key(afd, CANARY_KEY);
+    afalg_set_authsize(afd, 16);
+    let aop = lc_accept(afd);
+    let assoclen: u32 = LC_CANARY_AAD.len() as u32;
+    let aclen = unsafe {
+        libc::setsockopt(
+            aop,
+            279,
+            4,
+            (&assoclen as *const u32).cast::<libc::c_void>(),
+            4,
+        )
+    };
+    if aclen != 0 {
+        // Kernels refusing ASSOCLEN (EOPNOTSUPP on RHEL 6.12 FIPS,
+        // both fds) cannot carry nonzero-AAD AF_ALG traffic — the
+        // AAD leg is inapplicable, skip loud.
+        println!(
+            "lifecycle AAD leg: AEAD assoclen failed: {}",
+            std::io::Error::last_os_error()
+        );
+        lc_print_env_gate_skip(TEST, AEAD_PREREQ);
+        return;
+    }
+    let mut iv12 = [0u8; 12];
+    iv12.copy_from_slice(&CANARY_IV[..12]);
+    for i in 0..3u32 {
+        let enc = lc_aead_op(aop, true, &iv12, LC_CANARY_AAD, CANARY_PT, 80);
+        assert_eq!(&enc[..32], LC_CANARY_AAD, "AAD traverses (assoc echo {i})");
+        let dec = lc_aead_op(aop, false, &iv12, &enc[..32], &enc[32..], 64);
+        assert_eq!(&dec[32..], CANARY_PT, "AAD roundtrip {i}");
+    }
+    unsafe {
+        libc::close(aop);
+        libc::close(afd);
+    }
+    // Marker AEAD roundtrip (base coverage: tag-EBADMSG path).
+    let counts = aead_canary_roundtrip("gcm(aes)", 1).expect("marked AEAD roundtrip");
+    assert_eq!((counts.enc, counts.dec), (1, 1), "AEAD legs ran");
+    // Digest leg: sha256 over NEEDLE plaintext (no lifecycle hash
+    // hook — oracle rc 0 under a flowing window + scan below).
+    let hfd = afalg_bind("hash", "sha256");
+    let hop = lc_accept(hfd);
+    let digest = lc_hash_once(hop, CANARY_PT, 32);
+    assert_eq!(digest.len(), 32, "sha256 digest width");
+    unsafe {
+        libc::close(hop);
+        libc::close(hfd);
+    }
+    // Signature leg: RSA pkey_sign (unhooked path — scan below).
+    let sig = {
+        const SIG_PREREQ: &str = "keyutils-working-pkey";
+        let Some(km) = lc_keymat(TEST, SIG_PREREQ) else {
+            return;
+        };
+        let out = std::process::Command::new("keyctl")
+            .arg("session")
+            .arg("-")
+            .arg("sh")
+            .arg("-c")
+            .arg("P=$(keyctl padd asymmetric kp @s < \"$1\") || exit 14; keyctl pkey_sign \"$P\" 0 \"$2\" enc=pkcs1 > \"$3/sig.bin\" || exit 17")
+            .arg("sh")
+            .arg(&km.priv_der)
+            .arg(&km.pdata)
+            .arg(&km.dir)
+            .output();
+        let out = match out {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                println!("h2lc oracle: cannot run keyctl (missing tool)");
+                lc_print_env_gate_skip(TEST, SIG_PREREQ);
+                return;
+            }
+            Err(err) => {
+                println!("SKIP: h2lc oracle cannot run keyctl: {err:?}");
+                return;
+            }
+        };
+        // R2-I1: the exit classifies (canary I-2 mirror) — a
+        // RECOGNIZED prerequisite absence (the 14/17 stage
+        // sentinels) prints the exact env-gate marker, while a
+        // crash, signal death, or unrecognized nonzero prints the
+        // loud `SKIP:` lane-FAIL line (fail, never skip).
+        println!(
+            "keyctl session rc={} stdout={:?} stderr={:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        match h2lc_keyctl_outcome(&out.status) {
+            H2lcKeyctlOutcome::Success => {}
+            H2lcKeyctlOutcome::PrereqAbsent(reason) => {
+                println!("h2lc oracle: keyctl session prereq-absent ({reason})");
+                lc_print_env_gate_skip(TEST, SIG_PREREQ);
+                return;
+            }
+            H2lcKeyctlOutcome::UnexpectedFailure(status) => {
+                println!(
+                    "SKIP: h2lc oracle: keyctl session FAILED unexpectedly (status={status} — crash or unrecognized failure, not a recognized prereq absence; lane FAIL, never a skip)"
+                );
+                return;
+            }
+        }
+        let sig = std::fs::read(km.dir.join("sig.bin")).expect("sig written");
+        assert!(
+            sig.len() >= 128,
+            "RSA signature non-trivial: {}B",
+            sig.len()
+        );
+        sig
+    };
+    // RNG-output leg: raw generator bytes (unobservable by design).
+    let rngout = {
+        const RNG_PREREQ: &str = "afalg-rng-std";
+        let rfd = unsafe { libc::socket(libc::AF_ALG, libc::SOCK_SEQPACKET, 0) };
+        if rfd < 0 {
+            println!("h2lc RNG leg: AF_ALG socket failed");
+            lc_print_env_gate_skip(TEST, RNG_PREREQ);
+            return;
+        }
+        let mut addr = [0u8; 88];
+        addr[0..2].copy_from_slice(&(libc::AF_ALG as u16).to_le_bytes());
+        addr[2..5].copy_from_slice(b"rng");
+        addr[24..30].copy_from_slice(b"stdrng");
+        // SAFETY: `addr` is a live 88-byte `sockaddr_alg`.
+        let bound = unsafe { libc::bind(rfd, addr.as_ptr() as *const libc::sockaddr, 88) };
+        if bound != 0 {
+            unsafe { libc::close(rfd) };
+            println!(
+                "h2lc RNG leg: rng/stdrng bind failed: {}",
+                std::io::Error::last_os_error()
+            );
+            lc_print_env_gate_skip(TEST, RNG_PREREQ);
+            return;
+        }
+        let rop = lc_accept(rfd);
+        let mut rngout = [0u8; 32];
+        lc_read_exact(rop, &mut rngout, "rng output");
+        unsafe {
+            libc::close(rop);
+            libc::close(rfd);
+        }
+        rngout.to_vec()
+    };
+    // Drain with the raw tap (mirror the base canary: pre-close
+    // rounds + tapped close — every consumed record scanned).
+    let mut raw_all: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..8 {
+        let (drained, raw) = sensor.drain_once_raw(8192).expect("drain");
+        raw_all.extend(raw);
+        if drained.records == 0 && !drained.busy {
+            break;
+        }
+    }
+    let completed = sensor.take_completed();
+    sensor.close_input().expect("disarm+detach");
+    let (quiet, close_raw) = sensor.drain_quiet_raw().expect("tapped quiet drain");
+    raw_all.extend(close_raw);
+    assert!(quiet.quiet, "close must reach a quiet round");
+    let post = sensor.ledger().expect("post-canary ledger");
+    // Positive controls: AEAD op lanes paired (roundtrip + 3 AAD
+    // roundtrips), sk setkey pair, completions flowed.
+    let d = |lane: usize| post.edge_hits[lane] - pre.edge_hits[lane];
+    assert!(
+        d(18) >= 4 && d(18) == d(19),
+        "marked aead-encrypt pairs: {:?}",
+        post.edge_hits
+    );
+    assert!(
+        d(20) >= 4 && d(20) == d(21),
+        "marked aead-decrypt pairs: {:?}",
+        post.edge_hits
+    );
+    assert!(
+        d(8) >= 1 && d(8) == d(9),
+        "marked sk setkey pair: {:?}",
+        post.edge_hits
+    );
+    assert!(
+        completed.len() >= 5,
+        "marked ops completed records: {}",
+        completed.len()
+    );
+    assert!(
+        !raw_all.is_empty(),
+        "raw tap captured records (non-vacuous scan)"
+    );
+    println!(
+        "ORACLE: sk pair + 4 AEAD roundtrips (3 with AAD) + 1 digest + 1 sign + 1 RNG read, all rc 0"
+    );
+    // THE TRIPWIRES: NEEDLE needles (inputs + AAD) plus the exact
+    // pseudorandom markers, over raw transport first, then views.
+    assert_eq!(
+        scan_raw_transport(&raw_all),
+        None,
+        "marker bytes in tapped raw transport"
+    );
+    assert_eq!(
+        raw_carries_bytes(&raw_all, &digest),
+        None,
+        "digest bytes in tapped raw transport"
+    );
+    assert_eq!(
+        raw_carries_bytes(&raw_all, &sig),
+        None,
+        "signature bytes in tapped raw transport"
+    );
+    assert_eq!(
+        raw_carries_bytes(&raw_all, &rngout),
+        None,
+        "RNG-output bytes in tapped raw transport"
+    );
+    let gens = sensor.tfm().generations();
+    let stats = sensor.tfm().stats();
+    let rendered = format!(
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+        gens,
+        stats,
+        post,
+        completed,
+        sensor
+            .registry()
+            .map(|r| format!("{r:?}"))
+            .unwrap_or_default(),
+    );
+    assert!(
+        !transport_carries_marker(rendered.as_bytes()),
+        "no secret bytes in lifecycle views"
+    );
+    for (what, needle) in [
+        ("digest", digest.as_slice()),
+        ("signature", sig.as_slice()),
+        ("RNG-output", rngout.as_slice()),
+    ] {
+        assert!(
+            rendered.len() < needle.len()
+                || !rendered
+                    .as_bytes()
+                    .windows(needle.len())
+                    .any(|w| w == needle),
+            "{what} bytes in lifecycle views"
+        );
+    }
     for g in &gens {
         let names = format!("{}\n{}", g.req_name, g.drv_name);
         assert!(

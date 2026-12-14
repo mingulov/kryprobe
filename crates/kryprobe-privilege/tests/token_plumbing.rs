@@ -127,19 +127,17 @@ fn worker_direct_without_marker() {
 /// token-less socket (peer closed) and a bogus object, the worker
 /// must sail past the outer-identity gate (not 3) and the userns
 /// stage (not 6) and fail honestly at token receive (5). Root +
-/// 6.9 + fixtures; incapable kernels skip via mint `Denied`.
+/// token-capable kernel (capability-probed, tier-2 I1 — backports
+/// run) + fixtures; proven-incapable kernels skip via the absence
+/// signal, other mint denials skip via mint `Denied`.
 #[test]
 fn worker_in_mint_ns_skips_unshare() {
-    use kryprobe_privilege::token::{TokenError, mint_smoke_token, spawn_smoke_worker};
+    use kryprobe_privilege::token::{
+        TokenError, denial_proves_no_token_support, mint_smoke_token, spawn_smoke_worker,
+    };
     // SAFETY: idempotent getter.
     if unsafe { libc::geteuid() } != 0 {
         println!("SKIP: in-ns worker proof needs euid == 0");
-        return;
-    }
-    let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let release = kryprobe_privilege::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
-    if release < (6, 9) {
-        println!("SKIP: token delegation needs kernel 6.9+, have {release:?}");
         return;
     }
     let exe = worker_path();
@@ -149,6 +147,10 @@ fn worker_in_mint_ns_skips_unshare() {
     }
     let minted = match mint_smoke_token() {
         Ok(minted) => minted,
+        Err(err) if denial_proves_no_token_support(&err) => {
+            println!("SKIP: kernel lacks BPF token delegation (confirmed: {err})");
+            return;
+        }
         Err(TokenError::Denied { errno, .. })
             if [libc::EPERM, libc::EACCES, libc::EOPNOTSUPP].contains(&errno) =>
         {
@@ -226,6 +228,35 @@ fn worker_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/token_worker")
 }
 
+/// Loud env-gate marker (F-C3): the sudo runner accepts a skip ONLY
+/// from an allowlisted body printing this exact line
+/// (`scripts/sudo_lane.py::ENV_GATED_BODIES`; prerequisites in
+/// `docs/lane-environment.md`). Byte-identical to the helpers in
+/// `kryprobe-cli/tests/live_k5.rs` and
+/// `kryprobe-privilege/tests/kcrypto_agg.rs` (separate test targets
+/// cannot share it — keep the format strings in sync by review).
+/// Never silent, never general.
+fn print_env_gate_skip(test: &str, prereq: &str) {
+    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
+}
+
+/// R-AC1 refused-mint gate: on a qualifying product refusal runs the
+/// matched live oracle and, on agreement, prints the proof (both
+/// syscall results + guest profile) plus the exact
+/// `token-mint-refused` env-gate marker. True iff the leg is gated
+/// (the caller returns a skip); false — oracle disagreement, or any
+/// other error — prints nothing and leaves the error for the loud
+/// arms below.
+fn refused_gate(test: &str, err: &kryprobe_privilege::token::TokenError) -> bool {
+    use kryprobe_privilege::token::confirm_mint_refused;
+    let Some(refusal) = confirm_mint_refused(err) else {
+        return false;
+    };
+    println!("{refusal}");
+    print_env_gate_skip(test, "token-mint-refused");
+    true
+}
+
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn smoke() {
@@ -234,14 +265,17 @@ fn smoke() {
         println!("SKIP: token smoke lane requires root (euid != 0)");
         return;
     }
-    run_roundtrip();
+    run_roundtrip("smoke");
 }
 
 /// Token-path allowlist denial (X16): an unlisted program id is refused
 /// with typed `LoaderError::NotAllowed` before the object bytes parse,
 /// so empty bytes plus a real minted token suffice — no BPF load is
-/// attempted. Root + 6.9 + fixtures; incapable
-/// hosts skip via the euid/kernel gates or mint `Denied`.
+/// attempted. Root + token-capable kernel + fixtures; proven-incapable
+/// hosts env-gate on the mint absence signal (F-C3, tier-2 I1 — the
+/// mint attempt is the capability probe, backports run), refused
+/// mints env-gate on live-oracle agreement (R-AC1), other hosts skip
+/// via the euid gate or mint `Denied`.
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn token_path_allowlist_denies_unlisted_object() {
@@ -249,20 +283,29 @@ fn token_path_allowlist_denies_unlisted_object() {
     use kryprobe_privilege::LocalPrivilegedAuthority;
     use kryprobe_privilege::ProgramId;
     use kryprobe_privilege::bpfloader::LoaderError;
-    use kryprobe_privilege::token::{TokenError, mint_smoke_token};
+    use kryprobe_privilege::token::{TokenError, denial_proves_no_token_support, mint_smoke_token};
     // SAFETY: idempotent getter.
     if unsafe { libc::geteuid() } != 0 {
         println!("SKIP: token-path allowlist proof needs euid == 0");
         return;
     }
-    let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let release = kryprobe_privilege::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
-    if release < (6, 9) {
-        println!("SKIP: token delegation needs kernel 6.9+, have {release:?}");
-        return;
-    }
     let minted = match mint_smoke_token() {
         Ok(minted) => minted,
+        Err(err) if denial_proves_no_token_support(&err) => {
+            println!("token delegation unavailable: kernel lacks BPF token support ({err})");
+            print_env_gate_skip(
+                "token_path_allowlist_denies_unlisted_object",
+                "kernel-6.9-token",
+            );
+            return;
+        }
+        // Refused-mint env-gate (R-AC1): product token-create EPERM
+        // + agreeing live oracle → proof + marker. Before the plain
+        // SKIP arm (which would swallow the refusal); disagreement
+        // falls through to it and stays loud.
+        Err(err) if refused_gate("token_path_allowlist_denies_unlisted_object", &err) => {
+            return;
+        }
         Err(TokenError::Denied { errno, .. })
             if [libc::EPERM, libc::EACCES, libc::EOPNOTSUPP].contains(&errno) =>
         {
@@ -286,9 +329,67 @@ fn token_path_allowlist_denies_unlisted_object() {
     );
 }
 
+/// Refused-mint gate agrees with the live oracle (R-AC1): with the
+/// product refusal STIPULATED, the gate decision must match a direct
+/// mint's reality. The gate consults the independent raw oracle
+/// (tier-2 J1); oracle success — or any non-`token-create`-EPERM
+/// oracle outcome — refuses the gate, oracle `token-create` EPERM
+/// confirms it. Root-only, mint-only (no fixtures, no BPF loads); on
+/// a capable host this exercises the DISAGREEMENT arm (stipulated
+/// product EPERM + proven raw-oracle success → no gate), on el9 the
+/// agreement arm. Registered lane body (the sudo lane reconciles the
+/// full `--ignored --list` inventory exactly) and euid-gated for
+/// unprivileged runs.
+#[test]
+#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+fn refused_gate_matches_live_oracle() {
+    use kryprobe_privilege::token::{
+        TokenError, confirm_mint_refused, is_token_create_eperm, mint_oracle_token_for_test,
+        mint_smoke_token,
+    };
+    // SAFETY: idempotent getter.
+    if unsafe { libc::geteuid() } != 0 {
+        println!("SKIP: refused-gate oracle proof needs euid == 0");
+        return;
+    }
+    let stipulated = TokenError::Denied {
+        stage: "token-create",
+        errno: libc::EPERM,
+    };
+    match mint_smoke_token() {
+        Ok(_) => {
+            // Tier-2 F1: prove the RAW oracle minted too. The gate
+            // check below alone cannot: `confirm_mint_refused`
+            // returns `None` both when the oracle succeeds and when
+            // it malfunctions before the mint (fork/protocol failure
+            // never reaches `BPF_TOKEN_CREATE`), so a broken oracle
+            // would record a silent PASS here. An oracle that
+            // malfunctions on a capable host FAILS loudly instead.
+            mint_oracle_token_for_test().expect(
+                "capable host: raw oracle mint must succeed (oracle malfunction fails loud)",
+            );
+            assert!(
+                confirm_mint_refused(&stipulated).is_none(),
+                "oracle success must refuse the gate (disagreement stays loud)"
+            );
+        }
+        Err(err) if is_token_create_eperm(&err) => {
+            let refusal = confirm_mint_refused(&stipulated)
+                .expect("oracle token-create EPERM must confirm the gate");
+            println!("refused-gate oracle agreement:\n{refusal}");
+        }
+        Err(_) => assert!(
+            confirm_mint_refused(&stipulated).is_none(),
+            "oracle non-refusal must refuse the gate"
+        ),
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn run_roundtrip() {
-    use kryprobe_privilege::token::{TokenError, run_smoke_roundtrip};
+fn run_roundtrip(test: &str) {
+    use kryprobe_privilege::token::{
+        TokenError, denial_proves_no_token_support, run_smoke_roundtrip,
+    };
 
     let object = spine_object_path();
     assert!(
@@ -296,13 +397,6 @@ fn run_roundtrip() {
         "missing BPF spine object at {} — run `cargo xtask test bpf`",
         object.display()
     );
-    // Token delegation needs 6.9+; older kernels skip the lane honestly.
-    let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let release = kryprobe_privilege::probe::parse_kernel_release(raw.trim()).unwrap_or((0, 0));
-    if release < (6, 9) {
-        println!("SKIP: token delegation needs kernel 6.9+, have {release:?}");
-        return;
-    }
     let exe = worker_path();
     assert!(
         exe.is_file(),
@@ -312,6 +406,19 @@ fn run_roundtrip() {
     match run_smoke_roundtrip(&exe, &object) {
         // Phase A authority gate: exact expected delegation axes.
         Ok(axes) => assert_eq!(axes, TokenAxes::smoke_expected(), "smoke axes"),
+        // Proven-absence env-gate (F-C3, tier-2 I1): the roundtrip's
+        // own mint attempt is the capability probe — skip ONLY on
+        // its definitive absence signal, with the proof on the log.
+        Err(err) if denial_proves_no_token_support(&err) => {
+            println!("token delegation unavailable: kernel lacks BPF token support ({err})");
+            print_env_gate_skip(test, "kernel-6.9-token");
+        }
+        // Refused-mint env-gate (R-AC1): product token-create EPERM
+        // + agreeing live oracle → proof + marker. Before the plain
+        // SKIP arm (which would swallow the refusal); disagreement,
+        // and every post-mint failure (worker exit, leaks — the
+        // oracle never runs for those), falls through and stays loud.
+        Err(err) if refused_gate(test, &err) => {}
         Err(TokenError::Denied { errno, .. })
             if [libc::EPERM, libc::EACCES, libc::EOPNOTSUPP].contains(&errno) =>
         {
@@ -322,6 +429,6 @@ fn run_roundtrip() {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_roundtrip() {
+fn run_roundtrip(_test: &str) {
     println!("SKIP: token smoke lane is Linux-only");
 }

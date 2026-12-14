@@ -87,6 +87,14 @@ mod tests {
             queued: 0,
             first_ns: 1,
             last_ns: 2,
+            assoclen_bytes: 0,
+            assoclen_unknown: 0,
+            cryptlen_bytes: 0,
+            cryptlen_unknown: 0,
+            authsize_value: 0,
+            authsize_mixed: 0,
+            authsize_known: 0,
+            authsize_unknown: 0,
         }
     }
 

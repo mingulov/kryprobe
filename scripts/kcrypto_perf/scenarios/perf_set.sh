@@ -118,6 +118,14 @@ start_capture() {
   if [ "$2" = "request-lifecycle" ]; then
     profile_args="--kcrypto-profile request-lifecycle"
   fi
+  # U-INT4: v050 field sets stage SET_FIELDS (set.env); export it so
+  # the loader gates capture to the set config. Legacy cells stage
+  # no line — unset/empty keeps legacy behavior (all gates on).
+  if [ -n "${SET_FIELDS:-}" ]; then
+    export KRYPROBE_PERF_FIELDS="$SET_FIELDS"
+  else
+    unset KRYPROBE_PERF_FIELDS
+  fi
   # shellcheck disable=SC2086
   "$KP" report --system $profile_args --duration "$CAPTURE_S" \
     --format "$3" --out "$OUT/legs/$leg-report.$3" \

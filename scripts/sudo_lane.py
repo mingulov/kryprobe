@@ -5,8 +5,9 @@
 Python standard library only. Staged files are presented read-only at Cargo's
 compiled-in fixture paths inside a private mount namespace. No source or host
 mount is replaced. Build failures, missing bodies and unexplained skips fail.
-Skips are accepted only from the documented env-gate allowlist
-(ENV_GATED_BODIES), each with its exact loud marker; those bodies report
+Skips are accepted only from the documented env-gate allowlists
+(ENV_GATED_BODIES, plus SELFTEST_ENV_GATED_BODIES for the selftest
+support bodies), each with its exact loud marker; those bodies report
 ENV_GATED_SKIP (recorded in results/summary counts, never silent).
 """
 import argparse
@@ -56,7 +57,10 @@ EXPECTED = {
     ("kryprobe-privilege", "kcrypto_attach"): [
         "attach_all_points", "pin_roundtrip_proves_r2_and_cleanup"],
     ("kryprobe-privilege", "kcrypto_canary"): [
-        "configured_entry_writes_kcfg_from_resolver", "canary_kcrypto"],
+        "configured_entry_writes_kcfg_from_resolver", "canary_kcrypto",
+        "issue5_akcipher_live_encrypt_decrypt", "issue5_akcipher_verify_via_decrypt",
+        "issue5_pcspkr_module_case", "issue5_rng_reset_live",
+        "issue5_infeasible_routes_resurvey_live", "canary_kcrypto_extended_markers"],
     ("kryprobe-privilege", "kcrypto_ctx"): [
         "ctx_first_over_capacity_is_exact",
         "ctx_map_full_refuse_new_is_exact",
@@ -74,14 +78,15 @@ EXPECTED = {
         "guest_sync_meta_matches_fixture_truth"],
     ("kryprobe-privilege", "kcrypto_tfm_lifecycle"): [
         "host_alloc_capture_assigns_generations", "lifecycle_canary_no_secret_bytes_in_views",
-        "host_op_first_seen_carries_selected_driver"],
+        "host_op_first_seen_carries_selected_driver", "lifecycle_canary_extended_markers"],
     # M1 Stage 1: the hammer oracle lives in the lib unit tests
     # (backend internals); inventoried exactly like suites.
     ("kryprobe-privilege", "kryprobe_privilege"): [
         "kcrypto_backend::tests::finish_session_quiescent_under_hammer_freezes_terminal",
     ],
     ("kryprobe-privilege", "token_plumbing"): [
-        "smoke", "token_path_allowlist_denies_unlisted_object"],
+        "smoke", "token_path_allowlist_denies_unlisted_object",
+        "refused_gate_matches_live_oracle"],
     ("kryprobe-testkit", "guest_ledger"): ["guest_ledger_matches_scenario_contract"],
 }
 LAB_SUITE = ("kryprobe-testkit", "guest_ledger")
@@ -111,19 +116,50 @@ LIFECYCLE_REQUIRED = 10
 LIFECYCLE_CALLBACKS = 2
 LIFECYCLE_EXPECTED = LIFECYCLE_REQUIRED + LIFECYCLE_CALLBACKS
 # F-C3: environment-gated bodies. Each entry maps (package, target,
-# body) to the prerequisite token the body's loud env-gate marker
-# must name. ONLY these bodies may skip, and ONLY by printing the
-# exact `SKIP (env-gated): <body> requires <prereq>` marker (with the
-# doc pointer); any other skip text, on any body, still FAILs.
+# body) to the tuple of prerequisite tokens the body's loud env-gate
+# markers may name — one exact `SKIP (env-gated): <body> requires
+# <prereq>` marker per (body, prereq) (with the doc pointer). ONLY
+# these bodies may skip, and ONLY by printing one of their exact
+# markers; any other skip text, on any body, still FAILs.
 # Prerequisites live in docs/lane-environment.md; the lane never
 # installs them (no shared-machine mutation).
 ENV_GATED_BODIES = {
-    ("kryprobe-cli", "live_k5", "attribution_golden_python"): "bpftrace",
-    ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): "nogroup",
+    ("kryprobe-cli", "live_k5", "attribution_golden_python"): (
+        "bpftrace", "digest-emitting-kernel-shape"),
+    ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): ("nogroup",),
     ("kryprobe-privilege", "kcrypto_agg",
-     "akcipher_sync_terminal_error_is_err_with_first_errno"): "keyutils-and-ENOSYS-pkey-decrypt",
+     "akcipher_sync_terminal_error_is_err_with_first_errno"): (
+        "keyutils-and-ENOSYS-pkey-decrypt",),
     ("kryprobe-privilege", "kcrypto_agg",
-     "unproven_params_yield_rows_without_params"): "unproven-params-host",
+     "unproven_params_yield_rows_without_params"): ("unproven-params-host",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "issue5_akcipher_live_encrypt_decrypt"): ("keyutils-working-pkey",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "issue5_akcipher_verify_via_decrypt"): ("keyutils-working-pkey",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "issue5_pcspkr_module_case"): ("owner-pcspkr-module",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "issue5_rng_reset_live"): ("afalg-rng-std",),
+    ("kryprobe-privilege", "kcrypto_canary",
+     "canary_kcrypto_extended_markers"): (
+        "keyutils-working-pkey", "afalg-rng-std",
+        "afalg-aead-gcm", "afalg-hash-sha256"),
+    ("kryprobe-privilege", "kcrypto_tfm_lifecycle",
+     "lifecycle_canary_extended_markers"): (
+        "keyutils-working-pkey", "afalg-rng-std",
+        "afalg-aead-gcm"),
+    ("kryprobe-privilege", "token_plumbing", "smoke"): (
+        "kernel-6.9-token", "token-mint-refused"),
+    ("kryprobe-privilege", "token_plumbing",
+     "token_path_allowlist_denies_unlisted_object"): (
+        "kernel-6.9-token", "token-mint-refused"),
+}
+# F-C3 selftest support bodies (same marker shape, gated in
+# `selftest_verdict` below): the version-gated producer exits 4
+# (`unavailable`), so the marker is accepted ONLY at exit 4 — exit 0
+# with a marker, or exit 4 without one, still FAILs.
+SELFTEST_ENV_GATED_BODIES = {
+    "selftest-token-smoke": ("kernel-6.9-token", "token-mint-refused"),
 }
 ENV_GATE_DOC = "docs/lane-environment.md"
 _CANCEL_REQUESTED = False
@@ -401,14 +437,114 @@ def reconcile(observed, expected=EXPECTED):
         raise ValueError(f"privileged body inventory drift: {differences}")
 
 
-def env_gate_marker(key, body):
-    """The loud env-gate marker an allowlisted body must print, or None."""
+def env_gate_markers(key, body):
+    """The loud env-gate markers an allowlisted body may print (one per prereq).
+
+    Complete marker lines (tier-2 I2): the doc pointer is part of the
+    marker, and `body_verdict` matches whole lines, so prereq
+    extensions and doc-path mutations fail instead of gating.
+    """
     if key is None or body is None:
-        return None
-    prereq = ENV_GATED_BODIES.get((*key, body))
-    if prereq is None:
-        return None
-    return f"SKIP (env-gated): {body} requires {prereq}"
+        return []
+    return [f"SKIP (env-gated): {body} requires {prereq}; see {ENV_GATE_DOC}"
+            for prereq in ENV_GATED_BODIES.get((*key, body), ())]
+
+
+def selftest_env_gate_markers(name):
+    """The loud env-gate markers an allowlisted selftest body may print.
+
+    Complete marker lines (tier-2 I2), like `env_gate_markers`.
+    """
+    if name is None:
+        return []
+    return [f"SKIP (env-gated): {name} requires {prereq}; see {ENV_GATE_DOC}"
+            for prereq in SELFTEST_ENV_GATED_BODIES.get(name, ())]
+
+
+def _env_gate_line(output, body, markers):
+    """First allowlisted marker matched by a COMPLETE line, else (None, None).
+
+    Tier-2 I2: a bare substring lets a prereq extension
+    (`kernel-6.9-token-disabled`) or a doc-path mutation
+    (`lane-environment.md.bak`) gate. A line matches only when it IS
+    the marker, or the marker under the known libtest pretty prefix
+    (`test <body> ... `, same body — observed on fedora). Returns the
+    (marker, line) pair: the caller strips the complete matched LINE
+    for the skip-free residual check (tier-2 J3), and reads the
+    marker's prereq for the receipt rule (tier-2 J4).
+    """
+    for line in output.splitlines():
+        for marker in markers:
+            if line == marker or line == f"test {body} ... {marker}":
+                return marker, line
+    return None, None
+
+
+def _strip_first_line(output, line):
+    """`output` minus the FIRST line equal to `line` (tier-2 J3).
+
+    Line-exact removal for the skip-free residual check: a global
+    substring replace would also erase the marker text from a
+    malformed sibling line (a `.bak` or wrong-body line still
+    containing the marker), gating a log that must fail. Any second
+    copy of the matched line stays in the residual and fails (a
+    doubled marker is a producer anomaly, fail-closed).
+    """
+    lines = output.splitlines()
+    try:
+        lines.remove(line)
+    except ValueError:
+        return output
+    return "\n".join(lines)
+
+
+# R-AC1 refusal receipt (tier-2 J4): the exact producer proof lines
+# (`token::refused::MintRefusal` rendering). The syscall-results line
+# is fully exact (the gate fires ONLY on product+oracle
+# `token-create EPERM`, errno 1); the guest-profile line pins every
+# fixed field and constrains the variable ones to their producer
+# shapes (`GuestProfile::collect` + `ID_MAP`).
+_REFUSED_SYSCALLS_LINE = ("token mint refused: product token token-create: errno 1; "
+                         "oracle token token-create: errno 1")
+_REFUSED_GUEST_RE = re.compile(
+    r"^token mint refused: guest kernel \S+ fips=(?:0|1|unknown) "
+    r"selinux=(?:enforcing|permissive|disabled|unknown) euid=\d+ "
+    r"cap_eff=(?:[0-9a-fA-F]+|unknown) context=\S+ maps=0 65534 1$")
+
+
+def _marker_needs_refused_receipt(marker):
+    """True when `marker` gates on `token-mint-refused` (tier-2 J4)."""
+    return "requires token-mint-refused;" in marker
+
+
+def _refused_receipt_present(output, body):
+    """Both R-AC1 proof lines present as complete lines, else False.
+
+    Tier-2 J4: the syscall-results line and the guest-profile line
+    must each match whole, bare or under the known libtest pretty
+    prefix (`test <body> ... `, same body — the harness prefix lands
+    on the first proof line of lane bodies, see the el9 logs). A
+    same-body prefix on either line is accepted; any other framing,
+    a wrong-body prefix, or a mutated field fails.
+    """
+    prefix = f"test {body} ... "
+    syscall_seen = False
+    guest_seen = False
+    for line in output.splitlines():
+        text = line[len(prefix):] if line.startswith(prefix) else line
+        if text == _REFUSED_SYSCALLS_LINE:
+            syscall_seen = True
+        elif _REFUSED_GUEST_RE.match(text):
+            guest_seen = True
+    return syscall_seen and guest_seen
+
+
+def _marker_receipt_ok(marker, output, body):
+    """Tier-2 J4: the `token-mint-refused` marker gates ONLY with its
+    refusal receipt (both syscall results + guest profile) on the
+    log; every other prereq is receipt-free (unchanged)."""
+    return (not _marker_needs_refused_receipt(marker)
+            or _refused_receipt_present(output, body))
 
 
 def body_verdict(code, output, key=None, body=None):
@@ -420,15 +556,17 @@ def body_verdict(code, output, key=None, body=None):
         return "FAIL"
     if not skipped(output):
         return "PASS"
-    marker = env_gate_marker(key, body)
-    # Substring match: libtest pretty framing prefixes the body's line
-    # ("test <body> ... <marker>"), so the marker rarely starts a line.
-    # Everything besides the exact marker must still be skip-free.
-    if marker is None or marker not in output:
-        return "FAIL"
-    if skipped(output.replace(marker, "")):
-        return "FAIL"
-    return "ENV_GATED_SKIP"
+    # Complete-line match (tier-2 I2): libtest pretty framing prefixes
+    # the body's line ("test <body> ... <marker>"), so that one shape
+    # is allowed — everything besides the exact marker must still be
+    # skip-free. Line-exact residual strip (tier-2 J3) + the refused
+    # receipt rule (tier-2 J4: `token-mint-refused` gates only with
+    # both syscall results + the guest profile on the log).
+    marker, line = _env_gate_line(output, body, env_gate_markers(key, body))
+    if (marker is not None and not skipped(_strip_first_line(output, line))
+            and _marker_receipt_ok(marker, output, body)):
+        return "ENV_GATED_SKIP"
+    return "FAIL"
 
 
 def skipped(output):
@@ -757,10 +895,23 @@ def selftest_verdict(code, output, name, calls):
     Exit 0 passes when skip-free. `selftest-bpf` exit 3 passes only for
     a fully-accounted partial (P7/T12: receipted coverage gaps are not
     defects): `partial_receipt` must re-derive full accounting from
-    the entries line against `calls`. Everything else — defects,
-    marker/exit mismatches, unparsable logs, skips at any exit, other
-    bodies — fails closed.
+    the entries line against `calls`. An allowlisted selftest body
+    (SELFTEST_ENV_GATED_BODIES) printing its exact env-gate marker
+    reports ENV_GATED_SKIP, but ONLY at exit 4 with a skip-free
+    residual — the producer prints the marker only on its
+    `unavailable` path, so any other exit with the marker fails
+    closed. The residual strip removes only the complete matched line
+    (tier-2 J3), and the `token-mint-refused` marker additionally
+    requires its refusal receipt on the log (tier-2 J4). Everything
+    else — defects, marker/exit mismatches, unparsable logs, skips at
+    any exit, other bodies — fails closed.
     """
+    marker, line = _env_gate_line(output, name, selftest_env_gate_markers(name))
+    if marker is not None:
+        if (code == 4 and not skipped(_strip_first_line(output, line))
+                and _marker_receipt_ok(marker, output, name)):
+            return "ENV_GATED_SKIP"
+        return "FAIL"
     if skipped(output):
         return "FAIL"
     if code == 0:
@@ -1963,7 +2114,10 @@ def execute(out, lock_path, parent_mount_ns, calls, manifest_sha256=None):
                 elif key == LIFECYCLE_SUITE and support != "PASS":
                     result.update(status=support, reason="see lifecycle-support.log; body not executed")
                 else:
-                    log = logs / f"{key[0]}-{key[1]}-{body}.log"
+                    # Unit-test bodies carry `::` (e.g. kcrypto_backend::tests::...):
+                    # colons are illegal in upload-artifact paths, so flatten them.
+                    safe_body = body.replace(":", "-")
+                    log = logs / f"{key[0]}-{key[1]}-{safe_body}.log"
                     command = [str(runtime / row["staged"]), "--ignored", "--exact", body,
                                "--nocapture", "--test-threads=1", "--format", "pretty"]
                     uid, gid = 0, 0

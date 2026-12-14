@@ -47,6 +47,9 @@ pub const WATCH_READ_KEYS: &[&str] = &[
     K::CRYPTLEN,
     K::ASSOCLEN,
     K::AUTHSIZE,
+    K::TFM_FLAGS,
+    K::TFM_FLAGS_STATE,
+    K::SETKEY_PRESENCE,
 ];
 
 /// Exact table header (brief-exact column set).
@@ -58,8 +61,8 @@ pub const WHO_HEADER: &str = "KH TGID COMM UID CALLS";
 /// Max WHO rows rendered; the rest collapse into the `+N more` trailer.
 pub const WHO_MAX_ROWS: usize = 32;
 
-/// Lifecycle block column header: `ID TERMINAL STATUS DURATION_NS`.
-pub const LIFECYCLE_HEADER: &str = "ID TERMINAL STATUS DURATION_NS";
+/// Lifecycle block column header.
+pub const LIFECYCLE_HEADER: &str = "ID TERMINAL STATUS DURATION_NS TFM_FLAGS SETKEY_PRESENCE";
 
 /// Exact post-ingestion filter tally for display (P6-N3): every
 /// evaluated request lands in exactly one population. Defined here
@@ -354,12 +357,115 @@ struct LifecycleProj<'a> {
     terminal: &'a str,
     status: Option<i64>,
     duration_ns: Option<&'a str>,
+    tfm_flags: String,
+    setkey_presence: String,
+}
+
+/// One lifecycle `TFM_FLAGS` cell, decoded from the submit-pinned
+/// evidence words (the same spellings the workload v4 render uses):
+/// a known word renders `<word>/fips=<true|false|unknown>` (a
+/// measured zero renders `0/fips=...`, never unknown); an unknown
+/// state renders `unknown(<reason>)`; an unbound row (null/absent
+/// triple) renders `unknown(unproven_association)`; incoherent or
+/// out-of-vocabulary words render `unknown(incoherent)` — the
+/// display never fabricates a word and never echoes input bytes
+/// beyond the validated numeric word.
+fn lifecycle_tfm_flags_cell(payload: &serde_json::Value) -> String {
+    use kryprobe_core::kcrypto::{TfmFlagsState, TfmUnknownReason};
+    let word = payload
+        .get(K::TFM_FLAGS)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    // A present-but-unreadable word is incoherent evidence, never
+    // silently indistinguishable from an absent one.
+    if word.is_none() && payload.get(K::TFM_FLAGS).is_some_and(|v| !v.is_null()) {
+        return String::from("unknown(incoherent)");
+    }
+    if payload
+        .get(K::TFM_FLAGS_STATE)
+        .is_some_and(|v| !v.is_null() && !v.is_string())
+    {
+        return String::from("unknown(incoherent)");
+    }
+    let state = payload
+        .get(K::TFM_FLAGS_STATE)
+        .and_then(serde_json::Value::as_str);
+    let flags = match state {
+        None => {
+            if word.is_some()
+                || payload
+                    .get(K::SETKEY_PRESENCE)
+                    .is_some_and(|v| !v.is_null())
+            {
+                return String::from("unknown(incoherent)");
+            }
+            TfmFlagsState::Unknown(TfmUnknownReason::UnprovenAssociation)
+        }
+        Some("known") => match word {
+            Some(flags) => TfmFlagsState::Known {
+                flags,
+                fips_compliance: None,
+            },
+            None => return String::from("unknown(incoherent)"),
+        },
+        Some("known_fips_true") => match word {
+            Some(flags) => TfmFlagsState::Known {
+                flags,
+                fips_compliance: Some(true),
+            },
+            None => return String::from("unknown(incoherent)"),
+        },
+        Some("known_fips_false") => match word {
+            Some(flags) => TfmFlagsState::Known {
+                flags,
+                fips_compliance: Some(false),
+            },
+            None => return String::from("unknown(incoherent)"),
+        },
+        Some(reason) => match TfmUnknownReason::from_wire_name(reason) {
+            Some(reason) if word.is_none() => TfmFlagsState::Unknown(reason),
+            _ => return String::from("unknown(incoherent)"),
+        },
+    };
+    match flags {
+        TfmFlagsState::Known {
+            flags,
+            fips_compliance,
+        } => {
+            let fips = match fips_compliance {
+                Some(value) => value.to_string(),
+                None => String::from("unknown"),
+            };
+            format!("{flags}/fips={fips}")
+        }
+        TfmFlagsState::Unknown(reason) => format!("unknown({})", reason.wire_name()),
+    }
+}
+
+/// One lifecycle `SETKEY_PRESENCE` cell: the validated presence
+/// word verbatim (`successful` renders `successful`); an
+/// unbound/absent word renders `unknown_lifetime`; anything
+/// outside the closed vocabulary renders `unknown(incoherent)`.
+fn lifecycle_setkey_cell(payload: &serde_json::Value) -> String {
+    use kryprobe_core::kcrypto::SetkeyPresence;
+    match payload.get(K::SETKEY_PRESENCE) {
+        None | Some(serde_json::Value::Null) => {
+            SetkeyPresence::UnknownLifetime.wire_name().to_string()
+        }
+        Some(serde_json::Value::String(word)) => match SetkeyPresence::from_wire_name(word) {
+            Some(presence) => presence.wire_name().to_string(),
+            None => String::from("unknown(incoherent)"),
+        },
+        Some(_) => String::from("unknown(incoherent)"),
+    }
 }
 
 /// Renders the lifecycle block over `obs`: only `row="lifecycle"`
 /// observations feed it; rows sort by id (deterministic) and render
-/// as `ID TERMINAL STATUS DURATION_NS` (absent status/duration render
-/// `unknown`, never zero-filled); at most [`LIFECYCLE_MAX_ROWS`] rows
+/// as `ID TERMINAL STATUS DURATION_NS TFM_FLAGS SETKEY_PRESENCE`
+/// (absent status/duration render `unknown`, never zero-filled; the
+/// submit-pinned transform-evidence cells follow the workload v4
+/// spellings — measured zero known, never unknown); at most [`LIFECYCLE_MAX_ROWS`] rows
 /// render, the rest collapse into a `+N more` trailer. The
 /// `LIFECYCLE TOTAL` line always counts every row by terminal, so the
 /// row cap bounds text, never the totals. Empty renders nothing (agg
@@ -379,6 +485,8 @@ pub fn render_lifecycle_block(obs: &[NativeObservation]) -> String {
             duration_ns: payload
                 .get(K::DURATION_NS)
                 .and_then(serde_json::Value::as_str),
+            tfm_flags: lifecycle_tfm_flags_cell(payload),
+            setkey_presence: lifecycle_setkey_cell(payload),
         });
     }
     if rows.is_empty() {
@@ -398,7 +506,7 @@ pub fn render_lifecycle_block(obs: &[NativeObservation]) -> String {
     text.push('\n');
     for row in rows.iter().take(LIFECYCLE_MAX_ROWS) {
         text.push_str(&format!(
-            "{} {} {} {}\n",
+            "{} {} {} {} {} {}\n",
             show(row.id),
             show(row.terminal),
             row.status
@@ -407,6 +515,8 @@ pub fn render_lifecycle_block(obs: &[NativeObservation]) -> String {
             row.duration_ns
                 .map(show)
                 .unwrap_or_else(|| String::from("unknown")),
+            row.tfm_flags,
+            row.setkey_presence,
         ));
     }
     if rows.len() > LIFECYCLE_MAX_ROWS {

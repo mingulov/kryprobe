@@ -19,6 +19,7 @@ case "$1" in
         mkdir target/kryprobe-bpf
         printf 'fixture-1' > target/kryprobe-bpf/kcrypto.bpf.o
         printf 'fixture-2' > target/kryprobe-bpf/kcrypto-lifecycle.bpf.o
+        printf 'fixture-3' > target/kryprobe-bpf/spine.bpf.o
         ;;
     build)
         echo "reached host build"

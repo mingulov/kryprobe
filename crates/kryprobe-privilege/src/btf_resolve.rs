@@ -23,7 +23,7 @@
 //!
 //! K1 Task 3 adds the CONFIG injection: [`kconfig_from_offsets`] (pure
 //! 11-offsets + K5 attribution offsets + ctx-v1 pairs + R4-M1 scan
-//! bounds → 104B projection) and
+//! bounds + v0.5.0 P2/P3 tail → 124B projection) and
 //! [`load_kcrypto_configured`] (the single resolve → load → write-KCFG
 //! → attach entry; F03 splits it into [`load_kcrypto_staged`] +
 //! [`attach_kcrypto_staged`] so K2 reads the miss baseline between
@@ -76,7 +76,7 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
     "crypto_shash_finup",
 ];
 
-/// The 8 route symbols: alternate entry points whose
+/// The 11 route symbols: alternate entry points whose
 /// out-of-line presence varies by kernel (e.g. `crypto_ahash_final`
 /// exists on 5.14/6.12 but not 7.3/7.4; `crypto_ahash_init` exists
 /// on 6.12/7.3/7.4 but not 5.14; `crypto_shash_update`/
@@ -88,7 +88,14 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
 /// incompatible; el9 stays 4/8 with `init`, `update` and both
 /// sync wrappers missing; el10 validates 8/8; 7.4-rc6
 /// validates 5/8 with sync fired via `keyctl pkey_encrypt`
-/// (D3 guest re-run; rc6 pins never admit 7.4 final).
+/// (D3 guest re-run; rc6 pins never admit 7.4 final); the two
+/// `crypto_*_setkey` sites (v0.5.0 P2) are out-of-line on 6.12+ but
+/// route-scoped all the same — a kernel without them reports key
+/// length unknown with `hook_missing`, never a refusal;
+/// `crypto_rng_reset` (v0.5.0 Issue 5) is the out-of-line RNG
+/// reseed entry on 6.12+ and 7.3 — a kernel without it, or with
+/// an unproven `crypto_rng.base` first-member link, reports RNG
+/// reseed unknown with the hook named in coverage, never a refusal).
 /// Resolved best-effort by
 /// [`resolve_route_btf_ids`]: a missing one skips its program
 /// (`Missing`, never gating) and is named in coverage; a present
@@ -103,6 +110,9 @@ pub const KCRYPTO_ROUTE_SYMBOLS: &[&str] = &[
     "crypto_ahash_update",
     "crypto_akcipher_sync_encrypt",
     "crypto_akcipher_sync_decrypt",
+    "crypto_skcipher_setkey",
+    "crypto_aead_setkey",
+    "crypto_rng_reset",
 ];
 
 /// Program-name side of the route mapping, index-parallel to
@@ -120,6 +130,22 @@ pub const KCRYPTO_ROUTE_PROGRAMS: &[&str] = &[
     "kcrypto_ahashupdate",
     "kcrypto_akcipherenc",
     "kcrypto_akcipherdec",
+    "kcrypto_setkey_sk",
+    "kcrypto_setkey_aead",
+    "kcrypto_rngreset",
+];
+
+/// The v0.5.0 P3 AEAD lengths-twin sections: `(twin section suffix,
+/// main core symbol)` pairs. Twins need DISTINCT sections
+/// (same-named link sections merge — the twin code would land dead
+/// after the main leg's exit and trip the reachability gate), so
+/// each twin section is its main leg's section plus the `_len`
+/// suffix (no dots, R3); the staged loader matches each twin
+/// section to its main leg's validated BTF id per-program (see the
+/// twin-entries assembly in [`load_kcrypto_staged`]).
+pub const KCRYPTO_TWIN_SECTIONS: &[(&str, &str)] = &[
+    ("crypto_aead_encrypt_len", "crypto_aead_encrypt"),
+    ("crypto_aead_decrypt_len", "crypto_aead_decrypt"),
 ];
 
 /// Route symbol for a route program name (`None` for core/other
@@ -151,12 +177,227 @@ pub const KCRYPTO_CORE_PROGRAMS: &[&str] = &[
 
 /// Core symbol for a core program name (`None` for route/other
 /// programs): index-parallel lookup over [`KCRYPTO_CORE_PROGRAMS`]
-/// into [`KCRYPTO_SYMBOLS`].
+/// into [`KCRYPTO_SYMBOLS`], plus the two v0.5.0 P3 AEAD lengths
+/// twins (explicit arms — twins ride their own `_len` sections and
+/// share only their mains' symbols, so they sit outside the
+/// index-parallel tables by design).
 pub fn core_symbol_for_program(program: &str) -> Option<&'static str> {
+    match program {
+        "kcrypto_aeadenc_len" => return Some("crypto_aead_encrypt"),
+        "kcrypto_aeaddec_len" => return Some("crypto_aead_decrypt"),
+        _ => {}
+    }
     KCRYPTO_CORE_PROGRAMS
         .iter()
         .position(|name| *name == program)
         .map(|index| KCRYPTO_SYMBOLS[index])
+}
+
+/// v0.5.0 P3 AEAD lengths-twin program names (see
+/// [`is_aeadlen_twin`]): the mask-gated twins on the aggregate
+/// path (AF gate-attach evidence + expectation derive from these,
+/// never a second spelling).
+pub const AEADLEN_TWIN_PROGRAMS: &[&str] = &["kcrypto_aeadenc_len", "kcrypto_aeaddec_len"];
+
+/// v0.5.0 P2 setkey-leg program names (see [`is_setkey_leg`]): the
+/// mask-gated setkey legs on the aggregate path (same single
+/// source as the twins above).
+pub const SETKEY_LEG_PROGRAMS: &[&str] = &["kcrypto_setkey_sk", "kcrypto_setkey_aead"];
+
+/// True iff the program is a v0.5.0 P3 AEAD lengths twin: an
+/// auxiliary recorder sharing its main leg's hook (doctor counts
+/// hooks, not recorders — twins never inflate the attached
+/// fraction, and a failed twin surfaces by program name in the
+/// unattached list plus the per-row v4 evidence reasons).
+pub fn is_aeadlen_twin(program: &str) -> bool {
+    AEADLEN_TWIN_PROGRAMS.contains(&program)
+}
+
+/// True iff the program is a v0.5.0 P2 setkey-length leg (one per
+/// frontend family — the length join reads `hooks_ok` off both).
+pub fn is_setkey_leg(program: &str) -> bool {
+    SETKEY_LEG_PROGRAMS.contains(&program)
+}
+
+/// True iff the route symbol's program is a v0.5.0 P2 setkey leg
+/// (AF gate-attach: index-parallel derivation over
+/// [`KCRYPTO_ROUTE_SYMBOLS`] → [`KCRYPTO_ROUTE_PROGRAMS`], never a
+/// hardcoded symbol — core symbols always read false).
+fn setkey_leg_symbol(symbol: &str) -> bool {
+    KCRYPTO_ROUTE_SYMBOLS
+        .iter()
+        .position(|name| *name == symbol)
+        .is_some_and(|index| is_setkey_leg(KCRYPTO_ROUTE_PROGRAMS[index]))
+}
+
+/// AF-gated (program, gate, validated symbol) triples (round 3):
+/// the ONE derivation behind both guards — [`resolved_gate_refusal`]
+/// (load mode) consults it, and [`load_kcrypto_staged`] stores it in
+/// [`StagedKcrypto::gated`] for the attach-mode check in
+/// [`attach_kcrypto_staged`]. Derived ONCE at load; the attach side
+/// consumes (it cannot re-derive validation from `loaded`).
+///
+/// The derivations are the SAME as the round-1 entry filter and
+/// [`expected_attach_points_for`] (never a second spelling): setkey
+/// legs via [`SETKEY_LEG_PROGRAMS`] → [`route_symbol_for_program`] →
+/// `route.ids`, AEAD twins via [`AEADLEN_TWIN_PROGRAMS`] →
+/// [`core_symbol_for_program`] → `core.ids`, masks via
+/// [`crate::perf_fields::mask_for`] on `ApiReturns`. Canonical order:
+/// setkey legs, then AEAD twins (the evidence order). Unmappable
+/// programs (table drift) are skipped — unprovable means never
+/// refuse (pins guard the tables).
+fn gated_programs(
+    core: &CoreResolution,
+    route: &RouteResolution,
+    config: crate::perf_fields::FieldConfig,
+) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mask = crate::perf_fields::mask_for(
+        config,
+        crate::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
+    );
+    let mut gated: Vec<(&str, &str, &str)> = Vec::with_capacity(4);
+    if mask.setkey_ok == crate::perf_fields::MaskWord::Resolved {
+        for program in SETKEY_LEG_PROGRAMS {
+            let Some(symbol) = route_symbol_for_program(program) else {
+                continue; // Table drift: unmappable means unprovable — never refuse (pins guard the tables).
+            };
+            if route.ids.contains_key(symbol) {
+                gated.push((program, "setkey_ok", symbol));
+            }
+        }
+    }
+    if mask.aead_len_ok == crate::perf_fields::MaskWord::Resolved {
+        for program in AEADLEN_TWIN_PROGRAMS {
+            let Some(main) = core_symbol_for_program(program) else {
+                continue; // Same unmappable-never-refuse rule as above.
+            };
+            if core.ids.contains_key(main) {
+                gated.push((program, "aead_len_ok", main));
+            }
+        }
+    }
+    gated
+}
+
+/// Resolved-gate refusal check (AF round 2, pure): the first AF-gated
+/// program whose mask is `Resolved` for the active config, whose hook
+/// validated, but whose load status is not `Loaded` — a link/load
+/// failure, never legit (proceeding would earn P2/P3 credit with zero
+/// lengths recorded: the mains attach, the gate words read 1, the
+/// driver stamp exercises, and an unattached twin drops nothing, so
+/// `UNEXPECTED_LOSS` stays clean). `None` means bring-up may proceed.
+///
+/// Gated triples come from [`gated_programs`] (the shared round-3
+/// derivation — the SAME rule as the round-1 entry filter and
+/// [`expected_attach_points_for`], never a second spelling). The five
+/// rules: masked + `Missing` is the legit round-1 withhold; resolved +
+/// unvalidated + `Missing` is legit (no entry possible — the
+/// UNPROVEN-GATE verdict path handles credit); resolved + validated +
+/// not-loaded refuses; resolved + validated + `Loaded` proceeds;
+/// `None` (legacy/unset env) never refuses. Darkened families read
+/// through the unvalidated rule (their mains never sit in `core.ids`,
+/// so the existing Partial path is unchanged).
+fn resolved_gate_refusal(
+    core: &CoreResolution,
+    route: &RouteResolution,
+    config: Option<crate::perf_fields::FieldConfig>,
+    statuses: &[PointStatus],
+) -> Option<ConfiguredError> {
+    let config = config?;
+    let gated = gated_programs(core, route, config);
+    let refuse = |program: &str, gate: &str, symbol: &str, status: String| {
+        ConfiguredError::ResolvedGateUnattached {
+            program: program.to_owned(),
+            gate: gate.to_owned(),
+            symbol: symbol.to_owned(),
+            status,
+        }
+    };
+    for (program, gate, symbol) in gated {
+        match statuses.iter().find(|status| status.name() == program) {
+            Some(PointStatus::Loaded { .. }) => {}
+            Some(PointStatus::Missing { .. }) => {
+                return Some(refuse(program, gate, symbol, "missing".to_owned()));
+            }
+            Some(PointStatus::Unsupported { detail, .. }) => {
+                return Some(refuse(
+                    program,
+                    gate,
+                    symbol,
+                    format!("unsupported:{detail}"),
+                ));
+            }
+            None => {
+                return Some(refuse(program, gate, symbol, "absent".to_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// Expected attach points for an aggregate session over post-darken
+/// coverage: one per validated hook plus one per v0.5.0 P3 AEAD
+/// lengths twin whose main leg validated (L3 Y1: attach counts
+/// programs — links exist per program, twins included — so a
+/// symbol-only expected reads systematic Partial on every fully
+/// attached session). The twin rule mirrors the twin-entries
+/// assembly in [`load_kcrypto_staged`] exactly: each
+/// [`KCRYPTO_TWIN_SECTIONS`] main validated in `core.ids` admits
+/// its twin, so a darkened AEAD family (mains stripped to
+/// `incompatible`) admits none, and a kernel without AEAD hooks
+/// admits none either. Derived from the program↔symbol tables,
+/// never a hardcoded total — and the pin stays loud: expected
+/// derives from validated symbols + this rule, attached from
+/// actual links, and their equality stays the coverage CHECK,
+/// never true by construction.
+pub fn expected_attach_points(coverage: &HookCoverage) -> usize {
+    let twins = KCRYPTO_TWIN_SECTIONS
+        .iter()
+        .filter(|(_, main)| coverage.core.ids.contains_key(*main))
+        .count();
+    coverage.core.ids.len() + coverage.route.ids.len() + twins
+}
+
+/// Expected attach points under an aggregate field config (AF
+/// gate-attach): the unmasked [`expected_attach_points`] base
+/// minus the validated-but-masked programs — the SAME rule as the
+/// [`load_kcrypto_staged`] entry filter (validated setkey-leg
+/// route symbols when `setkey_ok` is off, validated AEAD mains'
+/// twins when `aead_len_ok` is off, both via
+/// [`crate::perf_fields::mask_for`] on `ApiReturns`), derived,
+/// never hardcoded. `None` (legacy: no active config) and
+/// unmasked configs (`combined`, `p6-timestamp-focus`) read the
+/// base exactly. A masked symbol that never validated subtracts
+/// nothing (it contributed nothing to the base — no double
+/// exclusion with missing/drifted/darkened).
+pub fn expected_attach_points_for(
+    coverage: &HookCoverage,
+    config: Option<crate::perf_fields::FieldConfig>,
+) -> usize {
+    let base = expected_attach_points(coverage);
+    let Some(config) = config else {
+        return base;
+    };
+    let mask = crate::perf_fields::mask_for(
+        config,
+        crate::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
+    );
+    let mut skipped = 0;
+    if mask.setkey_ok == crate::perf_fields::MaskWord::Off {
+        skipped += coverage
+            .route
+            .ids
+            .keys()
+            .filter(|symbol| setkey_leg_symbol(symbol.as_str()))
+            .count();
+    }
+    if mask.aead_len_ok == crate::perf_fields::MaskWord::Off {
+        skipped += KCRYPTO_TWIN_SECTIONS
+            .iter()
+            .filter(|(_, main)| coverage.core.ids.contains_key(*main))
+            .count();
+    }
+    base - skipped
 }
 
 /// Drift reason for a program name through post-darken coverage
@@ -195,9 +436,10 @@ pub struct RouteDrift {
     pub symbol: String,
     /// Why the prototype refuses: the [`BtfError::BadPrototype`]
     /// reason (expected vs actual shape), a rival-root refusal
-    /// (R2-M1), an unreadable-prototype note (R2-m1), or — for the
-    /// two akcipher hooks only — an unproven `crypto_akcipher.base`
-    /// link (tier-2 MAJOR#2).
+    /// (R2-M1), an unreadable-prototype note (R2-m1), an unproven
+    /// `crypto_akcipher.base` link (the two akcipher hooks only —
+    /// tier-2 MAJOR#2), or an unproven `crypto_rng.base`
+    /// first-member link (the RNG reset hook only — v0.5.0 Issue 5).
     pub reason: String,
 }
 
@@ -571,6 +813,32 @@ pub struct KcryptoOffsets {
     pub task_group_leader_off: u32,
     /// True iff the group-leader member resolved.
     pub gl_ok: bool,
+    /// `aead_request.assoclen` (bytes; v0.5.0 P3 AEAD length read).
+    /// Exact-u32 scalar, group-atomic with the AEAD-LEN flag.
+    pub aead_assoclen_off: u32,
+    /// `crypto_aead.authsize` (bytes, frontend-relative; v0.5.0 P3
+    /// tag-width read). Exact-u32 scalar, group-atomic with the
+    /// AEAD-LEN flag.
+    pub aead_authsize_off: u32,
+    /// `crypto_aead.base` (bytes; v0.5.0 P2/P3 base→frontend
+    /// denormalization). Embedded `crypto_tfm`, carried whenever
+    /// the base leg proves (the shared leg — gated per consumer:
+    /// inert for the twins behind `aead_len_ok`, live for the
+    /// setkey leg behind `setkey_ok`).
+    pub aead_base_off: u32,
+    /// `crypto_skcipher.base` (bytes; v0.5.0 P2 setkey chase).
+    /// Embedded `crypto_tfm`, group-atomic with the setkey flag.
+    pub sk_base_off: u32,
+    /// True iff all three AEAD-LEN legs resolved (else the two
+    /// scalar words are 0 and the BPF reads no lengths; the
+    /// shared base word is still carried when proven — see
+    /// [`KcryptoOffsets::aead_base_off`]).
+    pub aead_len_ok: bool,
+    /// True iff both frontend-base legs resolved (else the
+    /// skcipher word is 0 and the BPF chases no setkey identity;
+    /// the shared AEAD base word rides its own proof — see
+    /// [`KcryptoOffsets::aead_base_off`]).
+    pub setkey_ok: bool,
 }
 
 /// K5 attribution-offset resolution failure: the BTF image itself is
@@ -725,6 +993,35 @@ pub struct LifecycleOffsets {
     /// `crypto_aead.authsize` (exact 4-byte scalar — the tag width
     /// the AEAD op programs chase off the submit's frontend).
     pub aead_authsize: u32,
+    /// `crypto_tfm.crt_flags` (exact 4-byte scalar; 0 when absent).
+    /// The allocation-time transform-flags word the alloc programs
+    /// snapshot at return (P1).
+    pub tfm_flags_off: u32,
+    /// The kernel carries `crypto_tfm.crt_flags` (soft like
+    /// `refcnt_present`: absence means flags evidence stays
+    /// layout-unavailable — the member sits at offset 0 on current
+    /// kernels, so presence is never inferred from the offset).
+    pub tfm_flags_present: bool,
+    /// `crypto_alg.cra_name` (byte ARRAY ≥ 64 — hard like
+    /// `alg_drv`: the v8 algorithm chase reads it at entry).
+    pub alg_name: u32,
+    /// `task_struct.flags` (exact 4-byte scalar; 0 when the entry
+    /// group is unproven — v8 pairing fill, soft).
+    pub task_flags: u32,
+    /// `PF_KTHREAD` (header constant; written verbatim, the ctx
+    /// classifier word — v8).
+    pub pf_kthread: u32,
+    /// `task_struct.group_leader` (PTR at STRUCT `task_struct`;
+    /// 0 when unproven — v8, soft).
+    pub task_group_leader: u32,
+    /// `task_struct.start_time` (0 when unproven — v8, soft,
+    /// K5-precedent offset proof).
+    pub task_start_time: u32,
+    /// The whole entry-context group resolved (flags proven,
+    /// group_leader bound to THE `task_struct`, start_time
+    /// present): only then do the op programs fill the v8 pair
+    /// words — a partial group never chases.
+    pub entry_present: bool,
 }
 
 /// Process-lifetime vmlinux BTF image (H1(a)): the sysfs image is
@@ -790,6 +1087,44 @@ pub fn resolve_route_func_presence() -> Result<HashMap<String, bool>, BtfError> 
     Ok(out)
 }
 
+/// Raw FUNC presence for ARBITRARY names (v0.5.0 Issue 5 survey
+/// seam): the unvalidated counterpart for names OUTSIDE the
+/// core/route tables — the infeasible-verdict cross-checks assert
+/// absence through this (a present FUNC means the kernel
+/// out-of-lined a surveyed operation and the verdict must be
+/// revisited). Vmlinux BTF only: module presence is out of view
+/// here and is recorded per verdict in
+/// [`SpikeRoute::module_routes`](crate::spike_verdicts::SpikeRoute::module_routes),
+/// never inferred from this map. Unprivileged.
+pub fn resolve_func_presence(names: &[&str]) -> Result<HashMap<String, bool>, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    let mut out = HashMap::with_capacity(names.len());
+    for name in names {
+        out.insert((*name).to_owned(), btf.func_id(name)?.is_some());
+    }
+    Ok(out)
+}
+
+/// Every named member of struct/union `struct_name` in BTF order,
+/// descending into anonymous carriers (v0.5.0 Phase 1 spike survey
+/// seam: the P5/P6 verdicts prove linkage ABSENCE against this —
+/// `aead_request`/`skcipher_request`/`crypto_async_request` carry no
+/// xfrm member, `sk_buff` carries no `sp`). Live vmlinux BTF,
+/// unprivileged; a genuinely absent struct is
+/// [`BtfError::MissingType`] (the `esp_data` absence proof asserts
+/// on that), a truncated search is `TraversalIncomplete`, never a
+/// shortened list.
+pub fn resolve_struct_members(struct_name: &str) -> Result<Vec<String>, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    Ok(btf
+        .member_names(struct_name)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Raw FUNC presence for the core symbols (D4.2 test seam): the
 /// unvalidated counterpart to [`resolve_core_btf_ids`] — tests
 /// cross-check bucketing against it (a raw FUNC validates or
@@ -847,6 +1182,44 @@ pub fn resolve_akcipher_base() -> Result<u32, BtfError> {
     akcipher_base_from_btf(&btf)
 }
 
+/// The RNG reset route symbol: the only hook whose fexit reads the
+/// reset `tfm` as a `crypto_tfm` with NO added offset, hence the
+/// only one the first-member link proof gates. Keep in sync with
+/// the reset dispatch arm of [`Btf::route_proto_id`] (btf.rs): a
+/// symbol gated here must validate there, and vice versa.
+fn is_rng_route(name: &str) -> bool {
+    matches!(name, "crypto_rng_reset")
+}
+
+/// Prove the RNG frontend link over an already-parsed image:
+/// `crypto_rng.base` is an embedded STRUCT `crypto_tfm` (with
+/// nonzero extent, contained in its parent) rooted in THE bound
+/// `crypto_tfm` entry — the akcipher tier-2 MAJOR#2 proof at
+/// route scope. Unlike the akcipher link, the offset is NOT
+/// carried in KCFG: the reset fexit adds nothing, so the ROUTE
+/// gate (below) admits the hook only on a proven offset of
+/// exactly 0 (@0 on 6.12 and 7.3 — `crypto_rng` is a bare
+/// single-member frontend there).
+fn rng_base_from_btf(btf: &Btf) -> Result<u32, BtfError> {
+    let rng_entry = btf.find_struct("crypto_rng")?;
+    let (base, tfm_id) =
+        btf.member_embedded_target_in(rng_entry, "crypto_rng", "base", "crypto_tfm")?;
+    let tfm_entry = btf.find_struct("crypto_tfm")?;
+    require_proto_root("crypto_tfm", tfm_entry, tfm_id, "crypto_rng.base")?;
+    Ok(base)
+}
+
+/// Resolve the RNG frontend-link offset (`crypto_rng.base`) from
+/// vmlinux BTF. Unprivileged. Gate-only (no KCFG word — the reset
+/// fexit adds nothing): the ROUTE resolver calls the `_from_btf`
+/// core per hook, and anything but a proven 0 darkens the reset
+/// hook via [`RouteResolution::incompatible`].
+pub fn resolve_rng_base() -> Result<u32, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    rng_base_from_btf(&btf)
+}
+
 /// Best-effort validated resolution over an already-parsed image
 /// for the route symbols (M6): a present symbol still has to prove
 /// the shape its fexit reads — a drifted prototype is
@@ -854,7 +1227,10 @@ pub fn resolve_akcipher_base() -> Result<u32, BtfError> {
 /// skipped), not [`RouteResolution::missing`]. The two akcipher
 /// hooks additionally prove the `crypto_akcipher.base` link they
 /// add (tier-2 MAJOR#2): an unproven link darkens exactly those
-/// two hooks, never the session.
+/// two hooks, never the session. The RNG reset hook additionally
+/// proves the `crypto_rng.base` FIRST-MEMBER link (v0.5.0 Issue 5):
+/// its fexit adds no offset, so anything but a proven 0 darkens
+/// exactly that hook, never the session.
 fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
     let mut ids = HashMap::with_capacity(KCRYPTO_ROUTE_SYMBOLS.len());
     let mut missing = Vec::new();
@@ -876,6 +1252,34 @@ fn btf_route_ids_from_btf(btf: &Btf) -> RouteResolution {
                         reason: format!("crypto_akcipher.base link unproven: {err}"),
                     });
                     continue;
+                }
+                // RNG link gate: the reset fexit reads the `tfm`
+                // argument as a `crypto_tfm` with NO added offset,
+                // so a validated prototype alone must not attach
+                // it — only a proven first-member link admits it.
+                // Any link refusal, or a proven-but-nonzero
+                // offset, lands the hook in `incompatible` with
+                // the refusal text (loud, never attached).
+                if is_rng_route(name) {
+                    match rng_base_from_btf(btf) {
+                        Ok(0) => {}
+                        Ok(off) => {
+                            incompatible.push(RouteDrift {
+                                symbol: (*name).to_owned(),
+                                reason: format!(
+                                    "crypto_rng.base link unproven: want first-member offset 0, BTF proves {off}"
+                                ),
+                            });
+                            continue;
+                        }
+                        Err(err) => {
+                            incompatible.push(RouteDrift {
+                                symbol: (*name).to_owned(),
+                                reason: format!("crypto_rng.base link unproven: {err}"),
+                            });
+                            continue;
+                        }
+                    }
                 }
                 ids.insert((*name).to_owned(), id);
             }
@@ -1259,6 +1663,54 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
         Some(off) => (true, off),
         None => (false, 0),
     };
+    // v0.5.0 P2/P3 groups (fail-soft, lifecycle shape proofs): the
+    // AEAD scalars prove exact 4-byte width (`member_counter_in` —
+    // a lying offset would mis-chase) and the frontend bases prove
+    // embedded `crypto_tfm` bound to THE `crypto_tfm` root
+    // (rival-def refusal, lifecycle precedent). Any unproven leg
+    // fails its group (an unproven AEAD base fails BOTH groups —
+    // the shared leg) — the BPF then gates that consumer off and
+    // userspace renders the field unknown, never zero. The shared
+    // base WORD is still carried when proven (below), so a scalar
+    // failure never starves the setkey leg.
+    let tfm_entry = btf.find_struct("crypto_tfm").ok();
+    let aead_entry = btf.find_struct("crypto_aead").ok();
+    let assoclen = btf.find_struct("aead_request").ok().and_then(|adreq| {
+        btf.member_counter_in(adreq, "aead_request", "assoclen")
+            .ok()
+    });
+    let authsize =
+        aead_entry.and_then(|root| btf.member_counter_in(root, "crypto_aead", "authsize").ok());
+    let aead_base = match (aead_entry, tfm_entry) {
+        (Some(root), Some(tfm)) => btf
+            .member_embedded_target_in(root, "crypto_aead", "base", "crypto_tfm")
+            .ok()
+            .and_then(|(off, tgt)| (tgt == tfm).then_some(off)),
+        _ => None,
+    };
+    let sk_base = match (btf.find_struct("crypto_skcipher").ok(), tfm_entry) {
+        (Some(root), Some(tfm)) => btf
+            .member_embedded_target_in(root, "crypto_skcipher", "base", "crypto_tfm")
+            .ok()
+            .and_then(|(off, tgt)| (tgt == tfm).then_some(off)),
+        _ => None,
+    };
+    // The shared base word rides independently of the AEAD-LEN
+    // group: on group failure the scalar words zero (the twins
+    // gate on `aead_len_ok` and read nothing) while a proven base
+    // is still carried for the setkey leg (live behind
+    // `setkey_ok`). Zeroing it here would chase
+    // `tfm = frontend + 0` in the AEAD setkey leg while reporting
+    // a proven layout — dropping every AEAD setkey observation.
+    let (aead_len_ok, (aead_assoclen_off, aead_authsize_off, aead_base_off)) =
+        match (assoclen, authsize, aead_base) {
+            (Some(a), Some(t), Some(b)) => (true, (a, t, b)),
+            _ => (false, (0, 0, aead_base.unwrap_or(0))),
+        };
+    let (setkey_ok, sk_base_off) = match (sk_base, aead_base) {
+        (Some(s), Some(_)) => (true, s),
+        _ => (false, 0),
+    };
     KcryptoOffsets {
         task_real_parent,
         task_tgid,
@@ -1274,15 +1726,21 @@ fn kcrypto_offsets_from_btf(btf: &Btf) -> KcryptoOffsets {
         start_ok,
         task_group_leader_off,
         gl_ok,
+        aead_assoclen_off,
+        aead_authsize_off,
+        aead_base_off,
+        sk_base_off,
+        aead_len_ok,
+        setkey_ok,
     }
 }
 
 /// Pure CONFIG projection (K1 Task 3 head, K5 Task 3 tail, ctx-v1
-/// lifetime pairs, R4-M1 name-scan bounds): the aggregate offsets
-/// plus the route-scoped akcipher link
+/// lifetime pairs, R4-M1 name-scan bounds, v0.5.0 P2/P3 tail): the
+/// aggregate offsets plus the route-scoped akcipher link
 /// ([`resolve_akcipher_base`] — 0 when the link proof fails, then
 /// unread since the route gate darkened both akcipher hooks) plus
-/// [`PF_KTHREAD`] project to the 104B [`KConfig`] in
+/// [`PF_KTHREAD`] project to the 124B [`KConfig`] in
 /// C2 word order, with the 8 K5 attribution offsets plus flags
 /// (`parent_ok`/`params_ok` nonzero iff the group resolved — a false
 /// flag pairs with group zeros by [`resolve_kcrypto_offsets`]), the
@@ -1329,6 +1787,13 @@ pub fn kconfig_from_offsets(
         alg_name_len: off.alg_name_len.min(128),
         alg_drv_len: off.alg_drv_len.min(128),
         type_tfmsize_off: k5.type_tfmsize_off,
+        aead_assoclen_off: k5.aead_assoclen_off,
+        aead_authsize_off: k5.aead_authsize_off,
+        aead_base_off: k5.aead_base_off,
+        sk_base_off: k5.sk_base_off,
+        aead_len_ok: u8::from(k5.aead_len_ok),
+        setkey_ok: u8::from(k5.setkey_ok),
+        _pad5: [0, 0],
     }
 }
 
@@ -1400,6 +1865,25 @@ pub enum ConfiguredError {
         /// Per-point load/attach outcomes (diagnosable).
         points: Vec<ConfiguredPoint>,
     },
+    /// Resolved-gate recorder unattached (AF round 2 load mode,
+    /// round 3 attach mode): the active field config resolves this
+    /// gate, the hook validated, but the gated program did not load
+    /// (round 2) or did not attach (round 3) — a link/load failure,
+    /// never legit (masked or unvalidated programs legitimately read
+    /// `Missing` and never land here). Refuses bring-up loudly:
+    /// proceeding would earn P2/P3 credit with zero lengths recorded.
+    ResolvedGateUnattached {
+        /// Gated program that failed to load/attach (e.g. `kcrypto_aeadenc_len`).
+        program: String,
+        /// Resolved gate that requires it (`aead_len_ok` / `setkey_ok`).
+        gate: String,
+        /// Validated hook symbol the recorder rides (e.g. `crypto_aead_encrypt`).
+        symbol: String,
+        /// Outcome observed (load mode: `missing`,
+        /// `unsupported:<detail>`, `absent`; attach mode: `attach
+        /// failed: <detail>`, `attach outcome absent`, `absent`).
+        status: String,
+    },
     /// Another profile holds the process (no cross-profile capture).
     SessionBusy {
         /// Profile currently live in this process.
@@ -1423,6 +1907,17 @@ impl std::fmt::Display for ConfiguredError {
                     f,
                     "kcrypto attach: no point attached ({} points)",
                     points.len()
+                )
+            }
+            Self::ResolvedGateUnattached {
+                program,
+                gate,
+                symbol,
+                status,
+            } => {
+                write!(
+                    f,
+                    "kcrypto attach: resolved gate {gate} but {program} unattached (validated {symbol}; {status})"
                 )
             }
             Self::SessionBusy { live, want } => {
@@ -1470,6 +1965,76 @@ pub(crate) fn system_object() -> ObjectRef {
     }
 }
 
+/// One AF-gated recorder carried across the F03 stage boundary
+/// (round 3): a (program, gate, validated symbol) triple derived ONCE
+/// at load by [`gated_programs`] and consumed by the attach-mode
+/// guard in [`attach_kcrypto_staged`] — the attach half cannot
+/// re-derive validation from `loaded`, so the load half carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatedProgram {
+    /// Gated program name (e.g. `kcrypto_aeadenc_len`).
+    pub program: String,
+    /// Resolved gate that requires it (`aead_len_ok` / `setkey_ok`).
+    pub gate: String,
+    /// Validated hook symbol the recorder rides.
+    pub symbol: String,
+}
+
+/// Gated triples carried across the stage boundary (AF round 3):
+/// owned [`gated_programs`] derivation; legacy `None` carries
+/// nothing (mirrors the load guard's early-`None`). Sole caller: the
+/// load half of staged bring-up.
+fn carried_gated_programs(
+    core: &CoreResolution,
+    route: &RouteResolution,
+    field_config: Option<crate::perf_fields::FieldConfig>,
+) -> Vec<GatedProgram> {
+    field_config
+        .map(|config| gated_programs(core, route, config))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(program, gate, symbol)| GatedProgram {
+            program: program.to_owned(),
+            gate: gate.to_owned(),
+            symbol: symbol.to_owned(),
+        })
+        .collect()
+}
+
+/// Resolved-gate attach refusal check (AF round 3, pure): the first
+/// carried gated triple whose point lacks [`AttachOutcome::Attached`]
+/// — `Failed` OR absent (no point entry at all, or a point with no
+/// attach outcome) all refuse. Absent refuses defensively: both loop
+/// arms in [`attach_kcrypto_staged`] push an outcome today, so a
+/// missing outcome means the attach loop never saw the program — a
+/// failure mode, never legit. `None` means bring-up may proceed.
+/// Ungated programs are untouched: the at-least-one rule still holds
+/// for them (their partial attach degrades to Partial downstream).
+fn gated_attach_refusal(
+    gated: &[GatedProgram],
+    points: &[ConfiguredPoint],
+) -> Option<ConfiguredError> {
+    for triple in gated {
+        let status = match points.iter().find(|point| point.name == triple.program) {
+            Some(point) => match &point.attach {
+                Some(AttachOutcome::Attached) => continue,
+                Some(AttachOutcome::Failed { detail }) => {
+                    format!("attach failed: {detail}")
+                }
+                None => "attach outcome absent".to_owned(),
+            },
+            None => "attach entry absent".to_owned(),
+        };
+        return Some(ConfiguredError::ResolvedGateUnattached {
+            program: triple.program.clone(),
+            gate: triple.gate.clone(),
+            symbol: triple.symbol.clone(),
+            status,
+        });
+    }
+    None
+}
+
 /// Aggregate programs loaded (and KCFG-written) but NOT yet
 /// attached: the F03 staged bring-up state (BPF1). Holds the exact
 /// loaded maps + program handles; the miss baseline reads HERE,
@@ -1485,6 +2050,9 @@ pub struct StagedKcrypto {
     /// Per-point load verdicts in parsed-program order (the attach
     /// half joins these with per-point attach outcomes).
     pub statuses: Vec<PointStatus>,
+    /// AF-gated triples derived once at load (the attach-mode guard
+    /// consumes these — see [`GatedProgram`]).
+    pub gated: Vec<GatedProgram>,
 }
 
 /// Per-symbol diagnosis for the zero-validated refusal (D4.1):
@@ -1560,14 +2128,47 @@ pub fn load_kcrypto_staged(
         darkened: _darkened,
         akcipher_base,
     } = bringup;
+    // AF gate-attach: when the active field config masks a gate,
+    // the gated programs get NO entry here (masked gates stop the
+    // program literally — attach-then-skip-count would re-trip the
+    // BPF chase-loss arms on every setkey/AEAD event and poison
+    // `UNEXPECTED_LOSS`). Withheld programs load as `Missing`
+    // (never gating) and the mask-skip evidence names them below.
+    let field_config = crate::perf_fields::active_config();
+    let mask = field_config.map(|config| {
+        crate::perf_fields::mask_for(
+            config,
+            crate::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
+        )
+    });
+    let setkey_off = mask.is_some_and(|gate| gate.setkey_ok == crate::perf_fields::MaskWord::Off);
+    let aead_off = mask.is_some_and(|gate| gate.aead_len_ok == crate::perf_fields::MaskWord::Off);
     // Entries from validated hooks only (D4.1): a symbol absent
     // from this kernel — or drifted, or layout-darkened —
     // supplies no entry, so its program loads as `Missing`
     // (never gating) and coverage names it.
-    let mut entries: Vec<(String, u32)> = Vec::with_capacity(core.ids.len() + route.ids.len());
+    let mut entries: Vec<(String, u32)> =
+        Vec::with_capacity(core.ids.len() + route.ids.len() + KCRYPTO_TWIN_SECTIONS.len());
     for name in KCRYPTO_SYMBOLS.iter().chain(KCRYPTO_ROUTE_SYMBOLS.iter()) {
+        if setkey_off && setkey_leg_symbol(name) {
+            continue;
+        }
         if let Some(id) = core.ids.get(*name).or_else(|| route.ids.get(*name)) {
             entries.push(((*name).to_owned(), *id));
+        }
+    }
+    // v0.5.0 P3 twin entries: each validated AEAD core symbol also
+    // supplies its lengths twin's `_len`-suffixed section entry
+    // (same BTF id — the kernel attaches both programs to the one
+    // symbol). Twins ride their mains' validation: a darkened AEAD
+    // family supplies no twin entries, so the twins load as
+    // `Missing` (never gating) and coverage names the mains.
+    for (twin_section, main) in KCRYPTO_TWIN_SECTIONS {
+        if aead_off {
+            continue;
+        }
+        if let Some(id) = core.ids.get(*main) {
+            entries.push(((*twin_section).to_owned(), *id));
         }
     }
     if entries.is_empty() {
@@ -1582,7 +2183,23 @@ pub fn load_kcrypto_staged(
     }
     let (loaded, statuses) =
         load_kcrypto(object_bytes, &entries, token_fd).map_err(ConfiguredError::Load)?;
-    let cfg = kconfig_from_offsets(off, k5, akcipher_base);
+    // AF round 2: a resolved gate whose hook validated but whose
+    // recorder did not load is a link/load failure — refuse bring-up
+    // loudly (proceeding would earn P2/P3 credit with zero lengths
+    // recorded). Masked, unvalidated, darkened, and legacy (`None`)
+    // programs legitimately read `Missing` and never refuse here.
+    if let Some(refusal) = resolved_gate_refusal(&core, &route, field_config, &statuses) {
+        return Err(refusal);
+    }
+    let mut cfg = kconfig_from_offsets(off, k5, akcipher_base);
+    // v0.5.0 perf field config (H1 prototype, additive): when the
+    // campaign driver exports KRYPROBE_PERF_FIELDS, force the masked
+    // gates off (offsets retained). Unset/empty/unknown keeps the
+    // resolved gates (unknown warns loudly inside `active_config`;
+    // `field_config` was read once above for the AF entry filter).
+    if let Some(config) = field_config {
+        cfg = crate::perf_fields::mask_kconfig(cfg, config);
+    }
     map_update_bytes(
         &loaded.maps.config,
         &0u32.to_le_bytes(),
@@ -1590,7 +2207,38 @@ pub fn load_kcrypto_staged(
         "kcrypto_configured/kcfg",
     )
     .map_err(ConfiguredError::Configure)?;
-    Ok(StagedKcrypto { loaded, statuses })
+    // H1 judge evidence (input-free: config + effective gate words
+    // only). The api-returns sensor never consults LCFG, so
+    // tfm_flags_present reports 0 (inactive on this profile).
+    if let Some(config) = field_config {
+        eprintln!(
+            "{}",
+            crate::perf_fields::render_evidence(
+                config,
+                crate::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
+                cfg.aead_len_ok != 0,
+                cfg.setkey_ok != 0,
+                false,
+            )
+        );
+        // AF gate-attach: name the mask-withheld programs (never
+        // silent — the masked programs' absence is provable from
+        // this line + the gate words above + row counts). Unmasked
+        // configs print nothing further.
+        if let Some(line) = crate::perf_fields::render_unattached_masked(config) {
+            eprintln!("{line}");
+        }
+    }
+    // AF round 3: carry the gated triples across the stage
+    // boundary — derived ONCE here by the shared `gated_programs`
+    // (the same triples the round-2 guard above consulted); the
+    // attach half consumes them (it cannot re-derive validation).
+    let gated = carried_gated_programs(&core, &route, field_config);
+    Ok(StagedKcrypto {
+        loaded,
+        statuses,
+        gated,
+    })
 }
 
 /// Staged bring-up, second half: fence-open + attach every loaded
@@ -1617,12 +2265,18 @@ pub fn load_kcrypto_staged(
 /// programs as kcrypto — never as the uprobe self-probe.
 ///
 /// Succeeds iff at least one point attaches (the load rule, mapped
-/// forward); a total attach failure drops everything (RAII) and
-/// returns the per-point outcomes in the error. Per-point
-/// outcomes also ride the sensor (D4.2 — retained, never
-/// dropped, for the live audit and doctor).
+/// forward) AND every AF-gated recorder carried in
+/// [`StagedKcrypto::gated`] attaches (round 3 — a gated `link_create`
+/// failure refuses even when another program attached); a total
+/// attach failure drops everything (RAII) and returns the per-point
+/// outcomes in the error. Per-point outcomes also ride the sensor
+/// (D4.2 — retained, never dropped, for the live audit and doctor).
 pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto, ConfiguredError> {
-    let StagedKcrypto { loaded, statuses } = staged;
+    let StagedKcrypto {
+        loaded,
+        statuses,
+        gated,
+    } = staged;
     // ctx-v1 fence open (ADR-0009): explicit `CLOSED = 0` before the
     // first attach — admission is open by construction from here on.
     crate::kcrypto_fence::open_kernel_fence(&loaded.maps).map_err(ConfiguredError::Configure)?;
@@ -1673,6 +2327,22 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
     }
     if links.is_empty() {
         return Err(ConfiguredError::NoPointAttached { points });
+    }
+    // AF round 3: a gated recorder that loaded OK but failed
+    // `link_create` refuses bring-up loudly — the round-2 guard
+    // passed (Loaded), yet proceeding would earn P2/P3 credit with
+    // zero lengths recorded (the at-least-one rule would otherwise
+    // return a live sensor). Lives INSIDE this function so both
+    // entries are covered: the K2 atomic `load_kcrypto_configured`
+    // and direct staged-halves users (BPF1 baseline path). The
+    // total-failure arm above keeps `NoPointAttached`; this arm
+    // fires only when at least one point attached. The typed
+    // refusal names program + gate + symbol + attach detail
+    // (simple and loud — the diagnosis rides the message, and the
+    // same `ResolvedGateUnattached → Denied` backend mapping as
+    // round 2 applies).
+    if let Some(refusal) = gated_attach_refusal(&gated, &points) {
+        return Err(refusal);
     }
     Ok(ConfiguredKcrypto {
         loaded,
@@ -2574,6 +3244,31 @@ fn lifecycle_offsets_from_btf(btf: &Btf) -> Result<LifecycleOffsets, BtfError> {
         "cra_driver_name",
         LIFECYCLE_NAME_BOUND,
     )?;
+    // v8 algorithm word (hard like `alg_drv`): `cra_name` is a
+    // fundamental `crypto_alg` member — absence refuses the arm.
+    let alg_name =
+        btf.member_bytes_in(alg_entry, "crypto_alg", "cra_name", LIFECYCLE_NAME_BOUND)?;
+    // v8 entry-context group (soft, K5 precedent): `flags` proves
+    // exact 4-byte width, `group_leader` proves its pointer target
+    // is THE `task_struct` root, `start_time` proves by offset
+    // (the K5 ctx-v1 precedent). Any leg missing zeroes the group
+    // (`entry_present` false) — the op programs then never fill
+    // pair words (pairing stays honestly unknown, arm proceeds).
+    let task_entry = btf.find_struct("task_struct").ok();
+    let entry_flags =
+        task_entry.and_then(|e| btf.member_counter_in(e, "task_struct", "flags").ok());
+    let entry_leader = task_entry.and_then(|e| {
+        btf.member_ptr_target_in(e, "task_struct", "group_leader", "task_struct")
+            .ok()
+            .filter(|(_, tgt)| *tgt == e)
+            .map(|(off, _)| off)
+    });
+    let entry_start = btf.member_offset("task_struct", "start_time").ok();
+    let (entry_present, (task_flags, task_group_leader, task_start_time)) =
+        match (entry_flags, entry_leader, entry_start) {
+            (Some(f), Some(g), Some(s)) => (true, (f, g, s)),
+            _ => (false, (0, 0, 0)),
+        };
     let (sk_base, sk_tfm_id) =
         btf.member_embedded_target_in(sk_entry, "crypto_skcipher", "base", "crypto_tfm")?;
     if sk_tfm_id != tfm_entry {
@@ -2642,6 +3337,16 @@ fn lifecycle_offsets_from_btf(btf: &Btf) -> Result<LifecycleOffsets, BtfError> {
     let aead_req_cryptlen = btf.member_counter_in(adreq_entry, "aead_request", "cryptlen")?;
     let aead_req_assoclen = btf.member_counter_in(adreq_entry, "aead_request", "assoclen")?;
     let aead_authsize = btf.member_counter_in(aead_entry, "crypto_aead", "authsize")?;
+    // P1 allocation-time flags word (soft like refcnt: absence
+    // resolves to layout-unavailable evidence, never a refusal;
+    // present-but-misshapen refuses — a lying type would snapshot
+    // unrelated storage as flags).
+    let (tfm_flags_off, tfm_flags_present) =
+        match btf.member_counter_in(tfm_entry, "crypto_tfm", "crt_flags") {
+            Ok(off) => (off, true),
+            Err(BtfError::MissingMember { .. } | BtfError::MissingType { .. }) => (0, false),
+            Err(other) => return Err(other),
+        };
     let (refcnt_off, refcnt_present) =
         match btf.member_counter_in(tfm_entry, "crypto_tfm", "refcnt") {
             Ok(off) => (off, true),
@@ -2668,6 +3373,14 @@ fn lifecycle_offsets_from_btf(btf: &Btf) -> Result<LifecycleOffsets, BtfError> {
         aead_req_assoclen,
         aead_base,
         aead_authsize,
+        tfm_flags_off,
+        tfm_flags_present,
+        alg_name,
+        task_flags,
+        pf_kthread: PF_KTHREAD,
+        task_group_leader,
+        task_start_time,
+        entry_present,
     })
 }
 
@@ -3276,10 +3989,15 @@ mod tests {
         b.word(2);
         b.word(1);
         b.word(64);
-        // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
+        // [5] STRUCT crypto_alg { cra_name: [4] @60,
+        // cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
+        let o_aname = b.str("cra_name");
         let o_drv = b.str("cra_driver_name");
         let mut alg: Vec<(u32, u32, u32)> = Vec::new();
+        if let Some(ty) = shape("crypto_alg", "cra_name", 4) {
+            alg.push((o_aname, ty, 60 * 8));
+        }
         if let Some(ty) = shape("crypto_alg", "cra_driver_name", 4) {
             alg.push((o_drv, ty, 188 * 8));
         }
@@ -3289,11 +4007,16 @@ mod tests {
         }
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
-        // [7] STRUCT crypto_tfm { __crt_alg: [6] @32, refcnt: [3] @40 }.
+        // [7] STRUCT crypto_tfm { crt_flags: [1] @0, __crt_alg: [6]
+        // @32, refcnt: [3] @40 }.
         let o_tfm = b.str("crypto_tfm");
         let o_crt = b.str("__crt_alg");
+        let o_crtflags = b.str("crt_flags");
         let o_refcnt = b.str("refcnt");
         let mut tfm: Vec<(u32, u32, u32)> = Vec::new();
+        if let Some(ty) = shape("crypto_tfm", "crt_flags", 1) {
+            tfm.push((o_crtflags, ty, 0));
+        }
         if let Some(ty) = shape("crypto_tfm", "__crt_alg", 6) {
             tfm.push((o_crt, ty, 32 * 8));
         }
@@ -3415,8 +4138,39 @@ mod tests {
                 aead_req_assoclen: 4,
                 aead_base: 8,
                 aead_authsize: 0,
+                tfm_flags_off: 0,
+                tfm_flags_present: true,
+                alg_name: 60,
+                task_flags: 0,
+                pf_kthread: PF_KTHREAD,
+                task_group_leader: 0,
+                task_start_time: 0,
+                entry_present: false,
             }
         );
+    }
+
+    #[test]
+    fn synthetic_lifecycle_tfmflags_absence_is_soft_but_shape_is_hard() {
+        // P1: `crypto_tfm.crt_flags` absence resolves soft (flags
+        // evidence stays layout-unavailable, never a zero-chase);
+        // present-but-misshapen (PTR/array where the 4-byte scalar
+        // belongs) is drift and fails closed. A 4-byte struct
+        // wrapper with a proven counter word at 0 qualifies under
+        // the shared `member_counter_in` proof (the refcnt
+        // precedent in this same resolver) — the flags word read
+        // is the same storage either way.
+        let bytes = lifecycle_fixture(None, Some(("crypto_tfm", "crt_flags")));
+        let off = resolve_lifecycle_offsets_from(&bytes).expect("absence is soft");
+        assert!(!off.tfm_flags_present);
+        assert_eq!(off.tfm_flags_off, 0);
+        for bad_ty in [6u32, 4u32] {
+            let bytes = lifecycle_fixture(Some(("crypto_tfm", "crt_flags", bad_ty)), None);
+            assert!(
+                resolve_lifecycle_offsets_from(&bytes).is_err(),
+                "crt_flags type {bad_ty} must refuse"
+            );
+        }
     }
 
     #[test]
@@ -3535,7 +4289,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
@@ -3633,11 +4389,19 @@ mod tests {
                 req_flags: 40,
                 refcnt_off: 40,
                 refcnt_present: true,
+                tfm_flags_off: 0,
+                tfm_flags_present: false,
                 aead_req_base: 32,
                 aead_req_cryptlen: 0,
                 aead_req_assoclen: 4,
                 aead_base: 8,
                 aead_authsize: 0,
+                alg_name: 60,
+                task_flags: 0,
+                pf_kthread: PF_KTHREAD,
+                task_group_leader: 0,
+                task_start_time: 0,
+                entry_present: false,
             }
         );
     }
@@ -3662,7 +4426,9 @@ mod tests {
         // [4] STRUCT crypto_alg { cra_driver_name: [3] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 3, 60 * 8);
         b.member(o_drv, 3, 188 * 8);
         // [5] PTR -> [4].
         b.rec(0, KIND_PTR, 0, false, 4);
@@ -3739,7 +4505,9 @@ mod tests {
         // [4] STRUCT crypto_alg { cra_driver_name: [3] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 3, 60 * 8);
         b.member(o_drv, 3, 188 * 8);
         // [5] PTR -> [4].
         b.rec(0, KIND_PTR, 0, false, 4);
@@ -4006,7 +4774,7 @@ mod tests {
         // ctx-v1 lifetime pairs + R4-M1 scan bounds): the 9
         // aggregate head offsets + the route-scoped akcipher link
         // (8, the live value — passed separately since tier-2
-        // MAJOR#2) + PF_KTHREAD → the 104B KCFG wire layout in C2
+        // MAJOR#2) + PF_KTHREAD → the 124B KCFG wire layout in C2
         // word order, with the K5
         // attribution offsets + flags
         // verbatim in the tail (a false flag pairs with group zeros
@@ -4047,9 +4815,15 @@ mod tests {
             start_ok: true,
             task_group_leader_off: 1392,
             gl_ok: true,
+            aead_assoclen_off: 40,
+            aead_authsize_off: 0,
+            aead_base_off: 8,
+            sk_base_off: 24,
+            aead_len_ok: true,
+            setkey_ok: true,
         };
         let cfg = kconfig_from_offsets(off, k5, 8);
-        let mut want = [0u8; 104];
+        let mut want = [0u8; 124];
         for (i, word) in [
             32u32, 32, 32, 60, 188, 44, PF_KTHREAD, 52, 48, 8, 8, 1432, 1424, 1648, 0, 0, 0, 0,
         ]
@@ -4067,6 +4841,15 @@ mod tests {
         want[92..96].copy_from_slice(&128u32.to_le_bytes());
         want[96..100].copy_from_slice(&64u32.to_le_bytes());
         want[100..104].copy_from_slice(&68u32.to_le_bytes());
+        // v0.5.0 P2/P3 tail: the AEAD-length + frontend-base words
+        // with their gates (verbatim projection, like the K5 legs —
+        // only the resolver pairs flags with group zeros).
+        want[104..108].copy_from_slice(&40u32.to_le_bytes());
+        want[108..112].copy_from_slice(&0u32.to_le_bytes());
+        want[112..116].copy_from_slice(&8u32.to_le_bytes());
+        want[116..120].copy_from_slice(&24u32.to_le_bytes());
+        want[120] = 1;
+        want[121] = 1;
         assert_eq!(cfg.to_bytes(), want);
     }
 
@@ -4179,8 +4962,165 @@ mod tests {
                 start_ok: true,
                 task_group_leader_off: 1392,
                 gl_ok: true,
+                // The K5 fixture carries no P2/P3 types: both groups
+                // fail soft (flags false, words zero) without
+                // disturbing the resolved groups.
+                aead_assoclen_off: 0,
+                aead_authsize_off: 0,
+                aead_base_off: 0,
+                sk_base_off: 0,
+                aead_len_ok: false,
+                setkey_ok: false,
             }
         );
+    }
+
+    /// Synthetic P2/P3 image: `crypto_tfm` (bare STRUCT root),
+    /// `crypto_aead` (`authsize` exact-u32 @ 0 + `base` embedded
+    /// `crypto_tfm` @ 8), `crypto_skcipher` (`base` embedded
+    /// `crypto_tfm` @ 24), `aead_request` (`assoclen` exact-u32 @ 40).
+    /// `drop` omits one member entirely (group fail-soft proof);
+    /// `retype` swaps one member's type id (shape fail-soft proof —
+    /// e.g. a PTR where the proof needs an embedded STRUCT).
+    fn p2p3_fixture(drop: Option<(&str, &str)>, retype: Option<(&str, &str, u32)>) -> Vec<u8> {
+        let mut b = BtfBuild::new();
+        // [1] INT (shared exact-u32 member type).
+        b.rec(0, KIND_INT, 0, false, 4);
+        b.word(0x0100_0020);
+        // [2] PTR (retype target: a pointer where a scalar or an
+        // embedded struct belongs must fail the shape proof).
+        b.rec(0, KIND_PTR, 0, false, 1);
+        let mut named = |name: &str, size: u32, members: &[(&str, u32, u32)]| {
+            let o_name = b.str(name);
+            let kept: Vec<(&str, u32, u32)> = members
+                .iter()
+                .copied()
+                .filter(|(member, _, _)| drop != Some((name, *member)))
+                .map(|(member, ty, byte)| {
+                    let ty = match retype {
+                        Some((t, m, swap)) if t == name && m == member => swap,
+                        _ => ty,
+                    };
+                    (member, ty, byte)
+                })
+                .collect();
+            b.rec(o_name, KIND_STRUCT, kept.len() as u32, false, size);
+            for (member, ty, byte) in kept {
+                let o_member = b.str(member);
+                b.member(o_member, ty, byte * 8);
+            }
+        };
+        named("crypto_tfm", 64, &[]);
+        named("crypto_skcipher", 88, &[("base", 3, 24)]);
+        named("crypto_aead", 72, &[("authsize", 1, 0), ("base", 3, 8)]);
+        named("aead_request", 64, &[("assoclen", 1, 40)]);
+        b.finish()
+    }
+
+    #[test]
+    fn synthetic_p2p3_offsets_resolve_exact() {
+        let bytes = p2p3_fixture(None, None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("P2/P3 fixture resolves");
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off,
+                off.sk_base_off,
+                off.aead_len_ok,
+                off.setkey_ok,
+            ),
+            (40, 0, 8, 24, true, true)
+        );
+    }
+
+    #[test]
+    fn synthetic_p2p3_missing_member_fails_soft_per_group() {
+        // One missing AEAD scalar fails the AEAD-LEN group only
+        // (flag false, scalar words zero — the twins read nothing)
+        // while the proven shared base word is still carried for
+        // the setkey leg; the setkey group still resolves.
+        let bytes = p2p3_fixture(Some(("aead_request", "assoclen")), None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off
+            ),
+            (0, 0, 8)
+        );
+        assert!(off.setkey_ok);
+        assert_eq!(off.sk_base_off, 24);
+        // Symmetric case: a missing `authsize` carries the proven
+        // base the same way (the setkey leg never depends on the
+        // scalar legs).
+        let bytes = p2p3_fixture(Some(("crypto_aead", "authsize")), None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off
+            ),
+            (0, 0, 8)
+        );
+        assert!(off.setkey_ok);
+        assert_eq!(off.sk_base_off, 24);
+        // One missing base zeroes the SETKEY group only; the AEAD-LEN
+        // group still resolves (the AEAD legs need only the AEAD
+        // base, never the skcipher one).
+        let bytes = p2p3_fixture(Some(("crypto_skcipher", "base")), None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.setkey_ok);
+        assert_eq!(off.sk_base_off, 0);
+        assert!(off.aead_len_ok);
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off
+            ),
+            (40, 0, 8)
+        );
+        // A missing AEAD base zeroes BOTH groups (shared leg).
+        let bytes = p2p3_fixture(Some(("crypto_aead", "base")), None);
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        assert!(!off.setkey_ok);
+        assert_eq!(
+            (
+                off.aead_assoclen_off,
+                off.aead_authsize_off,
+                off.aead_base_off
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn synthetic_p2p3_wrong_shapes_fail_soft() {
+        // A PTR where the proof needs an exact-u32 scalar: the AEAD
+        // scalar at a lying offset must not resolve (reading through
+        // it would mis-chase).
+        let bytes = p2p3_fixture(None, Some(("aead_request", "assoclen", 2)));
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        // A PTR where the proof needs an embedded `crypto_tfm`: both
+        // groups fail soft (the AEAD base is the shared leg).
+        let bytes = p2p3_fixture(None, Some(("crypto_aead", "base", 2)));
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.aead_len_ok);
+        assert!(!off.setkey_ok);
+        // An embedded STRUCT of the wrong TYPE (skcipher base bound
+        // to `crypto_aead` instead of `crypto_tfm`): the setkey
+        // group fails soft (rival-def refusal, lifecycle precedent).
+        let bytes = p2p3_fixture(None, Some(("crypto_skcipher", "base", 5)));
+        let off = resolve_kcrypto_offsets_from(&bytes).expect("fail-soft never errs");
+        assert!(!off.setkey_ok);
+        assert!(off.aead_len_ok);
     }
 
     #[test]
@@ -4662,6 +5602,157 @@ mod tests {
         );
     }
 
+    /// RNG route fixture: exact `crypto_rng_reset` FUNC (3-arg
+    /// `(tfm, seed, slen)` + s32 return) plus STRUCT `crypto_rng`
+    /// whose `base` member shape follows `link`: `Some(bits)` puts
+    /// an embedded STRUCT `crypto_tfm` at that bit offset, `None`
+    /// leaves the frontend memberless. All other route symbols
+    /// absent. Ids: [1] frontend, [2] tfm entry, [3] PTR→[1],
+    /// [4] u8, [5] PTR→[4], [6] u32, [7] s32, [8] proto, [9] FUNC.
+    fn rng_reset_gate_fixture(link: Option<u32>) -> Vec<u8> {
+        let mut b = BtfBuild::new();
+        let o_rng = b.str("crypto_rng");
+        let o_base = b.str("base");
+        let o_tfm = b.str("crypto_tfm");
+        let o_reset = b.str("crypto_rng_reset");
+        match link {
+            Some(bits) => {
+                b.rec(o_rng, KIND_STRUCT, 1, false, 32); // [1]
+                b.member(o_base, 2, bits);
+            }
+            None => {
+                b.rec(o_rng, KIND_STRUCT, 0, false, 32); // [1]
+            }
+        }
+        b.rec(o_tfm, KIND_STRUCT, 0, false, 32); // [2] entry
+        b.rec(0, KIND_PTR, 0, false, 1); // [3]
+        b.int_enc("unsigned char", 1, 8, 0, 0); // [4]
+        b.rec(0, KIND_PTR, 0, false, 4); // [5]
+        b.int_enc("unsigned int", 4, 32, 0, 0); // [6]
+        b.int_enc("int", 4, 32, 0, 1); // [7]
+        b.rec(0, KIND_FUNC_PROTO, 3, false, 7); // [8]
+        for ty in [3u32, 5, 6] {
+            b.word(0);
+            b.word(ty);
+        }
+        b.rec(o_reset, KIND_FUNC, 1, false, 8); // [9]
+        b.finish()
+    }
+
+    #[test]
+    fn rng_base_link_proves_zero_offset() {
+        // v0.5.0 Issue 5: `crypto_rng.base` is a first-member
+        // embedded STRUCT `crypto_tfm` — the gate proves offset 0.
+        let bytes = rng_reset_gate_fixture(Some(0));
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert_eq!(rng_base_from_btf(&btf).expect("link proves"), 0);
+    }
+
+    #[test]
+    fn rng_base_gate_validates_proven_link() {
+        // A proven first-member link admits the reset hook: the
+        // validated prototype + the link proof land it in `ids`.
+        let bytes = rng_reset_gate_fixture(Some(0));
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert_eq!(route.ids.get("crypto_rng_reset"), Some(&9));
+        assert!(!route.missing.iter().any(|n| n == "crypto_rng_reset"));
+        assert!(
+            !route
+                .incompatible
+                .iter()
+                .any(|d| d.symbol == "crypto_rng_reset"),
+            "proven link attaches: {:?}",
+            route.incompatible
+        );
+    }
+
+    #[test]
+    fn rng_base_gate_darkens_moved_link() {
+        // The BPF chases the reset `tfm` as `crypto_tfm` with no
+        // added offset, so a `base` at any nonzero offset darkens
+        // the hook (loud `incompatible`, never attached, never
+        // mislabeled `missing`).
+        let bytes = rng_reset_gate_fixture(Some(64));
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert!(!route.ids.contains_key("crypto_rng_reset"));
+        assert!(!route.missing.iter().any(|n| n == "crypto_rng_reset"));
+        let drift = route
+            .incompatible
+            .iter()
+            .find(|d| d.symbol == "crypto_rng_reset")
+            .expect("moved link darkens, not missing");
+        assert!(
+            drift.reason.contains("crypto_rng.base"),
+            "link-specific reason: {}",
+            drift.reason
+        );
+    }
+
+    #[test]
+    fn rng_base_gate_darkens_missing_link() {
+        // A frontend without the `base` member proves nothing —
+        // same loud darken as a moved link.
+        let bytes = rng_reset_gate_fixture(None);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let route = btf_route_ids_from_btf(&btf);
+        assert!(!route.ids.contains_key("crypto_rng_reset"));
+        assert!(!route.missing.iter().any(|n| n == "crypto_rng_reset"));
+        assert!(
+            route
+                .incompatible
+                .iter()
+                .any(|d| d.symbol == "crypto_rng_reset"),
+            "missing link darkens: {:?}",
+            route.incompatible
+        );
+    }
+
+    #[test]
+    fn route_tables_carry_rng_reset_index_parallel() {
+        // The accepted reset route rides the route tables: symbol
+        // and program entries exist and map back index-parallel.
+        let pos = KCRYPTO_ROUTE_SYMBOLS
+            .iter()
+            .position(|n| *n == "crypto_rng_reset")
+            .expect("reset symbol in route table");
+        assert_eq!(
+            KCRYPTO_ROUTE_PROGRAMS[pos], "kcrypto_rngreset",
+            "program entry index-parallel with symbol"
+        );
+        assert_eq!(
+            route_symbol_for_program("kcrypto_rngreset"),
+            Some("crypto_rng_reset")
+        );
+    }
+
+    #[test]
+    fn route_buckets_cover_reset_exactly_once_live() {
+        // Unknown-vs-zero on live BTF (unprivileged): the reset
+        // route lands in exactly one bucket — validated, absent,
+        // or drifted — never silent, never double-counted. Loud
+        // skip when BTF is unreadable (nothing to prove).
+        let bytes = match vmlinux_btf_bytes() {
+            Ok(bytes) => bytes,
+            Err(detail) => {
+                println!("SKIP: live BTF unreadable ({detail}) — no bucket to prove");
+                return;
+            }
+        };
+        let btf = Btf::parse(bytes).expect("live BTF parses");
+        let route = btf_route_ids_from_btf(&btf);
+        let hits = u32::from(route.ids.contains_key("crypto_rng_reset"))
+            + u32::from(route.missing.iter().any(|n| n == "crypto_rng_reset"))
+            + u32::from(
+                route
+                    .incompatible
+                    .iter()
+                    .any(|d| d.symbol == "crypto_rng_reset"),
+            );
+        assert_eq!(hits, 1, "reset lands in exactly one bucket");
+    }
+
     /// Core bucket fixture: exact `crypto_skcipher_encrypt`
     /// (validates), 2-arg `crypto_aead_encrypt` (arity drift),
     /// all other core symbols absent.
@@ -4862,6 +5953,776 @@ mod tests {
         );
         assert_eq!(route.ids.len(), 1);
         assert!(route.incompatible.is_empty());
+    }
+
+    #[test]
+    fn expected_attach_points_twin_rule_both_ways() {
+        // L3 Y1: expected counts programs (one link per program,
+        // twins included), so each validated AEAD main admits its
+        // lengths twin — and only validated mains do. Unprivileged:
+        // pure coverage construction, no BTF reads.
+        let coverage_for = |core: &[&str], route: &[&str]| HookCoverage {
+            core: CoreResolution {
+                ids: core
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| ((*name).to_owned(), i as u32 + 1))
+                    .collect(),
+                missing: Vec::new(),
+                incompatible: Vec::new(),
+            },
+            route: RouteResolution {
+                ids: route
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| ((*name).to_owned(), i as u32 + 101))
+                    .collect(),
+                missing: Vec::new(),
+                incompatible: Vec::new(),
+            },
+            darkened: Vec::new(),
+        };
+        // The twin rule derives from the program↔symbol table (never
+        // a hardcoded total): every twin main is a core symbol, so
+        // the `core.ids` lookup keys off the right bucket, and every
+        // twin section is distinct from its main's (no entry
+        // collision in the staged loader).
+        for (twin_section, main) in KCRYPTO_TWIN_SECTIONS {
+            assert!(
+                KCRYPTO_SYMBOLS.contains(main),
+                "twin main {main} is a core symbol"
+            );
+            assert_ne!(*twin_section, *main);
+        }
+        assert_eq!(KCRYPTO_TWIN_SECTIONS.len(), 2);
+        // Full validation: 9 core + 11 route hooks + 2 twins.
+        let full = coverage_for(KCRYPTO_SYMBOLS, KCRYPTO_ROUTE_SYMBOLS);
+        assert_eq!(expected_attach_points(&full), 22);
+        // Validated AEAD mains → twins counted (sparse rest: the
+        // rule keys off the mains alone, not the full table).
+        let aead_only = coverage_for(&["crypto_aead_encrypt", "crypto_aead_decrypt"], &[]);
+        assert_eq!(expected_attach_points(&aead_only), 4);
+        // One validated main → exactly its twin.
+        let one_main = coverage_for(&["crypto_alloc_tfm_node", "crypto_aead_encrypt"], &[]);
+        assert_eq!(expected_attach_points(&one_main), 3);
+        // Missing mains → twins excluded (one side validated here
+        // would still admit one; neither is, so zero).
+        let no_aead = coverage_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"], &[]);
+        assert_eq!(expected_attach_points(&no_aead), 2);
+        // No-AEAD boundary: route-only validation admits no twins.
+        let route_only = coverage_for(&[], &["crypto_ahash_init", "crypto_rng_reset"]);
+        assert_eq!(expected_attach_points(&route_only), 2);
+        // Drifted/darkened mains → twins excluded: the mains sit in
+        // `incompatible` (never `ids`), so the rule admits nothing.
+        let mut dark = coverage_for(&["crypto_alloc_tfm_node", "crypto_aead_encrypt"], &[]);
+        dark.core.incompatible.push(CoreDrift {
+            symbol: "crypto_aead_decrypt".to_owned(),
+            reason: "arity drift".to_owned(),
+        });
+        assert_eq!(expected_attach_points(&dark), 3);
+        // Darkened through the production strip: AEAD validated
+        // admits twins, then the family darken strips the mains and
+        // the twins drop with them (same fate as the staged
+        // loader's twin entries).
+        let mut coverage = coverage_for(
+            &[
+                "crypto_alloc_tfm_node",
+                "crypto_aead_encrypt",
+                "crypto_aead_decrypt",
+            ],
+            &["crypto_rng_reset"],
+        );
+        assert_eq!(expected_attach_points(&coverage), 6);
+        strip_darkened_family(
+            &mut coverage.core,
+            &mut coverage.route,
+            &FamilyDarken {
+                family: CoreFamily::Aead,
+                reason: "aead offsets unproven: boom".to_owned(),
+                error: BtfError::BadBtf {
+                    reason: "boom".to_owned(),
+                },
+            },
+        );
+        assert_eq!(expected_attach_points(&coverage), 2);
+    }
+
+    #[test]
+    fn setkey_leg_symbol_derives_from_route_table() {
+        // AF gate-attach: the entry filter keys off the
+        // index-parallel route tables, never hardcoded symbols —
+        // exactly the two setkey-leg route symbols read true, every
+        // other route symbol and every core symbol reads false.
+        let mut leg_symbols = Vec::new();
+        for symbol in KCRYPTO_ROUTE_SYMBOLS {
+            if setkey_leg_symbol(symbol) {
+                leg_symbols.push(*symbol);
+            }
+        }
+        assert_eq!(
+            leg_symbols,
+            ["crypto_skcipher_setkey", "crypto_aead_setkey"]
+        );
+        for symbol in KCRYPTO_SYMBOLS {
+            assert!(!setkey_leg_symbol(symbol), "{symbol}");
+        }
+        assert!(!setkey_leg_symbol("crypto_aead_encrypt_len"));
+        assert!(!setkey_leg_symbol("nope"));
+        // The program tables agree both ways (single source of
+        // truth for the gated names).
+        assert_eq!(SETKEY_LEG_PROGRAMS.len(), 2);
+        assert_eq!(AEADLEN_TWIN_PROGRAMS.len(), 2);
+        for program in SETKEY_LEG_PROGRAMS {
+            assert!(is_setkey_leg(program));
+            assert!(!is_aeadlen_twin(program));
+        }
+        for program in AEADLEN_TWIN_PROGRAMS {
+            assert!(is_aeadlen_twin(program));
+            assert!(!is_setkey_leg(program));
+        }
+    }
+
+    #[test]
+    fn twin_main_spellings_agree() {
+        // AF2-1: the round-2 guard maps twin→main via
+        // `core_symbol_for_program`'s explicit arms while the entry
+        // filter and expectation read `KCRYPTO_TWIN_SECTIONS` — pin all
+        // three spellings together so they can never desync into a
+        // false refusal or a silent tier-2-gap miss.
+        let guarded: Vec<&str> = AEADLEN_TWIN_PROGRAMS
+            .iter()
+            .map(|program| {
+                core_symbol_for_program(program)
+                    .unwrap_or_else(|| panic!("twin {program} unmappable"))
+            })
+            .collect();
+        assert_eq!(guarded.len(), KCRYPTO_TWIN_SECTIONS.len());
+        for (section, main) in KCRYPTO_TWIN_SECTIONS {
+            assert_eq!(section.to_string(), format!("{main}_len"));
+            assert!(guarded.contains(main), "{main}");
+        }
+    }
+
+    #[test]
+    fn expected_attach_points_for_subtracts_masked_only() {
+        // AF gate-attach: the masked expectation is the unmasked
+        // base minus validated-but-masked programs only — same rule
+        // as the staged loader's entry filter. Unprivileged: pure
+        // coverage construction, no BTF reads, no env reads (the
+        // config passes explicitly, so no test pollutes another).
+        use crate::perf_fields::FieldConfig;
+        let coverage_for = |core: &[&str], route: &[&str]| HookCoverage {
+            core: CoreResolution {
+                ids: core
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| ((*name).to_owned(), i as u32 + 1))
+                    .collect(),
+                missing: Vec::new(),
+                incompatible: Vec::new(),
+            },
+            route: RouteResolution {
+                ids: route
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| ((*name).to_owned(), i as u32 + 101))
+                    .collect(),
+                missing: Vec::new(),
+                incompatible: Vec::new(),
+            },
+            darkened: Vec::new(),
+        };
+        // Full validation: base 22; legacy None reads the base.
+        let full = coverage_for(KCRYPTO_SYMBOLS, KCRYPTO_ROUTE_SYMBOLS);
+        assert_eq!(expected_attach_points_for(&full, None), 22);
+        // Unmasked configs read the base exactly (combined/default
+        // behavior unchanged; p6-focus masks nothing).
+        assert_eq!(
+            expected_attach_points_for(&full, Some(FieldConfig::Combined)),
+            22
+        );
+        assert_eq!(
+            expected_attach_points_for(&full, Some(FieldConfig::P6TimestampFocus)),
+            22
+        );
+        // Isolated configs drop exactly their masked programs.
+        assert_eq!(
+            expected_attach_points_for(&full, Some(FieldConfig::P2Only)),
+            20
+        );
+        assert_eq!(
+            expected_attach_points_for(&full, Some(FieldConfig::P3Only)),
+            20
+        );
+        assert_eq!(
+            expected_attach_points_for(&full, Some(FieldConfig::P1Only)),
+            18
+        );
+        assert_eq!(
+            expected_attach_points_for(&full, Some(FieldConfig::P4Only)),
+            18
+        );
+        // Masked-but-never-validated subtracts nothing (no double
+        // exclusion with missing/drifted/darkened): route-only
+        // coverage without setkey symbols keeps its base under p3.
+        let route_only = coverage_for(&[], &["crypto_ahash_init", "crypto_rng_reset"]);
+        assert_eq!(expected_attach_points(&route_only), 2);
+        assert_eq!(
+            expected_attach_points_for(&route_only, Some(FieldConfig::P3Only)),
+            2
+        );
+        assert_eq!(
+            expected_attach_points_for(&route_only, Some(FieldConfig::P2Only)),
+            2
+        );
+        // One validated setkey symbol under p3 drops exactly one.
+        let one_setkey = coverage_for(&[], &["crypto_ahash_init", "crypto_aead_setkey"]);
+        assert_eq!(
+            expected_attach_points_for(&one_setkey, Some(FieldConfig::P3Only)),
+            1
+        );
+        // Twins: validated mains under p2 drop their twins; p3
+        // (aead resolved) keeps them.
+        let aead_only = coverage_for(&["crypto_aead_encrypt", "crypto_aead_decrypt"], &[]);
+        assert_eq!(
+            expected_attach_points_for(&aead_only, Some(FieldConfig::P2Only)),
+            2
+        );
+        assert_eq!(
+            expected_attach_points_for(&aead_only, Some(FieldConfig::P3Only)),
+            4
+        );
+        // Missing mains under p2: twins already excluded from the
+        // base, nothing further to subtract.
+        let no_aead = coverage_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"], &[]);
+        assert_eq!(
+            expected_attach_points_for(&no_aead, Some(FieldConfig::P2Only)),
+            2
+        );
+    }
+
+    #[test]
+    fn resolved_gate_refusal_ignores_masked_missing() {
+        // AF round 2, rule 1: masked (Off) + Missing is the LEGIT
+        // round-1 withhold — never refuse, however many gated
+        // programs read Missing. Unprivileged: pure coverage +
+        // status construction, no BTF reads, no env reads.
+        use crate::perf_fields::FieldConfig;
+        let core = core_for(KCRYPTO_SYMBOLS);
+        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
+        // p3-only masks the setkey legs: both Missing, twins Loaded.
+        let statuses = vec![
+            missing_status(SETKEY_LEG_PROGRAMS[0]),
+            missing_status(SETKEY_LEG_PROGRAMS[1]),
+            loaded_status(AEADLEN_TWIN_PROGRAMS[0]),
+            loaded_status(AEADLEN_TWIN_PROGRAMS[1]),
+        ];
+        assert_eq!(
+            resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &statuses),
+            None
+        );
+        // p2-only masks the twins: mirror image.
+        let statuses = vec![
+            loaded_status(SETKEY_LEG_PROGRAMS[0]),
+            loaded_status(SETKEY_LEG_PROGRAMS[1]),
+            missing_status(AEADLEN_TWIN_PROGRAMS[0]),
+            missing_status(AEADLEN_TWIN_PROGRAMS[1]),
+        ];
+        assert_eq!(
+            resolved_gate_refusal(&core, &route, Some(FieldConfig::P2Only), &statuses),
+            None
+        );
+        // p1-only masks both families: all four Missing, still legit.
+        let statuses = SETKEY_LEG_PROGRAMS
+            .iter()
+            .chain(AEADLEN_TWIN_PROGRAMS.iter())
+            .copied()
+            .map(missing_status)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            resolved_gate_refusal(&core, &route, Some(FieldConfig::P1Only), &statuses),
+            None
+        );
+    }
+
+    #[test]
+    fn resolved_gate_refusal_ignores_unvalidated_missing() {
+        // AF round 2, rule 2: resolved + main/symbol NOT validated +
+        // Missing is LEGIT (no entry possible; the UNPROVEN-GATE
+        // verdict path handles credit) — never refuse.
+        use crate::perf_fields::FieldConfig;
+        // No AEAD mains validated, no setkey symbols validated.
+        let core = core_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"]);
+        let route = route_for(&["crypto_ahash_init", "crypto_rng_reset"]);
+        let all_missing = SETKEY_LEG_PROGRAMS
+            .iter()
+            .chain(AEADLEN_TWIN_PROGRAMS.iter())
+            .copied()
+            .map(missing_status)
+            .collect::<Vec<_>>();
+        // Resolved on one side each (p3: aead; p2: setkey), and both
+        // sides (combined): no validated hook, no refusal.
+        for config in [
+            FieldConfig::P3Only,
+            FieldConfig::P2Only,
+            FieldConfig::Combined,
+        ] {
+            assert_eq!(
+                resolved_gate_refusal(&core, &route, Some(config), &all_missing),
+                None,
+                "{config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_gate_refusal_refuses_validated_missing() {
+        // AF round 2, rule 3: resolved + validated + Missing is a
+        // LINK/LOAD FAILURE — refuse loudly, naming program + gate +
+        // symbol. `Unsupported` and absent (no status at all) refuse
+        // likewise: any non-loaded outcome is never legit here.
+        use crate::perf_fields::FieldConfig;
+        let core = core_for(KCRYPTO_SYMBOLS);
+        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
+        // p3-only (aead resolved): enc twin Missing refuses.
+        let statuses = vec![
+            loaded_status(AEADLEN_TWIN_PROGRAMS[1]),
+            missing_status(AEADLEN_TWIN_PROGRAMS[0]),
+        ];
+        let err = resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &statuses)
+            .expect("validated resolved Missing refuses");
+        assert!(
+            matches!(err, ConfiguredError::ResolvedGateUnattached { .. }),
+            "typed refusal, got {err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("kcrypto_aeadenc_len"), "{text}");
+        assert!(text.contains("aead_len_ok"), "{text}");
+        assert!(text.contains("crypto_aead_encrypt"), "{text}");
+        // p2-only (setkey resolved): aead setkey leg Missing refuses.
+        let statuses = vec![
+            loaded_status(SETKEY_LEG_PROGRAMS[0]),
+            missing_status(SETKEY_LEG_PROGRAMS[1]),
+        ];
+        let err = resolved_gate_refusal(&core, &route, Some(FieldConfig::P2Only), &statuses)
+            .expect("validated resolved Missing refuses");
+        let text = err.to_string();
+        assert!(text.contains("kcrypto_setkey_aead"), "{text}");
+        assert!(text.contains("setkey_ok"), "{text}");
+        assert!(text.contains("crypto_aead_setkey"), "{text}");
+        // A verifier/capability refusal refuses with its reason.
+        let statuses = vec![PointStatus::Unsupported {
+            name: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
+            detail: "verifier".to_owned(),
+        }];
+        let err = resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &statuses)
+            .expect("validated resolved Unsupported refuses");
+        assert!(err.to_string().contains("unsupported:verifier"), "{err}");
+        // No status at all (program absent from the object) refuses.
+        let err = resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &[])
+            .expect("validated resolved absent refuses");
+        assert!(err.to_string().contains("absent"), "{err}");
+    }
+
+    #[test]
+    fn resolved_gate_refusal_accepts_validated_loaded() {
+        // AF round 2, rule 4: resolved + validated + Loaded is normal
+        // — proceed. Qualified kernels (all validated, links succeed)
+        // behave byte-identically to round 1: the check returns None
+        // and prints nothing.
+        use crate::perf_fields::FieldConfig;
+        let core = core_for(KCRYPTO_SYMBOLS);
+        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
+        let all_loaded = SETKEY_LEG_PROGRAMS
+            .iter()
+            .chain(AEADLEN_TWIN_PROGRAMS.iter())
+            .copied()
+            .map(loaded_status)
+            .collect::<Vec<_>>();
+        // Combined and p6-focus resolve everything and mask nothing.
+        for config in [FieldConfig::Combined, FieldConfig::P6TimestampFocus] {
+            assert_eq!(
+                resolved_gate_refusal(&core, &route, Some(config), &all_loaded),
+                None,
+                "{config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_gate_refusal_ignores_legacy_none() {
+        // AF round 2, rule 5: `None` (legacy/unset env) is base
+        // behavior exactly as today — never refuse (no mask to
+        // consult), even with every hook validated and every gated
+        // program Missing.
+        let core = core_for(KCRYPTO_SYMBOLS);
+        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
+        let all_missing = SETKEY_LEG_PROGRAMS
+            .iter()
+            .chain(AEADLEN_TWIN_PROGRAMS.iter())
+            .copied()
+            .map(missing_status)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            resolved_gate_refusal(&core, &route, None, &all_missing),
+            None
+        );
+    }
+
+    #[test]
+    fn resolved_gate_refusal_ignores_darkened() {
+        // AF round 2, darkened families: mains stripped from
+        // `core.ids` (into `incompatible` with `layout unproven`
+        // reasons) read through the unvalidated rule — never refuse,
+        // and the existing Partial path is unchanged.
+        use crate::perf_fields::FieldConfig;
+        let mut core = core_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"]);
+        core.incompatible = vec![
+            CoreDrift {
+                symbol: "crypto_aead_encrypt".to_owned(),
+                reason: "layout unproven: aead offsets".to_owned(),
+            },
+            CoreDrift {
+                symbol: "crypto_aead_decrypt".to_owned(),
+                reason: "layout unproven: aead offsets".to_owned(),
+            },
+        ];
+        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
+        let statuses = vec![
+            missing_status(AEADLEN_TWIN_PROGRAMS[0]),
+            missing_status(AEADLEN_TWIN_PROGRAMS[1]),
+        ];
+        assert_eq!(
+            resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &statuses),
+            None
+        );
+    }
+
+    #[test]
+    fn gated_attach_refusal_refuses_failed() {
+        // AF round 3: gated + attach-Failed refuses bring-up — the
+        // tier-2 hole (loaded OK, `link_create` failed, another
+        // program attached). Typed variant naming program + gate +
+        // symbol + attach detail. Unprivileged: pure construction.
+        let gated = vec![GatedProgram {
+            program: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
+            gate: "aead_len_ok".to_owned(),
+            symbol: "crypto_aead_encrypt".to_owned(),
+        }];
+        // The gated twin failed its link; an ungated main attached
+        // (the at-least-one rule would otherwise return a live
+        // sensor) — still refuses.
+        let points = vec![
+            attached_point("kcrypto_aeadenc"),
+            failed_point(AEADLEN_TWIN_PROGRAMS[0], "ENOMEM"),
+        ];
+        let err = gated_attach_refusal(&gated, &points).expect("gated attach-Failed refuses");
+        assert!(
+            matches!(err, ConfiguredError::ResolvedGateUnattached { .. }),
+            "typed refusal, got {err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("kcrypto_aeadenc_len"), "{text}");
+        assert!(text.contains("aead_len_ok"), "{text}");
+        assert!(text.contains("crypto_aead_encrypt"), "{text}");
+        assert!(text.contains("attach failed: ENOMEM"), "{text}");
+        // Setkey-leg side: same rule, other gate.
+        let gated = vec![GatedProgram {
+            program: SETKEY_LEG_PROGRAMS[1].to_owned(),
+            gate: "setkey_ok".to_owned(),
+            symbol: "crypto_aead_setkey".to_owned(),
+        }];
+        let points = vec![
+            attached_point("kcrypto_aeadenc"),
+            failed_point(SETKEY_LEG_PROGRAMS[1], "EPERM"),
+        ];
+        let err = gated_attach_refusal(&gated, &points).expect("gated attach-Failed refuses");
+        let text = err.to_string();
+        assert!(text.contains("kcrypto_setkey_aead"), "{text}");
+        assert!(text.contains("setkey_ok"), "{text}");
+        assert!(text.contains("crypto_aead_setkey"), "{text}");
+        assert!(text.contains("attach failed: EPERM"), "{text}");
+    }
+
+    #[test]
+    fn gated_attach_refusal_refuses_absent() {
+        // AF round 3: gated + absent outcome refuses defensively —
+        // both no point entry at all and a point with no attach
+        // outcome (the attach loop never saw the program).
+        let gated = vec![GatedProgram {
+            program: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
+            gate: "aead_len_ok".to_owned(),
+            symbol: "crypto_aead_encrypt".to_owned(),
+        }];
+        // No point entry for the gated program (only an attached
+        // ungated main) refuses.
+        let points = vec![attached_point("kcrypto_aeadenc")];
+        let err = gated_attach_refusal(&gated, &points).expect("gated absent-entry refuses");
+        assert!(
+            matches!(err, ConfiguredError::ResolvedGateUnattached { .. }),
+            "typed refusal, got {err:?}"
+        );
+        assert!(err.to_string().contains("attach entry absent"), "{err}");
+        // A point entry with no attach outcome refuses likewise.
+        let points = vec![
+            attached_point("kcrypto_aeadenc"),
+            ConfiguredPoint {
+                name: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
+                load: loaded_status(AEADLEN_TWIN_PROGRAMS[0]),
+                attach: None,
+            },
+        ];
+        let err = gated_attach_refusal(&gated, &points).expect("gated outcome-None refuses");
+        assert!(err.to_string().contains("attach outcome absent"), "{err}");
+    }
+
+    #[test]
+    fn gated_attach_refusal_accepts_attached() {
+        // AF round 3: gated + Attached proceeds — qualified kernels
+        // (all validated, all links succeed) behave byte-identically
+        // to round 2: the check returns None and prints nothing.
+        let gated = vec![
+            GatedProgram {
+                program: SETKEY_LEG_PROGRAMS[0].to_owned(),
+                gate: "setkey_ok".to_owned(),
+                symbol: "crypto_skcipher_setkey".to_owned(),
+            },
+            GatedProgram {
+                program: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
+                gate: "aead_len_ok".to_owned(),
+                symbol: "crypto_aead_encrypt".to_owned(),
+            },
+        ];
+        let points = vec![
+            attached_point(SETKEY_LEG_PROGRAMS[0]),
+            attached_point(AEADLEN_TWIN_PROGRAMS[0]),
+            attached_point("kcrypto_aeadenc"),
+        ];
+        assert_eq!(gated_attach_refusal(&gated, &points), None);
+    }
+
+    #[test]
+    fn gated_attach_refusal_ignores_ungated_partial() {
+        // AF round 3: non-gated partial attach keeps the at-least-one
+        // rule — an ungated Failed outcome never refuses when every
+        // gated recorder attached (Partial coverage path preserved).
+        let gated = vec![GatedProgram {
+            program: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
+            gate: "aead_len_ok".to_owned(),
+            symbol: "crypto_aead_encrypt".to_owned(),
+        }];
+        let points = vec![
+            attached_point(AEADLEN_TWIN_PROGRAMS[0]),
+            failed_point("kcrypto_skdec", "ENOMEM"),
+        ];
+        assert_eq!(gated_attach_refusal(&gated, &points), None);
+        // Empty gated list (masked/legacy configs carry nothing):
+        // any partial attach proceeds.
+        let points = vec![
+            attached_point("kcrypto_aeadenc"),
+            failed_point("kcrypto_skdec", "ENOMEM"),
+        ];
+        assert_eq!(gated_attach_refusal(&[], &points), None);
+    }
+
+    #[test]
+    fn gated_carry_derivation_agreement() {
+        // AF round 3: the carried gated list derives by the SAME rule
+        // as rounds 1–2 (never a second spelling) — setkey legs via
+        // `SETKEY_LEG_PROGRAMS` → `route_symbol_for_program` →
+        // `route.ids`, twins via `AEADLEN_TWIN_PROGRAMS` →
+        // `core_symbol_for_program` → `core.ids`, masks via
+        // `mask_for` on `ApiReturns` — in canonical order (setkey
+        // legs, then AEAD twins). Twin side included: carried twin
+        // mains agree with `KCRYPTO_TWIN_SECTIONS` (the AF2-1 pin
+        // extended to the carried list).
+        use crate::perf_fields::FieldConfig;
+        let core = core_for(KCRYPTO_SYMBOLS);
+        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
+        // Combined (nothing masked): all four, canonical order.
+        let gated = gated_programs(&core, &route, FieldConfig::Combined);
+        assert_eq!(
+            gated,
+            vec![
+                (
+                    SETKEY_LEG_PROGRAMS[0],
+                    "setkey_ok",
+                    route_symbol_for_program(SETKEY_LEG_PROGRAMS[0]).unwrap(),
+                ),
+                (
+                    SETKEY_LEG_PROGRAMS[1],
+                    "setkey_ok",
+                    route_symbol_for_program(SETKEY_LEG_PROGRAMS[1]).unwrap(),
+                ),
+                (
+                    AEADLEN_TWIN_PROGRAMS[0],
+                    "aead_len_ok",
+                    core_symbol_for_program(AEADLEN_TWIN_PROGRAMS[0]).unwrap(),
+                ),
+                (
+                    AEADLEN_TWIN_PROGRAMS[1],
+                    "aead_len_ok",
+                    core_symbol_for_program(AEADLEN_TWIN_PROGRAMS[1]).unwrap(),
+                ),
+            ]
+        );
+        // Twin side agrees with the twin-sections table mains.
+        let twin_mains: Vec<&str> = KCRYPTO_TWIN_SECTIONS
+            .iter()
+            .map(|(_, main)| *main)
+            .collect();
+        let carried_mains: Vec<&str> = gated[2..].iter().map(|(_, _, main)| *main).collect();
+        assert_eq!(carried_mains, twin_mains);
+        // p3-only masks the setkey legs: twins only.
+        let gated = gated_programs(&core, &route, FieldConfig::P3Only);
+        assert_eq!(gated.len(), 2);
+        assert!(gated.iter().all(|(_, gate, _)| *gate == "aead_len_ok"));
+        // p2-only masks the twins: setkey legs only.
+        let gated = gated_programs(&core, &route, FieldConfig::P2Only);
+        assert_eq!(gated.len(), 2);
+        assert!(gated.iter().all(|(_, gate, _)| *gate == "setkey_ok"));
+        // p1-only masks both families: nothing carried, nothing to
+        // refuse at attach (round-1 withhold stays legit).
+        assert!(gated_programs(&core, &route, FieldConfig::P1Only).is_empty());
+        // Unvalidated hooks (no AEAD mains, no setkey symbols):
+        // nothing carried under any resolving config.
+        let core = core_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"]);
+        let route = route_for(&["crypto_ahash_init", "crypto_rng_reset"]);
+        for config in [
+            FieldConfig::P3Only,
+            FieldConfig::P2Only,
+            FieldConfig::Combined,
+        ] {
+            assert!(
+                gated_programs(&core, &route, config).is_empty(),
+                "{config:?}"
+            );
+        }
+        // Darkened AEAD family (mains stripped from `core.ids`):
+        // no twin carried — the existing Partial path is unchanged.
+        let mut core = core_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"]);
+        core.incompatible = vec![CoreDrift {
+            symbol: "crypto_aead_encrypt".to_owned(),
+            reason: "layout unproven: aead offsets".to_owned(),
+        }];
+        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
+        let gated = gated_programs(&core, &route, FieldConfig::Combined);
+        assert!(
+            gated
+                .iter()
+                .all(|(program, _, _)| !is_aeadlen_twin(program))
+        );
+        // Load/attach scope agreement: the round-2 guard consults
+        // exactly the carried triples — with every gated program
+        // Missing, refusal fires iff the carried list is non-empty.
+        let core = core_for(KCRYPTO_SYMBOLS);
+        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
+        for config in [
+            FieldConfig::Combined,
+            FieldConfig::P6TimestampFocus,
+            FieldConfig::P3Only,
+            FieldConfig::P2Only,
+            FieldConfig::P1Only,
+            FieldConfig::P4Only,
+        ] {
+            let carried = gated_programs(&core, &route, config);
+            let all_missing = SETKEY_LEG_PROGRAMS
+                .iter()
+                .chain(AEADLEN_TWIN_PROGRAMS.iter())
+                .copied()
+                .map(missing_status)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                resolved_gate_refusal(&core, &route, Some(config), &all_missing).is_some(),
+                !carried.is_empty(),
+                "{config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn carried_gated_none_is_empty() {
+        // AF3-1: legacy `None` carries no triples across the stage
+        // boundary — the attach guard iterates zero triples and never
+        // refuses (mirrors the load guard's early-`None`).
+        use crate::perf_fields::FieldConfig;
+        let core = core_for(KCRYPTO_SYMBOLS);
+        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
+        assert!(carried_gated_programs(&core, &route, None).is_empty());
+        // Sanity: a masked config carries its gated triples through
+        // the same helper (p3-only: setkey masked, so the AEAD twins
+        // are the gated ones).
+        let carried = carried_gated_programs(&core, &route, Some(FieldConfig::P3Only));
+        assert_eq!(carried.len(), AEADLEN_TWIN_PROGRAMS.len());
+        assert!(
+            carried
+                .iter()
+                .all(|triple| is_aeadlen_twin(&triple.program))
+        );
+    }
+
+    /// Core buckets validating exactly `names` (AF round-2 refusal
+    /// tests: pure construction, no BTF reads).
+    fn core_for(names: &[&str]) -> CoreResolution {
+        CoreResolution {
+            ids: names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| ((*name).to_owned(), i as u32 + 1))
+                .collect(),
+            missing: Vec::new(),
+            incompatible: Vec::new(),
+        }
+    }
+
+    /// Route buckets validating exactly `names` (same seam as
+    /// [`core_for`]).
+    fn route_for(names: &[&str]) -> RouteResolution {
+        RouteResolution {
+            ids: names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| ((*name).to_owned(), i as u32 + 101))
+                .collect(),
+            missing: Vec::new(),
+            incompatible: Vec::new(),
+        }
+    }
+
+    /// A `Loaded` load verdict for `program` (refusal-test seam).
+    fn loaded_status(program: &str) -> PointStatus {
+        PointStatus::Loaded {
+            name: program.to_owned(),
+        }
+    }
+
+    /// A `Missing` load verdict for `program` (refusal-test seam).
+    fn missing_status(program: &str) -> PointStatus {
+        PointStatus::Missing {
+            name: program.to_owned(),
+        }
+    }
+
+    /// An attached point for `program` (round-3 refusal-test seam:
+    /// `Loaded` + `Attached`).
+    fn attached_point(program: &str) -> ConfiguredPoint {
+        ConfiguredPoint {
+            name: program.to_owned(),
+            load: loaded_status(program),
+            attach: Some(AttachOutcome::Attached),
+        }
+    }
+
+    /// A link-failed point for `program` (round-3 refusal-test seam:
+    /// `Loaded` + `Failed`).
+    fn failed_point(program: &str, detail: &str) -> ConfiguredPoint {
+        ConfiguredPoint {
+            name: program.to_owned(),
+            load: loaded_status(program),
+            attach: Some(AttachOutcome::Failed {
+                detail: detail.to_owned(),
+            }),
+        }
     }
 
     #[test]
@@ -5121,7 +6982,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
@@ -5187,7 +7050,9 @@ mod tests {
         // [6] STRUCT crypto_alg { cra_driver_name: [5] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 5, 60 * 8);
         b.member(o_drv, 5, 188 * 8);
         // [7] PTR -> [6].
         b.rec(0, KIND_PTR, 0, false, 6);
@@ -5293,7 +7158,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
@@ -5374,7 +7241,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);
@@ -5569,11 +7438,19 @@ mod tests {
                 req_flags: 40,
                 refcnt_off: 40,
                 refcnt_present: true,
+                tfm_flags_off: 0,
+                tfm_flags_present: false,
                 aead_req_base: 32,
                 aead_req_cryptlen: 0,
                 aead_req_assoclen: 4,
                 aead_base: 8,
                 aead_authsize: 0,
+                alg_name: 60,
+                task_flags: 0,
+                pf_kthread: PF_KTHREAD,
+                task_group_leader: 0,
+                task_start_time: 0,
+                entry_present: false,
             }
         );
     }
@@ -5614,7 +7491,9 @@ mod tests {
         // [6] STRUCT crypto_alg { cra_driver_name: [5] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 5, 60 * 8);
         b.member(o_drv, 5, 188 * 8);
         // [7] PTR -> [6].
         b.rec(0, KIND_PTR, 0, false, 6);
@@ -5687,7 +7566,9 @@ mod tests {
         // [5] STRUCT crypto_alg { cra_driver_name: [4] @188 }.
         let o_alg = b.str("crypto_alg");
         let o_drv = b.str("cra_driver_name");
-        b.rec(o_alg, KIND_STRUCT, 1, false, 256);
+        let o_aname = b.str("cra_name");
+        b.rec(o_alg, KIND_STRUCT, 2, false, 256);
+        b.member(o_aname, 4, 60 * 8);
         b.member(o_drv, 4, 188 * 8);
         // [6] PTR -> [5].
         b.rec(0, KIND_PTR, 0, false, 5);

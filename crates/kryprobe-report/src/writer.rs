@@ -6,7 +6,10 @@
 //! order (`schema` first, like the pack example), not sorted keys.
 
 use crate::EVENT_SCHEMA_V0;
-use crate::{KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1};
+use crate::{
+    KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_SESSION_V2, KCRYPTO_LIFECYCLE_V1,
+    KCRYPTO_LIFECYCLE_V2,
+};
 use kryprobe_core::synthetic::STEP_NS;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -216,11 +219,15 @@ pub enum SessionWriteError {
     AlreadyStarted,
     /// A record was emitted after the receipt (the receipt is last).
     Finished,
-    /// An observation's `record` fails payload-v1 validation (nested
+    /// `session_start` was offered a payload schema other than the
+    /// supported payload-v1/payload-v2 pins (tier-2 U2).
+    UnsupportedPayloadSchema,
+    /// An observation's `record` fails payload validation or
+    /// contradicts the stream's pinned payload schema (nested
     /// finding count only — findings themselves are input-free, but the
     /// count is all the writer needs to refuse).
     InvalidObservation {
-        /// Nested payload-v1 finding count.
+        /// Nested payload finding count.
         nested: usize,
     },
     /// A record body failed to serialize (a harness defect: every
@@ -240,8 +247,11 @@ impl std::fmt::Display for SessionWriteError {
             Self::NotStarted => write!(f, "session record before session_start"),
             Self::AlreadyStarted => write!(f, "duplicate session_start"),
             Self::Finished => write!(f, "session record after the receipt"),
+            Self::UnsupportedPayloadSchema => {
+                write!(f, "unsupported payload schema pin")
+            }
             Self::InvalidObservation { nested } => {
-                write!(f, "observation record fails payload-v1 ({nested} findings)")
+                write!(f, "observation record fails payload ({nested} findings)")
             }
             Self::SerializeFailed { kind, detail } => {
                 write!(f, "cannot serialize {kind} record: {detail}")
@@ -308,8 +318,9 @@ struct ReceiptBody {
 ///
 /// A fixed call sequence is byte-deterministic: dense 1-based `seq`,
 /// struct-ordered keys, sorted loss maps. Observations validate against
-/// payload-v1 BEFORE the envelope admits them; a failed emit appends
-/// nothing, so the stream stays well-formed.
+/// the stream's pinned payload version BEFORE the envelope admits
+/// them; a failed emit appends nothing, so the stream stays
+/// well-formed.
 ///
 /// # Example
 ///
@@ -318,7 +329,12 @@ struct ReceiptBody {
 ///
 /// let mut writer = SessionWriter::new("session:demo");
 /// writer
-///     .session_start("request-lifecycle", "evidence:v1", "rule:v1")
+///     .session_start(
+///         "request-lifecycle",
+///         "evidence:v1",
+///         "rule:v1",
+///         kryprobe_report::KCRYPTO_LIFECYCLE_V1,
+///     )
 ///     .expect("start emits");
 /// writer
 ///     .observation(&serde_json::json!({
@@ -340,6 +356,8 @@ pub struct SessionWriter {
     started: bool,
     finished: bool,
     out: String,
+    envelope_schema: &'static str,
+    payload_schema: &'static str,
 }
 
 impl SessionWriter {
@@ -353,6 +371,8 @@ impl SessionWriter {
             started: false,
             finished: false,
             out: String::new(),
+            envelope_schema: KCRYPTO_LIFECYCLE_SESSION_V1,
+            payload_schema: KCRYPTO_LIFECYCLE_V1,
         }
     }
 
@@ -378,7 +398,7 @@ impl SessionWriter {
             return Err(SessionWriteError::Finished);
         }
         let record = SessionRecord {
-            schema: KCRYPTO_LIFECYCLE_SESSION_V1,
+            schema: self.envelope_schema,
             kind,
             session: &self.session,
             seq: self.next_seq,
@@ -404,10 +424,22 @@ impl SessionWriter {
         profile: &str,
         evidence_version: &str,
         rule_version: &str,
+        payload_schema: &str,
     ) -> Result<(), SessionWriteError> {
         if self.started {
             return Err(SessionWriteError::AlreadyStarted);
         }
+        // Tier-2 U2: the payload pin versions the envelope —
+        // payload-v1 rides envelope v1 (the released pairing),
+        // payload-v2 rides envelope v2. Anything else refuses
+        // before the stream opens.
+        let (envelope_schema, pin) = match payload_schema {
+            KCRYPTO_LIFECYCLE_V1 => (KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1),
+            KCRYPTO_LIFECYCLE_V2 => (KCRYPTO_LIFECYCLE_SESSION_V2, KCRYPTO_LIFECYCLE_V2),
+            _ => return Err(SessionWriteError::UnsupportedPayloadSchema),
+        };
+        self.envelope_schema = envelope_schema;
+        self.payload_schema = pin;
         self.started = true;
         self.emit(
             "session_start",
@@ -416,19 +448,24 @@ impl SessionWriter {
                 source: "kernel-crypto",
                 evidence_version,
                 rule_version,
-                payload_schema: KCRYPTO_LIFECYCLE_V1,
+                payload_schema: pin,
             },
         )
     }
 
-    /// Appends one validated observation. The `record` MUST validate
-    /// against payload-v1 first — an invalid record refuses (nothing
-    /// appended), never a silent skip.
+    /// Appends one validated observation. The `record` MUST
+    /// validate against its declared payload version and carry
+    /// the stream's pinned payload schema first — an invalid or
+    /// version-mismatched record refuses (nothing appended),
+    /// never a silent skip.
     pub fn observation(&mut self, record: &serde_json::Value) -> Result<(), SessionWriteError> {
-        let nested = crate::validate::validate_lifecycle_v1(record);
-        if !nested.is_empty() {
+        let nested = crate::validate::validate_lifecycle_payload(record);
+        let mismatch = self.started
+            && record.get("schema").and_then(serde_json::Value::as_str)
+                != Some(self.payload_schema);
+        if !nested.is_empty() || mismatch {
             return Err(SessionWriteError::InvalidObservation {
-                nested: nested.len(),
+                nested: nested.len().max(usize::from(mismatch)),
             });
         }
         self.emit("observation", ObservationBody { record })

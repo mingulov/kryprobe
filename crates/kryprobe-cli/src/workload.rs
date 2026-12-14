@@ -21,23 +21,32 @@
 //! [`WorkloadReport`]: kryprobe_report::workload::WorkloadReport
 
 use crate::live::LiveOutcome;
+use kryprobe_abi::kcrypto_agg::{KFAM_AEAD, setkey_ident_hash, setkey_ident_words};
+use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_core::evidence::NativeObservation;
 use kryprobe_core::ids::ObservationId;
+use kryprobe_core::kcrypto::{
+    AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState, aead_evidence_from_fold,
+    keylen_state_from_tallies,
+};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, ExecutionKind,
     MAX_SNAPSHOT_ASSOCIATIONS, MetadataUnavailable, Relationship, ScopePartition,
     SnapshotConsistency, SnapshotInterval, SnapshotKey, SnapshotRequest, SnapshotResponse,
     WorkloadIdentity, encode_request,
 };
-use kryprobe_privilege::kcrypto_backend::{CtxSnapshot, MissTerminal};
+use kryprobe_privilege::kcrypto_backend::{
+    CtxSnapshot, KeyLenSnapshot, LenJoinSnapshot, MissTerminal,
+};
 use kryprobe_privilege::workload_launch::{
     HELPER_ATTEMPT_TIMEOUT, HelperDiagnostics, PinnedHelper, serve_pinned_snapshot_with_diagnostics,
 };
 use kryprobe_report::sanitize_cell;
 use kryprobe_report::workload::{
-    AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
-    ReportRowInput, WorkloadBuildError, WorkloadReport, WorkloadSelector as ReportSelector,
-    WorkloadWindow, assemble,
+    AssemblyInput, CoverageLevel, GroupBy, LifecycleEvidenceError, LifecycleEvidenceKey,
+    MetadataAvailability, NativeIdentity, ReportCoverage, ReportRowInput, ReportVersion,
+    WorkloadBuildError, WorkloadReport, WorkloadSelector as ReportSelector, WorkloadWindow,
+    assemble, attach_proven_lifecycle_evidence, proven_lifecycle_evidence,
 };
 use std::collections::HashMap;
 
@@ -98,6 +107,123 @@ pub struct WorkloadCapture {
     pub interval_start_ns: u64,
     /// Capture interval end (monotonic boot-time ns, inclusive).
     pub interval_end_ns: u64,
+    /// Length-join inputs (v0.5.0 P2/P3): folded `VCtx` tails plus
+    /// the auxiliary bundle behind one live v4 report. `None`
+    /// keeps the legacy path (absent-default rows, frozen v2/v3
+    /// bytes — no evidence claim).
+    pub len_join: Option<LenJoin>,
+}
+
+/// Length-join inputs (v0.5.0 P2/P3, I-3): folded `VCtx` tails
+/// keyed by context row plus the auxiliary
+/// [`LenJoinSnapshot`] bundle (key-length rows, resolution gates,
+/// attach verdicts, twin-skip floor). The live driver builds one
+/// from the terminal post-fence reads; [`input_rows_joined`]
+/// derives per-row evidence from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LenJoin {
+    /// Folded `KCTX` values by context key (tails + head words).
+    pub tails: HashMap<KCtxKey, VCtx>,
+    /// Resident `KKEYLEN` rows (identity hash → key-length state).
+    pub keylen: Vec<KeyLenSnapshot>,
+    /// The `KCFG` P3 gate: the AEAD-LEN layout resolved.
+    pub aead_len_ok: bool,
+    /// The `KCFG` P2 gate: both frontend bases resolved.
+    pub setkey_ok: bool,
+    /// Both AEAD lengths twins attached.
+    pub twins_ok: bool,
+    /// Both setkey-length legs attached.
+    pub hooks_ok: bool,
+    /// Capture-wide twin chase/name skip count (the
+    /// unknown-events floor for every row's derivation).
+    pub twin_drops: u64,
+}
+
+impl LenJoin {
+    /// Bundle one terminal `KCTX` walk with its auxiliary
+    /// snapshot: tails keyed by context key, everything else
+    /// passed through.
+    #[must_use]
+    pub fn from_snapshots(ctx: &[CtxSnapshot], snap: LenJoinSnapshot) -> Self {
+        Self {
+            tails: ctx.iter().map(|row| (row.key, row.val)).collect(),
+            keylen: snap.keylen,
+            aead_len_ok: snap.aead_len_ok,
+            setkey_ok: snap.setkey_ok,
+            twins_ok: snap.twins_ok,
+            hooks_ok: snap.hooks_ok,
+            twin_drops: snap.twin_drops,
+        }
+    }
+
+    /// Derive one joined row's length evidence: the folded tail
+    /// through [`aead_evidence_from_fold`] (AEAD-family rows only —
+    /// every other family reads explicit `NotAead`), and the
+    /// `KKEYLEN` row at this row's [`setkey_ident_hash`] (family +
+    /// native names) through [`keylen_state_from_tallies`]. A row
+    /// with no tail (only a hand-built capture can do this — live
+    /// bundles tails from the same walk as the rows) falls back to
+    /// the absent defaults.
+    #[must_use]
+    pub fn evidence_for(&self, row: &JoinedRow) -> (AeadRowEvidence, KeyLenState) {
+        let key = KCtxKey {
+            kh: row.context.kh,
+            cgroup: row.context.cgroup,
+            tgid: row.context.tgid,
+            uid: row.context.uid,
+            start_ns: row.context.start_ns,
+        };
+        let Some(tail) = self.tails.get(&key) else {
+            return (
+                AeadRowEvidence::absent_default(),
+                KeyLenState::unknown_default(),
+            );
+        };
+        let aead_lengths = aead_evidence_from_fold(
+            tail.assoclen_bytes,
+            tail.assoclen_unknown,
+            tail.cryptlen_bytes,
+            tail.cryptlen_unknown,
+            tail.authsize_value,
+            tail.authsize_mixed,
+            tail.authsize_known,
+            tail.authsize_unknown,
+            tail.calls,
+            tail.queued,
+            self.aead_len_ok,
+            self.twins_ok,
+            row.native.family == KFAM_AEAD,
+            self.twin_drops,
+        );
+        // An omitted driver hashes the zero lane — exactly what the
+        // BPF hashed for zero driver bytes (allocation captures
+        // carry no driver name).
+        let ident = setkey_ident_hash(
+            row.native.family,
+            &setkey_ident_words(&row.native.algorithm),
+            &setkey_ident_words(row.native.driver.as_deref().unwrap_or("")),
+        );
+        let key_length = match self.keylen.iter().find(|snap| snap.ident == ident) {
+            Some(snap) => {
+                let state = snap.state;
+                keylen_state_from_tallies(
+                    true,
+                    state.success_obs,
+                    state.failed_obs,
+                    state.first_len,
+                    state.last_len,
+                    state.mixed,
+                    state.last_status,
+                    self.setkey_ok,
+                    self.hooks_ok,
+                )
+            }
+            None => {
+                keylen_state_from_tallies(false, 0, 0, 0, 0, 0, 0, self.setkey_ok, self.hooks_ok)
+            }
+        };
+        (aead_lengths, key_length)
+    }
 }
 
 /// Typed workload-assembly failure. Every variant is an internal
@@ -120,6 +246,10 @@ pub enum WorkloadError {
     Build(WorkloadBuildError),
     /// Scoped partition computation failed.
     Scope(String),
+    /// Proven lifecycle pairing refused (incoherent evidence, a
+    /// partial/mistyped carried tuple, or a duplicated claim).
+    /// Diagnostics are static: they name the rule, never input bytes.
+    LifecycleEvidence(LifecycleEvidenceError),
 }
 
 impl std::fmt::Display for WorkloadError {
@@ -137,6 +267,7 @@ impl std::fmt::Display for WorkloadError {
             Self::SessionMintFailed => write!(f, "cannot mint a workload session id"),
             Self::Build(err) => write!(f, "workload report refused: {err}"),
             Self::Scope(detail) => write!(f, "scoped partition failed: {detail}"),
+            Self::LifecycleEvidence(err) => write!(f, "proven lifecycle pairing refused: {err}"),
         }
     }
 }
@@ -215,6 +346,10 @@ pub fn join_capture(
         refused_inserts,
         interval_start_ns: terminal.interval_start_ns,
         interval_end_ns: terminal.interval_end_ns,
+        // The length bundle attaches separately (the live driver
+        // snapshots it next to this walk); the bare join carries
+        // no evidence inputs.
+        len_join: None,
     })
 }
 
@@ -402,9 +537,23 @@ fn status_is_attributed(status: AttributionStatus) -> bool {
 /// Fold joined rows plus resolutions into typed assembly input rows.
 /// Rows without a resolution stay explicitly unresolved in their own
 /// context rows — never promoted, never merged, never host rows.
+/// Without a length bundle every row carries the absent default
+/// (frozen v2/v3 bytes — never a guessed sum).
 pub fn input_rows(
     rows: &[JoinedRow],
     resolutions: &HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)>,
+) -> Vec<ReportRowInput> {
+    input_rows_joined(rows, resolutions, None)
+}
+
+/// Fold joined rows plus resolutions into typed assembly input rows
+/// with P2/P3 evidence: `Some` join derives per-row AEAD lengths
+/// and key length through [`LenJoin::evidence_for`] (the live v4
+/// wiring); `None` stamps the absent defaults (frozen v2/v3 bytes).
+pub fn input_rows_joined(
+    rows: &[JoinedRow],
+    resolutions: &HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)>,
+    join: Option<&LenJoin>,
 ) -> Vec<ReportRowInput> {
     rows.iter()
         .map(|row| {
@@ -413,15 +562,67 @@ pub fn input_rows(
                 .get(&triple)
                 .cloned()
                 .unwrap_or_else(unresolved_row);
+            let (aead_lengths, key_length) = match join {
+                Some(join) => join.evidence_for(row),
+                None => (
+                    AeadRowEvidence::absent_default(),
+                    KeyLenState::unknown_default(),
+                ),
+            };
             ReportRowInput {
                 context: row.context,
                 calls: row.calls,
                 native: row.native.clone(),
                 identity,
                 evidence,
+                // P1/P4: the api-returns aggregate path carries
+                // no per-transform pointer, so no association is
+                // proven per row — absent-default evidence (never
+                // a guessed word). Proven evidence enters typed
+                // assembly only through a bound generation.
+                tfm_flags: TfmFlagsState::unknown_default(),
+                setkey_presence: SetkeyPresence::UnknownLifetime,
+                aead_lengths,
+                key_length,
             }
         })
         .collect()
+}
+
+/// Attach PROVED lifecycle transform evidence onto assembly rows
+/// (round-3 I1 new caller): `lifecycle_obs` are decoded lifecycle
+/// observations; only observations whose capture record carried the
+/// full accounting tuple pair, by exact accounting-key equality
+/// (mechanism `capture_accounting_key` in the report layer).
+/// Observations without a carried tuple join nothing — their rows
+/// keep the explicit unknown defaults. Coverage rule (tier-2 V1, in
+/// the report layer): one observation proves exactly one call, so
+/// only single-call rows gain evidence; multi-call rows keep their
+/// explicit unknown defaults. Returns the accounting keys that
+/// gained evidence, in row order.
+pub fn attach_proven_tfm_evidence(
+    rows: &mut [ReportRowInput],
+    lifecycle_obs: &[NativeObservation],
+) -> Result<Vec<LifecycleEvidenceKey>, WorkloadError> {
+    let evidence =
+        proven_lifecycle_evidence(lifecycle_obs).map_err(WorkloadError::LifecycleEvidence)?;
+    Ok(attach_proven_lifecycle_evidence(rows, &evidence))
+}
+
+/// Fold joined rows plus resolutions into typed assembly rows with
+/// length evidence AND proved lifecycle evidence: the
+/// [`input_rows_joined`] fold, then [`attach_proven_tfm_evidence`].
+/// An empty `lifecycle_obs` slice is the honest no-capture shape
+/// (every row keeps its absent-default unknowns).
+pub fn input_rows_paired(
+    rows: &[JoinedRow],
+    resolutions: &HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)>,
+    join: Option<&LenJoin>,
+    lifecycle_obs: &[NativeObservation],
+) -> Result<Vec<ReportRowInput>, WorkloadError> {
+    let mut out = input_rows_joined(rows, resolutions, join);
+    attach_proven_tfm_evidence(&mut out, lifecycle_obs)?;
+    Ok(out)
 }
 
 /// Metadata coverage for one session: unavailable availability
@@ -497,6 +698,23 @@ pub struct LiveAssembly {
 /// disposition: no fence soundness proof, so the ledger exports
 /// `gap_unreconciled` with unknown 0 — never an exact unknown).
 pub fn assemble_live(input: LiveAssembly) -> Result<WorkloadReport, WorkloadError> {
+    // Live bytes stay frozen-shape unless row evidence joined:
+    // complete captures emit v2, interrupted captures without an
+    // evidence bundle emit v3, and interrupted captures with joined
+    // evidence emit v4 (BadVersion-coherent: v4 requires the
+    // window, v2/v3 require absent-default rows).
+    let version = if input.window.is_none() {
+        ReportVersion::V2
+    } else if input.rows.iter().any(|row| {
+        row.aead_lengths != AeadRowEvidence::absent_default()
+            || row.key_length != KeyLenState::unknown_default()
+            || row.tfm_flags != TfmFlagsState::unknown_default()
+            || row.setkey_presence != SetkeyPresence::UnknownLifetime
+    }) {
+        ReportVersion::V4
+    } else {
+        ReportVersion::V3
+    };
     assemble(AssemblyInput {
         session_id: input.session_id,
         kernel_identity: input.kernel_scope,
@@ -518,6 +736,11 @@ pub fn assemble_live(input: LiveAssembly) -> Result<WorkloadReport, WorkloadErro
         metadata: input.metadata,
         coverage: input.coverage,
         window: input.window,
+        version,
+        // The live aggregate path is an api-returns capture; the
+        // lifecycle boundary enters only through lifecycle-backed
+        // assembly (report crate producer), never here.
+        boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     })
     .map_err(WorkloadError::Build)
 }
@@ -849,7 +1072,18 @@ fn finish_with_response(
     diagnostics: Option<HelperDiagnostics>,
     outcome: &LiveOutcome,
 ) -> Result<WorkloadFinish, WorkloadError> {
-    let rows = input_rows(&capture.rows, resolutions);
+    // v0.4.0 B3: the live finish emits v2 bytes when the window ran
+    // uninterrupted, v3/v4 bytes (window.state = interrupted) when
+    // SIGINT cut it short. The length join runs only behind a
+    // window (v4 requires one) with a snapshotted bundle —
+    // otherwise rows stay absent-default (frozen v2/v3 bytes).
+    let window = outcome.interrupted.then_some(WorkloadWindow::Interrupted);
+    let join = if window.is_some() {
+        capture.len_join.as_ref()
+    } else {
+        None
+    };
+    let rows = input_rows_joined(&capture.rows, resolutions, join);
     // Capture coverage is partial by construction while the ledger
     // is unproven (Stage 1 disposition: the exact unknown is
     // unavailable, so the capture account is incomplete); correlation
@@ -874,10 +1108,6 @@ fn finish_with_response(
             scope_for_filter(&rows, &outcome.observations, id)?,
         ),
     };
-    // v0.4.0 B3: the live finish emits v2 bytes when the window ran
-    // uninterrupted, v3 bytes (window.state = interrupted) when SIGINT
-    // cut it short.
-    let window = outcome.interrupted.then_some(WorkloadWindow::Interrupted);
     let report = assemble_live(LiveAssembly {
         session_id,
         kernel_scope: kernel_scope.to_string(),
@@ -1236,6 +1466,114 @@ mod tests {
         assert!(text.contains("unavailable (no_principal)"), "{text}");
     }
 
+    fn paired_lifecycle_obs(pair: Option<(u64, u64, u32, u32, u64)>) -> NativeObservation {
+        use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
+        use kryprobe_core::evidence::{IntegrityRef, NativeResult};
+        use kryprobe_core::ids::ObservationId;
+        let (kh, cgroup, tgid, uid, start_ns) = match pair {
+            Some((kh, cgroup, tgid, uid, start_ns)) => (
+                serde_json::json!(kh),
+                serde_json::json!(cgroup),
+                serde_json::json!(tgid),
+                serde_json::json!(uid),
+                serde_json::json!(start_ns),
+            ),
+            None => (
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+            ),
+        };
+        NativeObservation {
+            id: ObservationId::new(1),
+            backend: BackendId::KCrypto,
+            target: None,
+            object: None,
+            implementation: None,
+            phase: EvidencePhase::Completed,
+            call_kind: CallKind::Operation,
+            operation_class: OperationClass::Unknown,
+            native_name: None,
+            native_code: None,
+            native_result: NativeResult::KCrypto { status: 0 },
+            started_ns: None,
+            ended_ns: None,
+            correlation: None,
+            integrity: IntegrityRef::new(0),
+            backend_payload: serde_json::json!({
+                "row": "lifecycle",
+                "tfm_flags": 0,
+                "tfm_flags_state": "known_fips_false",
+                "setkey_presence": "successful",
+                "pair_kh": kh,
+                "pair_cgroup": cgroup,
+                "pair_tgid": tgid,
+                "pair_uid": uid,
+                "pair_start_ns": start_ns,
+            }),
+        }
+    }
+
+    #[test]
+    fn proven_pairing_attaches_only_carried_tuple_rows() {
+        let (capture, _) = capture_two_rows();
+        let plain = input_rows(&capture.rows, &HashMap::new());
+        let key0 = plain[0].context.accounting_key();
+        let paired = paired_lifecycle_obs(Some(key0));
+        let unprovable = paired_lifecycle_obs(None);
+        // Tier-2 V1: the capture rows hold 20 and 10 calls, so one
+        // observation proves neither row's population — both stay
+        // explicitly unknown and no key attaches.
+        let mut uncovered = input_rows(&capture.rows, &HashMap::new());
+        let attached = attach_proven_tfm_evidence(&mut uncovered, &[paired.clone(), unprovable])
+            .expect("proven pairing folds");
+        assert!(
+            attached.is_empty(),
+            "multi-call rows gain no evidence: {attached:?}"
+        );
+        for row in &uncovered {
+            assert_eq!(row.tfm_flags, TfmFlagsState::unknown_default());
+            assert_eq!(row.setkey_presence, SetkeyPresence::UnknownLifetime);
+        }
+        // Positive control: the same observation fully covers a
+        // single-call row, so measured zero arrives via the caller.
+        let mut single = capture.rows.clone();
+        single[0].calls = 1;
+        let out = input_rows_paired(
+            &single,
+            &HashMap::new(),
+            None,
+            std::slice::from_ref(&paired),
+        )
+        .expect("proven pairing folds");
+        assert_eq!(
+            out[0].tfm_flags,
+            TfmFlagsState::Known {
+                flags: 0,
+                fips_compliance: Some(false),
+            },
+            "measured zero arrives via the new caller"
+        );
+        assert_eq!(out[0].setkey_presence, SetkeyPresence::Successful);
+        assert_eq!(out[1].tfm_flags, TfmFlagsState::unknown_default());
+        assert_eq!(out[1].setkey_presence, SetkeyPresence::UnknownLifetime);
+
+        let mut bad = paired;
+        bad.backend_payload["pair_kh"] = serde_json::json!("sekrit-pairing-canary-91c2");
+        let err = input_rows_paired(&capture.rows, &HashMap::new(), None, &[bad])
+            .expect_err("mistyped pairing tuple refuses");
+        assert_eq!(
+            err,
+            WorkloadError::LifecycleEvidence(LifecycleEvidenceError::BadPairingKey)
+        );
+        assert!(
+            !format!("{err}").contains("sekrit-pairing-canary-91c2"),
+            "refusal leaves no input bytes: {err}"
+        );
+    }
+
     fn asserted_response() -> SnapshotResponse {
         // One Asserted association via the frozen pure resolver: the
         // file claims cgroup 42 with a validity covering the counted
@@ -1489,6 +1827,10 @@ mod tests {
             native: native(1, "cbc(aes)", Some("aesni")),
             identity: WorkloadIdentity::none(),
             evidence: AttributionEvidence::unresolved(Relationship::HookContext),
+            tfm_flags: TfmFlagsState::unknown_default(),
+            setkey_presence: SetkeyPresence::UnknownLifetime,
+            aead_lengths: AeadRowEvidence::absent_default(),
+            key_length: KeyLenState::unknown_default(),
         };
         let mut template = agg_obs(
             1, "skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process", 100, 409600, 100, 0, 2,
@@ -1621,6 +1963,7 @@ mod tests {
                 correlation: CoverageLevel::Complete,
             },
             window: None,
+            version: ReportVersion::V2,
         };
         assert_eq!(workload_exit_code(&complete, false), 0);
         assert_eq!(workload_exit_code(&complete, true), 3);

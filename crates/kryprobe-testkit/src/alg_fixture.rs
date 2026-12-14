@@ -439,6 +439,16 @@ pub fn aead_alg_available(alg: &str) -> bool {
     alg_bind("aead", alg).is_ok()
 }
 
+/// Probe-only `AF_ALG` bind: true when `hash`/`alg` binds on this
+/// kernel (no traffic, fd closed). Mirrors
+/// [`aead_alg_available`]: `/proc/crypto` may list an algorithm the
+/// kernel then refuses to bind (notably md5 under FIPS — ENOENT on
+/// bind), so bindability probes, not presence text, gate traffic.
+#[must_use]
+pub fn hash_alg_available(alg: &str) -> bool {
+    alg_bind("hash", alg).is_ok()
+}
+
 /// Canary `aead` roundtrip (R2-04): same choreography as
 /// [`aead_roundtrip`], but key, IV, and plaintext carry the
 /// `KPROBE-CANARY-*` markers (IV is the 12B marker prefix —

@@ -36,6 +36,21 @@ fn staged_versions(binary: &Path, cwd: &Path) -> serde_json::Value {
     serde_json::from_str(&String::from_utf8(out.stdout).expect("utf-8")).expect("json")
 }
 
+fn sha256_file(path: &Path) -> String {
+    let out = run(Command::new("sha256sum").arg(path));
+    assert!(
+        out.status.success(),
+        "sha256sum works: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("utf-8")
+        .split_whitespace()
+        .next()
+        .expect("digest field")
+        .to_owned()
+}
+
 fn copy_file(src: &Path, dst: &Path) {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).expect("mkdir");
@@ -71,10 +86,37 @@ fn s05_staged_package_binds_binary_to_object() {
     )
     .expect("manifest json");
     assert_eq!(manifest["pins_enforced"], true);
-    assert_eq!(manifest["kryprobe_release_manifest"], 3);
+    assert_eq!(manifest["kryprobe_release_manifest"], 4);
     assert!(stage.join("bin/kryprobe-workload-helper").is_file());
     assert_eq!(manifest["profile_pins_enforced"], true);
     assert_eq!(manifest["objects"].as_array().expect("objects").len(), 2);
+    // Six-payload stage: the spine selftest pair is staged at the
+    // elevated layout and recorded in manifest + checksums, but
+    // never hash-pinned (pin_digests stays the two production
+    // objects).
+    let fixture = stage.join("bin/spine_fixture");
+    let spine_obj = stage.join("kryprobe-bpf/spine.bpf.o");
+    assert!(fixture.is_file(), "release includes spine_fixture");
+    assert!(spine_obj.is_file(), "release includes spine.bpf.o");
+    assert!(
+        !stage.join("bin/kryprobe-bpf/spine.bpf.o").exists(),
+        "spine object never under the production-object directory"
+    );
+    assert_eq!(manifest["fixture"]["path"], "bin/spine_fixture");
+    assert_eq!(manifest["fixture"]["sha256"], sha256_file(&fixture));
+    assert_eq!(manifest["spine_object"]["name"], "spine.bpf.o");
+    assert_eq!(manifest["spine_object"]["path"], "kryprobe-bpf/spine.bpf.o");
+    assert_eq!(manifest["spine_object"]["sha256"], sha256_file(&spine_obj));
+    let pin_digests = manifest["pin_digests"].as_array().expect("pin_digests");
+    assert_eq!(pin_digests.len(), 2, "only production objects are pinned");
+    assert!(
+        !pin_digests
+            .iter()
+            .any(|d| d.as_str() == Some(sha256_file(&spine_obj).as_str())),
+        "spine object is not hash-pinned"
+    );
+    let sums = std::fs::read_to_string(stage.join("sha256sums.txt")).expect("sums written");
+    assert_eq!(sums.lines().count(), 6, "exactly six checksum lines");
     let pin = manifest["pin_digests"][0]
         .as_str()
         .expect("one pin")

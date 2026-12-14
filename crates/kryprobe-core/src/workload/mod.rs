@@ -81,6 +81,9 @@ pub const MAX_REPORT_V2_BYTES: usize = 1_048_576;
 /// Maximum workload-report-v3 file bytes (v0.4.0 B3: same 1 MiB
 /// budget — v3 adds only the small `window` object).
 pub const MAX_REPORT_V3_BYTES: usize = 1_048_576;
+/// Maximum workload-report-v4 file bytes (v0.5.0 Phase 1: same 1 MiB
+/// budget — v4 adds only the small per-row evidence objects).
+pub const MAX_REPORT_V4_BYTES: usize = 1_048_576;
 /// Maximum context rows in a workload-report-v2 file (mirrors KCTX).
 pub const MAX_V2_CONTEXT_ROWS: usize = 1024;
 /// Maximum dictionary entries in a workload-report-v2 file.

@@ -859,8 +859,109 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
+    /// FUNC id of `crypto_rng_reset` proven against the shape its
+    /// fexit program reads (v0.5.0 Issue 5): exactly 3 arguments —
+    /// `(tfm, seed, slen)` — with `arg0` a pointer at STRUCT
+    /// `crypto_rng` (the chase root; the R2-M1 bound check in
+    /// [`Btf::route_proto_id`] compares this pointee against the
+    /// entry def), `arg1` a pointer (the seed buffer ADDRESS pins
+    /// the register shape; its pointee is NEVER READ — the
+    /// validator deliberately blesses no pointee, so no future
+    /// reader can mistake validation for a dereference license),
+    /// `arg2` an exact 32-bit UNSIGNED word at bit offset 0 (the
+    /// BPF adds the low word as an unsigned byte count — R2-M2 —
+    /// so a signed word is drift), and a signed 32-bit int
+    /// return ([`Btf::int_return_exact`]).
+    /// The `crypto_rng.base` link offset is NOT proven here:
+    /// the route resolver gates this hook on the link proof
+    /// (`rng_base_from_btf` in btf_resolve.rs — the akcipher
+    /// tier-2 MAJOR#2 discipline at route scope), so this
+    /// validator proves the prototype only.
+    pub(crate) fn rng_reset_proto_id(&self, name: &str) -> Result<(u32, u32), BtfError> {
+        let bad_proto = |reason: String| BtfError::BadPrototype {
+            name: name.to_owned(),
+            reason,
+        };
+        let id = self.func_id(name)?.ok_or_else(|| BtfError::MissingFunc {
+            name: name.to_owned(),
+        })?;
+        let target = self.rec(id)?.size_or_type;
+        let proto = self.rec(target)?;
+        if proto.kind != KIND_FUNC_PROTO {
+            return Err(bad_proto(format!(
+                "FUNC target id {target} is kind {}, not FUNC_PROTO",
+                proto.kind
+            )));
+        }
+        if proto.vlen != 3 {
+            return Err(bad_proto(format!(
+                "prototype takes {} arguments, want exactly 3",
+                proto.vlen
+            )));
+        }
+        let arg0 = read_u32(self.bytes, proto.aux_at + 4, "proto arg0 type")?;
+        let tfm = self.rec(self.chase_wrappers(arg0)?)?;
+        if tfm.kind != KIND_PTR {
+            return Err(bad_proto("arg0 is not a pointer".to_owned()));
+        }
+        let pointee_id = self.chase_wrappers(tfm.size_or_type)?;
+        let pointee = self.rec(pointee_id)?;
+        if pointee.kind != KIND_STRUCT {
+            return Err(bad_proto(format!(
+                "arg0 points at kind {}, not STRUCT crypto_rng",
+                pointee.kind
+            )));
+        }
+        if !self.name_is(pointee, "crypto_rng")? {
+            return Err(bad_proto(
+                "arg0 points at the wrong STRUCT, not crypto_rng".to_owned(),
+            ));
+        }
+        let arg1 = read_u32(self.bytes, proto.aux_at + 12, "proto seed arg type")?;
+        let seed = self.rec(self.chase_wrappers(arg1)?)?;
+        if seed.kind != KIND_PTR {
+            return Err(bad_proto("arg1 seed is not a pointer".to_owned()));
+        }
+        let arg2 = read_u32(self.bytes, proto.aux_at + 20, "proto length arg type")?;
+        let len = self.rec(self.chase_wrappers(arg2)?)?;
+        if len.kind != KIND_INT {
+            return Err(bad_proto(format!(
+                "arg2 slen is kind {}, not INT",
+                len.kind
+            )));
+        }
+        if len.size_or_type != 4 {
+            return Err(bad_proto(format!(
+                "arg2 slen INT is {} bytes, not 4",
+                len.size_or_type
+            )));
+        }
+        let data = read_u32(self.bytes, len.aux_at, "int data")?;
+        let (bits, offset) = (data & 0xff, (data >> 16) & 0xff);
+        if bits != 32 {
+            return Err(bad_proto(format!("arg2 slen INT is {bits} bits, not 32")));
+        }
+        if offset != 0 {
+            return Err(bad_proto(format!(
+                "arg2 slen INT has bit offset {offset}, not 0"
+            )));
+        }
+        // Akcipher twin (tier-2 MINOR): the kernel word is
+        // `unsigned int` (encoding 0) and the BPF adds the low
+        // word as an unsigned byte count — a SIGNED word would
+        // charge a negative length as ~4G bytes.
+        let encoding = (data >> 24) & 0x0f;
+        if encoding != 0 {
+            return Err(bad_proto(format!(
+                "arg2 slen INT encoding is {encoding:#x}, not exactly UNSIGNED"
+            )));
+        }
+        self.int_return_exact(proto.size_or_type, name)?;
+        Ok((id, pointee_id))
+    }
+
     /// FUNC id of the route hook `name` proven against the shape its
-    /// fexit program reads (M6): each of the eight route symbols
+    /// fexit program reads (M6): each of the eleven route symbols
     /// dispatches to the validator matching its TRUE kernel
     /// prototype — all four ahash hooks are 1-argument (`int (struct
     /// ahash_request *)`, via [`Btf::lifecycle_proto_id`]: `finup`
@@ -869,9 +970,11 @@ impl<'a> Btf<'a> {
     /// `update` likewise takes only the request),
     /// `shash_update` is 3-argument (`(desc, data, len)`) and
     /// `shash_final` 2-argument (`(desc, out)`) via
-    /// [`Btf::shash_proto_id`], and the two akcipher sync
+    /// [`Btf::shash_proto_id`], the two akcipher sync
     /// hooks are 5-argument (`(tfm, src, slen, dst, dlen)`) via
-    /// [`Btf::akcipher_sync_proto_id`]. A name outside the route table
+    /// [`Btf::akcipher_sync_proto_id`], and `crypto_rng_reset`
+    /// is 3-argument (`(tfm, seed, slen)`) via
+    /// [`Btf::rng_reset_proto_id`]. A name outside the route table
     /// is a programming error ([`BtfError::BadBtf`]); a
     /// present-but-drifted prototype is [`BtfError::BadPrototype`],
     /// which the route resolver surfaces distinctly from missing
@@ -898,6 +1001,33 @@ impl<'a> Btf<'a> {
             "crypto_akcipher_sync_encrypt" | "crypto_akcipher_sync_decrypt" => {
                 let (id, pointee) = self.akcipher_sync_proto_id(name)?;
                 (id, pointee, "crypto_akcipher")
+            }
+            // v0.5.0 P2: setkey shape (T07.4 `setkey_proto_id` —
+            // arg0 frontend identity, arg1 POINTER-SHAPED ONLY
+            // (the key buffer address pins the register shape; its
+            // pointee is never read, never blessed), arg2 the
+            // scalar length, signed-int errno return). The R2-M1
+            // root check below binds each frontend to THE bound
+            // entry (rival same-named defs refuse).
+            "crypto_skcipher_setkey" => {
+                let (id, pointee) = self.setkey_proto_id(name, "crypto_skcipher")?;
+                (id, pointee, "crypto_skcipher")
+            }
+            "crypto_aead_setkey" => {
+                let (id, pointee) = self.setkey_proto_id(name, "crypto_aead")?;
+                (id, pointee, "crypto_aead")
+            }
+            // v0.5.0 Issue 5: RNG reseed shape (3-arg
+            // `rng_reset_proto_id` — arg0 frontend identity,
+            // arg1 POINTER-SHAPED ONLY (the seed buffer address
+            // pins the register shape; its pointee is never
+            // read, never blessed), arg2 the scalar length,
+            // signed-int errno return). The R2-M1 root check
+            // below binds the frontend to THE bound entry (rival
+            // same-named defs refuse).
+            "crypto_rng_reset" => {
+                let (id, pointee) = self.rng_reset_proto_id(name)?;
+                (id, pointee, "crypto_rng")
             }
             _ => {
                 return Err(bad(format!(
@@ -1239,6 +1369,73 @@ impl<'a> Btf<'a> {
     /// their struct; anything else is missing, never guessed.
     pub(crate) fn member_offset(&self, type_name: &str, member: &str) -> Result<u32, BtfError> {
         self.member_typed(type_name, member).map(|(off, _)| off)
+    }
+
+    /// Every named member of struct/union `type_name` in BTF order,
+    /// descending into anonymous members (v0.5.0 Phase 1 spike survey
+    /// seam: the P5/P6 verdicts prove linkage ABSENCE — a member hiding
+    /// inside an anonymous carrier must still be listed, or the absence
+    /// proof is unsound). Same guards as the offset search: TYPEDEF
+    /// names resolve, cycles and over-deep descents are
+    /// [`BtfError::TraversalIncomplete`](crate::btf_resolve::BtfError)
+    /// (never a truncated list), and a genuinely absent name is
+    /// `MissingType`. Names are borrowed strtab slices; bitfields are
+    /// listed (presence, not readability, is the question here).
+    pub(crate) fn member_names(&self, type_name: &str) -> Result<Vec<&str>, BtfError> {
+        let id = self.find_struct(type_name)?;
+        let mut out = Vec::new();
+        let mut path = [0u32; DESCENT_CAP + 1];
+        self.member_names_at(id, type_name, 0, &mut path, &mut out)?;
+        Ok(out)
+    }
+
+    /// Recursive worker for [`Btf::member_names`]: list the named
+    /// members of aggregate `id`, recursing into anonymous carriers.
+    fn member_names_at<'s>(
+        &'s self,
+        id: u32,
+        sought: &str,
+        depth: usize,
+        path: &mut [u32; DESCENT_CAP + 1],
+        out: &mut Vec<&'s str>,
+    ) -> Result<(), BtfError> {
+        if path[..depth].contains(&id) {
+            return Err(BtfError::TraversalIncomplete {
+                sought: sought.to_owned(),
+                detail: format!("anonymous member listing cycles at type id {id}"),
+            });
+        }
+        if depth > DESCENT_CAP {
+            return Err(BtfError::TraversalIncomplete {
+                sought: sought.to_owned(),
+                detail: format!("anonymous member listing exceeds {DESCENT_CAP} levels"),
+            });
+        }
+        path[depth] = id;
+        let rec = self.rec(id)?;
+        if !matches!(rec.kind, KIND_STRUCT | KIND_UNION) {
+            return Ok(());
+        }
+        for m in 0..rec.vlen as usize {
+            let at = rec.aux_at + m * 12;
+            let name_off = read_u32(self.bytes, at, "member name_off")?;
+            let mtype = read_u32(self.bytes, at + 4, "member type")?;
+            if name_off != 0 {
+                // Corrupt string refs fail closed (a skipped name
+                // could hide the member an absence proof must see).
+                let name = self.str_at(name_off)?;
+                let name = core::str::from_utf8(name)
+                    .map_err(|_| bad(format!("member name at {at:#x} is not UTF-8")))?;
+                out.push(name);
+                continue;
+            }
+            if mtype != 0
+                && let Some(tid) = self.anon_target(mtype, sought)?
+            {
+                self.member_names_at(tid, sought, depth + 1, path, out)?;
+            }
+        }
+        Ok(())
     }
 
     /// Byte offset AND leaf type id of `member` in struct/union
@@ -2689,6 +2886,68 @@ mod tests {
     }
 
     #[test]
+    fn route_dispatch_setkey_accepts_exact_shape() {
+        // v0.5.0 P2: the 3-param fixture IS the setkey shape
+        // `(frontend *, key *, len)` — both setkey symbols dispatch
+        // to the T07.4 setkey proof and bind their frontend root
+        // (R2-M1: the pointee must be THE bound entry).
+        for (symbol, frontend) in [
+            ("crypto_skcipher_setkey", "crypto_skcipher"),
+            ("crypto_aead_setkey", "crypto_aead"),
+        ] {
+            let bytes = shash_route_image(symbol, 3, frontend, "int", ("unsigned int", 4));
+            let btf = Btf::parse(&bytes).expect("fixture parses");
+            let id = btf
+                .route_proto_id(symbol)
+                .expect("exact setkey shape dispatches");
+            assert!(id > 0);
+        }
+    }
+
+    #[test]
+    fn route_dispatch_setkey_refuses_drift() {
+        // Wrong frontend STRUCT (each hook binds its own), wrong
+        // arity, and a key buffer that is not a pointer all refuse
+        // (BadPrototype — loud, never attached, never `missing`).
+        let bytes = shash_route_image(
+            "crypto_skcipher_setkey",
+            3,
+            "crypto_aead",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_skcipher_setkey"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+        let bytes = shash_route_image(
+            "crypto_aead_setkey",
+            2,
+            "crypto_aead",
+            "int",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_aead_setkey"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+        let bytes = shash_route_image(
+            "crypto_skcipher_setkey",
+            3,
+            "crypto_skcipher",
+            "void",
+            ("unsigned int", 4),
+        );
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_skcipher_setkey"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
     fn route_dispatch_ahash_finup_accepts_1arg() {
         // `finup(req)` finalizes from the request's own scatterlist
         // (1-arg, like init/final) — the host-BTF partition test
@@ -3105,6 +3364,187 @@ mod tests {
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
             .route_proto_id("crypto_akcipher_sync_encrypt")
+            .expect_err("rival root must refuse");
+        assert!(
+            matches!(
+                err,
+                BtfError::IncompatibleDefinitions {
+                    entry_id: 1,
+                    linked_id: 2,
+                    ..
+                }
+            ),
+            "names entry vs rival: {err:?}"
+        );
+    }
+
+    /// Exact 3-arg RNG reset image: `(tfm, seed, slen)` with
+    /// `arg0` a PTR at STRUCT `crypto_rng`, `arg1` a seed-buffer
+    /// PTR (pointer-shaped only — never blessed for reads), `arg2`
+    /// an exact 32-bit UNSIGNED word, and a signed int return.
+    fn rng_reset_image() -> Vec<u8> {
+        rng_reset_image_shaped(("unsigned int", 4), true, 3, "crypto_rng", true)
+    }
+
+    /// RNG reset image with shape knobs for the refusal fixtures:
+    /// `len` swaps the `slen` word, `seed_ptr` false makes the
+    /// seed arg a bare INT, `nargs` sets the arity (3 accepts),
+    /// `tfm_struct` names arg0's STRUCT (drift unless
+    /// `crypto_rng`), and `ret_int` false makes the return VOID.
+    fn rng_reset_image_shaped(
+        len: (&str, u32),
+        seed_ptr: bool,
+        nargs: u32,
+        tfm_struct: &str,
+        ret_int: bool,
+    ) -> Vec<u8> {
+        let mut img = Img::new();
+        let anon = img.anon();
+        let tfm_name = img.str(tfm_struct);
+        img.rec(tfm_name, KIND_STRUCT, 0, 64, &[]);
+        let tfm_ptr = img.rec(anon, KIND_PTR, 0, 1, &[]);
+        let u8_id = img.int("unsigned char", 1);
+        let seed = if seed_ptr {
+            img.rec(anon, KIND_PTR, 0, u8_id, &[])
+        } else {
+            u8_id
+        };
+        let len_id = img.int(len.0, len.1);
+        let ret_id = if ret_int { img.int("int", 4) } else { 0 };
+        let mut args = vec![(0, tfm_ptr), (0, seed), (0, len_id)];
+        args.truncate(nargs as usize);
+        while args.len() < nargs as usize {
+            args.push((0, len_id));
+        }
+        let aux = proto_aux(&args);
+        // The FUNC_PROTO/FUNC ids shift with the shape, so capture
+        // them instead of assuming positions.
+        let proto = img.rec(anon, KIND_FUNC_PROTO, nargs, ret_id, &aux);
+        let func = img.str("crypto_rng_reset");
+        img.rec(func, KIND_FUNC, 0, proto, &[]);
+        img.image()
+    }
+
+    #[test]
+    fn route_dispatch_rng_reset_accepts() {
+        // v0.5.0 Issue 5: the reseed entry proves its 3-arg
+        // `(tfm, seed, slen)` shape + signed int return.
+        let bytes = rng_reset_image();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        btf.route_proto_id("crypto_rng_reset")
+            .expect("rng reset route hook dispatches to its 3-arg check");
+    }
+
+    #[test]
+    fn route_dispatch_rng_reset_refuses_arity() {
+        // Per-symbol dispatch, not blanket acceptance: anything
+        // but exactly 3 args is drift.
+        for nargs in [0, 1, 2, 4, 5] {
+            let bytes =
+                rng_reset_image_shaped(("unsigned int", 4), true, nargs, "crypto_rng", true);
+            let btf = Btf::parse(&bytes).expect("fixture parses");
+            let err = btf
+                .route_proto_id("crypto_rng_reset")
+                .expect_err("arity drift must refuse");
+            assert!(
+                matches!(err, BtfError::BadPrototype { ref reason, .. }
+                    if reason.contains("want exactly 3")),
+                "arity-specific refusal for {nargs} args: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn route_dispatch_rng_reset_refuses_wrong_pointee() {
+        // `arg0` at STRUCT `crypto_tfm` (not `crypto_rng`) is
+        // drift: the chase root would misread the frontend.
+        let bytes = rng_reset_image_shaped(("unsigned int", 4), true, 3, "crypto_tfm", true);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_rng_reset"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_rng_reset_refuses_nonpointer_seed() {
+        // The seed arg must be pointer-shaped (a bare INT seed is
+        // drift — the register shape pins even though the buffer
+        // is never read).
+        let bytes = rng_reset_image_shaped(("unsigned int", 4), false, 3, "crypto_rng", true);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_rng_reset"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_rng_reset_refuses_u64_len() {
+        // The BPF reads `slen` as a 32-bit word (masked
+        // `& 0xffff_ffff`): a 64-bit length word is drift.
+        let bytes = rng_reset_image_shaped(("unsigned long", 8), true, 3, "crypto_rng", true);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_rng_reset"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_rng_reset_refuses_signed_len() {
+        // Akcipher twin (tier-2 MINOR): the length word must be
+        // UNSIGNED — the BPF adds the low word as an unsigned
+        // byte count, so a signed `int` word is drift even at
+        // the right width (a `-1` would charge ~4G bytes).
+        let bytes = rng_reset_image_shaped(("int", 4), true, 3, "crypto_rng", true);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .route_proto_id("crypto_rng_reset")
+            .expect_err("signed length word must refuse");
+        assert!(
+            matches!(err, BtfError::BadPrototype { ref reason, .. }
+                if reason.contains("not exactly UNSIGNED")),
+            "encoding-specific refusal: {err:?}"
+        );
+    }
+
+    #[test]
+    fn route_dispatch_rng_reset_refuses_void_return() {
+        // The reseed errno must be observable: a VOID return
+        // carries no return class, so it refuses.
+        let bytes = rng_reset_image_shaped(("unsigned int", 4), true, 3, "crypto_rng", false);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            btf.route_proto_id("crypto_rng_reset"),
+            Err(BtfError::BadPrototype { .. })
+        ));
+    }
+
+    #[test]
+    fn route_dispatch_rival_rng_def_refuses() {
+        // R2-M1 mirror of the akcipher rival test: the
+        // prototype's `crypto_rng` root is the SECOND
+        // same-named STRUCT, so the bound first entry refuses.
+        let mut img = Img::new();
+        let anon = img.anon();
+        let entry_name = img.str("crypto_rng");
+        img.rec(entry_name, KIND_STRUCT, 0, 64, &[]); // [1] entry
+        let rival_name = img.str("crypto_rng");
+        img.rec(rival_name, KIND_STRUCT, 0, 32, &[]); // [2] rival
+        let tfm_ptr = img.rec(anon, KIND_PTR, 0, 2, &[]); // [3] PTR -> rival
+        let u8_id = img.int("unsigned char", 1); // [4]
+        let seed_ptr = img.rec(anon, KIND_PTR, 0, u8_id, &[]); // [5]
+        let len_id = img.int("unsigned int", 4); // [6]
+        let ret_id = img.int("int", 4); // [7]
+        let aux = proto_aux(&[(0, tfm_ptr), (0, seed_ptr), (0, len_id)]);
+        img.rec(anon, KIND_FUNC_PROTO, 3, ret_id, &aux); // [8]
+        let func = img.str("crypto_rng_reset");
+        img.rec(func, KIND_FUNC, 0, 8, &[]); // [9]
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        let err = btf
+            .route_proto_id("crypto_rng_reset")
             .expect_err("rival root must refuse");
         assert!(
             matches!(
@@ -4353,6 +4793,71 @@ mod tests {
                 Err(BtfError::MissingFunc { .. })
             ),
             "missing func refuses"
+        );
+    }
+
+    /// Hermetic struct image for the `member_names` spike seam: a
+    /// struct with plain members plus (when `with_anon`) one anonymous
+    /// carrier hiding a member (the absence-proof edge: a listing that
+    /// skips anonymous carriers would misreport the hidden member as
+    /// missing).
+    fn member_names_image(with_anon: bool) -> Vec<u8> {
+        let mut img = Img::new();
+        let word = img.int("unsigned int", 4);
+        let mut aux = Vec::new();
+        aux.extend_from_slice(&Img::member_aux(img.str("alpha"), word, 0));
+        if with_anon {
+            let mut carrier_aux = Vec::new();
+            carrier_aux.extend_from_slice(&Img::member_aux(img.str("hidden"), word, 0));
+            carrier_aux.extend_from_slice(&Img::member_aux(img.str("beta"), word, 32));
+            let carrier = img.rec(img.anon(), KIND_STRUCT, 2, 8, &carrier_aux);
+            aux.extend_from_slice(&Img::member_aux(img.anon(), carrier, 32));
+        }
+        aux.extend_from_slice(&Img::member_aux(
+            img.str("omega"),
+            word,
+            if with_anon { 96 } else { 32 },
+        ));
+        let vlen = if with_anon { 3 } else { 2 };
+        let size = if with_anon { 16 } else { 8 };
+        let name_off = img.str("spike_struct");
+        img.rec(name_off, KIND_STRUCT, vlen, size, &aux);
+        img.image()
+    }
+
+    #[test]
+    fn member_names_lists_named_members_in_order() {
+        let bytes = member_names_image(false);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            btf.member_names("spike_struct").expect("lists members"),
+            vec!["alpha", "omega"]
+        );
+    }
+
+    #[test]
+    fn member_names_descends_anonymous_carriers() {
+        // The spike-critical edge: `hidden` lives inside an anonymous
+        // carrier — the listing must surface it (absence proofs that
+        // miss hidden members are unsound).
+        let bytes = member_names_image(true);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            btf.member_names("spike_struct").expect("lists members"),
+            vec!["alpha", "hidden", "beta", "omega"]
+        );
+    }
+
+    #[test]
+    fn member_names_missing_struct_is_missing_type() {
+        let bytes = member_names_image(false);
+        let btf = Btf::parse(&bytes).expect("fixture parses");
+        assert!(
+            matches!(
+                btf.member_names("no_such_struct"),
+                Err(BtfError::MissingType { .. })
+            ),
+            "unknown struct refuses MissingType"
         );
     }
 }

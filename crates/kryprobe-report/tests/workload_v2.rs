@@ -3,6 +3,7 @@
 //! Stage 2B/2C/2D and later installed tests. Every fixture validates clean
 //! under `workload_v2` and carries its scenario's exact frozen values.
 
+use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, ExecutionKind,
     Relationship, ScopePartition, SnapshotConsistency, ValidityInterval, WorkloadIdentity,
@@ -11,7 +12,7 @@ use kryprobe_core::workload::{
 use kryprobe_report::validate::workload_v2;
 use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
-    ReportRowInput, WorkloadSelector as ReportSelector, assemble, report_from_bytes,
+    ReportRowInput, ReportVersion, WorkloadSelector as ReportSelector, assemble, report_from_bytes,
 };
 use std::path::PathBuf;
 
@@ -269,6 +270,10 @@ fn f04_row(
         native: f04_native(),
         identity,
         evidence,
+        tfm_flags: TfmFlagsState::unknown_default(),
+        setkey_presence: SetkeyPresence::UnknownLifetime,
+        aead_lengths: AeadRowEvidence::absent_default(),
+        key_length: KeyLenState::unknown_default(),
     }
 }
 
@@ -311,6 +316,8 @@ fn f04_assembly_input(
             correlation: CoverageLevel::Complete,
         },
         window: None,
+        version: ReportVersion::V2,
+        boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     }
 }
 

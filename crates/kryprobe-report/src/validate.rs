@@ -8,14 +8,19 @@
 //! to the compiled-in copy, else [`ValidationFinding::SchemaDrift`]. An
 //! absent file means an installed binary (embed-only validation).
 
+pub mod api_return_session_v1;
 mod kinds;
 mod lifecycle_v1;
 mod session_v1;
 pub mod workload_v1;
 pub mod workload_v2;
 pub mod workload_v3;
+pub mod workload_v4;
 
-pub use lifecycle_v1::{LifecycleFinding, lifecycle_v1_payload, validate_lifecycle_v1};
+pub use lifecycle_v1::{
+    LifecycleFinding, lifecycle_payload, validate_lifecycle_payload, validate_lifecycle_v1,
+    validate_lifecycle_v2,
+};
 pub use session_v1::{
     LifecycleReplay, LifecycleVerdict, MAX_COVERAGE_LOSS_STAGES, SessionFinding, SessionValidator,
     validate_lifecycle_session, validate_lifecycle_session_reader,

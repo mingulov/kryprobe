@@ -28,6 +28,7 @@ marker's version.
 | `SHELL_SCHEMA_V1` (`kryprobe-report/src/adapters.rs`) | import-shell `schema` field | frozen string | `kryprobe/shell/v1` |
 | policy `version` (`kryprobe-policy/src/rule.rs`) | policy YAML language | `u32`, exact match | `1` |
 | `KCRYPTO_LIFECYCLE_V1` (`kryprobe-report/src/lib.rs`) | kcrypto lifecycle payload `schema` (standalone report JSON; no v0 envelope carriage) | frozen string (bytes freeze after T05 review) | `kryprobe.kcrypto.lifecycle/v1` |
+| `KCRYPTO_LIFECYCLE_V2` (`kryprobe-report/src/lib.rs`) | enriched kcrypto lifecycle payload `schema` (v1 six keys + optional submit-pinned evidence words; tier-2 U2) | frozen string (bytes freeze after review) | `kryprobe.kcrypto.lifecycle/v2` |
 | workload-report `SCHEMA_ID` (`kryprobe-report/src/validate/workload_v*.rs`) | workload-report `schema` field | frozen strings, accept-N/N-1 | `kryprobe.workload-report.v3` |
 
 ## Bump rules
@@ -51,7 +52,14 @@ the workload-report codec's documented accept-N/N-1 below:
   record.
 - `validate_shell` requires exactly `SHELL_SCHEMA_V1`.
 - `validate_lifecycle_v1` requires exactly `KCRYPTO_LIFECYCLE_V1`
-  (any other version is an `UnknownVersion` finding, fail-closed).
+  (any other version is an `UnknownVersion` finding, fail-closed);
+  `validate_lifecycle_v2` likewise requires exactly
+  `KCRYPTO_LIFECYCLE_V2` for the enriched payload.
+- The lifecycle session validator accepts the two released
+  pairings (tier-2 U2 accept-N/N-1 on this surface): envelope
+  `lifecycle-session/v1` pinning payload-v1, or envelope
+  `lifecycle-session/v2` pinning payload-v2. Cross-version pins
+  and mixed-version records refuse fail-closed.
 - The policy parser accepts only `version: 1` (any other version is a
   usage error, exit 2).
 - The workload-report codec accepts exactly

@@ -21,21 +21,26 @@
 # rebuilding the host binary (the pin would name bytes that no
 # longer exist):
 #   1. cargo xtask build --bpf
-#   2. digest kcrypto.bpf.o and kcrypto-lifecycle.bpf.o
+#   2. digest kcrypto.bpf.o and kcrypto-lifecycle.bpf.o (the two
+#      hash-pinned objects; spine.bpf.o is staged unpinned — its
+#      manifest/checksum digests are stage integrity only)
 #   3. KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_OBJECTS=<name=digest,...>
 #        cargo build --locked --release --message-format=json \
-#          -p kryprobe-cli -p kryprobe-workload-helper
+#          -p kryprobe-cli -p kryprobe-workload-helper \
+#          -p kryprobe-privilege
 #   4. resolve exactly one executable per binary from that one
 #      invocation (refuse when missing or ambiguous), then stage
-#      binary + helper + both objects atomically, manifest v3 +
-#      sha256sums
+#      binary + helper + spine_fixture + both pinned objects +
+#      spine.bpf.o atomically, manifest v4 + six-line sha256sums
 #   5. verify staged doctor --versions: profile pins + both identities
 #
 # Stage layout (installed verbatim by install.sh --stage):
 #   $DEST/bin/kryprobe
 #   $DEST/bin/kryprobe-workload-helper
+#   $DEST/bin/spine_fixture
 #   $DEST/bin/kryprobe-bpf/kcrypto.bpf.o
 #   $DEST/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
+#   $DEST/kryprobe-bpf/spine.bpf.o
 #   $DEST/manifest.json
 #   $DEST/sha256sums.txt
 #
@@ -64,7 +69,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            sed -n '2,32p' "$0"
+            sed -n '2,47p' "$0"
             exit 0
             ;;
         *) echo "build-release.sh: unknown argument '$1'" >&2; exit 2 ;;
@@ -144,6 +149,7 @@ exec 9>"$ROOT/target/.build-release.lock"
 flock 9 || { echo "build-release.sh: cannot lock $ROOT/target" >&2; exit 1; }
 OBJ_SRC="$ROOT/target/kryprobe-bpf/kcrypto.bpf.o"
 LIFECYCLE_SRC="$ROOT/target/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
+SPINE_OBJ_SRC="$ROOT/target/kryprobe-bpf/spine.bpf.o"
 # BIN_SRC/HELPER_SRC resolve from the phase-2 cargo JSON stream
 # (after `cd "$ROOT"`): the host build honors an explicit
 # CARGO_TARGET_DIR, `--target`, and `[build] target` config, and the
@@ -154,12 +160,14 @@ LIFECYCLE_SRC="$ROOT/target/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
 echo "+ phase 1: BPF objects"
 ( unset CARGO_TARGET_DIR; cd "$ROOT" && "$CARGO_BIN" xtask build --bpf )
 
-for source in "$OBJ_SRC" "$LIFECYCLE_SRC"; do
+for source in "$OBJ_SRC" "$LIFECYCLE_SRC" "$SPINE_OBJ_SRC"; do
     if [ ! -f "$source" ]; then
         echo "build-release.sh: missing $source after xtask build --bpf" >&2
         exit 1
     fi
 done
+SPINE_SOURCE_DIGEST=$(sha256sum "$SPINE_OBJ_SRC")
+SPINE_SOURCE_DIGEST=${SPINE_SOURCE_DIGEST%% *}
 DIGEST=$(sha256sum "$OBJ_SRC")
 DIGEST=${DIGEST%% *}
 LIFECYCLE_DIGEST=$(sha256sum "$LIFECYCLE_SRC")
@@ -190,7 +198,7 @@ BUILD_CODE=0
 KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_DIGESTS='' \
     KRYPROBE_PIN_OBJECTS="kcrypto.bpf.o=$DIGEST,kcrypto-lifecycle.bpf.o=$LIFECYCLE_DIGEST" \
     "$CARGO_BIN" build --locked --release --message-format=json \
-        -p kryprobe-cli -p kryprobe-workload-helper >"$MSGS" || BUILD_CODE=$?
+        -p kryprobe-cli -p kryprobe-workload-helper -p kryprobe-privilege >"$MSGS" || BUILD_CODE=$?
 if [ "$BUILD_CODE" -ne 0 ]; then
     echo "build-release.sh: phase-2 cargo build failed (exit $BUILD_CODE)" >&2
     cat "$MSGS"
@@ -215,9 +223,15 @@ HELPER_SRC=$(artifact_of kryprobe-workload-helper) || {
     rm -f "$MSGS"
     exit 1
 }
+FIXTURE_SRC=$(artifact_of spine_fixture) || {
+    echo "build-release.sh: refusing to stage spine_fixture: no single reported artifact" >&2
+    rm -f "$MSGS"
+    exit 1
+}
 rm -f "$MSGS"
 echo "+ staged-from build: $BIN_SRC"
 echo "+ staged-from build: $HELPER_SRC"
+echo "+ staged-from build: $FIXTURE_SRC"
 
 if [ ! -f "$BIN_SRC" ]; then
     echo "build-release.sh: missing $BIN_SRC after release build" >&2
@@ -227,36 +241,50 @@ if [ ! -f "$HELPER_SRC" ]; then
     echo "build-release.sh: missing $HELPER_SRC after release build" >&2
     exit 1
 fi
+if [ ! -f "$FIXTURE_SRC" ]; then
+    echo "build-release.sh: missing $FIXTURE_SRC after release build" >&2
+    exit 1
+fi
 HELPER_SOURCE_DIGEST=$(sha256sum "$HELPER_SRC")
 HELPER_SOURCE_DIGEST=${HELPER_SOURCE_DIGEST%% *}
+FIXTURE_SOURCE_DIGEST=$(sha256sum "$FIXTURE_SRC")
+FIXTURE_SOURCE_DIGEST=${FIXTURE_SOURCE_DIGEST%% *}
 
 echo "+ staging into $DEST"
 STAGE_TMP=$(mktemp -d "${DEST}.tmp.XXXXXX")
 trap 'rm -rf "$STAGE_TMP"' EXIT INT TERM
-mkdir -p "$STAGE_TMP/bin/kryprobe-bpf"
+mkdir -p "$STAGE_TMP/bin/kryprobe-bpf" "$STAGE_TMP/kryprobe-bpf"
 cp -f "$BIN_SRC" "$STAGE_TMP/bin/kryprobe"
 cp -f "$HELPER_SRC" "$STAGE_TMP/bin/kryprobe-workload-helper"
+cp -f "$FIXTURE_SRC" "$STAGE_TMP/bin/spine_fixture"
 cp -f "$OBJ_SRC" "$STAGE_TMP/bin/kryprobe-bpf/kcrypto.bpf.o"
 cp -f "$LIFECYCLE_SRC" "$STAGE_TMP/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
+cp -f "$SPINE_OBJ_SRC" "$STAGE_TMP/kryprobe-bpf/spine.bpf.o"
 chmod 0755 "$STAGE_TMP/bin/kryprobe"
 chmod 0755 "$STAGE_TMP/bin/kryprobe-workload-helper"
+chmod 0755 "$STAGE_TMP/bin/spine_fixture"
 chmod 0644 "$STAGE_TMP/bin/kryprobe-bpf/kcrypto.bpf.o"
 chmod 0644 "$STAGE_TMP/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
+chmod 0644 "$STAGE_TMP/kryprobe-bpf/spine.bpf.o"
 BIN_DIGEST=$(sha256sum "$STAGE_TMP/bin/kryprobe")
 BIN_DIGEST=${BIN_DIGEST%% *}
 HELPER_DIGEST=$(sha256sum "$STAGE_TMP/bin/kryprobe-workload-helper")
 HELPER_DIGEST=${HELPER_DIGEST%% *}
+FIXTURE_DIGEST=$(sha256sum "$STAGE_TMP/bin/spine_fixture")
+FIXTURE_DIGEST=${FIXTURE_DIGEST%% *}
 OBJ_DIGEST=$(sha256sum "$STAGE_TMP/bin/kryprobe-bpf/kcrypto.bpf.o")
 OBJ_DIGEST=${OBJ_DIGEST%% *}
 STAGED_LIFECYCLE_DIGEST=$(sha256sum "$STAGE_TMP/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o")
 STAGED_LIFECYCLE_DIGEST=${STAGED_LIFECYCLE_DIGEST%% *}
-if [ "$OBJ_DIGEST" != "$DIGEST" ] || [ "$STAGED_LIFECYCLE_DIGEST" != "$LIFECYCLE_DIGEST" ] || [ "$HELPER_DIGEST" != "$HELPER_SOURCE_DIGEST" ]; then
+SPINE_DIGEST=$(sha256sum "$STAGE_TMP/kryprobe-bpf/spine.bpf.o")
+SPINE_DIGEST=${SPINE_DIGEST%% *}
+if [ "$OBJ_DIGEST" != "$DIGEST" ] || [ "$STAGED_LIFECYCLE_DIGEST" != "$LIFECYCLE_DIGEST" ] || [ "$HELPER_DIGEST" != "$HELPER_SOURCE_DIGEST" ] || [ "$FIXTURE_DIGEST" != "$FIXTURE_SOURCE_DIGEST" ] || [ "$SPINE_DIGEST" != "$SPINE_SOURCE_DIGEST" ]; then
     echo "build-release.sh: staged payload digest drifted" >&2
     exit 1
 fi
-(cd "$STAGE_TMP" && sha256sum bin/kryprobe bin/kryprobe-bpf/kcrypto.bpf.o bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o bin/kryprobe-workload-helper > sha256sums.txt)
+(cd "$STAGE_TMP" && sha256sum bin/kryprobe bin/kryprobe-bpf/kcrypto.bpf.o bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o bin/kryprobe-workload-helper bin/spine_fixture kryprobe-bpf/spine.bpf.o > sha256sums.txt)
 cat > "$STAGE_TMP/manifest.json" <<EOF
-{"kryprobe_release_manifest":3,"binary":{"path":"bin/kryprobe","sha256":"$BIN_DIGEST"},"helper":{"path":"bin/kryprobe-workload-helper","sha256":"$HELPER_DIGEST"},"objects":[{"name":"kcrypto.bpf.o","path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"$OBJ_DIGEST"},{"name":"kcrypto-lifecycle.bpf.o","path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o","sha256":"$LIFECYCLE_DIGEST"}],"pins_enforced":true,"profile_pins_enforced":true,"pin_digests":["$DIGEST","$LIFECYCLE_DIGEST"]}
+{"kryprobe_release_manifest":4,"binary":{"path":"bin/kryprobe","sha256":"$BIN_DIGEST"},"helper":{"path":"bin/kryprobe-workload-helper","sha256":"$HELPER_DIGEST"},"fixture":{"path":"bin/spine_fixture","sha256":"$FIXTURE_DIGEST"},"objects":[{"name":"kcrypto.bpf.o","path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"$OBJ_DIGEST"},{"name":"kcrypto-lifecycle.bpf.o","path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o","sha256":"$LIFECYCLE_DIGEST"}],"spine_object":{"name":"spine.bpf.o","path":"kryprobe-bpf/spine.bpf.o","sha256":"$SPINE_DIGEST"},"pins_enforced":true,"profile_pins_enforced":true,"pin_digests":["$DIGEST","$LIFECYCLE_DIGEST"]}
 EOF
 chmod 0644 "$STAGE_TMP/manifest.json" "$STAGE_TMP/sha256sums.txt"
 

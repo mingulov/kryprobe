@@ -34,6 +34,8 @@ low-level loader status for both is program-`Missing`):
   `crypto_ahash_update`
 - `crypto_shash_update`, `crypto_shash_final`
 - `crypto_akcipher_sync_encrypt`, `crypto_akcipher_sync_decrypt`
+- `crypto_rng_reset` (v0.5.0 Issue 5; the v0.5.0 P2
+  `crypto_*_setkey` pair rides the same table)
 
 `crypto_ahash_update` is the sixth route hook (D3): out-of-line
 on 6.12+ (BTF FUNC) but a static inline on 5.14, where it stays
@@ -53,6 +55,212 @@ the session). Sync returns classify by sign: any negative is a
 terminal error (the wrappers wait away `-EINPROGRESS`/`-EBUSY`
 via `crypto_wait_req`), zero/positive (decrypt's output length)
 is ok.
+<!-- anchor: issue5-akcipher-sync -->
+
+`crypto_rng_reset` is the eleventh route hook (v0.5.0 Issue 5):
+the out-of-line RNG reseed entry, present on the 6.12 target and
+7.3 (BTF FUNC, 3-argument `(tfm, seed, slen)` + `int` errno
+return). Its fexit reads `nbytes` from the `slen` scalar word
+and chases the alg through the `crypto_rng.base` first-member
+link — the BPF adds no offset, so the loader admits the hook
+only on a proven offset of exactly 0 (an unproven or moved link
+darkens exactly this hook as `incompatible`, never the session).
+The seed buffer is never read (pointer-shaped validation only).
+Returns classify by sign: 0 ok, any negative a terminal error
+(the entry is synchronous — no async completion exists).
+<!-- anchor: issue5-rng-reset -->
+
+Issue 5 verdicts (v0.5.0): every other surveyed akcipher/KPP/RNG
+route is documented-infeasible — no hook exists, and the
+operation stays unknown (never measured-zero) wherever its only
+call path is listed below. The typed record is
+`ISSUE5_COVERAGE` in
+`crates/kryprobe-privilege/src/op_coverage.rs` (reason + BTF
+evidence per route, pinned by tests against live BTF and this
+doc).
+
+- akcipher verify, as exercised by the owner's `pcspkr` module
+  case, has no out-of-line boundary: no
+  `crypto_akcipher_verify`/`sync_verify`/`sign`/`sync_sign` FUNC
+  on the 6.12 target BTF or 7.3, no verify/sign member in
+  `akcipher_alg`, no verify declaration in
+  `include/crypto/akcipher.h`. No separate hook can exist. RSA
+  verify dispatched through `crypto_akcipher_sync_decrypt`
+  (verify-via-decrypt, e.g. `public_key_verify_signature`) IS
+  observed by the existing sync-decrypt hook; verify on the
+  inline async path is unobservable.
+  <!-- anchor: issue5-akcipher-verify -->
+- The akcipher async request path (`crypto_akcipher_encrypt`/
+  `decrypt`) is static-inline dispatch over the provider
+  `akcipher_alg` pointers — no core FUNC on either surveyed BTF.
+  Provider entry points are provider-specific by construction,
+  so no hook can cover this path.
+  <!-- anchor: issue5-akcipher-async -->
+- KPP ops (`crypto_kpp_set_secret`,
+  `crypto_kpp_generate_public_key`,
+  `crypto_kpp_compute_shared_secret`) are all static inline in
+  `include/crypto/kpp.h` over the provider `kpp_alg` pointers
+  (`set_secret`, `generate_public_key`, `compute_shared_secret`);
+  no KPP op FUNC exists on either surveyed BTF. Provider-only
+  dispatch admits no stable hook.
+  <!-- anchor: issue5-kpp -->
+- RNG generate (`crypto_rng_generate`, `crypto_rng_get_bytes`)
+  is static inline in `include/crypto/rng.h` over the provider
+  `rng_alg->generate` pointer; no generate FUNC exists on either
+  surveyed BTF. Provider-entry alternatives are additionally
+  barred: RNG-output capture is a v0.5.0 non-goal.
+  <!-- anchor: issue5-rng-generate -->
+
+Phase 1 spikes (v0.5.0 round 3): the three P5 XFRM designs and the
+general P6 async completion boundary are documented-infeasible — no
+hook exists, and SPI/reqid/direction plus unqualified async terminals
+stay unknown (never measured-zero) wherever their only routes are
+listed below. The typed record is `SPIKE_COVERAGE` in
+`crates/kryprobe-privilege/src/spike_verdicts.rs` (reason + BTF
+evidence per route, pinned by tests against live BTF on the two
+surveyed builds, the el10 survey fixture
+`crates/kryprobe-privilege/tests/data/spike-survey-el10.txt`, and
+this doc). Surveyed kernels, for every claim: el10
+`6.12.0-264.16.1.el10_3.x86_64` (target BTF + kallsyms dumped from
+the qualified guest image) and host `7.3.8-300.fc45.x86_64` (live
+BTF + kallsyms). Every absence claim below is scoped to that
+sampled configuration — vmlinux BTF plus the running kallsyms on
+each build, with the module set loaded at survey time (the el10
+guest sample surveys 45,534 tagged module symbols across 47 loaded
+modules — absences are exact-name absences within the sample
+including module tags; the host sample was taken with
+`esp4`/`crypto_engine` unloaded) — never "this symbol exists
+nowhere". Same-name symbols from installed-but-unloaded
+modules are recorded per route with the bar leg that still rejects
+them. The accepted spike (P6 timestamps) is a userspace
+prototype, not a hook — see the last entry.
+
+- P5 op-side (stamp SPI/reqid/direction onto crypto rows via a
+  request→SA chase): no linkage exists in either surveyed vmlinux
+  BTF.
+  `aead_request` is exactly
+  `{base, assoclen, cryptlen, iv, src, dst, __ctx}` (80B),
+  `skcipher_request` exactly
+  `{cryptlen, iv, src, dst, base, __ctx}` (80B), and
+  `crypto_async_request` exactly `{list, complete, data, tfm, flags}`
+  (48B) — identical sets on both kernels, no xfrm/secpath/sock
+  member anywhere. The reverse hop fails too: `xfrm_state.aead` is
+  `struct xfrm_alg_aead` params (not the live transform) and
+  `xfrm_state.data` is opaque `void*` with no BTF `esp_data` in
+  the sampled configuration. Lookup boundaries exist with stable
+  shapes (`xfrm_state_lookup`/`_byaddr` 6-arg, `_byspi` 3-arg) but
+  observe lookups, not operations; `esp_output`/`esp_input` and
+  canonical `xfrm_policy_lookup` are absent from the sampled
+  vmlinux BTF + running kallsyms on both builds. Module route
+  analyzed and rejected: the host build's installed `esp4.ko`
+  (`CONFIG_INET_ESP=m`) carries `esp_input`/`esp_output` as
+  module-static text symbols — but they observe ESP packet
+  transforms, unjoinable to crypto API rows (association still
+  fails; load-dependence fails the stable-boundary leg too).
+  <!-- anchor: spike-p5-xfrm-op -->
+- P5 packet-side (read SPI/reqid/direction at XFRM packet hooks):
+  shapes are stable (`xfrm_input` 4-arg, `xfrm_output` 2-arg,
+  `secpath_set` 1-arg, `xfrm_parse_spi` 4-arg, both
+  `xfrm_policy_lookup_*` variants) but the skb→secpath chase has no
+  stable BTF offset — `sk_buff` (232B both) carries no `sp`; the
+  secpath rides the skb-extension walk (`SKB_EXT_SEC_PATH=1` both),
+  an algorithmic offset, not a provable chase. Packet events are
+  moreover not crypto operations: joining them is timestamp-based
+  correlation (explicit non-goal), and ESP crypto completes
+  asynchronously. Layout drift (`xfrm_state` 760B/54 el10 vs
+  832B/59 host; `sec_path` 88B len-first vs 72B xvec-first)
+  confirms per-kernel resolution would be needed regardless.
+  <!-- anchor: spike-p5-xfrm-pkt -->
+- P5 SA-lifecycle (track SA→transform bindings via
+  `xfrm_state_add`/`xfrm_state_delete`/`xfrm_alloc_spi` and match
+  transform pointers across streams): the SA holds no crypto-tfm
+  pointer in BTF-validated reach (params + opaque `data`, as
+  above), cross-stream pointer matching carries unproven
+  lifetime/reuse staleness, and async dispatch breaks timing joins.
+  Per-row proof is impossible — the join would be a guess.
+  <!-- anchor: spike-p5-xfrm-sa -->
+- P6 async (general submit-to-completion boundary): no core
+  completion FUNC exists in the sampled configuration (sampled
+  vmlinux BTF + running kallsyms on both builds)
+  (`crypto_request_complete`, `skcipher_request_complete`,
+  `aead_request_complete`, `ahash_request_complete`,
+  `crypto_async_request_done`, `crypto_finalize_request`,
+  `crypto_engine_finalize_request`, `af_alg_complete` — the
+  request_complete family is static inline with no BTF entry, per
+  the P4 audit). `crypto_async_request` is exactly
+  `{list, complete, data, tfm, flags}` on both: the callback plus
+  its submitter-private `void* data` are generic and
+  unqualifiable. Completions otherwise exist only as rejected
+  provider/template entries (`cryptd_*_complete`,
+  `seqiv_aead_encrypt_complete`/`seqiv_aead_encrypt_complete2`,
+  `crypto_authenc/ccm/cts_*_done`, `authenc_*_done`,
+  `ahash_def_finup_done1/2`, `gcm_encrypt/decrypt_done`,
+  `cts_cbc_crypt_done`,
+  `pkcs1pad_*_complete`, `xts_*_done` on both — full list in the
+  typed record) — provider/template-specific by construction.
+  Module route analyzed and rejected: the host build's installed
+  `crypto_engine.ko` (`CONFIG_CRYPTO_ENGINE=m`) carries
+  `crypto_finalize_request` (module-static) plus the exported typed
+  finalizers `crypto_finalize_aead_request`,
+  `crypto_finalize_akcipher_request`, `crypto_finalize_hash_request`,
+  `crypto_finalize_kpp_request`, `crypto_finalize_skcipher_request`
+  — one provider's completion path, same rejected class, so the
+  general-completion limitation stands.
+  The one core-named completion FUNC, `crypto_req_done` (BTF
+  FUNC on both kernels, `(void *data, int err) -> void`), is
+  the `crypto_wait_req` sync-wait callback: async submitters
+  never install it, so it names no submit. Bounded exception
+  already shipped: the two P4
+  qualified fentry sites (`cryptd_skcipher_complete` +
+  `kxc_complete`); unqualified paths stay `Queued`/`Unknown`.
+  <!-- anchor: spike-p6-async -->
+- P6 timestamps (per-operation start/end stamps on the
+  request-lifecycle detail path): PROTOTYPE ACCEPTED — evidence in
+  `crates/kryprobe-privilege/src/spike_timestamps.rs`, no BPF or v4
+  bytes touched. Cost: +16B per detail row (two `u64` words), zero
+  new BPF reads on the lifecycle path (both stamps already ride
+  `LEdge.ts_ns`; only pairing, validation, and the isolated
+  benchmark remain). Correctness: ordering (`start <= end`, ties
+  join), session-window bounds, refusal (never guess) on reversed
+  or out-of-window pairs, unknown-vs-zero via `Option` (`None` is
+  unknown; measured `(0, 0)` is data). Clock soundness: the
+  `CLOCK_MONOTONIC` domain end to end (`bpf_ktime_get_ns` only —
+  no boot/coarse/wall helper in either sensor; userspace compares
+  via `host::monotonic_ns` with saturating-sub lag semantics, the
+  `lagmax_ns` precedent). Out of scope: api-returns aggregates
+  keep first/last (single-edge fexit cannot build pairs). This
+  evidence feeds the dated SHIP/LIMITATION decision at the Phase 1
+  exit review (no later than 2027-01-16); SHIP additionally
+  requires the isolated benchmark below against the frozen
+  budgets.
+  <!-- anchor: spike-p6-timestamps -->
+
+Timestamp isolated benchmark (NOT_RUN — no privilege lease; frozen
+five-pair protocol per field): lifecycle detail with prototype
+stamps vs without, alternating A/B pairs (10 s warm-up + 30 s
+measurement), at least five valid pairs; pass needs the frozen
+disabled-to-observed ≥0.95 and workload-p99 ≤1.10 medians with ≥4
+of the first 5 pairs inside both, exact driver-ledger
+reconciliation, zero `ktot_gap`, `ring_drops`,
+`overflow_identities`, loss-site counts, and spares, and the
+frozen tolerant loss rule for detail legs: the receipt loss dict
+carries ONLY `adapter.tombstone_evictions` (counts reported per
+leg, unbounded); any other loss key invalidates the leg
+(`docs/bench-thresholds.md` R1 rule). Workload: 75,000
+skcipher encrypt ops per leg (the Phase 1 skcipher gate
+population + driver ledger).
+Privileged commands for the integrator: `scripts/sudo-lane.sh`
+(full lane incl. every `#[ignore]`d suite), the el10 pinned-leg
+run below, then the five-pair cells per `docs/bench-thresholds.md`.
+
+El10 pinned-leg run (NOT_RUN here; proves the spike's live-BTF legs
+on the target build): from the workspace root,
+`cd .artifacts/kcrypto-el10-kernel && ./boot.sh` (boots
+`6.12.0-264.16.1.el10_3.x86_64`, ssh on port 2281), copy the
+worktree into the guest, then
+`ssh -p 2281 rocky@localhost 'cd kryprobe && cargo test -p kryprobe-privilege --test kcrypto_spikes'`
+— the six live legs must pass (not skip) there, exactly as on the
+pinned host.
 
 request-lifecycle (fsession required + fentry callbacks,
 `LIFECYCLE_REQUIRED`/`LIFECYCLE_CALLBACKS` in
@@ -84,6 +292,8 @@ a static inline).
 | ahash | `digest` (core: BTF-missing refuses startup via the resolve gate; loaded-but-unattachable runs the session with partial coverage when another point attaches — only zero-attached refuses) + `finup` + `final` + `init` + `update` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `finup`/`update` bytes sum observed `req->nbytes`, except queued returns charge 0 (input length unavailable — the kernel skips the `*_finish` restore on the queued path); `final`/`init` bytes 0 (no length exists — never guessed) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
 | shash | `digest` + `finup` (core: same gate as ahash — BTF-missing refuses startup, attach-failed runs partial when another point attaches) + `update` + `final` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
 | alloc | Transform selection + requested names; destroy counted as skip only (no exit-edge read — C7) | Failed setup (incl. early ENOKEY) claims no provider entry, no work | supported | supported | supported | `kcrypto_agg`, `kcrypto_canary` |
+| rng | `reset` returns (v0.5.0 Issue 5 route hook: optional after BTF validation + the `crypto_rng.base` first-member link proof; absent-link drift lands `incompatible`) | Same provider limits as skcipher; bytes sum the `slen` scalar word; the seed buffer is never read; sync returns classify by sign (0 ok, any negative terminal-error); live-verify via AF_ALG `rng` `ALG_SET_KEY` reseed traffic | route (attach-if-present) | route (attach-if-present) | route (attach-if-present) | `kcrypto_attach`, `kcrypto_canary`, `op_coverage` |
+| KPP / RNG-generate / akcipher-verify,async | NOT OBSERVED (documented-infeasible Issue 5 verdicts — inline-only or provider-only dispatch, no out-of-line boundary; see the verdict list above) | — | — | — | — | `op_coverage` (typed verdicts + live-BTF absence) |
 
 Route note 1 (6.12.111, SUPERSEDED by the route hooks —
 multipart update/final/finup now hook where the kernel provides

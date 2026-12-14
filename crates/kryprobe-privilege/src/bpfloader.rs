@@ -14,7 +14,7 @@
 //!
 //! K1 adds a second, independent load path for fexit/kcrypto objects
 //! ([`parse_kcrypto_object`], [`load_kcrypto`]): `fexit/*` sections,
-//! 1..=17 programs, optional `.text`, the frozen [`KCRYPTO_MAPS`] dims,
+//! 1..=22 programs, optional `.text`, the frozen [`KCRYPTO_MAPS`] dims,
 //! `TRACING`/`FEXIT` loads with per-prog `attach_btf_id` (R1), and a
 //! dot-free pin gate (R3). The spine path above is byte-identical.
 
@@ -31,7 +31,9 @@ pub use parse::{
 };
 
 use crate::fd::OwnedFd;
-use kryprobe_abi::kcrypto_agg::{KATTRLOSS_SLOTS, KDROPS_SLOTS, KQSKIP_SLOTS, KTOT_SLOTS};
+use kryprobe_abi::kcrypto_agg::{
+    KATTRLOSS_SLOTS, KDROPS_SLOTS, KKEYLEN_MAX_ENTRIES, KQSKIP_SLOTS, KTOT_SLOTS,
+};
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS};
 use kryprobe_core::ProgramId;
 
@@ -99,16 +101,19 @@ pub const SPINE_MAPS: &[(&str, MapDims)] = &[
 
 /// Frozen kcrypto maps, in creation order. Asserted against the object.
 ///
-/// The exact Task-2 contract (`KConfig` 104B per C2 + the K4-fix3
+/// The exact Task-2 contract (`KConfig` 124B per C2 + the K4-fix3
 /// `shash_base` word + the D3 `akcipher_base` word + the
 /// `type_tfmsize_off` word + the K5 attribution tail + the ctx-v1
-/// lifetime pair + the R4-M1 scan-bounds pair, `KAgg` 260B, `VAgg` 120B —
+/// lifetime pair + the R4-M1 scan-bounds pair + the v0.5.0 P2/P3
+/// AEAD-length/frontend-base tail, `KAgg` 260B, `VAgg` 120B —
 /// `planning/kryprobe-phaseK1-sensor-plan.md` Task 2) plus the four K5
 /// attribution maps (`KWHO`/`KSTACK`/`KERR`/`KPARAMS` —
 /// `planning/kryprobe-phaseK5-attribution-token-design.md` §2.1) plus
+/// the v0.5.0 P2 `KKEYLEN` setkey-length map plus
 /// the fix-wave `KDROPS` pre-`KTOT` site counters (G-C1) plus the five
 /// ctx-v1 maps (`KCTX`/`KCTX_DROPS`/`KCTLCLOSED`/`KCTXOVF`/`KCTLCOUNT`
-/// — ADR-0008/ADR-0009) plus the F02 `KATTRLOSS` WHO-loss flag
+/// — ADR-0008/ADR-0009, `VCtx` 112B with the v0.5.0 P3 AEAD tail)
+/// plus the F02 `KATTRLOSS` WHO-loss flag
 /// (BPF2: loss indication independent of `KIDN` capacity) plus the
 /// tier-2 C5 `KQSKIP` queued-omission counter;
 /// names dot-free per R3 (`evidence/k0/P1-attach-matrix.txt`).
@@ -118,7 +123,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         MapDims {
             map_type: 2,
             key_size: 4,
-            value_size: 104,
+            value_size: 124,
             max_entries: 1,
         },
     ),
@@ -195,6 +200,15 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         },
     ),
     (
+        "KKEYLEN",
+        MapDims {
+            map_type: 1,
+            key_size: 8,
+            value_size: 32,
+            max_entries: KKEYLEN_MAX_ENTRIES,
+        },
+    ),
+    (
         "KDROPS",
         MapDims {
             map_type: 6,
@@ -208,7 +222,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         MapDims {
             map_type: 5,
             key_size: 32,
-            value_size: 56,
+            value_size: 112,
             max_entries: 1024,
         },
     ),
@@ -453,6 +467,9 @@ pub struct KcryptoMaps {
     pub err: OwnedFd,
     /// `KPARAMS` (crypto params per row hash, 256 entries).
     pub params: OwnedFd,
+    /// `KKEYLEN` (v0.5.0 P2 setkey-length state per identity hash,
+    /// 256 entries).
+    pub keylen: OwnedFd,
     /// `KDROPS` (pre-`KTOT` skip sites, 8 per-CPU u64 counters per
     /// program — ADR-0013).
     pub drops: OwnedFd,
@@ -505,6 +522,15 @@ pub struct LifecycleMaps {
     /// `LCTR` (per-CPU per-program invocation sequences, 2 lanes;
     /// BPF-owned — userspace keeps the fd, never reads it).
     pub ctr: OwnedFd,
+    /// `KSETKEY` (bounded per-transform setkey-presence map, P4;
+    /// BPF-written — userspace keeps the fd; keys never render).
+    pub setkey: OwnedFd,
+    /// `KTOK` (bounded transient token→frontend scratch, P4;
+    /// BPF-owned — userspace keeps the fd, never reads it).
+    pub setkey_tok: OwnedFd,
+    /// `LSETKLOSS` (per-CPU setkey-map pressure counters, P4;
+    /// userspace sums at ledger time).
+    pub setkey_loss: OwnedFd,
 }
 
 /// Loaded lifecycle object: maps + programs as (section, handle)

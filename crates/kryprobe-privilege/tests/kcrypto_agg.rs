@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! K1 Task 2: kcrypto sensor exactness — privileged P4-method proof.
 //!
-//! Each test loads the true 17-prog fexit object, inits `KCFG` from the
+//! Each test loads the true 22-prog fexit object, inits `KCFG` from the
 //! live resolver, attaches, runs committed fixture traffic
 //! ([`kryprobe_testkit::alg_fixture`]), and compares sensor deltas
 //! against fixture-reported truth (never against requested inputs).
@@ -26,9 +26,9 @@
 use kryprobe_abi::kcrypto_agg::{
     KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT, KCTL_OVERFLOW, KCTX_PROC, KCTX_SOFTIRQ,
     KConfig, KCtl, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
-    KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_UPDATE, KQSKIP_SLOTS, KRES_ERR,
-    KRES_OK, KRES_QUEUED, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash,
-    kctl_from_bytes, kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
+    KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_UPDATE, KQSKIP_SLOTS,
+    KRES_ERR, KRES_OK, KRES_QUEUED, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes,
+    kcrypto_ident_hash, kctl_from_bytes, kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
 };
 use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
 use kryprobe_core::authority::AttachAuthority;
@@ -40,11 +40,11 @@ use kryprobe_privilege::LocalPrivilegedAuthority;
 use kryprobe_privilege::attach::OwnedLink;
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, LoaderError, PointStatus, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
-    FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, PF_KTHREAD,
-    RouteResolution, core_symbol_for_program, resolve_akcipher_base, resolve_core_btf_ids,
-    resolve_core_func_presence, resolve_kcrypto_bringup, resolve_kcrypto_offsets,
-    resolve_member_offset, resolve_route_btf_ids, resolve_route_func_presence,
-    route_symbol_for_program,
+    FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, KCRYPTO_TWIN_SECTIONS,
+    PF_KTHREAD, RouteResolution, core_symbol_for_program, is_aeadlen_twin, resolve_akcipher_base,
+    resolve_core_btf_ids, resolve_core_func_presence, resolve_kcrypto_bringup,
+    resolve_kcrypto_offsets, resolve_member_offset, resolve_route_btf_ids,
+    resolve_route_func_presence, route_symbol_for_program,
 };
 use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::kcrypto_fence::{CloseOutcome, close_kernel_fence};
@@ -304,7 +304,17 @@ impl Sensor {
             }
             Err(err) => panic!("{test}: sensor load failed: {err}"),
         };
-        assert_eq!(statuses.len(), 17);
+        // Pin, literal on purpose (never computed from the symbol
+        // tables, so object drift fails loud): `load_kcrypto`
+        // emits one status per parsed program, and the true
+        // 22-prog object is the 9 core + 11 route symbol
+        // programs plus the 2 v0.5.0 P3 AEAD lengths twins
+        // (`kcrypto_aeadenc_len` / `kcrypto_aeaddec_len`, own
+        // `fexit/crypto_aead_{encrypt,decrypt}_len` sections).
+        // The twins share their mains' BTF ids and have no
+        // symbol-table row (`KCRYPTO_TWIN_SECTIONS`):
+        // 22 = 9 + 11 + 2.
+        assert_eq!(statuses.len(), 22);
         // Refused points degrade like production (tier-1 MAJOR): an
         // entry is never silently Missing (entries were supplied),
         // and refused programs record loudly for the per-test load
@@ -317,11 +327,27 @@ impl Sensor {
                 // Tier-1 round-14 U-MINOR-1: `Missing` carries the
                 // program name while `entries` carry kernel symbols —
                 // compare through the prog→symbol map (comparing a
-                // symbol to a program name never fires).
+                // symbol to a program name never fires). Twins are
+                // the exception: they key off their own `_len`
+                // section (no symbol-table row) and these helpers
+                // supply symbols only, so a Missing twin is
+                // expected even when its main's symbol entry is
+                // present — for a twin, "supplied" means a `_len`
+                // section entry (never the main symbol).
                 PointStatus::Missing { name } => {
-                    let supplied = core_symbol_for_program(name)
-                        .or_else(|| route_symbol_for_program(name))
-                        .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol));
+                    let supplied = if is_aeadlen_twin(name) {
+                        let main = core_symbol_for_program(name);
+                        KCRYPTO_TWIN_SECTIONS
+                            .iter()
+                            .find(|(_, m)| Some(*m) == main)
+                            .is_some_and(|(section, _)| {
+                                entries.iter().any(|(entry, _)| entry == section)
+                            })
+                    } else {
+                        core_symbol_for_program(name)
+                            .or_else(|| route_symbol_for_program(name))
+                            .is_some_and(|symbol| entries.iter().any(|(entry, _)| entry == symbol))
+                    };
                     assert!(!supplied, "supplied entry skipped missing: {name}");
                 }
                 PointStatus::Unsupported { name, detail } => {
@@ -382,6 +408,13 @@ impl Sensor {
             // zero would zero every name in the BPF scan).
             alg_name_len: off.alg_name_len.min(128),
             alg_drv_len: off.alg_drv_len.min(128),
+            aead_assoclen_off: k5.aead_assoclen_off,
+            aead_authsize_off: k5.aead_authsize_off,
+            aead_base_off: k5.aead_base_off,
+            sk_base_off: k5.sk_base_off,
+            aead_len_ok: u8::from(k5.aead_len_ok),
+            setkey_ok: u8::from(k5.setkey_ok),
+            _pad5: [0, 0],
         };
         map_update_bytes(
             &loaded.maps.config,
@@ -740,7 +773,7 @@ fn core_buckets_partition_live_btf() {
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 17,
+        KTOT_SLOTS, 22,
         "KTOT per-program slot count drifted; update dump_ktot"
     );
 }
@@ -968,7 +1001,19 @@ fn gate_aead(rows: &[AggRow]) -> CaptureVerdict {
 }
 
 fn gate_hash(rows: &[AggRow]) -> CaptureVerdict {
-    const CELLS: &[GateCell] = &[
+    // G1 kernel-shape-aware hash cells (see `kcrypto_driver`'s
+    // `gate_capture`): digest rows select the digest cells,
+    // final-only rows (5.14 routing, zero bytes by design; clone
+    // finalize lands there too, shash legs absent) select the
+    // final cells with shash legs exact-zero, neither shape is
+    // `Short`. Both together are `Excess` only when one shape's
+    // required counts are satisfied (the other shape's rows are
+    // then genuine contamination); mixed rows with neither shape
+    // satisfied are `Short`, so a capture shortfall fails
+    // immediately instead of hiding behind a retry (e63454d
+    // semantics). Shape is read from the observed rows, never a
+    // version string.
+    let mut cells: [GateCell; 3] = [
         GateCell::exact(
             "ahash/digest",
             KFAM_AHASH,
@@ -1006,7 +1051,87 @@ fn gate_hash(rows: &[AggRow]) -> CaptureVerdict {
             0,
         ),
     ];
-    check_cells(CELLS, |c| {
+    let digest = vagg_sums(&sum_rows(rows, KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256"));
+    let fin = vagg_sums(&sum_rows(rows, KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256"));
+    match (digest.0 > 0, fin.0 > 0) {
+        (true, false) => {}
+        (false, true) => {
+            // Final shape: 10 oneshots + 6 clone finalize = 16
+            // ahash/final calls at 0 bytes; shash legs exact-zero.
+            cells[0] = GateCell::exact(
+                "ahash/final",
+                KFAM_AHASH,
+                KOP_FINAL,
+                KRES_OK,
+                "sha256",
+                16,
+                0,
+                16,
+                0,
+                0,
+            );
+            cells[1] = GateCell::exact(
+                "shash/digest",
+                KFAM_SHASH,
+                KOP_DIGEST,
+                KRES_OK,
+                "sha256",
+                0,
+                64,
+                0,
+                0,
+                0,
+            );
+            cells[2] = GateCell::exact(
+                "shash/finup",
+                KFAM_SHASH,
+                KOP_FINUP,
+                KRES_OK,
+                "sha256",
+                0,
+                16,
+                0,
+                0,
+                0,
+            );
+        }
+        (false, false) => {
+            return CaptureVerdict::Short(format!(
+                "ahash shape: neither digest nor final rows observed \
+                 (digest {digest:?}, final {fin:?}); one kernel shape must \
+                 appear — zero coverage fails loud"
+            ));
+        }
+        (true, true) => {
+            // Mixed rows are retryable contamination (`Excess`)
+            // only when one shape's required counts are satisfied
+            // and the other shape's rows are the stray. When
+            // neither shape meets its required counts the capture
+            // is short (e.g. 9/10 digest calls + a stray final):
+            // `Short` fails immediately, never a retry that could
+            // hide an intermittent miss (e63454d semantics).
+            let shash_digest =
+                vagg_sums(&sum_rows(rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha256"));
+            let shash_finup = vagg_sums(&sum_rows(rows, KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256"));
+            let digest_satisfied = digest.0 >= 10 && shash_digest.0 >= 10 && shash_finup.0 >= 6;
+            let final_satisfied = fin.0 >= 16;
+            if !digest_satisfied && !final_satisfied {
+                return CaptureVerdict::Short(format!(
+                    "ahash shape: mixed digest+final rows with capture \
+                     shortfall (digest {digest:?}, final {fin:?}, \
+                     shash_digest {shash_digest:?}, shash_finup \
+                     {shash_finup:?}); neither shape meets its required \
+                     counts — shortfall fails loud, never a retry"
+                ));
+            }
+            return CaptureVerdict::Excess(format!(
+                "ahash shape: mixed digest+final rows \
+                 (digest {digest:?}, final {fin:?}); exactly one kernel \
+                 shape may appear"
+            ));
+        }
+    }
+    check_cells(&cells, |c| {
         vagg_sums(&sum_rows(rows, c.fam, c.op, c.res, c.alg))
     })
 }
@@ -1121,6 +1246,74 @@ fn capture_gates_classify_agg_tables() {
     let mut rows = truth.clone();
     rows[2] = agg_row(KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256", 5, 80, 5, 0, 0);
     assert!(matches!(gate_hash(&rows), CaptureVerdict::Short(_)));
+    // G1 final shape (5.14 routing): 10 oneshots + 6 clone finalize
+    // in final rows at zero bytes, digest and shash rows absent —
+    // clean at exact truth.
+    let final_truth = vec![
+        agg_row(KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 16, 0, 16, 0, 0),
+        agg_row(KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha256", 0, 0, 0, 0, 0),
+        agg_row(KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256", 0, 0, 0, 0, 0),
+    ];
+    assert_eq!(gate_hash(&final_truth), CaptureVerdict::Clean);
+    // Neither shape: loud Short.
+    let mut rows = final_truth.clone();
+    rows.remove(0);
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Short(ref d) if d.contains("neither digest nor final")
+    ));
+    // Final shortfall is Short; mixed shapes are Excess.
+    let mut rows = final_truth.clone();
+    rows[0] = agg_row(KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 15, 0, 15, 0, 0);
+    assert!(matches!(gate_hash(&rows), CaptureVerdict::Short(_)));
+    let mut rows = truth.clone();
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 1, 0, 1, 0, 0,
+    ));
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Excess(ref d) if d.contains("mixed digest+final")
+    ));
+    // Mixed rows with a capture shortfall are Short, never a retry:
+    // 9/10 digest calls + a stray final failed immediately at
+    // e63454d and must not hide behind re-capture now. A
+    // companion-leg shortfall (finup 5/6) under mixed rows is
+    // likewise Short.
+    let mut rows = truth.clone();
+    rows[0] = agg_row(KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256", 9, 576, 9, 0, 0);
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 1, 0, 1, 0, 0,
+    ));
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Short(ref d)
+            if d.contains("mixed digest+final") && d.contains("shortfall")
+    ));
+    let mut rows = truth.clone();
+    rows[2] = agg_row(KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256", 5, 80, 5, 0, 0);
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 1, 0, 1, 0, 0,
+    ));
+    assert!(matches!(gate_hash(&rows), CaptureVerdict::Short(_)));
+    // Final-shape mirror: 15/16 finals + a stray digest is Short;
+    // exact 16 finals + a stray digest is genuine contamination.
+    let mut rows = final_truth.clone();
+    rows[0] = agg_row(KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256", 15, 0, 15, 0, 0);
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256", 1, 64, 1, 0, 0,
+    ));
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Short(ref d) if d.contains("shortfall")
+    ));
+    let mut rows = final_truth.clone();
+    rows.push(agg_row(
+        KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256", 1, 64, 1, 0, 0,
+    ));
+    assert!(matches!(
+        gate_hash(&rows),
+        CaptureVerdict::Excess(ref d) if d.contains("mixed digest+final")
+    ));
 
     // Burst truth at synthetic runtime ops.
     let ops = 150_000u64;
@@ -1653,28 +1846,98 @@ fn hash_points_observed() {
     };
     assert_no_overflow(&sensor, &ring, "hash");
     // Single-shot digest: one ahash + one shash observation per op,
-    // each sized 64B (C2 nbytes / shash len arg).
-    let ahash = sum_rows(&rows, KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256");
-    assert_eq!(ahash.calls, 10, "ahash digest calls");
-    assert_eq!(ahash.bytes, 10 * 64, "ahash digest bytes");
-    assert_eq!(ahash.ok, 10, "ahash digest ok");
-    let shash = sum_rows(&rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha256");
-    assert_eq!(shash.calls, 10, "shash digest calls");
-    assert_eq!(shash.bytes, 10 * 64, "shash digest bytes (len arg)");
-    assert_eq!(shash.ok, 10, "shash digest ok");
-    // Prepared prefix is outside capture. One finup per clone on the
-    // qualified shash route, sized only by its 16-byte final argument.
-    let finup = sum_rows(&rows, KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256");
-    assert_eq!(finup.calls, 6, "one finup per clone");
-    assert_eq!(finup.bytes, 6 * 16, "finup argument bytes, not full input");
-    assert_eq!(finup.ok, 6, "finup ok");
-    assert_eq!((finup.errors, finup.queued), (0, 0));
+    // each sized 64B (C2 nbytes / shash len arg). The hash legs are
+    // kernel-shape-aware (G1): digest-shaped kernels (6.12+) land
+    // the 10 oneshots in ahash/digest rows behind sync shash
+    // digest/finup legs; 5.14 routes hash through ahash/final (0
+    // bytes by design), where the 6 clone finalize also land (16
+    // calls total) and no shash rows fire (guest row dump).
+    // Exactly one shape at exact truth, other legs exact-zero;
+    // shape read from the rows, never a version string.
+    let ahash_digest = sum_rows(&rows, KFAM_AHASH, KOP_DIGEST, KRES_OK, "sha256");
+    let ahash_final = sum_rows(&rows, KFAM_AHASH, KOP_FINAL, KRES_OK, "sha256");
+    if ahash_digest.calls > 0 {
+        assert_eq!(ahash_digest.calls, 10, "ahash digest calls");
+        assert_eq!(ahash_digest.bytes, 10 * 64, "ahash digest bytes");
+        assert_eq!(ahash_digest.ok, 10, "ahash digest ok");
+        assert_eq!(
+            (
+                ahash_final.calls,
+                ahash_final.bytes,
+                ahash_final.ok,
+                ahash_final.errors,
+                ahash_final.queued
+            ),
+            (0, 0, 0, 0, 0),
+            "ahash final rows absent on a digest-shaped kernel"
+        );
+        let shash = sum_rows(&rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha256");
+        assert_eq!(shash.calls, 10, "shash digest calls");
+        assert_eq!(shash.bytes, 10 * 64, "shash digest bytes (len arg)");
+        assert_eq!(shash.ok, 10, "shash digest ok");
+        // Prepared prefix is outside capture. One finup per clone on
+        // the qualified shash route, sized only by its 16-byte
+        // final argument.
+        let finup = sum_rows(&rows, KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256");
+        assert_eq!(finup.calls, 6, "one finup per clone");
+        assert_eq!(finup.bytes, 6 * 16, "finup argument bytes, not full input");
+        assert_eq!(finup.ok, 6, "finup ok");
+        assert_eq!((finup.errors, finup.queued), (0, 0));
+    } else {
+        assert_eq!(
+            ahash_final.calls, 16,
+            "ahash final calls (5.14 shape: 10 oneshots + 6 clones)"
+        );
+        assert_eq!(ahash_final.bytes, 0, "ahash final bytes zero by design");
+        assert_eq!(ahash_final.ok, 16, "ahash final ok");
+        assert_eq!((ahash_final.errors, ahash_final.queued), (0, 0));
+        assert_eq!(
+            (
+                ahash_digest.calls,
+                ahash_digest.bytes,
+                ahash_digest.ok,
+                ahash_digest.errors,
+                ahash_digest.queued
+            ),
+            (0, 0, 0, 0, 0),
+            "ahash digest absent on a final-shaped kernel"
+        );
+        let shash = sum_rows(&rows, KFAM_SHASH, KOP_DIGEST, KRES_OK, "sha256");
+        assert_eq!(
+            (
+                shash.calls,
+                shash.bytes,
+                shash.ok,
+                shash.errors,
+                shash.queued
+            ),
+            (0, 0, 0, 0, 0),
+            "shash digest absent on a final-shaped kernel"
+        );
+        let finup = sum_rows(&rows, KFAM_SHASH, KOP_FINUP, KRES_OK, "sha256");
+        assert_eq!(
+            (
+                finup.calls,
+                finup.bytes,
+                finup.ok,
+                finup.errors,
+                finup.queued
+            ),
+            (0, 0, 0, 0, 0),
+            "shash finup absent on a final-shaped kernel"
+        );
+    }
     // Global counts cannot be satisfied by foreign traffic replacing a
-    // missing owned call. Join each finup row to its full KWHO identity.
-    for row in rows
-        .iter()
-        .filter(|r| r.fam == KFAM_SHASH && r.op == KOP_FINUP && r.alg == "sha256")
-    {
+    // missing owned call. Join each fixture-proof row to its full KWHO
+    // identity: shash/finup carries the proof on a digest-shaped
+    // kernel, ahash/final on a final-shaped kernel (16 calls there;
+    // final rows exact-zero/absent on the digest shape, so the final
+    // leg is vacuous there) — a missed fixture final plus one foreign
+    // final of the same algorithm must not pass counts + conservation.
+    for row in rows.iter().filter(|r| {
+        ((r.fam == KFAM_SHASH && r.op == KOP_FINUP) || (r.fam == KFAM_AHASH && r.op == KOP_FINAL))
+            && r.alg == "sha256"
+    }) {
         use kryprobe_abi::kcrypto_agg::{kh_of, kwho_key_from_bytes, vwho_from_bytes};
         let hash = kh_of(
             row.fam,
@@ -1716,7 +1979,11 @@ fn hash_points_observed() {
                 assert_eq!(
                     identity.tgid,
                     std::process::id(),
-                    "foreign finup traffic cannot satisfy the fixture"
+                    "foreign traffic cannot satisfy the fixture \
+                     (fam={} op={} alg={:?})",
+                    row.fam,
+                    row.op,
+                    row.alg
                 );
                 owned_calls += calls;
             }
@@ -1724,7 +1991,8 @@ fn hash_points_observed() {
         }
         assert_eq!(
             owned_calls, row.val.calls,
-            "finup callers reconcile to aggregate"
+            "caller counts reconcile to aggregate (fam={} op={} alg={:?})",
+            row.fam, row.op, row.alg
         );
     }
     assert_conservation(&rows, "hash");
@@ -1807,8 +2075,9 @@ fn kcfg_roundtrip_matches_resolver() {
     if !lane_ready("kcfg_roundtrip_matches_resolver") {
         return;
     }
-    // Load only (no attach, no traffic): the 104B KCFG row the loader
-    // path writes must read back byte-identical (pin + codec + dims).
+    // Load only (no attach, no traffic): the KCFG row
+    // (`KConfig::WIRE_SIZE` bytes) the loader path writes must
+    // read back byte-identical (pin + codec + dims).
     let bytes = kcrypto_bytes();
     // Same bringup the production loader computes (tier-1: the
     // test oracle must not be a second legacy resolution chain).
@@ -1906,12 +2175,19 @@ fn kcfg_roundtrip_matches_resolver() {
         alg_drv_len: off.alg_drv_len.min(128),
         // Chase-layout leg (tier-2 C2): rides K5 fail-soft.
         type_tfmsize_off: k5.type_tfmsize_off,
+        aead_assoclen_off: k5.aead_assoclen_off,
+        aead_authsize_off: k5.aead_authsize_off,
+        aead_base_off: k5.aead_base_off,
+        sk_base_off: k5.sk_base_off,
+        aead_len_ok: u8::from(k5.aead_len_ok),
+        setkey_ok: u8::from(k5.setkey_ok),
+        _pad5: [0, 0],
     };
     let want = cfg.to_bytes();
     assert_eq!(
         want.len(),
-        104,
-        "KCFG wire is 104B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds + type_tfmsize_off)"
+        124,
+        "KCFG wire is 124B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words)"
     );
     map_update_bytes(
         &loaded.maps.config,
@@ -1920,12 +2196,18 @@ fn kcfg_roundtrip_matches_resolver() {
         "kcfg/roundtrip",
     )
     .expect("KCFG write");
-    // SAFETY: KCFG wire is exactly 104B (asserted above).
+    // SAFETY: the buffer is exactly `KConfig::WIRE_SIZE` — the
+    // `KCFG` map value size (loader `KCRYPTO_MAPS` `value_size`
+    // 124 + BPF `size_of::<KConfig>() == 124` static assert),
+    // pinned to `cfg.to_bytes().len()` by the assert above.
+    // Symbolic, never a literal: a wire growth must not stale
+    // this read into a short-buffer heap overwrite (L-SEC-02;
+    // the stale 104B literal here SIGABRT'd under the 124B wire).
     let got = unsafe {
         map_lookup_bytes(
             &loaded.maps.config,
             &0u32.to_le_bytes(),
-            104,
+            KConfig::WIRE_SIZE,
             "kcfg/roundtrip",
         )
     }

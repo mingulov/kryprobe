@@ -236,6 +236,7 @@ fn finish_outcome(
             refused_inserts: 0,
             interval_start_ns: 100,
             interval_end_ns: 1000,
+            len_join: None,
         }),
         workload_misses: None,
     }
@@ -594,6 +595,7 @@ fn byte_budget_splits_snapshot_requests() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     // Resolved (multi-request), not whole-batch refused.
@@ -648,6 +650,7 @@ fn empty_capture_finish_preserves_empty_request_refusal() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     assert_eq!(
@@ -798,6 +801,7 @@ fn one_cgroup_report_counts_launches_per_chunk() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     assert_eq!(
@@ -880,6 +884,7 @@ fn report_pins_launch_budget_with_typed_diagnostics() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     assert_eq!(
@@ -1133,6 +1138,10 @@ fn cgroup_zero_identity_refuses_every_ingress() {
                 ),
                 identity: identity.clone(),
                 evidence: evidence.clone(),
+                tfm_flags: kryprobe_core::kcrypto::TfmFlagsState::unknown_default(),
+                setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::UnknownLifetime,
+                aead_lengths: kryprobe_core::kcrypto::AeadRowEvidence::absent_default(),
+                key_length: kryprobe_core::kcrypto::KeyLenState::unknown_default(),
             }],
             partition: kryprobe_core::workload::ScopePartition::from_counts(50, 0, 0)
                 .expect("valid"),
@@ -1146,6 +1155,8 @@ fn cgroup_zero_identity_refuses_every_ingress() {
                 correlation: kryprobe_report::workload::CoverageLevel::Complete,
             },
             window: None,
+            version: kryprobe_report::workload::ReportVersion::V2,
+            boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
         };
         assert!(
             kryprobe_report::workload::assemble(input).is_err(),
@@ -1260,6 +1271,10 @@ fn f05_row(
         evidence: kryprobe_core::workload::AttributionEvidence::unresolved(
             kryprobe_core::workload::Relationship::HookContext,
         ),
+        tfm_flags: kryprobe_core::kcrypto::TfmFlagsState::unknown_default(),
+        setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::UnknownLifetime,
+        aead_lengths: kryprobe_core::kcrypto::AeadRowEvidence::absent_default(),
+        key_length: kryprobe_core::kcrypto::KeyLenState::unknown_default(),
     }
 }
 
@@ -1721,6 +1736,7 @@ fn helper_diagnostics_aggregate_across_chunks() {
         refused_inserts: 0,
         interval_start_ns: 100,
         interval_end_ns: 1000,
+        len_join: None,
     });
     let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
     let serves = std::fs::read_to_string(scratch.path().join("count"))
@@ -1738,5 +1754,309 @@ fn helper_diagnostics_aggregate_across_chunks() {
     assert!(
         text.contains(&format!("denied={serves}")),
         "completion surfaces the aggregate:\n{text}"
+    );
+}
+
+/// I-3 oracle: an interrupted live finish joins synthetic snapshot
+/// rows — folded `VCtx` tails through the AEAD derivation
+/// (AEAD-family rows only) plus the `KKEYLEN` walk through the
+/// key-length derivation — and emits v4 (unprivileged: no BPF, no
+/// helper serve).
+#[test]
+fn interrupted_finish_joins_length_evidence_as_v4() {
+    use kryprobe_abi::kcrypto_agg::{VKeyLen, setkey_ident_hash, setkey_ident_words};
+    use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
+    use kryprobe_cli::workload::LenJoin;
+    use kryprobe_core::kcrypto::{KeyLenState, KeyLenUnknownReason, LenState, LenUnknownReason};
+    use kryprobe_core::workload::{ContextIdentity, ExecutionKind};
+    use kryprobe_privilege::kcrypto_backend::KeyLenSnapshot;
+    use kryprobe_report::workload::{NativeIdentity, ReportVersion};
+    use std::collections::HashMap;
+
+    let row = |kh: u64, cgroup: u64, tgid: u32, calls: u64, native: NativeIdentity| JoinedRow {
+        context: ContextIdentity::new(kh, cgroup, tgid, 1000, 555, ExecutionKind::Proc),
+        calls,
+        native,
+    };
+    let tail_key = |kh: u64, cgroup: u64, tgid: u32| KCtxKey {
+        kh,
+        cgroup,
+        tgid,
+        uid: 1000,
+        start_ns: 555,
+    };
+    // One AEAD row with a fully folded tail + a setkey record; one
+    // skcipher row (lengths inapplicable, no setkey observed).
+    let rows = vec![
+        row(
+            7,
+            42,
+            100,
+            5,
+            NativeIdentity::new(2, 2, 0, 0, "gcm(aes)", Some("aesni")),
+        ),
+        row(
+            9,
+            43,
+            101,
+            3,
+            NativeIdentity::new(1, 2, 0, 0, "cbc(aes)", None),
+        ),
+    ];
+    let tails: HashMap<KCtxKey, VCtx> = HashMap::from([
+        (
+            tail_key(7, 42, 100),
+            VCtx {
+                calls: 5,
+                assoclen_bytes: 100,
+                cryptlen_bytes: 1120,
+                authsize_value: 16,
+                authsize_known: 5,
+                ..VCtx::default()
+            },
+        ),
+        (
+            tail_key(9, 43, 101),
+            VCtx {
+                calls: 3,
+                ..VCtx::default()
+            },
+        ),
+    ]);
+    let ident = setkey_ident_hash(
+        2,
+        &setkey_ident_words("gcm(aes)"),
+        &setkey_ident_words("aesni"),
+    );
+    let preflight = kryprobe_privilege::workload_launch::WorkloadPreflight {
+        helper: None,
+        helper_identity: None,
+        principal: None,
+        kernel_scope: Some("test-scope".to_string()),
+        unavailable: Some(kryprobe_core::workload::MetadataUnavailable::HelperRefused),
+    };
+    let mut outcome = finish_outcome(preflight);
+    outcome.interrupted = true;
+    outcome.workload_capture = Some(WorkloadCapture {
+        rows,
+        system_total: 8,
+        system_saturated: false,
+        refused_inserts: 0,
+        interval_start_ns: 100,
+        interval_end_ns: 1000,
+        len_join: Some(LenJoin {
+            tails,
+            keylen: vec![KeyLenSnapshot {
+                ident,
+                state: VKeyLen {
+                    success_obs: 2,
+                    failed_obs: 0,
+                    first_len: 32,
+                    last_len: 32,
+                    mixed: 0,
+                    last_status: 0,
+                },
+            }],
+            aead_len_ok: true,
+            setkey_ok: true,
+            twins_ok: true,
+            hooks_ok: true,
+            twin_drops: 0,
+        }),
+    });
+    let finished = finish_workload_report(&outcome, &finish_opts()).expect("finishes");
+    assert_eq!(finished.report.version, ReportVersion::V4);
+    assert_eq!(finished.report.rows.len(), 2);
+    let by_algorithm = |algorithm: &str| {
+        finished
+            .report
+            .rows
+            .iter()
+            .find(|row| row.native.algorithm == algorithm)
+            .unwrap_or_else(|| panic!("{algorithm} row joined"))
+    };
+    // The AEAD row carries measured evidence on both joins.
+    let aead = by_algorithm("gcm(aes)");
+    assert_eq!(aead.aead_lengths.assoclen, LenState::Known { bytes: 100 });
+    assert_eq!(aead.aead_lengths.cryptlen, LenState::Known { bytes: 1120 });
+    assert_eq!(aead.aead_lengths.authsize, LenState::Known { bytes: 16 });
+    assert_eq!(
+        aead.key_length,
+        KeyLenState::Known {
+            length: 32,
+            successes: 2,
+            failures: 0,
+        }
+    );
+    // The skcipher row is explicit everywhere: lengths do not
+    // apply, and no setkey was observed for its identity.
+    let not_aead = LenState::Unknown(LenUnknownReason::NotAead);
+    let sk = by_algorithm("cbc(aes)");
+    assert_eq!(sk.aead_lengths.assoclen, not_aead);
+    assert_eq!(sk.aead_lengths.cryptlen, not_aead);
+    assert_eq!(sk.aead_lengths.authsize, not_aead);
+    assert_eq!(
+        sk.key_length,
+        KeyLenState::Unknown(KeyLenUnknownReason::NoSetkey)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T1: stored v4 replay through `report FILE`
+// ---------------------------------------------------------------------------
+
+/// T1 shared v4 doc: one measured AEAD row assembled as v4 with a
+/// complete window and complete coverage, re-parsed from its own
+/// encoded bytes (so the staged docs are byte-honest producer output).
+fn t1_v4_value() -> serde_json::Value {
+    use kryprobe_core::kcrypto::{
+        AeadRowEvidence, KeyLenState, LenState, SetkeyPresence, TfmFlagsState,
+    };
+    use kryprobe_core::workload::{
+        AttributionEvidence, ContextIdentity, CountOperand, ExecutionKind, Relationship,
+        ScopePartition, SnapshotConsistency, WorkloadIdentity,
+    };
+    use kryprobe_report::workload::{
+        AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity,
+        ReportCoverage, ReportRowInput, ReportVersion, WorkloadWindow, assemble,
+    };
+    let input = AssemblyInput {
+        session_id: "0123456789abcdef0123456789abcdef".to_string(),
+        kernel_identity: "7.0.0-38-generic/boot-A".to_string(),
+        interval_start_ns: 100,
+        interval_end_ns: 200,
+        consistency: SnapshotConsistency::Quiescent,
+        profile: "api-returns".to_string(),
+        system_total: CountOperand {
+            value: 50,
+            saturated: false,
+            population: "global".to_string(),
+        },
+        per_context_saturated: false,
+        refused_inserts: 0,
+        rows: vec![ReportRowInput {
+            context: ContextIdentity::new(7, 43812, 1000, 1000, 150, ExecutionKind::Proc),
+            calls: 50,
+            native: NativeIdentity::new(2, 3, 0, 0, "gcm(aes)", Some("gcm-aes-aesni")),
+            identity: WorkloadIdentity::none(),
+            evidence: AttributionEvidence::unresolved(Relationship::HookContext),
+            tfm_flags: TfmFlagsState::Known {
+                flags: 0x21,
+                fips_compliance: Some(true),
+            },
+            setkey_presence: SetkeyPresence::Successful,
+            aead_lengths: AeadRowEvidence {
+                assoclen: LenState::Known { bytes: 100 },
+                cryptlen: LenState::Known { bytes: 1120 },
+                authsize: LenState::Known { bytes: 16 },
+            },
+            key_length: KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        }],
+        partition: ScopePartition::from_counts(50, 0, 0).expect("valid partition"),
+        selector: kryprobe_report::workload::WorkloadSelector::None,
+        group_by: GroupBy::None,
+        metadata: MetadataAvailability::Available,
+        coverage: ReportCoverage {
+            capture: CoverageLevel::Complete,
+            attribution: CoverageLevel::Complete,
+            metadata: CoverageLevel::Complete,
+            correlation: CoverageLevel::Complete,
+        },
+        window: Some(WorkloadWindow::Complete),
+        version: ReportVersion::V4,
+        boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
+    };
+    let report = assemble(input).expect("v4 assembles");
+    assert_eq!(report.version, ReportVersion::V4);
+    let bytes = report.to_json_bytes().expect("encodes");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(
+        value["schema"],
+        kryprobe_report::validate::workload_v4::SCHEMA_ID
+    );
+    value
+}
+
+/// T1 staging: raw bytes (compact or pretty) under a scratch file.
+fn t1_stage(name: &str, bytes: &[u8]) -> (kryprobe_testkit::TempDir, String) {
+    let scratch = kryprobe_testkit::TempDir::named(name).expect("scratch");
+    let path = scratch.path().join(format!("{name}.json"));
+    std::fs::write(&path, bytes).expect("staged");
+    let display = path.display().to_string();
+    (scratch, display)
+}
+
+/// T1: a compact stored v4 doc replays through the declared route
+/// (first-line marker): exit on the stored evidence, typed v4 text,
+/// stderr silent.
+#[test]
+fn stored_v4_compact_replays_through_report() {
+    let bytes = serde_json::to_vec(&t1_v4_value()).expect("encodes");
+    let (_scratch, path) = t1_stage("cli-t1-v4-compact", &bytes);
+    let (code, stdout, stderr) = run_cli(&["kryprobe", "report", &path]);
+    assert_eq!(code, 0, "complete v4 replays: {stdout}{stderr}");
+    assert!(
+        stdout.starts_with("workload-report v4 "),
+        "typed v4 header:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH"),
+        "v4 evidence columns:\n{stdout}"
+    );
+    assert!(stderr.is_empty(), "replay stderr silent: {stderr:?}");
+}
+
+/// T1: a pretty-printed stored v4 doc replays through the undecided
+/// whole-doc probe (markerless first line) byte-identically to the
+/// compact form.
+#[test]
+fn stored_v4_pretty_replays_through_report() {
+    let value = t1_v4_value();
+    let pretty = serde_json::to_string_pretty(&value).expect("pretty");
+    assert_eq!(
+        pretty.lines().next(),
+        Some("{"),
+        "pretty first line carries no marker"
+    );
+    let (_scratch, path) = t1_stage("cli-t1-v4-pretty", pretty.as_bytes());
+    let (code, stdout, stderr) = run_cli(&["kryprobe", "report", &path]);
+    assert_eq!(code, 0, "pretty v4 replays: {stdout}{stderr}");
+    let compact = serde_json::to_vec(&value).expect("encodes");
+    let (_scratch, compact_path) = t1_stage("cli-t1-v4-compact-control", &compact);
+    let (compact_code, compact_stdout, _) = run_cli(&["kryprobe", "report", &compact_path]);
+    assert_eq!(code, compact_code);
+    assert_eq!(stdout, compact_stdout, "pretty renders as compact");
+    assert!(stderr.is_empty(), "replay stderr silent: {stderr:?}");
+}
+
+/// T1: a v4 doc with an invalid evidence reason refuses through the
+/// typed decoder (exit 2, nothing renders) and the offending reason
+/// never reaches stderr.
+#[test]
+fn stored_v4_invalid_evidence_reason_withheld_from_stderr() {
+    const MARKER: &str = "t1_withhold_marker_reason";
+    let mut hostile = t1_v4_value();
+    hostile["contexts"][0]["tfm_flags"]["state"] = serde_json::json!("unknown");
+    hostile["contexts"][0]["tfm_flags"]["reason"] = serde_json::json!(MARKER);
+    let bytes = serde_json::to_vec(&hostile).expect("encodes");
+    assert!(
+        kryprobe_report::workload::report_from_bytes(&bytes).is_err(),
+        "bogus reason refuses decode"
+    );
+    let (_scratch, path) = t1_stage("cli-t1-v4-hostile-reason", &bytes);
+    let (code, stdout, stderr) = run_cli(&["kryprobe", "report", &path]);
+    assert_eq!(code, 2, "bogus reason refuses: {stdout}{stderr}");
+    assert!(stdout.is_empty(), "nothing renders on refusal: {stdout}");
+    assert!(
+        stderr.contains("workload-report-v4 invalid"),
+        "typed v4 diagnostic: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains(MARKER),
+        "offending reason withheld: {stderr:?}"
     );
 }

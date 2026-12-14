@@ -9,7 +9,7 @@
 //! expectation, and the doc fails the build. The friction is deliberate
 //! (brief Step 2): the field set, the doc, and the canary move as one.
 
-use kryprobe_abi::kcrypto_agg::{KAgg, KConfig, KCtl, KWhoKey, VAgg, VParams, VWho};
+use kryprobe_abi::kcrypto_agg::{KAgg, KConfig, KCtl, KWhoKey, VAgg, VKeyLen, VParams, VWho};
 use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_abi::kcrypto_lifecycle::{LConfig, LEdge, LTfm};
 use std::path::PathBuf;
@@ -45,6 +45,13 @@ const KCONFIG_WANT: &[&str] = &[
     "alg_name_len",
     "alg_drv_len",
     "type_tfmsize_off",
+    "aead_assoclen_off",
+    "aead_authsize_off",
+    "aead_base_off",
+    "sk_base_off",
+    "aead_len_ok",
+    "setkey_ok",
+    "_pad5",
 ];
 const KAGG_WANT: &[&str] = &["fam", "op", "res", "ctx", "alg", "drv"];
 const VAGG_WANT: &[&str] = &[
@@ -69,7 +76,29 @@ const VWHO_WANT: &[&str] = &[
 const VPARAMS_WANT: &[&str] = &["blocksize", "ivsize", "min_keysize", "max_keysize"];
 const KCTXKEY_WANT: &[&str] = &["kh", "cgroup", "tgid", "uid", "start_ns"];
 const VCTX_WANT: &[&str] = &[
-    "calls", "bytes", "ok", "errors", "queued", "first_ns", "last_ns",
+    "calls",
+    "bytes",
+    "ok",
+    "errors",
+    "queued",
+    "first_ns",
+    "last_ns",
+    "assoclen_bytes",
+    "assoclen_unknown",
+    "cryptlen_bytes",
+    "cryptlen_unknown",
+    "authsize_value",
+    "authsize_mixed",
+    "authsize_known",
+    "authsize_unknown",
+];
+const VKEYLEN_WANT: &[&str] = &[
+    "success_obs",
+    "failed_obs",
+    "first_len",
+    "last_len",
+    "mixed",
+    "last_status",
 ];
 const LEDGE_WANT: &[&str] = &[
     "magic",
@@ -90,6 +119,14 @@ const LEDGE_WANT: &[&str] = &[
     "assoclen",
     "authsize",
     "drv",
+    "pair_cgroup",
+    "pair_start_ns",
+    "pair_tgid",
+    "pair_uid",
+    "pair_ctx",
+    "pair_pad",
+    "alg",
+    "tail_pad",
 ];
 const LTFM_WANT: &[&str] = &[
     "magic", "version", "edge", "site", "flags", "key", "ts_ns", "status", "aux", "aux2", "token",
@@ -116,6 +153,14 @@ const LCONFIG_WANT: &[&str] = &[
     "aead_base",
     "aead_authsize",
     "reserved",
+    "tfm_flags_off",
+    "tfm_flags_present",
+    "alg_name",
+    "task_flags",
+    "pf_kthread",
+    "task_group_leader",
+    "task_start_time",
+    "entry_present",
 ];
 
 /// Workspace `docs/kcrypto-capture-allowlist.md` (absolute via the
@@ -145,6 +190,7 @@ fn allowlist_field_set_matches_docs() {
     assert_eq!(KWhoKey::FIELDS, KWHOKEY_WANT, "KWhoKey fields drifted");
     assert_eq!(VWho::FIELDS, VWHO_WANT, "VWho fields drifted");
     assert_eq!(VParams::FIELDS, VPARAMS_WANT, "VParams fields drifted");
+    assert_eq!(VKeyLen::FIELDS, VKEYLEN_WANT, "VKeyLen fields drifted");
     assert_eq!(KCtxKey::FIELDS, KCTXKEY_WANT, "KCtxKey fields drifted");
     assert_eq!(VCtx::FIELDS, VCTX_WANT, "VCtx fields drifted");
     assert_eq!(LEdge::FIELDS, LEDGE_WANT, "LEdge fields drifted");
@@ -161,6 +207,7 @@ fn allowlist_field_set_matches_docs() {
         ("KWhoKey", KWhoKey::FIELDS),
         ("VWho", VWho::FIELDS),
         ("VParams", VParams::FIELDS),
+        ("VKeyLen", VKeyLen::FIELDS),
         ("KCtxKey", KCtxKey::FIELDS),
         ("VCtx", VCtx::FIELDS),
         ("LEdge", LEdge::FIELDS),
@@ -222,6 +269,13 @@ fn field_lists_match_declarations() {
         alg_name_len,
         alg_drv_len,
         type_tfmsize_off,
+        aead_assoclen_off,
+        aead_authsize_off,
+        aead_base_off,
+        sk_base_off,
+        aead_len_ok,
+        setkey_ok,
+        _pad5,
     } = KConfig::default();
     let _ = (
         sk_req_base,
@@ -254,6 +308,13 @@ fn field_lists_match_declarations() {
         alg_name_len,
         alg_drv_len,
         type_tfmsize_off,
+        aead_assoclen_off,
+        aead_authsize_off,
+        aead_base_off,
+        sk_base_off,
+        aead_len_ok,
+        setkey_ok,
+        _pad5,
     );
     let KAgg {
         fam,
@@ -348,6 +409,14 @@ fn field_lists_match_declarations() {
         assoclen,
         authsize,
         drv,
+        pair_cgroup,
+        pair_start_ns,
+        pair_tgid,
+        pair_uid,
+        pair_ctx,
+        pair_pad,
+        alg,
+        tail_pad,
     } = LEdge {
         magic: 0,
         version: 0,
@@ -367,10 +436,42 @@ fn field_lists_match_declarations() {
         assoclen: 0,
         authsize: 0,
         drv: [0; 48],
+        pair_cgroup: 0,
+        pair_start_ns: 0,
+        pair_tgid: 0,
+        pair_uid: 0,
+        pair_ctx: 0,
+        pair_pad: [0; 3],
+        alg: [0; 64],
+        tail_pad: [0; 4],
     };
     let _ = (
-        magic, version, edge, site, flags, key, ts_ns, status, cryptlen, invoc, tfm, req_flags,
-        fam, dir, mflags, assoclen, authsize, drv,
+        magic,
+        version,
+        edge,
+        site,
+        flags,
+        key,
+        ts_ns,
+        status,
+        cryptlen,
+        invoc,
+        tfm,
+        req_flags,
+        fam,
+        dir,
+        mflags,
+        assoclen,
+        authsize,
+        drv,
+        pair_cgroup,
+        pair_start_ns,
+        pair_tgid,
+        pair_uid,
+        pair_ctx,
+        pair_pad,
+        alg,
+        tail_pad,
     );
     let LTfm {
         magic,
@@ -423,6 +524,14 @@ fn field_lists_match_declarations() {
         aead_base,
         aead_authsize,
         reserved,
+        tfm_flags_off,
+        tfm_flags_present,
+        alg_name,
+        task_flags,
+        pf_kthread,
+        task_group_leader,
+        task_start_time,
+        entry_present,
     } = LConfig {
         magic: 0,
         version: 0,
@@ -444,6 +553,14 @@ fn field_lists_match_declarations() {
         aead_base: 0,
         aead_authsize: 0,
         reserved: [0; 4],
+        tfm_flags_off: 0,
+        tfm_flags_present: 0,
+        alg_name: 0,
+        task_flags: 0,
+        pf_kthread: 0,
+        task_group_leader: 0,
+        task_start_time: 0,
+        entry_present: 0,
     };
     let _ = (
         magic,
@@ -466,5 +583,63 @@ fn field_lists_match_declarations() {
         aead_base,
         aead_authsize,
         reserved,
+        tfm_flags_off,
+        tfm_flags_present,
+        alg_name,
+        task_flags,
+        pf_kthread,
+        task_group_leader,
+        task_start_time,
+        entry_present,
+    );
+    let VCtx {
+        calls,
+        bytes,
+        ok,
+        errors,
+        queued,
+        first_ns,
+        last_ns,
+        assoclen_bytes,
+        assoclen_unknown,
+        cryptlen_bytes,
+        cryptlen_unknown,
+        authsize_value,
+        authsize_mixed,
+        authsize_known,
+        authsize_unknown,
+    } = VCtx::default();
+    let _ = (
+        calls,
+        bytes,
+        ok,
+        errors,
+        queued,
+        first_ns,
+        last_ns,
+        assoclen_bytes,
+        assoclen_unknown,
+        cryptlen_bytes,
+        cryptlen_unknown,
+        authsize_value,
+        authsize_mixed,
+        authsize_known,
+        authsize_unknown,
+    );
+    let VKeyLen {
+        success_obs,
+        failed_obs,
+        first_len,
+        last_len,
+        mixed,
+        last_status,
+    } = VKeyLen::default();
+    let _ = (
+        success_obs,
+        failed_obs,
+        first_len,
+        last_len,
+        mixed,
+        last_status,
     );
 }

@@ -40,7 +40,9 @@ fn meta() -> RequestMeta {
         cryptlen: Some(16),
         req_flags: Some(0),
         epoch: Some(0),
+        tfm_meta: None,
         aead: None,
+        pairing: Default::default(),
     }
 }
 
@@ -792,9 +794,9 @@ fn edge_v7(
     req_flags: Option<u32>,
     drv: &[u8],
 ) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = edge;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -825,9 +827,9 @@ fn edge_v7(
 /// status + ts; invoc 0 (names no fsession invocation); zero
 /// metadata/tfm/drv (submit owns those facts); flags 0.
 fn cb_v7(site: u16, key: u64, ts_ns: u64, status: i32) -> Vec<u8> {
-    let mut out = vec![0u8; 112];
+    let mut out = vec![0u8; 208];
     out[0..2].copy_from_slice(&0x434cu16.to_le_bytes());
-    out[2] = 7;
+    out[2] = 8;
     out[3] = CALLBACK;
     out[4..6].copy_from_slice(&site.to_le_bytes());
     out[8..16].copy_from_slice(&key.to_le_bytes());
@@ -975,7 +977,9 @@ fn sensor_async_terminal_end_to_end() {
     assert_eq!(done[0].tfm_id, Some(1));
     assert_eq!(done[0].meta.cryptlen, Some(16));
     assert!(done[0].evidence_valid());
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.decode.admitted, 1);
     assert_eq!(ledger.decode.bad_records, 0);
     assert_eq!(ledger.reducer.emitted, 1);
@@ -1042,7 +1046,9 @@ fn sensor_ebusy_queues_only_with_backlog_consent() {
     core.finish(9999);
     let done = core.take_completed();
     assert_eq!(done[0].terminal, Terminal::Unknown);
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(
         ledger.reducer.ambiguous, 1,
         "unresolvable evidence stays loud"
@@ -1098,7 +1104,9 @@ fn sensor_backlog_progress_shape() {
         assert!(r.duration_ns.is_some(), "callback span present");
         assert!(r.evidence_valid());
     }
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.reducer.emitted, 4);
     assert_eq!(ledger.reducer.ambiguous, 0);
     assert_eq!(ledger.reducer.orphan, 0);
@@ -1226,7 +1234,9 @@ fn sensor_refused_same_key_reuse_cannot_complete_old_token() {
     ]);
     core.finish(5000);
     let done = core.take_completed();
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.adapter.cover_refused, 1);
     assert_eq!(ledger.adapter.ambiguous_keys, 1);
     assert!(
@@ -1257,7 +1267,9 @@ fn sensor_refused_sync_reuse_clears_contention() {
     ]);
     core.finish(5000);
     let done = core.take_completed();
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.adapter.cover_refused, 1);
     assert_eq!(ledger.adapter.ambiguous_keys, 0);
     let old = done.iter().find(|r| r.id == 1).expect("A completes");
@@ -1287,7 +1299,9 @@ fn sensor_refusal_contention_overflow_invalidates_loud() {
     ]);
     core.finish(5000);
     let done = core.take_completed();
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.adapter.cover_refused, 2);
     assert_eq!(ledger.adapter.ambiguous_keys, 1);
     let old = done.iter().find(|r| r.id == 1).expect("A completes");
@@ -1349,7 +1363,9 @@ fn sensor_decoder_refusal_cannot_complete_old_token() {
     ]);
     core.finish(5000);
     let done = core.take_completed();
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.decode.submit_refused, 1);
     assert_eq!(ledger.decode.bad_records, 0);
     assert_eq!(ledger.adapter.ambiguous_keys, 1);
@@ -1391,7 +1407,9 @@ fn sensor_decoder_refusal_production_bounds_cannot_complete_old_token() {
     ]);
     core.finish(5000);
     let done = core.take_completed();
-    let ledger = core.ledger([0; 5], [0; 22], Vec::new(), ctx()).unwrap();
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
     assert_eq!(ledger.decode.submit_refused, 1);
     assert_eq!(ledger.decode.bad_records, 0);
     assert_eq!(ledger.adapter.ambiguous_keys, 1);
