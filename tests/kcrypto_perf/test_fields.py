@@ -9,6 +9,7 @@ discover -s tests/kcrypto_perf -p 'test_*.py' (CI: .github/workflows/ci.yml).
 """
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -532,7 +533,6 @@ class InventoryMechanismTest(unittest.TestCase):
                         "kcrypto_lifecycle/profile.rs").read_text()
 
     def test_agg_programs_name_real_bpf_programs(self):
-        import re
         programs = set(re.findall(r"pub fn (kcrypto_\w+)", self.bpf_src))
         self.assertTrue(programs, "BPF program extraction must not be empty")
         for field, inv in FIELD_AGG_CAPTURE.items():
