@@ -265,7 +265,7 @@ pub fn mask_kconfig(cfg: KConfig, config: FieldConfig) -> KConfig {
 /// mask says off, the `tfm_flags_present` word (bytes 84..88) reads
 /// 0 while the resolved `tfm_flags_off` word (80..84) is retained.
 #[must_use]
-pub fn mask_lcfg_flags_present(mut bytes: [u8; 88], config: FieldConfig) -> [u8; 88] {
+pub fn mask_lcfg_flags_present(mut bytes: [u8; 112], config: FieldConfig) -> [u8; 112] {
     let mask = mask_for(config, LifecycleProfile::RequestLifecycle);
     if matches!(mask.tfm_flags_present, MaskWord::Off) {
         bytes[84..88].copy_from_slice(&0u32.to_le_bytes());
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn mask_lcfg_zeroes_only_presence_word() {
-        let mut bytes = [0u8; 88];
+        let mut bytes = [0u8; 112];
         bytes[80..84].copy_from_slice(&4u32.to_le_bytes());
         bytes[84..88].copy_from_slice(&1u32.to_le_bytes());
         let masked = mask_lcfg_flags_present(bytes, FieldConfig::P4Only);
