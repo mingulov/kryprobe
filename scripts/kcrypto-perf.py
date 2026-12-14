@@ -2091,21 +2091,25 @@ def judge_m1_quiet(cell_dir: Path, obs_b: str) -> dict:
 
 
 def fields_set_entry(stage: dict, manifest: dict):
-    """Return the set entry when a cell needs fields conformance.
+    """Gate a cell for fields conformance: (entry, error).
 
     U-INT4: only kind==set cells whose manifest entry carries a
-    v050 ``field_config``; diagnostics and legacy sets return None
-    (check_conformance raises fail-closed on attached-idle diags,
-    so it must never run there)."""
+    v050 ``field_config`` need the check (check_conformance raises
+    fail-closed on attached-idle diags, so it must never run
+    there). Diagnostics, legacy sets, and stages without a set id
+    return (None, None) — skip. A set id absent from the manifest
+    under a matching seal sha means tampering: (None, error) —
+    loud, never a silent skip (M-2).
+    """
     if stage.get("kind") != "set" or not stage.get("set"):
-        return None
+        return None, None
     try:
         entry = find_set(manifest, stage["set"])
     except (KeyError, ValueError):
-        return None
+        return None, f"fields conformance: unknown set {stage['set']!r}"
     if not entry.get("field_config"):
-        return None
-    return entry
+        return None, None
+    return entry, None
 
 
 def verify_cell(cell_dir: Path, manifest: dict, check_imported: bool = False,
@@ -2236,18 +2240,35 @@ def verify_cell(cell_dir: Path, manifest: dict, check_imported: bool = False,
             judged["reasons"] = (judged.get("reasons", []) +
                                  ["boot quiet failed"])
         legs.append(judged)
+    # M-1: the judged legs land before the fields block so a
+    # fields-INVALID verdict keeps the stats the operator needs.
+    verdict["legs"] = legs
     # U-INT4: v050 field sets bind observed legs to the set config.
     # Anything but CONFORMANT (UNPROVEN-GATE, MISSING-EVIDENCE,
     # mismatches, no observed legs) invalidates the cell loudly.
-    set_entry = fields_set_entry(stage, manifest)
+    # I-1: the credit stamp is written here, on the real
+    # conformance verdict — the conjunction below never reads an
+    # unwritten key. I-2: an unknown config/mode raises
+    # FieldConfigError (a ValueError) — caught into a cell INVALID,
+    # never a verify abort.
+    set_entry, fields_err = fields_set_entry(stage, manifest)
+    if fields_err is not None:
+        verdict["errors"].append(fields_err)
+        return verdict
     if set_entry is not None:
-        conf = kfields.check_conformance(cell_dir, set_entry, spec)
+        try:
+            conf = kfields.check_conformance(cell_dir, set_entry, spec)
+        except ValueError as err:
+            verdict["errors"].append(
+                f"fields conformance refused: {err}")
+            return verdict
+        conf["credited_fields"] = kfields.credited_fields(
+            conf.get("field_config"), conf.get("profile"), conf)
         verdict["fields"] = conf
         if conf.get("verdict") != "CONFORMANT":
             verdict["errors"].append(
                 f"fields conformance: {conf.get('verdict')}")
             return verdict
-    verdict["legs"] = legs
     return verdict
 
 
@@ -2922,6 +2943,16 @@ def check_measured_conjunction(entry: dict, cell_verdicts: list) -> tuple:
                     f"leg {leg.get('leg_id')}: stamped workload never "
                     f"ran per summary (valid={leg.get('valid')} "
                     f"ops_meas={ops!r})")
+    # I-3: vacuous truth is not MEASURED — a budgeted field set
+    # claiming no creditable field, or reconciling zero observed
+    # legs, fails closed (R-P14: lifecycle-only shapes are
+    # envelopes, never budget credit).
+    if not expected:
+        reasons.append(
+            f"no creditable field for ({config}, {profile}): "
+            f"not MEASURED")
+    if legs_checked == 0:
+        reasons.append("no observed leg reconciled: not MEASURED")
     missing = expected - credited_union
     if missing:
         reasons.append(
