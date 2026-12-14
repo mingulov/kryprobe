@@ -21,7 +21,7 @@ sys.path.insert(0, str(HERE.parent.parent / "scripts"))
 from kcrypto_perf.fields import (AGG_CONFIGS, CONFIGS, FIELD_AGG_CAPTURE,
                                  FIELD_LIFECYCLE_CAPTURE, FieldConfigError,
                                  QUALIFIED_KERNELS, check_conformance,
-                                 credited_fields, evidence_line,
+                                 credited_fields, evidence_line, exercise_counts,
                                  isolation_verdict, mask_for, parse_config,
                                  parse_evidence_line, twin_contract,
                                  validate_v050_manifest)
@@ -269,6 +269,12 @@ def _p2only_set():
             "field_config": "p2-only", "budgeted": True}
 
 
+def _p3only_set():
+    # class P-1M mirrors the retained skcipher cell codex replayed.
+    return {"id": "v050-p3only-P-1M-agg-726", "mode": "aggregation",
+            "class": "P-1M", "field_config": "p3-only", "budgeted": True}
+
+
 def _combined_set():
     return {"id": "v050-combined-P-4K-agg-7014", "mode": "aggregation",
             "field_config": "combined", "budgeted": True}
@@ -284,9 +290,12 @@ def _p4only_detail_set():
             "field_config": "p4-only", "budgeted": False}
 
 
-def _legs_tsv_rows():
-    return [{"leg_id": "leg00A", "mode": "disabled"},
-            {"leg_id": "leg00B", "mode": "aggregation"}]
+def _legs_tsv_rows(driver="skcipher"):
+    # Production legs.tsv rows carry the workload driver per leg
+    # (the exercise evidence H-fix I-1 counts); the default stages
+    # the standard v050 skcipher stimulus.
+    return [{"leg_id": "leg00A", "mode": "disabled", "driver": driver},
+            {"leg_id": "leg00B", "mode": "aggregation", "driver": driver}]
 
 
 def _detail_legs_rows():
@@ -482,14 +491,16 @@ class BudgetCreditTest(unittest.TestCase):
 
     def test_aggregate_combined_pass_credits_only_p2_p3(self):
         # R-P14 rejection test: an aggregate combined PASS credits
-        # exactly the aggregate-path fields — never p1/p4.
+        # exactly the aggregate-path fields — never p1/p4. The leg
+        # runs AEAD stimulus (H-fix I-1), which exercises BOTH
+        # captures (aead ops + the gcm tfm setkey), so both credit.
         with tempfile.TemporaryDirectory() as tmp:
             cell = _stage_cell(Path(tmp), {
                 "leg00B": "kryprobe_perf_fields: config=combined "
                           "profile=api-returns aead_len_ok=1 setkey_ok=1 "
                           "tfm_flags_present=1\n"})
             verdict = check_conformance(
-                cell, _combined_set(), _legs_tsv_rows())
+                cell, _combined_set(), _legs_tsv_rows(driver="aead"))
         self.assertEqual(verdict["verdict"], "CONFORMANT")
         credit = credited_fields("combined", "api-returns", verdict)
         self.assertEqual(credit, ("p2", "p3"))
@@ -513,6 +524,115 @@ class BudgetCreditTest(unittest.TestCase):
                    "budgeted": True}
         self.assertEqual(
             credited_fields("p2-only", "api-returns", refused), ())
+
+
+class ExerciseCreditTest(unittest.TestCase):
+    """H-fix I-1 (credit-without-exercise class): P3 credit requires
+    EXERCISED AEAD capture — observed AEAD-stimulus legs in the
+    receipt — never bare gate words. Mirror: P2 credit requires
+    exercised setkey capture; combined credits each exercised field."""
+
+    def _p3_line(self):
+        return ("kryprobe_perf_fields: config=p3-only profile=api-returns "
+                "aead_len_ok=1 setkey_ok=0 tfm_flags_present=0\n")
+
+    def _combined_line(self):
+        return ("kryprobe_perf_fields: config=combined profile=api-returns "
+                "aead_len_ok=1 setkey_ok=1 tfm_flags_present=1\n")
+
+    def test_skcipher_only_p3_receipt_credits_nothing(self):
+        # Tier-2 R4 I-1 replay verbatim: the retained P-1M
+        # skcipher-only cell + a gates-on loader line was CONFORMANT
+        # with P3 credit. The wiring verdict still passes (gates
+        # read 1) but the receipt now stamps zero AEAD exercise and
+        # credits nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = _stage_cell(Path(tmp), {"leg00B": self._p3_line()})
+            verdict = check_conformance(
+                cell, _p3only_set(), _legs_tsv_rows(driver="skcipher"))
+        self.assertEqual(verdict["verdict"], "CONFORMANT")
+        self.assertEqual(verdict["exercised"],
+                         {"aead_rows": 0, "setkey_rows": 1})
+        self.assertEqual(
+            credited_fields("p3-only", "api-returns", verdict), ())
+
+    def test_skcipher_only_combined_withholds_p3_keeps_p2(self):
+        # I-1 on combined: p3 stays withheld (no AEAD traffic) while
+        # the genuinely-measured p2 credit survives — per-field
+        # gating, never all-or-nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = _stage_cell(Path(tmp), {"leg00B": self._combined_line()})
+            verdict = check_conformance(
+                cell, _combined_set(), _legs_tsv_rows(driver="skcipher"))
+        self.assertEqual(verdict["verdict"], "CONFORMANT")
+        self.assertEqual(
+            credited_fields("combined", "api-returns", verdict), ("p2",))
+
+    def test_aead_exercised_p3_still_credits_p3(self):
+        # I-1 no-over-fix control: an AEAD-exercised p3-only receipt
+        # still credits p3 exactly as before.
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = _stage_cell(Path(tmp), {"leg00B": self._p3_line()})
+            verdict = check_conformance(
+                cell, _p3only_set(), _legs_tsv_rows(driver="aead"))
+        self.assertEqual(verdict["verdict"], "CONFORMANT")
+        self.assertEqual(verdict["exercised"],
+                         {"aead_rows": 1, "setkey_rows": 1})
+        self.assertEqual(
+            credited_fields("p3-only", "api-returns", verdict), ("p3",))
+
+    def test_p2_requires_exercised_setkey(self):
+        # I-1 mirror: gates-on (setkey_ok=1) with no AF_ALG traffic
+        # (async fixture legs key no tfm) credits no p2; the
+        # skcipher positive control still credits.
+        line = ("kryprobe_perf_fields: config=p2-only profile=api-returns "
+                "aead_len_ok=0 setkey_ok=1 tfm_flags_present=0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = _stage_cell(Path(tmp), {"leg00B": line})
+            verdict = check_conformance(
+                cell, _p2only_set(), _legs_tsv_rows(driver="async"))
+        self.assertEqual(verdict["verdict"], "CONFORMANT")
+        self.assertEqual(verdict["exercised"],
+                         {"aead_rows": 0, "setkey_rows": 0})
+        self.assertEqual(
+            credited_fields("p2-only", "api-returns", verdict), ())
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = _stage_cell(Path(tmp), {"leg00B": line})
+            verdict = check_conformance(
+                cell, _p2only_set(), _legs_tsv_rows(driver="skcipher"))
+        self.assertEqual(
+            credited_fields("p2-only", "api-returns", verdict), ("p2",))
+
+    def test_disabled_aead_leg_proves_nothing(self):
+        # Only OBSERVED legs count: an AEAD leg on the disabled
+        # (baseline, no observer) side plus an observed skcipher leg
+        # still leaves p3 unexercised.
+        legs = [{"leg_id": "leg00A", "mode": "disabled", "driver": "aead"},
+                {"leg_id": "leg00B", "mode": "aggregation",
+                 "driver": "skcipher"}]
+        self.assertEqual(exercise_counts(legs),
+                         {"aead_rows": 0, "setkey_rows": 1})
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = _stage_cell(Path(tmp), {"leg00B": self._p3_line()})
+            verdict = check_conformance(cell, _p3only_set(), legs)
+        self.assertEqual(
+            credited_fields("p3-only", "api-returns", verdict), ())
+
+    def test_unknown_driver_and_missing_stamp_credit_nothing(self):
+        # Fail-closed both ways: an unrecognized driver spelling
+        # exercises nothing, and a hand-built CONFORMANT verdict
+        # without the exercised stamp credits nothing.
+        self.assertEqual(
+            exercise_counts([{"leg_id": "leg00B", "mode": "aggregation",
+                              "driver": "quantum"}]),
+            {"aead_rows": 0, "setkey_rows": 0})
+        self.assertEqual(
+            exercise_counts([{"leg_id": "leg00B", "mode": "aggregation"}]),
+            {"aead_rows": 0, "setkey_rows": 0})
+        stamped = {"verdict": "CONFORMANT", "isolated": True,
+                   "budgeted": True}
+        self.assertEqual(
+            credited_fields("p3-only", "api-returns", stamped), ())
 
 
 class InventoryMechanismTest(unittest.TestCase):
