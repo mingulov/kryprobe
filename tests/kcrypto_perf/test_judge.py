@@ -750,6 +750,19 @@ class FieldsWiringTest(unittest.TestCase):
                 self.assertIn("empty field_config",
                               verdict["errors"][0], falsy)
 
+    def test_conjunction_unhashable_invalid_not_crash(self):
+        # N-3: unhashable shapes INVALID, never TypeError.
+        for bad in ({"field_config": [], "mode": "aggregation"},
+                    {"field_config": "p2-only",
+                     "mode": ["aggregation"]}):
+            entry = {"id": "S", "budgeted": True}
+            entry.update(bad)
+            cell = self._cell(("p2",), [self._leg()])
+            reasons, obs = CLI.check_measured_conjunction(
+                entry, [cell])
+            self.assertTrue(any("not MEASURED" in r for r in reasons))
+            self.assertEqual(obs["legs_checked"], 0)
+
     def test_conjunction_falsy_config_invalid(self):
         # N-1 judge side: falsy config reaching the conjunction
         # fails closed on empty expected (never budget PASS).
