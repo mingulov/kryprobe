@@ -51,7 +51,7 @@ use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
 use kryprobe_privilege::btf_resolve::{
-    ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points,
+    ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points_for,
     resolve_hook_coverage,
 };
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
@@ -126,8 +126,11 @@ fn emit_audit(json_audit: bool, line: &str) {
 /// and darkened skip, always named) plus the v0.5.0 P3 AEAD
 /// lengths twins whose mains validated (L3 Y1: attach counts
 /// programs — one link per program, twins included — so the
-/// expected counts programs too, via
-/// [`expected_attach_points`]). A BTF failure degrades to
+/// expected counts programs too), minus the AF gate-attach
+/// mask-withheld programs for the active field config (via
+/// [`expected_attach_points_for`] — same rule as the loader entry
+/// filter, so an isolated session still reads Full, never
+/// systematic Partial). A BTF failure degrades to
 /// empty — bring-up already failed closed by then, so this only
 /// feeds counters, never a gate. Session start calls this once
 /// and passes the pieces down; the end-of-session note re-reads
@@ -135,7 +138,8 @@ fn emit_audit(json_audit: bool, line: &str) {
 /// against a minutes-long session.
 fn hook_coverage() -> (usize, HookCoverage) {
     let coverage = resolve_hook_coverage().unwrap_or_default();
-    let expected = expected_attach_points(&coverage);
+    let expected =
+        expected_attach_points_for(&coverage, kryprobe_privilege::perf_fields::active_config());
     (expected, coverage)
 }
 
