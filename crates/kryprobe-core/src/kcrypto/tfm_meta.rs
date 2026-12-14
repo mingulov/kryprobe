@@ -269,15 +269,35 @@ pub struct PinnedFipsBit {
     pub source: &'static str,
 }
 
-/// Production pinned table (Task G3). Intentionally EMPTY in this
-/// tree: no bit value is asserted without per-target kernel-header
-/// qualification, and `#define` flag values never appear in BTF, so
-/// no BTF-derived proof exists for the value itself (BTF proves
-/// the `crt_flags` member shape at arm; the table proves the
-/// value). Every candidate therefore refuses as unproven —
-/// fail-closed — until the integrator pins qualified entries for
-/// the tested target families. Never guess a pin here.
-pub const PINNED_FIPS_BITS: &[PinnedFipsBit] = &[];
+/// Production pinned table (Task G3, qualified at U-INT4).
+/// One entry per tested target family, each read from that
+/// family's own kernel headers (`CRYPTO_TFM_FIPS_COMPLIANCE` in
+/// `include/linux/crypto.h`): `#define` flag values never appear
+/// in BTF, so no BTF-derived proof exists for the value itself
+/// (BTF proves the `crt_flags` member shape at arm; the table
+/// proves the value). Families without an entry refuse as
+/// unproven — fail-closed. Never guess a pin here: a pin without
+/// a header citation must not land.
+pub const PINNED_FIPS_BITS: &[PinnedFipsBit] = &[
+    PinnedFipsBit {
+        kernel_family: "5.14",
+        bit: 0x80000000,
+        source: "Rocky 9 kernel-devel-5.14.0-741.22.1.el9_9 \
+                 include/linux/crypto.h:155",
+    },
+    PinnedFipsBit {
+        kernel_family: "6.12",
+        bit: 0x80000000,
+        source: "kernel-devel-6.12.0-264.16.1.el10_3 \
+                 include/linux/crypto.h:138 (in-guest)",
+    },
+    PinnedFipsBit {
+        kernel_family: "7.3",
+        bit: 0x80000000,
+        source: "kernel-devel 7.3.8-300.fc45 \
+                 include/linux/crypto.h:155",
+    },
+];
 
 /// Why a FIPS-bit candidate refused per-target proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -67,9 +67,28 @@ fn fips_proof_refuses_unproven_candidates_without_echoing_identity() {
         prove_fips_bit("6.12.9", 0x40, &table),
         Err(FipsProofError::BitMismatch)
     );
-    // Empty production table proves nothing (no guessed pins).
+    // Production table proves exactly the qualified pins (U-INT4:
+    // CRYPTO_TFM_FIPS_COMPLIANCE 0x80000000 read from each
+    // family's own kernel headers) — nothing else.
+    assert!(prove_fips_bit(
+        "5.14.0-741.22.1.el9_9.x86_64",
+        0x80000000,
+        PINNED_FIPS_BITS
+    )
+    .is_ok());
+    assert!(prove_fips_bit(
+        "6.12.0-264.16.1.el10_3.x86_64",
+        0x80000000,
+        PINNED_FIPS_BITS
+    )
+    .is_ok());
+    assert!(prove_fips_bit("7.3.8-300.fc45.x86_64", 0x80000000, PINNED_FIPS_BITS).is_ok());
     assert_eq!(
         prove_fips_bit("6.12.0", 0x20, PINNED_FIPS_BITS),
+        Err(FipsProofError::BitMismatch)
+    );
+    assert_eq!(
+        prove_fips_bit("5.15.0-lts", 0x80000000, PINNED_FIPS_BITS),
         Err(FipsProofError::UnprovenKernel)
     );
     // Unparseable identity proves nothing.
