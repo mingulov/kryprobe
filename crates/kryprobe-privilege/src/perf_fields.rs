@@ -264,8 +264,10 @@ pub fn mask_kconfig(cfg: KConfig, config: FieldConfig) -> KConfig {
 /// Apply a config's LCFG mask to built arm bytes (pure): when the
 /// mask says off, the `tfm_flags_present` word (bytes 84..88) reads
 /// 0 while the resolved `tfm_flags_off` word (80..84) is retained.
+/// Generic over the value width (v7 88B through v8 112B+) so the
+/// mask tracks the LCFG layout without a per-width twin.
 #[must_use]
-pub fn mask_lcfg_flags_present(mut bytes: [u8; 112], config: FieldConfig) -> [u8; 112] {
+pub fn mask_lcfg_flags_present<const N: usize>(mut bytes: [u8; N], config: FieldConfig) -> [u8; N] {
     let mask = mask_for(config, LifecycleProfile::RequestLifecycle);
     if matches!(mask.tfm_flags_present, MaskWord::Off) {
         bytes[84..88].copy_from_slice(&0u32.to_le_bytes());
@@ -379,11 +381,21 @@ mod tests {
         let mut bytes = [0u8; 112];
         bytes[80..84].copy_from_slice(&4u32.to_le_bytes());
         bytes[84..88].copy_from_slice(&1u32.to_le_bytes());
+        // Tier-2 R4 minor: the v8 tail (88..112) carries live words
+        // — seed every byte nonzero so the survival asserts below
+        // prove the mask leaves the tail alone (a zero tail would
+        // pass even if the mask clobbered it).
+        for (i, slot) in bytes[88..112].iter_mut().enumerate() {
+            *slot = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        assert!(bytes[88..112].iter().all(|b| *b != 0));
         let masked = mask_lcfg_flags_present(bytes, FieldConfig::P4Only);
         assert_eq!(&masked[80..84], &4u32.to_le_bytes());
         assert_eq!(&masked[84..88], &0u32.to_le_bytes());
+        assert_eq!(&masked[88..112], &bytes[88..112]);
         let kept = mask_lcfg_flags_present(bytes, FieldConfig::P1Only);
         assert_eq!(&kept[84..88], &1u32.to_le_bytes());
+        assert_eq!(&kept[88..112], &bytes[88..112]);
     }
 
     #[test]
