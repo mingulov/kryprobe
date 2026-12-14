@@ -159,8 +159,10 @@ lifecycle-envelope conformance nor an aggregate combined PASS
 grants them budget credit. A leg whose own effective gate reads 0
 is judged `UNPROVEN-GATE` (wiring conformant, capture unproven,
 budget-ineligible), never `CONFORMANT`. Budgeted v050 sets are
-aggregate 4 KiB / 1 MiB on 7.0.14 + 7.2.6 for `p2-only`, `p3-only`,
-and `combined`; floor (6.12) and detail sets publish envelopes.
+aggregate 4 KiB / 1 MiB / AEAD on 7.0.14 + 7.2.6 for `p2-only`,
+`p3-only`, and `combined` (AEAD added by the U-INT4 manifest
+amendment, governed by R-BUDGET); floor (6.12) and detail sets
+publish envelopes.
 
 ## R1 frozen performance budgets (FROZEN 2026-10-01T14:27:42Z — no edits after first R1 sampling boot)
 
