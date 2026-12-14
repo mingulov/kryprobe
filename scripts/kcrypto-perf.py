@@ -2932,9 +2932,19 @@ def check_measured_conjunction(entry: dict, cell_verdicts: list) -> tuple:
     even when stamped. Returns (reasons, obs); empty reasons =
     conjunction holds."""
     config = entry.get("field_config")
-    profile = {"aggregation": "api-returns",
-               "full-details": "request-lifecycle"}.get(entry.get("mode"))
-    expected = set(kfields.BUDGET_CREDIT_FIELDS.get((config, profile), ()))
+    # N-3: unhashable shapes fail closed here too (the real chain
+    # INVALIDs them at verify first; direct judge_set callers get
+    # INVALID, never a TypeError crash).
+    try:
+        profile = {"aggregation": "api-returns",
+                   "full-details": "request-lifecycle"}.get(
+                       entry.get("mode"))
+        expected = set(kfields.BUDGET_CREDIT_FIELDS.get(
+            (config, profile), ()))
+    except TypeError:
+        return (["unhashable field_config/mode: not MEASURED"],
+                {"expected": [], "credited": [],
+                 "legs_checked": 0})
     reasons: list = []
     credited_union: set = set()
     legs_checked = 0
