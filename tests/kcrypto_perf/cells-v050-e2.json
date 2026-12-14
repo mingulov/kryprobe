@@ -1,0 +1,591 @@
+{
+  "$schema": "kryprobe-perf-campaign/v1",
+  "campaign": "kcrypto-v050-fields-e2",
+  "manifest_version": 2,
+  "frozen_utc": "2026-12-14T19:30:00Z",
+  "freeze_rule": "v050-e2 FROZEN: v050 epoch + AEAD-specific 6.12 floor equivalence (floor_aead). No stimulus/mode/equivalence/validity/field-config edit after the freeze stamp without invalidating e2-sealed receipts. Covers the 2 AEAD-612 resample sets (targeted correction epoch); all other v050 verdicts stand under the v050 epoch.",
+  "budgets": {
+    "B1_throughput_ratio_min": 0.95,
+    "B2_p99_ratio_max": 1.1,
+    "applies": "qualified flat-out 4 KiB / 1 MiB / AEAD aggregate pair-sets on supported kernels (7.0.14, 7.2.6) per field config (p2-only, p3-only, combined); floor and detail sets publish envelopes",
+    "verdict": "median inside AND >=80% of pairs inside => PASS; median outside AND >=80% outside => FAIL; else INCONCLUSIVE (see docs/bench-thresholds.md)"
+  },
+  "global": {
+    "kernels": [
+      "6.12.111",
+      "7.0.14",
+      "7.2.6"
+    ],
+    "vng": {
+      "6.12.111": "v6.12.111",
+      "7.0.14": "v7.0.14",
+      "7.2.6": "v7.2.6"
+    },
+    "warmup_s": 10,
+    "measure_s": 30,
+    "capture_s": 50,
+    "settle_s": 5,
+    "quiet_s": 5,
+    "pairs_per_set": 5,
+    "max_attempted_pairs": 8,
+    "guest_cpus": 4,
+    "guest_memory": "4G",
+    "detail_cap": 100000,
+    "paced_rate_per_s": 1000,
+    "paced_late_max_frac": 0.01,
+    "verdict_rules": "kcrypto-perf-verdicts/v2"
+  },
+  "classes": {
+    "P-4K": {
+      "title": "4 KiB skcipher roundtrips (AF_ALG cbc(aes))",
+      "driver": "skcipher",
+      "size": 4096
+    },
+    "P-1M": {
+      "title": "1 MiB skcipher roundtrips (AF_ALG cbc(aes))",
+      "driver": "skcipher",
+      "size": 1048576
+    },
+    "P-AEAD": {
+      "title": "high-rate AEAD roundtrips (AF_ALG gcm(aes), 1024 B + 32 B assoc + 16 B tag)",
+      "driver": "aead",
+      "size": 1024,
+      "assoc": 32,
+      "tag": 16
+    }
+  },
+  "modes": {
+    "disabled": {
+      "title": "tracing disabled (no observer): baseline A of every pair"
+    },
+    "attached-idle": {
+      "title": "observer attached, workload idle: footprint legs only, never a workload pair"
+    },
+    "aggregation": {
+      "title": "api-returns capture during workload (report --system)",
+      "profile": "api-returns"
+    },
+    "full-details": {
+      "title": "request-lifecycle capture during workload (report --system --kcrypto-profile request-lifecycle)",
+      "profile": "request-lifecycle"
+    },
+    "stack-sampling": {
+      "status": "NOT_RUN",
+      "reason": "no standalone product toggle: R1 stacks are first-seen-only attribution inside api-returns (lifecycle object captures no stacks); stack observables reported from aggregation who rows plus the diag-stack-7014 probe"
+    }
+  },
+  "sets": [
+    {
+      "id": "v050-p2only-P-4K-agg-7014",
+      "class": "P-4K",
+      "mode": "aggregation",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p2-only"
+    },
+    {
+      "id": "v050-p2only-P-4K-agg-726",
+      "class": "P-4K",
+      "mode": "aggregation",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p2-only"
+    },
+    {
+      "id": "v050-p2only-P-4K-agg-612",
+      "class": "P-4K",
+      "mode": "aggregation",
+      "kernel": "6.12.111",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p2-only"
+    },
+    {
+      "id": "v050-p2only-P-1M-agg-7014",
+      "class": "P-1M",
+      "mode": "aggregation",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p2-only"
+    },
+    {
+      "id": "v050-p2only-P-1M-agg-726",
+      "class": "P-1M",
+      "mode": "aggregation",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p2-only"
+    },
+    {
+      "id": "v050-p2only-P-1M-agg-612",
+      "class": "P-1M",
+      "mode": "aggregation",
+      "kernel": "6.12.111",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p2-only"
+    },
+    {
+      "id": "v050-p3only-P-4K-agg-7014",
+      "class": "P-4K",
+      "mode": "aggregation",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p3-only"
+    },
+    {
+      "id": "v050-p3only-P-4K-agg-726",
+      "class": "P-4K",
+      "mode": "aggregation",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p3-only"
+    },
+    {
+      "id": "v050-p3only-P-4K-agg-612",
+      "class": "P-4K",
+      "mode": "aggregation",
+      "kernel": "6.12.111",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p3-only"
+    },
+    {
+      "id": "v050-p3only-P-1M-agg-7014",
+      "class": "P-1M",
+      "mode": "aggregation",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p3-only"
+    },
+    {
+      "id": "v050-p3only-P-1M-agg-726",
+      "class": "P-1M",
+      "mode": "aggregation",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p3-only"
+    },
+    {
+      "id": "v050-p3only-P-1M-agg-612",
+      "class": "P-1M",
+      "mode": "aggregation",
+      "kernel": "6.12.111",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p3-only"
+    },
+    {
+      "id": "v050-combined-P-4K-agg-7014",
+      "class": "P-4K",
+      "mode": "aggregation",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-4K-agg-726",
+      "class": "P-4K",
+      "mode": "aggregation",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-4K-agg-612",
+      "class": "P-4K",
+      "mode": "aggregation",
+      "kernel": "6.12.111",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-1M-agg-7014",
+      "class": "P-1M",
+      "mode": "aggregation",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-1M-agg-726",
+      "class": "P-1M",
+      "mode": "aggregation",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-1M-agg-612",
+      "class": "P-1M",
+      "mode": "aggregation",
+      "kernel": "6.12.111",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-p1only-P-4K-det-7014",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p1-only"
+    },
+    {
+      "id": "v050-p1only-P-4K-det-726",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p1-only"
+    },
+    {
+      "id": "v050-p1only-P-1M-det-7014",
+      "class": "P-1M",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p1-only"
+    },
+    {
+      "id": "v050-p1only-P-1M-det-726",
+      "class": "P-1M",
+      "mode": "full-details",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p1-only"
+    },
+    {
+      "id": "v050-p1only-P-4K-det-7014-paced",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "paced",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p1-only"
+    },
+    {
+      "id": "v050-p4only-P-4K-det-7014",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p4-only"
+    },
+    {
+      "id": "v050-p4only-P-4K-det-726",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p4-only"
+    },
+    {
+      "id": "v050-p4only-P-1M-det-7014",
+      "class": "P-1M",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p4-only"
+    },
+    {
+      "id": "v050-p4only-P-1M-det-726",
+      "class": "P-1M",
+      "mode": "full-details",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p4-only"
+    },
+    {
+      "id": "v050-p4only-P-4K-det-7014-paced",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "paced",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p4-only"
+    },
+    {
+      "id": "v050-combined-P-4K-det-7014",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-4K-det-726",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-1M-det-7014",
+      "class": "P-1M",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-1M-det-726",
+      "class": "P-1M",
+      "mode": "full-details",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-4K-det-7014-paced",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "paced",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-timestamp-P-4K-det-7014",
+      "class": "P-4K",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p6-timestamp-focus"
+    },
+    {
+      "id": "v050-timestamp-P-1M-det-7014",
+      "class": "P-1M",
+      "mode": "full-details",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "field_config": "p6-timestamp-focus"
+    },
+    {
+      "id": "v050-p3only-P-AEAD-agg-7014",
+      "class": "P-AEAD",
+      "mode": "aggregation",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p3-only"
+    },
+    {
+      "id": "v050-p3only-P-AEAD-agg-726",
+      "class": "P-AEAD",
+      "mode": "aggregation",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p3-only"
+    },
+    {
+      "id": "v050-combined-P-AEAD-agg-7014",
+      "class": "P-AEAD",
+      "mode": "aggregation",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-combined-P-AEAD-agg-726",
+      "class": "P-AEAD",
+      "mode": "aggregation",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-p3only-P-AEAD-agg-612",
+      "class": "P-AEAD",
+      "mode": "aggregation",
+      "kernel": "6.12.111",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p3-only"
+    },
+    {
+      "id": "v050-combined-P-AEAD-agg-612",
+      "class": "P-AEAD",
+      "mode": "aggregation",
+      "kernel": "6.12.111",
+      "workload": "flat",
+      "budgeted": false,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "combined"
+    },
+    {
+      "id": "v050-p2only-P-AEAD-agg-7014",
+      "class": "P-AEAD",
+      "mode": "aggregation",
+      "kernel": "7.0.14",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p2-only"
+    },
+    {
+      "id": "v050-p2only-P-AEAD-agg-726",
+      "class": "P-AEAD",
+      "mode": "aggregation",
+      "kernel": "7.2.6",
+      "workload": "flat",
+      "budgeted": true,
+      "kind": "pairs",
+      "hosts_bulk": true,
+      "field_config": "p2-only"
+    }
+  ],
+  "diagnostics": [
+    {
+      "id": "footprint-7014",
+      "kind": "footprint",
+      "kernel": "7.0.14",
+      "mode": "attached-idle",
+      "field_config": "combined",
+      "note": "api-returns session live 40 s, workload idle: observer CPU/RSS + attach/detach cost (config-neutral; run under combined)"
+    },
+    {
+      "id": "footprint-726",
+      "kind": "footprint",
+      "kernel": "7.2.6",
+      "mode": "attached-idle",
+      "field_config": "combined",
+      "note": "api-returns session live 40 s, workload idle: observer CPU/RSS + attach/detach cost (config-neutral; run under combined)"
+    },
+    {
+      "id": "footprint-612",
+      "kind": "footprint",
+      "kernel": "6.12.111",
+      "mode": "attached-idle",
+      "field_config": "combined",
+      "note": "api-returns session live 40 s, workload idle: observer CPU/RSS + attach/detach cost (config-neutral; run under combined)"
+    }
+  ],
+  "equivalence": {
+    "flat_afalg": "7.x: product enc == dec == driver ops_total, alloc == 1, destroy_skip == 1, errors == 0, queued == 0",
+    "floor_afalg": "6.12: per (op, arm in {cbc-aes-aesni, __cbc-aes-aesni}) calls == ops_total; alloc rows exactly [cbc(aes), cryptd(__cbc-aes-aesni)] each == 1; predrop_destroy_skip == 3 (R1 pinned in advance: P9 sealed 10/10 + floor-rejudge verified; nested route destroys 3 transforms per socket-close)",
+    "async": "enc calls == queued == GOs, ok == 0 (EINPROGRESS), alloc == GOs, destroy_skip == GOs",
+    "details_clean": "truncated == false, loss keys subset of {adapter.tombstone_evictions} (R1 tombstone-tolerant: FIFO maintenance tolerated and recorded, never silent), observations == expected calls, emitted == admitted, unfinished == 0 (sync classes)",
+    "details_async": "envelope-only: terminals unknown, unfinished == GOs",
+    "details_truncated": "truncated flag or emitted >= cap with emitted < offered: envelope data point, never a valid pair leg",
+    "floor_aead": "6.12 AEAD: per (op, arm in {generic-gcm-aesni-avx, __generic-gcm-aesni-avx}) calls == ops_total; alloc rows exactly [cryptd(__generic-gcm-aesni-avx), gcm(aes)] each == 1; predrop_destroy_skip == 3 (frozen from 12 observed legs, zero loss)"
+  },
+  "validity": {
+    "capture_rc": [
+      0,
+      3
+    ],
+    "driver_rc": 0,
+    "quiet_calls": 0,
+    "unexpected_loss_zero": [
+      "ktot_gap",
+      "ring_drops",
+      "overflow_identities",
+      "predrop_cfg_fail",
+      "predrop_fret_fail",
+      "predrop_arg_null",
+      "predrop_chase_fail",
+      "predrop_name_fail",
+      "predrop_spare_6",
+      "predrop_spare_7"
+    ],
+    "product_lat_note": "api-returns lat[8] is unpopulated (zeros); workload latency comes only from the driver ledger"
+  }
+}
