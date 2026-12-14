@@ -418,8 +418,11 @@ fn points_summary(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -
 /// `Configure → Internal` (post-load map-write failure is a defect marker),
 /// `AttachSetup → Denied`, `NoPointAttached → Unsupported` iff every point
 /// is `Missing` (whole backend unavailable — honest) else `Denied`,
-/// `SessionBusy → Unsafe` (cross-profile exclusion). Shared with the
-/// lifecycle backend (same taxonomy for both profiles' bring-up).
+/// `SessionBusy → Unsafe` (cross-profile exclusion),
+/// `ResolvedGateUnattached → Denied` (resolved gate + validated hook +
+/// unloaded recorder is a link/load failure, never an unavailable
+/// backend). Shared with the lifecycle backend (same taxonomy for both
+/// profiles' bring-up).
 pub(crate) fn configured_error_to_backend(err: ConfiguredError) -> BackendError {
     match err {
         ConfiguredError::Resolve(inner) => btf_unsupported(&inner),
@@ -467,6 +470,9 @@ pub(crate) fn configured_error_to_backend(err: ConfiguredError) -> BackendError 
                 ),
             ))
         }
+        refusal @ ConfiguredError::ResolvedGateUnattached { .. } => BackendError::Denied(
+            DeniedReason::with_detail("kcrypto_resolved_gate_unattached", &refusal.to_string()),
+        ),
     }
 }
 
@@ -767,6 +773,26 @@ mod tests {
         let (reason, detail) = denied_reason(&err);
         assert_eq!(reason, "kcrypto_attach_setup");
         assert_eq!(detail.as_deref(), Some("no cookies"));
+    }
+
+    #[test]
+    fn resolved_gate_refusal_maps_to_denied() {
+        // AF round 2: the typed resolved-gate refusal surfaces as
+        // Denied (a link/load failure on a validated hook — never
+        // Unsupported, never swallowed), with program + gate +
+        // symbol in the detail.
+        let err = configured_error_to_backend(ConfiguredError::ResolvedGateUnattached {
+            program: "kcrypto_aeadenc_len".to_owned(),
+            gate: "aead_len_ok".to_owned(),
+            symbol: "crypto_aead_encrypt".to_owned(),
+            status: "missing".to_owned(),
+        });
+        let (reason, detail) = denied_reason(&err);
+        assert_eq!(reason, "kcrypto_resolved_gate_unattached");
+        let detail = detail.expect("detail");
+        assert!(detail.contains("kcrypto_aeadenc_len"), "{detail}");
+        assert!(detail.contains("aead_len_ok"), "{detail}");
+        assert!(detail.contains("crypto_aead_encrypt"), "{detail}");
     }
 
     fn point(name: &str, load: PointStatus, attach: Option<AttachOutcome>) -> ConfiguredPoint {

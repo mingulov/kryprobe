@@ -296,6 +296,36 @@ pub fn render_evidence(
     )
 }
 
+/// Render the AF gate-attach mask-skip evidence line: the aggregate
+/// programs the config's mask withholds from attach (input-free:
+/// config + program names only). `None` when the mask withholds
+/// nothing (unmasked configs stay one line). Names derive from the
+/// [`crate::btf_resolve`] program tables via the same
+/// [`mask_for`] `ApiReturns` rule as the loader entry filter, in
+/// canonical order (setkey legs, then AEAD twins). Deliberately NOT
+/// the `kryprobe_perf_fields:` prefix, so the judge's evidence
+/// regex (which errors on duplicate evidence lines) never matches
+/// it — the gate-words line stays the single bound evidence.
+#[must_use]
+pub fn render_unattached_masked(config: FieldConfig) -> Option<String> {
+    let mask = mask_for(config, LifecycleProfile::ApiReturns);
+    let mut skipped: Vec<&str> = Vec::new();
+    if mask.setkey_ok == MaskWord::Off {
+        skipped.extend(crate::btf_resolve::SETKEY_LEG_PROGRAMS.iter().copied());
+    }
+    if mask.aead_len_ok == MaskWord::Off {
+        skipped.extend(crate::btf_resolve::AEADLEN_TWIN_PROGRAMS.iter().copied());
+    }
+    if skipped.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "kryprobe_perf_fields_unattached_masked: config={} programs={}",
+        config.as_str(),
+        skipped.join(","),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +434,49 @@ mod tests {
             render_evidence(FieldConfig::P2Only, ApiReturns, false, true, false),
             "kryprobe_perf_fields: config=p2-only profile=api-returns aead_len_ok=0 setkey_ok=1 tfm_flags_present=0"
         );
+    }
+
+    #[test]
+    fn unattached_masked_names_gated_programs_per_config() {
+        // AF gate-attach: the mask-skip line names exactly the
+        // aggregate programs the config's ApiReturns mask withholds
+        // (setkey legs, then AEAD twins); unmasked configs print no
+        // second line. The prefix deliberately differs from the
+        // bound evidence line (the judge errors on duplicates).
+        for config in [FieldConfig::Combined, FieldConfig::P6TimestampFocus] {
+            assert_eq!(render_unattached_masked(config), None, "{config:?}");
+        }
+        assert_eq!(
+            render_unattached_masked(FieldConfig::P2Only).as_deref(),
+            Some(
+                "kryprobe_perf_fields_unattached_masked: config=p2-only programs=kcrypto_aeadenc_len,kcrypto_aeaddec_len"
+            )
+        );
+        assert_eq!(
+            render_unattached_masked(FieldConfig::P3Only).as_deref(),
+            Some(
+                "kryprobe_perf_fields_unattached_masked: config=p3-only programs=kcrypto_setkey_sk,kcrypto_setkey_aead"
+            )
+        );
+        for config in [FieldConfig::P1Only, FieldConfig::P4Only] {
+            assert_eq!(
+                render_unattached_masked(config),
+                Some(format!(
+                    "kryprobe_perf_fields_unattached_masked: config={} programs=kcrypto_setkey_sk,kcrypto_setkey_aead,kcrypto_aeadenc_len,kcrypto_aeaddec_len",
+                    config.as_str()
+                )),
+                "{config:?}"
+            );
+        }
+        // Never collides with the bound evidence line the judge binds.
+        for config in FieldConfig::ALL {
+            if let Some(line) = render_unattached_masked(config) {
+                assert!(
+                    !line.starts_with("kryprobe_perf_fields: "),
+                    "mask-skip line must not match EVIDENCE_RE: {line}"
+                );
+            }
+        }
     }
 
     #[test]
