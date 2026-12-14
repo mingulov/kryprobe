@@ -142,10 +142,12 @@ ENV_GATED_BODIES = {
      "issue5_rng_reset_live"): ("afalg-rng-std",),
     ("kryprobe-privilege", "kcrypto_canary",
      "canary_kcrypto_extended_markers"): (
-        "keyutils-working-pkey", "afalg-rng-std"),
+        "keyutils-working-pkey", "afalg-rng-std",
+        "afalg-aead-gcm", "afalg-hash-sha256"),
     ("kryprobe-privilege", "kcrypto_tfm_lifecycle",
      "lifecycle_canary_extended_markers"): (
-        "keyutils-working-pkey", "afalg-rng-std"),
+        "keyutils-working-pkey", "afalg-rng-std",
+        "afalg-aead-gcm"),
     ("kryprobe-privilege", "token_plumbing", "smoke"): (
         "kernel-6.9-token", "token-mint-refused"),
     ("kryprobe-privilege", "token_plumbing",
@@ -2112,7 +2114,10 @@ def execute(out, lock_path, parent_mount_ns, calls, manifest_sha256=None):
                 elif key == LIFECYCLE_SUITE and support != "PASS":
                     result.update(status=support, reason="see lifecycle-support.log; body not executed")
                 else:
-                    log = logs / f"{key[0]}-{key[1]}-{body}.log"
+                    # Unit-test bodies carry `::` (e.g. kcrypto_backend::tests::...):
+                    # colons are illegal in upload-artifact paths, so flatten them.
+                    safe_body = body.replace(":", "-")
+                    log = logs / f"{key[0]}-{key[1]}-{safe_body}.log"
                     command = [str(runtime / row["staged"]), "--ignored", "--exact", body,
                                "--nocapture", "--test-threads=1", "--format", "pretty"]
                     uid, gid = 0, 0

@@ -118,10 +118,12 @@ class BodyAccounting(unittest.TestCase):
              "issue5_rng_reset_live"): ("afalg-rng-std",),
             ("kryprobe-privilege", "kcrypto_canary",
              "canary_kcrypto_extended_markers"): (
-                "keyutils-working-pkey", "afalg-rng-std"),
+                "keyutils-working-pkey", "afalg-rng-std",
+                "afalg-aead-gcm", "afalg-hash-sha256"),
             ("kryprobe-privilege", "kcrypto_tfm_lifecycle",
              "lifecycle_canary_extended_markers"): (
-                "keyutils-working-pkey", "afalg-rng-std"),
+                "keyutils-working-pkey", "afalg-rng-std",
+                "afalg-aead-gcm"),
             ("kryprobe-privilege", "token_plumbing", "smoke"): (
                 "kernel-6.9-token", "token-mint-refused"),
             ("kryprobe-privilege", "token_plumbing",
