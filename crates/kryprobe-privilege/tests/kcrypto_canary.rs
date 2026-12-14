@@ -1519,7 +1519,13 @@ fn sum_rows(rows: &[Row], fam: u8, op: u8, res: u8, alg: &str) -> VAgg {
 /// Print the exact lane env-gate marker (sudo_lane.py matches the
 /// complete line; any other skip text fails the body).
 fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
+    println!("{}", env_gate_skip_line(test, prereq));
+}
+
+/// The exact marker line (split from the printer so the I-2
+/// no-over-fix test pins the spelling byte-for-byte).
+fn env_gate_skip_line(test: &str, prereq: &str) -> String {
+    format!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md")
 }
 
 /// True when `symbol` has a live attach link on the sensor.
@@ -1551,8 +1557,10 @@ impl Drop for H2Keymat {
 const H2_PDATA: &[u8] = b"0123456789abcde";
 
 /// Build RSA keymat, or `None` with the exact env-gate marker when a
-/// tool is missing / the build fails (host-prereq variance, never a
-/// silent pass). Lane FAILs stay loud via `SKIP:` (existing idiom).
+/// tool binary is missing (host-prereq variance, never a silent
+/// pass). A failing openssl run stays loud via `SKIP:` (lane FAIL —
+/// I-2 mirror, mirroring the `kcrypto_agg` oracle's identical
+/// closure). Lane FAILs stay loud via `SKIP:` (existing idiom).
 fn h2_keymat(test: &str, prereq: &str) -> Option<H2Keymat> {
     use std::os::unix::fs::DirBuilderExt as _;
     let mut dir = None;
@@ -1602,16 +1610,17 @@ fn h2_keymat(test: &str, prereq: &str) -> Option<H2Keymat> {
         if out.status.success() {
             return Some(());
         }
-        // Tool ran but failed (FIPS refusal, restricted keyring):
-        // host-prereq variance → env-gate, never a silent pass.
-        // (The lane accepts the marker only for inventoried bodies;
-        // every H2 keyctl body is inventoried with its prereq.)
+        // A failing openssl run is breakage, never host-prereq
+        // variance (I-2 mirror, malfunction-as-skip class): openssl
+        // touches no keyring, and the lane doc lists no openssl
+        // failure among the env-skip shapes — the `kcrypto_agg`
+        // oracle's identical closure stays loud here too. Loud
+        // `SKIP:` (lane FAIL), never the env-gate marker.
         println!(
-            "h2 oracle: {prog} {} failed: {}",
+            "SKIP: h2 oracle: {prog} {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         );
-        print_env_gate_skip(test, prereq);
         None
     };
     run(
@@ -1647,11 +1656,59 @@ fn h2_keymat(test: &str, prereq: &str) -> Option<H2Keymat> {
     Some(km)
 }
 
+/// Recognized prerequisite-absence exit codes for H2 keyctl
+/// session scripts (tier-2 R4 I-2, malfunction-as-skip class).
+/// Every H2 session script types its keyctl stages with sentinels
+/// (`|| exit 14..18`, mirroring the `kcrypto_agg` oracle's 14/15),
+/// and docs/lane-environment.md (`keyutils-working-pkey`) env-skips
+/// exactly these host shapes: a missing parser/keyring (padd), FIPS
+/// pkcs1pad refusal (encrypt/sign), kernels without decrypt/verify
+/// wiring. Returns the lane log reason for a recognized code,
+/// `None` for anything else (sh errors, keyctl usage failures —
+/// all breakage, never a skip).
+fn h2_keyctl_prereq_reason(code: i32) -> Option<&'static str> {
+    match code {
+        14 => Some("padd failed (needs pkcs8_key_parser / session keyring)"),
+        15 => Some("encrypt failed (FIPS pkcs1pad refusal?)"),
+        16 => Some("decrypt failed (kernel without decrypt wiring?)"),
+        17 => Some("sign failed (FIPS pkcs1pad refusal?)"),
+        18 => Some("verify failed (kernel without verify wiring?)"),
+        _ => None,
+    }
+}
+
+/// Classified H2 keyctl session outcome (I-2): success passes the
+/// stdout through, `PrereqAbsent` carries the env-gate reason, and
+/// `UnexpectedFailure` carries the raw status text for the loud
+/// lane-FAIL line — a crash/signal/unrecognized exit is NEVER a
+/// skip (the lane FAILs on the `SKIP:` text, never ENV_GATED_SKIP;
+/// see scripts/sudo_lane.py::body_verdict).
+enum H2KeyctlOutcome {
+    Success,
+    PrereqAbsent(&'static str),
+    UnexpectedFailure(String),
+}
+
+fn h2_keyctl_outcome(status: &std::process::ExitStatus) -> H2KeyctlOutcome {
+    if status.success() {
+        return H2KeyctlOutcome::Success;
+    }
+    match status.code().and_then(h2_keyctl_prereq_reason) {
+        Some(reason) => H2KeyctlOutcome::PrereqAbsent(reason),
+        // Signal death has no code (`code()` is None) and lands
+        // here alongside every unrecognized nonzero.
+        None => H2KeyctlOutcome::UnexpectedFailure(status.to_string()),
+    }
+}
+
 /// Run one `keyctl` session script (fresh session keyring,
 /// auto-cleaned on exit). Paths ride as quoted positional args,
-/// never interpolated. Returns stdout on exit 0, or `None` with the
-/// exact env-gate marker when keyctl is missing / the script fails
-/// (host-prereq variance: FIPS pad refusal, restricted keyring).
+/// never interpolated. Returns stdout on exit 0; on failure the
+/// exit classifies (I-2): a RECOGNIZED prerequisite absence (the
+/// 14..18 stage sentinels, or the missing-tool spawn arm below)
+/// prints the exact env-gate marker, while a crash, signal death,
+/// or unrecognized nonzero prints the loud `SKIP:` lane-FAIL line
+/// (fail, never skip). Both failure shapes return `None`.
 fn h2_keyctl_session(test: &str, prereq: &str, script: &str, args: &[PathBuf]) -> Option<String> {
     let mut cmd = std::process::Command::new("keyctl");
     cmd.arg("session")
@@ -1681,12 +1738,95 @@ fn h2_keyctl_session(test: &str, prereq: &str, script: &str, args: &[PathBuf]) -
         "keyctl session rc={} stdout={stdout:?} stderr={stderr:?}",
         out.status
     );
-    if out.status.success() {
-        return Some(stdout);
+    match h2_keyctl_outcome(&out.status) {
+        H2KeyctlOutcome::Success => Some(stdout),
+        H2KeyctlOutcome::PrereqAbsent(reason) => {
+            println!("h2 oracle: keyctl session prereq-absent ({reason})");
+            print_env_gate_skip(test, prereq);
+            None
+        }
+        H2KeyctlOutcome::UnexpectedFailure(status) => {
+            println!(
+                "SKIP: h2 oracle: keyctl session FAILED unexpectedly (status={status} — crash or unrecognized failure, not a recognized prereq absence; lane FAIL, never a skip)"
+            );
+            None
+        }
     }
-    println!("h2 oracle: keyctl session failed (host-prereq variance?)");
-    print_env_gate_skip(test, prereq);
-    None
+}
+
+#[test]
+fn h2_keyctl_outcome_recognized_absent_is_skip_shaped() {
+    // I-2 no-over-fix control: every stage sentinel still classifies
+    // prereq-absent (the marker path), through REAL child statuses.
+    for code in [14, 15, 16, 17, 18] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .output()
+            .expect("sh must run");
+        assert!(!out.status.success());
+        assert!(
+            matches!(
+                h2_keyctl_outcome(&out.status),
+                H2KeyctlOutcome::PrereqAbsent(_)
+            ),
+            "exit {code} must stay a recognized prereq absence"
+        );
+        assert!(h2_keyctl_prereq_reason(code).is_some());
+    }
+    // The marker the prereq-absent arm prints is lane-exact.
+    assert_eq!(
+        env_gate_skip_line(
+            "issue5_akcipher_live_encrypt_decrypt",
+            "keyutils-working-pkey"
+        ),
+        "SKIP (env-gated): issue5_akcipher_live_encrypt_decrypt requires keyutils-working-pkey; see docs/lane-environment.md"
+    );
+}
+
+#[test]
+fn h2_keyctl_outcome_crash_and_stray_nonzero_stay_loud() {
+    // Tier-2 R4 I-2 replay: a crashing oracle child (SIGSEGV, the
+    // simulated crash) and a nonzero outside the recognized set must
+    // NEVER classify prereq-absent — both stay loud (lane FAIL,
+    // never skip).
+    let segv = std::process::Command::new("sh")
+        .args(["-c", "kill -11 $$"])
+        .output()
+        .expect("sh must run");
+    assert!(
+        segv.status.code().is_none(),
+        "a SIGSEGV death carries no exit code"
+    );
+    assert!(
+        matches!(
+            h2_keyctl_outcome(&segv.status),
+            H2KeyctlOutcome::UnexpectedFailure(_)
+        ),
+        "a crashed child must stay loud"
+    );
+    for code in [1, 2, 3, 13, 19, 126, 127] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .output()
+            .expect("sh must run");
+        assert!(
+            matches!(
+                h2_keyctl_outcome(&out.status),
+                H2KeyctlOutcome::UnexpectedFailure(_)
+            ),
+            "exit {code} is outside the recognized set — must stay loud"
+        );
+        assert!(h2_keyctl_prereq_reason(code).is_none());
+    }
+    // Exit 0 is success, never either failure arm.
+    let ok = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .output()
+        .expect("sh must run");
+    assert!(matches!(
+        h2_keyctl_outcome(&ok.status),
+        H2KeyctlOutcome::Success
+    ));
 }
 
 // --- H2 inline AF_ALG helpers (rng/hash/AAD legs) ---
