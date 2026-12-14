@@ -2636,6 +2636,9 @@ fn issue5_rng_reset_live() {
     assert_eq!(rng_calls, N, "zero rows attributable to the M generates");
     // Seed-canary: one reseed with a NEEDLE seed, then a
     // zero-occurrence scan of every dump (extends `canary_kcrypto`).
+    // Drop the op socket first: setkey on a tfm with a live op
+    // draws EBUSY (same order rule as the main reseed loop).
+    drop(op);
     let mut cseeds = [0u8; 32];
     cseeds[..NEEDLE.len()].copy_from_slice(NEEDLE);
     cseeds[NEEDLE.len()..].fill(b'S');
