@@ -609,6 +609,16 @@ class FieldsWiringTest(unittest.TestCase):
             CLI.fields_set_entry(
                 {"kind": "set", "set": "S"}, {"global": {}}),
             (None, None))
+        # Legacy manifest WITH a set list but no field gating
+        # anywhere (v1/v2 campaigns): unknown stage set keeps its
+        # pre-existing tolerated meaning — the conformance regime
+        # is inactive. (CI regression: test_review_ledger v1/v2
+        # end-to-end cells seal set id "S".)
+        legacy = self._manifest({"id": "perf-P-64-agg-7014"})
+        self.assertEqual(
+            CLI.fields_set_entry(
+                {"kind": "set", "set": "S"}, legacy),
+            (None, None))
         # N-1: present-but-falsy is loud at the gate, never legacy.
         for falsy in ("", None, []):
             got, err = CLI.fields_set_entry(

@@ -2111,6 +2111,17 @@ def fields_set_entry(stage: dict, manifest: dict):
     try:
         entry = find_set(manifest, stage["set"])
     except (KeyError, ValueError):
+        gated = any("field_config" in cand
+                    for cand in manifest["sets"]
+                    if isinstance(cand, dict))
+        if not gated:
+            # Legacy manifest (no field-gated set anywhere): the
+            # fields-conformance regime is inactive, so an unknown
+            # stage set id keeps its pre-existing meaning (tolerated
+            # here; seal-sha binding still guards tampering). Loud
+            # M-2 unknown-set errors apply only once the manifest
+            # carries field gating.
+            return None, None
         return None, f"fields conformance: unknown set {stage['set']!r}"
     if "field_config" not in entry:
         return None, None
