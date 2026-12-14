@@ -172,3 +172,329 @@ fn api_return_session_never_routes_through_workload_dispatch() {
         .is_err()
     );
 }
+
+fn mutated(base: &ApiReturnSession, f: &dyn Fn(&mut serde_json::Value)) -> Vec<u8> {
+    let bytes = base.to_json_bytes().expect("base encodes");
+    let mut v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    f(&mut v);
+    serde_json::to_vec(&v).expect("serializes")
+}
+
+/// Validator and typed model must agree on every input: both accept
+/// or both refuse (tier-2 round-4 I-3 conformance pin).
+fn assert_agreement(bytes: &[u8], expect_ok: bool, what: &str) {
+    let validated = kryprobe_report::validate::api_return_session_v1::validate_bytes(bytes);
+    let decoded = ApiReturnSession::from_bytes(bytes);
+    assert_eq!(
+        validated.is_ok(),
+        expect_ok,
+        "{what}: validate_bytes outcome mismatch"
+    );
+    assert_eq!(
+        decoded.is_ok(),
+        expect_ok,
+        "{what}: from_bytes outcome mismatch"
+    );
+    assert_eq!(
+        validated.is_ok(),
+        decoded.is_ok(),
+        "{what}: validator and typed model disagree"
+    );
+}
+
+#[test]
+fn codex_null_interval_refuses_in_validator_and_typed_decode() {
+    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let bytes = mutated(&live, &|v| v["interval"] = serde_json::Value::Null);
+    assert_agreement(&bytes, false, "interval=null");
+}
+
+#[test]
+fn codex_partial_coverage_live_receipt_refuses_in_validator_and_typed_decode() {
+    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    // Partial coverage with a live declaration: hooks are missing,
+    // so the receipt cannot claim live. Refuses on both entry
+    // points, including the typed encoder.
+    let bytes = mutated(&live, &|v| {
+        v["readiness"]["attach_coverage"] = serde_json::json!("partial");
+    });
+    assert_agreement(&bytes, false, "partial coverage + live");
+    let mut doc = live.clone();
+    doc.readiness.attach_coverage = kryprobe_report::AttachCoverage::Partial;
+    assert!(doc.to_json_bytes().is_err(), "partial+live must not encode");
+    // Unavailable coverage is held to the same rule.
+    let bytes = mutated(&live, &|v| {
+        v["readiness"]["attach_coverage"] = serde_json::json!("unavailable");
+    });
+    assert_agreement(&bytes, false, "unavailable coverage + live");
+    let mut doc = live;
+    doc.readiness.attach_coverage = kryprobe_report::AttachCoverage::Unavailable;
+    assert!(
+        doc.to_json_bytes().is_err(),
+        "unavailable+live must not encode"
+    );
+}
+
+#[test]
+fn validator_and_typed_model_agree_on_null_missing_malformed_shapes() {
+    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let nonlive = session(vec![row(RowPhase::PreLive, 500, 1)], 31, None);
+    assert_agreement(
+        &live.to_json_bytes().expect("encodes"),
+        true,
+        "live complete control",
+    );
+    assert_agreement(
+        &nonlive.to_json_bytes().expect("encodes"),
+        true,
+        "nonlive complete control",
+    );
+    let remove = |key: &'static str| {
+        move |v: &mut serde_json::Value| {
+            v.as_object_mut().expect("object").remove(key);
+        }
+    };
+    let refuse_live: Vec<(&str, Vec<u8>)> = vec![
+        ("interval missing", mutated(&live, &remove("interval"))),
+        (
+            "interval string",
+            mutated(&live, &|v| v["interval"] = serde_json::json!("x")),
+        ),
+        (
+            "interval array",
+            mutated(&live, &|v| v["interval"] = serde_json::json!([])),
+        ),
+        (
+            "interval number",
+            mutated(&live, &|v| v["interval"] = serde_json::json!(42)),
+        ),
+        (
+            "interval.start_ns null",
+            mutated(&live, &|v| {
+                v["interval"]["start_ns"] = serde_json::Value::Null
+            }),
+        ),
+        (
+            "interval.start_ns missing",
+            mutated(&live, &|v| {
+                v["interval"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("start_ns");
+            }),
+        ),
+        (
+            "interval.start_ns leading zero",
+            mutated(&live, &|v| {
+                v["interval"]["start_ns"] = serde_json::json!("007")
+            }),
+        ),
+        (
+            "interval.consistency null",
+            mutated(&live, &|v| {
+                v["interval"]["consistency"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "interval.clock null",
+            mutated(&live, &|v| v["interval"]["clock"] = serde_json::Value::Null),
+        ),
+        (
+            "interval.clock wrong",
+            mutated(&live, &|v| {
+                v["interval"]["clock"] = serde_json::json!("wallclock")
+            }),
+        ),
+        (
+            "session null",
+            mutated(&live, &|v| v["session"] = serde_json::Value::Null),
+        ),
+        ("session missing", mutated(&live, &remove("session"))),
+        (
+            "session string",
+            mutated(&live, &|v| v["session"] = serde_json::json!("x")),
+        ),
+        (
+            "session.session_id null",
+            mutated(&live, &|v| {
+                v["session"]["session_id"] = serde_json::Value::Null
+            }),
+        ),
+        (
+            "session.kernel_identity null",
+            mutated(&live, &|v| {
+                v["session"]["kernel_identity"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "live_since_ns missing",
+            mutated(&live, &|v| {
+                v["readiness"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("live_since_ns");
+            }),
+        ),
+        (
+            "live_since_ns number",
+            mutated(&live, &|v| {
+                v["readiness"]["live_since_ns"] = serde_json::json!(2_000)
+            }),
+        ),
+        (
+            "live_since_ns malformed",
+            mutated(&live, &|v| {
+                v["readiness"]["live_since_ns"] = serde_json::json!("abc")
+            }),
+        ),
+        (
+            "failure_reason missing",
+            mutated(&live, &|v| {
+                v["readiness"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("failure_reason");
+            }),
+        ),
+        (
+            "attach_coverage null",
+            mutated(&live, &|v| {
+                v["readiness"]["attach_coverage"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "attach_coverage bogus",
+            mutated(&live, &|v| {
+                v["readiness"]["attach_coverage"] = serde_json::json!("bogus");
+            }),
+        ),
+        (
+            "attach_coverage missing",
+            mutated(&live, &|v| {
+                v["readiness"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("attach_coverage");
+            }),
+        ),
+        (
+            "rows null",
+            mutated(&live, &|v| v["rows"] = serde_json::Value::Null),
+        ),
+        ("rows missing", mutated(&live, &remove("rows"))),
+        (
+            "row driver null",
+            mutated(&live, &|v| v["rows"][0]["driver"] = serde_json::Value::Null),
+        ),
+        (
+            "row driver empty",
+            mutated(&live, &|v| v["rows"][0]["driver"] = serde_json::json!("")),
+        ),
+        (
+            "row driver number",
+            mutated(&live, &|v| v["rows"][0]["driver"] = serde_json::json!(42)),
+        ),
+        (
+            "row phase null",
+            mutated(&live, &|v| v["rows"][0]["phase"] = serde_json::Value::Null),
+        ),
+        (
+            "row ts_ns null",
+            mutated(&live, &|v| v["rows"][0]["ts_ns"] = serde_json::Value::Null),
+        ),
+        (
+            "terminal null",
+            mutated(&live, &|v| v["terminal"] = serde_json::Value::Null),
+        ),
+        ("terminal missing", mutated(&live, &remove("terminal"))),
+        (
+            "terminal.stop_reason missing",
+            mutated(&live, &|v| {
+                v["terminal"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("stop_reason");
+            }),
+        ),
+        (
+            "terminal.stop_reason number",
+            mutated(&live, &|v| {
+                v["terminal"]["stop_reason"] = serde_json::json!(42)
+            }),
+        ),
+        (
+            "terminal.state null",
+            mutated(&live, &|v| v["terminal"]["state"] = serde_json::Value::Null),
+        ),
+        (
+            "terminal.ended_ns null",
+            mutated(&live, &|v| {
+                v["terminal"]["ended_ns"] = serde_json::Value::Null
+            }),
+        ),
+    ];
+    for (what, bytes) in &refuse_live {
+        assert_agreement(bytes, false, what);
+    }
+    let refuse_nonlive: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "readiness null",
+            mutated(&nonlive, &|v| v["readiness"] = serde_json::Value::Null),
+        ),
+        ("readiness missing", mutated(&nonlive, &remove("readiness"))),
+        (
+            "readiness array",
+            mutated(&nonlive, &|v| v["readiness"] = serde_json::json!([])),
+        ),
+        (
+            "failure_reason empty",
+            mutated(&nonlive, &|v| {
+                v["readiness"]["failure_reason"] = serde_json::json!("")
+            }),
+        ),
+        (
+            "failure_reason number",
+            mutated(&nonlive, &|v| {
+                v["readiness"]["failure_reason"] = serde_json::json!(42)
+            }),
+        ),
+        (
+            "live_since_ns number nonlive",
+            mutated(&nonlive, &|v| {
+                v["readiness"]["live_since_ns"] = serde_json::json!(2_000);
+            }),
+        ),
+    ];
+    for (what, bytes) in &refuse_nonlive {
+        assert_agreement(bytes, false, what);
+    }
+    // No-over-fix controls: incomplete coverage with a failure
+    // receipt (no live declaration) still validates and decodes,
+    // and the optional driver key may be absent.
+    let accept: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "partial coverage + failure",
+            mutated(&nonlive, &|v| {
+                v["readiness"]["attach_coverage"] = serde_json::json!("partial");
+            }),
+        ),
+        (
+            "unavailable coverage + failure",
+            mutated(&nonlive, &|v| {
+                v["readiness"]["attach_coverage"] = serde_json::json!("unavailable");
+            }),
+        ),
+        (
+            "driver missing",
+            mutated(&live, &|v| {
+                v["rows"][0]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("driver");
+            }),
+        ),
+    ];
+    for (what, bytes) in &accept {
+        assert_agreement(bytes, true, what);
+    }
+}

@@ -137,7 +137,8 @@ pub enum AttachCoverage {
     /// Some required hooks missing (named by the failure reason
     /// when no live declaration follows).
     Partial,
-    /// Attach coverage itself is unavailable.
+    /// Attach coverage itself is unavailable; like partial, it
+    /// can only pair with a failure reason, never with live.
     Unavailable,
 }
 
@@ -250,6 +251,8 @@ pub struct ReadinessReceipt {
     /// Per-hook attach coverage.
     pub attach_coverage: AttachCoverage,
     /// Monotonic live declaration; `None` until the canary gates.
+    /// `Some` only with complete attach coverage: partial or
+    /// unavailable coverage pairs with `failure_reason` instead.
     pub live_since_ns: Option<u64>,
     /// Explicit incomplete reason; present exactly when
     /// `live_since_ns` is absent.
@@ -401,7 +404,7 @@ impl ApiReturnSession {
         {
             rows.push(row_from_value(row).ok_or_else(refuse)?);
         }
-        Ok(Self {
+        let decoded = Self {
             session_id: session
                 .get("session_id")
                 .and_then(Value::as_str)
@@ -465,7 +468,19 @@ impl ApiReturnSession {
                 stop_reason: opt_string(terminal.get("stop_reason")).ok_or_else(refuse)?,
                 ended_ns: digits_u64(terminal.get("ended_ns")).ok_or_else(refuse)?,
             },
-        })
+        };
+        // Mirror the validator's clock and coverage rules so the
+        // typed model refuses the same documents even without the
+        // validate-first precondition in `from_bytes`.
+        if interval.get("clock").and_then(Value::as_str) != Some("monotonic_boot") {
+            return Err(refuse());
+        }
+        if decoded.readiness.live_since_ns.is_some()
+            && decoded.readiness.attach_coverage != AttachCoverage::Complete
+        {
+            return Err(refuse());
+        }
+        Ok(decoded)
     }
 }
 
@@ -647,9 +662,12 @@ fn uint_shape(
 
 /// Validates one api-return-session-v1 value: closed shapes, the
 /// readiness receipt (exactly-32 gate, live XOR failure, live
-/// implies seen == expected), phase coherence against
-/// `live_since_ns`, and terminal coherence. Fail-closed; findings
-/// never echo input bytes.
+/// implies seen == expected and complete attach coverage, so
+/// partial/unavailable coverage pairs with a failure reason
+/// instead), phase coherence against `live_since_ns`, and
+/// terminal coherence. Fail-closed; findings never echo input
+/// bytes. Present-but-non-object sections (null included) are
+/// shape defects here, matching the typed decoder's refusal.
 pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
     let Some(obj) = payload.as_object() else {
         return vec![V2Finding::NotAnObject];
@@ -672,7 +690,13 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         "$",
         &mut findings,
     );
-    // Session envelope.
+    // Session envelope. A present-but-non-object section (null
+    // included) is a defect, never a skip: the typed decoder
+    // refuses it, so the validator must refuse it too. A missing
+    // section is already recorded by closed_shape above.
+    if matches!(obj.get("session"), Some(v) if !v.is_object()) {
+        findings.push(bad_shape("session", "object"));
+    }
     if let Some(session) = obj.get("session").and_then(Value::as_object) {
         closed_shape(
             session,
@@ -700,6 +724,9 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         );
     }
     // Measurement interval.
+    if matches!(obj.get("interval"), Some(v) if !v.is_object()) {
+        findings.push(bad_shape("interval", "object"));
+    }
     let mut interval: Option<(u64, u64)> = None;
     if let Some(iv) = obj.get("interval").and_then(Value::as_object) {
         closed_shape(
@@ -735,6 +762,9 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         }
     }
     // Readiness receipt.
+    if matches!(obj.get("readiness"), Some(v) if !v.is_object()) {
+        findings.push(bad_shape("readiness", "object"));
+    }
     let mut live_since: Option<u64> = None;
     let mut live_declared = false;
     if let Some(readiness) = obj.get("readiness").and_then(Value::as_object) {
@@ -774,11 +804,11 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
                 ));
             }
         }
-        let coverage_ok = readiness
+        let coverage = readiness
             .get("attach_coverage")
             .and_then(Value::as_str)
-            .is_some_and(|w| AttachCoverage::from_wire_name(w).is_some());
-        if !coverage_ok {
+            .and_then(AttachCoverage::from_wire_name);
+        if coverage.is_none() {
             findings.push(bad_shape(
                 "readiness.attach_coverage",
                 "closed coverage word",
@@ -822,6 +852,20 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
                 detail: "readiness needs exactly one of live_since_ns or failure_reason"
                     .to_string(),
             }),
+        }
+        // A live declaration requires complete attach coverage:
+        // partial (required hooks missing) or unavailable coverage
+        // can only pair with a failure reason, never with
+        // live_since. The typed model mirrors this rule.
+        if live_declared
+            && matches!(
+                coverage,
+                Some(AttachCoverage::Partial | AttachCoverage::Unavailable)
+            )
+        {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "live declaration with incomplete attach coverage".to_string(),
+            });
         }
         // The declared measurement interval starts at live_since.
         if live_declared
