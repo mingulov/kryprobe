@@ -31,6 +31,7 @@ from kcrypto_perf import manifest as kmanifest  # noqa: E402
 from kcrypto_perf import m1manifest as km1manifest  # noqa: E402
 from kcrypto_perf import m1validity as km1validity  # noqa: E402
 from kcrypto_perf import successorvalidity as ksucc  # noqa: E402
+from kcrypto_perf import fields as kfields  # noqa: E402
 
 _SPEC = importlib.util.spec_from_file_location(
     "kcrypto_campaign_cli", str(HERE / "kcrypto-campaign.py"))
@@ -279,11 +280,19 @@ def stage_run_dir(args, entry: dict, manifest: dict, kind: str,
                                  "threads")) + "\n")
     pins["legs.tsv"] = sha256_file(run_dir / "legs.tsv")
     glob = manifest["global"]
+    # U-INT4: v050 field sets stage their field_config so the guest
+    # exports KRYPROBE_PERF_FIELDS for observed legs (loader gates
+    # capture; unknown values refuse fail-closed). Legacy entries
+    # carry no field_config and stage no line (byte-identical).
+    fields_line = ""
+    if kind == "set" and entry.get("field_config"):
+        fields_line = f"SET_FIELDS={entry['field_config']}\n"
     (run_dir / "set.env").write_text(
         f"SET_ID={cell_id}\nCAPTURE_S={glob['capture_s']}\n"
         f"WARMUP_S={glob['warmup_s']}\nMEASURE_S={glob['measure_s']}\n"
         f"SETTLE_S={glob['settle_s']}\nQUIET_S={glob['quiet_s']}\n"
-        f"NEED_MODULE={1 if need_module else 0}\n")
+        f"NEED_MODULE={1 if need_module else 0}\n"
+        f"{fields_line}")
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE.parent,
                           capture_output=True, text=True,
                           check=True).stdout.strip()
@@ -2081,6 +2090,24 @@ def judge_m1_quiet(cell_dir: Path, obs_b: str) -> dict:
             "reasons": check["reasons"]}
 
 
+def fields_set_entry(stage: dict, manifest: dict):
+    """Return the set entry when a cell needs fields conformance.
+
+    U-INT4: only kind==set cells whose manifest entry carries a
+    v050 ``field_config``; diagnostics and legacy sets return None
+    (check_conformance raises fail-closed on attached-idle diags,
+    so it must never run there)."""
+    if stage.get("kind") != "set" or not stage.get("set"):
+        return None
+    try:
+        entry = find_set(manifest, stage["set"])
+    except (KeyError, ValueError):
+        return None
+    if not entry.get("field_config"):
+        return None
+    return entry
+
+
 def verify_cell(cell_dir: Path, manifest: dict, check_imported: bool = False,
                 require_judge_closure: bool = False) -> dict:
     """Judge one sealed cell (legs, quiet, seal, receipts, pins).
@@ -2209,6 +2236,17 @@ def verify_cell(cell_dir: Path, manifest: dict, check_imported: bool = False,
             judged["reasons"] = (judged.get("reasons", []) +
                                  ["boot quiet failed"])
         legs.append(judged)
+    # U-INT4: v050 field sets bind observed legs to the set config.
+    # Anything but CONFORMANT (UNPROVEN-GATE, MISSING-EVIDENCE,
+    # mismatches, no observed legs) invalidates the cell loudly.
+    set_entry = fields_set_entry(stage, manifest)
+    if set_entry is not None:
+        conf = kfields.check_conformance(cell_dir, set_entry, spec)
+        verdict["fields"] = conf
+        if conf.get("verdict") != "CONFORMANT":
+            verdict["errors"].append(
+                f"fields conformance: {conf.get('verdict')}")
+            return verdict
     verdict["legs"] = legs
     return verdict
 
@@ -2852,6 +2890,49 @@ def form_pairs(cell_verdicts: list) -> list:
     return pairs
 
 
+def check_measured_conjunction(entry: dict, cell_verdicts: list) -> tuple:
+    """U-INT4 NC-B: MEASURED = credit + per-leg driver reconciliation.
+
+    For budgeted v050 field sets only. A budget PASS becomes
+    MEASURED only when (a) the union of per-cell credited_fields
+    covers every field the config claims
+    (BUDGET_CREDIT_FIELDS[(config, profile)]), and (b) every
+    observed (non-disabled, non-attached-idle) leg in every cell
+    is judged valid with driver ops_meas > 0 — a leg whose
+    summary shows the stamped workload never ran fails validity
+    even when stamped. Returns (reasons, obs); empty reasons =
+    conjunction holds."""
+    config = entry.get("field_config")
+    profile = {"aggregation": "api-returns",
+               "full-details": "request-lifecycle"}.get(entry.get("mode"))
+    expected = set(kfields.BUDGET_CREDIT_FIELDS.get((config, profile), ()))
+    reasons: list = []
+    credited_union: set = set()
+    legs_checked = 0
+    for verdict in cell_verdicts:
+        conf = verdict.get("fields", {})
+        credited_union |= set(conf.get("credited_fields", ()))
+        for leg in verdict.get("legs", []):
+            if leg.get("mode") in ("disabled", "attached-idle"):
+                continue
+            legs_checked += 1
+            ops = (leg.get("driver") or {}).get("ops_meas")
+            if not leg.get("valid") or type(ops) is not int or ops <= 0:
+                reasons.append(
+                    f"leg {leg.get('leg_id')}: stamped workload never "
+                    f"ran per summary (valid={leg.get('valid')} "
+                    f"ops_meas={ops!r})")
+    missing = expected - credited_union
+    if missing:
+        reasons.append(
+            f"credit covers {sorted(credited_union)} but the set "
+            f"claims {sorted(expected)}")
+    obs = {"expected": sorted(expected),
+           "credited": sorted(credited_union),
+           "legs_checked": legs_checked}
+    return reasons, obs
+
+
 def judge_set(set_id: str, cell_verdicts: list, manifest: dict) -> dict:
     """Combine a set's cells (incl. spares) into the set verdict."""
     entry = find_set(manifest, set_id)
@@ -2925,6 +3006,17 @@ def judge_set(set_id: str, cell_verdicts: list, manifest: dict) -> dict:
             ratios_p99, lo=None, hi=budgets["B2_p99_ratio_max"])
         out["B1"] = b1
         out["B2"] = b2
+        if b1 == "PASS" and b2 == "PASS" and entry.get("field_config"):
+            # U-INT4 NC-B: budget PASS alone is not MEASURED for
+            # field sets — conjoin exercised credit + per-leg
+            # driver reconciliation (a conjunction failure is
+            # INVALID, never a silent budget PASS).
+            conj_reasons, conj_obs = check_measured_conjunction(
+                entry, cell_verdicts)
+            out["measured"] = conj_obs
+            if conj_reasons:
+                out.update(verdict="INVALID", reasons=conj_reasons)
+                return out
         if b1 == "PASS" and b2 == "PASS":
             out.update(verdict="PASS", reasons=[])
         elif b1 == "FAIL" or b2 == "FAIL":

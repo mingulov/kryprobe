@@ -508,5 +508,92 @@ class OutDirTests(unittest.TestCase):
             self.assertEqual(rc, 2)
 
 
+class FieldsWiringTest(unittest.TestCase):
+    """U-INT4 coordinator wiring: gating + measured conjunction."""
+
+    def _manifest(self, entry):
+        return {"sets": [entry]}
+
+    def test_fields_set_entry_gates(self):
+        entry = {"id": "P-4K-agg-001", "field_config": "p2-only"}
+        man = self._manifest(entry)
+        self.assertIs(
+            CLI.fields_set_entry({"kind": "set", "set": "P-4K-agg-001"},
+                                 man), entry)
+        self.assertIsNone(
+            CLI.fields_set_entry({"kind": "diag", "set": "P-4K-agg-001"},
+                                 man))
+        self.assertIsNone(
+            CLI.fields_set_entry(
+                {"kind": "set", "set": "P-4K-agg-001"},
+                self._manifest({"id": "P-4K-agg-001"})))
+        self.assertIsNone(
+            CLI.fields_set_entry({"kind": "set", "set": "nope"}, man))
+        self.assertIsNone(
+            CLI.fields_set_entry({"kind": "set"}, man))
+
+    def _cell(self, credited, legs):
+        return {"cell": "c0", "errors": [],
+                "fields": {"verdict": "CONFORMANT",
+                           "credited_fields": credited},
+                "legs": legs}
+
+    def _leg(self, mode="aggregation", valid=True, ops=100):
+        return {"leg_id": "leg00A", "mode": mode, "valid": valid,
+                "driver": {"ops_meas": ops, "rc": 0}}
+
+    def _entry(self):
+        return {"id": "P-4K-agg-001", "field_config": "p2-only",
+                "mode": "aggregation", "budgeted": True}
+
+    def test_conjunction_holds(self):
+        cell = self._cell(("p2",), [self._leg()])
+        reasons, obs = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(reasons, [])
+        self.assertEqual(obs["expected"], ["p2"])
+        self.assertEqual(obs["legs_checked"], 1)
+
+    def test_conjunction_credit_shortfall(self):
+        cell = self._cell((), [self._leg()])
+        reasons, _ = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("claims ['p2']", reasons[0])
+
+    def test_conjunction_zero_ops_fails(self):
+        cell = self._cell(("p2",), [self._leg(ops=0)])
+        reasons, _ = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("never ran", reasons[0])
+
+    def test_conjunction_invalid_leg_fails(self):
+        cell = self._cell(("p2",), [self._leg(valid=False)])
+        reasons, _ = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(len(reasons), 1)
+
+    def test_conjunction_skips_quiet_legs(self):
+        cell = self._cell(("p2",), [
+            self._leg(mode="disabled", valid=False, ops=0),
+            self._leg(mode="attached-idle"),
+            self._leg(),
+        ])
+        reasons, obs = CLI.check_measured_conjunction(
+            self._entry(), [cell])
+        self.assertEqual(reasons, [])
+        self.assertEqual(obs["legs_checked"], 1)
+
+    def test_conjunction_union_across_cells(self):
+        entry = {"id": "P-4K-agg-726", "field_config": "combined",
+                 "mode": "aggregation", "budgeted": True}
+        cells = [self._cell(("p2",), [self._leg()]),
+                 self._cell(("p3",), [self._leg()])]
+        reasons, obs = CLI.check_measured_conjunction(entry, cells)
+        self.assertEqual(reasons, [])
+        self.assertEqual(obs["credited"], ["p2", "p3"])
+
+
 if __name__ == "__main__":
     unittest.main()
