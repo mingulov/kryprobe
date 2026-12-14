@@ -2568,13 +2568,10 @@ fn issue5_rng_reset_live() {
             return;
         }
     };
-    let op = match h2_op_socket(&tfm) {
-        Ok(op) => op,
-        Err((stage, errno)) => {
-            println!("SKIP: {TEST}: rng accept failed ({stage} errno={errno})");
-            return;
-        }
-    };
+    // AF_ALG order: reseed (ALG_SET_KEY on the tfm) BEFORE the
+    // first accept — setkey on a tfm with an accepted op socket
+    // draws EBUSY (proven: accept-then-setkey errno=16,
+    // setkey-then-accept rc 0 on rng/stdrng).
     let mut reseeds = 0u64;
     for i in 0u64..N {
         let mut seed = [0xA5u8; 32];
@@ -2584,6 +2581,14 @@ fn issue5_rng_reset_live() {
             Err(errno) => panic!("h2 oracle: reseed {i} failed errno={errno} (broken control)"),
         }
     }
+    let op = match h2_op_socket(&tfm) {
+        Ok(op) => op,
+        Err((stage, errno)) => {
+            println!("h2 oracle: rng accept failed ({stage} errno={errno})");
+            print_env_gate_skip(TEST, PREREQ);
+            return;
+        }
+    };
     let mut generates = 0u64;
     for _ in 0..M {
         let mut out = [0u8; 16];
@@ -2746,6 +2751,8 @@ const H2_CANARY_AAD: &[u8; 32] = b"KPROBE-CANARY-AD-BUFFER-01234567";
 #[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
 fn canary_kcrypto_extended_markers() {
     const TEST: &str = "canary_kcrypto_extended_markers";
+    const AEAD_PREREQ: &str = "afalg-aead-gcm";
+    const HASH_PREREQ: &str = "afalg-hash-sha256";
     let _guard = h2_suite_guard();
     assert!(
         H2_CANARY_AAD.starts_with(NEEDLE),
@@ -2766,9 +2773,8 @@ fn canary_kcrypto_extended_markers() {
         .all(|symbol| coverage.core.ids.contains_key(*symbol) && symbol_attached(&sensor, symbol))
         && alg_fixture::aead_alg_available("gcm(aes)");
     if !aead_usable {
-        println!(
-            "SKIP: {TEST}: AEAD hooks unusable or gcm(aes) unavailable — AAD leg inapplicable"
-        );
+        println!("h2 AAD leg: AEAD hooks unusable or gcm(aes) unavailable");
+        print_env_gate_skip(TEST, AEAD_PREREQ);
         return;
     }
     let hash_usable = [
@@ -2779,7 +2785,8 @@ fn canary_kcrypto_extended_markers() {
     .iter()
     .any(|symbol| coverage.core.ids.contains_key(*symbol) && symbol_attached(&sensor, symbol));
     if !hash_usable {
-        println!("SKIP: {TEST}: no digest-path hook usable — digest leg inapplicable");
+        println!("h2 digest leg: no digest-path hook usable");
+        print_env_gate_skip(TEST, HASH_PREREQ);
         return;
     }
     // m-2 pre-leg snapshot: the positive controls below assert
@@ -2789,7 +2796,8 @@ fn canary_kcrypto_extended_markers() {
     let tfm = match h2_alg_bind("aead", "gcm(aes)") {
         Ok(tfm) => tfm,
         Err((stage, errno)) => {
-            println!("SKIP: {TEST}: AEAD bind failed ({stage} errno={errno})");
+            println!("h2 AAD leg: AEAD bind failed ({stage} errno={errno})");
+            print_env_gate_skip(TEST, AEAD_PREREQ);
             return;
         }
     };
@@ -2804,7 +2812,8 @@ fn canary_kcrypto_extended_markers() {
         )
     };
     if keyed != 0 {
-        println!("SKIP: {TEST}: AEAD setkey failed errno={}", h2_errno());
+        println!("h2 AAD leg: AEAD setkey failed errno={}", h2_errno());
+        print_env_gate_skip(TEST, AEAD_PREREQ);
         return;
     }
     // Authsize 16 via the kernel quirk (null value, optlen carries it).
@@ -2819,13 +2828,15 @@ fn canary_kcrypto_extended_markers() {
         )
     };
     if authed != 0 {
-        println!("SKIP: {TEST}: AEAD authsize failed errno={}", h2_errno());
+        println!("h2 AAD leg: AEAD authsize failed errno={}", h2_errno());
+        print_env_gate_skip(TEST, AEAD_PREREQ);
         return;
     }
     let op = match h2_op_socket(&tfm) {
         Ok(op) => op,
         Err((stage, errno)) => {
-            println!("SKIP: {TEST}: AEAD accept failed ({stage} errno={errno})");
+            println!("h2 AAD leg: AEAD accept failed ({stage} errno={errno})");
+            print_env_gate_skip(TEST, AEAD_PREREQ);
             return;
         }
     };
@@ -2841,7 +2852,11 @@ fn canary_kcrypto_extended_markers() {
         )
     };
     if aclen != 0 {
-        println!("SKIP: {TEST}: AEAD assoclen failed errno={}", h2_errno());
+        // EOPNOTSUPP here (RHEL 6.12 FIPS: ASSOCLEN refused on both
+        // op and tfm fds) means nonzero-AAD AF_ALG traffic is
+        // unavailable — the AAD leg is inapplicable, skip loud.
+        println!("h2 AAD leg: AEAD assoclen failed errno={}", h2_errno());
+        print_env_gate_skip(TEST, AEAD_PREREQ);
         return;
     }
     let mut iv12 = [0u8; 12];
@@ -2869,14 +2884,16 @@ fn canary_kcrypto_extended_markers() {
     let htfm = match h2_alg_bind("hash", "sha256") {
         Ok(htfm) => htfm,
         Err((stage, errno)) => {
-            println!("SKIP: {TEST}: hash bind failed ({stage} errno={errno})");
+            println!("h2 digest leg: hash bind failed ({stage} errno={errno})");
+            print_env_gate_skip(TEST, HASH_PREREQ);
             return;
         }
     };
     let hop = match h2_op_socket(&htfm) {
         Ok(hop) => hop,
         Err((stage, errno)) => {
-            println!("SKIP: {TEST}: hash accept failed ({stage} errno={errno})");
+            println!("h2 digest leg: hash accept failed ({stage} errno={errno})");
+            print_env_gate_skip(TEST, HASH_PREREQ);
             return;
         }
     };
@@ -2935,7 +2952,8 @@ fn canary_kcrypto_extended_markers() {
         let rop = match h2_op_socket(&rtfm) {
             Ok(rop) => rop,
             Err((stage, errno)) => {
-                println!("SKIP: {TEST}: rng accept failed ({stage} errno={errno})");
+                println!("h2 RNG-output leg: rng accept failed ({stage} errno={errno})");
+                print_env_gate_skip(TEST, RNG_PREREQ);
                 return;
             }
         };

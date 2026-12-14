@@ -2903,6 +2903,7 @@ fn h2lc_keyctl_outcome_crash_and_stray_nonzero_stay_loud() {
 #[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
 fn lifecycle_canary_extended_markers() {
     const TEST: &str = "lifecycle_canary_extended_markers";
+    const AEAD_PREREQ: &str = "afalg-aead-gcm";
     let _guard = suite_guard();
     use kryprobe_privilege::kcrypto_lifecycle::sensor::LifecycleSensor;
     use kryprobe_testkit::alg_fixture::{
@@ -2961,12 +2962,17 @@ fn lifecycle_canary_extended_markers() {
             4,
         )
     };
-    assert_eq!(
-        aclen,
-        0,
-        "AEAD assoclen failed: {}",
-        std::io::Error::last_os_error()
-    );
+    if aclen != 0 {
+        // Kernels refusing ASSOCLEN (EOPNOTSUPP on RHEL 6.12 FIPS,
+        // both fds) cannot carry nonzero-AAD AF_ALG traffic — the
+        // AAD leg is inapplicable, skip loud.
+        println!(
+            "lifecycle AAD leg: AEAD assoclen failed: {}",
+            std::io::Error::last_os_error()
+        );
+        lc_print_env_gate_skip(TEST, AEAD_PREREQ);
+        return;
+    }
     let mut iv12 = [0u8; 12];
     iv12.copy_from_slice(&CANARY_IV[..12]);
     for i in 0..3u32 {
