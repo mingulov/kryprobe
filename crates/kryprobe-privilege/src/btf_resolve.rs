@@ -1890,7 +1890,15 @@ pub fn load_kcrypto_staged(
     }
     let (loaded, statuses) =
         load_kcrypto(object_bytes, &entries, token_fd).map_err(ConfiguredError::Load)?;
-    let cfg = kconfig_from_offsets(off, k5, akcipher_base);
+    let mut cfg = kconfig_from_offsets(off, k5, akcipher_base);
+    // v0.5.0 perf field config (H1 prototype, additive): when the
+    // campaign driver exports KRYPROBE_PERF_FIELDS, force the masked
+    // gates off (offsets retained). Unset/empty/unknown keeps the
+    // resolved gates (unknown warns loudly inside `active_config`).
+    let field_config = crate::perf_fields::active_config();
+    if let Some(config) = field_config {
+        cfg = crate::perf_fields::mask_kconfig(cfg, config);
+    }
     map_update_bytes(
         &loaded.maps.config,
         &0u32.to_le_bytes(),
@@ -1898,6 +1906,21 @@ pub fn load_kcrypto_staged(
         "kcrypto_configured/kcfg",
     )
     .map_err(ConfiguredError::Configure)?;
+    // H1 judge evidence (input-free: config + effective gate words
+    // only). The api-returns sensor never consults LCFG, so
+    // tfm_flags_present reports 0 (inactive on this profile).
+    if let Some(config) = field_config {
+        eprintln!(
+            "{}",
+            crate::perf_fields::render_evidence(
+                config,
+                crate::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
+                cfg.aead_len_ok != 0,
+                cfg.setkey_ok != 0,
+                false,
+            )
+        );
+    }
     Ok(StagedKcrypto { loaded, statuses })
 }
 

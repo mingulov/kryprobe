@@ -43,8 +43,9 @@ deviations in the lane evidence.
 
 ## Test-body prerequisites (env-gated, F-C3)
 
-Six lane bodies need host prerequisites beyond root + BTF (two
-`live_k5`, two `kcrypto_agg`, two `token_plumbing`), plus the
+Twelve lane bodies need host prerequisites beyond root + BTF (two
+`live_k5`, two `kcrypto_agg`, five `kcrypto_canary`, one
+`kcrypto_tfm_lifecycle`, two `token_plumbing`), plus the
 `selftest-token-smoke` support body. When a prerequisite is missing
 the body skips LOUDLY — it prints `SKIP (env-gated): <body> requires
 <prereq>; see docs/lane-environment.md` and exits 0 with its
@@ -89,6 +90,31 @@ shared-machine mutation); operators satisfy them out of band.
   resolve, so the alloc chase runs fail-soft. Params-bearing kernels
   (the chase is proven there and this contract is vacuous) env-skip.
   Nothing to install; run the lane on a fail-soft host to execute it.
+- `issue5_akcipher_live_encrypt_decrypt`,
+  `issue5_akcipher_verify_via_decrypt`,
+  `canary_kcrypto_extended_markers`, and
+  `lifecycle_canary_extended_markers` require
+  `keyutils-working-pkey`: the `keyctl`/`openssl` tools on a host
+  whose `keyctl pkey_encrypt`/`pkey_decrypt`/`pkey_sign`/
+  `pkey_verify` all succeed with pkcs1pad(rsa) (working asymmetric
+  plumbing, including the `pkcs8_key_parser` for the private leg).
+  Debian/Ubuntu: `apt install keyutils`; Fedora: `dnf install
+  keyutils`. Hosts without the tools, FIPS hosts refusing the
+  pkcs1pad instantiation, and kernels without decrypt/verify wiring
+  all env-skip. Garbled tool output still FAILs (broken tooling).
+- `issue5_rng_reset_live`, `canary_kcrypto_extended_markers`, and
+  `lifecycle_canary_extended_markers` require `afalg-rng-std`: a
+  kernel where `AF_ALG` `rng/stdrng` binds (the `algif_rng`
+  interface for the reseed/generate oracle). Nothing to install;
+  run the lane on a host with the interface to execute them.
+- `issue5_pcspkr_module_case` requires `owner-pcspkr-module`: the
+  owner-supplied `pcspkr.ko` object carrying the verify case,
+  published at the `KRYPROBE_PCSPKR_KO` path. Optional tuning:
+  `KRYPROBE_PCSPKR_MARKER` (dmesg marker substring, default
+  `pcspkr`) and `KRYPROBE_PCSPKR_ALG` (restrict the observed
+  decrypt delta to one algorithm). Without the object the body
+  env-skips. The body refuses to touch a pre-loaded `pcspkr`
+  module and removes only what it loaded.
 - `smoke` and `token_path_allowlist_denies_unlisted_object`
   (`token_plumbing`) require `kernel-6.9-token`: a kernel with BPF
   token delegation. The gate is a capability probe, NOT a release
