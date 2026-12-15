@@ -584,23 +584,13 @@ fn p2bc_interrupt_during_canary_writes_interrupted_v1() {
         return;
     }
     stage_object();
-    // The orchestrator reinstalls the SIGINT flag (wiping it) during
-    // setup, so a one-shot pre-set never survives: a 1 ms re-set
-    // loop re-arms within a millisecond of the wipe, and attach
-    // takes seconds — the flag is therefore set throughout attach
-    // and the gate's first poll observes R4 deterministically
-    // (seen=0: the loop-top check fires before issuance).
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let setter = {
-        let done = std::sync::Arc::clone(&done);
-        std::thread::spawn(move || {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                kryprobe_privilege::host::SIGINT_SEEN
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        })
-    };
+    // `install_sigint_flag` is pure setup (never clears), so one
+    // pre-set survives the whole capture and the gate's first
+    // loop-top check observes R4 deterministically (seen=0: the
+    // check fires before issuance). No re-set loop: the old 1 ms
+    // loop raced the post-attach install wipe in a sub-ms gap and
+    // flaked (live 32/32 instead of R4).
+    kryprobe_privilege::host::SIGINT_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
     let _reset = FlagReset;
     let t0 = std::time::Instant::now();
     let (outcome, receipt) = kryprobe_cli::live::run_live_capture_with_canary(
@@ -610,8 +600,6 @@ fn p2bc_interrupt_during_canary_writes_interrupted_v1() {
     .expect("canary interrupt stays on the Ok path");
     let receipt = receipt.expect("R4 receipt");
     let wall_ms = t0.elapsed().as_millis();
-    done.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = setter.join();
     let reason = receipt.failure_reason.as_deref().expect("R4 reason");
     assert_eq!(reason, "canary_interrupted:seen=0");
     assert!(outcome.interrupted);
