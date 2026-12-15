@@ -429,6 +429,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
     let mut token = None;
     let mut profile = LifecycleProfile::default();
     let mut expose_stack_ips = false;
+    let mut exclude_selftest = false;
     let mut filter = FilterArgs::default();
     let mut group_by = kryprobe_report::workload::GroupBy::None;
     let mut filter_cgroup_id = None;
@@ -483,6 +484,10 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             }
             "--expose-stack-ips" => {
                 expose_stack_ips = true;
+                rest = tail;
+            }
+            "--exclude-selftest" => {
+                exclude_selftest = true;
                 rest = tail;
             }
             "--filter-pid" => {
@@ -546,6 +551,24 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             "report: --expose-stack-ips needs --format json and api-returns profile".to_string(),
         ));
     }
+    // P2D: the proven-provenance cut covers the historical live
+    // views only. The jsonl envelopes are raw evidence exports
+    // (filtering would destroy evidence, not view it), and gated
+    // workload reports already exclude pre-live canary rows by
+    // construction (the measured split) — both refuse loudly rather
+    // than silently ignoring the flag.
+    if exclude_selftest && format == ReportFormat::Jsonl {
+        return Err(usage(
+            "report: --exclude-selftest needs --format human or --format json (jsonl stays raw)"
+                .to_string(),
+        ));
+    }
+    if exclude_selftest && workload {
+        return Err(usage(
+            "report: --exclude-selftest needs the historical live views (gated workload reports already exclude pre-live canary rows)"
+                .to_string(),
+        ));
+    }
     Ok(Command::ReportLive {
         source,
         duration,
@@ -554,6 +577,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
         token,
         profile,
         expose_stack_ips,
+        exclude_selftest,
         filter,
         group_by,
         filter_cgroup_id,

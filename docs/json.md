@@ -88,17 +88,37 @@ readers must tolerate new keys.
 ## `report --system --format json`
 
 Top-level keys (pinned order): `observations`, `coverage`,
-`integrity`, `fence`, `fips`, `enrichment`, `verdict`. `verdict` is
-`{"status": "complete"|"partial", "missing": [str]}` with `missing`
-naming the uncovered kp2 dimensions in core order. `observations`
-is the `NativeObservation` serde shape; `coverage` the
-`CoverageSummary` serde shape. `fence` is the terminal
-kernel-fence outcome (`{"state": "quiescent", "fence_ns": str} /
-`{"state": "pending"}` / `null` where no kcrypto fence closed);
-`fips` is the host FIPS mode read at finalize
+`integrity`, `fence`, `fips`, `enrichment`, `verdict`,
+`capture_window`, plus `excluded_selftest` only under
+`--exclude-selftest`. `verdict` is
+`{"status": "complete"|"partial", "missing": [str], "interrupted": bool}`
+with `missing` naming the uncovered kp2 dimensions in core order
+and `interrupted` naming a SIGINT-cut window (a clean partial and
+an interrupted window both read `partial` + exit 3 — the
+`interrupted` word plus `capture_window.stop_reason` tell them
+apart). `observations` is the `NativeObservation` serde shape;
+`coverage` the `CoverageSummary` serde shape. `fence` is the
+terminal kernel-fence outcome (`{"state": "quiescent", "fence_ns":
+str} / `{"state": "pending"}` / `null` where no kcrypto fence
+closed); `fips` is the host FIPS mode read at finalize
 (`"enabled"|"disabled"|"unreadable"`, `null` where never read);
 `enrichment` is the registry-snapshot verdict object or `null`
-where the profile never snapshots.
+where the profile never snapshots. `capture_window` mirrors the
+workload-report v4 window fields
+(`{"requested_duration_ns": str|null, "actual_duration_ns":
+str|null, "stop_reason": str|null}` — u64-as-string like the v4
+codec; `null` object where no capture ran, e.g. hand-fed
+fixtures). `stop_reason` is the R4 reason when the readiness gate
+itself was cut, `sigint` when the window was cut post-live, the v1
+terminal reason when a terminal reconcile failed the session
+closed, `observation_cap` when the lifecycle observation cap ended
+capture early, else `null` on full-length runs.
+`excluded_selftest` is
+`{"excluded_rows": n, "excluded_calls": c, "raw_who_calls": r,
+"visible_who_calls": v}` with `raw = visible + excluded` over the
+keyed who population, measured pre-submitter-selection (a later
+PID, UID, or comm selector can hide more rows than `visible`
+counts; see `docs/commands.md`).
 
 ## JSON-mode audit trail (stderr, 4B-M4)
 

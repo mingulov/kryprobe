@@ -442,6 +442,30 @@ pub struct LiveBoundary {
     pub totals_calls: u64,
 }
 
+/// Live capture-window facts (v0.5.0 P2D): the configured and
+/// measured window lengths plus the stop reason, mirroring the
+/// workload-report v4 window fields on the live JSON (`capture_window`)
+/// and human (`WINDOW` line) surfaces. `Some` on governed live
+/// captures; `None` on hand-fed fixtures (rendered `unknown`/null —
+/// never fabricated).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveCaptureWindow {
+    /// Configured window length in ns (`None` when unbounded).
+    pub requested_duration_ns: Option<u64>,
+    /// Measured window length in ns — the gated measurement
+    /// interval when a session/v1 rode along, else the capture
+    /// walls (`None` only where no walls exist).
+    pub actual_duration_ns: Option<u64>,
+    /// Why the window stopped early: the R4 reason when the gate
+    /// itself was cut, `sigint` when the window was cut post-live,
+    /// the v1 terminal reason when a terminal reconcile failed the
+    /// session closed (finding-1 join — a failed session never
+    /// renders a bare `complete`), `observation_cap` when the
+    /// lifecycle observation cap ended capture early, else `None`
+    /// on full-length runs.
+    pub stop_reason: Option<String>,
+}
+
 /// One stashed terminal who row: the `(kh, tgid)` identity plus
 /// the cumulative calls and the folded caller identity behind one
 /// session/v1 row.
@@ -666,6 +690,12 @@ pub struct LiveOutcome {
     /// the phased rows plus readiness and terminal receipts;
     /// decided refusals carry theirs on the error instead).
     pub api_session: Option<ApiReturnSession>,
+    /// Live capture-window facts (P2D): `Some` on governed live
+    /// captures (set at finalize — the aggregate orchestrator
+    /// joins the session/v1 interval and terminal here, the
+    /// lifecycle driver sets its own walls); `None` on hand-fed
+    /// fixtures.
+    pub capture_window: Option<LiveCaptureWindow>,
 }
 
 /// Request-lifecycle terminal totals: the reducer equation plus every
@@ -2648,6 +2678,9 @@ fn drive_session_inner(
         stashed_terminal: Some(stash_terminal(&terminal)?),
         terminal_reconcile: Some(reconcile),
         api_session: None,
+        // The orchestrator fills the capture window after the
+        // session/v1 join (which sets the gated actual + stop).
+        capture_window: None,
     })
 }
 
@@ -2698,6 +2731,12 @@ const LIFECYCLE_DRAIN_ROUNDS_PER_TICK: u32 = 8;
 /// `Partial` completion — memory stays ≈tens of MB, never
 /// O(flood).
 const LIFECYCLE_OBSERVATION_CAP: usize = 100_000;
+
+/// Window stop reason recorded when the observation cap ends the
+/// lifecycle loop early (P2D fix1, tier-2 finding 3): teardown-only
+/// omissions (records dropped by the stop-phase drains after the
+/// loop already broke) never wear this label.
+const LIFECYCLE_CAP_STOP_REASON: &str = "observation_cap";
 
 /// Stop-phase in-flight drain budget (P7-N5 phase 2): at most 8
 /// immediate rounds × 8192 visits over the still-attached ring —
@@ -2937,6 +2976,11 @@ fn drive_lifecycle_session_inner(
             sensor.wait_for_activity(max_wait, !window_quiet)?;
         }
     }
+    // P2D fix1 (tier-2 finding 3): the observation cap ends the
+    // loop above (via `stopped`) — record that HERE, before the
+    // teardown drains below can add their own omissions (those are
+    // teardown-only and must not wear the cap label).
+    let cap_stopped = omitted.get() > 0;
     // R1 stop wall starts at the loop break (session end).
     let t_stop = Instant::now();
     // Observing -> Quiescing: the loop stopped taking new work.
@@ -3071,6 +3115,31 @@ fn drive_lifecycle_session_inner(
             close.backlog_bytes,
         )
     );
+    // P2D capture window: requested from the config, actual from
+    // the coverage walls (the ring-clock interval every dimension
+    // shares — read before `coverage` moves into the outcome).
+    // Stop names a SIGINT cut first, else the observation cap when
+    // it ended the loop (no gate and no session/v1 on this
+    // profile, so no R4 or reconcile reason can ride here).
+    let lifecycle_window_actual = coverage
+        .aggregate_counts
+        .interval
+        .end_ns
+        .map(|end| end.saturating_sub(coverage.aggregate_counts.interval.start_ns));
+    let lifecycle_stop_reason = if interrupted {
+        Some("sigint".to_owned())
+    } else if cap_stopped {
+        Some(LIFECYCLE_CAP_STOP_REASON.to_owned())
+    } else {
+        None
+    };
+    let lifecycle_window = LiveCaptureWindow {
+        requested_duration_ns: cfg
+            .duration_secs
+            .map(|secs| secs.saturating_mul(1_000_000_000)),
+        actual_duration_ns: lifecycle_window_actual,
+        stop_reason: lifecycle_stop_reason,
+    };
     Ok(LiveOutcome {
         observations: report.take_observations(),
         summary,
@@ -3107,6 +3176,7 @@ fn drive_lifecycle_session_inner(
         stashed_terminal: None,
         terminal_reconcile: None,
         api_session: None,
+        capture_window: Some(lifecycle_window),
     })
 }
 
@@ -3601,6 +3671,55 @@ fn assemble_outcome_api_session(
     .map_err(|err| LiveError::Internal(format!("api session: {err}")))
 }
 
+/// P2D live capture-window facts for one aggregate outcome:
+/// requested from the capture config, actual from the session/v1
+/// measurement interval when one rode along (else the stashed
+/// capture walls), stop from the interruption (the R4 reason when
+/// the gate itself was cut, `sigint` when the window was cut
+/// post-live) — or, finding-1 join, the v1 terminal reason when a
+/// reconcile failed the session closed without interruption, so a
+/// failed session never renders a bare `complete`.
+fn aggregate_capture_window(cfg: &LiveConfig, outcome: &LiveOutcome) -> LiveCaptureWindow {
+    let requested_duration_ns = cfg
+        .duration_secs
+        .map(|secs| secs.saturating_mul(1_000_000_000));
+    let actual_duration_ns = outcome.api_session.as_ref().map_or_else(
+        || {
+            outcome
+                .stashed_terminal
+                .as_ref()
+                .map(|stashed| stashed.end_ns.saturating_sub(stashed.started_ns))
+        },
+        |session| {
+            Some(
+                session
+                    .interval_end_ns
+                    .saturating_sub(session.interval_start_ns),
+            )
+        },
+    );
+    let stop_reason = if outcome.interrupted {
+        Some(
+            outcome
+                .canary_receipt
+                .as_ref()
+                .and_then(|receipt| receipt.failure_reason.clone())
+                .unwrap_or_else(|| "sigint".to_owned()),
+        )
+    } else {
+        outcome
+            .api_session
+            .as_ref()
+            .filter(|session| session.terminal.state != ApiTerminalState::Complete)
+            .and_then(|session| session.terminal.stop_reason.clone())
+    };
+    LiveCaptureWindow {
+        requested_duration_ns,
+        actual_duration_ns,
+        stop_reason,
+    }
+}
+
 /// Shared orchestrator: frozen-trait lifecycle through `registry`
 /// plus the concrete sensor handle (H1(b)). Production passes `Some`
 /// (one sensor for ticks and finalize); the fake-registry test path
@@ -4088,6 +4207,9 @@ fn run_live_session_inner(
             outcome.canary_receipt = Some(receipt);
             outcome.api_session = Some(session);
         }
+        // P2D capture window (ungated outcomes keep the stashed
+        // walls; gated ones join the session/v1 interval above).
+        outcome.capture_window = Some(aggregate_capture_window(cfg, &outcome));
         Ok(outcome)
     })();
     finish_capture(result, &mut production).map(|outcome| (outcome, canary_receipt))
@@ -4563,6 +4685,191 @@ mod tests {
         assert!(gate_check("session", &need_btf, &runtime_with(true)).is_ok());
         assert_eq!(LiveError::Unusable("x".to_owned()).exit_code(), 4);
         assert_eq!(LiveError::Internal("x".to_owned()).exit_code(), 1);
+    }
+
+    fn bare_outcome() -> LiveOutcome {
+        LiveOutcome {
+            observations: Vec::new(),
+            summary: kryprobe_core::backend::BackendSummary {
+                backend: kryprobe_core::enums::BackendId::KCrypto,
+                observations: 0,
+                integrity: kryprobe_core::evidence::IntegritySummary::default(),
+            },
+            coverage: kryprobe_core::evidence::CoverageSummary::not_run(),
+            integrity: kryprobe_core::evidence::IntegritySummary::default(),
+            terminal_state: kryprobe_core::session::SessionState::Finalized,
+            interrupted: false,
+            enrichment: None,
+            lifecycle_totals: None,
+            fence: None,
+            fips: None,
+            stop: None,
+            workload_preflight: None,
+            workload_terminal: None,
+            workload_capture: None,
+            workload_misses: None,
+            canary_receipt: None,
+            live_boundary: None,
+            stashed_terminal: None,
+            terminal_reconcile: None,
+            api_session: None,
+            capture_window: None,
+        }
+    }
+
+    fn bare_config(duration_secs: Option<u64>) -> LiveConfig {
+        LiveConfig {
+            source: LIVE_SOURCE.to_owned(),
+            duration_secs,
+            tick_ms: DEFAULT_TICK_MS,
+            token: None,
+            json_audit: false,
+            profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::default(),
+            workload: false,
+        }
+    }
+
+    fn stashed_walls(started_ns: u64, end_ns: u64) -> StashedTerminal {
+        StashedTerminal {
+            natives: Vec::new(),
+            who: Vec::new(),
+            started_ns,
+            end_ns,
+            fence_quiescent: true,
+        }
+    }
+
+    /// One measured row through the real v1 producer (self-validating
+    /// — the mapping tests below consume true stored bytes, never
+    /// hand-rolled structs).
+    fn produced_session(
+        live_since_ns: Option<u64>,
+        state: ApiTerminalState,
+        stop_reason: Option<String>,
+    ) -> ApiReturnSession {
+        use kryprobe_core::workload::{ExecutionKind, SnapshotConsistency};
+        assemble_api_session(ApiSessionAssembly {
+            session_id: "0123456789abcdef0123456789abcdef".to_string(),
+            kernel_identity: "6.12.0-test".to_string(),
+            readiness: ReadinessReceipt {
+                canary_seen: 32,
+                canary_expected: 32,
+                counted_family: "ahash".to_string(),
+                counted_op: "digest".to_string(),
+                counted_algorithm: "sha256".to_string(),
+                attach_coverage: AttachCoverage::Complete,
+                live_since_ns,
+                failure_reason: None,
+                foreign_error_rows: 0,
+                driven_agg_calls: 40,
+                driven_who_calls: 40,
+                ktot_gap: Some(0),
+                capture_tgid: 4242,
+            },
+            boundary: Vec::new(),
+            pre_stamp_ns: 4_000,
+            terminal_rows: vec![SessionTerminalRow {
+                kh: 7,
+                family: 3,
+                op: 5,
+                result: 0,
+                context: 0,
+                algorithm: "sha256".to_string(),
+                driver: None,
+                cgroup_id: 42,
+                tgid: 100,
+                uid: 1000,
+                start_ns: 555,
+                execution_kind: ExecutionKind::Proc,
+                calls: 30,
+            }],
+            terminal_ns: 9_000,
+            started_ns: 1_000,
+            consistency: SnapshotConsistency::Quiescent,
+            terminal: ApiSessionTerminal {
+                state,
+                stop_reason,
+                ended_ns: 9_000,
+            },
+        })
+        .expect("test session assembles")
+    }
+
+    fn r4_receipt() -> canary::CanaryReceipt {
+        canary::CanaryReceipt {
+            seen: 12,
+            expected: 32,
+            family: "ahash",
+            op: "digest",
+            alg: "sha256",
+            attached_points: 18,
+            expected_points: 18,
+            digest_link: true,
+            families_darkened: 0,
+            foreign_error_rows: 0,
+            driven_agg_calls: 0,
+            driven_who_calls: 0,
+            ktot_gap: None,
+            own_tgid: 4242,
+            live_since_ns: None,
+            failure_reason: Some("canary_interrupted:seen=12".to_owned()),
+            progress: Vec::new(),
+            exec_to_live_ms: None,
+        }
+    }
+
+    /// P2D capture-window mapping: requested from the config (null
+    /// unbounded), actual from the session/v1 measurement interval on
+    /// gated captures else the stashed walls, stop from the cut (R4
+    /// reason, post-live `sigint`, or the v1 terminal reason on a
+    /// failed-but-uninterrupted session — the finding-1 join).
+    #[test]
+    fn aggregate_capture_window_mapping() {
+        // Ungated clean: stashed walls, no stop.
+        let mut outcome = bare_outcome();
+        outcome.stashed_terminal = Some(stashed_walls(1_000, 61_000));
+        let window = aggregate_capture_window(&bare_config(Some(60)), &outcome);
+        assert_eq!(window.requested_duration_ns, Some(60_000_000_000));
+        assert_eq!(window.actual_duration_ns, Some(60_000));
+        assert_eq!(window.stop_reason, None);
+        // Unbounded: requested stays null (never zero-fabricated).
+        let window = aggregate_capture_window(&bare_config(None), &outcome);
+        assert_eq!(window.requested_duration_ns, None);
+        // Ungated SIGINT: post-live `sigint` stop.
+        outcome.interrupted = true;
+        let window = aggregate_capture_window(&bare_config(Some(60)), &outcome);
+        assert_eq!(window.stop_reason, Some("sigint".to_string()));
+        outcome.interrupted = false;
+        // Gated live: the v1 measurement interval wins over the
+        // stashed walls (live_since..terminal, not session walls).
+        outcome.api_session = Some(produced_session(
+            Some(5_000),
+            ApiTerminalState::Complete,
+            None,
+        ));
+        let window = aggregate_capture_window(&bare_config(Some(60)), &outcome);
+        assert_eq!(window.actual_duration_ns, Some(4_000));
+        assert_eq!(window.stop_reason, None);
+        // Gated failed-but-uninterrupted: the v1 terminal reason
+        // rides stop (finding-1 — no bare `complete`).
+        outcome.api_session = Some(produced_session(
+            Some(5_000),
+            ApiTerminalState::Failed,
+            Some("terminal_reconcile:agg=100,who=99".to_string()),
+        ));
+        let window = aggregate_capture_window(&bare_config(Some(60)), &outcome);
+        assert_eq!(
+            window.stop_reason,
+            Some("terminal_reconcile:agg=100,who=99".to_string())
+        );
+        // R4 (gate cut): the receipt reason rides stop.
+        outcome.interrupted = true;
+        outcome.canary_receipt = Some(r4_receipt());
+        let window = aggregate_capture_window(&bare_config(Some(60)), &outcome);
+        assert_eq!(
+            window.stop_reason,
+            Some("canary_interrupted:seen=12".to_string())
+        );
     }
 
     #[test]
