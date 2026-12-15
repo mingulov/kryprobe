@@ -1251,7 +1251,8 @@ fn p2d_stamps_dir_pin() {
                     planted = Some(stranded);
                     break;
                 }
-                Err(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("plant create failed for {}: {e}", stranded.display()),
             }
         }
         plants.push(planted.expect("plant leftover (100 collision retries)"));
