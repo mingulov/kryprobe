@@ -303,6 +303,13 @@ proved nothing there. Route note 2 (7.2.6, SUPERSEDED likewise):
 shash update/final wrappers route through finup instead. See
 `docs/kcrypto-evidence.md`.
 
+Shash bursts need one more reading rule: kernel DRBG reseeds
+emit an exact per-unit sha3-256 signature that attributes to
+the draining process (observed on RHEL 10.3 / 6.12 FIPS;
+match the `finup`/`update`/`final` mix, not the bare total).
+See the [DRBG/CRNG field
+guide](kcrypto-drbg-field-guide.md) (Issue 7).
+
 ## request-lifecycle
 
 | Family | Boundary (what rows prove) | Provider / completion | 6.12.111 | 7.0.14 | 7.2.6 | Tests |
