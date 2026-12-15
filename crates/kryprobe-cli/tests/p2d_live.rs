@@ -1228,15 +1228,20 @@ fn p2d_stamps_dir_pin() {
     // then this pin removes exactly the two paths it planted (no
     // enumeration, no pid parsing — own plants only, never a scan).
     let parent = stamps.dir.parent().expect("stamps parent").to_path_buf();
+    // The foreign pid stays in the pid slot (that is what a
+    // regressed PID-filtered pre-clean would parse); our own pid
+    // rides the nonce slot so concurrent pin runs sharing TMPDIR
+    // plant disjoint names (tier-1 fix5 note).
+    let me = std::process::id();
     for (pid, marker) in [(1u32, "1 1\n"), (u32::MAX, "9 9\n")] {
-        let stranded = parent.join(format!("p2d-pin-{pid}-deadbeef-0"));
+        let stranded = parent.join(format!("p2d-pin-{pid}-deadbeef-{me}"));
         let _ = std::fs::remove_dir_all(&stranded);
         std::fs::create_dir(&stranded).expect("plant leftover");
         std::fs::write(stranded.join("stamps.txt"), marker).expect("plant marker");
     }
     let after = create_stamps_dir("pin");
     for (pid, marker) in [(1u32, "1 1\n"), (u32::MAX, "9 9\n")] {
-        let stranded = parent.join(format!("p2d-pin-{pid}-deadbeef-0"));
+        let stranded = parent.join(format!("p2d-pin-{pid}-deadbeef-{me}"));
         assert_ne!(stranded, after.dir, "no reuse of the leftover");
         assert_eq!(
             std::fs::read_to_string(stranded.join("stamps.txt")).expect("leftover readable"),
