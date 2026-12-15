@@ -9,7 +9,7 @@
 
 use super::model::{
     AssemblyInput, ReportInterval, ReportLedger, ReportRow, ReportScope, ReportSession,
-    ReportVersion, WorkloadBuildError, WorkloadReport, WorkloadSelector,
+    ReportVersion, WindowState, WorkloadBuildError, WorkloadReport, WorkloadSelector,
 };
 use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
@@ -82,6 +82,8 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
         metadata,
         coverage,
         window,
+        readiness,
+        pre_live_count,
         version,
         boundary,
     } = input;
@@ -101,6 +103,8 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
     match version {
         ReportVersion::V2 => {
             if window.is_some()
+                || readiness.is_some()
+                || pre_live_count.is_some()
                 || boundary != ObservationBoundary::ApiReturn
                 || rows.iter().any(|row| !evidence_absent(row))
             {
@@ -108,7 +112,13 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
             }
         }
         ReportVersion::V3 => {
+            // v3 is state-only: any v4-only window detail or any
+            // readiness carry-over refuses (never silently dropped).
+            let details = window.as_ref().is_some_and(|w| w.has_details());
             if window.is_none()
+                || details
+                || readiness.is_some()
+                || pre_live_count.is_some()
                 || boundary != ObservationBoundary::ApiReturn
                 || rows.iter().any(|row| !evidence_absent(row))
             {
@@ -132,7 +142,34 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
                             .all(|row| lifecycle_capable(row.native.family, row.native.op))
                 }
             };
-            if window.is_none() || !coherent {
+            // P2C: v4 requires the full window (state + measured
+            // actual; requested is config and may be absent on
+            // unbounded captures) with stop⟺state coherence, plus
+            // the readiness/pre-live pairing. The actual duration
+            // equals the report interval length by construction.
+            // P2BC fix1 adds the readiness↔window correlation: a
+            // no-live failure receipt refuses `Complete` (each
+            // refusal signal independently — the R4 leg assembles
+            // `Interrupted` with the failure stop reason instead).
+            let window_ok = window.as_ref().is_some_and(|w| {
+                let stop_ok = matches!(
+                    (&w.state, &w.stop_reason),
+                    (WindowState::Interrupted, Some(_)) | (WindowState::Complete, None)
+                );
+                stop_ok
+                    && w.actual_duration_ns.is_some_and(|actual| {
+                        interval_end_ns >= interval_start_ns
+                            && actual == interval_end_ns - interval_start_ns
+                    })
+            });
+            let pair_ok = readiness.is_some() == pre_live_count.is_some();
+            let correlation_ok = match (&window, &readiness) {
+                (Some(w), Some(receipt)) if w.state == WindowState::Complete => {
+                    receipt.live_since_ns.is_some() && receipt.failure_reason.is_none()
+                }
+                _ => true,
+            };
+            if !window_ok || !pair_ok || !coherent || !correlation_ok {
                 return Err(WorkloadBuildError::BadVersion);
             }
         }
@@ -214,6 +251,8 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
         metadata,
         coverage,
         window,
+        readiness,
+        pre_live_count,
         version,
     })
 }

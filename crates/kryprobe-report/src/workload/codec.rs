@@ -17,8 +17,8 @@
 
 use super::model::{
     CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage, ReportInterval,
-    ReportLedger, ReportRow, ReportScope, ReportSession, ReportVersion, WorkloadBuildError,
-    WorkloadReport, WorkloadSelector, WorkloadWindow,
+    ReportLedger, ReportRow, ReportScope, ReportSession, ReportVersion, WindowState,
+    WorkloadBuildError, WorkloadReport, WorkloadSelector, WorkloadWindow,
 };
 use kryprobe_core::kcrypto::{
     AeadRowEvidence, KeyLenState, KeyLenUnknownReason, LenState, LenUnknownReason, SetkeyPresence,
@@ -184,10 +184,10 @@ fn boundary_wire(boundary: ObservationBoundary) -> &'static str {
     boundary.wire_name()
 }
 
-fn window_wire(window: WorkloadWindow) -> &'static str {
-    match window {
-        WorkloadWindow::Complete => "complete",
-        WorkloadWindow::Interrupted => "interrupted",
+fn window_wire(state: WindowState) -> &'static str {
+    match state {
+        WindowState::Complete => "complete",
+        WindowState::Interrupted => "interrupted",
     }
 }
 
@@ -551,14 +551,41 @@ impl WorkloadReport {
                 "correlation": coverage_wire(self.coverage.correlation),
             },
         });
-        if let Some(window) = self.window {
+        // P2C: v3 windows encode state-only (frozen bytes); v4
+        // windows encode the full measured window plus the paired
+        // readiness carry-over (both present or both absent).
+        if let Some(window) = &self.window {
+            let encoded = if self.version == ReportVersion::V4 {
+                serde_json::json!({
+                    "state": window_wire(window.state),
+                    "requested_duration_ns": window.requested_duration_ns.map(|n| n.to_string()),
+                    "actual_duration_ns": window.actual_duration_ns.map(|n| n.to_string()),
+                    "stop_reason": window.stop_reason,
+                })
+            } else {
+                serde_json::json!({ "state": window_wire(window.state) })
+            };
             value
                 .as_object_mut()
                 .expect("report value is an object")
-                .insert(
-                    "window".to_string(),
-                    serde_json::json!({ "state": window_wire(window) }),
-                );
+                .insert("window".to_string(), encoded);
+        }
+        if self.version == ReportVersion::V4 {
+            if let Some(readiness) = &self.readiness {
+                value
+                    .as_object_mut()
+                    .expect("report value is an object")
+                    .insert(
+                        "readiness".to_string(),
+                        crate::validate::api_return_session_v1::readiness_to_value(readiness),
+                    );
+            }
+            if let Some(count) = self.pre_live_count {
+                value
+                    .as_object_mut()
+                    .expect("report value is an object")
+                    .insert("pre_live_count".to_string(), digit(count));
+            }
         }
         value
     }
@@ -1156,15 +1183,102 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
     .ok_or(WorkloadDecodeError::Inconsistent)?;
     let availability = decode_availability(metadata).ok_or(WorkloadDecodeError::Inconsistent)?;
     // v0.4.0 B3: v2 values carry no `window` key (the v2 validator
-    // refuses extras); v3 values carry a validated `window.state`.
+    // refuses extras); v3 values carry a validated `window.state`
+    // (state-only — details stay `None`, never fabricated); v4
+    // values carry the full measured window plus the paired
+    // readiness carry-over.
     let window = match obj.get("window") {
         None => None,
-        Some(shape) => match shape.get("state").and_then(Value::as_str) {
-            Some("complete") => Some(WorkloadWindow::Complete),
-            Some("interrupted") => Some(WorkloadWindow::Interrupted),
-            _ => return Err(WorkloadDecodeError::Inconsistent),
-        },
+        Some(shape) => {
+            let state = match shape.get("state").and_then(Value::as_str) {
+                Some("complete") => WindowState::Complete,
+                Some("interrupted") => WindowState::Interrupted,
+                _ => return Err(WorkloadDecodeError::Inconsistent),
+            };
+            if version == ReportVersion::V4 {
+                // v4 requires the measured actual (legacy state-only
+                // v4 bytes refuse — the validator pins the same rule).
+                let actual = match shape.get("actual_duration_ns") {
+                    Some(Value::String(_)) => Some(
+                        parse_digit(shape.get("actual_duration_ns"))
+                            .ok_or(WorkloadDecodeError::Inconsistent)?,
+                    ),
+                    _ => return Err(WorkloadDecodeError::Inconsistent),
+                };
+                let stop_reason = match shape.get("stop_reason") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => Some(text.clone()),
+                    Some(_) => return Err(WorkloadDecodeError::Inconsistent),
+                };
+                Some(WorkloadWindow {
+                    state,
+                    requested_duration_ns: match shape.get("requested_duration_ns") {
+                        None | Some(Value::Null) => None,
+                        Some(_) => Some(
+                            parse_digit(shape.get("requested_duration_ns"))
+                                .ok_or(WorkloadDecodeError::Inconsistent)?,
+                        ),
+                    },
+                    actual_duration_ns: actual,
+                    stop_reason,
+                })
+            } else {
+                Some(WorkloadWindow::state_only(state))
+            }
+        }
     };
+    // v4-only carry-over (validated shapes; the validator enforces
+    // the pairing — decode refuses a half-present pair the same way
+    // it refuses any inconsistency).
+    let readiness = match obj.get("readiness") {
+        None => None,
+        Some(Value::Object(map)) => Some(
+            crate::validate::api_return_session_v1::readiness_from_value(map)
+                .ok_or(WorkloadDecodeError::Inconsistent)?,
+        ),
+        Some(_) => return Err(WorkloadDecodeError::Inconsistent),
+    };
+    let pre_live_count = match obj.get("pre_live_count") {
+        None => None,
+        Some(_) => {
+            Some(parse_digit(obj.get("pre_live_count")).ok_or(WorkloadDecodeError::Inconsistent)?)
+        }
+    };
+    if readiness.is_some() != pre_live_count.is_some()
+        || (version != ReportVersion::V4 && (readiness.is_some() || pre_live_count.is_some()))
+    {
+        return Err(WorkloadDecodeError::Inconsistent);
+    }
+    // v4 window coherence (mirrors assembly + validator — the typed
+    // conversion refuses incoherent windows, never a partial
+    // report): stop⟺state, the actual duration equals the
+    // interval length, and the readiness↔window correlation (a
+    // no-live failure receipt refuses `window.state=complete` —
+    // each refusal signal independently).
+    if version == ReportVersion::V4
+        && let Some(window) = &window
+    {
+        let stop_ok = matches!(
+            (&window.state, &window.stop_reason),
+            (WindowState::Interrupted, Some(_)) | (WindowState::Complete, None)
+        );
+        let actual_ok = window.actual_duration_ns.is_some_and(|actual| {
+            let walls = (
+                parse_digit(obj.get("interval").and_then(|v| v.get("start_ns"))),
+                parse_digit(obj.get("interval").and_then(|v| v.get("end_ns"))),
+            );
+            matches!(walls, (Some(start), Some(end)) if end >= start && actual == end - start)
+        });
+        let correlation_ok = match (&window.state, &readiness) {
+            (WindowState::Complete, Some(receipt)) => {
+                receipt.live_since_ns.is_some() && receipt.failure_reason.is_none()
+            }
+            _ => true,
+        };
+        if !stop_ok || !actual_ok || !correlation_ok {
+            return Err(WorkloadDecodeError::Inconsistent);
+        }
+    }
 
     Ok(WorkloadReport {
         session: ReportSession {
@@ -1229,6 +1343,8 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
         group_by,
         metadata: availability,
         version,
+        readiness,
+        pre_live_count,
         coverage: ReportCoverage {
             capture: decode_coverage_level(coverage.get("capture"))
                 .ok_or(WorkloadDecodeError::Inconsistent)?,

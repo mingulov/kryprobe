@@ -681,6 +681,7 @@ fn canary_gate_overcount() {
                     reason,
                     receipt,
                     cleanup_error,
+                    api_session,
                 } => {
                     assert!(
                         reason.contains("canary_overcount:seen=") && reason.contains("expected=32"),
@@ -706,6 +707,20 @@ fn canary_gate_overcount() {
                     assert_eq!(
                         cleanup_error, None,
                         "direct refusal carries no cleanup error"
+                    );
+                    // P2B: the refusal retains its session/v1 (all
+                    // rows pre_live, terminal failed carrying R2).
+                    let session = api_session.expect("R2 retains session/v1");
+                    assert_eq!(session.readiness.failure_reason.as_deref(), Some(pristine));
+                    assert!(
+                        session
+                            .rows
+                            .iter()
+                            .all(|row| row.phase == kryprobe_report::RowPhase::PreLive)
+                    );
+                    assert_eq!(
+                        session.terminal.state,
+                        kryprobe_report::ApiTerminalState::Failed
                     );
                 }
                 other => panic!("B7 control must thread CanaryRefused, got: {other:?}"),

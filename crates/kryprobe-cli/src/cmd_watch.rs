@@ -148,6 +148,7 @@ pub fn run_watch(
         filter_cgroup_id,
         metadata_file: workload_metadata.map(Path::to_owned),
         profile: profile.as_str().to_owned(),
+        requested_duration_secs: duration,
     };
     finish_watch(
         run_live_capture(&cfg, &crate::runtime_facts::live_runtime()),
@@ -471,6 +472,11 @@ pub(crate) mod fixtures {
             workload_terminal: None,
             workload_capture: None,
             workload_misses: None,
+            canary_receipt: None,
+            live_boundary: None,
+            stashed_terminal: None,
+            terminal_reconcile: None,
+            api_session: None,
         }
     }
 
@@ -550,6 +556,8 @@ pub(crate) mod fixtures {
             ),
             calls,
             native,
+            first_ns: 0,
+            last_ns: 0,
         }
     }
 
@@ -1104,6 +1112,7 @@ mod tests {
             filter_cgroup_id: None,
             metadata_file: None,
             profile: "api-returns".to_owned(),
+            requested_duration_secs: Some(60),
         }
     }
 

@@ -74,7 +74,12 @@
         "counted_algorithm",
         "attach_coverage",
         "live_since_ns",
-        "failure_reason"
+        "failure_reason",
+        "foreign_error_rows",
+        "driven_agg_calls",
+        "driven_who_calls",
+        "ktot_gap",
+        "capture_tgid"
       ],
       "properties": {
         "canary_seen": {
@@ -122,6 +127,39 @@
               "type": "null"
             }
           ]
+        },
+        "foreign_error_rows": {
+          "description": "Distinct foreign-attributed non-ok counted-set row hashes at the decision (F2 evidence, always present; foreign-only errors never veto).",
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "driven_agg_calls": {
+          "description": "Summed counted-set aggregate calls at the decision (window evidence, F10).",
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "driven_who_calls": {
+          "description": "Summed counted-set who calls at the decision (window evidence, F10).",
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "ktot_gap": {
+          "description": "KTOT-vs-sum gap at the decision (window evidence, F10; null when the non-atomic walks skewed and no gap value exists).",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capture_tgid": {
+          "description": "Capture-process thread-group id the canary verdict scoped to (P2D provenance: canary rows match phase=pre_live with this tgid).",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
         }
       },
       "additionalProperties": false

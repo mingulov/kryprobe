@@ -22,7 +22,9 @@ use crate::workload::{
 };
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::kcrypto_lifecycle::sensor::EnrichmentStatus;
-use kryprobe_report::workload::{GroupBy, WorkloadWindow, render_legacy_v1, report_from_bytes};
+use kryprobe_report::workload::{
+    GroupBy, ReportVersion, WindowState, render_legacy_v1, report_from_bytes,
+};
 use kryprobe_report::{
     KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1, KCRYPTO_LIFECYCLE_V2, ReportError,
     SessionWriteError, SessionWriter, lifecycle_payload, write_str_atomic,
@@ -64,6 +66,8 @@ enum SniffClass {
     WorkloadV3,
     /// `kryprobe.workload-report.v4`: declared workload doc.
     WorkloadV4,
+    /// `kryprobe.api-return-session/v1`: declared session doc.
+    ApiSession,
     /// No marker (unparsable line, missing schema, unknown id, EOF
     /// with only blanks, or sniff-budget exhaustion): the whole-doc
     /// probe decides, else the legacy stream.
@@ -144,6 +148,9 @@ fn classify_first_line(line: &[u8]) -> SniffClass {
         }
         Some(schema) if schema == kryprobe_report::validate::workload_v4::SCHEMA_ID => {
             SniffClass::WorkloadV4
+        }
+        Some(schema) if schema == kryprobe_report::validate::api_return_session_v1::SCHEMA_ID => {
+            SniffClass::ApiSession
         }
         _ => SniffClass::Other,
     }
@@ -271,6 +278,9 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         | SniffClass::WorkloadV4 => {
             run_report_file_declared_workload(prefix, reader, class, file, stdout, stderr)
         }
+        SniffClass::ApiSession => {
+            run_report_file_declared_session(prefix, reader, file, stdout, stderr)
+        }
         SniffClass::Other => run_report_file_undecided(prefix, reader, file, stdout, stderr),
     }
 }
@@ -337,12 +347,112 @@ fn declared_workload_malformed(class: SniffClass, stderr: &mut dyn Write) -> i32
     2
 }
 
+/// Replays a declared api-return-session/v1 doc (first-line
+/// marker): past the 64 MiB session budget the reader refuses
+/// (exit 2, never Legacy); EOF in budget parses as one JSON value
+/// — a session marker replays, anything else refuses on the
+/// declared route (exit 2, empty stdout — never Legacy).
+fn run_report_file_declared_session(
+    prefix: Vec<u8>,
+    mut reader: impl BufRead,
+    file: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let (buf, over_budget) = match buffer_report_prefix(
+        prefix,
+        &mut reader,
+        kryprobe_report::validate::api_return_session_v1::MAX_API_RETURN_SESSION_BYTES,
+    ) {
+        Ok(buffered) => buffered,
+        Err(detail) => return unreadable_report(file, detail, stderr),
+    };
+    if over_budget {
+        let _ = writeln!(
+            stderr,
+            "report: api-return-session-v1 invalid: session exceeds 67108864 bytes"
+        );
+        return 2;
+    }
+    match serde_json::from_slice::<serde_json::Value>(&buf) {
+        Ok(value) => match api_session_schema_of(&value) {
+            Some(()) => run_report_file_api_session(&buf, stdout, stderr),
+            // Unreachable in practice (the first line already
+            // parsed as a session object) — but a marker-less doc
+            // still refuses on the declared route, never Legacy.
+            None => declared_session_malformed(stderr),
+        },
+        Err(_) => declared_session_malformed(stderr),
+    }
+}
+
+/// Declared-route session `Malformed` refusal (mirrors
+/// [`declared_workload_malformed`]): exit 2, empty stdout, never
+/// Legacy.
+fn declared_session_malformed(stderr: &mut dyn Write) -> i32 {
+    let _ = writeln!(
+        stderr,
+        "report: api-return-session-v1 invalid: not a single JSON session value"
+    );
+    2
+}
+
+/// The whole-doc session marker, when the buffered doc carries the
+/// api-return-session/v1 id (the authoritative route — the first
+/// line only declares; the doc decides).
+fn api_session_schema_of(value: &serde_json::Value) -> Option<()> {
+    match value.get("schema").and_then(serde_json::Value::as_str) {
+        Some(schema) if schema == kryprobe_report::validate::api_return_session_v1::SCHEMA_ID => {
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Replays stored session/v1 bytes: validates, then emits the
+/// canonical stored JSON (replay preserves rows and receipts —
+/// byte replay, not a human render, which P2D owns). Exit 0 on a
+/// complete terminal, 3 on interrupted/failed evidence (mirrors
+/// the workload gaps convention), 2 when the bytes are invalid.
+fn run_report_file_api_session(
+    bytes: &[u8],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let session = match kryprobe_report::ApiReturnSession::from_bytes(bytes) {
+        Ok(session) => session,
+        Err(detail) => {
+            let _ = writeln!(stderr, "report: api-return-session-v1 invalid: {detail}");
+            return 2;
+        }
+    };
+    let canonical = match session.to_json_bytes() {
+        Ok(canonical) => canonical,
+        Err(detail) => {
+            let _ = writeln!(stderr, "report: api-return-session-v1 invalid: {detail}");
+            return 2;
+        }
+    };
+    let mut text = String::from_utf8(canonical).unwrap_or_default();
+    text.push('\n');
+    let code = match session.terminal.state {
+        kryprobe_report::ApiTerminalState::Complete => 0,
+        kryprobe_report::ApiTerminalState::Interrupted
+        | kryprobe_report::ApiTerminalState::Failed => 3,
+    };
+    emit_stdout_text(stdout, stderr, "report", &text, code)
+}
+
 /// Resolves an undeclared stream: buffers prefix+rest up to 1 MiB+1
-/// — EOF in budget with a single JSON value carrying a workload
-/// marker replays, everything else streams legacy over the chain
-/// (bounded line reads, no size cap on streams). A pretty workload
-/// doc past 1 MiB lands here: its diagnostic is the legacy one,
-/// which differs from `TooLarge` (documented in `commands.md`).
+/// — EOF in budget with a single JSON value carrying a workload or
+/// session marker replays, everything else streams legacy over the
+/// chain (bounded line reads, no size cap on streams). A pretty
+/// workload doc past 1 MiB lands here: its diagnostic is the legacy
+/// one, which differs from `TooLarge` (documented in
+/// `commands.md`). A compact session/v1 doc past 1 MiB is the one
+/// exception: its fixed `{"schema":…}` prefix re-budgets the probe
+/// to the 64 MiB session bound (legacy streams never match that
+/// prefix, so their buffering is unchanged).
 fn run_report_file_undecided(
     prefix: Vec<u8>,
     mut reader: impl BufRead,
@@ -356,12 +466,35 @@ fn run_report_file_undecided(
         Err(detail) => return unreadable_report(file, detail, stderr),
     };
     if over_budget {
-        return run_report_file_legacy(
-            std::io::Cursor::new(buf).chain(reader),
-            file,
-            stdout,
-            stderr,
-        );
+        if !is_session_prefix(&buf) {
+            return run_report_file_legacy(
+                std::io::Cursor::new(buf).chain(reader),
+                file,
+                stdout,
+                stderr,
+            );
+        }
+        let (buf, over_budget) = match buffer_report_prefix(
+            buf,
+            &mut reader,
+            kryprobe_report::validate::api_return_session_v1::MAX_API_RETURN_SESSION_BYTES,
+        ) {
+            Ok(buffered) => buffered,
+            Err(detail) => return unreadable_report(file, detail, stderr),
+        };
+        if over_budget {
+            let _ = writeln!(
+                stderr,
+                "report: api-return-session-v1 invalid: session exceeds 67108864 bytes"
+            );
+            return 2;
+        }
+        return match serde_json::from_slice::<serde_json::Value>(&buf) {
+            Ok(value) if api_session_schema_of(&value).is_some() => {
+                run_report_file_api_session(&buf, stdout, stderr)
+            }
+            _ => declared_session_malformed(stderr),
+        };
     }
     match serde_json::from_slice::<serde_json::Value>(&buf) {
         Ok(value) => match workload_schema_of(&value) {
@@ -369,10 +502,20 @@ fn run_report_file_undecided(
             Some(found) => {
                 run_report_file_workload(&buf, workload_version_tag(found), stdout, stderr)
             }
+            None if api_session_schema_of(&value).is_some() => {
+                run_report_file_api_session(&buf, stdout, stderr)
+            }
             None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
         },
         Err(_) => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
     }
+}
+
+/// Whether the buffered bytes open a compact session/v1 doc: the
+/// producer emits `schema` first, so the prefix is fixed. Only this
+/// prefix re-budgets an over-budget undecided probe.
+fn is_session_prefix(buf: &[u8]) -> bool {
+    buf.starts_with(b"{\"schema\":\"kryprobe.api-return-session/v1\"")
 }
 
 /// Replays stored v2/v3/v4 bytes: invalid bytes exit 2 (nothing renders),
@@ -395,9 +538,14 @@ fn run_report_file_workload(
             return 2;
         }
     };
-    let interrupted = report.window == Some(WorkloadWindow::Interrupted);
+    let interrupted = report
+        .window
+        .as_ref()
+        .is_some_and(|window| window.state == WindowState::Interrupted);
     let mut text = report.render_text();
-    if interrupted {
+    // The state-only suffix stays v3-only: v4 replays carry the
+    // renderer's WINDOW line instead (never both suffixes).
+    if interrupted && report.version != ReportVersion::V4 {
         text.push_str(INTERRUPTED_WINDOW_LINE);
     }
     emit_stdout_text(
@@ -845,7 +993,10 @@ fn finish_report_workload(
             // v0.4.0 B3: a saved workload-human report marks an
             // interrupted window — a cmd_report-owned suffix, never in
             // the shared renderer (`watch` stays byte-identical).
-            if outcome.interrupted && out.is_some() {
+            // The suffix stays v3-only (tier-1 finding 5): v4 reports
+            // already carry the renderer's WINDOW line.
+            if outcome.interrupted && out.is_some() && finished.report.version != ReportVersion::V4
+            {
                 text.push_str(INTERRUPTED_WINDOW_LINE);
             }
             text
@@ -975,7 +1126,10 @@ fn finish_report_live_with_privacy(
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
             // v0.4.0 B3: a saved human report outlives its stderr, so an
             // interrupted window marks the saved bytes (stdout keeps the
-            // stderr notice only).
+            // stderr notice only). No v4 guard here (tier-1 finding 5):
+            // this live-tables path has no report version in scope and
+            // carries no WINDOW line — P2D must keep the suffix v3-only
+            // when it wires the gated live CLI.
             if outcome.interrupted && out.is_some() {
                 text.push_str(INTERRUPTED_WINDOW_LINE);
             }
@@ -1180,6 +1334,7 @@ pub fn run_report_live(
         filter_cgroup_id,
         metadata_file: workload_metadata.map(Path::to_owned),
         profile: profile.as_str().to_owned(),
+        requested_duration_secs: Some(report_window_secs(duration)),
     };
     finish_report_live_with_privacy(
         run_live_capture(&cfg, &crate::runtime_facts::live_runtime()),
@@ -2572,6 +2727,7 @@ mod tests {
             filter_cgroup_id: None,
             metadata_file: None,
             profile: "api-returns".to_owned(),
+            requested_duration_secs: Some(60),
         }
     }
 
@@ -2694,7 +2850,10 @@ mod tests {
         outcome.interrupted = true;
         let finished = crate::workload::finish_workload_report(&outcome, &report_workload_opts())
             .expect("assembles");
-        assert_eq!(finished.report.window, Some(WorkloadWindow::Interrupted));
+        assert_eq!(
+            finished.report.window.as_ref().map(|w| w.state),
+            Some(WindowState::Interrupted)
+        );
         let bytes = finished.report.to_json_bytes().expect("encodes");
         let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(
@@ -2776,7 +2935,11 @@ mod tests {
                 metadata: CoverageLevel::Complete,
                 correlation: CoverageLevel::Complete,
             },
-            window: Some(WorkloadWindow::Interrupted),
+            window: Some(kryprobe_report::workload::WorkloadWindow::state_only(
+                kryprobe_report::workload::WindowState::Interrupted,
+            )),
+            readiness: None,
+            pre_live_count: None,
             version: kryprobe_report::workload::ReportVersion::V3,
         };
         let bytes = report.to_json_bytes().expect("encodes");
@@ -2988,6 +3151,8 @@ mod tests {
                 correlation: CoverageLevel::Complete,
             },
             window: None,
+            readiness: None,
+            pre_live_count: None,
             version: kryprobe_report::workload::ReportVersion::V2,
         };
         let bytes = report.to_json_bytes().expect("encodes");
@@ -3083,5 +3248,235 @@ mod tests {
                 .expect("utf-8")
                 .contains("workload-report-v2")
         );
+    }
+
+    fn session_fixture(state: kryprobe_report::ApiTerminalState, stop: Option<&str>) -> Vec<u8> {
+        use kryprobe_report::api_session::{
+            ApiSessionAssembly, SessionBoundaryRow, SessionTerminalRow, assemble_api_session,
+        };
+        let terminal_rows = vec![SessionTerminalRow {
+            kh: 7,
+            family: 3,
+            op: 5,
+            result: 0,
+            context: 0,
+            algorithm: "sha256".to_string(),
+            driver: None,
+            cgroup_id: 42,
+            tgid: 4242,
+            uid: 1000,
+            start_ns: 555,
+            execution_kind: kryprobe_core::workload::ExecutionKind::Proc,
+            calls: 40,
+        }];
+        let session = assemble_api_session(ApiSessionAssembly {
+            session_id: "0123456789abcdef0123456789abcdef".to_string(),
+            kernel_identity: "6.12.0-test".to_string(),
+            readiness: kryprobe_report::ReadinessReceipt {
+                canary_seen: 32,
+                canary_expected: 32,
+                counted_family: "ahash".to_string(),
+                counted_op: "digest".to_string(),
+                counted_algorithm: "sha256".to_string(),
+                attach_coverage: kryprobe_report::AttachCoverage::Complete,
+                live_since_ns: Some(2_000),
+                failure_reason: None,
+                foreign_error_rows: 0,
+                driven_agg_calls: 40,
+                driven_who_calls: 40,
+                ktot_gap: Some(0),
+                capture_tgid: 4242,
+            },
+            boundary: vec![SessionBoundaryRow {
+                kh: 7,
+                tgid: 4242,
+                calls: 8,
+            }],
+            pre_stamp_ns: 1_000,
+            terminal_rows,
+            terminal_ns: 9_000,
+            started_ns: 500,
+            consistency: kryprobe_core::workload::SnapshotConsistency::Quiescent,
+            terminal: kryprobe_report::ApiSessionTerminal {
+                state,
+                stop_reason: stop.map(str::to_owned),
+                ended_ns: 9_000,
+            },
+        })
+        .expect("v1 assembles");
+        session.to_json_bytes().expect("encodes")
+    }
+
+    /// P2B: stored session/v1 bytes replay through the report route —
+    /// canonical JSON on stdout, exit by the stored terminal (0
+    /// complete, 3 interrupted/failed evidence, 2 invalid).
+    #[test]
+    fn report_file_replays_session_v1() {
+        let scratch = kryprobe_testkit::TempDir::named("p2b-file-v1").expect("scratch");
+        let complete = session_fixture(kryprobe_report::ApiTerminalState::Complete, None);
+        let path = write_file(scratch.path(), "session.json", &complete);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 0);
+        let mut expected = String::from_utf8(complete).expect("utf-8");
+        expected.push('\n');
+        assert_eq!(String::from_utf8(stdout).expect("utf-8"), expected);
+        assert!(stderr.is_empty());
+
+        let interrupted = session_fixture(
+            kryprobe_report::ApiTerminalState::Interrupted,
+            Some("sigint"),
+        );
+        let path = write_file(scratch.path(), "cut.json", &interrupted);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
+
+        let failed = session_fixture(
+            kryprobe_report::ApiTerminalState::Failed,
+            Some("terminal_gap:gap=3"),
+        );
+        let path = write_file(scratch.path(), "failed.json", &failed);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
+
+        let text = String::from_utf8(session_fixture(
+            kryprobe_report::ApiTerminalState::Complete,
+            None,
+        ))
+        .expect("utf-8");
+        let broken = text.replacen("\"canary_seen\":\"32\"", "\"canary_seen\":\"xx\"", 1);
+        let path = write_file(scratch.path(), "broken.json", broken.as_bytes());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert!(stdout.is_empty());
+    }
+
+    /// P2BC fix1: contradictory session/v1 stored bytes replay
+    /// exit 2 (never 0) — a no-live failure receipt paired with a
+    /// `complete` terminal, and a live `complete` over an unproven
+    /// interval — each with every OTHER rule clean so only the
+    /// correlation refuses.
+    #[test]
+    fn report_file_refuses_contradictory_session_v1() {
+        let scratch = kryprobe_testkit::TempDir::named("p2b-fix1-v1").expect("scratch");
+        let complete = session_fixture(kryprobe_report::ApiTerminalState::Complete, None);
+        // No-live + complete: drop the measured row (phase
+        // coherence would otherwise refuse first), null the
+        // declaration, keep the `complete` terminal.
+        let mut value: serde_json::Value = serde_json::from_slice(&complete).expect("json");
+        value["readiness"]["live_since_ns"] = serde_json::Value::Null;
+        value["readiness"]["failure_reason"] = serde_json::json!("canary_incomplete");
+        value["rows"] = serde_json::json!([value["rows"][0].clone()]);
+        let hostile = serde_json::to_vec(&value).expect("serializes");
+        let path = write_file(scratch.path(), "nolive-complete.json", &hostile);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert!(stdout.is_empty());
+        // Pending fence: the live `complete` over an unproven
+        // interval refuses the same way.
+        let mut fenced: serde_json::Value = serde_json::from_slice(&complete).expect("json");
+        fenced["interval"]["consistency"] = serde_json::json!("unproven");
+        let hostile = serde_json::to_vec(&fenced).expect("serializes");
+        let path = write_file(scratch.path(), "fenced-complete.json", &hostile);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert!(stdout.is_empty());
+    }
+
+    /// P2C: a stored v4 replay carries the renderer's WINDOW line —
+    /// and never the v3 state-only suffix alongside it.
+    #[test]
+    fn report_file_v4_replay_carries_window_line_only() {
+        let finished =
+            crate::workload::finish_workload_report(&workload_outcome(), &report_workload_opts())
+                .expect("assembles");
+        let mut report = finished.report;
+        report.version = kryprobe_report::workload::ReportVersion::V4;
+        report.window = Some(kryprobe_report::workload::WorkloadWindow {
+            state: kryprobe_report::workload::WindowState::Interrupted,
+            requested_duration_ns: Some(60_000_000_000),
+            actual_duration_ns: Some(report.interval.end_ns - report.interval.start_ns),
+            stop_reason: Some("sigint".to_string()),
+        });
+        let bytes = report.to_json_bytes().expect("encodes");
+        let scratch = kryprobe_testkit::TempDir::named("p2c-file-v4").expect("scratch");
+        let path = write_file(scratch.path(), "stored.json", &bytes);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run(&path, &mut stdout, &mut stderr);
+        assert_eq!(code, 3);
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert!(
+            text.contains("WINDOW state=interrupted"),
+            "v4 replay carries the WINDOW line:\n{text}"
+        );
+        assert!(
+            !text.contains("window: interrupted by SIGINT (partial window)"),
+            "no v3 suffix alongside the WINDOW line:\n{text}"
+        );
+    }
+
+    /// P2BC fix1: a no-live failure receipt paired with
+    /// `window.state=complete` replays exit 2 (never 0) — with
+    /// every other rule clean — while the legitimate R4 pair
+    /// (`interrupted` + the failure stop reason) replays exit 3
+    /// with the WINDOW line.
+    #[test]
+    fn report_file_v4_replay_refuses_contradictory_window() {
+        let finished =
+            crate::workload::finish_workload_report(&workload_outcome(), &report_workload_opts())
+                .expect("assembles");
+        let mut report = finished.report;
+        report.version = kryprobe_report::workload::ReportVersion::V4;
+        report.window = Some(kryprobe_report::workload::WorkloadWindow {
+            state: kryprobe_report::workload::WindowState::Interrupted,
+            requested_duration_ns: Some(60_000_000_000),
+            actual_duration_ns: Some(report.interval.end_ns - report.interval.start_ns),
+            stop_reason: Some("canary_interrupted:seen=0".to_string()),
+        });
+        report.readiness = Some(kryprobe_report::ReadinessReceipt {
+            canary_seen: 0,
+            canary_expected: 32,
+            counted_family: "ahash".to_string(),
+            counted_op: "digest".to_string(),
+            counted_algorithm: "sha256".to_string(),
+            attach_coverage: kryprobe_report::AttachCoverage::Complete,
+            live_since_ns: None,
+            failure_reason: Some("canary_interrupted:seen=0".to_string()),
+            foreign_error_rows: 0,
+            driven_agg_calls: 0,
+            driven_who_calls: 0,
+            ktot_gap: None,
+            capture_tgid: 4242,
+        });
+        report.pre_live_count = Some(2);
+        let bytes = report.to_json_bytes().expect("encodes");
+        let scratch = kryprobe_testkit::TempDir::named("p2c-fix1-v4").expect("scratch");
+        // Legitimate R4 pair replays as before: exit 3 + WINDOW line.
+        let path = write_file(scratch.path(), "r4.json", &bytes);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert!(
+            text.contains("WINDOW state=interrupted"),
+            "R4 replay carries the WINDOW line:\n{text}"
+        );
+        // The same bytes with the window flipped to `complete`
+        // refuse: exit 2, empty stdout.
+        let mut hostile: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        hostile["window"]["state"] = serde_json::json!("complete");
+        hostile["window"]["stop_reason"] = serde_json::Value::Null;
+        let hostile_bytes = serde_json::to_vec(&hostile).expect("serializes");
+        let path = write_file(scratch.path(), "nolive-complete.json", &hostile_bytes);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert!(stdout.is_empty());
     }
 }

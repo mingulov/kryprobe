@@ -15,9 +15,9 @@ use kryprobe_core::workload::{
 use kryprobe_report::validate::{workload_v2, workload_v3};
 use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, GroupKey, MetadataAvailability, NativeIdentity,
-    ReportCoverage, ReportRowInput, ReportVersion, WorkloadBuildError, WorkloadDecodeError,
-    WorkloadSelector, WorkloadWindow, WorkloadWriteError, assemble, render_legacy_v1,
-    report_from_bytes, report_from_reader,
+    ReportCoverage, ReportRowInput, ReportVersion, WindowState, WorkloadBuildError,
+    WorkloadDecodeError, WorkloadSelector, WorkloadWindow, WorkloadWriteError, assemble,
+    render_legacy_v1, report_from_bytes, report_from_reader,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -123,6 +123,8 @@ fn base_input(rows: Vec<ReportRowInput>, observed: u64) -> AssemblyInput {
         metadata: MetadataAvailability::Available,
         coverage: coverage_complete(),
         window: None,
+        readiness: None,
+        pre_live_count: None,
         version: ReportVersion::V2,
         boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     }
@@ -1467,10 +1469,16 @@ fn windowed_input(window: WorkloadWindow) -> AssemblyInput {
 #[test]
 fn v3_roundtrip_preserves_window_state() {
     for (window, state) in [
-        (WorkloadWindow::Complete, "complete"),
-        (WorkloadWindow::Interrupted, "interrupted"),
+        (
+            WorkloadWindow::state_only(WindowState::Complete),
+            "complete",
+        ),
+        (
+            WorkloadWindow::state_only(WindowState::Interrupted),
+            "interrupted",
+        ),
     ] {
-        let report = assemble(windowed_input(window)).expect("assembles");
+        let report = assemble(windowed_input(window.clone())).expect("assembles");
         assert_eq!(report.window, Some(window));
         let bytes = report.to_json_bytes().expect("encodes");
         let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
@@ -1501,9 +1509,11 @@ fn v3_roundtrip_preserves_window_state() {
 /// unknown to v2) — v3 never silently absorbs into the v2 path.
 #[test]
 fn v2_validator_refuses_v3_value() {
-    let value = assemble(windowed_input(WorkloadWindow::Interrupted))
-        .expect("assembles")
-        .to_json_value();
+    let value = assemble(windowed_input(WorkloadWindow::state_only(
+        WindowState::Interrupted,
+    )))
+    .expect("assembles")
+    .to_json_value();
     let findings = workload_v2::validate_workload_v2(&value);
     assert!(
         findings
@@ -1519,9 +1529,11 @@ fn v2_validator_refuses_v3_value() {
 /// wrapper, and a v2 value is not a v3 value.
 #[test]
 fn v3_wrapper_checks_window_then_v2_core() {
-    let value = assemble(windowed_input(WorkloadWindow::Interrupted))
-        .expect("assembles")
-        .to_json_value();
+    let value = assemble(windowed_input(WorkloadWindow::state_only(
+        WindowState::Interrupted,
+    )))
+    .expect("assembles")
+    .to_json_value();
     let mut missing = value.clone();
     missing.as_object_mut().expect("object").remove("window");
     let mut bad_state = value.clone();
