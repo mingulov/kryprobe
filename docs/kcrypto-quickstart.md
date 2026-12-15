@@ -90,6 +90,12 @@ the capture is continuous, the render is not.
   see [evidence semantics](kcrypto-evidence.md).
 - `verdict: partial` with `missing: [capture-integrity,
   completion]` is the declared honest state, not a failure.
+- Giant sha3-256 bursts on a randomness consumer are almost
+  certainly kernel DRBG reseeding, not application hashing
+  (observed on RHEL 10.3 / 6.12 FIPS) — match the
+  `finup`/`update`/`final` mix per window, not the bare
+  total; see the [DRBG/CRNG field guide](kcrypto-drbg-field-guide.md)
+  before concluding anything from them.
 
 For per-request detail (submit/terminal/status/latency rows)
 use `--kcrypto-profile request-lifecycle` — supported on 7.x
