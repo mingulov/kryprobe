@@ -18,6 +18,14 @@
 //! Sibling of [`session`](crate::session) (which owns lifecycle
 //! sessions); the typed model + validator live in
 //! [`api_return_session_v1`](crate::validate::api_return_session_v1).
+//!
+//! P2D-NOTES (tier-1 finding 1 — deferred, not implemented here):
+//! v4 carries no terminal-reconcile marker, so a terminally-failed
+//! session still yields `window.state=complete` in v4; only the
+//! shared `session_id` binds the failed v1. Contract-faithful per
+//! the P2C v4 field list. P2D/P2E/G v4-only consumers must join the
+//! v1 terminal state (or extend the v4 schema) before treating a
+//! v4 `complete` as validated.
 
 use crate::validate::api_return_session_v1::{
     ApiReturnRow, ApiReturnSession, ApiSessionTerminal, ReadinessReceipt, RowPhase,
@@ -164,6 +172,11 @@ pub fn assemble_api_session(
         // Torn-boundary clamp: the mid-session boundary read may
         // overcount an in-flight row (per-CPU fold race), but the
         // quiescent terminal is truth — pre-live never exceeds it.
+        // Cross-surface note (tier-1 finding 2): under such a tear
+        // v1 clamps the whole (kh,tgid) group to pre-live while the
+        // workload split keeps fully-measured rows measured — the
+        // two surfaces can diverge by the torn delta. Bounded by the
+        // documented race; legs are idle-exact.
         let pre = boundary
             .get(&(terminal.kh, terminal.tgid))
             .copied()

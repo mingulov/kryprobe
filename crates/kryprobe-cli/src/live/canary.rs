@@ -316,10 +316,11 @@ pub struct CanaryReceipt {
 }
 
 /// Decision-tally evidence carried by every receipt (F2 + F10).
-/// Pre-issuance refusals (R7/R9/R8) carry the zero evidence (no
-/// traffic was ever observed); every other outcome carries its
-/// deciding tally's evidence (the refusing tally, the terminal
-/// tally, or the first-seen live tally).
+/// Pre-issuance refusals (R7/R9/R8) and R4 interruption carry the
+/// zero evidence (no traffic was ever observed / interruption
+/// decides nothing); every other outcome carries its deciding
+/// tally's evidence (the refusing tally, the terminal tally, or
+/// the first-seen live tally).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CanaryEvidence {
     /// Distinct foreign-attributed non-ok counted hashes.
