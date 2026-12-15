@@ -84,6 +84,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+pub mod canary;
 pub mod telemetry;
 use self::telemetry::{
     audit_attach_line, audit_attach_line_hooks, audit_attach_line_unavailable, audit_object_line,
@@ -763,6 +764,25 @@ pub enum LiveError {
     /// Environmental: gate, detect, object, or denied bring-up. Names the
     /// reason; the caller exits 4.
     Unusable(String),
+    /// Decided canary refusal (P2A-fix2 I3b): exit 4 like [`Self::Unusable`]
+    /// with identical rendering, but threads the refusal receipt to
+    /// P2B/P2C (session/v1 readiness needs it, and refusals carry no
+    /// `LiveOutcome`). P2B matches this variant for the receipt.
+    CanaryRefused {
+        /// The spike R-vocabulary reason. The error path may append a
+        /// `; known drain statistics: …` or `; cleanup also failed: …`
+        /// suffix (like every variant) — `receipt.failure_reason`
+        /// stays pristine R-vocabulary.
+        reason: String,
+        /// The decided refusal receipt (`live_since_ns=None`; boxed —
+        /// the error travels every `Result` in the session).
+        receipt: Box<canary::CanaryReceipt>,
+        /// Secondary cleanup failure, if the session teardown that
+        /// followed this decided refusal also failed. Structural (P2B
+        /// matches it; never parse `reason`). `None` on the direct
+        /// refusal path — only `finish_capture` sets it.
+        cleanup_error: Option<String>,
+    },
     /// Defect marker: post-attach read failure, decode failure, or any
     /// unexpected error. The caller exits 1.
     Internal(String),
@@ -772,6 +792,7 @@ impl std::fmt::Display for LiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unusable(reason) => write!(f, "live session unusable: {reason}"),
+            Self::CanaryRefused { reason, .. } => write!(f, "live session unusable: {reason}"),
             Self::Internal(reason) => write!(f, "live session internal error: {reason}"),
         }
     }
@@ -784,7 +805,7 @@ impl LiveError {
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         match self {
-            Self::Unusable(_) => 4,
+            Self::Unusable(_) | Self::CanaryRefused { .. } => 4,
             Self::Internal(_) => 1,
         }
     }
@@ -1611,6 +1632,9 @@ pub trait SessionSensor {
     fn kallsyms_text(&mut self) -> String;
     /// Who attribution rows for this tick (drops merge at finalize).
     fn snapshot_who(&mut self) -> Result<(Vec<WhoSnapshot>, u64), LiveError>;
+    /// Running `KQSKIP` queued-omission count (v0.5.0 P2A: the canary
+    /// judge's §5(d) input — the exact folded counter while Active).
+    fn snapshot_qskip(&mut self) -> Result<u64, LiveError>;
     /// Close links, join the collector, and return one checked terminal sample.
     fn finish(&mut self) -> Result<AggregateTerminalSample, LiveError>;
     /// Error-path cleanup, including failures before the first tick. Idempotent;
@@ -1661,6 +1685,12 @@ impl SessionSensor for RealSensor<'_> {
         self.backend
             .session_who(self.generation)
             .map_err(|err| backend_err("live snapshot who", err))
+    }
+
+    fn snapshot_qskip(&mut self) -> Result<u64, LiveError> {
+        self.backend
+            .session_queued_omissions(self.generation)
+            .map_err(|err| backend_err("live snapshot qskip", err))
     }
 
     fn finish(&mut self) -> Result<AggregateTerminalSample, LiveError> {
@@ -1915,10 +1945,30 @@ fn finish_capture(
                 LiveError::Unusable(message) => {
                     LiveError::Unusable(format!("{message}; known drain statistics: {stats:?}"))
                 }
+                LiveError::CanaryRefused {
+                    reason,
+                    receipt,
+                    cleanup_error,
+                } => LiveError::CanaryRefused {
+                    reason: format!("{reason}; known drain statistics: {stats:?}"),
+                    receipt,
+                    cleanup_error,
+                },
             }),
-            Err(cleanup) => Err(LiveError::Internal(format!(
-                "{primary}; cleanup also failed: {cleanup}"
-            ))),
+            // A decided refusal keeps its receipt (P2B needs it for the
+            // session/v1 readiness receipt) even when teardown also fails:
+            // the cleanup error rides structurally, never by replacing
+            // the variant (which would also flip exit 4 to exit 1).
+            Err(cleanup) => Err(match primary {
+                LiveError::CanaryRefused {
+                    reason, receipt, ..
+                } => LiveError::CanaryRefused {
+                    reason: format!("{reason}; cleanup also failed: {cleanup}"),
+                    receipt,
+                    cleanup_error: Some(cleanup.to_string()),
+                },
+                _ => LiveError::Internal(format!("{primary}; cleanup also failed: {cleanup}")),
+            }),
         },
     }
 }
@@ -2826,11 +2876,39 @@ pub fn run_live_capture(
         .map_err(|err| LiveError::Internal(format!("kcrypto registration: {err}")))?;
     match profiled {
         ProfileBackend::ApiReturns(shared) => {
-            run_live_session(cfg, runtime, &registry, Some(shared.backend()))
+            run_live_session(cfg, runtime, &registry, Some(shared.backend()), false)
+                .map(|(outcome, _)| outcome)
         }
         ProfileBackend::RequestLifecycle(shared) => {
             run_lifecycle_session(cfg, runtime, &registry, &shared)
         }
+    }
+}
+
+/// Live capture with the counted 32-canary readiness gate (v0.5.0 P2A):
+/// same session as [`run_live_capture`], but the measurement window opens
+/// only after the canary declares live. Returns the outcome plus the
+/// canary receipt (`Some` on live and on interruption — a stop before any
+/// decision leaves `None`; decided refusals return
+/// `Err(LiveError::CanaryRefused)` carrying the spike R-vocabulary reason
+/// plus the refusal receipt, exit 4). The gate needs the api-returns
+/// profile — a request-lifecycle config refuses typed, never silently runs
+/// ungated.
+pub fn run_live_capture_with_canary(
+    cfg: &LiveConfig,
+    runtime: &RuntimeCapabilities,
+) -> Result<(LiveOutcome, Option<canary::CanaryReceipt>), LiveError> {
+    capture_deadline(Instant::now(), cfg.duration_secs)?;
+    let mut registry = BackendRegistry::new();
+    let profiled = register_kcrypto_profile(&mut registry, cfg.profile)
+        .map_err(|err| LiveError::Internal(format!("kcrypto registration: {err}")))?;
+    match profiled {
+        ProfileBackend::ApiReturns(shared) => {
+            run_live_session(cfg, runtime, &registry, Some(shared.backend()), true)
+        }
+        ProfileBackend::RequestLifecycle(_) => Err(LiveError::Unusable(
+            "canary readiness needs the api-returns profile".to_owned(),
+        )),
     }
 }
 
@@ -2849,7 +2927,9 @@ pub fn run_live_capture_with_registry(
 ) -> Result<LiveOutcome, LiveError> {
     capture_deadline(Instant::now(), cfg.duration_secs)?;
     match cfg.profile {
-        LifecycleProfile::ApiReturns => run_live_session(cfg, runtime, registry, None),
+        LifecycleProfile::ApiReturns => {
+            run_live_session(cfg, runtime, registry, None, false).map(|(outcome, _)| outcome)
+        }
         LifecycleProfile::RequestLifecycle => Err(LiveError::Unusable(
             "request-lifecycle capture needs a concrete backend; registry injection carries none"
                 .to_owned(),
@@ -3030,9 +3110,10 @@ fn run_live_session(
     runtime: &RuntimeCapabilities,
     registry: &BackendRegistry,
     concrete: Option<&KCryptoBackend>,
-) -> Result<LiveOutcome, LiveError> {
+    gated: bool,
+) -> Result<(LiveOutcome, Option<canary::CanaryReceipt>), LiveError> {
     let mut controller = SessionController::new();
-    let outcome = run_live_session_inner(cfg, runtime, registry, concrete, &mut controller);
+    let outcome = run_live_session_inner(cfg, runtime, registry, concrete, &mut controller, gated);
     if outcome.is_err() && controller.state() != SessionState::Created {
         let _ = controller.transition(SessionState::FailedPartial);
     }
@@ -3045,7 +3126,21 @@ fn run_live_session_inner(
     registry: &BackendRegistry,
     concrete: Option<&KCryptoBackend>,
     controller: &mut SessionController,
-) -> Result<LiveOutcome, LiveError> {
+    gated: bool,
+) -> Result<(LiveOutcome, Option<canary::CanaryReceipt>), LiveError> {
+    // P2A readiness clock: execution t0 at session entry (the earliest point
+    // the library owns — main-to-here is sub-ms; Phase 3 stamps true exec).
+    // M6 (P2A-fix2): the gate-off path performs ZERO clock reads — the
+    // spans below are consumed only with the canary receipt, which needs
+    // `gated`, so every stamp (t0 included) is skipped ungated.
+    let exec_t0_ns = if gated {
+        monotonic_ns().map_err(|err| LiveError::Internal(format!("readiness clock: {err}")))?
+    } else {
+        0
+    };
+    let stamp =
+        || monotonic_ns().map_err(|err| LiveError::Internal(format!("readiness clock: {err}")));
+    let mut readiness = canary::ReadinessProgress::start(exec_t0_ns, gated);
     if cfg.source != LIVE_SOURCE {
         return Err(LiveError::Unusable(format!(
             "unsupported live source '{}': only '{}' is captured live",
@@ -3078,6 +3173,9 @@ fn run_live_session_inner(
     let issuer = IdIssuer::default();
     // Qualified -> Discovering: targets and objects resolve now.
     hop(controller, SessionState::Discovering, "session discover")?;
+    if gated {
+        readiness.enter(canary::STAGE_RESOLVING, stamp()?);
+    }
     let instances = backend
         .detect(&DetectContext { session, runtime })
         .map_err(|err| backend_err("kcrypto detect", err))?;
@@ -3097,6 +3195,9 @@ fn run_live_session_inner(
     // Object bytes resolve once here (H1(b)/M2): staged into the
     // backend below so `configure` loads the single sensor from them
     // instead of locating + reading a second time.
+    if gated {
+        readiness.enter(canary::STAGE_LOADING, stamp()?);
+    }
     let (object_path, object_bytes) = kryprobe_privilege::locate_kcrypto_object_bytes()
         .map_err(|err| LiveError::Unusable(format!("kcrypto object: {err}")))?;
     // 4B-M4: the object load is a privileged operation — in JSON mode
@@ -3125,6 +3226,10 @@ fn run_live_session_inner(
     // Discovering -> Attaching: the plan is validated and inputs are
     // staged; `configure` loads and attaches the single sensor.
     hop(controller, SessionState::Attaching, "session attach")?;
+    let attach_start_ns = if gated { stamp()? } else { 0 };
+    if gated {
+        readiness.enter(canary::STAGE_ATTACHING, attach_start_ns);
+    }
     backend
         .configure(
             &mut ConfigureContext {
@@ -3136,6 +3241,9 @@ fn run_live_session_inner(
         )
         .map_err(|err| backend_err("kcrypto configure", err))?;
     let mut production = RealSensor::new(concrete, generation);
+    // P2A canary receipt (Some exactly when the gate ran to a decision —
+    // refusals return Err before this is read; a stop leaves None).
+    let mut canary_receipt: Option<canary::CanaryReceipt> = None;
     let result = (|| {
         let attached_points = production.open()?;
         // One BTF parse feeds all start-of-session counters.
@@ -3146,11 +3254,14 @@ fn run_live_session_inner(
         // unavailability reason (never a failed session — the audit
         // is evidence, not a gate — and never silently the
         // lifecycle shape, which omits `hooks` by design).
-        let audit = match concrete.session_points(generation) {
+        // Retained once: the audit renders it, and the P2A gate (below)
+        // reuses the same verdicts for its R7 link check (no second fetch).
+        let points = concrete.session_points(generation);
+        let audit = match points.as_ref() {
             Ok(points) => audit_attach_line_hooks(
                 attached_points,
                 expected_points,
-                &audit_hook_words(&points, &coverage),
+                &audit_hook_words(points, &coverage),
             ),
             Err(err) => {
                 audit_attach_line_unavailable(attached_points, expected_points, &err.to_string())
@@ -3200,6 +3311,66 @@ fn run_live_session_inner(
         let stop = Arc::new(AtomicBool::new(false));
         if cfg.duration_secs.is_none() {
             let _watcher = spawn_stdin_watcher(std::io::stdin(), Arc::clone(&stop))?;
+        }
+        // P2A attach budget (recorded, never tripped — see
+        // `canary::ATTACH_WAIT_SECS`): an excess is a stderr note.
+        if gated {
+            let attach_ms = stamp()?.saturating_sub(attach_start_ns) / 1_000_000;
+            if attach_ms > canary::ATTACH_WAIT_SECS * 1000 {
+                eprintln!(
+                    "kryprobe: note: attach took {attach_ms}ms (budget {}s)",
+                    canary::ATTACH_WAIT_SECS
+                );
+            }
+        }
+        // P2A counted canary gate (api-returns only): live proceeds to the
+        // measurement window; refusal returns through the checked close
+        // path; interruption parks the stop flag so the normal tail still
+        // renders a partial window (exit 3); a stop leaves no receipt.
+        if gated {
+            let gate_points: &[kryprobe_privilege::btf_resolve::ConfiguredPoint] = match &points {
+                Ok(points) => points,
+                Err(_) => &[],
+            };
+            let mut gate_inputs = canary::CanaryInputs {
+                sensor: &mut production,
+                stop: &stop,
+                points: gate_points,
+                coverage: &coverage,
+                issuer: &canary::ProductionIssuer,
+                own_tgid: std::process::id(),
+                budgets: canary::CanaryBudgets::default(),
+                progress: &mut readiness,
+                attached_points,
+                expected_points,
+            };
+            match canary::run_canary_phase(&mut gate_inputs)? {
+                canary::CanaryOutcome::Live { receipt } => {
+                    canary::emit_live(&receipt);
+                    canary_receipt = Some(receipt);
+                }
+                canary::CanaryOutcome::Refused { receipt } => {
+                    canary::emit_not_live(&receipt);
+                    let reason = receipt
+                        .failure_reason
+                        .clone()
+                        .unwrap_or_else(|| "canary refused without a reason".to_owned());
+                    return Err(LiveError::CanaryRefused {
+                        reason,
+                        receipt: Box::new(receipt),
+                        cleanup_error: None,
+                    });
+                }
+                canary::CanaryOutcome::Interrupted { receipt } => {
+                    canary::emit_not_live(&receipt);
+                    stop.store(true, Ordering::Relaxed);
+                    canary_receipt = Some(receipt);
+                }
+                canary::CanaryOutcome::Stopped => {
+                    canary::emit_stopped();
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
         }
         let progress = |tick: u64, rows: u64, drops: u64| {
             eprintln!("kryprobe: progress tick={tick} rows={rows} drops={drops}");
@@ -3278,7 +3449,7 @@ fn run_live_session_inner(
         }
         Ok(outcome)
     })();
-    finish_capture(result, &mut production)
+    finish_capture(result, &mut production).map(|outcome| (outcome, canary_receipt))
 }
 
 #[cfg(test)]
@@ -3754,6 +3925,136 @@ mod tests {
     }
 
     #[test]
+    fn canary_refused_threads_the_receipt_at_exit_4() {
+        // P2A-fix2 I3b: the refusal variant renders exactly like
+        // `Unusable` (same prefix, same exit) while carrying the
+        // receipt P2B needs for session/v1 readiness.
+        let receipt = canary::CanaryReceipt {
+            seen: 31,
+            expected: 32,
+            family: "ahash",
+            op: "digest",
+            alg: "sha256",
+            attached_points: 18,
+            expected_points: 18,
+            digest_link: true,
+            families_darkened: 0,
+            live_since_ns: None,
+            failure_reason: Some("canary_undercount:seen=31,expected=32".to_owned()),
+            progress: Vec::new(),
+            exec_to_live_ms: None,
+        };
+        let err = LiveError::CanaryRefused {
+            reason: "canary_undercount:seen=31,expected=32".to_owned(),
+            receipt: Box::new(receipt.clone()),
+            cleanup_error: None,
+        };
+        assert_eq!(err.exit_code(), 4);
+        assert_eq!(
+            err.to_string(),
+            "live session unusable: canary_undercount:seen=31,expected=32"
+        );
+        match err {
+            LiveError::CanaryRefused {
+                reason,
+                receipt: back,
+                cleanup_error,
+            } => {
+                assert_eq!(reason, "canary_undercount:seen=31,expected=32");
+                assert_eq!(*back, receipt);
+                assert_eq!(back.live_since_ns, None);
+                assert_eq!(cleanup_error, None);
+            }
+            other => panic!("expected CanaryRefused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn canary_refused_survives_cleanup_failure_with_receipt() {
+        // P2A tier-2 re-review I3b: a failing teardown must not replace
+        // the decided refusal with `Internal` (which would drop the
+        // P2B receipt AND flip exit 4 to exit 1).
+        struct FailingCleanup;
+        impl SessionSensor for FailingCleanup {
+            fn snapshot_tick(&mut self, _: u64, _: &AtomicBool) -> Result<SnapshotRows, LiveError> {
+                panic!("no tick after refusal")
+            }
+            fn kallsyms_text(&mut self) -> String {
+                panic!("no projection after refusal")
+            }
+            fn snapshot_who(&mut self) -> Result<(Vec<WhoSnapshot>, u64), LiveError> {
+                panic!("no map reads after refusal")
+            }
+            fn snapshot_qskip(&mut self) -> Result<u64, LiveError> {
+                panic!("no map reads after refusal")
+            }
+            fn finish(&mut self) -> Result<AggregateTerminalSample, LiveError> {
+                panic!("no terminal sample after refusal")
+            }
+            fn cleanup(
+                &mut self,
+            ) -> Result<Option<kryprobe_privilege::drain::DrainStats>, LiveError> {
+                Err(LiveError::Internal("close link: EBADF".to_owned()))
+            }
+        }
+        let receipt = canary::CanaryReceipt {
+            seen: 0,
+            expected: 32,
+            family: "ahash",
+            op: "digest",
+            alg: "sha256",
+            attached_points: 18,
+            expected_points: 18,
+            digest_link: true,
+            families_darkened: 0,
+            live_since_ns: None,
+            failure_reason: Some("canary_silent".to_owned()),
+            progress: Vec::new(),
+            exec_to_live_ms: None,
+        };
+        let err = finish_capture(
+            Err(LiveError::CanaryRefused {
+                reason: "canary_silent".to_owned(),
+                receipt: Box::new(receipt),
+                cleanup_error: None,
+            }),
+            &mut FailingCleanup,
+        )
+        .expect_err("refusal stays an error");
+        assert_eq!(err.exit_code(), 4);
+        match err {
+            LiveError::CanaryRefused {
+                reason,
+                receipt,
+                cleanup_error,
+            } => {
+                assert!(reason.contains("canary_silent"), "{reason}");
+                assert!(reason.contains("cleanup also failed"), "{reason}");
+                assert_eq!(receipt.failure_reason.as_deref(), Some("canary_silent"));
+                assert_eq!(receipt.live_since_ns, None);
+                let cleanup = cleanup_error.expect("cleanup error rides structurally");
+                assert!(cleanup.contains("EBADF"), "{cleanup}");
+            }
+            other => panic!("refusal must survive cleanup failure, got {other:?}"),
+        }
+        // Non-refusal primaries keep the old behavior: cleanup failure
+        // still wraps them into `Internal` at exit 1.
+        let err = finish_capture(
+            Err(LiveError::Unusable("no BTF".to_owned())),
+            &mut FailingCleanup,
+        )
+        .expect_err("unusable stays an error");
+        assert_eq!(err.exit_code(), 1);
+        match err {
+            LiveError::Internal(message) => {
+                assert!(message.contains("no BTF"), "{message}");
+                assert!(message.contains("cleanup also failed"), "{message}");
+            }
+            other => panic!("expected Internal wrap, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn missing_explicit_token_refuses_even_with_process_capabilities() {
         let path = std::path::Path::new("/nonexistent-kryprobe-explicit-token");
         let err = capture_token_authority(Some(path), true).expect_err("must not use caps");
@@ -4140,6 +4441,9 @@ mod tests {
                 panic!("no projection after setup failure")
             }
             fn snapshot_who(&mut self) -> Result<(Vec<WhoSnapshot>, u64), LiveError> {
+                panic!("no map reads after setup failure")
+            }
+            fn snapshot_qskip(&mut self) -> Result<u64, LiveError> {
                 panic!("no map reads after setup failure")
             }
             fn finish(&mut self) -> Result<AggregateTerminalSample, LiveError> {
