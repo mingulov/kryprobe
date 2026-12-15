@@ -1220,19 +1220,31 @@ fn p2d_stamps_dir_pin() {
         stamps.dir.is_dir(),
         "a fresh create never removes a live peer"
     );
-    // Crashed-run simulation (tier-2 finding 3): a leftover nobody
-    // owns anymore (no guard will ever remove it) survives later
-    // creates untouched — then this pin cleans up after itself.
-    let stranded = create_stamps_dir("pin");
-    std::fs::write(&stranded.file, "9 9\n").expect("stranded stamps writable");
+    // Crashed-run simulation (tier-2 finding 3): leftovers with
+    // FOREIGN pids — pid 1 (alive) and u32::MAX (certainly dead) —
+    // planted in the naming shape, so a regressed PID-filtered
+    // pre-clean (which exempted live pids) would eat one and fail
+    // this pin. Both must survive later creates byte-identical;
+    // then this pin removes exactly the two paths it planted (no
+    // enumeration, no pid parsing — own plants only, never a scan).
+    let parent = stamps.dir.parent().expect("stamps parent").to_path_buf();
+    for (pid, marker) in [(1u32, "1 1\n"), (u32::MAX, "9 9\n")] {
+        let stranded = parent.join(format!("p2d-pin-{pid}-deadbeef-0"));
+        let _ = std::fs::remove_dir_all(&stranded);
+        std::fs::create_dir(&stranded).expect("plant leftover");
+        std::fs::write(stranded.join("stamps.txt"), marker).expect("plant marker");
+    }
     let after = create_stamps_dir("pin");
-    assert_ne!(stranded.dir, after.dir, "no reuse of the leftover");
-    assert_eq!(
-        std::fs::read_to_string(&stranded.file).expect("leftover readable"),
-        "9 9\n",
-        "a later create never removes or alters a crashed-run leftover"
-    );
-    stranded.remove_best_effort();
+    for (pid, marker) in [(1u32, "1 1\n"), (u32::MAX, "9 9\n")] {
+        let stranded = parent.join(format!("p2d-pin-{pid}-deadbeef-0"));
+        assert_ne!(stranded, after.dir, "no reuse of the leftover");
+        assert_eq!(
+            std::fs::read_to_string(stranded.join("stamps.txt")).expect("leftover readable"),
+            marker,
+            "a later create never removes or alters a crashed-run leftover (pid={pid})"
+        );
+        std::fs::remove_dir_all(&stranded).expect("pin cleans its plants");
+    }
     after.remove_best_effort();
     std::fs::write(&stamps.file, "1 2\n").expect("stamps writable");
     assert_eq!(
