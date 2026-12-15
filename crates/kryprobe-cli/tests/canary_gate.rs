@@ -31,6 +31,13 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Print the exact lane env-gate marker (sudo_lane.py matches the
+/// complete line; any other skip text fails the body). Mirrors
+/// `kcrypto_canary.rs::env_gate_skip_line` byte-for-byte.
+fn print_env_gate_skip(test: &str, prereq: &str) {
+    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
+}
+
 fn lane_ready(name: &str) -> bool {
     if !is_root() {
         println!("SKIP: {name} requires root (euid != 0)");
@@ -64,7 +71,10 @@ fn digest_hook_present(test: &str) -> bool {
     } else {
         "incompatible/darkened"
     };
-    println!("SKIP: {test} needs crypto_ahash_digest validated ({bucket} on this kernel)");
+    // Kernel-shape env-gate (lane F-C3): the bucket detail rides stderr so
+    // the marker line stays byte-exact for sudo_lane.py.
+    eprintln!("canary_gate: {test} digest hook {bucket} on this kernel");
+    print_env_gate_skip(test, "validated-digest-hook");
     false
 }
 
@@ -525,7 +535,7 @@ fn canary_gate_idle() {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        println!("SKIP: {name} needs hash/sha256 bindable (refused on this kernel/profile)");
+        print_env_gate_skip(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -563,7 +573,7 @@ fn canary_gate_afalg() {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        println!("SKIP: {name} needs hash/sha256 bindable (refused on this kernel/profile)");
+        print_env_gate_skip(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -623,7 +633,7 @@ fn canary_gate_overcount() {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        println!("SKIP: {name} needs hash/sha256 bindable (refused on this kernel/profile)");
+        print_env_gate_skip(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
