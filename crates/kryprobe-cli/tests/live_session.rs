@@ -1858,6 +1858,10 @@ impl kryprobe_cli::live::SessionSensor for ScriptedSensor {
         ))
     }
 
+    fn snapshot_qskip(&mut self) -> Result<u64, kryprobe_cli::live::LiveError> {
+        Ok(0)
+    }
+
     fn finish(
         &mut self,
     ) -> Result<
@@ -2053,6 +2057,9 @@ impl kryprobe_cli::live::SessionSensor for TerminalSensor {
         kryprobe_cli::live::LiveError,
     > {
         Ok((Vec::new(), 0))
+    }
+    fn snapshot_qskip(&mut self) -> Result<u64, kryprobe_cli::live::LiveError> {
+        Ok(0)
     }
     fn finish(
         &mut self,
@@ -2372,6 +2379,9 @@ fn sigint_reset_causal_control() {
         > {
             Ok((Vec::new(), 0))
         }
+        fn snapshot_qskip(&mut self) -> Result<u64, kryprobe_cli::live::LiveError> {
+            Ok(0)
+        }
         fn finish(
             &mut self,
         ) -> Result<
@@ -2633,6 +2643,10 @@ impl kryprobe_cli::live::SessionSensor for MidStopSensor {
         Ok((Vec::new(), 0))
     }
 
+    fn snapshot_qskip(&mut self) -> Result<u64, kryprobe_cli::live::LiveError> {
+        Ok(0)
+    }
+
     fn finish(
         &mut self,
     ) -> Result<
@@ -2788,6 +2802,10 @@ impl kryprobe_cli::live::SessionSensor for WorkloadDriveSensor {
         kryprobe_cli::live::LiveError,
     > {
         Ok((Vec::new(), 0))
+    }
+
+    fn snapshot_qskip(&mut self) -> Result<u64, kryprobe_cli::live::LiveError> {
+        Ok(0)
     }
 
     fn finish(
