@@ -89,8 +89,9 @@ readers must tolerate new keys.
 
 Top-level keys (pinned order): `observations`, `coverage`,
 `integrity`, `fence`, `fips`, `enrichment`, `verdict`,
-`capture_window`, plus `excluded_selftest` only under
-`--exclude-selftest`. `verdict` is
+`capture_window`, plus `readiness` only on gated captures
+(`--require-ready --session-out FILE`) and `excluded_selftest`
+only under `--exclude-selftest`. `verdict` is
 `{"status": "complete"|"partial", "missing": [str], "interrupted": bool}`
 with `missing` naming the uncovered kp2 dimensions in core order
 and `interrupted` naming a SIGINT-cut window (a clean partial and
@@ -119,6 +120,15 @@ capture early, else `null` on full-length runs.
 keyed who population, measured pre-submitter-selection (a later
 PID, UID, or comm selector can hide more rows than `visible`
 counts; see `docs/commands.md`).
+`readiness` (gated captures only) is
+`{"live_since_ns": str|null, "session_id": str, "scope":
+"all-session"}`: the gate's live declaration (u64-as-string like
+the v4 codec; `null` when the gate never declared live, e.g.
+gate-time SIGINT), the raw session id shared with the
+`--session-out` bytes, and the observation scope. Gated
+`observations` are all-session terminal cumulatives — pre-live
+canary traffic included — so measured claims must come from the
+raw session's measured rows, never from summing this array.
 
 ## JSON-mode audit trail (stderr, 4B-M4)
 

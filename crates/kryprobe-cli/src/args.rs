@@ -196,6 +196,15 @@ pub enum Command {
         /// Hide proven-selftest rows from the live human/JSON render
         /// (raw rows preserved; excluded totals rendered).
         exclude_selftest: bool,
+        /// Run the counted-canary readiness gate before measuring
+        /// (v0.5.0 P2W): the window opens only after the gate
+        /// declares live. Needs `--session-out` (the gate persists
+        /// its raw session/v1 evidence there); allowed only with the
+        /// api-returns human/json/workload views.
+        require_ready: bool,
+        /// Raw api-return-session/v1 destination for gated captures
+        /// (canonical bytes, persisted before any render filtering).
+        session_out: Option<PathBuf>,
         /// Post-ingestion submitter filter (all-`None` disables).
         filter: FilterArgs,
         /// Workload row grouping (`None` keeps the historical render).
@@ -493,7 +502,7 @@ exits: 0 complete coverage; 1 internal failure; 2 usage/invalid
 
 const REPORT_HELP: &str = "\
 usage: kryprobe report FILE
-       kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
+       kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out FILE] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
 Validate + render a stream or stored workload report (FILE), or
 bounded system-wide capture + render (live mode needs --system;
@@ -508,7 +517,9 @@ flags (live mode):
   --token PATH           explicit token pin (unqualified; fails closed)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --expose-stack-ips    include numeric stack IPs (sensitive; requires --format json, api-returns)
-  --exclude-selftest    hide proven-selftest rows (gated canary only; raw kept, totals rendered; human/json only)
+  --exclude-selftest    hide proven-selftest rows (requires the gate; raw kept, totals rendered; human/json only)
+  --require-ready       run the counted-canary readiness gate first (needs --session-out)
+  --session-out F       persist the raw api-return-session/v1 (canonical bytes, pre-filter)
   --filter-pid N         WHO display filter: only rows with submitter TGID N (post-ingestion)
   --filter-uid N         WHO display filter: only rows with submitter uid N (post-ingestion)
   --filter-comm S        WHO display filter: only rows with submitter comm S (post-ingestion)
@@ -529,12 +540,32 @@ follows its request.
 
 selftest (--exclude-selftest): hides WHO rows with proven canary
 provenance (gated session, capture tgid, fully pre-live key) from
-the live human/JSON render. Raw rows are preserved (stored
-evidence keeps everything), excluded totals render with the raw =
-visible + excluded identity, and uncertain rows — including a
-same-algorithm user workload — stay visible. Kernel-selftest
-traffic has no proven mark yet and stays visible. Human/json
-only (jsonl stays raw; workload reports split pre-live already).
+the live human/JSON render. Requires the readiness gate
+(--require-ready --session-out FILE) — without a gated session
+nothing is proven, so the pairing refuses loudly. Raw rows are
+preserved (stored evidence keeps everything), excluded totals
+render with the raw = visible + excluded identity, and uncertain
+rows — including a same-algorithm user workload — stay visible.
+Kernel-selftest traffic has no proven mark yet and stays
+visible. Human/json only (jsonl stays raw; workload reports
+split pre-live already).
+
+readiness gate (--require-ready --session-out FILE): the
+measurement window opens only after the counted canary declares
+live (32/32). Ordinary capture stays ungated; the gate is
+opt-in per invocation and never falls back silently. Supported
+with api-returns human, json, and workload views only (the
+request-lifecycle profile and legacy jsonl refuse the pairing).
+The canonical raw session/v1 persists to --session-out before
+any render filtering, independently of --out (the two files must
+differ); the rendered report and the raw session share the
+session id. A decided refusal prints its typed reason, exits 4,
+withholds live_since, and omits the normal report (retained
+refusal evidence persists when available); gate-time or
+post-live SIGINT and terminal reconcile failure stay partial at
+exit 3. Gated human/JSON aggregates are all-session (pre-live
+included); measured claims exclude pre-live traffic — see the
+raw session's measured rows.
 
 workload views (--group-by, --filter-cgroup-id, --format
 workload-json): render the common typed workload report instead of
@@ -954,23 +985,40 @@ mod tests {
     #[test]
     fn report_exclude_selftest_grammar() {
         // P2D: the flag parses on the historical live views (human +
-        // json), and its help line names the scope.
+        // json), and its help line names the scope. P2W: it
+        // additionally requires the gate — without a gated session
+        // nothing is proven, so the bare pairing refuses loudly.
         for format in ["human", "json"] {
             let parsed = parse(&argv(&[
                 "report",
                 "--system",
                 "--format",
                 format,
+                "--require-ready",
+                "--session-out",
+                "raw.json",
                 "--exclude-selftest",
             ]))
-            .expect("flag parses");
+            .expect("flag parses with the gate");
             assert!(matches!(
                 parsed.command,
                 Command::ReportLive {
                     exclude_selftest: true,
+                    require_ready: true,
                     ..
                 }
             ));
+            assert!(
+                parse(&argv(&[
+                    "report",
+                    "--system",
+                    "--format",
+                    format,
+                    "--exclude-selftest"
+                ]))
+                .is_err(),
+                "{format} without the gate refuses"
+            );
         }
         assert!(
             subcommand_help("report")
@@ -978,17 +1026,19 @@ mod tests {
                 .contains("--exclude-selftest")
         );
         // jsonl is a raw evidence export: filtering would destroy
-        // evidence, so the pairing refuses loudly.
-        assert!(
-            parse(&argv(&[
+        // evidence, so the pairing refuses loudly (with or without
+        // the gate — the gate itself refuses jsonl too).
+        for gate in [vec![], vec!["--require-ready", "--session-out", "raw.json"]] {
+            let mut words = vec![
                 "report",
                 "--system",
                 "--format",
                 "jsonl",
-                "--exclude-selftest"
-            ]))
-            .is_err()
-        );
+                "--exclude-selftest",
+            ];
+            words.extend(gate);
+            assert!(parse(&argv(&words)).is_err(), "{words:?} refuses");
+        }
         // Workload mode splits pre-live canary rows by construction:
         // the flag refuses there too rather than no-op silently.
         for extra in [
@@ -996,13 +1046,131 @@ mod tests {
             vec!["--filter-cgroup-id", "42"],
             vec!["--format", "workload-json"],
         ] {
-            let mut words = vec!["report", "--system", "--exclude-selftest"];
+            let mut words = vec![
+                "report",
+                "--system",
+                "--require-ready",
+                "--session-out",
+                "raw.json",
+                "--exclude-selftest",
+            ];
             words.extend(extra);
             assert!(parse(&argv(&words)).is_err(), "{words:?} refuses");
         }
         // Other commands do not take the flag.
         assert!(parse(&argv(&["watch", "--system", "--exclude-selftest"])).is_err());
         assert!(parse(&argv(&["report", "stored.jsonl", "--exclude-selftest"])).is_err());
+    }
+
+    #[test]
+    fn report_require_ready_grammar() {
+        // P2W: the gate is the `--require-ready --session-out FILE`
+        // pair on the api-returns human/json/workload views; the
+        // help names both flags.
+        for words in [
+            vec![
+                "report",
+                "--system",
+                "--require-ready",
+                "--session-out",
+                "raw.json",
+            ],
+            vec![
+                "report",
+                "--system",
+                "--format",
+                "json",
+                "--require-ready",
+                "--session-out",
+                "raw.json",
+            ],
+            vec![
+                "report",
+                "--system",
+                "--format",
+                "workload-json",
+                "--require-ready",
+                "--session-out",
+                "raw.json",
+            ],
+            vec![
+                "report",
+                "--system",
+                "--group-by",
+                "cgroup",
+                "--require-ready",
+                "--session-out",
+                "raw.json",
+            ],
+        ] {
+            let parsed = parse(&argv(&words)).expect("gate pairing parses");
+            assert!(matches!(
+                parsed.command,
+                Command::ReportLive {
+                    require_ready: true,
+                    session_out: Some(_),
+                    ..
+                }
+            ));
+        }
+        let help = subcommand_help("report").expect("report help");
+        assert!(help.contains("--require-ready"), "help names the gate");
+        assert!(
+            help.contains("--session-out"),
+            "help names the evidence file"
+        );
+        // Neither half of the pair means anything alone; the gate
+        // refuses the request-lifecycle profile and legacy jsonl
+        // (exit 2, never a silent ungated run); the raw session and
+        // the rendered report are separate files.
+        for words in [
+            vec!["report", "--system", "--require-ready"],
+            vec!["report", "--system", "--session-out", "raw.json"],
+            vec!["report", "--system", "--session-out"],
+            vec![
+                "report",
+                "--system",
+                "--session-out",
+                "a.json",
+                "--session-out",
+                "b.json",
+            ],
+            vec![
+                "report",
+                "--system",
+                "--require-ready",
+                "--session-out",
+                "raw.json",
+                "--kcrypto-profile",
+                "request-lifecycle",
+            ],
+            vec![
+                "report",
+                "--system",
+                "--require-ready",
+                "--session-out",
+                "raw.json",
+                "--format",
+                "jsonl",
+            ],
+            vec![
+                "report",
+                "--system",
+                "--require-ready",
+                "--session-out",
+                "same.json",
+                "--out",
+                "same.json",
+            ],
+        ] {
+            assert!(
+                matches!(parse(&argv(&words)), Err(ArgsError::Usage(_))),
+                "{words:?} refuses"
+            );
+        }
+        // Other commands do not take the pair.
+        assert!(parse(&argv(&["watch", "--system", "--require-ready"])).is_err());
+        assert!(parse(&argv(&["report", "stored.jsonl", "--require-ready"])).is_err());
     }
 
     #[test]
@@ -1024,6 +1192,8 @@ mod tests {
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
                 exclude_selftest: false,
+                require_ready: false,
+                session_out: None,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -1052,6 +1222,8 @@ mod tests {
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
                 exclude_selftest: false,
+                require_ready: false,
+                session_out: None,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -1071,6 +1243,8 @@ mod tests {
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
                 exclude_selftest: false,
+                require_ready: false,
+                session_out: None,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -1273,6 +1447,8 @@ mod tests {
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
                 exclude_selftest: false,
+                require_ready: false,
+                session_out: None,
                 filter: FilterArgs::default(),
                 group_by: GroupBy::Cgroup,
                 filter_cgroup_id: None,
@@ -1660,6 +1836,8 @@ mod tests {
                 profile: LifecycleProfile::RequestLifecycle,
                 expose_stack_ips: false,
                 exclude_selftest: false,
+                require_ready: false,
+                session_out: None,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -1737,6 +1915,8 @@ mod tests {
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
                 exclude_selftest: false,
+                require_ready: false,
+                session_out: None,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
