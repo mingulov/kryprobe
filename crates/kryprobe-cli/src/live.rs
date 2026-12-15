@@ -460,7 +460,9 @@ pub struct LiveCaptureWindow {
     /// itself was cut, `sigint` when the window was cut post-live,
     /// the v1 terminal reason when a terminal reconcile failed the
     /// session closed (finding-1 join — a failed session never
-    /// renders a bare `complete`), else `None` on full-length runs.
+    /// renders a bare `complete`), `observation_cap` when the
+    /// lifecycle observation cap ended capture early, else `None`
+    /// on full-length runs.
     pub stop_reason: Option<String>,
 }
 
@@ -2730,6 +2732,12 @@ const LIFECYCLE_DRAIN_ROUNDS_PER_TICK: u32 = 8;
 /// O(flood).
 const LIFECYCLE_OBSERVATION_CAP: usize = 100_000;
 
+/// Window stop reason recorded when the observation cap ends the
+/// lifecycle loop early (P2D fix1, tier-2 finding 3): teardown-only
+/// omissions (records dropped by the stop-phase drains after the
+/// loop already broke) never wear this label.
+const LIFECYCLE_CAP_STOP_REASON: &str = "observation_cap";
+
 /// Stop-phase in-flight drain budget (P7-N5 phase 2): at most 8
 /// immediate rounds × 8192 visits over the still-attached ring —
 /// the same scale as one tick window and the detached quiet drain
@@ -2968,6 +2976,11 @@ fn drive_lifecycle_session_inner(
             sensor.wait_for_activity(max_wait, !window_quiet)?;
         }
     }
+    // P2D fix1 (tier-2 finding 3): the observation cap ends the
+    // loop above (via `stopped`) — record that HERE, before the
+    // teardown drains below can add their own omissions (those are
+    // teardown-only and must not wear the cap label).
+    let cap_stopped = omitted.get() > 0;
     // R1 stop wall starts at the loop break (session end).
     let t_stop = Instant::now();
     // Observing -> Quiescing: the loop stopped taking new work.
@@ -3105,19 +3118,27 @@ fn drive_lifecycle_session_inner(
     // P2D capture window: requested from the config, actual from
     // the coverage walls (the ring-clock interval every dimension
     // shares — read before `coverage` moves into the outcome).
-    // Stop names a SIGINT cut only (no gate and no session/v1 on
-    // this profile, so no R4 or reconcile reason can ride here).
+    // Stop names a SIGINT cut first, else the observation cap when
+    // it ended the loop (no gate and no session/v1 on this
+    // profile, so no R4 or reconcile reason can ride here).
     let lifecycle_window_actual = coverage
         .aggregate_counts
         .interval
         .end_ns
         .map(|end| end.saturating_sub(coverage.aggregate_counts.interval.start_ns));
+    let lifecycle_stop_reason = if interrupted {
+        Some("sigint".to_owned())
+    } else if cap_stopped {
+        Some(LIFECYCLE_CAP_STOP_REASON.to_owned())
+    } else {
+        None
+    };
     let lifecycle_window = LiveCaptureWindow {
         requested_duration_ns: cfg
             .duration_secs
             .map(|secs| secs.saturating_mul(1_000_000_000)),
         actual_duration_ns: lifecycle_window_actual,
-        stop_reason: interrupted.then(|| "sigint".to_owned()),
+        stop_reason: lifecycle_stop_reason,
     };
     Ok(LiveOutcome {
         observations: report.take_observations(),

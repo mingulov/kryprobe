@@ -709,6 +709,34 @@ pub fn render_watch_tables_filtered(
     fence: Option<&str>,
     is_lifecycle: bool,
 ) -> String {
+    render_watch_tables_filtered_trailer_extra(
+        observations,
+        coverage,
+        filter,
+        fence,
+        is_lifecycle,
+        &[],
+    )
+}
+
+/// Filtered watch tables with caller-supplied extra trailer tokens
+/// (P2D fix1, tier-2 finding 2): `extra_trailer` joins
+/// non-coverage verdict inputs into the human trailer — the live
+/// report passes `interrupted` and/or `session` so a SIGINT-cut
+/// window or a failed session/v1 terminal never prints COMPLETE.
+/// [`trailer_dims`] stays the kp2-coverage-only vocabulary the JSON
+/// `missing` array shares; these tokens ride the human trailer
+/// only. Empty renders byte-identically to
+/// [`render_watch_tables_filtered`].
+#[must_use]
+pub fn render_watch_tables_filtered_trailer_extra(
+    observations: &[NativeObservation],
+    coverage: &CoverageSummary,
+    filter: Option<FilterCounts>,
+    fence: Option<&str>,
+    is_lifecycle: bool,
+    extra_trailer: &[&str],
+) -> String {
     // M4: one projection pass builds the agg latest-map AND the
     // totals slot (last totals in vec order wins — the `rev().find`
     // idiom, without the second iteration).
@@ -789,7 +817,9 @@ pub fn render_watch_tables_filtered(
             counts.admitted, counts.filtered, counts.unknown
         ));
     }
-    let dims = trailer_dims(coverage);
+    let mut dims: Vec<&str> = Vec::with_capacity(extra_trailer.len() + 8);
+    dims.extend(trailer_dims(coverage));
+    dims.extend(extra_trailer.iter().copied());
     if dims.is_empty() {
         text.push_str("COMPLETE\n");
     } else {
