@@ -106,6 +106,16 @@ class BodyAccounting(unittest.TestCase):
                 "validated-digest-hook", "afalg-hash-sha256"),
             ("kryprobe-cli", "canary_gate", "canary_gate_overcount"): (
                 "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2bc_session", "p2bc_happy_v1_v4"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2bc_session", "p2bc_oracle_and_flood"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2bc_session",
+             "p2bc_wrong_family_refuses_with_v1"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2bc_session",
+             "p2bc_interrupt_during_canary_writes_interrupted_v1"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
             ("kryprobe-cli", "live_k5", "attribution_golden_python"): (
                 "bpftrace", "digest-emitting-kernel-shape"),
             ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): ("nogroup",),

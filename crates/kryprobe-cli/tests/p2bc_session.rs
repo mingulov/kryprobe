@@ -36,6 +36,13 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Print the exact lane env-gate marker (sudo_lane.py matches the
+/// complete line; any other skip text fails the body). Mirrors
+/// `canary_gate.rs` / `kcrypto_canary.rs` byte-for-byte.
+fn print_env_gate_skip(test: &str, prereq: &str) {
+    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
+}
+
 fn lane_ready(name: &str) -> bool {
     if !is_root() {
         println!("SKIP: {name} requires root (euid != 0)");
@@ -59,7 +66,7 @@ fn digest_hook_present(test: &str) -> bool {
     if coverage.core.ids.contains_key("crypto_ahash_digest") {
         return true;
     }
-    println!("SKIP: {test} needs crypto_ahash_digest validated on this kernel");
+    print_env_gate_skip(test, "validated-digest-hook");
     false
 }
 
@@ -243,7 +250,7 @@ fn p2bc_happy_v1_v4() {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        println!("SKIP: {name} needs hash/sha256 bindable (refused on this kernel/profile)");
+        print_env_gate_skip(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -367,7 +374,7 @@ fn p2bc_oracle_and_flood() {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        println!("SKIP: {name} needs hash/sha256 bindable (refused on this kernel/profile)");
+        print_env_gate_skip(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -473,7 +480,7 @@ fn p2bc_wrong_family_refuses_with_v1() {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        println!("SKIP: {name} needs hash/sha256 bindable (refused on this kernel/profile)");
+        print_env_gate_skip(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -568,7 +575,7 @@ fn p2bc_interrupt_during_canary_writes_interrupted_v1() {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        println!("SKIP: {name} needs hash/sha256 bindable (refused on this kernel/profile)");
+        print_env_gate_skip(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
