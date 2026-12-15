@@ -21,8 +21,8 @@ use super::model::{
 };
 use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, LenState, TfmFlagsState};
 use kryprobe_core::workload::{
-    AttributionEvidence, AttributionStatus, ObservationBoundary, Relationship, ScopeDecision,
-    SnapshotConsistency, WorkloadIdentity, decide_workload_scope,
+    AttributionEvidence, AttributionStatus, DisplayNames, ObservationBoundary, Relationship,
+    ScopeDecision, SnapshotConsistency, WorkloadIdentity, decide_workload_scope,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -265,8 +265,50 @@ impl WorkloadReport {
 
     /// Render this report as bounded deterministic human text (see the
     /// module docs for the bounding, ordering, and unknown-row rules).
+    /// No display names: every row renders its numeric cgroup/container
+    /// identity, exactly as before.
     #[must_use]
     pub fn render_text(&self) -> String {
+        self.render_text_with_names(&DisplayNames::empty())
+    }
+
+    /// Count the retained names the bounded table SHOWS (v0.5.0 P2E):
+    /// distinct entries with at least one rendered row carrying the
+    /// name cell. Uses the same row selection (reservation +
+    /// [`WORKLOAD_RENDER_MAX_ROWS`]) and the same naming predicate
+    /// ([`row_name`]) as the table above, so the trailer count can
+    /// never overstate the table — retained-but-capped names are
+    /// covered by the rows trailer, not counted here.
+    #[must_use]
+    pub fn count_shown_names(&self, names: &DisplayNames) -> usize {
+        let decisions = self.scope_decisions();
+        let first_match = self.first_match_row(&decisions);
+        let chosen = choose_bounded(
+            self.rows.len(),
+            WORKLOAD_RENDER_MAX_ROWS,
+            &first_match.into_iter().collect::<Vec<_>>(),
+        );
+        let mut shown = BTreeSet::new();
+        for index in chosen {
+            if row_name(&self.rows[index], names).is_some() {
+                shown.insert(self.rows[index].context.cgroup);
+            }
+        }
+        shown.len()
+    }
+
+    /// Render this report with resolved container display names (v0.5.0
+    /// P2E): rows whose binding is usable (`Asserted`/`Verified`) and
+    /// established the carried name show it as a `name:"..."` cell
+    /// after the identity cells; every other row — missing, stale,
+    /// rejected, ambiguous, unresolved, unnamed, or named only for
+    /// another association — renders numeric, exactly as
+    /// [`render_text`](Self::render_text).
+    /// Group lines and the `CGROUP` column stay numeric: groups
+    /// aggregate populations, not bindings, so a group-level name
+    /// would imply a uniform binding the rows may not share.
+    #[must_use]
+    pub fn render_text_with_names(&self, names: &DisplayNames) -> String {
         let mut text = String::new();
         let consistency = match self.interval.consistency {
             SnapshotConsistency::Quiescent => "quiescent",
@@ -399,7 +441,7 @@ impl WorkloadReport {
                     row.native.context,
                     crate::sanitize_cell(&row.native.algorithm),
                     render_driver(row),
-                    render_workload(row),
+                    render_workload(row, names),
                     render_status(row),
                     render_ancestor(row),
                     render_tfm_flags(&row.tfm_flags),
@@ -423,7 +465,7 @@ impl WorkloadReport {
                     row.native.context,
                     crate::sanitize_cell(&row.native.algorithm),
                     render_driver(row),
-                    render_workload(row),
+                    render_workload(row, names),
                     render_status(row),
                     render_ancestor(row),
                 ));
@@ -661,11 +703,33 @@ fn render_driver(row: &super::model::ReportRow) -> String {
     }
 }
 
+/// The display name for one row's binding, if the row may show
+/// it: the binding must be usable (`Asserted`/`Verified`), the
+/// cgroup readable, and the row's triple one of the name's
+/// establishing triples. The single naming predicate behind both
+/// the row cells and the trailer count, so the two can never
+/// disagree about which rows a name shows beside.
+fn row_name<'n>(row: &ReportRow, names: &'n DisplayNames) -> Option<&'n str> {
+    let usable = matches!(
+        row.evidence.as_ref().map(|e| e.status),
+        Some(AttributionStatus::Verified) | Some(AttributionStatus::Asserted)
+    );
+    if !usable || row.context.cgroup == 0 {
+        return None;
+    }
+    names.get_for_binding(row.context.cgroup, row.context.tgid, row.context.start_ns)
+}
+
 /// Primary workload associations for one row (container, pod, node — in
 /// that deterministic order; the ancestor is row context and renders in
-/// its own column). Empty means unknown: renders `unknown`, never blank
-/// and never a fabricated host label.
-fn render_workload(row: &super::model::ReportRow) -> String {
+/// its own column), plus the resolved display name when the row's
+/// binding is usable and established the carried name.
+/// Empty means unknown: renders `unknown`, never blank and never a
+/// fabricated host label. Rows whose binding is stale, ambiguous,
+/// unresolved, unnamed, or established by another association render
+/// their numeric identity exactly as before — the name is an
+/// addition, never a replacement.
+fn render_workload(row: &super::model::ReportRow, names: &DisplayNames) -> String {
     let Some(workload) = &row.workload else {
         return "unknown".to_string();
     };
@@ -686,6 +750,21 @@ fn render_workload(row: &super::model::ReportRow) -> String {
     }
     if let Some(node) = &workload.node {
         cells.push(format!("node:{}", crate::sanitize_cell(node)));
+    }
+    // Display names (v0.5.0 P2E) name only usable bindings, and
+    // only beside rows of the establishing association (tier-2 P2E
+    // finding 1): a stale, ambiguous, or unresolved row keeps
+    // numeric identity even when the map carries its cgroup (a
+    // BudgetDropped key shares the cgroup of a named sibling — the
+    // status gate, not map membership, decides), as does a usable
+    // same-cgroup row another chunk resolved without the name (the
+    // binding gate, not the bare cgroup, decides). Cgroup 0 is
+    // unreadable and never named. The name sanitizes like every
+    // other human cell (controls render `?`) and debug-quotes
+    // (embedded quotes, commas, and colons stay inside the quotes,
+    // never forging a second cell).
+    if let Some(name) = row_name(row, names) {
+        cells.push(format!("name:{:?}", crate::sanitize_cell(name)));
     }
     if cells.is_empty() {
         "unknown".to_string()
@@ -781,6 +860,7 @@ mod tests {
     use kryprobe_core::workload::{
         ContextIdentity, ExecutionKind, ObservationBoundary, ScopePartition,
     };
+    use kryprobe_core::workload::{METHOD_METADATA_FILE, WorkloadOrigin};
 
     const TEST_RUNTIME: &str = "docker://host-a";
     const TEST_RUNTIME_B: &str = "docker://host-b";
@@ -842,6 +922,230 @@ mod tests {
             pre_live_count: None,
             version: ReportVersion::V2,
         }
+    }
+
+    fn named_row(cgroup: u64, evidence: Option<AttributionEvidence>) -> ReportRow {
+        let mut row = agreement_row(
+            cgroup,
+            Some(WorkloadIdentity::container(
+                TEST_RUNTIME,
+                TEST_CID_A,
+                Some("life-a"),
+            )),
+            5,
+        );
+        row.evidence = evidence;
+        row
+    }
+
+    fn asserted_evidence() -> AttributionEvidence {
+        AttributionEvidence::asserted_metadata(
+            Relationship::HookContext,
+            METHOD_METADATA_FILE,
+            None,
+        )
+    }
+
+    fn stale_evidence() -> AttributionEvidence {
+        AttributionEvidence::new(
+            Relationship::HookContext,
+            METHOD_METADATA_FILE,
+            WorkloadOrigin::OperatorMetadataFile,
+            AttributionStatus::Stale,
+            None,
+        )
+    }
+
+    fn names(pairs: &[(u64, &str)]) -> DisplayNames {
+        let mut out = DisplayNames::from_entries(
+            pairs
+                .iter()
+                .map(|(cgroup, name)| (*cgroup, (*name).to_string()))
+                .collect(),
+            0,
+        )
+        .expect("valid names");
+        // Bound to the `agreement_row` triple (tgid 1000, start 150):
+        // names render only beside establishing rows.
+        for (cgroup, _) in pairs {
+            out.bind_triple(*cgroup, 1000, 150);
+        }
+        out
+    }
+
+    const NAMED_WORKLOAD_CELL: &str = "container:docker://host-a:70f16eb35cd4991d07a1545beb8522e7f3f59b6642aa2f2afecff68f2be2eb57:\"life-a\",name:\"web-0\"";
+    const PLAIN_WORKLOAD_CELL: &str = "container:docker://host-a:70f16eb35cd4991d07a1545beb8522e7f3f59b6642aa2f2afecff68f2be2eb57:\"life-a\"";
+
+    #[test]
+    fn usable_row_shows_name_with_exact_bytes() {
+        let report = agreement_report(
+            GroupBy::None,
+            vec![named_row(42, Some(asserted_evidence()))],
+        );
+        let text = report.render_text_with_names(&names(&[(42, "web-0")]));
+        let row = format!(
+            "7 42 1000 1000 150 proc 5 1 2 0 1 cbc(aes) cbc-aes-aesni {NAMED_WORKLOAD_CELL} asserted -\n"
+        );
+        assert!(text.contains(&row), "named row line:\n{text}");
+    }
+
+    #[test]
+    fn bound_name_ignores_other_triple_same_cgroup() {
+        // Tier-2 P2E finding 1: two usable rows share cgroup 42 but
+        // only the first triple established the name — the second
+        // row (another chunk's resolution) stays numeric. (Pre-fix
+        // the cgroup-wide lookup named both rows.)
+        let mut sibling = named_row(42, Some(asserted_evidence()));
+        sibling.context.tgid = 2000;
+        sibling.context.start_ns = 250;
+        let report = agreement_report(
+            GroupBy::None,
+            vec![named_row(42, Some(asserted_evidence())), sibling],
+        );
+        let text = report.render_text_with_names(&names(&[(42, "web-0")]));
+        let named = "7 42 1000 1000 150 proc 5 1 2 0 1 cbc(aes) cbc-aes-aesni";
+        let plain = "7 42 2000 1000 250 proc 5 1 2 0 1 cbc(aes) cbc-aes-aesni";
+        let named_line = text
+            .lines()
+            .find(|line| line.starts_with(named))
+            .expect("establishing row renders");
+        assert!(
+            named_line.contains(NAMED_WORKLOAD_CELL),
+            "establishing row named:\n{text}"
+        );
+        let plain_line = text
+            .lines()
+            .find(|line| line.starts_with(plain))
+            .expect("sibling row renders");
+        assert!(
+            plain_line.contains(PLAIN_WORKLOAD_CELL),
+            "sibling row numeric:\n{text}"
+        );
+        assert!(
+            !plain_line.contains("name:"),
+            "no name leaks to the sibling:\n{text}"
+        );
+    }
+
+    #[test]
+    fn stale_row_with_map_hit_stays_numeric() {
+        // The status gate, not map membership, decides: a stale row
+        // keeps its numeric identity even when the map carries its
+        // cgroup (a BudgetDropped key shares the cgroup of a named
+        // sibling).
+        let report = agreement_report(GroupBy::None, vec![named_row(42, Some(stale_evidence()))]);
+        let text = report.render_text_with_names(&names(&[(42, "web-0")]));
+        let row = format!(
+            "7 42 1000 1000 150 proc 5 1 2 0 1 cbc(aes) cbc-aes-aesni {PLAIN_WORKLOAD_CELL} stale -\n"
+        );
+        assert!(text.contains(&row), "stale row stays numeric:\n{text}");
+        assert!(!text.contains("name:"), "no name cell anywhere:\n{text}");
+    }
+
+    #[test]
+    fn unresolved_row_with_map_hit_stays_numeric() {
+        let report = agreement_report(GroupBy::None, vec![named_row(42, None)]);
+        let text = report.render_text_with_names(&names(&[(42, "web-0")]));
+        assert!(text.contains(PLAIN_WORKLOAD_CELL), "{text}");
+        assert!(text.contains(" unresolved "), "{text}");
+        assert!(!text.contains("name:"), "{text}");
+    }
+
+    #[test]
+    fn cgroup_zero_never_named() {
+        let report = agreement_report(GroupBy::None, vec![named_row(0, Some(asserted_evidence()))]);
+        let text = report.render_text_with_names(&names(&[(0, "web-0")]));
+        assert!(!text.contains("name:"), "{text}");
+    }
+
+    #[test]
+    fn empty_names_render_byte_identical() {
+        let report = agreement_report(
+            GroupBy::Container,
+            vec![
+                named_row(42, Some(asserted_evidence())),
+                named_row(43, Some(stale_evidence())),
+                named_row(0, None),
+            ],
+        );
+        assert_eq!(
+            report.render_text_with_names(&DisplayNames::empty()),
+            report.render_text()
+        );
+    }
+
+    #[test]
+    fn hostile_name_sanitizes_and_quotes_without_row_split() {
+        let report = agreement_report(
+            GroupBy::None,
+            vec![named_row(42, Some(asserted_evidence()))],
+        );
+        let text = report.render_text_with_names(&names(&[(42, "a\"b,c\nd")]));
+        // Controls sanitize to `?`, quotes escape inside the quotes:
+        // the hostile name can neither split the row nor forge a cell.
+        assert!(
+            text.contains("name:\"a\\\"b,c?d\" asserted"),
+            "quoted hostile name:\n{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("name:\"a\\\"b,c?d\""))
+                .count(),
+            1,
+            "exactly one row line carries the name:\n{text}"
+        );
+    }
+
+    #[test]
+    fn shown_names_count_respects_row_cap() {
+        // Tier-2 P2E finding 4: 65 retained names over 65 usable
+        // rows — the table prints 64, so the shown count is 64
+        // (the 65th is covered by the rows trailer, never counted
+        // here). Reports that fit count every shown name.
+        let rows: Vec<ReportRow> = (0..65u64)
+            .map(|i| named_row(1000 + i, Some(asserted_evidence())))
+            .collect();
+        let report = agreement_report(GroupBy::None, rows);
+        let mut bound = DisplayNames::from_entries(
+            (0..65u64).map(|i| (1000 + i, format!("web-{i}"))).collect(),
+            0,
+        )
+        .expect("valid names");
+        for i in 0..65u64 {
+            bound.bind_triple(1000 + i, 1000, 150);
+        }
+        assert_eq!(report.count_shown_names(&bound), 64);
+        let text = report.render_text_with_names(&bound);
+        assert!(
+            text.contains("+1 more rows omitted"),
+            "capped row covered by the rows trailer:\n{text}"
+        );
+        let small = agreement_report(
+            GroupBy::None,
+            vec![
+                named_row(7, Some(asserted_evidence())),
+                named_row(8, Some(asserted_evidence())),
+            ],
+        );
+        assert_eq!(small.count_shown_names(&names(&[(7, "a"), (8, "b")])), 2);
+    }
+
+    #[test]
+    fn group_lines_stay_numeric() {
+        let report = agreement_report(
+            GroupBy::Container,
+            vec![named_row(42, Some(asserted_evidence()))],
+        );
+        let text = report.render_text_with_names(&names(&[(42, "web-0")]));
+        assert!(text.contains(NAMED_WORKLOAD_CELL), "{text}");
+        let groups = text
+            .split("groups (")
+            .nth(1)
+            .expect("groups section renders");
+        assert!(
+            !groups.contains("name:"),
+            "group lines never name bindings:\n{text}"
+        );
     }
 
     /// Two-copy bucket rule: every row's [`WorkloadReport::group_key_for_row`]
