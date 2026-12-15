@@ -45,6 +45,11 @@ EXPECTED = {
         "p2bc_interrupt_during_canary_writes_interrupted_v1"],
     ("kryprobe-cli", "p2d_live"): [
         "p2d_exclude_selftest_live"],
+    ("kryprobe-cli", "p2w_report"): [
+        "p2w_gated_exclude_selftest", "p2w_gated_full_batch",
+        "p2w_gated_refusal", "p2w_gated_sigint_gate_time",
+        "p2w_gated_sigint_post_live", "p2w_gated_workload",
+        "p2w_ungated_control"],
     ("kryprobe-cli", "cli_bpf_e2e"): [
         "selftest_bpf_clean_partial_or_denied", "selftest_token_smoke_needs_root"],
     ("kryprobe-cli", "cli_e2e"): [
@@ -149,6 +154,20 @@ ENV_GATED_BODIES = {
      "p2bc_interrupt_during_canary_writes_interrupted_v1"): (
         "validated-digest-hook", "afalg-hash-sha256"),
     ("kryprobe-cli", "p2d_live", "p2d_exclude_selftest_live"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "p2w_report", "p2w_gated_exclude_selftest"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "p2w_report", "p2w_gated_full_batch"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "p2w_report", "p2w_gated_refusal"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "p2w_report", "p2w_gated_sigint_gate_time"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "p2w_report", "p2w_gated_sigint_post_live"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "p2w_report", "p2w_gated_workload"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "p2w_report", "p2w_ungated_control"): (
         "validated-digest-hook", "afalg-hash-sha256"),
     ("kryprobe-cli", "live_k5", "attribution_golden_python"): (
         "bpftrace", "digest-emitting-kernel-shape"),

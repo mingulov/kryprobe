@@ -57,6 +57,42 @@ fn two_report_destinations_are_ambiguous() {
     expect_usage(&["report", "--system", "--out", "first", "--out", "second"]);
 }
 
+// P2W: the gated session destination shares the same exactly-once
+// guard (a repeated --session-out is ambiguous, a missing value is
+// a usage error), and only the gated pair takes it.
+#[test]
+fn report_session_out_destination_controls() {
+    assert!(
+        parse(&[
+            "report",
+            "--system",
+            "--require-ready",
+            "--session-out",
+            "raw.json"
+        ])
+        .is_ok()
+    );
+    expect_usage(&["report", "--system", "--require-ready", "--session-out"]);
+    expect_usage(&[
+        "report",
+        "--system",
+        "--require-ready",
+        "--session-out",
+        "first",
+        "--session-out",
+        "second",
+    ]);
+    expect_usage(&[
+        "report",
+        "--system",
+        "--require-ready",
+        "--session-out",
+        "same",
+        "--session-out",
+        "same",
+    ]);
+}
+
 // Third --out site: selftest bpf shares the same exactly-once guard.
 #[test]
 fn selftest_bpf_destination_controls() {
@@ -137,4 +173,158 @@ fn selftest_help_lists_partial_and_unavailable_exits() {
         .filter(|n| !lists_exit("selftest", *n))
         .collect();
     assert!(missing.is_empty(), "selftest help omits exits {missing:?}");
+}
+
+// Tier-2 P2W finding 5: one destination inside/through the other
+// refuses at parse time (exit 2), before any capture — either
+// direction; independent pairs parse.
+#[test]
+fn report_nested_destinations_refuse() {
+    expect_usage(&[
+        "report",
+        "--system",
+        "--require-ready",
+        "--session-out",
+        "view/raw.json",
+        "--out",
+        "view",
+    ]);
+    expect_usage(&[
+        "report",
+        "--system",
+        "--require-ready",
+        "--session-out",
+        "view",
+        "--out",
+        "view/report.txt",
+    ]);
+    assert!(
+        parse(&[
+            "report",
+            "--system",
+            "--require-ready",
+            "--session-out",
+            "raw.json",
+            "--out",
+            "report.txt",
+        ])
+        .is_ok()
+    );
+}
+
+// Tier-2 P2W finding 5': the aliased counterexample refuses at
+// parse time (exit 2, the independence diagnostic) in BOTH
+// directions — `alias`→`data` with `data/view` a symlink-to-dir —
+// while the `jump/../view` over-refusal pair parses (the `..`
+// ascends the physical dir, so it names `elsewhere/view`).
+#[test]
+fn report_aliased_destinations_refuse_at_parse() {
+    let scratch = kryprobe_testkit::TempDir::named("p2w-fix2-argv").expect("scratch dir");
+    let data = scratch.path().join("data");
+    std::fs::create_dir(&data).expect("data dir");
+    let target = scratch.path().join("target");
+    std::fs::create_dir(&target).expect("target dir");
+    std::os::unix::fs::symlink(&target, data.join("view")).expect("view symlink");
+    std::os::unix::fs::symlink(&data, scratch.path().join("alias")).expect("alias symlink");
+    let entry = data.join("view").to_string_lossy().into_owned();
+    let nested = scratch
+        .path()
+        .join("alias")
+        .join("view")
+        .join("raw.json")
+        .to_string_lossy()
+        .into_owned();
+    for (out, session_out) in [(&entry, &nested), (&nested, &entry)] {
+        let argv = [
+            "report",
+            "--system",
+            "--require-ready",
+            "--session-out",
+            session_out,
+            "--out",
+            out,
+        ];
+        match parse(&argv) {
+            Err(ArgsError::Usage(reason)) => assert!(
+                reason.contains("must be independent"),
+                "independence diagnostic for {argv:?}: {reason}"
+            ),
+            result => panic!("aliased pair must refuse at parse: {argv:?} -> {result:?}"),
+        }
+    }
+    // The over-refusal control parses.
+    let elsewhere = scratch.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("elsewhere dir");
+    std::fs::create_dir(elsewhere.join("sub")).expect("sub dir");
+    std::os::unix::fs::symlink(elsewhere.join("sub"), scratch.path().join("jump"))
+        .expect("jump symlink");
+    let jumped = scratch
+        .path()
+        .join("jump")
+        .join("..")
+        .join("view")
+        .to_string_lossy()
+        .into_owned();
+    let nested = scratch
+        .path()
+        .join("view")
+        .join("raw.json")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        parse(&[
+            "report",
+            "--system",
+            "--require-ready",
+            "--session-out",
+            &nested,
+            "--out",
+            &jumped,
+        ])
+        .is_ok(),
+        "`jump/../view` (elsewhere/view) parses"
+    );
+}
+
+// Tier-2 P2W finding 5'': the CHAINED counterexample refuses at
+// parse time (exit 2, the independence diagnostic) in BOTH
+// directions — `data/view → ../target` with `shortcut →
+// data/view` (the fix2 guard passed this pair: `canonicalize`
+// resolved `shortcut` straight to `target`, never recording the
+// `data/view` entry traversed inside).
+#[test]
+fn report_chained_destinations_refuse_at_parse() {
+    let scratch = kryprobe_testkit::TempDir::named("p2w-fix3-argv").expect("scratch dir");
+    let data = scratch.path().join("data");
+    std::fs::create_dir(&data).expect("data dir");
+    let target = scratch.path().join("target");
+    std::fs::create_dir(&target).expect("target dir");
+    std::os::unix::fs::symlink("../target", data.join("view")).expect("view symlink");
+    std::os::unix::fs::symlink("data/view", scratch.path().join("shortcut"))
+        .expect("shortcut symlink");
+    let entry = data.join("view").to_string_lossy().into_owned();
+    let nested = scratch
+        .path()
+        .join("shortcut")
+        .join("raw.json")
+        .to_string_lossy()
+        .into_owned();
+    for (out, session_out) in [(&entry, &nested), (&nested, &entry)] {
+        let argv = [
+            "report",
+            "--system",
+            "--require-ready",
+            "--session-out",
+            session_out,
+            "--out",
+            out,
+        ];
+        match parse(&argv) {
+            Err(ArgsError::Usage(reason)) => assert!(
+                reason.contains("must be independent"),
+                "independence diagnostic for {argv:?}: {reason}"
+            ),
+            result => panic!("chained pair must refuse at parse: {argv:?} -> {result:?}"),
+        }
+    }
 }

@@ -9,9 +9,10 @@
 //! renders legacy v1 reports with their limitations.
 
 use crate::args::{FilterArgs, ReportFormat};
+use crate::args_sub::{output_paths_dependent, same_output_file};
 use crate::live::{
     DEFAULT_TICK_MS, LIVE_SOURCE, LiveConfig, LiveError, LiveOutcome, emit_stdout_text,
-    run_live_capture,
+    run_live_capture, run_live_capture_with_canary,
 };
 use crate::request_filter::{
     EVIDENCE_VERSION, apply_request_filter, context_filter, push_filter_counters,
@@ -28,8 +29,9 @@ use kryprobe_report::workload::{
     report_from_bytes,
 };
 use kryprobe_report::{
-    ApiTerminalState, KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1, KCRYPTO_LIFECYCLE_V2,
-    ReportError, SessionWriteError, SessionWriter, lifecycle_payload, write_str_atomic,
+    ApiReturnSession, ApiTerminalState, KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1,
+    KCRYPTO_LIFECYCLE_V2, ReportError, SessionWriteError, SessionWriter, lifecycle_payload,
+    write_str_atomic,
 };
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
@@ -487,17 +489,17 @@ fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
 /// plus the `raw = visible + excluded` identity over the keyed who
 /// population. The totals are pre-submitter-selection (a later PID,
 /// UID, or comm selector can hide more rows — P2D fix1, tier-2
-/// finding 4). Ungated renders name the missing gate (nothing was
-/// proven, so nothing hid).
-fn render_excluded_line(totals: &SelftestExclusion, gated: bool) -> String {
+/// finding 4). P2W: the flag requires the gate, so an ungated
+/// render never reaches this line (the finish refuses first —
+/// nothing proven means nothing hid, loudly).
+fn render_excluded_line(totals: &SelftestExclusion) -> String {
     format!(
-        "excluded selftest: rows={} calls={} (raw {} = visible {} + excluded {}{}; pre-submitter-selection)\n",
+        "excluded selftest: rows={} calls={} (raw {} = visible {} + excluded {}; pre-submitter-selection)\n",
         totals.excluded_rows,
         totals.excluded_calls,
         totals.raw_who_calls,
         totals.visible_who_calls,
         totals.excluded_calls,
-        if gated { "" } else { "; no gated session" },
     )
 }
 
@@ -891,6 +893,27 @@ fn render_report_json_with_privacy(
     // (absent without the flag): excluded rows/calls plus the
     // `raw = visible + excluded` identity over the keyed who
     // population, so a filtered render stays auditable.
+    // P2W: gated renders bind the doc to its raw session/v1 (the
+    // `--session-out` bytes share the session id) and label the
+    // observations all-session (terminal cumulatives — pre-live
+    // included; measured claims live in the v1 measured rows, never
+    // here). Absent without a gated session — ungated docs keep
+    // their exact keys.
+    if let Some(session) = outcome.api_session.as_ref() {
+        buf.extend_from_slice(b",\"readiness\":{\"live_since_ns\":");
+        match session.readiness.live_since_ns {
+            None => buf.extend_from_slice(b"null"),
+            Some(ns) => {
+                buf.extend_from_slice(b"\"");
+                buf.extend_from_slice(ns.to_string().as_bytes());
+                buf.extend_from_slice(b"\"");
+            }
+        }
+        buf.extend_from_slice(b",\"session_id\":");
+        serde_json::to_writer(&mut buf, &session.session_id)
+            .map_err(|err| format!("defect: session id does not serialize: {err}"))?;
+        buf.extend_from_slice(b",\"scope\":\"all-session\"}");
+    }
     if let Some(totals) = excluded {
         buf.extend_from_slice(b",\"excluded_selftest\":{");
         buf.extend_from_slice(b"\"excluded_rows\":");
@@ -1083,6 +1106,41 @@ fn finish_report_workload(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    // Tier-2 P2W finding 2 (narrowed by M10): attribution
+    // unavailable on a decided gated session (the post-finish
+    // `KCTX` walk refused behind a pending/unproven fence — the
+    // join only records fence-shaped refusals here). The failed v1
+    // already persisted (the gated finish persists before
+    // rendering), so this is an exit-3 diagnostic naming the
+    // retained session and its historical `live_since` — never a
+    // fabricated report, never the generic exit-4 path. The arm
+    // additionally requires a NON-Complete retained terminal: a
+    // Complete v1 beside a walk error never renders the
+    // partial-with-complete shape — it falls through to the loud
+    // missing-capture error below (exit 1), like a capture missing
+    // with no attribution recorded at all. (Unreachable in
+    // production — a pending fence fails the reconcile, so a
+    // Complete terminal never pairs with a fence-shaped refusal —
+    // but the gate holds regardless.) Without a retained session
+    // the missing capture still errors below (exit 1).
+    if outcome.workload_capture.is_none()
+        && let (Some(session), Some(detail)) = (
+            outcome.api_session.as_ref(),
+            outcome.workload_attribution_error.as_ref(),
+        )
+        && session.terminal.state != ApiTerminalState::Complete
+    {
+        let _ = writeln!(
+            stderr,
+            "report: workload attribution unavailable ({detail}); session {} retained (live_since_ns={})",
+            kryprobe_report::sanitize_cell(&session.session_id),
+            session
+                .readiness
+                .live_since_ns
+                .map_or_else(|| "none".to_owned(), |ns| ns.to_string()),
+        );
+        return 3;
+    }
     let t_render = std::time::Instant::now();
     let finished = match finish_workload_report(outcome, opts) {
         Ok(finished) => finished,
@@ -1200,6 +1258,17 @@ fn finish_report_live_with_privacy(
             return err.exit_code();
         }
     };
+    // P2W (tier-1 finding 2, continued): the cut needs a gated
+    // session — provenance truth comes from the v1 join, so an
+    // in-process caller handing an ungated outcome with the flag
+    // refuses loudly instead of filtering zero rows in silence.
+    if exclude_selftest && outcome.api_session.is_none() {
+        let _ = writeln!(
+            stderr,
+            "report: --exclude-selftest needs the readiness gate (--require-ready --session-out FILE)"
+        );
+        return 1;
+    }
     // v0.4.0 A5: the interruption notice is hoisted above the workload
     // dispatch (one site, every format): both workload formats name the
     // SIGINT cut. Output failure still controls the final exit below.
@@ -1294,11 +1363,28 @@ fn finish_report_live_with_privacy(
             // v3 live-workload save — so a gated live save can never
             // carry both lines).
             text.push_str(&render_window_line(&live_window_of(&outcome)));
-            if let Some(totals) = excluded {
-                text.push_str(&render_excluded_line(
-                    &totals,
-                    outcome.api_session.is_some(),
+            // P2W: gated renders name their scope and session (the
+            // verdict/exit join above already drove validation): the
+            // aggregates are all-session terminal cumulatives —
+            // pre-live canary traffic included, measured claims
+            // excluded — and the readiness line binds this render to
+            // its raw session/v1 (the `--session-out` bytes share
+            // the session id). Ungated renders carry neither line.
+            if let Some(session) = outcome.api_session.as_ref() {
+                text.push_str(
+                    "scope: aggregate rows and TOTAL are all-session (pre-live included)\n",
+                );
+                text.push_str(&format!(
+                    "readiness: live_since_ns={} session={}\n",
+                    session
+                        .readiness
+                        .live_since_ns
+                        .map_or_else(|| "none".to_owned(), |ns| ns.to_string()),
+                    kryprobe_report::sanitize_cell(&session.session_id),
                 ));
+            }
+            if let Some(totals) = excluded {
+                text.push_str(&render_excluded_line(&totals));
             }
             text
         }
@@ -1419,10 +1505,149 @@ fn preflight_out_writable(out: &Path) -> Option<String> {
     }
 }
 
+/// Persists one raw session/v1 to `--session-out` (canonical
+/// producer bytes, atomic + private like `--out` — see
+/// [`write_str_atomic`]). Reports the `wrote session` line on
+/// success; on failure reports `report: cannot write session ...`
+/// (or the encode defect) and returns false — the caller owns the
+/// exit, which stays 4 on the refusal path and turns 1 when a
+/// successful capture cannot land its evidence.
+fn persist_gated_session(session: &ApiReturnSession, path: &Path, stderr: &mut dyn Write) -> bool {
+    let bytes = match session.to_json_bytes() {
+        Ok(bytes) => bytes,
+        Err(detail) => {
+            let _ = writeln!(
+                stderr,
+                "report: cannot encode session for {}: {detail}",
+                path.display()
+            );
+            return false;
+        }
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = writeln!(
+                stderr,
+                "report: session for {} is not valid UTF-8",
+                path.display()
+            );
+            return false;
+        }
+    };
+    match write_str_atomic(path, &text) {
+        Ok(()) => {
+            let _ = writeln!(stderr, "wrote session {}", path.display());
+            true
+        }
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "report: cannot write session {}: {err}",
+                path.display()
+            );
+            false
+        }
+    }
+}
+
+/// Finishes one gated capture (v0.5.0 P2W): the raw session/v1
+/// persists to `session_path` BEFORE any render filtering (the
+/// stored bytes are the pre-filter truth — the cut inside the
+/// finish below only touches the rendered observations), then the
+/// normal finish renders. Decided refusals omit the normal report
+/// entirely: typed reason to stderr, exit 4, `live_since`
+/// withheld, retained refusal evidence persisted when available;
+/// retention or cleanup failure surfaces on stderr with exit 4
+/// preserved. R4, post-live SIGINT, and terminal reconcile
+/// failure stay on the `Ok` path and exit 3 through the finish.
+#[allow(clippy::too_many_arguments)]
+fn finish_gated_capture(
+    result: Result<LiveOutcome, LiveError>,
+    session_path: &Path,
+    format: ReportFormat,
+    out: Option<&Path>,
+    filter: &FilterArgs,
+    workload: Option<&WorkloadFinishOpts>,
+    expose_stack_ips: bool,
+    exclude_selftest: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    match result {
+        Ok(outcome) => {
+            match outcome.api_session.as_ref() {
+                Some(session) => {
+                    if !persist_gated_session(session, session_path, stderr) {
+                        return 1;
+                    }
+                }
+                None => {
+                    // The gate stopped before any decision (no
+                    // receipt, no declaration): nothing was proven,
+                    // so nothing persists — the outcome renders
+                    // as-is below, with no gated lines (no
+                    // session means no scope/readiness words).
+                    let _ = writeln!(
+                        stderr,
+                        "report: gate stopped before decision; no session persisted to {}",
+                        session_path.display()
+                    );
+                }
+            }
+            finish_report_live_with_privacy(
+                Ok(outcome),
+                format,
+                out,
+                filter,
+                workload,
+                expose_stack_ips,
+                exclude_selftest,
+                stdout,
+                stderr,
+            )
+        }
+        Err(LiveError::CanaryRefused {
+            reason,
+            receipt,
+            cleanup_error,
+            api_session,
+        }) => {
+            debug_assert!(
+                receipt.live_since_ns.is_none(),
+                "a decided refusal withholds live_since"
+            );
+            let _ = writeln!(stderr, "report: live session unusable: {reason}");
+            if let Some(cleanup) = cleanup_error.as_deref() {
+                let _ = writeln!(stderr, "report: cleanup also failed: {cleanup}");
+            }
+            match api_session.as_deref() {
+                Some(session) => {
+                    persist_gated_session(session, session_path, stderr);
+                }
+                None => {
+                    let _ = writeln!(
+                        stderr,
+                        "report: refused-session retention unavailable; no session persisted to {}",
+                        session_path.display()
+                    );
+                }
+            }
+            4
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "report: {err}");
+            err.exit_code()
+        }
+    }
+}
+
 /// Runs `report --system`: one bounded capture (default 60s), rendered
 /// human (same tables as `watch`, plus the verdict exit) or JSON —
 /// or the typed workload report when any workload flag selects
-/// workload mode.
+/// workload mode. With `require_ready` (v0.5.0 P2W) the capture
+/// runs behind the counted-canary gate and its raw session/v1
+/// persists to `session_out` before rendering.
 #[allow(clippy::too_many_arguments)]
 pub fn run_report_live(
     source: &str,
@@ -1433,6 +1658,8 @@ pub fn run_report_live(
     profile: LifecycleProfile,
     expose_stack_ips: bool,
     exclude_selftest: bool,
+    require_ready: bool,
+    session_out: Option<&Path>,
     filter: &FilterArgs,
     group_by: GroupBy,
     filter_cgroup_id: Option<u64>,
@@ -1457,6 +1684,49 @@ pub fn run_report_live(
             stderr,
         );
     }
+    // P2W defensive: the args layer guarantees the gate contract
+    // for CLI callers (exit 2 there); an in-process caller
+    // bypassing it refuses here instead (exit 1, the defect
+    // family) — a requested gate never silently runs ungated.
+    if require_ready && session_out.is_none() {
+        let _ = writeln!(stderr, "report: --require-ready needs --session-out FILE");
+        return 1;
+    }
+    if !require_ready && session_out.is_some() {
+        let _ = writeln!(stderr, "report: --session-out needs --require-ready");
+        return 1;
+    }
+    if require_ready && profile != LifecycleProfile::ApiReturns {
+        let _ = writeln!(
+            stderr,
+            "report: --require-ready needs the api-returns profile"
+        );
+        return 1;
+    }
+    if require_ready && format == ReportFormat::Jsonl {
+        let _ = writeln!(stderr, "report: --require-ready refuses legacy jsonl");
+        return 1;
+    }
+    if require_ready
+        && let (Some(o), Some(s)) = (out, session_out)
+        && same_output_file(o, s)
+    {
+        let _ = writeln!(stderr, "report: --session-out and --out must differ");
+        return 1;
+    }
+    // Tier-2 P2W finding 5 (defensive arm of the argv refusal
+    // above it): an in-process caller bypassing the args layer
+    // refuses nested destinations here instead (exit 1).
+    if require_ready
+        && let (Some(o), Some(s)) = (out, session_out)
+        && output_paths_dependent(o, s)
+    {
+        let _ = writeln!(
+            stderr,
+            "report: --session-out and --out must be independent"
+        );
+        return 1;
+    }
     // Usage errors (exit 2) precede the --out precheck (exit 1): the
     // metadata gate stats the file (never reads it) before capture.
     if let Some(path) = workload_metadata
@@ -1467,6 +1737,15 @@ pub fn run_report_live(
     // P6-N8: the --out precheck refuses BEFORE any capture (exit 1,
     // handler verdict — deterministic on every host).
     if let Some(path) = out
+        && let Some(detail) = preflight_out_writable(path)
+    {
+        let _ = writeln!(stderr, "report: {detail}");
+        return 1;
+    }
+    // P2W: the session destination preflights exactly like --out
+    // (exit 1, before any capture — a write that is certain to
+    // fail refuses before burning a capture).
+    if let Some(path) = session_out
         && let Some(detail) = preflight_out_writable(path)
     {
         let _ = writeln!(stderr, "report: {detail}");
@@ -1506,17 +1785,39 @@ pub fn run_report_live(
         profile: profile.as_str().to_owned(),
         requested_duration_secs: Some(report_window_secs(duration)),
     };
-    finish_report_live_with_privacy(
-        run_live_capture(&cfg, &crate::runtime_facts::live_runtime()),
-        format,
-        out,
-        filter,
-        workload_mode.then_some(&opts),
-        expose_stack_ips,
-        exclude_selftest,
-        stdout,
-        stderr,
-    )
+    // P2W: the gated entry point runs the counted canary before
+    // measuring (no ungated fallback — a requested gate that
+    // cannot run refuses typed); ordinary capture keeps the
+    // ungated entry point byte-identically.
+    if require_ready {
+        let session_path = session_out.expect("gate pair checked above");
+        let result = run_live_capture_with_canary(&cfg, &crate::runtime_facts::live_runtime())
+            .map(|(outcome, _receipt)| outcome);
+        finish_gated_capture(
+            result,
+            session_path,
+            format,
+            out,
+            filter,
+            workload_mode.then_some(&opts),
+            expose_stack_ips,
+            exclude_selftest,
+            stdout,
+            stderr,
+        )
+    } else {
+        finish_report_live_with_privacy(
+            run_live_capture(&cfg, &crate::runtime_facts::live_runtime()),
+            format,
+            out,
+            filter,
+            workload_mode.then_some(&opts),
+            expose_stack_ips,
+            exclude_selftest,
+            stdout,
+            stderr,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2083,6 +2384,8 @@ mod tests {
             LifecycleProfile::RequestLifecycle,
             false,
             false,
+            false,
+            None,
             &FilterArgs::default(),
             kryprobe_report::workload::GroupBy::None,
             None,
@@ -2707,6 +3010,8 @@ mod tests {
             LifecycleProfile::RequestLifecycle,
             false,
             false,
+            false,
+            None,
             &FilterArgs::default(),
             kryprobe_report::workload::GroupBy::None,
             None,
@@ -2901,6 +3206,8 @@ mod tests {
             LifecycleProfile::RequestLifecycle,
             false,
             false,
+            false,
+            None,
             &FilterArgs::default(),
             kryprobe_report::workload::GroupBy::None,
             None,
@@ -4099,53 +4406,35 @@ mod tests {
         }
     }
 
-    /// P2D: on an ungated capture the flag excludes nothing and says
-    /// so — zeros with the missing gate named, never silence.
+    /// P2W: without a gated session the flag refuses loudly (no
+    /// silent zero-row filtering) — an in-process caller handing an
+    /// ungated outcome exits 1 with the gate named and renders
+    /// nothing, on both surfaces.
     #[test]
-    fn exclude_selftest_ungated_names_missing_gate() {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = finish_report_live_with_privacy(
-            Ok(json_fixture()),
-            ReportFormat::Human,
-            None,
-            &FilterArgs::default(),
-            None,
-            false,
-            true,
-            &mut stdout,
-            &mut stderr,
-        );
-        assert_eq!(code, 0);
-        let human = String::from_utf8(stdout).expect("utf-8");
-        assert!(
-            human.contains("excluded selftest: rows=0 calls=0 (raw 7 = visible 7 + excluded 0; no gated session; pre-submitter-selection)\n"),
-            "ungated totals line:\n{human}"
-        );
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = finish_report_live_with_privacy(
-            Ok(json_fixture()),
-            ReportFormat::Json,
-            None,
-            &FilterArgs::default(),
-            None,
-            false,
-            true,
-            &mut stdout,
-            &mut stderr,
-        );
-        assert_eq!(code, 0);
-        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
-        assert_eq!(
-            doc["excluded_selftest"],
-            serde_json::json!({
-                "excluded_rows": 0,
-                "excluded_calls": 0,
-                "raw_who_calls": 7,
-                "visible_who_calls": 7,
-            })
-        );
+    fn exclude_selftest_ungated_refuses_loudly() {
+        for format in [ReportFormat::Human, ReportFormat::Json] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = finish_report_live_with_privacy(
+                Ok(json_fixture()),
+                format,
+                None,
+                &FilterArgs::default(),
+                None,
+                false,
+                true,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code, 1, "ungated cut refuses: {format:?}");
+            assert!(
+                String::from_utf8(stderr)
+                    .expect("utf-8")
+                    .contains("--exclude-selftest needs the readiness gate"),
+                "loud gate refusal: {format:?}"
+            );
+            assert!(stdout.is_empty(), "nothing rendered: {format:?}");
+        }
     }
 
     /// P2D finding-1 note (untouched surface): live workload reports
@@ -4160,5 +4449,1716 @@ mod tests {
                 .expect("assembles");
         assert_eq!(finished.report.coverage.capture, CoverageLevel::Partial);
         assert_eq!(workload_exit_code(&finished.report, false), 3);
+    }
+
+    /// P2W: a refused session/v1 from the real producer — every row
+    /// retained `pre_live`, readiness carrying the R-vocabulary
+    /// reason with no `live_since`, terminal failed. The refusal
+    /// finish persists exactly these bytes.
+    fn refused_session(reason: &str) -> kryprobe_report::ApiReturnSession {
+        use kryprobe_report::api_session::{
+            ApiSessionAssembly, SessionTerminalRow, assemble_api_session,
+        };
+        assemble_api_session(ApiSessionAssembly {
+            session_id: "abcdef0123456789abcdef0123456789".to_string(),
+            kernel_identity: "6.12.0-test".to_string(),
+            readiness: kryprobe_report::ReadinessReceipt {
+                canary_seen: 31,
+                canary_expected: 32,
+                counted_family: "ahash".to_string(),
+                counted_op: "digest".to_string(),
+                counted_algorithm: "sha256".to_string(),
+                attach_coverage: kryprobe_report::AttachCoverage::Complete,
+                live_since_ns: None,
+                failure_reason: Some(reason.to_owned()),
+                foreign_error_rows: 0,
+                driven_agg_calls: 31,
+                driven_who_calls: 31,
+                ktot_gap: Some(0),
+                capture_tgid: 4242,
+            },
+            boundary: Vec::new(),
+            pre_stamp_ns: 9_000,
+            terminal_rows: vec![SessionTerminalRow {
+                kh: 0xc1,
+                family: 3,
+                op: 5,
+                result: 0,
+                context: 0,
+                algorithm: "sha256".to_string(),
+                driver: None,
+                cgroup_id: 42,
+                tgid: 4242,
+                uid: 1000,
+                start_ns: 555,
+                execution_kind: kryprobe_core::workload::ExecutionKind::Proc,
+                calls: 31,
+            }],
+            terminal_ns: 9_000,
+            started_ns: 500,
+            consistency: kryprobe_core::workload::SnapshotConsistency::Quiescent,
+            terminal: kryprobe_report::ApiSessionTerminal {
+                state: ApiTerminalState::Failed,
+                stop_reason: Some(reason.to_owned()),
+                ended_ns: 9_000,
+            },
+        })
+        .expect("refused v1 assembles")
+    }
+
+    /// P2W: a decided-refusal gate receipt (R-vocabulary reason, no
+    /// `live_since`) — the error-side input to the refusal finish.
+    fn refused_receipt(reason: &str) -> crate::live::canary::CanaryReceipt {
+        crate::live::canary::CanaryReceipt {
+            seen: 31,
+            expected: 32,
+            family: "ahash",
+            op: "digest",
+            alg: "sha256",
+            attached_points: 12,
+            expected_points: 12,
+            digest_link: true,
+            families_darkened: 0,
+            live_since_ns: None,
+            failure_reason: Some(reason.to_owned()),
+            foreign_error_rows: 0,
+            driven_agg_calls: 31,
+            driven_who_calls: 31,
+            ktot_gap: Some(0),
+            own_tgid: 4242,
+            progress: Vec::new(),
+            exec_to_live_ms: None,
+        }
+    }
+
+    /// P2W: a decided refusal through the gated finish — typed
+    /// reason to stderr, exit 4, empty stdout (no normal report, no
+    /// `live_since` on either stream), and the retained refusal
+    /// evidence persisted to `--session-out` (all rows pre_live,
+    /// terminal failed, byte-identical to the producer bytes).
+    #[test]
+    fn gated_refusal_reports_typed_and_persists_evidence() {
+        let reason = "canary_undercount:seen=31,expected=32";
+        let session = refused_session(reason);
+        let expected = session.to_json_bytes().expect("encodes");
+        let scratch = kryprobe_testkit::TempDir::named("p2w-refusal").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Err(LiveError::CanaryRefused {
+                reason: reason.to_owned(),
+                receipt: Box::new(refused_receipt(reason)),
+                cleanup_error: None,
+                api_session: Some(Box::new(session)),
+            }),
+            &session_path,
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 4);
+        assert!(stdout.is_empty(), "refusals omit the normal report");
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(
+            errors.contains(&format!("report: live session unusable: {reason}")),
+            "typed reason: {errors}"
+        );
+        assert!(
+            !errors.contains("live_since"),
+            "live_since withheld: {errors}"
+        );
+        let persisted = std::fs::read(&session_path).expect("session persisted");
+        assert_eq!(persisted, expected, "canonical producer bytes");
+        let replay = kryprobe_report::ApiReturnSession::from_bytes(&persisted).expect("replays");
+        assert_eq!(replay.readiness.live_since_ns, None);
+        assert_eq!(replay.readiness.failure_reason.as_deref(), Some(reason));
+        assert!(
+            replay
+                .rows
+                .iter()
+                .all(|row| row.phase == kryprobe_report::RowPhase::PreLive),
+            "refusal retains all rows pre_live"
+        );
+        assert_eq!(replay.terminal.state, ApiTerminalState::Failed);
+    }
+
+    /// P2W: retention or cleanup failure on the refusal path
+    /// surfaces on stderr while exit 4 is preserved — a missing
+    /// retention sample, a secondary cleanup error, and an
+    /// unwritable session destination all keep the decided exit.
+    #[test]
+    fn gated_refusal_surfaces_retention_and_cleanup_failure_at_exit_4() {
+        let reason = "canary_undercount:seen=31,expected=32";
+        // No retained session: the unavailable-retention note names
+        // the destination, and nothing is created there.
+        let scratch = kryprobe_testkit::TempDir::named("p2w-refusal-bare").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Err(LiveError::CanaryRefused {
+                reason: reason.to_owned(),
+                receipt: Box::new(refused_receipt(reason)),
+                cleanup_error: None,
+                api_session: None,
+            }),
+            &session_path,
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 4);
+        assert!(stdout.is_empty());
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(
+            errors.contains("refused-session retention unavailable"),
+            "retention note: {errors}"
+        );
+        assert!(
+            !session_path.exists(),
+            "nothing persisted without retention"
+        );
+        // Secondary cleanup failure rides structurally (never parsed
+        // out of the reason) and stays visible at exit 4.
+        let scratch = kryprobe_testkit::TempDir::named("p2w-refusal-cleanup").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Err(LiveError::CanaryRefused {
+                reason: format!("{reason}; cleanup also failed: live cleanup: drain refused"),
+                receipt: Box::new(refused_receipt(reason)),
+                cleanup_error: Some("live cleanup: drain refused".to_owned()),
+                api_session: Some(Box::new(refused_session(reason))),
+            }),
+            &session_path,
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 4);
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(
+            errors.contains("report: cleanup also failed: live cleanup: drain refused"),
+            "cleanup surfaces: {errors}"
+        );
+        assert!(session_path.is_file(), "evidence still persists");
+        // An unwritable session destination fails the persist but
+        // never the decided exit.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Err(LiveError::CanaryRefused {
+                reason: reason.to_owned(),
+                receipt: Box::new(refused_receipt(reason)),
+                cleanup_error: None,
+                api_session: Some(Box::new(refused_session(reason))),
+            }),
+            scratch.path(),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 4);
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(
+            errors.contains("report: cannot write session"),
+            "write failure surfaces: {errors}"
+        );
+    }
+
+    /// P2W: the raw session persists BEFORE filtering — with
+    /// `--exclude-selftest` the `--session-out` bytes still carry
+    /// every raw row (the canary's pre-live key included) while the
+    /// rendered JSON hides the proven rows and reports the totals.
+    #[test]
+    fn gated_session_persists_before_filtering() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-prefilter").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Ok(gated_outcome()),
+            &session_path,
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            true,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        // Raw side: the full pre-filter truth — both phases, the
+        // canary's 32 pre-live at the capture tgid.
+        let persisted = std::fs::read(&session_path).expect("session persisted");
+        let raw = kryprobe_report::ApiReturnSession::from_bytes(&persisted).expect("replays");
+        assert_eq!(raw.session_id, "0123456789abcdef0123456789abcdef");
+        let raw_pre: u64 = raw
+            .rows
+            .iter()
+            .filter(|row| row.phase == kryprobe_report::RowPhase::PreLive && row.tgid == 4242)
+            .map(|row| row.calls)
+            .sum();
+        assert_eq!(raw_pre, 32, "raw keeps the hidden canary rows");
+        assert!(
+            raw.rows
+                .iter()
+                .any(|row| row.phase == kryprobe_report::RowPhase::Measured),
+            "raw keeps measured rows too"
+        );
+        // Rendered side: the proven rows hide, the totals ride along.
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
+        assert!(
+            doc["observations"]
+                .as_array()
+                .expect("array")
+                .iter()
+                .all(|obs| obs["backend_payload"]["tgid"] != 4242),
+            "render hides the canary tgid"
+        );
+        assert_eq!(doc["excluded_selftest"]["excluded_calls"], 32);
+    }
+
+    /// P2W: gated renders name their scope and session — human
+    /// carries the all-session scope line plus the readiness line
+    /// (live_since + session id), JSON carries the readiness
+    /// object; ungated renders carry none of these (frozen bytes).
+    #[test]
+    fn gated_renders_name_scope_and_session() {
+        // Human, gated: scope + readiness below the WINDOW line.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(gated_outcome()),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        let human = String::from_utf8(stdout).expect("utf-8");
+        assert!(
+            human.contains("scope: aggregate rows and TOTAL are all-session (pre-live included)\n"),
+            "scope label: {human}"
+        );
+        assert!(
+            human.contains(
+                "readiness: live_since_ns=2000 session=0123456789abcdef0123456789abcdef\n"
+            ),
+            "readiness line: {human}"
+        );
+        // Human, ungated: neither line (byte-identical to before).
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(json_fixture()),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        let human = String::from_utf8(stdout).expect("utf-8");
+        assert!(
+            !human.contains("all-session") && !human.contains("readiness:"),
+            "ungated human carries no gated lines: {human}"
+        );
+        // JSON, gated: the readiness object binds live_since +
+        // session id and labels the observations all-session.
+        let text = render_report_json(&gated_outcome()).expect("renders");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parses");
+        assert_eq!(
+            doc["readiness"],
+            serde_json::json!({
+                "live_since_ns": "2000",
+                "session_id": "0123456789abcdef0123456789abcdef",
+                "scope": "all-session",
+            }),
+            "readiness object: {text}"
+        );
+        // JSON, ungated: no readiness key (exact keys unchanged).
+        let text = render_report_json(&json_fixture()).expect("renders");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parses");
+        assert!(
+            doc.get("readiness").is_none(),
+            "ungated JSON carries no readiness key: {text}"
+        );
+    }
+
+    /// P2W: a successful gated capture that cannot land its session
+    /// evidence exits 1 (the `--out` precedent) and renders
+    /// nothing; a gate stopped before any decision persists
+    /// nothing, says so, and renders the outcome as-is.
+    #[test]
+    fn gated_success_paths_handle_session_evidence_honestly() {
+        // Unwritable session destination on the Ok path: exit 1, no
+        // report (the evidence did not land).
+        let scratch = kryprobe_testkit::TempDir::named("p2w-unwritable").expect("scratch dir");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Ok(gated_outcome()),
+            scratch.path(),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty(), "no report without its evidence");
+        assert!(
+            String::from_utf8(stderr)
+                .expect("utf-8")
+                .contains("report: cannot write session"),
+            "loud write failure"
+        );
+        // Stopped gate (Ok, no session): nothing persists, the note
+        // names the destination, the outcome still renders.
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Ok(json_fixture()),
+            &session_path,
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        assert!(!session_path.exists(), "no session without a decision");
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(
+            errors.contains("gate stopped before decision"),
+            "stopped note: {errors}"
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
+        assert!(
+            doc.get("readiness").is_none(),
+            "no gated lines without a session"
+        );
+    }
+
+    /// P2W: terminal failure AFTER readiness through the gated
+    /// finish — a failed v1 with the live declaration intact
+    /// (readiness passed, teardown failed): exit 3 with window
+    /// evidence on both renders, `live_since` present (a failure
+    /// is not a refusal), and the failed v1 persisted. Faithful
+    /// simulation (the `p2w_report.rs` header records why no lane
+    /// stimulus induces this shape — the P2BC precedent).
+    #[test]
+    fn gated_terminal_failure_stays_partial_with_live_since() {
+        let stop = "terminal_gap:ktot_gap=3";
+        let mut outcome = gated_outcome();
+        outcome.api_session = Some(gated_session(ApiTerminalState::Failed, Some(stop)));
+        // Production sets the live window's stop from the failed
+        // v1 (`aggregate_capture_window`); the fixture mirrors it.
+        outcome.capture_window.as_mut().expect("window").stop_reason = Some(stop.to_owned());
+        // Human: partial, scope + readiness with live_since set.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(outcome.clone()),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3);
+        let human = String::from_utf8(stdout).expect("utf-8");
+        assert!(human.contains("PARTIAL"), "partial trailer: {human}");
+        assert!(
+            human.contains("readiness: live_since_ns=2000 session="),
+            "readiness keeps live_since: {human}"
+        );
+        assert!(human.contains("all-session"), "scope label: {human}");
+        // JSON: partial with the reconcile stop, readiness links
+        // the session with live_since set.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(outcome.clone()),
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3);
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
+        assert_eq!(doc["verdict"]["status"], "partial");
+        assert_eq!(doc["capture_window"]["stop_reason"], stop);
+        assert_eq!(doc["readiness"]["live_since_ns"], "2000");
+        assert_eq!(
+            doc["readiness"]["session_id"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        // The gated finish persists the failed v1 (window evidence
+        // rides `--session-out`, not just the render).
+        let scratch = kryprobe_testkit::TempDir::named("p2w-failed-v1").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Ok(outcome),
+            &session_path,
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3);
+        let persisted = std::fs::read(&session_path).expect("failed v1 persisted");
+        let raw = kryprobe_report::ApiReturnSession::from_bytes(&persisted).expect("replays");
+        assert_eq!(raw.terminal.state, ApiTerminalState::Failed);
+        assert_eq!(raw.readiness.live_since_ns, Some(2000));
+    }
+
+    /// Tier-2 P2W finding 2: attribution unavailable on a
+    /// decided gated workload session (the `KCTX` walk refused
+    /// behind a pending fence) — the failed v1 persists with its
+    /// historical `live_since`, the render is an exit-3
+    /// diagnostic naming the retained session (never a
+    /// fabricated report, never exit 4). Without the
+    /// attribution failure recorded, a missing capture still
+    /// errors (exit 1, control).
+    #[test]
+    fn gated_workload_attribution_failure_stays_exit_3_with_v1() {
+        let stop = "terminal_fence_pending";
+        let mut outcome = gated_outcome();
+        outcome.workload_capture = None;
+        outcome.api_session = Some(gated_session(ApiTerminalState::Failed, Some(stop)));
+        outcome.workload_attribution_error =
+            Some(
+                "workload ctx rows: defect: internal: kcrypto_ctx_pending_fence (fence close pending: terminal ctx unproven)"
+                    .to_owned(),
+            );
+        outcome.capture_window.as_mut().expect("window").stop_reason = Some(stop.to_owned());
+        let scratch = kryprobe_testkit::TempDir::named("p2w-attrib").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Ok(outcome),
+            &session_path,
+            ReportFormat::WorkloadJson,
+            None,
+            &FilterArgs::default(),
+            Some(&report_workload_opts()),
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3);
+        assert!(stdout.is_empty(), "no report without attribution");
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(
+            errors.contains("workload attribution unavailable")
+                && errors.contains("0123456789abcdef0123456789abcdef")
+                && errors.contains("live_since_ns=2000"),
+            "diagnostic names the retained session: {errors}"
+        );
+        let persisted = std::fs::read(&session_path).expect("failed v1 persisted");
+        let raw = kryprobe_report::ApiReturnSession::from_bytes(&persisted).expect("replays");
+        assert_eq!(raw.terminal.state, ApiTerminalState::Failed);
+        assert_eq!(raw.readiness.live_since_ns, Some(2000));
+        assert_eq!(raw.terminal.stop_reason.as_deref(), Some(stop));
+        // Control: the same shape without a recorded attribution
+        // failure still errors (exit 1 — nothing to diagnose).
+        let mut outcome = gated_outcome();
+        outcome.workload_capture = None;
+        outcome.api_session = Some(gated_session(ApiTerminalState::Failed, Some(stop)));
+        outcome.workload_attribution_error = None;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Ok(outcome),
+            &scratch.path().join("raw-control.json"),
+            ReportFormat::WorkloadJson,
+            None,
+            &FilterArgs::default(),
+            Some(&report_workload_opts()),
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert!(
+            String::from_utf8(stderr)
+                .expect("utf-8")
+                .contains("workload capture missing"),
+            "loud missing capture"
+        );
+    }
+
+    /// Tier-2 P2W M10 (scripted — no lane needed): a NON-fence
+    /// `KCTX` walk error (a structural map-read failure) on a
+    /// decided gated session keeps the pre-fix1 finish — the
+    /// orchestrator's `Unusable` renders `report: …` at exit 4
+    /// with NO attribution diagnostic (the join never takes the
+    /// attribution arm for it, so nothing downstream can).
+    #[test]
+    fn gated_workload_structural_walk_error_stays_exit_4_without_attribution() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-m10-structural").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Err(crate::live::LiveError::Unusable(
+                "workload ctx rows: defect: internal: kcrypto_ctx_rows (snapshot/ctx-val: lookup failed)"
+                    .to_owned(),
+            )),
+            &session_path,
+            ReportFormat::WorkloadJson,
+            None,
+            &FilterArgs::default(),
+            Some(&report_workload_opts()),
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 4);
+        assert!(stdout.is_empty(), "unusable captures render nothing");
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(
+            errors.contains("report: live session unusable: workload ctx rows:"),
+            "typed unusable reason: {errors}"
+        );
+        assert!(
+            !errors.contains("attribution"),
+            "no attribution diagnostic on the unusable path: {errors}"
+        );
+    }
+
+    /// Tier-2 P2W M10 (scripted — no lane needed): a
+    /// terminal-Complete retained v1 beside a recorded walk error
+    /// NEVER renders the partial-with-complete shape — the
+    /// exit-3 attribution arm requires a non-Complete terminal, so
+    /// this shape falls through to the loud missing-capture error
+    /// (exit 1, like a capture missing with nothing recorded).
+    #[test]
+    fn gated_workload_complete_terminal_with_walk_error_never_partial() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-m10-complete").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut outcome = gated_outcome();
+        outcome.workload_capture = None;
+        outcome.api_session = Some(gated_session(ApiTerminalState::Complete, None));
+        outcome.workload_attribution_error = Some(
+            "workload ctx rows: defect: internal: kcrypto_ctx_pending_fence (fence close pending: terminal ctx unproven)"
+                .to_owned(),
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Ok(outcome),
+            &session_path,
+            ReportFormat::WorkloadJson,
+            None,
+            &FilterArgs::default(),
+            Some(&report_workload_opts()),
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 1, "never the exit-3 partial beside Complete");
+        assert!(stdout.is_empty(), "no report without a capture");
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(
+            errors.contains("workload capture missing"),
+            "loud missing capture: {errors}"
+        );
+        assert!(
+            !errors.contains("attribution unavailable"),
+            "no exit-3 attribution diagnostic beside Complete: {errors}"
+        );
+        let persisted = std::fs::read(&session_path).expect("v1 persisted");
+        let raw = kryprobe_report::ApiReturnSession::from_bytes(&persisted).expect("replays");
+        assert_eq!(
+            raw.terminal.state,
+            ApiTerminalState::Complete,
+            "the premise: a Complete retained terminal"
+        );
+    }
+
+    /// Tier-2 P2W Q3 (strengthened terminal-failure
+    /// substitution): a scripted POST-READINESS terminal sample
+    /// with a POSITIVE ktot gap driven through PRODUCTION
+    /// reconciliation, stash, v1 assembly, and capture-window
+    /// join — never a pre-selected terminal state. Requires the
+    /// failed v1, the preserved `live_since`, the named stop,
+    /// and exit 3.
+    #[test]
+    fn gated_terminal_gap_through_production_reconcile_stays_partial() {
+        let scripted = q3_terminal_sample(30, 33, false);
+        // Production reconcile (the tick driver's exact
+        // function): positive ktot gap, counted set matched,
+        // zero loss, quiescent fence.
+        let reconcile = crate::live::reconcile_terminal_sample(
+            &scripted.sample,
+            &scripted.closing_agg_calls,
+            scripted.closing_totals_calls,
+            0,
+            0,
+        )
+        .expect("production reconcile runs");
+        assert_eq!(reconcile.gap, Some(3));
+        assert_eq!(
+            reconcile.failed_reasons().as_deref(),
+            Some("terminal_gap:gap=3")
+        );
+        // Production stash + v1 assembly with the live receipt:
+        // failed terminal, named stop, `live_since` intact.
+        let stashed = crate::live::stash_terminal(&scripted.sample).expect("production stash");
+        let ctx_starts = std::collections::HashMap::new();
+        let session = crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
+            receipt: &scripted.receipt,
+            boundary: Some(&scripted.boundary),
+            stashed: &stashed,
+            ctx_starts: &ctx_starts,
+            reconcile: Some(&reconcile),
+            interrupted: false,
+            coverage: kryprobe_report::AttachCoverage::Complete,
+        })
+        .expect("production v1 assembly");
+        assert_eq!(session.terminal.state, ApiTerminalState::Failed);
+        assert_eq!(
+            session.terminal.stop_reason.as_deref(),
+            Some("terminal_gap:gap=3")
+        );
+        assert_eq!(session.readiness.live_since_ns, Some(2_000));
+        // Production capture-window join: the failed v1 names the
+        // stop (never a bare `complete`).
+        let mut outcome = gated_outcome();
+        outcome.api_session = Some(session);
+        outcome.stashed_terminal = Some(stashed);
+        outcome.terminal_reconcile = Some(reconcile);
+        let cfg = crate::live::LiveConfig {
+            duration_secs: Some(8),
+            ..Default::default()
+        };
+        outcome.capture_window = Some(crate::live::aggregate_capture_window(&cfg, &outcome));
+        assert_eq!(
+            outcome
+                .capture_window
+                .as_ref()
+                .expect("window")
+                .stop_reason
+                .as_deref(),
+            Some("terminal_gap:gap=3")
+        );
+        // The gated finish: exit 3, partial JSON naming the stop
+        // with `live_since` present, and the failed v1 persisted.
+        let scratch = kryprobe_testkit::TempDir::named("p2w-q3-gap").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Ok(outcome),
+            &session_path,
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3);
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
+        assert_eq!(doc["verdict"]["status"], "partial");
+        assert_eq!(doc["capture_window"]["stop_reason"], "terminal_gap:gap=3");
+        assert_eq!(doc["readiness"]["live_since_ns"], "2000");
+        let persisted = std::fs::read(&session_path).expect("failed v1 persisted");
+        let raw = kryprobe_report::ApiReturnSession::from_bytes(&persisted).expect("replays");
+        assert_eq!(raw.terminal.state, ApiTerminalState::Failed);
+        assert_eq!(raw.readiness.live_since_ns, Some(2_000));
+    }
+
+    /// Tier-2 P2W Q3 (strengthened terminal-failure
+    /// substitution): a scripted POST-READINESS terminal sample
+    /// with a PENDING fence through GATED WORKLOAD mode —
+    /// production reconcile fails it closed
+    /// (`terminal_fence_pending`), production v1 assembly keeps
+    /// the failed session with its historical `live_since`, and
+    /// the refused `KCTX` walk shape (finding 2: capture `None`
+    /// plus the recorded attribution failure, exactly what the
+    /// fixed orchestrator produces) finishes as an exit-3
+    /// diagnostic with the failed v1 persisted.
+    #[test]
+    fn gated_workload_pending_fence_through_production_reconcile_stays_exit_3() {
+        let scripted = q3_terminal_sample(30, 30, true);
+        // Production reconcile: zero gap, matched counted set,
+        // but the fence never proved quiescence.
+        let reconcile = crate::live::reconcile_terminal_sample(
+            &scripted.sample,
+            &scripted.closing_agg_calls,
+            scripted.closing_totals_calls,
+            0,
+            0,
+        )
+        .expect("production reconcile runs");
+        assert_eq!(reconcile.gap, Some(0));
+        assert!(reconcile.fence_pending);
+        assert_eq!(
+            reconcile.failed_reasons().as_deref(),
+            Some("terminal_fence_pending")
+        );
+        let stashed = crate::live::stash_terminal(&scripted.sample).expect("production stash");
+        let ctx_starts = std::collections::HashMap::new();
+        let session = crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
+            receipt: &scripted.receipt,
+            boundary: Some(&scripted.boundary),
+            stashed: &stashed,
+            ctx_starts: &ctx_starts,
+            reconcile: Some(&reconcile),
+            interrupted: false,
+            coverage: kryprobe_report::AttachCoverage::Complete,
+        })
+        .expect("production v1 assembly");
+        assert_eq!(session.terminal.state, ApiTerminalState::Failed);
+        assert_eq!(
+            session.terminal.stop_reason.as_deref(),
+            Some("terminal_fence_pending")
+        );
+        assert_eq!(session.readiness.live_since_ns, Some(2_000));
+        // The gated-workload outcome shape the fixed orchestrator
+        // produces on a refused `KCTX` walk: no capture, the
+        // recorded attribution failure, the failed v1, the live
+        // receipt and boundary.
+        let mut outcome = gated_outcome();
+        outcome.workload_capture = None;
+        outcome.workload_attribution_error =
+            Some(
+                "workload ctx rows: defect: internal: kcrypto_ctx_pending_fence (fence close pending: terminal ctx unproven)"
+                    .to_owned(),
+            );
+        outcome.api_session = Some(session);
+        outcome.stashed_terminal = Some(stashed);
+        outcome.terminal_reconcile = Some(reconcile);
+        outcome.canary_receipt = Some(scripted.receipt.clone());
+        outcome.live_boundary = Some(crate::live::LiveBoundary {
+            live_since_ns: 2_000,
+            pre_stamp_ns: 1_000,
+            who: vec![crate::live::canary::BoundaryWho {
+                kh: scripted.kh,
+                tgid: 4242,
+                calls: 10,
+            }],
+            totals_calls: 10,
+        });
+        let cfg = crate::live::LiveConfig {
+            duration_secs: Some(8),
+            ..Default::default()
+        };
+        outcome.capture_window = Some(crate::live::aggregate_capture_window(&cfg, &outcome));
+        let scratch = kryprobe_testkit::TempDir::named("p2w-q3-fence").expect("scratch dir");
+        let session_path = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_gated_capture(
+            Ok(outcome),
+            &session_path,
+            ReportFormat::WorkloadJson,
+            None,
+            &FilterArgs::default(),
+            Some(&report_workload_opts()),
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3);
+        assert!(stdout.is_empty(), "no report without attribution");
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(
+            errors.contains("workload attribution unavailable")
+                && errors.contains("live_since_ns=2000"),
+            "exit-3 diagnostic: {errors}"
+        );
+        let persisted = std::fs::read(&session_path).expect("failed v1 persisted");
+        let raw = kryprobe_report::ApiReturnSession::from_bytes(&persisted).expect("replays");
+        assert_eq!(raw.terminal.state, ApiTerminalState::Failed);
+        assert_eq!(raw.readiness.live_since_ns, Some(2_000));
+        assert_eq!(
+            raw.terminal.stop_reason.as_deref(),
+            Some("terminal_fence_pending")
+        );
+    }
+
+    /// One scripted post-readiness terminal sample (Q3): a single
+    /// counted ahash/digest/sha256 agg row plus its matching who
+    /// row, totals chosen for the caller's gap, zero loss
+    /// everywhere, and the live gate receipt + boundary behind it.
+    struct Q3Scripted {
+        sample: kryprobe_privilege::kcrypto_backend::AggregateTerminalSample,
+        closing_agg_calls: Vec<u64>,
+        closing_totals_calls: Option<u64>,
+        receipt: crate::live::canary::CanaryReceipt,
+        boundary: crate::live::canary::BoundarySample,
+        kh: u64,
+    }
+
+    /// Scripts one post-readiness terminal sample: `agg_calls` on
+    /// the counted row, `totals_calls` on KTOT (the gap is
+    /// `totals - agg`), and a pending fence when asked. The
+    /// closing sums derive from the scripted bytes through the
+    /// production decoder (the driver's ingest, minus the
+    /// backend); the who row's `kh` joins the agg row exactly
+    /// (the counted set matches — only the caller's gap/fence
+    /// fires).
+    fn q3_terminal_sample(agg_calls: u64, totals_calls: u64, pending_fence: bool) -> Q3Scripted {
+        use kryprobe_abi::kcrypto_agg::{
+            KCTX_PROC, KFAM_AHASH, KOP_DIGEST, KRES_OK, KWhoKey, VWho, kh_of,
+        };
+        // One counted agg row (testkit canonical bytes) + KTOT.
+        let agg_bytes = kryprobe_testkit::kcrypto_rows::agg_row_bytes(
+            kryprobe_testkit::kcrypto_rows::AggSpec {
+                family: KFAM_AHASH,
+                op: KOP_DIGEST,
+                result: KRES_OK,
+                ctx: KCTX_PROC,
+                name: b"sha256",
+                drv: b"sha256-lib",
+                calls: agg_calls,
+                bytes: 0,
+                ok: agg_calls,
+                errors: 0,
+                queued: 0,
+            },
+        );
+        let totals_bytes =
+            kryprobe_testkit::kcrypto_rows::totals_row_bytes(totals_calls, 0, totals_calls);
+        // The row's identity through the production decoder (the
+        // who row below joins this `kh` exactly).
+        let decoded =
+            kryprobe_privilege::kcrypto_snapshot::parse_snapshot_row(&agg_bytes).expect("decodes");
+        let kryprobe_privilege::kcrypto_snapshot::ParsedRow::Agg { kagg, .. } = decoded else {
+            panic!("scripted agg row decodes as agg");
+        };
+        let kh = kh_of(
+            kagg.fam(),
+            kagg.op(),
+            kagg.res(),
+            kagg.ctx(),
+            &kagg.alg(),
+            &kagg.drv(),
+        );
+        let who = kryprobe_privilege::kcrypto_backend::WhoSnapshot {
+            key: KWhoKey {
+                kh,
+                tgid: 4242,
+                _pad: 0,
+            },
+            val: VWho {
+                // Counted-set match: the who sum equals the agg
+                // sum, so only the caller's gap/fence fires.
+                calls: agg_calls,
+                uid: 1000,
+                cgroup: 42,
+                first_ns: 600,
+                last_ns: 8_000,
+                ..Default::default()
+            },
+            stack_ips: Vec::new(),
+            first_errno: None,
+            params: None,
+        };
+        let snapshot = kryprobe_privilege::kcrypto_snapshot::SnapshotRows {
+            rows: vec![
+                kryprobe_privilege::kcrypto_snapshot::RowBytes::new(agg_bytes).expect("382B"),
+            ],
+            totals: Some(
+                kryprobe_privilege::kcrypto_snapshot::TotalsBytes::new(totals_bytes).expect("122B"),
+            ),
+            idents: Vec::new(),
+            overflow_identities: 0,
+            ctx_overflow_identities: 0,
+            drops: 0,
+            monotonic_ns: 9_000,
+            lagmax_ns: None,
+        };
+        // Closing sums through the production decoder (the
+        // driver's ingest shape: per-row calls + totals calls).
+        let mut closing_agg_calls = Vec::new();
+        for row in &snapshot.rows {
+            let decoded = kryprobe_privilege::kcrypto_snapshot::parse_snapshot_row(row.as_bytes())
+                .expect("decodes");
+            let kryprobe_privilege::kcrypto_snapshot::ParsedRow::Agg { vagg, .. } = decoded else {
+                panic!("scripted agg row decodes as agg");
+            };
+            closing_agg_calls.push(vagg.calls);
+        }
+        let closing_totals_calls = snapshot.totals.as_ref().map(|totals| {
+            let decoded =
+                kryprobe_privilege::kcrypto_snapshot::parse_snapshot_row(totals.as_bytes())
+                    .expect("decodes");
+            let kryprobe_privilege::kcrypto_snapshot::ParsedRow::Totals { vagg } = decoded else {
+                panic!("scripted totals row decodes as totals");
+            };
+            vagg.calls
+        });
+        let fence = if pending_fence {
+            kryprobe_privilege::kcrypto_fence::CloseOutcome::Pending
+        } else {
+            kryprobe_privilege::kcrypto_fence::CloseOutcome::Quiescent(
+                kryprobe_privilege::kcrypto_fence::QuiescentReceipt { fence_ns: 8_500 },
+            )
+        };
+        let sample = kryprobe_privilege::kcrypto_backend::AggregateTerminalSample {
+            snapshot,
+            who: vec![who],
+            who_drops: 0,
+            queued_omissions: 0,
+            drops: [0; 8],
+            drain: kryprobe_privilege::drain::DrainStats::default(),
+            started_ns: 500,
+            fence,
+        };
+        // Post-readiness gate: live declared at 2000, boundary
+        // strictly inside the terminal (10 ≤ 30 — production
+        // terminals never run below their boundary).
+        let receipt = crate::live::canary::CanaryReceipt {
+            seen: 32,
+            expected: 32,
+            family: "ahash",
+            op: "digest",
+            alg: "sha256",
+            attached_points: 18,
+            expected_points: 18,
+            digest_link: true,
+            families_darkened: 0,
+            live_since_ns: Some(2_000),
+            failure_reason: None,
+            foreign_error_rows: 0,
+            driven_agg_calls: 10,
+            driven_who_calls: 10,
+            ktot_gap: Some(0),
+            own_tgid: 4242,
+            progress: Vec::new(),
+            exec_to_live_ms: Some(3),
+        };
+        let boundary = crate::live::canary::BoundarySample {
+            who: vec![crate::live::canary::BoundaryWho {
+                kh,
+                tgid: 4242,
+                calls: 10,
+            }],
+            totals_calls: 10,
+            pre_stamp_ns: 1_000,
+        };
+        Q3Scripted {
+            sample,
+            closing_agg_calls,
+            closing_totals_calls,
+            receipt,
+            boundary,
+            kh,
+        }
+    }
+
+    /// P2W: R4 (gate-time SIGINT) through the gated finish — an
+    /// interrupted v1 with NO live declaration: exit 3 with the
+    /// R4 stop on both renders and `live_since` null (never
+    /// declared). The lane leg pins the stimulus; this pins the
+    /// render shape.
+    #[test]
+    fn gated_r4_reports_null_live_since() {
+        let stop = "canary_interrupted:seen=0";
+        let mut failed = refused_session(stop);
+        failed.terminal.state = ApiTerminalState::Interrupted;
+        let mut outcome = gated_outcome();
+        outcome.api_session = Some(failed);
+        outcome.interrupted = true;
+        // Production sets the live window's stop from the
+        // interrupted v1 (`aggregate_capture_window`).
+        outcome.capture_window.as_mut().expect("window").stop_reason = Some(stop.to_owned());
+        // Human: the WINDOW line carries the R4 stop (gated
+        // interrupts render the session window, not the SIGINT
+        // line) plus null live_since.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(outcome.clone()),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3, "R4 stays partial: human");
+        let human = String::from_utf8(stdout).expect("utf-8");
+        assert!(
+            human.contains("WINDOW state=interrupted")
+                && human.contains("stop_reason=canary_interrupted:seen=0"),
+            "R4 human names the interrupt: {human}"
+        );
+        assert!(
+            human.contains("readiness: live_since_ns=none session="),
+            "R4 human nulls live_since: {human}"
+        );
+        // JSON: the R4 stop rides the window, live_since nulls.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(outcome.clone()),
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3, "R4 stays partial: json");
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
+        assert_eq!(doc["capture_window"]["stop_reason"], stop);
+        let text = render_report_json(&outcome).expect("renders");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parses");
+        assert_eq!(doc["readiness"]["live_since_ns"], serde_json::Value::Null);
+        assert_eq!(doc["verdict"]["interrupted"], true);
+    }
+
+    /// P2W defensive: `run_report_live` refuses gate contradictions
+    /// before any capture (exit 1 — an in-process caller bypassed
+    /// the args layer, which refuses the same shapes at exit 2) —
+    /// and the session destination preflights like `--out`
+    /// (unwritable refuses before burning a capture).
+    #[test]
+    fn report_live_gate_misuse_refuses_before_capture() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-misuse").expect("scratch dir");
+        let session = scratch.path().join("raw.json");
+        let out = scratch.path().join("out.txt");
+        // Each misuse returns without capturing (no capture can run
+        // unprivileged here — any capture attempt would fail
+        // differently, not with the gate verdict).
+        for (profile, format, out, session_out, needle) in [
+            (
+                LifecycleProfile::ApiReturns,
+                ReportFormat::Human,
+                None,
+                None,
+                "--require-ready needs --session-out FILE",
+            ),
+            (
+                LifecycleProfile::RequestLifecycle,
+                ReportFormat::Human,
+                None,
+                Some(session.as_path()),
+                "--require-ready needs the api-returns profile",
+            ),
+            (
+                LifecycleProfile::ApiReturns,
+                ReportFormat::Jsonl,
+                None,
+                Some(session.as_path()),
+                "--require-ready refuses legacy jsonl",
+            ),
+            (
+                LifecycleProfile::ApiReturns,
+                ReportFormat::Human,
+                Some(out.as_path()),
+                Some(out.as_path()),
+                "--session-out and --out must differ",
+            ),
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_report_live(
+                "kernel-crypto",
+                Some(1),
+                format,
+                out,
+                None,
+                profile,
+                false,
+                false,
+                true,
+                session_out,
+                &FilterArgs::default(),
+                GroupBy::None,
+                None,
+                None,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code, 1, "misuse refuses: {needle}");
+            assert!(
+                String::from_utf8(stderr).expect("utf-8").contains(needle),
+                "loud misuse: {needle}"
+            );
+            assert!(stdout.is_empty(), "nothing rendered: {needle}");
+        }
+        // Session-out preflight: a missing parent refuses before any
+        // capture, exactly like --out.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_report_live(
+            "kernel-crypto",
+            Some(1),
+            ReportFormat::Human,
+            None,
+            None,
+            LifecycleProfile::ApiReturns,
+            false,
+            false,
+            true,
+            Some(&scratch.path().join("no-such-dir").join("raw.json")),
+            &FilterArgs::default(),
+            GroupBy::None,
+            None,
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 1);
+        assert!(
+            String::from_utf8(stderr)
+                .expect("utf-8")
+                .contains("no such parent directory"),
+            "session preflight refuses"
+        );
+        assert!(stdout.is_empty());
+    }
+
+    /// Tier-1 P2W finding 1: no-gate-with-session refuses in-process
+    /// too (a preflighted-but-ignored session path would silently
+    /// degrade the caller's evidence request).
+    #[test]
+    fn report_live_session_without_gate_refuses_before_capture() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-misuse").expect("scratch dir");
+        let session = scratch.path().join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_report_live(
+            "kernel-crypto",
+            Some(1),
+            ReportFormat::Human,
+            None,
+            None,
+            LifecycleProfile::ApiReturns,
+            false,
+            false,
+            false,
+            Some(session.as_path()),
+            &FilterArgs::default(),
+            GroupBy::None,
+            None,
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 1);
+        assert!(
+            String::from_utf8(stderr)
+                .expect("utf-8")
+                .contains("--session-out needs --require-ready"),
+            "loud misuse"
+        );
+        assert!(stdout.is_empty());
+    }
+
+    /// Tier-1 P2W finding 2: aliased spellings of one destination
+    /// compare equal — existing files via canonicalization,
+    /// not-yet-existing files via the canonicalized parent.
+    #[test]
+    fn same_output_file_resolves_aliases() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-samefile").expect("scratch dir");
+        let sub = scratch.path().join("sub");
+        std::fs::create_dir(&sub).expect("subdir");
+        let a = scratch.path().join("raw.json");
+        std::fs::write(&a, b"{}").expect("seed");
+        let via_dotdot = sub.join("..").join("raw.json");
+        assert_ne!(a, via_dotdot, "spellings differ");
+        assert!(same_output_file(&a, &via_dotdot), "existing alias matches");
+        let missing = scratch.path().join("nope.json");
+        let missing_alias = sub.join("..").join("nope.json");
+        assert!(
+            same_output_file(&missing, &missing_alias),
+            "missing alias matches via parent"
+        );
+        let link = scratch.path().join("link.json");
+        std::os::unix::fs::symlink(&a, &link).expect("symlink");
+        assert!(same_output_file(&a, &link), "symlink alias matches");
+        assert!(!same_output_file(&a, &missing), "distinct files differ");
+        assert!(
+            !same_output_file(&a, &scratch.path().join("other.json")),
+            "distinct missing files differ"
+        );
+    }
+
+    /// Tier-2 P2W finding 5: one destination inside/through the
+    /// other is a dependency (either direction refuses, before
+    /// capture — the finding's symlink-to-dir shape passes both
+    /// stat preflights, then the atomic rename orphans the nested
+    /// destination). The control — two distinct files inside a
+    /// shared symlinked parent — stays independent, as do plain
+    /// siblings, equal paths (the equality predicate's job), and
+    /// same-inode-different-entry pairs (no traversal involved).
+    #[test]
+    fn output_paths_dependent_pins_nesting_and_control() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-nesting").expect("scratch dir");
+        // The finding, both directions: `view` a symlink-to-dir.
+        let target = scratch.path().join("realdir");
+        std::fs::create_dir(&target).expect("target dir");
+        let view = scratch.path().join("view");
+        std::os::unix::fs::symlink(&target, &view).expect("symlink to dir");
+        let nested = view.join("raw.json");
+        assert!(
+            output_paths_dependent(&view, &nested),
+            "session nested under out refuses"
+        );
+        assert!(
+            output_paths_dependent(&nested, &view),
+            "out nested under session refuses"
+        );
+        // `..`-aliased spellings of the same nesting refuse too.
+        let sub = scratch.path().join("sub");
+        std::fs::create_dir(&sub).expect("subdir");
+        let aliased = sub.join("..").join("view");
+        assert_ne!(view, aliased, "spellings differ");
+        assert!(
+            output_paths_dependent(&aliased, &nested),
+            "aliased ancestor refuses"
+        );
+        // The control: two distinct files inside a shared symlinked
+        // parent pass (neither traverses the other).
+        let first = view.join("out.txt");
+        let second = view.join("raw.json");
+        assert!(
+            !output_paths_dependent(&first, &second),
+            "shared symlinked parent passes"
+        );
+        // Plain siblings, equal paths, and same-inode pairs pass.
+        let a = scratch.path().join("a.json");
+        let b = scratch.path().join("b.json");
+        assert!(!output_paths_dependent(&a, &b), "siblings pass");
+        assert!(!output_paths_dependent(&a, &a), "equality is not nesting");
+        let link = scratch.path().join("link.json");
+        std::os::unix::fs::symlink(&a, &link).expect("symlink");
+        assert!(
+            !output_paths_dependent(&a, &link),
+            "same inode via distinct entries passes"
+        );
+        // A destination reached through the real path while the
+        // other names a symlink to the same directory is NOT a
+        // traversal (resolving the first never crosses the link).
+        let via_real = target.join("report.txt");
+        assert!(
+            !output_paths_dependent(&via_real, &view),
+            "same directory via distinct entries passes"
+        );
+    }
+
+    /// Tier-2 P2W finding 5' (scripted — no lane needed): the
+    /// re-review's aliased counterexample refuses in BOTH
+    /// directions — `alias`→`data` with `data/view` a
+    /// symlink-to-dir makes `--out data/view --session-out
+    /// alias/view/raw.json` traverse the replaced `view` entry
+    /// through a different spelling (the old lexical guard passed
+    /// this pair: `data/…` vs `alias/…` share no prefix). And the
+    /// re-review's over-refusal case passes: `jump`→`elsewhere/sub`
+    /// makes `jump/../view` name `elsewhere/view` (the `..`
+    /// ascends the PHYSICAL dir), independent of `view/raw.json`
+    /// (the old lexical collapse read it as `view`, an ancestor).
+    #[test]
+    fn output_paths_dependent_fix2_alias_refuses_dotdot_passes() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-fix2-nesting").expect("scratch dir");
+        // The alias counterexample: `alias`→dir `data`,
+        // `data/view` a symlink-to-dir.
+        let data = scratch.path().join("data");
+        std::fs::create_dir(&data).expect("data dir");
+        let target = scratch.path().join("target");
+        std::fs::create_dir(&target).expect("target dir");
+        std::os::unix::fs::symlink(&target, data.join("view")).expect("view symlink");
+        std::os::unix::fs::symlink(&data, scratch.path().join("alias")).expect("alias symlink");
+        let out = data.join("view");
+        let session = scratch.path().join("alias").join("view").join("raw.json");
+        assert!(
+            output_paths_dependent(&out, &session),
+            "aliased traversal refuses (out=data/view)"
+        );
+        assert!(
+            output_paths_dependent(&session, &out),
+            "aliased traversal refuses, swapped destinations"
+        );
+        // The over-refusal control: `jump`→`elsewhere/sub`, so
+        // `jump/../view` names `elsewhere/view` — independent of
+        // `view/raw.json` in both orders.
+        let elsewhere = scratch.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("elsewhere dir");
+        std::fs::create_dir(elsewhere.join("sub")).expect("sub dir");
+        std::os::unix::fs::symlink(elsewhere.join("sub"), scratch.path().join("jump"))
+            .expect("jump symlink");
+        let jumped = scratch.path().join("jump").join("..").join("view");
+        let nested = scratch.path().join("view").join("raw.json");
+        assert!(
+            !output_paths_dependent(&jumped, &nested),
+            "`jump/../view` (elsewhere/view) passes"
+        );
+        assert!(
+            !output_paths_dependent(&nested, &jumped),
+            "`jump/../view` (elsewhere/view) passes, swapped"
+        );
+    }
+
+    /// Tier-2 P2W finding 5' mechanism (scripted — no lane
+    /// needed): WITHOUT the guard, the production write order
+    /// (session persist first, report second — both atomic
+    /// renames) on the aliased shape acks BOTH writes yet leaves
+    /// the advertised raw path unusable: the session lands through
+    /// `alias/view`, then the report rename replaces the `view`
+    /// entry itself. Swapped destinations break the report path
+    /// instead (the session rename lands first, the report write
+    /// then fails through the replaced entry). This is the
+    /// pre-fix shape the guard must refuse — both arms assert the
+    /// breakage, never a usable pair.
+    #[test]
+    fn aliased_nesting_mechanism_breaks_the_traversed_path() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-fix2-mechanism").expect("scratch dir");
+        let plant = |tag: &str| {
+            let root = scratch.path().join(tag);
+            std::fs::create_dir(&root).expect("root dir");
+            let data = root.join("data");
+            std::fs::create_dir(&data).expect("data dir");
+            let target = root.join("target");
+            std::fs::create_dir(&target).expect("target dir");
+            std::os::unix::fs::symlink(&target, data.join("view")).expect("view symlink");
+            std::os::unix::fs::symlink(&data, root.join("alias")).expect("alias symlink");
+            (data.join("view"), root.join("alias").join("view"))
+        };
+        let session = gated_session(ApiTerminalState::Failed, Some("terminal_gap:gap=3"));
+        // Primary direction: session through the alias, report onto
+        // the entry — both acked, raw path unusable after.
+        let (entry, aliased_dir) = plant("primary");
+        let raw = aliased_dir.join("raw.json");
+        let mut stderr = Vec::new();
+        assert!(
+            persist_gated_session(&session, &raw, &mut stderr),
+            "session persist acks through alias/view"
+        );
+        assert!(
+            std::fs::read(&raw).is_ok(),
+            "raw readable before the report rename"
+        );
+        write_str_atomic(&entry, "report bytes").expect("report rename acks onto data/view");
+        assert!(
+            entry.is_file() && !entry.is_symlink(),
+            "the report rename replaced the `view` entry"
+        );
+        assert!(
+            std::fs::read(&raw).is_err(),
+            "both acked, yet the advertised raw path is unusable: {}",
+            raw.display()
+        );
+        // Swapped destinations: the session rename lands first and
+        // breaks the report path instead.
+        let (entry, aliased_dir) = plant("swapped");
+        let mut stderr = Vec::new();
+        assert!(
+            persist_gated_session(&session, &entry, &mut stderr),
+            "session persist acks onto data/view"
+        );
+        let report = aliased_dir.join("report.txt");
+        assert!(
+            write_str_atomic(&report, "report bytes").is_err(),
+            "the report write fails through the replaced entry: {}",
+            report.display()
+        );
+    }
+
+    /// Tier-2 P2W finding 5'' (scripted — no lane needed): the
+    /// re-review-2 chained counterexample refuses in BOTH
+    /// directions — `data/view → ../target` with `shortcut →
+    /// data/view` makes `--out data/view --session-out
+    /// shortcut/raw.json` traverse the replaced `data/view` entry
+    /// INSIDE the `shortcut` target (the fix2 per-component
+    /// `canonicalize` resolved `shortcut` straight to `target`,
+    /// never recording `data/view` — the hole). A symlink-loop
+    /// pair refuses too (defined behavior: loops fail closed,
+    /// never hang the guard).
+    #[test]
+    fn output_paths_dependent_fix3_chained_refuses_loop_refuses() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-fix3-chained").expect("scratch dir");
+        // The chained counterexample (tier-2 relative spellings).
+        let data = scratch.path().join("data");
+        std::fs::create_dir(&data).expect("data dir");
+        let target = scratch.path().join("target");
+        std::fs::create_dir(&target).expect("target dir");
+        std::os::unix::fs::symlink("../target", data.join("view")).expect("view symlink");
+        std::os::unix::fs::symlink("data/view", scratch.path().join("shortcut"))
+            .expect("shortcut symlink");
+        let out = data.join("view");
+        let session = scratch.path().join("shortcut").join("raw.json");
+        assert!(
+            output_paths_dependent(&out, &session),
+            "chained traversal refuses (out=data/view)"
+        );
+        assert!(
+            output_paths_dependent(&session, &out),
+            "chained traversal refuses, swapped destinations"
+        );
+        // A symlink loop fails closed (bounded hops, never a hang).
+        std::os::unix::fs::symlink("flop", scratch.path().join("flip")).expect("flip symlink");
+        std::os::unix::fs::symlink("flip", scratch.path().join("flop")).expect("flop symlink");
+        let loop_entry = scratch.path().join("flip");
+        let loop_nested = scratch.path().join("flip").join("raw.json");
+        assert!(
+            output_paths_dependent(&loop_entry, &loop_nested),
+            "symlink loop refuses (out=flip)"
+        );
+        assert!(
+            output_paths_dependent(&loop_nested, &loop_entry),
+            "symlink loop refuses, swapped destinations"
+        );
+    }
+
+    /// Tier-2 P2W finding 5'' mechanism (scripted — no lane
+    /// needed): WITHOUT the guard, the production write order
+    /// (session persist first, report second — both atomic
+    /// renames) on the CHAINED shape acks BOTH writes yet leaves
+    /// the advertised raw path unusable: the session lands through
+    /// `shortcut` (inside it, `data/view`), then the report rename
+    /// replaces the `data/view` entry itself. Swapped destinations
+    /// break the report path instead (the session rename lands
+    /// first, the report write then fails through the replaced
+    /// entry). This is the pre-fix shape the guard must refuse —
+    /// both arms assert the breakage, never a usable pair.
+    #[test]
+    fn chained_nesting_mechanism_breaks_the_traversed_path() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-fix3-mechanism").expect("scratch dir");
+        let plant = |tag: &str| {
+            let root = scratch.path().join(tag);
+            std::fs::create_dir(&root).expect("root dir");
+            let data = root.join("data");
+            std::fs::create_dir(&data).expect("data dir");
+            let target = root.join("target");
+            std::fs::create_dir(&target).expect("target dir");
+            std::os::unix::fs::symlink("../target", data.join("view")).expect("view symlink");
+            std::os::unix::fs::symlink("data/view", root.join("shortcut"))
+                .expect("shortcut symlink");
+            (data.join("view"), root.join("shortcut"))
+        };
+        let session = gated_session(ApiTerminalState::Failed, Some("terminal_gap:gap=3"));
+        // Primary direction: session through the shortcut, report
+        // onto the traversed entry — both acked, raw path unusable
+        // after.
+        let (entry, shortcut) = plant("primary");
+        let raw = shortcut.join("raw.json");
+        let mut stderr = Vec::new();
+        assert!(
+            persist_gated_session(&session, &raw, &mut stderr),
+            "session persist acks through shortcut"
+        );
+        assert!(
+            std::fs::read(&raw).is_ok(),
+            "raw readable before the report rename"
+        );
+        write_str_atomic(&entry, "report bytes").expect("report rename acks onto data/view");
+        assert!(
+            entry.is_file() && !entry.is_symlink(),
+            "the report rename replaced the `data/view` entry"
+        );
+        assert!(
+            std::fs::read(&raw).is_err(),
+            "both acked, yet the advertised raw path is unusable: {}",
+            raw.display()
+        );
+        // Swapped destinations: the session rename lands first and
+        // breaks the report path instead.
+        let (entry, shortcut) = plant("swapped");
+        let mut stderr = Vec::new();
+        assert!(
+            persist_gated_session(&session, &entry, &mut stderr),
+            "session persist acks onto data/view"
+        );
+        let report = shortcut.join("report.txt");
+        assert!(
+            write_str_atomic(&report, "report bytes").is_err(),
+            "the report write fails through the replaced entry: {}",
+            report.display()
+        );
+    }
+
+    /// Tier-2 P2W finding 5 (defensive): `run_report_live` refuses
+    /// nested destinations before any capture (exit 1 — an
+    /// in-process caller bypassed the args layer, which refuses
+    /// the same shape at exit 2).
+    #[test]
+    fn report_live_nested_destinations_refuse_before_capture() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-nested-live").expect("scratch dir");
+        let view = scratch.path().join("view");
+        let nested = view.join("raw.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_report_live(
+            "kernel-crypto",
+            Some(1),
+            ReportFormat::Human,
+            Some(view.as_path()),
+            None,
+            LifecycleProfile::ApiReturns,
+            false,
+            false,
+            true,
+            Some(nested.as_path()),
+            &FilterArgs::default(),
+            GroupBy::None,
+            None,
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 1);
+        assert!(
+            String::from_utf8(stderr)
+                .expect("utf-8")
+                .contains("must be independent"),
+            "loud nesting refusal"
+        );
+        assert!(stdout.is_empty());
+    }
+
+    /// Tier-2 P2W finding 5' (defensive): `run_report_live` refuses
+    /// the ALIASED counterexample before any capture in BOTH
+    /// directions (exit 1 with the independence diagnostic — the
+    /// args layer refuses the same shapes at exit 2).
+    #[test]
+    fn report_live_aliased_destinations_refuse_before_capture() {
+        let scratch = kryprobe_testkit::TempDir::named("p2w-fix2-aliased").expect("scratch dir");
+        let data = scratch.path().join("data");
+        std::fs::create_dir(&data).expect("data dir");
+        let target = scratch.path().join("target");
+        std::fs::create_dir(&target).expect("target dir");
+        std::os::unix::fs::symlink(&target, data.join("view")).expect("view symlink");
+        std::os::unix::fs::symlink(&data, scratch.path().join("alias")).expect("alias symlink");
+        let entry = data.join("view");
+        let nested = scratch.path().join("alias").join("view").join("raw.json");
+        for (out, session_out) in [(&entry, &nested), (&nested, &entry)] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_report_live(
+                "kernel-crypto",
+                Some(1),
+                ReportFormat::Human,
+                Some(out.as_path()),
+                None,
+                LifecycleProfile::ApiReturns,
+                false,
+                false,
+                true,
+                Some(session_out.as_path()),
+                &FilterArgs::default(),
+                GroupBy::None,
+                None,
+                None,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code, 1, "out={out:?} session-out={session_out:?}");
+            assert!(
+                String::from_utf8(stderr)
+                    .expect("utf-8")
+                    .contains("must be independent"),
+                "loud independence refusal for out={out:?} session-out={session_out:?}"
+            );
+            assert!(stdout.is_empty());
+        }
+    }
+
+    /// Tier-2 P2W finding 5'' (defensive): `run_report_live`
+    /// refuses the CHAINED counterexample before any capture in
+    /// BOTH directions (exit 1 with the independence diagnostic —
+    /// the args layer refuses the same shapes at exit 2).
+    #[test]
+    fn report_live_chained_destinations_refuse_before_capture() {
+        let scratch =
+            kryprobe_testkit::TempDir::named("p2w-fix3-chained-live").expect("scratch dir");
+        let data = scratch.path().join("data");
+        std::fs::create_dir(&data).expect("data dir");
+        let target = scratch.path().join("target");
+        std::fs::create_dir(&target).expect("target dir");
+        std::os::unix::fs::symlink("../target", data.join("view")).expect("view symlink");
+        std::os::unix::fs::symlink("data/view", scratch.path().join("shortcut"))
+            .expect("shortcut symlink");
+        let entry = data.join("view");
+        let nested = scratch.path().join("shortcut").join("raw.json");
+        for (out, session_out) in [(&entry, &nested), (&nested, &entry)] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_report_live(
+                "kernel-crypto",
+                Some(1),
+                ReportFormat::Human,
+                Some(out.as_path()),
+                None,
+                LifecycleProfile::ApiReturns,
+                false,
+                false,
+                true,
+                Some(session_out.as_path()),
+                &FilterArgs::default(),
+                GroupBy::None,
+                None,
+                None,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code, 1, "out={out:?} session-out={session_out:?}");
+            assert!(
+                String::from_utf8(stderr)
+                    .expect("utf-8")
+                    .contains("must be independent"),
+                "loud independence refusal for out={out:?} session-out={session_out:?}"
+            );
+            assert!(stdout.is_empty());
+        }
     }
 }
