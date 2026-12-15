@@ -116,6 +116,8 @@ class BodyAccounting(unittest.TestCase):
             ("kryprobe-cli", "p2bc_session",
              "p2bc_interrupt_during_canary_writes_interrupted_v1"): (
                 "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2d_live", "p2d_exclude_selftest_live"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
             ("kryprobe-cli", "live_k5", "attribution_golden_python"): (
                 "bpftrace", "digest-emitting-kernel-shape"),
             ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): ("nogroup",),

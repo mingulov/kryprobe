@@ -477,6 +477,7 @@ pub(crate) mod fixtures {
             stashed_terminal: None,
             terminal_reconcile: None,
             api_session: None,
+            capture_window: None,
         }
     }
 

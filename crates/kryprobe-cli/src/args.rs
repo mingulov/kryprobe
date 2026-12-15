@@ -193,6 +193,9 @@ pub enum Command {
         profile: LifecycleProfile,
         /// Explicitly expose sampled kernel stack IPs in live api-returns JSON.
         expose_stack_ips: bool,
+        /// Hide proven-selftest rows from the live human/JSON render
+        /// (raw rows preserved; excluded totals rendered).
+        exclude_selftest: bool,
         /// Post-ingestion submitter filter (all-`None` disables).
         filter: FilterArgs,
         /// Workload row grouping (`None` keeps the historical render).
@@ -490,7 +493,7 @@ exits: 0 complete coverage; 1 internal failure; 2 usage/invalid
 
 const REPORT_HELP: &str = "\
 usage: kryprobe report FILE
-       kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
+       kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
 Validate + render a stream or stored workload report (FILE), or
 bounded system-wide capture + render (live mode needs --system;
@@ -505,6 +508,7 @@ flags (live mode):
   --token PATH           explicit token pin (unqualified; fails closed)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --expose-stack-ips    include numeric stack IPs (sensitive; requires --format json, api-returns)
+  --exclude-selftest    hide proven-selftest rows (gated canary only; raw kept, totals rendered; human/json only)
   --filter-pid N         WHO display filter: only rows with submitter TGID N (post-ingestion)
   --filter-uid N         WHO display filter: only rows with submitter uid N (post-ingestion)
   --filter-comm S        WHO display filter: only rows with submitter comm S (post-ingestion)
@@ -522,6 +526,15 @@ filter — a filtered and an unfiltered capture of the same fixture
 render identical aggregate totals. Tallies ride the FILTER line,
 coverage counters, and the session envelope; an admitted completion
 follows its request.
+
+selftest (--exclude-selftest): hides WHO rows with proven canary
+provenance (gated session, capture tgid, fully pre-live key) from
+the live human/JSON render. Raw rows are preserved (stored
+evidence keeps everything), excluded totals render with the raw =
+visible + excluded identity, and uncertain rows — including a
+same-algorithm user workload — stay visible. Kernel-selftest
+traffic has no proven mark yet and stays visible. Human/json
+only (jsonl stays raw; workload reports split pre-live already).
 
 workload views (--group-by, --filter-cgroup-id, --format
 workload-json): render the common typed workload report instead of
@@ -939,6 +952,60 @@ mod tests {
     }
 
     #[test]
+    fn report_exclude_selftest_grammar() {
+        // P2D: the flag parses on the historical live views (human +
+        // json), and its help line names the scope.
+        for format in ["human", "json"] {
+            let parsed = parse(&argv(&[
+                "report",
+                "--system",
+                "--format",
+                format,
+                "--exclude-selftest",
+            ]))
+            .expect("flag parses");
+            assert!(matches!(
+                parsed.command,
+                Command::ReportLive {
+                    exclude_selftest: true,
+                    ..
+                }
+            ));
+        }
+        assert!(
+            subcommand_help("report")
+                .expect("report help")
+                .contains("--exclude-selftest")
+        );
+        // jsonl is a raw evidence export: filtering would destroy
+        // evidence, so the pairing refuses loudly.
+        assert!(
+            parse(&argv(&[
+                "report",
+                "--system",
+                "--format",
+                "jsonl",
+                "--exclude-selftest"
+            ]))
+            .is_err()
+        );
+        // Workload mode splits pre-live canary rows by construction:
+        // the flag refuses there too rather than no-op silently.
+        for extra in [
+            vec!["--group-by", "cgroup"],
+            vec!["--filter-cgroup-id", "42"],
+            vec!["--format", "workload-json"],
+        ] {
+            let mut words = vec!["report", "--system", "--exclude-selftest"];
+            words.extend(extra);
+            assert!(parse(&argv(&words)).is_err(), "{words:?} refuses");
+        }
+        // Other commands do not take the flag.
+        assert!(parse(&argv(&["watch", "--system", "--exclude-selftest"])).is_err());
+        assert!(parse(&argv(&["report", "stored.jsonl", "--exclude-selftest"])).is_err());
+    }
+
+    #[test]
     fn report_live_needs_system_scope() {
         // `report FILE` still renders a file; any `--flag` selects the
         // live grammar, which requires `--system`.
@@ -956,6 +1023,7 @@ mod tests {
                 token: None,
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
+                exclude_selftest: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -983,6 +1051,7 @@ mod tests {
                 token: None,
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
+                exclude_selftest: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -1001,6 +1070,7 @@ mod tests {
                 token: None,
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
+                exclude_selftest: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -1202,6 +1272,7 @@ mod tests {
                 token: None,
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
+                exclude_selftest: false,
                 filter: FilterArgs::default(),
                 group_by: GroupBy::Cgroup,
                 filter_cgroup_id: None,
@@ -1588,6 +1659,7 @@ mod tests {
                 token: None,
                 profile: LifecycleProfile::RequestLifecycle,
                 expose_stack_ips: false,
+                exclude_selftest: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,
@@ -1664,6 +1736,7 @@ mod tests {
                 token: Some(PathBuf::from("t")),
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
+                exclude_selftest: false,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
                 filter_cgroup_id: None,

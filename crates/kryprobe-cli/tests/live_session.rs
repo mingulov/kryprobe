@@ -974,6 +974,7 @@ mod live_proof_outcome_tests {
             stashed_terminal: None,
             terminal_reconcile: None,
             api_session: None,
+            capture_window: None,
         }
     }
 
@@ -4877,6 +4878,88 @@ fn observation_cap_counts_omissions() {
         outcome.terminal_state,
         kryprobe_core::session::SessionState::Finalized
     );
+    // P2D fix1 (tier-2 finding 3): the cap-triggered loop break
+    // records a window reason (no bare `complete` + `none`).
+    assert_eq!(
+        outcome
+            .capture_window
+            .as_ref()
+            .expect("capture window")
+            .stop_reason
+            .as_deref(),
+        Some("observation_cap"),
+        "cap-triggered loop break records a window reason"
+    );
+}
+
+#[test]
+fn observation_cap_teardown_only_omissions_keep_no_window_reason() {
+    let _suite = suite_guard();
+    // P2D fix1 (tier-2 finding 3, second half): omissions the
+    // stop-phase drains add AFTER the loop already broke (here the
+    // loop fills exactly to the cap and stops on the stop flag —
+    // the cap never triggers the break) are still counted in
+    // integrity, but the window keeps no stop reason — teardown
+    // loss must not wear the cap label.
+    use kryprobe_core::kcrypto::Terminal;
+    kryprobe_privilege::host::SIGINT_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut controller = attached_controller();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let batch = |base: u64, len: u64| {
+        (base..base + len)
+            .map(|id| lifecycle_record(id, Terminal::Sync(0)))
+            .collect::<Vec<_>>()
+    };
+    let mut sensor = BurstLifecycleSensor {
+        drains: vec![(60_000, false), (40_000, false)],
+        takes: vec![batch(0, 60_000), batch(60_000, 40_000)],
+        finish_records: (100_000..100_010)
+            .map(|id| lifecycle_record(id, Terminal::Sync(0)))
+            .collect(),
+        finish_staged: false,
+        ledger: lifecycle_test_ledger(100_010, 100_010, 0),
+        now: 999,
+        drain_calls: std::sync::atomic::AtomicU64::new(0),
+        take_calls: std::sync::atomic::AtomicU64::new(0),
+        stop_after_drains: 3, // the stop flag (not the cap) ends the loop
+        stop: &stop,
+        quiet_gate: None,
+        delivered: None,
+        stop_on_wait: false,
+    };
+    let backend = kryprobe_privilege::kcrypto_lifecycle::backend::LifecycleBackend::new();
+    let outcome = kryprobe_cli::live::drive_lifecycle_session(
+        &lifecycle_live_config(),
+        &backend,
+        &mut sensor,
+        &stop,
+        7,
+        kryprobe_core::ids::SessionId::new(1),
+        kryprobe_core::ids::PlanGeneration::new(1),
+        &kryprobe_core::ids::IdIssuer::default(),
+        &mut controller,
+        None,
+    )
+    .expect("session finalizes");
+    assert_eq!(outcome.observations.len(), 100_000, "cap filled exactly");
+    assert_eq!(
+        outcome.integrity.budget_omissions, 10,
+        "teardown drops still attested: {:?}",
+        outcome.integrity
+    );
+    assert_eq!(
+        outcome
+            .capture_window
+            .as_ref()
+            .expect("capture window")
+            .stop_reason,
+        None,
+        "teardown-only omissions keep no window reason"
+    );
+    assert_eq!(
+        outcome.terminal_state,
+        kryprobe_core::session::SessionState::Finalized
+    );
 }
 
 /// P2/K05: lifecycle backend whose terminal accounting fails — the
@@ -5217,6 +5300,7 @@ fn report_live_unwritable_out_reaches_live_handler() {
         None,
         profile,
         false,
+        false,
         &kryprobe_cli::args::FilterArgs::default(),
         kryprobe_report::workload::GroupBy::None,
         None,
@@ -5253,6 +5337,7 @@ fn report_live_unwritable_out_reaches_live_handler() {
         Some(&bad),
         None,
         profile,
+        false,
         false,
         &kryprobe_cli::args::FilterArgs::default(),
         kryprobe_report::workload::GroupBy::None,
