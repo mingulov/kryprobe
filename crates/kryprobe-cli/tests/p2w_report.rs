@@ -1896,7 +1896,10 @@ fn p2w_read_error_fails_loud_pin() {
     let mut cmd = std::process::Command::new("sh");
     cmd.args([
         "-c",
-        "echo 'kryprobe: readiness state=canary' >&2; echo 'wrote session /tmp/p2w-pin/raw.json' >&2; printf '\\xff\\n' >&2; echo body",
+        // Octal `\377`, not `\xff`: dash (CI's /bin/sh) does not
+        // interpret `\xHH`, so the hex form emits literal text there
+        // and the pin fails; octal is POSIX-mandated everywhere.
+        "echo 'kryprobe: readiness state=canary' >&2; echo 'wrote session /tmp/p2w-pin/raw.json' >&2; printf '\\377\\n' >&2; echo body",
     ]);
     let child = BinaryChild::spawn_command(cmd, None);
     let harvested = std::panic::catch_unwind(AssertUnwindSafe(|| {
