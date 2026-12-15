@@ -974,6 +974,7 @@ mod live_proof_outcome_tests {
             stashed_terminal: None,
             terminal_reconcile: None,
             api_session: None,
+            capture_window: None,
         }
     }
 
@@ -5217,6 +5218,7 @@ fn report_live_unwritable_out_reaches_live_handler() {
         None,
         profile,
         false,
+        false,
         &kryprobe_cli::args::FilterArgs::default(),
         kryprobe_report::workload::GroupBy::None,
         None,
@@ -5253,6 +5255,7 @@ fn report_live_unwritable_out_reaches_live_handler() {
         Some(&bad),
         None,
         profile,
+        false,
         false,
         &kryprobe_cli::args::FilterArgs::default(),
         kryprobe_report::workload::GroupBy::None,

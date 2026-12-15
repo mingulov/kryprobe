@@ -16,6 +16,7 @@ use crate::live::{
 use crate::request_filter::{
     EVIDENCE_VERSION, apply_request_filter, context_filter, push_filter_counters,
 };
+use crate::selftest_filter::{self, SelftestExclusion};
 use crate::workload::{
     WorkloadFinishOpts, finish_workload_report, precheck_metadata_file, render_workload_text,
     workload_exit_code,
@@ -23,11 +24,12 @@ use crate::workload::{
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::kcrypto_lifecycle::sensor::EnrichmentStatus;
 use kryprobe_report::workload::{
-    GroupBy, ReportVersion, WindowState, render_legacy_v1, report_from_bytes,
+    GroupBy, ReportVersion, WindowState, WorkloadWindow, render_legacy_v1, render_window_line,
+    report_from_bytes,
 };
 use kryprobe_report::{
-    KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1, KCRYPTO_LIFECYCLE_V2, ReportError,
-    SessionWriteError, SessionWriter, lifecycle_payload, write_str_atomic,
+    ApiTerminalState, KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1, KCRYPTO_LIFECYCLE_V2,
+    ReportError, SessionWriteError, SessionWriter, lifecycle_payload, write_str_atomic,
 };
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
@@ -436,11 +438,65 @@ fn run_report_file_api_session(
     let mut text = String::from_utf8(canonical).unwrap_or_default();
     text.push('\n');
     let code = match session.terminal.state {
-        kryprobe_report::ApiTerminalState::Complete => 0,
-        kryprobe_report::ApiTerminalState::Interrupted
-        | kryprobe_report::ApiTerminalState::Failed => 3,
+        ApiTerminalState::Complete => 0,
+        ApiTerminalState::Interrupted | ApiTerminalState::Failed => 3,
     };
     emit_stdout_text(stdout, stderr, "report", &text, code)
+}
+
+/// Whether one live outcome validates as `complete` (P2D finding-1
+/// join): uninterrupted, no missing coverage dimensions, AND no
+/// failed/interrupted session/v1 terminal. A terminally-failed
+/// session never validates no matter what `live_since` was emitted —
+/// the v1 terminal joins the verdict explicitly (a counted-set
+/// who/agg mismatch fails v1 without poisoning coverage, so the
+/// coverage gate alone cannot carry this). Shared by the JSON
+/// `verdict.status` and the live exit code below.
+fn live_validated(outcome: &LiveOutcome) -> bool {
+    if outcome.interrupted
+        || !kryprobe_report::live_render::trailer_dims(&outcome.coverage).is_empty()
+    {
+        return false;
+    }
+    outcome
+        .api_session
+        .as_ref()
+        .is_none_or(|session| session.terminal.state == ApiTerminalState::Complete)
+}
+
+/// One live outcome's human `WINDOW` window: the interrupted flag is
+/// the state word (a full-length window reads `complete` even when
+/// coverage is partial — validation rides the verdict/exit, not the
+/// state), durations and stop reason ride the capture facts (an
+/// absent window renders `unknown`/`none` — never fabricated).
+fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
+    let window = outcome.capture_window.as_ref();
+    WorkloadWindow {
+        state: if outcome.interrupted {
+            WindowState::Interrupted
+        } else {
+            WindowState::Complete
+        },
+        requested_duration_ns: window.and_then(|w| w.requested_duration_ns),
+        actual_duration_ns: window.and_then(|w| w.actual_duration_ns),
+        stop_reason: window.and_then(|w| w.stop_reason.clone()),
+    }
+}
+
+/// Renders the `--exclude-selftest` totals line: excluded rows/calls
+/// plus the `raw = visible + excluded` identity over the keyed who
+/// population. Ungated renders name the missing gate (nothing was
+/// proven, so nothing hid).
+fn render_excluded_line(totals: &SelftestExclusion, gated: bool) -> String {
+    format!(
+        "excluded selftest: rows={} calls={} (raw {} = visible {} + excluded {}{})\n",
+        totals.excluded_rows,
+        totals.excluded_calls,
+        totals.raw_who_calls,
+        totals.visible_who_calls,
+        totals.excluded_calls,
+        if gated { "" } else { "; no gated session" },
+    )
 }
 
 /// Resolves an undeclared stream: buffers prefix+rest up to 1 MiB+1
@@ -674,8 +730,11 @@ fn run_report_file_legacy(
 
 /// Renders one outcome as a single JSON doc plus a trailing newline:
 /// brief-exact keys in brief order (`observations`, `coverage`,
-/// `integrity`, `enrichment`, `verdict`), with the `doctor`-shaped
-/// verdict `{status, missing}`. Serialized straight into one growing buffer
+/// `integrity`, `fence`, `fips`, `enrichment`, `verdict`,
+/// `capture_window`, plus `excluded_selftest` under
+/// `--exclude-selftest`), with the `doctor`-shaped verdict
+/// `{status, missing}` plus the P2D `interrupted` word. Serialized
+/// straight into one growing buffer
 /// (M7: a `json!` map would sort the keys, and four `to_string`s plus
 /// `format!` would peak at ~2× the doc size); byte-identical to the
 /// piece-assembled form.
@@ -694,15 +753,16 @@ fn run_report_file_legacy(
 /// Public calls redact sampled kernel stack IPs; only the private
 /// explicit-opt-in path can render them.
 pub fn render_report_json(outcome: &LiveOutcome) -> Result<String, String> {
-    render_report_json_with_privacy(outcome, false)
+    render_report_json_with_privacy(outcome, false, None)
 }
 
 fn render_report_json_with_privacy(
     outcome: &LiveOutcome,
     expose_stack_ips: bool,
+    excluded: Option<SelftestExclusion>,
 ) -> Result<String, String> {
     let missing = kryprobe_report::live_render::trailer_dims(&outcome.coverage);
-    let status = if !outcome.interrupted && missing.is_empty() {
+    let status = if live_validated(outcome) {
         "complete"
     } else {
         "partial"
@@ -783,7 +843,65 @@ fn render_report_json_with_privacy(
     buf.extend_from_slice(b"\",\"missing\":");
     serde_json::to_writer(&mut buf, &missing)
         .map_err(|err| format!("defect: verdict dims do not serialize: {err}"))?;
-    buf.extend_from_slice(b"}}\n");
+    // P2D: SIGINT is a verdict word (a clean partial and an
+    // interrupted window both read `partial` + exit 3 — the
+    // `interrupted` word plus `capture_window.stop_reason` tell
+    // them apart).
+    buf.extend_from_slice(b",\"interrupted\":");
+    buf.extend_from_slice(outcome.interrupted.to_string().as_bytes());
+    buf.extend_from_slice(b"}");
+    // P2D capture window: mirrors the v4 window fields
+    // (`requested_duration_ns`, `actual_duration_ns`, `stop_reason`;
+    // u64-as-string like the v4 codec, null where never captured —
+    // hand-fed fixtures render null, never zeros).
+    buf.extend_from_slice(b",\"capture_window\":");
+    match outcome.capture_window.as_ref() {
+        None => buf.extend_from_slice(b"null"),
+        Some(window) => {
+            buf.extend_from_slice(b"{\"requested_duration_ns\":");
+            match window.requested_duration_ns {
+                None => buf.extend_from_slice(b"null"),
+                Some(ns) => {
+                    buf.extend_from_slice(b"\"");
+                    buf.extend_from_slice(ns.to_string().as_bytes());
+                    buf.extend_from_slice(b"\"");
+                }
+            }
+            buf.extend_from_slice(b",\"actual_duration_ns\":");
+            match window.actual_duration_ns {
+                None => buf.extend_from_slice(b"null"),
+                Some(ns) => {
+                    buf.extend_from_slice(b"\"");
+                    buf.extend_from_slice(ns.to_string().as_bytes());
+                    buf.extend_from_slice(b"\"");
+                }
+            }
+            buf.extend_from_slice(b",\"stop_reason\":");
+            match window.stop_reason.as_deref() {
+                None => buf.extend_from_slice(b"null"),
+                Some(reason) => serde_json::to_writer(&mut buf, reason)
+                    .map_err(|err| format!("defect: stop reason does not serialize: {err}"))?,
+            }
+            buf.extend_from_slice(b"}");
+        }
+    }
+    // P2D: `--exclude-selftest` totals ride the doc they filter
+    // (absent without the flag): excluded rows/calls plus the
+    // `raw = visible + excluded` identity over the keyed who
+    // population, so a filtered render stays auditable.
+    if let Some(totals) = excluded {
+        buf.extend_from_slice(b",\"excluded_selftest\":{");
+        buf.extend_from_slice(b"\"excluded_rows\":");
+        buf.extend_from_slice(totals.excluded_rows.to_string().as_bytes());
+        buf.extend_from_slice(b",\"excluded_calls\":");
+        buf.extend_from_slice(totals.excluded_calls.to_string().as_bytes());
+        buf.extend_from_slice(b",\"raw_who_calls\":");
+        buf.extend_from_slice(totals.raw_who_calls.to_string().as_bytes());
+        buf.extend_from_slice(b",\"visible_who_calls\":");
+        buf.extend_from_slice(totals.visible_who_calls.to_string().as_bytes());
+        buf.extend_from_slice(b"}");
+    }
+    buf.extend_from_slice(b"}\n");
     String::from_utf8(buf).map_err(|err| format!("defect: report JSON is not UTF-8: {err}"))
 }
 
@@ -1044,7 +1162,9 @@ fn finish_report_live(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    finish_report_live_with_privacy(result, format, out, filter, workload, false, stdout, stderr)
+    finish_report_live_with_privacy(
+        result, format, out, filter, workload, false, false, stdout, stderr,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1055,6 +1175,7 @@ fn finish_report_live_with_privacy(
     filter: &FilterArgs,
     workload: Option<&WorkloadFinishOpts>,
     expose_stack_ips: bool,
+    exclude_selftest: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
@@ -1073,6 +1194,20 @@ fn finish_report_live_with_privacy(
     }
     if let Some(opts) = workload {
         return finish_report_workload(&outcome, opts, format, out, stdout, stderr);
+    }
+    // P2D: `--exclude-selftest` cuts first (provenance is
+    // capture truth; the submitter view below filters the visible
+    // remainder, so its tallies stay coherent with the render).
+    // Without the flag the totals stay `None` and every surface
+    // keeps its unfiltered shape.
+    let mut excluded = None;
+    if exclude_selftest {
+        let (visible, totals) = selftest_filter::exclude_selftest_rows(
+            std::mem::take(&mut outcome.observations),
+            outcome.api_session.as_ref(),
+        );
+        outcome.observations = visible;
+        excluded = Some(totals);
     }
     // P6-N3: post-ingestion filter (inactive filters skip entirely —
     // unfiltered sessions keep their exact existing bytes).
@@ -1099,14 +1234,10 @@ fn finish_report_live_with_privacy(
     }
     // 4B-M5: an interrupted window is partial evidence even when
     // every measured dimension held (the notice itself moved above the
-    // workload dispatch — v0.4.0 A5).
-    let code = if !outcome.interrupted
-        && kryprobe_report::live_render::trailer_dims(&outcome.coverage).is_empty()
-    {
-        0
-    } else {
-        3
-    };
+    // workload dispatch — v0.4.0 A5). P2D: the exit joins the v1
+    // terminal too (finding-1 — a failed session exits 3 even with
+    // otherwise-clean coverage).
+    let code = if live_validated(&outcome) { 0 } else { 3 };
     // R1 stop wall: render + write join the session spans below.
     let t_render = std::time::Instant::now();
     let text = match format {
@@ -1124,24 +1255,31 @@ fn finish_report_live_with_privacy(
             // T07-R2-09: the enrichment verdict trailers the human
             // report (same line as `watch` — one shared renderer).
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
-            // v0.4.0 B3: a saved human report outlives its stderr, so an
-            // interrupted window marks the saved bytes (stdout keeps the
-            // stderr notice only). No v4 guard here (tier-1 finding 5):
-            // this live-tables path has no report version in scope and
-            // carries no WINDOW line — P2D must keep the suffix v3-only
-            // when it wires the gated live CLI.
-            if outcome.interrupted && out.is_some() {
-                text.push_str(INTERRUPTED_WINDOW_LINE);
+            // P2D: every live human render carries the full WINDOW
+            // line (stdout and saved bytes alike — the v0.4.0 B3
+            // saved-only suffix is gone from this path, which
+            // resolves the tier-1 finding-5 P2D obligation: the
+            // state-only suffix stays v3-only — v3 replay plus the
+            // v3 live-workload save — so a gated live save can never
+            // carry both lines).
+            text.push_str(&render_window_line(&live_window_of(&outcome)));
+            if let Some(totals) = excluded {
+                text.push_str(&render_excluded_line(
+                    &totals,
+                    outcome.api_session.is_some(),
+                ));
             }
             text
         }
-        ReportFormat::Json => match render_report_json_with_privacy(&outcome, expose_stack_ips) {
-            Ok(text) => text,
-            Err(err) => {
-                let _ = writeln!(stderr, "report: cannot render JSON: {err}");
-                return 1;
+        ReportFormat::Json => {
+            match render_report_json_with_privacy(&outcome, expose_stack_ips, excluded) {
+                Ok(text) => text,
+                Err(err) => {
+                    let _ = writeln!(stderr, "report: cannot render JSON: {err}");
+                    return 1;
+                }
             }
-        },
+        }
         ReportFormat::WorkloadJson => {
             // Defensive: `run_report_live` always pairs
             // workload-json with workload mode (the branch above),
@@ -1263,6 +1401,7 @@ pub fn run_report_live(
     token: Option<&Path>,
     profile: LifecycleProfile,
     expose_stack_ips: bool,
+    exclude_selftest: bool,
     filter: &FilterArgs,
     group_by: GroupBy,
     filter_cgroup_id: Option<u64>,
@@ -1343,6 +1482,7 @@ pub fn run_report_live(
         filter,
         workload_mode.then_some(&opts),
         expose_stack_ips,
+        exclude_selftest,
         stdout,
         stderr,
     )
@@ -1580,6 +1720,7 @@ mod tests {
             &FilterArgs::default(),
             None,
             true,
+            false,
             &mut stdout,
             &mut stderr,
         );
@@ -1633,6 +1774,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "capture_window",
                 "coverage",
                 "enrichment",
                 "fence",
@@ -1643,6 +1785,16 @@ mod tests {
             ]
         );
         assert!(text.starts_with("{\"observations\":"), "brief key order");
+        // P2D: the capture window closes the doc (mirrors the v4
+        // window fields; the hand-fed fixture renders null, and no
+        // `excluded_selftest` rides without the flag).
+        assert!(
+            text.ends_with(",\"capture_window\":null}\n"),
+            "capture_window placement: {text}"
+        );
+        assert!(!text.contains("excluded_selftest"), "no cut, no totals");
+        assert_eq!(doc["capture_window"], serde_json::Value::Null);
+        assert_eq!(doc["verdict"]["interrupted"], false);
         // D4.3: the fence outcome rides between integrity and
         // enrichment; the aggregate fixture closes no fence (null).
         assert!(
@@ -1899,6 +2051,7 @@ mod tests {
             None,
             LifecycleProfile::RequestLifecycle,
             false,
+            false,
             &FilterArgs::default(),
             kryprobe_report::workload::GroupBy::None,
             None,
@@ -2081,8 +2234,17 @@ mod tests {
         // T07-R2-09: the enrichment verdict trailers the tables
         // (aggregate fixture: honestly not attempted).
         assert!(
-            human.ends_with("enrichment: not attempted (profile snapshots no registry)\n"),
+            human.contains("enrichment: not attempted (profile snapshots no registry)\n"),
             "enrichment trailer: {human}"
+        );
+        // P2D: the WINDOW line closes the live human render (the
+        // hand-fed fixture carries no capture facts — unknown, never
+        // zeros).
+        assert!(
+            human.ends_with(
+                "WINDOW state=complete requested_duration_ns=unknown actual_duration_ns=unknown stop_reason=none\n"
+            ),
+            "window trailer: {human}"
         );
         // Gaps → 3 (findings stand: the tables still render).
         let mut stdout = Vec::new();
@@ -2202,6 +2364,8 @@ mod tests {
         human_text.push_str(&crate::live::render_enrichment_line(
             &json_fixture().enrichment,
         ));
+        // P2D: the live human render closes with the WINDOW line.
+        human_text.push_str(&render_window_line(&live_window_of(&json_fixture())));
         assert_eq!(
             std::fs::read(&human).expect("read human out file"),
             human_text.as_bytes()
@@ -2511,6 +2675,7 @@ mod tests {
             None,
             LifecycleProfile::RequestLifecycle,
             false,
+            false,
             &FilterArgs::default(),
             kryprobe_report::workload::GroupBy::None,
             None,
@@ -2703,6 +2868,7 @@ mod tests {
             Some(&good),
             None,
             LifecycleProfile::RequestLifecycle,
+            false,
             false,
             &FilterArgs::default(),
             kryprobe_report::workload::GroupBy::None,
@@ -2952,6 +3118,18 @@ mod tests {
         assert!(
             text.contains("window: interrupted by SIGINT (partial window)"),
             "replay marks the stored cut window:\n{text}"
+        );
+        // P2D: the v3 line stays byte-identical and state-only — no
+        // full WINDOW line, no durations, no stop reason ever.
+        assert!(
+            text.ends_with("window: interrupted by SIGINT (partial window)\n"),
+            "v3 suffix is the exact closing line:\n{text}"
+        );
+        assert!(
+            !text.contains("WINDOW ")
+                && !text.contains("duration_ns")
+                && !text.contains("stop_reason"),
+            "v3 never gains v4 window words:\n{text}"
         );
         assert!(
             stderr.is_empty(),
@@ -3478,5 +3656,429 @@ mod tests {
         let mut stderr = Vec::new();
         assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
         assert!(stdout.is_empty());
+    }
+
+    /// P2D gated outcome: healthy coverage, a canary key fully
+    /// pre-live at the capture tgid (two cumulative ticks), a
+    /// same-algorithm user key fully measured at a foreign tgid, the
+    /// v1 session from the real producer, and populated capture
+    /// facts. `terminal` selects the v1 terminal state.
+    fn gated_session(
+        terminal: kryprobe_report::ApiTerminalState,
+        stop: Option<&str>,
+    ) -> kryprobe_report::ApiReturnSession {
+        use kryprobe_report::api_session::{
+            ApiSessionAssembly, SessionBoundaryRow, SessionTerminalRow, assemble_api_session,
+        };
+        let row = |kh: u64, tgid: u32, calls: u64| SessionTerminalRow {
+            kh,
+            family: 3,
+            op: 5,
+            result: 0,
+            context: 0,
+            algorithm: "sha256".to_string(),
+            driver: None,
+            cgroup_id: 42,
+            tgid,
+            uid: 1000,
+            start_ns: 555,
+            execution_kind: kryprobe_core::workload::ExecutionKind::Proc,
+            calls,
+        };
+        assemble_api_session(ApiSessionAssembly {
+            session_id: "0123456789abcdef0123456789abcdef".to_string(),
+            kernel_identity: "6.12.0-test".to_string(),
+            readiness: kryprobe_report::ReadinessReceipt {
+                canary_seen: 32,
+                canary_expected: 32,
+                counted_family: "ahash".to_string(),
+                counted_op: "digest".to_string(),
+                counted_algorithm: "sha256".to_string(),
+                attach_coverage: kryprobe_report::AttachCoverage::Complete,
+                live_since_ns: Some(2_000),
+                failure_reason: None,
+                foreign_error_rows: 0,
+                driven_agg_calls: 40,
+                driven_who_calls: 40,
+                ktot_gap: Some(0),
+                capture_tgid: 4242,
+            },
+            boundary: vec![SessionBoundaryRow {
+                kh: 0xc1,
+                tgid: 4242,
+                calls: 32,
+            }],
+            pre_stamp_ns: 1_000,
+            terminal_rows: vec![row(0xc1, 4242, 32), row(0xc2, 7777, 100)],
+            terminal_ns: 9_000,
+            started_ns: 500,
+            consistency: kryprobe_core::workload::SnapshotConsistency::Quiescent,
+            terminal: kryprobe_report::ApiSessionTerminal {
+                state: terminal,
+                stop_reason: stop.map(str::to_owned),
+                ended_ns: 9_000,
+            },
+        })
+        .expect("gated v1 assembles")
+    }
+
+    fn gated_outcome() -> LiveOutcome {
+        let mut outcome = json_fixture();
+        outcome.observations = vec![
+            who_obs(1, 0xc1, 4242, "canaryx", 0, 20),
+            who_obs(2, 0xc2, 7777, "userx", 1000, 100),
+            who_obs(3, 0xc1, 4242, "canaryx", 0, 32),
+        ];
+        outcome.api_session = Some(gated_session(ApiTerminalState::Complete, None));
+        outcome.capture_window = Some(crate::live::LiveCaptureWindow {
+            requested_duration_ns: Some(8_000_000_000),
+            actual_duration_ns: Some(7_000),
+            stop_reason: None,
+        });
+        outcome
+    }
+
+    /// P2D: clean partial completion and SIGINT both exit 3 but stay
+    /// distinguishable in live JSON (`interrupted` + `stop_reason`).
+    #[test]
+    fn live_json_distinguishes_clean_partial_vs_sigint() {
+        // Clean complete: status complete, uninterrupted, no stop.
+        let text = render_report_json(&gated_outcome()).expect("renders");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parses");
+        assert_eq!(doc["verdict"]["status"], "complete");
+        assert_eq!(doc["verdict"]["interrupted"], false);
+        assert_eq!(
+            doc["capture_window"]["stop_reason"],
+            serde_json::Value::Null
+        );
+        // Clean partial (gaps, no SIGINT): partial + uninterrupted +
+        // null stop — exit 3 without an interruption word.
+        let text = render_report_json(&partial_fixture()).expect("renders");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parses");
+        assert_eq!(doc["verdict"]["status"], "partial");
+        assert_eq!(doc["verdict"]["interrupted"], false);
+        assert_eq!(doc["capture_window"], serde_json::Value::Null);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(partial_fixture()),
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3);
+        // SIGINT: partial + interrupted + named stop — exit 3 WITH
+        // the interruption word.
+        let mut outcome = gated_outcome();
+        outcome.interrupted = true;
+        outcome.capture_window.as_mut().expect("window").stop_reason = Some("sigint".to_string());
+        let text = render_report_json(&outcome).expect("renders");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parses");
+        assert_eq!(doc["verdict"]["status"], "partial");
+        assert_eq!(doc["verdict"]["interrupted"], true);
+        assert_eq!(doc["capture_window"]["stop_reason"], "sigint");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(outcome),
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3);
+    }
+
+    /// P2D: the live `capture_window` mirrors the v4 window fields —
+    /// u64-as-string durations like the v4 codec, nullable stop.
+    #[test]
+    fn live_json_capture_window_values() {
+        let text = render_report_json(&gated_outcome()).expect("renders");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parses");
+        assert_eq!(
+            doc["capture_window"],
+            serde_json::json!({
+                "requested_duration_ns": "8000000000",
+                "actual_duration_ns": "7000",
+                "stop_reason": null,
+            })
+        );
+    }
+
+    /// P2D finding-1 honor: a terminally-failed v1 never validates
+    /// the live surfaces — JSON status reads partial and the exit is
+    /// 3 even with otherwise-clean coverage, and the stop reason
+    /// names the v1 failure on both JSON and human.
+    #[test]
+    fn failed_v1_session_never_validates_live() {
+        let mut outcome = gated_outcome();
+        outcome.api_session = Some(gated_session(
+            ApiTerminalState::Failed,
+            Some("terminal_reconcile:agg=100,who=99"),
+        ));
+        outcome.capture_window.as_mut().expect("window").stop_reason =
+            Some("terminal_reconcile:agg=100,who=99".to_string());
+        assert!(!live_validated(&outcome));
+        let text = render_report_json(&outcome).expect("renders");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parses");
+        assert_eq!(doc["verdict"]["status"], "partial");
+        assert_eq!(doc["verdict"]["interrupted"], false);
+        assert_eq!(
+            doc["capture_window"]["stop_reason"],
+            "terminal_reconcile:agg=100,who=99"
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(outcome.clone()),
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3, "failed v1 exits 3 on clean coverage");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live(
+            Ok(outcome),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 3);
+        let human = String::from_utf8(stdout).expect("utf-8");
+        assert!(
+            human.contains("WINDOW state=complete")
+                && human.contains("stop_reason=terminal_reconcile:agg=100,who=99"),
+            "human names the v1 failure: {human}"
+        );
+    }
+
+    /// P2D finding-5 resolution: the live-tables path renders exactly
+    /// one full WINDOW line and never the v3-only suffix — gated or
+    /// ungated, stdout or saved file (stdout and file carry the same
+    /// window bytes).
+    #[test]
+    fn live_tables_window_line_never_doubles_suffix() {
+        for gated in [false, true] {
+            let mut outcome = if gated {
+                let mut outcome = gated_outcome();
+                outcome.api_session =
+                    Some(gated_session(ApiTerminalState::Interrupted, Some("sigint")));
+                outcome
+            } else {
+                json_fixture()
+            };
+            outcome.interrupted = true;
+            outcome.capture_window = Some(crate::live::LiveCaptureWindow {
+                requested_duration_ns: Some(8_000_000_000),
+                actual_duration_ns: Some(1_500),
+                stop_reason: Some("sigint".to_string()),
+            });
+            let scratch = kryprobe_testkit::TempDir::named("p2d-window").expect("scratch dir");
+            let file = scratch.path().join(format!("live-{gated}.txt"));
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = finish_report_live(
+                Ok(outcome),
+                ReportFormat::Human,
+                Some(&file),
+                &FilterArgs::default(),
+                None,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code, 3);
+            assert!(stdout.is_empty(), "file mode prints no stdout");
+            let saved = std::fs::read_to_string(&file).expect("saved bytes");
+            assert_eq!(
+                saved.matches("WINDOW ").count(),
+                1,
+                "exactly one WINDOW line (gated={gated}):\n{saved}"
+            );
+            assert!(
+                !saved.contains("window: interrupted by SIGINT"),
+                "no v3 suffix on the live path (gated={gated}):\n{saved}"
+            );
+            assert!(
+                saved.contains(
+                    "WINDOW state=interrupted requested_duration_ns=8000000000 actual_duration_ns=1500 stop_reason=sigint\n"
+                ),
+                "full window values (gated={gated}):\n{saved}"
+            );
+            // Stdout carries the same window bytes as the file.
+            let mut outcome = if gated {
+                let mut outcome = gated_outcome();
+                outcome.api_session =
+                    Some(gated_session(ApiTerminalState::Interrupted, Some("sigint")));
+                outcome
+            } else {
+                json_fixture()
+            };
+            outcome.interrupted = true;
+            outcome.capture_window = Some(crate::live::LiveCaptureWindow {
+                requested_duration_ns: Some(8_000_000_000),
+                actual_duration_ns: Some(1_500),
+                stop_reason: Some("sigint".to_string()),
+            });
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = finish_report_live(
+                Ok(outcome),
+                ReportFormat::Human,
+                None,
+                &FilterArgs::default(),
+                None,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code, 3);
+            let text = String::from_utf8(stdout).expect("utf-8");
+            assert_eq!(text, saved, "stdout and file agree (gated={gated})");
+        }
+    }
+
+    /// P2D: `--exclude-selftest` end to end through the live finish —
+    /// the canary key hides on both surfaces, the same-algorithm user
+    /// workload stays visible, and the rendered totals satisfy
+    /// `raw = visible + excluded`.
+    #[test]
+    fn exclude_selftest_finish_end_to_end() {
+        // Human: canary hidden, user visible, totals line rendered.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live_with_privacy(
+            Ok(gated_outcome()),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            true,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        let human = String::from_utf8(stdout).expect("utf-8");
+        assert!(!human.contains("canaryx"), "canary hidden:\n{human}");
+        assert!(human.contains("userx"), "user visible:\n{human}");
+        assert!(
+            human.contains(
+                "excluded selftest: rows=1 calls=32 (raw 132 = visible 100 + excluded 32)\n"
+            ),
+            "totals line:\n{human}"
+        );
+        // JSON: canary observations gone, totals object present, the
+        // identity holds, and the agg row (system-wide) is untouched.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live_with_privacy(
+            Ok(gated_outcome()),
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            true,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
+        let observations = doc["observations"].as_array().expect("array");
+        assert!(
+            observations
+                .iter()
+                .all(|obs| obs["backend_payload"]["tgid"] != 4242),
+            "no canary tgid in filtered JSON"
+        );
+        assert!(
+            observations
+                .iter()
+                .any(|obs| obs["backend_payload"]["tgid"] == 7777),
+            "user tgid stays in filtered JSON"
+        );
+        assert_eq!(
+            doc["excluded_selftest"],
+            serde_json::json!({
+                "excluded_rows": 1,
+                "excluded_calls": 32,
+                "raw_who_calls": 132,
+                "visible_who_calls": 100,
+            })
+        );
+    }
+
+    /// P2D: on an ungated capture the flag excludes nothing and says
+    /// so — zeros with the missing gate named, never silence.
+    #[test]
+    fn exclude_selftest_ungated_names_missing_gate() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live_with_privacy(
+            Ok(json_fixture()),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            true,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        let human = String::from_utf8(stdout).expect("utf-8");
+        assert!(
+            human.contains("excluded selftest: rows=0 calls=0 (raw 7 = visible 7 + excluded 0; no gated session)\n"),
+            "ungated totals line:\n{human}"
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_report_live_with_privacy(
+            Ok(json_fixture()),
+            ReportFormat::Json,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            true,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0);
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
+        assert_eq!(
+            doc["excluded_selftest"],
+            serde_json::json!({
+                "excluded_rows": 0,
+                "excluded_calls": 0,
+                "raw_who_calls": 7,
+                "visible_who_calls": 7,
+            })
+        );
+    }
+
+    /// P2D finding-1 note (untouched surface): live workload reports
+    /// always carry partial capture coverage, so their exit is 3
+    /// regardless of the v4 window state — a v4 `complete` there never
+    /// validates on its own either.
+    #[test]
+    fn workload_live_partial_coverage_never_exits_zero() {
+        use kryprobe_report::workload::CoverageLevel;
+        let finished =
+            crate::workload::finish_workload_report(&workload_outcome(), &report_workload_opts())
+                .expect("assembles");
+        assert_eq!(finished.report.coverage.capture, CoverageLevel::Partial);
+        assert_eq!(workload_exit_code(&finished.report, false), 3);
     }
 }

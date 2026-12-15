@@ -476,23 +476,7 @@ impl WorkloadReport {
         if self.version == ReportVersion::V4
             && let Some(window) = &self.window
         {
-            let state = match window.state {
-                WindowState::Complete => "complete",
-                WindowState::Interrupted => "interrupted",
-            };
-            let requested = window
-                .requested_duration_ns
-                .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-            let actual = window
-                .actual_duration_ns
-                .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-            let stop = window
-                .stop_reason
-                .as_deref()
-                .map_or_else(|| "none".to_owned(), crate::sanitize_cell);
-            text.push_str(&format!(
-                "WINDOW state={state} requested_duration_ns={requested} actual_duration_ns={actual} stop_reason={stop}\n"
-            ));
+            text.push_str(&render_window_line(window));
         }
         text
     }
@@ -509,6 +493,33 @@ impl WorkloadReport {
         writer.flush().map_err(WorkloadWriteError::Io)?;
         Ok(())
     }
+}
+
+/// Renders one capture-window line (P2D: shared by the v4
+/// report renderer above and the live human tables in
+/// `kryprobe-cli`, so the two surfaces can never word the same
+/// window differently): state, exact-ns requested/actual durations
+/// (`unknown` when absent — never fabricated), and the stop reason
+/// (`none` when absent; sanitized to one line).
+#[must_use]
+pub fn render_window_line(window: &super::model::WorkloadWindow) -> String {
+    let state = match window.state {
+        WindowState::Complete => "complete",
+        WindowState::Interrupted => "interrupted",
+    };
+    let requested = window
+        .requested_duration_ns
+        .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    let actual = window
+        .actual_duration_ns
+        .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    let stop = window
+        .stop_reason
+        .as_deref()
+        .map_or_else(|| "none".to_owned(), crate::sanitize_cell);
+    format!(
+        "WINDOW state={state} requested_duration_ns={requested} actual_duration_ns={actual} stop_reason={stop}\n"
+    )
 }
 
 /// Choose `cap` indices out of `total` with `reserved` always

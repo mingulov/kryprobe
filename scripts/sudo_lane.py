@@ -43,6 +43,8 @@ EXPECTED = {
         "p2bc_happy_v1_v4", "p2bc_oracle_and_flood",
         "p2bc_wrong_family_refuses_with_v1",
         "p2bc_interrupt_during_canary_writes_interrupted_v1"],
+    ("kryprobe-cli", "p2d_live"): [
+        "p2d_exclude_selftest_live"],
     ("kryprobe-cli", "cli_bpf_e2e"): [
         "selftest_bpf_clean_partial_or_denied", "selftest_token_smoke_needs_root"],
     ("kryprobe-cli", "cli_e2e"): [
@@ -145,6 +147,8 @@ ENV_GATED_BODIES = {
         "validated-digest-hook", "afalg-hash-sha256"),
     ("kryprobe-cli", "p2bc_session",
      "p2bc_interrupt_during_canary_writes_interrupted_v1"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "p2d_live", "p2d_exclude_selftest_live"): (
         "validated-digest-hook", "afalg-hash-sha256"),
     ("kryprobe-cli", "live_k5", "attribution_golden_python"): (
         "bpftrace", "digest-emitting-kernel-shape"),

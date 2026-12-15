@@ -31,7 +31,7 @@ kryprobe selftest synthetic [--out FILE]
 kryprobe selftest bpf [--calls N] [--out FILE]
 kryprobe selftest token-smoke
 kryprobe watch --system [--source S] [--duration N] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
-kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--source S] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
+kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--source S] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F] [--exclude-selftest]
 kryprobe report FILE
 kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe token mint [--bin PATH] [--receipt PATH] [--force]
@@ -127,6 +127,20 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   and an unfiltered capture of the same fixture render identical
   aggregate totals) and are labeled as such in human output. JSON
   and JSONL aggregate observations likewise remain system-wide.
+- `--exclude-selftest` (v0.5.0 P2D) hides WHO rows with proven
+  canary provenance from the live `report --system` human/JSON
+  render: a gated session that declared `live_since`, the row's
+  tgid equal to the capture tgid, and the `(kh, tgid)` key fully
+  pre-live. Raw rows are preserved (stored evidence keeps
+  everything — the cut is render-only), excluded totals render
+  with the `raw = visible + excluded` identity over the keyed who
+  population, and uncertain rows stay visible — including a
+  same-algorithm user workload (foreign tgid) and kernel-selftest
+  traffic, which has no proven mark yet. Aggregate rows and TOTAL
+  stay system-wide, as under any filter. Human/json only: the flag
+  refuses `--format jsonl` (raw evidence export) and workload mode
+  (gated workload reports already exclude pre-live canary rows via
+  the measured split).
 - M1 workload views (`watch`/`report --system`, `check --system`):
   `--group-by cgroup|container` renders the common typed workload
   report (per-workload crypto call counts joined to kernel
@@ -171,9 +185,15 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   mid-flight. The session finalizes, renders the partial window it
   captured, and exits 3 (`check` still exits 10 when the verdict
   fired on the cut-short window). The stderr interruption notice
-  covers every format including workload human/json; saved human
-  reports also carry the `window: interrupted by SIGINT (partial
-  window)` marker line (stdout keeps the stderr notice only).
+  covers every format including workload human/json. Live human
+  tables always close with a full `WINDOW` line (state, requested
+  and actual durations, stop reason — stdout and saved files
+  alike); live JSON carries the same facts as
+  `verdict.interrupted` plus `capture_window.*` (see
+  `docs/json.md`). The state-only `window: interrupted by SIGINT
+  (partial window)` marker line stays v3-only: workload-report v3
+  replay and saved v3 live-workload human text carry it, and
+  nothing else does.
   Every tick also prints one stderr progress line (`kryprobe:
   progress tick=N rows=M drops=K`) — human-only, unstable, never
   script on it.

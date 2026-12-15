@@ -37,4 +37,6 @@ pub use model::{
     ReportVersion, WindowState, WorkloadBuildError, WorkloadReport, WorkloadSelector,
     WorkloadWindow,
 };
-pub use render::{GroupKey, WORKLOAD_RENDER_MAX_GROUPS, WORKLOAD_RENDER_MAX_ROWS};
+pub use render::{
+    GroupKey, WORKLOAD_RENDER_MAX_GROUPS, WORKLOAD_RENDER_MAX_ROWS, render_window_line,
+};
