@@ -37,6 +37,8 @@ import time
 
 # Reviewed inventory. Additions/removals need an explicit lane decision.
 EXPECTED = {
+    ("kryprobe-cli", "canary_gate"): [
+        "canary_gate_afalg", "canary_gate_idle", "canary_gate_overcount"],
     ("kryprobe-cli", "cli_bpf_e2e"): [
         "selftest_bpf_clean_partial_or_denied", "selftest_token_smoke_needs_root"],
     ("kryprobe-cli", "cli_e2e"): [
@@ -124,6 +126,12 @@ LIFECYCLE_EXPECTED = LIFECYCLE_REQUIRED + LIFECYCLE_CALLBACKS
 # Prerequisites live in docs/lane-environment.md; the lane never
 # installs them (no shared-machine mutation).
 ENV_GATED_BODIES = {
+    ("kryprobe-cli", "canary_gate", "canary_gate_afalg"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "canary_gate", "canary_gate_idle"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
+    ("kryprobe-cli", "canary_gate", "canary_gate_overcount"): (
+        "validated-digest-hook", "afalg-hash-sha256"),
     ("kryprobe-cli", "live_k5", "attribution_golden_python"): (
         "bpftrace", "digest-emitting-kernel-shape"),
     ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): ("nogroup",),
