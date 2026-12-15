@@ -100,6 +100,12 @@ class BodyAccounting(unittest.TestCase):
 
     def test_env_gate_allowlist_is_exactly_the_documented_bodies(self):
         self.assertEqual(lane.ENV_GATED_BODIES, {
+            ("kryprobe-cli", "canary_gate", "canary_gate_afalg"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "canary_gate", "canary_gate_idle"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "canary_gate", "canary_gate_overcount"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
             ("kryprobe-cli", "live_k5", "attribution_golden_python"): (
                 "bpftrace", "digest-emitting-kernel-shape"),
             ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): ("nogroup",),
