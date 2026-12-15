@@ -1082,10 +1082,33 @@ pub fn finish_workload_report(
     // helper requests, so every downstream population (helper keys,
     // resolutions, rows, partition, ledger) is measured-only.
     // Ungated captures pass through untouched (frozen behavior).
+    // Tier-2 P2W finding 1: a GATED finish with no live boundary
+    // (R4 — the gate was cut before declaring live) yields NO
+    // measured rows or totals — the measurement window never
+    // opened, so the measured set is EMPTY (no rows, zeroed
+    // ledger), never the terminal population. The retained v1,
+    // the readiness carry-over, and exit 3 ride below unchanged.
     let owned;
-    let capture = match outcome.live_boundary.as_ref() {
-        None => capture,
-        Some(boundary) => {
+    let capture = match (
+        outcome.canary_receipt.is_some(),
+        outcome.live_boundary.as_ref(),
+    ) {
+        (true, None) => {
+            owned = WorkloadCapture {
+                rows: Vec::new(),
+                system_total: 0,
+                system_saturated: false,
+                // A loss counter, not a measured magnitude (the
+                // split keeps it session-cumulative too).
+                refused_inserts: capture.refused_inserts,
+                interval_start_ns: capture.interval_start_ns,
+                interval_end_ns: capture.interval_end_ns,
+                len_join: None,
+            };
+            &owned
+        }
+        (_, None) => capture,
+        (_, Some(boundary)) => {
             owned = split_capture_at_live(
                 capture,
                 &LiveSplit {
@@ -2617,16 +2640,33 @@ mod tests {
         assert_eq!(report.ledger.system_total, 15);
     }
 
-    /// R4→v4 mapping (tier-1 finding 4): an interrupted gated
-    /// outcome carries `window.state=Interrupted` with the R4
-    /// reason as `stop_reason` — distinguishable from Complete
-    /// and from post-live `sigint` cuts in v4 bytes.
+    /// R4→v4 mapping (tier-1 finding 4; tier-2 P2W finding 1):
+    /// an interrupted gated outcome carries
+    /// `window.state=Interrupted` with the R4 reason as
+    /// `stop_reason` — distinguishable from Complete and from
+    /// post-live `sigint` cuts in v4 bytes. The measured set is
+    /// EMPTY (the gate never declared live): NONZERO pre-live
+    /// input rows yield zero measured rows and zeroed totals —
+    /// never the terminal population — while the retained v1,
+    /// the bound session id, and exit 3 survive.
     #[test]
     fn interrupted_gated_finish_maps_r4_stop_reason_to_v4() {
         use crate::cmd_watch::fixtures::workload_outcome;
         use crate::live::canary;
         use kryprobe_report::api_session::{ApiSessionAssembly, assemble_api_session};
         let mut outcome = workload_outcome();
+        // NONZERO pre-live input: the fixture capture carries 30
+        // terminal calls — the empty-measured assertions below are
+        // vacuous without this (the finding's R4 v1 held 65).
+        let input_calls: u64 = outcome
+            .workload_capture
+            .as_ref()
+            .expect("capture")
+            .rows
+            .iter()
+            .map(|row| row.calls)
+            .sum();
+        assert_eq!(input_calls, 30, "nonzero pre-live input");
         outcome.interrupted = true;
         // No live declaration: interruption during the canary
         // decides nothing (zero evidence, R4 reason only).
@@ -2694,6 +2734,33 @@ mod tests {
         let finished = finish_workload_report(&outcome, &opts).expect("finishes");
         let report = &finished.report;
         assert_eq!(report.version, ReportVersion::V4);
+        // Tier-2 P2W finding 1: the 30 pre-live input calls yield
+        // NO measured rows or totals (empty measured set).
+        assert!(
+            finished.rows.is_empty(),
+            "no measured assembly rows: {:?}",
+            finished
+                .rows
+                .iter()
+                .map(|row| row.calls)
+                .collect::<Vec<_>>()
+        );
+        assert!(report.rows.is_empty(), "no measured report rows");
+        assert_eq!(report.ledger.system_total, 0, "zeroed measured ledger");
+        assert_eq!(
+            (
+                report.partition.matched(),
+                report.partition.nonmatched(),
+                report.partition.unknown_match()
+            ),
+            (0, 0, 0),
+            "zeroed measured partition"
+        );
+        assert_eq!(workload_exit_code(report, outcome.interrupted), 3);
+        // The retained v1, the bound session id, and the readiness
+        // carry-over survive the empty measured set.
+        assert!(outcome.api_session.is_some(), "retained v1 kept");
+        assert_eq!(report.session.session_id, SESSION);
         let window = report.window.as_ref().expect("window");
         assert_eq!(window.state, WindowState::Interrupted);
         assert_eq!(window.requested_duration_ns, Some(60_000_000_000));

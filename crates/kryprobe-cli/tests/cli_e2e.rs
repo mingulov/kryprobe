@@ -829,6 +829,7 @@ fn outcome_with(
         workload_terminal: None,
         workload_capture: None,
         workload_misses: None,
+        workload_attribution_error: None,
         canary_receipt: None,
         live_boundary: None,
         stashed_terminal: None,

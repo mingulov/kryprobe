@@ -85,6 +85,17 @@ const FILE_CALL_ALLOW: &[(&str, &[&str])] = &[
         "crates/kryprobe-workload-helper/tests/helper_spawn_hygiene.rs",
         &["fcntl"],
     ),
+    // P2W lane legs: `kill` delivers SIGINT to pids
+    // the leg itself spawned (own children — kill-by-pid on a
+    // same-uid child needs no privilege) to time gate-phase
+    // interrupts a blocking `wait()` cannot express. No privilege,
+    // no BPF, no cross-process effect beyond the leg's own
+    // children; the leg's signal gate serializes every reader
+    // kill against the parent's reap (a delayed kill after disarm
+    // never issues, so no recycled pid is ever signaled; ESRCH on
+    // an armed kill means a raced exit and is ignored). Scoped to
+    // the one lane-leg file; production CLI code stays kill-free.
+    ("crates/kryprobe-cli/tests/p2w_report.rs", &["kill"]),
 ];
 
 /// True when `name` is allowed in `rel` by the per-file exceptions.
@@ -516,6 +527,19 @@ mod tests {
              unsafe { libc::read(0, 0, 0) }; unsafe { libc::close(0) };\n\
              unsafe { libc::clock_gettime(0, 0) };\n";
         assert!(violations_in_source(rel, text).is_empty());
+    }
+
+    #[test]
+    fn rule_b_file_exception_allows_leg_child_signals() {
+        let rel = "crates/kryprobe-cli/tests/p2w_report.rs";
+        let text = "let _ = unsafe { libc::kill(pid as i32, sig) };\n";
+        assert!(violations_in_source(rel, text).is_empty());
+        // The leg file gets no blanket pass: anything outside its
+        // child-signaling set still trips.
+        let text = "unsafe { libc::fork() };\n";
+        let found = violations_in_source(rel, text);
+        assert_eq!(found.len(), 1);
+        assert!(found.iter().all(|v| v.rule == 'B'));
     }
 
     #[test]

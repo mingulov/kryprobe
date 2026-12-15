@@ -31,7 +31,7 @@ kryprobe selftest synthetic [--out FILE]
 kryprobe selftest bpf [--calls N] [--out FILE]
 kryprobe selftest token-smoke
 kryprobe watch --system [--source S] [--duration N] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
-kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--source S] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F] [--exclude-selftest]
+kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--source S] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F] [--exclude-selftest] [--require-ready --session-out FILE]
 kryprobe report FILE
 kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe token mint [--bin PATH] [--receipt PATH] [--force]
@@ -127,21 +127,50 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   and an unfiltered capture of the same fixture render identical
   aggregate totals) and are labeled as such in human output. JSON
   and JSONL aggregate observations likewise remain system-wide.
-- `--exclude-selftest` (v0.5.0 P2D) hides WHO rows with proven
-  canary provenance from the live `report --system` human/JSON
-  render: a gated session that declared `live_since`, the row's
-  tgid equal to the capture tgid, and the `(kh, tgid)` key fully
-  pre-live. Raw rows are preserved (stored evidence keeps
-  everything — the cut is render-only), excluded totals render
-  with the `raw = visible + excluded` identity over the keyed who
-  population (pre-submitter-selection, like the rendered line),
-  and uncertain rows stay visible — including a
-  same-algorithm user workload (foreign tgid) and kernel-selftest
-  traffic, which has no proven mark yet. Aggregate rows and TOTAL
-  stay system-wide, as under any filter. Human/json only: the flag
-  refuses `--format jsonl` (raw evidence export) and workload mode
-  (gated workload reports already exclude pre-live canary rows via
-  the measured split).
+- `--exclude-selftest` (v0.5.0 P2D, gated in P2W) hides WHO rows
+  with proven canary provenance from the live `report --system`
+  human/JSON render: a gated session that declared `live_since`,
+  the row's tgid equal to the capture tgid, and the `(kh, tgid)`
+  key fully pre-live. It requires the readiness gate
+  (`--require-ready --session-out FILE`) — without a gated
+  session nothing is proven, so the bare pairing refuses loudly
+  (exit 2) instead of filtering zero rows in silence. Raw rows
+  are preserved (stored evidence keeps everything — the cut is
+  render-only), excluded totals render with the `raw = visible +
+  excluded` identity over the keyed who population
+  (pre-submitter-selection, like the rendered line), and
+  uncertain rows stay visible — including a same-algorithm user
+  workload (foreign tgid) and kernel-selftest traffic, which has
+  no proven mark yet. Aggregate rows and TOTAL stay system-wide,
+  as under any filter. Human/json only: the flag refuses
+  `--format jsonl` (raw evidence export) and workload mode
+  (gated workload reports already exclude pre-live canary rows
+  via the measured split).
+- `--require-ready --session-out FILE` (v0.5.0 P2W) is the opt-in
+  readiness gate for `report --system`: the measurement window
+  opens only after the counted canary declares live (32/32).
+  Ordinary capture stays ungated; a requested gate never falls
+  back silently. Supported pairings: api-returns human, json,
+  and workload views only — the request-lifecycle profile and
+  legacy `--format jsonl` refuse the gate (exit 2). Evidence
+  destinations: the canonical raw api-return-session/v1 persists
+  to `--session-out` before any render filtering, independently
+  of the rendered report (`--out` or stdout — the two files must
+  differ); the rendered report and the raw session share the
+  session id (gated human prints it on the `readiness:` line,
+  gated JSON carries it in `readiness`, workload v4 shares it by
+  construction). A decided refusal prints its typed reason to
+  stderr, exits 4, withholds `live_since`, and omits the normal
+  report; retained refusal evidence persists when available, and
+  retention/cleanup failure surfaces on stderr with exit 4
+  preserved. Gate-time SIGINT (R4), post-live SIGINT, and
+  terminal reconcile failure stay partial at exit 3 with their
+  window evidence. Count scopes: gated human/JSON aggregates
+  (aggregate rows, TOTAL, JSON observations) are all-session
+  terminal cumulatives — pre-live canary traffic included —
+  while measured claims (workload rows, the v1 measured rows)
+  exclude pre-live traffic; the gated human render labels this
+  on its `scope:` line and gated JSON in `readiness.scope`.
 - M1 workload views (`watch`/`report --system`, `check --system`):
   `--group-by cgroup|container` renders the common typed workload
   report (per-workload crypto call counts joined to kernel

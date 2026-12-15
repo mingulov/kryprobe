@@ -241,6 +241,7 @@ fn finish_outcome(
             len_join: None,
         }),
         workload_misses: None,
+        workload_attribution_error: None,
         canary_receipt: None,
         live_boundary: None,
         stashed_terminal: None,
