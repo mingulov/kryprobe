@@ -2614,6 +2614,110 @@ mod tests {
         assert_eq!(report.ledger.system_total, 15);
     }
 
+    /// R4→v4 mapping (tier-1 finding 4): an interrupted gated
+    /// outcome carries `window.state=Interrupted` with the R4
+    /// reason as `stop_reason` — distinguishable from Complete
+    /// and from post-live `sigint` cuts in v4 bytes.
+    #[test]
+    fn interrupted_gated_finish_maps_r4_stop_reason_to_v4() {
+        use crate::cmd_watch::fixtures::workload_outcome;
+        use crate::live::canary;
+        use kryprobe_report::api_session::{ApiSessionAssembly, assemble_api_session};
+        let mut outcome = workload_outcome();
+        outcome.interrupted = true;
+        // No live declaration: interruption during the canary
+        // decides nothing (zero evidence, R4 reason only).
+        outcome.live_boundary = None;
+        outcome.canary_receipt = Some(canary::CanaryReceipt {
+            seen: 0,
+            expected: 32,
+            family: "ahash",
+            op: "digest",
+            alg: "sha256",
+            attached_points: 18,
+            expected_points: 18,
+            digest_link: true,
+            families_darkened: 0,
+            live_since_ns: None,
+            failure_reason: Some("canary_interrupted:seen=0".to_owned()),
+            foreign_error_rows: 0,
+            driven_agg_calls: 0,
+            driven_who_calls: 0,
+            ktot_gap: None,
+            own_tgid: 4242,
+            progress: Vec::new(),
+            exec_to_live_ms: None,
+        });
+        let readiness = kryprobe_report::ReadinessReceipt {
+            canary_seen: 0,
+            canary_expected: 32,
+            counted_family: "ahash".to_string(),
+            counted_op: "digest".to_string(),
+            counted_algorithm: "sha256".to_string(),
+            attach_coverage: kryprobe_report::AttachCoverage::Complete,
+            live_since_ns: None,
+            failure_reason: Some("canary_interrupted:seen=0".to_string()),
+            foreign_error_rows: 0,
+            driven_agg_calls: 0,
+            driven_who_calls: 0,
+            ktot_gap: None,
+            capture_tgid: 4242,
+        };
+        let session = assemble_api_session(ApiSessionAssembly {
+            session_id: SESSION.to_string(),
+            kernel_identity: "6.12.0-test".to_string(),
+            readiness,
+            boundary: Vec::new(),
+            pre_stamp_ns: 400,
+            terminal_rows: Vec::new(),
+            terminal_ns: 1000,
+            started_ns: 100,
+            consistency: kryprobe_core::workload::SnapshotConsistency::Unproven,
+            terminal: kryprobe_report::ApiSessionTerminal {
+                state: kryprobe_report::ApiTerminalState::Interrupted,
+                stop_reason: Some("canary_interrupted:seen=0".to_string()),
+                ended_ns: 1000,
+            },
+        })
+        .expect("interrupted v1 assembles");
+        outcome.api_session = Some(session);
+        let opts = WorkloadFinishOpts {
+            group_by: GroupBy::Cgroup,
+            filter_cgroup_id: None,
+            metadata_file: None,
+            profile: "api-returns".to_string(),
+            requested_duration_secs: Some(60),
+        };
+        let finished = finish_workload_report(&outcome, &opts).expect("finishes");
+        let report = &finished.report;
+        assert_eq!(report.version, ReportVersion::V4);
+        let window = report.window.as_ref().expect("window");
+        assert_eq!(window.state, WindowState::Interrupted);
+        assert_eq!(window.requested_duration_ns, Some(60_000_000_000));
+        assert_eq!(
+            window.stop_reason.as_deref(),
+            Some("canary_interrupted:seen=0")
+        );
+        assert_eq!(
+            report
+                .readiness
+                .as_ref()
+                .and_then(|r| r.failure_reason.clone()),
+            Some("canary_interrupted:seen=0".to_string())
+        );
+        // The v4 text render carries the WINDOW line (never the v3
+        // state-only suffix — that stays in the replay path).
+        let text = report.render_text();
+        assert!(
+            text.contains("WINDOW state=interrupted"),
+            "v4 interrupted WINDOW line:\n{text}"
+        );
+        assert!(
+            !text.contains("window: interrupted by SIGINT (partial window)"),
+            "no v3 suffix alongside the WINDOW line:\n{text}"
+        );
+    }
+
     /// Policy proof (test-only, per brief): the populations policy
     /// evaluates — scoped partitions and projected observations —
     /// derive from the SPLIT (measured-only) rows, so pre-live

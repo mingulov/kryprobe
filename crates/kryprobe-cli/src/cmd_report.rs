@@ -993,7 +993,10 @@ fn finish_report_workload(
             // v0.4.0 B3: a saved workload-human report marks an
             // interrupted window — a cmd_report-owned suffix, never in
             // the shared renderer (`watch` stays byte-identical).
-            if outcome.interrupted && out.is_some() {
+            // The suffix stays v3-only (tier-1 finding 5): v4 reports
+            // already carry the renderer's WINDOW line.
+            if outcome.interrupted && out.is_some() && finished.report.version != ReportVersion::V4
+            {
                 text.push_str(INTERRUPTED_WINDOW_LINE);
             }
             text
@@ -1123,7 +1126,10 @@ fn finish_report_live_with_privacy(
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
             // v0.4.0 B3: a saved human report outlives its stderr, so an
             // interrupted window marks the saved bytes (stdout keeps the
-            // stderr notice only).
+            // stderr notice only). No v4 guard here (tier-1 finding 5):
+            // this live-tables path has no report version in scope and
+            // carries no WINDOW line — P2D must keep the suffix v3-only
+            // when it wires the gated live CLI.
             if outcome.interrupted && out.is_some() {
                 text.push_str(INTERRUPTED_WINDOW_LINE);
             }
