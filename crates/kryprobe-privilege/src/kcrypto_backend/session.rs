@@ -513,4 +513,20 @@ impl KCryptoBackend {
             }
         }
     }
+
+    /// Running `KQSKIP` queued-omission count (v0.5.0 P2A: the canary
+    /// judge's §5(d) input — the exact folded counter, same read as the
+    /// terminal sample, while the session stays Active). No fence gate:
+    /// a single exact counter read needs no quiescence proof, and the
+    /// judge treats any nonzero as a refusal, never a measurement.
+    pub fn session_queued_omissions(
+        &self,
+        generation: PlanGeneration,
+    ) -> Result<u64, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = configured(&mut guard, generation)?;
+        state.active()?;
+        read_kqskip(&state.sensor)
+            .map_err(|err| protocol("kcrypto_session_qskip", &err.to_string()))
+    }
 }
