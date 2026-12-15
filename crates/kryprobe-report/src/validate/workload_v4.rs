@@ -276,8 +276,10 @@ fn key_length_shape_ok(value: &Value) -> bool {
 /// Validates one workload-report-v4 value: the v4 schema const,
 /// the tier-2 U1 profile/boundary coherence and lifecycle-row
 /// operation restriction, the REQUIRED closed per-row evidence
-/// objects, then the whole v3 subset (evidence stripped, v3 const
-/// restored) through the v3 validator. Fail-closed.
+/// objects, the window/readiness shapes plus their correlation (a
+/// no-live failure receipt refuses `window.state=complete`), then
+/// the whole v3 subset (evidence stripped, v3 const restored)
+/// through the v3 validator. Fail-closed.
 #[must_use]
 pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
     let Some(obj) = payload.as_object() else {
@@ -397,7 +399,10 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
     // here (v4 is not frozen — only v2/v3 bytes are). Coherence: an
     // interrupted window needs a stop reason, a complete
     // full-length window needs none, and the actual duration equals
-    // the report interval length by construction.
+    // the report interval length by construction. The readiness↔
+    // window correlation runs after the readiness block below (a
+    // no-live failure receipt refuses `window.state=complete`).
+    let mut window_complete = false;
     if let Some(window) = obj.get("window").and_then(Value::as_object) {
         closed_shape(
             window,
@@ -412,6 +417,7 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
             &mut findings,
         );
         let state = window.get("state").and_then(Value::as_str);
+        window_complete = state == Some("complete");
         match window.get("requested_duration_ns") {
             None | Some(Value::Null) => {}
             Some(_) => {
@@ -478,6 +484,25 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
             findings.push(V2Finding::InvalidCombination {
                 detail: "measurement interval start differs from live_since".to_string(),
             });
+        }
+        // Readiness↔window correlation (P2BC fix1): a `complete`
+        // window claims a full-length run, so a no-live failure
+        // receipt refuses it — each refusal signal independently
+        // (`live_since_ns` absent and/or `failure_reason` present).
+        // The R4 leg pairs the receipt with `interrupted` plus the
+        // failure stop reason instead. Ungated v4 (no receipt)
+        // keeps `complete`.
+        if window_complete {
+            if !facts.live_declared {
+                findings.push(V2Finding::InvalidCombination {
+                    detail: "complete window without a live declaration".to_string(),
+                });
+            }
+            if facts.failure_present {
+                findings.push(V2Finding::InvalidCombination {
+                    detail: "complete window with a failure reason".to_string(),
+                });
+            }
         }
     } else if readiness_present {
         findings.push(bad_shape("readiness", "object"));

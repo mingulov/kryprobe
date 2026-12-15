@@ -500,8 +500,9 @@ pub enum WorkloadBuildError {
     ReportTooLarge,
     /// Version/window/evidence/boundary coherence refuses (known
     /// evidence in a v2/v3 report, a window claim missing where the
-    /// version requires one, a window present under v2, or a
-    /// lifecycle boundary under a frozen version).
+    /// version requires one, a window present under v2, a
+    /// lifecycle boundary under a frozen version, or a v4
+    /// no-live failure receipt paired with a `complete` window).
     BadVersion,
 }
 

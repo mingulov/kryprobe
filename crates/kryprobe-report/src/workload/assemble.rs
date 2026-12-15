@@ -147,6 +147,10 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
             // unbounded captures) with stop⟺state coherence, plus
             // the readiness/pre-live pairing. The actual duration
             // equals the report interval length by construction.
+            // P2BC fix1 adds the readiness↔window correlation: a
+            // no-live failure receipt refuses `Complete` (each
+            // refusal signal independently — the R4 leg assembles
+            // `Interrupted` with the failure stop reason instead).
             let window_ok = window.as_ref().is_some_and(|w| {
                 let stop_ok = matches!(
                     (&w.state, &w.stop_reason),
@@ -159,7 +163,13 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
                     })
             });
             let pair_ok = readiness.is_some() == pre_live_count.is_some();
-            if !window_ok || !pair_ok || !coherent {
+            let correlation_ok = match (&window, &readiness) {
+                (Some(w), Some(receipt)) if w.state == WindowState::Complete => {
+                    receipt.live_since_ns.is_some() && receipt.failure_reason.is_none()
+                }
+                _ => true,
+            };
+            if !window_ok || !pair_ok || !coherent || !correlation_ok {
                 return Err(WorkloadBuildError::BadVersion);
             }
         }

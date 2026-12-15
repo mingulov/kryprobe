@@ -1251,8 +1251,10 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
     }
     // v4 window coherence (mirrors assembly + validator — the typed
     // conversion refuses incoherent windows, never a partial
-    // report): stop⟺state, and the actual duration equals the
-    // interval length.
+    // report): stop⟺state, the actual duration equals the
+    // interval length, and the readiness↔window correlation (a
+    // no-live failure receipt refuses `window.state=complete` —
+    // each refusal signal independently).
     if version == ReportVersion::V4
         && let Some(window) = &window
     {
@@ -1267,7 +1269,13 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
             );
             matches!(walls, (Some(start), Some(end)) if end >= start && actual == end - start)
         });
-        if !stop_ok || !actual_ok {
+        let correlation_ok = match (&window.state, &readiness) {
+            (WindowState::Complete, Some(receipt)) => {
+                receipt.live_since_ns.is_some() && receipt.failure_reason.is_none()
+            }
+            _ => true,
+        };
+        if !stop_ok || !actual_ok || !correlation_ok {
             return Err(WorkloadDecodeError::Inconsistent);
         }
     }

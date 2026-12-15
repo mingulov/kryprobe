@@ -451,14 +451,26 @@ impl ApiReturnSession {
                 ended_ns: digits_u64(terminal.get("ended_ns")).ok_or_else(refuse)?,
             },
         };
-        // Mirror the validator's clock and coverage rules so the
-        // typed model refuses the same documents even without the
-        // validate-first precondition in `from_bytes`.
+        // Mirror the validator's clock, coverage, and
+        // readiness↔terminal correlation rules so the typed model
+        // refuses the same documents even without the validate-first
+        // precondition in `from_bytes`.
         if interval.get("clock").and_then(Value::as_str) != Some("monotonic_boot") {
             return Err(refuse());
         }
         if decoded.readiness.live_since_ns.is_some()
             && decoded.readiness.attach_coverage != AttachCoverage::Complete
+        {
+            return Err(refuse());
+        }
+        // Correlation mirror: a `complete` terminal requires a live
+        // declaration with no failure reason over a quiescent
+        // interval (each refusal signal — and the pending fence —
+        // independently refuses `complete`).
+        if decoded.terminal.state == ApiTerminalState::Complete
+            && (decoded.readiness.live_since_ns.is_none()
+                || decoded.readiness.failure_reason.is_some()
+                || decoded.consistency == SnapshotConsistency::Unproven)
         {
             return Err(refuse());
         }
@@ -601,6 +613,11 @@ pub(crate) struct ReadinessFacts {
     pub live_declared: bool,
     /// The live declaration, when present.
     pub live_since: Option<u64>,
+    /// Whether a failure reason is present (a refusal signal even
+    /// when the live declaration is also present — the XOR rule
+    /// reports that break separately, but either signal refuses a
+    /// success terminal/window on its own).
+    pub failure_present: bool,
 }
 
 /// Validates one readiness receipt object: closed shape, the
@@ -674,6 +691,7 @@ pub(crate) fn validate_readiness(
         ),
     };
     let live_declared = matches!(readiness.get("live_since_ns"), Some(Value::String(_)));
+    let failure_present = matches!(readiness.get("failure_reason"), Some(Value::String(_)));
     let failure: Option<Option<String>> = match readiness.get("failure_reason") {
         None => None,
         Some(Value::Null) => Some(None),
@@ -750,6 +768,7 @@ pub(crate) fn validate_readiness(
     ReadinessFacts {
         live_declared,
         live_since,
+        failure_present,
     }
 }
 
@@ -851,9 +870,12 @@ pub(crate) fn uint_shape(
 /// implies seen == expected and complete attach coverage, so
 /// partial/unavailable coverage pairs with a failure reason
 /// instead), phase coherence against `live_since_ns`, and
-/// terminal coherence. Fail-closed; findings never echo input
-/// bytes. Present-but-non-object sections (null included) are
-/// shape defects here, matching the typed decoder's refusal.
+/// terminal coherence — including the readiness↔terminal
+/// correlation (refusal evidence, or an unproven interval,
+/// refuses a `complete` terminal). Fail-closed; findings never
+/// echo input bytes. Present-but-non-object sections (null
+/// included) are shape defects here, matching the typed decoder's
+/// refusal.
 pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
     let Some(obj) = payload.as_object() else {
         return vec![V2Finding::NotAnObject];
@@ -914,6 +936,7 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         findings.push(bad_shape("interval", "object"));
     }
     let mut interval: Option<(u64, u64)> = None;
+    let mut consistency_unproven = false;
     if let Some(iv) = obj.get("interval").and_then(Value::as_object) {
         closed_shape(
             iv,
@@ -933,10 +956,10 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
                 interval = Some((s, e));
             }
         }
-        let consistency_ok = iv
-            .get("consistency")
-            .and_then(Value::as_str)
-            .is_some_and(|w| matches!(w, "quiescent" | "unproven"));
+        let consistency_word = iv.get("consistency").and_then(Value::as_str);
+        let consistency_ok =
+            consistency_word.is_some_and(|w| matches!(w, "quiescent" | "unproven"));
+        consistency_unproven = consistency_word == Some("unproven");
         if !consistency_ok {
             findings.push(bad_shape(
                 "interval.consistency",
@@ -953,10 +976,12 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
     }
     let mut live_since: Option<u64> = None;
     let mut live_declared = false;
+    let mut failure_present = false;
     if let Some(readiness) = obj.get("readiness").and_then(Value::as_object) {
         let facts = validate_readiness(readiness, &mut findings);
         live_declared = facts.live_declared;
         live_since = facts.live_since;
+        failure_present = facts.failure_present;
         // The declared measurement interval starts at live_since.
         if live_declared
             && let (Some((start, _)), Some(live)) = (interval, live_since)
@@ -968,7 +993,14 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         }
     }
     validate_rows(obj, live_since, live_declared, interval, &mut findings);
-    validate_terminal(obj, interval, &mut findings);
+    validate_terminal(
+        obj,
+        interval,
+        live_declared,
+        failure_present,
+        consistency_unproven,
+        &mut findings,
+    );
     findings
 }
 
@@ -1107,9 +1139,22 @@ fn validate_rows(
     }
 }
 
+/// Terminal receipt coherence: closed shape, stop⟺state, the
+/// `ended_ns` wall — plus the readiness↔terminal correlation. A
+/// `complete` terminal claims a validated session, so it requires
+/// a live declaration with no failure reason over a quiescent
+/// interval: refusal evidence (`live_since_ns` absent and/or
+/// `failure_reason` present — each checked independently, since
+/// either alone contradicts success) or an unproven interval
+/// (the pending fence) refuses `complete`, which must instead be
+/// `interrupted`/`failed` with a stop reason. The typed decoder
+/// mirrors this rule (see `from_value`).
 fn validate_terminal(
     obj: &Map<String, Value>,
     interval: Option<(u64, u64)>,
+    live_declared: bool,
+    failure_present: bool,
+    consistency_unproven: bool,
     findings: &mut Vec<V2Finding>,
 ) {
     let Some(terminal) = obj.get("terminal").and_then(Value::as_object) else {
@@ -1159,6 +1204,25 @@ fn validate_terminal(
             });
         }
         _ => {}
+    }
+    // Readiness↔terminal correlation: each refusal signal — and
+    // the pending fence — independently refuses `complete`.
+    if state == Some(ApiTerminalState::Complete) {
+        if !live_declared {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "complete terminal without a live declaration".to_string(),
+            });
+        }
+        if failure_present {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "complete terminal with a failure reason".to_string(),
+            });
+        }
+        if consistency_unproven {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "complete terminal with unproven consistency".to_string(),
+            });
+        }
     }
     let ended = digits_shape(terminal.get("ended_ns"), "terminal.ended_ns", findings);
     if let (Some(ended), Some((start, _))) = (ended, interval)
