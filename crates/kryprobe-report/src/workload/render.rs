@@ -16,7 +16,9 @@
 //! never add.
 
 use super::codec::WorkloadWriteError;
-use super::model::{GroupBy, ReportRow, ReportVersion, WorkloadReport, WorkloadSelector};
+use super::model::{
+    GroupBy, ReportRow, ReportVersion, WindowState, WorkloadReport, WorkloadSelector,
+};
 use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, LenState, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ObservationBoundary, Relationship, ScopeDecision,
@@ -464,6 +466,34 @@ impl WorkloadReport {
             self.ledger.per_context_sum,
             self.rows.len(),
         ));
+        // P2C v4 WINDOW line (v4-only — v2 carries no window and the
+        // v3 state-only suffix stays cmd_report-owned): state,
+        // requested/actual durations, and stop reason, exact ns
+        // magnitudes (no rounding). A missing magnitude renders
+        // `unknown` (unreachable on validated v4 — assembly and the
+        // validator both require the actual — but the renderer never
+        // fabricates).
+        if self.version == ReportVersion::V4
+            && let Some(window) = &self.window
+        {
+            let state = match window.state {
+                WindowState::Complete => "complete",
+                WindowState::Interrupted => "interrupted",
+            };
+            let requested = window
+                .requested_duration_ns
+                .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+            let actual = window
+                .actual_duration_ns
+                .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+            let stop = window
+                .stop_reason
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), crate::sanitize_cell);
+            text.push_str(&format!(
+                "WINDOW state={state} requested_duration_ns={requested} actual_duration_ns={actual} stop_reason={stop}\n"
+            ));
+        }
         text
     }
 
@@ -797,6 +827,8 @@ mod tests {
                 correlation: CoverageLevel::Complete,
             },
             window: None,
+            readiness: None,
+            pre_live_count: None,
             version: ReportVersion::V2,
         }
     }

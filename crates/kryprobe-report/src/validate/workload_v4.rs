@@ -20,12 +20,13 @@
 //! [`V2Finding`] (positions and rule names only, never untrusted
 //! input bytes). v2/v3 bytes and decoders are untouched.
 
+use super::api_return_session_v1::{closed_shape, digits_shape, validate_readiness};
 use super::workload_v2::V2Finding;
 use kryprobe_core::kcrypto::{
     KeyLenUnknownReason, LenUnknownReason, SetkeyPresence, TfmUnknownReason,
 };
 use kryprobe_core::workload::MAX_REPORT_V2_BYTES;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 /// The workload-report-v4 schema id: the dispatch const.
@@ -36,7 +37,7 @@ const EMBEDDED_SCHEMA: &str = include_str!("../../../../schemas/workload-report-
 
 /// Freeze pin (FNV-1a 64 hex) over the v4 schema bytes: any schema
 /// edit must update this pin deliberately.
-pub const WORKLOAD_V4_SCHEMA_FNV1A: &str = "35234a22ca695451";
+pub const WORKLOAD_V4_SCHEMA_FNV1A: &str = "b3ae8c605f274863";
 
 /// FNV-1a 64 over bytes (drift detection, not security).
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -125,6 +126,17 @@ fn bad_shape(key: &str, expected: &str) -> V2Finding {
         key: key.to_string(),
         expected: expected.to_string(),
     }
+}
+
+/// Defensive interval wall read for the v4 cross-checks (`None`
+/// when malformed — the delegated subset reports that defect, so
+/// the cross-check simply skips instead of cascading).
+fn interval_digits(obj: &Map<String, Value>, key: &str) -> Option<u64> {
+    let text = obj.get("interval")?.get(key)?.as_str()?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok()
 }
 
 /// One `tfm_flags` evidence object shape (closed; see schema).
@@ -378,7 +390,103 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
             }
         }
     }
-    // The v3 subset (evidence stripped, v3 const restored).
+    // P2C window details: v4 requires the full window (state plus
+    // requested/actual durations plus stop reason) — a closed shape
+    // validated here, then thinned to the state-only v3 shape for
+    // the delegated check below. Legacy state-only v4 bytes refuse
+    // here (v4 is not frozen — only v2/v3 bytes are). Coherence: an
+    // interrupted window needs a stop reason, a complete
+    // full-length window needs none, and the actual duration equals
+    // the report interval length by construction.
+    if let Some(window) = obj.get("window").and_then(Value::as_object) {
+        closed_shape(
+            window,
+            &[
+                "state",
+                "requested_duration_ns",
+                "actual_duration_ns",
+                "stop_reason",
+            ],
+            &[],
+            "window",
+            &mut findings,
+        );
+        let state = window.get("state").and_then(Value::as_str);
+        match window.get("requested_duration_ns") {
+            None | Some(Value::Null) => {}
+            Some(_) => {
+                digits_shape(
+                    window.get("requested_duration_ns"),
+                    "window.requested_duration_ns",
+                    &mut findings,
+                );
+            }
+        }
+        let actual = digits_shape(
+            window.get("actual_duration_ns"),
+            "window.actual_duration_ns",
+            &mut findings,
+        );
+        let stopped = match window.get("stop_reason") {
+            None | Some(Value::Null) => Some(false),
+            Some(Value::String(text)) if !text.is_empty() && text.len() <= 256 => Some(true),
+            Some(_) => {
+                findings.push(bad_shape("window.stop_reason", "bounded string or null"));
+                None
+            }
+        };
+        match (state, stopped) {
+            (Some("interrupted"), Some(true)) | (Some("complete"), Some(false)) => {}
+            (Some("interrupted"), _) => findings.push(V2Finding::InvalidCombination {
+                detail: "interrupted window without a stop reason".to_string(),
+            }),
+            (Some("complete"), _) => findings.push(V2Finding::InvalidCombination {
+                detail: "complete window with a stop reason".to_string(),
+            }),
+            _ => {}
+        }
+        if let (Some(actual), Some(start), Some(end)) = (
+            actual,
+            interval_digits(obj, "start_ns"),
+            interval_digits(obj, "end_ns"),
+        ) && end >= start
+            && actual != end - start
+        {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "window actual duration differs from the interval length".to_string(),
+            });
+        }
+    }
+    // P2C readiness carry-over: the same receipt session/v1 carries,
+    // validated by the shared helper so the two surfaces cannot
+    // drift. `readiness` and `pre_live_count` pair — both present
+    // (gated) or both absent (ungated legacy v4) — and a live
+    // declaration starts the measurement interval.
+    let readiness_present = obj.get("readiness").is_some();
+    let prelive_present = obj.get("pre_live_count").is_some();
+    if readiness_present != prelive_present {
+        findings.push(V2Finding::InvalidCombination {
+            detail: "readiness and pre_live_count pair: both or neither".to_string(),
+        });
+    }
+    if let Some(readiness) = obj.get("readiness").and_then(Value::as_object) {
+        let facts = validate_readiness(readiness, &mut findings);
+        if facts.live_declared
+            && let (Some(start), Some(live)) = (interval_digits(obj, "start_ns"), facts.live_since)
+            && start != live
+        {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "measurement interval start differs from live_since".to_string(),
+            });
+        }
+    } else if readiness_present {
+        findings.push(bad_shape("readiness", "object"));
+    }
+    if prelive_present {
+        digits_shape(obj.get("pre_live_count"), "pre_live_count", &mut findings);
+    }
+    // The v3 subset (evidence stripped, window thinned to state-only,
+    // readiness/pre-live stripped, v3 const restored).
     let mut subset = payload.clone();
     if let Some(map) = subset.as_object_mut() {
         if let Some(contexts) = map.get_mut("contexts").and_then(Value::as_array_mut) {
@@ -391,6 +499,13 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
                 }
             }
         }
+        if let Some(window) = map.get_mut("window").and_then(Value::as_object_mut) {
+            window.remove("requested_duration_ns");
+            window.remove("actual_duration_ns");
+            window.remove("stop_reason");
+        }
+        map.remove("readiness");
+        map.remove("pre_live_count");
         map.insert(
             "schema".to_string(),
             Value::String(super::workload_v3::SCHEMA_ID.to_string()),

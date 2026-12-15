@@ -16,7 +16,8 @@ use kryprobe_core::workload::{
 use kryprobe_report::validate::{workload_v2, workload_v3, workload_v4};
 use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
-    ReportRowInput, ReportVersion, WorkloadBuildError, WorkloadWindow, assemble, report_from_bytes,
+    ReportRowInput, ReportVersion, WindowState, WorkloadBuildError, WorkloadWindow, assemble,
+    report_from_bytes,
 };
 
 const SESSION: &str = "0123456789abcdef0123456789abcdef";
@@ -55,6 +56,24 @@ fn row(
     }
 }
 
+fn full_complete_window() -> WorkloadWindow {
+    WorkloadWindow {
+        state: WindowState::Complete,
+        requested_duration_ns: None,
+        actual_duration_ns: Some(100),
+        stop_reason: None,
+    }
+}
+
+fn full_interrupted_window() -> WorkloadWindow {
+    WorkloadWindow {
+        state: WindowState::Interrupted,
+        requested_duration_ns: None,
+        actual_duration_ns: Some(100),
+        stop_reason: Some("sigint".to_string()),
+    }
+}
+
 fn input(
     rows: Vec<ReportRowInput>,
     version: ReportVersion,
@@ -87,6 +106,8 @@ fn input(
             correlation: CoverageLevel::Complete,
         },
         window,
+        readiness: None,
+        pre_live_count: None,
         version,
         boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     }
@@ -106,7 +127,7 @@ fn v4_round_trip_preserves_evidence_and_version() {
             },
         )],
         ReportVersion::V4,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect("v4 assembles");
     let bytes = report.to_json_bytes().expect("encodes");
@@ -163,7 +184,7 @@ fn v4_measured_zero_is_known_and_distinct_from_unknown() {
             },
         )],
         ReportVersion::V4,
-        Some(WorkloadWindow::Interrupted),
+        Some(full_interrupted_window()),
     ))
     .expect("assembles");
     let bytes = zero.to_json_bytes().expect("encodes");
@@ -223,7 +244,7 @@ fn v4_unknown_reasons_and_unvalidated_fips_stay_explicit() {
             second,
         ],
         ReportVersion::V4,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect("assembles");
     let bytes = report.to_json_bytes().expect("encodes");
@@ -298,7 +319,7 @@ fn v4_partial_unknown_and_not_aead_stay_explicit() {
             second,
         ],
         ReportVersion::V4,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect("assembles");
     let bytes = report.to_json_bytes().expect("encodes");
@@ -362,7 +383,7 @@ fn v4_all_unknown_rows_still_encode_v4() {
             KeyLenState::unknown_default(),
         )],
         ReportVersion::V4,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect("assembles");
     let bytes = report.to_json_bytes().expect("encodes");
@@ -390,7 +411,7 @@ fn version_coherence_refuses_evidence_misplacement() {
     let err = assemble(input(
         ev.clone(),
         ReportVersion::V3,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect_err("v3 refuses");
     assert_eq!(err, WorkloadBuildError::BadVersion);
@@ -416,7 +437,7 @@ fn version_coherence_refuses_evidence_misplacement() {
     let err = assemble(input(
         len_only,
         ReportVersion::V3,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect_err("v3 refuses lengths");
     assert_eq!(err, WorkloadBuildError::BadVersion);
@@ -433,7 +454,7 @@ fn version_coherence_refuses_evidence_misplacement() {
     let err = assemble(input(
         plain,
         ReportVersion::V2,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect_err("v2 window refuses");
     assert_eq!(err, WorkloadBuildError::BadVersion);
@@ -476,7 +497,8 @@ fn v2_and_v3_decode_unchanged_with_default_evidence() {
         "v2 render unchanged: {v2_text}"
     );
 
-    // v3: same preservation with the window claim.
+    // v3: same preservation with the window claim (state-only —
+    // v3 refuses v4-only window details).
     let v3 = assemble(input(
         vec![row(
             TfmFlagsState::unknown_default(),
@@ -485,7 +507,7 @@ fn v2_and_v3_decode_unchanged_with_default_evidence() {
             KeyLenState::unknown_default(),
         )],
         ReportVersion::V3,
-        Some(WorkloadWindow::Interrupted),
+        Some(WorkloadWindow::state_only(WindowState::Interrupted)),
     ))
     .expect("v3 assembles");
     let v3_bytes = v3.to_json_bytes().expect("encodes");
@@ -511,7 +533,7 @@ fn v4_mutations_refuse_at_decode() {
             },
         )],
         ReportVersion::V4,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect("assembles");
     let good: serde_json::Value =
@@ -618,6 +640,143 @@ fn v4_mutations_refuse_at_decode() {
         },
         "bogus key_length state",
     );
+    // P2C window/readiness mutations: both the validator and the
+    // typed decode refuse, with input-free diagnostics.
+    refuse(
+        &|v| {
+            v["window"]
+                .as_object_mut()
+                .expect("window")
+                .remove("actual_duration_ns");
+        },
+        "missing actual_duration_ns",
+    );
+    refuse(
+        &|v| {
+            v["window"]["actual_duration_ns"] = serde_json::json!("99");
+        },
+        "actual duration differs from interval length",
+    );
+    refuse(
+        &|v| {
+            v["window"]["state"] = serde_json::json!("interrupted");
+        },
+        "interrupted window without a stop reason",
+    );
+    refuse(
+        &|v| {
+            v["window"]["stop_reason"] = serde_json::json!("sigint");
+        },
+        "complete window with a stop reason",
+    );
+    refuse(
+        &|v| {
+            v["window"]["requested_duration_ns"] = serde_json::json!("-1");
+        },
+        "malformed requested duration",
+    );
+    refuse(
+        &|v| {
+            v["pre_live_count"] = serde_json::json!("3");
+        },
+        "pre_live_count without readiness",
+    );
+    // A legacy state-only v4 window refuses (v4 is not frozen —
+    // only v2/v3 bytes are).
+    refuse(
+        &|v| {
+            v["window"] = serde_json::json!({"state": "complete"});
+        },
+        "legacy state-only v4 window",
+    );
+}
+
+fn gated_readiness() -> kryprobe_report::ReadinessReceipt {
+    kryprobe_report::ReadinessReceipt {
+        canary_seen: 32,
+        canary_expected: 32,
+        counted_family: "ahash".to_string(),
+        counted_op: "digest".to_string(),
+        counted_algorithm: "sha256".to_string(),
+        attach_coverage: kryprobe_report::AttachCoverage::Complete,
+        live_since_ns: Some(100),
+        failure_reason: None,
+        foreign_error_rows: 0,
+        driven_agg_calls: 32,
+        driven_who_calls: 32,
+        ktot_gap: Some(0),
+        capture_tgid: 4242,
+    }
+}
+
+/// P2C gated v4 round-trip: the full window plus the paired
+/// readiness carry-over assemble, encode, validate, decode, and
+/// re-encode byte-identically; the human render carries the WINDOW
+/// line (and only it — no readiness/pre-live human lines).
+#[test]
+fn v4_gated_round_trip_preserves_window_and_readiness() {
+    let mut full = input(
+        vec![row(
+            known(0x21, Some(true)),
+            SetkeyPresence::Successful,
+            known_lens(100, 1120, 16),
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        )],
+        ReportVersion::V4,
+        Some(full_complete_window()),
+    );
+    full.readiness = Some(gated_readiness());
+    full.pre_live_count = Some(2);
+    let report = assemble(full).expect("gated v4 assembles");
+    let bytes = report.to_json_bytes().expect("encodes");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(value["window"]["state"], "complete");
+    assert_eq!(value["window"]["actual_duration_ns"], "100");
+    assert!(value["window"]["requested_duration_ns"].is_null());
+    assert!(value["window"]["stop_reason"].is_null());
+    assert_eq!(value["readiness"]["canary_seen"], "32");
+    assert_eq!(value["pre_live_count"], "2");
+    assert!(
+        workload_v4::validate_workload_v4(&value).is_empty(),
+        "v4 wrapper accepts gated v4 bytes"
+    );
+    let replay = report_from_bytes(&bytes).expect("replays");
+    assert_eq!(replay, report);
+    assert_eq!(
+        replay.to_json_bytes().expect("re-encodes"),
+        bytes,
+        "v4 re-encode is byte-identical"
+    );
+    let text = report.render_text();
+    assert!(
+        text.contains("WINDOW state=complete requested_duration_ns=unknown actual_duration_ns=100 stop_reason=none"),
+        "v4 WINDOW line renders:\n{text}"
+    );
+}
+
+/// P2C: readiness without its pre-live count (and vice versa)
+/// refuses at assembly — the pair is both or neither.
+#[test]
+fn v4_readiness_pair_refuses_half_present() {
+    let mut half = input(
+        vec![row(
+            TfmFlagsState::unknown_default(),
+            SetkeyPresence::UnknownLifetime,
+            AeadRowEvidence::absent_default(),
+            KeyLenState::unknown_default(),
+        )],
+        ReportVersion::V4,
+        Some(full_complete_window()),
+    );
+    half.readiness = Some(gated_readiness());
+    assert_eq!(
+        assemble(half).expect_err("readiness without count refuses"),
+        WorkloadBuildError::BadVersion
+    );
 }
 
 #[test]
@@ -647,7 +806,7 @@ fn v4_surfaces_carry_no_canary_material() {
             },
         )],
         ReportVersion::V4,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect("assembles");
     let bytes = report.to_json_bytes().expect("encodes");
@@ -697,7 +856,7 @@ fn v4_canary_scan_trips_on_marked_stored_bytes() {
             },
         )],
         ReportVersion::V4,
-        Some(WorkloadWindow::Complete),
+        Some(full_complete_window()),
     ))
     .expect("assembles");
     let clean = report.to_json_bytes().expect("encodes");

@@ -31,9 +31,10 @@
 //! profiles/decoders.
 
 use crate::workload::{
-    LenJoin, TerminalWorkload, WorkloadCapture, execution_kind_for_ctx, join_capture,
+    LenJoin, ParsedNative, TerminalWorkload, WorkloadCapture, execution_kind_for_ctx, join_capture,
+    mint_session_id,
 };
-use kryprobe_abi::kcrypto_agg::kh_of;
+use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, KOP_DIGEST, kh_of};
 use kryprobe_core::backend::{
     Backend, BackendRegistry, BackendSummary, ConfigureContext, DecodeContext, DetectContext,
     DriverReport, FinalizeContext, PlanContext, RawEvent,
@@ -50,6 +51,7 @@ use kryprobe_core::ids::{IdIssuer, PlanGeneration, SessionId};
 use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
+use kryprobe_core::workload::SnapshotConsistency;
 use kryprobe_privilege::btf_resolve::{
     ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points_for,
     resolve_hook_coverage,
@@ -73,7 +75,13 @@ use kryprobe_privilege::kcrypto_snapshot::{
     ParsedRow, SnapshotRows, parse_snapshot_row, raw_event_stamped, shared_losses_from_drain,
 };
 use kryprobe_privilege::workload_launch::{WorkloadPreflight, preflight_helper};
+use kryprobe_report::api_session::{
+    ApiSessionAssembly, SessionBoundaryRow, SessionTerminalRow, assemble_api_session,
+};
 use kryprobe_report::workload::NativeIdentity;
+use kryprobe_report::{
+    ApiReturnSession, ApiSessionTerminal, ApiTerminalState, AttachCoverage, ReadinessReceipt,
+};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::Write;
@@ -415,6 +423,153 @@ pub enum FenceState {
     Pending,
 }
 
+/// As-of-`live_since` split boundary (v0.5.0 P2B): the deciding
+/// gate sample's cumulative rows, carried on the outcome so the
+/// session/v1 producer and the measured workload split subtract the
+/// same pre-live calls. `Some` exactly on gated sessions whose gate
+/// declared live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveBoundary {
+    /// The split point (monotonic ns): calls at/after it are
+    /// measured, calls before it are pre-live.
+    pub live_since_ns: u64,
+    /// Pre-live row stamp (strictly below `live_since_ns`).
+    pub pre_stamp_ns: u64,
+    /// Cumulative who calls per `(kh, tgid)` at `live_since_ns`.
+    pub who: Vec<canary::BoundaryWho>,
+    /// Cumulative KTOT calls at `live_since_ns` (the
+    /// measured-ledger subtrahend).
+    pub totals_calls: u64,
+}
+
+/// One stashed terminal who row: the `(kh, tgid)` identity plus
+/// the cumulative calls and the folded caller identity behind one
+/// session/v1 row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashedWhoRow {
+    /// Row identity hash.
+    pub kh: u64,
+    /// Attributed thread-group id.
+    pub tgid: u32,
+    /// Terminal cumulative calls.
+    pub calls: u64,
+    /// Calling uid (low 32).
+    pub uid: u32,
+    /// Calling cgroup id.
+    pub cgroup: u64,
+}
+
+/// Stashed terminal rows (v0.5.0 P2B): the parsed terminal natives
+/// plus the projected who rows behind the session/v1 producer.
+/// Built once in the tick driver (which owns the terminal sample);
+/// the orchestrator consumes it without re-parsing snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashedTerminal {
+    /// Parsed terminal natives (identity-less rows skipped — see
+    /// [`api_session_natives`]).
+    pub natives: Vec<ParsedNative>,
+    /// Projected terminal who rows.
+    pub who: Vec<StashedWhoRow>,
+    /// Session start lower bound (interval start when no live).
+    pub started_ns: u64,
+    /// Terminal sample time (interval end).
+    pub end_ns: u64,
+    /// The terminal fence proved quiescence.
+    pub fence_quiescent: bool,
+}
+
+/// Terminal reconcile inputs (v0.5.0 P2B, spike §7 C2/F1/F3): the
+/// post-detach fenced reads evaluated EXACTLY ONCE at quiescence.
+/// A live declaration opens the measurement window but never
+/// validates a session — gap > 0, a §5(e) counted-set who/agg
+/// mismatch, drain-stop residue, a pending fence, or any nonzero
+/// terminal loss counter fails the session closed
+/// (session/v1 `terminal.state = failed`). Computed in the tick
+/// driver (which owns the terminal sample + the cumulative
+/// overflow sums); the orchestrator maps it to the terminal
+/// receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalReconcile {
+    /// Post-quiescent KTOT-vs-sum gap (`None` on skew — a skew at
+    /// quiescence with no writers is itself a mismatch).
+    pub gap: Option<u64>,
+    /// Terminal counted-set agg calls (all tgids).
+    pub counted_agg_calls: u64,
+    /// Terminal counted-set who calls (all tgids).
+    pub counted_who_calls: u64,
+    /// Drain-stop queue drops (F3: read only at drain stop).
+    pub queue_drops: u64,
+    /// Drain-stop backlog bytes (F3).
+    pub backlog_bytes: u64,
+    /// Drain-stop busy flag (F3).
+    pub busy: bool,
+    /// The terminal fence never proved quiescence.
+    pub fence_pending: bool,
+    /// Cumulative terminal loss counters (ring/who/qskip are map
+    /// counters; overflows are drain-window sums).
+    pub ring_drops: u64,
+    /// Cumulative `KATTRLOSS` insert-loss indicator.
+    pub who_drops: u64,
+    /// Cumulative `KQSKIP` queued-omission count.
+    pub queued_omissions: u64,
+    /// Cumulative `OVERFLOW` identities drained.
+    pub overflow_identities: u64,
+    /// Cumulative `CTX_OVERFLOW` identities drained.
+    pub ctx_overflow_identities: u64,
+}
+
+impl TerminalReconcile {
+    /// Fails the session closed when any terminal evidence shows
+    /// loss or an unproven read. Returns the stop-reason fragments
+    /// (each ≤ 256 chars combined — joined with `; `); `None`
+    /// means the terminal is clean. Every fragment names measured
+    /// values (complete evidence, zeros shown where a family fires).
+    #[must_use]
+    pub fn failed_reasons(&self) -> Option<String> {
+        let mut reasons = Vec::new();
+        match self.gap {
+            Some(0) => {}
+            Some(gap) => reasons.push(format!("terminal_gap:gap={gap}")),
+            None => reasons.push("terminal_gap:unproven".to_owned()),
+        }
+        if self.counted_agg_calls != self.counted_who_calls {
+            reasons.push(format!(
+                "terminal_reconcile:agg={},who={}",
+                self.counted_agg_calls, self.counted_who_calls
+            ));
+        }
+        if self.queue_drops > 0 || self.backlog_bytes > 0 || self.busy {
+            reasons.push(format!(
+                "terminal_drain:queue_drops={},backlog_bytes={},busy={}",
+                self.queue_drops, self.backlog_bytes, self.busy
+            ));
+        }
+        if self.fence_pending {
+            reasons.push("terminal_fence_pending".to_owned());
+        }
+        if self.ring_drops > 0
+            || self.who_drops > 0
+            || self.queued_omissions > 0
+            || self.overflow_identities > 0
+            || self.ctx_overflow_identities > 0
+        {
+            reasons.push(format!(
+                "terminal_loss:ring_drops={},who_drops={},qskip={},overflow={},ctx_overflow={}",
+                self.ring_drops,
+                self.who_drops,
+                self.queued_omissions,
+                self.overflow_identities,
+                self.ctx_overflow_identities,
+            ));
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join(";"))
+        }
+    }
+}
+
 /// Live capture outcome (brief-exact shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveOutcome {
@@ -489,6 +644,28 @@ pub struct LiveOutcome {
     /// the workload report section. Global/per-program telemetry
     /// only — never distributed across context rows.
     pub workload_misses: Option<MissTerminal>,
+    /// Decided canary receipt (`Some` exactly on gated sessions
+    /// whose gate reached the measurement tail — live or interrupted
+    /// during the canary; `None` ungated or stopped-undecided.
+    /// Decided refusals return `Err` and carry their receipt on the
+    /// error instead).
+    pub canary_receipt: Option<canary::CanaryReceipt>,
+    /// As-of-`live_since` split boundary (`Some` exactly when the
+    /// gate declared live).
+    pub live_boundary: Option<LiveBoundary>,
+    /// Stashed terminal rows (aggregate profile only): the parsed
+    /// terminal natives plus projected who rows behind the
+    /// session/v1 producer.
+    pub stashed_terminal: Option<StashedTerminal>,
+    /// Terminal reconcile inputs (aggregate profile only): gap,
+    /// counted-set reconcile, drain-stop residue, fence, and loss
+    /// counters evaluated once at quiescence.
+    pub terminal_reconcile: Option<TerminalReconcile>,
+    /// Assembled api-return-session/v1 (`Some` exactly on gated
+    /// sessions whose gate reached the measurement tail, carrying
+    /// the phased rows plus readiness and terminal receipts;
+    /// decided refusals carry theirs on the error instead).
+    pub api_session: Option<ApiReturnSession>,
 }
 
 /// Request-lifecycle terminal totals: the reducer equation plus every
@@ -782,6 +959,11 @@ pub enum LiveError {
         /// matches it; never parse `reason`). `None` on the direct
         /// refusal path — only `finish_capture` sets it.
         cleanup_error: Option<String>,
+        /// Assembled api-return-session/v1 for the refused session
+        /// (all rows `pre_live`, terminal `failed`; boxed with the
+        /// receipt). `None` when the refusal predates any sample
+        /// (the terminal read itself failed).
+        api_session: Option<Box<ApiReturnSession>>,
     },
     /// Defect marker: post-attach read failure, decode failure, or any
     /// unexpected error. The caller exits 1.
@@ -1949,10 +2131,12 @@ fn finish_capture(
                     reason,
                     receipt,
                     cleanup_error,
+                    api_session,
                 } => LiveError::CanaryRefused {
                     reason: format!("{reason}; known drain statistics: {stats:?}"),
                     receipt,
                     cleanup_error,
+                    api_session,
                 },
             }),
             // A decided refusal keeps its receipt (P2B needs it for the
@@ -1961,11 +2145,15 @@ fn finish_capture(
             // the variant (which would also flip exit 4 to exit 1).
             Err(cleanup) => Err(match primary {
                 LiveError::CanaryRefused {
-                    reason, receipt, ..
+                    reason,
+                    receipt,
+                    api_session,
+                    ..
                 } => LiveError::CanaryRefused {
                     reason: format!("{reason}; cleanup also failed: {cleanup}"),
                     receipt,
                     cleanup_error: Some(cleanup.to_string()),
+                    api_session,
                 },
                 _ => LiveError::Internal(format!("{primary}; cleanup also failed: {cleanup}")),
             }),
@@ -2308,6 +2496,55 @@ fn drive_session_inner(
         .session_integrity_checked()
         .map_err(|err| LiveError::Internal(format!("live session integrity: {err}")))?;
     let gap = ktot_gap_from_calls(&closing_agg_calls, closing_totals_calls);
+    // P2B terminal reconcile inputs (evaluated exactly once at
+    // quiescence): the §5(e) counted-set who/agg sums parse the
+    // terminal rows directly (the ingested observations decode
+    // through the backend into words; the reconcile needs raw
+    // numerics plus the exact-alg match). A corrupt terminal row
+    // here is as structural as one in ingestion (loud).
+    let mut counted_khs = std::collections::HashSet::new();
+    let mut counted_agg_calls = 0u64;
+    for row in &terminal.snapshot.rows {
+        let parsed = parse_snapshot_row(row.as_bytes())
+            .map_err(|err| LiveError::Internal(format!("live reconcile agg: {err}")))?;
+        let ParsedRow::Agg { kagg, vagg } = parsed else {
+            return Err(LiveError::Internal(
+                "live reconcile agg: unexpected row kind".to_owned(),
+            ));
+        };
+        if kagg.fam() == KFAM_AHASH && kagg.op() == KOP_DIGEST && canary::alg_is_canary(&kagg.alg())
+        {
+            counted_khs.insert(kh_of(
+                kagg.fam(),
+                kagg.op(),
+                kagg.res(),
+                kagg.ctx(),
+                &kagg.alg(),
+                &kagg.drv(),
+            ));
+            counted_agg_calls = counted_agg_calls.saturating_add(vagg.calls);
+        }
+    }
+    let mut counted_who_calls = 0u64;
+    for who in &terminal.who {
+        if counted_khs.contains(&who.key.kh) {
+            counted_who_calls = counted_who_calls.saturating_add(who.val.calls);
+        }
+    }
+    let reconcile = TerminalReconcile {
+        gap,
+        counted_agg_calls,
+        counted_who_calls,
+        queue_drops: terminal.drain.queue_drops,
+        backlog_bytes: terminal.drain.backlog_bytes,
+        busy: terminal.drain.busy,
+        fence_pending: !matches!(terminal.fence, CloseOutcome::Quiescent(_)),
+        ring_drops: u64::from(drops),
+        who_drops: terminal.who_drops,
+        queued_omissions: terminal.queued_omissions,
+        overflow_identities,
+        ctx_overflow_identities,
+    };
     let kdrop_sites = terminal.drops;
     // ADR-0013: api-returns reports surface the kernel miss terminal
     // (workload mode keeps its own read + telemetry below — no
@@ -2403,6 +2640,14 @@ fn drive_session_inner(
         // driver owns ticks, never the terminal map walk).
         workload_capture: None,
         workload_misses: None,
+        // The gate receipt, boundary, and session/v1 assemble at the
+        // orchestrator (which owns the gate); the driver stashes the
+        // terminal rows + reconcile every session carries.
+        canary_receipt: None,
+        live_boundary: None,
+        stashed_terminal: Some(stash_terminal(&terminal)?),
+        terminal_reconcile: Some(reconcile),
+        api_session: None,
     })
 }
 
@@ -2855,6 +3100,13 @@ fn drive_lifecycle_session_inner(
         workload_terminal: None,
         workload_capture: None,
         workload_misses: None,
+        // The canary gate is api-returns-only: no receipt, boundary,
+        // stashed terminal, reconcile, or session/v1 here.
+        canary_receipt: None,
+        live_boundary: None,
+        stashed_terminal: None,
+        terminal_reconcile: None,
+        api_session: None,
     })
 }
 
@@ -3094,6 +3346,261 @@ fn run_lifecycle_session_inner(
     )
 }
 
+/// P2B session/v1 assembly inputs: the orchestrator owns the gate +
+/// terminal + KCTX reads and maps them here; the report producer owns
+/// the split + validation.
+struct ApiSessionInputs<'a> {
+    receipt: &'a canary::CanaryReceipt,
+    boundary: Option<&'a canary::BoundarySample>,
+    stashed: &'a StashedTerminal,
+    ctx_starts: &'a HashMap<(u64, u64, u32, u32), Vec<u64>>,
+    /// Terminal reconcile (`None` on the refusal path, where the
+    /// refusal itself is the terminal verdict and its reason already
+    /// names any window loss).
+    reconcile: Option<&'a TerminalReconcile>,
+    interrupted: bool,
+    coverage: AttachCoverage,
+}
+
+/// Kernel identity for session/v1: the release string truncated to
+/// the schema's 128-byte bound (at a char boundary; `unknown` when
+/// unreadable — same fail-soft as every context read).
+fn api_session_kernel_identity() -> String {
+    let release = crate::runtime_facts::os_release();
+    if release.len() <= 128 {
+        return release;
+    }
+    let mut end = 128;
+    while !release.is_char_boundary(end) {
+        end -= 1;
+    }
+    release[..end].to_owned()
+}
+
+/// Joins terminal who rows to their native identities plus the KCTX
+/// lifetime enrichment: one [`SessionTerminalRow`] per `(kh, tgid)`.
+/// Dangling who rows (no agg identity) are skipped — unjoinable, so
+/// no v1 row can form. Unreachable at quiescence (KAGG updates land
+/// before KWHO inserts; a spill inserts neither), and torn-tolerant
+/// otherwise: loss itself is the gap's and the reconcile's job,
+/// never the join's. `start_ns` enriches only on a UNIQUE
+/// `(kh, cgroup, tgid, uid)` KCTX match — ambiguous or unenriched
+/// rows read explicit 0, never a guessed lifetime.
+fn api_session_terminal_rows(
+    stashed: &StashedTerminal,
+    ctx_starts: &HashMap<(u64, u64, u32, u32), Vec<u64>>,
+) -> Vec<SessionTerminalRow> {
+    let mut by_kh: HashMap<u64, &ParsedNative> = HashMap::with_capacity(stashed.natives.len());
+    for native in &stashed.natives {
+        by_kh.entry(native.kh).or_insert(native);
+    }
+    let mut rows = Vec::with_capacity(stashed.who.len());
+    for who in &stashed.who {
+        let Some(native) = by_kh.get(&who.kh) else {
+            continue;
+        };
+        if who.calls == 0 {
+            continue;
+        }
+        let start_ns = match ctx_starts.get(&(who.kh, who.cgroup, who.tgid, who.uid)) {
+            Some(starts) if starts.len() == 1 => starts[0],
+            _ => 0,
+        };
+        rows.push(SessionTerminalRow {
+            kh: who.kh,
+            family: native.native.family,
+            op: native.native.op,
+            result: native.native.result,
+            context: native.native.context,
+            algorithm: native.native.algorithm.clone(),
+            driver: native.native.driver.clone(),
+            cgroup_id: who.cgroup,
+            tgid: who.tgid,
+            uid: who.uid,
+            start_ns,
+            execution_kind: native.kind,
+            calls: who.calls,
+        });
+    }
+    rows
+}
+
+/// Stashes one terminal sample's producer inputs: parsed natives
+/// plus projected who rows plus the interval walls and fence fact.
+fn stash_terminal(sample: &AggregateTerminalSample) -> Result<StashedTerminal, LiveError> {
+    Ok(StashedTerminal {
+        natives: api_session_natives(sample)?,
+        who: sample
+            .who
+            .iter()
+            .map(|row| StashedWhoRow {
+                kh: row.key.kh,
+                tgid: row.key.tgid,
+                calls: row.val.calls,
+                uid: row.val.uid,
+                cgroup: row.val.cgroup,
+            })
+            .collect(),
+        started_ns: sample.started_ns,
+        end_ns: sample.snapshot.monotonic_ns,
+        fence_quiescent: matches!(sample.fence, CloseOutcome::Quiescent(_)),
+    })
+}
+
+/// Parses terminal natives for session/v1 retention: the same
+/// verbatim names as [`terminal_workload`], but retention skips
+/// identity-less (empty-algorithm) rows — their who rows dangle and
+/// skip too — where the workload join refuses the session on them.
+/// Corrupt rows stay loud (the terminal sample validated, so a
+/// parse failure here is structural).
+fn api_session_natives(sample: &AggregateTerminalSample) -> Result<Vec<ParsedNative>, LiveError> {
+    let mut natives = Vec::with_capacity(sample.snapshot.rows.len());
+    for row in &sample.snapshot.rows {
+        let parsed = parse_snapshot_row(row.as_bytes())
+            .map_err(|err| LiveError::Internal(format!("live api session native: {err}")))?;
+        let ParsedRow::Agg { kagg, .. } = parsed else {
+            return Err(LiveError::Internal(
+                "live api session native: unexpected row kind".to_owned(),
+            ));
+        };
+        let (algorithm, driver_words) = kryprobe_privilege::workload_launch::kagg_names(&kagg);
+        if algorithm.is_empty() {
+            continue;
+        }
+        natives.push(ParsedNative {
+            kh: kh_of(
+                kagg.fam(),
+                kagg.op(),
+                kagg.res(),
+                kagg.ctx(),
+                &kagg.alg(),
+                &kagg.drv(),
+            ),
+            native: NativeIdentity::new(
+                kagg.fam(),
+                kagg.op(),
+                kagg.res(),
+                kagg.ctx(),
+                &algorithm,
+                if driver_words.is_empty() {
+                    None
+                } else {
+                    Some(driver_words.as_str())
+                },
+            ),
+            kind: execution_kind_for_ctx(kagg.ctx()),
+        });
+    }
+    Ok(natives)
+}
+
+/// Truncates a stop reason to the schema's 256-byte bound (at a char
+/// boundary). Realistic reasons run under 120 bytes; the truncation
+/// is a last-resort schema guard, never the common path.
+fn truncate_stop_reason(mut reason: String) -> String {
+    if reason.len() <= 256 {
+        return reason;
+    }
+    let mut end = 256;
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason.truncate(end);
+    reason
+}
+
+/// Assembles one api-return-session/v1 from live inputs. Terminal
+/// precedence: the terminal reconcile fails the session closed on
+/// any loss/unproven evidence (a failed session validates nothing
+/// no matter what `live_since` was emitted); otherwise an
+/// interrupted window is `interrupted` (the R4 reason when the gate
+/// itself was cut, `sigint` when the window was cut post-live);
+/// otherwise a decided non-interrupted refusal is `failed` carrying
+/// the readiness reason; otherwise `complete`.
+fn assemble_outcome_api_session(
+    inputs: ApiSessionInputs<'_>,
+) -> Result<ApiReturnSession, LiveError> {
+    let terminal_rows = api_session_terminal_rows(inputs.stashed, inputs.ctx_starts);
+    let refused = inputs.receipt.live_since_ns.is_none();
+    let reconciled = inputs.reconcile.and_then(TerminalReconcile::failed_reasons);
+    let (state, stop_reason) = if let Some(reasons) = reconciled {
+        (ApiTerminalState::Failed, Some(reasons))
+    } else if inputs.interrupted {
+        let reason = inputs
+            .receipt
+            .failure_reason
+            .clone()
+            .unwrap_or_else(|| "sigint".to_owned());
+        (ApiTerminalState::Interrupted, Some(reason))
+    } else if refused {
+        let reason = inputs.receipt.failure_reason.clone().ok_or_else(|| {
+            LiveError::Internal("api session: refusal without a failure reason".to_owned())
+        })?;
+        (ApiTerminalState::Failed, Some(reason))
+    } else {
+        (ApiTerminalState::Complete, None)
+    };
+    let readiness = ReadinessReceipt {
+        canary_seen: inputs.receipt.seen,
+        canary_expected: u32::try_from(inputs.receipt.expected).map_err(|_| {
+            LiveError::Internal("api session: canary_expected exceeds u32".to_owned())
+        })?,
+        counted_family: inputs.receipt.family.to_owned(),
+        counted_op: inputs.receipt.op.to_owned(),
+        counted_algorithm: inputs.receipt.alg.to_owned(),
+        attach_coverage: inputs.coverage,
+        live_since_ns: inputs.receipt.live_since_ns,
+        failure_reason: inputs.receipt.failure_reason.clone(),
+        foreign_error_rows: inputs.receipt.foreign_error_rows,
+        driven_agg_calls: inputs.receipt.driven_agg_calls,
+        driven_who_calls: inputs.receipt.driven_who_calls,
+        ktot_gap: inputs.receipt.ktot_gap,
+        capture_tgid: inputs.receipt.own_tgid,
+    };
+    let boundary: Vec<SessionBoundaryRow> = inputs
+        .boundary
+        .map(|sample| {
+            sample
+                .who
+                .iter()
+                .map(|row| SessionBoundaryRow {
+                    kh: row.kh,
+                    tgid: row.tgid,
+                    calls: row.calls,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let pre_stamp_ns = inputs
+        .boundary
+        .map(|sample| sample.pre_stamp_ns)
+        .unwrap_or(inputs.stashed.end_ns);
+    let session_id =
+        mint_session_id().map_err(|err| LiveError::Internal(format!("api session id: {err}")))?;
+    let terminal_ns = inputs.stashed.end_ns;
+    assemble_api_session(ApiSessionAssembly {
+        session_id,
+        kernel_identity: api_session_kernel_identity(),
+        readiness,
+        boundary,
+        pre_stamp_ns,
+        terminal_rows,
+        terminal_ns,
+        started_ns: inputs.stashed.started_ns,
+        consistency: if inputs.stashed.fence_quiescent {
+            SnapshotConsistency::Quiescent
+        } else {
+            SnapshotConsistency::Unproven
+        },
+        terminal: ApiSessionTerminal {
+            state,
+            stop_reason: stop_reason.map(truncate_stop_reason),
+            ended_ns: terminal_ns,
+        },
+    })
+    .map_err(|err| LiveError::Internal(format!("api session: {err}")))
+}
+
 /// Shared orchestrator: frozen-trait lifecycle through `registry`
 /// plus the concrete sensor handle (H1(b)). Production passes `Some`
 /// (one sensor for ticks and finalize); the fake-registry test path
@@ -3244,6 +3751,9 @@ fn run_live_session_inner(
     // P2A canary receipt (Some exactly when the gate ran to a decision —
     // refusals return Err before this is read; a stop leaves None).
     let mut canary_receipt: Option<canary::CanaryReceipt> = None;
+    // P2B split boundary (Some exactly on the live path — the
+    // first-seen deciding sample plus the pre-live stamp).
+    let mut gate_boundary: Option<canary::BoundarySample> = None;
     let result = (|| {
         let attached_points = production.open()?;
         // One BTF parse feeds all start-of-session counters.
@@ -3323,6 +3833,19 @@ fn run_live_session_inner(
                 );
             }
         }
+        // P2B attach coverage for the readiness receipt (the
+        // session assembly's own completeness rule, verbatim):
+        // complete iff every expected point attached with no
+        // darkened family; unavailable when the point verdicts
+        // themselves are missing (which always refuses R7 — live
+        // implies complete).
+        let attach_coverage = match &points {
+            Err(_) => AttachCoverage::Unavailable,
+            Ok(_) if coverage.darkened.is_empty() && attached_points == expected_points => {
+                AttachCoverage::Complete
+            }
+            Ok(_) => AttachCoverage::Partial,
+        };
         // P2A counted canary gate (api-returns only): live proceeds to the
         // measurement window; refusal returns through the checked close
         // path; interruption parks the stop flag so the normal tail still
@@ -3345,9 +3868,10 @@ fn run_live_session_inner(
                 expected_points,
             };
             match canary::run_canary_phase(&mut gate_inputs)? {
-                canary::CanaryOutcome::Live { receipt } => {
+                canary::CanaryOutcome::Live { receipt, boundary } => {
                     canary::emit_live(&receipt);
                     canary_receipt = Some(receipt);
+                    gate_boundary = Some(boundary);
                 }
                 canary::CanaryOutcome::Refused { receipt } => {
                     canary::emit_not_live(&receipt);
@@ -3355,10 +3879,61 @@ fn run_live_session_inner(
                         .failure_reason
                         .clone()
                         .unwrap_or_else(|| "canary refused without a reason".to_owned());
+                    // P2B refusal retention: the terminal sample
+                    // (detach + fenced reads) retains the observed
+                    // rows pre_live with a failed terminal — a
+                    // refusal without retention would leave the
+                    // verdict's evidence behind. The checked close
+                    // path still runs (cleanup after finish is
+                    // idempotent). Retention is best-effort behind
+                    // the decided verdict: the receipt always rides
+                    // the error (exit 4 either way), and a failed
+                    // retention names itself on stderr.
+                    let sample = match production.finish() {
+                        Ok(sample) => sample,
+                        Err(finish_err) => {
+                            return Err(LiveError::CanaryRefused {
+                                reason: format!("{reason}; retention sample failed: {finish_err}"),
+                                receipt: Box::new(receipt),
+                                cleanup_error: None,
+                                api_session: None,
+                            });
+                        }
+                    };
+                    let stashed = stash_terminal(&sample)?;
+                    let ctx_rows = concrete
+                        .session_ctx_rows(generation)
+                        .map(|(rows, _)| rows)
+                        .unwrap_or_default();
+                    let mut ctx_starts: HashMap<(u64, u64, u32, u32), Vec<u64>> = HashMap::new();
+                    for row in &ctx_rows {
+                        ctx_starts
+                            .entry((row.key.kh, row.key.cgroup, row.key.tgid, row.key.uid))
+                            .or_default()
+                            .push(row.key.start_ns);
+                    }
+                    let api_session = match assemble_outcome_api_session(ApiSessionInputs {
+                        receipt: &receipt,
+                        boundary: None,
+                        stashed: &stashed,
+                        ctx_starts: &ctx_starts,
+                        reconcile: None,
+                        interrupted: false,
+                        coverage: attach_coverage,
+                    }) {
+                        Ok(session) => Some(Box::new(session)),
+                        Err(assembly_err) => {
+                            eprintln!(
+                                "kryprobe: note: refused-session retention failed ({assembly_err}); receipt rides the error"
+                            );
+                            None
+                        }
+                    };
                     return Err(LiveError::CanaryRefused {
                         reason,
                         receipt: Box::new(receipt),
                         cleanup_error: None,
+                        api_session,
                     });
                 }
                 canary::CanaryOutcome::Interrupted { receipt } => {
@@ -3446,6 +4021,72 @@ fn run_live_session_inner(
                 }
             }
             outcome.workload_capture = Some(capture);
+        }
+        // P2B session/v1 retention (gated sessions whose gate reached
+        // the measurement tail — live or canary-interrupted): the
+        // phased rows plus readiness and terminal receipts ride the
+        // outcome for legs and the v4 carry-over. Assembly failure is
+        // loud — the session cannot deliver its P2B evidence without
+        // it. (Decided refusals retain on the error path above; a
+        // stop leaves no receipt and no session.)
+        if let Some(receipt) = canary_receipt.clone() {
+            let boundary = gate_boundary.clone();
+            let session = {
+                let stashed = outcome.stashed_terminal.as_ref().ok_or_else(|| {
+                    LiveError::Internal("api session: stashed terminal missing".to_owned())
+                })?;
+                let reconcile = outcome.terminal_reconcile.as_ref().ok_or_else(|| {
+                    LiveError::Internal("api session: terminal reconcile missing".to_owned())
+                })?;
+                // KCTX lifetime enrichment: the workload capture rows
+                // when present (no second walk), else one terminal
+                // walk (best-effort — a Pending fence refuses and
+                // rows enrich to explicit 0).
+                let mut ctx_starts: HashMap<(u64, u64, u32, u32), Vec<u64>> = HashMap::new();
+                if let Some(capture) = outcome.workload_capture.as_ref() {
+                    for row in &capture.rows {
+                        ctx_starts
+                            .entry((
+                                row.context.kh,
+                                row.context.cgroup,
+                                row.context.tgid,
+                                row.context.uid,
+                            ))
+                            .or_default()
+                            .push(row.context.start_ns);
+                    }
+                } else {
+                    let walked = concrete
+                        .session_ctx_rows(generation)
+                        .map(|(rows, _)| rows)
+                        .unwrap_or_default();
+                    for row in &walked {
+                        ctx_starts
+                            .entry((row.key.kh, row.key.cgroup, row.key.tgid, row.key.uid))
+                            .or_default()
+                            .push(row.key.start_ns);
+                    }
+                }
+                assemble_outcome_api_session(ApiSessionInputs {
+                    receipt: &receipt,
+                    boundary: boundary.as_ref(),
+                    stashed,
+                    ctx_starts: &ctx_starts,
+                    reconcile: Some(reconcile),
+                    interrupted: outcome.interrupted,
+                    coverage: attach_coverage,
+                })?
+            };
+            if let (Some(sample), Some(live_since)) = (boundary, receipt.live_since_ns) {
+                outcome.live_boundary = Some(LiveBoundary {
+                    live_since_ns: live_since,
+                    pre_stamp_ns: sample.pre_stamp_ns,
+                    who: sample.who,
+                    totals_calls: sample.totals_calls,
+                });
+            }
+            outcome.canary_receipt = Some(receipt);
+            outcome.api_session = Some(session);
         }
         Ok(outcome)
     })();
@@ -3939,6 +4580,11 @@ mod tests {
             expected_points: 18,
             digest_link: true,
             families_darkened: 0,
+            foreign_error_rows: 0,
+            driven_agg_calls: 31,
+            driven_who_calls: 31,
+            ktot_gap: Some(0),
+            own_tgid: 4242,
             live_since_ns: None,
             failure_reason: Some("canary_undercount:seen=31,expected=32".to_owned()),
             progress: Vec::new(),
@@ -3948,6 +4594,7 @@ mod tests {
             reason: "canary_undercount:seen=31,expected=32".to_owned(),
             receipt: Box::new(receipt.clone()),
             cleanup_error: None,
+            api_session: None,
         };
         assert_eq!(err.exit_code(), 4);
         assert_eq!(
@@ -3959,11 +4606,13 @@ mod tests {
                 reason,
                 receipt: back,
                 cleanup_error,
+                api_session,
             } => {
                 assert_eq!(reason, "canary_undercount:seen=31,expected=32");
                 assert_eq!(*back, receipt);
                 assert_eq!(back.live_since_ns, None);
                 assert_eq!(cleanup_error, None);
+                assert_eq!(api_session, None);
             }
             other => panic!("expected CanaryRefused, got {other:?}"),
         }
@@ -4007,6 +4656,11 @@ mod tests {
             expected_points: 18,
             digest_link: true,
             families_darkened: 0,
+            foreign_error_rows: 0,
+            driven_agg_calls: 0,
+            driven_who_calls: 0,
+            ktot_gap: None,
+            own_tgid: 4242,
             live_since_ns: None,
             failure_reason: Some("canary_silent".to_owned()),
             progress: Vec::new(),
@@ -4017,6 +4671,7 @@ mod tests {
                 reason: "canary_silent".to_owned(),
                 receipt: Box::new(receipt),
                 cleanup_error: None,
+                api_session: None,
             }),
             &mut FailingCleanup,
         )
@@ -4027,7 +4682,9 @@ mod tests {
                 reason,
                 receipt,
                 cleanup_error,
+                api_session,
             } => {
+                assert!(api_session.is_none());
                 assert!(reason.contains("canary_silent"), "{reason}");
                 assert!(reason.contains("cleanup also failed"), "{reason}");
                 assert_eq!(receipt.failure_reason.as_deref(), Some("canary_silent"));
@@ -5307,5 +5964,66 @@ mod tests {
             .expect("spawns");
         handle.join().expect("watcher joins");
         assert!(input_stop.load(Ordering::Relaxed), "EOF-after-input stops");
+    }
+
+    fn clean_reconcile() -> TerminalReconcile {
+        TerminalReconcile {
+            gap: Some(0),
+            counted_agg_calls: 100,
+            counted_who_calls: 100,
+            queue_drops: 0,
+            backlog_bytes: 0,
+            busy: false,
+            fence_pending: false,
+            ring_drops: 0,
+            who_drops: 0,
+            queued_omissions: 0,
+            overflow_identities: 0,
+            ctx_overflow_identities: 0,
+        }
+    }
+
+    /// P2B terminal reconcile: a clean quiescent terminal passes
+    /// (`None`); any loss or unproven evidence fails the session
+    /// closed with the residual named.
+    #[test]
+    fn terminal_reconcile_fails_closed_on_any_loss() {
+        assert_eq!(clean_reconcile().failed_reasons(), None);
+        let mut gap = clean_reconcile();
+        gap.gap = Some(3);
+        assert_eq!(gap.failed_reasons().as_deref(), Some("terminal_gap:gap=3"));
+        let mut skew = clean_reconcile();
+        skew.gap = None;
+        assert_eq!(
+            skew.failed_reasons().as_deref(),
+            Some("terminal_gap:unproven")
+        );
+        let mut mismatch = clean_reconcile();
+        mismatch.counted_who_calls = 99;
+        assert_eq!(
+            mismatch.failed_reasons().as_deref(),
+            Some("terminal_reconcile:agg=100,who=99")
+        );
+        let mut drain = clean_reconcile();
+        drain.queue_drops = 2;
+        drain.backlog_bytes = 512;
+        drain.busy = true;
+        assert_eq!(
+            drain.failed_reasons().as_deref(),
+            Some("terminal_drain:queue_drops=2,backlog_bytes=512,busy=true")
+        );
+        let mut pending = clean_reconcile();
+        pending.fence_pending = true;
+        assert_eq!(
+            pending.failed_reasons().as_deref(),
+            Some("terminal_fence_pending")
+        );
+        let mut loss = clean_reconcile();
+        loss.who_drops = 1;
+        loss.queued_omissions = 4;
+        let reasons = loss.failed_reasons().expect("loss fails");
+        assert!(reasons.contains("terminal_loss:"), "{reasons}");
+        assert!(reasons.contains("who_drops=1"), "{reasons}");
+        assert!(reasons.contains("qskip=4"), "{reasons}");
     }
 }
