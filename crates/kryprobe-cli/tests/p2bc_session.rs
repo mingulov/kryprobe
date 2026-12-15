@@ -226,6 +226,11 @@ fn spawn_child(test: &str, env: &[(&str, String)]) -> KillOnDrop {
     let exe = std::env::current_exe().expect("current exe");
     let mut cmd = std::process::Command::new(exe);
     cmd.args([test, "--exact", "--nocapture"]);
+    // A normally-exiting child prints its own libtest `test result`
+    // summary; on inherited stdout that second summary trips the
+    // lane's exact-summary verdict. Children's diagnostics all ride
+    // stderr (eprintln!), so stdout is safe to discard.
+    cmd.stdout(std::process::Stdio::null());
     for (key, value) in env {
         cmd.env(key, value);
     }
