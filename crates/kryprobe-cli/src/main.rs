@@ -94,6 +94,9 @@ fn finish<W: Write>(code: i32, stdout: &mut StdoutGuard<W>, stderr: &mut dyn Wri
 }
 
 fn main() {
+    // `install_sigint_flag` never clears (pre-set arrivals must
+    // survive into the capture); the CLI wipes once here instead.
+    kryprobe_privilege::host::SIGINT_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
     let argv: Vec<String> = std::env::args_os()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
