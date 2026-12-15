@@ -29,6 +29,18 @@
 //! (finding 4 — no predictable shared `/tmp` path with the
 //! privileged child).
 //!
+//! P2D fix3 (tier-2 re-review findings): a guard band δ=100ms around
+//! each window edge (finding 1 — a round between the deciding read
+//! and its stamp offsets the batch without crossing a timestamp edge,
+//! so any round within δ of `live_since` or `window_end` fails the
+//! leg INDETERMINATE — loud retry, never a guess); a temp-parent gate
+//! before any stamps create (finding 2 — sticky bit, or euid-owned
+//! and not world-writable, else fail loud); and no recursive cleanup
+//! of shared paths at all (finding 3 — the `/proc`-based dead-peer
+//! pre-clean is gone, since lookup errors prove nothing across PID
+//! namespaces; nonce uniqueness + success-removal, crashed runs leak
+//! one small dir each for the OS tmp cleaner).
+//!
 //! Lane discipline (same as P2A/P2BC): run under sudo holding BOTH
 //! lane locks — one invocation per leg, locks held only around the
 //! invocation:
@@ -50,11 +62,10 @@
 //! child panics — the scripted fail-child pin), `P2D_SLEEP_MS`
 //! (the reap-pin sleeper child's sleep length).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 fn is_root() -> bool {
@@ -402,122 +413,91 @@ fn is_counted(row: &kryprobe_report::ApiReturnRow) -> bool {
     row.family == KFAM_AHASH && row.op == KOP_DIGEST && row.algorithm == "sha256"
 }
 
-/// Exclusive round-stamps dir (P2D fix2, tier-2 finding 4): a fresh
-/// `mkdtemp`-style 0700 directory per stamps file — `create_dir`
-/// (never replace, never follow) + retry on collision — holding the
-/// `stamps.txt` the oracle child writes. No predictable `/tmp` path
-/// shared with the privileged child by name: only our euid can enter
-/// the dir, so nobody else can plant, swap, or pre-create the stamps
-/// file (TOCTOU-closed by ownership, not by host sticky-bit luck).
-/// The parent pre-cleans dead-pid stale dirs at creation and removes
-/// the dir on success — both best-effort (see `create_stamps_dir`).
+/// Temp-parent safety predicate (P2D fix3, tier-2 re-review
+/// finding 2 — pure, pinned below): a stamps dir is only as safe as
+/// the directory holding its entry. `mode` is the parent's full
+/// `st_mode`, `uid` its owner, `me` our euid. Safe iff the sticky
+/// bit is set (only the entry owner may replace it — the `/tmp`
+/// 1777 case), or the parent is euid-owned and not world-writable
+/// (nobody else can reach the entry at all).
+fn temp_parent_safe(mode: u32, uid: u32, me: u32) -> bool {
+    const S_ISVTX: u32 = 0o1000;
+    const S_IWOTH: u32 = 0o002;
+    mode & S_ISVTX != 0 || (uid == me && mode & S_IWOTH == 0)
+}
+
+/// Temp-parent gate (P2D fix3, tier-2 re-review finding 2): before
+/// creating anything, verify the temp parent is safe per
+/// `temp_parent_safe` — otherwise fail LOUD (panic, never skip: a
+/// safe TMPDIR is CI-provided, so an unsafe parent is a hostile or
+/// misconfigured host, not a missing optional prereq like BTF or
+/// sha256 — skipping would silently drop the leg's coverage exactly
+/// when the host looks wrong). Returns the vetted parent. `metadata`
+/// follows a final-component symlink, matching the resolution the
+/// later `create_dir` uses.
+fn check_temp_parent_safe() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let parent = std::env::temp_dir();
+    let md = std::fs::metadata(&parent).unwrap_or_else(|err| {
+        panic!(
+            "P2D stamps: temp parent {} unreadable: {err} (refusing to create stamps anywhere else)",
+            parent.display()
+        )
+    });
+    // SAFETY: idempotent getter (the `is_root` precedent).
+    let me = unsafe { libc::geteuid() };
+    if !temp_parent_safe(md.mode(), md.uid(), me) {
+        panic!(
+            "P2D stamps: refusing unsafe temp parent {} (mode {:o}, uid {}): \
+             needs the sticky bit, or euid ownership without world-write — \
+             a shared writable TMPDIR without the sticky bit lets anyone replace our 0700 dir entry",
+            parent.display(),
+            md.mode() & 0o7777,
+            md.uid(),
+        );
+    }
+    parent
+}
+
+/// Exclusive round-stamps dir (P2D fix2, tier-2 finding 4; gated +
+/// pre-clean dropped by fix3): a fresh `mkdtemp`-style 0700
+/// directory per stamps file — `create_dir` (never replace, never
+/// follow) + retry on collision — holding the `stamps.txt` the
+/// oracle child writes. No predictable `/tmp` path shared with the
+/// privileged child by name. The temp parent is vetted by
+/// `check_temp_parent_safe` first, so the 0700 entry itself cannot
+/// be replaced under us. No recursive cleanup of shared paths
+/// anywhere in this file (P2D fix3, tier-2 re-review finding 3):
+/// nonce uniqueness + success-removal only — a crashed run leaks one
+/// small dir for the OS tmp cleaner to reap (documented tradeoff:
+/// any same-name cleanup would need a liveness proof `/proc` cannot
+/// give across PID namespaces).
 struct StampsDir {
     dir: PathBuf,
     file: PathBuf,
 }
 
 impl StampsDir {
-    /// Best-effort cleanup: remove the whole dir (the stamps file
-    /// rides inside) and unregister it. Ignored errors: a stale dir
-    /// is pid+nonce namespaced, never reused, reaped by the next
-    /// create's pre-clean.
+    /// Best-effort cleanup of OUR OWN exclusive dir (the stamps file
+    /// rides inside). Ignored errors: a leftover is pid+nonce
+    /// namespaced, never reused, reaped by the OS tmp cleaner. Never
+    /// touches a shared path.
     fn remove_best_effort(&self) {
         let _ = std::fs::remove_dir_all(&self.dir);
-        if let Ok(mut live) = live_stamps_dirs().lock() {
-            live.remove(&self.dir);
-        }
     }
-}
-
-/// This process's live stamps dirs: the create-time pre-clean reaps
-/// our pid's stale dirs from crashed runs but must never touch one
-/// of these (two dirs may coexist in one process — the pin holds one
-/// while creating another).
-fn live_stamps_dirs() -> &'static Mutex<HashSet<PathBuf>> {
-    static LIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-    &LIVE
-}
-
-/// Owner pid of a same-tag stamps dir name (`p2d-{tag}-{pid}-{mono
-/// hex}-{counter}`) — `None` for anything else (other tags, other
-/// tools' files, hand-shaped lookalikes).
-fn stale_stamps_pid(tag: &str, name: &str) -> Option<u32> {
-    let rest = name.strip_prefix(&format!("p2d-{tag}-"))?;
-    let (pid, rest) = rest.split_once('-')?;
-    let (mono, counter) = rest.split_once('-')?;
-    if mono.is_empty()
-        || counter.is_empty()
-        || !mono.chars().all(|c| c.is_ascii_hexdigit())
-        || !counter.chars().all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    pid.parse().ok()
-}
-
-/// True iff pid `pid` has no `/proc` entry (reusable, hence dead) —
-/// a seam-clean liveness probe (ADR-0002 rule B: no libc beyond the
-/// allowlist). Our own pid is always alive. A hidepid-hidden live pid
-/// may read dead; the pre-clean pairs this with a same-euid
-/// ownership check, which a hidden (hence other-user) pid's dir can
-/// never satisfy.
-fn pid_dead(pid: u32) -> bool {
-    pid != std::process::id() && std::fs::metadata(format!("/proc/{pid}")).is_err()
 }
 
 fn create_stamps_dir(tag: &str) -> StampsDir {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
-    // SAFETY: idempotent getter (the `is_root` precedent).
-    let me = unsafe { libc::geteuid() };
-    // Pre-clean: stale same-tag dirs whose owner pid is dead (crashed
-    // runs) — never a live process's dir, never this process's live
-    // dirs, and never through a symlink (`symlink_metadata` does not
-    // follow: a planted link is skipped, and `remove_dir_all`
-    // unlinks a swapped-in link without traversing). Dead-owner
-    // proof is the PAIR: same-euid dir + no `/proc` entry — a
-    // same-user live pid is always `/proc`-visible (hidepid hides
-    // other users only), so a hidden live pid can never satisfy the
-    // ownership half. A pid reused between probe and remove can only
-    // orphan an already-unused exact path (per-candidate
-    // create-or-retry, single pre-clean pass). The scan is full but
-    // name-only (a `read_dir` over `/tmp` is milliseconds); the
-    // ACTIONS stay bounded by the strict predicate. Anything
-    // surviving waits for the system's `/tmp` age-cleaner.
-    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
-        let live = live_stamps_dirs()
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if live.contains(&path) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(owner) = stale_stamps_pid(tag, &name) else {
-                continue;
-            };
-            if owner == pid {
-                continue;
-            }
-            let owned_dir = std::fs::symlink_metadata(&path).is_ok_and(|md| {
-                use std::os::unix::fs::MetadataExt;
-                md.is_dir() && !md.file_type().is_symlink() && md.uid() == me
-            });
-            if owned_dir && pid_dead(owner) {
-                let _ = std::fs::remove_dir_all(&path);
-            }
-        }
-    }
+    let parent = check_temp_parent_safe();
     for _ in 0..100 {
         // Unpredictable name: monotonic ns (same-process repeats
         // disambiguated by the counter) — a pre-created collision is
         // a retry, never a reuse.
         let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("p2d-{tag}-{pid}-{:x}-{nonce}", monotonic_ns()));
+        let dir = parent.join(format!("p2d-{tag}-{pid}-{:x}-{nonce}", monotonic_ns()));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {
                 // `create` honors the umask — pin 0700 explicitly
@@ -525,9 +505,6 @@ fn create_stamps_dir(tag: &str) -> StampsDir {
                 if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
                     let _ = std::fs::remove_dir_all(&dir);
                     continue;
-                }
-                if let Ok(mut live) = live_stamps_dirs().lock() {
-                    live.insert(dir.clone());
                 }
                 let file = dir.join("stamps.txt");
                 return StampsDir { dir, file };
@@ -541,41 +518,82 @@ fn create_stamps_dir(tag: &str) -> StampsDir {
     }
     panic!(
         "P2D stamps: no exclusive dir after 100 tries in {}",
-        std::env::temp_dir().display()
+        parent.display()
     );
 }
 
-/// In-window oracle batch (P2D fix2, tier-2 finding 1): count ONLY
-/// rounds wholly inside `[live_since, window_end]` — both stamps on
-/// the same monotonic clock. A round straddling either edge is
-/// INDETERMINATE (`Err` — loud retry: part of its digests may or may
-/// not be measured, never a guess); an empty in-window batch proves
-/// nothing (`Err`). `Ok((in_window_rounds, expected_digests))`.
+/// Window guard band δ (P2D fix3, tier-2 re-review finding 1):
+/// 100 ms in ns. Only rounds strictly inside
+/// `(live_since+δ, window_end-δ)` count; any round whose
+/// `[before, after]` comes within δ of either edge fails the leg
+/// INDETERMINATE (loud retry, never a guess).
+///
+/// δ justification — both read→stamp gaps are traced syscall-only
+/// paths with no sleep, I/O, or lock wait between the last map read
+/// and the stamp:
+///
+/// - Start edge: `run_canary_phase` (`live/canary.rs`) polls
+///   (`snapshot_tick` + `snapshot_who` + `snapshot_qskip` — one burst
+///   of BPF map syscalls each) and stamps `live_since` with the very
+///   next statement (`let stamp = clock_now()?` — one vDSO
+///   `clock_gettime`). Between the last map syscall and the stamp
+///   sits only the row parse + the §5 tally over a few dozen rows:
+///   userspace CPU, microseconds.
+/// - End edge: `finish_session` (`kcrypto_backend/session.rs`) runs
+///   the terminal map reads (`terminal_rows` + `snapshot_who` +
+///   `read_kqskip` + `snapshot_drops` — bounded walks over small
+///   maps, one syscall per entry) and stamps
+///   `snapshot.monotonic_ns` (= `window_end`) with the very next
+///   statement — again one vDSO read after userspace-only folding.
+///
+/// Either gap is microseconds-to-sub-millisecond on a live host; 1 ms
+/// is already a generous upper bound, so δ=100ms carries ≥100x
+/// margin. Against the default 1000ms round spacing a band costs a
+/// loud retry only when an edge phase lands within ±δ of a round
+/// (~20% per edge worst case — sane: the leg passes within a retry or
+/// two, and exceeding δ can only retry, never false-PASS).
+const WINDOW_GUARD_NS: u64 = 100_000_000;
+
+/// In-window oracle batch (P2D fix2, tier-2 finding 1; guard-banded
+/// by fix3): count ONLY rounds strictly inside
+/// `(live_since+δ, window_end-δ)` — both stamps on the same monotonic
+/// clock. A round within δ of either edge (straddling it, or sitting
+/// wholly beside it inside the band — the read→stamp gap shape) is
+/// INDETERMINATE (`Err` — loud retry: part or all of its digests may
+/// or may not be measured, never a guess); an empty in-window batch
+/// proves nothing (`Err`). `Ok((in_window_rounds, expected_digests))`.
 fn in_window_batch(
     stamps: &[(u64, u64)],
     live_since: u64,
     window_end: u64,
     digests_per_round: u64,
+    guard_ns: u64,
 ) -> Result<(u64, u64), String> {
     for (before, after) in stamps {
-        if *before <= live_since && live_since <= *after {
+        if *before <= live_since.saturating_add(guard_ns)
+            && *after >= live_since.saturating_sub(guard_ns)
+        {
             return Err(format!(
-                "INDETERMINATE — a round straddles live_since={live_since} (retry the leg)"
+                "INDETERMINATE — a round lands within δ={guard_ns}ns of live_since={live_since} (retry the leg)"
             ));
         }
-        if *before <= window_end && window_end <= *after {
+        if *before <= window_end.saturating_add(guard_ns)
+            && *after >= window_end.saturating_sub(guard_ns)
+        {
             return Err(format!(
-                "INDETERMINATE — a round straddles window_end={window_end} (retry the leg)"
+                "INDETERMINATE — a round lands within δ={guard_ns}ns of window_end={window_end} (retry the leg)"
             ));
         }
     }
+    let lo = live_since.saturating_add(guard_ns);
+    let hi = window_end.saturating_sub(guard_ns);
     let rounds = stamps
         .iter()
-        .filter(|(before, after)| *before > live_since && *after < window_end)
+        .filter(|(before, after)| *before > lo && *after < hi)
         .count() as u64;
     if rounds == 0 {
         return Err(format!(
-            "no in-window batch — every round lands outside [live_since={live_since}, window_end={window_end}] (the oracle proves nothing)"
+            "no in-window batch — every round lands outside (live_since={live_since}+δ, window_end={window_end}-δ) (the oracle proves nothing)"
         ));
     }
     Ok((rounds, rounds.saturating_mul(digests_per_round)))
@@ -684,14 +702,15 @@ fn p2d_exclude_selftest_live() {
     )
     .unwrap_or_else(|msg| panic!("P2D oracle: {msg}"));
     // The independently-counted in-window batch: every round the
-    // child stamped wholly inside `[live_since, window_end]` (both
-    // stamps on the same monotonic clock) completed after the
+    // child stamped strictly inside `(live_since+δ, window_end-δ)`
+    // (both stamps on the same monotonic clock) completed after the
     // boundary sample and before the terminal sample, so its digests
     // are measured traffic — exactly (the gate stamps `live_since`
     // after the first-seen sample; cumulative counts never
-    // un-occur). A round straddling either edge is INDETERMINATE —
-    // loud retry, never a guess — and an empty batch proves nothing,
-    // so it fails too.
+    // un-occur). A round within δ of either edge — straddling it, or
+    // sitting wholly beside it inside the read→stamp gap window — is
+    // INDETERMINATE: loud retry, never a guess. An empty batch proves
+    // nothing, so it fails too.
     let stamps_text = std::fs::read_to_string(&stamps_path).unwrap_or_else(|err| {
         panic!(
             "P2D oracle: stamps unreadable {}: {err}",
@@ -744,7 +763,7 @@ fn p2d_exclude_selftest_live() {
     );
     let digests = oracle_digests();
     let (in_window_rounds, expected_live) =
-        in_window_batch(&stamps, live_since, window_end, digests)
+        in_window_batch(&stamps, live_since, window_end, digests, WINDOW_GUARD_NS)
             .unwrap_or_else(|msg| panic!("P2D oracle: {msg}: {stamps_text:?}"));
     let own_pre: u64 = session
         .rows
@@ -919,12 +938,13 @@ fn p2d_exclude_selftest_live() {
         "shared WINDOW line: {line}"
     );
     let line = format!(
-        "P2D leg=exclude kernel={} fips={} wall={}ms live_since={} window_end={} excluded={} visible={} raw={} oracle={} oracle_live={} oracle_expect={} actual={}ns\n",
+        "P2D leg=exclude kernel={} fips={} wall={}ms live_since={} window_end={} guard_ns={} excluded={} visible={} raw={} oracle={} oracle_live={} oracle_expect={} actual={}ns\n",
         kernel_release(),
         fips_state(),
         wall_ms,
         live_since,
         window_end,
+        WINDOW_GUARD_NS,
         totals.excluded_calls,
         totals.visible_who_calls,
         totals.raw_who_calls,
@@ -1004,40 +1024,80 @@ fn p2d_oracle_join_verdicts() {
     stamps_dir.remove_best_effort();
 }
 
-/// P2D fix2 pins (tier-2 finding 1, scripted — no lane needed): the
-/// in-window batch counts ONLY rounds wholly inside
-/// `[live_since, window_end]`; straddlers at either edge and empty
-/// batches fail loud (INDETERMINATE / proves-nothing). Pure —
-/// unprivileged `cargo test`.
+/// P2D fix2 pins (tier-2 finding 1, scripted — no lane needed;
+/// guard-banded by fix3): the in-window batch counts ONLY rounds
+/// strictly inside `(live_since+δ, window_end-δ)`; straddlers, rounds
+/// within δ of either edge, and empty batches fail loud
+/// (INDETERMINATE / proves-nothing). Pure — unprivileged `cargo
+/// test`.
 #[test]
 fn p2d_window_batch_pins() {
     // Ten in-window rounds x 5 digests; one pre-window and one
-    // post-window round excluded, none straddling.
+    // post-window round excluded, none straddling, none in-band
+    // (δ=50: countable span is (1050, 1950)).
     let mut stamps = vec![(100u64, 200u64), (2100u64, 2200u64)];
     for round in 0..10u64 {
         stamps.push((1100 + round * 80, 1150 + round * 80));
     }
     assert_eq!(
-        in_window_batch(&stamps, 1000, 2000, 5),
+        in_window_batch(&stamps, 1000, 2000, 5, 50),
         Ok((10, 50)),
-        "only wholly-inside rounds count"
+        "only strictly-inside rounds count"
     );
     // Start straddler → INDETERMINATE naming live_since.
-    let err = in_window_batch(&[(900, 1100)], 1000, 2000, 5).expect_err("start straddler fails");
+    let err =
+        in_window_batch(&[(900, 1100)], 1000, 2000, 5, 50).expect_err("start straddler fails");
     assert!(
         err.contains("INDETERMINATE") && err.contains("live_since=1000"),
         "loud start edge: {err}"
     );
     // End straddler → INDETERMINATE naming window_end.
-    let err = in_window_batch(&[(1900, 2100)], 1000, 2000, 5).expect_err("end straddler fails");
+    let err = in_window_batch(&[(1900, 2100)], 1000, 2000, 5, 50).expect_err("end straddler fails");
     assert!(
         err.contains("INDETERMINATE") && err.contains("window_end=2000"),
         "loud end edge: {err}"
     );
     // Exact edge contact is conservative: `after == window_end`
     // straddles (retry), never counted.
-    let err = in_window_batch(&[(1900, 2000)], 1000, 2000, 5).expect_err("edge contact fails");
+    let err = in_window_batch(&[(1900, 2000)], 1000, 2000, 5, 50).expect_err("edge contact fails");
     assert!(err.contains("INDETERMINATE"), "loud edge contact: {err}");
+    // P2D fix3 band cases (δ=100, window (1000, 2000)): a round
+    // wholly below live_since but within δ — the deciding-read gap
+    // shape — retries instead of silently counting as pre-window.
+    let err = in_window_batch(&[(850, 950)], 1000, 2000, 5, 100).expect_err("below-band fails");
+    assert!(
+        err.contains("INDETERMINATE") && err.contains("live_since=1000"),
+        "loud below-band round: {err}"
+    );
+    // A round wholly above live_since but within δ — the same gap on
+    // the inside — retries instead of counting.
+    let err = in_window_batch(&[(1050, 1080)], 1000, 2000, 5, 100).expect_err("above-band fails");
+    assert!(
+        err.contains("INDETERMINATE") && err.contains("live_since=1000"),
+        "loud above-band round: {err}"
+    );
+    // Mirror at the end edge: wholly below window_end but within δ.
+    let err = in_window_batch(&[(1930, 1960)], 1000, 2000, 5, 100).expect_err("end-band fails");
+    assert!(
+        err.contains("INDETERMINATE") && err.contains("window_end=2000"),
+        "loud end-band round: {err}"
+    );
+    // Band-boundary contact is conservative: `before == live_since+δ`
+    // is in-band (retry), never counted.
+    let err = in_window_batch(&[(1100, 1150)], 1000, 2000, 5, 100)
+        .expect_err("band-boundary contact fails");
+    assert!(err.contains("INDETERMINATE"), "loud band contact: {err}");
+    // Just outside the band counts: (1101, 1150) clears lo=1100 and
+    // hi=1900.
+    assert_eq!(
+        in_window_batch(&[(1101, 1150), (1800, 1899)], 1000, 2000, 5, 100),
+        Ok((2, 10)),
+        "rounds just outside the band count"
+    );
+    // One in-band round poisons an otherwise countable batch.
+    let err = in_window_batch(&[(1101, 1150), (1930, 1960)], 1000, 2000, 5, 100)
+        .expect_err("mixed batch with an in-band round fails");
+    assert!(err.contains("INDETERMINATE"), "loud mixed batch: {err}");
     // Empty batches fail: all pre-window, all post-window, and a
     // degenerate window no round can sit inside.
     for (stamps, live_since, window_end) in [
@@ -1045,7 +1105,7 @@ fn p2d_window_batch_pins() {
         (vec![(2100u64, 2200u64)], 1000u64, 2000u64),
         (vec![(1500u64, 1600u64)], 2000u64, 1000u64),
     ] {
-        let err = in_window_batch(&stamps, live_since, window_end, 5).expect_err("empty fails");
+        let err = in_window_batch(&stamps, live_since, window_end, 5, 50).expect_err("empty fails");
         assert!(
             err.contains("no in-window batch"),
             "loud empty batch: {err}"
@@ -1123,10 +1183,13 @@ fn p2d_bounded_reap_pin() {
     );
 }
 
-/// P2D fix2 pin (tier-2 finding 4, scripted — no lane needed): the
-/// stamps dir is exclusive (a fresh `create_dir` per call — a second
-/// create never reuses the first), 0700, holds the stamps file, and
-/// removes on success. Unprivileged `cargo test`.
+/// P2D fix2 pin (tier-2 finding 4, scripted — no lane needed;
+/// pre-clean dropped by fix3): the stamps dir is exclusive (a fresh
+/// `create_dir` per call — a second create never reuses the first),
+/// 0700, holds the stamps file, and removes on success. A same-named
+/// leftover from a crashed run is never reused (the nonce differs)
+/// and never removed (no recursive shared-path cleanup — the OS tmp
+/// cleaner owns it). Unprivileged `cargo test`.
 #[test]
 fn p2d_stamps_dir_pin() {
     use std::os::unix::fs::PermissionsExt;
@@ -1155,31 +1218,36 @@ fn p2d_stamps_dir_pin() {
     assert!(!stamps.dir.exists(), "removed on success");
     again.remove_best_effort();
     assert!(!again.dir.exists(), "removed on success");
-    // Dead-pid stale dirs reap at the next create: a short-lived
-    // sleeper lends a known-dead pid (reaped, not lingering), a
-    // same-shaped stale dir wears it, and the next create removes
-    // it — while a live pid's dir is never touched.
-    let mut short = spawn_child("p2d_sleeper_child", &[("P2D_SLEEP_MS", "1".to_owned())]);
-    let dead_pid = short.0.as_ref().expect("short child").id();
-    join_oracle_child(
-        short.0.as_mut().expect("short child"),
-        Instant::now() + Duration::from_secs(60),
-    )
-    .expect("short child exits");
-    assert!(pid_dead(dead_pid), "reaped child pid reads dead");
-    assert!(!pid_dead(std::process::id()), "own pid reads alive");
-    let stale = std::env::temp_dir().join(format!("p2d-pin-{dead_pid}-abc-0"));
-    let _ = std::fs::remove_dir_all(&stale);
-    std::fs::create_dir(&stale).expect("fake stale dir");
-    let live_shaped = std::env::temp_dir().join(format!("p2d-pin-{}-abc-0", std::process::id()));
-    let _ = std::fs::remove_dir_all(&live_shaped);
-    std::fs::create_dir(&live_shaped).expect("fake live-pid dir");
-    let reaper = create_stamps_dir("pin");
-    assert!(!stale.exists(), "dead-pid stale dir reaped at create");
-    assert!(
-        live_shaped.is_dir(),
-        "a live pid's dir survives the pre-clean"
-    );
-    let _ = std::fs::remove_dir_all(&live_shaped);
-    reaper.remove_best_effort();
+}
+
+/// P2D fix3 pin (tier-2 re-review finding 2, scripted — no lane
+/// needed): the temp-parent safety predicate accepts the sticky-bit
+/// shared parent (the `/tmp` 1777 case, any owner) and an euid-owned
+/// non-world-writable parent, and rejects everything else — notably
+/// a shared writable parent without the sticky bit, where anyone
+/// could replace our 0700 dir entry. Pure — unprivileged `cargo
+/// test`. (The `check_temp_parent_safe` wrapper itself panics loud
+/// on an unsafe parent; a live panic pin would need process-global
+/// TMPDIR mutation, which races the parallel pins — the predicate
+/// pin plus the loud panic message carry the behavior.)
+#[test]
+fn p2d_temp_parent_gate_pins() {
+    let me = 1000u32;
+    // Sticky shared parent: safe for any owner.
+    assert!(temp_parent_safe(0o41777, 0, me), "1777 root-owned /tmp");
+    assert!(temp_parent_safe(0o41777, 4242, me), "1777 other-owned");
+    assert!(temp_parent_safe(0o41755, 4242, me), "1755 other-owned");
+    // Euid-owned and not world-writable: safe (private TMPDIR).
+    assert!(temp_parent_safe(0o40700, me, me), "0700 own");
+    assert!(temp_parent_safe(0o40755, me, me), "0755 own");
+    assert!(temp_parent_safe(0o40750, me, me), "0750 own");
+    // Shared writable without the sticky bit: unsafe.
+    assert!(!temp_parent_safe(0o40777, 0, me), "0777 root-owned");
+    assert!(!temp_parent_safe(0o40777, me, me), "0777 own");
+    assert!(!temp_parent_safe(0o40775, 4242, me), "0775 other-owned");
+    // Not world-writable but not ours either: unsafe (we cannot
+    // prove exclusive entry control; creation there fails loud
+    // anyway).
+    assert!(!temp_parent_safe(0o40755, 4242, me), "0755 other-owned");
+    assert!(!temp_parent_safe(0o40700, 4242, me), "0700 other-owned");
 }
