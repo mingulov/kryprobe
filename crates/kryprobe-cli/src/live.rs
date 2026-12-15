@@ -59,7 +59,7 @@ use kryprobe_privilege::btf_resolve::{
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
 use kryprobe_privilege::kcrypto_backend::{
-    AggregateTerminalSample, KCryptoBackend, KDROP_DESTROY, KDROP_SITES, MissTerminal,
+    AggregateTerminalSample, CtxSnapshot, KCryptoBackend, KDROP_DESTROY, KDROP_SITES, MissTerminal,
     ProfileBackend, WhoSnapshot, observation_for_who, register_kcrypto_profile,
 };
 use kryprobe_privilege::kcrypto_fence::CloseOutcome;
@@ -668,6 +668,20 @@ pub struct LiveOutcome {
     /// the workload report section. Global/per-program telemetry
     /// only — never distributed across context rows.
     pub workload_misses: Option<MissTerminal>,
+    /// Workload attribution failure (tier-2 P2W finding 2,
+    /// narrowed by M10): `Some` exactly when a decided gated
+    /// session's post-finish `KCTX` walk refused FENCE-SHAPED
+    /// (pending/unproven fence — the join is the sole `Some`
+    /// producer, so `Some` always means fence-shaped) — the
+    /// ATTRIBUTION fails while the session survives (the v1 still
+    /// assembles and persists; the gated finish exits 3 with a
+    /// diagnostic when the retained terminal is non-Complete). The
+    /// fence restriction stands: the walk is never read through.
+    /// `None` everywhere else (joined captures, ungated sessions,
+    /// and decided sessions whose walk failed NON-fence-shaped —
+    /// those stay `Unusable` at exit 4, with no attribution
+    /// diagnostic).
+    pub workload_attribution_error: Option<String>,
     /// Decided canary receipt (`Some` exactly on gated sessions
     /// whose gate reached the measurement tail — live or interrupted
     /// during the canary; `None` ungated or stopped-undecided.
@@ -2092,6 +2106,70 @@ fn upsert_latest(
     }
 }
 
+/// P2B terminal reconcile inputs, evaluated EXACTLY ONCE per
+/// session from the terminal sample: the KTOT-vs-sum gap plus the
+/// §5(e) counted-set who/agg sums (which parse the terminal rows
+/// directly — the ingested observations decode through the backend
+/// into words; the reconcile needs raw numerics plus the
+/// exact-alg match), the drain-stop residue, the fence fact, and
+/// every terminal loss counter. A corrupt terminal row here is as
+/// structural as one in ingestion (loud). The tick driver calls
+/// this at quiescence; the Q3 lane-substitution pins drive it with
+/// scripted terminal samples (production reconcile, not a
+/// pre-selected terminal state).
+pub(crate) fn reconcile_terminal_sample(
+    terminal: &AggregateTerminalSample,
+    closing_agg_calls: &[u64],
+    closing_totals_calls: Option<u64>,
+    overflow_identities: u64,
+    ctx_overflow_identities: u64,
+) -> Result<TerminalReconcile, LiveError> {
+    let gap = ktot_gap_from_calls(closing_agg_calls, closing_totals_calls);
+    let mut counted_khs = std::collections::HashSet::new();
+    let mut counted_agg_calls = 0u64;
+    for row in &terminal.snapshot.rows {
+        let parsed = parse_snapshot_row(row.as_bytes())
+            .map_err(|err| LiveError::Internal(format!("live reconcile agg: {err}")))?;
+        let ParsedRow::Agg { kagg, vagg } = parsed else {
+            return Err(LiveError::Internal(
+                "live reconcile agg: unexpected row kind".to_owned(),
+            ));
+        };
+        if kagg.fam() == KFAM_AHASH && kagg.op() == KOP_DIGEST && canary::alg_is_canary(&kagg.alg())
+        {
+            counted_khs.insert(kh_of(
+                kagg.fam(),
+                kagg.op(),
+                kagg.res(),
+                kagg.ctx(),
+                &kagg.alg(),
+                &kagg.drv(),
+            ));
+            counted_agg_calls = counted_agg_calls.saturating_add(vagg.calls);
+        }
+    }
+    let mut counted_who_calls = 0u64;
+    for who in &terminal.who {
+        if counted_khs.contains(&who.key.kh) {
+            counted_who_calls = counted_who_calls.saturating_add(who.val.calls);
+        }
+    }
+    Ok(TerminalReconcile {
+        gap,
+        counted_agg_calls,
+        counted_who_calls,
+        queue_drops: terminal.drain.queue_drops,
+        backlog_bytes: terminal.drain.backlog_bytes,
+        busy: terminal.drain.busy,
+        fence_pending: !matches!(terminal.fence, CloseOutcome::Quiescent(_)),
+        ring_drops: u64::from(terminal.snapshot.drops),
+        who_drops: terminal.who_drops,
+        queued_omissions: terminal.queued_omissions,
+        overflow_identities,
+        ctx_overflow_identities,
+    })
+}
+
 /// Governed tick driver over a caller-supplied sensor (P0-4 +
 /// 1B-H4): the ARCH §4.1 machine walks `Attaching -> Observing ->
 /// Quiescing -> Draining -> Finalized` on the success path; any
@@ -2369,6 +2447,82 @@ fn terminal_workload(sample: &AggregateTerminalSample) -> Result<TerminalWorkloa
     })
 }
 
+/// Outcome of the post-finish workload join: a joined capture (plus
+/// the walked rows, for the length bundle), or — on a decided
+/// gated session whose `KCTX` walk refused — attribution
+/// unavailability the session survives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkloadJoinOutcome {
+    /// Joined capture plus the walked context rows (the length
+    /// bundle folds the same walk — no second read).
+    Joined {
+        /// The joined capture (rows + ledger + interval).
+        capture: WorkloadCapture,
+        /// The walked context rows behind the join.
+        ctx_rows: Vec<CtxSnapshot>,
+    },
+    /// The walk refused FENCE-SHAPED but the session stands
+    /// (decided gated sessions only — M10: non-fence walk errors
+    /// never take this arm): the v1 still assembles and persists,
+    /// and the gated finish exits 3 with a diagnostic carrying
+    /// this detail. The fence restriction stands — the walk is
+    /// never read through a pending/unproven fence.
+    AttributionUnavailable(String),
+}
+
+/// Whether a refused `KCTX` walk is fence-shaped (tier-2 P2W
+/// M10): the backend refuses through a pending/unproven fence with
+/// exactly these two static reasons. Every other walk failure (a
+/// structural map-read failure, an unconfigured sensor, …) is NOT
+/// fence-shaped — it keeps the pre-fix1 `Unusable` (exit 4) path,
+/// never the exit-3 attribution path.
+fn is_fence_shaped_ctx_refusal(err: &BackendError) -> bool {
+    matches!(
+        err,
+        BackendError::Internal(reason)
+            if reason.reason == "kcrypto_ctx_pending_fence"
+                || reason.reason == "kcrypto_ctx_unfenced"
+    )
+}
+
+/// Joins the post-finish `KCTX` walk against the terminal workload
+/// (tier-2 P2W finding 2, narrowed by M10): a FENCE-SHAPED refused
+/// walk on a DECIDED gated session (`retain_session` — the gate
+/// reached the measurement tail, so a v1 will persist) fails the
+/// ATTRIBUTION, not the session. Every other refusal fails the
+/// session exactly as before: ungated or stopped-undecided walks
+/// stay `Unusable` (exit 4 — nothing declared to preserve), and so
+/// does every NON-fence walk error on a decided session (M10: a
+/// quiescent structural read failure is unusable capture, never a
+/// partial-with-complete attribution diagnostic); structural
+/// failures (missing terminal, inconsistent join) stay `Internal`
+/// (exit 1). The walk error arrives TYPED (the fence kind is
+/// decided here, before any string rendering) so the kind can
+/// never be lost at a format boundary.
+pub(crate) fn join_workload_capture(
+    terminal: Option<&TerminalWorkload>,
+    ctx_rows: Result<(Vec<CtxSnapshot>, u64), BackendError>,
+    retain_session: bool,
+) -> Result<WorkloadJoinOutcome, LiveError> {
+    let (rows, refused) = match ctx_rows {
+        Ok(walk) => walk,
+        Err(err) if retain_session && is_fence_shaped_ctx_refusal(&err) => {
+            return Ok(WorkloadJoinOutcome::AttributionUnavailable(format!(
+                "workload ctx rows: {err}"
+            )));
+        }
+        Err(err) => return Err(LiveError::Unusable(format!("workload ctx rows: {err}"))),
+    };
+    let terminal =
+        terminal.ok_or_else(|| LiveError::Internal("workload terminal missing".to_owned()))?;
+    let capture = join_capture(terminal, &rows, refused)
+        .map_err(|err| LiveError::Internal(format!("workload join: {err}")))?;
+    Ok(WorkloadJoinOutcome::Joined {
+        capture,
+        ctx_rows: rows,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive_session_inner(
     cfg: &LiveConfig,
@@ -2525,56 +2679,19 @@ fn drive_session_inner(
     let integrity = report
         .session_integrity_checked()
         .map_err(|err| LiveError::Internal(format!("live session integrity: {err}")))?;
-    let gap = ktot_gap_from_calls(&closing_agg_calls, closing_totals_calls);
     // P2B terminal reconcile inputs (evaluated exactly once at
-    // quiescence): the §5(e) counted-set who/agg sums parse the
-    // terminal rows directly (the ingested observations decode
-    // through the backend into words; the reconcile needs raw
-    // numerics plus the exact-alg match). A corrupt terminal row
-    // here is as structural as one in ingestion (loud).
-    let mut counted_khs = std::collections::HashSet::new();
-    let mut counted_agg_calls = 0u64;
-    for row in &terminal.snapshot.rows {
-        let parsed = parse_snapshot_row(row.as_bytes())
-            .map_err(|err| LiveError::Internal(format!("live reconcile agg: {err}")))?;
-        let ParsedRow::Agg { kagg, vagg } = parsed else {
-            return Err(LiveError::Internal(
-                "live reconcile agg: unexpected row kind".to_owned(),
-            ));
-        };
-        if kagg.fam() == KFAM_AHASH && kagg.op() == KOP_DIGEST && canary::alg_is_canary(&kagg.alg())
-        {
-            counted_khs.insert(kh_of(
-                kagg.fam(),
-                kagg.op(),
-                kagg.res(),
-                kagg.ctx(),
-                &kagg.alg(),
-                &kagg.drv(),
-            ));
-            counted_agg_calls = counted_agg_calls.saturating_add(vagg.calls);
-        }
-    }
-    let mut counted_who_calls = 0u64;
-    for who in &terminal.who {
-        if counted_khs.contains(&who.key.kh) {
-            counted_who_calls = counted_who_calls.saturating_add(who.val.calls);
-        }
-    }
-    let reconcile = TerminalReconcile {
-        gap,
-        counted_agg_calls,
-        counted_who_calls,
-        queue_drops: terminal.drain.queue_drops,
-        backlog_bytes: terminal.drain.backlog_bytes,
-        busy: terminal.drain.busy,
-        fence_pending: !matches!(terminal.fence, CloseOutcome::Quiescent(_)),
-        ring_drops: u64::from(drops),
-        who_drops: terminal.who_drops,
-        queued_omissions: terminal.queued_omissions,
+    // quiescence — the shared helper below, which the Q3
+    // lane-substitution pins drive with scripted terminal
+    // samples). The overflow sums already include the terminal
+    // drain's identities (folded above).
+    let reconcile = reconcile_terminal_sample(
+        &terminal,
+        &closing_agg_calls,
+        closing_totals_calls,
         overflow_identities,
         ctx_overflow_identities,
-    };
+    )?;
+    let gap = reconcile.gap;
     let kdrop_sites = terminal.drops;
     // ADR-0013: api-returns reports surface the kernel miss terminal
     // (workload mode keeps its own read + telemetry below — no
@@ -2670,6 +2787,7 @@ fn drive_session_inner(
         // driver owns ticks, never the terminal map walk).
         workload_capture: None,
         workload_misses: None,
+        workload_attribution_error: None,
         // The gate receipt, boundary, and session/v1 assemble at the
         // orchestrator (which owns the gate); the driver stashes the
         // terminal rows + reconcile every session carries.
@@ -3169,6 +3287,7 @@ fn drive_lifecycle_session_inner(
         workload_terminal: None,
         workload_capture: None,
         workload_misses: None,
+        workload_attribution_error: None,
         // The canary gate is api-returns-only: no receipt, boundary,
         // stashed terminal, reconcile, or session/v1 here.
         canary_receipt: None,
@@ -3418,18 +3537,19 @@ fn run_lifecycle_session_inner(
 
 /// P2B session/v1 assembly inputs: the orchestrator owns the gate +
 /// terminal + KCTX reads and maps them here; the report producer owns
-/// the split + validation.
-struct ApiSessionInputs<'a> {
-    receipt: &'a canary::CanaryReceipt,
-    boundary: Option<&'a canary::BoundarySample>,
-    stashed: &'a StashedTerminal,
-    ctx_starts: &'a HashMap<(u64, u64, u32, u32), Vec<u64>>,
+/// the split + validation. Crate-visible for the Q3
+/// lane-substitution pins.
+pub(crate) struct ApiSessionInputs<'a> {
+    pub(crate) receipt: &'a canary::CanaryReceipt,
+    pub(crate) boundary: Option<&'a canary::BoundarySample>,
+    pub(crate) stashed: &'a StashedTerminal,
+    pub(crate) ctx_starts: &'a HashMap<(u64, u64, u32, u32), Vec<u64>>,
     /// Terminal reconcile (`None` on the refusal path, where the
     /// refusal itself is the terminal verdict and its reason already
     /// names any window loss).
-    reconcile: Option<&'a TerminalReconcile>,
-    interrupted: bool,
-    coverage: AttachCoverage,
+    pub(crate) reconcile: Option<&'a TerminalReconcile>,
+    pub(crate) interrupted: bool,
+    pub(crate) coverage: AttachCoverage,
 }
 
 /// Kernel identity for session/v1: the release string truncated to
@@ -3497,7 +3617,11 @@ fn api_session_terminal_rows(
 
 /// Stashes one terminal sample's producer inputs: parsed natives
 /// plus projected who rows plus the interval walls and fence fact.
-fn stash_terminal(sample: &AggregateTerminalSample) -> Result<StashedTerminal, LiveError> {
+/// Crate-visible for the Q3 lane-substitution pins (scripted
+/// terminal sample → production stash → production v1 assembly).
+pub(crate) fn stash_terminal(
+    sample: &AggregateTerminalSample,
+) -> Result<StashedTerminal, LiveError> {
     Ok(StashedTerminal {
         natives: api_session_natives(sample)?,
         who: sample
@@ -3586,8 +3710,9 @@ fn truncate_stop_reason(mut reason: String) -> String {
 /// interrupted window is `interrupted` (the R4 reason when the gate
 /// itself was cut, `sigint` when the window was cut post-live);
 /// otherwise a decided non-interrupted refusal is `failed` carrying
-/// the readiness reason; otherwise `complete`.
-fn assemble_outcome_api_session(
+/// the readiness reason; otherwise `complete`. Crate-visible for
+/// the Q3 lane-substitution pins.
+pub(crate) fn assemble_outcome_api_session(
     inputs: ApiSessionInputs<'_>,
 ) -> Result<ApiReturnSession, LiveError> {
     let terminal_rows = api_session_terminal_rows(inputs.stashed, inputs.ctx_starts);
@@ -3678,8 +3803,12 @@ fn assemble_outcome_api_session(
 /// the gate itself was cut, `sigint` when the window was cut
 /// post-live) — or, finding-1 join, the v1 terminal reason when a
 /// reconcile failed the session closed without interruption, so a
-/// failed session never renders a bare `complete`.
-fn aggregate_capture_window(cfg: &LiveConfig, outcome: &LiveOutcome) -> LiveCaptureWindow {
+/// failed session never renders a bare `complete`. Crate-visible
+/// for the Q3 lane-substitution pins.
+pub(crate) fn aggregate_capture_window(
+    cfg: &LiveConfig,
+    outcome: &LiveOutcome,
+) -> LiveCaptureWindow {
     let requested_duration_ns = cfg
         .duration_secs
         .map(|secs| secs.saturating_mul(1_000_000_000));
@@ -4096,10 +4225,13 @@ fn run_live_session_inner(
         outcome.workload_preflight = workload_preflight;
         // M1 workload join: the post-finish `KCTX` walk (same frozen
         // maps as the telemetry account above) meets the terminal
-        // natives. An unreadable walk is unusable capture (no rows,
-        // no report — zero rows would fabricate); an inconsistent
-        // join is internal. Bounded and separate from BPF drain/stop
-        // (the drain stopped inside the session above).
+        // natives. A refused walk on a decided gated session fails
+        // the attribution while the session survives (tier-2 P2W
+        // finding 2); any other unreadable walk is unusable capture
+        // (no rows, no report — zero rows would fabricate); an
+        // inconsistent join is internal. Bounded and separate from
+        // BPF drain/stop (the drain stopped inside the session
+        // above).
         if cfg.workload {
             // M1 terminal miss account (finding C4): consumed BEFORE
             // the backend cleanup below (`finish_capture` drops the
@@ -4115,31 +4247,48 @@ fn run_live_session_inner(
             };
             eprintln!("{}", telemetry_miss_line(&misses));
             outcome.workload_misses = Some(misses);
-            let (ctx_rows, refused) = concrete
-                .session_ctx_rows(generation)
-                .map_err(|err| LiveError::Unusable(format!("workload ctx rows: {err}")))?;
-            let terminal = outcome
-                .workload_terminal
-                .as_ref()
-                .ok_or_else(|| LiveError::Internal("workload terminal missing".to_owned()))?;
-            let mut capture = join_capture(terminal, &ctx_rows, refused)
-                .map_err(|err| LiveError::Internal(format!("workload join: {err}")))?;
-            // v0.5.0 P2/P3 length bundle (same frozen maps, next
-            // read): tails from the walk above plus the auxiliary
-            // snapshot — the v4 join inputs. An unreadable bundle
-            // is unavailable evidence (legacy v2/v3 bytes carry no
-            // evidence claim), never a failed capture.
-            match concrete.session_len_join(generation) {
-                Ok(snap) => {
-                    capture.len_join = Some(LenJoin::from_snapshots(&ctx_rows, snap));
-                }
-                Err(err) => {
+            // Tier-2 P2W finding 2 (narrowed by M10): the walk
+            // result joins through the shared helper — a
+            // FENCE-SHAPED refused walk on a DECIDED gated
+            // session (the gate reached the measurement tail, so
+            // a v1 will persist below) fails the attribution
+            // while the session survives; the gated finish exits
+            // 3 with a diagnostic. The error stays TYPED into
+            // the join (the fence kind is decided there, before
+            // any string rendering); the fence restriction
+            // stands: never read through a pending/unproven
+            // fence — fail the attribution, not the session.
+            let walk = concrete.session_ctx_rows(generation);
+            let retain_session = gated && canary_receipt.is_some();
+            match join_workload_capture(outcome.workload_terminal.as_ref(), walk, retain_session)? {
+                WorkloadJoinOutcome::AttributionUnavailable(detail) => {
                     eprintln!(
-                        "kryprobe: note: length evidence unavailable ({err}); workload report omits P2/P3 fields"
+                        "kryprobe: note: workload attribution unavailable ({detail}); session retained"
                     );
+                    outcome.workload_attribution_error = Some(detail);
+                }
+                WorkloadJoinOutcome::Joined {
+                    mut capture,
+                    ctx_rows,
+                } => {
+                    // v0.5.0 P2/P3 length bundle (same frozen maps, next
+                    // read): tails from the walk above plus the auxiliary
+                    // snapshot — the v4 join inputs. An unreadable bundle
+                    // is unavailable evidence (legacy v2/v3 bytes carry no
+                    // evidence claim), never a failed capture.
+                    match concrete.session_len_join(generation) {
+                        Ok(snap) => {
+                            capture.len_join = Some(LenJoin::from_snapshots(&ctx_rows, snap));
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "kryprobe: note: length evidence unavailable ({err}); workload report omits P2/P3 fields"
+                            );
+                        }
+                    }
+                    outcome.workload_capture = Some(capture);
                 }
             }
-            outcome.workload_capture = Some(capture);
         }
         // P2B session/v1 retention (gated sessions whose gate reached
         // the measurement tail — live or canary-interrupted): the
@@ -4708,6 +4857,7 @@ mod tests {
             workload_terminal: None,
             workload_capture: None,
             workload_misses: None,
+            workload_attribution_error: None,
             canary_receipt: None,
             live_boundary: None,
             stashed_terminal: None,
@@ -6287,6 +6437,128 @@ mod tests {
             queued_omissions: 0,
             overflow_identities: 0,
             ctx_overflow_identities: 0,
+        }
+    }
+
+    /// Tier-2 P2W finding 2 (narrowed by M10): the post-finish
+    /// join fails the ATTRIBUTION (not the session) on a decided
+    /// gated session whose `KCTX` walk refused FENCE-SHAPED
+    /// (pending or unfenced — both tokens); a NON-fence walk
+    /// error (a structural map-read failure) on a decided session
+    /// keeps the pre-fix1 `Unusable` (exit 4) path, as do
+    /// ungated/stopped walks; missing terminal and inconsistent
+    /// join stay `Internal` (exit 1).
+    #[test]
+    fn workload_join_fails_attribution_not_session_when_decided() {
+        use crate::workload::ParsedNative;
+        use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
+        use kryprobe_core::error::{BackendError, InternalError};
+        use kryprobe_core::workload::ExecutionKind;
+        fn terminal() -> TerminalWorkload {
+            TerminalWorkload {
+                natives: vec![ParsedNative {
+                    kh: 7,
+                    native: NativeIdentity::new(1, 2, 0, 0, "cbc(aes)", Some("aesni")),
+                    kind: ExecutionKind::Proc,
+                }],
+                system_total: 5,
+                system_saturated: false,
+                interval_start_ns: 100,
+                interval_end_ns: 900,
+            }
+        }
+        fn walk(kh: u64) -> (Vec<CtxSnapshot>, u64) {
+            (
+                vec![CtxSnapshot {
+                    key: KCtxKey {
+                        kh,
+                        cgroup: 42,
+                        tgid: 100,
+                        uid: 1000,
+                        start_ns: 555,
+                    },
+                    val: VCtx {
+                        calls: 5,
+                        ..VCtx::default()
+                    },
+                }],
+                0,
+            )
+        }
+        // The production fence tokens (pending + unfenced) and
+        // one structural map-read failure (the `kcrypto_ctx_rows`
+        // reason `session_ctx_rows` wraps loud walk failures in).
+        fn fence_pending() -> BackendError {
+            BackendError::Internal(InternalError::with_detail(
+                "kcrypto_ctx_pending_fence",
+                "fence close pending: terminal ctx unproven",
+            ))
+        }
+        fn unfenced() -> BackendError {
+            BackendError::Internal(InternalError::with_detail(
+                "kcrypto_ctx_unfenced",
+                "terminal ctx read before fence close",
+            ))
+        }
+        fn map_read() -> BackendError {
+            BackendError::Internal(InternalError::with_detail(
+                "kcrypto_ctx_rows",
+                "snapshot/ctx-val: lookup failed",
+            ))
+        }
+        // Decided gated session + fence-shaped refused walk:
+        // attribution unavailability (the session survives) —
+        // both fence tokens.
+        for fence in [fence_pending(), unfenced()] {
+            let refused = join_workload_capture(Some(&terminal()), Err(fence.clone()), true)
+                .expect("attribution failure is not a session error");
+            assert_eq!(
+                refused,
+                WorkloadJoinOutcome::AttributionUnavailable(format!("workload ctx rows: {fence}"))
+            );
+        }
+        // M10: a NON-fence walk error on a decided session keeps
+        // the pre-fix1 path — `Unusable` (exit 4), with the same
+        // detail shape as before (never the attribution arm, so no
+        // attribution diagnostic downstream).
+        let err = join_workload_capture(Some(&terminal()), Err(map_read()), true)
+            .expect_err("structural walk failure fails the session");
+        assert_eq!(err.exit_code(), 4);
+        assert!(
+            matches!(&err, LiveError::Unusable(detail) if detail.starts_with("workload ctx rows: ")),
+            "pre-fix1 unusable shape: {err:?}"
+        );
+        // Anything else refused: unusable capture (exit 4).
+        for (walk, retain) in [
+            (fence_pending(), false),
+            (unfenced(), false),
+            (map_read(), false),
+        ] {
+            let err = join_workload_capture(Some(&terminal()), Err(walk), retain)
+                .expect_err("undecided refusal fails the session");
+            assert_eq!(err.exit_code(), 4);
+            assert!(matches!(err, LiveError::Unusable(_)));
+        }
+        // Structural failures stay `Internal` either way.
+        let err = join_workload_capture(None, Ok(walk(7)), true)
+            .expect_err("missing terminal fails the session");
+        assert_eq!(err.exit_code(), 1);
+        let err = join_workload_capture(Some(&terminal()), Ok(walk(8)), true)
+            .expect_err("inconsistent join fails the session");
+        assert_eq!(err.exit_code(), 1);
+        // Positive control: a consistent walk joins.
+        let joined = join_workload_capture(Some(&terminal()), Ok(walk(7)), true)
+            .expect("consistent walk joins");
+        match joined {
+            WorkloadJoinOutcome::Joined { capture, ctx_rows } => {
+                assert_eq!(capture.rows.len(), 1);
+                assert_eq!(capture.rows[0].calls, 5);
+                assert_eq!(capture.system_total, 5);
+                assert_eq!(ctx_rows.len(), 1);
+            }
+            WorkloadJoinOutcome::AttributionUnavailable(detail) => {
+                panic!("a good walk joins, got attribution failure: {detail}")
+            }
         }
     }
 

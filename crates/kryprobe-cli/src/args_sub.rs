@@ -3,7 +3,270 @@
 
 use crate::args::{ArgsError, Command, FilterArgs, ReportFormat, usage};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Best-effort same-file test for `--out` vs `--session-out`
+/// (tier-1 P2W finding 2): spelling equality catches the direct
+/// case; canonicalization additionally resolves symlinks and
+/// `.`/`..`, falling back to the canonicalized parent plus file
+/// name when the file does not exist yet (the usual case — both
+/// destinations are created by the run). A pair that resolves on
+/// neither side falls back to spelling only.
+pub(crate) fn same_output_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    fn resolve(p: &Path) -> Option<PathBuf> {
+        std::fs::canonicalize(p).ok().or_else(|| {
+            // A bare file name has an empty parent — resolve it
+            // against the working directory like the OS would.
+            let parent = match p.parent() {
+                Some(q) if !q.as_os_str().is_empty() => q,
+                _ => Path::new("."),
+            };
+            std::fs::canonicalize(parent)
+                .ok()
+                .and_then(|dir| p.file_name().map(|name| dir.join(name)))
+        })
+    }
+    match (resolve(a), resolve(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Resolves one path component-wise for dependency comparison
+/// (tier-2 P2W finding 5'): relative paths absolutize against the
+/// working directory (so a relative spelling and an absolute
+/// spelling of one destination compare equal), `.` segments drop,
+/// every EXISTING prefix resolves through symlinks immediately,
+/// and `..` collapses ONLY against a physically-resolved
+/// directory tail — never lexically across an unresolved symlink
+/// (so `jump/../view` with `jump` a symlink to `elsewhere/sub`
+/// resolves to `elsewhere/view`, not `view` — the old lexical
+/// collapse over-refused exactly that independent pair). Missing
+/// entries, files, and the root stay literal — the traversal test
+/// below still compares them spelling-wise, like the old guard.
+fn resolved_parent_chain(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let absolute = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let relative_fallback = !absolute.is_absolute();
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.parent().is_some() && out.is_dir() {
+                    // A physically-resolved directory tail: `..`
+                    // ascends it (the tail is canonical — every
+                    // existing component resolved below — so this
+                    // pop can never cross an unresolved symlink).
+                    out.pop();
+                } else if out.parent().is_none() && !relative_fallback {
+                    // At the filesystem root `..` stays put.
+                } else {
+                    // An unresolvable tail (a missing entry, a file,
+                    // or a relative remainder under an unreadable
+                    // cwd): keep `..` literal rather than collapse
+                    // across something unproven.
+                    out.push("..");
+                }
+            }
+            Component::Normal(name) => {
+                let next = out.join(name);
+                match std::fs::canonicalize(&next) {
+                    Ok(resolved) => out = resolved,
+                    Err(_) => out.push(name),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One destination's directory entry for the traversal test: the
+/// component-wise-resolved parent chain plus the LITERAL final
+/// name. `None` for paths naming no entry (the filesystem root,
+/// `.`, `..`-only spellings). The final name stays literal on
+/// purpose: the atomic-rename hazard is about the ENTRY the rename
+/// replaces, so a symlink destination compares as its own entry,
+/// not its target (naming the same directory through a distinct
+/// entry is NOT a traversal).
+fn normalized_entry(p: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    let name = p.file_name()?.to_owned();
+    let parent = match p.parent() {
+        Some(q) if !q.as_os_str().is_empty() => q,
+        _ => Path::new("."),
+    };
+    Some((resolved_parent_chain(parent), name))
+}
+
+/// Maximum symlink hops expanded while recording traversal
+/// (tier-2 P2W finding 5''): Linux resolves at most 40
+/// (`MAXSYMLINKS`) — exceeding it means a loop or a hostile
+/// chain, and the guard refuses (fail closed), never hangs and
+/// never silently passes.
+const MAX_TRAVERSAL_HOPS: u32 = 40;
+
+/// Every directory entry traversed while resolving `parent`
+/// (tier-2 P2W finding 5''): symlinks expand ONE at a time with
+/// each hop recorded — INCLUDING entries inside symlink targets.
+/// The fix2 per-component `canonicalize` resolved a chained
+/// `shortcut → data/view → ../target` straight to `target`,
+/// never recording the `data/view` entry the report rename then
+/// replaced. Every component records (symlink, dir, file, or
+/// missing — replacing any parent entry breaks a nested
+/// destination), `..` collapses only against a
+/// physically-resolved directory tail (the fix2 `jump/../view`
+/// control stays green), and absolute symlink targets restart
+/// from the root. Returns `None` on symlink loops, hop overflow,
+/// or an unreadable link (the caller refuses — fail closed).
+fn traversed_entries(
+    parent: &Path,
+) -> Option<std::collections::HashSet<(PathBuf, std::ffi::OsString)>> {
+    use std::collections::{HashSet, VecDeque};
+    use std::path::Component;
+    let absolute = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(parent))
+            .unwrap_or_else(|_| parent.to_path_buf())
+    };
+    let relative_fallback = !absolute.is_absolute();
+    // Owned segments: symlink targets are per-hop locals, so the
+    // queue cannot borrow them — each hop's expansion is owned.
+    #[derive(Clone)]
+    enum Seg {
+        Prefix(std::ffi::OsString),
+        Root,
+        Cur,
+        Parent,
+        Normal(std::ffi::OsString),
+    }
+    let owned = |path: &Path| -> Vec<Seg> {
+        path.components()
+            .map(|component| match component {
+                Component::Prefix(prefix) => Seg::Prefix(prefix.as_os_str().to_owned()),
+                Component::RootDir => Seg::Root,
+                Component::CurDir => Seg::Cur,
+                Component::ParentDir => Seg::Parent,
+                Component::Normal(name) => Seg::Normal(name.to_owned()),
+            })
+            .collect()
+    };
+    let mut queue: VecDeque<Seg> = owned(&absolute).into();
+    let mut out = PathBuf::new();
+    let mut entries = HashSet::new();
+    let mut hops = 0u32;
+    while let Some(segment) = queue.pop_front() {
+        match segment {
+            Seg::Prefix(prefix) => {
+                out.push(prefix);
+                continue;
+            }
+            Seg::Root => out.push(Component::RootDir.as_os_str()),
+            Seg::Cur => continue,
+            Seg::Parent => {
+                if out.parent().is_some() && out.is_dir() {
+                    // A physically-resolved directory tail: `..`
+                    // ascends it (the tail is canonical — every
+                    // symlink so far expanded below — so this pop
+                    // can never cross an unresolved symlink).
+                    out.pop();
+                } else if out.parent().is_none() && !relative_fallback {
+                    // At the filesystem root `..` stays put.
+                } else {
+                    // An unresolvable tail (a missing entry, a file,
+                    // or a relative remainder under an unreadable
+                    // cwd): keep `..` literal rather than collapse
+                    // across something unproven. A literal `..` is
+                    // not a real entry, so it records nothing.
+                    out.push("..");
+                }
+            }
+            Seg::Normal(name) => {
+                let next = out.join(&name);
+                // `symlink_metadata` never follows: only a symlink
+                // expands (a full `canonicalize` here would skip
+                // over entries inside the target — the fix2 hole).
+                let is_symlink = std::fs::symlink_metadata(&next)
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                entries.insert((out.clone(), name.clone()));
+                if !is_symlink {
+                    out.push(name);
+                    continue;
+                }
+                hops += 1;
+                if hops > MAX_TRAVERSAL_HOPS {
+                    return None;
+                }
+                let Ok(target) = std::fs::read_link(&next) else {
+                    // A symlink that vanished mid-walk (TOCTOU):
+                    // fail closed.
+                    return None;
+                };
+                if target.is_absolute() {
+                    out = PathBuf::new();
+                }
+                let mut expanded: VecDeque<Seg> = owned(&target).into();
+                expanded.append(&mut queue);
+                queue = expanded;
+            }
+        }
+    }
+    Some(entries)
+}
+
+/// Whether resolving `desc` traverses the directory entry named by
+/// `anc` (one direction of the dependency test): the entry set
+/// recorded while resolving `desc`'s parent chain contains `anc`'s
+/// (resolved parent, literal name) entry — including entries
+/// reached INSIDE symlink targets (finding 5''). A root-like
+/// `anc` (no entry) is traversed by every absolute path; a
+/// symlink loop (or hop overflow) refuses — fail closed. Anything
+/// else falls through to the stat preflights (which refuse root,
+/// `.`, and missing parents before capture anyway).
+fn traverses_entry(anc: &Path, desc: &Path) -> bool {
+    let Some(anc_entry) = normalized_entry(anc) else {
+        return desc.is_absolute();
+    };
+    let parent = match desc.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match traversed_entries(parent) {
+        Some(traversed) => traversed.contains(&anc_entry),
+        None => true,
+    }
+}
+
+/// Whether one output destination lies inside/through the other
+/// (tier-2 P2W finding 5, hardened by 5'): `--out view
+/// --session-out view/raw.json` with `view` a symlink-to-dir passes
+/// both stat preflights, then the report rename replaces the
+/// symlink and `view/raw.json` is unreachable though both writes
+/// acked — and aliased spellings (`alias`→`data`, `--out data/view
+/// --session-out alias/view/raw.json`) traverse the same replaced
+/// entry through a different spelling. Either direction refuses
+/// (the session persist renames atomically too). A sibling of
+/// [`same_output_file`] on purpose: equality and traversal are
+/// distinct predicates with distinct diagnostics (folding nesting
+/// into the equality test would mislabel nested-but-different paths
+/// as "must differ"). The question is entry traversal, not inode
+/// identity: two distinct files inside a shared symlinked parent
+/// are NOT dependent (neither traverses the other), and neither is
+/// a path naming the same directory through a distinct entry.
+pub(crate) fn output_paths_dependent(a: &Path, b: &Path) -> bool {
+    traverses_entry(a, b) || traverses_entry(b, a)
+}
 
 /// Default fixture calls for `selftest bpf` (matches the T7 lane).
 const DEFAULT_CALLS: u64 = 200;
@@ -430,6 +693,8 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
     let mut profile = LifecycleProfile::default();
     let mut expose_stack_ips = false;
     let mut exclude_selftest = false;
+    let mut require_ready = false;
+    let mut session_out = None;
     let mut filter = FilterArgs::default();
     let mut group_by = kryprobe_report::workload::GroupBy::None;
     let mut filter_cgroup_id = None;
@@ -489,6 +754,16 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             "--exclude-selftest" => {
                 exclude_selftest = true;
                 rest = tail;
+            }
+            "--require-ready" => {
+                require_ready = true;
+                rest = tail;
+            }
+            "--session-out" => {
+                let (value, next) = take_value(tail, "--session-out", "report")?;
+                reject_repeat(&session_out, "--session-out", "report")?;
+                session_out = Some(PathBuf::from(value));
+                rest = next;
             }
             "--filter-pid" => {
                 let (value, next) = take_value(tail, "--filter-pid", "report")?;
@@ -551,12 +826,79 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             "report: --expose-stack-ips needs --format json and api-returns profile".to_string(),
         ));
     }
+    // P2W: the readiness gate is the `--require-ready
+    // --session-out FILE` pair — neither flag means anything alone
+    // (an ungated capture persists no session; a gate without its
+    // evidence destination would silently drop the raw side of the
+    // raw/rendered pair). The gate runs the counted canary, which
+    // needs the api-returns profile and a non-legacy render: the
+    // request-lifecycle profile and the legacy jsonl export refuse
+    // loudly rather than silently running ungated.
+    if require_ready && session_out.is_none() {
+        return Err(usage(
+            "report: --require-ready needs --session-out FILE (the gate persists its raw session/v1 evidence there)"
+                .to_string(),
+        ));
+    }
+    if !require_ready && session_out.is_some() {
+        return Err(usage(
+            "report: --session-out needs --require-ready (ungated captures persist no session)"
+                .to_string(),
+        ));
+    }
+    if require_ready && profile != LifecycleProfile::ApiReturns {
+        return Err(usage(
+            "report: --require-ready needs the api-returns profile (the counted canary gates api-returns captures only)"
+                .to_string(),
+        ));
+    }
+    if require_ready && format == ReportFormat::Jsonl {
+        return Err(usage(
+            "report: --require-ready needs --format human, --format json, or a workload view (legacy jsonl stays ungated)"
+                .to_string(),
+        ));
+    }
+    // (`session_out` is `Some` past the pair check above; the
+    // same-file test resolves aliased spellings, not just
+    // identical ones.)
+    if require_ready
+        && let (Some(o), Some(s)) = (out.as_ref(), session_out.as_ref())
+        && same_output_file(o, s)
+    {
+        return Err(usage(
+            "report: --session-out and --out must differ (the raw session and the rendered report are separate evidence)"
+                .to_string(),
+        ));
+    }
+    // Tier-2 P2W finding 5: one destination inside/through the
+    // other refuses BEFORE capture (a symlinked ancestor passes
+    // both stat preflights, then the atomic rename replaces the
+    // link and the nested destination is unreachable though both
+    // writes acked). Either direction refuses.
+    if require_ready
+        && let (Some(o), Some(s)) = (out.as_ref(), session_out.as_ref())
+        && output_paths_dependent(o, s)
+    {
+        return Err(usage(
+            "report: --session-out and --out must be independent (one destination inside the other would invalidate it when the atomic rename lands)"
+                .to_string(),
+        ));
+    }
     // P2D: the proven-provenance cut covers the historical live
     // views only. The jsonl envelopes are raw evidence exports
     // (filtering would destroy evidence, not view it), and gated
     // workload reports already exclude pre-live canary rows by
     // construction (the measured split) — both refuse loudly rather
-    // than silently ignoring the flag.
+    // than silently ignoring the flag. P2W: the cut additionally
+    // requires the gate itself — without a gated session nothing is
+    // proven, so the pairing refuses loudly instead of filtering
+    // zero rows in silence.
+    if exclude_selftest && !require_ready {
+        return Err(usage(
+            "report: --exclude-selftest needs --require-ready --session-out FILE (provenance needs the gated session)"
+                .to_string(),
+        ));
+    }
     if exclude_selftest && format == ReportFormat::Jsonl {
         return Err(usage(
             "report: --exclude-selftest needs --format human or --format json (jsonl stays raw)"
@@ -578,6 +920,8 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
         profile,
         expose_stack_ips,
         exclude_selftest,
+        require_ready,
+        session_out,
         filter,
         group_by,
         filter_cgroup_id,

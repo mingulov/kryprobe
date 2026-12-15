@@ -118,6 +118,20 @@ class BodyAccounting(unittest.TestCase):
                 "validated-digest-hook", "afalg-hash-sha256"),
             ("kryprobe-cli", "p2d_live", "p2d_exclude_selftest_live"): (
                 "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2w_report", "p2w_gated_exclude_selftest"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2w_report", "p2w_gated_full_batch"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2w_report", "p2w_gated_refusal"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2w_report", "p2w_gated_sigint_gate_time"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2w_report", "p2w_gated_sigint_post_live"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2w_report", "p2w_gated_workload"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
+            ("kryprobe-cli", "p2w_report", "p2w_ungated_control"): (
+                "validated-digest-hook", "afalg-hash-sha256"),
             ("kryprobe-cli", "live_k5", "attribution_golden_python"): (
                 "bpftrace", "digest-emitting-kernel-shape"),
             ("kryprobe-cli", "live_k5", "setcap_roundtrip_unpriv"): ("nogroup",),
