@@ -1179,6 +1179,18 @@ fn finish_report_live_with_privacy(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    // Defensive (tier-1 finding 2): the args layer refuses
+    // `--exclude-selftest` with workload mode and jsonl, but an
+    // in-process caller bypassing it must not silently ignore the
+    // flag (workload dispatch precedes the cut) or filter a raw
+    // jsonl export. Mirrors the workload-json defensive arm below.
+    if exclude_selftest && (workload.is_some() || format == ReportFormat::Jsonl) {
+        let _ = writeln!(
+            stderr,
+            "report: --exclude-selftest needs human/json live mode"
+        );
+        return 1;
+    }
     let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -4017,6 +4029,39 @@ mod tests {
                 "visible_who_calls": 100,
             })
         );
+    }
+
+    /// Tier-1 finding 2 pin: an in-process caller bypassing the
+    /// args layer must not silently ignore the flag in workload
+    /// mode or filter a raw jsonl export — both refuse loudly.
+    #[test]
+    fn exclude_selftest_in_process_misuse_refuses() {
+        for (format, workload) in [
+            (ReportFormat::Human, Some(report_workload_opts())),
+            (ReportFormat::Jsonl, None),
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = finish_report_live_with_privacy(
+                Ok(gated_outcome()),
+                format,
+                None,
+                &FilterArgs::default(),
+                workload.as_ref(),
+                false,
+                true,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code, 1, "misuse refuses: {format:?}");
+            assert!(
+                String::from_utf8(stderr)
+                    .expect("utf-8")
+                    .contains("--exclude-selftest needs human/json live mode"),
+                "loud refusal: {format:?}"
+            );
+            assert!(stdout.is_empty(), "nothing rendered: {format:?}");
+        }
     }
 
     /// P2D: on an ungated capture the flag excludes nothing and says
