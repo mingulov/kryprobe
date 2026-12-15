@@ -418,12 +418,13 @@ fn is_counted(row: &kryprobe_report::ApiReturnRow) -> bool {
 /// the directory holding its entry. `mode` is the parent's full
 /// `st_mode`, `uid` its owner, `me` our euid. Safe iff the sticky
 /// bit is set (only the entry owner may replace it — the `/tmp`
-/// 1777 case), or the parent is euid-owned and not world-writable
-/// (nobody else can reach the entry at all).
+/// 1777 case), or the parent is euid-owned and writable by
+/// neither group nor others (nobody else can reach the entry).
 fn temp_parent_safe(mode: u32, uid: u32, me: u32) -> bool {
     const S_ISVTX: u32 = 0o1000;
+    const S_IWGRP: u32 = 0o020;
     const S_IWOTH: u32 = 0o002;
-    mode & S_ISVTX != 0 || (uid == me && mode & S_IWOTH == 0)
+    mode & S_ISVTX != 0 || (uid == me && mode & (S_IWGRP | S_IWOTH) == 0)
 }
 
 /// Temp-parent gate (P2D fix3, tier-2 re-review finding 2): before
@@ -551,7 +552,9 @@ fn create_stamps_dir(tag: &str) -> StampsDir {
 /// margin. Against the default 1000ms round spacing a band costs a
 /// loud retry only when an edge phase lands within ±δ of a round
 /// (~20% per edge worst case — sane: the leg passes within a retry or
-/// two, and exceeding δ can only retry, never false-PASS).
+/// two. Single-sided overshoot beyond δ fails LOUD (assertion FAIL,
+/// not a retry); only simultaneous two-sided >100x overshoot in
+/// exact cancelling alignment could false-PASS, which is negligible).
 const WINDOW_GUARD_NS: u64 = 100_000_000;
 
 /// In-window oracle batch (P2D fix2, tier-2 finding 1; guard-banded
@@ -1208,6 +1211,10 @@ fn p2d_stamps_dir_pin() {
     );
     let again = create_stamps_dir("pin");
     assert_ne!(stamps.dir, again.dir, "no dir reuse across creates");
+    assert!(
+        stamps.dir.is_dir(),
+        "a fresh create never removes a live peer (crashed-run leftovers likewise survive)"
+    );
     std::fs::write(&stamps.file, "1 2\n").expect("stamps writable");
     assert_eq!(
         std::fs::read_to_string(&stamps.file).expect("stamps readable"),
@@ -1237,10 +1244,13 @@ fn p2d_temp_parent_gate_pins() {
     assert!(temp_parent_safe(0o41777, 0, me), "1777 root-owned /tmp");
     assert!(temp_parent_safe(0o41777, 4242, me), "1777 other-owned");
     assert!(temp_parent_safe(0o41755, 4242, me), "1755 other-owned");
-    // Euid-owned and not world-writable: safe (private TMPDIR).
+    // Euid-owned and writable by neither group nor others: safe
+    // (private TMPDIR). Group-writable stays unsafe: group members
+    // could replace the entry (tier-1 finding 1).
     assert!(temp_parent_safe(0o40700, me, me), "0700 own");
     assert!(temp_parent_safe(0o40755, me, me), "0755 own");
     assert!(temp_parent_safe(0o40750, me, me), "0750 own");
+    assert!(!temp_parent_safe(0o40770, me, me), "0770 own");
     // Shared writable without the sticky bit: unsafe.
     assert!(!temp_parent_safe(0o40777, 0, me), "0777 root-owned");
     assert!(!temp_parent_safe(0o40777, me, me), "0777 own");
