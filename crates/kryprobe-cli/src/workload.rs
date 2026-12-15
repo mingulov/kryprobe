@@ -30,8 +30,8 @@ use kryprobe_core::kcrypto::{
     keylen_state_from_tallies,
 };
 use kryprobe_core::workload::{
-    AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, ExecutionKind,
-    MAX_SNAPSHOT_ASSOCIATIONS, MetadataUnavailable, Relationship, ScopePartition,
+    AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, DisplayNames,
+    ExecutionKind, MAX_SNAPSHOT_ASSOCIATIONS, MetadataUnavailable, Relationship, ScopePartition,
     SnapshotConsistency, SnapshotInterval, SnapshotKey, SnapshotRequest, SnapshotResponse,
     WorkloadIdentity, encode_request,
 };
@@ -1062,6 +1062,13 @@ pub struct WorkloadFinish {
     /// never all-zero measured). Rendered on the human completion
     /// only; the frozen report bytes never carry it.
     pub diagnostics: Option<HelperDiagnostics>,
+    /// Resolved display names merged across every served chunk
+    /// (`None` means unavailable — unlaunchable helper, failed
+    /// serve, or no chunk with a well-formed record — never an
+    /// error). Rendered on the human completion only (rows without
+    /// a name keep numeric identity); the frozen report bytes never
+    /// carry it.
+    pub display_names: Option<DisplayNames>,
 }
 
 /// Serve metadata and assemble one typed report (post-capture only):
@@ -1156,6 +1163,7 @@ pub fn finish_workload_report(
     let mut answered = false;
     let mut response_errors = false;
     let mut diagnostics: Option<HelperDiagnostics> = None;
+    let mut display_names: Option<DisplayNames> = None;
     if launchable {
         let preflight = preflight.expect("launchable preflight");
         let helper = preflight.helper.as_ref().expect("launchable helper");
@@ -1182,6 +1190,7 @@ pub fn finish_workload_report(
         let batches = split_request_batches(&batch.session_id, batch.keys, interval);
         let mut merged: HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)> =
             HashMap::new();
+        let mut merged_names: Option<DisplayNames> = None;
         // Zero captured keys split into zero requests: preserve the
         // frozen empty-request refusal (C2 C5) — an empty key set is
         // what `SnapshotRequest::validate` refuses with `ParseFailed`
@@ -1225,6 +1234,18 @@ pub fn finish_workload_report(
                         (Some(acc), Some(chunk)) => acc.accumulate(&chunk),
                         _ => folded = None,
                     }
+                    // Display names merge across chunks; a chunk
+                    // without a record contributes nothing (names are
+                    // sparse by design — unlike diagnostics, absence
+                    // never voids the aggregate). A failed serve drops
+                    // every partial name below, exactly like the
+                    // resolutions (all-or-nothing preserved).
+                    if let Some(record) = served.display_names {
+                        match &mut merged_names {
+                            Some(acc) => acc.merge(record),
+                            None => merged_names = Some(record),
+                        }
+                    }
                 }
                 Err(kind) => {
                     failed = Some(kind);
@@ -1241,6 +1262,7 @@ pub fn finish_workload_report(
                 answered = true;
                 availability = MetadataAvailability::Available;
                 diagnostics = folded;
+                display_names = merged_names;
             }
             Some(kind) => {
                 availability = MetadataAvailability::Unavailable(kind);
@@ -1258,6 +1280,7 @@ pub fn finish_workload_report(
         response_errors,
         keys_truncated,
         diagnostics,
+        display_names,
         outcome,
     )
 }
@@ -1278,6 +1301,7 @@ fn finish_with_response(
     response_errors: bool,
     keys_truncated: bool,
     diagnostics: Option<HelperDiagnostics>,
+    display_names: Option<DisplayNames>,
     outcome: &LiveOutcome,
 ) -> Result<WorkloadFinish, WorkloadError> {
     // P2C window: gated captures always carry a window (Complete
@@ -1403,6 +1427,7 @@ fn finish_with_response(
         report,
         rows,
         diagnostics,
+        display_names,
     })
 }
 
@@ -1532,15 +1557,47 @@ pub fn render_diagnostics_section(diagnostics: Option<&HelperDiagnostics>) -> St
     )
 }
 
-/// Human workload report text: the frozen report rendering plus the
-/// terminal miss section (finding C4) and the helper-diagnostics
-/// section (finding PRIV04). The JSON format stays pure (frozen
-/// schema — misses and diagnostics ride text only).
+/// Human workload report text: the frozen report rendering (with
+/// resolved display names, v0.5.0 P2E) plus the terminal miss
+/// section (finding C4), the helper-diagnostics section (finding
+/// PRIV04), and the names marker line. The JSON format stays pure
+/// (frozen schema — misses, diagnostics, and names ride text only).
 pub fn render_workload_text(outcome: &LiveOutcome, finished: &WorkloadFinish) -> String {
-    let mut text = finished.report.render_text();
+    let empty = DisplayNames::empty();
+    let names = finished.display_names.as_ref().unwrap_or(&empty);
+    let mut text = finished.report.render_text_with_names(names);
     text.push_str(&render_miss_section(outcome.workload_misses.as_ref()));
     text.push_str(&render_diagnostics_section(finished.diagnostics.as_ref()));
+    text.push_str(&render_names_section(
+        &finished.report,
+        finished.display_names.as_ref(),
+    ));
     text
+}
+
+/// Display-names marker line (v0.5.0 P2E): how many eligible names
+/// the table above SHOWS, and — when the transport record hit its
+/// byte budget — how many were honestly withheld (those rows keep
+/// numeric identity). Retained-but-capped names (past the 64-row
+/// display limit) are covered by the rows trailer, never counted
+/// here. Absent entirely when no names were served, so nameless
+/// finishes render byte-identically with no trailer.
+pub fn render_names_section(report: &WorkloadReport, names: Option<&DisplayNames>) -> String {
+    let Some(names) = names else {
+        return String::new();
+    };
+    if names.is_empty() && names.omitted() == 0 {
+        return String::new();
+    }
+    let shown = report.count_shown_names(names);
+    if names.omitted() == 0 {
+        format!("names: {shown} shown\n")
+    } else {
+        format!(
+            "names: {shown} shown, {} omitted (truncated)\n",
+            names.omitted()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1548,9 +1605,11 @@ mod tests {
     use super::*;
     use crate::cmd_watch::fixtures::agg_obs;
     use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
+    use kryprobe_core::workload::METHOD_METADATA_FILE;
     use kryprobe_core::workload::{
-        ContainerRef, KernelIdentity, MetadataEntry, MetadataSnapshot, Relationship,
-        SnapshotInterval, SnapshotRequest, ValidityInterval, validate_session_id,
+        BindingProvenance, ContainerRef, KernelIdentity, MetadataEntry, MetadataSnapshot,
+        Relationship, SnapshotInterval, SnapshotKey, SnapshotRequest, ValidityInterval,
+        WorkloadOrigin, validate_session_id,
     };
     use kryprobe_report::workload::{ReportLedger, ReportScope, ReportSession, report_from_bytes};
 
@@ -2873,5 +2932,761 @@ mod tests {
             })
             .sum();
         assert_eq!(projected_calls, 90);
+    }
+
+    const P2E_RUNTIME: &str = "docker://host-a";
+    const P2E_CID: &str = "70f16eb35cd4991d07a1545beb8522e7f3f59b6642aa2f2afecff68f2be2eb57";
+    const P2E_CID_B: &str = "9c4d2f7a8b1e4a6c9d0f3b5a7c8e1d2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b1c3d";
+
+    /// Two-row capture with the cgroup-42 row resolved asserted (the
+    /// cgroup-43 row stays unresolved): the CLI names fixture.
+    fn resolved_two_rows() -> (WorkloadCapture, Vec<ReportRowInput>) {
+        let (capture, _) = capture_two_rows();
+        let mut resolutions: HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)> =
+            HashMap::new();
+        resolutions.insert(
+            (42, 100, 555),
+            (
+                WorkloadIdentity::container(P2E_RUNTIME, P2E_CID, Some("life-a")),
+                AttributionEvidence::asserted_metadata(
+                    Relationship::HookContext,
+                    METHOD_METADATA_FILE,
+                    Some(ValidityInterval::monotonic(100, 1000)),
+                ),
+            ),
+        );
+        let rows = input_rows(&capture.rows, &resolutions);
+        (capture, rows)
+    }
+
+    fn p2e_names() -> DisplayNames {
+        let mut names =
+            DisplayNames::from_entries([(42u64, "web-0".to_string())].into_iter().collect(), 0)
+                .expect("valid names");
+        // Bound to the asserted row's triple (cgroup 42, tgid 100,
+        // start 555): names render only beside establishing rows.
+        names.bind_triple(42, 100, 555);
+        names
+    }
+
+    #[test]
+    fn names_render_on_human_completion_with_marker() {
+        let (capture, rows) = resolved_two_rows();
+        let report = assemble_two_rows(&capture, rows.clone());
+        let finished = WorkloadFinish {
+            report,
+            rows,
+            diagnostics: None,
+            display_names: Some(p2e_names()),
+        };
+        let outcome = crate::cmd_watch::fixtures::workload_outcome();
+        let text = render_workload_text(&outcome, &finished);
+        // The asserted row names; the unresolved row keeps numeric
+        // identity; the marker line closes the completion.
+        assert!(
+            text.contains(&format!(
+                "container:{P2E_RUNTIME}:{P2E_CID}:\"life-a\",name:\"web-0\" asserted"
+            )),
+            "named asserted row:\n{text}"
+        );
+        assert!(
+            text.contains("9 43 101 1000 555 proc 10 4 2 0 0 md5 md5-generic unknown unresolved -"),
+            "unresolved row stays numeric:\n{text}"
+        );
+        assert!(
+            text.ends_with("names: 1 shown\n"),
+            "marker closes the completion:\n{text}"
+        );
+    }
+
+    #[test]
+    fn same_cgroup_cross_chunk_name_stays_with_establishing_association() {
+        // Tier-2 P2E finding 1: the 4 KiB split serves chunks with
+        // independent snapshots — chunk 1 resolves container A
+        // (`web-0`) for cgroup C, chunk 2 resolves container B (no
+        // name) for the same cgroup C. The name renders ONLY beside
+        // A's row; B's usable row stays numeric. (Pre-fix the
+        // cgroup-wide lookup printed `web-0` beside both rows, and
+        // the sticky check missed it — no second name was offered.)
+        use kryprobe_core::workload::{display_names_for, resolve};
+        use kryprobe_privilege::workload_launch::{
+            MAX_DISPLAY_NAMES_LINE_BYTES, parse_display_names,
+        };
+        const CGROUP: u64 = 4242;
+        let interval = SnapshotInterval {
+            start_ns: 100,
+            end_ns: 1000,
+        };
+        let chunk = |tgid: u32, container_id: &str, name: Option<&str>| {
+            let key = SnapshotKey {
+                kernel_scope: SCOPE.to_string(),
+                cgroup: CGROUP,
+                tgid,
+                start_ns: 555,
+            };
+            let request = SnapshotRequest {
+                session_id: SESSION.to_string(),
+                keys: vec![key],
+                capture_interval: Some(interval),
+            };
+            let snapshot = MetadataSnapshot {
+                collector: "chunk-fixture".to_string(),
+                snapshot_interval: interval,
+                kernel_identity: KernelIdentity::Known(SCOPE.to_string()),
+                entries: vec![MetadataEntry {
+                    container: Some(ContainerRef {
+                        runtime: P2E_RUNTIME.to_string(),
+                        id: container_id.to_string(),
+                        lifetime: Some("life-a".to_string()),
+                    }),
+                    pod: None,
+                    cluster: None,
+                    node: None,
+                    ancestor_container: None,
+                    display_name: name.map(str::to_string),
+                    cgroup_id: Some(CGROUP),
+                    binding: BindingProvenance {
+                        method: METHOD_METADATA_FILE.to_string(),
+                        source: WorkloadOrigin::OperatorMetadataFile,
+                        status: AttributionStatus::Asserted,
+                        validity: Some(ValidityInterval::monotonic(50, 2000)),
+                    },
+                }],
+            };
+            let response = resolve(&request, &snapshot).expect("chunk resolves");
+            assert_eq!(
+                response.associations[0].evidence.status,
+                AttributionStatus::Asserted,
+                "chunk tgid {tgid} asserts"
+            );
+            // The helper derivation → transport → launcher receipt
+            // chain, exactly as served (chunk B's empty derivation
+            // emits no record at all).
+            let derived = display_names_for(&request, &snapshot, &response).expect("derives");
+            let line = derived.to_record_line(MAX_DISPLAY_NAMES_LINE_BYTES);
+            let mut names =
+                line.map(|line| parse_display_names(&line).expect("record parses on receipt"));
+            if let Some(names) = names.as_mut() {
+                names.bind_to_response(&response);
+            }
+            (response, names)
+        };
+        let (response_a, names_a) = chunk(100, P2E_CID, Some("web-0"));
+        let (response_b, names_b) = chunk(200, P2E_CID_B, None);
+        assert!(names_a.is_some(), "chunk A carries its name");
+        assert!(names_b.is_none(), "chunk B emits no record");
+        // The CLI chunk fold: triple-keyed resolutions extend,
+        // cgroup-keyed names merge with their bindings.
+        let mut resolutions: HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)> =
+            HashMap::new();
+        resolutions.extend(resolutions_from_response(&response_a));
+        resolutions.extend(resolutions_from_response(&response_b));
+        let mut merged: Option<DisplayNames> = None;
+        for record in [names_a, names_b].into_iter().flatten() {
+            match &mut merged {
+                Some(acc) => acc.merge(record),
+                None => merged = Some(record),
+            }
+        }
+        let merged = merged.expect("chunk A names survive the fold");
+        let rows = [
+            crate::cmd_watch::fixtures::workload_row(
+                7,
+                CGROUP,
+                100,
+                20,
+                crate::cmd_watch::fixtures::workload_native("cbc(aes)", Some("aesni")),
+            ),
+            crate::cmd_watch::fixtures::workload_row(
+                9,
+                CGROUP,
+                200,
+                10,
+                crate::cmd_watch::fixtures::workload_native("md5", Some("md5-generic")),
+            ),
+        ];
+        let capture = crate::cmd_watch::fixtures::workload_capture(rows.to_vec(), 30);
+        let report = assemble_two_rows(&capture, input_rows(&capture.rows, &resolutions));
+        let text = report.render_text_with_names(&merged);
+        let row_a = text
+            .lines()
+            .find(|line| line.starts_with("7 4242 100 "))
+            .expect("A row renders");
+        assert!(
+            row_a.contains(&format!(
+                "container:{P2E_RUNTIME}:{P2E_CID}:\"life-a\",name:\"web-0\""
+            )),
+            "A row named:\n{text}"
+        );
+        let row_b = text
+            .lines()
+            .find(|line| line.starts_with("9 4242 200 "))
+            .expect("B row renders");
+        assert!(
+            row_b.contains(&format!("container:{P2E_RUNTIME}:{P2E_CID_B}:\"life-a\"")),
+            "B row keeps its own identity:\n{text}"
+        );
+        assert!(!row_b.contains("name:"), "B row stays numeric:\n{text}");
+    }
+
+    #[test]
+    fn exit_with_names_present_follows_report_only() {
+        // Tier-1 P2E finding 4: names ride on the finish, never in
+        // the report — the exit follows the report alone whether or
+        // not names are present.
+        let (capture, rows) = resolved_two_rows();
+        let report = assemble_two_rows(&capture, rows.clone());
+        let named = WorkloadFinish {
+            report,
+            rows,
+            diagnostics: None,
+            display_names: Some(p2e_names()),
+        };
+        // Partial coverage stays exit 3 with names present (names
+        // rescue nothing).
+        assert_eq!(workload_exit_code(&named.report, false), 3);
+        // Complete coverage stays exit 0 with names present (names
+        // disturb nothing) — and identical without them.
+        let mut complete = named.report.clone();
+        complete.ledger.gap_unreconciled = false;
+        complete.coverage.capture = CoverageLevel::Complete;
+        complete.coverage.attribution = CoverageLevel::Complete;
+        complete.coverage.metadata = CoverageLevel::Complete;
+        complete.coverage.correlation = CoverageLevel::Complete;
+        let unnamed = WorkloadFinish {
+            report: complete.clone(),
+            rows: named.rows.clone(),
+            diagnostics: None,
+            display_names: None,
+        };
+        assert_eq!(workload_exit_code(&complete, false), 0);
+        assert_eq!(
+            workload_exit_code(&complete, false),
+            workload_exit_code(&unnamed.report, false),
+            "names present or not, the exit follows the report"
+        );
+    }
+
+    #[test]
+    fn names_marker_names_truncation() {
+        let (capture, rows) = resolved_two_rows();
+        let report = assemble_two_rows(&capture, rows);
+        assert_eq!(render_names_section(&report, None), "");
+        assert_eq!(
+            render_names_section(&report, Some(&DisplayNames::empty())),
+            "",
+            "served-but-empty emits no trailer"
+        );
+        assert_eq!(
+            render_names_section(&report, Some(&p2e_names())),
+            "names: 1 shown\n"
+        );
+        let mut truncated = p2e_names();
+        truncated.merge(
+            DisplayNames::from_entries(std::collections::BTreeMap::new(), 2).expect("valid"),
+        );
+        assert_eq!(
+            render_names_section(&report, Some(&truncated)),
+            "names: 1 shown, 2 omitted (truncated)\n"
+        );
+    }
+
+    #[test]
+    fn names_trailer_silent_when_binding_establishes_nothing() {
+        // Tier-2 P2E fix2 finding 3' (trailer half): a record
+        // offering names with a positive omitted count, bound to a
+        // response with zero usable associations, reads unavailable
+        // — the trailer stays silent instead of claiming `0 shown, 1
+        // omitted (truncated)` for names never established.
+        // (Pre-fix the trailer claimed truncation.)
+        use kryprobe_core::workload::resolve;
+        let (capture, rows) = resolved_two_rows();
+        let report = assemble_two_rows(&capture, rows);
+        let request = SnapshotRequest {
+            session_id: SESSION.to_string(),
+            keys: vec![SnapshotKey {
+                kernel_scope: SCOPE.to_string(),
+                cgroup: 42,
+                tgid: 100,
+                start_ns: 555,
+            }],
+            capture_interval: None,
+        };
+        let snapshot = MetadataSnapshot {
+            collector: "test".to_string(),
+            snapshot_interval: SnapshotInterval {
+                start_ns: 1,
+                end_ns: 2,
+            },
+            kernel_identity: KernelIdentity::Known(SCOPE.to_string()),
+            entries: Vec::new(),
+        };
+        let response = resolve(&request, &snapshot).expect("resolves");
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(42u64, "web-0".to_string());
+        let mut names = DisplayNames::from_entries(entries, 1).expect("valid");
+        names.bind_to_response(&response);
+        // The serve-boundary rule: empty + zero-omitted reads
+        // unavailable.
+        let served = if names.is_empty() && names.omitted() == 0 {
+            None
+        } else {
+            Some(names)
+        };
+        assert_eq!(render_names_section(&report, served.as_ref()), "");
+    }
+
+    #[test]
+    fn names_trailer_counts_shown_rows_not_retained() {
+        // Tier-2 P2E finding 4: 65 named cgroups over 65 usable rows —
+        // the table prints 64, so the trailer reads 64 shown.
+        // (Pre-fix it counted retained names: 65 shown.)
+        let mut resolutions: HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)> =
+            HashMap::new();
+        let mut entries = std::collections::BTreeMap::new();
+        let mut rows = Vec::new();
+        for i in 0..65u64 {
+            let (cgroup, tgid) = (1000 + i, 2000 + i as u32);
+            resolutions.insert(
+                (cgroup, tgid, 555),
+                (
+                    WorkloadIdentity::container(P2E_RUNTIME, P2E_CID, Some("life-a")),
+                    AttributionEvidence::asserted_metadata(
+                        Relationship::HookContext,
+                        METHOD_METADATA_FILE,
+                        Some(ValidityInterval::monotonic(100, 1000)),
+                    ),
+                ),
+            );
+            entries.insert(cgroup, format!("web-{i}"));
+            rows.push(crate::cmd_watch::fixtures::workload_row(
+                100 + i,
+                cgroup,
+                tgid,
+                1,
+                crate::cmd_watch::fixtures::workload_native("cbc(aes)", Some("aesni")),
+            ));
+        }
+        let mut names = DisplayNames::from_entries(entries, 0).expect("valid names");
+        for i in 0..65u64 {
+            names.bind_triple(1000 + i, 2000 + i as u32, 555);
+        }
+        let capture = crate::cmd_watch::fixtures::workload_capture(rows, 65);
+        let report = assemble_two_rows(&capture, input_rows(&capture.rows, &resolutions));
+        assert_eq!(report.rows.len(), 65);
+        let finished = WorkloadFinish {
+            report,
+            rows: input_rows(&capture.rows, &resolutions),
+            diagnostics: None,
+            display_names: Some(names),
+        };
+        let outcome = crate::cmd_watch::fixtures::workload_outcome();
+        let text = render_workload_text(&outcome, &finished);
+        assert!(
+            text.contains("+1 more rows omitted"),
+            "capped row covered by the rows trailer:\n{text}"
+        );
+        assert!(
+            text.ends_with("names: 64 shown\n"),
+            "trailer counts shown names:\n{text}"
+        );
+    }
+
+    /// Launch-fixture binary built by `cargo test -p
+    /// kryprobe-privilege` (any all-target build, including `xtask
+    /// check`): `<profile>/examples/kryprobe_launch_fixture` next to
+    /// this test executable's `deps` dir.
+    fn fixture_binary_path() -> std::path::PathBuf {
+        let test_exe = std::env::current_exe().expect("test exe");
+        let bin = test_exe
+            .parent()
+            .expect("deps dir")
+            .parent()
+            .expect("profile dir")
+            .join("examples")
+            .join("kryprobe_launch_fixture");
+        assert!(
+            bin.is_file(),
+            "fixture binary built at {} (run all-target `cargo test -p kryprobe-privilege`)",
+            bin.display()
+        );
+        bin
+    }
+
+    /// Stage the fixture binary at `dir/name` with its stem sidecar.
+    fn stage_fixture(
+        dir: &std::path::Path,
+        name: &str,
+        sidecar: serde_json::Value,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dst = dir.join(name);
+        std::fs::copy(fixture_binary_path(), &dst).expect("fixture staged");
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let stem = std::path::Path::new(name)
+            .file_stem()
+            .expect("stem")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(
+            dir.join(format!("{stem}.fixture.json")),
+            serde_json::to_string(&sidecar).expect("sidecar"),
+        )
+        .expect("sidecar written");
+        dst
+    }
+
+    /// A launchable preflight pinning `helper` under the test
+    /// principal with the fixture kernel scope.
+    fn launchable_preflight(
+        helper: &std::path::Path,
+    ) -> kryprobe_privilege::workload_launch::WorkloadPreflight {
+        let pinned = kryprobe_privilege::workload_launch::pin_helper(helper).expect("pins");
+        kryprobe_privilege::workload_launch::WorkloadPreflight {
+            helper: Some(pinned.path.clone()),
+            helper_identity: Some(pinned.identity),
+            principal: Some(
+                kryprobe_privilege::workload_launch::current_principal().expect("principal"),
+            ),
+            kernel_scope: Some(SCOPE.to_string()),
+            unavailable: None,
+        }
+    }
+
+    /// Usable canned response bytes for `keys`: resolved by the frozen
+    /// pure resolver over covering entries for exactly those keys
+    /// (every association Asserted), with the fixture session
+    /// placeholder (the fixture swaps in each serve's real session).
+    /// Binds ONLY to a request over exactly `keys` — any other chunk
+    /// refuses on bind.
+    fn usable_canned_for_keys(keys: &[SnapshotKey]) -> Vec<u8> {
+        let request = SnapshotRequest {
+            session_id: "00000000000000000000000000000000".to_string(),
+            keys: keys.to_vec(),
+            capture_interval: Some(SnapshotInterval {
+                start_ns: 100,
+                end_ns: 1000,
+            }),
+        };
+        let snapshot = MetadataSnapshot {
+            collector: "cli-launch-test".to_string(),
+            snapshot_interval: SnapshotInterval {
+                start_ns: 100,
+                end_ns: 1000,
+            },
+            kernel_identity: KernelIdentity::Known(SCOPE.to_string()),
+            entries: keys
+                .iter()
+                .map(|key| MetadataEntry {
+                    container: Some(ContainerRef {
+                        runtime: P2E_RUNTIME.to_string(),
+                        id: P2E_CID.to_string(),
+                        lifetime: Some("life-a".to_string()),
+                    }),
+                    pod: None,
+                    cluster: None,
+                    node: None,
+                    ancestor_container: None,
+                    display_name: Some("web-0".to_string()),
+                    cgroup_id: Some(key.cgroup),
+                    binding: BindingProvenance {
+                        method: METHOD_METADATA_FILE.to_string(),
+                        source: WorkloadOrigin::OperatorMetadataFile,
+                        status: AttributionStatus::Asserted,
+                        validity: Some(ValidityInterval::monotonic(50, 2000)),
+                    },
+                })
+                .collect(),
+        };
+        let response = kryprobe_core::workload::resolve(&request, &snapshot).expect("resolves");
+        assert_eq!(
+            response.associations.len(),
+            keys.len(),
+            "every canned key asserts"
+        );
+        assert!(response.errors.is_empty(), "canned answer is clean");
+        kryprobe_core::workload::encode_response(&response).expect("encodes")
+    }
+
+    #[test]
+    fn helper_refusal_renders_numeric_with_evidence_exit() {
+        // Resolver failure is data: an unavailable helper (refused —
+        // never launched here) finishes fine with no names, numeric
+        // rows, and the evidence-driven exit (3: the raw-ID gaps).
+        let mut outcome = crate::cmd_watch::fixtures::workload_outcome();
+        outcome.workload_preflight =
+            Some(crate::cmd_watch::fixtures::workload_preflight_unavailable(
+                MetadataUnavailable::HelperRefused,
+            ));
+        let opts = WorkloadFinishOpts {
+            group_by: GroupBy::Cgroup,
+            filter_cgroup_id: None,
+            metadata_file: None,
+            profile: "api-returns".to_owned(),
+            requested_duration_secs: None,
+        };
+        let finished = finish_workload_report(&outcome, &opts).expect("renders");
+        assert_eq!(finished.display_names, None);
+        let text = render_workload_text(&outcome, &finished);
+        assert!(
+            text.contains("metadata: unavailable (helper_refused)"),
+            "typed unavailability renders:\n{text}"
+        );
+        assert!(!text.contains("name:"), "no name cell:\n{text}");
+        assert!(!text.contains("names:"), "no marker line:\n{text}");
+        assert_eq!(workload_exit_code(&finished.report, false), 3);
+    }
+
+    #[test]
+    fn launched_helper_refusal_renders_numeric_with_evidence_exit() {
+        // Tier-2 P2E finding 5 (refusal half): a REAL launched-helper
+        // refusal — a scripted fixture through real confinement —
+        // degrades to numeric rows with the evidence-driven exit:
+        // names absent, never guessed. The serve count proves a
+        // helper actually launched (a seeded preflight serves
+        // nothing — the negative control for "observed").
+        let scratch = kryprobe_testkit::TempDir::named("cli-launch-refuse").expect("scratch");
+        let helper = stage_fixture(
+            scratch.path(),
+            "helper",
+            serde_json::json!({"refuse": "helper_refused", "count": "count.log"}),
+        );
+        let mut outcome = crate::cmd_watch::fixtures::workload_outcome();
+        outcome.workload_preflight = Some(launchable_preflight(&helper));
+        let opts = WorkloadFinishOpts {
+            group_by: GroupBy::Cgroup,
+            filter_cgroup_id: None,
+            metadata_file: None,
+            profile: "api-returns".to_owned(),
+            requested_duration_secs: None,
+        };
+        let finished = finish_workload_report(&outcome, &opts).expect("renders");
+        assert_eq!(finished.display_names, None);
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join("count.log"))
+                .expect("count")
+                .lines()
+                .count(),
+            1,
+            "one helper serve launched"
+        );
+        let text = render_workload_text(&outcome, &finished);
+        assert!(
+            text.contains("metadata: unavailable (helper_refused)"),
+            "typed unavailability renders:\n{text}"
+        );
+        assert!(
+            text.contains("7 42 100 1000 555 proc 20 1 2 0 0 cbc(aes) aesni unknown unresolved -"),
+            "cgroup-42 row numeric:\n{text}"
+        );
+        assert!(
+            text.contains("9 43 101 1000 555 proc 10 1 2 0 0 md5 md5-generic unknown unresolved -"),
+            "cgroup-43 row numeric:\n{text}"
+        );
+        assert!(!text.contains("name:"), "no name cell:\n{text}");
+        assert!(!text.contains("names:"), "no marker line:\n{text}");
+        assert_eq!(workload_exit_code(&finished.report, false), 3);
+    }
+
+    #[test]
+    fn launched_helper_names_surface_on_rows() {
+        // Control for the discard pin below: launched names DO
+        // surface — a chunk answering usable associations plus a
+        // names record renders the named row, the numeric sibling,
+        // and the marker.
+        let scratch = kryprobe_testkit::TempDir::named("cli-launch-names").expect("scratch");
+        let keys = vec![
+            SnapshotKey {
+                kernel_scope: SCOPE.to_string(),
+                cgroup: 42,
+                tgid: 100,
+                start_ns: 555,
+            },
+            SnapshotKey {
+                kernel_scope: SCOPE.to_string(),
+                cgroup: 43,
+                tgid: 101,
+                start_ns: 555,
+            },
+        ];
+        std::fs::write(
+            scratch.path().join("canned.json"),
+            usable_canned_for_keys(&keys),
+        )
+        .expect("canned");
+        let helper = stage_fixture(
+            scratch.path(),
+            "helper",
+            serde_json::json!({
+                "canned": "canned.json",
+                "names_line": r#"{"display_names":{"42":"web-0"},"omitted":0}"#,
+                "count": "count.log",
+            }),
+        );
+        let mut outcome = crate::cmd_watch::fixtures::workload_outcome();
+        outcome.workload_preflight = Some(launchable_preflight(&helper));
+        let opts = WorkloadFinishOpts {
+            group_by: GroupBy::Cgroup,
+            filter_cgroup_id: None,
+            metadata_file: None,
+            profile: "api-returns".to_owned(),
+            requested_duration_secs: None,
+        };
+        let finished = finish_workload_report(&outcome, &opts).expect("renders");
+        let names = finished.display_names.as_ref().expect("names surface");
+        assert_eq!(names.get_for_binding(42, 100, 555), Some("web-0"));
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join("count.log"))
+                .expect("count")
+                .lines()
+                .count(),
+            1,
+            "one helper serve launched"
+        );
+        let text = render_workload_text(&outcome, &finished);
+        assert!(
+            text.contains(&format!(
+                "container:{P2E_RUNTIME}:{P2E_CID}:\"life-a\",name:\"web-0\" asserted"
+            )),
+            "asserted row named:\n{text}"
+        );
+        let sibling = text
+            .lines()
+            .find(|line| line.starts_with("9 43 101 "))
+            .expect("sibling row renders");
+        assert!(
+            sibling.contains(&format!(
+                "container:{P2E_RUNTIME}:{P2E_CID}:\"life-a\" asserted"
+            )),
+            "sibling keeps numeric identity:\n{text}"
+        );
+        assert!(!sibling.contains("name:"), "sibling unnamed:\n{text}");
+        assert!(
+            text.ends_with("names: 1 shown\n"),
+            "marker closes the completion:\n{text}"
+        );
+    }
+
+    #[test]
+    fn later_chunk_refusal_discards_earlier_names() {
+        // Tier-2 P2E finding 5 (refusal half): chunk 1 answers with
+        // names, chunk 2 refuses — the whole finish degrades
+        // (names discarded, rows numeric, evidence exit). The canned
+        // answer binds only to chunk 1's keys; later chunks refuse
+        // on bind. (Negative control: a finish that kept merged
+        // names across the failure would surface Some here.)
+        let scratch = kryprobe_testkit::TempDir::named("cli-launch-discard").expect("scratch");
+        let mut rows = Vec::new();
+        for i in 0..100u64 {
+            rows.push(crate::cmd_watch::fixtures::workload_row(
+                1000 + i,
+                5000 + i,
+                3000 + i as u32,
+                1,
+                crate::cmd_watch::fixtures::workload_native("cbc(aes)", Some("aesni")),
+            ));
+        }
+        let mut outcome = crate::cmd_watch::fixtures::workload_outcome();
+        outcome.workload_capture = Some(crate::cmd_watch::fixtures::workload_capture(rows, 100));
+        // The split exactly as the finish computes it (same fns, same
+        // inputs — session ids are fixed-length, so the shape
+        // matches): chunk 1's keys feed the canned answer.
+        let capture = outcome.workload_capture.as_ref().expect("capture");
+        let (batch, truncated) = request_keys(&capture.rows, SCOPE, SESSION);
+        assert!(!truncated, "100 keys fit the association bound");
+        let batches = split_request_batches(
+            &batch.session_id,
+            batch.keys,
+            SnapshotInterval {
+                start_ns: capture.interval_start_ns,
+                end_ns: capture.interval_end_ns,
+            },
+        );
+        assert!(
+            batches.len() >= 2,
+            "fixture forces chunking: {} chunk(s)",
+            batches.len()
+        );
+        std::fs::write(
+            scratch.path().join("canned.json"),
+            usable_canned_for_keys(&batches[0].keys),
+        )
+        .expect("canned");
+        let first = &batches[0].keys[0];
+        let helper = stage_fixture(
+            scratch.path(),
+            "helper",
+            serde_json::json!({
+                "canned": "canned.json",
+                "names_line": format!(
+                    "{{\"display_names\":{{\"{}\":\"web-0\"}},\"omitted\":0}}",
+                    first.cgroup
+                ),
+                "count": "count.log",
+            }),
+        );
+        outcome.workload_preflight = Some(launchable_preflight(&helper));
+        let opts = WorkloadFinishOpts {
+            group_by: GroupBy::Cgroup,
+            filter_cgroup_id: None,
+            metadata_file: None,
+            profile: "api-returns".to_owned(),
+            requested_duration_secs: None,
+        };
+        let finished = finish_workload_report(&outcome, &opts).expect("renders");
+        assert_eq!(
+            finished.display_names, None,
+            "the later refusal discards chunk 1 names"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join("count.log"))
+                .expect("count")
+                .lines()
+                .count(),
+            2,
+            "chunk 1 answered, chunk 2 refused, then the fold stops"
+        );
+        let text = render_workload_text(&outcome, &finished);
+        assert!(
+            text.contains("metadata: unavailable (helper_refused)"),
+            "typed unavailability renders:\n{text}"
+        );
+        assert!(!text.contains("name:"), "no name cell:\n{text}");
+        assert!(!text.contains("names:"), "no marker line:\n{text}");
+        assert_eq!(workload_exit_code(&finished.report, false), 3);
+        // The row chunk 1 WOULD have named renders numeric bytes
+        // (the cgroup+tgid pair is unique to its row line).
+        let would_name = text
+            .lines()
+            .find(|line| line.contains(&format!(" {} {} ", first.cgroup, first.tgid)))
+            .expect("chunk-1 row renders");
+        assert!(
+            would_name.contains("unknown unresolved -"),
+            "chunk-1 row numeric:\n{text}"
+        );
+        assert!(
+            !would_name.contains("name:"),
+            "chunk-1 row unnamed:\n{text}"
+        );
+    }
+
+    #[test]
+    fn workload_json_bytes_carry_no_names() {
+        // Frozen bytes stay frozen: served names never leak into the
+        // workload-json document (human text only).
+        let (capture, rows) = resolved_two_rows();
+        let report = assemble_two_rows(&capture, rows);
+        let bytes = report.to_json_bytes().expect("encodes");
+        assert!(
+            !bytes.windows(5).any(|w| w == b"web-0"),
+            "no name leaks into frozen bytes"
+        );
+        let replay = kryprobe_report::workload::report_from_bytes(&bytes).expect("replays");
+        assert_eq!(replay.rows.len(), 2);
+        assert_eq!(
+            replay.render_text(),
+            report.render_text(),
+            "replay renders the stored bytes, numeric"
+        );
     }
 }

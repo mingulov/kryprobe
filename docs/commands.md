@@ -187,7 +187,17 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   `--workload-metadata FILE` binds operator metadata after capture
   through the confined helper: asserted (covering validity),
   stale (identity kept, row marked), or unresolved (raw IDs kept,
-  never guessed). Workload flags need the api-returns profile and
+  never guessed). Resolved container display names render in human
+  workload text only: a fresh covering binding shows its bounded
+  operator-metadata `display_name` as a `name:"..."` cell after the
+  row's identity cells, while missing, stale, rejected, or ambiguous
+  bindings keep numeric cgroup/container identity (group lines and
+  the `CGROUP` column stay numeric too — names qualify single
+  bindings, never aggregates); stored JSON bytes never carry names.
+  A trailing `names: N shown[, M omitted (truncated)]` line counts
+  the names the table above shows (withheld/conflicting names stay
+  numeric, as do rows past the display limit).
+  Workload flags need the api-returns profile and
   combine only with `--format human` or `--format workload-json`
   (v2 bytes when the window ran clean, v3 bytes with
   `window.state = interrupted` when SIGINT cut it short);

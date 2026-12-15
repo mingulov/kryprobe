@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! M1 Stage 2B unprivileged workload helper: fixed executable, fixed
 //! stdio protocol. Reads one snapshot request on stdin, writes one
-//! snapshot response on stdout, attests and reports counters on stderr.
+//! snapshot response on stdout, attests and reports counters on stderr
+//! (plus an optional bounded display-names record, v0.5.0 P2E).
 //!
 //! Launch contract (spec §5.2 binding placement): the Stage 3 launcher
 //! starts this exact binary under an established non-root principal with
@@ -19,8 +20,9 @@ mod resolver;
 
 use host_reader::HostView;
 use ipc::{
-    EXIT_OK, EXIT_REFUSED, EXIT_USAGE, attestation_line, check_attestation, collect_attestation,
-    default_request_budget, error_line, read_request_with_timeout, write_response,
+    EXIT_OK, EXIT_REFUSED, EXIT_USAGE, MAX_DISPLAY_NAMES_LINE_BYTES, attestation_line,
+    check_attestation, collect_attestation, default_request_budget, error_line,
+    read_request_with_timeout, write_response,
 };
 use kryprobe_core::workload::{HELPER_REQUEST_TIMEOUT_NS, MetadataUnavailable};
 use metadata::load_metadata_file;
@@ -167,17 +169,26 @@ fn run_serve(args: &Args) -> i32 {
     // backstop stays necessary and is retained: it bounds syscalls that
     // stall past every helper-side check.
     let clock = UptimeClock { view: &view };
-    let mut resolver = Resolver::new(view.clone(), snapshot);
+    let mut resolver = Resolver::new(view.clone(), snapshot.clone());
     let response = match resolver.resolve(&request, &clock, start_ns) {
         Ok(response) => response,
         Err(kind) => return refuse(kind),
     };
 
-    // 5. Exactly one stdout document, then the counters line. A failed
-    // write is a failure, never a silent success.
+    // 5. Exactly one stdout document, then the optional names line,
+    // then the counters line. A failed write is a failure, never a
+    // silent success. Names are data, never a failure: any derivation
+    // trouble skips the record (rows render numeric) while the served
+    // response keeps its meaning.
     let stdout = std::io::stdout();
     if write_response(stdout.lock(), &response).is_err() {
         return refuse(MetadataUnavailable::HelperRefused);
+    }
+    if let Some(snapshot) = &snapshot
+        && let Ok(names) = kryprobe_core::workload::display_names_for(&request, snapshot, &response)
+        && let Some(line) = names.to_record_line(MAX_DISPLAY_NAMES_LINE_BYTES)
+    {
+        eprintln!("{line}");
     }
     let counters = serde_json::json!({ "helper_counters": resolver.counters() });
     eprintln!("{counters}");
