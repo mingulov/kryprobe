@@ -14,10 +14,20 @@
 //! leg joins the child bounded and requires exit 0 (a failed worker
 //! never yields PASS), and the child stamps every round
 //! (CLOCK_MONOTONIC, before/after) so the leg asserts an
-//! independently-counted in-window digest batch: rounds strictly
-//! after `live_since` are measured traffic, exactly (a straddling
-//! round fails the leg INDETERMINATE — loud, retry — never a
-//! guess). The oracle keys + counts match before and after the cut.
+//! independently-counted in-window digest batch: rounds wholly
+//! inside `[live_since, window_end]` — the terminal sample's own
+//! wall on the same clock (P2D fix2, tier-2 re-review finding 1) —
+//! are measured traffic, exactly (a round straddling either edge
+//! fails the leg INDETERMINATE — loud, retry — never a guess). The
+//! oracle keys + counts match before and after the cut, and every
+//! counted digest key joins both WHO maps with latest-wins counts
+//! (fix2 finding 2).
+//!
+//! P2D fix2 also bounds the post-kill reap (finding 3 — never a
+//! blocking `wait()`; grace expiry fails loud with the child state)
+//! and moves the stamps file into a fresh exclusive 0700 dir per run
+//! (finding 4 — no predictable shared `/tmp` path with the
+//! privileged child).
 //!
 //! Lane discipline (same as P2A/P2BC): run under sudo holding BOTH
 //! lane locks — one invocation per leg, locks held only around the
@@ -34,13 +44,17 @@
 //! `P2D_ORACLE_ROUNDS` (default 20), `P2D_ORACLE_SLEEP_MS`
 //! (default 1000), `P2D_ORACLE_DIGESTS` (per round, default 5).
 //! Test-only child controls (never lane env):
-//! `P2D_ORACLE_STAMPS` (round-stamp file path),
+//! `P2D_ORACLE_STAMPS` (round-stamp file path — inside a fresh
+//! exclusive 0700 dir per run, never a predictable `/tmp` name),
 //! `P2D_ORACLE_FAIL_AFTER_ROUND` (0-based round after which the
-//! child panics — the scripted fail-child pin).
+//! child panics — the scripted fail-child pin), `P2D_SLEEP_MS`
+//! (the reap-pin sleeper child's sleep length).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::process::Child;
+use std::process::{Child, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 fn is_root() -> bool {
@@ -231,6 +245,48 @@ fn p2d_oracle_child() {
     );
 }
 
+/// Reap-pin sleeper child: sleeps `P2D_SLEEP_MS`, then exits 0 — the
+/// bounded-reap pin kills it mid-sleep. No-op without the env var
+/// (plain `cargo test` runs it as an instant pass).
+#[test]
+fn p2d_sleeper_child() {
+    let ms: u64 = match std::env::var("P2D_SLEEP_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(v) => v,
+        None => return,
+    };
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Post-kill reap grace (P2D fix2, tier-2 finding 3): a SIGKILLed
+/// child reaps in milliseconds; 5 s is generous without hanging the
+/// lane when a child wedges in uninterruptible kernel work.
+const REAP_GRACE: Duration = Duration::from_secs(5);
+
+/// Bounded post-kill reap: `try_wait` until `grace` elapses — never a
+/// blocking `wait()`. `Ok(status)` when the child reaped; `Err`
+/// names the unreaped state (still running — SIGKILL is
+/// uncatchable, so only D-state outlives the grace — or
+/// unwaitable). The caller reports loudly (the join) or abandons the
+/// handle (the drop guard below); nobody blocks on it.
+fn reap_after_kill(child: &mut Child, grace: Duration) -> Result<ExitStatus, String> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if start.elapsed() >= grace {
+                    return Err(format!("still running {grace:?} after kill"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(format!("unwaitable after kill: {err}")),
+        }
+    }
+}
+
 /// Child handle that kills on drop (a panicking parent must never
 /// leave a noise child behind to wedge the lane).
 struct KillOnDrop(Option<std::process::Child>);
@@ -239,7 +295,15 @@ impl Drop for KillOnDrop {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            // Bounded reap (P2D fix2, tier-2 finding 3): a drop guard
+            // must never hang the lane on a D-state child — reap
+            // within the grace, then abandon the handle. Abandoning
+            // leaks at most one zombie slot until the test process
+            // itself exits (a parent's exit reaps its unreaped
+            // children); hanging here wedges every later leg behind
+            // this lane's locks. Deliberate: loud lanes beat wedged
+            // lanes.
+            let _ = reap_after_kill(&mut child, REAP_GRACE);
         }
     }
 }
@@ -277,8 +341,16 @@ fn join_oracle_child(child: &mut Child, deadline: Instant) -> Result<(), String>
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("oracle child timed out (killed)".to_owned());
+                    // Bounded reap (P2D fix2, tier-2 finding 3): never
+                    // a blocking `wait()` here — a D-state child
+                    // reports its state loudly instead of hanging the
+                    // lane past the deadline.
+                    return match reap_after_kill(child, REAP_GRACE) {
+                        Ok(_) => Err("oracle child timed out (killed)".to_owned()),
+                        Err(state) => Err(format!(
+                            "oracle child timed out (killed; unreaped: {state})"
+                        )),
+                    };
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -330,6 +402,226 @@ fn is_counted(row: &kryprobe_report::ApiReturnRow) -> bool {
     row.family == KFAM_AHASH && row.op == KOP_DIGEST && row.algorithm == "sha256"
 }
 
+/// Exclusive round-stamps dir (P2D fix2, tier-2 finding 4): a fresh
+/// `mkdtemp`-style 0700 directory per stamps file — `create_dir`
+/// (never replace, never follow) + retry on collision — holding the
+/// `stamps.txt` the oracle child writes. No predictable `/tmp` path
+/// shared with the privileged child by name: only our euid can enter
+/// the dir, so nobody else can plant, swap, or pre-create the stamps
+/// file (TOCTOU-closed by ownership, not by host sticky-bit luck).
+/// The parent pre-cleans dead-pid stale dirs at creation and removes
+/// the dir on success — both best-effort (see `create_stamps_dir`).
+struct StampsDir {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl StampsDir {
+    /// Best-effort cleanup: remove the whole dir (the stamps file
+    /// rides inside) and unregister it. Ignored errors: a stale dir
+    /// is pid+nonce namespaced, never reused, reaped by the next
+    /// create's pre-clean.
+    fn remove_best_effort(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Ok(mut live) = live_stamps_dirs().lock() {
+            live.remove(&self.dir);
+        }
+    }
+}
+
+/// This process's live stamps dirs: the create-time pre-clean reaps
+/// our pid's stale dirs from crashed runs but must never touch one
+/// of these (two dirs may coexist in one process — the pin holds one
+/// while creating another).
+fn live_stamps_dirs() -> &'static Mutex<HashSet<PathBuf>> {
+    static LIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+    &LIVE
+}
+
+/// Owner pid of a same-tag stamps dir name (`p2d-{tag}-{pid}-{mono
+/// hex}-{counter}`) — `None` for anything else (other tags, other
+/// tools' files, hand-shaped lookalikes).
+fn stale_stamps_pid(tag: &str, name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(&format!("p2d-{tag}-"))?;
+    let (pid, rest) = rest.split_once('-')?;
+    let (mono, counter) = rest.split_once('-')?;
+    if mono.is_empty()
+        || counter.is_empty()
+        || !mono.chars().all(|c| c.is_ascii_hexdigit())
+        || !counter.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// True iff pid `pid` has no `/proc` entry (reusable, hence dead) —
+/// a seam-clean liveness probe (ADR-0002 rule B: no libc beyond the
+/// allowlist). Our own pid is always alive. A hidepid-hidden live pid
+/// may read dead; the pre-clean pairs this with a same-euid
+/// ownership check, which a hidden (hence other-user) pid's dir can
+/// never satisfy.
+fn pid_dead(pid: u32) -> bool {
+    pid != std::process::id() && std::fs::metadata(format!("/proc/{pid}")).is_err()
+}
+
+fn create_stamps_dir(tag: &str) -> StampsDir {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    // SAFETY: idempotent getter (the `is_root` precedent).
+    let me = unsafe { libc::geteuid() };
+    // Pre-clean: stale same-tag dirs whose owner pid is dead (crashed
+    // runs) — never a live process's dir, never this process's live
+    // dirs, and never through a symlink (`symlink_metadata` does not
+    // follow: a planted link is skipped, and `remove_dir_all`
+    // unlinks a swapped-in link without traversing). Dead-owner
+    // proof is the PAIR: same-euid dir + no `/proc` entry — a
+    // same-user live pid is always `/proc`-visible (hidepid hides
+    // other users only), so a hidden live pid can never satisfy the
+    // ownership half. A pid reused between probe and remove can only
+    // orphan an already-unused exact path (per-candidate
+    // create-or-retry, single pre-clean pass). The scan is full but
+    // name-only (a `read_dir` over `/tmp` is milliseconds); the
+    // ACTIONS stay bounded by the strict predicate. Anything
+    // surviving waits for the system's `/tmp` age-cleaner.
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        let live = live_stamps_dirs()
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if live.contains(&path) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(owner) = stale_stamps_pid(tag, &name) else {
+                continue;
+            };
+            if owner == pid {
+                continue;
+            }
+            let owned_dir = std::fs::symlink_metadata(&path).is_ok_and(|md| {
+                use std::os::unix::fs::MetadataExt;
+                md.is_dir() && !md.file_type().is_symlink() && md.uid() == me
+            });
+            if owned_dir && pid_dead(owner) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+    for _ in 0..100 {
+        // Unpredictable name: monotonic ns (same-process repeats
+        // disambiguated by the counter) — a pre-created collision is
+        // a retry, never a reuse.
+        let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("p2d-{tag}-{pid}-{:x}-{nonce}", monotonic_ns()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                // `create` honors the umask — pin 0700 explicitly
+                // (fresh empty dir, so nothing could enter between).
+                if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    continue;
+                }
+                if let Ok(mut live) = live_stamps_dirs().lock() {
+                    live.insert(dir.clone());
+                }
+                let file = dir.join("stamps.txt");
+                return StampsDir { dir, file };
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!(
+                "P2D stamps: cannot create exclusive dir {}: {err}",
+                dir.display()
+            ),
+        }
+    }
+    panic!(
+        "P2D stamps: no exclusive dir after 100 tries in {}",
+        std::env::temp_dir().display()
+    );
+}
+
+/// In-window oracle batch (P2D fix2, tier-2 finding 1): count ONLY
+/// rounds wholly inside `[live_since, window_end]` — both stamps on
+/// the same monotonic clock. A round straddling either edge is
+/// INDETERMINATE (`Err` — loud retry: part of its digests may or may
+/// not be measured, never a guess); an empty in-window batch proves
+/// nothing (`Err`). `Ok((in_window_rounds, expected_digests))`.
+fn in_window_batch(
+    stamps: &[(u64, u64)],
+    live_since: u64,
+    window_end: u64,
+    digests_per_round: u64,
+) -> Result<(u64, u64), String> {
+    for (before, after) in stamps {
+        if *before <= live_since && live_since <= *after {
+            return Err(format!(
+                "INDETERMINATE — a round straddles live_since={live_since} (retry the leg)"
+            ));
+        }
+        if *before <= window_end && window_end <= *after {
+            return Err(format!(
+                "INDETERMINATE — a round straddles window_end={window_end} (retry the leg)"
+            ));
+        }
+    }
+    let rounds = stamps
+        .iter()
+        .filter(|(before, after)| *before > live_since && *after < window_end)
+        .count() as u64;
+    if rounds == 0 {
+        return Err(format!(
+            "no in-window batch — every round lands outside [live_since={live_since}, window_end={window_end}] (the oracle proves nothing)"
+        ));
+    }
+    Ok((rounds, rounds.saturating_mul(digests_per_round)))
+}
+
+/// Digest-key join check (P2D fix2, tier-2 finding 2): every counted
+/// digest key from the session/v1 measured rows at the oracle tgid
+/// must appear — with latest-wins-consistent counts — in BOTH WHO
+/// maps. `measured`/`pre` fold the session/v1 counted calls per `kh`
+/// at that tgid; `raw`/`visible` are the latest-wins WHO maps. Exact:
+/// both surfaces derive from the same terminal who sample (the
+/// closing ingest upserts it latest per `(kh, tgid)`; the session
+/// splits it pre/measured), so latest == pre + measured per key.
+/// Map equality alone must not pass while the digest key is absent
+/// from the report.
+fn check_digest_keys_joined(
+    measured: &BTreeMap<u64, u64>,
+    pre: &BTreeMap<u64, u64>,
+    raw: &BTreeMap<u64, u64>,
+    visible: &BTreeMap<u64, u64>,
+) -> Result<(), String> {
+    if measured.is_empty() {
+        return Err("no measured digest keys to join".to_owned());
+    }
+    for (kh, calls) in measured {
+        let terminal = pre.get(kh).copied().unwrap_or(0).saturating_add(*calls);
+        match raw.get(kh) {
+            Some(seen) if *seen == terminal => {}
+            other => {
+                return Err(format!(
+                    "digest key {kh:016x}: raw latest-wins {other:?} != pre+measured terminal {terminal}"
+                ));
+            }
+        }
+        match visible.get(kh) {
+            Some(seen) if *seen == terminal => {}
+            other => {
+                return Err(format!(
+                    "digest key {kh:016x}: visible latest-wins {other:?} != pre+measured terminal {terminal}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// P2D live leg: gated capture with a same-algorithm foreign oracle
 /// across the window. Proves on real observations that the canary's
 /// 32 exclude exactly, the user workload stays visible, `raw =
@@ -350,8 +642,11 @@ fn p2d_exclude_selftest_live() {
     let secs = window_secs();
     let rounds = oracle_rounds();
     let own = std::process::id();
-    let stamps_path = std::env::temp_dir().join(format!("p2d-oracle-stamps-{own}.txt"));
-    let _ = std::fs::remove_file(&stamps_path);
+    // Exclusive stamps dir (P2D fix2, tier-2 finding 4): the stamps
+    // file lives inside a fresh 0700 dir — no predictable `/tmp`
+    // path shared with the root child by name.
+    let stamps_dir = create_stamps_dir("oracle-stamps");
+    let stamps_path = stamps_dir.file.clone();
     let mut oracle = spawn_child(
         "p2d_oracle_child",
         &[
@@ -389,12 +684,14 @@ fn p2d_exclude_selftest_live() {
     )
     .unwrap_or_else(|msg| panic!("P2D oracle: {msg}"));
     // The independently-counted in-window batch: every round the
-    // child stamped strictly after `live_since` completed after the
-    // boundary sample, so its digests are measured traffic —
-    // exactly (the gate stamps `live_since` after the first-seen
-    // sample; cumulative counts never un-occur). A round straddling
-    // the boundary is INDETERMINATE — loud retry, never a guess —
-    // and an empty batch proves nothing, so it fails too.
+    // child stamped wholly inside `[live_since, window_end]` (both
+    // stamps on the same monotonic clock) completed after the
+    // boundary sample and before the terminal sample, so its digests
+    // are measured traffic — exactly (the gate stamps `live_since`
+    // after the first-seen sample; cumulative counts never
+    // un-occur). A round straddling either edge is INDETERMINATE —
+    // loud retry, never a guess — and an empty batch proves nothing,
+    // so it fails too.
     let stamps_text = std::fs::read_to_string(&stamps_path).unwrap_or_else(|err| {
         panic!(
             "P2D oracle: stamps unreadable {}: {err}",
@@ -426,29 +723,29 @@ fn p2d_exclude_selftest_live() {
         rounds,
         "oracle stamped every round (exit 0 + full stamps): {stamps_text:?}"
     );
-    let digests = oracle_digests();
-    let straddlers = stamps
-        .iter()
-        .filter(|(before, after)| *before <= live_since && live_since <= *after)
-        .count();
-    assert_eq!(
-        straddlers, 0,
-        "P2D oracle: INDETERMINATE — a round straddles live_since={live_since} (retry the leg): {stamps_text:?}"
-    );
-    let post_live_rounds = stamps
-        .iter()
-        .filter(|(before, _)| *before > live_since)
-        .count() as u64;
-    let expected_live = post_live_rounds.saturating_mul(digests);
-    assert!(
-        expected_live > 0,
-        "P2D oracle: no in-window batch — every round predates live_since={live_since} (the oracle proves nothing): {stamps_text:?}"
-    );
     // Session/v1: the canary's 32 are exactly pre-live at our tgid
     // (the pre-live oracle); the oracle child's in-window batch is
     // exactly the independently-counted expected total.
     let session = outcome.api_session.as_ref().expect("session/v1");
     assert_eq!(session.readiness.capture_tgid, own);
+    // P2D fix2 (tier-2 finding 1): bind the oracle batch to the
+    // measurement window on BOTH edges. `window_end` is the terminal
+    // sample's own wall — the same CLOCK_MONOTONIC the gate stamps
+    // `live_since` on and the child stamps rounds on — read from the
+    // outcome itself, so no post-teardown clock read can admit
+    // rounds after capture ended. (The producer stamps it just after
+    // the terminal map reads: a digest landing in that microsecond
+    // gap with `after <= window_end` would fail the exact batch
+    // assertion below — loud, never a false PASS.)
+    let window_end = session.interval_end_ns;
+    assert!(
+        window_end > live_since,
+        "P2D oracle: degenerate window [{live_since}, {window_end}] (terminal stamp not after live_since)"
+    );
+    let digests = oracle_digests();
+    let (in_window_rounds, expected_live) =
+        in_window_batch(&stamps, live_since, window_end, digests)
+            .unwrap_or_else(|msg| panic!("P2D oracle: {msg}: {stamps_text:?}"));
     let own_pre: u64 = session
         .rows
         .iter()
@@ -464,10 +761,11 @@ fn p2d_exclude_selftest_live() {
         .filter(|row| row.tgid == oracle_tgid && is_counted(row))
         .map(|row| row.calls)
         .sum();
-    // The oracle batch assertion (P2D fix1): measured-phase counted
-    // calls at the oracle tgid equal the independently-counted
-    // in-window expected total (post-live rounds x digests per
-    // round) — an asserted expected total, not a captured count.
+    // The oracle batch assertion (P2D fix1, window-bound by fix2):
+    // measured-phase counted calls at the oracle tgid equal the
+    // independently-counted in-window expected total (in-window
+    // rounds x digests per round) — an asserted expected total, not
+    // a captured count.
     let measured_oracle: u64 = session
         .rows
         .iter()
@@ -482,8 +780,8 @@ fn p2d_exclude_selftest_live() {
         measured_oracle,
         expected_live,
         "oracle in-window batch: measured {measured_oracle} != expected {expected_live} \
-         ({post_live_rounds} post-live rounds x {digests}; tgid={oracle_tgid} live_since={live_since} \
-         coverage={:?}): {stamps_text:?}",
+         ({in_window_rounds} in-window rounds x {digests}; tgid={oracle_tgid} live_since={live_since} \
+         window_end={window_end} coverage={:?}): {stamps_text:?}",
         kryprobe_report::live_render::trailer_dims(&outcome.coverage),
     );
     // Provenance cut on the real observations: every own-tgid
@@ -530,6 +828,35 @@ fn p2d_exclude_selftest_live() {
         raw_oracle, cut_oracle,
         "oracle keys + counts identical before/after the cut"
     );
+    // Key join (P2D fix2, tier-2 finding 2): the counted digest
+    // key(s) from the session/v1 measured rows at the oracle tgid
+    // must appear — with latest-wins-consistent counts — in BOTH the
+    // raw and visible WHO maps. Map equality alone could pass on a
+    // surviving co-observed key while the digest key is absent from
+    // the report.
+    let mut measured_keys: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut pre_keys: BTreeMap<u64, u64> = BTreeMap::new();
+    for row in &session.rows {
+        if row.tgid != oracle_tgid || !is_counted(row) {
+            continue;
+        }
+        let slot = if row.phase == kryprobe_report::RowPhase::Measured {
+            &mut measured_keys
+        } else {
+            // PreLive: the only other phase (two-phase enum).
+            &mut pre_keys
+        };
+        slot.entry(row.kh)
+            .and_modify(|calls| *calls = calls.saturating_add(row.calls))
+            .or_insert(row.calls);
+    }
+    assert_eq!(
+        measured_keys.values().sum::<u64>(),
+        measured_oracle,
+        "the joined keys carry the full asserted batch"
+    );
+    check_digest_keys_joined(&measured_keys, &pre_keys, &raw_oracle, &cut_oracle)
+        .unwrap_or_else(|msg| panic!("P2D oracle key join: {msg} (tgid={oracle_tgid})"));
     // The WHO block over the visible rows renders no canary key:
     // no own-tgid line carries the excluded 32 calls.
     let who_text = kryprobe_report::live_render::render_who_block(&visible);
@@ -592,11 +919,12 @@ fn p2d_exclude_selftest_live() {
         "shared WINDOW line: {line}"
     );
     let line = format!(
-        "P2D leg=exclude kernel={} fips={} wall={}ms live_since={} excluded={} visible={} raw={} oracle={} oracle_live={} oracle_expect={} actual={}ns\n",
+        "P2D leg=exclude kernel={} fips={} wall={}ms live_since={} window_end={} excluded={} visible={} raw={} oracle={} oracle_live={} oracle_expect={} actual={}ns\n",
         kernel_release(),
         fips_state(),
         wall_ms,
         live_since,
+        window_end,
         totals.excluded_calls,
         totals.visible_who_calls,
         totals.raw_who_calls,
@@ -607,7 +935,7 @@ fn p2d_exclude_selftest_live() {
     );
     print!("{line}");
     write_report("exclude", &line);
-    let _ = std::fs::remove_file(&stamps_path);
+    stamps_dir.remove_best_effort();
 }
 
 /// P2D fix1 pin (tier-2 finding 1, scripted — no lane needed): a
@@ -622,8 +950,11 @@ fn p2d_oracle_join_verdicts() {
         print_env_gate_skip(name, "afalg-hash-sha256");
         return;
     }
-    let stamps = std::env::temp_dir().join(format!("p2d-pin-stamps-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&stamps);
+    // Exclusive stamps dir (P2D fix2, tier-2 finding 4 — the same
+    // pattern as the leg): the child truncates via `File::create`,
+    // so one dir serves both directions.
+    let stamps_dir = create_stamps_dir("pin-stamps");
+    let stamps = stamps_dir.file.clone();
     // Fail direction: two rounds emitted (rounds 0-1 stamped), then
     // the injected panic — the join must report the failure.
     let mut failing = spawn_child(
@@ -648,8 +979,8 @@ fn p2d_oracle_join_verdicts() {
         2,
         "the batch (rounds 0-1) precedes the failure: {stamped:?}"
     );
-    // Success direction: one clean round joins `Ok`.
-    let _ = std::fs::remove_file(&stamps);
+    // Success direction: one clean round joins `Ok` (the child
+    // truncates the stamps file on open — no reset needed).
     let mut clean = spawn_child(
         "p2d_oracle_child",
         &[
@@ -670,5 +1001,185 @@ fn p2d_oracle_join_verdicts() {
         1,
         "one clean round stamped: {stamped:?}"
     );
-    let _ = std::fs::remove_file(&stamps);
+    stamps_dir.remove_best_effort();
+}
+
+/// P2D fix2 pins (tier-2 finding 1, scripted — no lane needed): the
+/// in-window batch counts ONLY rounds wholly inside
+/// `[live_since, window_end]`; straddlers at either edge and empty
+/// batches fail loud (INDETERMINATE / proves-nothing). Pure —
+/// unprivileged `cargo test`.
+#[test]
+fn p2d_window_batch_pins() {
+    // Ten in-window rounds x 5 digests; one pre-window and one
+    // post-window round excluded, none straddling.
+    let mut stamps = vec![(100u64, 200u64), (2100u64, 2200u64)];
+    for round in 0..10u64 {
+        stamps.push((1100 + round * 80, 1150 + round * 80));
+    }
+    assert_eq!(
+        in_window_batch(&stamps, 1000, 2000, 5),
+        Ok((10, 50)),
+        "only wholly-inside rounds count"
+    );
+    // Start straddler → INDETERMINATE naming live_since.
+    let err = in_window_batch(&[(900, 1100)], 1000, 2000, 5).expect_err("start straddler fails");
+    assert!(
+        err.contains("INDETERMINATE") && err.contains("live_since=1000"),
+        "loud start edge: {err}"
+    );
+    // End straddler → INDETERMINATE naming window_end.
+    let err = in_window_batch(&[(1900, 2100)], 1000, 2000, 5).expect_err("end straddler fails");
+    assert!(
+        err.contains("INDETERMINATE") && err.contains("window_end=2000"),
+        "loud end edge: {err}"
+    );
+    // Exact edge contact is conservative: `after == window_end`
+    // straddles (retry), never counted.
+    let err = in_window_batch(&[(1900, 2000)], 1000, 2000, 5).expect_err("edge contact fails");
+    assert!(err.contains("INDETERMINATE"), "loud edge contact: {err}");
+    // Empty batches fail: all pre-window, all post-window, and a
+    // degenerate window no round can sit inside.
+    for (stamps, live_since, window_end) in [
+        (vec![(100u64, 200u64)], 1000u64, 2000u64),
+        (vec![(2100u64, 2200u64)], 1000u64, 2000u64),
+        (vec![(1500u64, 1600u64)], 2000u64, 1000u64),
+    ] {
+        let err = in_window_batch(&stamps, live_since, window_end, 5).expect_err("empty fails");
+        assert!(
+            err.contains("no in-window batch"),
+            "loud empty batch: {err}"
+        );
+    }
+}
+
+/// P2D fix2 pins (tier-2 finding 2, scripted — no lane needed): the
+/// digest-key join passes exactly when every measured key appears
+/// with latest-wins counts (pre + measured) in BOTH WHO maps —
+/// absence from either map, count drift, or an empty measured set
+/// all fail loud. Pure — unprivileged `cargo test`.
+#[test]
+fn p2d_digest_key_join_pins() {
+    let measured = BTreeMap::from([(0xdeadu64, 40u64), (0xbeefu64, 10u64)]);
+    let pre = BTreeMap::from([(0xdeadu64, 10u64)]);
+    let terminal = BTreeMap::from([(0xdeadu64, 50u64), (0xbeefu64, 10u64)]);
+    assert_eq!(
+        check_digest_keys_joined(&measured, &pre, &terminal, &terminal),
+        Ok(()),
+        "joined keys with latest-wins counts pass"
+    );
+    // Absent from the raw map → loud, naming raw.
+    let mut missing_raw = terminal.clone();
+    missing_raw.remove(&0xdead);
+    let err = check_digest_keys_joined(&measured, &pre, &missing_raw, &terminal)
+        .expect_err("raw absence fails");
+    assert!(
+        err.contains("000000000000dead") && err.contains("raw latest-wins"),
+        "loud raw absence: {err}"
+    );
+    // Absent from the visible map → loud, naming visible (map
+    // equality alone would still pass here — the join catches it).
+    let mut missing_visible = terminal.clone();
+    missing_visible.remove(&0xbeef);
+    let err = check_digest_keys_joined(&measured, &pre, &terminal, &missing_visible)
+        .expect_err("visible absence fails");
+    assert!(
+        err.contains("000000000000beef") && err.contains("visible latest-wins"),
+        "loud visible absence: {err}"
+    );
+    // Count drift (stale latest-wins) → loud.
+    let mut drifted = terminal.clone();
+    drifted.insert(0xdead, 49);
+    let err = check_digest_keys_joined(&measured, &pre, &drifted, &terminal)
+        .expect_err("count drift fails");
+    assert!(err.contains("terminal 50"), "loud count drift: {err}");
+    // Empty measured set → loud (nothing joined proves nothing).
+    let err = check_digest_keys_joined(&BTreeMap::new(), &pre, &terminal, &terminal)
+        .expect_err("empty measured fails");
+    assert!(err.contains("no measured digest keys"), "loud empty: {err}");
+}
+
+/// P2D fix2 pin (tier-2 finding 3, scripted — no lane needed): a
+/// child outliving its deadline is killed and reaped within the
+/// grace — the join reports the timeout loudly and leaves no zombie
+/// behind (no blocking `wait()` remains on any path in this file —
+/// grep `\.wait\(\)`: only `try_wait`). The grace-expiry branch
+/// itself (SIGKILL survived — D-state only, uncatchable) is
+/// code-argued: it returns `Err` with the child state, never blocks.
+/// Unprivileged `cargo test`; ~2 s of sleeping child.
+#[test]
+fn p2d_bounded_reap_pin() {
+    let mut sleeper = spawn_child(
+        "p2d_sleeper_child",
+        &[("P2D_SLEEP_MS", "120000".to_owned())],
+    );
+    let child = sleeper.0.as_mut().expect("sleeper child");
+    let err = join_oracle_child(child, Instant::now() + Duration::from_secs(2))
+        .expect_err("an over-deadline child must fail the join");
+    assert!(err.contains("timed out"), "loud timeout: {err}");
+    assert!(
+        child.try_wait().expect("reaped").is_some(),
+        "the killed child reaped within the grace — no zombie left"
+    );
+}
+
+/// P2D fix2 pin (tier-2 finding 4, scripted — no lane needed): the
+/// stamps dir is exclusive (a fresh `create_dir` per call — a second
+/// create never reuses the first), 0700, holds the stamps file, and
+/// removes on success. Unprivileged `cargo test`.
+#[test]
+fn p2d_stamps_dir_pin() {
+    use std::os::unix::fs::PermissionsExt;
+    let stamps = create_stamps_dir("pin");
+    assert!(stamps.dir.is_dir(), "exclusive dir exists");
+    let mode = std::fs::metadata(&stamps.dir)
+        .expect("dir metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700, "exclusive dir is 0700");
+    assert_eq!(
+        stamps.file.parent(),
+        Some(stamps.dir.as_path()),
+        "stamps file rides inside the exclusive dir"
+    );
+    let again = create_stamps_dir("pin");
+    assert_ne!(stamps.dir, again.dir, "no dir reuse across creates");
+    std::fs::write(&stamps.file, "1 2\n").expect("stamps writable");
+    assert_eq!(
+        std::fs::read_to_string(&stamps.file).expect("stamps readable"),
+        "1 2\n",
+        "stamps round-trip through the exclusive file"
+    );
+    stamps.remove_best_effort();
+    assert!(!stamps.dir.exists(), "removed on success");
+    again.remove_best_effort();
+    assert!(!again.dir.exists(), "removed on success");
+    // Dead-pid stale dirs reap at the next create: a short-lived
+    // sleeper lends a known-dead pid (reaped, not lingering), a
+    // same-shaped stale dir wears it, and the next create removes
+    // it — while a live pid's dir is never touched.
+    let mut short = spawn_child("p2d_sleeper_child", &[("P2D_SLEEP_MS", "1".to_owned())]);
+    let dead_pid = short.0.as_ref().expect("short child").id();
+    join_oracle_child(
+        short.0.as_mut().expect("short child"),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .expect("short child exits");
+    assert!(pid_dead(dead_pid), "reaped child pid reads dead");
+    assert!(!pid_dead(std::process::id()), "own pid reads alive");
+    let stale = std::env::temp_dir().join(format!("p2d-pin-{dead_pid}-abc-0"));
+    let _ = std::fs::remove_dir_all(&stale);
+    std::fs::create_dir(&stale).expect("fake stale dir");
+    let live_shaped = std::env::temp_dir().join(format!("p2d-pin-{}-abc-0", std::process::id()));
+    let _ = std::fs::remove_dir_all(&live_shaped);
+    std::fs::create_dir(&live_shaped).expect("fake live-pid dir");
+    let reaper = create_stamps_dir("pin");
+    assert!(!stale.exists(), "dead-pid stale dir reaped at create");
+    assert!(
+        live_shaped.is_dir(),
+        "a live pid's dir survives the pre-clean"
+    );
+    let _ = std::fs::remove_dir_all(&live_shaped);
+    reaper.remove_best_effort();
 }
