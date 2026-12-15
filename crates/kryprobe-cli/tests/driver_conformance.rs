@@ -512,6 +512,10 @@ impl SessionSensor for ConformanceSensor {
         Ok((Vec::new(), 0))
     }
 
+    fn snapshot_qskip(&mut self) -> Result<u64, kryprobe_cli::live::LiveError> {
+        Ok(0)
+    }
+
     fn finish(
         &mut self,
     ) -> Result<
