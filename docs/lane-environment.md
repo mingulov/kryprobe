@@ -43,9 +43,9 @@ deviations in the lane evidence.
 
 ## Test-body prerequisites (env-gated, F-C3)
 
-Twelve lane bodies need host prerequisites beyond root + BTF (two
-`live_k5`, two `kcrypto_agg`, five `kcrypto_canary`, one
-`kcrypto_tfm_lifecycle`, two `token_plumbing`), plus the
+Fifteen lane bodies need host prerequisites beyond root + BTF (three
+`canary_gate`, two `live_k5`, two `kcrypto_agg`, five `kcrypto_canary`,
+one `kcrypto_tfm_lifecycle`, two `token_plumbing`), plus the
 `selftest-token-smoke` support body. When a prerequisite is missing
 the body skips LOUDLY — it prints `SKIP (env-gated): <body> requires
 <prereq>; see docs/lane-environment.md` and exits 0 with its
@@ -115,11 +115,17 @@ shared-machine mutation); operators satisfy them out of band.
   of these (RHEL 6.12 FIPS answers `EOPNOTSUPP` to `ASSOCLEN` on
   both op and tfm sockets) env-skip. Nothing to install; run the
   lane on a host with the interface to execute them.
-- `canary_kcrypto_extended_markers` requires
-  `afalg-hash-sha256`: a kernel where `AF_ALG` `hash/sha256`
-  binds and accepts op sockets (the digest leg). Nothing to
-  install; run the lane on a host with the interface to
-  execute it.
+- `canary_kcrypto_extended_markers` and the three `canary_gate`
+  bodies require `afalg-hash-sha256`: a kernel where `AF_ALG`
+  `hash/sha256` binds and accepts op sockets (the digest leg).
+  Nothing to install; run the lane on a host with the interface
+  to execute them.
+- The three `canary_gate` bodies require `validated-digest-hook`:
+  a kernel where `crypto_ahash_digest` validates (present and
+  attachable, not missing/incompatible/darkened). Kernels where
+  the resolver cannot validate the digest hook env-skip. Nothing
+  to install; run the lane on a host with the hook to execute
+  them.
 - `issue5_pcspkr_module_case` requires `owner-pcspkr-module`: the
   owner-supplied `pcspkr.ko` object carrying the verify case,
   published at the `KRYPROBE_PCSPKR_KO` path. Optional tuning:
