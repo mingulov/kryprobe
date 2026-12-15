@@ -17,6 +17,11 @@
 //! - `attest_exit`: exit code for the attest path (default 0;
 //!   without garbage the exit is silent).
 //! - `forge_uid`/`forge_euid`: replace ids in honest attestations.
+//! - `omit_attestation`: the canned-response serve path emits NO
+//!   dedicated attestation line (the `echo_unresolved` path still
+//!   emits its own). The tier-2 P2E fix2 finding 1' oracle: an
+//!   optional record carrying an `attestation` member must not
+//!   substitute for the missing dedicated record.
 //! - `refuse`: serve prints `{"error":NAME}` on stderr, exits 1.
 //! - `crash`: serve SIGKILLs itself (after the count below).
 //! - `stall_secs`: serve sleeps this long, then exits 0.
@@ -31,6 +36,9 @@
 //! - `counters_line`: serve emits this stderr line verbatim instead
 //!   of the `counters` form (malformed/duplicate/unknown-counter
 //!   and forged-string oracles).
+//! - `names_line`: serve emits this stderr line verbatim after the
+//!   counters line (v0.5.0 P2E display-names oracles: verbatim
+//!   names records, malformed or duplicated).
 //! - `canned`: serve file to substitute + emit (REQUIRED unless
 //!   refuse/crash/stall/echo/retainer is set).
 //! - `session_placeholder`: substituted with the request session
@@ -345,9 +353,16 @@ fn run_serve(dir: &Path, argv: &[String], sidecar: &serde_json::Value) -> i32 {
     if let Some(euid) = sidecar.get("forge_euid").and_then(|v| v.as_u64()) {
         attestation.euid = euid as u32;
     }
-    eprintln!("{}", attestation_line(&attestation));
+    if !sidecar
+        .get("omit_attestation")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        eprintln!("{}", attestation_line(&attestation));
+    }
     print!("{}", canned.replace(placeholder, &session));
     emit_counters(sidecar, true);
+    emit_names_line(sidecar);
     0
 }
 
@@ -364,6 +379,15 @@ fn emit_counters(sidecar: &serde_json::Value, canned_default_empty: bool) {
         Some(counters) => eprintln!("{{\"helper_counters\":{counters}}}"),
         None if canned_default_empty => eprintln!("{{\"helper_counters\":{{}}}}"),
         None => {}
+    }
+}
+
+/// Emit the verbatim `names_line` sidecar after the counters line
+/// (absent by default: no names record, like the real helper when
+/// nothing is eligible).
+fn emit_names_line(sidecar: &serde_json::Value) {
+    if let Some(line) = sidecar.get("names_line").and_then(|v| v.as_str()) {
+        eprintln!("{line}");
     }
 }
 
@@ -432,5 +456,6 @@ fn run_echo_unresolved(request: &str, sidecar: &serde_json::Value) -> i32 {
     eprintln!("{}", attestation_line(&attestation));
     print!("{response}");
     emit_counters(sidecar, false);
+    emit_names_line(sidecar);
     0
 }

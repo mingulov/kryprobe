@@ -67,17 +67,25 @@
 //!   fields plus the saturation marker). Zero, duplicate, over-cap,
 //!   or malformed records mark diagnostics unavailable ([`ServedSnapshot`]
 //!   carries `None`) without weakening the valid response; no helper
-//!   stderr text, path, payload byte, secret, or metadata string
-//!   ever reaches the typed surface.
+//!   stderr text, path, payload byte, or secret ever reaches the
+//!   typed surface.
+//! - Display names (v0.5.0 P2E): each answered serve additionally
+//!   parses zero or one bounded `{"display_names":{...},"omitted":N}`
+//!   stderr record into the internal typed [`DisplayNames`]
+//!   (numeric-keyed, count- and length-bounded, strict shape). Zero,
+//!   duplicate, or malformed records mark names unavailable
+//!   ([`ServedSnapshot`] carries `None`) without weakening the valid
+//!   response; names render through the sanitizing human renderer,
+//!   never into frozen bytes.
 //!
 //! [`MetadataUnavailable::NoPrincipal`]: kryprobe_core::workload::MetadataUnavailable::NoPrincipal
 //! [`bind_response_to_request`]: kryprobe_core::workload::bind_response_to_request
 //! [`MAX_HELPER_RETRIES`]: kryprobe_core::workload::MAX_HELPER_RETRIES
 
 use kryprobe_core::workload::{
-    MAX_HELPER_RETRIES, MAX_KERNEL_IDENTITY_BYTES, MAX_SNAPSHOT_RESPONSE_BYTES,
-    MetadataUnavailable, SnapshotRequest, SnapshotResponse, bind_response_to_request,
-    decode_response, encode_request,
+    DisplayNames, MAX_HELPER_RETRIES, MAX_KERNEL_IDENTITY_BYTES, MAX_SNAPSHOT_ASSOCIATIONS,
+    MAX_SNAPSHOT_RESPONSE_BYTES, MetadataUnavailable, SnapshotRequest, SnapshotResponse,
+    bind_response_to_request, decode_response, encode_request,
 };
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
@@ -104,6 +112,19 @@ const ATTEST_STDOUT_CAP: usize = 4096;
 /// Stderr drain cap (attest ignores stderr content but must drain it:
 /// an undrained pipe stalls a chatty child exactly like stdout).
 const STDERR_DRAIN_CAP: usize = 65536;
+
+// Tier-1 P2E finding 3 (launcher half): the drain must hold the
+// helper's names record (capped at `MAX_DISPLAY_NAMES_LINE_BYTES`
+// = 32768 in the helper crate, pinned there) twice over, with
+// headroom left for attestation + counters. The literal is
+// intentional: the two crates share no dependency edge, so each
+// side pins its own constant and this build-time check pins the
+// relation — change either constant and compilation forces the
+// audit.
+const _: () = assert!(
+    STDERR_DRAIN_CAP >= 2 * 32768,
+    "drain cap must cover two max names records"
+);
 
 /// Helper image size cap (bytes): the content digest reads the whole
 /// image, so a hostile path must not balloon the read. 16 MiB is
@@ -562,12 +583,26 @@ pub struct HelperAttestation {
 
 /// Parse one `{"attestation":{...}}` line. Strict: missing or mistyped
 /// fields refuse (a replaced binary's chatter never parses as an
-/// attestation). Capability masks are decimal strings per the §5.4
-/// integer convention.
+/// attestation). The envelope is strict too: ONLY exactly
+/// `{"attestation":{...}}` (one top-level key, no duplicate keys)
+/// attests — an optional record (names or diagnostics shape) that
+/// also carries an `attestation` member is malformed OPTIONAL data,
+/// never a mandatory attestation (tier-2 P2E fix2 finding 1'). Same
+/// strictness family as the error parser. Capability masks are
+/// decimal strings per the §5.4 integer convention.
 pub fn parse_attestation_line(line: &str) -> Result<HelperAttestation, MetadataUnavailable> {
+    if json_has_duplicate_keys(line) {
+        return Err(MetadataUnavailable::HelperRefused);
+    }
     let value: serde_json::Value =
         serde_json::from_str(line).map_err(|_| MetadataUnavailable::HelperRefused)?;
-    let attestation = value
+    let top = value
+        .as_object()
+        .ok_or(MetadataUnavailable::HelperRefused)?;
+    if top.len() != 1 {
+        return Err(MetadataUnavailable::HelperRefused);
+    }
+    let attestation = top
         .get("attestation")
         .and_then(serde_json::Value::as_object)
         .ok_or(MetadataUnavailable::HelperRefused)?;
@@ -646,10 +681,26 @@ pub fn check_helper_attestation(
 
 /// Parse one stderr `{"error":"<name>"}` line into the frozen
 /// vocabulary. Unknown names are protocol violations ([`MetadataUnavailable::HelperRefused`]).
+/// The envelope is strict: ONLY exactly `{"error":"<name>"}` (one
+/// top-level key) is a typed refusal. An optional record (names or
+/// diagnostics shape) that also carries an `error` key is malformed
+/// OPTIONAL data — it degrades its own side-channel to unavailable,
+/// never the whole serve (tier-2 P2E finding 3). Duplicate keys
+/// refuse too: decoding collapses them last-wins, so the length
+/// check alone cannot see them (tier-2 P2E fix2 finding 2').
 pub fn parse_error_line(line: &str) -> Result<MetadataUnavailable, MetadataUnavailable> {
+    if json_has_duplicate_keys(line) {
+        return Err(MetadataUnavailable::HelperRefused);
+    }
     let value: serde_json::Value =
         serde_json::from_str(line).map_err(|_| MetadataUnavailable::HelperRefused)?;
-    match value.get("error").and_then(serde_json::Value::as_str) {
+    let top = value
+        .as_object()
+        .ok_or(MetadataUnavailable::HelperRefused)?;
+    if top.len() != 1 {
+        return Err(MetadataUnavailable::HelperRefused);
+    }
+    match top.get("error").and_then(serde_json::Value::as_str) {
         Some("no_principal") => Ok(MetadataUnavailable::NoPrincipal),
         Some("helper_refused") => Ok(MetadataUnavailable::HelperRefused),
         Some("budget_exceeded") => Ok(MetadataUnavailable::BudgetExceeded),
@@ -664,6 +715,20 @@ pub fn parse_error_line(line: &str) -> Result<MetadataUnavailable, MetadataUnava
 /// KiB even with every counter at `u64::MAX`; past the cap the
 /// record marks diagnostics unavailable, never a refusal).
 pub const MAX_HELPER_DIAGNOSTICS_BYTES: usize = 4096;
+
+/// Maximum bytes of one `{"display_names":{...},"omitted":N}` stderr
+/// record the launcher accepts (v0.5.0 P2E receipt cap): mirrors the
+/// helper's `MAX_DISPLAY_NAMES_LINE_BYTES` emission cap — past it
+/// the record marks names unavailable, never a refusal. The two
+/// crates share no dependency edge, so each side pins the literal
+/// and the `STDERR_DRAIN_CAP` check at file scope pins the relation
+/// (change either constant and compilation forces the audit).
+pub const MAX_DISPLAY_NAMES_LINE_BYTES: usize = 32768;
+
+const _: () = assert!(
+    MAX_DISPLAY_NAMES_LINE_BYTES == 32768,
+    "bumping the names receipt cap requires a launcher-drain audit"
+);
 
 /// Typed helper diagnostics: the approved fixed numeric counter
 /// fields plus the explicit saturation marker, parsed at the
@@ -848,13 +913,17 @@ impl Default for HelperDiagnostics {
 /// One served snapshot: the bound response plus the helper's typed
 /// diagnostics for that serve (`None` means unavailable — the
 /// helper emitted no record, or the record was not exactly one
-/// bounded well-formed measurement).
+/// bounded well-formed measurement) plus the serve's resolved
+/// display names (v0.5.0 P2E; `None` likewise means unavailable —
+/// no eligible names, or no well-formed record — never a refusal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedSnapshot {
     /// The bound, verified snapshot response.
     pub response: SnapshotResponse,
     /// Typed helper diagnostics for this serve, if measured.
     pub diagnostics: Option<HelperDiagnostics>,
+    /// Resolved display names for this serve, if recorded.
+    pub display_names: Option<DisplayNames>,
 }
 
 /// Parse the typed diagnostics from one serve's stderr: exactly one
@@ -863,23 +932,29 @@ pub struct ServedSnapshot {
 /// records, over-cap records, or malformed records yield `None`
 /// while the valid response keeps its existing meaning. Never
 /// echoes input: the outcome is typed values or absence.
-/// Candidacy is textual or decoded-key: any line carrying the
-/// marker counts (so a truncated emission that no longer decodes
-/// still voids the result), as does any line parsing as JSON with a
-/// decoded `helper_counters` key (so an escaped envelope spelling
-/// still counts as a second emission).
+/// Candidacy is by envelope: a line that parses as JSON is a
+/// candidate only for the kind its top-level key names (so a names
+/// record carrying the marker inside a display-name VALUE is not a
+/// counters emission), while a line that does NOT decode but
+/// carries the marker still counts (a truncated emission that no
+/// longer decodes still voids the result). A decoded
+/// `helper_counters` key counts too, so an escaped envelope
+/// spelling (`hel\u0070er_counters`) still counts as a second
+/// emission.
 pub fn parse_helper_diagnostics(stderr_text: &str) -> Option<HelperDiagnostics> {
     let mut record: Option<&str> = None;
     for line in stderr_text.lines() {
-        // Textual candidacy (P2 wave-e): any stderr line carrying the
-        // marker is a counters emission — including a truncated one
-        // that no longer decodes. Decoded-key candidacy (P2 wave-f):
-        // a line parsing as JSON with a decoded `helper_counters`
-        // key counts too, so an escaped envelope spelling
-        // (`hel\u0070er_counters`) cannot evade the exactly-one rule.
-        let is_candidate = line.contains("helper_counters")
-            || serde_json::from_str::<serde_json::Value>(line)
-                .is_ok_and(|value| value.get("helper_counters").is_some());
+        // Envelope candidacy (tier-2 P2E finding 2): a JSON line is
+        // a candidate only for its own top-level kind — a valid
+        // names record whose display name contains the marker is
+        // not a second counters emission. Truncation (P2 wave-e)
+        // still voids: a non-decoding line carrying the marker
+        // counts. Escaped envelopes (P2 wave-f) still count via
+        // the decoded key.
+        let is_candidate = match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(value) => value.get("helper_counters").is_some(),
+            Err(_) => line.contains("helper_counters"),
+        };
         if !is_candidate {
             continue;
         }
@@ -904,12 +979,72 @@ pub fn parse_helper_diagnostics(stderr_text: &str) -> Option<HelperDiagnostics> 
     HelperDiagnostics::from_object(counters)
 }
 
+/// Parse the resolved display names from one serve's stderr (v0.5.0
+/// P2E): zero or one `{"display_names":{...},"omitted":N}` record
+/// parses (strict shape — exactly the two top-level keys, at most
+/// [`MAX_SNAPSHOT_ASSOCIATIONS`] canonical-u64-keyed entries, every
+/// name a non-empty string within the resolver's string bound, the
+/// omitted marker a plausible count); zero records, duplicate
+/// records, over-cap records, or malformed records yield `None`
+/// while the valid response keeps its existing meaning. Never
+/// echoes input: the outcome is typed values or absence. Candidacy mirrors the
+/// diagnostics envelope rule (a JSON line counts only for its own
+/// top-level kind; a truncated emission that no longer decodes
+/// still voids the result, as does an escaped-envelope spelling).
+pub fn parse_display_names(stderr_text: &str) -> Option<DisplayNames> {
+    let mut record: Option<&str> = None;
+    for line in stderr_text.lines() {
+        let is_candidate = match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(value) => value.get("display_names").is_some(),
+            Err(_) => line.contains("display_names"),
+        };
+        if !is_candidate {
+            continue;
+        }
+        if record.is_some() {
+            return None;
+        }
+        record = Some(line);
+    }
+    let line = record?;
+    if line.len() > MAX_DISPLAY_NAMES_LINE_BYTES {
+        return None;
+    }
+    if json_has_duplicate_keys(line) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let top = value.as_object()?;
+    if top.len() != 2 {
+        return None;
+    }
+    let entries = top.get("display_names")?.as_object()?;
+    let omitted = top.get("omitted")?.as_u64()?;
+    if entries.len() > MAX_SNAPSHOT_ASSOCIATIONS || omitted > MAX_SNAPSHOT_ASSOCIATIONS as u64 {
+        return None;
+    }
+    let mut names = std::collections::BTreeMap::new();
+    for (key, name) in entries {
+        // Canonical-u64 keys only: the key must round-trip exactly
+        // (no leading zeros, signs, or whitespace).
+        let cgroup: u64 = key.parse().ok()?;
+        if cgroup.to_string() != *key {
+            return None;
+        }
+        names.insert(cgroup, name.as_str()?.to_string());
+    }
+    DisplayNames::from_entries(names, omitted).ok()
+}
+
 /// Whether one JSON line repeats an object key anywhere (envelope or
 /// counters): `serde_json::Value` keeps last-wins, but a duplicated
-/// counter is malformed input, never a measurement. The line passed
-/// `serde_json` validation before this walk, so the structure walk
-/// below agrees with the parsed value; keys compare decoded (an
-/// escaped spelling of a repeated key still collides).
+/// counter is malformed input, never a measurement. The scan precedes
+/// the decode used to accept the record: callers reject on `true` and
+/// the subsequent `serde_json` decode validates syntax (candidate
+/// pre-decodes only select the line; they accept nothing). On
+/// syntactically valid JSON the structure walk below agrees with the
+/// parsed value; keys compare decoded (an escaped spelling of a
+/// repeated key still collides).
 fn json_has_duplicate_keys(line: &str) -> bool {
     /// One open frame: objects collect decoded keys, arrays only
     /// nest (no keys to collide).
@@ -2172,13 +2307,28 @@ fn serve_once(
         .find_map(|line| parse_attestation_line(line).ok());
     match attested {
         Some(attestation) => match check_helper_attestation(&attestation, principal) {
-            // The typed diagnostics ride the verified answer: a
-            // missing or malformed record marks diagnostics
-            // unavailable (`None`) without touching the response.
-            Ok(()) => AttemptOutcome::Answered(Box::new(ServedSnapshot {
-                response,
-                diagnostics: parse_helper_diagnostics(&stderr_text),
-            })),
+            // The typed diagnostics and display names ride the
+            // verified answer: a missing or malformed record marks
+            // that side-channel unavailable (`None`) without touching
+            // the response. Names additionally bind to the usable
+            // associations of THIS response (tier-2 P2E finding 1):
+            // a name without a usable association here is
+            // ineligible, and a record left with no eligible name
+            // (and nothing withheld) reads unavailable.
+            Ok(()) => {
+                let mut display_names = parse_display_names(&stderr_text);
+                if let Some(names) = display_names.as_mut() {
+                    names.bind_to_response(&response);
+                    if names.is_empty() && names.omitted() == 0 {
+                        display_names = None;
+                    }
+                }
+                AttemptOutcome::Answered(Box::new(ServedSnapshot {
+                    response,
+                    diagnostics: parse_helper_diagnostics(&stderr_text),
+                    display_names,
+                }))
+            }
             Err(kind) => AttemptOutcome::Refused(kind),
         },
         None => AttemptOutcome::Refused(MetadataUnavailable::HelperRefused),
@@ -2201,12 +2351,19 @@ pub fn kagg_names(kagg: &kryprobe_abi::kcrypto_agg::KAgg) -> (String, String) {
 mod tests {
     use super::*;
     use kryprobe_core::workload::{
-        KernelIdentity, MetadataSnapshot, SnapshotInterval, SnapshotKey,
+        AttributionStatus, BindingProvenance, ContainerRef, KernelIdentity, METHOD_METADATA_FILE,
+        MetadataEntry, MetadataSnapshot, SnapshotInterval, SnapshotKey, ValidityInterval,
+        WorkloadOrigin,
     };
     use std::os::unix::fs::PermissionsExt;
 
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
     const SCOPE: &str = "test-release/test-boot-id";
+
+    // Tier-1 P2E finding 3 (launcher half): enforced at compile
+    // time next to `STDERR_DRAIN_CAP` at file scope (clippy denies
+    // const assertions inside test fns, and a build-time check is
+    // stronger than a test here).
 
     fn principal_fixture() -> Principal {
         Principal {
@@ -2338,6 +2495,36 @@ mod tests {
     }
 
     #[test]
+    fn attestation_requires_exact_envelope() {
+        // Tier-2 P2E fix2 finding 1': an optional record carrying a
+        // VALID `attestation` member is malformed OPTIONAL data,
+        // never a mandatory attestation — only exactly
+        // `{"attestation":{...}}` (one top-level key, no duplicate
+        // keys) attests. (Pre-fix every member-bearing line below
+        // parsed, substituting for a missing dedicated record.)
+        let principal = principal_fixture();
+        let inner = r#"{"uid":1000,"euid":1000,"gid":1000,"egid":1000,"caps":{"eff":"0","prm":"0","inh":"0","amb":"0"},"no_new_privs":true,"fds":[0,1,2]}"#;
+        // The member itself is genuinely valid: the dedicated
+        // envelope parses and checks against the pin.
+        let genuine =
+            parse_attestation_line(&format!(r#"{{"attestation":{inner}}}"#)).expect("parses");
+        assert!(check_helper_attestation(&genuine, &principal).is_ok());
+        for line in [
+            format!(r#"{{"display_names":{{"42":"web-0"}},"omitted":0,"attestation":{inner}}}"#),
+            format!(r#"{{"helper_counters":{{}},"attestation":{inner}}}"#),
+            format!(r#"{{"attestation":{inner},"extra":1}}"#),
+            format!(r#"{{"attestation":{inner},"attestation":{inner}}}"#),
+            format!(r#"{{"attestation":{inner},"attest\u0061tion":{inner}}}"#),
+        ] {
+            assert_eq!(
+                parse_attestation_line(&line),
+                Err(MetadataUnavailable::HelperRefused),
+                "optional-shaped line never attests: {line}"
+            );
+        }
+    }
+
+    #[test]
     fn error_lines_map_frozen_names() {
         for (name, kind) in [
             ("no_principal", MetadataUnavailable::NoPrincipal),
@@ -2361,6 +2548,53 @@ mod tests {
         assert_eq!(
             parse_error_line("garbage"),
             Err(MetadataUnavailable::HelperRefused)
+        );
+    }
+
+    #[test]
+    fn error_line_requires_exact_envelope() {
+        // Tier-2 P2E finding 3 (isolation): an optional record
+        // carrying an `error` key alongside its own shape is
+        // malformed OPTIONAL data, not a typed refusal.
+        for line in [
+            r#"{"display_names":{"42":"web-0"},"omitted":0,"error":"helper_refused"}"#,
+            r#"{"error":"helper_refused","omitted":0}"#,
+            r#"{"helper_counters":{},"error":"helper_refused"}"#,
+        ] {
+            assert_eq!(
+                parse_error_line(line),
+                Err(MetadataUnavailable::HelperRefused),
+                "optional-shaped line is not a refusal: {line}"
+            );
+        }
+        // The genuine refusal still refuses.
+        assert_eq!(
+            parse_error_line(r#"{"error":"helper_refused"}"#),
+            Ok(MetadataUnavailable::HelperRefused)
+        );
+    }
+
+    #[test]
+    fn error_line_rejects_duplicate_keys() {
+        // Tier-2 P2E fix2 finding 2': decoding collapses duplicate
+        // keys last-wins before the length check, so a
+        // duplicate-`error` line must refuse, never become the last
+        // value's typed refusal. (Pre-fix the last value won.)
+        for line in [
+            r#"{"error":"no_principal","error":"helper_refused"}"#,
+            r#"{"error":"helper_refused","error":"helper_refused"}"#,
+            r#"{"error":"no_principal","err\u006fr":"helper_refused"}"#,
+        ] {
+            assert_eq!(
+                parse_error_line(line),
+                Err(MetadataUnavailable::HelperRefused),
+                "duplicate keys never refuse typed: {line}"
+            );
+        }
+        // Single-key refusals still refuse.
+        assert_eq!(
+            parse_error_line(r#"{"error":"helper_refused"}"#),
+            Ok(MetadataUnavailable::HelperRefused)
         );
     }
 
@@ -2521,6 +2755,26 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_names_record_with_marker_value_keeps_diagnostics() {
+        // Tier-2 P2E finding 2: candidacy is by envelope — a valid
+        // names record whose display name contains the counters
+        // marker is not a second counters emission, in either order.
+        // (Pre-fix the names line counted textually, voiding the
+        // real counters and, via the CLI fold, the whole finish.)
+        let valid = diagnostics_line(&full_counters_value());
+        let names = names_line(r#""42":"web helper_counters v2""#, 0);
+        for stderr in [format!("{valid}\n{names}\n"), format!("{names}\n{valid}\n")] {
+            let parsed = parse_helper_diagnostics(&stderr).expect("counters keep");
+            assert_eq!(parsed.denied, 1);
+            assert_eq!(parsed.migration_skipped, 1);
+            assert!(!parsed.saturated);
+            // The names side still parses its own record too.
+            let parsed_names = parse_display_names(&stderr).expect("names keep");
+            assert_eq!(parsed_names.get(42), Some("web helper_counters v2"));
+        }
+    }
+
+    #[test]
     fn diagnostics_duplicate_keys_refuse() {
         let line = diagnostics_line(&full_counters_value());
         // A repeated counter key (last-wins would silently pick 2).
@@ -2654,6 +2908,161 @@ mod tests {
         assert_eq!(full.denied, u64::MAX);
         assert!(full.saturated);
         assert_eq!(full.migration_skipped, 0);
+    }
+
+    fn names_line(entries: &str, omitted: u64) -> String {
+        format!(r#"{{"display_names":{{{entries}}},"omitted":{omitted}}}"#)
+    }
+
+    /// One names record with `lens.len()` entries (cgroups
+    /// `1..=lens.len()`), each entry carrying a name of the listed length.
+    fn names_line_many(lens: &[usize]) -> String {
+        let mut entries = String::new();
+        for (index, len) in lens.iter().enumerate() {
+            use std::fmt::Write;
+            write!(entries, r#""{}":"{}","#, index + 1, "n".repeat(*len)).expect("push");
+        }
+        entries.pop();
+        names_line(&entries, 0)
+    }
+
+    #[test]
+    fn names_valid_record_parses() {
+        let stderr = format!(
+            "{}\n{}\n",
+            names_line(r#""7":"db","42":"web-0""#, 0),
+            diagnostics_line(&full_counters_value()),
+        );
+        let names = parse_display_names(&stderr).expect("parses");
+        assert_eq!(names.get(7), Some("db"));
+        assert_eq!(names.get(42), Some("web-0"));
+        assert_eq!(names.len(), 2);
+        assert_eq!(names.omitted(), 0);
+        let omitted = parse_display_names(&names_line("", 3)).expect("parses");
+        assert!(omitted.is_empty());
+        assert_eq!(omitted.omitted(), 3);
+    }
+
+    #[test]
+    fn names_absent_is_unavailable() {
+        assert_eq!(parse_display_names(""), None);
+        assert_eq!(
+            parse_display_names(&diagnostics_line(&full_counters_value())),
+            None
+        );
+    }
+
+    #[test]
+    fn names_duplicate_records_refuse() {
+        let line = names_line(r#""42":"web-0""#, 0);
+        assert_eq!(parse_display_names(&format!("{line}\n{line}\n")), None);
+    }
+
+    #[test]
+    fn names_valid_plus_truncated_refuses_both_orders() {
+        let valid = names_line(r#""42":"web-0""#, 0);
+        let truncated = r#"{"display_names":{"#;
+        for stderr in [
+            format!("{valid}\n{truncated}\n"),
+            format!("{truncated}\n{valid}\n"),
+        ] {
+            assert_eq!(parse_display_names(&stderr), None, "{stderr:?}");
+        }
+    }
+
+    #[test]
+    fn names_valid_plus_escaped_refuses_both_orders() {
+        // An escaped-envelope spelling still counts as a second
+        // emission — it cannot evade the exactly-one rule.
+        let valid = names_line(r#""42":"web-0""#, 0);
+        let escaped = r#"{"dis\u0070lay_names":{},"omitted":0}"#;
+        for stderr in [
+            format!("{valid}\n{escaped}\n"),
+            format!("{escaped}\n{valid}\n"),
+        ] {
+            assert_eq!(parse_display_names(&stderr), None, "{stderr:?}");
+        }
+    }
+
+    #[test]
+    fn names_receipt_cap_marks_over_cap_unavailable() {
+        // Tier-2 P2E finding 3 (receipt cap): the receiver enforces
+        // the 32 KiB names cap on receipt — an over-cap line that is
+        // otherwise well-formed degrades to absent names, never a
+        // refusal. (Pre-fix the receiver accepted any line within
+        // the aggregate drain.)
+        let mut lens = vec![100usize; MAX_SNAPSHOT_ASSOCIATIONS];
+        let under = names_line_many(&lens);
+        assert!(
+            under.len() < MAX_DISPLAY_NAMES_LINE_BYTES,
+            "fixture starts under cap: {} bytes",
+            under.len()
+        );
+        assert!(
+            parse_display_names(&under).is_some(),
+            "under-cap record parses"
+        );
+        // Grow to exactly the cap (every name stays within the
+        // resolver string bound — the guard below proves it).
+        let mut deficit = MAX_DISPLAY_NAMES_LINE_BYTES - under.len();
+        let mut index = 0;
+        while deficit > 0 {
+            lens[index] += 1;
+            deficit -= 1;
+            index += 1;
+            if index == lens.len() {
+                index = 0;
+            }
+        }
+        for len in &lens {
+            assert!(
+                *len <= kryprobe_core::workload::MAX_STRING_FIELD_BYTES,
+                "names stay within the string bound"
+            );
+        }
+        let exact = names_line_many(&lens);
+        assert_eq!(exact.len(), MAX_DISPLAY_NAMES_LINE_BYTES);
+        assert!(
+            parse_display_names(&exact).is_some(),
+            "exactly-at-cap record parses"
+        );
+        // One byte more refuses the record (names unavailable).
+        lens[0] += 1;
+        let over = names_line_many(&lens);
+        assert_eq!(over.len(), MAX_DISPLAY_NAMES_LINE_BYTES + 1);
+        assert_eq!(parse_display_names(&over), None);
+    }
+
+    #[test]
+    fn names_strict_shape_refuses() {
+        let overlong = "n".repeat(kryprobe_core::workload::MAX_STRING_FIELD_BYTES + 1);
+        let mut many = String::new();
+        for cgroup in 0..=MAX_SNAPSHOT_ASSOCIATIONS {
+            use std::fmt::Write;
+            write!(many, r#""{cgroup}":"n","#).expect("push");
+        }
+        many.pop();
+        for stderr in [
+            "display_names without json".to_string(),
+            r#"{"display_names":{"42":"web-0"}}"#.to_string(),
+            r#"{"display_names":{"42":"web-0"},"omitted":0,"extra":1}"#.to_string(),
+            r#"{"display_names":null,"omitted":0}"#.to_string(),
+            r#"{"display_names":{"42":"web-0"},"omitted":"0"}"#.to_string(),
+            r#"{"display_names":{"042":"web-0"},"omitted":0}"#.to_string(),
+            r#"{"display_names":{" 42":"web-0"},"omitted":0}"#.to_string(),
+            r#"{"display_names":{"+42":"web-0"},"omitted":0}"#.to_string(),
+            r#"{"display_names":{"abc":"web-0"},"omitted":0}"#.to_string(),
+            r#"{"display_names":{"18446744073709551616":"web-0"},"omitted":0}"#.to_string(),
+            r#"{"display_names":{"42":""},"omitted":0}"#.to_string(),
+            format!(r#"{{"display_names":{{"42":{overlong:?}}},"omitted":0}}"#),
+            r#"{"display_names":{"42":7},"omitted":0}"#.to_string(),
+            names_line(&many, 0),
+            names_line(r#""42":"web-0""#, MAX_SNAPSHOT_ASSOCIATIONS as u64 + 1),
+            r#"{"display_names":{"42":"a","42":"b"},"omitted":0}"#.to_string(),
+            r#"{"display_names":{"42":"web-0"},"omitted":0,"omitted":0}"#.to_string(),
+        ] {
+            assert_eq!(parse_display_names(&stderr), None, "{stderr:?}");
+        }
     }
 
     /// Built fixture binary:
@@ -3324,6 +3733,65 @@ mod tests {
         kryprobe_core::workload::encode_response(&response).expect("encodes")
     }
 
+    /// One-key request with a counted capture interval (usable
+    /// associations need coverage, which needs a capture).
+    fn usable_request() -> SnapshotRequest {
+        SnapshotRequest {
+            session_id: SESSION.to_string(),
+            keys: vec![SnapshotKey {
+                kernel_scope: SCOPE.to_string(),
+                cgroup: 42,
+                tgid: 100,
+                start_ns: 555,
+            }],
+            capture_interval: Some(SnapshotInterval {
+                start_ns: 1,
+                end_ns: 2,
+            }),
+        }
+    }
+
+    /// A binding response with a USABLE (Asserted) association for
+    /// the request's key, produced by the frozen pure resolver over
+    /// a covering metadata entry.
+    fn usable_canned_response_bytes(request: &SnapshotRequest) -> Vec<u8> {
+        let snapshot = MetadataSnapshot {
+            collector: "launch-test".to_string(),
+            snapshot_interval: SnapshotInterval {
+                start_ns: 1,
+                end_ns: 2,
+            },
+            kernel_identity: KernelIdentity::Known(SCOPE.to_string()),
+            entries: vec![MetadataEntry {
+                container: Some(ContainerRef {
+                    runtime: "docker://host-a".to_string(),
+                    id: "70f16eb35cd4991d07a1545beb8522e7f3f59b6642aa2f2afecff68f2be2eb57"
+                        .to_string(),
+                    lifetime: Some("life-a".to_string()),
+                }),
+                pod: None,
+                cluster: None,
+                node: None,
+                ancestor_container: None,
+                display_name: Some("web-0".to_string()),
+                cgroup_id: Some(42),
+                binding: BindingProvenance {
+                    method: METHOD_METADATA_FILE.to_string(),
+                    source: WorkloadOrigin::OperatorMetadataFile,
+                    status: AttributionStatus::Asserted,
+                    validity: Some(ValidityInterval::monotonic(0, 10)),
+                },
+            }],
+        };
+        let response = kryprobe_core::workload::resolve(request, &snapshot).expect("resolves");
+        assert_eq!(
+            response.associations[0].evidence.status,
+            AttributionStatus::Asserted,
+            "canned association is usable"
+        );
+        kryprobe_core::workload::encode_response(&response).expect("encodes")
+    }
+
     #[test]
     fn serve_success_binds_response_and_passes_metadata_through() {
         let scratch = kryprobe_testkit::TempDir::named("launch-serve-ok").expect("scratch");
@@ -3428,6 +3896,274 @@ mod tests {
                 "malformed record marks unavailable: {counters_line}"
             );
         }
+    }
+
+    #[test]
+    fn serve_with_names_surfaces_typed_names() {
+        // Tier-2 P2E finding 1: names surface only with a usable
+        // association in the served response — the canned answer
+        // here asserts cgroup 42, so the record binds to it.
+        let scratch = kryprobe_testkit::TempDir::named("launch-serve-names").expect("scratch");
+        let request = usable_request();
+        let canned = usable_canned_response_bytes(&request);
+        std::fs::write(scratch.path().join("canned.json"), &canned).expect("canned");
+        let helper = stage_fixture(
+            scratch.path(),
+            "helper",
+            serde_json::json!({
+                "canned": "canned.json",
+                "counters": full_counters_value(),
+                "names_line": r#"{"display_names":{"42":"web-0"},"omitted":0}"#,
+            }),
+        );
+        let principal = current_principal().expect("test principal");
+        let served = serve_pinned_snapshot_with_diagnostics(
+            &pin_helper(&helper).expect("pins"),
+            &principal,
+            None,
+            &request,
+            Duration::from_secs(10),
+        )
+        .expect("serves");
+        assert_eq!(served.response.session_id, SESSION);
+        assert!(served.diagnostics.is_some(), "counters still parse");
+        let names = served.display_names.expect("names surface typed");
+        assert_eq!(names.get(42), Some("web-0"));
+        assert_eq!(names.get_for_binding(42, 100, 555), Some("web-0"));
+        assert_eq!(names.omitted(), 0);
+    }
+
+    #[test]
+    fn serve_names_without_usable_association_yields_no_names() {
+        // Tier-2 P2E finding 1 (launcher half): a name without a
+        // usable association in the served response is ineligible —
+        // the unresolved canned answer cannot establish cgroup 42,
+        // so the record degrades to unavailable with the serve
+        // intact. (Pre-fix the launcher accepted the name.)
+        let scratch =
+            kryprobe_testkit::TempDir::named("launch-serve-nameunbound").expect("scratch");
+        let request = test_request();
+        let canned = canned_response_bytes(&request);
+        std::fs::write(scratch.path().join("canned.json"), &canned).expect("canned");
+        let helper = stage_fixture(
+            scratch.path(),
+            "helper",
+            serde_json::json!({
+                "canned": "canned.json",
+                "counters": full_counters_value(),
+                "names_line": r#"{"display_names":{"42":"web-0"},"omitted":0}"#,
+            }),
+        );
+        let principal = current_principal().expect("test principal");
+        let served = serve_pinned_snapshot_with_diagnostics(
+            &pin_helper(&helper).expect("pins"),
+            &principal,
+            None,
+            &request,
+            Duration::from_secs(10),
+        )
+        .expect("serves with absent names");
+        assert_eq!(served.response.session_id, SESSION);
+        assert!(served.diagnostics.is_some(), "counters still parse");
+        assert_eq!(served.display_names, None);
+    }
+
+    #[test]
+    fn serve_without_names_line_yields_no_names() {
+        // Fixtures (and old helpers) without the record serve
+        // normally with unavailable names — never a refusal.
+        let scratch = kryprobe_testkit::TempDir::named("launch-serve-nonames").expect("scratch");
+        let request = test_request();
+        let canned = canned_response_bytes(&request);
+        std::fs::write(scratch.path().join("canned.json"), &canned).expect("canned");
+        let helper = stage_fixture(
+            scratch.path(),
+            "helper",
+            serde_json::json!({"canned": "canned.json", "counters": full_counters_value()}),
+        );
+        let principal = current_principal().expect("test principal");
+        let served = serve_pinned_snapshot_with_diagnostics(
+            &pin_helper(&helper).expect("pins"),
+            &principal,
+            None,
+            &request,
+            Duration::from_secs(10),
+        )
+        .expect("serves");
+        assert_eq!(served.response.session_id, SESSION);
+        assert_eq!(served.display_names, None);
+    }
+
+    #[test]
+    fn serve_names_malformed_keeps_valid_response() {
+        let scratch = kryprobe_testkit::TempDir::named("launch-serve-namebad").expect("scratch");
+        let request = test_request();
+        let canned = canned_response_bytes(&request);
+        std::fs::write(scratch.path().join("canned.json"), &canned).expect("canned");
+        let valid = r#"{"display_names":{"42":"web-0"},"omitted":0}"#;
+        for names_line in [
+            "not json at all".to_string(),
+            r#"{"display_names":{"42":"web-0"}}"#.to_string(),
+            format!("{valid}\n{valid}"),
+        ] {
+            let helper = stage_fixture(
+                scratch.path(),
+                "helper",
+                serde_json::json!({"canned": "canned.json", "names_line": names_line}),
+            );
+            let principal = current_principal().expect("test principal");
+            let served = serve_pinned_snapshot_with_diagnostics(
+                &pin_helper(&helper).expect("pins"),
+                &principal,
+                None,
+                &request,
+                Duration::from_secs(10),
+            )
+            .expect("serves");
+            assert_eq!(served.response.session_id, SESSION);
+            assert_eq!(
+                served.display_names, None,
+                "malformed record marks unavailable: {names_line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_names_with_error_key_serves_with_absent_names() {
+        // Tier-2 P2E finding 3 (isolation): a names envelope carrying
+        // a top-level typed `error` is malformed OPTIONAL data — with
+        // valid stdout and exit 0 the serve stands and names go
+        // absent. (Pre-fix the error scan refused the whole serve.)
+        let scratch = kryprobe_testkit::TempDir::named("launch-serve-nameerr").expect("scratch");
+        let request = test_request();
+        let canned = canned_response_bytes(&request);
+        std::fs::write(scratch.path().join("canned.json"), &canned).expect("canned");
+        let helper = stage_fixture(
+            scratch.path(),
+            "helper",
+            serde_json::json!({
+                "canned": "canned.json",
+                "names_line": r#"{"display_names":{"42":"web-0"},"omitted":0,"error":"helper_refused"}"#,
+            }),
+        );
+        let principal = current_principal().expect("test principal");
+        let served = serve_pinned_snapshot_with_diagnostics(
+            &pin_helper(&helper).expect("pins"),
+            &principal,
+            None,
+            &request,
+            Duration::from_secs(10),
+        )
+        .expect("serves with absent names");
+        assert_eq!(served.response.session_id, SESSION);
+        assert_eq!(served.display_names, None);
+    }
+
+    #[test]
+    fn serve_names_envelope_attestation_member_does_not_attest() {
+        // Tier-2 P2E fix2 finding 1' (serve half): with NO dedicated
+        // attestation record, a names envelope carrying a VALID
+        // `attestation` member must not substitute for it — the
+        // serve refuses. (Pre-fix the serve was accepted with names
+        // dropped.)
+        let scratch = kryprobe_testkit::TempDir::named("launch-serve-nameattest").expect("scratch");
+        let request = test_request();
+        let canned = canned_response_bytes(&request);
+        std::fs::write(scratch.path().join("canned.json"), &canned).expect("canned");
+        let principal = current_principal().expect("test principal");
+        // A genuinely valid member: the principal's own ids, empty
+        // caps, no-new-privs, stdio fds — the same forged-valid
+        // shape the A1 oracle uses, so only the envelope strictness
+        // can refuse it.
+        let member = format!(
+            r#"{{"uid":{uid},"euid":{euid},"gid":{gid},"egid":{egid},"caps":{{"eff":"0","prm":"0","inh":"0","amb":"0"}},"no_new_privs":true,"fds":[0,1,2]}}"#,
+            uid = principal.uid,
+            euid = principal.euid,
+            gid = principal.gid,
+            egid = principal.egid,
+        );
+        let helper = stage_fixture(
+            scratch.path(),
+            "helper",
+            serde_json::json!({
+                "canned": "canned.json",
+                "omit_attestation": true,
+                "names_line": format!(
+                    r#"{{"display_names":{{"42":"web-0"}},"omitted":0,"attestation":{member}}}"#
+                ),
+            }),
+        );
+        assert_eq!(
+            serve_pinned_snapshot_with_diagnostics(
+                &pin_helper(&helper).expect("pins"),
+                &principal,
+                None,
+                &request,
+                Duration::from_secs(10),
+            ),
+            Err(MetadataUnavailable::HelperRefused),
+            "member-bearing names envelope never attests"
+        );
+        // Contrast control (kept green): the same serve without the
+        // member refuses too — the dedicated record is the only
+        // attestation.
+        let plain = stage_fixture(
+            scratch.path(),
+            "plain",
+            serde_json::json!({
+                "canned": "canned.json",
+                "omit_attestation": true,
+                "names_line": r#"{"display_names":{"42":"web-0"},"omitted":0}"#,
+            }),
+        );
+        assert_eq!(
+            serve_pinned_snapshot_with_diagnostics(
+                &pin_helper(&plain).expect("pins"),
+                &principal,
+                None,
+                &request,
+                Duration::from_secs(10),
+            ),
+            Err(MetadataUnavailable::HelperRefused),
+            "no dedicated record refuses with or without the member"
+        );
+    }
+
+    #[test]
+    fn serve_names_over_cap_serves_with_absent_names() {
+        // Tier-2 P2E finding 3 (receipt cap): an over-32 KiB names
+        // line within the aggregate drain drops to absent names with
+        // the serve intact. (Pre-fix the receiver accepted it.) The
+        // canned answer asserts cgroup 42 — which the over-cap line
+        // names — so ONLY the receipt cap produces the asserted
+        // `None`: with the cap removed the record binds and the test
+        // fails (tier-2 P2E fix2 finding 4').
+        let scratch = kryprobe_testkit::TempDir::named("launch-serve-namecap").expect("scratch");
+        let request = usable_request();
+        let canned = usable_canned_response_bytes(&request);
+        std::fs::write(scratch.path().join("canned.json"), &canned).expect("canned");
+        let over = names_line_many(&vec![120usize; MAX_SNAPSHOT_ASSOCIATIONS]);
+        assert!(
+            over.len() > MAX_DISPLAY_NAMES_LINE_BYTES,
+            "fixture exceeds the receipt cap: {} bytes",
+            over.len()
+        );
+        let helper = stage_fixture(
+            scratch.path(),
+            "helper",
+            serde_json::json!({"canned": "canned.json", "names_line": over}),
+        );
+        let principal = current_principal().expect("test principal");
+        let served = serve_pinned_snapshot_with_diagnostics(
+            &pin_helper(&helper).expect("pins"),
+            &principal,
+            None,
+            &request,
+            Duration::from_secs(10),
+        )
+        .expect("serves with absent names");
+        assert_eq!(served.response.session_id, SESSION);
+        assert_eq!(served.display_names, None);
     }
 
     #[test]
