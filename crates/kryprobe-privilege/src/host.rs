@@ -42,7 +42,11 @@ extern "C" fn sigint_flag(_sig: libc::c_int) {
 
 /// Installs the SIGINT recorder ([`SIGINT_SEEN`]) with `SA_RESTART`
 /// (in-flight syscalls resume; the tick loop observes the flag at
-/// its next poll) and clears any stale arrival. Idempotent.
+/// its next poll). Pure setup: it never clears the flag, so a
+/// pre-set arrival (tests driving R4 deterministically) survives
+/// into the capture. Fresh processes start clear (static init);
+/// in-process capture reuse must clear explicitly first (the CLI
+/// wipes once in `main`; legs reset via guards).
 /// The CLI owns no `libc` (ADR-0002 Rule B) — signal handling lives
 /// here behind this plain call.
 pub fn install_sigint_flag() -> std::io::Result<()> {
@@ -56,7 +60,6 @@ pub fn install_sigint_flag() -> std::io::Result<()> {
             return Err(std::io::Error::last_os_error());
         }
     }
-    SIGINT_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
