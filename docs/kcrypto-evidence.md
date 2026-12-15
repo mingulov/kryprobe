@@ -157,6 +157,18 @@ rows and `TOTAL(api-returns)` stay system-wide, so a filtered
 and an unfiltered capture of the same fixture render identical
 aggregate totals.
 
+The sharpest attribution trap in this profile is kernel
+randomness traffic: giant sha3-256 bursts attribute to
+whoever drained randomness, and on the observed RHEL 10.3 /
+6.12 FIPS path `hmac(sha512)` rows mean the kernel produced
+randomness — but the rows alone cannot establish origin: an
+application HMAC through the kernel crypto API looks
+identical, and both sources can appear in the same window
+(a randomness consumer can also compute HMAC-SHA512), so
+corroborate with context before assigning origin. The
+[DRBG/CRNG field guide](kcrypto-drbg-field-guide.md) gives
+the exact reseed-unit signature and the worked example.
+
 ## Completion and latency are unobserved
 
 Terminal request completion is not observed: no callback, fence, or

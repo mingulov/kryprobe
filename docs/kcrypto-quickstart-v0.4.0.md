@@ -57,6 +57,10 @@ for local diagnosis. The resulting report is sensitive host data.
 Historical JSON files remain
 unchanged and may still contain raw addresses. `report FILE` accepts
 stored JSONL and workload reports, not one-shot JSON documents.
+If a capture shows giant sha3-256 bursts on a randomness
+consumer, read the [DRBG/CRNG field
+guide](kcrypto-drbg-field-guide.md) before concluding the
+application hashed anything.
 
 For a policy check, write a policy with a `kernel-crypto` deny rule and
 run `kryprobe check --system --policy policy.yaml --duration 5`.
