@@ -1230,25 +1230,41 @@ fn p2d_stamps_dir_pin() {
     let parent = stamps.dir.parent().expect("stamps parent").to_path_buf();
     // The foreign pid stays in the pid slot (that is what a
     // regressed PID-filtered pre-clean would parse); our own pid
-    // rides the nonce slot so concurrent pin runs sharing TMPDIR
-    // plant disjoint names (tier-1 fix5 note).
+    // plus a per-run nonce ride the tail so concurrent pin runs
+    // sharing TMPDIR plant disjoint names (tier-1 fix5 note).
+    // Planting NEVER removes first (tier-2 re-review-5 finding 1:
+    // a pre-plant deletion could eat another namespace's fixture
+    // sharing our numeric pid) — a stale plant from our own
+    // crashed run simply never collides (fresh nonce per pin
+    // run), and the OS tmp cleaner reaps it.
     let me = std::process::id();
+    let run_nonce = monotonic_ns();
+    let mut plants = Vec::new();
     for (pid, marker) in [(1u32, "1 1\n"), (u32::MAX, "9 9\n")] {
-        let stranded = parent.join(format!("p2d-pin-{pid}-deadbeef-{me}"));
-        let _ = std::fs::remove_dir_all(&stranded);
-        std::fs::create_dir(&stranded).expect("plant leftover");
-        std::fs::write(stranded.join("stamps.txt"), marker).expect("plant marker");
+        let mut planted = None;
+        for attempt in 0..100u32 {
+            let stranded =
+                parent.join(format!("p2d-pin-{pid}-deadbeef-{me}-{run_nonce}-{attempt}"));
+            match std::fs::create_dir(&stranded) {
+                Ok(()) => {
+                    std::fs::write(stranded.join("stamps.txt"), marker).expect("plant marker");
+                    planted = Some(stranded);
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+        plants.push(planted.expect("plant leftover (100 collision retries)"));
     }
     let after = create_stamps_dir("pin");
-    for (pid, marker) in [(1u32, "1 1\n"), (u32::MAX, "9 9\n")] {
-        let stranded = parent.join(format!("p2d-pin-{pid}-deadbeef-{me}"));
-        assert_ne!(stranded, after.dir, "no reuse of the leftover");
+    for (stranded, marker) in plants.iter().zip(["1 1\n", "9 9\n"]) {
+        assert_ne!(stranded, &after.dir, "no reuse of the leftover");
         assert_eq!(
             std::fs::read_to_string(stranded.join("stamps.txt")).expect("leftover readable"),
             marker,
-            "a later create never removes or alters a crashed-run leftover (pid={pid})"
+            "a later create never removes or alters a crashed-run leftover"
         );
-        std::fs::remove_dir_all(&stranded).expect("pin cleans its plants");
+        std::fs::remove_dir_all(stranded).expect("pin cleans its plants");
     }
     after.remove_best_effort();
     std::fs::write(&stamps.file, "1 2\n").expect("stamps writable");
