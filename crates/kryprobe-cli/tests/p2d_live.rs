@@ -10,6 +10,15 @@
 //! capture-window facts (requested/actual/stop) plus the JSON
 //! verdict words render.
 //!
+//! P2D fix1 (tier-2 finding 1): the oracle is a real oracle — the
+//! leg joins the child bounded and requires exit 0 (a failed worker
+//! never yields PASS), and the child stamps every round
+//! (CLOCK_MONOTONIC, before/after) so the leg asserts an
+//! independently-counted in-window digest batch: rounds strictly
+//! after `live_since` are measured traffic, exactly (a straddling
+//! round fails the leg INDETERMINATE — loud, retry — never a
+//! guess). The oracle keys + counts match before and after the cut.
+//!
 //! Lane discipline (same as P2A/P2BC): run under sudo holding BOTH
 //! lane locks — one invocation per leg, locks held only around the
 //! invocation:
@@ -24,8 +33,15 @@
 //! default `evidence/kcrypto-v050-p2d/runs` under the worktree),
 //! `P2D_ORACLE_ROUNDS` (default 20), `P2D_ORACLE_SLEEP_MS`
 //! (default 1000), `P2D_ORACLE_DIGESTS` (per round, default 5).
+//! Test-only child controls (never lane env):
+//! `P2D_ORACLE_STAMPS` (round-stamp file path),
+//! `P2D_ORACLE_FAIL_AFTER_ROUND` (0-based round after which the
+//! child panics — the scripted fail-child pin).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Child;
+use std::time::{Duration, Instant};
 
 fn is_root() -> bool {
     // SAFETY: idempotent getter.
@@ -158,11 +174,24 @@ fn lane_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     }
 }
 
+/// `CLOCK_MONOTONIC` in ns via the privilege crate's clock seam
+/// (ADR-0002 rule B: no direct `libc::clock_gettime` outside
+/// `kryprobe-privilege`) — the same clock `live_since_ns` is
+/// stamped on, so child round stamps compare directly against it.
+fn monotonic_ns() -> u64 {
+    kryprobe_privilege::host::monotonic_ns().expect("oracle monotonic clock")
+}
+
 /// Foreign-tgid oracle child: emits `P2D_ORACLE_DIGESTS` counted
 /// sha256 digests per round, `P2D_ORACLE_ROUNDS` rounds spaced
 /// `P2D_ORACLE_SLEEP_MS` apart — a same-algorithm user workload
 /// spanning the window (some rounds may land pre-live; spanning
-/// keys stay visible by design). No-op without the env var.
+/// keys stay visible by design). With `P2D_ORACLE_STAMPS` set,
+/// appends one `before_ns after_ns` line per round (monotonic —
+/// the parent's independent in-window count). With
+/// `P2D_ORACLE_FAIL_AFTER_ROUND=n`, panics after emitting round `n`
+/// (0-based) — a batch emitted, then a failed worker. No-op without
+/// the rounds env var.
 #[test]
 fn p2d_oracle_child() {
     let rounds: u64 = match std::env::var("P2D_ORACLE_ROUNDS")
@@ -174,8 +203,24 @@ fn p2d_oracle_child() {
     };
     let sleep_ms = oracle_sleep_ms();
     let digests = oracle_digests();
+    let fail_after: Option<u64> = std::env::var("P2D_ORACLE_FAIL_AFTER_ROUND")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let mut stamps = std::env::var("P2D_ORACLE_STAMPS").ok().map(|path| {
+        std::fs::File::create(&path)
+            .unwrap_or_else(|err| panic!("oracle stamps create {path}: {err}"))
+    });
     for round in 0..rounds {
+        let before = monotonic_ns();
         kryprobe_testkit::alg_fixture::hash_digest("sha256", digests).expect("oracle digests land");
+        let after = monotonic_ns();
+        if let Some(file) = stamps.as_mut() {
+            use std::io::Write as _;
+            writeln!(file, "{before} {after}").expect("oracle stamps append");
+        }
+        if fail_after == Some(round) {
+            panic!("p2d_oracle_child: injected failure after round {round}");
+        }
         if round + 1 < rounds {
             std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
         }
@@ -214,6 +259,72 @@ fn spawn_child(test: &str, env: &[(&str, String)]) -> KillOnDrop {
     KillOnDrop(Some(cmd.spawn().expect("spawn leg child")))
 }
 
+/// Bounded oracle join (P2D fix1, tier-2 finding 1): waits until
+/// `deadline` for the child, then kills it. `Ok` iff the child
+/// exited 0 — any failure or timeout is a loud `Err`, which the leg
+/// turns into a panic (a failed worker never yields PASS). Shared
+/// by the lane leg and the scripted fail-child pin below.
+fn join_oracle_child(child: &mut Child, deadline: Instant) -> Result<(), String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("oracle child failed: {status}"))
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("oracle child timed out (killed)".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => return Err(format!("oracle child wait failed: {err}")),
+        }
+    }
+}
+
+/// Latest-wins who `calls` per `key_hash` at one tgid over raw or
+/// visible observations (the same latest-wins the exclusion totals
+/// use): the before/after-cut oracle comparison.
+fn oracle_latest_calls(
+    observations: &[kryprobe_core::evidence::NativeObservation],
+    tgid: u32,
+) -> BTreeMap<u64, u64> {
+    let mut latest = BTreeMap::new();
+    for obs in observations {
+        if obs
+            .backend_payload
+            .get("row")
+            .and_then(serde_json::Value::as_str)
+            != Some("who")
+        {
+            continue;
+        }
+        let key = obs
+            .backend_payload
+            .get("key_hash")
+            .and_then(serde_json::Value::as_u64);
+        let row_tgid = obs
+            .backend_payload
+            .get("tgid")
+            .and_then(serde_json::Value::as_u64);
+        let calls = obs
+            .backend_payload
+            .get("calls")
+            .and_then(serde_json::Value::as_u64);
+        if let (Some(kh), Some(row), Some(calls)) = (key, row_tgid, calls)
+            && row == u64::from(tgid)
+        {
+            latest.insert(kh, calls);
+        }
+    }
+    latest
+}
+
 fn is_counted(row: &kryprobe_report::ApiReturnRow) -> bool {
     use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, KOP_DIGEST};
     row.family == KFAM_AHASH && row.op == KOP_DIGEST && row.algorithm == "sha256"
@@ -239,16 +350,21 @@ fn p2d_exclude_selftest_live() {
     let secs = window_secs();
     let rounds = oracle_rounds();
     let own = std::process::id();
-    let oracle = spawn_child(
+    let stamps_path = std::env::temp_dir().join(format!("p2d-oracle-stamps-{own}.txt"));
+    let _ = std::fs::remove_file(&stamps_path);
+    let mut oracle = spawn_child(
         "p2d_oracle_child",
         &[
             ("P2D_ORACLE_ROUNDS", rounds.to_string()),
             ("P2D_ORACLE_SLEEP_MS", oracle_sleep_ms().to_string()),
             ("P2D_ORACLE_DIGESTS", oracle_digests().to_string()),
+            (
+                "P2D_ORACLE_STAMPS",
+                stamps_path.to_string_lossy().into_owned(),
+            ),
         ],
     );
     let oracle_tgid = oracle.0.as_ref().expect("oracle child").id();
-    let _oracle = oracle;
     let t0 = std::time::Instant::now();
     let (outcome, receipt) =
         kryprobe_cli::live::run_live_capture_with_canary(&live_config(secs), &lane_runtime())
@@ -262,8 +378,75 @@ fn p2d_exclude_selftest_live() {
     assert_eq!(receipt.own_tgid, own);
     let live_since = receipt.live_since_ns.expect("live");
     assert!(!outcome.interrupted);
+    // P2D fix1 (tier-2 finding 1): the oracle must complete bounded
+    // with exit 0 — a child that emits a batch and then fails (or
+    // hangs) fails the leg loudly here, never a PASS below.
+    let child_budget = Duration::from_millis(rounds.saturating_mul(oracle_sleep_ms()))
+        .saturating_add(Duration::from_secs(120));
+    join_oracle_child(
+        oracle.0.as_mut().expect("oracle child"),
+        Instant::now() + child_budget,
+    )
+    .unwrap_or_else(|msg| panic!("P2D oracle: {msg}"));
+    // The independently-counted in-window batch: every round the
+    // child stamped strictly after `live_since` completed after the
+    // boundary sample, so its digests are measured traffic —
+    // exactly (the gate stamps `live_since` after the first-seen
+    // sample; cumulative counts never un-occur). A round straddling
+    // the boundary is INDETERMINATE — loud retry, never a guess —
+    // and an empty batch proves nothing, so it fails too.
+    let stamps_text = std::fs::read_to_string(&stamps_path).unwrap_or_else(|err| {
+        panic!(
+            "P2D oracle: stamps unreadable {}: {err}",
+            stamps_path.display()
+        )
+    });
+    let stamps: Vec<(u64, u64)> = stamps_text
+        .lines()
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let before = words.next().unwrap_or_else(|| {
+                panic!("P2D oracle: bad stamp line: {line:?} in {stamps_text:?}")
+            });
+            let after = words.next().unwrap_or_else(|| {
+                panic!("P2D oracle: bad stamp line: {line:?} in {stamps_text:?}")
+            });
+            (
+                before.parse().unwrap_or_else(|_| {
+                    panic!("P2D oracle: bad stamp line: {line:?} in {stamps_text:?}")
+                }),
+                after.parse().unwrap_or_else(|_| {
+                    panic!("P2D oracle: bad stamp line: {line:?} in {stamps_text:?}")
+                }),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stamps.len() as u64,
+        rounds,
+        "oracle stamped every round (exit 0 + full stamps): {stamps_text:?}"
+    );
+    let digests = oracle_digests();
+    let straddlers = stamps
+        .iter()
+        .filter(|(before, after)| *before <= live_since && live_since <= *after)
+        .count();
+    assert_eq!(
+        straddlers, 0,
+        "P2D oracle: INDETERMINATE — a round straddles live_since={live_since} (retry the leg): {stamps_text:?}"
+    );
+    let post_live_rounds = stamps
+        .iter()
+        .filter(|(before, _)| *before > live_since)
+        .count() as u64;
+    let expected_live = post_live_rounds.saturating_mul(digests);
+    assert!(
+        expected_live > 0,
+        "P2D oracle: no in-window batch — every round predates live_since={live_since} (the oracle proves nothing): {stamps_text:?}"
+    );
     // Session/v1: the canary's 32 are exactly pre-live at our tgid
-    // (the pre-live oracle); the oracle child measured something.
+    // (the pre-live oracle); the oracle child's in-window batch is
+    // exactly the independently-counted expected total.
     let session = outcome.api_session.as_ref().expect("session/v1");
     assert_eq!(session.readiness.capture_tgid, own);
     let own_pre: u64 = session
@@ -281,9 +464,27 @@ fn p2d_exclude_selftest_live() {
         .filter(|row| row.tgid == oracle_tgid && is_counted(row))
         .map(|row| row.calls)
         .sum();
-    assert!(
-        oracle_calls > 0,
-        "oracle child traffic present (tgid={oracle_tgid})"
+    // The oracle batch assertion (P2D fix1): measured-phase counted
+    // calls at the oracle tgid equal the independently-counted
+    // in-window expected total (post-live rounds x digests per
+    // round) — an asserted expected total, not a captured count.
+    let measured_oracle: u64 = session
+        .rows
+        .iter()
+        .filter(|row| {
+            row.phase == kryprobe_report::RowPhase::Measured
+                && row.tgid == oracle_tgid
+                && is_counted(row)
+        })
+        .map(|row| row.calls)
+        .sum();
+    assert_eq!(
+        measured_oracle,
+        expected_live,
+        "oracle in-window batch: measured {measured_oracle} != expected {expected_live} \
+         ({post_live_rounds} post-live rounds x {digests}; tgid={oracle_tgid} live_since={live_since} \
+         coverage={:?}): {stamps_text:?}",
+        kryprobe_report::live_render::trailer_dims(&outcome.coverage),
     );
     // Provenance cut on the real observations: every own-tgid
     // pre-live key hides (the canary's full traffic — counted ahash
@@ -314,19 +515,20 @@ fn p2d_exclude_selftest_live() {
         totals.visible_who_calls + totals.excluded_calls,
         "raw = visible + excluded on real rows"
     );
-    let visible_tgids: Vec<u64> = visible
-        .iter()
-        .filter(|obs| {
-            obs.backend_payload
-                .get("row")
-                .and_then(serde_json::Value::as_str)
-                == Some("who")
-        })
-        .filter_map(|obs| obs.backend_payload.get("tgid")?.as_u64())
-        .collect();
+    // Same keys and counts before and after the cut (P2D fix1):
+    // the cut hides nothing at the oracle tgid — the latest-wins
+    // oracle map over the raw observations equals the one over the
+    // visible rows, and it is non-empty (the workload stays
+    // visible).
+    let raw_oracle = oracle_latest_calls(&outcome.observations, oracle_tgid);
+    let cut_oracle = oracle_latest_calls(&visible, oracle_tgid);
     assert!(
-        visible_tgids.contains(&u64::from(oracle_tgid)),
-        "oracle workload stays visible"
+        !raw_oracle.is_empty(),
+        "oracle keys present pre-cut (tgid={oracle_tgid})"
+    );
+    assert_eq!(
+        raw_oracle, cut_oracle,
+        "oracle keys + counts identical before/after the cut"
     );
     // The WHO block over the visible rows renders no canary key:
     // no own-tgid line carries the excluded 32 calls.
@@ -390,7 +592,7 @@ fn p2d_exclude_selftest_live() {
         "shared WINDOW line: {line}"
     );
     let line = format!(
-        "P2D leg=exclude kernel={} fips={} wall={}ms live_since={} excluded={} visible={} raw={} oracle={} actual={}ns\n",
+        "P2D leg=exclude kernel={} fips={} wall={}ms live_since={} excluded={} visible={} raw={} oracle={} oracle_live={} oracle_expect={} actual={}ns\n",
         kernel_release(),
         fips_state(),
         wall_ms,
@@ -399,8 +601,74 @@ fn p2d_exclude_selftest_live() {
         totals.visible_who_calls,
         totals.raw_who_calls,
         oracle_calls,
+        measured_oracle,
+        expected_live,
         actual,
     );
     print!("{line}");
     write_report("exclude", &line);
+    let _ = std::fs::remove_file(&stamps_path);
+}
+
+/// P2D fix1 pin (tier-2 finding 1, scripted — no lane needed): a
+/// child that emits a batch and then fails must fail the shared
+/// join loudly (the leg turns that `Err` into a panic, never PASS),
+/// and a clean child must join `Ok`. Unprivileged (plain `cargo
+/// test`): AF_ALG hashing only, milliseconds of work.
+#[test]
+fn p2d_oracle_join_verdicts() {
+    let name = "p2d_oracle_join_verdicts";
+    if !kryprobe_privilege::canary::hash_alg_available("sha256") {
+        print_env_gate_skip(name, "afalg-hash-sha256");
+        return;
+    }
+    let stamps = std::env::temp_dir().join(format!("p2d-pin-stamps-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&stamps);
+    // Fail direction: two rounds emitted (rounds 0-1 stamped), then
+    // the injected panic — the join must report the failure.
+    let mut failing = spawn_child(
+        "p2d_oracle_child",
+        &[
+            ("P2D_ORACLE_ROUNDS", "3".to_owned()),
+            ("P2D_ORACLE_SLEEP_MS", "1".to_owned()),
+            ("P2D_ORACLE_DIGESTS", "2".to_owned()),
+            ("P2D_ORACLE_FAIL_AFTER_ROUND", "1".to_owned()),
+            ("P2D_ORACLE_STAMPS", stamps.to_string_lossy().into_owned()),
+        ],
+    );
+    let err = join_oracle_child(
+        failing.0.as_mut().expect("fail child"),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .expect_err("a child that emits then fails must fail the join");
+    assert!(err.contains("failed"), "loud failure reason: {err}");
+    let stamped = std::fs::read_to_string(&stamps).expect("pin stamps readable");
+    assert_eq!(
+        stamped.lines().count(),
+        2,
+        "the batch (rounds 0-1) precedes the failure: {stamped:?}"
+    );
+    // Success direction: one clean round joins `Ok`.
+    let _ = std::fs::remove_file(&stamps);
+    let mut clean = spawn_child(
+        "p2d_oracle_child",
+        &[
+            ("P2D_ORACLE_ROUNDS", "1".to_owned()),
+            ("P2D_ORACLE_SLEEP_MS", "1".to_owned()),
+            ("P2D_ORACLE_DIGESTS", "2".to_owned()),
+            ("P2D_ORACLE_STAMPS", stamps.to_string_lossy().into_owned()),
+        ],
+    );
+    join_oracle_child(
+        clean.0.as_mut().expect("clean child"),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .expect("a clean child joins Ok");
+    let stamped = std::fs::read_to_string(&stamps).expect("pin stamps readable");
+    assert_eq!(
+        stamped.lines().count(),
+        1,
+        "one clean round stamped: {stamped:?}"
+    );
+    let _ = std::fs::remove_file(&stamps);
 }

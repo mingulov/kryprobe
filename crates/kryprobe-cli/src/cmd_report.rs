@@ -485,11 +485,13 @@ fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
 
 /// Renders the `--exclude-selftest` totals line: excluded rows/calls
 /// plus the `raw = visible + excluded` identity over the keyed who
-/// population. Ungated renders name the missing gate (nothing was
+/// population. The totals are pre-submitter-selection (a later PID,
+/// UID, or comm selector can hide more rows — P2D fix1, tier-2
+/// finding 4). Ungated renders name the missing gate (nothing was
 /// proven, so nothing hid).
 fn render_excluded_line(totals: &SelftestExclusion, gated: bool) -> String {
     format!(
-        "excluded selftest: rows={} calls={} (raw {} = visible {} + excluded {}{})\n",
+        "excluded selftest: rows={} calls={} (raw {} = visible {} + excluded {}{}; pre-submitter-selection)\n",
         totals.excluded_rows,
         totals.excluded_calls,
         totals.raw_who_calls,
@@ -1255,7 +1257,23 @@ fn finish_report_live_with_privacy(
     let text = match format {
         ReportFormat::Human => {
             let fence = outcome.fence.map(crate::live::fence_line);
-            let mut text = kryprobe_report::live_render::render_watch_tables_filtered(
+            // P2D fix1 (tier-2 finding 2): the human trailer joins
+            // the v1 terminal (and interruption) — the same
+            // `live_validated` verdict the JSON status and exit code
+            // share — so a failed session never prints COMPLETE
+            // above a WINDOW carrying the reconcile failure.
+            let mut extra_trailer = Vec::new();
+            if outcome.interrupted {
+                extra_trailer.push("interrupted");
+            }
+            if outcome
+                .api_session
+                .as_ref()
+                .is_some_and(|session| session.terminal.state != ApiTerminalState::Complete)
+            {
+                extra_trailer.push("session");
+            }
+            let mut text = kryprobe_report::live_render::render_watch_tables_filtered_trailer_extra(
                 &outcome.observations,
                 &outcome.coverage,
                 filter_counts,
@@ -1263,6 +1281,7 @@ fn finish_report_live_with_privacy(
                 // Codex T1 MAJOR: the session profile drives the
                 // lifecycle render — never inferred from rows.
                 outcome.lifecycle_totals.is_some(),
+                &extra_trailer,
             );
             // T07-R2-09: the enrichment verdict trailers the human
             // report (same line as `watch` — one shared renderer).
@@ -3017,6 +3036,12 @@ mod tests {
             mentions_stop(&saved) || saved.contains("PARTIAL"),
             "synthetic fully measured cut window has no partial marker: {saved}"
         );
+        // P2D fix1 (tier-2 finding 2): the joined human trailer
+        // names the cut even with clean coverage dimensions.
+        assert!(
+            saved.contains("PARTIAL: interrupted\n"),
+            "trailer joins the interruption: {saved}"
+        );
     }
 
     #[test]
@@ -3825,7 +3850,9 @@ mod tests {
     /// P2D finding-1 honor: a terminally-failed v1 never validates
     /// the live surfaces — JSON status reads partial and the exit is
     /// 3 even with otherwise-clean coverage, and the stop reason
-    /// names the v1 failure on both JSON and human.
+    /// names the v1 failure on both JSON and human. P2D fix1
+    /// (tier-2 finding 2): the human coverage trailer joins the v1
+    /// terminal too — PARTIAL above the WINDOW, never COMPLETE.
     #[test]
     fn failed_v1_session_never_validates_live() {
         let mut outcome = gated_outcome();
@@ -3873,6 +3900,14 @@ mod tests {
             human.contains("WINDOW state=complete")
                 && human.contains("stop_reason=terminal_reconcile:agg=100,who=99"),
             "human names the v1 failure: {human}"
+        );
+        assert!(
+            human.contains("PARTIAL: session\n"),
+            "trailer joins the failed v1: {human}"
+        );
+        assert!(
+            !human.contains("COMPLETE\n"),
+            "no COMPLETE above the failed-v1 WINDOW: {human}"
         );
     }
 
@@ -3986,7 +4021,7 @@ mod tests {
         assert!(human.contains("userx"), "user visible:\n{human}");
         assert!(
             human.contains(
-                "excluded selftest: rows=1 calls=32 (raw 132 = visible 100 + excluded 32)\n"
+                "excluded selftest: rows=1 calls=32 (raw 132 = visible 100 + excluded 32; pre-submitter-selection)\n"
             ),
             "totals line:\n{human}"
         );
@@ -4084,7 +4119,7 @@ mod tests {
         assert_eq!(code, 0);
         let human = String::from_utf8(stdout).expect("utf-8");
         assert!(
-            human.contains("excluded selftest: rows=0 calls=0 (raw 7 = visible 7 + excluded 0; no gated session)\n"),
+            human.contains("excluded selftest: rows=0 calls=0 (raw 7 = visible 7 + excluded 0; no gated session; pre-submitter-selection)\n"),
             "ungated totals line:\n{human}"
         );
         let mut stdout = Vec::new();

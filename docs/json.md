@@ -111,10 +111,14 @@ codec; `null` object where no capture ran, e.g. hand-fed
 fixtures). `stop_reason` is the R4 reason when the readiness gate
 itself was cut, `sigint` when the window was cut post-live, the v1
 terminal reason when a terminal reconcile failed the session
-closed, else `null` on full-length runs. `excluded_selftest` is
+closed, `observation_cap` when the lifecycle observation cap ended
+capture early, else `null` on full-length runs.
+`excluded_selftest` is
 `{"excluded_rows": n, "excluded_calls": c, "raw_who_calls": r,
 "visible_who_calls": v}` with `raw = visible + excluded` over the
-keyed who population (see `docs/commands.md`).
+keyed who population, measured pre-submitter-selection (a later
+PID, UID, or comm selector can hide more rows than `visible`
+counts; see `docs/commands.md`).
 
 ## JSON-mode audit trail (stderr, 4B-M4)
 
