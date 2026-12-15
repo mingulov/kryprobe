@@ -1043,7 +1043,10 @@
     "window": {
       "type": "object",
       "required": [
-        "state"
+        "state",
+        "requested_duration_ns",
+        "actual_duration_ns",
+        "stop_reason"
       ],
       "properties": {
         "state": {
@@ -1051,9 +1054,140 @@
             "complete",
             "interrupted"
           ]
+        },
+        "requested_duration_ns": {
+          "description": "Configured window length in ns (null when the capture ran unbounded).",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actual_duration_ns": {
+          "description": "Measured window length in ns (the report interval length, teardown included).",
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "stop_reason": {
+          "description": "Why the window stopped early (null on full-length complete windows).",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
+    },
+    "readiness": {
+      "description": "Counted-canary readiness receipt (the same receipt api-return-session/v1 carries; present exactly on canary-gated captures).",
+      "type": "object",
+      "required": [
+        "canary_seen",
+        "canary_expected",
+        "counted_family",
+        "counted_op",
+        "counted_algorithm",
+        "attach_coverage",
+        "live_since_ns",
+        "failure_reason",
+        "foreign_error_rows",
+        "driven_agg_calls",
+        "driven_who_calls",
+        "ktot_gap",
+        "capture_tgid"
+      ],
+      "properties": {
+        "canary_seen": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "canary_expected": {
+          "const": 32
+        },
+        "counted_family": {
+          "const": "ahash"
+        },
+        "counted_op": {
+          "const": "digest"
+        },
+        "counted_algorithm": {
+          "const": "sha256"
+        },
+        "attach_coverage": {
+          "enum": [
+            "complete",
+            "partial",
+            "unavailable"
+          ]
+        },
+        "live_since_ns": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "failure_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "foreign_error_rows": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "driven_agg_calls": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "driven_who_calls": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "ktot_gap": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capture_tgid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "additionalProperties": false
+    },
+    "pre_live_count": {
+      "description": "Retained pre-live row count (present exactly with readiness).",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$"
     }
   },
   "allOf": [

@@ -45,6 +45,11 @@ fn session(rows: Vec<ApiReturnRow>, seen: u64, live_since: Option<u64>) -> ApiRe
             attach_coverage: kryprobe_report::AttachCoverage::Complete,
             live_since_ns: live_since,
             failure_reason,
+            foreign_error_rows: 0,
+            driven_agg_calls: seen,
+            driven_who_calls: seen,
+            ktot_gap: Some(0),
+            capture_tgid: 4242,
         },
         rows,
         terminal: kryprobe_report::ApiSessionTerminal {
@@ -491,6 +496,96 @@ fn validator_and_typed_model_agree_on_null_missing_malformed_shapes() {
                     .as_object_mut()
                     .expect("object")
                     .remove("driver");
+            }),
+        ),
+    ];
+    for (what, bytes) in &accept {
+        assert_agreement(bytes, true, what);
+    }
+}
+
+/// F2/F10 decision evidence (P2B): `foreign_error_rows` is always
+/// present, the driven sums are well-shaped, `ktot_gap` admits
+/// null (skewed walks), and `capture_tgid` is a bounded uint.
+/// Validator and typed model agree on every mutation.
+#[test]
+fn decision_evidence_shapes_refuse_loudly() {
+    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let refuse: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "foreign_error_rows missing",
+            mutated(&live, &|v| {
+                v["readiness"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("foreign_error_rows");
+            }),
+        ),
+        (
+            "foreign_error_rows malformed",
+            mutated(&live, &|v| {
+                v["readiness"]["foreign_error_rows"] = serde_json::json!("-1");
+            }),
+        ),
+        (
+            "driven_agg_calls missing",
+            mutated(&live, &|v| {
+                v["readiness"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("driven_agg_calls");
+            }),
+        ),
+        (
+            "driven_who_calls malformed",
+            mutated(&live, &|v| {
+                v["readiness"]["driven_who_calls"] = serde_json::json!(40);
+            }),
+        ),
+        (
+            "ktot_gap mistyped",
+            mutated(&live, &|v| {
+                v["readiness"]["ktot_gap"] = serde_json::json!(0);
+            }),
+        ),
+        (
+            "capture_tgid missing",
+            mutated(&live, &|v| {
+                v["readiness"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("capture_tgid");
+            }),
+        ),
+        (
+            "capture_tgid over u32",
+            mutated(&live, &|v| {
+                v["readiness"]["capture_tgid"] = serde_json::json!(4_294_967_296u64);
+            }),
+        ),
+    ];
+    for (what, bytes) in &refuse {
+        assert_agreement(bytes, false, what);
+    }
+    // No-over-fix controls: null gap (skewed walks), zero foreign
+    // errors, and tgid extremes still validate and decode.
+    let accept: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "ktot_gap null",
+            mutated(&live, &|v| {
+                v["readiness"]["ktot_gap"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "foreign_error_rows zero",
+            mutated(&live, &|v| {
+                v["readiness"]["foreign_error_rows"] = serde_json::json!("0");
+            }),
+        ),
+        (
+            "capture_tgid u32::MAX",
+            mutated(&live, &|v| {
+                v["readiness"]["capture_tgid"] = serde_json::json!(4_294_967_295u64);
             }),
         ),
     ];

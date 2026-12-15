@@ -169,6 +169,8 @@ fn joined_row(kh: u64, cgroup: u64, tgid: u32, calls: u64, algorithm: &str) -> J
         ),
         calls,
         native: kryprobe_report::workload::NativeIdentity::new(1, 2, 0, 0, algorithm, None),
+        first_ns: 0,
+        last_ns: 0,
     }
 }
 
@@ -239,6 +241,11 @@ fn finish_outcome(
             len_join: None,
         }),
         workload_misses: None,
+        canary_receipt: None,
+        live_boundary: None,
+        stashed_terminal: None,
+        terminal_reconcile: None,
+        api_session: None,
     }
 }
 
@@ -266,6 +273,7 @@ fn finish_opts() -> WorkloadFinishOpts {
         filter_cgroup_id: None,
         metadata_file: None,
         profile: "api-returns".to_string(),
+        requested_duration_secs: Some(60),
     }
 }
 
@@ -1155,6 +1163,8 @@ fn cgroup_zero_identity_refuses_every_ingress() {
                 correlation: kryprobe_report::workload::CoverageLevel::Complete,
             },
             window: None,
+            readiness: None,
+            pre_live_count: None,
             version: kryprobe_report::workload::ReportVersion::V2,
             boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
         };
@@ -1777,6 +1787,8 @@ fn interrupted_finish_joins_length_evidence_as_v4() {
         context: ContextIdentity::new(kh, cgroup, tgid, 1000, 555, ExecutionKind::Proc),
         calls,
         native,
+        first_ns: 0,
+        last_ns: 0,
     };
     let tail_key = |kh: u64, cgroup: u64, tgid: u32| KCtxKey {
         kh,
@@ -1918,7 +1930,7 @@ fn t1_v4_value() -> serde_json::Value {
     };
     use kryprobe_report::workload::{
         AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity,
-        ReportCoverage, ReportRowInput, ReportVersion, WorkloadWindow, assemble,
+        ReportCoverage, ReportRowInput, ReportVersion, WindowState, WorkloadWindow, assemble,
     };
     let input = AssemblyInput {
         session_id: "0123456789abcdef0123456789abcdef".to_string(),
@@ -1966,7 +1978,14 @@ fn t1_v4_value() -> serde_json::Value {
             metadata: CoverageLevel::Complete,
             correlation: CoverageLevel::Complete,
         },
-        window: Some(WorkloadWindow::Complete),
+        window: Some(WorkloadWindow {
+            state: WindowState::Complete,
+            requested_duration_ns: None,
+            actual_duration_ns: Some(100),
+            stop_reason: None,
+        }),
+        readiness: None,
+        pre_live_count: None,
         version: ReportVersion::V4,
         boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     };

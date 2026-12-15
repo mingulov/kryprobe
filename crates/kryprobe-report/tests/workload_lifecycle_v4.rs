@@ -19,7 +19,7 @@ use kryprobe_core::workload::{
 use kryprobe_report::validate::workload_v4;
 use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, LifecycleEvidenceError, MetadataAvailability,
-    NativeIdentity, ReportCoverage, ReportRowInput, ReportVersion, WorkloadBuildError,
+    NativeIdentity, ReportCoverage, ReportRowInput, ReportVersion, WindowState, WorkloadBuildError,
     WorkloadWindow, assemble, attach_lifecycle_evidence, lifecycle_evidence_by_key,
     lifecycle_tfm_meta, report_from_bytes,
 };
@@ -121,7 +121,18 @@ fn input(
             metadata: CoverageLevel::Complete,
             correlation: CoverageLevel::Complete,
         },
-        window: Some(WorkloadWindow::Complete),
+        window: Some(if version == ReportVersion::V4 {
+            WorkloadWindow {
+                state: WindowState::Complete,
+                requested_duration_ns: None,
+                actual_duration_ns: Some(100),
+                stop_reason: None,
+            }
+        } else {
+            WorkloadWindow::state_only(WindowState::Complete)
+        }),
+        readiness: None,
+        pre_live_count: None,
         version,
         boundary,
     }
