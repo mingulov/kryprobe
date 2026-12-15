@@ -414,17 +414,21 @@ fn is_counted(row: &kryprobe_report::ApiReturnRow) -> bool {
 }
 
 /// Temp-parent safety predicate (P2D fix3, tier-2 re-review
-/// finding 2 — pure, pinned below): a stamps dir is only as safe as
-/// the directory holding its entry. `mode` is the parent's full
-/// `st_mode`, `uid` its owner, `me` our euid. Safe iff the sticky
-/// bit is set (only the entry owner may replace it — the `/tmp`
-/// 1777 case), or the parent is euid-owned and writable by
-/// neither group nor others (nobody else can reach the entry).
+/// finding 2; owner rule hardened by fix4): a stamps dir is only
+/// as safe as the directory holding its entry. `mode` is the
+/// parent's full `st_mode`, `uid` its owner, `me` our euid. Safe
+/// iff the sticky bit is set AND the parent owner is us or root
+/// (sticky lets the parent owner replace entries, so any other
+/// owner is a substitution hole; root is TCB — the lane leg runs
+/// as root anyway, and a root attacker owns the box regardless),
+/// or the parent is euid-owned and writable by neither group nor
+/// others (nobody else can reach the entry).
 fn temp_parent_safe(mode: u32, uid: u32, me: u32) -> bool {
     const S_ISVTX: u32 = 0o1000;
     const S_IWGRP: u32 = 0o020;
     const S_IWOTH: u32 = 0o002;
-    mode & S_ISVTX != 0 || (uid == me && mode & (S_IWGRP | S_IWOTH) == 0)
+    (mode & S_ISVTX != 0 && (uid == me || uid == 0))
+        || (uid == me && mode & (S_IWGRP | S_IWOTH) == 0)
 }
 
 /// Temp-parent gate (P2D fix3, tier-2 re-review finding 2): before
@@ -450,8 +454,9 @@ fn check_temp_parent_safe() -> PathBuf {
     if !temp_parent_safe(md.mode(), md.uid(), me) {
         panic!(
             "P2D stamps: refusing unsafe temp parent {} (mode {:o}, uid {}): \
-             needs the sticky bit, or euid ownership without world-write — \
-             a shared writable TMPDIR without the sticky bit lets anyone replace our 0700 dir entry",
+             needs the sticky bit with owner you-or-root, or euid ownership \
+             without group/other write — anyone else able to replace entries \
+             could substitute our 0700 stamps dir",
             parent.display(),
             md.mode() & 0o7777,
             md.uid(),
@@ -1213,8 +1218,22 @@ fn p2d_stamps_dir_pin() {
     assert_ne!(stamps.dir, again.dir, "no dir reuse across creates");
     assert!(
         stamps.dir.is_dir(),
-        "a fresh create never removes a live peer (crashed-run leftovers likewise survive)"
+        "a fresh create never removes a live peer"
     );
+    // Crashed-run simulation (tier-2 finding 3): a leftover nobody
+    // owns anymore (no guard will ever remove it) survives later
+    // creates untouched — then this pin cleans up after itself.
+    let stranded = create_stamps_dir("pin");
+    std::fs::write(&stranded.file, "9 9\n").expect("stranded stamps writable");
+    let after = create_stamps_dir("pin");
+    assert_ne!(stranded.dir, after.dir, "no reuse of the leftover");
+    assert_eq!(
+        std::fs::read_to_string(&stranded.file).expect("leftover readable"),
+        "9 9\n",
+        "a later create never removes or alters a crashed-run leftover"
+    );
+    stranded.remove_best_effort();
+    after.remove_best_effort();
     std::fs::write(&stamps.file, "1 2\n").expect("stamps writable");
     assert_eq!(
         std::fs::read_to_string(&stamps.file).expect("stamps readable"),
@@ -1228,22 +1247,33 @@ fn p2d_stamps_dir_pin() {
 }
 
 /// P2D fix3 pin (tier-2 re-review finding 2, scripted — no lane
-/// needed): the temp-parent safety predicate accepts the sticky-bit
-/// shared parent (the `/tmp` 1777 case, any owner) and an euid-owned
-/// non-world-writable parent, and rejects everything else — notably
-/// a shared writable parent without the sticky bit, where anyone
-/// could replace our 0700 dir entry. Pure — unprivileged `cargo
-/// test`. (The `check_temp_parent_safe` wrapper itself panics loud
+/// needed; owner rule hardened by fix4): the temp-parent safety
+/// predicate accepts a sticky parent owned by us or root (the
+/// `/tmp` 1777 case) and an euid-owned parent without group/other
+/// write, and rejects everything else — notably a sticky parent
+/// owned by anyone else (the parent owner may replace entries)
+/// and a shared writable parent without the sticky bit. Pure —
+/// unprivileged `cargo test`. (The `check_temp_parent_safe`
+/// wrapper itself panics loud
 /// on an unsafe parent; a live panic pin would need process-global
 /// TMPDIR mutation, which races the parallel pins — the predicate
 /// pin plus the loud panic message carry the behavior.)
 #[test]
 fn p2d_temp_parent_gate_pins() {
     let me = 1000u32;
-    // Sticky shared parent: safe for any owner.
+    // Sticky parent: safe only when its owner is us or root (the
+    // parent owner may replace entries — any other owner is a
+    // substitution hole; root is TCB).
     assert!(temp_parent_safe(0o41777, 0, me), "1777 root-owned /tmp");
-    assert!(temp_parent_safe(0o41777, 4242, me), "1777 other-owned");
-    assert!(temp_parent_safe(0o41755, 4242, me), "1755 other-owned");
+    assert!(temp_parent_safe(0o41755, me, me), "1755 euid-owned sticky");
+    assert!(
+        !temp_parent_safe(0o41777, 4242, me),
+        "1777 other-owned sticky"
+    );
+    assert!(
+        !temp_parent_safe(0o41755, 4242, me),
+        "1755 other-owned sticky"
+    );
     // Euid-owned and writable by neither group nor others: safe
     // (private TMPDIR). Group-writable stays unsafe: group members
     // could replace the entry (tier-1 finding 1).
