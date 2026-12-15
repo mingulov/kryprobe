@@ -23,6 +23,7 @@ mod privacy;
 pub mod request_filter;
 pub mod runtime_facts;
 pub mod selftest_bpf;
+pub mod selftest_filter;
 pub mod selftest_synth;
 pub mod selftest_token;
 pub mod token;
@@ -104,6 +105,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             token,
             profile,
             expose_stack_ips,
+            exclude_selftest,
             filter,
             group_by,
             filter_cgroup_id,
@@ -116,6 +118,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             token.as_deref(),
             profile,
             expose_stack_ips,
+            exclude_selftest,
             &filter,
             group_by,
             filter_cgroup_id,

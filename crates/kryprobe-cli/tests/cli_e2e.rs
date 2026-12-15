@@ -834,6 +834,7 @@ fn outcome_with(
         stashed_terminal: None,
         terminal_reconcile: None,
         api_session: None,
+        capture_window: None,
     }
 }
 
@@ -944,6 +945,7 @@ fn report_json_handfed_shape_case() {
     assert_eq!(
         keys,
         [
+            "capture_window",
             "coverage",
             "enrichment",
             "fence",
@@ -968,8 +970,15 @@ fn report_json_handfed_shape_case() {
     // D4.6: the hand-fed fixture read no FIPS mode (null, never a
     // guessed mode).
     assert!(doc["fips"].is_null(), "no silent mode: {text:?}");
+    // P2D: the hand-fed fixture captured no window (null, never
+    // zero-fabricated) and saw no SIGINT.
+    assert!(
+        doc["capture_window"].is_null(),
+        "no silent window: {text:?}"
+    );
     assert_eq!(doc["verdict"]["status"], "complete");
     assert_eq!(doc["verdict"]["missing"], serde_json::json!([]));
+    assert_eq!(doc["verdict"]["interrupted"], false);
     assert_eq!(doc["observations"].as_array().expect("obs array").len(), 1);
 }
 
