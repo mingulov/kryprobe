@@ -134,7 +134,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   pre-live. Raw rows are preserved (stored evidence keeps
   everything — the cut is render-only), excluded totals render
   with the `raw = visible + excluded` identity over the keyed who
-  population, and uncertain rows stay visible — including a
+  population (pre-submitter-selection, like the rendered line),
+  and uncertain rows stay visible — including a
   same-algorithm user workload (foreign tgid) and kernel-selftest
   traffic, which has no proven mark yet. Aggregate rows and TOTAL
   stay system-wide, as under any filter. Human/json only: the flag
