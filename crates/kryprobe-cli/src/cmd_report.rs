@@ -3354,6 +3354,40 @@ mod tests {
         assert!(stdout.is_empty());
     }
 
+    /// P2BC fix1: contradictory session/v1 stored bytes replay
+    /// exit 2 (never 0) — a no-live failure receipt paired with a
+    /// `complete` terminal, and a live `complete` over an unproven
+    /// interval — each with every OTHER rule clean so only the
+    /// correlation refuses.
+    #[test]
+    fn report_file_refuses_contradictory_session_v1() {
+        let scratch = kryprobe_testkit::TempDir::named("p2b-fix1-v1").expect("scratch");
+        let complete = session_fixture(kryprobe_report::ApiTerminalState::Complete, None);
+        // No-live + complete: drop the measured row (phase
+        // coherence would otherwise refuse first), null the
+        // declaration, keep the `complete` terminal.
+        let mut value: serde_json::Value = serde_json::from_slice(&complete).expect("json");
+        value["readiness"]["live_since_ns"] = serde_json::Value::Null;
+        value["readiness"]["failure_reason"] = serde_json::json!("canary_incomplete");
+        value["rows"] = serde_json::json!([value["rows"][0].clone()]);
+        let hostile = serde_json::to_vec(&value).expect("serializes");
+        let path = write_file(scratch.path(), "nolive-complete.json", &hostile);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert!(stdout.is_empty());
+        // Pending fence: the live `complete` over an unproven
+        // interval refuses the same way.
+        let mut fenced: serde_json::Value = serde_json::from_slice(&complete).expect("json");
+        fenced["interval"]["consistency"] = serde_json::json!("unproven");
+        let hostile = serde_json::to_vec(&fenced).expect("serializes");
+        let path = write_file(scratch.path(), "fenced-complete.json", &hostile);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert!(stdout.is_empty());
+    }
+
     /// P2C: a stored v4 replay carries the renderer's WINDOW line —
     /// and never the v3 state-only suffix alongside it.
     #[test]
@@ -3385,5 +3419,64 @@ mod tests {
             !text.contains("window: interrupted by SIGINT (partial window)"),
             "no v3 suffix alongside the WINDOW line:\n{text}"
         );
+    }
+
+    /// P2BC fix1: a no-live failure receipt paired with
+    /// `window.state=complete` replays exit 2 (never 0) — with
+    /// every other rule clean — while the legitimate R4 pair
+    /// (`interrupted` + the failure stop reason) replays exit 3
+    /// with the WINDOW line.
+    #[test]
+    fn report_file_v4_replay_refuses_contradictory_window() {
+        let finished =
+            crate::workload::finish_workload_report(&workload_outcome(), &report_workload_opts())
+                .expect("assembles");
+        let mut report = finished.report;
+        report.version = kryprobe_report::workload::ReportVersion::V4;
+        report.window = Some(kryprobe_report::workload::WorkloadWindow {
+            state: kryprobe_report::workload::WindowState::Interrupted,
+            requested_duration_ns: Some(60_000_000_000),
+            actual_duration_ns: Some(report.interval.end_ns - report.interval.start_ns),
+            stop_reason: Some("canary_interrupted:seen=0".to_string()),
+        });
+        report.readiness = Some(kryprobe_report::ReadinessReceipt {
+            canary_seen: 0,
+            canary_expected: 32,
+            counted_family: "ahash".to_string(),
+            counted_op: "digest".to_string(),
+            counted_algorithm: "sha256".to_string(),
+            attach_coverage: kryprobe_report::AttachCoverage::Complete,
+            live_since_ns: None,
+            failure_reason: Some("canary_interrupted:seen=0".to_string()),
+            foreign_error_rows: 0,
+            driven_agg_calls: 0,
+            driven_who_calls: 0,
+            ktot_gap: None,
+            capture_tgid: 4242,
+        });
+        report.pre_live_count = Some(2);
+        let bytes = report.to_json_bytes().expect("encodes");
+        let scratch = kryprobe_testkit::TempDir::named("p2c-fix1-v4").expect("scratch");
+        // Legitimate R4 pair replays as before: exit 3 + WINDOW line.
+        let path = write_file(scratch.path(), "r4.json", &bytes);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert!(
+            text.contains("WINDOW state=interrupted"),
+            "R4 replay carries the WINDOW line:\n{text}"
+        );
+        // The same bytes with the window flipped to `complete`
+        // refuse: exit 2, empty stdout.
+        let mut hostile: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        hostile["window"]["state"] = serde_json::json!("complete");
+        hostile["window"]["stop_reason"] = serde_json::Value::Null;
+        let hostile_bytes = serde_json::to_vec(&hostile).expect("serializes");
+        let path = write_file(scratch.path(), "nolive-complete.json", &hostile_bytes);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert!(stdout.is_empty());
     }
 }

@@ -758,6 +758,169 @@ fn v4_gated_round_trip_preserves_window_and_readiness() {
     );
 }
 
+fn failed_readiness() -> kryprobe_report::ReadinessReceipt {
+    kryprobe_report::ReadinessReceipt {
+        canary_seen: 0,
+        canary_expected: 32,
+        counted_family: "ahash".to_string(),
+        counted_op: "digest".to_string(),
+        counted_algorithm: "sha256".to_string(),
+        attach_coverage: kryprobe_report::AttachCoverage::Complete,
+        live_since_ns: None,
+        failure_reason: Some("canary_interrupted:seen=0".to_string()),
+        foreign_error_rows: 0,
+        driven_agg_calls: 0,
+        driven_who_calls: 0,
+        ktot_gap: None,
+        capture_tgid: 4242,
+    }
+}
+
+fn r4_window() -> WorkloadWindow {
+    WorkloadWindow {
+        state: WindowState::Interrupted,
+        requested_duration_ns: None,
+        actual_duration_ns: Some(100),
+        stop_reason: Some("canary_interrupted:seen=0".to_string()),
+    }
+}
+
+/// P2BC fix1: readiness↔window correlation — a no-live failure
+/// receipt refuses `window.state=complete` at schema validation,
+/// typed decoding, and assembly alike, with the R4 pair
+/// (`interrupted` + the failure stop reason) and every legitimate
+/// pair green.
+#[test]
+fn v4_readiness_window_correlation_refuses_complete_contradictions() {
+    let v4row = || {
+        row(
+            known(0x21, Some(true)),
+            SetkeyPresence::Successful,
+            known_lens(100, 1120, 16),
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0,
+            },
+        )
+    };
+    // R4 control: the interrupted window plus the failure receipt
+    // assembles, encodes, validates, decodes, and re-encodes
+    // byte-identically.
+    let mut r4 = input(vec![v4row()], ReportVersion::V4, Some(r4_window()));
+    r4.readiness = Some(failed_readiness());
+    r4.pre_live_count = Some(2);
+    let report = assemble(r4).expect("R4 v4 assembles");
+    let bytes = report.to_json_bytes().expect("encodes");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert!(
+        workload_v4::validate_workload_v4(&value).is_empty(),
+        "R4 v4 validates"
+    );
+    let replay = report_from_bytes(&bytes).expect("R4 v4 replays");
+    assert_eq!(replay, report);
+    assert_eq!(
+        replay.to_json_bytes().expect("re-encodes"),
+        bytes,
+        "R4 v4 re-encode is byte-identical"
+    );
+
+    // The mirror defect: the same stored bytes with the window
+    // flipped to `complete` refuse at validation and typed
+    // decode, naming the correlation rules (never input bytes).
+    let mut hostile = value.clone();
+    hostile["window"]["state"] = serde_json::json!("complete");
+    hostile["window"]["stop_reason"] = serde_json::Value::Null;
+    let hostile_bytes = serde_json::to_vec(&hostile).expect("serializes");
+    let findings = workload_v4::validate_workload_v4(&hostile);
+    assert!(
+        !findings.is_empty(),
+        "complete + failure receipt refuses at validation"
+    );
+    let shown = format!("{findings:?}");
+    for rule in [
+        "complete window without a live declaration",
+        "complete window with a failure reason",
+    ] {
+        assert!(shown.contains(rule), "missing rule {rule}: {shown}");
+    }
+    assert!(
+        workload_v4::validate_bytes(&hostile_bytes).is_err(),
+        "complete + failure receipt refuses at validate_bytes"
+    );
+    assert!(
+        report_from_bytes(&hostile_bytes).is_err(),
+        "complete + failure receipt refuses at typed decode"
+    );
+
+    // Assembly refuses the contradictory typed input with the
+    // version/window coherence error — each refusal signal
+    // independently (a live declaration carrying a failure
+    // reason refuses too).
+    let mut bad = input(
+        vec![v4row()],
+        ReportVersion::V4,
+        Some(full_complete_window()),
+    );
+    bad.readiness = Some(failed_readiness());
+    bad.pre_live_count = Some(2);
+    assert_eq!(
+        assemble(bad).expect_err("complete + failure receipt refuses at assembly"),
+        WorkloadBuildError::BadVersion
+    );
+    let mut both = failed_readiness();
+    both.live_since_ns = Some(100);
+    let mut bad_both = input(
+        vec![v4row()],
+        ReportVersion::V4,
+        Some(full_complete_window()),
+    );
+    bad_both.readiness = Some(both);
+    bad_both.pre_live_count = Some(2);
+    assert_eq!(
+        assemble(bad_both).expect_err("live + failure + complete refuses at assembly"),
+        WorkloadBuildError::BadVersion
+    );
+
+    // Legitimate pairs stay green: live + interrupted (a post-live
+    // cut keeps its receipt), live + complete, ungated + complete.
+    let mut cut = input(
+        vec![v4row()],
+        ReportVersion::V4,
+        Some(full_interrupted_window()),
+    );
+    cut.readiness = Some(gated_readiness());
+    cut.pre_live_count = Some(2);
+    let cut_report = assemble(cut).expect("live + interrupted assembles");
+    let cut_bytes = cut_report.to_json_bytes().expect("encodes");
+    let cut_value: serde_json::Value = serde_json::from_slice(&cut_bytes).expect("json");
+    assert!(
+        workload_v4::validate_workload_v4(&cut_value).is_empty(),
+        "live + interrupted validates"
+    );
+    assert_eq!(
+        report_from_bytes(&cut_bytes).expect("live + interrupted replays"),
+        cut_report
+    );
+    let mut live = input(
+        vec![v4row()],
+        ReportVersion::V4,
+        Some(full_complete_window()),
+    );
+    live.readiness = Some(gated_readiness());
+    live.pre_live_count = Some(2);
+    assert!(assemble(live).is_ok(), "live + complete assembles");
+    assert!(
+        assemble(input(
+            vec![v4row()],
+            ReportVersion::V4,
+            Some(full_complete_window())
+        ))
+        .is_ok(),
+        "ungated + complete assembles"
+    );
+}
+
 /// P2C: readiness without its pre-live count (and vice versa)
 /// refuses at assembly — the pair is both or neither.
 #[test]

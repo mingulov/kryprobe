@@ -2578,7 +2578,10 @@ mod tests {
             ],
             terminal_ns: 1000,
             started_ns: 100,
-            consistency: kryprobe_core::workload::SnapshotConsistency::Unproven,
+            // Quiescent: a live `Complete` session requires the
+            // proven fence (P2BC fix1 correlation — the producer
+            // fails an unproven terminal closed instead).
+            consistency: kryprobe_core::workload::SnapshotConsistency::Quiescent,
             terminal: kryprobe_report::ApiSessionTerminal {
                 state: kryprobe_report::ApiTerminalState::Complete,
                 stop_reason: None,
@@ -2715,6 +2718,46 @@ mod tests {
         assert!(
             !text.contains("window: interrupted by SIGINT (partial window)"),
             "no v3 suffix alongside the WINDOW line:\n{text}"
+        );
+        // P2BC fix1: contradictory stored bytes built FROM this
+        // correct producer output refuse — the correlation holds
+        // on stored evidence, not just on producer inputs. The
+        // no-live receipt with a flipped-to-`complete` window
+        // refuses at validation and typed decode (never a 0
+        // replay), and the R4 session/v1 with a flipped terminal
+        // refuses on its own surface too.
+        let bytes = report.to_json_bytes().expect("v4 encodes");
+        let mut hostile: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        hostile["window"]["state"] = serde_json::json!("complete");
+        hostile["window"]["stop_reason"] = serde_json::Value::Null;
+        let hostile_bytes = serde_json::to_vec(&hostile).expect("serializes");
+        assert!(
+            !kryprobe_report::validate::workload_v4::validate_workload_v4(&hostile).is_empty(),
+            "flipped v4 window refuses at validation"
+        );
+        assert!(
+            kryprobe_report::workload::report_from_bytes(&hostile_bytes).is_err(),
+            "flipped v4 window refuses at typed decode"
+        );
+        let session_bytes = outcome
+            .api_session
+            .as_ref()
+            .expect("session")
+            .to_json_bytes()
+            .expect("v1 encodes");
+        let mut hostile_v1: serde_json::Value =
+            serde_json::from_slice(&session_bytes).expect("json");
+        hostile_v1["terminal"]["state"] = serde_json::json!("complete");
+        hostile_v1["terminal"]["stop_reason"] = serde_json::Value::Null;
+        let hostile_v1_bytes = serde_json::to_vec(&hostile_v1).expect("serializes");
+        assert!(
+            kryprobe_report::validate::api_return_session_v1::validate_bytes(&hostile_v1_bytes)
+                .is_err(),
+            "flipped v1 terminal refuses at validation"
+        );
+        assert!(
+            kryprobe_report::ApiReturnSession::from_bytes(&hostile_v1_bytes).is_err(),
+            "flipped v1 terminal refuses at typed decode"
         );
     }
 
