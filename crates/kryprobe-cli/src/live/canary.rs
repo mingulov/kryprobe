@@ -38,8 +38,18 @@
 //!                                 // verbatim, incl. on refusals)
 //!   live_since_ns: Option<u64>,   // Some ⟺ live; None ⟺ refusal
 //!   failure_reason: Option<String>, // None ⟺ live; R-vocabulary ⟺ refusal
+//!   foreign_error_rows: u64,      // F2 evidence, always present
+//!   driven_agg_calls: u64,        // F10 window evidence
+//!   driven_who_calls: u64,        // F10 window evidence
+//!   ktot_gap: Option<u64>,        // F10 window evidence (None on skew)
+//!   own_tgid: u32,                // verdict scope (P2D provenance)
 //!   progress: Vec<ProgressSpan>,  // per-state entered_ms + duration_ms
 //!   exec_to_live_ms: Option<u64>, // total execution-to-live (live only)
+//! }
+//! BoundarySample {               // P2B split input (live only)
+//!   who: Vec<BoundaryWho>,        // as-of-live_since (kh, tgid, calls)
+//!   totals_calls: u64,            // as-of-live_since KTOT
+//!   pre_stamp_ns: u64,            // pre-live row stamp (< live_since)
 //! }
 //! ```
 //!
@@ -88,7 +98,8 @@
 //! Missing/drifted hooks never validated here, so — like the assembly —
 //! they stay out of `expected` without forcing a refusal.
 //!
-//! P2B-NOTES (xreview round 1 — deferred, not implemented here):
+//! P2B-NOTES (xreview round 1 — F2/F10 resolved in P2B, F1/F3 in the
+//! terminal reconcile):
 //! - F1: `ktot_gap` + the §5(e) reconcile have no verdict/status consumer in
 //!   P2A (terminal coverage reports the gap as counters only) — P2B
 //!   reconcile must consume the gap. P2A-fix2 C2 extends this split:
@@ -96,20 +107,23 @@
 //!   key-pre-existence); P2B must fail the session closed on terminal
 //!   gap > 0 / reconcile mismatch (foreign silent spills — see the
 //!   `judge_full` docs + the fix2 report's §5(d) amendment proposal).
-//! - F2: R10 trigger wording — P2A implements spike §5(b)/(c) ("every
-//!   driven row", incl. foreign err rows veto), while spike §4 R10 says
-//!   "own-tgid non-ok digest rows". Conservative (false-refusal only).
-//!   P2B needs a spike-owner ruling on which trigger the receipt pins.
+//! - F2 (RESOLVED — spike §7 F2 ruling governs): R10 fires ONLY on
+//!   own-tgid-joined bad counted rows (N = distinct hashes);
+//!   foreign-only bad rows are evidence-only (`foreign_error_rows`,
+//!   always on the receipt) and leave `failure_reason` null. P2A's
+//!   foreign veto is SUPERSEDED (see `judge_full` + `tally_canary`).
 //! - F3: `drain.rs:279` reads user/queue DrainStats (queue_drops,
 //!   backlog, busy) only at drain stop, so a pressured deciding window
 //!   could theoretically declare live over userspace-dropped OVERFLOW
 //!   records (terminal-visible as transport Partial; legs measured
 //!   user_queue_drops=0). P2B: consume drain-stop stats in the terminal
 //!   reconcile and record the residual.
-//! - F10: the receipt drops the decision tally (driven_agg_calls,
-//!   driven_who_calls, ktot_gap at decision). P2B decides whether the
-//!   session/v1 receipt gains window-evidence fields or relies on
-//!   whole-session sticky counters alone.
+//! - F10 (RESOLVED — window-evidence, P2B decision): the receipt gains
+//!   `driven_agg_calls`/`driven_who_calls`/`ktot_gap`-at-decision (plus
+//!   F2's `foreign_error_rows`). Whole-session sticky counters alone
+//!   cannot reconstruct the window (counts grow post-live; the gap
+//!   varies), and a live receipt carries `failure_reason` null —
+//!   without decision evidence a live verdict is a bare assertion.
 
 use super::{LiveError, SessionSensor};
 use kryprobe_abi::kcrypto_agg::{
@@ -278,10 +292,91 @@ pub struct CanaryReceipt {
     pub live_since_ns: Option<u64>,
     /// `None` on live; the spike R-vocabulary string on refusal.
     pub failure_reason: Option<String>,
+    /// F2 evidence (always present): distinct foreign-attributed
+    /// non-ok counted-set hashes at the deciding tally.
+    pub foreign_error_rows: u64,
+    /// F10 window evidence: summed counted-set agg calls at the
+    /// deciding tally (0 on pre-issuance refusals, which saw no
+    /// traffic).
+    pub driven_agg_calls: u64,
+    /// F10 window evidence: summed counted-set who calls at the
+    /// deciding tally (0 on pre-issuance refusals).
+    pub driven_who_calls: u64,
+    /// F10 window evidence: the KTOT-vs-sum gap at the deciding
+    /// tally (`None` when the walks skewed, or on pre-issuance
+    /// refusals — evidence only, never a verdict input).
+    pub ktot_gap: Option<u64>,
+    /// Capture-process tgid the verdict scoped to (P2B provenance:
+    /// canary rows match own-tgid + pre-live window).
+    pub own_tgid: u32,
     /// Per-stage spans, `resolving` first.
     pub progress: Vec<ProgressSpan>,
     /// Total execution-to-live in ms (live only).
     pub exec_to_live_ms: Option<u64>,
+}
+
+/// Decision-tally evidence carried by every receipt (F2 + F10).
+/// Pre-issuance refusals (R7/R9/R8) and R4 interruption carry the
+/// zero evidence (no traffic was ever observed / interruption
+/// decides nothing); every other outcome carries its deciding
+/// tally's evidence (the refusing tally, the terminal tally, or
+/// the first-seen live tally).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CanaryEvidence {
+    /// Distinct foreign-attributed non-ok counted hashes.
+    pub foreign_error_rows: u64,
+    /// Summed counted-set agg calls.
+    pub driven_agg_calls: u64,
+    /// Summed counted-set who calls.
+    pub driven_who_calls: u64,
+    /// KTOT-vs-sum gap (`None` on skew).
+    pub ktot_gap: Option<u64>,
+}
+
+impl CanaryEvidence {
+    /// Projects one tally's decision evidence.
+    #[must_use]
+    pub fn from_tally(tally: &CanaryTally) -> Self {
+        Self {
+            foreign_error_rows: tally.foreign_error_rows,
+            driven_agg_calls: tally.driven_agg_calls,
+            driven_who_calls: tally.driven_who_calls,
+            ktot_gap: tally.ktot_gap,
+        }
+    }
+}
+
+/// One boundary who row: the as-of-`live_since` cumulative calls
+/// for one `(kh, tgid)`. The P2B split subtracts these from the
+/// terminal cumulative rows, so measured rows exclude pre-live
+/// calls exactly for settled rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundaryWho {
+    /// Row identity hash.
+    pub kh: u64,
+    /// Attributed thread-group id.
+    pub tgid: u32,
+    /// Cumulative calls at the deciding poll.
+    pub calls: u64,
+}
+
+/// The as-of-`live_since` boundary sample (P2B split input): the
+/// FIRST-seen deciding poll's who rows plus the totals and the
+/// pre-live stamp. The confirming re-read is verdict-only — the
+/// boundary stays the first-seen sample, since `live_since` is its
+/// stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundarySample {
+    /// Cumulative who calls per `(kh, tgid)` at `live_since`.
+    pub who: Vec<BoundaryWho>,
+    /// Cumulative KTOT calls at `live_since` (the measured-ledger
+    /// subtrahend).
+    pub totals_calls: u64,
+    /// Pre-live row stamp: the post-issuance clock read, clamped
+    /// strictly below `live_since` (a 1 ns clock-granularity
+    /// collision clamps, never equals — pre-live rows must
+    /// predate the declaration).
+    pub pre_stamp_ns: u64,
 }
 
 /// Emits the live terminal line (human stderr, P2D owns render).
@@ -586,14 +681,27 @@ pub struct CanarySample {
 pub struct CanaryTally {
     /// Counted-set rows (ahash/digest/sha256, any res/ctx/drv).
     pub driven_rows: usize,
-    /// Every driven row `ok` (§5(b)).
+    /// Every driven row `ok` (evidence-only: spans foreign rows too,
+    /// so the verdict never reads it — see `own_bad_rows`).
     pub driven_all_ok: bool,
-    /// Σ driven errors (§5(c)).
+    /// Σ driven errors (evidence-only, same foreign span).
     pub driven_errors: u64,
-    /// Σ driven queued (§5(c)).
+    /// Σ driven queued (evidence-only, same foreign span).
     pub driven_queued: u64,
-    /// Driven rows with res≠ok or errors/queued nonzero (R10 N).
-    pub bad_rows: u64,
+    /// R10 N (F2): DISTINCT counted-set row hashes that are bad
+    /// (res≠ok or errors/queued nonzero) AND join a `KWHO` entry
+    /// with tgid == capture tgid and calls > 0. Each aggregate row
+    /// is one map key, so bad rows already are distinct hashes.
+    pub own_bad_rows: u64,
+    /// F2 evidence (always present on the receipt): DISTINCT
+    /// counted-set row hashes that are bad and join ONLY foreign
+    /// tgids (calls > 0, no own join). Foreign-only errors never
+    /// veto — they leave `failure_reason` null. Bad rows joining NO
+    /// who row (torn sample) count NEITHER way: a torn read is not
+    /// verdict evidence (the C2 proof's phantom pin), and
+    /// persistent cases surface as R1/R3 via the count or fail the
+    /// terminal reconcile.
+    pub foreign_error_rows: u64,
     /// Σ driven agg calls (reconcile RHS, §5(e) — tallied as evidence;
     /// terminal-confirmed, not gated mid-session).
     pub driven_agg_calls: u64,
@@ -642,6 +750,7 @@ pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
         ..CanaryTally::default()
     };
     let mut driven_khs: Vec<u64> = Vec::new();
+    let mut driven_bad_khs: Vec<u64> = Vec::new();
     let mut final_khs: Vec<u64> = Vec::new();
     let mut agg_calls: Vec<u64> = Vec::new();
     for row in &sample.rows {
@@ -656,7 +765,7 @@ pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
             tally.driven_queued = tally.driven_queued.saturating_add(row.queued);
             tally.driven_agg_calls = tally.driven_agg_calls.saturating_add(row.calls);
             if row.res != KRES_OK || row.errors > 0 || row.queued > 0 {
-                tally.bad_rows += 1;
+                driven_bad_khs.push(row.kh);
             }
         }
         if row.fam == KFAM_AHASH && row.op == KOP_FINAL && alg_is_canary(&row.alg) {
@@ -664,12 +773,21 @@ pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
         }
     }
     tally.ktot_gap = super::ktot_gap_from_calls(&agg_calls, sample.totals_calls);
+    // F2 attribution: which driven hashes join own vs foreign who
+    // rows (calls > 0 — zero-call joins are not evidence).
+    let mut own_joined: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut foreign_joined: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for row in &sample.who {
         let calls = row.val.calls;
         if driven_khs.contains(&row.key.kh) {
             tally.driven_who_calls = tally.driven_who_calls.saturating_add(calls);
             if row.key.tgid == own_tgid {
                 tally.own_digest = tally.own_digest.saturating_add(calls);
+                if calls > 0 {
+                    own_joined.insert(row.key.kh);
+                }
+            } else if calls > 0 {
+                foreign_joined.insert(row.key.kh);
             }
             continue;
         }
@@ -692,10 +810,24 @@ pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
         }
     }
     tally.wrong_family.sort();
+    // F2 split: own-joined bad hashes veto (R10), foreign-only bad
+    // hashes are evidence-only, unjoined bad hashes (torn sample)
+    // are neither. Both counts are DISTINCT hashes (a snapshot
+    // holds one row per map key, but the distinctness is by
+    // construction here, never by assumption).
+    let bad: std::collections::HashSet<u64> = driven_bad_khs.into_iter().collect();
+    for kh in &bad {
+        if own_joined.contains(kh) {
+            tally.own_bad_rows += 1;
+        } else if foreign_joined.contains(kh) {
+            tally.foreign_error_rows += 1;
+        }
+    }
     tally
 }
 
-/// Full-judge decision (spike §5(b), (c), (f) + the mid-session-provable
+/// Full-judge decision (spike §5(b)/(c) AS AMENDED by the §7 F2 ruling
+/// — own-tgid-joined rows only — + §5(f) + the mid-session-provable
 /// §5(d) counters — every input decides NOW, so the verdict is total:
 /// pass or sticky-refuse, never retry). Decides at own==32 on the live
 /// path; the timeout path also invokes it for short/zero counts so sticky
@@ -788,8 +920,13 @@ fn judge_full(tally: &CanaryTally) -> JudgeDecision {
     {
         return JudgeDecision::Sticky(reason_loss(tally));
     }
-    if !tally.driven_all_ok || tally.driven_errors > 0 || tally.driven_queued > 0 {
-        return JudgeDecision::Sticky(format!("canary_error_rows:count={}", tally.bad_rows));
+    // F2 (P2B — supersedes P2A's foreign veto): R10 fires ONLY on
+    // own-tgid-joined bad counted rows (`canary_error_rows:count=N`
+    // with N = distinct hashes). Foreign-only bad rows are
+    // evidence-only (`tally.foreign_error_rows`, always on the
+    // receipt) and leave a live verdict's `failure_reason` null.
+    if tally.own_bad_rows > 0 {
+        return JudgeDecision::Sticky(format!("canary_error_rows:count={}", tally.own_bad_rows));
     }
     JudgeDecision::Pass
 }
@@ -890,6 +1027,8 @@ pub enum CanaryOutcome {
     Live {
         /// Receipt with `live_since_ns` set.
         receipt: CanaryReceipt,
+        /// As-of-`live_since` boundary sample (P2B split input).
+        boundary: BoundarySample,
     },
     /// Decided refusal (exit 4 via `LiveError::Unusable`).
     Refused {
@@ -916,6 +1055,7 @@ fn build_receipt(
     digest_link: bool,
     live_since_ns: Option<u64>,
     failure_reason: Option<String>,
+    evidence: CanaryEvidence,
 ) -> CanaryReceipt {
     let progress: &ReadinessProgress = inputs.progress;
     let exec_to_live_ms = live_since_ns.map(|live| progress.elapsed_ms(live));
@@ -931,6 +1071,11 @@ fn build_receipt(
         families_darkened: inputs.coverage.darkened.len() as u64,
         live_since_ns,
         failure_reason,
+        foreign_error_rows: evidence.foreign_error_rows,
+        driven_agg_calls: evidence.driven_agg_calls,
+        driven_who_calls: evidence.driven_who_calls,
+        ktot_gap: evidence.ktot_gap,
+        own_tgid: inputs.own_tgid,
         progress: progress.spans().to_vec(),
         exec_to_live_ms,
     }
@@ -941,11 +1086,12 @@ fn refuse(
     seen: u64,
     digest_link: bool,
     reason: String,
+    evidence: CanaryEvidence,
 ) -> Result<CanaryOutcome, LiveError> {
     let now = clock_now()?;
     inputs.progress.close(now);
     Ok(CanaryOutcome::Refused {
-        receipt: build_receipt(inputs, seen, digest_link, None, Some(reason)),
+        receipt: build_receipt(inputs, seen, digest_link, None, Some(reason), evidence),
     })
 }
 
@@ -1029,16 +1175,16 @@ impl PollState {
         }
     }
 
-    /// One poll sample: barrier read + cumulative overflow fold + §5 tally.
-    /// Overflow records are consumed per drain window: the sums keep a
-    /// poll-1 loss verdict-visible at poll N (map counters are cumulative
-    /// already and need no help).
+    /// One poll sample: barrier read + cumulative overflow fold + §5
+    /// tally. Returns the sample alongside the tally: the first-seen
+    /// live poll's sample becomes the P2B boundary (as-of-`live_since`
+    /// cumulative rows).
     fn next(
         &mut self,
         sensor: &mut dyn SessionSensor,
         stop: &AtomicBool,
         own_tgid: u32,
-    ) -> Result<CanaryTally, LiveError> {
+    ) -> Result<(CanarySample, CanaryTally), LiveError> {
         let mut sample = read_sample(sensor, self.barrier, stop)?;
         self.barrier = self.barrier.saturating_sub(1);
         self.acc_overflow = self.acc_overflow.saturating_add(sample.overflow_identities);
@@ -1047,7 +1193,8 @@ impl PollState {
             .saturating_add(sample.ctx_overflow_identities);
         sample.overflow_identities = self.acc_overflow;
         sample.ctx_overflow_identities = self.acc_ctx_overflow;
-        Ok(tally_canary(&sample, own_tgid))
+        let tally = tally_canary(&sample, own_tgid);
+        Ok((sample, tally))
     }
 }
 
@@ -1156,6 +1303,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                 "canary_attach_shortfall:hook={DIGEST_HOOK},bucket={}",
                 bucket.as_str()
             ),
+            CanaryEvidence::default(),
         );
     }
     // I3a: gate on the full attach coverage next (digest proven above):
@@ -1167,7 +1315,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
         inputs.attached_points,
         inputs.expected_points,
     ) {
-        return refuse(inputs, 0, true, reason);
+        return refuse(inputs, 0, true, reason, CanaryEvidence::default());
     }
     // Issuance: exactly 32, single B7 site behind the seam.
     // Mapping truth (F8, corrected in P2A-fix2 I4): the old comment
@@ -1192,6 +1340,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                 0,
                 true,
                 format!("canary_alg_refused:alg={CANARY_ALG}"),
+                CanaryEvidence::default(),
             );
         }
         Err(CanaryError::Syscall { stage, errno }) => {
@@ -1200,6 +1349,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                 0,
                 true,
                 format!("canary_issuance_failed:stage={stage},errno={errno}"),
+                CanaryEvidence::default(),
             );
         }
     };
@@ -1211,6 +1361,9 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
             truth.digests
         )));
     }
+    // P2B pre-live stamp: read once post-issuance, before any poll —
+    // every poll stamp (and therefore `live_since`) follows it.
+    let pre_stamp = clock_now()?;
     let deadline = Instant::now() + inputs.budgets.wait;
     let wait_start = Instant::now();
     let mut polls = PollState::new();
@@ -1226,6 +1379,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                     true,
                     None,
                     Some(format!("canary_interrupted:seen={last_seen}")),
+                    CanaryEvidence::default(),
                 ),
             });
         }
@@ -1234,12 +1388,18 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
             inputs.progress.close(now);
             return Ok(CanaryOutcome::Stopped);
         }
-        let tally = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
+        let (sample, tally) = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
         let stamp = clock_now()?;
         last_seen = tally.own_digest;
         match verdict_on_tally(&tally) {
             TallyVerdict::Refuse(reason) => {
-                return refuse(inputs, tally.own_digest, true, reason);
+                return refuse(
+                    inputs,
+                    tally.own_digest,
+                    true,
+                    reason,
+                    CanaryEvidence::from_tally(&tally),
+                );
             }
             TallyVerdict::TotalsMissing => return Err(totals_missing()),
             TallyVerdict::Live => {
@@ -1250,7 +1410,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                 // (the 32nd call already happened — cumulative counts never
                 // un-occur); a refusing confirm decides, an undecided one
                 // keeps polling.
-                let confirm = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
+                let (_, confirm) = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
                 last_seen = confirm.own_digest;
                 match verdict_on_tally(&confirm) {
                     TallyVerdict::Live => {
@@ -1269,6 +1429,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                                     "canary_timeout:seen={},elapsed_ms={elapsed_ms}",
                                     tally.own_digest
                                 ),
+                                CanaryEvidence::from_tally(&tally),
                             );
                         }
                         inputs.progress.enter(STAGE_LIVE, stamp);
@@ -1280,11 +1441,19 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                                 true,
                                 Some(stamp),
                                 None,
+                                CanaryEvidence::from_tally(&tally),
                             ),
+                            boundary: boundary_from_sample(&sample, pre_stamp, stamp)?,
                         });
                     }
                     TallyVerdict::Refuse(reason) => {
-                        return refuse(inputs, confirm.own_digest, true, reason);
+                        return refuse(
+                            inputs,
+                            confirm.own_digest,
+                            true,
+                            reason,
+                            CanaryEvidence::from_tally(&confirm),
+                        );
                     }
                     TallyVerdict::TotalsMissing => return Err(totals_missing()),
                     TallyVerdict::Incomplete => {}
@@ -1295,12 +1464,42 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
         if Instant::now() >= deadline {
             // Timeout end: a fresh terminal sample only ever refuses (C1).
             let elapsed_ms = wait_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            let terminal = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
+            let (_, terminal) = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
             return timeout_end_verdict(inputs, &terminal, elapsed_ms);
         }
         let poll_ms = inputs.budgets.poll.as_millis().min(u128::from(u64::MAX)) as u64;
         super::sleep_tick(poll_ms.max(1), inputs.stop);
     }
+}
+
+/// Projects the first-seen live sample into the P2B boundary:
+/// every who row's cumulative calls plus the totals. A live verdict
+/// implies the totals row was present (the verdict checks it), so a
+/// missing totals here is structural (loud), never a tear. The
+/// pre-live stamp clamps strictly below `live_since`: normally the
+/// post-issuance read already precedes every poll, and only a 1 ns
+/// clock-granularity collision clamps.
+fn boundary_from_sample(
+    sample: &CanarySample,
+    pre_stamp: u64,
+    live_since: u64,
+) -> Result<BoundarySample, LiveError> {
+    let Some(totals_calls) = sample.totals_calls else {
+        return Err(totals_missing());
+    };
+    Ok(BoundarySample {
+        who: sample
+            .who
+            .iter()
+            .map(|row| BoundaryWho {
+                kh: row.key.kh,
+                tgid: row.key.tgid,
+                calls: row.val.calls,
+            })
+            .collect(),
+        totals_calls,
+        pre_stamp_ns: pre_stamp.min(live_since.saturating_sub(1)),
+    })
 }
 
 /// Timeout-end verdict on the window's terminal tally (C1): the terminal
@@ -1317,8 +1516,9 @@ fn timeout_end_verdict(
     tally: &CanaryTally,
     elapsed_ms: u64,
 ) -> Result<CanaryOutcome, LiveError> {
+    let evidence = CanaryEvidence::from_tally(tally);
     match verdict_on_tally(tally) {
-        TallyVerdict::Refuse(reason) => refuse(inputs, tally.own_digest, true, reason),
+        TallyVerdict::Refuse(reason) => refuse(inputs, tally.own_digest, true, reason, evidence),
         TallyVerdict::TotalsMissing => Err(totals_missing()),
         TallyVerdict::Live => refuse(
             inputs,
@@ -1328,6 +1528,7 @@ fn timeout_end_verdict(
                 "canary_timeout:seen={},elapsed_ms={elapsed_ms}",
                 tally.own_digest
             ),
+            evidence,
         ),
         TallyVerdict::Incomplete => timeout_count_verdict(inputs, tally, elapsed_ms),
     }
@@ -1342,8 +1543,9 @@ fn timeout_count_verdict(
     tally: &CanaryTally,
     elapsed_ms: u64,
 ) -> Result<CanaryOutcome, LiveError> {
+    let evidence = CanaryEvidence::from_tally(tally);
     if let JudgeDecision::Sticky(reason) = judge_full(tally) {
-        return refuse(inputs, tally.own_digest, true, reason);
+        return refuse(inputs, tally.own_digest, true, reason, evidence);
     }
     if tally.own_digest > 0 {
         refuse(
@@ -1354,6 +1556,7 @@ fn timeout_count_verdict(
                 "canary_undercount:seen={},expected={CANARY_OPS}",
                 tally.own_digest
             ),
+            evidence,
         )
     } else {
         refuse(
@@ -1361,6 +1564,7 @@ fn timeout_count_verdict(
             0,
             true,
             format!("canary_timeout:seen=0,elapsed_ms={elapsed_ms}"),
+            evidence,
         )
     }
 }
@@ -2143,7 +2347,7 @@ mod tests {
         let (snap, who) = live_script(32, 674_000);
         let mut harness = GateHarness::new(ScriptSensor::steady(snap, who), ok_issuer());
         let outcome = harness.run().expect("gate runs");
-        let CanaryOutcome::Live { receipt } = outcome else {
+        let CanaryOutcome::Live { receipt, boundary } = outcome else {
             panic!("expected live, got {outcome:?}");
         };
         assert_eq!(receipt.seen, 32);
@@ -2172,6 +2376,27 @@ mod tests {
                 .all(|id| *id > u64::MAX - 10_000),
             "barriers: {:?}",
             harness.sensor.barriers
+        );
+        // F2 + F10 decision evidence rides the receipt (always
+        // present, even at zero — a live verdict's failure_reason is
+        // null, so the evidence is the receipt's verdict proof).
+        assert_eq!(receipt.foreign_error_rows, 0);
+        assert_eq!(receipt.driven_agg_calls, 674_032);
+        assert_eq!(receipt.driven_who_calls, 674_032);
+        assert_eq!(receipt.ktot_gap, Some(0));
+        // The boundary is the first-seen sample: own + foreign who
+        // rows plus the totals, stamped strictly pre-live.
+        assert_eq!(boundary.totals_calls, 674_032);
+        let mut pairs: Vec<(u32, u64)> = boundary
+            .who
+            .iter()
+            .map(|row| (row.tgid, row.calls))
+            .collect();
+        pairs.sort();
+        assert_eq!(pairs, vec![(FOREIGN, 674_000), (OWN, 32)]);
+        assert!(
+            boundary.pre_stamp_ns < live_since,
+            "pre-live stamp precedes live_since"
         );
     }
 
@@ -2309,7 +2534,7 @@ mod tests {
         let mut harness = GateHarness::new(sensor, ok_issuer());
         let outcome = harness.run().expect("gate runs");
         let receipt = match outcome {
-            CanaryOutcome::Live { receipt } => receipt,
+            CanaryOutcome::Live { receipt, .. } => receipt,
             other => panic!("torn confirm must keep polling to live, got {other:?}"),
         };
         assert_eq!(
@@ -2489,9 +2714,45 @@ mod tests {
     }
 
     #[test]
-    fn r10_error_rows_at_timeout_beat_undercount() {
-        // F6: a driven err row (foreign-attributed, so the count stays
-        // short) refuses R10 at timeout — sticky error evidence, not R1.
+    fn r10_own_error_rows_at_timeout_beat_undercount() {
+        // F6: an OWN-joined driven err row with a short count (30 ok
+        // + 1 err = 31 own calls) refuses R10 at timeout — sticky
+        // own-error evidence, not R1.
+        let total = 31u64;
+        let snap = script_snap(
+            vec![
+                script_row(KFAM_AHASH, KOP_DIGEST, KRES_OK, b"sha256", 30, 0, 0),
+                script_row(KFAM_AHASH, KOP_DIGEST, KRES_ERR, b"sha256", 1, 1, 0),
+            ],
+            Some(script_totals(total)),
+        );
+        let mut khs = Vec::new();
+        for row in &snap.rows {
+            let parsed = parse_snapshot_row(row.as_bytes()).expect("parse");
+            let ParsedRow::Agg { kagg, .. } = parsed else {
+                panic!("agg row");
+            };
+            khs.push(kh_of(
+                kagg.fam(),
+                kagg.op(),
+                kagg.res(),
+                kagg.ctx(),
+                &kagg.alg(),
+                &kagg.drv(),
+            ));
+        }
+        let who = vec![who_row(khs[0], OWN, 30), who_row(khs[1], OWN, 1)];
+        let mut harness = GateHarness::new(ScriptSensor::steady(snap, who), ok_issuer());
+        let outcome = harness.run().expect("gate runs");
+        assert_eq!(refusal_reason(outcome), "canary_error_rows:count=1");
+    }
+
+    #[test]
+    fn r10_foreign_error_rows_at_timeout_yield_r1_with_evidence() {
+        // F2: a FOREIGN-attributed driven err row (the count stays
+        // short) refuses R1 undercount at timeout — foreign errors
+        // are evidence-only, never R10. The refusal receipt keeps
+        // the foreign evidence count.
         let total = 36u64;
         let snap = script_snap(
             vec![
@@ -2518,7 +2779,18 @@ mod tests {
         let who = vec![who_row(khs[0], OWN, 31), who_row(khs[1], FOREIGN, 5)];
         let mut harness = GateHarness::new(ScriptSensor::steady(snap, who), ok_issuer());
         let outcome = harness.run().expect("gate runs");
-        assert_eq!(refusal_reason(outcome), "canary_error_rows:count=1");
+        match outcome {
+            CanaryOutcome::Refused { receipt } => {
+                assert_eq!(
+                    receipt.failure_reason.as_deref(),
+                    Some("canary_undercount:seen=31,expected=32")
+                );
+                assert_eq!(receipt.foreign_error_rows, 1);
+                assert_eq!(receipt.driven_agg_calls, 36);
+                assert_eq!(receipt.driven_who_calls, 36);
+            }
+            other => panic!("short count with foreign errors is R1, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3125,9 +3397,11 @@ mod tests {
     }
 
     #[test]
-    fn r10_foreign_error_rows_also_veto() {
-        // §5(b)/(c) span every driven row (verbatim): a foreign err row on
-        // the counted set vetoes readiness even with own==32 ok.
+    fn r10_foreign_error_rows_do_not_veto_live() {
+        // F2 (P2A's foreign veto is SUPERSEDED): a foreign-only err
+        // row on the counted set never vetoes — own==32 ok declares
+        // live with `failure_reason` null and the foreign evidence
+        // count on the receipt.
         let total = 42u64;
         let snap = script_snap(
             vec![
@@ -3154,7 +3428,114 @@ mod tests {
         let who = vec![who_row(khs[0], OWN, 32), who_row(khs[1], FOREIGN, 10)];
         let mut harness = GateHarness::new(ScriptSensor::steady(snap, who), ok_issuer());
         let outcome = harness.run().expect("gate runs");
-        assert_eq!(refusal_reason(outcome), "canary_error_rows:count=1");
+        match outcome {
+            CanaryOutcome::Live { receipt, .. } => {
+                assert_eq!(receipt.failure_reason, None);
+                assert_eq!(receipt.foreign_error_rows, 1);
+                assert!(receipt.live_since_ns.is_some());
+            }
+            other => panic!("foreign-only errors must not veto live, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r10_mixed_errors_count_own_hashes_only() {
+        // F2: one own-joined err row plus one foreign-only err row —
+        // R10 fires with N = 1 (own distinct hashes only) while the
+        // receipt keeps the foreign evidence count.
+        let total = 43u64;
+        let snap = script_snap(
+            vec![
+                script_row(KFAM_AHASH, KOP_DIGEST, KRES_OK, b"sha256", 31, 0, 0),
+                script_row(KFAM_AHASH, KOP_DIGEST, KRES_ERR, b"sha256", 1, 1, 0),
+                script_row(KFAM_AHASH, KOP_DIGEST, KRES_ERR, b"sha256", 11, 11, 0),
+            ],
+            Some(script_totals(total)),
+        );
+        // The two err rows share (fam, op, res, ctx, alg) — and an
+        // empty driver — so they share one `kh`: N counts DISTINCT
+        // hashes, and the shared hash joins own (1 call), so the
+        // foreign 11 ride an own-joined hash, not foreign evidence.
+        let mut khs = Vec::new();
+        for row in &snap.rows {
+            let parsed = parse_snapshot_row(row.as_bytes()).expect("parse");
+            let ParsedRow::Agg { kagg, .. } = parsed else {
+                panic!("agg row");
+            };
+            khs.push(kh_of(
+                kagg.fam(),
+                kagg.op(),
+                kagg.res(),
+                kagg.ctx(),
+                &kagg.alg(),
+                &kagg.drv(),
+            ));
+        }
+        assert_eq!(khs[1], khs[2], "err rows share one kh by construction");
+        let who = vec![
+            who_row(khs[0], OWN, 31),
+            who_row(khs[1], OWN, 1),
+            who_row(khs[2], FOREIGN, 11),
+        ];
+        let mut harness = GateHarness::new(ScriptSensor::steady(snap, who), ok_issuer());
+        let outcome = harness.run().expect("gate runs");
+        match outcome {
+            CanaryOutcome::Refused { receipt } => {
+                assert_eq!(
+                    receipt.failure_reason.as_deref(),
+                    Some("canary_error_rows:count=1")
+                );
+                assert_eq!(receipt.foreign_error_rows, 0);
+            }
+            other => panic!("own-joined errors must veto R10, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r10_unjoinable_bad_rows_are_neither_veto_nor_evidence() {
+        // F2: a bad counted row joining NO who row (torn sample) is
+        // neither R10 nor foreign evidence — own==32 ok still
+        // declares live (the C2 phantom tolerance, extended to the
+        // error split).
+        let total = 32u64;
+        let snap = script_snap(
+            vec![
+                script_row(KFAM_AHASH, KOP_DIGEST, KRES_OK, b"sha256", 31, 0, 0),
+                script_row(KFAM_AHASH, KOP_DIGEST, KRES_ERR, b"sha256", 1, 1, 0),
+            ],
+            Some(script_totals(total)),
+        );
+        let mut khs = Vec::new();
+        for row in &snap.rows {
+            let parsed = parse_snapshot_row(row.as_bytes()).expect("parse");
+            let ParsedRow::Agg { kagg, .. } = parsed else {
+                panic!("agg row");
+            };
+            khs.push(kh_of(
+                kagg.fam(),
+                kagg.op(),
+                kagg.res(),
+                kagg.ctx(),
+                &kagg.alg(),
+                &kagg.drv(),
+            ));
+        }
+        // Only the ok row joins who (the err row's who update tore
+        // past the walk); the count needs one more own call, so run
+        // at 31 ok + unjoinable err and expect R1 — no R10, no veto.
+        let who = vec![who_row(khs[0], OWN, 31)];
+        let mut harness = GateHarness::new(ScriptSensor::steady(snap, who), ok_issuer());
+        let outcome = harness.run().expect("gate runs");
+        match outcome {
+            CanaryOutcome::Refused { receipt } => {
+                assert_eq!(
+                    receipt.failure_reason.as_deref(),
+                    Some("canary_undercount:seen=31,expected=32")
+                );
+                assert_eq!(receipt.foreign_error_rows, 0);
+            }
+            other => panic!("unjoinable errors must not veto, got {other:?}"),
+        }
     }
 
     // --- gate: edges -------------------------------------------------------------------
@@ -3215,6 +3596,11 @@ mod tests {
             families_darkened: 0,
             live_since_ns: None,
             failure_reason: Some("canary_undercount:seen=31,expected=32".to_owned()),
+            foreign_error_rows: 0,
+            driven_agg_calls: 31,
+            driven_who_calls: 31,
+            ktot_gap: Some(0),
+            own_tgid: OWN,
             progress: Vec::new(),
             exec_to_live_ms: None,
         };
@@ -3222,6 +3608,7 @@ mod tests {
             reason: "canary_undercount:seen=31,expected=32".to_owned(),
             receipt: Box::new(receipt),
             cleanup_error: None,
+            api_session: None,
         };
         assert_eq!(err.exit_code(), 4);
         assert_eq!(

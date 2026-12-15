@@ -28,7 +28,7 @@ const EMBEDDED_SCHEMA: &str = include_str!("../../../../schemas/api-return-sessi
 
 /// Freeze pin (FNV-1a 64 hex) over the v1 schema bytes: any schema
 /// edit must update this pin deliberately.
-pub const API_RETURN_SESSION_V1_SCHEMA_FNV1A: &str = "477686454f719a56";
+pub const API_RETURN_SESSION_V1_SCHEMA_FNV1A: &str = "6d9021440dffb790";
 
 /// Maximum accepted document bytes (raw rows are individual
 /// observations; the budget stays far above the 1 MiB workload
@@ -236,6 +236,11 @@ pub struct ApiReturnRow {
 
 /// Readiness receipt: the counted-canary verdict (exactly 32
 /// `ahash`/`digest`/`sha256` rows gate `live_since_ns`).
+///
+/// The SAME typed receipt rides workload-report v4 (`readiness`):
+/// the v4 validator reuses [`validate_readiness`] and the v4 codec
+/// reuses [`readiness_to_value`]/[`readiness_from_value`], so the
+/// two surfaces cannot drift.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadinessReceipt {
     /// Canary rows observed by ingestion.
@@ -257,6 +262,25 @@ pub struct ReadinessReceipt {
     /// Explicit incomplete reason; present exactly when
     /// `live_since_ns` is absent.
     pub failure_reason: Option<String>,
+    /// Distinct foreign-attributed non-ok counted-set row hashes at
+    /// the decision (F2 evidence, always present; foreign-only
+    /// errors never veto and leave `failure_reason` null).
+    pub foreign_error_rows: u64,
+    /// Summed counted-set aggregate calls at the decision (F10
+    /// window evidence: a live receipt carries `failure_reason`
+    /// null, so without the decision tally a live verdict would be
+    /// a bare assertion no terminal counter can reconstruct).
+    pub driven_agg_calls: u64,
+    /// Summed counted-set who calls at the decision (F10).
+    pub driven_who_calls: u64,
+    /// KTOT-vs-sum gap at the decision (F10; `None` when the
+    /// non-atomic walks skewed and no gap value exists).
+    pub ktot_gap: Option<u64>,
+    /// Capture-process thread-group id the verdict scoped to (P2D
+    /// provenance: canary rows match `phase == pre_live` with this
+    /// tgid — on a live session those are exactly the canary's own
+    /// window traffic, since any other own-tgid shape refuses R5b).
+    pub capture_tgid: u32,
 }
 
 /// Terminal receipt: how the session ended.
@@ -357,16 +381,7 @@ impl ApiReturnSession {
                 "consistency": consistency_word(self.consistency),
                 "clock": "monotonic_boot",
             },
-            "readiness": {
-                "canary_seen": self.readiness.canary_seen.to_string(),
-                "canary_expected": i64::from(self.readiness.canary_expected),
-                "counted_family": self.readiness.counted_family,
-                "counted_op": self.readiness.counted_op,
-                "counted_algorithm": self.readiness.counted_algorithm,
-                "attach_coverage": self.readiness.attach_coverage.wire_name(),
-                "live_since_ns": self.readiness.live_since_ns.map(|n| n.to_string()),
-                "failure_reason": self.readiness.failure_reason,
-            },
+            "readiness": readiness_to_value(&self.readiness),
             "rows": self.rows.iter().map(row_to_value).collect::<Vec<_>>(),
             "terminal": {
                 "state": self.terminal.state.wire_name(),
@@ -422,40 +437,7 @@ impl ApiReturnSession {
                 Some("unproven") => SnapshotConsistency::Unproven,
                 _ => return Err(refuse()),
             },
-            readiness: ReadinessReceipt {
-                canary_seen: digits_u64(readiness.get("canary_seen")).ok_or_else(refuse)?,
-                canary_expected: u32::try_from(
-                    readiness
-                        .get("canary_expected")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(refuse)?,
-                )
-                .map_err(|_| refuse())?,
-                counted_family: readiness
-                    .get("counted_family")
-                    .and_then(Value::as_str)
-                    .ok_or_else(refuse)?
-                    .to_string(),
-                counted_op: readiness
-                    .get("counted_op")
-                    .and_then(Value::as_str)
-                    .ok_or_else(refuse)?
-                    .to_string(),
-                counted_algorithm: readiness
-                    .get("counted_algorithm")
-                    .and_then(Value::as_str)
-                    .ok_or_else(refuse)?
-                    .to_string(),
-                attach_coverage: AttachCoverage::from_wire_name(
-                    readiness
-                        .get("attach_coverage")
-                        .and_then(Value::as_str)
-                        .ok_or_else(refuse)?,
-                )
-                .ok_or_else(refuse)?,
-                live_since_ns: opt_digits_u64(readiness.get("live_since_ns")).ok_or_else(refuse)?,
-                failure_reason: opt_string(readiness.get("failure_reason")).ok_or_else(refuse)?,
-            },
+            readiness: readiness_from_value(readiness).ok_or_else(refuse)?,
             rows,
             terminal: ApiSessionTerminal {
                 state: ApiTerminalState::from_wire_name(
@@ -469,14 +451,26 @@ impl ApiReturnSession {
                 ended_ns: digits_u64(terminal.get("ended_ns")).ok_or_else(refuse)?,
             },
         };
-        // Mirror the validator's clock and coverage rules so the
-        // typed model refuses the same documents even without the
-        // validate-first precondition in `from_bytes`.
+        // Mirror the validator's clock, coverage, and
+        // readiness↔terminal correlation rules so the typed model
+        // refuses the same documents even without the validate-first
+        // precondition in `from_bytes`.
         if interval.get("clock").and_then(Value::as_str) != Some("monotonic_boot") {
             return Err(refuse());
         }
         if decoded.readiness.live_since_ns.is_some()
             && decoded.readiness.attach_coverage != AttachCoverage::Complete
+        {
+            return Err(refuse());
+        }
+        // Correlation mirror: a `complete` terminal requires a live
+        // declaration with no failure reason over a quiescent
+        // interval (each refusal signal — and the pending fence —
+        // independently refuses `complete`).
+        if decoded.terminal.state == ApiTerminalState::Complete
+            && (decoded.readiness.live_since_ns.is_none()
+                || decoded.readiness.failure_reason.is_some()
+                || decoded.consistency == SnapshotConsistency::Unproven)
         {
             return Err(refuse());
         }
@@ -571,6 +565,213 @@ fn row_from_value(value: &Value) -> Option<ApiReturnRow> {
     })
 }
 
+/// Encode one readiness receipt (shared by the v1 session value
+/// and the v4 `readiness` carry-over — one shape, two surfaces).
+pub(crate) fn readiness_to_value(receipt: &ReadinessReceipt) -> Value {
+    serde_json::json!({
+        "canary_seen": receipt.canary_seen.to_string(),
+        "canary_expected": i64::from(receipt.canary_expected),
+        "counted_family": receipt.counted_family,
+        "counted_op": receipt.counted_op,
+        "counted_algorithm": receipt.counted_algorithm,
+        "attach_coverage": receipt.attach_coverage.wire_name(),
+        "live_since_ns": receipt.live_since_ns.map(|n| n.to_string()),
+        "failure_reason": receipt.failure_reason,
+        "foreign_error_rows": receipt.foreign_error_rows.to_string(),
+        "driven_agg_calls": receipt.driven_agg_calls.to_string(),
+        "driven_who_calls": receipt.driven_who_calls.to_string(),
+        "ktot_gap": receipt.ktot_gap.map(|n| n.to_string()),
+        "capture_tgid": receipt.capture_tgid,
+    })
+}
+
+/// Decode one readiness receipt (`None` on any shape break; the
+/// caller validates first, so this stays a defensive backstop).
+pub(crate) fn readiness_from_value(readiness: &Map<String, Value>) -> Option<ReadinessReceipt> {
+    Some(ReadinessReceipt {
+        canary_seen: digits_u64(readiness.get("canary_seen"))?,
+        canary_expected: u32::try_from(readiness.get("canary_expected")?.as_i64()?).ok()?,
+        counted_family: readiness.get("counted_family")?.as_str()?.to_string(),
+        counted_op: readiness.get("counted_op")?.as_str()?.to_string(),
+        counted_algorithm: readiness.get("counted_algorithm")?.as_str()?.to_string(),
+        attach_coverage: AttachCoverage::from_wire_name(
+            readiness.get("attach_coverage")?.as_str()?,
+        )?,
+        live_since_ns: opt_digits_u64(readiness.get("live_since_ns"))?,
+        failure_reason: opt_string(readiness.get("failure_reason"))?,
+        foreign_error_rows: digits_u64(readiness.get("foreign_error_rows"))?,
+        driven_agg_calls: digits_u64(readiness.get("driven_agg_calls"))?,
+        driven_who_calls: digits_u64(readiness.get("driven_who_calls"))?,
+        ktot_gap: opt_digits_u64(readiness.get("ktot_gap"))?,
+        capture_tgid: u32::try_from(readiness.get("capture_tgid")?.as_u64()?).ok()?,
+    })
+}
+
+/// Validated readiness facts shared by the v1 and v4 surfaces.
+pub(crate) struct ReadinessFacts {
+    /// Whether a live declaration is present.
+    pub live_declared: bool,
+    /// The live declaration, when present.
+    pub live_since: Option<u64>,
+    /// Whether a failure reason is present (a refusal signal even
+    /// when the live declaration is also present — the XOR rule
+    /// reports that break separately, but either signal refuses a
+    /// success terminal/window on its own).
+    pub failure_present: bool,
+}
+
+/// Validates one readiness receipt object: closed shape, the
+/// exactly-32 gate, live XOR failure, live implies seen ==
+/// expected and complete attach coverage, and the F2/F10 evidence
+/// shapes. Finding paths are `readiness.*` on both surfaces (v4
+/// carries the receipt top-level under the same key). Returns the
+/// live facts for the caller's interval cross-check.
+pub(crate) fn validate_readiness(
+    readiness: &Map<String, Value>,
+    findings: &mut Vec<V2Finding>,
+) -> ReadinessFacts {
+    closed_shape(
+        readiness,
+        &[
+            "canary_seen",
+            "canary_expected",
+            "counted_family",
+            "counted_op",
+            "counted_algorithm",
+            "attach_coverage",
+            "live_since_ns",
+            "failure_reason",
+            "foreign_error_rows",
+            "driven_agg_calls",
+            "driven_who_calls",
+            "ktot_gap",
+            "capture_tgid",
+        ],
+        &[],
+        "readiness",
+        findings,
+    );
+    let seen = digits_shape(
+        readiness.get("canary_seen"),
+        "readiness.canary_seen",
+        findings,
+    );
+    if readiness.get("canary_expected").and_then(Value::as_i64) != Some(32) {
+        findings.push(bad_shape("readiness.canary_expected", "32"));
+    }
+    for (key, want) in [
+        ("counted_family", "ahash"),
+        ("counted_op", "digest"),
+        ("counted_algorithm", "sha256"),
+    ] {
+        if readiness.get(key).and_then(Value::as_str) != Some(want) {
+            findings.push(bad_shape(
+                &format!("readiness.{key}"),
+                "frozen counted word",
+            ));
+        }
+    }
+    let coverage = readiness
+        .get("attach_coverage")
+        .and_then(Value::as_str)
+        .and_then(AttachCoverage::from_wire_name);
+    if coverage.is_none() {
+        findings.push(bad_shape(
+            "readiness.attach_coverage",
+            "closed coverage word",
+        ));
+    }
+    let live_since = match readiness.get("live_since_ns") {
+        None => None,
+        Some(Value::Null) => None,
+        Some(_) => digits_shape(
+            readiness.get("live_since_ns"),
+            "readiness.live_since_ns",
+            findings,
+        ),
+    };
+    let live_declared = matches!(readiness.get("live_since_ns"), Some(Value::String(_)));
+    let failure_present = matches!(readiness.get("failure_reason"), Some(Value::String(_)));
+    let failure: Option<Option<String>> = match readiness.get("failure_reason") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) if !text.is_empty() && text.len() <= 256 => {
+            Some(Some(text.clone()))
+        }
+        Some(_) => {
+            findings.push(bad_shape(
+                "readiness.failure_reason",
+                "bounded string or null",
+            ));
+            None
+        }
+    };
+    // Exactly one of live declaration / failure reason.
+    match (live_declared, failure) {
+        (true, Some(None)) => {
+            if seen != Some(32) {
+                findings.push(V2Finding::InvalidCombination {
+                    detail: "live declaration without exactly-32 canary".to_string(),
+                });
+            }
+        }
+        (false, Some(Some(_))) => {}
+        _ => findings.push(V2Finding::InvalidCombination {
+            detail: "readiness needs exactly one of live_since_ns or failure_reason".to_string(),
+        }),
+    }
+    // A live declaration requires complete attach coverage:
+    // partial (required hooks missing) or unavailable coverage
+    // can only pair with a failure reason, never with
+    // live_since. The typed model mirrors this rule.
+    if live_declared
+        && matches!(
+            coverage,
+            Some(AttachCoverage::Partial | AttachCoverage::Unavailable)
+        )
+    {
+        findings.push(V2Finding::InvalidCombination {
+            detail: "live declaration with incomplete attach coverage".to_string(),
+        });
+    }
+    // F2/F10 decision evidence shapes (values are evidence, never
+    // verdict inputs here — but malformed evidence still refuses).
+    digits_shape(
+        readiness.get("foreign_error_rows"),
+        "readiness.foreign_error_rows",
+        findings,
+    );
+    digits_shape(
+        readiness.get("driven_agg_calls"),
+        "readiness.driven_agg_calls",
+        findings,
+    );
+    digits_shape(
+        readiness.get("driven_who_calls"),
+        "readiness.driven_who_calls",
+        findings,
+    );
+    if !matches!(
+        readiness.get("ktot_gap"),
+        None | Some(Value::Null) | Some(Value::String(_))
+    ) {
+        findings.push(bad_shape("readiness.ktot_gap", "digit string or null"));
+    } else if matches!(readiness.get("ktot_gap"), Some(Value::String(_))) {
+        digits_shape(readiness.get("ktot_gap"), "readiness.ktot_gap", findings);
+    }
+    uint_shape(
+        readiness.get("capture_tgid"),
+        "readiness.capture_tgid",
+        u64::from(u32::MAX),
+        findings,
+    );
+    ReadinessFacts {
+        live_declared,
+        live_since,
+        failure_present,
+    }
+}
+
 /// Canonical digit string -> u64 (`None` on any other shape).
 fn digits_u64(value: Option<&Value>) -> Option<u64> {
     let text = value?.as_str()?;
@@ -608,7 +809,7 @@ fn bad_shape(key: &str, expected: &str) -> V2Finding {
 /// Closed-object check: required keys present, no others. Unknown
 /// keys report the valueless [`V2Finding::UnknownKey`] (the name is
 /// untrusted input and is never echoed).
-fn closed_shape(
+pub(crate) fn closed_shape(
     obj: &Map<String, Value>,
     required: &[&str],
     optional: &[&str],
@@ -639,7 +840,11 @@ fn bounded_string(value: Option<&Value>, key: &str, max: usize, findings: &mut V
     }
 }
 
-fn digits_shape(value: Option<&Value>, key: &str, findings: &mut Vec<V2Finding>) -> Option<u64> {
+pub(crate) fn digits_shape(
+    value: Option<&Value>,
+    key: &str,
+    findings: &mut Vec<V2Finding>,
+) -> Option<u64> {
     let parsed = digits_u64(value);
     if parsed.is_none() {
         findings.push(bad_shape(key, "canonical u64 digit string"));
@@ -647,7 +852,7 @@ fn digits_shape(value: Option<&Value>, key: &str, findings: &mut Vec<V2Finding>)
     parsed
 }
 
-fn uint_shape(
+pub(crate) fn uint_shape(
     value: Option<&Value>,
     key: &str,
     max: u64,
@@ -665,9 +870,12 @@ fn uint_shape(
 /// implies seen == expected and complete attach coverage, so
 /// partial/unavailable coverage pairs with a failure reason
 /// instead), phase coherence against `live_since_ns`, and
-/// terminal coherence. Fail-closed; findings never echo input
-/// bytes. Present-but-non-object sections (null included) are
-/// shape defects here, matching the typed decoder's refusal.
+/// terminal coherence — including the readiness↔terminal
+/// correlation (refusal evidence, or an unproven interval,
+/// refuses a `complete` terminal). Fail-closed; findings never
+/// echo input bytes. Present-but-non-object sections (null
+/// included) are shape defects here, matching the typed decoder's
+/// refusal.
 pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
     let Some(obj) = payload.as_object() else {
         return vec![V2Finding::NotAnObject];
@@ -728,6 +936,7 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         findings.push(bad_shape("interval", "object"));
     }
     let mut interval: Option<(u64, u64)> = None;
+    let mut consistency_unproven = false;
     if let Some(iv) = obj.get("interval").and_then(Value::as_object) {
         closed_shape(
             iv,
@@ -747,10 +956,10 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
                 interval = Some((s, e));
             }
         }
-        let consistency_ok = iv
-            .get("consistency")
-            .and_then(Value::as_str)
-            .is_some_and(|w| matches!(w, "quiescent" | "unproven"));
+        let consistency_word = iv.get("consistency").and_then(Value::as_str);
+        let consistency_ok =
+            consistency_word.is_some_and(|w| matches!(w, "quiescent" | "unproven"));
+        consistency_unproven = consistency_word == Some("unproven");
         if !consistency_ok {
             findings.push(bad_shape(
                 "interval.consistency",
@@ -767,106 +976,12 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
     }
     let mut live_since: Option<u64> = None;
     let mut live_declared = false;
+    let mut failure_present = false;
     if let Some(readiness) = obj.get("readiness").and_then(Value::as_object) {
-        closed_shape(
-            readiness,
-            &[
-                "canary_seen",
-                "canary_expected",
-                "counted_family",
-                "counted_op",
-                "counted_algorithm",
-                "attach_coverage",
-                "live_since_ns",
-                "failure_reason",
-            ],
-            &[],
-            "readiness",
-            &mut findings,
-        );
-        let seen = digits_shape(
-            readiness.get("canary_seen"),
-            "readiness.canary_seen",
-            &mut findings,
-        );
-        if readiness.get("canary_expected").and_then(Value::as_i64) != Some(32) {
-            findings.push(bad_shape("readiness.canary_expected", "32"));
-        }
-        for (key, want) in [
-            ("counted_family", "ahash"),
-            ("counted_op", "digest"),
-            ("counted_algorithm", "sha256"),
-        ] {
-            if readiness.get(key).and_then(Value::as_str) != Some(want) {
-                findings.push(bad_shape(
-                    &format!("readiness.{key}"),
-                    "frozen counted word",
-                ));
-            }
-        }
-        let coverage = readiness
-            .get("attach_coverage")
-            .and_then(Value::as_str)
-            .and_then(AttachCoverage::from_wire_name);
-        if coverage.is_none() {
-            findings.push(bad_shape(
-                "readiness.attach_coverage",
-                "closed coverage word",
-            ));
-        }
-        live_since = match readiness.get("live_since_ns") {
-            None => None,
-            Some(Value::Null) => None,
-            Some(_) => digits_shape(
-                readiness.get("live_since_ns"),
-                "readiness.live_since_ns",
-                &mut findings,
-            ),
-        };
-        live_declared = matches!(readiness.get("live_since_ns"), Some(Value::String(_)));
-        let failure: Option<Option<String>> = match readiness.get("failure_reason") {
-            None => None,
-            Some(Value::Null) => Some(None),
-            Some(Value::String(text)) if !text.is_empty() && text.len() <= 256 => {
-                Some(Some(text.clone()))
-            }
-            Some(_) => {
-                findings.push(bad_shape(
-                    "readiness.failure_reason",
-                    "bounded string or null",
-                ));
-                None
-            }
-        };
-        // Exactly one of live declaration / failure reason.
-        match (live_declared, failure) {
-            (true, Some(None)) => {
-                if seen != Some(32) {
-                    findings.push(V2Finding::InvalidCombination {
-                        detail: "live declaration without exactly-32 canary".to_string(),
-                    });
-                }
-            }
-            (false, Some(Some(_))) => {}
-            _ => findings.push(V2Finding::InvalidCombination {
-                detail: "readiness needs exactly one of live_since_ns or failure_reason"
-                    .to_string(),
-            }),
-        }
-        // A live declaration requires complete attach coverage:
-        // partial (required hooks missing) or unavailable coverage
-        // can only pair with a failure reason, never with
-        // live_since. The typed model mirrors this rule.
-        if live_declared
-            && matches!(
-                coverage,
-                Some(AttachCoverage::Partial | AttachCoverage::Unavailable)
-            )
-        {
-            findings.push(V2Finding::InvalidCombination {
-                detail: "live declaration with incomplete attach coverage".to_string(),
-            });
-        }
+        let facts = validate_readiness(readiness, &mut findings);
+        live_declared = facts.live_declared;
+        live_since = facts.live_since;
+        failure_present = facts.failure_present;
         // The declared measurement interval starts at live_since.
         if live_declared
             && let (Some((start, _)), Some(live)) = (interval, live_since)
@@ -878,7 +993,14 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         }
     }
     validate_rows(obj, live_since, live_declared, interval, &mut findings);
-    validate_terminal(obj, interval, &mut findings);
+    validate_terminal(
+        obj,
+        interval,
+        live_declared,
+        failure_present,
+        consistency_unproven,
+        &mut findings,
+    );
     findings
 }
 
@@ -1017,9 +1139,22 @@ fn validate_rows(
     }
 }
 
+/// Terminal receipt coherence: closed shape, stop⟺state, the
+/// `ended_ns` wall — plus the readiness↔terminal correlation. A
+/// `complete` terminal claims a validated session, so it requires
+/// a live declaration with no failure reason over a quiescent
+/// interval: refusal evidence (`live_since_ns` absent and/or
+/// `failure_reason` present — each checked independently, since
+/// either alone contradicts success) or an unproven interval
+/// (the pending fence) refuses `complete`, which must instead be
+/// `interrupted`/`failed` with a stop reason. The typed decoder
+/// mirrors this rule (see `from_value`).
 fn validate_terminal(
     obj: &Map<String, Value>,
     interval: Option<(u64, u64)>,
+    live_declared: bool,
+    failure_present: bool,
+    consistency_unproven: bool,
     findings: &mut Vec<V2Finding>,
 ) {
     let Some(terminal) = obj.get("terminal").and_then(Value::as_object) else {
@@ -1069,6 +1204,25 @@ fn validate_terminal(
             });
         }
         _ => {}
+    }
+    // Readiness↔terminal correlation: each refusal signal — and
+    // the pending fence — independently refuses `complete`.
+    if state == Some(ApiTerminalState::Complete) {
+        if !live_declared {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "complete terminal without a live declaration".to_string(),
+            });
+        }
+        if failure_present {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "complete terminal with a failure reason".to_string(),
+            });
+        }
+        if consistency_unproven {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "complete terminal with unproven consistency".to_string(),
+            });
+        }
     }
     let ended = digits_shape(terminal.get("ended_ns"), "terminal.ended_ns", findings);
     if let (Some(ended), Some((start, _))) = (ended, interval)

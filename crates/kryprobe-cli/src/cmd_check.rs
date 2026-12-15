@@ -190,6 +190,7 @@ pub fn run(
                 filter_cgroup_id: Some(id),
                 metadata_file: workload_metadata.map(Path::to_owned),
                 profile: profile.as_str().to_owned(),
+                requested_duration_secs: Some(check_window_secs(duration)),
             };
             finish_check_scoped(outcome, &policy, id, &opts, stdout, stderr)
         }
@@ -681,6 +682,7 @@ mod tests {
             filter_cgroup_id: Some(filter_cgroup_id),
             metadata_file: None,
             profile: "api-returns".to_owned(),
+            requested_duration_secs: Some(60),
         }
     }
 
@@ -732,6 +734,8 @@ mod tests {
             context: ContextIdentity::new(7, cgroup, tgid, uid, 555, ExecutionKind::Proc),
             calls,
             native: workload_native("cbc(aes)", Some("aesni")),
+            first_ns: 0,
+            last_ns: 0,
         };
         let mut outcome = outcome_with(vec![template], healthy_coverage(1));
         outcome.workload_capture = Some(workload_capture(

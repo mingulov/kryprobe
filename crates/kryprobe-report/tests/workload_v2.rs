@@ -316,6 +316,8 @@ fn f04_assembly_input(
             correlation: CoverageLevel::Complete,
         },
         window: None,
+        readiness: None,
+        pre_live_count: None,
         version: ReportVersion::V2,
         boundary: kryprobe_core::workload::ObservationBoundary::ApiReturn,
     }

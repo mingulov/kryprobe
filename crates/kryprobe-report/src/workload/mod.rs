@@ -34,6 +34,7 @@ pub use lifecycle::{
 pub use model::{
     AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
     ReportInterval, ReportLedger, ReportRow, ReportRowInput, ReportScope, ReportSession,
-    ReportVersion, WorkloadBuildError, WorkloadReport, WorkloadSelector, WorkloadWindow,
+    ReportVersion, WindowState, WorkloadBuildError, WorkloadReport, WorkloadSelector,
+    WorkloadWindow,
 };
 pub use render::{GroupKey, WORKLOAD_RENDER_MAX_GROUPS, WORKLOAD_RENDER_MAX_ROWS};

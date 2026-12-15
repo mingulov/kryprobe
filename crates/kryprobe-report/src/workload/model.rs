@@ -285,15 +285,56 @@ pub enum ReportVersion {
     V4,
 }
 
-/// Capture-window state (v0.4.0 B3): whether the capture window ran
+/// Capture-window state word (v0.4.0 B3): whether the capture window ran
 /// to its full length or was cut short by SIGINT. v2 reports carry
 /// no claim (`None`); v3/v4 reports always carry one (`Some`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkloadWindow {
+pub enum WindowState {
     /// The window completed its full length.
     Complete,
     /// SIGINT cut the window short (partial window).
     Interrupted,
+}
+
+/// Capture window (v3+; `None` on v2, never reconstructed): the
+/// state word plus — v4 only — the measured window evidence.
+/// Durations and stop reason are absent from v3 and are never
+/// fabricated: a v3 decode leaves them `None`, and v3 assembly
+/// refuses them set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadWindow {
+    /// Window state word.
+    pub state: WindowState,
+    /// Configured window length in ns (`None` when the capture ran
+    /// unbounded; v4-only).
+    pub requested_duration_ns: Option<u64>,
+    /// Measured window length in ns — the report interval length,
+    /// teardown included (`None` only on v3 replays; v4-only).
+    pub actual_duration_ns: Option<u64>,
+    /// Why the window stopped early (`None` on full-length complete
+    /// windows; v4-only).
+    pub stop_reason: Option<String>,
+}
+
+impl WorkloadWindow {
+    /// Builds a state-only window (the v3 shape).
+    #[must_use]
+    pub fn state_only(state: WindowState) -> Self {
+        Self {
+            state,
+            requested_duration_ns: None,
+            actual_duration_ns: None,
+            stop_reason: None,
+        }
+    }
+
+    /// Whether this window carries any v4-only detail.
+    #[must_use]
+    pub fn has_details(&self) -> bool {
+        self.requested_duration_ns.is_some()
+            || self.actual_duration_ns.is_some()
+            || self.stop_reason.is_some()
+    }
 }
 
 /// Four independent coverage dimensions.
@@ -344,6 +385,13 @@ pub struct WorkloadReport {
     /// Capture-window state: `None` encodes v2 bytes (identical to
     /// today), `Some` encodes v3 bytes with `window.state`.
     pub window: Option<WorkloadWindow>,
+    /// Counted-canary readiness receipt (v4-only; the same receipt
+    /// api-return-session/v1 carries — `Some` exactly on gated
+    /// captures, paired with `pre_live_count`).
+    pub readiness: Option<crate::validate::api_return_session_v1::ReadinessReceipt>,
+    /// Retained pre-live row count (v4-only; paired with
+    /// `readiness`).
+    pub pre_live_count: Option<u64>,
     /// Wire version (`V2`/`V3` frozen shapes; `V4` carries the
     /// per-row transform and length evidence).
     pub version: ReportVersion,
@@ -388,6 +436,12 @@ pub struct AssemblyInput {
     pub coverage: ReportCoverage,
     /// Capture-window state (`None` = v2 bytes, `Some` = v3 bytes).
     pub window: Option<WorkloadWindow>,
+    /// Counted-canary readiness receipt (v4-only; paired with
+    /// `pre_live_count` — receipts force the v4 version-pick).
+    pub readiness: Option<crate::validate::api_return_session_v1::ReadinessReceipt>,
+    /// Retained pre-live row count (v4-only; paired with
+    /// `readiness`).
+    pub pre_live_count: Option<u64>,
     /// Wire version to encode (coherence-checked at assembly:
     /// v2 = no window + absent-default evidence rows; v3 = window
     /// + absent-default rows; v4 = window + explicit evidence).
@@ -446,8 +500,9 @@ pub enum WorkloadBuildError {
     ReportTooLarge,
     /// Version/window/evidence/boundary coherence refuses (known
     /// evidence in a v2/v3 report, a window claim missing where the
-    /// version requires one, a window present under v2, or a
-    /// lifecycle boundary under a frozen version).
+    /// version requires one, a window present under v2, a
+    /// lifecycle boundary under a frozen version, or a v4
+    /// no-live failure receipt paired with a `complete` window).
     BadVersion,
 }
 

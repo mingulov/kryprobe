@@ -30,6 +30,17 @@ fn session(rows: Vec<ApiReturnRow>, seen: u64, live_since: Option<u64>) -> ApiRe
     let failure_reason = live_since
         .is_none()
         .then(|| "canary_incomplete".to_string());
+    // The terminal follows the receipt (P2BC fix1): a live
+    // declaration completes, while refusal evidence fails with the
+    // readiness reason (mirroring the producer's refused mapping) —
+    // never a no-live `Complete`.
+    let (terminal_state, terminal_stop) = match &failure_reason {
+        None => (kryprobe_report::ApiTerminalState::Complete, None),
+        Some(reason) => (
+            kryprobe_report::ApiTerminalState::Failed,
+            Some(reason.clone()),
+        ),
+    };
     ApiReturnSession {
         session_id: "0123456789abcdef0123456789abcdef".to_string(),
         kernel_identity: "6.12.0-test".to_string(),
@@ -45,11 +56,16 @@ fn session(rows: Vec<ApiReturnRow>, seen: u64, live_since: Option<u64>) -> ApiRe
             attach_coverage: kryprobe_report::AttachCoverage::Complete,
             live_since_ns: live_since,
             failure_reason,
+            foreign_error_rows: 0,
+            driven_agg_calls: seen,
+            driven_who_calls: seen,
+            ktot_gap: Some(0),
+            capture_tgid: 4242,
         },
         rows,
         terminal: kryprobe_report::ApiSessionTerminal {
-            state: kryprobe_report::ApiTerminalState::Complete,
-            stop_reason: None,
+            state: terminal_state,
+            stop_reason: terminal_stop,
             ended_ns: 9_000,
         },
     }
@@ -247,7 +263,7 @@ fn validator_and_typed_model_agree_on_null_missing_malformed_shapes() {
     assert_agreement(
         &nonlive.to_json_bytes().expect("encodes"),
         true,
-        "nonlive complete control",
+        "nonlive failed control",
     );
     let remove = |key: &'static str| {
         move |v: &mut serde_json::Value| {
@@ -491,6 +507,326 @@ fn validator_and_typed_model_agree_on_null_missing_malformed_shapes() {
                     .as_object_mut()
                     .expect("object")
                     .remove("driver");
+            }),
+        ),
+    ];
+    for (what, bytes) in &accept {
+        assert_agreement(bytes, true, what);
+    }
+}
+
+/// P2BC fix1: readiness↔terminal correlation — refusal evidence
+/// (`live_since_ns` absent and/or `failure_reason` present) and
+/// the pending fence (`consistency=unproven`) each independently
+/// refuse a `complete` terminal, at schema validation and typed
+/// decoding alike, with every legitimate pair still green.
+#[test]
+fn readiness_terminal_correlation_refuses_complete_contradictions() {
+    use kryprobe_report::ApiTerminalState;
+    use kryprobe_report::validate::api_return_session_v1::validate_api_return_session;
+    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let nonlive = session(vec![row(RowPhase::PreLive, 500, 1)], 31, None);
+
+    // The exact reported defect: no-live failure evidence paired
+    // with `terminal.state=complete` refuses on both layers, and
+    // the findings name the correlation rules (never input bytes).
+    let no_live_complete = mutated(&nonlive, &|v| {
+        v["terminal"]["state"] = serde_json::json!("complete");
+        v["terminal"]["stop_reason"] = serde_json::Value::Null;
+    });
+    assert_agreement(&no_live_complete, false, "no-live + complete");
+    let value: serde_json::Value = serde_json::from_slice(&no_live_complete).expect("json");
+    let shown = format!("{:?}", validate_api_return_session(&value));
+    for rule in [
+        "complete terminal without a live declaration",
+        "complete terminal with a failure reason",
+    ] {
+        assert!(shown.contains(rule), "missing rule {rule}: {shown}");
+    }
+
+    // The pending-fence mirror: a live receipt over an unproven
+    // interval cannot complete (replay would otherwise exit 0 on
+    // never-validated evidence).
+    let live_unproven_complete = mutated(&live, &|v| {
+        v["interval"]["consistency"] = serde_json::json!("unproven");
+    });
+    assert_agreement(&live_unproven_complete, false, "live + unproven + complete");
+    let value: serde_json::Value = serde_json::from_slice(&live_unproven_complete).expect("json");
+    let shown = format!("{:?}", validate_api_return_session(&value));
+    assert!(
+        shown.contains("complete terminal with unproven consistency"),
+        "missing fence rule: {shown}"
+    );
+
+    // A live declaration carrying a failure reason refuses too
+    // (the XOR break reports alongside the correlation finding).
+    let live_failure_complete = mutated(&live, &|v| {
+        v["readiness"]["failure_reason"] = serde_json::json!("late_loss");
+    });
+    assert_agreement(&live_failure_complete, false, "live + failure + complete");
+
+    // Hostile reason material paired with complete: refuses, and
+    // the diagnostic never echoes it.
+    let canary = "KPROBE-CANARY-KEY-00112233";
+    let hostile = mutated(&nonlive, &|v| {
+        v["readiness"]["failure_reason"] = serde_json::Value::String(canary.to_string());
+        v["terminal"]["state"] = serde_json::json!("complete");
+        v["terminal"]["stop_reason"] = serde_json::Value::Null;
+    });
+    let err = ApiReturnSession::from_bytes(&hostile).expect_err("hostile refuses");
+    assert!(!err.to_string().contains(canary), "canary echoed: {err}");
+
+    // Legitimate pairs stay green on both layers.
+    let accept: Vec<(&str, Vec<u8>)> = vec![
+        ("live + complete", live.to_json_bytes().expect("encodes")),
+        (
+            "refused + failed",
+            nonlive.to_json_bytes().expect("encodes"),
+        ),
+        (
+            "live + interrupted (post-live cut)",
+            mutated(&live, &|v| {
+                v["terminal"]["state"] = serde_json::json!("interrupted");
+                v["terminal"]["stop_reason"] = serde_json::json!("sigint");
+            }),
+        ),
+        (
+            "live + failed (terminal reconcile)",
+            mutated(&live, &|v| {
+                v["terminal"]["state"] = serde_json::json!("failed");
+                v["terminal"]["stop_reason"] = serde_json::json!("terminal_gap:gap=3");
+            }),
+        ),
+        (
+            "live + unproven + failed (fence fails closed)",
+            mutated(&live, &|v| {
+                v["interval"]["consistency"] = serde_json::json!("unproven");
+                v["terminal"]["state"] = serde_json::json!("failed");
+                v["terminal"]["stop_reason"] = serde_json::json!("terminal_fence_pending");
+            }),
+        ),
+        (
+            "R4 + interrupted",
+            mutated(&nonlive, &|v| {
+                v["readiness"]["failure_reason"] = serde_json::json!("canary_interrupted:seen=0");
+                v["terminal"]["state"] = serde_json::json!("interrupted");
+                v["terminal"]["stop_reason"] = serde_json::json!("canary_interrupted:seen=0");
+            }),
+        ),
+    ];
+    for (what, bytes) in &accept {
+        assert_agreement(bytes, true, what);
+    }
+
+    // The typed encoder refuses a contradictory in-memory doc —
+    // contradictions cannot be built, not just not parsed.
+    let mut contradictory = nonlive.clone();
+    contradictory.terminal.state = ApiTerminalState::Complete;
+    contradictory.terminal.stop_reason = None;
+    assert!(
+        contradictory.to_json_bytes().is_err(),
+        "no-live + complete must not encode"
+    );
+    let mut fenced = live.clone();
+    fenced.consistency = kryprobe_core::workload::SnapshotConsistency::Unproven;
+    assert!(
+        fenced.to_json_bytes().is_err(),
+        "live + unproven + complete must not encode"
+    );
+}
+
+/// P2BC fix1 at the v1 assembly layer: `assemble_api_session`
+/// self-validates, so contradictory producer inputs (refusal
+/// evidence or the pending fence paired with `complete`) refuse
+/// instead of building — with the legitimate terminals assembling.
+#[test]
+fn assembly_refuses_complete_contradictions() {
+    use kryprobe_core::workload::SnapshotConsistency;
+    use kryprobe_report::api_session::{ApiSessionAssembly, assemble_api_session};
+    use kryprobe_report::{ApiSessionTerminal, ApiTerminalState, AttachCoverage, ReadinessReceipt};
+    fn receipt(live_since: Option<u64>, reason: &str) -> ReadinessReceipt {
+        let seen = if live_since.is_some() { 32 } else { 31 };
+        ReadinessReceipt {
+            canary_seen: seen,
+            canary_expected: 32,
+            counted_family: "ahash".to_string(),
+            counted_op: "digest".to_string(),
+            counted_algorithm: "sha256".to_string(),
+            attach_coverage: AttachCoverage::Complete,
+            live_since_ns: live_since,
+            failure_reason: live_since.is_none().then(|| reason.to_string()),
+            foreign_error_rows: 0,
+            driven_agg_calls: seen,
+            driven_who_calls: seen,
+            ktot_gap: Some(0),
+            capture_tgid: 4242,
+        }
+    }
+    fn assemble_with(
+        readiness: ReadinessReceipt,
+        consistency: SnapshotConsistency,
+        state: ApiTerminalState,
+        stop: Option<&str>,
+    ) -> Result<ApiReturnSession, String> {
+        assemble_api_session(ApiSessionAssembly {
+            session_id: "0123456789abcdef0123456789abcdef".to_string(),
+            kernel_identity: "6.12.0-test".to_string(),
+            readiness,
+            boundary: Vec::new(),
+            pre_stamp_ns: 1_000,
+            terminal_rows: Vec::new(),
+            terminal_ns: 9_000,
+            started_ns: 500,
+            consistency,
+            terminal: ApiSessionTerminal {
+                state,
+                stop_reason: stop.map(str::to_owned),
+                ended_ns: 9_000,
+            },
+        })
+        .map_err(|err| err.to_string())
+    }
+    // Contradictions refuse at assembly.
+    assert!(
+        assemble_with(
+            receipt(None, "canary_incomplete"),
+            SnapshotConsistency::Quiescent,
+            ApiTerminalState::Complete,
+            None,
+        )
+        .is_err(),
+        "no-live + complete must not assemble"
+    );
+    assert!(
+        assemble_with(
+            receipt(Some(2_000), "canary_incomplete"),
+            SnapshotConsistency::Unproven,
+            ApiTerminalState::Complete,
+            None,
+        )
+        .is_err(),
+        "live + unproven + complete must not assemble"
+    );
+    // Legitimate terminals assemble.
+    for (what, readiness, consistency, state, stop) in [
+        (
+            "live + complete",
+            receipt(Some(2_000), "canary_incomplete"),
+            SnapshotConsistency::Quiescent,
+            ApiTerminalState::Complete,
+            None,
+        ),
+        (
+            "refused + failed",
+            receipt(None, "canary_incomplete"),
+            SnapshotConsistency::Quiescent,
+            ApiTerminalState::Failed,
+            Some("canary_incomplete"),
+        ),
+        (
+            "R4 + interrupted",
+            receipt(None, "canary_interrupted:seen=0"),
+            SnapshotConsistency::Unproven,
+            ApiTerminalState::Interrupted,
+            Some("canary_interrupted:seen=0"),
+        ),
+        (
+            "live + unproven + failed",
+            receipt(Some(2_000), "canary_incomplete"),
+            SnapshotConsistency::Unproven,
+            ApiTerminalState::Failed,
+            Some("terminal_fence_pending"),
+        ),
+    ] {
+        assert!(
+            assemble_with(readiness, consistency, state, stop).is_ok(),
+            "{what} must assemble"
+        );
+    }
+}
+
+/// F2/F10 decision evidence (P2B): `foreign_error_rows` is always
+/// present, the driven sums are well-shaped, `ktot_gap` admits
+/// null (skewed walks), and `capture_tgid` is a bounded uint.
+/// Validator and typed model agree on every mutation.
+#[test]
+fn decision_evidence_shapes_refuse_loudly() {
+    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let refuse: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "foreign_error_rows missing",
+            mutated(&live, &|v| {
+                v["readiness"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("foreign_error_rows");
+            }),
+        ),
+        (
+            "foreign_error_rows malformed",
+            mutated(&live, &|v| {
+                v["readiness"]["foreign_error_rows"] = serde_json::json!("-1");
+            }),
+        ),
+        (
+            "driven_agg_calls missing",
+            mutated(&live, &|v| {
+                v["readiness"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("driven_agg_calls");
+            }),
+        ),
+        (
+            "driven_who_calls malformed",
+            mutated(&live, &|v| {
+                v["readiness"]["driven_who_calls"] = serde_json::json!(40);
+            }),
+        ),
+        (
+            "ktot_gap mistyped",
+            mutated(&live, &|v| {
+                v["readiness"]["ktot_gap"] = serde_json::json!(0);
+            }),
+        ),
+        (
+            "capture_tgid missing",
+            mutated(&live, &|v| {
+                v["readiness"]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("capture_tgid");
+            }),
+        ),
+        (
+            "capture_tgid over u32",
+            mutated(&live, &|v| {
+                v["readiness"]["capture_tgid"] = serde_json::json!(4_294_967_296u64);
+            }),
+        ),
+    ];
+    for (what, bytes) in &refuse {
+        assert_agreement(bytes, false, what);
+    }
+    // No-over-fix controls: null gap (skewed walks), zero foreign
+    // errors, and tgid extremes still validate and decode.
+    let accept: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "ktot_gap null",
+            mutated(&live, &|v| {
+                v["readiness"]["ktot_gap"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "foreign_error_rows zero",
+            mutated(&live, &|v| {
+                v["readiness"]["foreign_error_rows"] = serde_json::json!("0");
+            }),
+        ),
+        (
+            "capture_tgid u32::MAX",
+            mutated(&live, &|v| {
+                v["readiness"]["capture_tgid"] = serde_json::json!(4_294_967_295u64);
             }),
         ),
     ];
