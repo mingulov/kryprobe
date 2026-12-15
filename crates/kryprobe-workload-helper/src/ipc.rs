@@ -12,10 +12,16 @@
 //!   empty: there are no partial responses on the wire.
 //! - stderr carries newline-delimited JSON: one `{"attestation":{...}}`
 //!   line, zero or more `{"error":"<name>"}` lines (whole-request typed
-//!   refusals reusing the frozen [`MetadataUnavailable`] vocabulary), and
-//!   one final `{"helper_counters":{...}}` line. Every line is IDs-only:
-//!   numeric ids, counters, and fixed strings — never paths or untrusted
-//!   input bytes.
+//!   refusals reusing the frozen [`MetadataUnavailable`] vocabulary),
+//!   zero or one `{"display_names":{...},"omitted":N}` line (v0.5.0 P2E:
+//!   only when a name is eligible or withheld), and one final
+//!   `{"helper_counters":{...}}` line. Every line is IDs-only:
+//!   numeric ids, counters, and fixed strings — except the optional
+//!   names record, the single bounded untrusted-string carrier
+//!   (numeric-keyed, count- and length-bounded, strict-parsed at the
+//!   launcher; the same trust class as the response identities the
+//!   launcher already parses from stdout). Paths never appear on
+//!   stderr.
 //!
 //! [`SnapshotRequest`]: kryprobe_core::workload::SnapshotRequest
 //! [`SnapshotResponse`]: kryprobe_core::workload::SnapshotResponse
@@ -318,6 +324,26 @@ pub fn attestation_line(attestation: &Attestation) -> String {
 pub const fn default_request_budget() -> usize {
     MAX_SNAPSHOT_REQUEST_BYTES
 }
+
+/// Maximum bytes of one `{"display_names":{...},"omitted":N}` stderr
+/// record (v0.5.0 P2E): half the launcher's 64 KiB stderr drain cap,
+/// leaving 32 KiB of headroom for the attestation and counters lines
+/// (about 1 KiB honest). Names pack only while they fit; the rest
+/// count in the record's `omitted` — the truncation marker stays
+/// exact, and a hostile 1 MiB metadata file can never push a working
+/// serve over the drain cap into a refusal.
+pub const MAX_DISPLAY_NAMES_LINE_BYTES: usize = 32768;
+
+// Tier-1 P2E finding 3 (helper half): the emission cap is a change
+// detector — bumping it requires updating the launcher-side bound
+// (`STDERR_DRAIN_CAP` in kryprobe-privilege `workload_launch.rs`,
+// build-time-checked there to at least twice this value), since
+// the two crates share no dependency edge to name each other's
+// constants.
+const _: () = assert!(
+    MAX_DISPLAY_NAMES_LINE_BYTES == 32768,
+    "bumping the names line cap requires a launcher-drain audit"
+);
 
 #[cfg(test)]
 mod tests {
