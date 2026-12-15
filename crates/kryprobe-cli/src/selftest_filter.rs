@@ -46,6 +46,20 @@ pub enum SelftestProvenance {
     Uncertain,
 }
 
+impl SelftestProvenance {
+    /// Whether `--exclude-selftest` hides this row. Exhaustive by
+    /// construction (tier-1 finding 1): a future proven variant
+    /// added here fails to compile until it is classified, instead
+    /// of silently staying visible.
+    #[must_use]
+    pub const fn should_exclude(self) -> bool {
+        match self {
+            Self::ProvenCanary | Self::ProvenKernelSelftest => true,
+            Self::Uncertain => false,
+        }
+    }
+}
+
 /// Classifies one who `(kh, tgid)` key against the gated session:
 /// [`ProvenCanary`](SelftestProvenance::ProvenCanary) iff
 /// `live_since` is present (on refused/R4 sessions the tgid
@@ -159,9 +173,7 @@ pub fn exclude_selftest_rows(
     };
     let excluded: BTreeSet<(u64, u32)> = latest
         .keys()
-        .filter(|(kh, tgid)| {
-            classify_who_row(*kh, *tgid, session) == SelftestProvenance::ProvenCanary
-        })
+        .filter(|(kh, tgid)| classify_who_row(*kh, *tgid, session).should_exclude())
         .copied()
         .collect();
     let excluded_calls: u64 = excluded
@@ -452,5 +464,20 @@ mod tests {
             totals.raw_who_calls - totals.visible_who_calls,
             totals.excluded_calls
         );
+    }
+
+    /// Tier-1 finding 1 pin: every non-`Uncertain` variant excludes
+    /// (a future proven variant is forced through the exhaustive
+    /// `should_exclude` match at compile time; extend this list
+    /// with it).
+    #[test]
+    fn every_proven_variant_excludes() {
+        for provenance in [
+            SelftestProvenance::ProvenCanary,
+            SelftestProvenance::ProvenKernelSelftest,
+        ] {
+            assert!(provenance.should_exclude(), "{provenance:?} must exclude");
+        }
+        assert!(!SelftestProvenance::Uncertain.should_exclude());
     }
 }
