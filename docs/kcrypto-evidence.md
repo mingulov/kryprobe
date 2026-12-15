@@ -222,3 +222,23 @@ worker-only traces on 6.12.111 and 7.2.6 qualify one shash finup per clone
 for the tested shash-backed SHA-256/SHA-512 routes. Digest goldens check
 the full 48-byte message; observed finup bytes remain 16 per call. Native
 ahash providers are not covered by that shash-route expectation.
+
+## RHEL/FIPS ground truths (Issue 8)
+
+Field observations from RHEL 10.3 / Linux 6.12 FIPS
+(kryprobe v0.4.0), kept as replayable vectors in
+`tests/fixtures/p2g/README.md`
+(one vector per claim: oracle, expected rows, positive
+control, refusal shape, observed kernel/profile).
+
+FAQ — dm-crypt attribution: "dm-crypt attribution depends on
+the workqueue flags — look at kworkers/softirqs, not the
+reader." With default flags a LUKS read attributes its
+skcipher rows to `kworker` threads while the reading task
+shows only its own RNG calls; with `no_read_workqueue` the
+decrypt volume moves to `ksoftirqd`. The submitting task never
+executes the crypto either way.
+
+Note — self-observation: `kryprobe` itself appears in `who`
+rows (~114 calls in a quiet window), so expect observer
+self-traffic when diffing captures.
