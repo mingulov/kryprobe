@@ -1605,7 +1605,7 @@ mod tests {
         // session-entry clock, while boot `timing.json` owns the bare
         // `exec_to_live_ms` for the leg-entry origin — the line must
         // qualify its key (exact-name assert: a bare-key mutant fails)
-        // while keeping the `kryprobe: live canary=` prefix the P3D
+        // while keeping the `kryprobe: live canary=` prefix the boot
         // distinguisher greps.
         let receipt = CanaryReceipt {
             seen: 32,

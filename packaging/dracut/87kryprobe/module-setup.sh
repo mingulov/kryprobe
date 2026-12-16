@@ -1,42 +1,21 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# dracut module 87kryprobe (KryProbe v0.5.0 P3B): installs the P3A
-# boot-capture payload into a RHEL 10 initramfs so the counted 32-row
-# ahash canary gates live_since BEFORE the first cryptsetup
-# device-mapper load (on the tested RHEL 10 LUKS-root topology that
-# load happens in initramfs, so the dracut path is in scope).
+# dracut module 87kryprobe: puts the KryProbe boot capture into a RHEL 10
+# initramfs, so its canary is live before the first encrypted device is
+# set up. Operator guide: docs/kcrypto-dracut-module.md.
 #
-# Pinned: dracut 107, systemd 257, kernel 6.12 (el10). RHEL 10 only.
-# Every payload value here follows P3A
-# (kryprobe-cli/src/boot.rs constants plus the packaging/systemd/
-# goldens; see docs/kcrypto-dracut-module.md, "P3A sync point").
-# The module number (87) is install-order only; boot
-# order comes from the unit's Before=cryptsetup-pre.target.
+# Tested with dracut 107, systemd 257 and kernel 6.12. The number 87 only
+# orders installation; boot order comes from the unit itself.
 #
-# Fail-loud: check() names every missing payload file at FATAL level
-# and refuses, and an explicitly requested module that fails check
-# aborts the dracut build (dracut exits 1). install() aborts the
-# build the same way: dracut's module loop IGNORES install()'s
-# return (`module_install` is called bare in dracut.sh — only an
-# installkernel failure aborts), so every required copy/link/mkdir
-# below ends in `dfatal` + `exit 1` (the shipped 10systemd-module
-# pattern), never a bare `return 1` — a hollow initramfs with a
-# unit but no binary never ships, even under check-then-vanish
-# TOCTOU.
+# dracut ignores the return value of install(), so every required step
+# there ends in `dfatal` + `exit 1`. A partial image must never ship.
 #
-# Persistent opt-in: a module whose check() passes is eligible for
-# ORDINARY dracut builds (dracut auto-includes installed modules
-# with a passing check), not just `--add kryprobe` runs — copying
-# this directory into modules.d opts every future build on this
-# host into the capture payload. That is intended (the capture
-# must ride the images P3D boots); to opt back out, remove the
-# directory per docs/kcrypto-dracut-module.md "Removal procedure".
+# dracut includes every installed module whose check() passes, so copying
+# this directory into modules.d opts in all later image builds, too.
 
-# Build-host install prefix (matches `install.sh --prefix` and P3A's
-# BOOT_DEFAULT_PREFIX); override only for staged builds and tests.
-# The initramfs DESTINATION paths below stay /usr/local/... always:
-# the unit's Exec lines are literal, and the binary locates its BPF
-# objects relative to its own directory (the H-SEC-01 trusted path).
+# Install prefix on the build host; override only for staged builds and
+# tests. Paths inside the initramfs are always /usr/local/...: the unit
+# names them literally, and the binary finds its BPF object next to itself.
 : "${KRYPROBE_PREFIX:=/usr/local}"
 
 # kryprobe_check_file <path> <kind>: FATAL + nonzero unless <path>
@@ -65,11 +44,7 @@ check() {
     [ -z "${IN_KDUMP-}" ] || return 1
     kryprobe_check_file "$KRYPROBE_PREFIX/bin/kryprobe" x || return 1
     kryprobe_check_file "$KRYPROBE_PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o" f || return 1
-    # No lifecycle-object probe: boot capture runs the aggregate
-    # profile (`LifecycleProfile::ApiReturns` in P3A
-    # `production_capture`), which loads only kcrypto.bpf.o — the
-    # lifecycle object has no boot consumer, so the boot module
-    # neither probes nor ships it.
+    # The boot capture loads no other BPF object.
     kryprobe_check_file "$moddir/kryprobe-boot.service" f || return 1
     return 0
 }

@@ -1,13 +1,7 @@
-# KryProbe boot capture for the initramfs (v0.5.0 P3B dracut
-# module 87kryprobe): byte-identical to P3A's
-# packaging/systemd/kryprobe-boot.service (--prefix /usr/local)
-# EXCEPT this header and WantedBy=initrd.target. Source of truth for
-# every other line is P3A (`render_capture_unit` in
-# kryprobe-cli/src/boot.rs); the dracut_module test suite compares
-# the two files and fails on any other difference (see
-# docs/kcrypto-dracut-module.md, "P3A sync point"). Do not hand-edit
-# payload lines; change P3A and copy them here.
-# KryProbe opt-in boot capture (v0.5.0 P3A): a gated 32-row ahash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Initramfs copy of packaging/systemd/kryprobe-boot.service. Only this
+# header and WantedBy=initrd.target differ; a test compares the two.
+# KryProbe opt-in boot capture (v0.5.0): a gated 32-row ahash
 # canary capture runs before cryptsetup; Type=notify releases boot
 # ordering at live_since or a terminal readiness failure. No
 # Condition*= gates: every failure path leaves an explicit receipt

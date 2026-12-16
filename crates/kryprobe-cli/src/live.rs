@@ -3342,7 +3342,7 @@ pub fn run_live_capture_with_canary(
     run_live_capture_with_canary_and_hook(cfg, runtime, None)
 }
 
-/// Terminal gate verdict delivered to the readiness hook (v0.5.0 P3A):
+/// Terminal gate verdict delivered to the readiness hook (v0.5.0):
 /// the canary declared live, or reached a terminal non-live verdict
 /// (decided refusal, or interruption during the canary — which can
 /// never become live afterwards). A stop before any decision emits
@@ -3362,8 +3362,7 @@ pub enum GateSignal {
     },
 }
 
-/// Maps one gate outcome to its readiness-hook signal (v0.5.0
-/// P3A): live carries `live_since` (a live receipt without one
+/// Maps one gate outcome to its readiness-hook signal: live carries `live_since` (a live receipt without one
 /// stays silent — nothing to notify), refusals and
 /// canary-interruption carry the terminal reason, and a
 /// pre-decision stop carries nothing (no verdict exists yet).
@@ -3393,7 +3392,7 @@ fn gate_signal_for(outcome: &canary::CanaryOutcome) -> Option<GateSignal> {
     }
 }
 
-/// Gated capture with a readiness hook (v0.5.0 P3A): exactly
+/// Gated capture with a readiness hook (v0.5.0): exactly
 /// [`run_live_capture_with_canary`], plus an optional callback fired
 /// once when the canary gate reaches its terminal verdict — at the
 /// `Live` decision, the `Refused` decision (before retention
@@ -3624,7 +3623,7 @@ pub(crate) struct ApiSessionInputs<'a> {
 /// Kernel identity for session/v1: the release string truncated to
 /// the schema's 128-byte bound (at a char boundary; `unknown` when
 /// unreadable — same fail-soft as every context read). Crate-shared
-/// (v0.5.0 P3A boot synthesis stamps the same identity — one seam,
+/// (v0.5.0 boot synthesis stamps the same identity — one seam,
 /// not a copy).
 pub(crate) fn api_session_kernel_identity() -> String {
     let release = crate::runtime_facts::os_release();
@@ -4197,7 +4196,7 @@ fn run_live_session_inner(
                 expected_points,
             };
             let gate_outcome = canary::run_canary_phase(&mut gate_inputs)?;
-            // P3A: the boot `Type=notify` point fires at the gate's
+            // The boot `Type=notify` point fires at the gate's
             // terminal verdict — before retention sampling and the
             // measurement window (evidence gathering must not hold
             // boot ordering; the window runs after `READY`).

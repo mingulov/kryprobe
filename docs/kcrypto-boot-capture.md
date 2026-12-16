@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# Boot capture (v0.5.0 P3A)
+# Boot capture
 
 An opt-in systemd capture that reuses the Phase 2 readiness contract
 at boot: the same counted 32-row ahash digest canary gates
