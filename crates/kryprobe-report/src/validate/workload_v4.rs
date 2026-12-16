@@ -349,17 +349,17 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
             }
         }
     }
-    if boundary_word == Some("lifecycle") {
-        if let Some(contexts) = obj.get("contexts").and_then(Value::as_array) {
-            for (index, row) in contexts.iter().enumerate() {
-                if let Some((family, op)) = native_family_op(row, &dictionary)
-                    && !lifecycle_capable(family, op)
-                {
-                    findings.push(bad_shape(
-                        &format!("contexts[{index}].native"),
-                        "lifecycle-capable skcipher/aead request (family,op)",
-                    ));
-                }
+    if boundary_word == Some("lifecycle")
+        && let Some(contexts) = obj.get("contexts").and_then(Value::as_array)
+    {
+        for (index, row) in contexts.iter().enumerate() {
+            if let Some((family, op)) = native_family_op(row, &dictionary)
+                && !lifecycle_capable(family, op)
+            {
+                findings.push(bad_shape(
+                    &format!("contexts[{index}].native"),
+                    "lifecycle-capable skcipher/aead request (family,op)",
+                ));
             }
         }
     }

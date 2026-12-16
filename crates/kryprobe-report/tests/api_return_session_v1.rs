@@ -876,7 +876,8 @@ fn a_complete_session_must_back_its_receipt() {
     let live = live_session();
     let control = live.to_json_bytes().expect("encodes");
     assert_agreement(&control, true, "control");
-    let cases: [(&str, &dyn Fn(&mut serde_json::Value)); 8] = [
+    type Mutation<'a> = &'a dyn Fn(&mut serde_json::Value);
+    let cases: [(&str, Mutation); 8] = [
         ("no rows at all", &|v| v["rows"] = serde_json::json!([])),
         ("canary rows dropped", &|v| {
             v["rows"].as_array_mut().expect("rows").pop();
