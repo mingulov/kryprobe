@@ -223,13 +223,14 @@ faults.
 
 ## `KKEYLEN`: per-identity setkey-length state (32B `VKeyLen`, v0.5.0 P2)
 
-Per-CPU hash `u64 → VKeyLen`, 256 entries, folded by the host (lengths
-that differ across CPUs read as mixed), written by the skcipher/AEAD setkey fexit legs only.
+Per-CPU hash `u64 → VKeyLen`, 256 entries, written by the
+skcipher/AEAD setkey fexit legs only. The host folds the CPUs; lengths
+that differ between them read as mixed.
 The key is the setkey identity hash (family + canonical
 `cra_name`/`cra_driver_name` under the dedicated setkey domain tag —
-identity-scoped, never result/context). The value is last-writer
-scalar state: success/failed tallies, first/last successful lengths,
-the rekey flag, and the last failed errno. Setkey emits no `KAGG`
+identity-scoped, never result/context). The value is scalar
+state: success/failed tallies, first/last successful lengths,
+the rekey flag, and the errno of one observed failure. Setkey emits no `KAGG`
 row and touches no aggregate lane — this map is its only record.
 
 The legs read arg0 (the frontend transform, for the identity chase)
@@ -245,7 +246,7 @@ key material can land here by construction. A missing row means
 | `first_len` | u32 | first successful key length | scalar byte count (kp2 §9; a length, never key bytes) |
 | `last_len` | u32 | last successful key length | scalar byte count (kp2 §9; a length, never key bytes) |
 | `mixed` | u32 | nonzero iff two distinct successful lengths were observed | coverage flag (kp2 §8: rekeyed lengths render unknown, never a guess) |
-| `last_status` | i32 | native errno of the last failed setkey | return/error class (kp2 §9) |
+| `last_status` | i32 | native errno of one failed setkey: the last on its CPU, with no order between CPUs | return/error class (kp2 §9) |
 
 ## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 22 program slots)
 

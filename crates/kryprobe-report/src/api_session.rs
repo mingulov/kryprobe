@@ -303,14 +303,14 @@ mod tests {
                 },
                 SessionBoundaryRow {
                     kh: 8,
-                    tgid: 100,
+                    tgid: 101,
                     calls: 10,
                 },
             ],
             pre_stamp_ns: PRE_STAMP,
             terminal_rows: vec![
                 terminal_row(7, 100, 32),
-                terminal_row(8, 100, 35),
+                terminal_row(8, 101, 35),
                 terminal_row(9, 200, 40),
             ],
             terminal_ns: TERMINAL,

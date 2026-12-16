@@ -88,7 +88,10 @@ fn round_trip_preserves_pre_live_rows_and_excludes_them_from_aggregates() {
     let doc = session(
         vec![
             row(RowPhase::PreLive, 500, 32),
-            row(RowPhase::PreLive, 1_500, 3),
+            ApiReturnRow {
+                tgid: 778,
+                ..row(RowPhase::PreLive, 1_500, 3)
+            },
             row(RowPhase::Measured, 2_000, 32),
             row(RowPhase::Measured, 8_000, 1),
         ],
@@ -877,13 +880,22 @@ fn a_complete_session_must_back_its_receipt() {
     let control = live.to_json_bytes().expect("encodes");
     assert_agreement(&control, true, "control");
     type Mutation<'a> = &'a dyn Fn(&mut serde_json::Value);
-    let cases: [(&str, Mutation); 8] = [
+    let cases: [(&str, Mutation); 11] = [
         ("no rows at all", &|v| v["rows"] = serde_json::json!([])),
         ("canary rows dropped", &|v| {
             v["rows"].as_array_mut().expect("rows").pop();
         }),
         ("canary undercounted", &|v| {
             v["rows"][1]["calls"] = serde_json::json!("31");
+        }),
+        ("canary overcounted", &|v| {
+            v["rows"][1]["calls"] = serde_json::json!("33");
+        }),
+        ("canary failed", &|v| {
+            v["rows"][1]["result"] = serde_json::json!(1);
+        }),
+        ("no driven aggregate calls", &|v| {
+            v["readiness"]["driven_agg_calls"] = serde_json::json!("0");
         }),
         ("canary of another process", &|v| {
             v["rows"][1]["tgid"] = serde_json::json!(778);

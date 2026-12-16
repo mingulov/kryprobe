@@ -16,10 +16,17 @@ As root, for one kernel only. The rescue entry stays unchanged. Save the
 current arguments first; turning the recipe off restores them:
 
 ```sh
-kernel=$(grubby --default-kernel)
-echo "$kernel" > /root/boot-trace.kernel
-grubby --info="$kernel" | sed -n 's/^args="\(.*\)"$/\1/p' > /root/boot-trace.args
-cat /root/boot-trace.kernel /root/boot-trace.args   # both must have content
+mkdir -m 700 /root/boot-trace && cd /root/boot-trace &&
+grubby --default-kernel > kernel &&
+grubby --info="$(cat kernel)" | sed -n 's/^args="\(.*\)"$/\1/p' > args
+cat kernel args   # both must have content, or stop here
+```
+
+`mkdir` fails if you did this before. Then keep the saved files: they hold
+the arguments from before the first try. Continue with:
+
+```sh
+kernel=$(cat /root/boot-trace/kernel)
 for f in crypto_alloc_tfm_node crypto_ahash_digest crypto_shash_digest; do
     grep -x "$f" /sys/kernel/tracing/available_filter_functions || echo "MISSING: $f"
 done
@@ -79,11 +86,16 @@ the traced calls of each process equalled KryProbe's rows exactly.
 Put the saved arguments back, whatever they were, and compare:
 
 ```sh
-kernel=$(cat /root/boot-trace.kernel)
+cd /root/boot-trace
+kernel=$(cat kernel)
 now=$(grubby --info="$kernel" | sed -n 's/^args="\(.*\)"$/\1/p')
-grubby --update-kernel="$kernel" --remove-args="$now" --args="$(cat /root/boot-trace.args)"
-grubby --info="$kernel" | sed -n 's/^args="\(.*\)"$/\1/p' | diff - /root/boot-trace.args && echo restored
+[ -s args ] && [ -n "$now" ] &&
+grubby --update-kernel="$kernel" --remove-args="$now" --args="$(cat args)"
+grubby --info="$kernel" | sed -n 's/^args="\(.*\)"$/\1/p' | diff - args && echo restored
 ```
+
+This also undoes any other change made to these arguments since then.
+Once it prints `restored`, delete `/root/boot-trace`.
 
 A kernel update copies the arguments to the new entry. Remove them there
 too: `grubby --info=ALL | grep -B2 ftrace=` lists every entry that has

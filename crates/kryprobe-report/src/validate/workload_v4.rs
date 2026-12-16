@@ -275,7 +275,7 @@ fn key_length_shape_ok(value: &Value) -> bool {
                 && obj
                     .get("errno")
                     .and_then(Value::as_i64)
-                    .is_some_and(|n| n >= i64::from(i32::MIN) && n <= i64::from(i32::MAX))
+                    .is_some_and(|n| n != 0 && i32::try_from(n).is_ok())
                 && obj.get("attempts").is_some_and(is_positive_count)
         }
         Some("unknown") => {

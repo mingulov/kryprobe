@@ -971,7 +971,11 @@ impl FakeBoot {
             "dracut",
             &format!("echo \"$*\" >> \"$0.calls\"\nmode=$2 out=$4\n{dracut_body}"),
         );
-        boot.tool("lsinitrd", "cat \"$1\"");
+        // Like the real one, it prints what it can before it fails.
+        boot.tool(
+            "lsinitrd",
+            "cat \"$1\"; case $1 in */cut.img) exit 1 ;; esac",
+        );
         boot
     }
 
@@ -1123,7 +1127,7 @@ fn update_initramfs_survives_interruption_and_overlap() {
 
 #[test]
 fn update_initramfs_requires_an_independent_entry() {
-    let cases: [(&str, &str, &str); 6] = [
+    let cases: [(&str, &str, &str); 7] = [
         ("same image", "/vmlinuz-0-rescue", "/initramfs-6.12.img"),
         ("alias", "/vmlinuz-0-rescue", "/alias.img"),
         (
@@ -1133,12 +1137,14 @@ fn update_initramfs_requires_an_independent_entry() {
         ),
         ("missing image", "/vmlinuz-0-rescue", "/gone.img"),
         ("empty image", "/vmlinuz-0-rescue", "/empty.img"),
+        ("cut-off image", "/vmlinuz-0-rescue", "/cut.img"),
         ("missing kernel", "/vmlinuz-gone", "/initramfs-0-rescue.img"),
     ];
     for (why, linux, initrd) in cases {
         let boot = FakeBoot::working();
         std::os::unix::fs::symlink(IMAGE, boot.path("boot/alias.img")).expect("symlink");
         std::fs::write(boot.path("boot/empty.img"), "").expect("write");
+        std::fs::write(boot.path("boot/cut.img"), "header\n").expect("write");
         boot.entry("rescue", linux, initrd);
         boot.assert_refused("add", "no other bootable entry");
         assert!(

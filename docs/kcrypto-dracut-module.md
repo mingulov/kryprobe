@@ -54,8 +54,10 @@ show up as a failed unit.
 `update-initramfs.sh` builds the new image beside the current one, checks
 it, and only then renames it into place. A failed build changes nothing.
 It refuses to run unless another boot entry (normally the rescue entry)
-has its own kernel and readable images and works without the image it replaces, and it keeps the first image without
-KryProbe as `/boot/initramfs-<version>.img.pre-kryprobe`. It never replaces
+exists that does not use the image being replaced, and whose kernel and
+images are there and can be listed. It cannot tell whether that entry
+boots; try it once before you start. The script keeps the first image
+without KryProbe as `/boot/initramfs-<version>.img.pre-kryprobe`. It never replaces
 that copy: after a host change that the image needs, such as a new storage
 driver, delete the copy before the next `add`.
 
