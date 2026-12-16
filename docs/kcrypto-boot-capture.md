@@ -38,6 +38,11 @@ systemctl enable kryprobe-boot.service
 - `TimeoutStartSec=30s`: the single bound, systemd process execution
   to `live_since`. On expiry systemd kills the capture and the owned
   failure handler synthesizes the receipt (below).
+- `SIGTERM` after `READY` ends the window early and keeps the evidence:
+  the session records `interrupted` with stop reason `sigterm`. Before
+  `READY` it kills the capture, so a stuck attach never holds the boot
+  past its bound. `TimeoutStopSec=15s` bounds the write-out, and
+  `Before=initrd-switch-root.target` makes an initramfs wait for it.
 - `ExecStopPost=… boot finalize`: runs on every stop (success, error,
   timeout kill) and always exits 0.
 - `ExecStopPost=-/usr/bin/systemctl start --no-block kryprobe-boot-persist.service`:
@@ -95,7 +100,7 @@ The ordering targets are explicit reviewable constants
 
 | Unit | Wants | Before | After |
 |------|-------|--------|-------|
-| `kryprobe-boot.service` | `cryptsetup-pre.target` | `cryptsetup-pre.target`, `cryptsetup.target` | — |
+| `kryprobe-boot.service` | `cryptsetup-pre.target` | `cryptsetup-pre.target`, `cryptsetup.target`, `initrd-switch-root.target` | — |
 | `kryprobe-boot-persist.service` | — | — | `local-fs.target` (triggered by `kryprobe-boot.service` after finalize) |
 
 Every generated `systemd-cryptsetup@…` unit carries
@@ -178,7 +183,7 @@ copies (they name only the binary plus the leg).
 
 | Case | Capture leg | Finalize leg | Boot |
 |------|-------------|--------------|------|
-| 32/32 live | emits session + renders + timing; `READY` at `live_since`; exit 0/3 | persists verdict, no synthesis | continues |
+| 32/32 live, window complete or ended by `SIGTERM` | emits session + renders + timing; `READY` at `live_since`; exit 0 (3 when the terminal reconcile failed) | persists verdict, no synthesis | continues |
 | Decided refusal (31/32, overcount, attach shortfall, …) | emits refusal session + timing; `READY` with the R reason; exit 4 | persists verdict, no synthesis | continues |
 | Typed pre-gate error (missing object, denial, internal) | `failure.txt` + null timing, NO session; `READY` with the error; exit 4/1 | synthesizes `canary_attach_shortfall:hook=unknown,bucket=unobserved` | continues |
 | `TimeoutStartSec` kill | dead (no `READY`; ordering releases on the failed state) | synthesizes `canary_timeout:seen=0,elapsed_ms=<t0-measured, else unknown>` | continues |
@@ -246,119 +251,3 @@ Each flag beats its env override beats the default:
 Boot ids validate as UUID-shaped (`[0-9a-fA-F-]`, ≤128 bytes) at the
 parse layer for flags and at the leg for env. `boot capture` also
 takes `--duration` (1–86400, default 30) and `--token`.
-
-## Failure induction (P3D handoff)
-
-All recipes run on the LUKS guest; each must leave boot continuing
-with an explicit incomplete receipt:
-
-- Missing object: move the installed BPF objects aside
-  (`<prefix>/bin/kryprobe-bpf/kcrypto.bpf.o`), boot, expect exit 4,
-  `failure.txt`, and the synthesized R7 receipt; restore, reboot.
-- Attach failure: boot a kernel whose BTF lacks the digest hook (or
-  with BTF unreadable), expect the R7 emit path (or the typed-error
-  synthesize path) with `live_since` withheld.
-- Gate-decision leg (raised bound): add a drop-in RAISING the bound
-  (`systemctl edit kryprobe-boot` → `[Service] TimeoutStartSec=120s`)
-  so the gate's 30 s post-issuance wait completes before systemd can
-  act (under the stock 30 s bound systemd always wins the race, and
-  any wait-needing path lands as a systemd kill instead). Boot and
-  expect exactly one of: live (`READY` at `live_since`, a live
-  session, `exec_to_live_ms` measured from the leg-entry t0,
-  `SYNTHESIZED=0`), or a GATE-DECIDED refusal — the gate's own R
-  reason with its measured elapsed (e.g.
-  `canary_undercount:seen=31,expected=32`), `SYNTHESIZED=0`, and the
-  gate's journal lines (`kryprobe: live canary=…` /
-  `kryprobe: not live …`). A synthesized receipt (`SYNTHESIZED=1`,
-  no gate lines) on this leg is ambiguous until disambiguated:
-  `failure.txt` PRESENT means a typed pre-gate error reached finalize
-  (the R7 path), NOT a systemd kill; only `failure.txt` absent plus
-  `Result=timeout` plus the PID 1 START-timeout record (`start operation
-  timed out` for the unit — not `stop operation timed out`, which proves
-  a stop-phase expiry instead) proves systemd killed first — investigate
-  either way, and never accept an undisambiguated synth as the gate verdict.
-  Remove the drop-in afterwards.
-- 31/32 shortfall stimulus (P3D-owned, must perturb KryProbe's own-TGID
-  tally): the undercount counts own-tgid digest observations only
-  (`tally_canary` joins `who` rows to KryProbe's own TGID), so any
-  foreign-TGID stimulus — notably a separate noise service of any
-  kind — provably cannot move the own tally; foreign traffic
-  does not veto a live verdict either (the own-32-plus-foreign
-  control `r10_foreign_error_rows_do_not_veto_live` in
-  `live/canary.rs` goes live beside foreign rows) — foreign rows
-  simply never join the tally. Documented dead-ends (do not re-try):
-  fd-limit or
-  other partial issuance (the `truth.digests != 32` check returns
-  `Internal`, i.e. R7 synthesis, never R1); map/drop pressure (sticky
-  loss evidence decides R6/R10 at timeout end, never R1). Bar for a
-  stimulus: deterministic, own-TGID only, clean (no sticky evidence),
-  observed end-to-end under the raised-bound leg above with
-  `SYNTHESIZED=0`. The exact-31 guest leg is REQUIRED by r4
-  acceptance (induced 31/32-canary cases must leave an explicit
-  receipt on the guest): if no stimulus clears that bar, ESCALATE —
-  record the missing guest receipt as an explicit gap; do NOT
-  silently fall back to the unit proof. The scripted-sensor suite
-  (`r1_partial_count_is_undercount` in `live/canary.rs`) covers 31/32
-  classification in CI regardless, and the guest still proves the
-  end-to-end gate-decision path via this leg's live outcome plus the
-  fast-firing refusal legs (attach shortfall R7) — record which leg
-  carried the R1 evidence.
-- `TimeoutStartSec` leg (systemd kill, lowered bound): add a drop-in
-  lowering the bound AND stalling pre-gate (`systemctl edit kryprobe-boot` →
-  `[Service] TimeoutStartSec=100ms` plus
-  `Environment=KRYPROBE_BOOT_INDUCTION_STALL_MS=30000`), boot, expect the kill
-  DURING the controlled stall plus a SYNTHESIZED `canary_timeout:seen=0,elapsed_ms=…`
-  (t0-measured ≈ 100 ms, or `unknown` when no t0 stamp survived — never the stock
-  30000); `SYNTHESIZED=1`, no gate journal lines. The stall is induction-only
-  (honored only through this drop-in — the packaged units never set it, pinned
-  by test): it fires after the t0 stamp write and before the gate wait, so the
-  30 s sleep exceeds the 100 ms bound 300× — on a guest that reaches the stall,
-  the kill lands in the stall, pre-gate and pre-READY. Reaching the stall is
-  NOT guaranteed: a slow guest can time out before the pre-stall marker, so
-  acceptance is marker-gated — the pre-stall line plus no post-stall line plus
-  the PID 1 START-timeout record prove the kill landed in the stall. A timeout
-  before the pre-stall marker leaves the run UNPROVEN: re-run the leg — never
-  a pass, never a failure verdict. No startup-timing argument can ground this
-  leg instead: the canary's
-  30 s window is a deadline, not a minimum (first-seen 32 plus its immediate
-  confirm can declare live without waiting). The 100 ms value is exact: it sits
-  ~2 decades above exec-to-t0-stamp latency (µs–ms), so the t0 stamp survives and
-  the elapsed is measured ≈ 100 ms rather than `unknown`, and ~2 decades below
-  the 30 s stall, so scheduling jitter cannot bridge the gap — and the leg
-  completes in well under a second.
-  Prove the kill with the actual systemd result: `Result=timeout` on
-  the capture unit (`systemctl show kryprobe-boot.service`) — the
-  lowered bound plus a synth receipt alone does not prove a
-  pre-`READY` stall (a fast typed failure synthesizes identically) —
-  and require `failure.txt` ABSENT (a present handoff means the
-  typed-error path, not the kill). `Result=timeout` alone still
-  admits a stop-phase timeout, so also require the PID 1
-  START-timeout record: the journal line `start operation timed out`
-  for `kryprobe-boot.service` (not `stop operation timed out`), plus the
-  journal pre-stall line (`induction stall: sleeping 30000 ms before the gate`)
-  with NO post-stall line (`induction stall complete`) — killed in the stall.
-  READY-observed means the leg INVALID: if the journal shows `READY`
-  was reached, re-run the leg — a `READY` boot never passes the kill
-  leg. Remove the drop-in.
-- Success control: an unperturbed boot must show `live_since`,
-  `exec_to_live_ms ≤ 30000`, and at least one non-canary
-  kernel-crypto row before the first cryptsetup device-mapper load.
-- Per-outcome checks (every leg above — assert each outcome
-  individually, never a single "healthy"): (1) the capture unit state
-  matches the leg — `failed` (`is-failed kryprobe-boot.service`) with
-  the leg's verdict (`Result=timeout` on the kill leg,
-  `Result=exit-code` on refusal legs; the finalize `ExecStopPost`
-  exiting 0 does not clear the unit result) versus success on the
-  live/control legs; (2) boot reached its target
-  (`multi-user.target` active) even on failed-unit legs; (3) persist
-  succeeded (`Result=success` on `kryprobe-boot-persist.service`, NOT
-  failed), the store holds the boot-ID directory
-  (`/var/lib/kryprobe/boot/<boot-id>/` with the complete bundle +
-  `SHA256SUMS`), and the journal shows a `boot persist` success after
-  the `boot finalize` lines. Note `systemctl is-system-running`
-  reports `degraded` on any failed-unit leg (the failed capture unit
-  counts) —
-  that is the EXPECTED systemd state there, not a boot failure. The
-  `TimeoutStartSec` leg must still persist via the trigger: the
-  synthesized R3 receipt reaches the store even though the capture
-  was killed.

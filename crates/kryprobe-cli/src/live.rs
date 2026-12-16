@@ -3245,7 +3245,7 @@ fn drive_lifecycle_session_inner(
         .end_ns
         .map(|end| end.saturating_sub(coverage.aggregate_counts.interval.start_ns));
     let lifecycle_stop_reason = if interrupted {
-        Some("sigint".to_owned())
+        Some(kryprobe_privilege::host::stop_signal_reason().to_owned())
     } else if cap_stopped {
         Some(LIFECYCLE_CAP_STOP_REASON.to_owned())
     } else {
@@ -3796,7 +3796,7 @@ pub(crate) fn assemble_outcome_api_session(
             .receipt
             .failure_reason
             .clone()
-            .unwrap_or_else(|| "sigint".to_owned());
+            .unwrap_or_else(|| kryprobe_privilege::host::stop_signal_reason().to_owned());
         (ApiTerminalState::Interrupted, Some(reason))
     } else if refused {
         let reason = inputs.receipt.failure_reason.clone().ok_or_else(|| {
@@ -3904,7 +3904,7 @@ pub(crate) fn aggregate_capture_window(
                 .canary_receipt
                 .as_ref()
                 .and_then(|receipt| receipt.failure_reason.clone())
-                .unwrap_or_else(|| "sigint".to_owned()),
+                .unwrap_or_else(|| kryprobe_privilege::host::stop_signal_reason().to_owned()),
         )
     } else {
         outcome

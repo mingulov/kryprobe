@@ -59,6 +59,10 @@ kryprobe_check_file() {
 }
 
 check() {
+    # Never in a kdump image: after a panic the crash kernel must save
+    # the dump, not wait for a capture to attach. mkdumprd exports this
+    # marker, and the kdump modules key on it too.
+    [ -z "${IN_KDUMP-}" ] || return 1
     kryprobe_check_file "$KRYPROBE_PREFIX/bin/kryprobe" x || return 1
     kryprobe_check_file "$KRYPROBE_PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o" f || return 1
     # No lifecycle-object probe: boot capture runs the aggregate
