@@ -62,7 +62,8 @@ independent_entry() {
         [ -f "$file" ] || return 1
         [ "$file" -ef "$IMAGE" ] && return 1
         # An empty or cut-off image would not boot either.
-        [ -n "$(lsinitrd "$file" 2>/dev/null)" ] || return 1
+        listing=$(lsinitrd "$file" 2>/dev/null) || return 1
+        [ -n "$listing" ] || return 1
         images=$((images + 1))
     done
     [ "$images" -gt 0 ]

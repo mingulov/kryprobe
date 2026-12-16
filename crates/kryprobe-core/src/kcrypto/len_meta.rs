@@ -298,6 +298,12 @@ fn width_lens(value: u32, mixed: u32, known: u64, chase_unknown: u64, queued: u6
 /// (fail-closed toward `Partial`/`Unknown`, reasoned
 /// [`LenUnknownReason::ChaseUnreadable`: a twin skip is a twin-side
 /// read failure, never a queued observation).
+///
+/// The twin adds exactly one `auth_known` or `auth_unknown` per
+/// non-queued call. A lower total means its program did not run for
+/// some calls (the kernel skipped it, or the closing fence refused it):
+/// those join the unknown count the same way, so a length nobody read
+/// never shows as a known zero.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn aead_evidence_from_fold(
@@ -335,16 +341,21 @@ pub fn aead_evidence_from_fold(
             authsize: unknown,
         };
     }
+    let observed = auth_known.saturating_add(auth_unknown);
+    let unread = calls
+        .saturating_sub(queued)
+        .saturating_sub(observed)
+        .max(twin_drops);
     AeadRowEvidence {
         assoclen: byte_lens(
             assoc_bytes,
-            assoc_unknown.saturating_add(twin_drops),
+            assoc_unknown.saturating_add(unread),
             calls,
             queued,
         ),
         cryptlen: byte_lens(
             crypt_bytes,
-            crypt_unknown.saturating_add(twin_drops),
+            crypt_unknown.saturating_add(unread),
             calls,
             queued,
         ),
@@ -352,7 +363,7 @@ pub fn aead_evidence_from_fold(
             auth_value,
             auth_mixed,
             auth_known,
-            auth_unknown.saturating_add(twin_drops),
+            auth_unknown.saturating_add(unread),
             queued,
         ),
     }

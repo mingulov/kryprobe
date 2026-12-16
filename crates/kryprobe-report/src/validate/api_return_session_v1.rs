@@ -741,7 +741,7 @@ pub(crate) fn validate_readiness(
         "readiness.foreign_error_rows",
         findings,
     );
-    digits_shape(
+    let driven_agg = digits_shape(
         readiness.get("driven_agg_calls"),
         "readiness.driven_agg_calls",
         findings,
@@ -751,15 +751,19 @@ pub(crate) fn validate_readiness(
         "readiness.driven_who_calls",
         findings,
     );
-    // The canary's own calls are part of the caller rows it was counted
-    // from.
-    if live_declared
-        && let (Some(seen), Some(driven)) = (seen, driven_who)
-        && driven < seen
-    {
-        findings.push(V2Finding::InvalidCombination {
-            detail: "live declaration with fewer driven caller calls than canary_seen".to_string(),
-        });
+    // Both tallies include the canary's own calls.
+    for (tally, driven) in [
+        ("driven_agg_calls", driven_agg),
+        ("driven_who_calls", driven_who),
+    ] {
+        if live_declared
+            && let (Some(seen), Some(driven)) = (seen, driven)
+            && driven < seen
+        {
+            findings.push(V2Finding::InvalidCombination {
+                detail: format!("live declaration with {tally} below canary_seen"),
+            });
+        }
     }
     if !matches!(
         readiness.get("ktot_gap"),
@@ -1020,7 +1024,8 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
 }
 
 /// Whether a complete session still holds the canary calls its receipt
-/// counted: pre-live rows of the capturing process (ahash digest sha256).
+/// counted: exactly 32 pre-live calls of the capturing process (ahash
+/// digest sha256), all successful. The live gate refuses anything else.
 /// Failed and interrupted sessions already say their evidence is short.
 fn canary_rows_retained(obj: &Map<String, Value>) -> bool {
     if obj
@@ -1037,18 +1042,20 @@ fn canary_rows_retained(obj: &Map<String, Value>) -> bool {
     let Some(capture_tgid) = obj.get("readiness").and_then(|r| r.get("capture_tgid")) else {
         return true; // reported as a shape finding
     };
-    let calls: u64 = rows
-        .iter()
-        .filter(|row| {
-            row["phase"] == "pre_live"
-                && row["tgid"] == *capture_tgid
-                && row["family"] == 3
-                && row["op"] == 5
-                && row["algorithm"] == "sha256"
-        })
-        .filter_map(|row| digits_u64(row.get("calls")))
-        .fold(0, u64::saturating_add);
-    calls >= 32
+    let mut canary = rows.iter().filter(|row| {
+        row["phase"] == "pre_live"
+            && row["tgid"] == *capture_tgid
+            && row["family"] == 3
+            && row["op"] == 5
+            && row["algorithm"] == "sha256"
+    });
+    let calls = canary.try_fold(0u64, |sum, row| {
+        if row["result"] != 0 {
+            return None;
+        }
+        sum.checked_add(digits_u64(row.get("calls"))?)
+    });
+    calls == Some(32)
 }
 
 fn validate_rows(

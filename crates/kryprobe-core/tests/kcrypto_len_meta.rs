@@ -167,11 +167,38 @@ fn genuine_zero_sums_stay_known_zero() {
     assert_eq!(ev.authsize, LenState::Known { bytes: 0 });
 }
 
+/// The length program did not run for some or all calls: the sums hold
+/// what it did read, and the rest is unknown instead of zero.
+#[test]
+fn calls_without_a_length_observation_are_unknown_not_zero() {
+    let none = derive(0, 0, 0, 0, 0, 0, 0, 0, 1, 0);
+    let unread = LenState::Unknown(LenUnknownReason::ChaseUnreadable);
+    assert_eq!(
+        (none.assoclen, none.cryptlen, none.authsize),
+        (unread, unread, unread)
+    );
+    let one_of_two = derive(16, 0, 4096, 0, 16, 0, 1, 0, 2, 0);
+    for (lens, bytes) in [
+        (one_of_two.assoclen, 16),
+        (one_of_two.cryptlen, 4096),
+        (one_of_two.authsize, 16),
+    ] {
+        assert_eq!(
+            lens,
+            LenState::Partial {
+                bytes,
+                unknown_events: 1,
+                reason: LenUnknownReason::ChaseUnreadable,
+            }
+        );
+    }
+}
+
 #[test]
 fn unreadable_chases_degrade_to_partial_then_unknown() {
     // Some valid reads + some chase failures: partial sums with
     // the exact unknown-event count.
-    let ev = derive(100, 2, 1120, 0, 16, 0, 5, 0, 7, 0);
+    let ev = derive(100, 2, 1120, 0, 16, 0, 7, 0, 7, 0);
     assert_eq!(
         ev.assoclen,
         LenState::Partial {
@@ -328,7 +355,7 @@ fn twin_skips_forbid_exact_known() {
     );
     // A partial floor degrades to Partial (the valid subset sum
     // stands, the skips join the unknown count — never queued).
-    let ev = derive_full(100, 0, 1120, 0, 16, 0, 5, 0, 7, 0, true, true, true, 1);
+    let ev = derive_full(100, 0, 1120, 0, 16, 0, 6, 0, 7, 0, true, true, true, 1);
     assert_eq!(
         ev.assoclen,
         LenState::Partial {

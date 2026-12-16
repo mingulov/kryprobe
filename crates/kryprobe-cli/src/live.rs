@@ -544,7 +544,21 @@ pub struct TerminalReconcile {
     /// when that could not be measured). The maps reconcile perfectly
     /// without them, so only this counter can show the loss.
     pub kernel_misses: Option<u64>,
+    /// Calls a hook saw but left uncounted, per `KDROP_SITES` site.
+    /// They reach no map either.
+    pub drops: [u64; 8],
 }
+
+/// Uncounted calls across the sites that mean loss: every site below the
+/// expected destroy skip.
+fn unexpected_drops(drops: &[u64; 8]) -> u64 {
+    drops[..KDROP_DESTROY]
+        .iter()
+        .fold(0, |acc, count| acc.saturating_add(*count))
+}
+
+/// The longest `stop_reason` a session may carry.
+const STOP_REASON_MAX: usize = 256;
 
 impl TerminalReconcile {
     /// Fails the session closed when any terminal evidence shows
@@ -595,11 +609,27 @@ impl TerminalReconcile {
             Some(misses) => reasons.push(format!("terminal_misses:kernel={misses}")),
             None => reasons.push("terminal_misses:unmeasured".to_owned()),
         }
-        if reasons.is_empty() {
-            None
-        } else {
-            Some(reasons.join(";"))
+        if unexpected_drops(&self.drops) > 0 {
+            let sites: Vec<String> = KDROP_SITES[..KDROP_DESTROY]
+                .iter()
+                .zip(self.drops)
+                .filter(|(_, count)| *count > 0)
+                .map(|(site, count)| format!("{site}={count}"))
+                .collect();
+            reasons.push(format!("terminal_drops:{}", sites.join(",")));
         }
+        let mut joined = reasons.first()?.clone();
+        for reason in &reasons[1..] {
+            // A session with too long a reason would be refused, and the
+            // evidence lost with it.
+            if joined.len() + reason.len() + ";more".len() >= STOP_REASON_MAX {
+                joined.push_str(";more");
+                break;
+            }
+            joined.push(';');
+            joined.push_str(reason);
+        }
+        Some(joined)
     }
 }
 
@@ -1324,15 +1354,9 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     }
     // Only measured pre-KTOT skips or identity overflows establish loss.
     // Non-atomic map skew remains Unknown even when the difference is zero.
-    let mut unexpected_drops = 0u64;
-    for (site, count) in m.drops.iter().enumerate() {
-        if site < KDROP_DESTROY {
-            unexpected_drops = unexpected_drops.saturating_add(*count);
-        }
-    }
     let measured_misses = m.kernel_misses.unwrap_or(0);
     let mut aggregate_counts = dim(
-        if unexpected_drops > 0
+        if unexpected_drops(&m.drops) > 0
             || m.overflow_identities > 0
             || m.ctx_overflow_identities > 0
             || measured_misses > 0
@@ -2178,6 +2202,7 @@ pub(crate) fn reconcile_terminal_sample(
         overflow_identities,
         ctx_overflow_identities,
         kernel_misses,
+        drops: terminal.drops,
     })
 }
 
@@ -3637,8 +3662,17 @@ pub(crate) struct ApiSessionInputs<'a> {
     pub(crate) coverage: AttachCoverage,
 }
 
-/// Every `(cgroup, uid, start_ns)` the context map saw per `(kh, tgid)`.
-pub(crate) type SessionContexts = HashMap<(u64, u32), Vec<(u64, u32, u64)>>;
+/// One process identity the context map saw, with its calls.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeenContext {
+    pub(crate) cgroup: u64,
+    pub(crate) uid: u32,
+    pub(crate) start_ns: u64,
+    pub(crate) calls: u64,
+}
+
+/// Every identity the context map saw per `(kh, tgid)`.
+pub(crate) type SessionContexts = HashMap<(u64, u32), Vec<SeenContext>>;
 
 /// The uid the kernel itself uses for "no uid" (`(uid_t)-1`). With cgroup
 /// id 0 it marks a session row whose calls came from several identities.
@@ -3670,8 +3704,8 @@ pub(crate) fn api_session_kernel_identity() -> String {
 /// never the join's. `start_ns` enriches only on a UNIQUE KCTX match —
 /// ambiguous or unenriched rows read explicit 0, never a guessed
 /// lifetime. `KWHO` keeps the identity of a process's first call, so when
-/// the process changed cgroup or uid in between, or the context map has
-/// nothing for it, the row keeps its count
+/// the process changed cgroup or uid in between, or the context map does
+/// not account for every call, the row keeps its count
 /// and reads cgroup 0 and [`UID_UNAVAILABLE`]: nothing shows that the
 /// first identity made all of those calls.
 fn api_session_terminal_rows(
@@ -3693,15 +3727,19 @@ fn api_session_terminal_rows(
         let seen = contexts
             .get(&(who.kh, who.tgid))
             .map_or(&[][..], Vec::as_slice);
-        let one_identity = seen
+        // Every counted call must belong to the identity shown. A context
+        // map that filled up can hold one identity and miss the next.
+        let confirmed = seen
             .iter()
-            .all(|(cgroup, uid, _)| (*cgroup, *uid) == (who.cgroup, who.uid));
+            .all(|ctx| (ctx.cgroup, ctx.uid) == (who.cgroup, who.uid))
+            && seen
+                .iter()
+                .try_fold(0u64, |sum, ctx| sum.checked_add(ctx.calls))
+                == Some(who.calls);
         let (cgroup_id, uid, start_ns) = match seen {
-            // No context for a counted caller: nothing confirms who it was.
-            [] => (0, UID_UNAVAILABLE, 0),
-            [(_, _, start)] if one_identity => (who.cgroup, who.uid, *start),
-            _ if one_identity => (who.cgroup, who.uid, 0),
-            _ => (0, UID_UNAVAILABLE, 0),
+            _ if !confirmed => (0, UID_UNAVAILABLE, 0),
+            [only] => (who.cgroup, who.uid, only.start_ns),
+            _ => (who.cgroup, who.uid, 0),
         };
         rows.push(SessionTerminalRow {
             kh: who.kh,
@@ -4285,7 +4323,12 @@ fn run_live_session_inner(
                         contexts
                             .entry((row.key.kh, row.key.tgid))
                             .or_default()
-                            .push((row.key.cgroup, row.key.uid, row.key.start_ns));
+                            .push(SeenContext {
+                                cgroup: row.key.cgroup,
+                                uid: row.key.uid,
+                                start_ns: row.key.start_ns,
+                                calls: row.val.calls,
+                            });
                     }
                     let api_session = match assemble_outcome_api_session(ApiSessionInputs {
                         receipt: &receipt,
@@ -4446,7 +4489,12 @@ fn run_live_session_inner(
                         contexts
                             .entry((row.context.kh, row.context.tgid))
                             .or_default()
-                            .push((row.context.cgroup, row.context.uid, row.context.start_ns));
+                            .push(SeenContext {
+                                cgroup: row.context.cgroup,
+                                uid: row.context.uid,
+                                start_ns: row.context.start_ns,
+                                calls: row.calls,
+                            });
                     }
                 } else {
                     let walked = concrete
@@ -4457,7 +4505,12 @@ fn run_live_session_inner(
                         contexts
                             .entry((row.key.kh, row.key.tgid))
                             .or_default()
-                            .push((row.key.cgroup, row.key.uid, row.key.start_ns));
+                            .push(SeenContext {
+                                cgroup: row.key.cgroup,
+                                uid: row.key.uid,
+                                start_ns: row.key.start_ns,
+                                calls: row.val.calls,
+                            });
                     }
                 }
                 assemble_outcome_api_session(ApiSessionInputs {
@@ -6662,7 +6715,46 @@ mod tests {
             overflow_identities: 0,
             ctx_overflow_identities: 0,
             kernel_misses: Some(0),
+            drops: [0, 0, 0, 0, 0, 9, 0, 0],
         }
+    }
+
+    /// A hook that gave up on a call left no trace in the maps; the
+    /// expected destroy skips in the clean fixture are no loss.
+    #[test]
+    fn uncounted_calls_fail_an_otherwise_clean_terminal() {
+        let reconcile = TerminalReconcile {
+            drops: [0, 0, 1, 4, 0, 9, 0, 0],
+            ..clean_reconcile()
+        };
+        assert_eq!(
+            reconcile.failed_reasons().as_deref(),
+            Some("terminal_drops:arg_null=1,chase_fail=4")
+        );
+    }
+
+    /// Everything wrong at once still gives a reason a session accepts.
+    #[test]
+    fn the_worst_terminal_reason_fits_a_session() {
+        let worst = TerminalReconcile {
+            gap: Some(u64::MAX),
+            counted_agg_calls: u64::MAX,
+            counted_who_calls: 0,
+            queue_drops: u64::MAX,
+            backlog_bytes: u64::MAX,
+            busy: true,
+            fence_pending: true,
+            ring_drops: u64::MAX,
+            who_drops: u64::MAX,
+            queued_omissions: u64::MAX,
+            overflow_identities: u64::MAX,
+            ctx_overflow_identities: u64::MAX,
+            kernel_misses: Some(u64::MAX),
+            drops: [u64::MAX; 8],
+        };
+        let reason = worst.failed_reasons().expect("failed");
+        assert!(reason.len() <= STOP_REASON_MAX, "{}", reason.len());
+        assert!(reason.starts_with("terminal_gap:") && reason.ends_with(";more"));
     }
 
     /// Skipped program runs leave no trace in the maps, so a session
@@ -6704,7 +6796,16 @@ mod tests {
             end_ns: 9,
             fence_quiescent: true,
         };
-        let row = |seen: Vec<(u64, u32, u64)>| {
+        let row = |seen: &[(u64, u32, u64, u64)]| {
+            let seen = seen
+                .iter()
+                .map(|&(cgroup, uid, start_ns, calls)| SeenContext {
+                    cgroup,
+                    uid,
+                    start_ns,
+                    calls,
+                })
+                .collect();
             let contexts = SessionContexts::from([((7, 1200), seen)]);
             let rows = api_session_terminal_rows(&stashed, &contexts);
             (
@@ -6714,18 +6815,21 @@ mod tests {
                 rows[0].calls,
             )
         };
-        assert_eq!(row(vec![(42, 1000, 555)]), (42, 1000, 555, 100));
+        assert_eq!(row(&[(42, 1000, 555, 100)]), (42, 1000, 555, 100));
         assert_eq!(
-            row(vec![(42, 1000, 555), (42, 1000, 777)]),
+            row(&[(42, 1000, 555, 60), (42, 1000, 777, 40)]),
             (42, 1000, 0, 100),
             "two lifetimes, one identity"
         );
-        assert_eq!(row(Vec::new()), (0, UID_UNAVAILABLE, 0, 100));
-        for moved in [(43, 1000, 555), (42, 0, 555)] {
-            assert_eq!(
-                row(vec![(42, 1000, 555), moved]),
-                (0, UID_UNAVAILABLE, 0, 100)
-            );
+        let unavailable = (0, UID_UNAVAILABLE, 0, 100);
+        for (what, seen) in [
+            ("no context", &[][..]),
+            ("moved cgroup", &[(42, 1000, 555, 10), (43, 1000, 555, 90)]),
+            ("changed uid", &[(42, 1000, 555, 10), (42, 0, 555, 90)]),
+            ("the move found the map full", &[(42, 1000, 555, 10)]),
+            ("more calls than counted", &[(42, 1000, 555, 101)]),
+        ] {
+            assert_eq!(row(seen), unavailable, "{what}");
         }
     }
 

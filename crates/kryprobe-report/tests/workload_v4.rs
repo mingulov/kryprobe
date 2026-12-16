@@ -702,6 +702,17 @@ fn v4_mutations_refuse_at_decode() {
     );
     refuse(
         &|v| {
+            v["contexts"][0]["key_length"] =
+                serde_json::json!({"state": "failed", "errno": 0, "attempts": "1"});
+        },
+        "failed key length with a success code",
+    );
+    let mut failed = good.clone();
+    failed["contexts"][0]["key_length"] =
+        serde_json::json!({"state": "failed", "errno": -22, "attempts": "1"});
+    assert_eq!(workload_v4::validate_workload_v4(&failed), Vec::new());
+    refuse(
+        &|v| {
             v["contexts"][0]["native"]["family"] = serde_json::json!(3);
         },
         "AEAD lengths on a hash row",

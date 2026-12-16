@@ -139,7 +139,7 @@ line is always measured.
 
 In the session file each row belongs to one process (`tgid`). When that
 process changed cgroup or user during the capture, or the capture cannot
-confirm who it was, the row keeps its count and reads `cgroup_id` `"0"`,
+account for every call, the row keeps its count and reads `cgroup_id` `"0"`,
 `uid` 4294967295 and `start_ns` `"0"`.
 
 A workload row's `key_length` belongs to the row's algorithm and driver.
