@@ -4375,7 +4375,7 @@ mod tests {
         let helper = stage_fixture(
             scratch.path(),
             "helper",
-            serde_json::json!({"stall_secs": 30, "count": "count"}),
+            serde_json::json!({"stall_secs": 600, "count": "count"}),
         );
         let principal = current_principal().expect("test principal");
         let start = Instant::now();
@@ -4397,8 +4397,10 @@ mod tests {
             1 + MAX_HELPER_RETRIES,
             "stalls retry the frozen budget, then refuse"
         );
+        // One unkilled child alone costs its full 600 s stall; a loaded
+        // host needs tens of seconds just to copy and spawn the image.
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(120),
             "the wait kills stalled children (bounded)"
         );
     }
