@@ -1227,7 +1227,7 @@ fn finish_report_live(
     )
 }
 
-/// Crate-shared live finish (v0.5.0 P3A boot capture renders the same
+/// Crate-shared live finish (v0.5.0 boot capture renders the same
 /// human/JSON/JSONL bytes to its boot directory — one renderer, not a
 /// forked copy).
 #[allow(clippy::too_many_arguments)]
@@ -1515,7 +1515,7 @@ fn preflight_out_writable(out: &Path) -> Option<String> {
 /// (or the encode defect) and returns false — the caller owns the
 /// exit, which stays 4 on the refusal path and turns 1 when a
 /// successful capture cannot land its evidence.
-/// Crate-shared session/v1 persistence (v0.5.0 P3A boot capture lands
+/// Crate-shared session/v1 persistence (v0.5.0 boot capture lands
 /// the same canonical bytes — one seam, not a copy).
 pub(crate) fn persist_gated_session(
     session: &ApiReturnSession,

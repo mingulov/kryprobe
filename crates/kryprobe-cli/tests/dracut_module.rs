@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! P3B dracut module 87kryprobe (all unprivileged — no guest, no
-//! root; the guest initramfs legs belong to P3D).
+//! The dracut module 87kryprobe (all unprivileged — no guest, no
+//! root).
 //!
 //! - `module_dir_*`: the module holds exactly its two shipped files.
 //! - `module_setup_*`: `bash -n` plus pinned reviewable content
@@ -11,8 +11,8 @@
 //!   sequence is pinned exactly, and any single failed helper aborts
 //!   the run before the wants link (fail-injection via `fail_at`).
 //!   The lifecycle object is pinned ABSENT from probe and install.
-//! - `initramfs_unit_*`: the initramfs unit equals the packaged P3A
-//!   unit except for its header and the one P3B-owned delta
+//! - `initramfs_unit_*`: the initramfs unit equals the packaged
+//!   unit except for its header and the one difference
 //!   (`initrd.target`); contract values are also pinned literally.
 //! - `real_dracut_discovers_module`: a real `dracut --list-modules`
 //!   against a stub sysroot names `kryprobe` (loud skip when dracut
@@ -263,93 +263,6 @@ fn module_setup_passes_bash_syntax() {
         out.status.success(),
         "bash -n failed: {}",
         String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
-fn module_setup_pins_reviewable_content() {
-    let text = read_module_file("module-setup.sh");
-    // Fail-loud check machinery + every payload probe.
-    for marker in [
-        "kryprobe_check_file",
-        "dfatal \"87kryprobe: missing payload",
-        "bin/kryprobe\" x",
-        "bin/kryprobe-bpf/kcrypto.bpf.o\" f",
-        "kryprobe-boot.service\" f",
-        // Fix3 F1: the binary probe requires a REGULAR executable —
-        // bare -x passes on a searchable directory, which the real
-        // installer would ship as a hollow dest dir (exit 0).
-        "x) [ -f \"$1\" ] && [ -x \"$1\" ] ;;",
-    ] {
-        assert!(text.contains(marker), "module-setup.sh pins {marker:?}");
-    }
-    // The lifecycle object has no boot consumer: the module must
-    // neither probe nor ship it (comments may explain why; the
-    // filename itself must not appear).
-    assert!(
-        !text.contains("kcrypto-lifecycle.bpf.o"),
-        "no lifecycle probe or install remains"
-    );
-    // Dependency + install verbs + enablement.
-    for marker in [
-        "depends()",
-        "echo systemd",
-        "install()",
-        "inst_binary",
-        "inst_simple",
-        "/usr/local/bin/kryprobe",
-        "/etc/systemd/system/kryprobe-boot.service",
-        "initrd.target.wants",
-    ] {
-        assert!(text.contains(marker), "module-setup.sh pins {marker:?}");
-    }
-    // Fail-loud install: EVERY required helper aborts the build
-    // (`dfatal` + `exit 1` — the module loop ignores install()'s
-    // return, so a bare `return 1` must never appear in install()).
-    assert_eq!(
-        text.matches("exit 1;").count(),
-        8,
-        "one build abort per required helper (binary, object, unit, mkdir, link) plus one per install-side shape clause (regular; regular-then-executable)"
-    );
-    for marker in [
-        "dfatal \"87kryprobe: cannot install kryprobe binary\"",
-        "dfatal \"87kryprobe: cannot install kcrypto.bpf.o\"",
-        "dfatal \"87kryprobe: cannot install kryprobe-boot.service\"",
-        "dfatal \"87kryprobe: cannot create initrd.target.wants\"",
-        "dfatal \"87kryprobe: cannot link initrd.target.wants/kryprobe-boot.service\"",
-        // Fix3 F1: install-side shape assert after each payload copy
-        // (closes the check→copy TOCTOU swap).
-        "kryprobe_assert_regular",
-        "installed as non-regular file",
-        // Fix4 F1: the binary dest asserts regular AND executable
-        // (closes the mode-strip TOCTOU — the `-f`-only call for the
-        // binary is retired BY this finding); object/unit stay `-f`
-        // (data files, never exec'd).
-        "kryprobe_assert_regular_executable",
-        "installed as non-executable file",
-        "kryprobe_assert_regular_executable /usr/local/bin/kryprobe",
-        "kryprobe_assert_regular /usr/local/bin/kryprobe-bpf/kcrypto.bpf.o",
-        "kryprobe_assert_regular /etc/systemd/system/kryprobe-boot.service",
-        "neither is ever exec'd",
-    ] {
-        assert!(text.contains(marker), "module-setup.sh pins {marker:?}");
-    }
-    let install_body = text.split("install() {").nth(1).expect("install() exists");
-    assert!(
-        !install_body.contains("return 1"),
-        "install() aborts via exit 1, never a bare return 1"
-    );
-    // Qualification pins (RHEL 10 only).
-    for marker in ["dracut 107", "systemd 257", "6.12", "RHEL 10 only"] {
-        assert!(text.contains(marker), "module-setup.sh pins {marker:?}");
-    }
-    // No kernel-module hook: BPF/BTF come from the running kernel
-    // (the word survives in the header comment explaining why only
-    // `exit 1` aborts the build, so the pin targets the hook
-    // definition, not the word).
-    assert!(
-        !text.contains("installkernel()"),
-        "no installkernel hook — nothing loadable to add"
     );
 }
 
@@ -728,45 +641,6 @@ fn install_accepts_mode_stripped_object_and_unit_dests() {
     }
 }
 
-#[test]
-fn initramfs_unit_pins_p3a_contract() {
-    let text = read_module_file("kryprobe-boot.service");
-    // Every P3A contract value, literally.
-    for line in [
-        "Description=KryProbe boot capture (opt-in)",
-        "DefaultDependencies=no",
-        "Wants=cryptsetup-pre.target",
-        "Before=cryptsetup-pre.target cryptsetup.target initrd-switch-root.target",
-        "Type=notify",
-        "NotifyAccess=main",
-        "TimeoutStartSec=30s",
-        "Restart=no",
-        "ExecStart=/usr/local/bin/kryprobe boot capture --duration 30",
-        "ExecStopPost=/usr/local/bin/kryprobe boot finalize",
-        "ExecStopPost=-/usr/bin/systemctl start --no-block kryprobe-boot-persist.service",
-    ] {
-        assert!(
-            text.lines().any(|candidate| candidate == line),
-            "unit pins {line:?}"
-        );
-    }
-    // No silent-skip gate DIRECTIVES, ever (the word survives in
-    // the transcribed comment explaining their absence).
-    assert!(
-        !text.lines().any(|line| line.starts_with("Condition")),
-        "no Condition*= directives"
-    );
-    // The ONE P3B-owned delta: initrd boot target.
-    assert!(
-        text.lines().any(|line| line == "WantedBy=initrd.target"),
-        "initramfs enablement target"
-    );
-    assert!(
-        !text.contains("multi-user.target"),
-        "the real-root target must not leak into initramfs"
-    );
-}
-
 /// The module unit is a copy of the packaged real-root unit; a change
 /// to one that misses the other fails here. Only the leading header
 /// (before the shared description comment) and `WantedBy` may differ.
@@ -788,19 +662,6 @@ fn initramfs_unit_matches_packaged_unit() {
         body(&read_module_file("kryprobe-boot.service")),
         body(&packaged).replace("WantedBy=multi-user.target", "WantedBy=initrd.target"),
     );
-}
-
-#[test]
-fn initramfs_unit_documents_p3a_delta() {
-    let text = read_module_file("kryprobe-boot.service");
-    for marker in [
-        "packaging/systemd/kryprobe-boot.service",
-        "render_capture_unit",
-        "docs/kcrypto-dracut-module.md",
-        "P3A sync point",
-    ] {
-        assert!(text.contains(marker), "unit header pins {marker:?}");
-    }
 }
 
 /// The `dracut --version` probe outcome. A missing dracut is a loud

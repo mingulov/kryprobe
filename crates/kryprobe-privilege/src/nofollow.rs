@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Symlink-refusing file opens (v0.5.0 P3A finding 6).
+//! Symlink-refusing file opens (v0.5.0 finding 6).
 //!
 //! The CLI owns no `libc` (ADR-0002 Rule B), so the `O_NOFOLLOW` opens
 //! live here behind plain calls. Every open refuses a symlink final

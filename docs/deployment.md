@@ -235,7 +235,7 @@ cgroup placement of its own. BPF links and maps live exactly as long
 as the kryprobe process — killing it detaches everything, so there
 is no stale-pin cleanup for operator-owned bpffs objects.
 
-v0.5.0 P3A adds two opt-in systemd units (see
+v0.5.0 adds two opt-in systemd units (see
 `docs/kcrypto-boot-capture.md`): `kryprobe-boot.service` (a
 `Type=notify` gated capture before `cryptsetup-pre.target`, with an
 owned `ExecStopPost` failure handler) and

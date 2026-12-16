@@ -241,7 +241,7 @@ pub enum Command {
         /// Stub subcommand name (echoed in the refusal).
         name: String,
     },
-    /// Opt-in boot capture legs (v0.5.0 P3A).
+    /// Opt-in boot capture legs (v0.5.0).
     Boot {
         /// Which boot leg to run.
         action: BootAction,
@@ -745,7 +745,7 @@ usage: kryprobe boot capture [--duration N] [--token PATH] [--run-root DIR] [--s
        kryprobe boot persist [--run-root DIR] [--store-root DIR] [--boot-id ID]
        kryprobe boot units [--prefix P] [--out-dir DIR]
 
-Opt-in boot capture legs (v0.5.0 P3A): the gated 32-row ahash canary
+Opt-in boot capture legs (v0.5.0): the gated 32-row ahash canary
 capture runs before cryptsetup under Type=notify, then persists its
 evidence after writable local storage is available.
 

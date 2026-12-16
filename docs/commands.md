@@ -175,7 +175,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   while measured claims (workload rows, the v1 measured rows)
   exclude pre-live traffic; the gated human render labels this
   on its `scope:` line and gated JSON in `readiness.scope`.
-- `boot capture|finalize|persist|units` (v0.5.0 P3A) are the opt-in
+- `boot capture|finalize|persist|units` (v0.5.0) are the opt-in
   boot capture legs (see `docs/kcrypto-boot-capture.md`): `capture`
   runs the gated canary capture into `/run/kryprobe/boot/<boot-id>/`
   (session + human/JSON/JSONL renders + timing) and notifies
