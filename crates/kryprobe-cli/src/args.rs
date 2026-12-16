@@ -26,6 +26,8 @@ commands:
   report FILE                  validate + render a JSONL stream or workload report
   check --system --policy F [--duration N] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
                                system-wide policy check (exit 10 on violation)
+  boot capture|finalize|persist|units [...]
+                               opt-in boot capture legs (see `boot --help`)
   plan|observe|run ...         unsupported in thin spine (exit 4)
 
 globals:
@@ -239,6 +241,54 @@ pub enum Command {
         /// Stub subcommand name (echoed in the refusal).
         name: String,
     },
+    /// Opt-in boot capture legs (v0.5.0 P3A).
+    Boot {
+        /// Which boot leg to run.
+        action: BootAction,
+    },
+}
+
+/// One `boot` leg with its parsed inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootAction {
+    /// Gated boot capture into the rundir (the unit's `ExecStart`).
+    Capture {
+        /// Capture window in seconds (`None` takes the boot default).
+        duration: Option<u64>,
+        /// Explicit BPF token path (overrides env + default pin).
+        token: Option<PathBuf>,
+        /// `--run-root` override.
+        run_root: Option<PathBuf>,
+        /// `--store-root` override.
+        store_root: Option<PathBuf>,
+        /// `--boot-id` override.
+        boot_id: Option<String>,
+    },
+    /// Unit failure handler (the unit's `ExecStopPost`; always exits 0).
+    Finalize {
+        /// `--run-root` override.
+        run_root: Option<PathBuf>,
+        /// `--store-root` override.
+        store_root: Option<PathBuf>,
+        /// `--boot-id` override.
+        boot_id: Option<String>,
+    },
+    /// Rundir → storedir copy + hashes (the persist unit's `ExecStart`).
+    Persist {
+        /// `--run-root` override.
+        run_root: Option<PathBuf>,
+        /// `--store-root` override.
+        store_root: Option<PathBuf>,
+        /// `--boot-id` override.
+        boot_id: Option<String>,
+    },
+    /// Print or write both unit files.
+    Units {
+        /// Install prefix (default `/usr/local`).
+        prefix: String,
+        /// Write both files here instead of printing (`None` prints).
+        out_dir: Option<PathBuf>,
+    },
 }
 
 /// Parsed argv: exactly one command.
@@ -304,6 +354,10 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
         "token" => {
             reject_json("token", json)?;
             crate::args_sub::parse_token(args)?
+        }
+        "boot" => {
+            reject_json("boot", json)?;
+            crate::args_sub::parse_boot(args)?
         }
         "plan" | "observe" | "run" => {
             reject_json(sub, json)?;
@@ -371,6 +425,7 @@ pub fn subcommand_help(command: &str) -> Option<&'static str> {
         "watch" => Some(WATCH_HELP),
         "report" => Some(REPORT_HELP),
         "check" => Some(CHECK_HELP),
+        "boot" => Some(BOOT_HELP),
         "plan" | "observe" | "run" => Some(STUB_HELP),
         _ => None,
     }
@@ -682,6 +737,57 @@ exits: 0 clean (no confirmed violation); 1 internal failure;
 
 const STUB_HELP: &str = "\
 plan|observe|run are unsupported in the thin spine (exit 4).
+";
+
+const BOOT_HELP: &str = "\
+usage: kryprobe boot capture [--duration N] [--token PATH] [--run-root DIR] [--store-root DIR] [--boot-id ID]
+       kryprobe boot finalize [--run-root DIR] [--store-root DIR] [--boot-id ID]
+       kryprobe boot persist [--run-root DIR] [--store-root DIR] [--boot-id ID]
+       kryprobe boot units [--prefix P] [--out-dir DIR]
+
+Opt-in boot capture legs (v0.5.0 P3A): the gated 32-row ahash canary
+capture runs before cryptsetup under Type=notify, then persists its
+evidence after writable local storage is available.
+
+legs:
+  capture    gated capture into /run/kryprobe/boot/<boot-id>/ (session
+             + human/JSON/JSONL renders + timing); notifies READY at
+             live_since or a terminal readiness failure, then keeps
+             capturing the window (boot never waits for it)
+  finalize   unit failure handler (ExecStopPost): persists the systemd
+             service result, synthesizes the boot failure receipt when
+             the capture left none; always exits 0 (boot continues)
+  persist    copies the rundir into /var/lib/kryprobe/boot/<boot-id>/
+             and writes SHA256SUMS over the stored bytes
+  units      prints both unit files (or writes them with --out-dir);
+             the checked-in files are goldens of this output
+
+flags:
+  --duration N       capture window in seconds (1..=86400; default 30)
+  --token PATH       explicit token pin (unqualified; fails closed)
+  --run-root DIR     active root (default /run/kryprobe/boot)
+  --store-root DIR   persistent root (default /var/lib/kryprobe/boot)
+  --boot-id ID       boot id (default: /proc/sys/kernel/random/boot_id)
+  --prefix P         install prefix for unit paths (absolute; default
+                     /usr/local)
+  --out-dir DIR      write both unit files here (must exist)
+
+Each flag beats its KRYPROBE_BOOT_RUN_ROOT / KRYPROBE_BOOT_STORE_ROOT
+/ KRYPROBE_BOOT_ID env override. Every failure path leaves an
+explicit receipt — there are no silent skips (see
+docs/kcrypto-boot-capture.md).
+
+examples:
+  kryprobe boot capture --duration 30
+  kryprobe boot finalize
+  kryprobe boot persist
+  kryprobe boot units --prefix /usr/local --out-dir /etc/systemd/system
+
+exits: 0 ok (finalize always); 1 internal failure or unwritable
+  evidence (capture) / persistence failure (persist); 2
+  usage/invalid input; 3 partial/interrupted (capture); 4 decided
+  refusal or unusable lane (capture); 5 same-boot retry refusal
+  (capture — the rundir holds a prior invocation; clear it first).
 ";
 
 #[cfg(test)]

@@ -3317,7 +3317,7 @@ pub fn run_live_capture(
         .map_err(|err| LiveError::Internal(format!("kcrypto registration: {err}")))?;
     match profiled {
         ProfileBackend::ApiReturns(shared) => {
-            run_live_session(cfg, runtime, &registry, Some(shared.backend()), false)
+            run_live_session(cfg, runtime, &registry, Some(shared.backend()), false, None)
                 .map(|(outcome, _)| outcome)
         }
         ProfileBackend::RequestLifecycle(shared) => {
@@ -3339,13 +3339,82 @@ pub fn run_live_capture_with_canary(
     cfg: &LiveConfig,
     runtime: &RuntimeCapabilities,
 ) -> Result<(LiveOutcome, Option<canary::CanaryReceipt>), LiveError> {
+    run_live_capture_with_canary_and_hook(cfg, runtime, None)
+}
+
+/// Terminal gate verdict delivered to the readiness hook (v0.5.0 P3A):
+/// the canary declared live, or reached a terminal non-live verdict
+/// (decided refusal, or interruption during the canary — which can
+/// never become live afterwards). A stop before any decision emits
+/// no signal (no verdict exists yet).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateSignal {
+    /// The gate declared live (`live_since` carried for the notifier).
+    Live {
+        /// Monotonic `live_since` in ns.
+        live_since_ns: u64,
+    },
+    /// The gate reached a terminal non-live verdict (the spike
+    /// R-vocabulary reason, or the interruption marker).
+    TerminalFailure {
+        /// Terminal reason (R-vocabulary on refusals).
+        reason: String,
+    },
+}
+
+/// Maps one gate outcome to its readiness-hook signal (v0.5.0
+/// P3A): live carries `live_since` (a live receipt without one
+/// stays silent — nothing to notify), refusals and
+/// canary-interruption carry the terminal reason, and a
+/// pre-decision stop carries nothing (no verdict exists yet).
+fn gate_signal_for(outcome: &canary::CanaryOutcome) -> Option<GateSignal> {
+    match outcome {
+        canary::CanaryOutcome::Live { receipt, .. } => receipt
+            .live_since_ns
+            .map(|live_since_ns| GateSignal::Live { live_since_ns }),
+        canary::CanaryOutcome::Refused { receipt } => Some(GateSignal::TerminalFailure {
+            reason: receipt
+                .failure_reason
+                .clone()
+                .unwrap_or_else(|| "canary refused without a reason".to_owned()),
+        }),
+        canary::CanaryOutcome::Interrupted { receipt } => {
+            // The R4 arm always records `canary_interrupted:seen=N`;
+            // the fallback is totality-only (a notifier note, never
+            // receipt vocabulary).
+            Some(GateSignal::TerminalFailure {
+                reason: receipt
+                    .failure_reason
+                    .clone()
+                    .unwrap_or_else(|| "interrupted during canary (no reason recorded)".to_owned()),
+            })
+        }
+        canary::CanaryOutcome::Stopped => None,
+    }
+}
+
+/// Gated capture with a readiness hook (v0.5.0 P3A): exactly
+/// [`run_live_capture_with_canary`], plus an optional callback fired
+/// once when the canary gate reaches its terminal verdict — at the
+/// `Live` decision, the `Refused` decision (before retention
+/// sampling), or the `Interrupted` park. The hook runs on the
+/// capture thread: it must be short, infallible, and never panic
+/// (a panicking hook would unwind through the capture). Boot
+/// capture uses it for the `Type=notify` `READY` point; every other
+/// caller passes `None` (byte-identical behavior — the hook is a
+/// pure addition at the gate's terminal verdict).
+pub fn run_live_capture_with_canary_and_hook(
+    cfg: &LiveConfig,
+    runtime: &RuntimeCapabilities,
+    hook: Option<&dyn Fn(GateSignal)>,
+) -> Result<(LiveOutcome, Option<canary::CanaryReceipt>), LiveError> {
     capture_deadline(Instant::now(), cfg.duration_secs)?;
     let mut registry = BackendRegistry::new();
     let profiled = register_kcrypto_profile(&mut registry, cfg.profile)
         .map_err(|err| LiveError::Internal(format!("kcrypto registration: {err}")))?;
     match profiled {
         ProfileBackend::ApiReturns(shared) => {
-            run_live_session(cfg, runtime, &registry, Some(shared.backend()), true)
+            run_live_session(cfg, runtime, &registry, Some(shared.backend()), true, hook)
         }
         ProfileBackend::RequestLifecycle(_) => Err(LiveError::Unusable(
             "canary readiness needs the api-returns profile".to_owned(),
@@ -3369,7 +3438,7 @@ pub fn run_live_capture_with_registry(
     capture_deadline(Instant::now(), cfg.duration_secs)?;
     match cfg.profile {
         LifecycleProfile::ApiReturns => {
-            run_live_session(cfg, runtime, registry, None, false).map(|(outcome, _)| outcome)
+            run_live_session(cfg, runtime, registry, None, false, None).map(|(outcome, _)| outcome)
         }
         LifecycleProfile::RequestLifecycle => Err(LiveError::Unusable(
             "request-lifecycle capture needs a concrete backend; registry injection carries none"
@@ -3554,8 +3623,10 @@ pub(crate) struct ApiSessionInputs<'a> {
 
 /// Kernel identity for session/v1: the release string truncated to
 /// the schema's 128-byte bound (at a char boundary; `unknown` when
-/// unreadable — same fail-soft as every context read).
-fn api_session_kernel_identity() -> String {
+/// unreadable — same fail-soft as every context read). Crate-shared
+/// (v0.5.0 P3A boot synthesis stamps the same identity — one seam,
+/// not a copy).
+pub(crate) fn api_session_kernel_identity() -> String {
     let release = crate::runtime_facts::os_release();
     if release.len() <= 128 {
         return release;
@@ -3866,9 +3937,18 @@ fn run_live_session(
     registry: &BackendRegistry,
     concrete: Option<&KCryptoBackend>,
     gated: bool,
+    hook: Option<&dyn Fn(GateSignal)>,
 ) -> Result<(LiveOutcome, Option<canary::CanaryReceipt>), LiveError> {
     let mut controller = SessionController::new();
-    let outcome = run_live_session_inner(cfg, runtime, registry, concrete, &mut controller, gated);
+    let outcome = run_live_session_inner(
+        cfg,
+        runtime,
+        registry,
+        concrete,
+        &mut controller,
+        gated,
+        hook,
+    );
     if outcome.is_err() && controller.state() != SessionState::Created {
         let _ = controller.transition(SessionState::FailedPartial);
     }
@@ -3882,6 +3962,7 @@ fn run_live_session_inner(
     concrete: Option<&KCryptoBackend>,
     controller: &mut SessionController,
     gated: bool,
+    hook: Option<&dyn Fn(GateSignal)>,
 ) -> Result<(LiveOutcome, Option<canary::CanaryReceipt>), LiveError> {
     // P2A readiness clock: execution t0 at session entry (the earliest point
     // the library owns — main-to-here is sub-ms; Phase 3 stamps true exec).
@@ -4115,7 +4196,17 @@ fn run_live_session_inner(
                 attached_points,
                 expected_points,
             };
-            match canary::run_canary_phase(&mut gate_inputs)? {
+            let gate_outcome = canary::run_canary_phase(&mut gate_inputs)?;
+            // P3A: the boot `Type=notify` point fires at the gate's
+            // terminal verdict — before retention sampling and the
+            // measurement window (evidence gathering must not hold
+            // boot ordering; the window runs after `READY`).
+            if let Some(hook) = hook
+                && let Some(signal) = gate_signal_for(&gate_outcome)
+            {
+                hook(signal);
+            }
+            match gate_outcome {
                 canary::CanaryOutcome::Live { receipt, boundary } => {
                     canary::emit_live(&receipt);
                     canary_receipt = Some(receipt);
@@ -5182,6 +5273,84 @@ mod tests {
             }
             other => panic!("expected explicit-token refusal, got {other:?}"),
         }
+    }
+
+    /// Minimal gate receipt for the signal-mapping table.
+    fn signal_receipt(
+        live_since_ns: Option<u64>,
+        failure_reason: Option<String>,
+    ) -> canary::CanaryReceipt {
+        canary::CanaryReceipt {
+            seen: 32,
+            expected: 32,
+            family: "ahash",
+            op: "digest",
+            alg: "sha256",
+            attached_points: 9,
+            expected_points: 9,
+            digest_link: true,
+            families_darkened: 0,
+            live_since_ns,
+            failure_reason,
+            foreign_error_rows: 0,
+            driven_agg_calls: 32,
+            driven_who_calls: 32,
+            ktot_gap: Some(0),
+            own_tgid: 4242,
+            progress: Vec::new(),
+            exec_to_live_ms: Some(120),
+        }
+    }
+
+    #[test]
+    fn gate_signal_mapping_table() {
+        // Live carries live_since; refusals and R4 carry the
+        // terminal reason; a pre-decision stop stays silent.
+        let live = canary::CanaryOutcome::Live {
+            receipt: signal_receipt(Some(5_000), None),
+            boundary: canary::BoundarySample {
+                who: Vec::new(),
+                totals_calls: 0,
+                pre_stamp_ns: 4_000,
+            },
+        };
+        assert_eq!(
+            gate_signal_for(&live),
+            Some(GateSignal::Live {
+                live_since_ns: 5_000
+            })
+        );
+        let live_no_stamp = canary::CanaryOutcome::Live {
+            receipt: signal_receipt(None, None),
+            boundary: canary::BoundarySample {
+                who: Vec::new(),
+                totals_calls: 0,
+                pre_stamp_ns: 4_000,
+            },
+        };
+        assert_eq!(gate_signal_for(&live_no_stamp), None);
+        let refused = canary::CanaryOutcome::Refused {
+            receipt: signal_receipt(
+                None,
+                Some("canary_undercount:seen=31,expected=32".to_owned()),
+            ),
+        };
+        assert_eq!(
+            gate_signal_for(&refused),
+            Some(GateSignal::TerminalFailure {
+                reason: "canary_undercount:seen=31,expected=32".to_owned(),
+            })
+        );
+        let interrupted = canary::CanaryOutcome::Interrupted {
+            receipt: signal_receipt(None, Some("canary_interrupted:seen=12".to_owned())),
+        };
+        assert_eq!(
+            gate_signal_for(&interrupted),
+            Some(GateSignal::TerminalFailure {
+                reason: "canary_interrupted:seen=12".to_owned(),
+            })
+        );
+        assert_eq!(gate_signal_for(&canary::CanaryOutcome::Stopped), None);
     }
 
     #[test]
