@@ -1059,6 +1059,13 @@ fn update_initramfs_adds_keeps_the_original_and_removes() {
     assert_eq!(code, 0, "{text}");
     assert_eq!(boot.read(IMAGE).as_deref(), Some("rebuilt\n"));
     assert_eq!(boot.read("initramfs-6.12.img.kryprobe-new"), None);
+    // The rebuilt clean image has not booted yet, so the first backup
+    // stays.
+    assert_eq!(boot.run("add").0, 0);
+    assert_eq!(
+        boot.read("initramfs-6.12.img.pre-kryprobe").as_deref(),
+        Some("original\n")
+    );
 }
 
 #[test]
@@ -1070,7 +1077,10 @@ fn update_initramfs_failed_build_leaves_boot_untouched() {
     FakeBoot::new(&format!("echo {CAPTURE_UNIT} > \"$out\""))
         .assert_refused("remove", "still carries the capture unit");
     let unreadable = FakeBoot::working();
-    unreadable.tool("lsinitrd", "exit 1");
+    unreadable.tool(
+        "lsinitrd",
+        "case $1 in *.kryprobe-new) exit 1 ;; esac\ncat \"$1\"",
+    );
     unreadable.assert_refused("add", "cannot list");
 }
 
@@ -1113,7 +1123,7 @@ fn update_initramfs_survives_interruption_and_overlap() {
 
 #[test]
 fn update_initramfs_requires_an_independent_entry() {
-    let cases: [(&str, &str, &str); 5] = [
+    let cases: [(&str, &str, &str); 6] = [
         ("same image", "/vmlinuz-0-rescue", "/initramfs-6.12.img"),
         ("alias", "/vmlinuz-0-rescue", "/alias.img"),
         (
@@ -1122,11 +1132,13 @@ fn update_initramfs_requires_an_independent_entry() {
             "/initramfs-0-rescue.img /initramfs-6.12.img",
         ),
         ("missing image", "/vmlinuz-0-rescue", "/gone.img"),
+        ("empty image", "/vmlinuz-0-rescue", "/empty.img"),
         ("missing kernel", "/vmlinuz-gone", "/initramfs-0-rescue.img"),
     ];
     for (why, linux, initrd) in cases {
         let boot = FakeBoot::working();
         std::os::unix::fs::symlink(IMAGE, boot.path("boot/alias.img")).expect("symlink");
+        std::fs::write(boot.path("boot/empty.img"), "").expect("write");
         boot.entry("rescue", linux, initrd);
         boot.assert_refused("add", "no other bootable entry");
         assert!(

@@ -101,7 +101,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   helper and no host queries, so replay-after-exit renders
   workloads that are long gone); v1 bytes render the legacy
   workload view. Replay describes stored coverage: a stored
-  interrupted window (v3) renders a `window: interrupted by SIGINT
+  interrupted window (v3) renders a `window: interrupted
   (partial window)` line and exits 3, while the original command's
   exit/stderr carried the stop reason.
 - `watch --system`, `report --system`, and `check --system` are the
@@ -218,8 +218,9 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   numeric, as do rows past the display limit).
   Workload flags need the api-returns profile and
   combine only with `--format human` or `--format workload-json`
-  (v2 bytes when the window ran clean, v3 bytes with
-  `window.state = interrupted` when SIGINT cut it short);
+  (v4 bytes when the readiness gate ran or a key or AEAD length was
+  observed; otherwise v2 when the window ran clean, and v3 with
+  `window.state = interrupted` when a signal cut it short);
   `--format json|jsonl` and
   `--filter-pid/--filter-uid/--filter-comm` refuse with workload
   flags (those render or submitter-filter live observations, which
@@ -249,7 +250,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   and actual durations, stop reason — stdout and saved files
   alike); live JSON carries the same facts as
   `verdict.interrupted` plus `capture_window.*` (see
-  `docs/json.md`). The state-only `window: interrupted by SIGINT
+  `docs/json.md`). The state-only `window: interrupted
   (partial window)` marker line stays v3-only: workload-report v3
   replay and saved v3 live-workload human text carry it, and
   nothing else does.

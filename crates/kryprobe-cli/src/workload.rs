@@ -26,7 +26,7 @@ use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_core::evidence::NativeObservation;
 use kryprobe_core::ids::ObservationId;
 use kryprobe_core::kcrypto::{
-    AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState, aead_evidence_from_fold,
+    AeadRowEvidence, KeyLenState, LenState, SetkeyPresence, TfmFlagsState, aead_evidence_from_fold,
     keylen_state_from_tallies,
 };
 use kryprobe_core::workload::{
@@ -722,6 +722,15 @@ pub fn input_rows_joined(
         .collect()
 }
 
+/// Whether the capture observed a length or a setkey result for this row.
+fn has_length_evidence(row: &ReportRowInput) -> bool {
+    let lens = &row.aead_lengths;
+    [&lens.assoclen, &lens.cryptlen, &lens.authsize]
+        .iter()
+        .any(|lens| !matches!(lens, LenState::Unknown(_)))
+        || !matches!(row.key_length, KeyLenState::Unknown(_))
+}
+
 /// Attach PROVED lifecycle transform evidence onto assembly rows
 /// (round-3 I1 new caller): `lifecycle_obs` are decoded lifecycle
 /// observations; only observations whose capture record carried the
@@ -1304,19 +1313,27 @@ fn finish_with_response(
     display_names: Option<DisplayNames>,
     outcome: &LiveOutcome,
 ) -> Result<WorkloadFinish, WorkloadError> {
+    // Ungated length evidence: gated rows stay absent-default because
+    // their tails are terminal-cumulative and unsplittable at
+    // `live_since` (no boundary tails exist to subtract — the receipt
+    // carries the v4-ness instead).
+    let join = if outcome.live_boundary.is_none() {
+        capture.len_join.as_ref()
+    } else {
+        None
+    };
+    let mut rows = input_rows_joined(&capture.rows, resolutions, join);
+    let evidence = rows.iter().any(has_length_evidence);
     // P2C window: gated captures always carry a window (Complete
     // on full-length runs — receipts force v4); ungated captures
-    // carry one only when SIGINT cut the window (v3 bytes).
+    // carry one when they were cut short (v3 bytes) or observed a
+    // length (v4 — older formats cannot carry it).
     // Requested comes from the caller config (`None` = unbounded);
     // actual is the report interval length; stop names the cut (the
     // R4 reason when the gate itself was cut, `sigint` when the
-    // window was cut post-live). The length join runs only behind
-    // an UNGATED window with a snapshotted bundle: gated rows stay
-    // absent-default because their tails are terminal-cumulative
-    // and unsplittable at `live_since` (no boundary tails exist to
-    // subtract — the receipt carries the v4-ness instead).
+    // window was cut post-live).
     let gated = outcome.canary_receipt.is_some();
-    let window = if gated || outcome.interrupted {
+    let window = if gated || outcome.interrupted || evidence {
         let stop_reason = if outcome.interrupted {
             Some(
                 outcome
@@ -1347,11 +1364,10 @@ fn finish_with_response(
     } else {
         None
     };
-    let join = if window.is_some() && outcome.live_boundary.is_none() {
-        capture.len_join.as_ref()
-    } else {
-        None
-    };
+    if window.is_none() {
+        // v2 carries no length evidence, not even a reason it is unknown.
+        rows = input_rows_joined(&capture.rows, resolutions, None);
+    }
     // P2C readiness carry-over: the gated receipt plus the retained
     // pre-live row count (both or neither — ungated captures carry
     // no receipt, and assembly refuses a half-present pair).
@@ -1383,7 +1399,6 @@ fn finish_with_response(
         .api_session
         .as_ref()
         .map(|session| session.pre_live_count() as u64);
-    let rows = input_rows_joined(&capture.rows, resolutions, join);
     // Capture coverage is partial by construction while the ledger
     // is unproven (Stage 1 disposition: the exact unknown is
     // unavailable, so the capture account is incomplete); correlation
@@ -2620,13 +2635,35 @@ mod tests {
             session_id: SESSION.to_string(),
             kernel_identity: "6.12.0-test".to_string(),
             readiness: readiness.clone(),
-            boundary: vec![kryprobe_report::api_session::SessionBoundaryRow {
-                kh: 7,
-                tgid: 100,
-                calls: 5,
-            }],
+            boundary: vec![
+                kryprobe_report::api_session::SessionBoundaryRow {
+                    kh: 7,
+                    tgid: 100,
+                    calls: 5,
+                },
+                kryprobe_report::api_session::SessionBoundaryRow {
+                    kh: 3,
+                    tgid: 4242,
+                    calls: 32,
+                },
+            ],
             pre_stamp_ns: 400,
             terminal_rows: vec![
+                SessionTerminalRow {
+                    kh: 3,
+                    family: 3,
+                    op: 5,
+                    result: 0,
+                    context: 0,
+                    algorithm: "sha256".to_string(),
+                    driver: None,
+                    cgroup_id: 41,
+                    tgid: 4242,
+                    uid: 0,
+                    start_ns: 444,
+                    execution_kind: kryprobe_core::workload::ExecutionKind::Proc,
+                    calls: 32,
+                },
                 SessionTerminalRow {
                     kh: 7,
                     family: 1,
@@ -2671,7 +2708,7 @@ mod tests {
             },
         })
         .expect("v1 assembles");
-        assert_eq!(session.pre_live_count(), 1);
+        assert_eq!(session.pre_live_count(), 2);
         outcome.api_session = Some(session);
         let opts = WorkloadFinishOpts {
             group_by: GroupBy::Cgroup,
@@ -2689,7 +2726,7 @@ mod tests {
         assert_eq!(window.actual_duration_ns, Some(500));
         assert_eq!(window.stop_reason, None);
         assert_eq!(report.readiness, Some(readiness));
-        assert_eq!(report.pre_live_count, Some(1));
+        assert_eq!(report.pre_live_count, Some(2));
         assert_eq!(report.session.session_id, SESSION);
         assert_eq!(report.interval.start_ns, 500);
         // Measured-only rows: kh 7 keeps 15, kh 9 (fully pre-live
@@ -2697,6 +2734,88 @@ mod tests {
         assert_eq!(report.rows.len(), 1);
         assert_eq!(report.rows[0].calls, 15);
         assert_eq!(report.ledger.system_total, 15);
+    }
+
+    /// A full-length capture without the gate keeps what it observed
+    /// about lengths, and stays v2 when it observed nothing.
+    #[test]
+    fn completed_capture_keeps_observed_lengths() {
+        use crate::cmd_watch::fixtures::workload_outcome;
+        use kryprobe_abi::kcrypto_agg::VKeyLen;
+        let opts = WorkloadFinishOpts {
+            group_by: GroupBy::Cgroup,
+            filter_cgroup_id: None,
+            metadata_file: None,
+            profile: "api-returns".to_string(),
+            requested_duration_secs: None,
+        };
+        let mut outcome = workload_outcome();
+        let capture = outcome.workload_capture.as_mut().expect("capture");
+        let cbc = capture.rows[0].clone();
+        let key = KCtxKey {
+            kh: cbc.context.kh,
+            cgroup: cbc.context.cgroup,
+            tgid: cbc.context.tgid,
+            uid: cbc.context.uid,
+            start_ns: cbc.context.start_ns,
+        };
+        let join = |keylen| LenJoin {
+            tails: HashMap::from([(
+                key,
+                VCtx {
+                    calls: cbc.calls,
+                    ..VCtx::default()
+                },
+            )]),
+            keylen,
+            aead_len_ok: true,
+            setkey_ok: true,
+            twins_ok: true,
+            hooks_ok: true,
+            twin_drops: 0,
+        };
+        capture.len_join = Some(join(Vec::new()));
+        let finished = finish_workload_report(&outcome, &opts).expect("finishes");
+        assert_eq!(finished.report.version, ReportVersion::V2);
+
+        let observed = KeyLenSnapshot {
+            ident: setkey_ident_hash(
+                cbc.native.family,
+                &setkey_ident_words(&cbc.native.algorithm),
+                &setkey_ident_words(cbc.native.driver.as_deref().unwrap_or("")),
+            ),
+            state: VKeyLen {
+                success_obs: 2,
+                first_len: 32,
+                last_len: 32,
+                ..VKeyLen::default()
+            },
+        };
+        outcome.workload_capture.as_mut().expect("capture").len_join = Some(join(vec![observed]));
+        let finished = finish_workload_report(&outcome, &opts).expect("finishes");
+        let report = &finished.report;
+        assert_eq!(report.version, ReportVersion::V4);
+        let window = report.window.as_ref().expect("window");
+        assert_eq!(window.state, WindowState::Complete);
+        assert_eq!(report.readiness, None);
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.context.kh == key.kh)
+            .expect("cbc row");
+        assert_eq!(
+            row.key_length,
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0
+            }
+        );
+        let bytes = report.to_json_bytes().expect("encodes");
+        assert_eq!(
+            kryprobe_report::report_from_bytes(&bytes).expect("replays"),
+            *report
+        );
     }
 
     /// R4→v4 mapping (tier-1 finding 4; tier-2 P2W finding 1):
@@ -2842,7 +2961,7 @@ mod tests {
             "v4 interrupted WINDOW line:\n{text}"
         );
         assert!(
-            !text.contains("window: interrupted by SIGINT (partial window)"),
+            !text.contains("window: interrupted (partial window)"),
             "no v3 suffix alongside the WINDOW line:\n{text}"
         );
         // P2BC fix1: contradictory stored bytes built FROM this

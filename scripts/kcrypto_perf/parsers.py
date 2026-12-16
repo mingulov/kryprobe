@@ -34,6 +34,7 @@ LOSS_COUNTERS = (
 
 WORKLOAD_REPORT_SCHEMA = "kryprobe.workload-report.v2"
 WORKLOAD_REPORT_SCHEMA_V3 = "kryprobe.workload-report.v3"
+WORKLOAD_REPORT_SCHEMA_V4 = "kryprobe.workload-report.v4"
 
 _U64_MAX = 2 ** 64 - 1
 
@@ -89,7 +90,7 @@ def _wire_bool(doc: dict, path: Path, *keys: str) -> bool:
 def parse_workload_report(path: Path) -> dict:
     """Parse one workload-report ``workload-json`` document (M legs).
 
-    Accepts v2 and v3; exposes the capture-window state (``window``:
+    Accepts v2 to v4; exposes the capture-window state (``window``:
     ``None`` for v2, which carries no claim, else ``complete`` or
     ``interrupted``). Strict shape parse (required keys + wire
     types); campaign-value pins (profile, scope, ledger
@@ -102,11 +103,11 @@ def parse_workload_report(path: Path) -> dict:
         raise ParseError(f"{path} is not a workload report")
     schema = doc.get("schema")
     if schema not in (WORKLOAD_REPORT_SCHEMA,
-                      WORKLOAD_REPORT_SCHEMA_V3):
+                      WORKLOAD_REPORT_SCHEMA_V3,
+                      WORKLOAD_REPORT_SCHEMA_V4):
         raise ParseError(
-            f"{path}: schema {schema!r} is not "
-            f"{WORKLOAD_REPORT_SCHEMA} or "
-            f"{WORKLOAD_REPORT_SCHEMA_V3}")
+            f"{path}: schema {schema!r} is not a supported "
+            "workload report (v2, v3 or v4)")
     for key in ("session", "interval", "profile", "boundary",
                 "dictionary", "contexts", "ledger", "partition",
                 "selectors", "scope", "metadata", "coverage"):
@@ -141,11 +142,11 @@ def parse_workload_report(path: Path) -> dict:
     if reason is not None and not isinstance(reason, str):
         raise ParseError(
             f"{path}: workload metadata.reason={reason!r} not str")
-    if schema == WORKLOAD_REPORT_SCHEMA_V3:
+    if schema != WORKLOAD_REPORT_SCHEMA:
         window = doc.get("window")
         if not isinstance(window, dict):
             raise ParseError(
-                f"{path}: workload v3 report lacks window")
+                f"{path}: workload report lacks window")
         state = window.get("state")
         if state not in ("complete", "interrupted"):
             raise ParseError(

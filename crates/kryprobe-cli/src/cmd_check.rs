@@ -113,7 +113,8 @@ fn finish_check(
     // cut-short window is still a violation).
     if outcome.interrupted && rendered.code == 0 {
         let _ = writeln!(stdout, "INCONCLUSIVE missing=interrupted-window");
-        let _ = writeln!(stderr, "check: interrupted by SIGINT — partial window");
+        let signal = kryprobe_privilege::host::stop_signal_name();
+        let _ = writeln!(stderr, "check: interrupted by {signal} — partial window");
         return 3;
     }
     let _ = write!(stdout, "{}", rendered.stdout);
@@ -335,7 +336,8 @@ fn render_scoped_verdict(
         }
         ScopedVerdict::Clean { .. } => {
             if interrupted {
-                let _ = writeln!(stderr, "check: interrupted by SIGINT — partial window");
+                let signal = kryprobe_privilege::host::stop_signal_name();
+                let _ = writeln!(stderr, "check: interrupted by {signal} — partial window");
                 let _ = writeln!(stdout, "INCONCLUSIVE missing=interrupted-window");
                 let _ = writeln!(stderr, "{partition_line}");
                 3

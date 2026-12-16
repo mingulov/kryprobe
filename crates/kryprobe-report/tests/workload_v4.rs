@@ -261,7 +261,7 @@ fn v4_unknown_reasons_and_unvalidated_fips_stay_explicit() {
         "v4 header: {rendered}"
     );
     assert!(
-        rendered.contains("TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH"),
+        rendered.contains("TFM_FLAGS SETKEY AEAD_LENGTHS ALG_KEY_LENGTH"),
         "v4 columns: {rendered}"
     );
     assert!(
@@ -346,7 +346,7 @@ fn v4_partial_unknown_and_not_aead_stay_explicit() {
         "v4 header: {rendered}"
     );
     assert!(
-        rendered.contains("TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH"),
+        rendered.contains("TFM_FLAGS SETKEY AEAD_LENGTHS ALG_KEY_LENGTH"),
         "v4 columns: {rendered}"
     );
     assert!(
@@ -681,6 +681,31 @@ fn v4_mutations_refuse_at_decode() {
         },
         "pre_live_count without readiness",
     );
+    refuse(
+        &|v| {
+            v["window"]["requested_duration_ns"] = serde_json::json!("101");
+        },
+        "complete window shorter than requested",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["key_length"]["successes"] = serde_json::json!("0");
+        },
+        "known key length without a successful setkey",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["key_length"] =
+                serde_json::json!({"state": "failed", "errno": -22, "attempts": "0"});
+        },
+        "failed key length without an attempt",
+    );
+    refuse(
+        &|v| {
+            v["contexts"][0]["native"]["family"] = serde_json::json!(3);
+        },
+        "AEAD lengths on a hash row",
+    );
     // A legacy state-only v4 window refuses (v4 is not frozen —
     // only v2/v3 bytes are).
     refuse(
@@ -743,6 +768,12 @@ fn v4_gated_round_trip_preserves_window_and_readiness() {
     assert!(
         workload_v4::validate_workload_v4(&value).is_empty(),
         "v4 wrapper accepts gated v4 bytes"
+    );
+    let mut no_canary = value.clone();
+    no_canary["pre_live_count"] = serde_json::json!("0");
+    assert!(
+        report_from_bytes(&serde_json::to_vec(&no_canary).expect("json")).is_err(),
+        "a live receipt needs pre-live canary rows"
     );
     let replay = report_from_bytes(&bytes).expect("replays");
     assert_eq!(replay, report);

@@ -7,9 +7,11 @@ any schema change requires an ADR plus a version bump.
 
 ## 0.5.0
 
-- Operation rows carry transform flags (including the kernel's FIPS
-  indicator), key length, key-set state and, on Linux 6.12, AEAD sizes.
+- Request-lifecycle records carry transform flags (including the kernel's
+  FIPS indicator), key-set state and, on Linux 6.12 too, AEAD sizes.
+  Workload reports carry key length per algorithm and summed AEAD sizes.
   Unknown values are marked, never shown as zero.
+- A capture in which the kernel skipped a probe run ends as failed.
 - `report --system --require-ready --session-out FILE` counts 32 test digests
   of its own before it calls itself live. A shortfall exits 4 with a typed
   reason.

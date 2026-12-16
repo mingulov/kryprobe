@@ -60,7 +60,7 @@ fn session(rows: Vec<ApiReturnRow>, seen: u64, live_since: Option<u64>) -> ApiRe
             driven_agg_calls: seen,
             driven_who_calls: seen,
             ktot_gap: Some(0),
-            capture_tgid: 4242,
+            capture_tgid: 777,
         },
         rows,
         terminal: kryprobe_report::ApiSessionTerminal {
@@ -71,11 +71,23 @@ fn session(rows: Vec<ApiReturnRow>, seen: u64, live_since: Option<u64>) -> ApiRe
     }
 }
 
+/// One measured call after the 32 canary calls.
+fn live_session() -> ApiReturnSession {
+    session(
+        vec![
+            row(RowPhase::Measured, 2_000, 1),
+            row(RowPhase::PreLive, 500, 32),
+        ],
+        32,
+        Some(2_000),
+    )
+}
+
 #[test]
 fn round_trip_preserves_pre_live_rows_and_excludes_them_from_aggregates() {
     let doc = session(
         vec![
-            row(RowPhase::PreLive, 500, 7),
+            row(RowPhase::PreLive, 500, 32),
             row(RowPhase::PreLive, 1_500, 3),
             row(RowPhase::Measured, 2_000, 32),
             row(RowPhase::Measured, 8_000, 1),
@@ -88,7 +100,7 @@ fn round_trip_preserves_pre_live_rows_and_excludes_them_from_aggregates() {
     assert_eq!(back, doc);
     assert_eq!(back.pre_live_count(), 2);
     assert_eq!(back.measured_rows().len(), 2);
-    // Pre-live calls (7 + 3) never enter the measured aggregate.
+    // Pre-live calls (32 + 3) never enter the measured aggregate.
     assert_eq!(back.measured_calls(), 33);
     // Byte-stable re-encode.
     assert_eq!(back.to_json_bytes().expect("re-encodes"), bytes);
@@ -96,7 +108,7 @@ fn round_trip_preserves_pre_live_rows_and_excludes_them_from_aggregates() {
 
 #[test]
 fn phase_and_readiness_coherence_refuses_loudly_without_input_bytes() {
-    let good = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let good = live_session();
     let bytes = good.to_json_bytes().expect("encodes");
     let mutate = |f: &dyn Fn(&mut serde_json::Value)| {
         let mut v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
@@ -220,14 +232,14 @@ fn assert_agreement(bytes: &[u8], expect_ok: bool, what: &str) {
 
 #[test]
 fn codex_null_interval_refuses_in_validator_and_typed_decode() {
-    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let live = live_session();
     let bytes = mutated(&live, &|v| v["interval"] = serde_json::Value::Null);
     assert_agreement(&bytes, false, "interval=null");
 }
 
 #[test]
 fn codex_partial_coverage_live_receipt_refuses_in_validator_and_typed_decode() {
-    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let live = live_session();
     // Partial coverage with a live declaration: hooks are missing,
     // so the receipt cannot claim live. Refuses on both entry
     // points, including the typed encoder.
@@ -253,7 +265,7 @@ fn codex_partial_coverage_live_receipt_refuses_in_validator_and_typed_decode() {
 
 #[test]
 fn validator_and_typed_model_agree_on_null_missing_malformed_shapes() {
-    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let live = live_session();
     let nonlive = session(vec![row(RowPhase::PreLive, 500, 1)], 31, None);
     assert_agreement(
         &live.to_json_bytes().expect("encodes"),
@@ -524,7 +536,7 @@ fn validator_and_typed_model_agree_on_null_missing_malformed_shapes() {
 fn readiness_terminal_correlation_refuses_complete_contradictions() {
     use kryprobe_report::ApiTerminalState;
     use kryprobe_report::validate::api_return_session_v1::validate_api_return_session;
-    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let live = live_session();
     let nonlive = session(vec![row(RowPhase::PreLive, 500, 1)], 31, None);
 
     // The exact reported defect: no-live failure evidence paired
@@ -642,7 +654,9 @@ fn readiness_terminal_correlation_refuses_complete_contradictions() {
 #[test]
 fn assembly_refuses_complete_contradictions() {
     use kryprobe_core::workload::SnapshotConsistency;
-    use kryprobe_report::api_session::{ApiSessionAssembly, assemble_api_session};
+    use kryprobe_report::api_session::{
+        ApiSessionAssembly, SessionBoundaryRow, SessionTerminalRow, assemble_api_session,
+    };
     use kryprobe_report::{ApiSessionTerminal, ApiTerminalState, AttachCoverage, ReadinessReceipt};
     fn receipt(live_since: Option<u64>, reason: &str) -> ReadinessReceipt {
         let seen = if live_since.is_some() { 32 } else { 31 };
@@ -672,9 +686,27 @@ fn assembly_refuses_complete_contradictions() {
             session_id: "0123456789abcdef0123456789abcdef".to_string(),
             kernel_identity: "6.12.0-test".to_string(),
             readiness,
-            boundary: Vec::new(),
+            boundary: vec![SessionBoundaryRow {
+                kh: 7,
+                tgid: 4242,
+                calls: 32,
+            }],
             pre_stamp_ns: 1_000,
-            terminal_rows: Vec::new(),
+            terminal_rows: vec![SessionTerminalRow {
+                kh: 7,
+                family: 3,
+                op: 5,
+                result: 0,
+                context: 0,
+                algorithm: "sha256".to_string(),
+                driver: None,
+                cgroup_id: 42,
+                tgid: 4242,
+                uid: 0,
+                start_ns: 5,
+                execution_kind: kryprobe_core::workload::ExecutionKind::Proc,
+                calls: 32,
+            }],
             terminal_ns: 9_000,
             started_ns: 500,
             consistency,
@@ -751,7 +783,7 @@ fn assembly_refuses_complete_contradictions() {
 /// Validator and typed model agree on every mutation.
 #[test]
 fn decision_evidence_shapes_refuse_loudly() {
-    let live = session(vec![row(RowPhase::Measured, 2_000, 1)], 32, Some(2_000));
+    let live = live_session();
     let refuse: Vec<(&str, Vec<u8>)> = vec![
         (
             "foreign_error_rows missing",
@@ -827,10 +859,55 @@ fn decision_evidence_shapes_refuse_loudly() {
             "capture_tgid u32::MAX",
             mutated(&live, &|v| {
                 v["readiness"]["capture_tgid"] = serde_json::json!(4_294_967_295u64);
+                v["rows"][1]["tgid"] = serde_json::json!(4_294_967_295u64);
             }),
         ),
     ];
     for (what, bytes) in &accept {
         assert_agreement(bytes, true, what);
     }
+}
+
+/// A complete live session has to carry what its receipt claims: the
+/// canary calls, caller counts that include them, and a terminal stamp
+/// that closes the interval.
+#[test]
+fn a_complete_session_must_back_its_receipt() {
+    let live = live_session();
+    let control = live.to_json_bytes().expect("encodes");
+    assert_agreement(&control, true, "control");
+    let cases: [(&str, &dyn Fn(&mut serde_json::Value)); 8] = [
+        ("no rows at all", &|v| v["rows"] = serde_json::json!([])),
+        ("canary rows dropped", &|v| {
+            v["rows"].as_array_mut().expect("rows").pop();
+        }),
+        ("canary undercounted", &|v| {
+            v["rows"][1]["calls"] = serde_json::json!("31");
+        }),
+        ("canary of another process", &|v| {
+            v["rows"][1]["tgid"] = serde_json::json!(778);
+        }),
+        ("canary of another algorithm", &|v| {
+            v["rows"][1]["algorithm"] = serde_json::json!("sha512");
+        }),
+        ("no driven caller calls", &|v| {
+            v["readiness"]["driven_who_calls"] = serde_json::json!("0");
+        }),
+        ("driven caller calls below seen", &|v| {
+            v["readiness"]["driven_who_calls"] = serde_json::json!("31");
+        }),
+        ("ended inside the interval", &|v| {
+            v["terminal"]["ended_ns"] = serde_json::json!("8999");
+        }),
+    ];
+    for (what, mutate) in cases {
+        assert_agreement(&mutated(&live, mutate), false, what);
+    }
+    // A failed session is evidence of a problem; it may lack rows.
+    let failed = mutated(&live, &|v| {
+        v["rows"] = serde_json::json!([]);
+        v["terminal"]["state"] = serde_json::json!("failed");
+        v["terminal"]["stop_reason"] = serde_json::json!("terminal_misses:kernel=7");
+    });
+    assert_agreement(&failed, true, "failed session without rows");
 }

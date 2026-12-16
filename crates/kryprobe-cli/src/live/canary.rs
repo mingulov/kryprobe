@@ -1405,8 +1405,11 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
             inputs.progress.close(now);
             return Ok(CanaryOutcome::Stopped);
         }
-        let (sample, tally) = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
+        // Stamped before the read: whatever the read does not count yet
+        // happened after the stamp, so a measured call never predates
+        // `live_since`. The canary's own calls all precede `pre_stamp`.
         let stamp = clock_now()?;
+        let (sample, tally) = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
         last_seen = tally.own_digest;
         match verdict_on_tally(&tally) {
             TallyVerdict::Refuse(reason) => {

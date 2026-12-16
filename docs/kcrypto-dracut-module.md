@@ -54,8 +54,10 @@ show up as a failed unit.
 `update-initramfs.sh` builds the new image beside the current one, checks
 it, and only then renames it into place. A failed build changes nothing.
 It refuses to run unless another boot entry (normally the rescue entry)
-works without the image it replaces, and it keeps the last image without
-KryProbe as `/boot/initramfs-<version>.img.pre-kryprobe`.
+has its own kernel and readable images and works without the image it replaces, and it keeps the first image without
+KryProbe as `/boot/initramfs-<version>.img.pre-kryprobe`. It never replaces
+that copy: after a host change that the image needs, such as a new storage
+driver, delete the copy before the next `add`.
 
 Once the module directory is installed, dracut also includes it when it
 builds images for new kernels. It never goes into kdump images: a crash
