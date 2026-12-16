@@ -26,7 +26,7 @@ payload where the topology demands it.
 
 The module source is `packaging/dracut/87kryprobe/` (exactly two
 files; the number 87 is install-order only — boot order comes from
-the unit's `Before=cryptsetup.target`):
+the unit's `Before=cryptsetup-pre.target`):
 
 | Module file | Installed into the initramfs | Why |
 |---|---|---|
@@ -72,19 +72,18 @@ per "Removal procedure" below.
   `WantedBy=multi-user.target`, which names a target that does not
   exist in initrd): the wants-symlink pulls the service into initrd
   boot.
-- `Before=cryptsetup.target`: the service starts — and its
-  `Type=notify` startup completes at `READY` — before the first
-  cryptsetup device-mapper load. (This edge alone does not order
-  the unit against the GENERATED cryptsetup instance — both can
-  run before the target with cryptsetup first — so the live leg
-  (§2) pins an explicit `Before=` on the actual instance.)
+- `Wants=` and `Before=cryptsetup-pre.target`: the service starts —
+  and its `Type=notify` startup completes at `READY` — before the
+  first cryptsetup device-mapper load. Every GENERATED
+  `systemd-cryptsetup@…` instance carries `After=cryptsetup-pre.target`,
+  so no machine-specific unit name is needed. The target is passive,
+  so `Wants=` is what makes the edge effective.
 - `TimeoutStartSec=30s`: the same single bound, systemd process
   execution to `live_since`; the capture notifies `READY` at the
   gate decision, so the enforced bound IS the execution-to-live
   bound.
-- `After=` is empty (the same documented gap as P3A): P3D extends it
-  from the tested boot graph, then the module's unit is
-  re-transcribed and the initramfs regenerated.
+- No `After=`: the capture uses only `/sys`, `/proc` and `/run`, which
+  systemd mounts before it starts any unit.
 
 ## Readiness mapping
 
@@ -192,7 +191,7 @@ Every payload value in this module comes from the P3A boot capture
 | `TimeoutStartSec=30s` | `BOOT_START_TIMEOUT_SECS` |
 | `--duration 30` | `BOOT_DEFAULT_DURATION_SECS` |
 | `/usr/local/bin/kryprobe` paths | `BOOT_DEFAULT_PREFIX` + `BOOT_EXE_REL` |
-| `Before=cryptsetup.target`, empty `After=` | `BOOT_ORDER_BEFORE` / `BOOT_ORDER_AFTER` |
+| `Wants=cryptsetup-pre.target`, `Before=cryptsetup-pre.target cryptsetup.target` | `BOOT_ORDER_WANTS` / `BOOT_ORDER_BEFORE` |
 | persist-trigger Exec line | `BOOT_PERSIST_UNIT_NAME` render in `render_capture_unit` |
 | object path `bin/kryprobe-bpf/kcrypto.bpf.o` (aggregate only) | `packaging/install.sh` layout + `production_capture` (`LifecycleProfile::ApiReturns`) |
 | retry refusal exit (`exit 5`) | `BOOT_RETRY_REFUSAL_EXIT` |
@@ -461,16 +460,10 @@ image), expect exit 1 with `87kryprobe: missing payload …` and
 
 ### 2. Boot and verify the live leg
 
-BEFORE the boot: pin the graph edge to the ACTUAL cryptsetup
-instance. `Before=cryptsetup.target` alone does not order
-kryprobe-boot against the generated instance (both can run before
-the target with cryptsetup first), so resolve the root-mapping
-instance name on the guest (from the P3C cryptsetup-window file —
-`systemd-cryptsetup@luks\x2d<uuid>.service` form), add an explicit
-`Before=<that instance>` line to the MODULE's unit beside the
-target edge, and regenerate (fallback guard, §1). Record the
-instance name; it is guest-specific and stays out of the shipped
-module.
+BEFORE the boot: confirm the graph edge on this guest. The shipped
+unit runs before `cryptsetup-pre.target`; check that the root-mapping
+instance really starts after it (`systemctl show -p After
+'systemd-cryptsetup@*'` must list `cryptsetup-pre.target`).
 
 Reboot, unlock LUKS, then:
 
@@ -513,9 +506,10 @@ landmarks only: a row emitted after the table load but before
 `Finished` passes a journal comparison, so journal order alone
 proves nothing):
 
-(a) Graph edge: the baked unit carries the explicit
-`Before=<actual instance>` line (verify from the module source +
-regen log, or by extracting the unit with `lsinitrd`), AND the
+(a) Graph edge: the baked unit carries
+`Before=cryptsetup-pre.target` and the instance carries
+`After=cryptsetup-pre.target` (extract the unit with `lsinitrd -f
+etc/systemd/system/kryprobe-boot.service`), AND the
 initrd journal shows the instance's `Starting` line after
 kryprobe-boot's completion — the edge held on this boot, not just
 on paper.

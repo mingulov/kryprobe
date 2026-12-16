@@ -237,7 +237,7 @@ is no stale-pin cleanup for operator-owned bpffs objects.
 
 v0.5.0 P3A adds two opt-in systemd units (see
 `docs/kcrypto-boot-capture.md`): `kryprobe-boot.service` (a
-`Type=notify` gated capture before `cryptsetup.target`, with an
+`Type=notify` gated capture before `cryptsetup-pre.target`, with an
 owned `ExecStopPost` failure handler) and
 `kryprobe-boot-persist.service` (a companion oneshot that copies the
 boot directory into persistent storage after local storage is

@@ -12,7 +12,7 @@ names every refusal. No BPF, schema, or refusal-vocabulary changes.
 Capture kernel-crypto activity before the first cryptsetup
 device-mapper load on an owned encrypted RHEL 10.3 boot, with a
 receipt that proves when observation became live. The capture unit
-runs before `cryptsetup.target`; boot ordering reaches it only after
+runs before `cryptsetup-pre.target`; boot ordering reaches it only after
 `live_since` or a terminal readiness failure. Boot MUST continue on
 every failure path — a failure persists an explicit coverage failure,
 never a silent skip.
@@ -90,17 +90,21 @@ unless persistence completes first.
 ## Ordering set
 
 The ordering targets are explicit reviewable constants
-(`BOOT_ORDER_BEFORE`, `BOOT_ORDER_AFTER`, `BOOT_PERSIST_AFTER` in
+(`BOOT_ORDER_BEFORE`, `BOOT_ORDER_WANTS`, `BOOT_PERSIST_AFTER` in
 `boot.rs`), rendered into the unit files by the generator:
 
-| Unit | Before | After |
-|------|--------|-------|
-| `kryprobe-boot.service` | `cryptsetup.target` | (none proven yet) |
-| `kryprobe-boot-persist.service` | — | `local-fs.target` (triggered by `kryprobe-boot.service` after finalize) |
+| Unit | Wants | Before | After |
+|------|-------|--------|-------|
+| `kryprobe-boot.service` | `cryptsetup-pre.target` | `cryptsetup-pre.target`, `cryptsetup.target` | — |
+| `kryprobe-boot-persist.service` | — | — | `local-fs.target` (triggered by `kryprobe-boot.service` after finalize) |
 
-P3D proves further dependencies from the tested boot graph on the
-LUKS guest; until then the empty `After=` set on the capture unit is
-an explicit documented gap, not an oversight.
+Every generated `systemd-cryptsetup@…` unit carries
+`After=cryptsetup-pre.target`, so the pair of `Wants=` and `Before=` on
+that target holds back all encrypted-device setup until the capture is
+live or has failed. `cryptsetup.target` alone would not do this: it is
+reached after the devices are set up. The capture unit needs no
+`After=`; it uses only `/sys`, `/proc` and `/run`, which systemd mounts
+before it starts any unit.
 
 ## Timeout bound
 

@@ -15,10 +15,11 @@
 [Unit]
 Description=KryProbe boot capture (opt-in)
 DefaultDependencies=no
-Before=cryptsetup.target
-# Ordering set is explicit reviewable data (BOOT_ORDER_BEFORE/AFTER
-# in boot.rs); P3D extends After= from the tested boot graph:
-#   After=(none proven yet — P3D extends this set)
+# Every systemd-cryptsetup@ instance starts after
+# cryptsetup-pre.target. That target is passive, so this unit has
+# to pull it in for the ordering to hold device setup back.
+Wants=cryptsetup-pre.target
+Before=cryptsetup-pre.target cryptsetup.target
 
 [Service]
 Type=notify
