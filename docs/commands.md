@@ -36,6 +36,10 @@ kryprobe report FILE
 kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe token mint [--bin PATH] [--receipt PATH] [--force]
 kryprobe token status [--bin PATH]
+kryprobe boot capture [--duration N] [--token PATH] [--run-root DIR] [--store-root DIR] [--boot-id ID]
+kryprobe boot finalize [--run-root DIR] [--store-root DIR] [--boot-id ID]
+kryprobe boot persist [--run-root DIR] [--store-root DIR] [--boot-id ID]
+kryprobe boot units [--prefix P] [--out-dir DIR]
 kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 ```
 
@@ -171,6 +175,21 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   while measured claims (workload rows, the v1 measured rows)
   exclude pre-live traffic; the gated human render labels this
   on its `scope:` line and gated JSON in `readiness.scope`.
+- `boot capture|finalize|persist|units` (v0.5.0 P3A) are the opt-in
+  boot capture legs (see `docs/kcrypto-boot-capture.md`): `capture`
+  runs the gated canary capture into `/run/kryprobe/boot/<boot-id>/`
+  (session + human/JSON/JSONL renders + timing) and notifies
+  `READY` at `live_since` or a terminal failure (exit 0/3/4/5/1 —
+  5 is the same-boot retry refusal);
+  `finalize` is the unit's owned failure handler (persists the
+  systemd service result, synthesizes the boot failure receipt when
+  the capture left none, always exits 0 so boot continues);
+  `persist` copies the rundir into `/var/lib/kryprobe/boot/<boot-id>/`
+  and writes `SHA256SUMS` (exit 0 faithful, 1 persistence failure);
+  `units` prints or writes both unit files (the checked-in files
+  under `packaging/systemd/` are its goldens). Each
+  `--run-root`/`--store-root`/`--boot-id` flag beats its
+  `KRYPROBE_BOOT_*` env override.
 - M1 workload views (`watch`/`report --system`, `check --system`):
   `--group-by cgroup|container` renders the common typed workload
   report (per-workload crypto call counts joined to kernel
@@ -286,6 +305,9 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 | `KRYPROBE_FIXTURE` | `selftest bpf`, benches | `spine_fixture` binary path (dev-only override). Ignored when elevated — an elevated selftest never executes an env-steered helper. |
 | `KRYPROBE_TOKEN_WORKER` | lane tests | `token_worker` binary path (dev-only override, same elevated rule). |
 | `KRYPROBE_TOKEN` | `watch`/`report`/`check`, `doctor`, `token status` | Preferred token-pin diagnostic path; pinned-token capture is unqualified. Without an explicit `--token`, an unusable candidate can fall back to file capabilities. |
+| `KRYPROBE_BOOT_RUN_ROOT` | `boot` legs | Active root override (default `/run/kryprobe/boot`); each flag beats its env override. |
+| `KRYPROBE_BOOT_STORE_ROOT` | `boot` legs | Persistent root override (default `/var/lib/kryprobe/boot`). |
+| `KRYPROBE_BOOT_ID` | `boot` legs | Boot-id override (default `/proc/sys/kernel/random/boot_id`); validated UUID-shaped. |
 | `KRYPROBE_ALLOW_UNPINNED` | debug-assertion builds | `1` explicitly permits elevated or delegated kcrypto-profile dev loads without baked object pins. Release builds ignore this opt-out. |
 | `KRYPROBE_SMOKE_WORKER` | `token_worker` | Internal spawn marker (`=1` only; set by the spawner, not operators). |
 | `KRYPROBE_UPDATE_GOLDENS` | testkit golden tests | When `=1`, a golden mismatch rewrites the file instead of failing (tests only, never product). |

@@ -42,7 +42,9 @@ fn reset_sigint() -> std::sync::MutexGuard<'static, ()> {
 /// a plain file read, no C-library call, so the privilege seam
 /// stays clean).
 fn fd_flags(fd: std::os::fd::RawFd) -> std::io::Result<String> {
-    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))?;
+    // `thread-self`: the calling thread's table (same RR11 F1 reason as
+    // `process_root_mnt_id` — `/proc/self` resolves via the leader).
+    let text = std::fs::read_to_string(format!("/proc/thread-self/fdinfo/{fd}"))?;
     text.lines()
         .find_map(|line| line.strip_prefix("flags:"))
         .map(|word| word.trim().to_owned())
