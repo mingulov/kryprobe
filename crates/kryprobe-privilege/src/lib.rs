@@ -33,6 +33,7 @@ pub mod kcrypto_lifecycle;
 pub mod kcrypto_snapshot;
 pub mod local;
 pub mod mapops;
+pub mod nofollow;
 pub mod op_coverage;
 pub mod perf_fields;
 pub mod probe;

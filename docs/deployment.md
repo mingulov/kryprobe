@@ -226,7 +226,7 @@ the private namespace is changed.
 
 ## Supervision and cgroup notes
 
-v0.1 has no systemd unit, no daemon mode, and no cgroup integration:
+v0.1 has no daemon mode and no cgroup integration:
 `watch`/`report`/`check` are foreground batch commands, and workload
 selectors (`--pid`, `--tree`, `--cgroup`, `--unit`) are deferred
 past v0.1 and rejected when passed. Supervise kryprobe like any
@@ -234,6 +234,16 @@ batch job (a timer or a supervised one-shot); it needs no
 cgroup placement of its own. BPF links and maps live exactly as long
 as the kryprobe process — killing it detaches everything, so there
 is no stale-pin cleanup for operator-owned bpffs objects.
+
+v0.5.0 P3A adds two opt-in systemd units (see
+`docs/kcrypto-boot-capture.md`): `kryprobe-boot.service` (a
+`Type=notify` gated capture before `cryptsetup.target`, with an
+owned `ExecStopPost` failure handler) and
+`kryprobe-boot-persist.service` (a companion oneshot that copies the
+boot directory into persistent storage after local storage is
+writable). Both ship disabled; the unit files under
+`packaging/systemd/` are generated from `kryprobe-cli/src/boot.rs`
+via `kryprobe boot units`.
 
 ## Elevated-mode hygiene
 

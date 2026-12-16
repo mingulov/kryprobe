@@ -9,7 +9,9 @@
 
 pub mod args;
 mod args_sub;
+pub mod boot;
 pub mod cmd_backends;
+pub mod cmd_boot;
 pub mod cmd_check;
 pub mod cmd_doctor;
 pub mod cmd_inspect;
@@ -150,5 +152,44 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             stderr,
         ),
         Command::Stub { name } => cmd_stub::run(&name, stderr),
+        Command::Boot { action } => match action {
+            args::BootAction::Capture {
+                duration,
+                token,
+                run_root,
+                store_root,
+                boot_id,
+            } => cmd_boot::run_capture(
+                duration,
+                token.as_deref(),
+                run_root.as_deref(),
+                store_root.as_deref(),
+                boot_id.as_deref(),
+                stderr,
+            ),
+            args::BootAction::Finalize {
+                run_root,
+                store_root,
+                boot_id,
+            } => cmd_boot::run_finalize(
+                run_root.as_deref(),
+                store_root.as_deref(),
+                boot_id.as_deref(),
+                stderr,
+            ),
+            args::BootAction::Persist {
+                run_root,
+                store_root,
+                boot_id,
+            } => cmd_boot::run_persist(
+                run_root.as_deref(),
+                store_root.as_deref(),
+                boot_id.as_deref(),
+                stderr,
+            ),
+            args::BootAction::Units { prefix, out_dir } => {
+                cmd_boot::run_units(&prefix, out_dir.as_deref(), stdout, stderr)
+            }
+        },
     }
 }
