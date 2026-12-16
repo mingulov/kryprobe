@@ -1,0 +1,33 @@
+# KryProbe boot capture for the initramfs (v0.5.0 P3B dracut
+# module 87kryprobe): byte-identical to P3A's
+# packaging/systemd/kryprobe-boot.service (--prefix /usr/local)
+# EXCEPT this header and WantedBy=initrd.target. Source of truth for
+# every other line is P3A (`render_capture_unit` in
+# kryprobe-cli/src/boot.rs); the dracut_module test suite compares
+# the two files and fails on any other difference (see
+# docs/kcrypto-dracut-module.md, "P3A sync point"). Do not hand-edit
+# payload lines; change P3A and copy them here.
+# KryProbe opt-in boot capture (v0.5.0 P3A): a gated 32-row ahash
+# canary capture runs before cryptsetup; Type=notify releases boot
+# ordering at live_since or a terminal readiness failure. No
+# Condition*= gates: every failure path leaves an explicit receipt
+# (fail-loud, never silent skip).
+[Unit]
+Description=KryProbe boot capture (opt-in)
+DefaultDependencies=no
+Before=cryptsetup.target
+# Ordering set is explicit reviewable data (BOOT_ORDER_BEFORE/AFTER
+# in boot.rs); P3D extends After= from the tested boot graph:
+#   After=(none proven yet — P3D extends this set)
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30s
+Restart=no
+ExecStart=/usr/local/bin/kryprobe boot capture --duration 30
+ExecStopPost=/usr/local/bin/kryprobe boot finalize
+ExecStopPost=-/usr/bin/systemctl start --no-block kryprobe-boot-persist.service
+
+[Install]
+WantedBy=initrd.target
