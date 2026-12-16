@@ -10,8 +10,9 @@ any schema change requires an ADR plus a version bump.
 - Operation rows carry transform flags (including the kernel's FIPS
   indicator), key length, key-set state and, on Linux 6.12, AEAD sizes.
   Unknown values are marked, never shown as zero.
-- A live report counts 32 test digests of its own before it calls itself
-  live. A shortfall exits 4 with a typed reason.
+- `report --system --require-ready --session-out FILE` counts 32 test digests
+  of its own before it calls itself live. A shortfall exits 4 with a typed
+  reason.
 - JSON reports mark interrupted captures and give the requested and actual
   window. `--exclude-selftest` hides KryProbe's own traffic.
 - Workload reports show container names.

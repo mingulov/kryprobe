@@ -17,8 +17,9 @@ v0.5.0.
 2. Only then does systemd set up encrypted devices. The unit runs before
    `cryptsetup-pre.target`, and every generated `systemd-cryptsetup@…`
    unit starts after that target.
-3. The capture records for 30 seconds, or until the initramfs hands over
-   to the real root. It then writes its evidence to
+3. The capture records until the initramfs hands over to the real root,
+   however long the passphrase takes (at most an hour). It then writes
+   its evidence to
    `/run/kryprobe/boot/<boot-id>/`. The handover waits for that (at most
    15 seconds).
 4. `/run` survives the handover, so the real root can store the evidence
@@ -72,9 +73,9 @@ journalctl -b -o short-monotonic | grep -E 'kryprobe: live|systemd-cryptsetup@'
 
 A good boot shows `SERVICE_RESULT=success` and `SYNTHESIZED=0`, a
 `live_since_ns` in `timing.json`, and a `kryprobe: live canary=32/32`
-journal line before `Starting systemd-cryptsetup@…`. A quick unlock ends
-the window early. The session then says `interrupted` with stop reason
-`sigterm`; its evidence is complete up to that point.
+journal line before `Starting systemd-cryptsetup@…`. The session says
+`interrupted` with stop reason `sigterm`. That is the normal end here: the
+handover stops the capture, and the evidence is complete up to that point.
 
 `SYNTHESIZED=1` means the capture left no session and the receipt was
 written for it. The
@@ -84,7 +85,8 @@ cases.
 ## Recover
 
 If a boot with the new image fails, pick the rescue entry in the GRUB
-menu, then restore the kept image:
+menu, then restore the kept image. A kernel installed after the module has
+no kept image; run `update-initramfs.sh remove <version>` for it instead.
 
 ```sh
 cp /boot/initramfs-<version>.img.pre-kryprobe /boot/initramfs-<version>.img
@@ -99,7 +101,8 @@ sh packaging/dracut/update-initramfs.sh remove
 Then delete `/usr/lib/dracut/modules.d/87kryprobe`, the
 `multi-user.target.wants` link of `kryprobe-boot-persist.service` and the
 two unit files in `/etc/systemd/system`. Rebuild any other kernel's image
-with `update-initramfs.sh remove <version>`. Stored evidence under
+with `update-initramfs.sh remove <version>`. Once the host has booted
+without KryProbe, delete the leftover `/boot/*.pre-kryprobe`. Stored evidence under
 `/var/lib/kryprobe/boot/` stays until you delete it.
 
 ## What is in the image
@@ -112,7 +115,8 @@ with `update-initramfs.sh remove <version>`. Stored evidence under
 | `/etc/systemd/system/initrd.target.wants/kryprobe-boot.service` | its enablement link |
 
 The unit equals `packaging/systemd/kryprobe-boot.service` except for its
-header and `WantedBy=initrd.target`; a test compares them. The module adds
+header, `WantedBy=initrd.target` and the longer window; a test compares
+them. The module adds
 no kernel modules. The canary needs the kernel's AF_ALG hash interface,
 which is built into RHEL 10 kernels (`CONFIG_CRYPTO_USER_API_HASH=y`).
 The build stops if any part of the payload is missing.

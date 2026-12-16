@@ -54,12 +54,17 @@ live minting; `--no-mint` or a non-root live install exits 3 and reports
 
 ## Capture, replay and check policy
 
-A live report takes some seconds to attach. It is live once it has
-counted its own 32 test digests; the report then states
-`canary_seen`, `live_since_ns` and whether the window was cut short.
-Start your workload after that point.
+A live report takes some seconds to attach, and it misses work done in that
+time. With `--require-ready --session-out FILE` it first counts 32 test
+digests of its own and prints `live canary=32/32`. Start your workload after
+that line:
 
-On a host where `doctor` passes, produce a bounded workload report:
+```sh
+/usr/local/bin/kryprobe report --system --duration 30 --require-ready --session-out session.json --format json --out report.json
+/usr/local/bin/kryprobe report session.json
+```
+
+For a bounded workload report without that check:
 
 ```sh
 /usr/local/bin/kryprobe report --system --duration 5 --group-by cgroup --format workload-json --out workload.json

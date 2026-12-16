@@ -1380,10 +1380,15 @@ pub fn read_started_ns(rundir: &Path) -> Result<Option<u64>, String> {
 pub fn synthesize_reason(
     failure_present: bool,
     service_result: &str,
+    exit_status: &str,
     started_ns: Option<u64>,
     now_ns: u64,
 ) -> String {
-    if !failure_present && service_result == "timeout" {
+    // systemd reports a start bound and a stop bound with the same word.
+    // SIGTERM ends a capture that is not live yet, while a live one
+    // survives it and is SIGKILLed when the write-out overruns. Only the
+    // first proves that the canary never completed.
+    if !failure_present && service_result == "timeout" && exit_status == "TERM" {
         // systemd's own verdict proves the unit's bound expired; the
         // t0 stamp measures the elapsed exactly when it survived.
         // Without a t0 the duration is unknown — the bound may be a
@@ -1621,7 +1626,13 @@ pub fn run_boot_finalize(
                 }
             }
         }
-        let reason = synthesize_reason(failure_present, &service.result, started_ns, now_ns);
+        let reason = synthesize_reason(
+            failure_present,
+            &service.result,
+            &service.status,
+            started_ns,
+            now_ns,
+        );
         match session_id {
             None => {
                 let _ = writeln!(
@@ -4235,30 +4246,36 @@ mod tests {
     fn synthesize_reason_table() {
         // Timeout without a typed error: measured elapsed.
         assert_eq!(
-            synthesize_reason(false, "timeout", Some(1_000), 31_001_000_000),
+            synthesize_reason(false, "timeout", "TERM", Some(1_000), 31_001_000_000),
             "canary_timeout:seen=0,elapsed_ms=31000"
         );
         // Timeout without a t0 stamp: the duration is unknown (the
         // bound may be a drop-in override, so no stock number stands
         // in) — never a fabricated 30000.
         assert_eq!(
-            synthesize_reason(false, "timeout", None, 99_000_000_000),
+            synthesize_reason(false, "timeout", "TERM", None, 99_000_000_000),
             "canary_timeout:seen=0,elapsed_ms=unknown"
         );
         // A typed capture error always maps R7 (the true cause rides
         // failure.txt, never a new vocabulary word) — even under a
         // timeout verdict (the capture reached its typed path first).
         assert_eq!(
-            synthesize_reason(true, "timeout", Some(1_000), 31_001_000_000),
+            synthesize_reason(true, "timeout", "TERM", Some(1_000), 31_001_000_000),
             BOOT_SYNTH_UNOBSERVED
         );
         assert_eq!(
-            synthesize_reason(true, "exit-code", Some(1_000), 2_000_000),
+            synthesize_reason(true, "exit-code", "TERM", Some(1_000), 2_000_000),
+            BOOT_SYNTH_UNOBSERVED
+        );
+        // A live capture killed while writing out: what the canary saw
+        // is unknown, never "0".
+        assert_eq!(
+            synthesize_reason(false, "timeout", "KILL", Some(1_000), 31_001_000_000),
             BOOT_SYNTH_UNOBSERVED
         );
         // Unknown kill without evidence: incoherent coverage.
         assert_eq!(
-            synthesize_reason(false, "signal", None, 2_000_000),
+            synthesize_reason(false, "signal", "TERM", None, 2_000_000),
             BOOT_SYNTH_UNOBSERVED
         );
         assert_eq!(
@@ -4270,10 +4287,10 @@ mod tests {
     #[test]
     fn synthesized_session_is_valid_v1_and_bounded() {
         for reason in [
-            synthesize_reason(false, "timeout", Some(1_000), 31_001_000_000),
+            synthesize_reason(false, "timeout", "TERM", Some(1_000), 31_001_000_000),
             BOOT_SYNTH_UNOBSERVED.to_owned(),
             // Worst-case elapsed still fits the 256-char bound.
-            synthesize_reason(false, "timeout", Some(0), u64::MAX),
+            synthesize_reason(false, "timeout", "TERM", Some(0), u64::MAX),
         ] {
             assert!(reason.len() <= 256, "{reason:?} fits");
             let session = synthesize_failure_session(&SynthesizeInputs {
@@ -4823,7 +4840,7 @@ mod tests {
         ServiceResult {
             result: "timeout".to_owned(),
             code: "killed".to_owned(),
-            status: "15".to_owned(),
+            status: "TERM".to_owned(),
         }
     }
 
