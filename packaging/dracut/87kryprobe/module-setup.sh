@@ -11,7 +11,7 @@
 # (kryprobe-cli/src/boot.rs constants plus the packaging/systemd/
 # goldens; see docs/kcrypto-dracut-module.md, "P3A sync point").
 # The module number (87) is install-order only; boot
-# order comes from the unit's Before=cryptsetup.target.
+# order comes from the unit's Before=cryptsetup-pre.target.
 #
 # Fail-loud: check() names every missing payload file at FATAL level
 # and refuses, and an explicitly requested module that fails check

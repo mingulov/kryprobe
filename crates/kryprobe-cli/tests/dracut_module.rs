@@ -733,7 +733,8 @@ fn initramfs_unit_pins_p3a_contract() {
     for line in [
         "Description=KryProbe boot capture (opt-in)",
         "DefaultDependencies=no",
-        "Before=cryptsetup.target",
+        "Wants=cryptsetup-pre.target",
+        "Before=cryptsetup-pre.target cryptsetup.target",
         "Type=notify",
         "NotifyAccess=main",
         "TimeoutStartSec=30s",
@@ -1152,7 +1153,7 @@ fn doc_pins_handoff_markers() {
         "loud no-attribution note",
         // Fix2 F2: pre-load proof is the graph edge plus P3C's
         // attributed load timestamp plus the dual comparison.
-        "Before=<actual instance>",
+        "`After=cryptsetup-pre.target`",
         "earliest attributed row's timestamp",
         "module-enablement.txt",
         "STRICTLY BEFORE",
