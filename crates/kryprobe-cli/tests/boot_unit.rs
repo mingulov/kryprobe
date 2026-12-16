@@ -411,7 +411,7 @@ fn finalize_timeout_shape_synthesizes_receipt() {
         ])
         .env("SERVICE_RESULT", "timeout")
         .env("EXIT_CODE", "killed")
-        .env("EXIT_STATUS", "15")
+        .env("EXIT_STATUS", "TERM")
         .output()
         .expect("spawn");
     assert_eq!(

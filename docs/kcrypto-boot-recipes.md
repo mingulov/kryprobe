@@ -64,8 +64,10 @@ the traced calls of each process equalled KryProbe's rows exactly.
 ## Turn it off
 
 ```sh
-grubby --update-kernel=DEFAULT --remove-args='ftrace ftrace_filter trace_buf_size trace_clock audit audit_backlog_limit'
+grubby --info=ALL | grep -B2 ftrace=   # the entry you changed
+grubby --update-kernel=/boot/vmlinuz-<version> --remove-args='ftrace ftrace_filter trace_buf_size trace_clock audit audit_backlog_limit'
 ```
 
-If the host had its own `audit` setting before, leave `audit` out of that
+Name the kernel you changed: `DEFAULT` may be a newer one by now, and a
+kernel update copies the arguments to new entries. If the host had its own `audit` setting before, leave `audit` out of that
 list.

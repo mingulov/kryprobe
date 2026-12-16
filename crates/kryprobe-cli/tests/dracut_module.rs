@@ -11,8 +11,7 @@
 //!   the run before the wants link (fail-injection via `fail_at`).
 //!   The lifecycle object is pinned ABSENT from probe and install.
 //! - `initramfs_unit_*`: the initramfs unit equals the packaged
-//!   unit except for its header and the one difference
-//!   (`initrd.target`).
+//!   unit except for its header, `initrd.target` and the window.
 //! - `real_dracut_discovers_module`: a real `dracut --list-modules`
 //!   against a stub sysroot names `kryprobe` (loud skip when dracut
 //!   is absent or its layout is unrecognized — but a PRESENT dracut
@@ -652,7 +651,9 @@ fn initramfs_unit_matches_packaged_unit() {
     assert_eq!(packaged.matches("WantedBy=multi-user.target").count(), 1);
     assert_eq!(
         body(&read_module_file("kryprobe-boot.service")),
-        body(&packaged).replace("WantedBy=multi-user.target", "WantedBy=initrd.target"),
+        body(&packaged)
+            .replace("WantedBy=multi-user.target", "WantedBy=initrd.target")
+            .replace("--duration 30\n", "--duration 3600\n"),
     );
 }
 
@@ -1071,6 +1072,43 @@ fn update_initramfs_failed_build_leaves_boot_untouched() {
     let unreadable = FakeBoot::working();
     unreadable.tool("lsinitrd", "exit 1");
     unreadable.assert_refused("add", "cannot list");
+}
+
+/// The clean backup survives a stop that lands after the rename, and a
+/// second run never touches the first one's temporary image.
+#[test]
+fn update_initramfs_survives_interruption_and_overlap() {
+    let boot = FakeBoot::working();
+    boot.tool("mv", "/bin/mv \"$@\" && kill -TERM $PPID");
+    let (code, text) = boot.run("add");
+    assert_eq!(code, 1, "{text}");
+    assert_eq!(
+        boot.read(IMAGE),
+        Some(format!("rebuilt\n{CAPTURE_UNIT}\n")),
+        "the rename happened"
+    );
+    assert_eq!(
+        boot.read("initramfs-6.12.img.pre-kryprobe").as_deref(),
+        Some("original\n")
+    );
+
+    let busy = FakeBoot::working();
+    let mut holder = Command::new("flock")
+        .arg(busy.path("boot"))
+        .args(["sh", "-c", "echo held; read _"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("flock");
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(holder.stdout.take().expect("stdout")),
+        &mut line,
+    )
+    .expect("held");
+    busy.assert_refused("add", "another run is in progress");
+    drop(holder.stdin.take());
+    holder.wait().expect("reap");
 }
 
 #[test]

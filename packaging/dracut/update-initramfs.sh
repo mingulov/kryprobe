@@ -34,6 +34,11 @@ UNIT=etc/systemd/system/kryprobe-boot.service
 
 [ -f "$IMAGE" ] || fail "no initramfs at $IMAGE"
 
+# Two runs would write the same temporary image. The lock is on the
+# directory itself, so it leaves no file behind.
+exec 9< "$BOOT"
+flock -n 9 || fail "another run is in progress"
+
 # has_capture IMAGE: whether it carries the capture unit. An image that
 # cannot be listed is an error, never a "no".
 has_capture() {
@@ -74,7 +79,8 @@ DONE=0
 LINKED=0
 cleanup() {
     rm -f "$NEW"
-    if [ "$DONE" = 0 ] && [ "$LINKED" = 1 ]; then
+    # Keep the backup if the rename already happened.
+    if [ "$DONE" = 0 ] && [ "$LINKED" = 1 ] && [ "$BACKUP" -ef "$IMAGE" ]; then
         rm -f "$BACKUP"
     fi
 }

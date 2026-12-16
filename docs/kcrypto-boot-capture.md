@@ -186,6 +186,7 @@ copies (they name only the binary plus the leg).
 | 32/32 live, window complete or ended by `SIGTERM` | emits session + renders + timing; `READY` at `live_since`; exit 0 (3 when the terminal reconcile failed) | persists verdict, no synthesis | continues |
 | Decided refusal (31/32, overcount, attach shortfall, …) | emits refusal session + timing; `READY` with the R reason; exit 4 | persists verdict, no synthesis | continues |
 | Typed pre-gate error (missing object, denial, internal) | `failure.txt` + null timing, NO session; `READY` with the error; exit 4/1 | synthesizes `canary_attach_shortfall:hook=unknown,bucket=unobserved` | continues |
+| Killed while writing out (`TimeoutStopSec`) | live earlier | no session survived: synthesizes the `hook=unknown,bucket=unobserved` reason, never `seen=0` | continues |
 | `TimeoutStartSec` kill | dead (no `READY`; ordering releases on the failed state) | synthesizes `canary_timeout:seen=0,elapsed_ms=<t0-measured, else unknown>` | continues |
 | Interrupted / stopped undecided | renders + null timing, no session unless retained; `READY` with the terminal reason; exit 0 when stopped before decision, 3 when interrupted (per the render codes) | synthesizes when no session | continues |
 
