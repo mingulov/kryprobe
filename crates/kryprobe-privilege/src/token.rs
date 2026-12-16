@@ -198,17 +198,20 @@ pub fn parse_id_map_outer(text: &str) -> Option<u32> {
     outer
 }
 
-/// Reads live delegation axes for `fd` from `/proc/self/fdinfo`.
+/// Reads live delegation axes for `fd` from `/proc/thread-self/fdinfo`
+/// (`thread-self` names the calling thread's table — `/proc/self` would
+/// resolve a caller-passed fd in the leader's table after `CLONE_FILES`).
 pub fn read_token_axes(fd: RawFd) -> Result<TokenAxes, TokenError> {
     if fd < 0 {
         return Err(TokenError::BadFd);
     }
-    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).map_err(|err| {
-        TokenError::Denied {
-            stage: "fdinfo",
-            errno: err.raw_os_error().unwrap_or(libc::EIO),
-        }
-    })?;
+    let text =
+        std::fs::read_to_string(format!("/proc/thread-self/fdinfo/{fd}")).map_err(|err| {
+            TokenError::Denied {
+                stage: "fdinfo",
+                errno: err.raw_os_error().unwrap_or(libc::EIO),
+            }
+        })?;
     parse_token_fdinfo(&text)
 }
 
