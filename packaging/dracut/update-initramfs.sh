@@ -7,7 +7,7 @@
 #
 # The new image is built beside the current one, checked, and only then
 # renamed over it, so a failed build leaves the bootable image as it
-# was. The last image without KryProbe stays as
+# was. The first image without KryProbe stays as
 # initramfs-<version>.img.pre-kryprobe. The script refuses to start
 # unless another boot entry works without the image it replaces.
 set -eu
@@ -61,6 +61,8 @@ independent_entry() {
         file=$BOOT${path#/boot}
         [ -f "$file" ] || return 1
         [ "$file" -ef "$IMAGE" ] && return 1
+        # An empty or cut-off image would not boot either.
+        [ -n "$(lsinitrd "$file" 2>/dev/null)" ] || return 1
         images=$((images + 1))
     done
     [ "$images" -gt 0 ]
@@ -95,14 +97,11 @@ elif has_capture "$NEW"; then
 fi
 
 # A hard link keeps the old bytes: the rename below gives IMAGE a new
-# inode. An image that already carries the capture is not a backup.
-if [ "$SELECT" = --add ] && ! has_capture "$IMAGE"; then
-    if [ -e "$BACKUP" ]; then
-        ln -f "$IMAGE" "$BACKUP"
-    else
-        ln "$IMAGE" "$BACKUP"
-        LINKED=1
-    fi
+# inode. An existing backup is never replaced: this script cannot know
+# whether a newer image has ever booted.
+if [ "$SELECT" = --add ] && [ ! -e "$BACKUP" ] && ! has_capture "$IMAGE"; then
+    ln "$IMAGE" "$BACKUP"
+    LINKED=1
 fi
 sync "$NEW"
 mv -f "$NEW" "$IMAGE"

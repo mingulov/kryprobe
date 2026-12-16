@@ -23,7 +23,7 @@ reference; this file is the overview.
 
 The published [v0.1.0 release](docs/releases/v0.1.0.md) has its own
 measured scope and limits. This tree is **v0.5.0**: FIPS flags, key
-length, key state and AEAD sizes on operation rows, a counted readiness
+length, key state and AEAD sizes, a counted readiness
 check for live captures, and capture during boot. The
 [v0.1.0 quick start](docs/kcrypto-quickstart.md) covers the first
 release. The [v0.5.0 quick start](docs/kcrypto-quickstart-v0.5.0.md)

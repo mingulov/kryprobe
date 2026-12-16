@@ -12,7 +12,8 @@ use kryprobe_abi::kcrypto_agg::{
     KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
     KKEYLEN_MAX_ENTRIES, KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP,
     KOP_RESET, KOP_SETKEY, KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED,
-    KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VAgg, VKeyLen, VParams, VWho, kattrloss_fold,
+    KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VAgg, VKeyLen, VParams, VWho, fold_vkeylen,
+    kattrloss_fold,
 };
 
 #[test]
@@ -239,4 +240,31 @@ fn kcrypto_enum_values_pinned() {
     assert_eq!(KCTL_HEALTH, 5);
     // Reserved KIDN key: ring-reserve-failure counter.
     assert_eq!(KIDN_DROPS, u64::MAX);
+}
+
+/// Two CPUs each saw one successful setkey with a different length: no
+/// lane is mixed on its own, so only the fold can tell.
+#[test]
+fn keylen_fold_finds_lengths_that_differ_across_cpus() {
+    let lane = |len, ok, failed, status| VKeyLen {
+        success_obs: ok,
+        failed_obs: failed,
+        first_len: len,
+        last_len: len,
+        mixed: 0,
+        last_status: status,
+    };
+    let idle = VKeyLen::default();
+    let mixed = fold_vkeylen(&[lane(16, 1, 0, 0), idle, lane(32, 1, 0, 0)]);
+    assert_eq!((mixed.success_obs, mixed.mixed), (2, 1));
+    let same = fold_vkeylen(&[idle, lane(16, 3, 0, 0), lane(16, 4, 2, -22)]);
+    assert_eq!(same, lane(16, 7, 2, -22));
+    // A zero length is a length, not an idle lane.
+    assert_eq!(
+        fold_vkeylen(&[lane(0, 1, 0, 0), lane(16, 1, 0, 0)]).mixed,
+        1
+    );
+    let failed_only = fold_vkeylen(&[idle, lane(0, 0, 5, -22)]);
+    assert_eq!((failed_only.success_obs, failed_only.failed_obs), (0, 5));
+    assert_eq!((failed_only.mixed, failed_only.last_status), (0, -22));
 }

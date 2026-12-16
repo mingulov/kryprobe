@@ -223,8 +223,8 @@ faults.
 
 ## `KKEYLEN`: per-identity setkey-length state (32B `VKeyLen`, v0.5.0 P2)
 
-Plain hash `u64 → VKeyLen`, 256 entries (`KERR`/`KPARAMS`
-precedent), written by the skcipher/AEAD setkey fexit legs only.
+Per-CPU hash `u64 → VKeyLen`, 256 entries, folded by the host (lengths
+that differ across CPUs read as mixed), written by the skcipher/AEAD setkey fexit legs only.
 The key is the setkey identity hash (family + canonical
 `cra_name`/`cra_driver_name` under the dedicated setkey domain tag —
 identity-scoped, never result/context). The value is last-writer

@@ -146,7 +146,7 @@ fn bpf_twin_carries_setkey_programs_and_keylen_map() {
         assert!(src.contains(section), "BPF twin missing `{section}`");
     }
     assert!(
-        src.contains("static KKEYLEN: HashMap<u64, VKeyLen>"),
+        src.contains("static KKEYLEN: PerCpuHashMap<u64, VKeyLen>"),
         "BPF twin must declare the KKEYLEN identity→key-length map"
     );
     assert!(

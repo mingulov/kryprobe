@@ -1118,11 +1118,15 @@ fn finish_boot_session(
     }
     let mut sink = Vec::new();
     let mut codes = Vec::new();
+    // Three renders of one capture repeat the same notices; the journal
+    // gets each once.
+    let mut notices: Vec<String> = Vec::new();
     for (format, name) in [
         (crate::args::ReportFormat::Human, BOOT_FILE_REPORT_TXT),
         (crate::args::ReportFormat::Json, BOOT_FILE_REPORT_JSON),
         (crate::args::ReportFormat::Jsonl, BOOT_FILE_EVENTS_JSONL),
     ] {
+        let mut diagnostics = Vec::new();
         codes.push(crate::cmd_report::finish_report_live_with_privacy(
             Ok(outcome.clone()),
             format,
@@ -1132,8 +1136,14 @@ fn finish_boot_session(
             false,
             false,
             &mut sink,
-            stderr,
+            &mut diagnostics,
         ));
+        for line in String::from_utf8_lossy(&diagnostics).lines() {
+            if !notices.iter().any(|seen| seen == line) {
+                let _ = writeln!(stderr, "{line}");
+                notices.push(line.to_owned());
+            }
+        }
     }
     let gate_receipt = receipt.or(outcome.canary_receipt.as_ref());
     // One authoritative boot-start for the metric: `exec_to_live_ms` is
@@ -1166,7 +1176,10 @@ fn finish_boot_session(
             .and_then(|r| r.failure_reason.clone())
             .unwrap_or_else(|| {
                 if outcome.interrupted {
-                    "interrupted (SIGINT)".to_owned()
+                    format!(
+                        "interrupted ({})",
+                        kryprobe_privilege::host::stop_signal_name()
+                    )
                 } else {
                     "stopped before decision".to_owned()
                 }

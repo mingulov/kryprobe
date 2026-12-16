@@ -462,10 +462,11 @@ static KERR: HashMap<u64, i32> = HashMap::with_max_entries(256, 0);
 #[map]
 static KPARAMS: HashMap<u64, VParams> = HashMap::with_max_entries(256, 0);
 // v0.5.0 P2: per-identity setkey-length state, written by the setkey
-// fexit legs only (insert-zero + in-place update; a full map counts
+// fexit legs only. Per-CPU: two CPUs setting different lengths at once
+// must not overwrite each other; the host folds the lanes (insert-zero + in-place update; a full map counts
 // `KATTRLOSS` like any other caller-map insert failure).
 #[map]
-static KKEYLEN: HashMap<u64, VKeyLen> = HashMap::with_max_entries(256, 0);
+static KKEYLEN: PerCpuHashMap<u64, VKeyLen> = PerCpuHashMap::with_max_entries(256, 0);
 #[map]
 static KDROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS * 8, 0);
 // ctx-v1 maps (ADR-0008): per-context accounting + fence + overflow gate.
@@ -844,7 +845,7 @@ fn setkey_hash(fam: u8, alg: *const u8, drv: *const u8) -> u64 {
 ///
 /// # Safety
 ///
-/// `slot` must be a live plain-hash map value pointer.
+/// `slot` must be a live per-CPU map value pointer of this CPU.
 #[inline(always)]
 unsafe fn update_keylen_slot(slot: *mut VKeyLen, keylen: u32, status: i32) {
     unsafe {

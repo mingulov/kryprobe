@@ -65,6 +65,12 @@ pub fn stop_signal_reason() -> &'static str {
     }
 }
 
+/// The same signal as people write it: `SIGTERM` or `SIGINT`.
+#[must_use]
+pub fn stop_signal_name() -> String {
+    stop_signal_reason().to_uppercase()
+}
+
 /// Installs the SIGINT recorder ([`SIGINT_SEEN`]) with `SA_RESTART`
 /// (in-flight syscalls resume; the tick loop observes the flag at
 /// its next poll). Pure setup: it never clears the flag, so a

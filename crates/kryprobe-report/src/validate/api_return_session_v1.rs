@@ -746,11 +746,21 @@ pub(crate) fn validate_readiness(
         "readiness.driven_agg_calls",
         findings,
     );
-    digits_shape(
+    let driven_who = digits_shape(
         readiness.get("driven_who_calls"),
         "readiness.driven_who_calls",
         findings,
     );
+    // The canary's own calls are part of the caller rows it was counted
+    // from.
+    if live_declared
+        && let (Some(seen), Some(driven)) = (seen, driven_who)
+        && driven < seen
+    {
+        findings.push(V2Finding::InvalidCombination {
+            detail: "live declaration with fewer driven caller calls than canary_seen".to_string(),
+        });
+    }
     if !matches!(
         readiness.get("ktot_gap"),
         None | Some(Value::Null) | Some(Value::String(_))
@@ -993,6 +1003,11 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         }
     }
     validate_rows(obj, live_since, live_declared, interval, &mut findings);
+    if live_declared && !canary_rows_retained(obj) {
+        findings.push(V2Finding::InvalidCombination {
+            detail: "complete session without its 32 pre-live canary calls".to_string(),
+        });
+    }
     validate_terminal(
         obj,
         interval,
@@ -1002,6 +1017,38 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         &mut findings,
     );
     findings
+}
+
+/// Whether a complete session still holds the canary calls its receipt
+/// counted: pre-live rows of the capturing process (ahash digest sha256).
+/// Failed and interrupted sessions already say their evidence is short.
+fn canary_rows_retained(obj: &Map<String, Value>) -> bool {
+    if obj
+        .get("terminal")
+        .and_then(|t| t.get("state"))
+        .and_then(Value::as_str)
+        != Some("complete")
+    {
+        return true;
+    }
+    let Some(rows) = obj.get("rows").and_then(Value::as_array) else {
+        return true; // reported as a shape finding
+    };
+    let Some(capture_tgid) = obj.get("readiness").and_then(|r| r.get("capture_tgid")) else {
+        return true; // reported as a shape finding
+    };
+    let calls: u64 = rows
+        .iter()
+        .filter(|row| {
+            row["phase"] == "pre_live"
+                && row["tgid"] == *capture_tgid
+                && row["family"] == 3
+                && row["op"] == 5
+                && row["algorithm"] == "sha256"
+        })
+        .filter_map(|row| digits_u64(row.get("calls")))
+        .fold(0, u64::saturating_add);
+    calls >= 32
 }
 
 fn validate_rows(
@@ -1225,11 +1272,11 @@ fn validate_terminal(
         }
     }
     let ended = digits_shape(terminal.get("ended_ns"), "terminal.ended_ns", findings);
-    if let (Some(ended), Some((start, _))) = (ended, interval)
-        && ended < start
+    if let (Some(ended), Some((_, end))) = (ended, interval)
+        && ended < end
     {
         findings.push(V2Finding::InvalidCombination {
-            detail: "terminal ended before the measurement interval".to_string(),
+            detail: "terminal ended before the measurement interval did".to_string(),
         });
     }
 }

@@ -129,6 +129,21 @@ gate-time SIGINT), the raw session id shared with the
 `observations` are all-session terminal cumulatives — pre-live
 canary traffic included — so measured claims must come from the
 raw session's measured rows, never from summing this array.
+The block is a short form: `canary_seen` and the rest of the receipt
+are in the `--session-out` file.
+
+`live_since_ns` is taken just before the read that showed all 32 test
+digests. No measured call is older than it. A call that ran during that
+read can fall on either side; work started after the `live canary=32/32`
+line is always measured.
+
+In the session file each row belongs to one process (`tgid`). When that
+process changed cgroup or user during the capture, or the capture cannot
+confirm who it was, the row keeps its count and reads `cgroup_id` `"0"`,
+`uid` 4294967295 and `start_ns` `"0"`.
+
+A workload row's `key_length` belongs to the row's algorithm and driver.
+It does not show that this workload set or used a key of that length.
 
 ## JSON-mode audit trail (stderr, 4B-M4)
 

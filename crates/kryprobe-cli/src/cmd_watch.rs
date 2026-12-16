@@ -85,7 +85,8 @@ fn finish_watch(
             // when every measured dimension held — exit 3, with the
             // tables above as the preserved evidence.
             let code = if outcome.interrupted {
-                let _ = writeln!(stderr, "watch: interrupted by SIGINT — partial window");
+                let signal = kryprobe_privilege::host::stop_signal_name();
+                let _ = writeln!(stderr, "watch: interrupted by {signal} — partial window");
                 3
             } else if !kryprobe_report::live_render::trailer_dims(&outcome.coverage).is_empty() {
                 3
@@ -178,7 +179,8 @@ fn finish_watch_workload(
     };
     let text = render_workload_text(outcome, &finished);
     if outcome.interrupted {
-        let _ = writeln!(stderr, "watch: interrupted by SIGINT — partial window");
+        let signal = kryprobe_privilege::host::stop_signal_name();
+        let _ = writeln!(stderr, "watch: interrupted by {signal} — partial window");
     }
     let code = workload_exit_code(&finished.report, outcome.interrupted);
     let code = emit_stdout_text(stdout, stderr, "watch", &text, code);
