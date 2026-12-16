@@ -57,6 +57,7 @@ kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json
 kryprobe report FILE
 kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe <command> --help   # per-command help with examples (exit 0)
+kryprobe boot capture|finalize|persist|units   # opt-in boot capture, see docs/kcrypto-boot-capture.md
 kryprobe plan|observe|run ...   # honest stub: exits 4, see below
 ```
 
