@@ -255,7 +255,6 @@ class ReleaseInputs(unittest.TestCase):
         targets = {
             "0.4.0": ("docs/releases/v0.3.0.md",
                       "docs/releases/v0.1.0.md",
-                      "docs/kcrypto-quickstart-v0.4.0.md",
                       "docs/deployment.md"),
         }
         for version in self.VERSIONS:

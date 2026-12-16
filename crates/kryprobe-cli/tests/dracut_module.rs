@@ -3,8 +3,7 @@
 //! root).
 //!
 //! - `module_dir_*`: the module holds exactly its two shipped files.
-//! - `module_setup_*`: `bash -n` plus pinned reviewable content
-//!   (fail-loud check, systemd dep, RHEL 10 pins).
+//! - `module_setup_*`: `bash -n`.
 //! - `check_*` / `depends_*` / `install_*`: the SHIPPED
 //!   `module-setup.sh` sourced under a stub dracut API — complete
 //!   payload passes, each removal fails loud, the install call
@@ -13,7 +12,7 @@
 //!   The lifecycle object is pinned ABSENT from probe and install.
 //! - `initramfs_unit_*`: the initramfs unit equals the packaged
 //!   unit except for its header and the one difference
-//!   (`initrd.target`); contract values are also pinned literally.
+//!   (`initrd.target`).
 //! - `real_dracut_discovers_module`: a real `dracut --list-modules`
 //!   against a stub sysroot names `kryprobe` (loud skip when dracut
 //!   is absent or its layout is unrecognized — but a PRESENT dracut
@@ -22,13 +21,6 @@
 //! - `update_initramfs_*`: the SHIPPED image-rebuild script run against
 //!   a fake `/boot`: success, failed and hollow builds, and refusals.
 //! - `guide_*`: the guide's commands name shipped files.
-//!
-//! Pre-fix mutants (each test fails on the named removal): deleting a
-//! module file breaks the file-set test; breaking shell syntax breaks
-//! `bash -n`; dropping a `check` probe lets its removal pass; dropping
-//! `depends` output breaks the dep pin; touching any `install` line
-//! breaks the exact call sequence; flipping a unit value breaks its
-//! pin.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
