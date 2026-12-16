@@ -1323,7 +1323,7 @@ fn finish_with_response(
                     .canary_receipt
                     .as_ref()
                     .and_then(|receipt| receipt.failure_reason.clone())
-                    .unwrap_or_else(|| "sigint".to_owned()),
+                    .unwrap_or_else(|| kryprobe_privilege::host::stop_signal_reason().to_owned()),
             )
         } else {
             None

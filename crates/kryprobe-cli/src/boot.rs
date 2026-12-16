@@ -97,7 +97,22 @@ pub const BOOT_EXE_REL: &str = "bin/kryprobe";
 /// until the capture is live. `cryptsetup.target` alone would not: it
 /// is reached after the devices are set up, and orders nothing
 /// against the instances.
-pub const BOOT_ORDER_BEFORE: &[&str] = &["cryptsetup-pre.target", "cryptsetup.target"];
+///
+/// `initrd-switch-root.target` matters on the way out: leaving the
+/// initramfs stops this unit, and systemd finishes a stop before it
+/// starts a unit ordered after it. Without the edge the root switches
+/// while the evidence is still being written. The target exists only
+/// in an initramfs, so the edge is inert in the real root.
+pub const BOOT_ORDER_BEFORE: &[&str] = &[
+    "cryptsetup-pre.target",
+    "cryptsetup.target",
+    "initrd-switch-root.target",
+];
+/// `TimeoutStopSec=`: how long a stop may hold the boot while a live
+/// capture detaches and writes its evidence (about 2.5 s on the tested
+/// guest). systemd kills the capture after that and finalize records
+/// the loss.
+pub const BOOT_STOP_TIMEOUT_SECS: u64 = 15;
 /// `cryptsetup-pre.target` is passive (systemd.special(7)): it only
 /// joins the boot transaction, and only then orders anything, when
 /// the unit that wants to run before it pulls it in.
@@ -534,6 +549,7 @@ pub fn render_capture_unit(exe: &str, prefix: &str) -> String {
          Type=notify\n\
          NotifyAccess=main\n\
          TimeoutStartSec={}s\n\
+         TimeoutStopSec={BOOT_STOP_TIMEOUT_SECS}s\n\
          Restart=no\n\
          ExecStart={quoted} boot capture --duration {}\n\
          ExecStopPost={quoted} boot finalize\n\
@@ -1158,8 +1174,19 @@ fn finish_boot_session(
         notify.backstop_failure(&reason);
     }
     drain_notify(notify, stderr);
+    // The render codes rate policy coverage, and a plain system report is
+    // always PARTIAL (3) there. The unit's question is narrower: was live
+    // evidence captured and kept? Exiting 3 would mark every healthy boot
+    // `failed` and the system `degraded`. The session still records an
+    // early stop or a failed reconcile.
+    let live_session_kept = outcome.api_session.as_ref().is_some_and(|session| {
+        session.readiness.live_since_ns.is_some()
+            && session.terminal.state != ApiTerminalState::Failed
+    });
     if failed_write || codes.contains(&1) {
         1
+    } else if live_session_kept {
+        0
     } else if codes.contains(&3) {
         3
     } else {
@@ -1192,7 +1219,19 @@ pub fn production_capture(
         workload: false,
     };
     debug_assert_eq!(cfg.source, crate::live::LIVE_SOURCE);
-    let hook = |signal: GateSignal| notify.fire(&signal);
+    let hook = |signal: GateSignal| {
+        // A live capture has evidence to lose, and leaving the
+        // initramfs stops this unit with SIGTERM. Armed before READY is
+        // sent, so no stop can fall in between. Before this point
+        // SIGTERM keeps its default action: a start timeout must kill a
+        // stuck attach at once, because the boot is waiting on it.
+        if matches!(signal, GateSignal::Live { .. })
+            && let Err(err) = kryprobe_privilege::host::install_sigterm_flag()
+        {
+            notify.note(format!("SIGTERM handler unavailable: {err}"));
+        }
+        notify.fire(&signal);
+    };
     crate::live::run_live_capture_with_canary_and_hook(
         &cfg,
         &crate::runtime_facts::live_runtime(),
@@ -3959,7 +3998,8 @@ mod tests {
             "NotifyAccess=main",
             "TimeoutStartSec=30s",
             "Wants=cryptsetup-pre.target\n",
-            "Before=cryptsetup-pre.target cryptsetup.target\n",
+            "Before=cryptsetup-pre.target cryptsetup.target initrd-switch-root.target\n",
+            "TimeoutStopSec=15s",
             "Restart=no",
             "ExecStart=/usr/local/bin/kryprobe boot capture --duration 30",
             "ExecStopPost=/usr/local/bin/kryprobe boot finalize",
@@ -4491,6 +4531,38 @@ mod tests {
         )
         .expect("parses");
         assert_eq!(note.exit, 1);
+    }
+
+    /// A live capture that kept its session succeeds whether the window
+    /// completed or a stop cut it short; a failed reconcile does not.
+    #[test]
+    fn live_session_exit_follows_the_evidence() {
+        for (state, want) in [
+            (ApiTerminalState::Complete, 0),
+            (ApiTerminalState::Interrupted, 0),
+            (ApiTerminalState::Failed, 3),
+        ] {
+            let scratch = kryprobe_testkit::TempDir::named("boot-exit").expect("temp dir");
+            let cfg = capture_cfg(scratch.path(), TEST_BOOT_ID);
+            let mut stderr = Vec::new();
+            let code = run_boot_capture_with(
+                &cfg,
+                |_| {
+                    let mut outcome = live_outcome();
+                    // PARTIAL renders: the code a real system window gives.
+                    outcome.interrupted = true;
+                    let session = outcome.api_session.as_mut().expect("live session");
+                    session.terminal.state = state;
+                    session.terminal.stop_reason =
+                        (state != ApiTerminalState::Complete).then(|| "sigterm".to_owned());
+                    Ok((outcome, Some(live_gate_receipt())))
+                },
+                &mut stderr,
+            );
+            let err = String::from_utf8_lossy(&stderr);
+            assert_eq!(code, want, "{state:?}: {err}");
+            assert!(cfg.layout.rundir.join(BOOT_FILE_SESSION).is_file(), "{err}");
+        }
     }
 
     #[test]
