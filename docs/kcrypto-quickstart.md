@@ -13,7 +13,7 @@ published v0.1.0 support claim.
 The [first-release notes](releases/v0.1.0.md) state the owner-approved
 scope and remaining qualification gaps. Full R1 performance qualification
 is incomplete. For the new stage and workload flow, use the
-[v0.4.0 quick start](kcrypto-quickstart-v0.4.0.md).
+[v0.5.0 quick start](kcrypto-quickstart-v0.5.0.md).
 
 ## 1. Install the release bundle
 

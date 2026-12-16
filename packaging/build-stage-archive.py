@@ -3,7 +3,8 @@
 """Deterministic local stage archive for the six-payload stage.
 
 The qualified v0.5.0 artifact is this archive: `packaging/install.sh`
-plus the complete manifest-v4 stage tree under `stage/`. Extraction
+and the dracut module files plus the complete manifest-v4 stage tree
+under `stage/`. Extraction
 followed by `install.sh --stage <top>/stage` is the qualified install
 path. This builder never goes through `packaging/release/release.py`;
 the untouched releaser keeps its exact four-payload asset set and
@@ -42,10 +43,19 @@ STAGE_PAYLOADS = (
     "kryprobe-bpf/spine.bpf.o",
 )
 STAGE_FILES = frozenset(STAGE_PAYLOADS) | {"manifest.json", "sha256sums.txt"}
+# Packaging material outside the six runtime payloads.
+DRACUT_FILES = (
+    "packaging/dracut/87kryprobe/kryprobe-boot.service",
+    "packaging/dracut/87kryprobe/module-setup.sh",
+    "packaging/dracut/update-initramfs.sh",
+)
 MEMBER_FILES = frozenset(
-    {"packaging/install.sh"} | {"stage/" + name for name in STAGE_FILES})
+    {"packaging/install.sh"} | set(DRACUT_FILES)
+    | {"stage/" + name for name in STAGE_FILES})
 EXECUTABLES = frozenset({
     "packaging/install.sh",
+    "packaging/dracut/87kryprobe/module-setup.sh",
+    "packaging/dracut/update-initramfs.sh",
     "stage/bin/kryprobe",
     "stage/bin/kryprobe-workload-helper",
     "stage/bin/spine_fixture",
@@ -119,6 +129,12 @@ def build_archive(stage, install_sh, out):
     if install_sh.is_symlink() or not install_sh.is_file():
         raise StageArchiveError("install.sh is not a regular file")
     members = {"packaging/install.sh": install_sh.read_bytes()}
+    root = Path(__file__).resolve().parent.parent
+    for rel in DRACUT_FILES:
+        source = root / rel
+        if source.is_symlink() or not source.is_file():
+            raise StageArchiveError(f"{rel} is not a regular file")
+        members[rel] = source.read_bytes()
     members.update({"stage/" + rel: data for rel, data in blobs.items()})
     out = Path(out)
     raw = io.BytesIO()

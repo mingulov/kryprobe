@@ -54,9 +54,9 @@ jobs:
           KRYPROBE=${{ github.workspace }}/target/debug/kryprobe python3 -B -m unittest discover -s tests/offline_review -p 'test_*.py' -v
       - name: pin strict gate (fail-closed proof)
         # No pins are baked in CI: with KRYPROBE_REQUIRE_PINS=1 the
-        # privilege build must refuse an unpinned binary. `!` inverts:
-        # the step passes exactly when the build fails closed.
-        run: "! KRYPROBE_REQUIRE_PINS=1 cargo check --locked -p kryprobe-privilege"
+        # privilege build must refuse an unpinned binary. The checker
+        # accepts only that refusal, not any other build failure.
+        run: python3 packaging/check-pin-refusal.py
 
   bpf-lane:
     name: BPF lane (unprivileged)

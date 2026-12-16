@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# KryProbe v0.4.0 quick start
+# KryProbe v0.5.0 quick start
 
-**Prepared for the v0.4.0 release.** These commands
+**Prepared for the v0.5.0 release.** These commands
 are for an owned Linux x86-64 test host with the pinned toolchains and
 a kernel that passes the live capability probes. Read the
-[release limits](releases/v0.4.0.md) before using results.
+[release limits](releases/v0.5.0.md) before using results.
 
 ## Build and inspect a stage
 
@@ -12,15 +12,25 @@ From a clean release checkout, choose an absent or empty owned stage:
 
 ```sh
 mkdir -p .artifacts
-stage="$PWD/.artifacts/v040-stage"
+stage="$PWD/.artifacts/v050-stage"
 mise exec -- packaging/build-release.sh --dest "$stage"
 (cd "$stage" && sha256sum -c sha256sums.txt)
 "$stage/bin/kryprobe" doctor --versions
 ```
 
-The stage has manifest v3 and exactly four measured payloads: the CLI,
-workload helper and two BPF objects. `doctor --versions` must show
-enforced named pins for both objects. The helper carries no file caps.
+The stage has manifest v4 and exactly six payloads: the CLI, the workload
+helper, two pinned BPF objects, and the selftest fixture with its own
+object. `doctor --versions` must show enforced named pins for both
+production objects. The helper carries no file caps.
+
+To move the stage to another host, pack it into one archive:
+
+```sh
+python3 packaging/build-stage-archive.py --stage "$stage" --out kryprobe-stage.tar.gz
+```
+
+Unpacked, `kryprobe-stage/` holds `stage/` and `packaging/`. Run the
+install command below from there, with `stage="$PWD/stage"`.
 
 ## Install and check the live host
 
@@ -33,12 +43,21 @@ sudo sh packaging/install.sh --stage "$stage"
 /usr/local/bin/kryprobe doctor
 ```
 
+`/usr/local/bin/kryprobe selftest bpf --calls 20000`, run as root, proves
+that the kernel delivers every event: it must report 20,000 entries,
+20,000 returns and `reconcile: clean`.
+
 Use a privately owned test host and the [deployment runbook](deployment.md)
 for the capability and token checks. `--destdir` copies a package without
 live minting; `--no-mint` or a non-root live install exits 3 and reports
 `INCOMPLETE`. Neither proves a usable live observer.
 
 ## Capture, replay and check policy
+
+A live report takes some seconds to attach. It is live once it has
+counted its own 32 test digests; the report then states
+`canary_seen`, `live_since_ns` and whether the window was cut short.
+Start your workload after that point.
 
 On a host where `doctor` passes, produce a bounded workload report:
 
@@ -68,6 +87,9 @@ Exit 10 means observed violation, 3 means inconclusive, and 0 means
 clean within the declared and complete observation boundary. An
 unmatched or mistyped source cannot silently become `CLEAN`.
 
+To capture the boot itself, including the unlock of an encrypted root,
+see the [initramfs guide](kcrypto-dracut-module.md).
+
 Remove only an installation with a matching receipt:
 
 ```sh
@@ -78,4 +100,4 @@ The rootless stage smoke (`bash scripts/first-run-smoke.sh --stage "$stage"`) ch
 install, synthetic report and uninstall on a private prefix. It exits
 3 to mark capability mint, live capture, policy and helper lookup as
 not run. The separate privileged first-run receipt is still required
-before v0.4.0 can be called qualified.
+before v0.5.0 can be called qualified.

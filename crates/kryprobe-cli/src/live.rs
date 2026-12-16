@@ -3362,9 +3362,9 @@ pub enum GateSignal {
     },
 }
 
-/// Maps one gate outcome to its readiness-hook signal: live carries `live_since` (a live receipt without one
-/// stays silent — nothing to notify), refusals and
-/// canary-interruption carry the terminal reason, and a
+/// Maps one gate outcome to its readiness-hook signal: live carries
+/// `live_since` (a live receipt without one stays silent — nothing to
+/// notify), refusals and canary-interruption carry the terminal reason, and a
 /// pre-decision stop carries nothing (no verdict exists yet).
 fn gate_signal_for(outcome: &canary::CanaryOutcome) -> Option<GateSignal> {
     match outcome {
