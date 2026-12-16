@@ -28,6 +28,15 @@ pub fn euid_is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Effective uid (ownership checks — confined evidence dirs must
+/// belong to the caller; the CLI owns no `libc`, so the getter lives
+/// here behind this plain call).
+#[must_use]
+pub fn effective_uid() -> u32 {
+    // SAFETY: idempotent getter.
+    unsafe { libc::geteuid() }
+}
+
 /// Set when SIGINT arrives after [`install_sigint_flag`] (4B-M5): the
 /// live tick loop polls this alongside the session stop flag, so an
 /// interrupted capture finalizes and renders partial (exit 3) instead
@@ -79,6 +88,78 @@ pub fn monotonic_ns() -> std::io::Result<u64> {
         return Err(std::io::Error::last_os_error());
     }
     Ok((ts.tv_sec.max(0) as u64) * 1_000_000_000 + (ts.tv_nsec.max(0) as u64))
+}
+
+/// Splits one `st_dev` device number into `(major, minor)` (the
+/// `major:minor` identity mountinfo carries per row). The CLI owns no
+/// `libc` (ADR-0002 Rule B), so the split lives here behind this plain
+/// call — the boot landing note binds the attributed mount by this
+/// identity.
+#[must_use]
+pub fn device_major_minor(dev: u64) -> (u32, u32) {
+    (libc::major(dev), libc::minor(dev))
+}
+
+/// Parses the `mnt_id` line of one `/proc/thread-self/fdinfo/<fd>`
+/// body (the mount ID of the file's mount — `proc_pid_fdinfo(5)`).
+/// `None` on any malformed/unparseable input (callers fail closed —
+/// an unidentified root proves nothing).
+#[must_use]
+pub fn parse_fdinfo_mnt_id(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix("mnt_id:")?;
+        rest.trim().parse().ok()
+    })
+}
+
+/// The mount ID of the process's own root: `O_PATH`-opens `/` and reads
+/// the `mnt_id` of the fd from `/proc/thread-self/fdinfo`. `None` when
+/// the open, the fdinfo read, or the parse fails (callers fail closed).
+///
+/// The CLI owns no `libc` (ADR-0002 Rule B), so the `O_PATH` open lives
+/// here behind this plain call.
+///
+/// Why `thread-self`, not `self` (RR11 F1): `/proc/self` resolves via
+/// the thread-group leader's descriptor table, so after a worker
+/// `unshare(CLONE_FILES)` this helper's freshly opened fd number would
+/// resolve in the WRONG table (reproduced live: the leader's fd N named
+/// the `/proc` mount while the worker's fd N named `/` — both rows
+/// present, so the precheck would accept the wrong root). `thread-self`
+/// names the calling thread's own table — identical in single-threaded
+/// use, correct after a split (exists since Linux 3.17, below our
+/// floor, so no fallback).
+///
+/// Trigger-free within the proven topologies: automounts on `/`,
+/// standard proc layout. The `O_PATH` open of `/` names no child (the
+/// root dentry is the starting point of path resolution, not a
+/// lookup). The thread-self fdinfo read walks procfs components
+/// (`thread-self/fdinfo/<fd>`) but meets no automount dentry under
+/// the standard layout, so no automount map is consulted and no mount
+/// under `/` can activate — the same safety class as the `fstat` it
+/// replaces (an automount triggers when resolution reaches one of its
+/// dentries, which can be the final component; no component here is
+/// one). Out of scope: a mount placed over the fdinfo directory
+/// itself would be crossed while resolving the fdinfo pathname,
+/// before the mount-table gate runs (procfs offers no
+/// traversal-free fdinfo access, and that topology needs a
+/// privileged mount inside `/proc` itself).
+#[must_use]
+pub fn process_root_mnt_id() -> Option<u32> {
+    // SAFETY: `open` on a literal path with valid flags reports
+    // failure via its return; the fd is closed below on every path.
+    let fd = unsafe { libc::open(c"/".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // `thread-self`: the calling thread's own table (see above — `self`
+    // would resolve this fd number in the leader's table after a
+    // `CLONE_FILES` split).
+    let text = std::fs::read_to_string(format!("/proc/thread-self/fdinfo/{fd}")).ok();
+    // SAFETY: `fd` is open (just returned by `open` above).
+    unsafe {
+        libc::close(fd);
+    }
+    parse_fdinfo_mnt_id(&text?)
 }
 
 /// True for missing-path errnos (`ENOENT`/`ENOTDIR`): bad input paths.
@@ -265,6 +346,20 @@ mod tests {
     static SIGINT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn device_major_minor_splits_known_devices() {
+        // The landing-note splitter: known vectors plus the glibc
+        // bit formula as an independent oracle (high bits included).
+        assert_eq!(device_major_minor(0), (0, 0));
+        assert_eq!(device_major_minor(0x0802), (8, 2));
+        assert_eq!(device_major_minor(0x0039), (0, 0x39));
+        for dev in [0u64, 1, 0x0802, 0xFD00, 0x1234_5678_9ABC, u64::MAX] {
+            let major = (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)) as u32;
+            let minor = ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)) as u32;
+            assert_eq!(device_major_minor(dev), (major, minor), "dev {dev:#x}");
+        }
+    }
+
+    #[test]
     fn classifiers_partition_common_errnos() {
         // Each classifier fires on its own errnos and stays silent on
         // the others' (a refusal must never read as missing input).
@@ -288,6 +383,195 @@ mod tests {
             assert!(!errno_is_refused(errno));
             assert!(!errno_is_absent_xattr(errno));
         }
+    }
+
+    #[test]
+    fn fdinfo_mnt_id_parses_known_bodies() {
+        // RR10 F1 seam: the parser takes the `mnt_id:` line's value and
+        // refuses everything else (missing line, garbage value, empty
+        // body — callers fail closed on `None`).
+        assert_eq!(
+            parse_fdinfo_mnt_id("pos:\t0\nflags:\t012000000\nmnt_id:\t45\nino:\t256\n"),
+            Some(45)
+        );
+        assert_eq!(parse_fdinfo_mnt_id("mnt_id: 856\n"), Some(856));
+        assert_eq!(parse_fdinfo_mnt_id("pos:\t0\nflags:\t0\n"), None);
+        assert_eq!(parse_fdinfo_mnt_id("mnt_id:\tnot-a-number\n"), None);
+        assert_eq!(parse_fdinfo_mnt_id(""), None);
+    }
+
+    #[test]
+    fn process_root_mnt_id_names_a_live_mountinfo_row() {
+        // RR10 F1 live seam: the process's own root mount ID parses and
+        // names a row of its own `/proc/self/mountinfo` (the held root's
+        // mount is always a namespace member — a no-match would fail the
+        // boot leg closed, so this pins the seam against that fate on a
+        // healthy host).
+        let mnt_id = process_root_mnt_id().expect("the root mnt_id reads");
+        let table = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo reads");
+        assert!(
+            table.lines().any(|line| line
+                .split_whitespace()
+                .next()
+                .is_some_and(|field| field.parse::<u32>().ok() == Some(mnt_id))),
+            "mnt_id {mnt_id} names a mountinfo row"
+        );
+    }
+
+    /// Closes owned raw fds at scope end (a panic anywhere below still
+    /// runs it — no manual cleanup to skip on an early assert).
+    struct CloseAll(Vec<i32>);
+    impl Drop for CloseAll {
+        fn drop(&mut self) {
+            for fd in &self.0 {
+                // SAFETY: every held fd is open (owned above).
+                unsafe {
+                    libc::close(*fd);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn process_root_mnt_id_survives_split_fd_table() {
+        // RR11 F1 live proof: `/proc/self/fdinfo` resolves via the
+        // thread-group leader's descriptor table, so after a worker
+        // `unshare(CLONE_FILES)` the helper's freshly opened `/` fd
+        // number resolves in the WRONG table. This test arranges a
+        // live fd-number collision — the worker's fd Z names `/`
+        // while the shared table's fd Z names a `/proc` file (a
+        // different mount) — and pins that the helper returns the
+        // true root mount ID sampled before the split.
+        // `CLONE_FILES` unshare is unprivileged, so this passes live,
+        // not merely by construction.
+        let expected = process_root_mnt_id().expect("the root mnt_id reads");
+
+        // The collision file must live on a mount OTHER than `/`,
+        // else the wrong-table read would agree by coincidence.
+        // SAFETY: `open` on a literal path with valid flags reports
+        // failure via its return; the fd is closed below on every path.
+        let probe = unsafe { libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        assert!(probe >= 0, "/proc opens");
+        let probe_text = std::fs::read_to_string(format!("/proc/thread-self/fdinfo/{probe}"))
+            .expect("fdinfo of the /proc fd reads");
+        let probe_mnt = parse_fdinfo_mnt_id(&probe_text).expect("the /proc mnt_id parses");
+        assert_ne!(
+            probe_mnt, expected,
+            "/proc (mnt {probe_mnt}) must sit on another mount than / (mnt {expected})"
+        );
+
+        // Fill the shared table with `/proc` dups so the worker can
+        // pick a collision number Z the leader holds
+        // (`F_DUPFD_CLOEXEC` takes the lowest free fd like `dup` —
+        // never clobbering a live harness fd — and the CLOEXEC keeps
+        // concurrent test children from inheriting the probes).
+        let mut held = CloseAll(vec![probe]);
+        for _ in 0..64 {
+            // SAFETY: `fcntl` dup on an open fd; the new fd is owned here.
+            let duped = unsafe { libc::fcntl(probe, libc::F_DUPFD_CLOEXEC, 0) };
+            if duped < 0 {
+                break; // fd pressure: the dups so far still collide.
+            }
+            held.0.push(duped);
+        }
+        for fd in &held.0 {
+            // SAFETY: `fcntl(F_GETFD)` on an owned open fd.
+            let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
+            assert!(flags >= 0, "probe fd {fd} stays open for the CLOEXEC check");
+            assert_ne!(
+                flags & libc::FD_CLOEXEC,
+                0,
+                "probe fd {fd} stays CLOEXEC (no exec inheritance)"
+            );
+        }
+        let z = *held.0.iter().max().expect("at least the /proc fd");
+        assert!(z > 2, "the collision fd sits above stdio");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: `unshare(CLONE_FILES)` copies only the calling
+            // thread's fd table (unprivileged); the return reports
+            // failure.
+            if unsafe { libc::unshare(libc::CLONE_FILES) } != 0 {
+                let _ = tx.send(Err(format!(
+                    "unshare(CLONE_FILES): {}",
+                    std::io::Error::last_os_error()
+                )));
+                return;
+            }
+            // Fill every gap below Z in the PRIVATE table so Z is
+            // the lowest free fd after its close (no other thread
+            // can disturb the private table, so this terminates).
+            loop {
+                let mut gap = None;
+                for fd in 0..z {
+                    // SAFETY: `fcntl(F_GETFL)` on any int reports
+                    // gaps via its return.
+                    if unsafe { libc::fcntl(fd, libc::F_GETFL) } < 0 {
+                        gap = Some(fd);
+                        break;
+                    }
+                }
+                if gap.is_none() {
+                    break;
+                }
+                // SAFETY: `open` on a literal path; the fd fills the
+                // lowest gap.
+                let filler =
+                    unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                if filler < 0 {
+                    let _ = tx.send(Err(format!(
+                        "gap fill: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                    return;
+                }
+                if filler >= z {
+                    // SAFETY: `filler` is open (just returned above).
+                    unsafe {
+                        libc::close(filler);
+                    }
+                    break;
+                }
+            }
+            // SAFETY: Z is open in the private table (a `/proc` dup
+            // copied at unshare time); the leader keeps its own Z.
+            unsafe {
+                libc::close(z);
+            }
+            // The collision is live only if the leader-table path
+            // still resolves Z to the `/proc` mount: fail LOUDLY
+            // when it does not, never pass vacuously.
+            let wrong = std::fs::read_to_string(format!("/proc/self/fdinfo/{z}"))
+                .ok()
+                .and_then(|text| parse_fdinfo_mnt_id(&text));
+            let helper = process_root_mnt_id();
+            let _ = tx.send(Ok((wrong, helper)));
+            // The private table (fillers, dups) dies with this thread.
+        });
+        worker.join().expect("the worker is reaped");
+        // The asserts below need only reported values: close the probes
+        // now (the guard already covers every panic path above).
+        drop(held);
+        let (wrong, helper) = rx
+            .recv()
+            .expect("the worker reports")
+            .expect("unshare + gap fill succeed");
+        assert_eq!(
+            wrong,
+            Some(probe_mnt),
+            "the leader-table read of Z names the /proc mount (the live collision)"
+        );
+        assert_ne!(
+            wrong,
+            Some(expected),
+            "the wrong-table value differs from the true root"
+        );
+        assert_eq!(
+            helper,
+            Some(expected),
+            "the helper returns the true root mnt_id across the split table"
+        );
     }
 
     #[test]

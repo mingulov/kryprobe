@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Subcommand grammars: inspect, selftest, report, watch, check.
 
-use crate::args::{ArgsError, Command, FilterArgs, ReportFormat, usage};
+use crate::args::{ArgsError, BootAction, Command, FilterArgs, ReportFormat, usage};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use std::path::{Path, PathBuf};
 
@@ -1081,6 +1081,216 @@ pub(crate) fn parse_token(args: &[String]) -> Result<Command, ArgsError> {
         }
         other => Err(usage(format!(
             "token: unknown verb '{other}' (mint|status)"
+        ))),
+    }
+}
+
+/// Shared `--run-root`/`--store-root`/`--boot-id` overrides (v0.5.0
+/// P3A): each flag at most once; the boot id validates here (an
+/// explicit malformed id is usage, exit 2 — env-provided ids
+/// validate at the leg, which owns env truth).
+#[derive(Debug, Default)]
+struct BootRoots {
+    run_root: Option<PathBuf>,
+    store_root: Option<PathBuf>,
+    boot_id: Option<String>,
+}
+
+/// Parses one root-override flag; `Ok(true)` consumed it.
+fn parse_boot_root<'a>(
+    roots: &mut BootRoots,
+    arg: &str,
+    tail: &'a [String],
+    what: &str,
+) -> Result<(bool, &'a [String]), ArgsError> {
+    match arg {
+        "--run-root" => {
+            let (value, next) = take_value(tail, "--run-root", what)?;
+            reject_repeat(&roots.run_root, "--run-root", what)?;
+            roots.run_root = Some(PathBuf::from(value));
+            Ok((true, next))
+        }
+        "--store-root" => {
+            let (value, next) = take_value(tail, "--store-root", what)?;
+            reject_repeat(&roots.store_root, "--store-root", what)?;
+            roots.store_root = Some(PathBuf::from(value));
+            Ok((true, next))
+        }
+        "--boot-id" => {
+            let (value, next) = take_value(tail, "--boot-id", what)?;
+            reject_repeat(&roots.boot_id, "--boot-id", what)?;
+            if let Err(detail) = crate::boot::validate_boot_id(value) {
+                return Err(usage(format!("{what}: invalid --boot-id ({detail})")));
+            }
+            roots.boot_id = Some(value.to_owned());
+            Ok((true, next))
+        }
+        _ => Ok((false, tail)),
+    }
+}
+
+/// Parses `boot capture|finalize|persist|units …` (v0.5.0 P3A).
+/// Unknown legs and flags refuse (exit 2); single-value flags occur
+/// at most once.
+pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
+    let Some((verb, rest)) = args.split_first() else {
+        return Err(usage("boot: missing leg (capture|finalize|persist|units)"));
+    };
+    match verb.as_str() {
+        "capture" => {
+            let what = "boot capture";
+            let mut roots = BootRoots::default();
+            let mut duration = None;
+            let mut token = None;
+            let mut rest = rest;
+            while let Some((arg, tail)) = rest.split_first() {
+                if let (true, next) = parse_boot_root(&mut roots, arg, tail, what)? {
+                    rest = next;
+                    continue;
+                }
+                match arg.as_str() {
+                    "--duration" => {
+                        let (value, next) = take_value(tail, "--duration", what)?;
+                        reject_repeat(&duration, "--duration", what)?;
+                        duration = Some(parse_duration(value, what)?);
+                        rest = next;
+                    }
+                    "--token" => {
+                        let (value, next) = take_value(tail, "--token", what)?;
+                        reject_repeat(&token, "--token", what)?;
+                        token = Some(PathBuf::from(value));
+                        rest = next;
+                    }
+                    other => return Err(usage(format!("{what}: unexpected '{other}'"))),
+                }
+            }
+            Ok(Command::Boot {
+                action: BootAction::Capture {
+                    duration,
+                    token,
+                    run_root: roots.run_root,
+                    store_root: roots.store_root,
+                    boot_id: roots.boot_id,
+                },
+            })
+        }
+        "finalize" | "persist" => {
+            let what = format!("boot {verb}");
+            let mut roots = BootRoots::default();
+            let mut rest = rest;
+            while let Some((arg, tail)) = rest.split_first() {
+                if let (true, next) = parse_boot_root(&mut roots, arg, tail, &what)? {
+                    rest = next;
+                    continue;
+                }
+                return Err(usage(format!("{what}: unexpected '{arg}'")));
+            }
+            let action = if verb == "finalize" {
+                BootAction::Finalize {
+                    run_root: roots.run_root,
+                    store_root: roots.store_root,
+                    boot_id: roots.boot_id,
+                }
+            } else {
+                BootAction::Persist {
+                    run_root: roots.run_root,
+                    store_root: roots.store_root,
+                    boot_id: roots.boot_id,
+                }
+            };
+            Ok(Command::Boot { action })
+        }
+        "units" => {
+            let what = "boot units";
+            let mut prefix = crate::boot::BOOT_DEFAULT_PREFIX.to_owned();
+            let mut prefix_set = false;
+            let mut out_dir = None;
+            let mut rest = rest;
+            while let Some((arg, tail)) = rest.split_first() {
+                match arg.as_str() {
+                    "--prefix" => {
+                        let (value, next) = take_value(tail, "--prefix", what)?;
+                        if prefix_set {
+                            return Err(usage(format!("{what}: --prefix may occur only once")));
+                        }
+                        if !value.starts_with('/') {
+                            return Err(usage(format!("{what}: --prefix must be absolute")));
+                        }
+                        // A newline would inject a unit directive, and no
+                        // quoting survives it — control bytes refuse here
+                        // (spaces stay legal: the generator quotes them).
+                        if value.chars().any(|c| c.is_control()) {
+                            return Err(usage(format!(
+                                "{what}: --prefix must not contain control characters"
+                            )));
+                        }
+                        // An apostrophe quotes correctly but never RUNS:
+                        // PID 1 rejects apostrophe executable paths at
+                        // load ("bad unit file setting" — proven on a
+                        // live manager against a quoted unit), so no
+                        // quoting survives it either: refuse loudly
+                        // here instead of generating a unit that cannot
+                        // load. (`%` needs no refusal — `%%` escapes it
+                        // into a runnable path.)
+                        if value.contains('\'') {
+                            return Err(usage(format!(
+                                "{what}: --prefix must not contain an apostrophe \
+                                 (systemd rejects apostrophe executable paths at load)"
+                            )));
+                        }
+                        // A double quote shares the apostrophe fate
+                        // (proven `bad-setting` on a live manager
+                        // against a quoted unit), and a backslash
+                        // renders verify-fatal even escaped — refuse
+                        // both at generation time, like the apostrophe.
+                        // (`;` is deliberately NOT refused: systemd
+                        // treats a lone semicolon as a separator, and
+                        // the renderer passes the executable path as
+                        // one word.)
+                        if value.contains('"') {
+                            return Err(usage(format!(
+                                "{what}: --prefix must not contain a double quote \
+                                 (systemd rejects double-quote executable paths at load)"
+                            )));
+                        }
+                        if value.contains('\\') {
+                            return Err(usage(format!(
+                                "{what}: --prefix must not contain a backslash \
+                                 (systemd rejects backslash executable paths)"
+                            )));
+                        }
+                        prefix_set = true;
+                        prefix = value.trim_end_matches('/').to_owned();
+                        if prefix.is_empty() {
+                            prefix = String::from("/");
+                        }
+                        rest = next;
+                    }
+                    "--out-dir" => {
+                        let (value, next) = take_value(tail, "--out-dir", what)?;
+                        reject_repeat(&out_dir, "--out-dir", what)?;
+                        let dir = PathBuf::from(value);
+                        match std::fs::metadata(&dir) {
+                            Ok(meta) if meta.is_dir() => {}
+                            _ => {
+                                return Err(usage(format!(
+                                    "{what}: --out-dir {} is not a directory",
+                                    dir.display()
+                                )));
+                            }
+                        }
+                        out_dir = Some(dir);
+                        rest = next;
+                    }
+                    other => return Err(usage(format!("{what}: unexpected '{other}'"))),
+                }
+            }
+            Ok(Command::Boot {
+                action: BootAction::Units { prefix, out_dir },
+            })
+        }
+        other => Err(usage(format!(
+            "boot: unknown leg '{other}' (capture|finalize|persist|units)"
         ))),
     }
 }

@@ -379,13 +379,30 @@ pub struct BoundarySample {
     pub pre_stamp_ns: u64,
 }
 
+/// Renders the live terminal line (pure shape behind [`emit_live`],
+/// so the wording pins without capturing stderr).
+///
+/// The total renders QUALIFIED (`canary_exec_to_live_ms`): it is
+/// measured from the library's later session-entry clock, while the
+/// boot `timing.json` owns the bare `exec_to_live_ms` name for the
+/// leg-entry origin (the bound metric) — one name must never print
+/// two origins into the same journal.
+fn live_line(receipt: &CanaryReceipt) -> Option<String> {
+    receipt
+        .live_since_ns
+        .zip(receipt.exec_to_live_ms)
+        .map(|(live_since, total)| {
+            format!(
+                "kryprobe: live canary={}/{} live_since_ns={live_since} canary_exec_to_live_ms={total}",
+                receipt.seen, receipt.expected,
+            )
+        })
+}
+
 /// Emits the live terminal line (human stderr, P2D owns render).
 pub fn emit_live(receipt: &CanaryReceipt) {
-    if let (Some(live_since), Some(total)) = (receipt.live_since_ns, receipt.exec_to_live_ms) {
-        eprintln!(
-            "kryprobe: live canary={}/{} live_since_ns={live_since} exec_to_live_ms={total}",
-            receipt.seen, receipt.expected,
-        );
+    if let Some(line) = live_line(receipt) {
+        eprintln!("{line}");
     }
 }
 
@@ -1581,6 +1598,45 @@ mod tests {
 
     const OWN: u32 = 4242;
     const FOREIGN: u32 = 777;
+
+    #[test]
+    fn live_line_qualifies_the_library_origin_total() {
+        // The journal total is measured from the library's later
+        // session-entry clock, while boot `timing.json` owns the bare
+        // `exec_to_live_ms` for the leg-entry origin — the line must
+        // qualify its key (exact-name assert: a bare-key mutant fails)
+        // while keeping the `kryprobe: live canary=` prefix the P3D
+        // distinguisher greps.
+        let receipt = CanaryReceipt {
+            seen: 32,
+            expected: 32,
+            family: "ahash",
+            op: "digest",
+            alg: "sha256",
+            attached_points: 9,
+            expected_points: 9,
+            digest_link: true,
+            families_darkened: 0,
+            live_since_ns: Some(5_000),
+            failure_reason: None,
+            foreign_error_rows: 0,
+            driven_agg_calls: 32,
+            driven_who_calls: 32,
+            ktot_gap: Some(0),
+            own_tgid: OWN,
+            progress: Vec::new(),
+            exec_to_live_ms: Some(120),
+        };
+        assert_eq!(
+            live_line(&receipt).as_deref(),
+            Some("kryprobe: live canary=32/32 live_since_ns=5000 canary_exec_to_live_ms=120"),
+        );
+        // Refusals (no total) render nothing — `emit_live` stays silent.
+        let mut refused = receipt;
+        refused.live_since_ns = None;
+        refused.exec_to_live_ms = None;
+        assert_eq!(live_line(&refused), None);
+    }
 
     fn alg_words(name: &[u8]) -> [u64; 16] {
         let mut bytes = [0u8; 128];
