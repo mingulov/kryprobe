@@ -123,8 +123,10 @@ together:
 4. **Re-mint after every binary swap.** No exceptions; step 2 is the
    whole upgrade procedure between installs with the same receipt version.
    Between v0.4.0 or older and v0.5.0, in either direction, the receipt
-   version changes and the installer refuses. Uninstall first (below), then
-   install the other version.
+   version changes: uninstall first (below), then install the other version.
+   The v0.5.0 installer refuses otherwise. The v0.4.0 installer does not
+   check; if it was run over v0.5.0, uninstall with the v0.4.0 installer and
+   then with the v0.5.0 one.
 5. Rollback is the previous bundle + re-mint + `doctor` re-verify
    (binary + object + caps move as a unit in both directions).
 
