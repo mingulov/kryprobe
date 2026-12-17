@@ -318,6 +318,10 @@ pub fn execution_kind_for_ctx(ctx: u8) -> ExecutionKind {
 /// different natives refuses ([`WorkloadError::NativeUnknown`] /
 /// [`WorkloadError::AmbiguousNative`]) — `kh` alone is an index, never
 /// identity, so joins retain ambiguity instead of guessing.
+///
+/// A context without a counted call is no row. The AEAD length program
+/// leaves one behind when the closing fence turns its main program away,
+/// and then no native may exist for it either.
 pub fn join_ctx_rows(
     ctx: &[CtxSnapshot],
     natives: &[ParsedNative],
@@ -333,7 +337,7 @@ pub fn join_ctx_rows(
         }
     }
     let mut rows = Vec::with_capacity(ctx.len());
-    for row in ctx {
+    for row in ctx.iter().filter(|row| row.val.calls > 0) {
         let key = &row.key;
         let Some(native) = by_kh.get(&key.kh) else {
             return Err(WorkloadError::NativeUnknown(key.kh));
@@ -1685,6 +1689,12 @@ mod tests {
             join_ctx_rows(&[ctx_row(8, 42, 100, 5)], &natives),
             Err(WorkloadError::NativeUnknown(8))
         );
+        // Only a length was read for kh 8: the counted row survives.
+        let mut length_only = ctx_row(8, 42, 100, 0);
+        length_only.val.authsize_known = 1;
+        let rows = join_ctx_rows(&[ctx_row(7, 42, 100, 5), length_only], &natives).expect("joins");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].calls, 5);
         let colliding = vec![
             parsed(7, native(1, "cbc(aes)", Some("aesni"))),
             parsed(7, native(1, "ecb(aes)", Some("aesni"))),

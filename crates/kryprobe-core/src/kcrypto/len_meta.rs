@@ -227,15 +227,14 @@ impl KeyLenState {
 }
 
 /// Derive one byte-lens state from its folded words: `sum` and
-/// `chase_unknown` are the lens's sum/unknown tally, `calls` and
-/// `queued` the row head words. Valid reads exist when the sum is
-/// positive (fence-dropped bytes still observed) or the counted
-/// valid observations (`calls − queued − chase_unknown`) are
-/// positive; queued observations join the unknown count (their
-/// lengths were never read).
-fn byte_lens(sum: u64, chase_unknown: u64, calls: u64, queued: u64) -> LenState {
+/// `chase_unknown` are the lens's sum/unknown tally, `observed` the
+/// calls whose lengths the twin looked at, and `unread` the calls it
+/// never saw. A read zero counts as read. Queued observations join the
+/// unknown count (their lengths were never read).
+fn byte_lens(sum: u64, chase_unknown: u64, observed: u64, unread: u64, queued: u64) -> LenState {
+    let valid = sum > 0 || observed > chase_unknown;
+    let chase_unknown = chase_unknown.saturating_add(unread);
     let unknown_events = chase_unknown.saturating_add(queued);
-    let valid = sum > 0 || calls > queued.saturating_add(chase_unknown);
     let reason = if chase_unknown > 0 {
         LenUnknownReason::ChaseUnreadable
     } else {
@@ -347,18 +346,8 @@ pub fn aead_evidence_from_fold(
         .saturating_sub(observed)
         .max(twin_drops);
     AeadRowEvidence {
-        assoclen: byte_lens(
-            assoc_bytes,
-            assoc_unknown.saturating_add(unread),
-            calls,
-            queued,
-        ),
-        cryptlen: byte_lens(
-            crypt_bytes,
-            crypt_unknown.saturating_add(unread),
-            calls,
-            queued,
-        ),
+        assoclen: byte_lens(assoc_bytes, assoc_unknown, observed, unread, queued),
+        cryptlen: byte_lens(crypt_bytes, crypt_unknown, observed, unread, queued),
         authsize: width_lens(
             auth_value,
             auth_mixed,
