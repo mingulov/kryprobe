@@ -52,6 +52,7 @@ use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
 use kryprobe_core::workload::SnapshotConsistency;
+use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::{
     ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points_for,
     resolve_hook_coverage,
@@ -2438,6 +2439,16 @@ fn ingest_who_rows(
 /// shared feed ONCE, then coverage from the session measurements.
 /// NEVER finalizes per tick (D1/M1).
 #[allow(clippy::too_many_arguments)]
+/// Context-table sizes for one capture. A workload report holds at
+/// most 1,024 rows and is refused above that, so workload captures keep
+/// the object's sizes: there the excess is counted as unknown instead.
+fn context_capacity(workload: bool, cpus: Option<u32>) -> ContextCapacity {
+    match cpus {
+        Some(cpus) if !workload => ContextCapacity::for_cpus(cpus),
+        _ => ContextCapacity::OBJECT,
+    }
+}
+
 /// Parse the terminal sample into workload essentials: every
 /// terminal `KAGG` row becomes one native identity (verbatim
 /// algorithm/driver names via the shared decoder — an all-zero
@@ -4148,6 +4159,10 @@ fn run_live_session_inner(
     )?;
     if let Some(concrete) = concrete {
         concrete.stage_session_inputs(object_bytes, token);
+        concrete.stage_context_capacity(context_capacity(
+            cfg.workload,
+            kryprobe_privilege::mapops::possible_cpus().ok(),
+        ));
     }
     let concrete = concrete.ok_or_else(|| {
         LiveError::Internal("live session needs a concrete kcrypto backend".to_owned())
@@ -7024,5 +7039,25 @@ mod tests {
         assert!(reasons.contains("terminal_loss:"), "{reasons}");
         assert!(reasons.contains("who_drops=1"), "{reasons}");
         assert!(reasons.contains("qskip=4"), "{reasons}");
+    }
+}
+
+#[cfg(test)]
+mod context_capacity_tests {
+    use super::*;
+    use kryprobe_core::workload::MAX_V2_CONTEXT_ROWS;
+
+    #[test]
+    fn workload_captures_never_outgrow_the_report() {
+        for cpus in [Some(1), Some(12), Some(4096), None] {
+            let size = context_capacity(true, cpus);
+            assert!(size.ctx as usize <= MAX_V2_CONTEXT_ROWS, "{cpus:?}");
+        }
+    }
+
+    #[test]
+    fn other_captures_get_the_larger_tables() {
+        assert_eq!(context_capacity(false, Some(4)).ctx, 8192);
+        assert_eq!(context_capacity(false, None), ContextCapacity::OBJECT);
     }
 }

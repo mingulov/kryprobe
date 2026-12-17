@@ -24,7 +24,9 @@ pub(crate) mod mapcreate;
 pub mod parse;
 pub(crate) mod progload;
 
-pub use instantiate::{CallbackLoad, check_pin_name, load_kcrypto, load_lifecycle, pin_fd};
+pub use instantiate::{
+    CallbackLoad, check_pin_name, load_kcrypto, load_kcrypto_sized, load_lifecycle, pin_fd,
+};
 pub use parse::{
     BpfInsn, MapReloc, ParsedKcrypto, ParsedSpine, insns_to_bytes, parse_kcrypto_object,
     parse_spine_object, valid_kcrypto_dims, valid_kcrypto_section,
@@ -34,7 +36,7 @@ use crate::fd::OwnedFd;
 use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_SLOTS, KDROPS_SLOTS, KKEYLEN_MAX_ENTRIES, KQSKIP_SLOTS, KTOT_SLOTS,
 };
-use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS};
+use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS, KCTX_MAX_ENTRIES};
 use kryprobe_core::ProgramId;
 
 /// Frozen dims of one spine map (ground truth: the built object).
@@ -281,6 +283,60 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         },
     ),
 ];
+
+/// Entry counts for the two tables that hold one row per process and
+/// algorithm. The object's own sizes fill after about 200 processes on
+/// a FIPS host, where each `getrandom()` caller adds five rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextCapacity {
+    /// `KCTX` entries.
+    pub ctx: u32,
+    /// `KWHO` entries.
+    pub who: u32,
+}
+
+impl ContextCapacity {
+    /// The sizes built into the object.
+    pub const OBJECT: Self = Self {
+        ctx: KCTX_MAX_ENTRIES,
+        who: 2 * KCTX_MAX_ENTRIES,
+    };
+
+    /// Most bytes both tables may take, unless the object's own sizes
+    /// already need more.
+    pub const BUDGET_BYTES: u64 = 128 << 20;
+
+    /// The largest size, up to eight times the object's, that fits
+    /// [`Self::BUDGET_BYTES`] on a host with `cpus` possible CPUs.
+    #[must_use]
+    pub fn for_cpus(cpus: u32) -> Self {
+        [8, 4, 2]
+            .into_iter()
+            .map(|factor| Self {
+                ctx: factor * Self::OBJECT.ctx,
+                who: factor * Self::OBJECT.who,
+            })
+            .find(|size| size.bytes(cpus) <= Self::BUDGET_BYTES)
+            .unwrap_or(Self::OBJECT)
+    }
+
+    /// Bytes of keys and per-CPU values when both tables are full.
+    /// Kernel bookkeeping comes on top.
+    #[must_use]
+    pub fn bytes(self, cpus: u32) -> u64 {
+        let entry = |key: u64, value: u64| key + value * u64::from(cpus);
+        u64::from(self.ctx) * entry(32, 112) + u64::from(self.who) * entry(16, 88)
+    }
+
+    /// Entry count to create map `name` with.
+    pub(crate) fn entries(self, name: &str, dims: MapDims) -> u32 {
+        match name {
+            "KCTX" => self.ctx,
+            "KWHO" => self.who,
+            _ => dims.max_entries,
+        }
+    }
+}
 
 /// One parsed map: name + dims as found in the object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -592,5 +648,77 @@ pub fn check_record_align(bytes: &[u8]) -> Result<(), LoaderError> {
         Ok(())
     } else {
         Err(LoaderError::MisalignedRecord { misalign: addr % 8 })
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    fn dims(name: &str) -> MapDims {
+        KCRYPTO_MAPS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, d)| *d)
+            .expect("known map")
+    }
+
+    #[test]
+    fn object_capacity_matches_the_object() {
+        assert_eq!(ContextCapacity::OBJECT.ctx, dims("KCTX").max_entries);
+        assert_eq!(ContextCapacity::OBJECT.who, dims("KWHO").max_entries);
+        // `bytes` must price the real row widths.
+        for cpus in [1u32, 12, 128] {
+            let want: u64 = ["KCTX", "KWHO"]
+                .iter()
+                .map(|name| {
+                    let d = dims(name);
+                    u64::from(d.max_entries)
+                        * (u64::from(d.key_size) + u64::from(d.value_size) * u64::from(cpus))
+                })
+                .sum();
+            assert_eq!(ContextCapacity::OBJECT.bytes(cpus), want);
+        }
+    }
+
+    #[test]
+    fn capacity_steps_down_with_cpus_and_keeps_the_floor() {
+        let ctx = |cpus| ContextCapacity::for_cpus(cpus).ctx;
+        assert_eq!(ctx(1), 8192);
+        assert_eq!(ctx(12), 8192);
+        assert_eq!(ctx(56), 8192);
+        assert_eq!(ctx(57), 4096);
+        assert_eq!(ctx(128), 2048);
+        assert_eq!(ctx(1024), 1024);
+        assert_eq!(ctx(65_536), 1024);
+        for cpus in 1..=4096 {
+            let c = ContextCapacity::for_cpus(cpus);
+            assert_eq!(c.who, 2 * c.ctx);
+            assert!(
+                c == ContextCapacity::OBJECT || c.bytes(cpus) <= ContextCapacity::BUDGET_BYTES,
+                "{cpus} CPUs over budget"
+            );
+        }
+    }
+
+    #[test]
+    fn capacity_resizes_only_the_two_context_tables() {
+        let big = ContextCapacity {
+            ctx: 8192,
+            who: 16_384,
+        };
+        for (name, d) in KCRYPTO_MAPS {
+            let want = match *name {
+                "KCTX" => 8192,
+                "KWHO" => 16_384,
+                _ => d.max_entries,
+            };
+            assert_eq!(big.entries(name, *d), want, "{name}");
+            assert_eq!(
+                ContextCapacity::OBJECT.entries(name, *d),
+                d.max_entries,
+                "{name}"
+            );
+        }
     }
 }

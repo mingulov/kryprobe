@@ -72,12 +72,13 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 // 1A-M10: the unit tests stayed in this file, so their imports live
 // here behind cfg(test); production names moved to the phases.
+use crate::bpfloader::ContextCapacity;
 use crate::bpfloader::KCRYPTO_MAPS;
 use crate::bpfloader::PointStatus;
 use crate::btf_resolve::{
     AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, HookCoverage,
     KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, StagedKcrypto, attach_kcrypto_staged,
-    drift_reason_for_program, load_kcrypto_staged, resolve_hook_coverage,
+    drift_reason_for_program, load_kcrypto_staged_sized, resolve_hook_coverage,
 };
 use crate::kcrypto_lifecycle::profile::{LifecycleProfile, SessionGuard, acquire_kcrypto_session};
 #[cfg(test)]
@@ -153,6 +154,7 @@ pub struct KCryptoBackend {
 struct StagedBringup {
     object: Option<Vec<u8>>,
     token: Option<File>,
+    capacity: Option<ContextCapacity>,
 }
 
 impl std::fmt::Debug for KCryptoBackend {
@@ -205,6 +207,15 @@ impl KCryptoBackend {
         staged.token = token;
     }
 
+    /// Stages the context-table sizes for the next loading `configure`
+    /// (unset: the object's own sizes).
+    pub fn stage_context_capacity(&self, capacity: ContextCapacity) {
+        self.staged
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .capacity = Some(capacity);
+    }
+
     /// Drains staged inputs (empty unless staged since the last drain).
     fn take_staged_inputs(&self) -> StagedBringup {
         let mut staged = self
@@ -214,6 +225,7 @@ impl KCryptoBackend {
         StagedBringup {
             object: staged.object.take(),
             token: staged.token.take(),
+            capacity: staged.capacity.take(),
         }
     }
 }
@@ -628,7 +640,12 @@ impl Backend for KCryptoBackend {
         // (`loader`, not `staged`: the `StagedBringup` inputs above
         // hold the borrowed token file open across the load — a
         // shadow here would close it mid-bring-up.)
-        let loader = load_kcrypto_staged(&bytes, token_fd).map_err(configured_error_to_backend)?;
+        let loader = load_kcrypto_staged_sized(
+            &bytes,
+            token_fd,
+            staged.capacity.unwrap_or(ContextCapacity::OBJECT),
+        )
+        .map_err(configured_error_to_backend)?;
         let (sensor, miss_baseline) = run_bringup_with_baseline(
             loader,
             |loader: &StagedKcrypto| snapshot_agg_misses(&loader.loaded.progs, &miss_sections).ok(),

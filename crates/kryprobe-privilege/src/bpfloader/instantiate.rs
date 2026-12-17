@@ -15,8 +15,8 @@ use super::progload::{
     prog_load_raw,
 };
 use crate::bpfloader::{
-    KcryptoMaps, LifecycleMaps, LoadedKcrypto, LoadedLifecycle, LoadedSpine, LoaderError,
-    ParsedSpine, PointStatus, SpineMaps, SpineProgs,
+    ContextCapacity, KcryptoMaps, LifecycleMaps, LoadedKcrypto, LoadedLifecycle, LoadedSpine,
+    LoaderError, ParsedSpine, PointStatus, SpineMaps, SpineProgs,
 };
 use crate::btf_resolve::resolve_kfunc_ids;
 use crate::fd::OwnedFd;
@@ -164,6 +164,17 @@ pub fn load_kcrypto(
     attach_ids: &[(String, u32)],
     token_fd: Option<RawFd>,
 ) -> Result<(LoadedKcrypto, Vec<PointStatus>), LoaderError> {
+    load_kcrypto_sized(bytes, attach_ids, token_fd, ContextCapacity::OBJECT)
+}
+
+/// [`load_kcrypto`] with chosen sizes for the two context tables. The
+/// object's own dims are still checked first.
+pub fn load_kcrypto_sized(
+    bytes: &[u8],
+    attach_ids: &[(String, u32)],
+    token_fd: Option<RawFd>,
+    capacity: ContextCapacity,
+) -> Result<(LoadedKcrypto, Vec<PointStatus>), LoaderError> {
     crate::kcrypto_backend::object::verify_runtime_object(
         crate::kcrypto_backend::object::OBJECT_FILE_NAME,
         bytes,
@@ -177,7 +188,7 @@ pub fn load_kcrypto(
             map.dims.map_type,
             map.dims.key_size,
             map.dims.value_size,
-            map.dims.max_entries,
+            capacity.entries(&map.name, map.dims),
             token_fd,
         );
         let fd = fd_or_errno(ret).map_err(|errno| LoaderError::MapFailed {
