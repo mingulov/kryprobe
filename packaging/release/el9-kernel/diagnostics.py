@@ -26,6 +26,31 @@ HOOKS=("unknown","crypto_ahash_digest","crypto_ahash_final","crypto_ahash_finup"
     "akcipherenc","akcipherdec","rngreset","setkey_sk","setkey_aead","aeadenc_len","aeaddec_len")))
 FIELDS=("seen","expected","elapsed_ms","digest","final","count","n","errno","ring_drops","who_drops",
     "qskip","overflow","ctx_overflow","attached","insns","off","size","imm")
+# Accept only the product's configured_point summary grammar.  A detail can
+# contain arbitrary text: never copy it or borrow an errno from another point.
+POINT = re.compile(r"(?<![a-zA-Z0-9_])(?P<name>kcrypto_[a-z0-9_]+)=(?P<state>loaded\+attach-failed|loaded\+unattached|loaded\+attached|unsupported|incompatible|missing)\b(?P<detail>[^,\n]*)")
+POINT_ERRNOS = {
+    "unsupported": ("load-refused", re.compile(r"^:prog load refused: errno ([0-9]{1,4})\b")),
+    "loaded+attach-failed": ("attach-refused", re.compile(r"^:link create failed at fexit_link: errno ([0-9]{1,4})\b")),
+}
+
+def summarized_points(line):
+    for match in POINT.finditer(line):
+        name, state, detail = match.group("name", "state", "detail")
+        if name not in HOOKS:
+            continue
+        if state in POINT_ERRNOS:
+            label, grammar = POINT_ERRNOS[state]
+            errno = grammar.match(detail)
+            if errno:
+                yield f"point={name}:{label}:errno={int(errno[1])}"
+                if state == "unsupported":
+                    classification = re.match(r"; class=(context-layout|instruction-limit|helper-unavailable)\b", detail[errno.end():])
+                    if classification:
+                        yield f"point={name}:load-class={classification[1]}"
+                continue
+        yield f"point={name}:{state}"
+
 def summarize(data):
     out=set(); text=[]
     for line in data.splitlines():
@@ -47,6 +72,7 @@ def summarize(data):
         # The guest kernel itself can print a panic prior to /init.
         if b"kernel panic" in line.lower() and not line.startswith(b"KQ:"):out.add("Kernel panic")
     for line in text:
+        out.update(summarized_points(line))
         for stage in STAGES:
             if "readiness state="+stage in line:out.add("stage="+stage)
         for s in REASONS:

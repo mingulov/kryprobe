@@ -655,12 +655,27 @@ fn fsession_einval_hint(errno: i32, log: String) -> String {
     )
 }
 
-/// Short per-point failure reason: errno only for load refuses (the
-/// full verifier tail stays in the preserved [`LoaderError`]).
+/// Short per-point reason. Known literal kernel diagnostics can be summarized
+/// without copying verifier text, addresses or program-specific content.
+/// An errno or the normal instruction-limit statistics alone prove no cause.
+/// This does not change the driver's return, retry or acceptance behavior.
 fn short_detail(err: &LoaderError) -> String {
     match err {
-        LoaderError::LoadFailed { errno, .. } => {
-            format!("prog load refused: errno {errno}")
+        LoaderError::LoadFailed { errno, log, .. } => {
+            let class = [
+                ("invalid bpf_context access", "context-layout"),
+                ("BPF program is too large", "instruction-limit"),
+                ("unknown func ", "helper-unavailable"),
+            ];
+            let mut matches = class
+                .iter()
+                .filter(|(signature, _)| log.contains(signature));
+            match (matches.next(), matches.next()) {
+                (Some((_, label)), None) => {
+                    format!("prog load refused: errno {errno}; class={label}")
+                }
+                _ => format!("prog load refused: errno {errno}"),
+            }
         }
         other => other.to_string(),
     }
@@ -796,6 +811,36 @@ fn log_tail(log: &[u8]) -> String {
 mod tests {
     use super::{check_pin_name, fsession_einval_hint, load_kcrypto, load_lifecycle};
     use crate::bpfloader::LoaderError;
+
+    #[test]
+    fn point_load_refusal_classifies_only_explicit_causes_without_verifier_text() {
+        for (log, expected) in [
+            (
+                "invalid bpf_context access off=8 size=8; PRIVATE",
+                "prog load refused: errno 13; class=context-layout",
+            ),
+            (
+                "BPF program is too large. Processed 1000001 insn; PRIVATE",
+                "prog load refused: errno 13; class=instruction-limit",
+            ),
+            (
+                "unknown func PRIVATE#184",
+                "prog load refused: errno 13; class=helper-unavailable",
+            ),
+            (
+                "processed 200 insns (limit 1000000) max_states_per_insn 1; PRIVATE",
+                "prog load refused: errno 13",
+            ),
+            ("", "prog load refused: errno 13"),
+        ] {
+            let error = LoaderError::LoadFailed {
+                stage: "private-stage-name".into(),
+                errno: libc::EACCES,
+                log: log.into(),
+            };
+            assert_eq!(super::short_detail(&error), expected);
+        }
+    }
 
     #[test]
     fn delegated_profile_loads_check_pins_before_parsing_or_syscalls() {

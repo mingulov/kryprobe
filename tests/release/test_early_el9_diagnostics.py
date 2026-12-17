@@ -20,3 +20,21 @@ class DiagnosticTests(unittest.TestCase):
     def test_no_raw_console_or_substituted_hook(self):
         self.assertEqual(d.summarize(b'private raw text\nKQ:stderr=!bad!'),["malformed-stderr"])
         self.assertEqual(d.summarize(enc(b'stderr',b"hook=not_kcrypto_ahashfinal")),["no-classified-reason"])
+    def test_phase_errno_belongs_to_exact_point_not_next_field(self):
+        source = (b"kcrypto_no_point_attached: 5 points: "
+                  b"kcrypto_ahash=unsupported:prog load refused: errno 13; class=context-layout, "
+                  b"kcrypto_destroy=loaded+attach-failed:link create failed at fexit_link: errno 22, "
+                  b"kcrypto_rngreset=missing, kcrypto_ahashinit=incompatible:some-private-string, "
+                  b"kcrypto_ahashfinal=unsupported:prog load refused: errno 7")
+        got = d.summarize(enc(b"stderr",source))
+        self.assertIn("point=kcrypto_ahash:load-refused:errno=13",got)
+        self.assertIn("point=kcrypto_ahash:load-class=context-layout",got)
+        self.assertIn("point=kcrypto_destroy:attach-refused:errno=22",got)
+        self.assertIn("point=kcrypto_rngreset:missing",got)
+        self.assertIn("point=kcrypto_ahashinit:incompatible",got)
+        self.assertIn("point=kcrypto_ahashfinal:load-refused:errno=7",got)
+        self.assertFalse(any("private" in item or "kcrypto_ahash:load-refused:errno=22" in item for item in got))
+    def test_unknown_or_unrecognized_detail_cannot_borrow_neighbor_errno(self):
+        got=d.summarize(enc(b"stderr", b"kcrypto_ahash=unsupported:custom text, unknown=unsupported:prog load refused: errno 99, kcrypto_ahashfinal=missing"))
+        self.assertIn("point=kcrypto_ahash:unsupported",got)
+        self.assertFalse(any(x.startswith("point=unknown:") or x.startswith("point=kcrypto_ahash:load-refused") for x in got))
