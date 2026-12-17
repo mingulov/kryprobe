@@ -749,6 +749,32 @@ mod tests {
     }
 
     #[test]
+    fn rows_that_only_look_alike_are_added() {
+        // Two kernel names can decode to the same text. They are separate
+        // rows, so neither may replace the other.
+        let mut first = agg_obs(
+            1,
+            "any",
+            "alloc",
+            "error",
+            "x\u{fffd}",
+            "",
+            "process",
+            7,
+            0,
+            0,
+            7,
+            0,
+        );
+        first.backend_payload["key_hash"] = serde_json::json!(1u64);
+        let mut second = first.clone();
+        second.backend_payload["key_hash"] = serde_json::json!(2u64);
+        second.backend_payload["counts"]["calls"] = serde_json::json!(11);
+        let text = render(&outcome_with(vec![first, second], healthy_coverage(2)));
+        assert!(text.contains("TOTAL(api-returns) - - - 18 "), "{text:?}");
+    }
+
+    #[test]
     fn totals_absent_falls_back_to_column_sums() {
         // No totals carrier: TOTAL sums the rendered rows (the coverage
         // trailer separately attests the missing baseline).

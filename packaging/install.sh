@@ -618,8 +618,8 @@ if [ "$MINT" -eq 0 ]; then
     exit 3
 fi
 if [ "$(id -u)" -ne 0 ]; then
-    echo "install.sh: INCOMPLETE: BPF load unavailable (not root; run mint as root):" >&2
-    echo "  $BIN_DST token mint --bin $BIN_DST" >&2
+    echo "install.sh: INCOMPLETE: BPF load unavailable (not root)" >&2
+    echo "  Run the live install as root, or use --destdir to build a package." >&2
     exit 3
 fi
 

@@ -52,6 +52,7 @@ use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
 use kryprobe_core::workload::SnapshotConsistency;
+use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::{
     ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points_for,
     resolve_hook_coverage,
@@ -576,12 +577,16 @@ const STOP_REASON_MAX: usize = 256;
 
 impl TerminalReconcile {
     /// Fails the session closed when any terminal evidence shows
-    /// loss or an unproven read. Returns the stop-reason fragments
-    /// (each ≤ 256 chars combined — joined with `; `); `None`
-    /// means the terminal is clean. Every fragment names measured
-    /// values (complete evidence, zeros shown where a family fires).
+    /// loss or an unproven read: [`Self::reasons`] joined, `None`
+    /// when the terminal is clean.
     #[must_use]
     pub fn failed_reasons(&self) -> Option<String> {
+        join_reasons(&self.reasons())
+    }
+
+    /// One fragment per kind of loss. Every fragment names measured
+    /// values (complete evidence, zeros shown where a family fires).
+    fn reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
         match self.gap {
             Some(0) => {}
@@ -632,19 +637,24 @@ impl TerminalReconcile {
                 .collect();
             reasons.push(format!("terminal_drops:{}", sites.join(",")));
         }
-        let mut joined = reasons.first()?.clone();
-        for reason in &reasons[1..] {
-            // A session with too long a reason would be refused, and the
-            // evidence lost with it.
-            if joined.len() + reason.len() + ";more".len() >= STOP_REASON_MAX {
-                joined.push_str(";more");
-                break;
-            }
-            joined.push(';');
-            joined.push_str(reason);
-        }
-        Some(joined)
+        reasons
     }
+}
+
+/// Joins stop reasons with `;`. A session with too long a reason would be
+/// refused, and the evidence lost with it, so what does not fit becomes
+/// `;more`. Only whole reasons are dropped: a cut number would be wrong.
+fn join_reasons(reasons: &[String]) -> Option<String> {
+    let mut joined = reasons.first()?.clone();
+    for reason in &reasons[1..] {
+        if joined.len() + reason.len() + ";more".len() >= STOP_REASON_MAX {
+            joined.push_str(";more");
+            break;
+        }
+        joined.push(';');
+        joined.push_str(reason);
+    }
+    Some(joined)
 }
 
 /// Live capture outcome (brief-exact shape).
@@ -2438,6 +2448,16 @@ fn ingest_who_rows(
 /// shared feed ONCE, then coverage from the session measurements.
 /// NEVER finalizes per tick (D1/M1).
 #[allow(clippy::too_many_arguments)]
+/// Context-table sizes for one capture. A workload report holds at
+/// most 1,024 rows and is refused above that, so workload captures keep
+/// the object's sizes: there the excess is counted as unknown instead.
+fn context_capacity(workload: bool, cpus: Option<u32>) -> ContextCapacity {
+    match cpus {
+        Some(cpus) if !workload => ContextCapacity::for_cpus(cpus),
+        _ => ContextCapacity::OBJECT,
+    }
+}
+
 /// Parse the terminal sample into workload essentials: every
 /// terminal `KAGG` row becomes one native identity (verbatim
 /// algorithm/driver names via the shared decoder — an all-zero
@@ -3668,6 +3688,8 @@ pub(crate) struct ApiSessionInputs<'a> {
     pub(crate) boundary: Option<&'a canary::BoundarySample>,
     pub(crate) stashed: &'a StashedTerminal,
     pub(crate) contexts: &'a SessionContexts,
+    /// Why caller identities are missing from `contexts`, if they are.
+    pub(crate) context_failure: Option<String>,
     /// Terminal reconcile (`None` on the refusal path, where the
     /// refusal itself is the terminal verdict and its reason already
     /// names any window loss).
@@ -3687,6 +3709,36 @@ pub(crate) struct SeenContext {
 
 /// Every identity the context map saw per `(kh, tgid)`.
 pub(crate) type SessionContexts = HashMap<(u64, u32), Vec<SeenContext>>;
+
+/// Collects the identities of one terminal `KCTX` read. The second value
+/// says why some are missing: the read failed, or the table refused calls.
+pub(crate) fn session_contexts<E: std::fmt::Display>(
+    walk: Result<(Vec<kryprobe_privilege::kcrypto_backend::CtxSnapshot>, u64), E>,
+) -> (SessionContexts, Option<String>) {
+    let mut contexts = SessionContexts::new();
+    let (rows, refused) = match walk {
+        Ok(read) => read,
+        Err(err) => {
+            return (
+                contexts,
+                Some(format!("terminal_contexts:unreadable ({err})")),
+            );
+        }
+    };
+    for row in &rows {
+        contexts
+            .entry((row.key.kh, row.key.tgid))
+            .or_default()
+            .push(SeenContext {
+                cgroup: row.key.cgroup,
+                uid: row.key.uid,
+                start_ns: row.key.start_ns,
+                calls: row.val.calls,
+            });
+    }
+    let failure = (refused > 0).then(|| format!("terminal_contexts:refused={refused}"));
+    (contexts, failure)
+}
 
 /// The uid the kernel itself uses for "no uid" (`(uid_t)-1`). With cgroup
 /// id 0 it marks a session row whose calls came from several identities.
@@ -3711,11 +3763,8 @@ pub(crate) fn api_session_kernel_identity() -> String {
 
 /// Joins terminal who rows to their native identities plus the KCTX
 /// lifetime enrichment: one [`SessionTerminalRow`] per `(kh, tgid)`.
-/// Dangling who rows (no agg identity) are skipped — unjoinable, so
-/// no v1 row can form. Unreachable at quiescence (KAGG updates land
-/// before KWHO inserts; a spill inserts neither), and torn-tolerant
-/// otherwise: loss itself is the gap's and the reconcile's job,
-/// never the join's. `start_ns` enriches only on a UNIQUE KCTX match —
+/// Who rows without a named identity are skipped, because no v1 row can
+/// form; [`unnamed_calls`] counts them and fails the session. `start_ns` enriches only on a UNIQUE KCTX match —
 /// ambiguous or unenriched rows read explicit 0, never a guessed
 /// lifetime. `KWHO` keeps the identity of a process's first call, so when
 /// the process changed cgroup or uid in between, or the context map does
@@ -3781,6 +3830,17 @@ fn api_session_terminal_rows(
 
 /// Stashes one terminal sample's producer inputs: parsed natives
 /// plus projected who rows plus the interval walls and fence fact.
+/// Counted calls that get no session row because their algorithm has no
+/// name.
+fn unnamed_calls(stashed: &StashedTerminal) -> u64 {
+    let named: std::collections::HashSet<u64> = stashed.natives.iter().map(|n| n.kh).collect();
+    stashed
+        .who
+        .iter()
+        .filter(|who| !named.contains(&who.kh))
+        .fold(0, |sum, who| sum.saturating_add(who.calls))
+}
+
 /// Crate-visible for the Q3 lane-substitution pins (scripted
 /// terminal sample → production stash → production v1 assembly).
 pub(crate) fn stash_terminal(
@@ -3881,7 +3941,21 @@ pub(crate) fn assemble_outcome_api_session(
 ) -> Result<ApiReturnSession, LiveError> {
     let terminal_rows = api_session_terminal_rows(inputs.stashed, inputs.contexts);
     let refused = inputs.receipt.live_since_ns.is_none();
-    let reconciled = inputs.reconcile.and_then(TerminalReconcile::failed_reasons);
+    // What this join itself lost; the reconcile cannot see it.
+    let unnamed = unnamed_calls(inputs.stashed);
+    let join_losses = [
+        inputs.context_failure.clone(),
+        (unnamed > 0).then(|| format!("terminal_unnamed:calls={unnamed}")),
+    ]
+    .into_iter()
+    .flatten();
+    // Without a reconcile the gate refused, and that reason comes first.
+    let mut reasons = match inputs.reconcile {
+        Some(reconcile) => reconcile.reasons(),
+        None => inputs.receipt.failure_reason.iter().cloned().collect(),
+    };
+    reasons.extend(join_losses);
+    let reconciled = join_reasons(&reasons);
     let (state, stop_reason) = if let Some(reasons) = reconciled {
         (ApiTerminalState::Failed, Some(reasons))
     } else if inputs.interrupted {
@@ -3991,7 +4065,9 @@ pub(crate) fn aggregate_capture_window(
             )
         },
     );
-    let stop_reason = if outcome.interrupted {
+    let stop_reason = if let Some(reason) = outcome.closing_failure() {
+        Some(reason.to_owned())
+    } else if outcome.interrupted {
         Some(
             outcome
                 .canary_receipt
@@ -4148,6 +4224,10 @@ fn run_live_session_inner(
     )?;
     if let Some(concrete) = concrete {
         concrete.stage_session_inputs(object_bytes, token);
+        concrete.stage_context_capacity(context_capacity(
+            cfg.workload,
+            kryprobe_privilege::mapops::possible_cpus().ok(),
+        ));
     }
     let concrete = concrete.ok_or_else(|| {
         LiveError::Internal("live session needs a concrete kcrypto backend".to_owned())
@@ -4333,27 +4413,14 @@ fn run_live_session_inner(
                         }
                     };
                     let stashed = stash_terminal(&sample)?;
-                    let ctx_rows = concrete
-                        .session_ctx_rows(generation)
-                        .map(|(rows, _)| rows)
-                        .unwrap_or_default();
-                    let mut contexts = SessionContexts::new();
-                    for row in &ctx_rows {
-                        contexts
-                            .entry((row.key.kh, row.key.tgid))
-                            .or_default()
-                            .push(SeenContext {
-                                cgroup: row.key.cgroup,
-                                uid: row.key.uid,
-                                start_ns: row.key.start_ns,
-                                calls: row.val.calls,
-                            });
-                    }
+                    let (contexts, context_failure) =
+                        session_contexts(concrete.session_ctx_rows(generation));
                     let api_session = match assemble_outcome_api_session(ApiSessionInputs {
                         receipt: &receipt,
                         boundary: None,
                         stashed: &stashed,
                         contexts: &contexts,
+                        context_failure,
                         reconcile: None,
                         interrupted: false,
                         coverage: attach_coverage,
@@ -4500,9 +4567,10 @@ fn run_live_session_inner(
                 })?;
                 // KCTX lifetime enrichment: the workload capture rows
                 // when present (no second walk), else one terminal
-                // walk (best-effort — a Pending fence refuses and
-                // rows enrich to explicit 0).
+                // walk. A failed walk fails the session: its rows would
+                // read "identity unavailable" with nothing to say why.
                 let mut contexts = SessionContexts::new();
+                let mut context_failure = None;
                 if let Some(capture) = outcome.workload_capture.as_ref() {
                     for row in &capture.rows {
                         contexts
@@ -4516,27 +4584,15 @@ fn run_live_session_inner(
                             });
                     }
                 } else {
-                    let walked = concrete
-                        .session_ctx_rows(generation)
-                        .map(|(rows, _)| rows)
-                        .unwrap_or_default();
-                    for row in &walked {
-                        contexts
-                            .entry((row.key.kh, row.key.tgid))
-                            .or_default()
-                            .push(SeenContext {
-                                cgroup: row.key.cgroup,
-                                uid: row.key.uid,
-                                start_ns: row.key.start_ns,
-                                calls: row.val.calls,
-                            });
-                    }
+                    (contexts, context_failure) =
+                        session_contexts(concrete.session_ctx_rows(generation));
                 }
                 assemble_outcome_api_session(ApiSessionInputs {
                     receipt: &receipt,
                     boundary: boundary.as_ref(),
                     stashed,
                     contexts: &contexts,
+                    context_failure,
                     reconcile: Some(reconcile),
                     interrupted: outcome.interrupted,
                     coverage: attach_coverage,
@@ -5231,8 +5287,15 @@ mod tests {
             window.stop_reason,
             Some("terminal_reconcile:agg=100,who=99".to_string())
         );
-        // R4 (gate cut): the receipt reason rides stop.
+        // A signal does not hide that failure.
         outcome.interrupted = true;
+        let window = aggregate_capture_window(&bare_config(Some(60)), &outcome);
+        assert_eq!(
+            window.stop_reason,
+            Some("terminal_reconcile:agg=100,who=99".to_string())
+        );
+        // R4 (gate cut): the receipt reason rides stop.
+        outcome.api_session = None;
         outcome.canary_receipt = Some(r4_receipt());
         let window = aggregate_capture_window(&bare_config(Some(60)), &outcome);
         assert_eq!(
@@ -7024,5 +7087,25 @@ mod tests {
         assert!(reasons.contains("terminal_loss:"), "{reasons}");
         assert!(reasons.contains("who_drops=1"), "{reasons}");
         assert!(reasons.contains("qskip=4"), "{reasons}");
+    }
+}
+
+#[cfg(test)]
+mod context_capacity_tests {
+    use super::*;
+    use kryprobe_core::workload::MAX_V2_CONTEXT_ROWS;
+
+    #[test]
+    fn workload_captures_never_outgrow_the_report() {
+        for cpus in [Some(1), Some(12), Some(4096), None] {
+            let size = context_capacity(true, cpus);
+            assert!(size.ctx as usize <= MAX_V2_CONTEXT_ROWS, "{cpus:?}");
+        }
+    }
+
+    #[test]
+    fn other_captures_get_the_larger_tables() {
+        assert_eq!(context_capacity(false, Some(4)).ctx, 16_384);
+        assert_eq!(context_capacity(false, None), ContextCapacity::OBJECT);
     }
 }

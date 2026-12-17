@@ -1275,10 +1275,7 @@ pub(crate) fn finish_report_live_with_privacy(
     // v0.4.0 A5: the interruption notice is hoisted above the workload
     // dispatch (one site, every format): both workload formats name the
     // signal that cut it. Output failure still controls the final exit below.
-    if outcome.interrupted {
-        let signal = kryprobe_privilege::host::stop_signal_name();
-        let _ = writeln!(stderr, "report: interrupted by {signal} — partial window");
-    }
+    note_interrupted(&outcome, stderr);
     if let Some(opts) = workload {
         return finish_report_workload(&outcome, opts, format, out, stdout, stderr);
     }
@@ -1319,12 +1316,70 @@ pub(crate) fn finish_report_live_with_privacy(
             filtered: view.tally.filtered_out,
         });
     }
+    write_live_report(
+        &outcome,
+        format,
+        out,
+        expose_stack_ips,
+        excluded,
+        filter_counts,
+        envelope_filter,
+        stdout,
+        stderr,
+    )
+}
+
+/// Names the signal that cut an interrupted capture.
+fn note_interrupted(outcome: &LiveOutcome, stderr: &mut dyn Write) {
+    if outcome.interrupted {
+        let signal = kryprobe_privilege::host::stop_signal_name();
+        let _ = writeln!(stderr, "report: interrupted by {signal} — partial window");
+    }
+}
+
+/// Writes the plain report of a borrowed outcome: no filter, no workload
+/// view. Boot capture renders three formats of one capture this way; a
+/// copy of a long capture takes hundreds of megabytes.
+pub(crate) fn write_plain_report(
+    outcome: &LiveOutcome,
+    format: ReportFormat,
+    out: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    note_interrupted(outcome, stderr);
+    write_live_report(
+        outcome,
+        format,
+        Some(out),
+        false,
+        None,
+        None,
+        None,
+        stdout,
+        stderr,
+    )
+}
+
+/// Renders an outcome that is already filtered, and writes it.
+#[allow(clippy::too_many_arguments)]
+fn write_live_report(
+    outcome: &LiveOutcome,
+    format: ReportFormat,
+    out: Option<&Path>,
+    expose_stack_ips: bool,
+    excluded: Option<selftest_filter::SelftestExclusion>,
+    filter_counts: Option<kryprobe_report::live_render::FilterCounts>,
+    envelope_filter: Option<EnvelopeFilter>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     // 4B-M5: an interrupted window is partial evidence even when
     // every measured dimension held (the notice itself moved above the
     // workload dispatch — v0.4.0 A5). P2D: the exit joins the v1
     // terminal too (finding-1 — a failed session exits 3 even with
     // otherwise-clean coverage).
-    let code = if live_validated(&outcome) { 0 } else { 3 };
+    let code = if live_validated(outcome) { 0 } else { 3 };
     // R1 stop wall: render + write join the session spans below.
     let t_render = std::time::Instant::now();
     let text = match format {
@@ -1366,7 +1421,7 @@ pub(crate) fn finish_report_live_with_privacy(
             // state-only suffix stays v3-only — v3 replay plus the
             // v3 live-workload save — so a gated live save can never
             // carry both lines).
-            text.push_str(&render_window_line(&live_window_of(&outcome)));
+            text.push_str(&render_window_line(&live_window_of(outcome)));
             // P2W: gated renders name their scope and session (the
             // verdict/exit join above already drove validation): the
             // aggregates are all-session terminal cumulatives —
@@ -1393,7 +1448,7 @@ pub(crate) fn finish_report_live_with_privacy(
             text
         }
         ReportFormat::Json => {
-            match render_report_json_with_privacy(&outcome, expose_stack_ips, excluded) {
+            match render_report_json_with_privacy(outcome, expose_stack_ips, excluded) {
                 Ok(text) => text,
                 Err(err) => {
                     let _ = writeln!(stderr, "report: cannot render JSON: {err}");
@@ -1415,7 +1470,7 @@ pub(crate) fn finish_report_live_with_privacy(
             // event-v0 stream, byte-untouched.
             let text = if outcome.lifecycle_totals.is_some() {
                 render_lifecycle_session_with_id(
-                    &outcome,
+                    outcome,
                     LifecycleProfile::RequestLifecycle,
                     &kryprobe_report::live_render::mint_live_session_id(),
                     envelope_filter,
@@ -1440,7 +1495,7 @@ pub(crate) fn finish_report_live_with_privacy(
         Some(path) => match write_str_atomic(path, &text) {
             Ok(()) => {
                 let _ = writeln!(stderr, "wrote {}", path.display());
-                crate::live::emit_stop_line(&outcome, t_render, stderr);
+                crate::live::emit_stop_line(outcome, t_render, stderr);
                 code
             }
             Err(err) => {
@@ -1450,7 +1505,7 @@ pub(crate) fn finish_report_live_with_privacy(
         },
         None => {
             let code = emit_stdout_text(stdout, stderr, "report", &text, code);
-            crate::live::emit_stop_line(&outcome, t_render, stderr);
+            crate::live::emit_stop_line(outcome, t_render, stderr);
             code
         }
     }
@@ -5173,6 +5228,7 @@ mod tests {
             boundary: Some(&scripted.boundary),
             stashed: &stashed,
             contexts: &contexts,
+            context_failure: None,
             reconcile: Some(&reconcile),
             interrupted: false,
             coverage: kryprobe_report::AttachCoverage::Complete,
@@ -5233,6 +5289,169 @@ mod tests {
         assert_eq!(raw.readiness.live_since_ns, Some(2_000));
     }
 
+    /// Assembles a session from a sample whose totals all balance.
+    fn balanced_session(
+        rename: impl FnOnce(&mut crate::live::StashedTerminal),
+        walk: Result<(Vec<kryprobe_privilege::kcrypto_backend::CtxSnapshot>, u64), &str>,
+        interrupted: bool,
+    ) -> kryprobe_report::ApiReturnSession {
+        let scripted = q3_terminal_sample(52, 52, false);
+        let reconcile = crate::live::reconcile_terminal_sample(
+            &scripted.sample,
+            &scripted.closing_agg_calls,
+            scripted.closing_totals_calls,
+            0,
+            0,
+            Some(0),
+        )
+        .expect("reconcile runs");
+        assert_eq!(reconcile.failed_reasons(), None, "premise: no other loss");
+        let mut stashed = crate::live::stash_terminal(&scripted.sample).expect("stash");
+        rename(&mut stashed);
+        let (contexts, context_failure) = crate::live::session_contexts(walk);
+        crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
+            receipt: &scripted.receipt,
+            boundary: Some(&scripted.boundary),
+            stashed: &stashed,
+            contexts: &contexts,
+            context_failure,
+            reconcile: Some(&reconcile),
+            interrupted,
+            coverage: kryprobe_report::AttachCoverage::Complete,
+        })
+        .expect("assembles")
+    }
+
+    #[test]
+    fn lost_identities_fail_the_session_and_keep_its_rows() {
+        for interrupted in [false, true] {
+            for (walk, reason) in [
+                (
+                    Err("lookup failed"),
+                    "terminal_contexts:unreadable (lookup failed)",
+                ),
+                (Ok((Vec::new(), 7)), "terminal_contexts:refused=7"),
+            ] {
+                let session = balanced_session(|_| {}, walk, interrupted);
+                assert_eq!(session.terminal.state, ApiTerminalState::Failed);
+                assert_eq!(session.terminal.stop_reason.as_deref(), Some(reason));
+                assert!(!session.rows.is_empty(), "the counts are kept");
+            }
+        }
+        // A readable table that merely cannot settle one identity is no loss.
+        let session = balanced_session(|_| {}, Ok((Vec::new(), 0)), false);
+        assert_eq!(session.terminal.state, ApiTerminalState::Complete);
+    }
+
+    #[test]
+    fn a_long_stop_reason_never_cuts_a_number() {
+        let scripted = q3_terminal_sample(52, 52, false);
+        let mut reconcile = crate::live::reconcile_terminal_sample(
+            &scripted.sample,
+            &scripted.closing_agg_calls,
+            scripted.closing_totals_calls,
+            5,
+            5,
+            Some(100),
+        )
+        .expect("reconcile runs");
+        reconcile.gap = Some(100);
+        reconcile.counted_agg_calls = 100;
+        reconcile.who_drops = 255;
+        reconcile.drops[0] = 1;
+        reconcile.drops[1] = 4;
+        let mut stashed = crate::live::stash_terminal(&scripted.sample).expect("stash");
+        stashed.who[0].kh ^= 1;
+        stashed.who[0].calls = 12_345;
+        // Every length of the middle reason moves the cut by one byte.
+        for digits in 1..=19 {
+            let refused = 10u64.pow(digits) - 1;
+            let session =
+                crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
+                    receipt: &scripted.receipt,
+                    boundary: Some(&scripted.boundary),
+                    stashed: &stashed,
+                    contexts: &crate::live::SessionContexts::new(),
+                    context_failure: Some(format!("terminal_contexts:refused={refused}")),
+                    reconcile: Some(&reconcile),
+                    interrupted: false,
+                    coverage: kryprobe_report::AttachCoverage::Complete,
+                })
+                .expect("assembles");
+            let reason = session.terminal.stop_reason.expect("failed");
+            assert!(reason.len() <= 256);
+            assert!(
+                reason.ends_with(";more") || reason.ends_with("terminal_unnamed:calls=12345"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_gate_also_names_lost_identities() {
+        let scripted = q3_terminal_sample(52, 52, false);
+        let mut receipt = scripted.receipt.clone();
+        receipt.live_since_ns = None;
+        receipt.failure_reason = Some("canary-timeout".to_owned());
+        let stashed = crate::live::stash_terminal(&scripted.sample).expect("stash");
+        let session = crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
+            receipt: &receipt,
+            boundary: None,
+            stashed: &stashed,
+            contexts: &crate::live::SessionContexts::new(),
+            context_failure: Some("terminal_contexts:refused=7".to_owned()),
+            reconcile: None,
+            interrupted: false,
+            coverage: kryprobe_report::AttachCoverage::Complete,
+        })
+        .expect("assembles");
+        assert_eq!(
+            session.terminal.stop_reason.as_deref(),
+            Some("canary-timeout;terminal_contexts:refused=7")
+        );
+    }
+
+    #[test]
+    fn an_interrupted_window_names_the_closing_failure() {
+        let mut outcome = gated_outcome();
+        outcome.interrupted = true;
+        outcome.api_session = Some(balanced_session(|_| {}, Ok((Vec::new(), 7)), true));
+        let cfg = crate::live::LiveConfig::default();
+        let window = crate::live::aggregate_capture_window(&cfg, &outcome);
+        assert_eq!(
+            window.stop_reason.as_deref(),
+            Some("terminal_contexts:refused=7")
+        );
+        // A clean capture still names the signal.
+        outcome.api_session = Some(balanced_session(|_| {}, Ok((Vec::new(), 0)), true));
+        let window = crate::live::aggregate_capture_window(&cfg, &outcome);
+        assert_eq!(
+            window.stop_reason.as_deref(),
+            Some(kryprobe_privilege::host::stop_signal_reason())
+        );
+    }
+
+    #[test]
+    fn calls_without_an_algorithm_name_fail_the_session() {
+        let session = balanced_session(
+            |stashed| {
+                let unnamed = crate::live::StashedWhoRow {
+                    kh: 0xdead,
+                    calls: 3,
+                    ..stashed.who[0].clone()
+                };
+                stashed.who.push(unnamed);
+            },
+            Ok((Vec::new(), 0)),
+            false,
+        );
+        assert_eq!(session.terminal.state, ApiTerminalState::Failed);
+        assert_eq!(
+            session.terminal.stop_reason.as_deref(),
+            Some("terminal_unnamed:calls=3")
+        );
+    }
+
     /// Tier-2 P2W Q3 (strengthened terminal-failure
     /// substitution): a scripted POST-READINESS terminal sample
     /// with a PENDING fence through GATED WORKLOAD mode —
@@ -5270,6 +5489,7 @@ mod tests {
             boundary: Some(&scripted.boundary),
             stashed: &stashed,
             contexts: &contexts,
+            context_failure: None,
             reconcile: Some(&reconcile),
             interrupted: false,
             coverage: kryprobe_report::AttachCoverage::Complete,

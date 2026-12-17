@@ -1263,7 +1263,9 @@ fn capacity_control_keys_per_child(test: &str) -> Option<u64> {
 #[test]
 #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
 fn ctx_map_full_refuse_new_is_exact() {
-    use kryprobe_privilege::kcrypto_backend::snapshot_ctx;
+    use kryprobe_privilege::kcrypto_backend::{
+        join_agg_miss_deltas, miss_sections_for_object, snapshot_agg_misses, snapshot_ctx,
+    };
     use kryprobe_privilege::kcrypto_snapshot::snapshot_rows;
 
     if !is_root_with_btf() {
@@ -1282,6 +1284,10 @@ fn ctx_map_full_refuse_new_is_exact() {
     let (_rows0, drops0) = snapshot_ctx(&sensor).expect("baseline snapshot");
     let snap0 = snapshot_rows(&sensor).expect("baseline rows");
     let ktot0 = decode_ktot(&snap0).expect("baseline KTOT");
+
+    let sections = miss_sections_for_object(&object).expect("program sections");
+    let misses = || snapshot_agg_misses(&sensor.loaded.progs, &sections).expect("miss counters");
+    let misses0 = misses();
 
     let mut kids = Vec::with_capacity(KIDS);
     for _ in 0..KIDS {
@@ -1323,31 +1329,40 @@ fn ctx_map_full_refuse_new_is_exact() {
         }
     }
     let attempted = KEYS_PER_KID * KIDS as u64;
-    assert!(
-        present + drops_delta >= attempted,
-        "every attempt present or refused: present={present} \
-         drops_delta={drops_delta} attempted={attempted}"
+    let snap_after = snapshot_rows(&sensor).expect("snapshot rows decode");
+    let ktot_delta = decode_ktot(&snap_after)
+        .expect("post-fill KTOT")
+        .saturating_sub(ktot0);
+    // The kernel skips a hook that is already running on the CPU. Such a
+    // call reaches no map, but the kernel counts it.
+    let missed: u64 = join_agg_miss_deltas(&misses0, &misses())
+        .expect("miss deltas")
+        .iter()
+        .map(|prog| prog.miss_delta)
+        .sum();
+    println!(
+        "map-full: present={present} drops_delta={drops_delta} missed={missed} \
+         ktot_delta={ktot_delta} ctx_overflow_identities={}",
+        snap_after.ctx_overflow_identities
     );
     assert!(
-        drops_delta >= attempted.saturating_sub(1024),
-        "map saturated: drops_delta={drops_delta} attempted={attempted}"
+        present + drops_delta + missed >= attempted,
+        "every attempt present, refused or missed: present={present} \
+         drops_delta={drops_delta} missed={missed} attempted={attempted}"
+    );
+    assert!(
+        drops_delta + missed >= attempted.saturating_sub(1024),
+        "map saturated: drops_delta={drops_delta} missed={missed} attempted={attempted}"
     );
     // The overflow-event decode path runs over live bytes; the count
     // is reported (first-per-kh gating makes it a lower bound, not an
     // exact identity — drops carry the exactness). ADR-0008 (d): the
     // refused observations still increment `KTOT` — the ledger never
     // loses a counted call, so its delta covers every attempt.
-    let snap_after = snapshot_rows(&sensor).expect("snapshot rows decode");
-    let ktot1 = decode_ktot(&snap_after).expect("post-fill KTOT");
-    let ktot_delta = ktot1.saturating_sub(ktot0);
     assert!(
-        ktot_delta >= attempted,
-        "ledger keeps counting under full map: ktot_delta={ktot_delta} attempted={attempted}"
-    );
-    println!(
-        "map-full: present={present} drops_delta={drops_delta} \
-         ktot_delta={ktot_delta} ctx_overflow_identities={}",
-        snap_after.ctx_overflow_identities
+        ktot_delta + missed >= attempted,
+        "ledger keeps counting under full map: ktot_delta={ktot_delta} missed={missed} \
+         attempted={attempted}"
     );
 }
 

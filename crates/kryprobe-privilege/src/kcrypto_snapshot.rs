@@ -990,7 +990,7 @@ pub struct CtxTerminal {
     pub drops: Option<u64>,
 }
 
-/// Iteration safety cap: 32x the largest agg map (`KWHO`, 2048) —
+/// Iteration safety cap: 4x the largest agg map (`KWHO`, 16,384) —
 /// a corrupt map iterator terminates here instead of spinning.
 const OCCUPANCY_WALK_CAP: u64 = 65_536;
 

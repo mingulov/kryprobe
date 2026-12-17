@@ -150,8 +150,9 @@ fn acc_of(obs: &NativeObservation) -> Acc {
 
 /// Full row key (1A-L14): the KAGG identity the payload mirrors.
 /// Field order IS the `BTreeMap` order (family, op, result,
-/// algorithm, driver, context) — the derived `Ord` compares top to
-/// bottom exactly like the old 6-tuple.
+/// algorithm, driver, context, key hash) — the derived `Ord` compares top
+/// to bottom. The hash covers the kernel's own bytes, which the decoded
+/// names may not tell apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RowKey<'a> {
     family: &'a str,
@@ -160,6 +161,7 @@ struct RowKey<'a> {
     algorithm: &'a str,
     driver: &'a str,
     context: &'a str,
+    key_hash: u64,
 }
 
 /// Table class key: the row key minus result/context (the GROUP BY
@@ -181,6 +183,10 @@ fn row_key(obs: &NativeObservation) -> RowKey<'_> {
         algorithm: raw(payload, K::ALGORITHM),
         driver: raw(payload, K::DRIVER),
         context: raw(payload, K::CONTEXT),
+        key_hash: payload
+            .get(K::KEY_HASH)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
     }
 }
 
@@ -1067,6 +1073,7 @@ mod tests {
             algorithm: "a",
             driver: "d",
             context: "c",
+            key_hash: 0,
         };
         let earlier_result = RowKey {
             result: "0",

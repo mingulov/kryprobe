@@ -26,8 +26,8 @@ use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_core::evidence::NativeObservation;
 use kryprobe_core::ids::ObservationId;
 use kryprobe_core::kcrypto::{
-    AeadRowEvidence, KeyLenState, LenState, SetkeyPresence, TfmFlagsState, aead_evidence_from_fold,
-    keylen_state_from_tallies,
+    AeadRowEvidence, KeyLenState, KeyLenUnknownReason, LenState, LenUnknownReason, SetkeyPresence,
+    TfmFlagsState, aead_evidence_from_fold, keylen_state_from_tallies,
 };
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, ContextIdentity, CountOperand, DisplayNames,
@@ -737,12 +737,18 @@ pub fn input_rows_joined(
 }
 
 /// Whether the capture observed a length or a setkey result for this row.
+/// Differing lengths count: their reason says that they differed.
 fn has_length_evidence(row: &ReportRowInput) -> bool {
     let lens = &row.aead_lengths;
     [&lens.assoclen, &lens.cryptlen, &lens.authsize]
         .iter()
-        .any(|lens| !matches!(lens, LenState::Unknown(_)))
-        || !matches!(row.key_length, KeyLenState::Unknown(_))
+        .any(|lens| {
+            !matches!(lens, LenState::Unknown(reason) if *reason != LenUnknownReason::MixedAuthsize)
+        })
+        || !matches!(
+            row.key_length,
+            KeyLenState::Unknown(reason) if reason != KeyLenUnknownReason::RekeyMixed
+        )
 }
 
 /// Attach PROVED lifecycle transform evidence onto assembly rows
@@ -2930,6 +2936,22 @@ mod tests {
         assert_eq!(
             kryprobe_report::report_from_bytes(&bytes).expect("replays"),
             *report
+        );
+
+        // Two different lengths are an observation too: the reader must
+        // learn that the key size changed.
+        let mut mixed = observed;
+        mixed.state.mixed = 1;
+        mixed.state.last_len = 16;
+        outcome.workload_capture.as_mut().expect("capture").len_join = Some(join(vec![mixed]));
+        let finished = finish_workload_report(&outcome, &opts).expect("finishes");
+        assert_eq!(finished.report.version, ReportVersion::V4);
+        assert!(
+            finished
+                .report
+                .rows
+                .iter()
+                .any(|row| row.key_length == KeyLenState::Unknown(KeyLenUnknownReason::RekeyMixed))
         );
     }
 
