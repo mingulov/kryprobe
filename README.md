@@ -28,7 +28,7 @@ check for live captures, and capture during boot. The
 [v0.1.0 quick start](docs/kcrypto-quickstart.md) covers the first
 release. The [v0.5.0 quick start](docs/kcrypto-quickstart-v0.5.0.md)
 and [release notes](docs/releases/v0.5.0.md) cover its features;
-[v0.5.1](docs/releases/v0.5.1.md) changes only how the package is built.
+[v0.5.1](docs/releases/v0.5.1.md) does not change what KryProbe reports.
 
 ## Backends
 
