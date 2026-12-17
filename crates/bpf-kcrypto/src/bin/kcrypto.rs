@@ -4,7 +4,7 @@
 //! `KERR`/`KPARAMS`).
 //!
 //! Each program observes one kernel crypto call at function EXIT: it
-//! reads the return value (`bpf_get_func_ret`), chases the request/tfm
+//! reads the return value (validated fexit trampoline slot), chases the request/tfm
 //! identity with loader-resolved offsets (from `KCFG`, G6 option (a) —
 //! aya-ebpf 0.2.1 has no CO-RE), classifies context (`PF_KTHREAD`), and
 //! records one observation into the per-CPU aggregates (`KAGG` + `KTOT`,
@@ -41,8 +41,7 @@
 //! reloc, so this crate must be call-free):
 //! - every helper is `#[inline(always)]` (a failure to inline is a loud
 //!   compile error, not a silent call); this includes the return-value
-//!   reader (aya's `FExitContext::ret` is NOT `inline(always)`, so the
-//!   same logic is re-implemented below rather than trusted to inline);
+//!   reader (a fixed, independently validated trampoline slot);
 //! - zeroing uses `volatile` stores (LLVM fuses plain zero chains into
 //!   `memset` calls — spine precedent); varying-value stores are plain;
 //! - no indexing (raw pointers + bounded `while` loops), no div/mod, no
@@ -60,8 +59,8 @@ use aya_ebpf::{
     EbpfContext as _,
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_current_pid_tgid, bpf_get_current_task,
-        bpf_get_current_uid_gid, bpf_get_func_ret, bpf_get_stackid, bpf_ktime_get_ns,
-        bpf_probe_read_kernel, bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
+        bpf_get_current_uid_gid, bpf_get_stackid, bpf_ktime_get_ns, bpf_probe_read_kernel,
+        bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
     },
     macros::{fexit, map},
     maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf, StackTrace},
@@ -151,7 +150,8 @@ const KWHO_IDENTITY_PRESENT: u32 = 1;
 /// counters. Order is a BPF/userspace contract (`KDROP_SITES` pins
 /// the 8 sites; slot = program × 8 + site).
 const KDROPS_CFG: u32 = 0;
-const KDROPS_FRET: u32 = 1;
+// Site 1 remains reserved in the published drop ABI. Direct typed fexit
+// context loads have no fallible helper call; an invalid prototype is never attached.
 const KDROPS_ARGNULL: u32 = 2;
 const KDROPS_CHASE: u32 = 3;
 const KDROPS_NAME: u32 = 4;
@@ -636,23 +636,14 @@ fn current_comm(dst: *mut u8) {
     let _ = unsafe { bpf_get_current_comm_raw(dst as *mut _, 16) };
 }
 
-/// Read the traced function's return register (`bpf_get_func_ret`,
-/// helper 184, Linux 5.17+). `None` = helper refused (fail-closed by the
-/// caller: an unclassified observation is skipped, never misbucketed).
-///
-/// Same logic as aya's `FExitContext::ret` (including the `black_box`
-/// spill that breaks the verifier-side scalar link between the helper
-/// status and the return value on kernels 5.17–6.7 — aya-ebpf 0.2.1
-/// `programs/fexit.rs`, Linux commits d028f87517d6 + 9e314f5d8682),
-/// re-implemented `#[inline(always)]` because aya's method is not and R4
-/// fails the build on any call reloc.
+/// The typed return follows N single-word arguments on an fexit trampoline
+/// (Linux v5.14 selftests/bpf/progs/fexit_test.c). Userspace proves exact arity,
+/// scalar/pointer slot widths and the return type before attaching. The kernel
+/// verifier also validates each resulting constant-offset load. No buffer or
+/// argument contents are exposed. The void destroy hook never calls this.
 #[inline(always)]
-fn func_ret(ctx: &FExitContext) -> Option<u64> {
-    let mut ret_val = 0u64;
-    // SAFETY: helper with (ctx, out-pointer); `ret_val` is a live stack slot.
-    let err = unsafe { bpf_get_func_ret(ctx.as_ptr(), &raw mut ret_val) };
-    let err = core::hint::black_box(err);
-    if err == 0 { Some(ret_val) } else { None }
+fn single_word_return<const N: usize>(ctx: &FExitContext) -> u64 {
+    ctx.arg(N)
 }
 
 /// Classify an `int`-returning crypto call: 0 → ok; `-EINPROGRESS`/
@@ -2085,10 +2076,7 @@ fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_ALLOC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_ALLOC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<5>(&ctx);
     let res = classify_alloc_ptr(ret);
     // First-errno input: the decoded negative errno of an `ERR_PTR`
     // (else 0 = no record); the params chase runs on the returned tfm
@@ -2204,10 +2192,7 @@ fn kcrypto_skenc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SKENC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SKENC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (tier-2 C5 MAJOR): these are raw APIs
     // returning the provider status directly (`crypto/skcipher.c`,
     // 7.4 tree) — on QUEUED the request lifetime at fexit is
@@ -2264,10 +2249,7 @@ fn kcrypto_skdec_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SKDEC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SKDEC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (tier-2 C5 MAJOR — same raw-API
     // argument as the encrypt leg): length and chase both run
     // only off-QUEUED via the shared lazy pins.
@@ -2321,10 +2303,7 @@ fn kcrypto_aeadenc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AEADENC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AEADENC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (tier-2 C5 MAJOR): raw API returning
     // the provider status directly (`crypto/aead.c`, 7.4 tree)
     // — an AEAD completion can free the allocation containing
@@ -2380,10 +2359,7 @@ fn kcrypto_aeaddec_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AEADDEC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AEADDEC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (tier-2 C5 MAJOR — same raw-API
     // argument as the encrypt leg): length and chase both run
     // only off-QUEUED via the shared lazy pins.
@@ -2437,10 +2413,7 @@ fn kcrypto_ahash_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASH, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASH, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued length is unavailable (tier-2 C5 MAJOR): a digest
     // completion can free the request storage, and a probe read
@@ -2502,10 +2475,7 @@ fn kcrypto_shash_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SHASH, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SHASH, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<4>(&ctx);
     // Low 32 bits are the `unsigned int` len whatever the caller
     // extension did (R2-M2: the full 64-bit slot would let upper
     // register bits pollute byte totals).
@@ -2557,10 +2527,7 @@ fn kcrypto_finup_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_FINUP, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_FINUP, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<4>(&ctx);
     // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
     let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let shash = read_u64(desc);
@@ -2614,10 +2581,7 @@ fn kcrypto_ahashfinal_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHFINAL, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASHFINAL, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued identity is unavailable (tier-2 C4 MAJOR — the
     // shared `chase_for_res` pin; final is a finup passthrough
@@ -2667,10 +2631,7 @@ fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHFINUP, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASHFINUP, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued input length is unavailable (tier-2 MAJOR#3 — same
     // shared `nbytes_for_res` as the update leg):
@@ -2731,10 +2692,7 @@ fn kcrypto_ahashinit_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHINIT, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASHINIT, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued identity is unavailable (tier-2 C4 MAJOR — the
     // shared `chase_for_res` pin; init returns the alg verdict
@@ -2785,10 +2743,7 @@ fn kcrypto_shashupdate_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SHASHUPDATE, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SHASHUPDATE, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<3>(&ctx);
     // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
     let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let shash = read_u64(desc);
@@ -2839,10 +2794,7 @@ fn kcrypto_shashfinal_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SHASHFINAL, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SHASHFINAL, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<2>(&ctx);
     let shash = read_u64(desc);
     if shash == 0 {
         drop_inc(KPROG_SHASHFINAL, KDROPS_CHASE);
@@ -2891,10 +2843,7 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHUPDATE, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASHUPDATE, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued input length is unavailable (tier-2 MAJOR#3): on the
     // `-EINPROGRESS`/`-EBUSY` path `crypto_ahash_update` returns
@@ -2965,10 +2914,7 @@ fn kcrypto_akcipherenc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AKCIPHERENC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AKCIPHERENC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<5>(&ctx);
     // Low 32 bits are the `unsigned int` slen (R2-M2).
     let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
@@ -3014,10 +2960,7 @@ fn kcrypto_akcipherdec_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AKCIPHERDEC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AKCIPHERDEC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<5>(&ctx);
     // Low 32 bits are the `unsigned int` slen (R2-M2).
     let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
@@ -3070,10 +3013,7 @@ fn kcrypto_rngreset_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_RNGRESET, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_RNGRESET, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<3>(&ctx);
     // Low 32 bits are the `unsigned int` slen (R2-M2).
     let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     // First-member link, proven by the route gate (a nonzero or
@@ -3192,10 +3132,7 @@ fn kcrypto_setkey_sk_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SETKEY_SK, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SETKEY_SK, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<3>(&ctx);
     let keylen_arg: u64 = ctx.arg(2);
     let keylen: u32 = keylen_arg as u32;
     setkey_observe(
@@ -3237,10 +3174,7 @@ fn kcrypto_setkey_aead_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SETKEY_AEAD, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SETKEY_AEAD, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<3>(&ctx);
     let keylen_arg: u64 = ctx.arg(2);
     let keylen: u32 = keylen_arg as u32;
     setkey_observe(
@@ -3282,10 +3216,7 @@ fn aeadlen_observe(prog: u32, op: u8, ctx: FExitContext) -> i32 {
         drop_inc(prog, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(prog, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (same tier-2 C5 rule as the main legs): the
     // request lifetime at fexit is unproven on the queued path, so
     // the twin chases and reads nothing there. The main leg records
