@@ -19,10 +19,11 @@ current arguments first; turning the recipe off restores them:
 mkdir -m 700 /root/boot-trace && cd /root/boot-trace &&
 grubby --default-kernel > kernel &&
 grubby --info="$(cat kernel)" | sed -n 's/^args="\(.*\)"$/\1/p' > args
-cat kernel args   # both must have content, or stop here
+cat kernel args   # must be exactly two lines, or stop here
 ```
 
-`mkdir` fails if you did this before. Then keep the saved files: they hold
+More than two lines mean that several boot entries share this kernel; this
+recipe cannot restore those. `mkdir` fails if you did this before. Then keep the saved files: they hold
 the arguments from before the first try. Continue with:
 
 ```sh
@@ -88,10 +89,14 @@ Put the saved arguments back, whatever they were, and compare:
 ```sh
 cd /root/boot-trace
 kernel=$(cat kernel)
-now=$(grubby --info="$kernel" | sed -n 's/^args="\(.*\)"$/\1/p')
-[ -s args ] && [ -n "$now" ] &&
-grubby --update-kernel="$kernel" --remove-args="$now" --args="$(cat args)"
-grubby --info="$kernel" | sed -n 's/^args="\(.*\)"$/\1/p' | diff - args && echo restored
+words() { tr ' ' '\n' | sort -u; }
+now() { grubby --info="$kernel" | sed -n 's/^args="\(.*\)"$/\1/p' | words; }
+words < args > saved
+added=$(now | comm -23 - saved | paste -sd' ')
+[ -s saved ] && grubby --update-kernel="$kernel" --remove-args="$added"
+lost=$(now | comm -13 - saved | paste -sd' ')
+[ -z "$lost" ] || grubby --update-kernel="$kernel" --args="$lost"
+[ -s saved ] && now | diff - saved && echo restored
 ```
 
 This also undoes any other change made to these arguments since then.

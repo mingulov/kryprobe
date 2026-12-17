@@ -220,7 +220,10 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   combine only with `--format human` or `--format workload-json`
   (v4 bytes when the readiness gate ran or a key or AEAD length was
   observed; otherwise v2 when the window ran clean, and v3 with
-  `window.state = interrupted` when a signal cut it short);
+  `window.state = interrupted` when a signal cut it short). With the
+  readiness gate, a capture that ran to its end but failed its closing
+  loss check also reads `interrupted`, with the failure as
+  `window.stop_reason` (for example `terminal_misses:kernel=7`);
   `--format json|jsonl` and
   `--filter-pid/--filter-uid/--filter-comm` refuse with workload
   flags (those render or submitter-filter live observations, which
