@@ -25,7 +25,9 @@ any schema change requires an ADR plus a version bump.
 - The stage and installer carry six files, so `selftest bpf` works on an
   installed host. Uninstall still handles older installations.
 - New formats: `kryprobe.workload-report.v4` and
-  `kryprobe.api-return-session/v1`. Existing formats are unchanged.
+  `kryprobe.api-return-session/v1`. Existing formats are unchanged, but
+  `report --format workload-json` now writes v4 instead of v2 when it saw
+  a key or AEAD length.
 
 ## 0.4.0
 
