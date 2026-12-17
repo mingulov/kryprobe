@@ -162,7 +162,7 @@ pub fn run_units(
                 (crate::boot::BOOT_PERSIST_UNIT_NAME, &persist),
             ] {
                 let path: PathBuf = dir.join(name);
-                match kryprobe_report::write_str_atomic(&path, text) {
+                match kryprobe_report::write_generated_unit_atomic(&path, text) {
                     Ok(()) => {
                         let _ = writeln!(stderr, "wrote {}", path.display());
                     }

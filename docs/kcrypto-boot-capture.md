@@ -23,7 +23,9 @@ Both files live in `packaging/systemd/` and are generated from
 `kryprobe-cli/src/boot.rs` — regenerate with
 `kryprobe boot units --prefix <prefix>`, never hand-edit (a golden
 test refuses drift). Only the capture unit is enabled; the persist
-unit is trigger-only (no `[Install]` section):
+unit is trigger-only (no `[Install]` section). The two generated service
+files contain static commands and install as mode 0644; capture sessions,
+receipts and persisted evidence remain private:
 
 ```sh
 kryprobe boot units --prefix /usr/local --out-dir /etc/systemd/system
