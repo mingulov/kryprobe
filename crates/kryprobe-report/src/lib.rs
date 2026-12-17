@@ -52,7 +52,10 @@ pub use workload::{
     attach_lifecycle_evidence, lifecycle_evidence_by_key, lifecycle_tfm_meta,
     lifecycle_tfm_meta_for_observation, render_legacy_v1, report_from_bytes, report_from_reader,
 };
-pub use writer::{JsonlWriter, ReportError, SessionWriteError, SessionWriter, write_str_atomic};
+pub use writer::{
+    JsonlWriter, ReportError, SessionWriteError, SessionWriter, write_generated_unit_atomic,
+    write_str_atomic,
+};
 
 /// Frozen event-envelope schema const; every record must carry exactly this.
 pub const EVENT_SCHEMA_V0: &str = "kryprobe.event/v0";
