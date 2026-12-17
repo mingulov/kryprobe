@@ -215,7 +215,8 @@ unreadable marker is never selectable). The scoped `check`
 evaluates that one cgroup view against a scoped policy: exit
 10 prints `VIOLATION` plus the exact scoped partition
 (`matched=/nonmatched=/unknown_match=`) on stderr, 0 prints
-`CLEAN`, 3 prints `INCONCLUSIVE`. Pod and runtime selectors
+`CLEAN` (no live check reaches it yet, see [policy](policy.md#verdicts)),
+3 prints `INCONCLUSIVE`. Pod and runtime selectors
 refuse until M2; `--filter-container` is unsupported (group by
 container instead).
 

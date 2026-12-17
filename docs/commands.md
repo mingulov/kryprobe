@@ -118,7 +118,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   `--policy` (no default policy; bad policy is exit 2, parsed before
   capture) and evaluates one capture against the explicit-rules
   policy: exit 10 prints `VIOLATION rule=…` plus stderr detail naming
-  algorithm/driver/context/evidence, exit 0 prints `CLEAN`, exit 3
+  algorithm/driver/context/evidence, exit 0 prints `CLEAN` (no live
+  check reaches it yet, see [policy](policy.md#verdicts)), exit 3
   prints `INCONCLUSIVE missing=…`. Unusable lanes exit 4 in all
   three. Legacy workload selectors (`--pid`, `--tree`, `--cgroup`,
   `--unit`) stay deferred past v0.1 and are rejected naming the
@@ -231,8 +232,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   cgroup view against a scoped policy (`--group-by` is not a check
   axis — grouping is a report rendering axis; system-wide checks
   take no `--workload-metadata`): exit 10 prints `VIOLATION` plus
-  the exact scoped partition on stderr, 0 prints `CLEAN`, 3 prints
-  `INCONCLUSIVE`. Pod and runtime selectors (`--filter-pod`,
+  the exact scoped partition on stderr, 0 prints `CLEAN` (not reached yet
+  either), 3 prints `INCONCLUSIVE`. Pod and runtime selectors (`--filter-pod`,
   `--filter-runtime`) refuse until M2; `--filter-container` is
   unsupported (container grouping via `--group-by container`).
 
