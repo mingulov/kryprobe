@@ -1108,3 +1108,38 @@ fn v4_canary_scan_trips_on_marked_stored_bytes() {
         "canary scan did not trip on replay render"
     );
 }
+
+#[test]
+fn final_route_workload_roundtrips_without_impersonating_v4() {
+    let mut receipt = gated_readiness();
+    receipt.counted_op = "final".to_owned();
+    let mut full = input(Vec::new(), ReportVersion::V5, Some(full_complete_window()));
+    full.readiness = Some(receipt);
+    full.pre_live_count = Some(1);
+    let report = assemble(full).unwrap();
+    let bytes = report.to_json_bytes().unwrap();
+    let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(wire["schema"], workload_v4::FINAL_SCHEMA_ID);
+    assert_eq!(wire["readiness"]["counted_op"], "final");
+    assert_eq!(
+        report_from_bytes(&bytes).unwrap().to_json_bytes().unwrap(),
+        bytes
+    );
+    for (key, replacement) in [("schema", workload_v4::SCHEMA_ID), ("counted_op", "digest")] {
+        let mut bad = wire.clone();
+        if key == "schema" {
+            bad["schema"] = serde_json::json!(replacement);
+        } else {
+            bad["readiness"]["counted_op"] = serde_json::json!(replacement);
+        }
+        assert!(report_from_bytes(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    let mut lifecycle = wire.clone();
+    lifecycle["profile"] = serde_json::json!("request-lifecycle");
+    lifecycle["boundary"] = serde_json::json!("lifecycle");
+    assert!(report_from_bytes(&serde_json::to_vec(&lifecycle).unwrap()).is_err());
+    let mut absent = wire;
+    absent.as_object_mut().unwrap().remove("readiness");
+    absent.as_object_mut().unwrap().remove("pre_live_count");
+    assert!(report_from_bytes(&serde_json::to_vec(&absent).unwrap()).is_err());
+}

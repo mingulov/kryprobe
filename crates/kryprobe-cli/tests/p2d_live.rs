@@ -413,10 +413,8 @@ fn oracle_latest_calls(
     latest
 }
 
-fn is_counted(row: &kryprobe_report::ApiReturnRow) -> bool {
-    use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, KOP_DIGEST};
-    row.family == KFAM_AHASH && row.op == KOP_DIGEST && row.algorithm == "sha256"
-}
+#[path = "support/native_canary.rs"]
+mod native_canary;
 
 /// Temp-parent safety predicate (P2D fix3, tier-2 re-review
 /// finding 2; owner rule hardened by fix4): a stamps dir is only
@@ -644,7 +642,9 @@ fn measured_calls(session: &kryprobe_report::ApiReturnSession, tgid: u32) -> u64
         .rows
         .iter()
         .filter(|row| {
-            row.phase == kryprobe_report::RowPhase::Measured && row.tgid == tgid && is_counted(row)
+            row.phase == kryprobe_report::RowPhase::Measured
+                && row.tgid == tgid
+                && native_canary::is_counted(row, &session.readiness)
         })
         .map(|row| row.calls)
         .sum()
@@ -848,7 +848,9 @@ fn p2d_exclude_selftest_live() {
         .rows
         .iter()
         .filter(|row| {
-            row.phase == kryprobe_report::RowPhase::PreLive && row.tgid == own && is_counted(row)
+            row.phase == kryprobe_report::RowPhase::PreLive
+                && row.tgid == own
+                && native_canary::is_counted(row, &session.readiness)
         })
         .map(|row| row.calls)
         .sum();
@@ -875,7 +877,7 @@ fn p2d_exclude_selftest_live() {
     let oracle_calls: u64 = session
         .rows
         .iter()
-        .filter(|row| row.tgid == oracle_tgid && is_counted(row))
+        .filter(|row| row.tgid == oracle_tgid && native_canary::is_counted(row, &session.readiness))
         .map(|row| row.calls)
         .sum();
     // Provenance cut on the real observations: every own-tgid
@@ -931,7 +933,7 @@ fn p2d_exclude_selftest_live() {
     let mut measured_keys: BTreeMap<u64, u64> = BTreeMap::new();
     let mut pre_keys: BTreeMap<u64, u64> = BTreeMap::new();
     for row in &session.rows {
-        if row.tgid != oracle_tgid || !is_counted(row) {
+        if row.tgid != oracle_tgid || !native_canary::is_counted(row, &session.readiness) {
             continue;
         }
         let slot = if row.phase == kryprobe_report::RowPhase::Measured {

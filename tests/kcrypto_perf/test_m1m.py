@@ -500,6 +500,23 @@ class WorkloadParseTests(unittest.TestCase):
                 write_tmp(json.dumps(doc)))
             self.assertEqual(parsed["window"], state)
 
+    def test_native_final_v5_and_inconsistent_completion(self):
+        # Ledger parsing is not a readiness verifier, but must not quietly
+        # accept contradictory native schema / route identities.
+        doc = _wreport()
+        doc["schema"] = "kryprobe.workload-report.v5"
+        doc["window"] = {"state": "complete"}
+        doc["readiness"] = {"counted_op": "final"}
+        self.assertEqual(kparsers.parse_workload_report(
+            write_tmp(json.dumps(doc)))["rows_calls_sum"], 100)
+        for version, op in (("v5", "digest"), ("v5", None),
+                            ("v4", "final")):
+            with self.subTest(version=version, op=op):
+                doc["schema"] = "kryprobe.workload-report." + version
+                doc["readiness"] = None if op is None else {"counted_op": op}
+                with self.assertRaises(kparsers.ParseError):
+                    kparsers.parse_workload_report(write_tmp(json.dumps(doc)))
+
     def test_v3_window_shape_refused(self):
         for window in (None, {}, {"state": "cut"},
                        {"state": None}):

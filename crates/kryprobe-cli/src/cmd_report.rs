@@ -25,8 +25,7 @@ use crate::workload::{
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::kcrypto_lifecycle::sensor::EnrichmentStatus;
 use kryprobe_report::workload::{
-    GroupBy, ReportVersion, WindowState, WorkloadWindow, render_legacy_v1, render_window_line,
-    report_from_bytes,
+    GroupBy, WindowState, WorkloadWindow, render_legacy_v1, render_window_line, report_from_bytes,
 };
 use kryprobe_report::{
     ApiReturnSession, ApiTerminalState, KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1,
@@ -70,8 +69,10 @@ enum SniffClass {
     WorkloadV3,
     /// `kryprobe.workload-report.v4`: declared workload doc.
     WorkloadV4,
+    /// Native final-route readiness workload.
+    WorkloadV5,
     /// `kryprobe.api-return-session/v1`: declared session doc.
-    ApiSession,
+    ApiSession(&'static str),
     /// No marker (unparsable line, missing schema, unknown id, EOF
     /// with only blanks, or sniff-budget exhaustion): the whole-doc
     /// probe decides, else the legacy stream.
@@ -85,6 +86,7 @@ fn workload_version_tag(class: SniffClass) -> &'static str {
         SniffClass::WorkloadV2 => "v2",
         SniffClass::WorkloadV3 => "v3",
         SniffClass::WorkloadV4 => "v4",
+        SniffClass::WorkloadV5 => "v5",
         _ => "v2",
     }
 }
@@ -95,7 +97,9 @@ fn workload_version_tag(class: SniffClass) -> &'static str {
 fn workload_doc_budget(class: SniffClass) -> usize {
     match class {
         SniffClass::WorkloadV3 => kryprobe_core::workload::MAX_REPORT_V3_BYTES,
-        SniffClass::WorkloadV4 => kryprobe_core::workload::MAX_REPORT_V4_BYTES,
+        SniffClass::WorkloadV4 | SniffClass::WorkloadV5 => {
+            kryprobe_core::workload::MAX_REPORT_V4_BYTES
+        }
         _ => kryprobe_core::workload::MAX_REPORT_V2_BYTES,
     }
 }
@@ -123,8 +127,9 @@ fn workload_schema_of(value: &serde_json::Value) -> Option<SniffClass> {
         Some(schema) if schema == kryprobe_report::validate::workload_v3::SCHEMA_ID => {
             Some(SniffClass::WorkloadV3)
         }
-        Some(schema) if schema == kryprobe_report::validate::workload_v4::SCHEMA_ID => {
-            Some(SniffClass::WorkloadV4)
+        Some(kryprobe_report::validate::workload_v4::SCHEMA_ID) => Some(SniffClass::WorkloadV4),
+        Some(kryprobe_report::validate::workload_v4::FINAL_SCHEMA_ID) => {
+            Some(SniffClass::WorkloadV5)
         }
         _ => None,
     }
@@ -150,11 +155,13 @@ fn classify_first_line(line: &[u8]) -> SniffClass {
         Some(schema) if schema == kryprobe_report::validate::workload_v3::SCHEMA_ID => {
             SniffClass::WorkloadV3
         }
-        Some(schema) if schema == kryprobe_report::validate::workload_v4::SCHEMA_ID => {
-            SniffClass::WorkloadV4
+        Some(kryprobe_report::validate::workload_v4::SCHEMA_ID) => SniffClass::WorkloadV4,
+        Some(kryprobe_report::validate::workload_v4::FINAL_SCHEMA_ID) => SniffClass::WorkloadV5,
+        Some(kryprobe_report::validate::api_return_session_v1::SCHEMA_ID) => {
+            SniffClass::ApiSession("v1")
         }
-        Some(schema) if schema == kryprobe_report::validate::api_return_session_v1::SCHEMA_ID => {
-            SniffClass::ApiSession
+        Some(kryprobe_report::validate::api_return_session_v1::FINAL_SCHEMA_ID) => {
+            SniffClass::ApiSession("v2")
         }
         _ => SniffClass::Other,
     }
@@ -279,11 +286,12 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         SniffClass::WorkloadV1
         | SniffClass::WorkloadV2
         | SniffClass::WorkloadV3
-        | SniffClass::WorkloadV4 => {
+        | SniffClass::WorkloadV4
+        | SniffClass::WorkloadV5 => {
             run_report_file_declared_workload(prefix, reader, class, file, stdout, stderr)
         }
-        SniffClass::ApiSession => {
-            run_report_file_declared_session(prefix, reader, file, stdout, stderr)
+        SniffClass::ApiSession(tag) => {
+            run_report_file_declared_session(prefix, reader, tag, file, stdout, stderr)
         }
         SniffClass::Other => run_report_file_undecided(prefix, reader, file, stdout, stderr),
     }
@@ -359,6 +367,7 @@ fn declared_workload_malformed(class: SniffClass, stderr: &mut dyn Write) -> i32
 fn run_report_file_declared_session(
     prefix: Vec<u8>,
     mut reader: impl BufRead,
+    tag: &str,
     file: &Path,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -374,29 +383,29 @@ fn run_report_file_declared_session(
     if over_budget {
         let _ = writeln!(
             stderr,
-            "report: api-return-session-v1 invalid: session exceeds 67108864 bytes"
+            "report: api-return-session-{tag} invalid: session exceeds 67108864 bytes"
         );
         return 2;
     }
     match serde_json::from_slice::<serde_json::Value>(&buf) {
         Ok(value) => match api_session_schema_of(&value) {
-            Some(()) => run_report_file_api_session(&buf, stdout, stderr),
+            Some(version) => run_report_file_api_session(&buf, version, stdout, stderr),
             // Unreachable in practice (the first line already
             // parsed as a session object) — but a marker-less doc
             // still refuses on the declared route, never Legacy.
-            None => declared_session_malformed(stderr),
+            None => declared_session_malformed(tag, stderr),
         },
-        Err(_) => declared_session_malformed(stderr),
+        Err(_) => declared_session_malformed(tag, stderr),
     }
 }
 
 /// Declared-route session `Malformed` refusal (mirrors
 /// [`declared_workload_malformed`]): exit 2, empty stdout, never
 /// Legacy.
-fn declared_session_malformed(stderr: &mut dyn Write) -> i32 {
+fn declared_session_malformed(tag: &str, stderr: &mut dyn Write) -> i32 {
     let _ = writeln!(
         stderr,
-        "report: api-return-session-v1 invalid: not a single JSON session value"
+        "report: api-return-session-{tag} invalid: not a single JSON session value"
     );
     2
 }
@@ -404,11 +413,10 @@ fn declared_session_malformed(stderr: &mut dyn Write) -> i32 {
 /// The whole-doc session marker, when the buffered doc carries the
 /// api-return-session/v1 id (the authoritative route — the first
 /// line only declares; the doc decides).
-fn api_session_schema_of(value: &serde_json::Value) -> Option<()> {
+fn api_session_schema_of(value: &serde_json::Value) -> Option<&'static str> {
     match value.get("schema").and_then(serde_json::Value::as_str) {
-        Some(schema) if schema == kryprobe_report::validate::api_return_session_v1::SCHEMA_ID => {
-            Some(())
-        }
+        Some(kryprobe_report::validate::api_return_session_v1::SCHEMA_ID) => Some("v1"),
+        Some(kryprobe_report::validate::api_return_session_v1::FINAL_SCHEMA_ID) => Some("v2"),
         _ => None,
     }
 }
@@ -420,20 +428,21 @@ fn api_session_schema_of(value: &serde_json::Value) -> Option<()> {
 /// the workload gaps convention), 2 when the bytes are invalid.
 fn run_report_file_api_session(
     bytes: &[u8],
+    tag: &str,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
     let session = match kryprobe_report::ApiReturnSession::from_bytes(bytes) {
         Ok(session) => session,
         Err(detail) => {
-            let _ = writeln!(stderr, "report: api-return-session-v1 invalid: {detail}");
+            let _ = writeln!(stderr, "report: api-return-session-{tag} invalid: {detail}");
             return 2;
         }
     };
     let canonical = match session.to_json_bytes() {
         Ok(canonical) => canonical,
         Err(detail) => {
-            let _ = writeln!(stderr, "report: api-return-session-v1 invalid: {detail}");
+            let _ = writeln!(stderr, "report: api-return-session-{tag} invalid: {detail}");
             return 2;
         }
     };
@@ -526,14 +535,14 @@ fn run_report_file_undecided(
         Err(detail) => return unreadable_report(file, detail, stderr),
     };
     if over_budget {
-        if !is_session_prefix(&buf) {
+        let Some(tag) = session_prefix_tag(&buf) else {
             return run_report_file_legacy(
                 std::io::Cursor::new(buf).chain(reader),
                 file,
                 stdout,
                 stderr,
             );
-        }
+        };
         let (buf, over_budget) = match buffer_report_prefix(
             buf,
             &mut reader,
@@ -545,15 +554,15 @@ fn run_report_file_undecided(
         if over_budget {
             let _ = writeln!(
                 stderr,
-                "report: api-return-session-v1 invalid: session exceeds 67108864 bytes"
+                "report: api-return-session-{tag} invalid: session exceeds 67108864 bytes"
             );
             return 2;
         }
         return match serde_json::from_slice::<serde_json::Value>(&buf) {
-            Ok(value) if api_session_schema_of(&value).is_some() => {
-                run_report_file_api_session(&buf, stdout, stderr)
+            Ok(value) if api_session_schema_of(&value) == Some(tag) => {
+                run_report_file_api_session(&buf, tag, stdout, stderr)
             }
-            _ => declared_session_malformed(stderr),
+            _ => declared_session_malformed(tag, stderr),
         };
     }
     match serde_json::from_slice::<serde_json::Value>(&buf) {
@@ -562,10 +571,10 @@ fn run_report_file_undecided(
             Some(found) => {
                 run_report_file_workload(&buf, workload_version_tag(found), stdout, stderr)
             }
-            None if api_session_schema_of(&value).is_some() => {
-                run_report_file_api_session(&buf, stdout, stderr)
-            }
-            None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+            None => match api_session_schema_of(&value) {
+                Some(tag) => run_report_file_api_session(&buf, tag, stdout, stderr),
+                None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+            },
         },
         Err(_) => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
     }
@@ -574,8 +583,14 @@ fn run_report_file_undecided(
 /// Whether the buffered bytes open a compact session/v1 doc: the
 /// producer emits `schema` first, so the prefix is fixed. Only this
 /// prefix re-budgets an over-budget undecided probe.
-fn is_session_prefix(buf: &[u8]) -> bool {
-    buf.starts_with(b"{\"schema\":\"kryprobe.api-return-session/v1\"")
+fn session_prefix_tag(buf: &[u8]) -> Option<&'static str> {
+    if buf.starts_with(br#"{"schema":"kryprobe.api-return-session/v1""#) {
+        Some("v1")
+    } else if buf.starts_with(br#"{"schema":"kryprobe.api-return-session/v2""#) {
+        Some("v2")
+    } else {
+        None
+    }
 }
 
 /// Replays stored v2/v3/v4 bytes: invalid bytes exit 2 (nothing renders),
@@ -605,7 +620,7 @@ fn run_report_file_workload(
     let mut text = report.render_text();
     // The state-only suffix stays v3-only: v4 replays carry the
     // renderer's WINDOW line instead (never both suffixes).
-    if interrupted && report.version != ReportVersion::V4 {
+    if interrupted && !report.version.carries_evidence() {
         text.push_str(INTERRUPTED_WINDOW_LINE);
     }
     emit_stdout_text(
@@ -1173,8 +1188,7 @@ fn finish_report_workload(
             // the shared renderer (`watch` stays byte-identical).
             // The suffix stays v3-only (tier-1 finding 5): v4 reports
             // already carry the renderer's WINDOW line.
-            if outcome.interrupted && out.is_some() && finished.report.version != ReportVersion::V4
-            {
+            if outcome.interrupted && out.is_some() && !finished.report.version.carries_evidence() {
                 text.push_str(INTERRUPTED_WINDOW_LINE);
             }
             text
@@ -5212,6 +5226,7 @@ mod tests {
             0,
             0,
             Some(0),
+            crate::live::canary::CompletionRoute::Digest,
         )
         .expect("production reconcile runs");
         assert_eq!(reconcile.gap, Some(3));
@@ -5303,6 +5318,7 @@ mod tests {
             0,
             0,
             Some(0),
+            crate::live::canary::CompletionRoute::Digest,
         )
         .expect("reconcile runs");
         assert_eq!(reconcile.failed_reasons(), None, "premise: no other loss");
@@ -5353,6 +5369,7 @@ mod tests {
             5,
             5,
             Some(100),
+            crate::live::canary::CompletionRoute::Digest,
         )
         .expect("reconcile runs");
         reconcile.gap = Some(100);
@@ -5474,6 +5491,7 @@ mod tests {
             0,
             0,
             Some(0),
+            crate::live::canary::CompletionRoute::Digest,
         )
         .expect("production reconcile runs");
         assert_eq!(reconcile.gap, Some(0));
@@ -5588,14 +5606,53 @@ mod tests {
     /// (the counted set matches — only the caller's gap/fence
     /// fires).
     fn q3_terminal_sample(agg_calls: u64, totals_calls: u64, pending_fence: bool) -> Q3Scripted {
-        use kryprobe_abi::kcrypto_agg::{
-            KCTX_PROC, KFAM_AHASH, KOP_DIGEST, KRES_OK, KWhoKey, VWho, kh_of,
+        q3_terminal_native(
+            agg_calls,
+            totals_calls,
+            pending_fence,
+            kryprobe_abi::kcrypto_agg::KOP_DIGEST,
+        )
+    }
+
+    #[test]
+    fn final_route_terminal_reconciles_the_native_hash_and_never_the_empty_digest_set() {
+        let mut scripted = q3_terminal_native(32, 32, false, kryprobe_abi::kcrypto_agg::KOP_FINAL);
+        let check = |scripted: &Q3Scripted| {
+            crate::live::reconcile_terminal_sample(
+                &scripted.sample,
+                &scripted.closing_agg_calls,
+                scripted.closing_totals_calls,
+                0,
+                0,
+                Some(0),
+                crate::live::canary::CompletionRoute::Final,
+            )
+            .unwrap()
         };
+        let matching = check(&scripted);
+        assert_eq!(
+            (matching.counted_agg_calls, matching.counted_who_calls),
+            (32, 32)
+        );
+        scripted.sample.who[0].val.calls -= 1;
+        assert!(
+            check(&scripted).failed_reasons().is_some(),
+            "terminal loss must not disappear into a 0/0 digest join"
+        );
+    }
+
+    fn q3_terminal_native(
+        agg_calls: u64,
+        totals_calls: u64,
+        pending_fence: bool,
+        op: u8,
+    ) -> Q3Scripted {
+        use kryprobe_abi::kcrypto_agg::{KCTX_PROC, KFAM_AHASH, KRES_OK, KWhoKey, VWho, kh_of};
         // One counted agg row (testkit canonical bytes) + KTOT.
         let agg_bytes = kryprobe_testkit::kcrypto_rows::agg_row_bytes(
             kryprobe_testkit::kcrypto_rows::AggSpec {
                 family: KFAM_AHASH,
-                op: KOP_DIGEST,
+                op,
                 result: KRES_OK,
                 ctx: KCTX_PROC,
                 name: b"sha256",

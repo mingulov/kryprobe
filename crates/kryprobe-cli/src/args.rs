@@ -204,7 +204,7 @@ pub enum Command {
         /// its raw session/v1 evidence there); allowed only with the
         /// api-returns human/json/workload views.
         require_ready: bool,
-        /// Raw api-return-session/v1 destination for gated captures
+        /// Raw native-operation-specific API-return session destination for gated captures
         /// (canonical bytes, persisted before any render filtering).
         session_out: Option<PathBuf>,
         /// Post-ingestion submitter filter (all-`None` disables).
@@ -574,7 +574,7 @@ flags (live mode):
   --expose-stack-ips    include numeric stack IPs (sensitive; requires --format json, api-returns)
   --exclude-selftest    hide proven-selftest rows (requires the gate; raw kept, totals rendered; human/json only)
   --require-ready       run the counted-canary readiness gate first (needs --session-out)
-  --session-out F       persist the raw api-return-session/v1 (canonical bytes, pre-filter)
+  --session-out F       persist the raw API-return session (v1 digest / v2 final; pre-filter)
   --filter-pid N         WHO display filter: only rows with submitter TGID N (post-ingestion)
   --filter-uid N         WHO display filter: only rows with submitter uid N (post-ingestion)
   --filter-comm S        WHO display filter: only rows with submitter comm S (post-ingestion)

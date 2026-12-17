@@ -873,7 +873,13 @@ pub fn assemble_live(input: LiveAssembly) -> Result<WorkloadReport, WorkloadErro
     // v3, and interrupted captures with joined evidence emit v4
     // (BadVersion-coherent: v4 requires the window, v2/v3 require
     // absent-default rows and no receipt).
-    let version = if input.readiness.is_some() {
+    let version = if input
+        .readiness
+        .as_ref()
+        .is_some_and(|r| r.counted_op == "final")
+    {
+        ReportVersion::V5
+    } else if input.readiness.is_some() {
         ReportVersion::V4
     } else if input.window.is_none() {
         ReportVersion::V2

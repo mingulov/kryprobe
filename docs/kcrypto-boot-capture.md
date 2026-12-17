@@ -2,10 +2,11 @@
 # Boot capture
 
 An opt-in systemd capture that reuses the Phase 2 readiness contract
-at boot: the same counted 32-row ahash digest canary gates
-`live_since`, the same `kryprobe.api-return-session/v1` bytes carry
-the readiness receipt and pre-live rows, and the same R-vocabulary
-names every refusal. No BPF, schema, or refusal-vocabulary changes.
+at boot: 32 successful own-process SHA-256 completions on a single observed
+ahash route gate `live_since`. The raw API-return session retains the
+native completion and pre-live rows: v1 for digest, v2 for final. A
+synthesized failure without an observed route remains a v1 refusal;
+it is not evidence that a digest occurred.
 
 ## Purpose
 
@@ -129,7 +130,7 @@ Active output (tmpfs, per boot):
 
 ```text
 /run/kryprobe/boot/<boot-id>/
-  session.json        canonical api-return-session/v1 bytes
+  session.json        canonical API-return session bytes (v1 digest / v2 final)
   readiness.json      extracted readiness receipt object
   report.txt          human render (live `report` bytes)
   report.json         JSON render (live `report` bytes)

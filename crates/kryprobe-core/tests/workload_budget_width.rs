@@ -152,3 +152,118 @@ fn adjacent_lengths_still_choose_the_first_fitting_prefix() {
         check(inputs(30, 157, [pad, 0]), 39, bytes);
     }
 }
+
+/// Independent reference implementation: measure the complete actual encoding
+/// and recount the entire candidate after every substitution. No incremental
+/// byte accounting or assumptions about decimal widths, escapes, or statuses.
+fn materializing_reference(response: &mut SnapshotResponse) -> Result<(), MetadataUnavailable> {
+    loop {
+        let resolved = response
+            .associations
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.evidence.status,
+                    AttributionStatus::Asserted | AttributionStatus::Verified
+                )
+            })
+            .count();
+        response.counters = SnapshotCounters {
+            resolved: resolved as u64,
+            unresolved: (response.associations.len() - resolved) as u64,
+            refused: response.errors.len() as u64,
+        };
+        if serde_json::to_vec(response).unwrap().len() <= MAX_SNAPSHOT_RESPONSE_BYTES {
+            return Ok(());
+        }
+        let dropped = response
+            .associations
+            .pop()
+            .ok_or(MetadataUnavailable::BudgetExceeded)?;
+        response.errors.push(SnapshotKeyError {
+            key: dropped.key,
+            code: SnapshotErrorCode::BudgetExceeded,
+            detail: SnapshotKeyDetail::BudgetDropped,
+        });
+        response.status = ResponseStatus::Truncated;
+    }
+}
+
+#[test]
+fn budget_matches_materialized_prefixes_and_refusals() {
+    use AttributionStatus::{Ambiguous, Asserted, Stale, Unresolved, Unsupported, Verified};
+    let (mut req, snap) = inputs(0, 130, [0, 0]);
+    req.keys.truncate(1);
+    let base = resolve(&req, &snap).unwrap();
+    // Includes no associations, no errors, already-present errors,
+    // escapes/multibyte content, several decimal boundaries, no-fit,
+    // mixed evidence statuses and both initial statuses.
+    for &(n, seed_errors, escape, huge_keys) in &[
+        (0, 0, false, false),
+        (1, 0, false, false),
+        (9, 9, true, false),
+        (10, 10, true, false),
+        (40, 0, true, false),
+        (99, 9, false, false),
+        (100, 99, true, false),
+        (156, 100, false, false),
+        (256, 0, true, true),
+        (0, 256, true, true),
+    ] {
+        let mut initial = base.clone();
+        let mk_key = |i: usize| SnapshotKey {
+            cgroup: (i + 1) as u64,
+            kernel_scope: if huge_keys {
+                "\\".repeat(MAX_KERNEL_IDENTITY_BYTES)
+            } else {
+                format!("k/{i}/λ")
+            },
+            ..base.associations[0].key.clone()
+        };
+        initial.associations = (0..n)
+            .map(|i| {
+                let mut row = base.associations[0].clone();
+                row.key = mk_key(i);
+                row.evidence.status = [
+                    Ambiguous,
+                    Asserted,
+                    Stale,
+                    Unsupported,
+                    Unresolved,
+                    Verified,
+                ][i % 6];
+                if escape {
+                    row.identity.node = Some("λ\n\"\\".repeat(32));
+                }
+                row
+            })
+            .collect();
+        initial.errors = (0..seed_errors)
+            .map(|i| SnapshotKeyError {
+                key: mk_key(n + i),
+                code: SnapshotErrorCode::Unsupported,
+                detail: SnapshotKeyDetail::UnsupportedKey,
+            })
+            .collect();
+        // Exercise the common finalizer, not the separate schema validator.
+        initial.counters = SnapshotCounters {
+            resolved: 12345,
+            unresolved: 6789,
+            refused: 11,
+        };
+        if seed_errors % 2 == 1 {
+            initial.status = ResponseStatus::Truncated;
+        }
+        let mut expected = initial.clone();
+        assert_eq!(
+            truncate_to_budget(&mut initial),
+            materializing_reference(&mut expected),
+            "n={n} errors={seed_errors}"
+        );
+        assert_eq!(initial, expected, "n={n} errors={seed_errors}");
+        assert_eq!(
+            initial.encoded_len().unwrap(),
+            serde_json::to_vec(&initial).unwrap().len()
+        );
+    }
+}
