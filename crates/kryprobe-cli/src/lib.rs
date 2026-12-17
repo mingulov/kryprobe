@@ -23,6 +23,7 @@ pub mod cmd_watch;
 pub mod live;
 mod privacy;
 pub mod request_filter;
+mod rng_reference;
 pub mod runtime_facts;
 pub mod selftest_bpf;
 pub mod selftest_filter;
@@ -99,6 +100,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             stderr,
         ),
         Command::Report { file } => cmd_report::run(&file, stdout, stderr),
+        Command::RngReference { file } => rng_reference::run(&file, stdout, stderr),
         Command::ReportLive {
             source,
             duration,

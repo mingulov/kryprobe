@@ -395,7 +395,20 @@ fn parse_out_only(args: &[String], what: &str) -> Result<Option<PathBuf>, ArgsEr
 
 /// Parses `report FILE` (stream mode) or `report --system …` (live mode).
 pub(crate) fn parse_report(args: &[String]) -> Result<Command, ArgsError> {
-    // Two modes: `report FILE` validates + renders a stream (unchanged),
+    if args.iter().any(|arg| arg == "--compare-rng-reference") {
+        if let [flag, file] = args
+            && flag == "--compare-rng-reference"
+            && !file.starts_with("--")
+        {
+            return Ok(Command::RngReference {
+                file: PathBuf::from(file),
+            });
+        }
+        return Err(usage(
+            "report --compare-rng-reference: want exactly one saved API-return FILE",
+        ));
+    }
+    // Two ordinary modes: `report FILE` validates + renders a stream (unchanged),
     // while any `--flag` selects the live system-wide capture grammar
     // (kp2 §2), which requires `--system`.
     if args.iter().any(|arg| arg.starts_with("--")) {

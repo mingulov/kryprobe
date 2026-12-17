@@ -90,12 +90,11 @@ the capture is continuous, the render is not.
   see [evidence semantics](kcrypto-evidence.md).
 - `verdict: partial` with `missing: [capture-integrity,
   completion]` is the declared honest state, not a failure.
-- Giant sha3-256 bursts on a randomness consumer are almost
-  certainly kernel DRBG reseeding, not application hashing
-  (observed on RHEL 10.3 / 6.12 FIPS) — match the
-  `finup`/`update`/`final` mix per window, not the bare
-  total; see the [DRBG/CRNG field guide](kcrypto-drbg-field-guide.md)
-  before concluding anything from them.
+- A large sha3-256 burst under a randomness consumer can match a reseed
+  pattern seen on RHEL 10.3 / 6.12 FIPS. A total or even an exact count
+  vector does **not** establish its origin. Compare the saved session with
+  `kryprobe report --compare-rng-reference FILE` and read the
+  [DRBG/CRNG field guide](kcrypto-drbg-field-guide.md) before attributing it.
 
 For per-request detail (submit/terminal/status/latency rows)
 use `--kcrypto-profile request-lifecycle` — supported on 7.x

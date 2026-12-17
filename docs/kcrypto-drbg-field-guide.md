@@ -13,8 +13,8 @@ signature before applying it to another kernel or profile.
 
 ## Attribution warning
 
-**The kernel CRNG emits giant sha3-256 bursts that attribute
-to whoever drained randomness.** A `getrandom` /
+**On the reported RHEL 10.3 FIPS kernel, draining randomness triggered
+large sha3-256 bursts attributed to the draining process.** On that kernel, a `getrandom` /
 `get_random_bytes` drain can trigger HMAC-DRBG-SHA512 reseeds
 via jitterentropy (`drbg_generate -> drbg_seed ->
 jent_read_entropy -> jent_hash_time`), and the resulting
@@ -23,18 +23,12 @@ subsystem that ran them. Worked example from the issue: 52k
 sha3 ops on `openssl` invite the false conclusion that the
 application performed fifty thousand hashes.
 
-> if you see sha3-256 counts in multiples of ~17k attributed
-> to a randomness consumer, that is almost certainly kernel
-> DRBG reseeding, not application hashing.
-
-(Quoted verbatim from Issue 7.) Before filing a violation or
-a bug on a sha3-256 burst, compare the `finup` / `update` /
-`final` MIX for the same attributed process and window
-against the reseed-unit signature below — a total near ~17k
-alone proves nothing (17,300 `update` rows with no `finup`
-is not one unit) — and check whether the attributed process
-is a randomness consumer. This comparison needs shash hook
-coverage; without it, withhold the conclusion.
+In that campaign an independent stack observation established the source. On
+another capture, even the *exact* counts for the same caller do not identify
+the code path: ordinary API use in the same execution context can produce
+the same return counts. Compare the operation mix rather than the total, and
+obtain independent evidence before attributing it to reseeding. Missing shash
+coverage or caller identity cannot establish absence.
 
 ## The reseed-unit signature
 
@@ -46,16 +40,15 @@ shash API, per reseed unit:
 - sha3-256 `update` x 9,611
 - sha3-256 `final` x 1
 
-The signature is exact and recognizable: sha3-256 counts in
-multiples of ~17k per unit are the fingerprint. Observed
+The three counts form one reference vector, not a universal fingerprint. Observed
 0–64 units per window. Two calibration points bound
 expectations: a 100 MB `/dev/urandom` read produced N=0
 units, while a `cryptsetup luksFormat` produced N=5.
 
 ## The CRNG HMAC identity
 
-The CRNG itself is HMAC-DRBG-SHA512 running through the
-crypto API: roughly 42.6–42.7 bytes of output per HMAC, 6
+The field report identified an HMAC-DRBG-SHA512 path through the
+crypto API on that configuration: roughly 42.6–42.7 bytes of output per HMAC, 6
 finals per 256 B request. On the observed path, `hmac(sha512)`
 rows mean "the kernel produced randomness" — but the rows
 alone do not prove it: an application HMAC-SHA512 through the
@@ -66,14 +59,36 @@ either way.
 
 ## What KryProbe does (and does not) do
 
-Raw rows stay intact. KryProbe ships no derived
-`drbg_reseed` row noting unit counts, and no flag to fold
-the raw shash rows underneath one. Automatic DRBG/CRNG
-annotation rows are an explicit v0.5.0 non-goal (r4 Phase 2);
-this guide is the Issue 7 deliverable instead. Use the
-signature above to recognize reseed traffic by eye; the
-counts underneath remain the observed API returns, exactly
-as `docs/kcrypto-evidence.md` describes them.
+To compare a **saved** API-return session with the historical reference:
+
+```sh
+kryprobe report --compare-rng-reference capture.json
+```
+
+This reads and validates the original v1/v2 file once and writes separate
+[comparison JSON](../schemas/rng-reference-v1.schema.json) to stdout. It does not trace a live process, alter the input, fold
+the raw rows, or assign any operation to a DRBG. The output identifies
+the input by session ID and SHA-256 of the bytes actually read. All call
+counts are decimal strings. A valid but unfinished/unfenced session returns
+exit 3 and no group estimates; unsupported or invalid input returns exit 2.
+
+The comparison uses only successful, measured `shash` returns, split by
+TGID, start time, cgroup, UID, execution kind, context and recorded driver.
+A missing driver is kept as missing (distinct unreported drivers may be
+pooled); a missing caller lifetime/identity or unknown/unassigned execution
+context is counted separately, never used to construct a match. Pre-live, failed and unrelated operations are
+not input to this classification.
+
+For a group's observed vector `(f,u,e)`, the largest number of full reference
+shapes its rows can contain is `min(f/7688, u/9611, e)` with integer divisions.
+Zero is always possible, even at an exact positive multiple: the remainder
+may contain independent API usage. For `(7688,9611,1)` the answer is therefore
+**0…1 compatible count shapes, not one reseed**; for 17,300 updates alone it
+is 0. This interval concerns observed rows, *not* an upper bound on events
+that may have escaped observation. Successful `hmac(sha512)` finals remain
+native return counts; they are not converted to generated bytes. The raw
+session is still the primary evidence. A real causal or byte-count claim
+requires an independent observation of the relevant implementation path.
 
 ## Other rows that surprise people
 
