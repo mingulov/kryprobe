@@ -5228,6 +5228,7 @@ mod tests {
             boundary: Some(&scripted.boundary),
             stashed: &stashed,
             contexts: &contexts,
+            context_failure: None,
             reconcile: Some(&reconcile),
             interrupted: false,
             coverage: kryprobe_report::AttachCoverage::Complete,
@@ -5288,6 +5289,81 @@ mod tests {
         assert_eq!(raw.readiness.live_since_ns, Some(2_000));
     }
 
+    /// Assembles a session from a sample whose totals all balance.
+    fn balanced_session(
+        rename: impl FnOnce(&mut crate::live::StashedTerminal),
+        walk: Result<(Vec<kryprobe_privilege::kcrypto_backend::CtxSnapshot>, u64), &str>,
+        interrupted: bool,
+    ) -> kryprobe_report::ApiReturnSession {
+        let scripted = q3_terminal_sample(52, 52, false);
+        let reconcile = crate::live::reconcile_terminal_sample(
+            &scripted.sample,
+            &scripted.closing_agg_calls,
+            scripted.closing_totals_calls,
+            0,
+            0,
+            Some(0),
+        )
+        .expect("reconcile runs");
+        assert_eq!(reconcile.failed_reasons(), None, "premise: no other loss");
+        let mut stashed = crate::live::stash_terminal(&scripted.sample).expect("stash");
+        rename(&mut stashed);
+        let (contexts, context_failure) = crate::live::session_contexts(walk);
+        crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
+            receipt: &scripted.receipt,
+            boundary: Some(&scripted.boundary),
+            stashed: &stashed,
+            contexts: &contexts,
+            context_failure,
+            reconcile: Some(&reconcile),
+            interrupted,
+            coverage: kryprobe_report::AttachCoverage::Complete,
+        })
+        .expect("assembles")
+    }
+
+    #[test]
+    fn lost_identities_fail_the_session_and_keep_its_rows() {
+        for interrupted in [false, true] {
+            for (walk, reason) in [
+                (
+                    Err("lookup failed"),
+                    "terminal_contexts:unreadable (lookup failed)",
+                ),
+                (Ok((Vec::new(), 7)), "terminal_contexts:refused=7"),
+            ] {
+                let session = balanced_session(|_| {}, walk, interrupted);
+                assert_eq!(session.terminal.state, ApiTerminalState::Failed);
+                assert_eq!(session.terminal.stop_reason.as_deref(), Some(reason));
+                assert!(!session.rows.is_empty(), "the counts are kept");
+            }
+        }
+        // A readable table that merely cannot settle one identity is no loss.
+        let session = balanced_session(|_| {}, Ok((Vec::new(), 0)), false);
+        assert_eq!(session.terminal.state, ApiTerminalState::Complete);
+    }
+
+    #[test]
+    fn calls_without_an_algorithm_name_fail_the_session() {
+        let session = balanced_session(
+            |stashed| {
+                let unnamed = crate::live::StashedWhoRow {
+                    kh: 0xdead,
+                    calls: 3,
+                    ..stashed.who[0].clone()
+                };
+                stashed.who.push(unnamed);
+            },
+            Ok((Vec::new(), 0)),
+            false,
+        );
+        assert_eq!(session.terminal.state, ApiTerminalState::Failed);
+        assert_eq!(
+            session.terminal.stop_reason.as_deref(),
+            Some("terminal_unnamed:calls=3")
+        );
+    }
+
     /// Tier-2 P2W Q3 (strengthened terminal-failure
     /// substitution): a scripted POST-READINESS terminal sample
     /// with a PENDING fence through GATED WORKLOAD mode —
@@ -5325,6 +5401,7 @@ mod tests {
             boundary: Some(&scripted.boundary),
             stashed: &stashed,
             contexts: &contexts,
+            context_failure: None,
             reconcile: Some(&reconcile),
             interrupted: false,
             coverage: kryprobe_report::AttachCoverage::Complete,
