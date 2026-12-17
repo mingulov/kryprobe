@@ -52,6 +52,7 @@ use kryprobe_core::kcrypto::RequestRecord;
 use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
 use kryprobe_core::session::{SessionController, SessionState};
 use kryprobe_core::workload::SnapshotConsistency;
+use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::{
     ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points_for,
     resolve_hook_coverage,
@@ -1302,9 +1303,6 @@ struct SessionMeasurements {
     queued_omissions: u64,
     overflow_identities: u64,
     ctx_overflow_identities: u64,
-    /// The part of `ctx_overflow_identities` this capture lost (see
-    /// [`context_loss`]).
-    context_loss: u64,
     drops: [u64; 8],
     /// Folded kernel trampoline-guard skips (`None` when the miss
     /// terminal was unreadable — ADR-0013 surfaces it in every
@@ -1375,7 +1373,7 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     let mut aggregate_counts = dim(
         if unexpected_drops(&m.drops) > 0
             || m.overflow_identities > 0
-            || m.context_loss > 0
+            || m.ctx_overflow_identities > 0
             || measured_misses > 0
         {
             CoverageStatus::Partial
@@ -1437,7 +1435,7 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     // skips are invisible to the ring.
     let transport_partial = m.ring_drops != 0
         || m.overflow_identities != 0
-        || m.context_loss != 0
+        || m.ctx_overflow_identities != 0
         || m.queue_drops != 0
         || m.backlog_bytes != 0
         || m.busy;
@@ -2441,11 +2439,14 @@ fn ingest_who_rows(
 /// shared feed ONCE, then coverage from the session measurements.
 /// NEVER finalizes per tick (D1/M1).
 #[allow(clippy::too_many_arguments)]
-/// How much of a `KCTX` overflow this capture lost. Only a workload
-/// report reads `KCTX`. Every other capture takes its rows from `KAGG`
-/// and `KWHO`, which a full `KCTX` does not touch.
-pub(crate) fn context_loss(workload: bool, ctx_overflow_identities: u64) -> u64 {
-    if workload { ctx_overflow_identities } else { 0 }
+/// Context-table sizes for one capture. A workload report holds at
+/// most 1,024 rows and is refused above that, so workload captures keep
+/// the object's sizes: there the excess is counted as unknown instead.
+fn context_capacity(workload: bool, cpus: Option<u32>) -> ContextCapacity {
+    match cpus {
+        Some(cpus) if !workload => ContextCapacity::for_cpus(cpus),
+        _ => ContextCapacity::OBJECT,
+    }
 }
 
 /// Parse the terminal sample into workload essentials: every
@@ -2775,7 +2776,7 @@ fn drive_session_inner(
         &closing_agg_calls,
         closing_totals_calls,
         overflow_identities,
-        context_loss(cfg.workload, ctx_overflow_identities),
+        ctx_overflow_identities,
         kernel_misses,
     )?;
     let gap = reconcile.gap;
@@ -2801,7 +2802,6 @@ fn drive_session_inner(
         ring_drops: u64::from(drops),
         overflow_identities,
         ctx_overflow_identities,
-        context_loss: context_loss(cfg.workload, ctx_overflow_identities),
         drops: kdrop_sites,
         kernel_misses,
         snapshot_quiescent: matches!(terminal.fence, CloseOutcome::Quiescent(_)),
@@ -4159,6 +4159,10 @@ fn run_live_session_inner(
     )?;
     if let Some(concrete) = concrete {
         concrete.stage_session_inputs(object_bytes, token);
+        concrete.stage_context_capacity(context_capacity(
+            cfg.workload,
+            kryprobe_privilege::mapops::possible_cpus().ok(),
+        ));
     }
     let concrete = concrete.ok_or_else(|| {
         LiveError::Internal("live session needs a concrete kcrypto backend".to_owned())
@@ -4299,7 +4303,6 @@ fn run_live_session_inner(
                 progress: &mut readiness,
                 attached_points,
                 expected_points,
-                workload: cfg.workload,
             };
             let gate_outcome = canary::run_canary_phase(&mut gate_inputs)?;
             // The boot `Type=notify` point fires at the gate's
@@ -5553,7 +5556,6 @@ mod tests {
             ring_drops: 0,
             overflow_identities: 0,
             ctx_overflow_identities: 0,
-            context_loss: 0,
             drops: [0; 8],
             kernel_misses: None,
             // Pending close: the not_quiescent counters fire.
@@ -7041,12 +7043,21 @@ mod tests {
 }
 
 #[cfg(test)]
-mod context_loss_tests {
+mod context_capacity_tests {
     use super::*;
+    use kryprobe_core::workload::MAX_V2_CONTEXT_ROWS;
 
     #[test]
-    fn a_full_context_table_is_loss_only_for_workload_captures() {
-        assert_eq!(context_loss(true, 9), 9);
-        assert_eq!(context_loss(false, 9), 0);
+    fn workload_captures_never_outgrow_the_report() {
+        for cpus in [Some(1), Some(12), Some(4096), None] {
+            let size = context_capacity(true, cpus);
+            assert!(size.ctx as usize <= MAX_V2_CONTEXT_ROWS, "{cpus:?}");
+        }
+    }
+
+    #[test]
+    fn other_captures_get_the_larger_tables() {
+        assert_eq!(context_capacity(false, Some(4)).ctx, 16_384);
+        assert_eq!(context_capacity(false, None), ContextCapacity::OBJECT);
     }
 }

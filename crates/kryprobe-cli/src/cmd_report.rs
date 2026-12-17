@@ -1275,10 +1275,7 @@ pub(crate) fn finish_report_live_with_privacy(
     // v0.4.0 A5: the interruption notice is hoisted above the workload
     // dispatch (one site, every format): both workload formats name the
     // signal that cut it. Output failure still controls the final exit below.
-    if outcome.interrupted {
-        let signal = kryprobe_privilege::host::stop_signal_name();
-        let _ = writeln!(stderr, "report: interrupted by {signal} — partial window");
-    }
+    note_interrupted(&outcome, stderr);
     if let Some(opts) = workload {
         return finish_report_workload(&outcome, opts, format, out, stdout, stderr);
     }
@@ -1319,12 +1316,70 @@ pub(crate) fn finish_report_live_with_privacy(
             filtered: view.tally.filtered_out,
         });
     }
+    write_live_report(
+        &outcome,
+        format,
+        out,
+        expose_stack_ips,
+        excluded,
+        filter_counts,
+        envelope_filter,
+        stdout,
+        stderr,
+    )
+}
+
+/// Names the signal that cut an interrupted capture.
+fn note_interrupted(outcome: &LiveOutcome, stderr: &mut dyn Write) {
+    if outcome.interrupted {
+        let signal = kryprobe_privilege::host::stop_signal_name();
+        let _ = writeln!(stderr, "report: interrupted by {signal} — partial window");
+    }
+}
+
+/// Writes the plain report of a borrowed outcome: no filter, no workload
+/// view. Boot capture renders three formats of one capture this way; a
+/// copy of a long capture takes hundreds of megabytes.
+pub(crate) fn write_plain_report(
+    outcome: &LiveOutcome,
+    format: ReportFormat,
+    out: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    note_interrupted(outcome, stderr);
+    write_live_report(
+        outcome,
+        format,
+        Some(out),
+        false,
+        None,
+        None,
+        None,
+        stdout,
+        stderr,
+    )
+}
+
+/// Renders an outcome that is already filtered, and writes it.
+#[allow(clippy::too_many_arguments)]
+fn write_live_report(
+    outcome: &LiveOutcome,
+    format: ReportFormat,
+    out: Option<&Path>,
+    expose_stack_ips: bool,
+    excluded: Option<selftest_filter::SelftestExclusion>,
+    filter_counts: Option<kryprobe_report::live_render::FilterCounts>,
+    envelope_filter: Option<EnvelopeFilter>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     // 4B-M5: an interrupted window is partial evidence even when
     // every measured dimension held (the notice itself moved above the
     // workload dispatch — v0.4.0 A5). P2D: the exit joins the v1
     // terminal too (finding-1 — a failed session exits 3 even with
     // otherwise-clean coverage).
-    let code = if live_validated(&outcome) { 0 } else { 3 };
+    let code = if live_validated(outcome) { 0 } else { 3 };
     // R1 stop wall: render + write join the session spans below.
     let t_render = std::time::Instant::now();
     let text = match format {
@@ -1366,7 +1421,7 @@ pub(crate) fn finish_report_live_with_privacy(
             // state-only suffix stays v3-only — v3 replay plus the
             // v3 live-workload save — so a gated live save can never
             // carry both lines).
-            text.push_str(&render_window_line(&live_window_of(&outcome)));
+            text.push_str(&render_window_line(&live_window_of(outcome)));
             // P2W: gated renders name their scope and session (the
             // verdict/exit join above already drove validation): the
             // aggregates are all-session terminal cumulatives —
@@ -1393,7 +1448,7 @@ pub(crate) fn finish_report_live_with_privacy(
             text
         }
         ReportFormat::Json => {
-            match render_report_json_with_privacy(&outcome, expose_stack_ips, excluded) {
+            match render_report_json_with_privacy(outcome, expose_stack_ips, excluded) {
                 Ok(text) => text,
                 Err(err) => {
                     let _ = writeln!(stderr, "report: cannot render JSON: {err}");
@@ -1415,7 +1470,7 @@ pub(crate) fn finish_report_live_with_privacy(
             // event-v0 stream, byte-untouched.
             let text = if outcome.lifecycle_totals.is_some() {
                 render_lifecycle_session_with_id(
-                    &outcome,
+                    outcome,
                     LifecycleProfile::RequestLifecycle,
                     &kryprobe_report::live_render::mint_live_session_id(),
                     envelope_filter,
@@ -1440,7 +1495,7 @@ pub(crate) fn finish_report_live_with_privacy(
         Some(path) => match write_str_atomic(path, &text) {
             Ok(()) => {
                 let _ = writeln!(stderr, "wrote {}", path.display());
-                crate::live::emit_stop_line(&outcome, t_render, stderr);
+                crate::live::emit_stop_line(outcome, t_render, stderr);
                 code
             }
             Err(err) => {
@@ -1450,7 +1505,7 @@ pub(crate) fn finish_report_live_with_privacy(
         },
         None => {
             let code = emit_stdout_text(stdout, stderr, "report", &text, code);
-            crate::live::emit_stop_line(&outcome, t_render, stderr);
+            crate::live::emit_stop_line(outcome, t_render, stderr);
             code
         }
     }

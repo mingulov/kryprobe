@@ -1026,9 +1026,6 @@ pub struct CanaryInputs<'a> {
     pub attached_points: usize,
     /// Attach coverage for the receipt.
     pub expected_points: usize,
-    /// Workload capture: the only kind that loses rows when `KCTX` is
-    /// full.
-    pub workload: bool,
 }
 
 impl std::fmt::Debug for CanaryInputs<'_> {
@@ -1188,13 +1185,11 @@ struct PollState {
     barrier: u64,
     acc_overflow: u64,
     acc_ctx_overflow: u64,
-    workload: bool,
 }
 
 impl PollState {
-    fn new(workload: bool) -> Self {
+    fn new() -> Self {
         Self {
-            workload,
             barrier: CANARY_BARRIER_TOP,
             acc_overflow: 0,
             acc_ctx_overflow: 0,
@@ -1218,7 +1213,7 @@ impl PollState {
             .acc_ctx_overflow
             .saturating_add(sample.ctx_overflow_identities);
         sample.overflow_identities = self.acc_overflow;
-        sample.ctx_overflow_identities = super::context_loss(self.workload, self.acc_ctx_overflow);
+        sample.ctx_overflow_identities = self.acc_ctx_overflow;
         let tally = tally_canary(&sample, own_tgid);
         Ok((sample, tally))
     }
@@ -1392,7 +1387,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
     let pre_stamp = clock_now()?;
     let deadline = Instant::now() + inputs.budgets.wait;
     let wait_start = Instant::now();
-    let mut polls = PollState::new(inputs.workload);
+    let mut polls = PollState::new();
     let mut last_seen = 0u64;
     loop {
         if SIGINT_SEEN.load(Ordering::Relaxed) {
@@ -1900,7 +1895,6 @@ mod tests {
         budgets: CanaryBudgets,
         attached: usize,
         expected: usize,
-        workload: bool,
     }
 
     impl GateHarness {
@@ -1917,7 +1911,6 @@ mod tests {
                     poll: Duration::from_millis(5),
                 },
                 attached: 18,
-                workload: true,
                 expected: 18,
             }
         }
@@ -1942,7 +1935,6 @@ mod tests {
                 progress: &mut self.progress,
                 attached_points: self.attached,
                 expected_points: self.expected,
-                workload: self.workload,
             };
             run_canary_phase(&mut inputs)
         }
@@ -2719,7 +2711,6 @@ mod tests {
             progress: &mut progress,
             attached_points: 18,
             expected_points: 18,
-            workload: true,
         };
         let outcome = timeout_end_verdict(&mut inputs, &tally, 30_000).expect("terminal refuses");
         assert_eq!(
@@ -3194,30 +3185,6 @@ mod tests {
     }
 
     #[test]
-    fn full_context_table_stops_only_a_workload_gate() {
-        for (workload, live) in [(true, false), (false, true)] {
-            let (mut snap, who) = live_script(32, 0);
-            snap.ctx_overflow_identities = 9;
-            let mut harness = GateHarness::new(ScriptSensor::steady(snap, who), ok_issuer());
-            harness.workload = workload;
-            let outcome = harness.run().expect("gate runs");
-            assert_eq!(
-                matches!(outcome, CanaryOutcome::Live { .. }),
-                live,
-                "workload={workload}: {outcome:?}"
-            );
-        }
-        // Loss in the tables every capture reads still stops the gate.
-        let (snap, who) = live_script(32, 0);
-        let mut sensor = ScriptSensor::steady(snap, who);
-        sensor.whos = vec![(sensor.whos[0].0.clone(), 1)];
-        let mut harness = GateHarness::new(sensor, ok_issuer());
-        harness.workload = false;
-        let outcome = harness.run().expect("gate runs");
-        assert!(refusal_reason(outcome).contains("who_drops=1"));
-    }
-
-    #[test]
     fn r7_shortfall_fires_pre_issuance() {
         struct CountingIssuer(std::cell::Cell<bool>);
         impl CanaryIssuer for CountingIssuer {
@@ -3250,7 +3217,6 @@ mod tests {
             progress: &mut progress,
             attached_points: 17,
             expected_points: 18,
-            workload: true,
         };
         let outcome = run_canary_phase(&mut inputs).expect("gate runs");
         assert_eq!(
@@ -3305,7 +3271,6 @@ mod tests {
             progress: &mut progress,
             attached_points: 18,
             expected_points: 18,
-            workload: true,
         };
         let outcome = run_canary_phase(&mut inputs).expect("gate runs");
         match outcome {

@@ -32,7 +32,7 @@
 
 use crate::attach::OwnedLink;
 use crate::bpfloader::{
-    LoadedKcrypto, LoaderError, PointStatus, WHO_ENTRIES_OBJECT, load_kcrypto_sized,
+    ContextCapacity, LoadedKcrypto, LoaderError, PointStatus, load_kcrypto_sized,
 };
 use crate::btf::{Btf, SplitBtf};
 use crate::fd::OwnedFd;
@@ -2116,14 +2116,14 @@ pub fn load_kcrypto_staged(
     object_bytes: &[u8],
     token_fd: Option<RawFd>,
 ) -> Result<StagedKcrypto, ConfiguredError> {
-    load_kcrypto_staged_sized(object_bytes, token_fd, WHO_ENTRIES_OBJECT)
+    load_kcrypto_staged_sized(object_bytes, token_fd, ContextCapacity::OBJECT)
 }
 
-/// [`load_kcrypto_staged`] with a chosen `KWHO` size.
+/// [`load_kcrypto_staged`] with chosen sizes for the two context tables.
 pub fn load_kcrypto_staged_sized(
     object_bytes: &[u8],
     token_fd: Option<RawFd>,
-    who_entries: u32,
+    capacity: ContextCapacity,
 ) -> Result<StagedKcrypto, ConfiguredError> {
     // H1(a): one shared image read (cached) + ONE parse serves all
     // three resolutions (was: 3 reads + 3 parses per load, 7 per
@@ -2192,7 +2192,7 @@ pub fn load_kcrypto_staged_sized(
             points: unvalidated_points(&core, &route),
         });
     }
-    let (loaded, statuses) = load_kcrypto_sized(object_bytes, &entries, token_fd, who_entries)
+    let (loaded, statuses) = load_kcrypto_sized(object_bytes, &entries, token_fd, capacity)
         .map_err(ConfiguredError::Load)?;
     // AF round 2: a resolved gate whose hook validated but whose
     // recorder did not load is a link/load failure — refuse bring-up
