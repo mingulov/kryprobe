@@ -127,19 +127,19 @@ fn resolve_one_key(
             evidence: AttributionEvidence::unresolved(Relationship::HookContext),
         });
     }
-    let matches: Vec<_> = snapshot
+    let mut matches = snapshot
         .entries
         .iter()
-        .filter(|entry| entry.cgroup_id == Some(key.cgroup))
-        .collect();
-    match matches.len() {
-        0 => Ok(ResolvedAssociation {
+        .filter(|entry| entry.cgroup_id == Some(key.cgroup));
+    // All entries were validated before lookup. One match must exhaust the
+    // iterator; a second matching entry proves ambiguity immediately.
+    match (matches.next(), matches.next()) {
+        (None, _) => Ok(ResolvedAssociation {
             key: key.clone(),
             identity: WorkloadIdentity::none(),
             evidence: AttributionEvidence::unresolved(Relationship::HookContext),
         }),
-        1 => {
-            let entry = matches[0];
+        (Some(entry), None) => {
             let identity = WorkloadIdentity {
                 container: entry.container.clone(),
                 pod: entry.pod.clone(),
@@ -202,7 +202,7 @@ fn resolve_one_key(
                 evidence: AttributionEvidence::unresolved(Relationship::HookContext),
             })
         }
-        _ => Ok(ResolvedAssociation {
+        (Some(_), Some(_)) => Ok(ResolvedAssociation {
             key: key.clone(),
             identity: WorkloadIdentity::none(),
             evidence: AttributionEvidence::new(
@@ -240,27 +240,53 @@ fn recount(response: &mut SnapshotResponse) {
 /// response fits the byte budget. Refuses when even the all-errors
 /// response cannot fit.
 ///
-/// Shared by the frozen core resolver and the workload helper: both
-/// twins call this one finalizer. Counters are recomputed before every
-/// size check — each popped association shrinks a status counter or
-/// grows the error count, and the wire size must size the counters
-/// being shipped, not the originals.
+/// The compact JSON representation is additive. On each tail conversion,
+/// only one association, one refusal, the two array delimiters between
+/// elements, the status and the counters can change. Serialize those actual
+/// values (not an estimate) and keep the first candidate that fits. This
+/// makes no monotonicity assumption and preserves the exact order of errors.
+/// Sizing work is linear in initial bytes plus converted-row bytes, instead
+/// of serializing the entire response for every removed row.
 pub fn truncate_to_budget(response: &mut SnapshotResponse) -> Result<(), MetadataUnavailable> {
-    loop {
-        recount(response);
-        if response.encoded_len()? <= MAX_SNAPSHOT_RESPONSE_BYTES {
-            return Ok(());
-        }
+    use super::snapshot::wire_len;
+    recount(response);
+    let mut bytes = response.encoded_len()?;
+    while bytes > MAX_SNAPSHOT_RESPONSE_BYTES {
         let Some(dropped) = response.associations.pop() else {
             return Err(MetadataUnavailable::BudgetExceeded);
         };
-        response.errors.push(SnapshotKeyError {
+        // Before removing the last row, its preceding comma existed exactly
+        // when there is still another association left in the array.
+        let old_row = wire_len(&dropped)? + usize::from(!response.associations.is_empty());
+        let old_header = wire_len(&(&response.status, &response.counters))?;
+        match dropped.evidence.status {
+            AttributionStatus::Verified | AttributionStatus::Asserted => {
+                response.counters.resolved -= 1
+            }
+            AttributionStatus::Unresolved
+            | AttributionStatus::Ambiguous
+            | AttributionStatus::Stale
+            | AttributionStatus::Unsupported => response.counters.unresolved -= 1,
+        }
+        let error = SnapshotKeyError {
             key: dropped.key,
             code: SnapshotErrorCode::BudgetExceeded,
             detail: SnapshotKeyDetail::BudgetDropped,
-        });
+        };
+        let new_row = wire_len(&error)? + usize::from(!response.errors.is_empty());
+        response.errors.push(error);
+        response.counters.refused += 1;
         response.status = ResponseStatus::Truncated;
+        let new_header = wire_len(&(&response.status, &response.counters))?;
+        // Tuple punctuation in the two header measurements is identical.
+        bytes = bytes
+            .checked_sub(old_row)
+            .and_then(|n| n.checked_add(new_row))
+            .and_then(|n| n.checked_add(new_header))
+            .and_then(|n| n.checked_sub(old_header))
+            .ok_or(MetadataUnavailable::ParseFailed)?;
     }
+    Ok(())
 }
 
 /// Resolved container display names for one served snapshot (v0.5.0

@@ -410,10 +410,30 @@ impl SnapshotResponse {
 
     /// Encoded byte length of this response (JSON).
     pub fn encoded_len(&self) -> Result<usize, MetadataUnavailable> {
-        serde_json::to_vec(self)
-            .map(|bytes| bytes.len())
-            .map_err(|_| MetadataUnavailable::ParseFailed)
+        wire_len(self)
     }
+}
+
+/// Length under the actual compact wire serializer (including escapes),
+/// with no temporary copy of the encoded document.
+pub(super) fn wire_len<T: Serialize>(value: &T) -> Result<usize, MetadataUnavailable> {
+    #[derive(Default)]
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(buf.len())
+                .ok_or_else(|| std::io::Error::other("JSON length overflow"))?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Count::default();
+    serde_json::to_writer(&mut counter, value).map_err(|_| MetadataUnavailable::ParseFailed)?;
+    Ok(counter.0)
 }
 
 /// Typed metadata unavailability: the resolver never guesses.
