@@ -6,13 +6,15 @@ import unittest
 from pathlib import Path
 
 
-CI = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
+WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
+CI = WORKFLOWS / "ci.yml"
+PACKAGE = WORKFLOWS / "package.yml"
 
 
 class CiPins(unittest.TestCase):
     def test_every_action_uses_a_full_commit(self):
-        text = CI.read_text()
-        uses = re.findall(r"(?m)^\s*(?:-\s+)?uses:\s*(\S+)", text)
+        uses = re.findall(r"(?m)^\s*(?:-\s+)?uses:\s*(\S+)",
+                          CI.read_text() + PACKAGE.read_text())
         self.assertTrue(uses, "CI must contain action steps")
         self.assertTrue(any(item.startswith("actions/checkout@") for item in uses))
         self.assertTrue(any(item.startswith("actions/upload-artifact@") for item in uses))
@@ -21,7 +23,14 @@ class CiPins(unittest.TestCase):
                 self.assertRegex(item, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
 
     def test_workflow_defaults_to_no_token_permissions(self):
-        self.assertRegex(CI.read_text(), r"(?m)^permissions: \{\}$")
+        for workflow in (CI, PACKAGE):
+            with self.subTest(workflow=workflow.name):
+                self.assertRegex(workflow.read_text(), r"(?m)^permissions: \{\}$")
+
+    def test_package_build_job_cannot_write(self):
+        build, publish = PACKAGE.read_text().split("\n  publish:\n")
+        self.assertNotIn(": write", build)
+        self.assertNotIn("actions/checkout", publish)
 
 
 if __name__ == "__main__":

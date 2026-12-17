@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The untouched schema-2 releaser refuses six payloads: its exact
-asset set stays the historical four. The qualified v0.5.0 artifact
-is the local stage archive, never this publication path."""
+asset set stays the historical four. package.yml publishes v0.5.0
+and later, never this path."""
 
 import hashlib
 import importlib.util
