@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Build the package of an existing release tag, attest it, and put it on the
+# GitHub release of that tag. Started by hand. See packaging/release/README.md.
+#
+# The build job runs repository code and has read access only. The publish
+# job has write access and runs no repository code.
+name: package
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (vX.Y.Z); its GitHub release must exist
+        required: true
+      expect_sha256:
+        description: SHA-256 the package must have; get it from a local container build
+        required: true
+      source_dir:
+        description: Source path inside the container (it is part of the binary)
+        required: false
+        default: /home/user/kryprobe
+
+permissions: {}
+
+concurrency:
+  group: package-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+  EXPECT: ${{ inputs.expect_sha256 }}
+  SOURCE_DIR: ${{ inputs.source_dir }}
+  IMAGE: registry.fedoraproject.org/fedora@sha256:57d4f87ae32f4a6a5c6bbde6968ec40e5a1d1d853f03b0d6fc6788198410634b
+
+jobs:
+  build:
+    name: build package
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: check inputs
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$EXPECT" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$SOURCE_DIR" =~ ^/home/user/[A-Za-z0-9._/-]+$ ]]
+      - name: build in the pinned container
+        run: |
+          mkdir out
+          docker run --rm -v "$PWD/packaging/release:/tools:ro" -v "$PWD/out:/out" \
+            "$IMAGE" bash /tools/container-build.sh "$TAG" "$SOURCE_DIR" /out
+      - name: check the package
+        run: |
+          cd out
+          echo "built from commit $(cat commit)"
+          sha256sum "kryprobe-$TAG-linux-x86_64.tar.gz"
+          echo "$EXPECT  kryprobe-$TAG-linux-x86_64.tar.gz" | sha256sum -c -
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: package
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: attest and upload
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: package
+          path: dist
+      - name: write SHA256SUMS
+        run: |
+          cd dist
+          echo "$EXPECT  kryprobe-$TAG-linux-x86_64.tar.gz" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: dist/*
+      - name: upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" --clobber dist/*

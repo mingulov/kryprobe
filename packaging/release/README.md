@@ -1,5 +1,38 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# KryProbe release packaging (any tag)
+# KryProbe release packaging
+
+## Six-file packages: v0.5.0 and later
+
+`.github/workflows/package.yml` builds the package in a pinned Fedora
+container, attests it, and uploads it to the GitHub release of the tag.
+First build the same package locally and test that one:
+
+```sh
+mkdir out
+podman run --rm -v "$PWD/packaging/release:/tools:ro,Z" -v "$PWD/out:/out:Z" \
+  registry.fedoraproject.org/fedora@sha256:57d4f87ae32f4a6a5c6bbde6968ec40e5a1d1d853f03b0d6fc6788198410634b \
+  bash /tools/container-build.sh vX.Y.Z /home/user/kryprobe /out
+sha256sum out/*.tar.gz
+```
+
+Create the GitHub release, then start the workflow with that checksum. It
+publishes nothing if its own build differs:
+
+```sh
+gh workflow run package.yml --ref vX.Y.Z -f tag=vX.Y.Z -f expect_sha256=<sha256>
+```
+
+The tag v0.5.0 is older than this workflow, so it was built with
+`--ref main` and with the source path of the tested build. A Fedora update
+of gcc or glibc changes the bytes; build and test again if that happens.
+
+Users check a download with
+`gh attestation verify <file> --repo mingulov/kryprobe`.
+
+The rest of this page is about the older four-file releases, which
+`release.yml` publishes.
+
+# Four-file releases
 
 One schema-2-only releaser for any `vX.Y.Z` tag:
 `packaging/release/release.py` derives stage and asset names
