@@ -433,6 +433,8 @@ pub struct LiveBoundary {
     /// The split point (monotonic ns): calls at/after it are
     /// measured, calls before it are pre-live.
     pub live_since_ns: u64,
+    /// When the read of `who` and `totals_calls` ended.
+    pub read_end_ns: u64,
     /// Pre-live row stamp (strictly below `live_since_ns`).
     pub pre_stamp_ns: u64,
     /// Cumulative who calls per `(kh, tgid)` at `live_since_ns`.
@@ -440,6 +442,18 @@ pub struct LiveBoundary {
     /// Cumulative KTOT calls at `live_since_ns` (the
     /// measured-ledger subtrahend).
     pub totals_calls: u64,
+}
+
+impl LiveOutcome {
+    /// Why the live-checked session failed, if it did. Every surface that
+    /// names the window asks this, so none calls a failed capture complete.
+    #[must_use]
+    pub fn closing_failure(&self) -> Option<&str> {
+        self.api_session
+            .as_ref()
+            .filter(|session| session.terminal.state == ApiTerminalState::Failed)
+            .and_then(|session| session.terminal.stop_reason.as_deref())
+    }
 }
 
 /// Live capture-window facts (v0.5.0 P2D): the configured and
@@ -4531,6 +4545,7 @@ fn run_live_session_inner(
             if let (Some(sample), Some(live_since)) = (boundary, receipt.live_since_ns) {
                 outcome.live_boundary = Some(LiveBoundary {
                     live_since_ns: live_since,
+                    read_end_ns: sample.read_end_ns,
                     pre_stamp_ns: sample.pre_stamp_ns,
                     who: sample.who,
                     totals_calls: sample.totals_calls,
@@ -5424,6 +5439,7 @@ mod tests {
             boundary: canary::BoundarySample {
                 who: Vec::new(),
                 totals_calls: 0,
+                read_end_ns: 5_000,
                 pre_stamp_ns: 4_000,
             },
         };
@@ -5438,6 +5454,7 @@ mod tests {
             boundary: canary::BoundarySample {
                 who: Vec::new(),
                 totals_calls: 0,
+                read_end_ns: 5_000,
                 pre_stamp_ns: 4_000,
             },
         };

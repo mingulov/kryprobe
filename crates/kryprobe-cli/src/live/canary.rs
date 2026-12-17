@@ -49,6 +49,7 @@
 //! BoundarySample {               // P2B split input (live only)
 //!   who: Vec<BoundaryWho>,        // as-of-live_since (kh, tgid, calls)
 //!   totals_calls: u64,            // as-of-live_since KTOT
+//!   read_end_ns: u64,             // end of the boundary read
 //!   pre_stamp_ns: u64,            // pre-live row stamp (< live_since)
 //! }
 //! ```
@@ -372,6 +373,9 @@ pub struct BoundarySample {
     /// Cumulative KTOT calls at `live_since` (the measured-ledger
     /// subtrahend).
     pub totals_calls: u64,
+    /// When the read of these counts ended: calls up to here may be in
+    /// them.
+    pub read_end_ns: u64,
     /// Pre-live row stamp: the post-issuance clock read, clamped
     /// strictly below `live_since` (a 1 ns clock-granularity
     /// collision clamps, never equals — pre-live rows must
@@ -1410,6 +1414,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
         // `live_since`. The canary's own calls all precede `pre_stamp`.
         let stamp = clock_now()?;
         let (sample, tally) = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
+        let read_end = clock_now()?;
         last_seen = tally.own_digest;
         match verdict_on_tally(&tally) {
             TallyVerdict::Refuse(reason) => {
@@ -1463,7 +1468,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                                 None,
                                 CanaryEvidence::from_tally(&tally),
                             ),
-                            boundary: boundary_from_sample(&sample, pre_stamp, stamp)?,
+                            boundary: boundary_from_sample(&sample, pre_stamp, stamp, read_end)?,
                         });
                     }
                     TallyVerdict::Refuse(reason) => {
@@ -1503,6 +1508,7 @@ fn boundary_from_sample(
     sample: &CanarySample,
     pre_stamp: u64,
     live_since: u64,
+    read_end_ns: u64,
 ) -> Result<BoundarySample, LiveError> {
     let Some(totals_calls) = sample.totals_calls else {
         return Err(totals_missing());
@@ -1518,6 +1524,7 @@ fn boundary_from_sample(
             })
             .collect(),
         totals_calls,
+        read_end_ns,
         pre_stamp_ns: pre_stamp.min(live_since.saturating_sub(1)),
     })
 }

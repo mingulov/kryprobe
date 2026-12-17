@@ -89,9 +89,10 @@ application hashed anything.
 For a policy check, write a policy with a `kernel-crypto` deny rule and
 run `kryprobe check --system --policy policy.yaml --duration 5`.
 Exit 10 means a forbidden call was seen. Exit 3 means none was seen, but
-KryProbe cannot prove there was none. A live check in v0.5.0 always ends
-in one of these two: it never returns `CLEAN` (exit 0). Do not write a
-script that waits for exit 0.
+KryProbe cannot prove there was none. Every live check that runs to its
+end in v0.5.0 gives one of these two: it never returns `CLEAN` (exit 0).
+Do not write a script that waits for exit 0. Exits 1, 2 and 4 mean an
+internal error, wrong input and an unusable host.
 
 To capture the boot itself, including the unlock of an encrypted root,
 see the [initramfs guide](kcrypto-dracut-module.md).
