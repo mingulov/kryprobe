@@ -26,6 +26,16 @@ def transcript(session=D, report=R, replay=None, live=0, release=None):
     return (f"boot\r\nKQ:release={release or qa.KREL}\r\nKQ:live={live}\r\nKQ:witness=1717\r\nKQ:session={blob(session)}\r\nKQ:render={blob(report)}\r\nKQ:replay={blob(session if replay is None else replay)}\r\nKQ:replay_exit=0\r\nKQ:done=1\r\n").encode()
 
 class ReceiptTests(unittest.TestCase):
+    def test_preselected_kernel_binds_both_boot_marker_and_session_identity(self):
+        later="5.14.0-284.11.1.el9_2.x86_64"
+        s=copy.deepcopy(D);s["session"]["kernel_identity"]=later
+        self.assertEqual(qa.verify(transcript(s,release=later), later)["kernel"],later)
+        for data, expected in [(transcript(),later),(transcript(s,release=later),qa.KREL),
+                               (transcript(s,release=qa.KREL),qa.KREL),
+                               (transcript(s,release=later),"5.14")]:
+            with self.assertRaises(ValueError):
+                qa.verify(data,expected)
+
     def test_both_routes(self):
         for op,schema,opcode in (("digest","v1",5),("final","v2",8)):
             s=copy.deepcopy(D);s["readiness"]["counted_op"]=op;s["schema"]="kryprobe.api-return-session/"+schema;s["rows"][0]["op"]=opcode;s["rows"][-1]["op"]=opcode

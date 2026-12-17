@@ -51,8 +51,8 @@ jobs:
               -v "$RUNNER_TEMP/artifacts:/artifacts:ro" -v "$RUNNER_TEMP/stage/sha256sums.txt:/stage-sha256sums.txt:ro" \
               -v "$PWD/packaging/release/qualify-native.sh:/qualify.sh:ro" "$image" sh /qualify.sh "$target"
           done
-      - name: Verify native completion, loss, filtering and replay on actual early EL9 kernel
-        timeout-minutes: 12
+      - name: Verify native completion, loss, filtering and replay on two actual early EL9 kernels
+        timeout-minutes: 18
         run: bash packaging/release/el9-kernel/run.sh "$RUNNER_TEMP/stage"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

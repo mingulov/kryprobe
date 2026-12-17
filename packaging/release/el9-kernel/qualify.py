@@ -12,6 +12,11 @@ import sys
 from pathlib import Path
 
 KREL = "5.14.0-70.13.1.el9_0.x86_64"
+# Fixture selection only, never a kernel-version rule inside the product.
+PINS = {
+    "9.0": (KREL, "d54025b85466fd10f96238ce647b5f51575d7167e5cdb76c25e58378ceb2b39d"),
+    "9.2": ("5.14.0-284.11.1.el9_2.x86_64", "4560e75420f93896b9dc651ededd71ff9075ec33633694b96df61e9385181da3"),
+}
 MAX_LOG = 4 << 20
 
 def need(condition, message):
@@ -25,7 +30,8 @@ def _object(pairs):
         result[key] = val
     return result
 
-def verify(transcript):
+def verify(transcript, expected_kernel=KREL):
+    need(expected_kernel in {release for release,_ in PINS.values()}, "unregistered control kernel")
     need(len(transcript) <= MAX_LOG, "oversize transcript")
     data = {}
     for line in transcript.splitlines():
@@ -33,7 +39,7 @@ def verify(transcript):
             key, sep, val = line[3:].partition(b"=")
             need(sep and key not in data, "duplicate/malformed guest marker")
             data[key] = val
-    need(data.get(b"release") == KREL.encode(), "wrong or missing native kernel")
+    need(data.get(b"release") == expected_kernel.encode(), "wrong or missing native kernel")
     need(data.get(b"live") in (b"0", b"3"), "readiness refused or guest incomplete")
     need(data.get(b"replay_exit") == b"0", "saved session failed independent replay")
     need(data.get(b"done") == b"1", "guest did not complete")
@@ -52,7 +58,7 @@ def verify(transcript):
         seq={"digest":("v1",5),"final":("v2",8)}
         version,opcode=seq[op]
         need(s["schema"]=="kryprobe.api-return-session/"+version,"native operation/schema mismatch")
-        need(s["session"]["kernel_identity"]==KREL and rr==s,"kernel/replay mismatch")
+        need(s["session"]["kernel_identity"]==expected_kernel and rr==s,"kernel/replay mismatch")
         need(ready["attach_coverage"]=="complete" and ready["failure_reason"] is None and
              ready["live_since_ns"] and ready["counted_family"]=="ahash" and
              ready["counted_algorithm"]=="sha256" and ready["canary_expected"]==32 and
@@ -107,15 +113,24 @@ def verify(transcript):
              and e["excluded_calls"] >= 32, "filter accounting failure")
     except (KeyError,TypeError) as ex:
         raise ValueError("missing/invalid receipt field") from ex
-    return {"kernel":KREL,"route":op,"pre_live_own_sha256_completions":32,
+    return {"kernel":expected_kernel,"route":op,"pre_live_own_sha256_completions":32,
             "independent_measured_sha256_completions":7,"excluded_rows":e["excluded_rows"],"excluded_calls":e["excluded_calls"],
             "live_report_status":("complete" if data[b"live"]==b"0" else "partial"),
             "session_replay":"complete","transcript_sha256":hashlib.sha256(transcript).hexdigest()}
 
 if __name__=="__main__":
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("console",type=Path);o=parser.parse_args()
-    try:
-        with o.console.open("rb") as f:
-            print(json.dumps(verify(f.read(MAX_LOG+1)),sort_keys=True))
-    except ValueError as e:
-        sys.exit(f"not qualified: {e}")
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stream", choices=PINS, required=True)
+    source=parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--print-pin", action="store_true")
+    source.add_argument("--console", type=Path)
+    o=parser.parse_args()
+    kernel,digest=PINS[o.stream]
+    if o.print_pin:
+        print(kernel, digest)
+    else:
+        try:
+            with o.console.open("rb") as f:
+                print(json.dumps(verify(f.read(MAX_LOG+1), kernel),sort_keys=True))
+        except ValueError as e:
+            sys.exit(f"not qualified: {e}")
