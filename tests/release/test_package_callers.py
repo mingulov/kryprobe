@@ -44,6 +44,22 @@ class PackageCaller(unittest.TestCase):
             shutil.copyfile(SOURCE / "packaging" / file, self.root / "packaging" / file)
         self.env = {"PATH": os.environ["PATH"], "FIXTURE_ROOT": str(self.root)}
 
+    def test_portable_selects_musl_only_for_host_build(self):
+        wrapper = self.caller / "record-cargo"
+        recorder = WRAPPER.replace('mkdir target/kryprobe-bpf',
+            'printf "%s\\n" "$@" >"$FIXTURE_ROOT/bpf.args"\n        mkdir target/kryprobe-bpf')
+        recorder = recorder.replace('echo "reached host build"',
+            'printf "%s\\n" "$@" >"$FIXTURE_ROOT/host.args"')
+        wrapper.write_text(recorder)
+        wrapper.chmod(0o700)
+        proc = subprocess.run(["sh", self.root / "packaging/build-release.sh",
+                               "--portable", "--cargo", wrapper, "--dest", "stage"],
+                              cwd=self.caller, env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 42, proc.stderr)
+        self.assertNotIn("--target", (self.root / "bpf.args").read_text().splitlines())
+        host = (self.root / "host.args").read_text().splitlines()
+        self.assertEqual(host[host.index("--target") + 1], "x86_64-unknown-linux-musl")
+
     def wrapper(self, relative, via_env=False):
         cargo = self.caller / "test cargo"
         cargo.write_text(WRAPPER)

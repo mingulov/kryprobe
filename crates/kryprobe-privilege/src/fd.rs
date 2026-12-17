@@ -71,6 +71,16 @@ impl Drop for OwnedFd {
     }
 }
 
+/// Close an inclusive fd range through Linux rather than a glibc-specific wrapper.
+/// Callers still decide exactly which fds to retain and how to handle ENOSYS.
+///
+/// # Safety
+/// Caller must own the child-side fd table and exclude every live descriptor.
+pub(crate) unsafe fn close_range(first: u32, last: u32) -> libc::c_long {
+    // SAFETY: Linux close_range takes two fd numbers and an unsigned flags word.
+    unsafe { libc::syscall(libc::SYS_close_range, first, last, 0u32) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

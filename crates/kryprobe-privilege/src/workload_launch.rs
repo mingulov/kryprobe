@@ -1252,7 +1252,7 @@ fn confine_child(keep: RawFd, child_soft_limit: Option<u64>) -> std::io::Result<
             return Ok(());
         }
         // SAFETY: close_range by number only (async-signal-safe).
-        let ranged = unsafe { libc::close_range(first, last, 0) };
+        let ranged = unsafe { crate::fd::close_range(first, last) };
         if ranged == 0 {
             Ok(())
         } else {
@@ -1660,7 +1660,7 @@ fn sleep_slice(deadline: Instant) {
     }
     let slice = remaining.min(Duration::from_millis(1));
     let req = libc::timespec {
-        tv_sec: slice.as_secs() as libc::time_t,
+        tv_sec: slice.as_secs() as _,
         // `subsec_nanos` fits `c_long` (under 1e9); the cast is exact.
         tv_nsec: libc::c_long::from(slice.subsec_nanos()),
     };

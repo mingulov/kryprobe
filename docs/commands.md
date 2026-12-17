@@ -227,8 +227,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   numeric, as do rows past the display limit).
   Workload flags need the api-returns profile and
   combine only with `--format human` or `--format workload-json`
-  (v4 bytes when the readiness gate ran or a key or AEAD length was
-  observed; otherwise v2 when the window ran clean, and v3 with
+  (v5 for count-qualified native final, v4 for a digest gate or key/AEAD
+  lengths without the final route; otherwise v2 when the window ran clean, and v3 with
   `window.state = interrupted` when a signal cut it short). With the
   readiness gate, a capture that ran to its end but failed its closing
   loss check also reads `interrupted`, with the failure as

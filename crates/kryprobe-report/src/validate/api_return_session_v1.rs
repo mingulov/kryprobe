@@ -261,7 +261,7 @@ pub struct ReadinessReceipt {
     pub canary_expected: u32,
     /// Counted family word (frozen `"ahash"`).
     pub counted_family: String,
-    /// Counted operation word (frozen `"digest"`).
+    /// Counted operation word (v1 `"digest"`; v2 `"final"`).
     pub counted_op: String,
     /// Counted algorithm word (frozen `"sha256"`).
     pub counted_algorithm: String,

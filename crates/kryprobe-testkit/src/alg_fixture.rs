@@ -24,12 +24,6 @@ const ALG_SET_AEAD_AUTHSIZE: i32 = 5;
 const ALG_OP_DECRYPT: u32 = 0;
 const ALG_OP_ENCRYPT: u32 = 1;
 
-/// `CMSG_ALIGN` (libc exposes no such fn; Linux aligns control lengths
-/// to `sizeof(size_t)` = 8 — `socket.h`).
-fn cmsg_align(len: usize) -> usize {
-    len.next_multiple_of(8)
-}
-
 /// Fixture failure: syscall errno or a short-read protocol check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixtureError {
@@ -200,15 +194,13 @@ fn send_op(opfd: &AlgFd, op: u32, iv: &[u8], input: &[u8]) -> Result<(), Fixture
         iov_base: input.as_ptr() as *mut libc::c_void,
         iov_len: input.len(),
     };
-    let mut msg = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &iov as *const libc::iovec as *mut libc::iovec,
-        msg_iovlen: 1,
-        msg_control: cbuf.as_mut_ptr().cast::<libc::c_void>(),
-        msg_controllen: cbuf.len(),
-        msg_flags: 0,
-    };
+    // SAFETY: null pointers and zero lengths form an empty Linux msghdr;
+    // initialize libc-specific padding before supplying the two live buffers.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cbuf.len() as _;
     // SAFETY: `cbuf`/`iov` outlive the `sendmsg`; cmsg writes stay in
     // bounds (OP header + u32, then IV header + ivlen word + iv bytes;
     // callers cap iv at 16B, buffer is 256B).
@@ -222,7 +214,7 @@ fn send_op(opfd: &AlgFd, op: u32, iv: &[u8], input: &[u8]) -> Result<(), Fixture
         }
         (*first).cmsg_level = libc::SOL_ALG;
         (*first).cmsg_type = ALG_SET_OP;
-        (*first).cmsg_len = libc::CMSG_LEN(4) as usize;
+        (*first).cmsg_len = libc::CMSG_LEN(4) as _;
         (libc::CMSG_DATA(first) as *mut u32).write_unaligned(op);
         let second = libc::CMSG_NXTHDR(&msg, first);
         if second.is_null() {
@@ -233,12 +225,11 @@ fn send_op(opfd: &AlgFd, op: u32, iv: &[u8], input: &[u8]) -> Result<(), Fixture
         }
         (*second).cmsg_level = libc::SOL_ALG;
         (*second).cmsg_type = ALG_SET_IV;
-        (*second).cmsg_len = libc::CMSG_LEN(4 + iv.len() as u32) as usize;
+        (*second).cmsg_len = libc::CMSG_LEN(4 + iv.len() as u32) as _;
         let iv_data = libc::CMSG_DATA(second);
         (iv_data as *mut u32).write_unaligned(iv.len() as u32);
         std::ptr::copy_nonoverlapping(iv.as_ptr(), iv_data.add(4), iv.len());
-        msg.msg_controllen = (second as *const u8).add(cmsg_align((*second).cmsg_len)) as usize
-            - cbuf.as_ptr() as usize;
+        msg.msg_controllen = (libc::CMSG_SPACE(4) + libc::CMSG_SPACE(4 + iv.len() as u32)) as _;
         let sent = libc::sendmsg(opfd.0, &msg, 0);
         if sent < 0 {
             return Err(FixtureError::Syscall {
@@ -848,7 +839,7 @@ pub fn burst_encrypt(alg: &str, secs: u64) -> Result<BurstCounts, FixtureError> 
                 errno: last_errno(),
             });
         }
-        if now.tv_sec - start.tv_sec >= secs as libc::time_t {
+        if now.tv_sec - start.tv_sec >= secs as _ {
             break;
         }
     }

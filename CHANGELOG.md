@@ -11,6 +11,14 @@ any schema change requires an ADR plus a version bump.
   sample, rather than reading the whole kernel symbol table every tick.
   Captures without caller frames need no symbol table. Output is unchanged.
 
+- A staged x86-64 build can target static musl (`packaging/build-release.sh
+  --portable`); the CLI, workload helper and test fixture are each checked
+  for a dynamic interpreter and shared-library dependencies. This removes
+  a userspace dependency, not BPF kernel or privilege requirements.
+- Build a standalone CLI, offline notices and native RPM/DEB candidates
+  from that same pinned stage. Neither package starts a service or grants
+  capabilities when installed.
+
 - A gated API-return capture can qualify an exclusive native SHA-256
   ahash/final path as well as the original ahash/digest path. Both its
   readiness gate and terminal reconciliation count the observed operation.
