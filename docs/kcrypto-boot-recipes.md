@@ -89,18 +89,24 @@ Put the saved arguments back, whatever they were, and compare:
 ```sh
 cd /root/boot-trace
 kernel=$(cat kernel)
+now() { grubby --info="$kernel" | sed -n 's/^args="\(.*\)"$/\1/p'; }
 words() { tr ' ' '\n' | sort -u; }
-now() { grubby --info="$kernel" | sed -n 's/^args="\(.*\)"$/\1/p' | words; }
-words < args > saved
-added=$(now | comm -23 - saved | paste -sd' ')
-[ -s saved ] && grubby --update-kernel="$kernel" --remove-args="$added"
-lost=$(now | comm -13 - saved | paste -sd' ')
-[ -z "$lost" ] || grubby --update-kernel="$kernel" --args="$lost"
-[ -s saved ] && now | diff - saved && echo restored
+if [ "$(now | wc -l) $(wc -l < args)" = "1 1" ]; then
+    added=$(now | words | comm -23 - <(words < args) | paste -sd' ')
+    grubby --update-kernel="$kernel" --remove-args="$added"
+    lost=$(now | words | comm -13 - <(words < args) | paste -sd' ')
+    [ -z "$lost" ] || grubby --update-kernel="$kernel" --args="$lost"
+    now | diff - args && echo restored
+else
+    echo "not exactly one boot entry for $kernel: nothing changed"
+fi
 ```
 
 This also undoes any other change made to these arguments since then.
-Once it prints `restored`, delete `/root/boot-trace`.
+Once it prints `restored`, delete `/root/boot-trace`. If `diff` shows lines
+instead, the order differs, or a word given twice is missing. Order matters
+for `console=` and for anything after `--`: correct the entry with
+`grubby` or an editor, and keep `/root/boot-trace` until you have.
 
 A kernel update copies the arguments to the new entry. Remove them there
 too: `grubby --info=ALL | grep -B2 ftrace=` lists every entry that has

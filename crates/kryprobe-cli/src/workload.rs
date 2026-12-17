@@ -257,8 +257,8 @@ pub enum WorkloadError {
     /// partial/mistyped carried tuple, or a duplicated claim).
     /// Diagnostics are static: they name the rule, never input bytes.
     LifecycleEvidence(LifecycleEvidenceError),
-    /// Two KCTX rows share one `(kh, tgid)` and both span the
-    /// `live_since` split: the boundary calls cannot attribute to
+    /// Two KCTX rows share one `(kh, tgid)` and both reach into the
+    /// `live_since` split or its read: the boundary calls cannot attribute to
     /// either row (cgroup migration or tgid reuse across the
     /// millisecond-scale live instant). The split refuses rather
     /// than misattribute.
@@ -392,6 +392,8 @@ pub struct LiveSplit {
     /// fully pre-live, rows starting at/after it are fully
     /// measured, rows spanning it subtract their boundary share.
     pub live_since_ns: u64,
+    /// When the boundary read ended (not before `live_since_ns`).
+    pub read_end_ns: u64,
     /// Cumulative boundary calls per `(kh, tgid)`.
     pub who_calls: Vec<(u64, u32, u64)>,
     /// Cumulative KTOT calls at the split (the measured-ledger
@@ -414,7 +416,13 @@ pub struct LiveSplit {
 /// Rows whose terminal calls split to zero drop (no zero-call
 /// rows). Two KCTX rows sharing one `(kh, tgid)` that BOTH span
 /// the split refuse ([`WorkloadError::AmbiguousLiveBoundary`]) —
-/// the boundary cannot attribute between them.
+/// the boundary cannot attribute between them. The same holds when one
+/// spans it and another began while the boundary was being read.
+///
+/// The totals and the callers are read one after the other, so calls
+/// made meanwhile can be in one and not in the other: the row sum can
+/// differ from `system_total` either way. The live ledger is unproven
+/// and says `gap_unreconciled`.
 pub fn split_capture_at_live(
     capture: &WorkloadCapture,
     split: &LiveSplit,
@@ -437,14 +445,10 @@ pub fn split_capture_at_live(
             .push(index);
     }
     let mut rows = Vec::with_capacity(capture.rows.len());
-    // Calls the boundary read already counted although they came after
-    // `live_since` (the stamp precedes the read). Their rows are measured
-    // whole, so the ledger must not subtract them.
-    let mut counted_after_live = 0u64;
     for ((kh, tgid), indices) in &groups {
         let mut pre_sum = 0u64;
         let mut spanning = 0usize;
-        let mut after_live = 0u64;
+        let mut during_read = false;
         for index in indices {
             let row = &capture.rows[*index];
             if row.last_ns < live {
@@ -453,20 +457,16 @@ pub fn split_capture_at_live(
                 spanning += 1;
             } else {
                 // Fully measured rows keep their terminal counts.
-                after_live = after_live.saturating_add(row.calls);
+                during_read |= row.first_ns <= split.read_end_ns;
             }
         }
-        if spanning > 1 {
+        if spanning > 1 || (spanning == 1 && during_read) {
             return Err(WorkloadError::AmbiguousLiveBoundary {
                 kh: *kh,
                 tgid: *tgid,
             });
         }
         let boundary_calls = boundary.get(&(*kh, *tgid)).copied().unwrap_or(0);
-        if spanning == 0 {
-            counted_after_live = counted_after_live
-                .saturating_add(boundary_calls.saturating_sub(pre_sum).min(after_live));
-        }
         for index in indices {
             let row = &capture.rows[*index];
             if row.last_ns < live {
@@ -491,9 +491,7 @@ pub fn split_capture_at_live(
     }
     Ok(WorkloadCapture {
         rows,
-        system_total: capture
-            .system_total
-            .saturating_sub(split.totals_calls.saturating_sub(counted_after_live)),
+        system_total: capture.system_total.saturating_sub(split.totals_calls),
         system_saturated: capture.system_saturated,
         refused_inserts: capture.refused_inserts,
         interval_start_ns: live,
@@ -1145,6 +1143,7 @@ pub fn finish_workload_report(
                 capture,
                 &LiveSplit {
                     live_since_ns: boundary.live_since_ns,
+                    read_end_ns: boundary.read_end_ns,
                     who_calls: boundary
                         .who
                         .iter()
@@ -1351,11 +1350,7 @@ fn finish_with_response(
     let gated = outcome.canary_receipt.is_some();
     // A capture that ran its full length but failed its closing loss
     // check is not complete: say so, with the reason the session gives.
-    let failed = outcome
-        .api_session
-        .as_ref()
-        .filter(|session| session.terminal.state == kryprobe_report::ApiTerminalState::Failed)
-        .and_then(|session| session.terminal.stop_reason.clone());
+    let failed = outcome.closing_failure().map(str::to_owned);
     let cut = outcome.interrupted || failed.is_some();
     let window = if gated || cut || evidence {
         let stop_reason = if failed.is_some() {
@@ -2460,6 +2455,7 @@ mod tests {
             &capture,
             &LiveSplit {
                 live_since_ns: 500,
+                read_end_ns: 500,
                 who_calls: vec![(7, 100, 30), (9, 101, 10)],
                 totals_calls: 40,
             },
@@ -2477,23 +2473,71 @@ mod tests {
         assert_eq!(measured, 90);
     }
 
-    /// Calls made after `live_since` but before the boundary read ended
-    /// are in the boundary totals, yet they are measured: rows and
-    /// ledger agree on them.
+    /// Callers are read after the totals. Calls between the two reads
+    /// never change the ledger: rows and totals stay as they were read.
     #[test]
-    fn split_keeps_calls_made_during_the_boundary_read() {
+    fn split_never_adds_calls_to_the_total() {
         let (capture, _) = split_fixture();
-        let split = split_capture_at_live(
-            &capture,
-            &LiveSplit {
-                live_since_ns: 500,
-                who_calls: vec![(7, 100, 30), (9, 101, 10), (11, 102, 4)],
-                totals_calls: 44,
-            },
+        for (totals_calls, system_total) in [(40, 90), (44, 86)] {
+            let split = split_capture_at_live(
+                &capture,
+                &LiveSplit {
+                    live_since_ns: 500,
+                    read_end_ns: 610,
+                    who_calls: vec![(7, 100, 30), (9, 101, 10), (11, 102, 4)],
+                    totals_calls,
+                },
+            )
+            .expect("splits");
+            let measured: u64 = split.rows.iter().map(|row| row.calls).sum();
+            assert_eq!((measured, split.system_total), (90, system_total));
+        }
+    }
+
+    /// One caller with a spanning row and a second row: exact when the
+    /// second began after the boundary read, ambiguous when it began
+    /// during it.
+    #[test]
+    fn split_refuses_a_second_row_begun_during_the_read() {
+        let terminal = TerminalWorkload {
+            natives: vec![parsed(7, native(1, "cbc(aes)", Some("aesni")))],
+            system_total: 24,
+            system_saturated: false,
+            interval_start_ns: 100,
+            interval_end_ns: 1000,
+        };
+        let capture = join_capture(
+            &terminal,
+            &[
+                ctx_row_span(7, 42, 100, 20, 300, 800),
+                ctx_row_span(7, 43, 100, 4, 505, 506),
+            ],
+            0,
         )
-        .expect("splits");
-        let measured: u64 = split.rows.iter().map(|row| row.calls).sum();
-        assert_eq!((measured, split.system_total), (90, 90));
+        .expect("joins");
+        let split = |read_end_ns, calls| {
+            split_capture_at_live(
+                &capture,
+                &LiveSplit {
+                    live_since_ns: 500,
+                    read_end_ns,
+                    who_calls: vec![(7, 100, calls)],
+                    totals_calls: calls,
+                },
+            )
+        };
+        assert!(matches!(
+            split(510, 14),
+            Err(WorkloadError::AmbiguousLiveBoundary { kh: 7, tgid: 100 })
+        ));
+        let mut calls: Vec<u64> = split(504, 10)
+            .expect("splits")
+            .rows
+            .iter()
+            .map(|row| row.calls)
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(calls, [4, 10]);
     }
 
     /// A fully-pre group whose boundary overcounts (torn read)
@@ -2506,6 +2550,7 @@ mod tests {
             &capture,
             &LiveSplit {
                 live_since_ns: 500,
+                read_end_ns: 500,
                 who_calls: vec![(7, 100, 999), (9, 101, 10)],
                 totals_calls: 40,
             },
@@ -2542,6 +2587,7 @@ mod tests {
             &capture,
             &LiveSplit {
                 live_since_ns: 500,
+                read_end_ns: 500,
                 who_calls: vec![(7, 100, 15)],
                 totals_calls: 15,
             },
@@ -2632,6 +2678,7 @@ mod tests {
         }
         outcome.live_boundary = Some(LiveBoundary {
             live_since_ns: 500,
+            read_end_ns: 500,
             pre_stamp_ns: 400,
             who: vec![
                 canary::BoundaryWho {
@@ -3085,6 +3132,7 @@ mod tests {
             &capture,
             &LiveSplit {
                 live_since_ns: 500,
+                read_end_ns: 500,
                 who_calls: vec![(7, 100, 30), (9, 101, 10)],
                 totals_calls: 40,
             },

@@ -466,15 +466,15 @@ fn live_validated(outcome: &LiveOutcome) -> bool {
         .is_none_or(|session| session.terminal.state == ApiTerminalState::Complete)
 }
 
-/// One live outcome's human `WINDOW` window: the interrupted flag is
-/// the state word (a full-length window reads `complete` even when
-/// coverage is partial — validation rides the verdict/exit, not the
-/// state), durations and stop reason ride the capture facts (an
+/// One live outcome's human `WINDOW` window: `interrupted` when a signal
+/// cut it or the live-checked session failed (a full-length window reads
+/// `complete` even when coverage is partial — validation rides the
+/// verdict/exit, not the state), durations and stop reason ride the capture facts (an
 /// absent window renders `unknown`/`none` — never fabricated).
 fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
     let window = outcome.capture_window.as_ref();
     WorkloadWindow {
-        state: if outcome.interrupted {
+        state: if outcome.interrupted || outcome.closing_failure().is_some() {
             WindowState::Interrupted
         } else {
             WindowState::Complete
@@ -4214,7 +4214,7 @@ mod tests {
         assert_eq!(code, 3);
         let human = String::from_utf8(stdout).expect("utf-8");
         assert!(
-            human.contains("WINDOW state=complete")
+            human.contains("WINDOW state=interrupted")
                 && human.contains("stop_reason=terminal_reconcile:agg=100,who=99"),
             "human names the v1 failure: {human}"
         );
@@ -5298,6 +5298,7 @@ mod tests {
         outcome.canary_receipt = Some(scripted.receipt.clone());
         outcome.live_boundary = Some(crate::live::LiveBoundary {
             live_since_ns: 2_000,
+            read_end_ns: 2_000,
             pre_stamp_ns: 1_000,
             who: vec![crate::live::canary::BoundaryWho {
                 kh: scripted.kh,
@@ -5504,6 +5505,7 @@ mod tests {
                 calls: 32,
             }],
             totals_calls: 32,
+            read_end_ns: 2_000,
             pre_stamp_ns: 1_000,
         };
         Q3Scripted {

@@ -730,9 +730,9 @@ examples:
   kryprobe check --system --policy policy/kcrypto-baseline.yaml --kcrypto-profile frobnicate
       # exit 2: unsupported profile (names api-returns|request-lifecycle)
 
-exits: 0 clean (no confirmed violation); 1 internal failure;
-  2 usage/invalid input; 3 inconclusive (gaps void the verdict);
-  4 environment-unusable; 10 policy violation.
+exits: 10 policy violation; 3 inconclusive (none seen, but a live check
+  cannot prove there was none, so it never returns 0); 1 internal
+  failure; 2 usage/invalid input; 4 environment-unusable.
 ";
 
 const STUB_HELP: &str = "\
