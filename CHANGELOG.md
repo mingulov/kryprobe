@@ -5,6 +5,12 @@ All notable user-facing changes to the KryProbe thin spine. The
 `kryprobe.event/v0` session schema is frozen and never appears here;
 any schema change requires an ADR plus a version bump.
 
+## Unreleased
+
+- Long-running API-return captures resolve caller stack symbols at the final
+  sample, rather than reading the whole kernel symbol table every tick.
+  Captures without caller frames need no symbol table. Output is unchanged.
+
 ## 0.5.1
 
 - The package is built from the tag by GitHub Actions and has a build
