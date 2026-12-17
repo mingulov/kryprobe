@@ -155,7 +155,9 @@ joins by hash; the ring carries no names by construction.
 
 ## `KWHO` key: row hash + thread group (16B `KWhoKey`, K5)
 
-Per-CPU hash, 2048 entries. One row per (`kh`, `tgid`).
+Per-CPU hash, one row per (`kh`, `tgid`). The object declares 2048
+entries. The loader creates it with up to 32,768, within 128 MiB for the
+host's CPU count ([ADR-0014](decisions/ADR-0014.md)).
 
 | Field | Bytes | Source | WHY (kp2 §9) |
 |---|---|---|---|

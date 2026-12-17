@@ -13,6 +13,9 @@ any schema change requires an ADR plus a version bump.
   Unknown values are marked, never shown as zero.
 - A live-checked capture ends as failed when the kernel skipped a probe
   run, a hook gave up on a call, or the skip counters cannot be read.
+- Long captures on FIPS hosts no longer fail after about 200 processes. The
+  caller table is up to 16 times larger, and a full workload table fails
+  only workload captures.
 - `report --system --require-ready --session-out FILE` counts 32 test digests
   of its own before it calls itself live. A shortfall exits 4 with a typed
   reason.
