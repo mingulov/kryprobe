@@ -5,7 +5,11 @@ All notable user-facing changes to the KryProbe thin spine. The
 `kryprobe.event/v0` session schema is frozen and never appears here;
 any schema change requires an ADR plus a version bump.
 
-## Unreleased (0.6.0)
+## Unreleased
+
+- Long-running API-return captures resolve caller stack symbols at the final
+  sample, rather than reading the whole kernel symbol table every tick.
+  Captures without caller frames need no symbol table. Output is unchanged.
 
 - A staged x86-64 build can target static musl (`packaging/build-release.sh
   --portable`); the CLI, workload helper and test fixture are each checked
