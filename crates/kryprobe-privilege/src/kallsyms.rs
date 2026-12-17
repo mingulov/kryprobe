@@ -31,22 +31,16 @@ pub struct Frame {
 
 /// Kallsyms text parsed + sorted once, shared across many symbolize calls.
 ///
-/// A live tick reads `/proc/kallsyms` once and decodes every who row
-/// against the same table: parsing per row re-sorts ~10^5 entries per
-/// row (2B-C2). The table borrows the text it was parsed from, so the
-/// tick keeps the `String` alive for the tick's duration.
-#[derive(Debug, Clone)]
+/// A terminal sample shares a table between all callers with stack frames.
+/// The table borrows the text; the empty default needs no parse or storage.
+#[derive(Debug, Clone, Default)]
 pub struct SymTable<'a> {
     entries: Vec<(u64, &'a str)>,
 }
 
 /// Lifetime count of [`SymTable::parse`] calls in this process.
 ///
-/// Observability hook for H-T3(1): a live session must parse exactly
-/// one table per tick no matter how many who rows the tick carries,
-/// and tests assert that by diffing this counter across a driven
-/// session. One `Relaxed` increment per parse — noise next to an
-/// O(K log K) parse+sort of ~10^5 entries.
+/// Integration tests count these calls to catch unnecessary parses.
 static PARSE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lifetime [`SymTable::parse`] calls in this process (H-T3(1) hook).

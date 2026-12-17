@@ -316,6 +316,19 @@ fn violations_in_source(rel: &str, text: &str) -> Vec<Violation> {
     let mut out = Vec::new();
     let in_privilege = rel.starts_with(PRIV_PREFIX);
     let clean = scrubbed(text);
+    // This post-fork CLOEXEC/close discipline uses Linux's existing
+    // close_range(2), which has no portable glibc/musl wrapper. Approve only
+    // this exact zero-flags invocation, not the containing module. Other
+    // raw syscalls even on the same line are still inspected. The spelling
+    // is deliberately fail-closed on change, as befits the broker seam.
+    let clean = if rel == "crates/kryprobe-privilege/src/fd.rs" {
+        clean.replace(
+            "libc::syscall(libc::SYS_close_range, first, last, 0u32)",
+            "",
+        )
+    } else {
+        clean
+    };
     for (index, line) in clean.lines().enumerate() {
         let calls = libc_calls(line);
         if calls.contains(&"syscall") && !SYS_ALLOW.contains(&rel) {
@@ -419,6 +432,24 @@ mod tests {
             let text = "    unsafe { libc::syscall(libc::SYS_bpf, 0, 0, 0) }\n";
             assert!(violations_in_source(rel, text).is_empty(), "{rel}");
         }
+    }
+
+    #[test]
+    fn child_close_range_allowance_is_one_specific_call_and_path() {
+        let path = "crates/kryprobe-privilege/src/fd.rs";
+        let allowed = "libc::syscall(libc::SYS_close_range, first, last, 0u32)";
+        assert!(violations_in_source(path, allowed).is_empty());
+        for other in [
+            allowed.replace("0u32", "flags"),
+            allowed.replace("libc::SYS_close_range", "other"),
+            format!("{allowed}; libc::syscall(other, first, last, 0u32)"),
+        ] {
+            assert_eq!(violations_in_source(path, &other).len(), 1);
+        }
+        assert_eq!(
+            violations_in_source("crates/kryprobe-privilege/src/not_fd.rs", allowed).len(),
+            1
+        );
     }
 
     #[test]

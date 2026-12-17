@@ -110,7 +110,7 @@ fn close_stray_fds(exe_fd: RawFd, sock_fd: RawFd, obj_fd: RawFd) -> bool {
     for keep in &keeps[..n] {
         if *keep > first {
             // SAFETY: closes a live fd range; no out-params.
-            if unsafe { libc::close_range(first, keep - 1, 0) } != 0 {
+            if unsafe { crate::fd::close_range(first, keep - 1) } != 0 {
                 return false;
             }
         }
@@ -119,7 +119,7 @@ fn close_stray_fds(exe_fd: RawFd, sock_fd: RawFd, obj_fd: RawFd) -> bool {
         first = keep + 1;
     }
     // SAFETY: closes the tail range; no out-params.
-    unsafe { libc::close_range(first, u32::MAX, 0) == 0 }
+    unsafe { crate::fd::close_range(first, u32::MAX) == 0 }
 }
 
 /// Spawns the smoke worker INSIDE the mint userns `ns_fd`: the

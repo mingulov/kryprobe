@@ -928,3 +928,22 @@ fn a_complete_session_must_back_its_receipt() {
     });
     assert_agreement(&failed, true, "failed session without rows");
 }
+
+#[test]
+fn final_route_uses_new_schema_and_retains_native_evidence() {
+    let mut doc = live_session();
+    doc.readiness.counted_op = "final".into();
+    doc.rows[1].op = 8; // native ahash/final; the post-live digest is unchanged
+    let bytes = doc
+        .to_json_bytes()
+        .expect("a genuine final route has a truthful wire format");
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["schema"], "kryprobe.api-return-session/v2");
+    assert_eq!(ApiReturnSession::from_bytes(&bytes).unwrap(), doc);
+    assert!(kryprobe_report::validate::api_return_session_v1::validate_bytes(&bytes).is_err());
+    value["schema"] = "kryprobe.api-return-session/v1".into();
+    assert!(ApiReturnSession::from_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
+    value["schema"] = "kryprobe.api-return-session/v2".into();
+    value["rows"][1]["op"] = 5.into();
+    assert!(ApiReturnSession::from_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
+}

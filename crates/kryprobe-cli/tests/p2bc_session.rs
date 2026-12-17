@@ -237,10 +237,8 @@ fn spawn_child(test: &str, env: &[(&str, String)]) -> KillOnDrop {
     KillOnDrop(Some(cmd.spawn().expect("spawn leg child")))
 }
 
-fn is_counted(row: &kryprobe_report::ApiReturnRow) -> bool {
-    use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, KOP_DIGEST};
-    row.family == KFAM_AHASH && row.op == KOP_DIGEST && row.algorithm == "sha256"
-}
+#[path = "support/native_canary.rs"]
+mod native_canary;
 
 /// P2BC happy path: idle gated workload capture — 32/32 live with
 /// the session/v1 (pre-live canary rows, readiness, complete
@@ -296,7 +294,9 @@ fn p2bc_happy_v1_v4() {
         .rows
         .iter()
         .filter(|row| {
-            row.phase == kryprobe_report::RowPhase::PreLive && row.tgid == own && is_counted(row)
+            row.phase == kryprobe_report::RowPhase::PreLive
+                && row.tgid == own
+                && native_canary::is_counted(row, &session.readiness)
         })
         .map(|row| row.calls)
         .sum();
@@ -305,7 +305,9 @@ fn p2bc_happy_v1_v4() {
         .rows
         .iter()
         .filter(|row| {
-            row.phase == kryprobe_report::RowPhase::Measured && row.tgid == own && is_counted(row)
+            row.phase == kryprobe_report::RowPhase::Measured
+                && row.tgid == own
+                && native_canary::is_counted(row, &session.readiness)
         })
         .map(|row| row.calls)
         .sum();
@@ -315,7 +317,14 @@ fn p2bc_happy_v1_v4() {
     let finished = kryprobe_cli::workload::finish_workload_report(&outcome, &finish_opts())
         .expect("workload finishes");
     let report = &finished.report;
-    assert_eq!(report.version, kryprobe_report::workload::ReportVersion::V4);
+    assert_eq!(
+        report.version,
+        if session.readiness.counted_op == "digest" {
+            kryprobe_report::workload::ReportVersion::V4
+        } else {
+            kryprobe_report::workload::ReportVersion::V5
+        }
+    );
     let window = report.window.as_ref().expect("window");
     assert_eq!(
         window.state,
@@ -334,7 +343,7 @@ fn p2bc_happy_v1_v4() {
     assert!(
         report.rows.iter().all(|row| row.context.tgid != own
             || !(row.native.family == kryprobe_abi::kcrypto_agg::KFAM_AHASH
-                && row.native.op == kryprobe_abi::kcrypto_agg::KOP_DIGEST
+                && row.native.op == native_canary::op(&session.readiness)
                 && row.native.algorithm == "sha256")),
         "canary rows excluded from measured aggregates"
     );
@@ -434,7 +443,9 @@ fn p2bc_oracle_and_flood() {
         .rows
         .iter()
         .filter(|row| {
-            row.phase == kryprobe_report::RowPhase::PreLive && row.tgid != own && is_counted(row)
+            row.phase == kryprobe_report::RowPhase::PreLive
+                && row.tgid != own
+                && native_canary::is_counted(row, &session.readiness)
         })
         .map(|row| row.calls)
         .sum();
@@ -447,7 +458,7 @@ fn p2bc_oracle_and_flood() {
         .filter(|row| {
             row.phase == kryprobe_report::RowPhase::Measured
                 && row.tgid == oracle_tgid
-                && is_counted(row)
+                && native_canary::is_counted(row, &session.readiness)
         })
         .map(|row| row.calls)
         .sum();

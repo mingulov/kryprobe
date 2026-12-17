@@ -224,3 +224,75 @@ gh attestation verify kryprobe-v0.4.0-source.tar.gz --owner mingulov
 
 Attestations cover all five published assets; the two archives above are
 the minimum a consumer should verify.
+
+
+### Portable x86-64 host payload (unreleased)
+
+Install the locked toolchain's `x86_64-unknown-linux-musl` target with
+`rustup target add x86_64-unknown-linux-musl`. From a checkout with the
+normal BPF build prerequisites run:
+
+```sh
+packaging/build-release.sh --portable --dest /owned/empty-stage
+```
+
+This still rebuilds both production BPF objects and the spine object from
+the checkout. Only the userspace Cargo invocation targets musl. All three
+host executables must be x86-64 ELFs with loadable segments, no
+`PT_INTERP`, and no `DT_NEEDED` entry. The existing byte-level object
+checks and profile pins still apply. The lone CLI can replay captures and
+run the synthetic selftest; full live observation uses its normal trusted
+object directory and the separate confined workload helper where needed.
+Static linking does **not** make a kernel implement BTF, hooks, BPF features
+or permissions it lacks. It is not evidence that a specific RHEL 9 kernel
+supports live capture. This option does not change or publish older assets.
+
+
+### Native package candidates (never a release by themselves)
+
+On x86-64 Linux, install current `rpmbuild`/`rpm`, `dpkg-deb`, Python 3.11+,
+readelf, the pinned Rust toolchain, and normal BPF build prerequisites. No
+runtime package manager or glibc dependency is added to the CLI. Use a
+trusted, current checkout. The installer executes the staged `doctor` while
+verifying it; **do not use these commands against unknown stages**.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+packaging/build-release.sh --portable --dest "$PWD/stage"
+cargo vendor --locked --sync crates/bpf-kcrypto/Cargo.toml --sync crates/bpf-spine/Cargo.toml "$PWD/vendor" >/dev/null
+python3 -B packaging/build-native.py --stage "$PWD/stage" --vendor "$PWD/vendor" --out "$PWD/artifacts"
+(cd artifacts && sha256sum -c SHA256SUMS)
+```
+
+Output: one raw CLI, its redistributable notices archive, one RPM, one
+DEB and their checksums. The native packages include all six stage files
+and the notices. The standalone ELF and notices should be distributed
+together; GitHub workflow artifact ZIPs may require `chmod +x` after
+extraction. The bare CLI supports offline replay and synthetic tests;
+full live functionality requires the trusted sidecars in the native
+packages. Native install provides `/usr/bin/kryprobe` pointing into
+`/usr/lib/kryprobe/bin`; installs no service, starts no collector and
+grants no file capabilities. Project and dependency licenses live under
+`/usr/share/licenses/kryprobe`. The musl notice is the upstream
+`musl-1.2.5/COPYRIGHT` (original tarball SHA-256
+`a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4`),
+matching the pinned Rust target's bundled libc. Recheck that pin when
+upgrading Rust. RPM packaging filters ONLY the spurious `rtld(GNU_HASH)`
+dependency produced by ELF static-PIE classification and refuses any other
+unexpected runtime dependency; it does not strip verified payload bytes.
+
+[Portable CI](../../.github/workflows/portable.yml) installs, verifies the
+six SHA-256 values, compares the standalone ELF, replays a synthetic
+session and uninstalls on **AlmaLinux 9.0** (early RHEL 9-compatible
+userspace, not RHEL certification) and **Debian 11** using frozen amd64
+image manifests. These containers share a runner kernel. Compatibility
+of live observation on a distributor's booted kernel requires separate
+kernel, hook, BTF, privilege and loss verification. The existing native
+target and privileged project CI are unchanged.
+
+`SOURCE_DATE_EPOCH` defaults to the packaging checkout's commit time;
+repeatability of packaging *the same staged bytes* is distinct from
+reproducibility of rebuilding the whole Rust/BPF toolchain. This workflow
+uploads unsigned review candidates as Actions artifacts, never GitHub
+release assets. Publishing, signing/attestation and tagging remain
+separate owner decisions.

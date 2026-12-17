@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kryprobe.local/schemas/workload-report-v5.schema.json",
+  "title": "kryprobe.workload-report.v5",
+  "description": "Native ahash/final counted readiness. Payload definitions shared with the prior immutable schema; a digest is never relabeled.",
+  "type": "object",
+  "required": [
+    "schema",
+    "session",
+    "interval",
+    "profile",
+    "boundary",
+    "dictionary",
+    "contexts",
+    "ledger",
+    "partition",
+    "selectors",
+    "scope",
+    "metadata",
+    "coverage",
+    "window",
+    "readiness",
+    "pre_live_count"
+  ],
+  "properties": {
+    "schema": {
+      "const": "kryprobe.workload-report.v5"
+    },
+    "session": {
+      "$ref": "workload-report-v4.schema.json#/properties/session"
+    },
+    "interval": {
+      "$ref": "workload-report-v4.schema.json#/properties/interval"
+    },
+    "profile": {
+      "const": "api-returns"
+    },
+    "boundary": {
+      "const": "api_return"
+    },
+    "dictionary": {
+      "$ref": "workload-report-v4.schema.json#/properties/dictionary"
+    },
+    "contexts": {
+      "$ref": "workload-report-v4.schema.json#/properties/contexts"
+    },
+    "ledger": {
+      "$ref": "workload-report-v4.schema.json#/properties/ledger"
+    },
+    "partition": {
+      "$ref": "workload-report-v4.schema.json#/properties/partition"
+    },
+    "selectors": {
+      "$ref": "workload-report-v4.schema.json#/properties/selectors"
+    },
+    "scope": {
+      "$ref": "workload-report-v4.schema.json#/properties/scope"
+    },
+    "metadata": {
+      "$ref": "workload-report-v4.schema.json#/properties/metadata"
+    },
+    "coverage": {
+      "$ref": "workload-report-v4.schema.json#/properties/coverage"
+    },
+    "window": {
+      "$ref": "workload-report-v4.schema.json#/properties/window"
+    },
+    "readiness": {
+      "type": "object",
+      "required": [
+        "canary_seen",
+        "canary_expected",
+        "counted_family",
+        "counted_op",
+        "counted_algorithm",
+        "attach_coverage",
+        "live_since_ns",
+        "failure_reason",
+        "foreign_error_rows",
+        "driven_agg_calls",
+        "driven_who_calls",
+        "ktot_gap",
+        "capture_tgid"
+      ],
+      "properties": {
+        "canary_seen": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/canary_seen"
+        },
+        "canary_expected": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/canary_expected"
+        },
+        "counted_family": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/counted_family"
+        },
+        "counted_op": {
+          "const": "final"
+        },
+        "counted_algorithm": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/counted_algorithm"
+        },
+        "attach_coverage": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/attach_coverage"
+        },
+        "live_since_ns": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/live_since_ns"
+        },
+        "failure_reason": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/failure_reason"
+        },
+        "foreign_error_rows": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/foreign_error_rows"
+        },
+        "driven_agg_calls": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/driven_agg_calls"
+        },
+        "driven_who_calls": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/driven_who_calls"
+        },
+        "ktot_gap": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/ktot_gap"
+        },
+        "capture_tgid": {
+          "$ref": "workload-report-v4.schema.json#/properties/readiness/properties/capture_tgid"
+        }
+      },
+      "additionalProperties": false
+    },
+    "pre_live_count": {
+      "$ref": "workload-report-v4.schema.json#/properties/pre_live_count"
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "$ref": "workload-report-v4.schema.json#/allOf/0"
+    },
+    {
+      "$ref": "workload-report-v4.schema.json#/allOf/1"
+    }
+  ]
+}

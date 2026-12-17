@@ -10,6 +10,7 @@ pub mod mint;
 mod oracle;
 pub mod refused;
 mod scm;
+
 pub mod smoke;
 mod spawn;
 mod userns;
@@ -31,6 +32,30 @@ use std::fmt;
 use std::os::fd::{BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+
+/// One borrowed datagram iovec and an optional bounded control area.
+/// glibc and musl expose the same kernel ABI with different field types
+/// and private padding. Zero-initialize the whole header, including pads.
+fn message_header(
+    iov: *mut libc::iovec,
+    control: *mut libc::c_void,
+    control_bytes: u32,
+) -> libc::msghdr {
+    // SAFETY: msghdr is a C structure of pointers and integer lengths;
+    // all-zero is a valid, empty message header on Linux.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = control_bytes as _;
+    msg
+}
+
+/// Widen the platform-specific kernel control length to a slice size.
+#[allow(clippy::unnecessary_cast)] // u32 on musl, usize on glibc.
+fn control_bytes(msg: &libc::msghdr) -> usize {
+    msg.msg_controllen as usize
+}
 
 /// Delegation axes from `allowed_*` fdinfo lines (all `0x`-hex `u64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

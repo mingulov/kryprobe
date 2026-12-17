@@ -7,6 +7,24 @@ any schema change requires an ADR plus a version bump.
 
 ## Unreleased
 
+- Long-running API-return captures resolve caller stack symbols at the final
+  sample, rather than reading the whole kernel symbol table every tick.
+  Captures without caller frames need no symbol table. Output is unchanged.
+
+- A staged x86-64 build can target static musl (`packaging/build-release.sh
+  --portable`); the CLI, workload helper and test fixture are each checked
+  for a dynamic interpreter and shared-library dependencies. This removes
+  a userspace dependency, not BPF kernel or privilege requirements.
+- Build a standalone CLI, offline notices and native RPM/DEB candidates
+  from that same pinned stage. Neither package starts a service or grants
+  capabilities when installed.
+
+- A gated API-return capture can qualify an exclusive native SHA-256
+  ahash/final path as well as the original ahash/digest path. Both its
+  readiness gate and terminal reconciliation count the observed operation.
+  New final-only session/v2 and workload/v5 receipts preserve the native
+  evidence. Existing digest receipts and ungated output keep their formats.
+
 - Workload metadata resolution preserves the exact first fitting response while
   avoiding repeated complete JSON encodings under the 64 KiB wire budget.
 

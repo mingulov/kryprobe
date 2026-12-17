@@ -32,15 +32,11 @@ pub(super) fn send_fd(sock: BorrowedFd<'_>, fd: RawFd) -> Result<(), TokenError>
         iov_base: byte.as_ptr().cast_mut().cast(),
         iov_len: 1,
     };
-    let msg = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: std::ptr::addr_of!(iov).cast_mut(),
-        msg_iovlen: 1,
-        msg_control: cmsg.as_mut_ptr().cast(),
-        msg_controllen: CMSG_SPACE,
-        msg_flags: 0,
-    };
+    let msg = super::message_header(
+        std::ptr::addr_of!(iov).cast_mut(),
+        cmsg.as_mut_ptr().cast(),
+        CMSG_SPACE as u32,
+    );
     // SAFETY: msg borrows live iov/cmsg; kernel copies synchronously.
     let rc = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
     if rc != 1 {
@@ -73,15 +69,7 @@ pub(super) fn recv_fd(sock: BorrowedFd<'_>) -> Result<OwnedFd, TokenError> {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: 1,
     };
-    let mut msg = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &mut iov,
-        msg_iovlen: 1,
-        msg_control: cmsg.as_mut_ptr().cast(),
-        msg_controllen: CMSG_SPACE,
-        msg_flags: 0,
-    };
+    let mut msg = super::message_header(&mut iov, cmsg.as_mut_ptr().cast(), CMSG_SPACE as u32);
     // `MSG_CMSG_CLOEXEC`: SCM_RIGHTS receipts (the token fd) are
     // CLOEXEC at creation, so they can never leak through a later
     // exec (spawn discipline); sending over them is unaffected.
@@ -90,7 +78,7 @@ pub(super) fn recv_fd(sock: BorrowedFd<'_>) -> Result<OwnedFd, TokenError> {
     if rc < 0 {
         return Err(closed("scm-recv", crate::probe::bpf_sys::last_errno()));
     }
-    if rc != 1 || msg.msg_controllen < CMSG_LEN {
+    if rc != 1 || super::control_bytes(&msg) < CMSG_LEN {
         return Err(closed("scm-short", libc::EPROTO));
     }
     let len = usize::from_ne_bytes(cmsg_int(&cmsg, 0)?);

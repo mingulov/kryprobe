@@ -96,8 +96,9 @@ program ordinal (9) and `KDROPS` one per ordinal × site (72 =
 share a (slot, lane) pair and plain load/store is exact without
 atomics (ADR-0013). Ordinals live in `kryprobe-abi` with a
 GPL-2.0-safe twin in `kcrypto.rs`, pinned by `kprog_lanes.rs`.
-Who attribution joins ident rows against per-tick kallsyms
-(parsed once per tick, 2B-C2) with a cross-tick join cache.
+Running caller-map walks retain their validation and ID accounting. Only the
+terminal sample renders caller rows, reading and parsing one fresh kernel
+symbol table if at least one caller has captured stack frames.
 Render reads typed payload keys (`payload_keys`); policy
 evaluates the same observations against YAML rules.
 
