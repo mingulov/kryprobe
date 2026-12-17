@@ -5,6 +5,13 @@ All notable user-facing changes to the KryProbe thin spine. The
 `kryprobe.event/v0` session schema is frozen and never appears here;
 any schema change requires an ADR plus a version bump.
 
+## 0.5.1
+
+- The package is built from the tag by GitHub Actions and has a build
+  attestation. `gh attestation verify <file> --repo mingulov/kryprobe`
+  checks it.
+- No change to what KryProbe observes or reports.
+
 ## 0.5.0
 
 - Request-lifecycle records (Linux 7.x) carry transform flags, including
