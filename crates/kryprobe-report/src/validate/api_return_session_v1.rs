@@ -23,6 +23,9 @@ use serde_json::{Map, Value};
 /// The api-return-session-v1 schema id: the dispatch const.
 pub const SCHEMA_ID: &str = "kryprobe.api-return-session/v1";
 
+/// Final-route receipt. It cannot be encoded as digest-only session/v1.
+pub const FINAL_SCHEMA_ID: &str = "kryprobe.api-return-session/v2";
+
 /// The v1 schema bytes compiled into this crate.
 const EMBEDDED_SCHEMA: &str = include_str!("../../../../schemas/api-return-session-v1.schema.json");
 
@@ -80,6 +83,12 @@ pub fn dispatch_schema(schema: &str) -> Result<(), String> {
 /// [`validate_api_return_session`]. Diagnostics carry counts and
 /// static rules only, never input bytes.
 pub fn validate_bytes(bytes: &[u8]) -> Result<(), String> {
+    read_validated(bytes, false).map(|_| ())
+}
+
+/// Parse bounded input only once and choose the operation by its version,
+/// never from an untrusted readiness claim.
+fn read_validated(bytes: &[u8], allow_final: bool) -> Result<Value, String> {
     if bytes.len() > MAX_API_RETURN_SESSION_BYTES {
         return Err(format!(
             "api-return session exceeds {MAX_API_RETURN_SESSION_BYTES} bytes"
@@ -87,12 +96,15 @@ pub fn validate_bytes(bytes: &[u8]) -> Result<(), String> {
     }
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| format!("document is not valid JSON for schema '{SCHEMA_ID}'"))?;
-    let findings = validate_api_return_session(&value);
+    let final_route =
+        allow_final && value.get("schema").and_then(Value::as_str) == Some(FINAL_SCHEMA_ID);
+    let findings = validate_session_shape(&value, final_route);
     if findings.is_empty() {
-        Ok(())
+        Ok(value)
     } else {
+        let version = if final_route { "v2" } else { "v1" };
         Err(format!(
-            "api-return-session-v1 schema defects: {}",
+            "api-return-session-{version} schema defects: {}",
             findings.len()
         ))
     }
@@ -355,22 +367,20 @@ impl ApiReturnSession {
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, String> {
         let bytes = serde_json::to_vec(&self.to_value())
             .map_err(|_| format!("session does not encode for schema '{SCHEMA_ID}'"))?;
-        validate_bytes(&bytes)?;
+        read_validated(&bytes, true)?;
         Ok(bytes)
     }
 
     /// Decode stored bytes (validated first; refusals are static
     /// counts/rules, never input bytes).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        validate_bytes(bytes)?;
-        let value: Value = serde_json::from_slice(bytes)
-            .map_err(|_| format!("document is not valid JSON for schema '{SCHEMA_ID}'"))?;
+        let value = read_validated(bytes, true)?;
         Self::from_value(&value)
     }
 
     fn to_value(&self) -> Value {
         serde_json::json!({
-            "schema": SCHEMA_ID,
+            "schema": if self.readiness.counted_op == "final" { FINAL_SCHEMA_ID } else { SCHEMA_ID },
             "session": {
                 "session_id": self.session_id,
                 "kernel_identity": self.kernel_identity,
@@ -629,6 +639,7 @@ pub(crate) struct ReadinessFacts {
 pub(crate) fn validate_readiness(
     readiness: &Map<String, Value>,
     findings: &mut Vec<V2Finding>,
+    expected_op: &'static str,
 ) -> ReadinessFacts {
     closed_shape(
         readiness,
@@ -661,7 +672,7 @@ pub(crate) fn validate_readiness(
     }
     for (key, want) in [
         ("counted_family", "ahash"),
-        ("counted_op", "digest"),
+        ("counted_op", expected_op),
         ("counted_algorithm", "sha256"),
     ] {
         if readiness.get(key).and_then(Value::as_str) != Some(want) {
@@ -897,10 +908,20 @@ pub(crate) fn uint_shape(
 /// included) are shape defects here, matching the typed decoder's
 /// refusal.
 pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
+    validate_session_shape(payload, false)
+}
+
+fn validate_session_shape(payload: &Value, final_route: bool) -> Vec<V2Finding> {
     let Some(obj) = payload.as_object() else {
         return vec![V2Finding::NotAnObject];
     };
-    if obj.get("schema").and_then(Value::as_str) != Some(SCHEMA_ID) {
+    if obj.get("schema").and_then(Value::as_str)
+        != Some(if final_route {
+            FINAL_SCHEMA_ID
+        } else {
+            SCHEMA_ID
+        })
+    {
         return vec![V2Finding::UnknownVersion];
     }
     let mut findings = Vec::new();
@@ -998,7 +1019,11 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
     let mut live_declared = false;
     let mut failure_present = false;
     if let Some(readiness) = obj.get("readiness").and_then(Value::as_object) {
-        let facts = validate_readiness(readiness, &mut findings);
+        let facts = validate_readiness(
+            readiness,
+            &mut findings,
+            if final_route { "final" } else { "digest" },
+        );
         live_declared = facts.live_declared;
         live_since = facts.live_since;
         failure_present = facts.failure_present;
@@ -1013,7 +1038,7 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         }
     }
     validate_rows(obj, live_since, live_declared, interval, &mut findings);
-    if live_declared && !canary_rows_retained(obj) {
+    if live_declared && !canary_rows_retained(obj, final_route) {
         findings.push(V2Finding::InvalidCombination {
             detail: "complete session without its 32 pre-live canary calls".to_string(),
         });
@@ -1031,9 +1056,9 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
 
 /// Whether a complete session still holds the canary calls its receipt
 /// counted: exactly 32 pre-live calls of the capturing process (ahash
-/// digest sha256), all successful. The live gate refuses anything else.
+/// SHA-256 on this schema’s native completion), all successful. The live gate refuses anything else.
 /// Failed and interrupted sessions already say their evidence is short.
-fn canary_rows_retained(obj: &Map<String, Value>) -> bool {
+fn canary_rows_retained(obj: &Map<String, Value>, final_route: bool) -> bool {
     if obj
         .get("terminal")
         .and_then(|t| t.get("state"))
@@ -1052,11 +1077,11 @@ fn canary_rows_retained(obj: &Map<String, Value>) -> bool {
         row["phase"] == "pre_live"
             && row["tgid"] == *capture_tgid
             && row["family"] == 3
-            && row["op"] == 5
+            && (row["op"] == 5 || (final_route && row["op"] == 8))
             && row["algorithm"] == "sha256"
     });
     let calls = canary.try_fold(0u64, |sum, row| {
-        if row["result"] != 0 {
+        if row["result"] != 0 || (final_route && row["op"] != 8) {
             return None;
         }
         sum.checked_add(digits_u64(row.get("calls"))?)

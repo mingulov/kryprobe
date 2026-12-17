@@ -32,6 +32,9 @@ use std::collections::HashMap;
 /// The workload-report-v4 schema id: the dispatch const.
 pub const SCHEMA_ID: &str = "kryprobe.workload-report.v4";
 
+/// V5 carries a verified native ahash/final readiness receipt explicitly.
+pub const FINAL_SCHEMA_ID: &str = "kryprobe.workload-report.v5";
+
 /// The v4 schema bytes compiled into this crate.
 const EMBEDDED_SCHEMA: &str = include_str!("../../../../schemas/workload-report-v4.schema.json");
 
@@ -298,13 +301,34 @@ fn key_length_shape_ok(value: &Value) -> bool {
 /// through the v3 validator. Fail-closed.
 #[must_use]
 pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
+    validate_workload_shape(payload, false)
+}
+
+/// Same measurement structure as v4, but a mandatory final-route receipt.
+pub fn validate_workload_v5(payload: &Value) -> Vec<V2Finding> {
+    validate_workload_shape(payload, true)
+}
+
+fn validate_workload_shape(payload: &Value, final_route: bool) -> Vec<V2Finding> {
     let Some(obj) = payload.as_object() else {
         return vec![V2Finding::NotAnObject];
     };
-    if obj.get("schema").and_then(Value::as_str) != Some(SCHEMA_ID) {
+    if obj.get("schema").and_then(Value::as_str)
+        != Some(if final_route {
+            FINAL_SCHEMA_ID
+        } else {
+            SCHEMA_ID
+        })
+    {
         return vec![V2Finding::UnknownVersion];
     }
     let mut findings = Vec::new();
+    if final_route && obj.get("boundary").and_then(Value::as_str) != Some("api_return") {
+        findings.push(bad_shape("boundary", "api_return on final-route readiness"));
+    }
+    if final_route && !obj.get("readiness").is_some_and(Value::is_object) {
+        findings.push(bad_shape("readiness", "final-route receipt"));
+    }
     // Boundary declaration (v0.5.0 round 2): v4 declares exactly
     // `api_return` (the v3 subset boundary) or `lifecycle` (the
     // lifecycle-backed path). A present-but-undeclared string word
@@ -507,7 +531,11 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
         });
     }
     if let Some(readiness) = obj.get("readiness").and_then(Value::as_object) {
-        let facts = validate_readiness(readiness, &mut findings);
+        let facts = validate_readiness(
+            readiness,
+            &mut findings,
+            if final_route { "final" } else { "digest" },
+        );
         if facts.live_declared
             && let (Some(start), Some(live)) = (interval_digits(obj, "start_ns"), facts.live_since)
             && start != live

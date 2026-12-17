@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kryprobe.local/schemas/api-return-session-v2.schema.json",
+  "title": "kryprobe.api-return-session/v2",
+  "description": "Native ahash/final counted readiness. Payload definitions shared with the prior immutable schema; a digest is never relabeled.",
+  "type": "object",
+  "required": [
+    "schema",
+    "session",
+    "interval",
+    "readiness",
+    "rows",
+    "terminal"
+  ],
+  "properties": {
+    "schema": {
+      "const": "kryprobe.api-return-session/v2"
+    },
+    "session": {
+      "$ref": "api-return-session-v1.schema.json#/properties/session"
+    },
+    "interval": {
+      "$ref": "api-return-session-v1.schema.json#/properties/interval"
+    },
+    "readiness": {
+      "type": "object",
+      "required": [
+        "canary_seen",
+        "canary_expected",
+        "counted_family",
+        "counted_op",
+        "counted_algorithm",
+        "attach_coverage",
+        "live_since_ns",
+        "failure_reason",
+        "foreign_error_rows",
+        "driven_agg_calls",
+        "driven_who_calls",
+        "ktot_gap",
+        "capture_tgid"
+      ],
+      "properties": {
+        "canary_seen": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/canary_seen"
+        },
+        "canary_expected": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/canary_expected"
+        },
+        "counted_family": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/counted_family"
+        },
+        "counted_op": {
+          "const": "final"
+        },
+        "counted_algorithm": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/counted_algorithm"
+        },
+        "attach_coverage": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/attach_coverage"
+        },
+        "live_since_ns": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/live_since_ns"
+        },
+        "failure_reason": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/failure_reason"
+        },
+        "foreign_error_rows": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/foreign_error_rows"
+        },
+        "driven_agg_calls": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/driven_agg_calls"
+        },
+        "driven_who_calls": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/driven_who_calls"
+        },
+        "ktot_gap": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/ktot_gap"
+        },
+        "capture_tgid": {
+          "$ref": "api-return-session-v1.schema.json#/properties/readiness/properties/capture_tgid"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rows": {
+      "$ref": "api-return-session-v1.schema.json#/properties/rows"
+    },
+    "terminal": {
+      "$ref": "api-return-session-v1.schema.json#/properties/terminal"
+    }
+  },
+  "additionalProperties": false
+}
