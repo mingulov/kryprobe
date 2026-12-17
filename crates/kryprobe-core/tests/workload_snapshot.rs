@@ -1054,3 +1054,75 @@ fn schema_invalid_evidence_method_refuses_decode() {
         "in-vocabulary method on Unresolved must still decode"
     );
 }
+
+/// A second match at the very end changes the result; a nonmatching
+/// row between the two must not be mistaken for end-of-input.
+#[test]
+fn lookup_guards_late_duplicate() {
+    use kryprobe_core::workload::{MAX_METADATA_ENTRIES, resolve};
+    let req = request_with_capture(vec![key(KERNEL_A, 1)], 1200, 1300);
+    let valid = Some(ValidityInterval::monotonic(1000, 2000));
+    let mut snap = snapshot(
+        KernelIdentity::Known(KERNEL_A.to_string()),
+        (1..=MAX_METADATA_ENTRIES as u64)
+            .map(|id| entry(id, valid))
+            .collect(),
+    );
+    snap.validate_wire().unwrap();
+    let single = resolve(&req, &snap).unwrap();
+    assert_eq!(
+        single.associations[0].evidence.status,
+        AttributionStatus::Asserted
+    );
+    snap.entries.last_mut().unwrap().cgroup_id = Some(1);
+    let repeated = resolve(&req, &snap).unwrap();
+    assert_eq!(
+        repeated.associations[0].evidence.status,
+        AttributionStatus::Ambiguous
+    );
+    assert!(!repeated.associations[0].identity.is_resolved());
+}
+
+/// A fully classified request key does not make later metadata optional.
+#[test]
+fn lookup_guards_validate_unrelated_tail() {
+    use kryprobe_core::workload::{MetadataUnavailable, PodRef, resolve};
+    let req = request(vec![key(KERNEL_A, 1)]);
+    let mut tail = entry(2, None);
+    tail.cluster = Some("east".into());
+    tail.pod = Some(PodRef {
+        cluster: "west".into(),
+        name: "sample".into(),
+        namespace: "default".into(),
+        uid: "u".into(),
+    });
+    let mut snap = snapshot(
+        KernelIdentity::Known(KERNEL_A.to_string()),
+        vec![entry(1, None), entry(1, None), tail],
+    );
+    assert_eq!(resolve(&req, &snap), Err(MetadataUnavailable::ParseFailed));
+    snap.entries.last_mut().unwrap().cluster = Some("west".into());
+    assert_eq!(
+        resolve(&req, &snap).unwrap().associations[0]
+            .evidence
+            .status,
+        AttributionStatus::Ambiguous
+    );
+}
+
+/// Size means encoded JSON bytes, not character count or pre-escape bytes.
+#[test]
+fn lookup_guards_encoded_size_with_escaping() {
+    use kryprobe_core::workload::{encode_response, resolve};
+    let req = request_with_capture(vec![key(KERNEL_A, 1)], 1200, 1300);
+    let mut item = entry(1, Some(ValidityInterval::monotonic(1000, 2000)));
+    item.node = Some("Å\"\\\n".into());
+    let snap = snapshot(KernelIdentity::Known(KERNEL_A.to_string()), vec![item]);
+    let response = resolve(&req, &snap).unwrap();
+    assert_eq!(
+        response.associations[0].identity.node.as_deref(),
+        Some("Å\"\\\n")
+    );
+    let wire = encode_response(&response).unwrap();
+    assert_eq!(response.encoded_len().unwrap(), wire.len());
+}

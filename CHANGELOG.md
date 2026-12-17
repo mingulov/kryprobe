@@ -5,6 +5,11 @@ All notable user-facing changes to the KryProbe thin spine. The
 `kryprobe.event/v0` session schema is frozen and never appears here;
 any schema change requires an ADR plus a version bump.
 
+## Unreleased
+
+- Workload metadata resolution preserves the exact first fitting response while
+  avoiding repeated complete JSON encodings under the 64 KiB wire budget.
+
 ## 0.5.1
 
 - The package is built from the tag by GitHub Actions and has a build
