@@ -90,6 +90,7 @@ def verify(transcript):
                 key = (payload["key_hash"], payload["tgid"])
                 calls = payload["calls"]
                 need(type(calls) is int and calls >= 0, "invalid visible who count")
+                need(key not in visible, "duplicate visible who row")
                 visible[key] = calls
         need(visible == expected_visible, "filtered the wrong key/count")
         # A comparison of an empty measured partition would be vacuous. Seven
@@ -98,7 +99,7 @@ def verify(transcript):
         need(witness>0 and witness!=ready["capture_tgid"], "missing independent workload")
         measured_sha=[x for x in s["rows"] if x["phase"]=="measured" and x["tgid"]==witness
                       and x["family"]==3 and x["algorithm"]=="sha256" and x["op"] in (5,8)]
-        need(measured_sha and all(x["result"]==0 for x in measured_sha) and
+        need(measured_sha and all(x["op"]==opcode and x["result"]==0 for x in measured_sha) and
              sum(int(x["calls"]) for x in measured_sha)==7, "external SHA-256 workload not preserved")
         e=r["excluded_selftest"]
         need(e == {"excluded_rows": len(excluded), "excluded_calls": sum(raw[k] for k in excluded),

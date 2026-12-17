@@ -32,7 +32,12 @@ fi
 wait "$watcher"; rc=$?; echo "KQ:live=$rc"
 if [ "$rc" != 0 ] && [ "$rc" != 3 ]; then
     # A short *guest-only* diagnostic; no full capture or external payload.
-    head -c 2048 /run/capture.err; echo; finish 0
+    # This stream remains inside the ephemeral host console file. Only
+    # diagnostics.py's small, audited vocabulary can enter public job logs.
+    head -c 32768 /run/capture.err > /run/error
+    emit stderr /run/error
+    [ ! -f /run/session ] || emit refusal /run/session
+    finish 0
 fi
 "$K" report /run/session > /run/replay 2>/run/replay.err
 rc=$?; echo "KQ:replay_exit=$rc"

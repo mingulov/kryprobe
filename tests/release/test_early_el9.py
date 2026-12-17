@@ -28,7 +28,7 @@ def transcript(session=D, report=R, replay=None, live=0, release=None):
 class ReceiptTests(unittest.TestCase):
     def test_both_routes(self):
         for op,schema,opcode in (("digest","v1",5),("final","v2",8)):
-            s=copy.deepcopy(D);s["readiness"]["counted_op"]=op;s["schema"]="kryprobe.api-return-session/"+schema;s["rows"][0]["op"]=opcode
+            s=copy.deepcopy(D);s["readiness"]["counted_op"]=op;s["schema"]="kryprobe.api-return-session/"+schema;s["rows"][0]["op"]=opcode;s["rows"][-1]["op"]=opcode
             self.assertEqual(qa.verify(transcript(s))["route"],op)
     def test_broken(self):
         cases = [transcript(live=4), transcript(release="5.14"),transcript().replace(b"KQ:done=1",b"KQ:done=0"),transcript()+b"KQ:done=1\n",transcript(replay={})]
@@ -42,6 +42,9 @@ class ReceiptTests(unittest.TestCase):
             bad=copy.deepcopy(R)
             bad["observations"][0]["backend_payload"][field] = value
             cases.append(transcript(report=bad))
+        dup=copy.deepcopy(R);dup["observations"].append(copy.deepcopy(dup["observations"][0]));cases.append(transcript(report=dup))
+        mixed=copy.deepcopy(D); last=mixed["rows"][-1];last["calls"]="6";parallel=copy.deepcopy(last);parallel["op"]=8;parallel["calls"]="1";mixed["rows"].append(parallel)
+        cases.append(transcript(mixed))
         for bad in cases:
             with self.subTest(bad=bad[-30:]),self.assertRaises(ValueError):qa.verify(bad)
 

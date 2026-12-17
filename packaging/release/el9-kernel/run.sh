@@ -33,17 +33,6 @@ if timeout --kill-after=6s 360s qemu-system-x86_64 \
 fi
 # Only an allowlisted guest reason and fixed stage markers leave this private
 # guest console. Never publish raw sessions/replay or arbitrary console text.
-python3 -B - serial.log <<'PY'
-import pathlib, re, sys
-p=pathlib.Path(sys.argv[1])
-if p.exists():
-    for line in p.open("rb"):
-        if re.fullmatch(rb"KQ:(?:live|replay_exit|done)=[0-9]{1,3}\r?\n?",line):
-            print(line.decode("ascii").rstrip(),file=sys.stderr)
-        for reason in (b"canary_shape_final",b"canary_shape_mixed",b"bpf_btf_unreadable",
-                       b"kcrypto_object_unreadable",b"Permission denied",b"Invalid argument",
-                       b"Kernel panic",b"Unknown BTF",b"no route",b"not supported"):
-            if reason.lower() in line.lower(): print("guest diagnostic:",reason.decode("ascii"),file=sys.stderr)
-PY
+python3 -B "$fixture/diagnostics.py" serial.log
 echo "Early EL9 not qualified: kernel boot, native readiness, terminal accounting, filtering or replay did not verify." >&2
 exit 1
