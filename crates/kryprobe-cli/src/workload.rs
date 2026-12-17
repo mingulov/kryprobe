@@ -26,7 +26,7 @@ use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_core::evidence::NativeObservation;
 use kryprobe_core::ids::ObservationId;
 use kryprobe_core::kcrypto::{
-    AeadRowEvidence, KeyLenState, SetkeyPresence, TfmFlagsState, aead_evidence_from_fold,
+    AeadRowEvidence, KeyLenState, LenState, SetkeyPresence, TfmFlagsState, aead_evidence_from_fold,
     keylen_state_from_tallies,
 };
 use kryprobe_core::workload::{
@@ -257,8 +257,8 @@ pub enum WorkloadError {
     /// partial/mistyped carried tuple, or a duplicated claim).
     /// Diagnostics are static: they name the rule, never input bytes.
     LifecycleEvidence(LifecycleEvidenceError),
-    /// Two KCTX rows share one `(kh, tgid)` and both span the
-    /// `live_since` split: the boundary calls cannot attribute to
+    /// Two KCTX rows share one `(kh, tgid)` and both reach into the
+    /// `live_since` split or its read: the boundary calls cannot attribute to
     /// either row (cgroup migration or tgid reuse across the
     /// millisecond-scale live instant). The split refuses rather
     /// than misattribute.
@@ -318,6 +318,10 @@ pub fn execution_kind_for_ctx(ctx: u8) -> ExecutionKind {
 /// different natives refuses ([`WorkloadError::NativeUnknown`] /
 /// [`WorkloadError::AmbiguousNative`]) — `kh` alone is an index, never
 /// identity, so joins retain ambiguity instead of guessing.
+///
+/// A context without a counted call is no row. The AEAD length program
+/// leaves one behind when the closing fence turns its main program away,
+/// and then no native may exist for it either.
 pub fn join_ctx_rows(
     ctx: &[CtxSnapshot],
     natives: &[ParsedNative],
@@ -333,7 +337,7 @@ pub fn join_ctx_rows(
         }
     }
     let mut rows = Vec::with_capacity(ctx.len());
-    for row in ctx {
+    for row in ctx.iter().filter(|row| row.val.calls > 0) {
         let key = &row.key;
         let Some(native) = by_kh.get(&key.kh) else {
             return Err(WorkloadError::NativeUnknown(key.kh));
@@ -388,6 +392,8 @@ pub struct LiveSplit {
     /// fully pre-live, rows starting at/after it are fully
     /// measured, rows spanning it subtract their boundary share.
     pub live_since_ns: u64,
+    /// When the boundary read ended (not before `live_since_ns`).
+    pub read_end_ns: u64,
     /// Cumulative boundary calls per `(kh, tgid)`.
     pub who_calls: Vec<(u64, u32, u64)>,
     /// Cumulative KTOT calls at the split (the measured-ledger
@@ -410,7 +416,13 @@ pub struct LiveSplit {
 /// Rows whose terminal calls split to zero drop (no zero-call
 /// rows). Two KCTX rows sharing one `(kh, tgid)` that BOTH span
 /// the split refuse ([`WorkloadError::AmbiguousLiveBoundary`]) —
-/// the boundary cannot attribute between them.
+/// the boundary cannot attribute between them. The same holds when one
+/// spans it and another began while the boundary was being read.
+///
+/// The totals and the callers are read one after the other, so calls
+/// made meanwhile can be in one and not in the other: the row sum can
+/// differ from `system_total` either way. The live ledger is unproven
+/// and says `gap_unreconciled`.
 pub fn split_capture_at_live(
     capture: &WorkloadCapture,
     split: &LiveSplit,
@@ -436,17 +448,19 @@ pub fn split_capture_at_live(
     for ((kh, tgid), indices) in &groups {
         let mut pre_sum = 0u64;
         let mut spanning = 0usize;
+        let mut during_read = false;
         for index in indices {
             let row = &capture.rows[*index];
             if row.last_ns < live {
                 pre_sum = pre_sum.saturating_add(row.calls);
             } else if row.first_ns < live {
                 spanning += 1;
+            } else {
+                // Fully measured rows keep their terminal counts.
+                during_read |= row.first_ns <= split.read_end_ns;
             }
-            // Fully measured rows (`first_ns >= live`) keep their
-            // terminal counts untouched.
         }
-        if spanning > 1 {
+        if spanning > 1 || (spanning == 1 && during_read) {
             return Err(WorkloadError::AmbiguousLiveBoundary {
                 kh: *kh,
                 tgid: *tgid,
@@ -720,6 +734,15 @@ pub fn input_rows_joined(
             }
         })
         .collect()
+}
+
+/// Whether the capture observed a length or a setkey result for this row.
+fn has_length_evidence(row: &ReportRowInput) -> bool {
+    let lens = &row.aead_lengths;
+    [&lens.assoclen, &lens.cryptlen, &lens.authsize]
+        .iter()
+        .any(|lens| !matches!(lens, LenState::Unknown(_)))
+        || !matches!(row.key_length, KeyLenState::Unknown(_))
 }
 
 /// Attach PROVED lifecycle transform evidence onto assembly rows
@@ -1120,6 +1143,7 @@ pub fn finish_workload_report(
                 capture,
                 &LiveSplit {
                     live_since_ns: boundary.live_since_ns,
+                    read_end_ns: boundary.read_end_ns,
                     who_calls: boundary
                         .who
                         .iter()
@@ -1304,32 +1328,46 @@ fn finish_with_response(
     display_names: Option<DisplayNames>,
     outcome: &LiveOutcome,
 ) -> Result<WorkloadFinish, WorkloadError> {
+    // Ungated length evidence: gated rows stay absent-default because
+    // their tails are terminal-cumulative and unsplittable at
+    // `live_since` (no boundary tails exist to subtract — the receipt
+    // carries the v4-ness instead).
+    let join = if outcome.live_boundary.is_none() {
+        capture.len_join.as_ref()
+    } else {
+        None
+    };
+    let mut rows = input_rows_joined(&capture.rows, resolutions, join);
+    let evidence = rows.iter().any(has_length_evidence);
     // P2C window: gated captures always carry a window (Complete
     // on full-length runs — receipts force v4); ungated captures
-    // carry one only when SIGINT cut the window (v3 bytes).
+    // carry one when they were cut short (v3 bytes) or observed a
+    // length (v4 — older formats cannot carry it).
     // Requested comes from the caller config (`None` = unbounded);
     // actual is the report interval length; stop names the cut (the
     // R4 reason when the gate itself was cut, `sigint` when the
-    // window was cut post-live). The length join runs only behind
-    // an UNGATED window with a snapshotted bundle: gated rows stay
-    // absent-default because their tails are terminal-cumulative
-    // and unsplittable at `live_since` (no boundary tails exist to
-    // subtract — the receipt carries the v4-ness instead).
+    // window was cut post-live).
     let gated = outcome.canary_receipt.is_some();
-    let window = if gated || outcome.interrupted {
-        let stop_reason = if outcome.interrupted {
+    // A capture that ran its full length but failed its closing loss
+    // check is not complete: say so, with the reason the session gives.
+    let failed = outcome.closing_failure().map(str::to_owned);
+    let cut = outcome.interrupted || failed.is_some();
+    let window = if gated || cut || evidence {
+        let stop_reason = if failed.is_some() {
+            failed
+        } else if outcome.interrupted {
             Some(
                 outcome
                     .canary_receipt
                     .as_ref()
                     .and_then(|receipt| receipt.failure_reason.clone())
-                    .unwrap_or_else(|| "sigint".to_owned()),
+                    .unwrap_or_else(|| kryprobe_privilege::host::stop_signal_reason().to_owned()),
             )
         } else {
             None
         };
         Some(WorkloadWindow {
-            state: if outcome.interrupted {
+            state: if cut {
                 WindowState::Interrupted
             } else {
                 WindowState::Complete
@@ -1347,11 +1385,10 @@ fn finish_with_response(
     } else {
         None
     };
-    let join = if window.is_some() && outcome.live_boundary.is_none() {
-        capture.len_join.as_ref()
-    } else {
-        None
-    };
+    if window.is_none() {
+        // v2 carries no length evidence, not even a reason it is unknown.
+        rows = input_rows_joined(&capture.rows, resolutions, None);
+    }
     // P2C readiness carry-over: the gated receipt plus the retained
     // pre-live row count (both or neither — ungated captures carry
     // no receipt, and assembly refuses a half-present pair).
@@ -1383,7 +1420,6 @@ fn finish_with_response(
         .api_session
         .as_ref()
         .map(|session| session.pre_live_count() as u64);
-    let rows = input_rows_joined(&capture.rows, resolutions, join);
     // Capture coverage is partial by construction while the ledger
     // is unproven (Stage 1 disposition: the exact unknown is
     // unavailable, so the capture account is incomplete); correlation
@@ -1670,6 +1706,12 @@ mod tests {
             join_ctx_rows(&[ctx_row(8, 42, 100, 5)], &natives),
             Err(WorkloadError::NativeUnknown(8))
         );
+        // Only a length was read for kh 8: the counted row survives.
+        let mut length_only = ctx_row(8, 42, 100, 0);
+        length_only.val.authsize_known = 1;
+        let rows = join_ctx_rows(&[ctx_row(7, 42, 100, 5), length_only], &natives).expect("joins");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].calls, 5);
         let colliding = vec![
             parsed(7, native(1, "cbc(aes)", Some("aesni"))),
             parsed(7, native(1, "ecb(aes)", Some("aesni"))),
@@ -2413,6 +2455,7 @@ mod tests {
             &capture,
             &LiveSplit {
                 live_since_ns: 500,
+                read_end_ns: 500,
                 who_calls: vec![(7, 100, 30), (9, 101, 10)],
                 totals_calls: 40,
             },
@@ -2430,6 +2473,73 @@ mod tests {
         assert_eq!(measured, 90);
     }
 
+    /// Callers are read after the totals. Calls between the two reads
+    /// never change the ledger: rows and totals stay as they were read.
+    #[test]
+    fn split_never_adds_calls_to_the_total() {
+        let (capture, _) = split_fixture();
+        for (totals_calls, system_total) in [(40, 90), (44, 86)] {
+            let split = split_capture_at_live(
+                &capture,
+                &LiveSplit {
+                    live_since_ns: 500,
+                    read_end_ns: 610,
+                    who_calls: vec![(7, 100, 30), (9, 101, 10), (11, 102, 4)],
+                    totals_calls,
+                },
+            )
+            .expect("splits");
+            let measured: u64 = split.rows.iter().map(|row| row.calls).sum();
+            assert_eq!((measured, split.system_total), (90, system_total));
+        }
+    }
+
+    /// One caller with a spanning row and a second row: exact when the
+    /// second began after the boundary read, ambiguous when it began
+    /// during it.
+    #[test]
+    fn split_refuses_a_second_row_begun_during_the_read() {
+        let terminal = TerminalWorkload {
+            natives: vec![parsed(7, native(1, "cbc(aes)", Some("aesni")))],
+            system_total: 24,
+            system_saturated: false,
+            interval_start_ns: 100,
+            interval_end_ns: 1000,
+        };
+        let capture = join_capture(
+            &terminal,
+            &[
+                ctx_row_span(7, 42, 100, 20, 300, 800),
+                ctx_row_span(7, 43, 100, 4, 505, 506),
+            ],
+            0,
+        )
+        .expect("joins");
+        let split = |read_end_ns, calls| {
+            split_capture_at_live(
+                &capture,
+                &LiveSplit {
+                    live_since_ns: 500,
+                    read_end_ns,
+                    who_calls: vec![(7, 100, calls)],
+                    totals_calls: calls,
+                },
+            )
+        };
+        assert!(matches!(
+            split(510, 14),
+            Err(WorkloadError::AmbiguousLiveBoundary { kh: 7, tgid: 100 })
+        ));
+        let mut calls: Vec<u64> = split(504, 10)
+            .expect("splits")
+            .rows
+            .iter()
+            .map(|row| row.calls)
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(calls, [4, 10]);
+    }
+
     /// A fully-pre group whose boundary overcounts (torn read)
     /// still drops — the terminal truth (last < live) decides, not
     /// the boundary magnitude.
@@ -2440,6 +2550,7 @@ mod tests {
             &capture,
             &LiveSplit {
                 live_since_ns: 500,
+                read_end_ns: 500,
                 who_calls: vec![(7, 100, 999), (9, 101, 10)],
                 totals_calls: 40,
             },
@@ -2476,6 +2587,7 @@ mod tests {
             &capture,
             &LiveSplit {
                 live_since_ns: 500,
+                read_end_ns: 500,
                 who_calls: vec![(7, 100, 15)],
                 totals_calls: 15,
             },
@@ -2566,6 +2678,7 @@ mod tests {
         }
         outcome.live_boundary = Some(LiveBoundary {
             live_since_ns: 500,
+            read_end_ns: 500,
             pre_stamp_ns: 400,
             who: vec![
                 canary::BoundaryWho {
@@ -2620,13 +2733,35 @@ mod tests {
             session_id: SESSION.to_string(),
             kernel_identity: "6.12.0-test".to_string(),
             readiness: readiness.clone(),
-            boundary: vec![kryprobe_report::api_session::SessionBoundaryRow {
-                kh: 7,
-                tgid: 100,
-                calls: 5,
-            }],
+            boundary: vec![
+                kryprobe_report::api_session::SessionBoundaryRow {
+                    kh: 7,
+                    tgid: 100,
+                    calls: 5,
+                },
+                kryprobe_report::api_session::SessionBoundaryRow {
+                    kh: 3,
+                    tgid: 4242,
+                    calls: 32,
+                },
+            ],
             pre_stamp_ns: 400,
             terminal_rows: vec![
+                SessionTerminalRow {
+                    kh: 3,
+                    family: 3,
+                    op: 5,
+                    result: 0,
+                    context: 0,
+                    algorithm: "sha256".to_string(),
+                    driver: None,
+                    cgroup_id: 41,
+                    tgid: 4242,
+                    uid: 0,
+                    start_ns: 444,
+                    execution_kind: kryprobe_core::workload::ExecutionKind::Proc,
+                    calls: 32,
+                },
                 SessionTerminalRow {
                     kh: 7,
                     family: 1,
@@ -2671,7 +2806,7 @@ mod tests {
             },
         })
         .expect("v1 assembles");
-        assert_eq!(session.pre_live_count(), 1);
+        assert_eq!(session.pre_live_count(), 2);
         outcome.api_session = Some(session);
         let opts = WorkloadFinishOpts {
             group_by: GroupBy::Cgroup,
@@ -2689,7 +2824,7 @@ mod tests {
         assert_eq!(window.actual_duration_ns, Some(500));
         assert_eq!(window.stop_reason, None);
         assert_eq!(report.readiness, Some(readiness));
-        assert_eq!(report.pre_live_count, Some(1));
+        assert_eq!(report.pre_live_count, Some(2));
         assert_eq!(report.session.session_id, SESSION);
         assert_eq!(report.interval.start_ns, 500);
         // Measured-only rows: kh 7 keeps 15, kh 9 (fully pre-live
@@ -2697,6 +2832,105 @@ mod tests {
         assert_eq!(report.rows.len(), 1);
         assert_eq!(report.rows[0].calls, 15);
         assert_eq!(report.ledger.system_total, 15);
+
+        // The same full-length window, but its closing check found loss.
+        let session = outcome.api_session.as_mut().expect("session");
+        session.terminal.state = kryprobe_report::ApiTerminalState::Failed;
+        session.terminal.stop_reason = Some("terminal_misses:kernel=7".to_string());
+        let finished = finish_workload_report(&outcome, &opts).expect("finishes");
+        let window = finished.report.window.as_ref().expect("window");
+        assert_eq!(window.state, WindowState::Interrupted);
+        assert_eq!(
+            window.stop_reason.as_deref(),
+            Some("terminal_misses:kernel=7")
+        );
+        let bytes = finished.report.to_json_bytes().expect("encodes");
+        assert_eq!(
+            kryprobe_report::report_from_bytes(&bytes).expect("replays"),
+            finished.report
+        );
+    }
+
+    /// A full-length capture without the gate keeps what it observed
+    /// about lengths, and stays v2 when it observed nothing.
+    #[test]
+    fn completed_capture_keeps_observed_lengths() {
+        use crate::cmd_watch::fixtures::workload_outcome;
+        use kryprobe_abi::kcrypto_agg::VKeyLen;
+        let opts = WorkloadFinishOpts {
+            group_by: GroupBy::Cgroup,
+            filter_cgroup_id: None,
+            metadata_file: None,
+            profile: "api-returns".to_string(),
+            requested_duration_secs: None,
+        };
+        let mut outcome = workload_outcome();
+        let capture = outcome.workload_capture.as_mut().expect("capture");
+        let cbc = capture.rows[0].clone();
+        let key = KCtxKey {
+            kh: cbc.context.kh,
+            cgroup: cbc.context.cgroup,
+            tgid: cbc.context.tgid,
+            uid: cbc.context.uid,
+            start_ns: cbc.context.start_ns,
+        };
+        let join = |keylen| LenJoin {
+            tails: HashMap::from([(
+                key,
+                VCtx {
+                    calls: cbc.calls,
+                    ..VCtx::default()
+                },
+            )]),
+            keylen,
+            aead_len_ok: true,
+            setkey_ok: true,
+            twins_ok: true,
+            hooks_ok: true,
+            twin_drops: 0,
+        };
+        capture.len_join = Some(join(Vec::new()));
+        let finished = finish_workload_report(&outcome, &opts).expect("finishes");
+        assert_eq!(finished.report.version, ReportVersion::V2);
+
+        let observed = KeyLenSnapshot {
+            ident: setkey_ident_hash(
+                cbc.native.family,
+                &setkey_ident_words(&cbc.native.algorithm),
+                &setkey_ident_words(cbc.native.driver.as_deref().unwrap_or("")),
+            ),
+            state: VKeyLen {
+                success_obs: 2,
+                first_len: 32,
+                last_len: 32,
+                ..VKeyLen::default()
+            },
+        };
+        outcome.workload_capture.as_mut().expect("capture").len_join = Some(join(vec![observed]));
+        let finished = finish_workload_report(&outcome, &opts).expect("finishes");
+        let report = &finished.report;
+        assert_eq!(report.version, ReportVersion::V4);
+        let window = report.window.as_ref().expect("window");
+        assert_eq!(window.state, WindowState::Complete);
+        assert_eq!(report.readiness, None);
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.context.kh == key.kh)
+            .expect("cbc row");
+        assert_eq!(
+            row.key_length,
+            KeyLenState::Known {
+                length: 32,
+                successes: 2,
+                failures: 0
+            }
+        );
+        let bytes = report.to_json_bytes().expect("encodes");
+        assert_eq!(
+            kryprobe_report::report_from_bytes(&bytes).expect("replays"),
+            *report
+        );
     }
 
     /// R4→v4 mapping (tier-1 finding 4; tier-2 P2W finding 1):
@@ -2842,7 +3076,7 @@ mod tests {
             "v4 interrupted WINDOW line:\n{text}"
         );
         assert!(
-            !text.contains("window: interrupted by SIGINT (partial window)"),
+            !text.contains("window: interrupted (partial window)"),
             "no v3 suffix alongside the WINDOW line:\n{text}"
         );
         // P2BC fix1: contradictory stored bytes built FROM this
@@ -2898,6 +3132,7 @@ mod tests {
             &capture,
             &LiveSplit {
                 live_since_ns: 500,
+                read_end_ns: 500,
                 who_calls: vec![(7, 100, 30), (9, 101, 10)],
                 totals_calls: 40,
             },

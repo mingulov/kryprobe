@@ -2025,7 +2025,7 @@ fn stored_v4_compact_replays_through_report() {
         "typed v4 header:\n{stdout}"
     );
     assert!(
-        stdout.contains("TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH"),
+        stdout.contains("TFM_FLAGS SETKEY AEAD_LENGTHS ALG_KEY_LENGTH"),
         "v4 evidence columns:\n{stdout}"
     );
     assert!(stderr.is_empty(), "replay stderr silent: {stderr:?}");

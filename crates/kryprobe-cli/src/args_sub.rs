@@ -1086,7 +1086,7 @@ pub(crate) fn parse_token(args: &[String]) -> Result<Command, ArgsError> {
 }
 
 /// Shared `--run-root`/`--store-root`/`--boot-id` overrides (v0.5.0
-/// P3A): each flag at most once; the boot id validates here (an
+/// above): each flag at most once; the boot id validates here (an
 /// explicit malformed id is usage, exit 2 — env-provided ids
 /// validate at the leg, which owns env truth).
 #[derive(Debug, Default)]
@@ -1129,7 +1129,7 @@ fn parse_boot_root<'a>(
     }
 }
 
-/// Parses `boot capture|finalize|persist|units …` (v0.5.0 P3A).
+/// Parses `boot capture|finalize|persist|units …` (v0.5.0).
 /// Unknown legs and flags refuse (exit 2); single-value flags occur
 /// at most once.
 pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {

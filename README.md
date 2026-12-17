@@ -22,13 +22,12 @@ bring-up (`token mint|status`). `docs/commands.md` is the command
 reference; this file is the overview.
 
 The published [v0.1.0 release](docs/releases/v0.1.0.md) has its own
-measured scope and limits. This tree is **v0.4.0**, prepared on the
-published v0.3.0 scope (workload views, staged installation with the
-matching helper, redacted stack-IP default): the PR #27 review batch
-plus versioned QA verdict rules. The
+measured scope and limits. This tree is **v0.5.0**: FIPS flags, key
+length, key state and AEAD sizes, a counted readiness
+check for live captures, and capture during boot. The
 [v0.1.0 quick start](docs/kcrypto-quickstart.md) covers the first
-release. The [v0.4.0 quick start](docs/kcrypto-quickstart-v0.4.0.md)
-and [release notes](docs/releases/v0.4.0.md) track the new path.
+release. The [v0.5.0 quick start](docs/kcrypto-quickstart-v0.5.0.md)
+and [release notes](docs/releases/v0.5.0.md) cover this version.
 
 ## Backends
 
@@ -58,6 +57,7 @@ kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json
 kryprobe report FILE
 kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe <command> --help   # per-command help with examples (exit 0)
+kryprobe boot capture|finalize|persist|units   # opt-in boot capture, see docs/kcrypto-boot-capture.md
 kryprobe plan|observe|run ...   # honest stub: exits 4, see below
 ```
 

@@ -200,6 +200,22 @@ fn is_digit_string(value: &Value) -> bool {
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Wire family code of AEAD rows (`KFAM_AEAD`).
+const KFAM_AEAD: u64 = 2;
+
+/// A digit string above zero: a known key length needs a successful
+/// setkey, and a failed state needs an attempt.
+fn is_positive_count(value: &Value) -> bool {
+    is_digit_string(value) && value.as_str().is_some_and(|s| s.bytes().any(|b| b != b'0'))
+}
+
+/// Whether any lens claims an observed length.
+fn lens_observed(lengths: &Value) -> bool {
+    ["assoclen", "cryptlen", "authsize"]
+        .iter()
+        .any(|lens| lengths[*lens]["state"] == "known" || lengths[*lens]["state"] == "partial")
+}
+
 /// One AEAD lens object shape (closed; see schema).
 fn lens_shape_ok(value: &Value) -> bool {
     let Some(obj) = value.as_object() else {
@@ -251,7 +267,7 @@ fn key_length_shape_ok(value: &Value) -> bool {
                     .get("length")
                     .and_then(Value::as_u64)
                     .is_some_and(|n| n <= u64::from(u32::MAX))
-                && obj.get("successes").is_some_and(is_digit_string)
+                && obj.get("successes").is_some_and(is_positive_count)
                 && obj.get("failures").is_some_and(is_digit_string)
         }
         Some("failed") => {
@@ -259,8 +275,8 @@ fn key_length_shape_ok(value: &Value) -> bool {
                 && obj
                     .get("errno")
                     .and_then(Value::as_i64)
-                    .is_some_and(|n| n >= i64::from(i32::MIN) && n <= i64::from(i32::MAX))
-                && obj.get("attempts").is_some_and(is_digit_string)
+                    .is_some_and(|n| n != 0 && i32::try_from(n).is_ok())
+                && obj.get("attempts").is_some_and(is_positive_count)
         }
         Some("unknown") => {
             obj.len() == 2
@@ -321,29 +337,29 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
     // produces). API-return-only operations (RNG reset, alloc,
     // hash chain, akcipher) refuse — inline or via dictionary
     // reference alike. Unresolvable rows stay the v3 finding.
-    if boundary_word == Some("lifecycle") {
-        let mut dictionary: HashMap<&str, (u64, u64)> = HashMap::new();
-        if let Some(entries) = obj.get("dictionary").and_then(Value::as_array) {
-            for entry in entries {
-                if let (Some(id), Some(family), Some(op)) = (
-                    entry.get("dict_id").and_then(Value::as_str),
-                    entry.get("family").and_then(Value::as_u64),
-                    entry.get("op").and_then(Value::as_u64),
-                ) {
-                    dictionary.insert(id, (family, op));
-                }
+    let mut dictionary: HashMap<&str, (u64, u64)> = HashMap::new();
+    if let Some(entries) = obj.get("dictionary").and_then(Value::as_array) {
+        for entry in entries {
+            if let (Some(id), Some(family), Some(op)) = (
+                entry.get("dict_id").and_then(Value::as_str),
+                entry.get("family").and_then(Value::as_u64),
+                entry.get("op").and_then(Value::as_u64),
+            ) {
+                dictionary.insert(id, (family, op));
             }
         }
-        if let Some(contexts) = obj.get("contexts").and_then(Value::as_array) {
-            for (index, row) in contexts.iter().enumerate() {
-                if let Some((family, op)) = native_family_op(row, &dictionary)
-                    && !lifecycle_capable(family, op)
-                {
-                    findings.push(bad_shape(
-                        &format!("contexts[{index}].native"),
-                        "lifecycle-capable skcipher/aead request (family,op)",
-                    ));
-                }
+    }
+    if boundary_word == Some("lifecycle")
+        && let Some(contexts) = obj.get("contexts").and_then(Value::as_array)
+    {
+        for (index, row) in contexts.iter().enumerate() {
+            if let Some((family, op)) = native_family_op(row, &dictionary)
+                && !lifecycle_capable(family, op)
+            {
+                findings.push(bad_shape(
+                    &format!("contexts[{index}].native"),
+                    "lifecycle-capable skcipher/aead request (family,op)",
+                ));
             }
         }
     }
@@ -377,6 +393,15 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
                         &lens_key,
                         "{\"assoclen\":lens,\"cryptlen\":lens,\"authsize\":lens}",
                     ));
+                }
+                Some(lengths)
+                    if lens_observed(lengths)
+                        && native_family_op(row, &dictionary)
+                            .is_some_and(|(family, _)| family != KFAM_AEAD) =>
+                {
+                    findings.push(V2Finding::InvalidCombination {
+                        detail: format!("{lens_key}: AEAD lengths on a row that is not AEAD"),
+                    });
                 }
                 Some(_) => {}
             }
@@ -418,21 +443,27 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
         );
         let state = window.get("state").and_then(Value::as_str);
         window_complete = state == Some("complete");
-        match window.get("requested_duration_ns") {
-            None | Some(Value::Null) => {}
-            Some(_) => {
-                digits_shape(
-                    window.get("requested_duration_ns"),
-                    "window.requested_duration_ns",
-                    &mut findings,
-                );
-            }
-        }
+        let requested = match window.get("requested_duration_ns") {
+            None | Some(Value::Null) => None,
+            Some(_) => digits_shape(
+                window.get("requested_duration_ns"),
+                "window.requested_duration_ns",
+                &mut findings,
+            ),
+        };
         let actual = digits_shape(
             window.get("actual_duration_ns"),
             "window.actual_duration_ns",
             &mut findings,
         );
+        if window_complete
+            && let (Some(actual), Some(requested)) = (actual, requested)
+            && actual < requested
+        {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "complete window shorter than requested".to_string(),
+            });
+        }
         let stopped = match window.get("stop_reason") {
             None | Some(Value::Null) => Some(false),
             Some(Value::String(text)) if !text.is_empty() && text.len() <= 256 => Some(true),
@@ -508,7 +539,15 @@ pub fn validate_workload_v4(payload: &Value) -> Vec<V2Finding> {
         findings.push(bad_shape("readiness", "object"));
     }
     if prelive_present {
-        digits_shape(obj.get("pre_live_count"), "pre_live_count", &mut findings);
+        let count = digits_shape(obj.get("pre_live_count"), "pre_live_count", &mut findings);
+        let live = obj
+            .get("readiness")
+            .is_some_and(|r| r["live_since_ns"].is_string());
+        if live && count == Some(0) {
+            findings.push(V2Finding::InvalidCombination {
+                detail: "live declaration without pre-live canary rows".to_string(),
+            });
+        }
     }
     // The v3 subset (evidence stripped, window thinned to state-only,
     // readiness/pre-live stripped, v3 const restored).

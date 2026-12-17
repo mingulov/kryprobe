@@ -43,10 +43,32 @@ pub fn effective_uid() -> u32 {
 /// of dying mid-capture with no evidence.
 pub static SIGINT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Records SIGINT arrival in [`SIGINT_SEEN`]: the only async-signal
-/// work is one relaxed atomic store, which is signal-safe.
-extern "C" fn sigint_flag(_sig: libc::c_int) {
+/// The signal behind [`SIGINT_SEEN`] (0 when the flag was set without
+/// one), so evidence names the stop that really happened.
+static STOP_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Records a stop signal in [`SIGINT_SEEN`]: the only async-signal
+/// work is two relaxed atomic stores, which are signal-safe.
+extern "C" fn sigint_flag(sig: libc::c_int) {
+    STOP_SIGNAL.store(sig, std::sync::atomic::Ordering::Relaxed);
     SIGINT_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `stop_reason` word for a signal-cut window: `sigterm` after a
+/// SIGTERM taken by [`install_sigterm_flag`], else `sigint`.
+#[must_use]
+pub fn stop_signal_reason() -> &'static str {
+    if STOP_SIGNAL.load(std::sync::atomic::Ordering::Relaxed) == libc::SIGTERM {
+        "sigterm"
+    } else {
+        "sigint"
+    }
+}
+
+/// The same signal as people write it: `SIGTERM` or `SIGINT`.
+#[must_use]
+pub fn stop_signal_name() -> String {
+    stop_signal_reason().to_uppercase()
 }
 
 /// Installs the SIGINT recorder ([`SIGINT_SEEN`]) with `SA_RESTART`
@@ -59,13 +81,24 @@ extern "C" fn sigint_flag(_sig: libc::c_int) {
 /// The CLI owns no `libc` (ADR-0002 Rule B) — signal handling lives
 /// here behind this plain call.
 pub fn install_sigint_flag() -> std::io::Result<()> {
+    install_stop_flag(libc::SIGINT)
+}
+
+/// Makes SIGTERM end the window like SIGINT does: the capture
+/// finalizes and keeps its evidence instead of dying with it. Opt-in
+/// for service-managed captures (`boot capture` arms it once live).
+pub fn install_sigterm_flag() -> std::io::Result<()> {
+    install_stop_flag(libc::SIGTERM)
+}
+
+fn install_stop_flag(signal: libc::c_int) -> std::io::Result<()> {
     // SAFETY: zeroed `sigaction` (empty mask) + a signal-safe handler;
     // `sigaction` with valid args reports failure via its return.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = sigint_flag as *const () as libc::sighandler_t;
         action.sa_flags = libc::SA_RESTART;
-        if libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut()) != 0 {
+        if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
             return Err(std::io::Error::last_os_error());
         }
     }
@@ -578,6 +611,26 @@ mod tests {
     fn euid_matches_libc() {
         // SAFETY: idempotent getter.
         assert_eq!(euid_is_root(), unsafe { libc::geteuid() } == 0);
+    }
+
+    /// A SIGTERM ends the window like SIGINT does, and the evidence
+    /// names the signal that really arrived.
+    #[test]
+    fn stop_signals_set_the_flag_and_name_themselves() {
+        use std::sync::atomic::Ordering;
+        let _guard = SIGINT_TEST_LOCK.lock().expect("sigint serial");
+        super::install_sigint_flag().expect("installs");
+        super::install_sigterm_flag().expect("installs");
+        for (signal, reason) in [(libc::SIGTERM, "sigterm"), (libc::SIGINT, "sigint")] {
+            super::SIGINT_SEEN.store(false, Ordering::Relaxed);
+            // SAFETY: raises a signal whose handler was just installed.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            assert!(super::SIGINT_SEEN.load(Ordering::Relaxed));
+            assert_eq!(super::stop_signal_reason(), reason);
+        }
+        super::SIGINT_SEEN.store(false, Ordering::Relaxed);
+        // SAFETY: restores the default action for the test process.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
     }
 
     /// P7-N1 host proof: 256 KiB into a full 64 KiB pipe whose

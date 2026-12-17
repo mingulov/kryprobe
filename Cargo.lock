@@ -227,11 +227,11 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "kryprobe-abi"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "kryprobe-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kryprobe-abi",
  "kryprobe-core",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "kryprobe-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kryprobe-abi",
  "kryprobe-report",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "kryprobe-policy"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kryprobe-core",
  "proptest",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "kryprobe-privilege"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "goblin",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "kryprobe-report"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "kryprobe-core",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "kryprobe-testkit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kryprobe-abi",
  "libc",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "kryprobe-workload-helper"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kryprobe-core",
  "libc",
@@ -740,7 +740,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xtask"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "goblin",
  "kryprobe-core",

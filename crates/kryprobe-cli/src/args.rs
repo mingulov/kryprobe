@@ -241,7 +241,7 @@ pub enum Command {
         /// Stub subcommand name (echoed in the refusal).
         name: String,
     },
-    /// Opt-in boot capture legs (v0.5.0 P3A).
+    /// Opt-in boot capture legs (v0.5.0).
     Boot {
         /// Which boot leg to run.
         action: BootAction,
@@ -730,9 +730,9 @@ examples:
   kryprobe check --system --policy policy/kcrypto-baseline.yaml --kcrypto-profile frobnicate
       # exit 2: unsupported profile (names api-returns|request-lifecycle)
 
-exits: 0 clean (no confirmed violation); 1 internal failure;
-  2 usage/invalid input; 3 inconclusive (gaps void the verdict);
-  4 environment-unusable; 10 policy violation.
+exits: 10 policy violation; 3 inconclusive (none seen, but a live check
+  cannot prove there was none, so it never returns 0); 1 internal
+  failure; 2 usage/invalid input; 4 environment-unusable.
 ";
 
 const STUB_HELP: &str = "\
@@ -745,7 +745,7 @@ usage: kryprobe boot capture [--duration N] [--token PATH] [--run-root DIR] [--s
        kryprobe boot persist [--run-root DIR] [--store-root DIR] [--boot-id ID]
        kryprobe boot units [--prefix P] [--out-dir DIR]
 
-Opt-in boot capture legs (v0.5.0 P3A): the gated 32-row ahash canary
+Opt-in boot capture legs (v0.5.0): the gated 32-row ahash canary
 capture runs before cryptsetup under Type=notify, then persists its
 evidence after writable local storage is available.
 

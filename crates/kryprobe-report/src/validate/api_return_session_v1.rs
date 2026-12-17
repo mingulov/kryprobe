@@ -741,16 +741,30 @@ pub(crate) fn validate_readiness(
         "readiness.foreign_error_rows",
         findings,
     );
-    digits_shape(
+    let driven_agg = digits_shape(
         readiness.get("driven_agg_calls"),
         "readiness.driven_agg_calls",
         findings,
     );
-    digits_shape(
+    let driven_who = digits_shape(
         readiness.get("driven_who_calls"),
         "readiness.driven_who_calls",
         findings,
     );
+    // Both tallies include the canary's own calls.
+    for (tally, driven) in [
+        ("driven_agg_calls", driven_agg),
+        ("driven_who_calls", driven_who),
+    ] {
+        if live_declared
+            && let (Some(seen), Some(driven)) = (seen, driven)
+            && driven < seen
+        {
+            findings.push(V2Finding::InvalidCombination {
+                detail: format!("live declaration with {tally} below canary_seen"),
+            });
+        }
+    }
     if !matches!(
         readiness.get("ktot_gap"),
         None | Some(Value::Null) | Some(Value::String(_))
@@ -765,6 +779,12 @@ pub(crate) fn validate_readiness(
         u64::from(u32::MAX),
         findings,
     );
+    // Zero is the synthesized failure receipt's "no process".
+    if live_declared && readiness.get("capture_tgid").and_then(Value::as_u64) == Some(0) {
+        findings.push(V2Finding::InvalidCombination {
+            detail: "live declaration without a capturing process".to_string(),
+        });
+    }
     ReadinessFacts {
         live_declared,
         live_since,
@@ -993,6 +1013,11 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         }
     }
     validate_rows(obj, live_since, live_declared, interval, &mut findings);
+    if live_declared && !canary_rows_retained(obj) {
+        findings.push(V2Finding::InvalidCombination {
+            detail: "complete session without its 32 pre-live canary calls".to_string(),
+        });
+    }
     validate_terminal(
         obj,
         interval,
@@ -1002,6 +1027,41 @@ pub fn validate_api_return_session(payload: &Value) -> Vec<V2Finding> {
         &mut findings,
     );
     findings
+}
+
+/// Whether a complete session still holds the canary calls its receipt
+/// counted: exactly 32 pre-live calls of the capturing process (ahash
+/// digest sha256), all successful. The live gate refuses anything else.
+/// Failed and interrupted sessions already say their evidence is short.
+fn canary_rows_retained(obj: &Map<String, Value>) -> bool {
+    if obj
+        .get("terminal")
+        .and_then(|t| t.get("state"))
+        .and_then(Value::as_str)
+        != Some("complete")
+    {
+        return true;
+    }
+    let Some(rows) = obj.get("rows").and_then(Value::as_array) else {
+        return true; // reported as a shape finding
+    };
+    let Some(capture_tgid) = obj.get("readiness").and_then(|r| r.get("capture_tgid")) else {
+        return true; // reported as a shape finding
+    };
+    let mut canary = rows.iter().filter(|row| {
+        row["phase"] == "pre_live"
+            && row["tgid"] == *capture_tgid
+            && row["family"] == 3
+            && row["op"] == 5
+            && row["algorithm"] == "sha256"
+    });
+    let calls = canary.try_fold(0u64, |sum, row| {
+        if row["result"] != 0 {
+            return None;
+        }
+        sum.checked_add(digits_u64(row.get("calls"))?)
+    });
+    calls == Some(32)
 }
 
 fn validate_rows(
@@ -1225,11 +1285,11 @@ fn validate_terminal(
         }
     }
     let ended = digits_shape(terminal.get("ended_ns"), "terminal.ended_ns", findings);
-    if let (Some(ended), Some((start, _))) = (ended, interval)
-        && ended < start
+    if let (Some(ended), Some((_, end))) = (ended, interval)
+        && ended < end
     {
         findings.push(V2Finding::InvalidCombination {
-            detail: "terminal ended before the measurement interval".to_string(),
+            detail: "terminal ended before the measurement interval did".to_string(),
         });
     }
 }

@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Initramfs copy of packaging/systemd/kryprobe-boot.service. A test allows
+# three differences: this header, WantedBy=initrd.target, and a window long
+# enough for someone to type the passphrase. Leaving the initramfs ends it.
+# KryProbe opt-in boot capture (v0.5.0): a gated 32-row ahash
+# canary capture runs before cryptsetup; Type=notify releases boot
+# ordering at live_since or a terminal readiness failure. No
+# Condition*= gates: every failure path leaves an explicit receipt
+# (fail-loud, never silent skip).
+[Unit]
+Description=KryProbe boot capture (opt-in)
+DefaultDependencies=no
+# Every systemd-cryptsetup@ instance starts after
+# cryptsetup-pre.target. That target is passive, so this unit has
+# to pull it in for the ordering to hold device setup back.
+Wants=cryptsetup-pre.target
+Before=cryptsetup-pre.target cryptsetup.target initrd-switch-root.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30s
+TimeoutStopSec=15s
+Restart=no
+ExecStart=/usr/local/bin/kryprobe boot capture --duration 3600
+ExecStopPost=/usr/local/bin/kryprobe boot finalize
+ExecStopPost=-/usr/bin/systemctl start --no-block kryprobe-boot-persist.service
+
+[Install]
+WantedBy=initrd.target

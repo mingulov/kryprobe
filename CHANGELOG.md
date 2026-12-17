@@ -5,6 +5,30 @@ All notable user-facing changes to the KryProbe thin spine. The
 `kryprobe.event/v0` session schema is frozen and never appears here;
 any schema change requires an ADR plus a version bump.
 
+## 0.5.0
+
+- Request-lifecycle records (Linux 7.x) carry transform flags, including
+  the kernel's FIPS indicator, and key-set state. Workload reports carry
+  key length per algorithm and summed AEAD sizes, on Linux 6.12 too.
+  Unknown values are marked, never shown as zero.
+- A live-checked capture ends as failed when the kernel skipped a probe
+  run, a hook gave up on a call, or the skip counters cannot be read.
+- `report --system --require-ready --session-out FILE` counts 32 test digests
+  of its own before it calls itself live. A shortfall exits 4 with a typed
+  reason.
+- JSON reports mark interrupted captures and give the requested and actual
+  window. `--exclude-selftest` hides KryProbe's own traffic.
+- Workload reports show container names.
+- `kryprobe boot capture|finalize|persist|units`, two opt-in systemd units
+  and a dracut module capture early boot, including the unlock of an
+  encrypted root.
+- The stage and installer carry six files, so `selftest bpf` works on an
+  installed host. Uninstall still handles older installations.
+- New formats: `kryprobe.workload-report.v4` and
+  `kryprobe.api-return-session/v1`. Existing formats are unchanged, but
+  `report --format workload-json` now writes v4 instead of v2 when it saw
+  a key or AEAD length.
+
 ## 0.4.0
 
 - PR #27 review batch: thirteen discrepancy fixes (A1–A13) and ten

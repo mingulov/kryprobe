@@ -74,3 +74,25 @@ this guide is the Issue 7 deliverable instead. Use the
 signature above to recognize reseed traffic by eye; the
 counts underneath remain the observed API returns, exactly
 as `docs/kcrypto-evidence.md` describes them.
+
+## Other rows that surprise people
+
+From a field report on RHEL 10.3, kernel 6.12 with FIPS on (issue 8),
+checked there against ftrace and block statistics. Other kernels and
+settings can differ.
+
+- **Disk encryption shows up under kernel threads.** Reading from a LUKS
+  volume puts the `xts(aes)` rows on `kworker`, not on the program that
+  reads. With `cryptsetup --perf-no_read_workqueue` most of them move to
+  `ksoftirqd`. The reader shows only its own random-number calls.
+- **One disk operation gives two rows.** The outer `xts(aes)` and the inner
+  `__xts(aes)` each count it. Use one of them; do not add them up.
+- **dm-verity hashes in `kworker`**, at the first read of a block. Setting
+  it up is done in userspace and leaves no rows.
+- **A refused algorithm shows allocations and no operations.** A LUKS
+  format with Serpent under FIPS gave two allocation rows and nothing
+  else. A remote refusal leaves no such trace: `scp` with a ChaCha20
+  cipher was refused by the server, and the client showed only
+  random-number rows.
+- **KryProbe shows up in its own capture.** A quiet window held about 114
+  calls by `kryprobe` itself. Allow for that when you compare captures.

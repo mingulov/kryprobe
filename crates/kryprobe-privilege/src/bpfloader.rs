@@ -202,7 +202,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
     (
         "KKEYLEN",
         MapDims {
-            map_type: 1,
+            map_type: 5,
             key_size: 8,
             value_size: 32,
             max_entries: KKEYLEN_MAX_ENTRIES,
