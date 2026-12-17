@@ -26,5 +26,9 @@ git fetch -q --depth 1 https://github.com/mingulov/kryprobe "refs/tags/$tag"
 git checkout -q --detach FETCH_HEAD
 git rev-parse HEAD > "$out/commit"
 packaging/build-release.sh --dest /tmp/stage
+if [ "$(/tmp/stage/bin/kryprobe --version)" != "kryprobe ${tag#v}" ]; then
+    echo "the program version does not match $tag" >&2
+    exit 1
+fi
 python3 packaging/build-stage-archive.py --stage /tmp/stage --out "$out/kryprobe-$tag-linux-x86_64.tar.gz"
 cat /tmp/stage/sha256sums.txt
