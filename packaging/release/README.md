@@ -224,3 +224,25 @@ gh attestation verify kryprobe-v0.4.0-source.tar.gz --owner mingulov
 
 Attestations cover all five published assets; the two archives above are
 the minimum a consumer should verify.
+
+
+### Portable x86-64 host payload (unreleased)
+
+Install the locked toolchain's `x86_64-unknown-linux-musl` target with
+`rustup target add x86_64-unknown-linux-musl`. From a checkout with the
+normal BPF build prerequisites run:
+
+```sh
+packaging/build-release.sh --portable --dest /owned/empty-stage
+```
+
+This still rebuilds both production BPF objects and the spine object from
+the checkout. Only the userspace Cargo invocation targets musl. All three
+host executables must be x86-64 ELFs with loadable segments, no
+`PT_INTERP`, and no `DT_NEEDED` entry. The existing byte-level object
+checks and profile pins still apply. The lone CLI can replay captures and
+run the synthetic selftest; full live observation uses its normal trusted
+object directory and the separate confined workload helper where needed.
+Static linking does **not** make a kernel implement BTF, hooks, BPF features
+or permissions it lacks. It is not evidence that a specific RHEL 9 kernel
+supports live capture. This option does not change or publish older assets.

@@ -1966,15 +1966,13 @@ fn h2_aead_op(
         iov_len: payload.len(),
     };
     let mut cbuf = [0u8; 256];
-    let mut msgh = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &iov as *const libc::iovec as *mut libc::iovec,
-        msg_iovlen: 1,
-        msg_control: cbuf.as_mut_ptr().cast::<libc::c_void>(),
-        msg_controllen: cbuf.len(),
-        msg_flags: 0,
-    };
+    // SAFETY: null pointers and zero lengths form an empty Linux msghdr;
+    // initialize libc-specific padding before supplying the two live buffers.
+    let mut msgh: libc::msghdr = unsafe { std::mem::zeroed() };
+    msgh.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
+    msgh.msg_iovlen = 1;
+    msgh.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+    msgh.msg_controllen = cbuf.len() as _;
     // SAFETY: `cbuf`/`payload` outlive the `sendmsg`; cmsg writes
     // stay in bounds (OP header + u32, then IV header + ivlen + iv;
     // callers cap iv at 16B, buffer is 256B).
@@ -1985,7 +1983,7 @@ fn h2_aead_op(
         }
         (*first).cmsg_level = libc::SOL_ALG;
         (*first).cmsg_type = H2_ALG_SET_OP;
-        (*first).cmsg_len = libc::CMSG_LEN(4) as usize;
+        (*first).cmsg_len = libc::CMSG_LEN(4) as _;
         (libc::CMSG_DATA(first) as *mut u32).write_unaligned(if enc {
             H2_ALG_OP_ENCRYPT
         } else {
@@ -1997,13 +1995,13 @@ fn h2_aead_op(
         }
         (*second).cmsg_level = libc::SOL_ALG;
         (*second).cmsg_type = 2; // ALG_SET_IV
-        (*second).cmsg_len = libc::CMSG_LEN(4 + iv.len() as u32) as usize;
+        (*second).cmsg_len = libc::CMSG_LEN(4 + iv.len() as u32) as _;
         let data = libc::CMSG_DATA(second);
         (data as *mut u32).write_unaligned(iv.len() as u32);
         std::ptr::copy_nonoverlapping(iv.as_ptr(), data.add(4), iv.len());
         // Exact spanned control length (both cmsgs, aligned).
         let want = libc::CMSG_SPACE(4) + libc::CMSG_SPACE(4 + iv.len() as u32);
-        msgh.msg_controllen = want as usize;
+        msgh.msg_controllen = want as _;
         let sent = libc::sendmsg(op.0, &msgh, 0);
         if sent < 0 {
             return Err(("sendmsg".to_owned(), h2_errno()));

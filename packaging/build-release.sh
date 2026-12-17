@@ -3,11 +3,13 @@
 # Pinned release stage: BPF objects, digest-pinned release binary,
 # atomic stage dir, manifest + hashes, doctor verify.
 #
-# Usage: packaging/build-release.sh --dest DIR [--cargo CARGO]
+# Usage: packaging/build-release.sh --dest DIR [--cargo CARGO] [--portable]
 #   --dest DIR     owned staging directory (must be absent or empty;
 #                  relative paths resolve against the caller's
 #                  directory before any build runs)
 #   --cargo CARGO  cargo binary (default: $CARGO or cargo from PATH)
+#   --portable     build all three x86-64 host programs for musl, verify static ELFs;
+#                  the host must have rustup target x86_64-unknown-linux-musl and readelf
 #
 # Honors an explicit CARGO_TARGET_DIR for the host build and stages
 # the executable paths that build reports (--message-format=json) —
@@ -48,10 +50,12 @@
 set -eu
 
 DEST=
+PORTABLE=0
 CARGO_BIN=${CARGO:-cargo}
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --portable) PORTABLE=1; shift ;;
         --dest)
             if [ $# -lt 2 ]; then
                 echo "build-release.sh: --dest needs a value" >&2
@@ -195,9 +199,12 @@ cd "$ROOT"
 # replayed to stdout when the build fails.
 MSGS=$(mktemp "${TMPDIR:-/tmp}/kryprobe-build-msgs.XXXXXXXXXX")
 BUILD_CODE=0
+# Keep the BPF-producing xtask native; only the host payloads target musl.
+set --
+if [ "$PORTABLE" = 1 ]; then set -- --target x86_64-unknown-linux-musl; fi
 KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_DIGESTS='' \
     KRYPROBE_PIN_OBJECTS="kcrypto.bpf.o=$DIGEST,kcrypto-lifecycle.bpf.o=$LIFECYCLE_DIGEST" \
-    "$CARGO_BIN" build --locked --release --message-format=json \
+    "$CARGO_BIN" build --locked --release --message-format=json "$@" \
         -p kryprobe-cli -p kryprobe-workload-helper -p kryprobe-privilege >"$MSGS" || BUILD_CODE=$?
 if [ "$BUILD_CODE" -ne 0 ]; then
     echo "build-release.sh: phase-2 cargo build failed (exit $BUILD_CODE)" >&2
@@ -244,6 +251,9 @@ fi
 if [ ! -f "$FIXTURE_SRC" ]; then
     echo "build-release.sh: missing $FIXTURE_SRC after release build" >&2
     exit 1
+fi
+if [ "$PORTABLE" = 1 ]; then
+    sh "$ROOT/packaging/check-static-host.sh" "$BIN_SRC" "$HELPER_SRC" "$FIXTURE_SRC"
 fi
 HELPER_SOURCE_DIGEST=$(sha256sum "$HELPER_SRC")
 HELPER_SOURCE_DIGEST=${HELPER_SOURCE_DIGEST%% *}

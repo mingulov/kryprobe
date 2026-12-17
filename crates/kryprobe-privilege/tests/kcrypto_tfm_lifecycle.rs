@@ -2574,15 +2574,13 @@ fn lc_aead_op(op: i32, enc: bool, iv: &[u8], assoc: &[u8], msg: &[u8], out_len: 
         iov_len: payload.len(),
     };
     let mut cbuf = [0u8; 256];
-    let mut msgh = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &iov as *const libc::iovec as *mut libc::iovec,
-        msg_iovlen: 1,
-        msg_control: cbuf.as_mut_ptr().cast::<libc::c_void>(),
-        msg_controllen: cbuf.len(),
-        msg_flags: 0,
-    };
+    // SAFETY: null pointers and zero lengths form an empty Linux msghdr;
+    // initialize libc-specific padding before supplying the two live buffers.
+    let mut msgh: libc::msghdr = unsafe { std::mem::zeroed() };
+    msgh.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
+    msgh.msg_iovlen = 1;
+    msgh.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+    msgh.msg_controllen = cbuf.len() as _;
     // SAFETY: `cbuf`/`payload` outlive the `sendmsg`; cmsg writes
     // stay in bounds (callers cap iv at 16B, buffer is 256B).
     unsafe {
@@ -2590,18 +2588,17 @@ fn lc_aead_op(op: i32, enc: bool, iv: &[u8], assoc: &[u8], msg: &[u8], out_len: 
         assert!(!first.is_null(), "AEAD cmsg space");
         (*first).cmsg_level = SOL_ALG;
         (*first).cmsg_type = ALG_SET_OP;
-        (*first).cmsg_len = libc::CMSG_LEN(4) as usize;
+        (*first).cmsg_len = libc::CMSG_LEN(4) as _;
         (libc::CMSG_DATA(first) as *mut u32).write_unaligned(u32::from(enc));
         let second = libc::CMSG_NXTHDR(&msgh, first);
         assert!(!second.is_null(), "AEAD cmsg-iv space");
         (*second).cmsg_level = SOL_ALG;
         (*second).cmsg_type = ALG_SET_IV;
-        (*second).cmsg_len = libc::CMSG_LEN(4 + iv.len() as u32) as usize;
+        (*second).cmsg_len = libc::CMSG_LEN(4 + iv.len() as u32) as _;
         let data = libc::CMSG_DATA(second);
         (data as *mut u32).write_unaligned(iv.len() as u32);
         std::ptr::copy_nonoverlapping(iv.as_ptr(), data.add(4), iv.len());
-        msgh.msg_controllen =
-            (libc::CMSG_SPACE(4) + libc::CMSG_SPACE(4 + iv.len() as u32)) as usize;
+        msgh.msg_controllen = (libc::CMSG_SPACE(4) + libc::CMSG_SPACE(4 + iv.len() as u32)) as _;
         let sent = libc::sendmsg(op, &msgh, 0);
         assert!(
             sent >= 0,

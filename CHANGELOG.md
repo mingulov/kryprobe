@@ -5,6 +5,13 @@ All notable user-facing changes to the KryProbe thin spine. The
 `kryprobe.event/v0` session schema is frozen and never appears here;
 any schema change requires an ADR plus a version bump.
 
+## Unreleased (0.6.0)
+
+- A staged x86-64 build can target static musl (`packaging/build-release.sh
+  --portable`); the CLI, workload helper and test fixture are each checked
+  for a dynamic interpreter and shared-library dependencies. This removes
+  a userspace dependency, not BPF kernel or privilege requirements.
+
 ## 0.5.1
 
 - The package is built from the tag by GitHub Actions and has a build

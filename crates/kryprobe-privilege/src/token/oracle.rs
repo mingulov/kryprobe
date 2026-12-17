@@ -140,15 +140,7 @@ fn oracle_child_stage(id: u8) -> &'static str {
 /// post-fork child may call this (async-signal-safe syscalls only).
 fn oracle_send(sock: RawFd, payload: &[u8], fd: RawFd) -> Result<(), TokenError> {
     let mut cmsg = [0u8; CMSG_SPACE];
-    let mut msg = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: std::ptr::null_mut(),
-        msg_iovlen: 1,
-        msg_control: std::ptr::null_mut(),
-        msg_controllen: 0,
-        msg_flags: 0,
-    };
+    let mut msg = super::message_header(std::ptr::null_mut(), std::ptr::null_mut(), 0);
     let iov = libc::iovec {
         iov_base: payload.as_ptr().cast_mut().cast(),
         iov_len: payload.len(),
@@ -160,7 +152,7 @@ fn oracle_send(sock: RawFd, payload: &[u8], fd: RawFd) -> Result<(), TokenError>
         cmsg[12..16].copy_from_slice(&libc::SCM_RIGHTS.to_ne_bytes());
         cmsg[16..20].copy_from_slice(&fd.to_ne_bytes());
         msg.msg_control = cmsg.as_mut_ptr().cast();
-        msg.msg_controllen = CMSG_SPACE;
+        msg.msg_controllen = CMSG_SPACE as _;
     }
     // SAFETY: msg borrows live iov/cmsg/payload; copied synchronously.
     let rc = unsafe { libc::sendmsg(sock, &msg, 0) };
@@ -234,15 +226,7 @@ fn oracle_recv(sock: RawFd) -> Result<OracleDatagram, TokenError> {
         iov_base: bytes.as_mut_ptr().cast(),
         iov_len: bytes.len(),
     };
-    let mut msg = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &mut iov,
-        msg_iovlen: 1,
-        msg_control: cmsg.as_mut_ptr().cast(),
-        msg_controllen: CMSG_SPACE,
-        msg_flags: 0,
-    };
+    let mut msg = super::message_header(&mut iov, cmsg.as_mut_ptr().cast(), CMSG_SPACE as u32);
     // SAFETY: msg borrows live iov/cmsg; kernel fills them synchronously.
     let rc = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
     if rc < 0 {
@@ -258,7 +242,7 @@ fn oracle_recv(sock: RawFd) -> Result<OracleDatagram, TokenError> {
         });
     }
     if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-        close_truncated_fds(&cmsg, msg.msg_controllen);
+        close_truncated_fds(&cmsg, super::control_bytes(&msg));
         return Err(TokenError::Denied {
             stage: "oracle-trunc",
             errno: libc::EPROTO,
@@ -269,7 +253,7 @@ fn oracle_recv(sock: RawFd) -> Result<OracleDatagram, TokenError> {
         errno: libc::EPROTO,
     })?;
     let mut fd = -1;
-    if msg.msg_controllen >= CMSG_LEN {
+    if super::control_bytes(&msg) >= CMSG_LEN {
         let (len_field, level, kind) = oracle_cmsg_header(&cmsg);
         if len_field != CMSG_LEN || level != libc::SOL_SOCKET || kind != libc::SCM_RIGHTS {
             return Err(TokenError::Denied {
