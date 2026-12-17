@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Counted 32-row ahash-digest readiness gate (v0.5.0 P2A).
+//! Counted native ahash readiness gate (digest, or qualified final).
 //!
 //! Production pin of the M7 spike contract
 //! (`evidence/kcrypto-v050-p2spike/truth-table.md` — no re-derivation): after
 //! the required hooks attach, the gate issues exactly 32 local SHA-256
 //! single-shot digests through the api-returns ahash route, then withholds
 //! `live_since` until ingestion observes exactly 32 rows with
-//! `family=ahash`, `op=digest`, `algorithm=sha256`, with no overcount or
+//! `family=ahash`, one exclusive credited `op=digest|final`, `algorithm=sha256`, with no overcount or
 //! unexplained loss. (`ktot_gap` + the §5(e) reconcile stay evidence-only:
 //! non-atomic walks tear under any concurrent writer, so they gate nothing
 //! mid-session — see the full judge for the leg-backed rationale — and at
@@ -29,7 +29,7 @@
 //! CanaryReceipt {
 //!   seen: u64,                    // canary_seen (own-tgid Σwho.calls)
 //!   expected: u64,                // canary_expected = 32
-//!   family: "ahash", op: "digest", alg: "sha256",
+//!   family: "ahash", op: "digest" | "final", alg: "sha256",
 //!   attached_points, expected_points, digest_link,  // attach coverage
 //!   families_darkened: u64,       // layout-darkened families (I3a:
 //!                                 // attached/expected/darkened are the
@@ -55,7 +55,7 @@
 //! ```
 //!
 //! `live_since` semantics: `monotonic_ns()` read at the poll that first
-//! observes the 32nd own-tgid ok digest call with the full §5 judge passing
+//! observes the 32nd own-tgid successful native completion with the full §5 judge passing
 //! (tick-batched evaluation, spike §5.5). A first-seen 32 never declares
 //! alone: one immediate confirming re-read must pass too (torn-join guard),
 //! and `live_since` stays the first-seen stamp. Both the first-seen stamp
@@ -273,7 +273,7 @@ pub struct CanaryReceipt {
     pub expected: u64,
     /// Counted family: `"ahash"`.
     pub family: &'static str,
-    /// Counted op: `"digest"`.
+    /// Native counted operation: `"digest"` or `"final"`.
     pub op: &'static str,
     /// Counted algorithm key: [`CANARY_ALG`] (`"sha256"`, exact).
     pub alg: &'static str,
@@ -324,6 +324,7 @@ pub struct CanaryReceipt {
 /// the first-seen live tally).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CanaryEvidence {
+    route: CompletionRoute,
     /// Distinct foreign-attributed non-ok counted hashes.
     pub foreign_error_rows: u64,
     /// Summed counted-set agg calls.
@@ -339,6 +340,7 @@ impl CanaryEvidence {
     #[must_use]
     pub fn from_tally(tally: &CanaryTally) -> Self {
         Self {
+            route: tally.route,
             foreign_error_rows: tally.foreign_error_rows,
             driven_agg_calls: tally.driven_agg_calls,
             driven_who_calls: tally.driven_who_calls,
@@ -612,6 +614,26 @@ fn canary_own_shape_exempt(fam: u8, op: u8, res: u8, alg: &[u64; 16], own_calls:
     }
 }
 
+/// Legacy shash dispatch/setup rules remain unchanged. For a final-shaped
+/// request the kernel may separately expose its single init/update; they are
+/// bounded, successful own SHA-256 side calls and never count as completions.
+fn own_side_row_exempt(route: CompletionRoute, agg: &AggRowView, calls: u64) -> bool {
+    use kryprobe_abi::kcrypto_agg::{KOP_INIT, KOP_UPDATE};
+    if route == CompletionRoute::Final && agg.fam == KFAM_AHASH {
+        if agg.op == KOP_DIGEST {
+            return false;
+        }
+        if matches!(agg.op, KOP_INIT | KOP_UPDATE) {
+            return alg_is_canary(&agg.alg)
+                && agg.res == KRES_OK
+                && agg.errors == 0
+                && agg.queued == 0
+                && calls <= CANARY_OPS;
+        }
+    }
+    canary_own_shape_exempt(agg.fam, agg.op, agg.res, &agg.alg, calls)
+}
+
 /// P2A-local family vocabulary for refusal reasons. Mirrors the
 /// `observe.rs` D8 spellings exactly (a P2B unification may widen that
 /// visibility; until then this table + its pinning test keep reasons
@@ -700,7 +722,8 @@ pub struct CanarySample {
 /// The §5 tally over one sample: pure verdict inputs.
 #[derive(Debug, Clone, Default)]
 pub struct CanaryTally {
-    /// Counted-set rows (ahash/digest/sha256, any res/ctx/drv).
+    route: CompletionRoute,
+    /// Counted native ahash/SHA-256 rows, any result/context/driver.
     pub driven_rows: usize,
     /// Every driven row `ok` (evidence-only: spans foreign rows too,
     /// so the verdict never reads it — see `own_bad_rows`).
@@ -755,12 +778,109 @@ pub struct CanaryTally {
     pub ctx_overflow_identities: u64,
 }
 
+/// Native operation actually credited, not the AF_ALG request type.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompletionRoute {
+    #[default]
+    Digest,
+    Final,
+}
+
+impl CompletionRoute {
+    pub(crate) fn op(self) -> u8 {
+        match self {
+            Self::Digest => KOP_DIGEST,
+            Self::Final => KOP_FINAL,
+        }
+    }
+    /// The terminal join must audit the very same counted set as readiness.
+    pub(super) fn for_receipt(receipt: Option<&CanaryReceipt>) -> Result<Self, LiveError> {
+        match receipt.map(|r| r.op) {
+            None | Some("digest") => Ok(Self::Digest),
+            Some("final") => Ok(Self::Final),
+            _ => Err(LiveError::Internal(
+                "unknown native canary completion".to_owned(),
+            )),
+        }
+    }
+    fn opposite(self) -> Self {
+        match self {
+            Self::Digest => Self::Final,
+            Self::Final => Self::Digest,
+        }
+    }
+}
+
+impl CanaryTally {
+    fn counted(&self) -> u64 {
+        match self.route {
+            CompletionRoute::Digest => self.own_digest,
+            CompletionRoute::Final => self.own_final,
+        }
+    }
+}
+
+fn final_link_retained(points: &[ConfiguredPoint], coverage: &HookCoverage) -> bool {
+    use kryprobe_privilege::bpfloader::PointStatus;
+    use kryprobe_privilege::btf_resolve::route_symbol_for_program;
+    const HOOK: &str = "crypto_ahash_final";
+    coverage.route.ids.contains_key(HOOK)
+        && !coverage.route.missing.iter().any(|s| s == HOOK)
+        && !coverage.route.incompatible.iter().any(|d| d.symbol == HOOK)
+        && !coverage
+            .darkened
+            .iter()
+            .any(|d| d.family == CoreFamily::Ahash)
+        && points.iter().any(|p| {
+            route_symbol_for_program(&p.name) == Some(HOOK)
+                && matches!(p.load, PointStatus::Loaded { .. })
+                && matches!(p.attach, Some(AttachOutcome::Attached))
+        })
+}
+
+/// With no join, foreign traffic or a missing link can never select an alternate
+/// completion. When both routes are visible, keep Digest: its opposite appears
+/// in wrong_family and the gate refuses rather than summing or cherry-picking.
+fn observed_route(sample: &CanarySample, tgid: u32, final_link: bool) -> CompletionRoute {
+    use kryprobe_abi::kcrypto_agg::{KOP_INIT, KOP_UPDATE};
+    if !final_link {
+        return CompletionRoute::Digest;
+    }
+    let own: std::collections::HashSet<_> = sample
+        .who
+        .iter()
+        .filter(|r| r.key.tgid == tgid && r.val.calls > 0)
+        .map(|r| r.key.kh)
+        .collect();
+    let mut has_final_or_prefix = false;
+    for r in &sample.rows {
+        if r.fam != KFAM_AHASH || !alg_is_canary(&r.alg) || !own.contains(&r.kh) {
+            continue;
+        }
+        match r.op {
+            KOP_DIGEST => return CompletionRoute::Digest,
+            KOP_FINAL | KOP_INIT | KOP_UPDATE => has_final_or_prefix = true,
+            _ => {}
+        }
+    }
+    if has_final_or_prefix {
+        CompletionRoute::Final
+    } else {
+        CompletionRoute::Digest
+    }
+}
+
 /// Pure §5 tally (spike contract, verbatim): counted set family=ahash,
 /// op=digest, alg exactly `sha256`; who scopes ingestion-side (own-tgid);
 /// ambient rows attribute foreign and cannot move the verdict count.
 #[must_use]
 pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
+    tally_for_route(sample, own_tgid, CompletionRoute::Digest)
+}
+
+fn tally_for_route(sample: &CanarySample, own_tgid: u32, route: CompletionRoute) -> CanaryTally {
     let mut tally = CanaryTally {
+        route,
         driven_all_ok: true,
         totals_present: sample.totals_calls.is_some(),
         ring_drops: sample.ring_drops,
@@ -772,11 +892,11 @@ pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
     };
     let mut driven_khs: Vec<u64> = Vec::new();
     let mut driven_bad_khs: Vec<u64> = Vec::new();
-    let mut final_khs: Vec<u64> = Vec::new();
+    let mut opposite_khs: Vec<u64> = Vec::new();
     let mut agg_calls: Vec<u64> = Vec::new();
     for row in &sample.rows {
         agg_calls.push(row.calls);
-        if row.fam == KFAM_AHASH && row.op == KOP_DIGEST && alg_is_canary(&row.alg) {
+        if row.fam == KFAM_AHASH && row.op == route.op() && alg_is_canary(&row.alg) {
             driven_khs.push(row.kh);
             tally.driven_rows += 1;
             if row.res != KRES_OK {
@@ -789,8 +909,8 @@ pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
                 driven_bad_khs.push(row.kh);
             }
         }
-        if row.fam == KFAM_AHASH && row.op == KOP_FINAL && alg_is_canary(&row.alg) {
-            final_khs.push(row.kh);
+        if row.fam == KFAM_AHASH && row.op == route.opposite().op() && alg_is_canary(&row.alg) {
+            opposite_khs.push(row.kh);
         }
     }
     tally.ktot_gap = super::ktot_gap_from_calls(&agg_calls, sample.totals_calls);
@@ -803,7 +923,11 @@ pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
         if driven_khs.contains(&row.key.kh) {
             tally.driven_who_calls = tally.driven_who_calls.saturating_add(calls);
             if row.key.tgid == own_tgid {
-                tally.own_digest = tally.own_digest.saturating_add(calls);
+                let counted = match route {
+                    CompletionRoute::Digest => &mut tally.own_digest,
+                    CompletionRoute::Final => &mut tally.own_final,
+                };
+                *counted = counted.saturating_add(calls);
                 if calls > 0 {
                     own_joined.insert(row.key.kh);
                 }
@@ -814,8 +938,12 @@ pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
         }
         // Final rows stay R5b-visible below (R5a preempts only the pure
         // digest==0 shape; mixed digest+final own traffic is wrong-route).
-        if final_khs.contains(&row.key.kh) && row.key.tgid == own_tgid {
-            tally.own_final = tally.own_final.saturating_add(calls);
+        if opposite_khs.contains(&row.key.kh) && row.key.tgid == own_tgid {
+            let other = match route {
+                CompletionRoute::Final => &mut tally.own_digest,
+                CompletionRoute::Digest => &mut tally.own_final,
+            };
+            *other = other.saturating_add(calls);
         }
         if row.key.tgid != own_tgid || calls == 0 {
             continue;
@@ -825,7 +953,7 @@ pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
         // unjoinable this poll, re-read next poll). Shapes in the canary's
         // own set are the canary itself, never R5b.
         if let Some(agg) = sample.rows.iter().find(|agg| agg.kh == row.key.kh)
-            && !canary_own_shape_exempt(agg.fam, agg.op, agg.res, &agg.alg, calls)
+            && !own_side_row_exempt(route, agg, calls)
         {
             tally.wrong_family.push((agg.fam, agg.op, calls));
         }
@@ -1084,7 +1212,7 @@ fn build_receipt(
         seen,
         expected: CANARY_OPS,
         family: "ahash",
-        op: "digest",
+        op: canary_op_name(evidence.route.op()),
         alg: CANARY_ALG,
         attached_points: inputs.attached_points,
         expected_points: inputs.expected_points,
@@ -1182,14 +1310,16 @@ fn read_sample(
 /// Canary poll state: the drain barrier cursor (canary range) plus the
 /// window-cumulative overflow sums.
 struct PollState {
+    final_link: bool,
     barrier: u64,
     acc_overflow: u64,
     acc_ctx_overflow: u64,
 }
 
 impl PollState {
-    fn new() -> Self {
+    fn new(final_link: bool) -> Self {
         Self {
+            final_link,
             barrier: CANARY_BARRIER_TOP,
             acc_overflow: 0,
             acc_ctx_overflow: 0,
@@ -1214,7 +1344,8 @@ impl PollState {
             .saturating_add(sample.ctx_overflow_identities);
         sample.overflow_identities = self.acc_overflow;
         sample.ctx_overflow_identities = self.acc_ctx_overflow;
-        let tally = tally_canary(&sample, own_tgid);
+        let route = observed_route(&sample, own_tgid, self.final_link);
+        let tally = tally_for_route(&sample, own_tgid, route);
         Ok((sample, tally))
     }
 }
@@ -1237,13 +1368,13 @@ enum TallyVerdict {
 /// heal — so they fire the poll they appear; at own==32 the full judge is
 /// total — pass or sticky-refuse, never retry).
 fn verdict_on_tally(tally: &CanaryTally) -> TallyVerdict {
-    if tally.own_digest > CANARY_OPS {
+    if tally.counted() > CANARY_OPS {
         return TallyVerdict::Refuse(format!(
             "canary_overcount:seen={},expected={CANARY_OPS}",
-            tally.own_digest
+            tally.counted()
         ));
     }
-    if tally.own_digest == 0 && tally.own_final > 0 {
+    if tally.route == CompletionRoute::Digest && tally.own_digest == 0 && tally.own_final > 0 {
         return TallyVerdict::Refuse(format!(
             "canary_shape_final:digest=0,final={}",
             tally.own_final
@@ -1264,7 +1395,7 @@ fn verdict_on_tally(tally: &CanaryTally) -> TallyVerdict {
     if !tally.totals_present {
         return TallyVerdict::TotalsMissing;
     }
-    if tally.own_digest == CANARY_OPS {
+    if tally.counted() == CANARY_OPS {
         match judge_full(tally) {
             JudgeDecision::Pass => TallyVerdict::Live,
             JudgeDecision::Sticky(reason) => TallyVerdict::Refuse(reason),
@@ -1286,7 +1417,7 @@ fn totals_missing() -> LiveError {
 ///   shortfalls, alg refused, issuance failed); R4 interruption and
 ///   stop-flag checks every poll.
 /// - Immediate mid-poll refusals (cumulative — never heal): R2 overcount,
-///   R5a final-shape short-circuit (no full wait), R5b wrong-family.
+///   R5a unqualified final-shape short-circuit (no full wait), R5b wrong-family.
 /// - At own==32 the full judge runs: sticky failure → R6/R10 now; a first
 ///   pass needs one immediate confirming re-read (F5) that must pass too —
 ///   live keeps the first-seen stamp, a refusing confirm decides, an
@@ -1382,12 +1513,19 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
             truth.digests
         )));
     }
+    if truth.digest_len != 32 {
+        return Err(LiveError::Internal(format!(
+            "canary SHA-256 digest has {} bytes, expected 32",
+            truth.digest_len
+        )));
+    }
     // P2B pre-live stamp: read once post-issuance, before any poll —
     // every poll stamp (and therefore `live_since`) follows it.
     let pre_stamp = clock_now()?;
     let deadline = Instant::now() + inputs.budgets.wait;
     let wait_start = Instant::now();
-    let mut polls = PollState::new();
+    let mut polls = PollState::new(final_link_retained(inputs.points, inputs.coverage));
+    let mut last_route = CompletionRoute::Digest;
     let mut last_seen = 0u64;
     loop {
         if SIGINT_SEEN.load(Ordering::Relaxed) {
@@ -1400,7 +1538,10 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                     true,
                     None,
                     Some(format!("canary_interrupted:seen={last_seen}")),
-                    CanaryEvidence::default(),
+                    CanaryEvidence {
+                        route: last_route,
+                        ..CanaryEvidence::default()
+                    },
                 ),
             });
         }
@@ -1415,12 +1556,13 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
         let stamp = clock_now()?;
         let (sample, tally) = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
         let read_end = clock_now()?;
-        last_seen = tally.own_digest;
+        last_seen = tally.counted();
+        last_route = tally.route;
         match verdict_on_tally(&tally) {
             TallyVerdict::Refuse(reason) => {
                 return refuse(
                     inputs,
-                    tally.own_digest,
+                    tally.counted(),
                     true,
                     reason,
                     CanaryEvidence::from_tally(&tally),
@@ -1436,8 +1578,18 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                 // un-occur); a refusing confirm decides, an undecided one
                 // keeps polling.
                 let (_, confirm) = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
-                last_seen = confirm.own_digest;
+                last_seen = confirm.counted();
+                last_route = confirm.route;
                 match verdict_on_tally(&confirm) {
+                    TallyVerdict::Live if confirm.route != tally.route => {
+                        return refuse(
+                            inputs,
+                            confirm.counted(),
+                            true,
+                            "canary_inconsistent_native_completion".to_owned(),
+                            CanaryEvidence::from_tally(&confirm),
+                        );
+                    }
                     TallyVerdict::Live => {
                         // C1: the decision completes HERE, not at
                         // first-seen — a confirm landing at/after the
@@ -1448,11 +1600,11 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                                 wait_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                             return refuse(
                                 inputs,
-                                tally.own_digest,
+                                tally.counted(),
                                 true,
                                 format!(
                                     "canary_timeout:seen={},elapsed_ms={elapsed_ms}",
-                                    tally.own_digest
+                                    tally.counted()
                                 ),
                                 CanaryEvidence::from_tally(&tally),
                             );
@@ -1462,7 +1614,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                         return Ok(CanaryOutcome::Live {
                             receipt: build_receipt(
                                 inputs,
-                                tally.own_digest,
+                                tally.counted(),
                                 true,
                                 Some(stamp),
                                 None,
@@ -1474,7 +1626,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                     TallyVerdict::Refuse(reason) => {
                         return refuse(
                             inputs,
-                            confirm.own_digest,
+                            confirm.counted(),
                             true,
                             reason,
                             CanaryEvidence::from_tally(&confirm),
@@ -1545,15 +1697,15 @@ fn timeout_end_verdict(
 ) -> Result<CanaryOutcome, LiveError> {
     let evidence = CanaryEvidence::from_tally(tally);
     match verdict_on_tally(tally) {
-        TallyVerdict::Refuse(reason) => refuse(inputs, tally.own_digest, true, reason, evidence),
+        TallyVerdict::Refuse(reason) => refuse(inputs, tally.counted(), true, reason, evidence),
         TallyVerdict::TotalsMissing => Err(totals_missing()),
         TallyVerdict::Live => refuse(
             inputs,
-            tally.own_digest,
+            tally.counted(),
             true,
             format!(
                 "canary_timeout:seen={},elapsed_ms={elapsed_ms}",
-                tally.own_digest
+                tally.counted()
             ),
             evidence,
         ),
@@ -1572,16 +1724,16 @@ fn timeout_count_verdict(
 ) -> Result<CanaryOutcome, LiveError> {
     let evidence = CanaryEvidence::from_tally(tally);
     if let JudgeDecision::Sticky(reason) = judge_full(tally) {
-        return refuse(inputs, tally.own_digest, true, reason, evidence);
+        return refuse(inputs, tally.counted(), true, reason, evidence);
     }
-    if tally.own_digest > 0 {
+    if tally.counted() > 0 {
         refuse(
             inputs,
-            tally.own_digest,
+            tally.counted(),
             true,
             format!(
                 "canary_undercount:seen={},expected={CANARY_OPS}",
-                tally.own_digest
+                tally.counted()
             ),
             evidence,
         )
@@ -2915,6 +3067,152 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "R5a short-circuits the wait"
+        );
+    }
+
+    /// One synthetic per-CPU-merged runtime read. A row carries one
+    /// process and native operation; keys use the actual ABI hasher.
+    fn native_script(rows: &[(u8, u8, u64, u32)]) -> (SnapshotRows, Vec<WhoSnapshot>) {
+        let mut agg = Vec::new();
+        let mut who = Vec::new();
+        let mut total = 0;
+        for &(op, result, calls, tgid) in rows {
+            let r = script_row(
+                KFAM_AHASH,
+                op,
+                result,
+                b"sha256",
+                calls,
+                if result == KRES_ERR { calls } else { 0 },
+                0,
+            );
+            let ParsedRow::Agg { kagg, .. } = parse_snapshot_row(r.as_bytes()).unwrap() else {
+                panic!("aggregate fixture")
+            };
+            let kh = kh_of(
+                kagg.fam(),
+                kagg.op(),
+                kagg.res(),
+                kagg.ctx(),
+                &kagg.alg(),
+                &kagg.drv(),
+            );
+            agg.push(r);
+            who.push(who_row(kh, tgid, calls));
+            total += calls;
+        }
+        (script_snap(agg, Some(script_totals(total))), who)
+    }
+
+    fn final_harness(rows: &[(u8, u8, u64, u32)]) -> GateHarness {
+        let (sample, who) = native_script(rows);
+        let mut h = GateHarness::new(ScriptSensor::steady(sample, who), ok_issuer());
+        h.budgets.wait = Duration::from_millis(30);
+        h.coverage
+            .route
+            .ids
+            .insert("crypto_ahash_final".into(), 203);
+        h.points.push(ConfiguredPoint {
+            name: "kcrypto_ahashfinal".into(),
+            load: PointStatus::Loaded {
+                name: "kcrypto_ahashfinal".into(),
+            },
+            attach: Some(AttachOutcome::Attached),
+        });
+        h
+    }
+
+    #[test]
+    fn exact_verified_final_route_gates_and_names_the_observed_operation() {
+        use kryprobe_abi::kcrypto_agg::{KOP_INIT, KOP_UPDATE};
+        for prefix in [false, true] {
+            let mut rows = vec![(KOP_FINAL, KRES_OK, 32, OWN)];
+            if prefix {
+                rows.extend([(KOP_INIT, KRES_OK, 32, OWN), (KOP_UPDATE, KRES_OK, 32, OWN)]);
+            }
+            // A distinct foreign-only digest must neither disqualify nor count.
+            rows.push((KOP_DIGEST, KRES_OK, 210, FOREIGN));
+            let mut h = final_harness(&rows);
+            match h.run().unwrap() {
+                CanaryOutcome::Live { receipt, .. } => {
+                    assert_eq!(receipt.op, "final");
+                    assert_eq!(receipt.seen, 32);
+                    assert_eq!(receipt.driven_agg_calls, 32);
+                    assert_eq!(receipt.driven_who_calls, 32);
+                    assert_eq!(h.sensor.polls, 2);
+                }
+                _ => panic!("an exclusive fully qualified final route must gate"),
+            }
+        }
+    }
+
+    #[test]
+    fn final_route_short_loss_mixed_and_foreign_are_not_live() {
+        use kryprobe_abi::kcrypto_agg::KOP_UPDATE;
+        for (rows, reason) in [
+            (
+                vec![(KOP_FINAL, KRES_OK, 31, OWN)],
+                "canary_undercount:seen=31",
+            ),
+            (
+                vec![(KOP_FINAL, KRES_OK, 33, OWN)],
+                "canary_overcount:seen=33",
+            ),
+            (
+                vec![(KOP_FINAL, KRES_OK, 32, FOREIGN)],
+                "canary_timeout:seen=0",
+            ),
+            (
+                vec![
+                    (KOP_FINAL, KRES_OK, 16, OWN),
+                    (KOP_DIGEST, KRES_OK, 16, OWN),
+                ],
+                "canary_wrong_family:",
+            ),
+            (
+                vec![(KOP_FINAL, KRES_ERR, 32, OWN)],
+                "canary_error_rows:count=1",
+            ),
+            (
+                vec![
+                    (KOP_FINAL, KRES_OK, 32, OWN),
+                    (KOP_UPDATE, KRES_OK, 33, OWN),
+                ],
+                "canary_wrong_family:",
+            ),
+            (
+                vec![
+                    (KOP_FINAL, KRES_OK, 32, OWN),
+                    (KOP_UPDATE, KRES_ERR, 1, OWN),
+                ],
+                "canary_wrong_family:",
+            ),
+        ] {
+            let mut h = final_harness(&rows);
+            let observed = refusal_reason(h.run().unwrap());
+            assert!(observed.starts_with(reason), "{rows:?}: {observed}");
+        }
+        let mut loss = final_harness(&[(KOP_FINAL, KRES_OK, 32, OWN)]);
+        loss.sensor.whos[0].1 = 1;
+        assert!(refusal_reason(loss.run().unwrap()).starts_with("canary_loss:"));
+    }
+
+    #[test]
+    fn final_route_requires_btf_and_a_retained_attachment_and_stable_confirmation() {
+        let rows = &[(KOP_FINAL, KRES_OK, 32, OWN)];
+        let mut no_link = final_harness(rows);
+        no_link.points.pop();
+        assert!(refusal_reason(no_link.run().unwrap()).starts_with("canary_shape_final:"));
+        let mut no_btf = final_harness(rows);
+        no_btf.coverage.route.ids.clear();
+        assert!(refusal_reason(no_btf.run().unwrap()).starts_with("canary_shape_final:"));
+        let mut h = final_harness(rows);
+        let (snap, who) = native_script(&[(KOP_DIGEST, KRES_OK, 32, OWN)]);
+        h.sensor.snaps.push(snap);
+        h.sensor.whos.push((who, 0));
+        assert_eq!(
+            refusal_reason(h.run().unwrap()),
+            "canary_inconsistent_native_completion"
         );
     }
 

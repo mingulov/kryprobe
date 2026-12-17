@@ -196,11 +196,12 @@ fn write_report(name: &str, line: &str) {
 
 /// Cross-checks the gate's verdict from the terminal observations (spike
 /// judge inputs) and prints the FULL own-tgid inventory (R5b-scope
-/// evidence). Returns `(own_digest_calls, foreign_digest_calls,
-/// own_final_calls, own_other_rows)`.
+/// evidence). Returns `(own_counted_calls, foreign_counted_calls,
+/// own_opposite_calls, own_other_rows)`.
 fn inspect_outcome(
     outcome: &kryprobe_cli::live::LiveOutcome,
     own: u32,
+    counted_op: &str,
 ) -> (u64, u64, u64, Vec<String>) {
     let driven: Vec<_> = outcome
         .observations
@@ -208,36 +209,41 @@ fn inspect_outcome(
         .filter(|o| {
             row_kind(o) == "agg"
                 && o.backend_payload["family"] == "ahash"
-                && o.backend_payload["op"] == "digest"
+                && o.backend_payload["op"] == counted_op
                 && o.backend_payload["algorithm"] == "sha256"
         })
         .collect();
-    let mut own_digest = 0u64;
-    let mut foreign_digest = 0u64;
+    let mut own_counted = 0u64;
+    let mut foreign_counted = 0u64;
     for row in &driven {
         for o in outcome.observations.iter().filter(|o| {
             row_kind(o) == "who" && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
         }) {
             let calls = o.backend_payload["calls"].as_u64().unwrap_or(0);
             if o.backend_payload["tgid"] == own {
-                own_digest += calls;
+                own_counted += calls;
             } else {
-                foreign_digest += calls;
+                foreign_counted += calls;
             }
         }
     }
-    let mut own_final = 0u64;
+    let mut own_opposite = 0u64;
     for row in outcome.observations.iter().filter(|o| {
         row_kind(o) == "agg"
             && o.backend_payload["family"] == "ahash"
-            && o.backend_payload["op"] == "final"
+            && o.backend_payload["op"]
+                == (if counted_op == "digest" {
+                    "final"
+                } else {
+                    "digest"
+                })
             && o.backend_payload["algorithm"] == "sha256"
     }) {
         for o in outcome.observations.iter().filter(|o| {
             row_kind(o) == "who" && o.backend_payload["key_hash"] == row.backend_payload["key_hash"]
         }) {
             if o.backend_payload["tgid"] == own {
-                own_final += o.backend_payload["calls"].as_u64().unwrap_or(0);
+                own_opposite += o.backend_payload["calls"].as_u64().unwrap_or(0);
             }
         }
     }
@@ -289,9 +295,17 @@ fn inspect_outcome(
                     && alg == "sha256"
                     && result == "ok"
                     && calls <= kryprobe_cli::live::canary::CANARY_SETUP_ROW_MAX_CALLS;
-                let own_shape = (family == "ahash" && op == "digest" && alg == "sha256")
-                    || shash_dispatch
-                    || setup;
+                let prefix = counted_op == "final"
+                    && family == "ahash"
+                    && matches!(op, "init" | "update")
+                    && alg == "sha256"
+                    && result == "ok"
+                    && calls <= 32;
+                let own_shape =
+                    (family == "ahash" && op == counted_op && alg == "sha256" && result == "ok")
+                        || prefix
+                        || shash_dispatch
+                        || setup;
                 if !own_shape {
                     other.push(shape);
                 }
@@ -303,7 +317,7 @@ fn inspect_outcome(
             }
         }
     }
-    (own_digest, foreign_digest, own_final, other)
+    (own_counted, foreign_counted, own_opposite, other)
 }
 
 fn run_gated(
@@ -343,7 +357,7 @@ fn assert_live_receipt(receipt: &kryprobe_cli::live::canary::CanaryReceipt) {
     assert_eq!(receipt.seen, 32);
     assert_eq!(receipt.expected, 32);
     assert_eq!(receipt.family, "ahash");
-    assert_eq!(receipt.op, "digest");
+    assert!(matches!(receipt.op, "digest" | "final"));
     assert_eq!(receipt.alg, "sha256");
     assert!(receipt.digest_link);
     assert_eq!(receipt.families_darkened, 0);
@@ -544,20 +558,28 @@ fn canary_gate_idle() {
     let (outcome, receipt) = run_gated("idle");
     let wall_ms = t0.elapsed().as_millis();
     assert_live_receipt(&receipt);
-    let (own_digest, foreign_digest, own_final, other) = inspect_outcome(&outcome, own);
-    assert_eq!(own_digest, 32, "cross-check: own digest calls");
-    assert_eq!(own_final, 0, "cross-check: no own final-shape rows");
+    let (own_counted, foreign_counted, own_opposite, other) =
+        inspect_outcome(&outcome, own, receipt.op);
+    assert_eq!(
+        own_counted, 32,
+        "cross-check: exactly one native return per issued operation"
+    );
+    assert_eq!(
+        own_opposite, 0,
+        "cross-check: the opposite completion must be absent"
+    );
     assert!(other.is_empty(), "own rows outside digest/setup: {other:?}");
     assert!(!outcome.interrupted);
     let terminal = assert_terminal_integrity(&outcome, &receipt, "idle");
     let line = format!(
-        "P2A leg=idle kernel={} fips={} wall={}ms own={} foreign={} final_own={} other_own={} interrupted={} live=true {terminal}\n",
+        "P2A leg=idle kernel={} fips={} wall={}ms own={} foreign={} opposite_own={} counted_op={} other_own={} interrupted={} live=true {terminal}\n",
         kernel_release(),
         fips_state(),
         wall_ms,
-        own_digest,
-        foreign_digest,
-        own_final,
+        own_counted,
+        foreign_counted,
+        own_opposite,
+        receipt.op,
         other.len(),
         outcome.interrupted,
     );
@@ -600,24 +622,26 @@ fn canary_gate_afalg() {
     let wall_ms = t0.elapsed().as_millis();
     drop(_child);
     assert_live_receipt(&receipt);
-    let (own_digest, foreign_digest, own_final, other) = inspect_outcome(&outcome, own);
-    assert_eq!(own_digest, 32, "ambient must not move the verdict count");
-    assert_eq!(own_final, 0);
+    let (own_counted, foreign_counted, own_opposite, other) =
+        inspect_outcome(&outcome, own, receipt.op);
+    assert_eq!(own_counted, 32, "ambient must not move the verdict count");
+    assert_eq!(own_opposite, 0);
     assert!(other.is_empty(), "own rows outside digest/setup: {other:?}");
     assert!(
-        foreign_digest > 1000,
-        "ambient child must pollute (foreign={foreign_digest})"
+        foreign_counted > 1000,
+        "ambient child must pollute (foreign={foreign_counted})"
     );
     assert!(!outcome.interrupted);
     let terminal = assert_terminal_integrity(&outcome, &receipt, "afalg");
     let line = format!(
-        "P2A leg=afalg kernel={} fips={} wall={}ms own={} foreign={} final_own={} other_own={} interrupted={} live=true {terminal}\n",
+        "P2A leg=afalg kernel={} fips={} wall={}ms own={} foreign={} opposite_own={} counted_op={} other_own={} interrupted={} live=true {terminal}\n",
         kernel_release(),
         fips_state(),
         wall_ms,
-        own_digest,
-        foreign_digest,
-        own_final,
+        own_counted,
+        foreign_counted,
+        own_opposite,
+        receipt.op,
         other.len(),
         outcome.interrupted,
     );

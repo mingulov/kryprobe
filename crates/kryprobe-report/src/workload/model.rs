@@ -283,6 +283,15 @@ pub enum ReportVersion {
     V3,
     /// v4 bytes (window required + per-row transform and length evidence).
     V4,
+    /// Same measurement fields as v4, with a required ahash/final receipt.
+    V5,
+}
+
+impl ReportVersion {
+    /// Formats that carry the full window, receipt and per-row evidence.
+    pub fn carries_evidence(self) -> bool {
+        matches!(self, Self::V4 | Self::V5)
+    }
 }
 
 /// Capture-window state word (v0.4.0 B3): whether the capture window ran
