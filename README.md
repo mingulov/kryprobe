@@ -79,7 +79,7 @@ typed `unsupported-in-thin-spine` marker; they never pretend success.
 
 `watch --system`, `report --system`, and `check --system` are the
 system-wide kcrypto commands: `--system` select-all is the only v0.1
-scope. `watch` renders continuous tables; `report` runs one bounded
+scope. `watch` runs until stopped and then prints its tables; `report` runs one bounded
 capture (human, `json`, or validated event-v0 `jsonl`); `check`
 evaluates one capture against an explicit policy file.
 `--token PATH` overrides token discovery on all three
@@ -180,6 +180,10 @@ agent workflow rules. Human contributors need three procedures:
 `schemas/event-v0.schema.json` is the frozen `kryprobe.event/v0`
 envelope. It never changes in place: any change requires an ADR plus a
 version bump, additive only.
+
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for what is planned after v0.5.0.
 
 ## License
 

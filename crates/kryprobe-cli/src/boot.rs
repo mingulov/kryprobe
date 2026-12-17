@@ -1127,14 +1127,10 @@ fn finish_boot_session(
         (crate::args::ReportFormat::Jsonl, BOOT_FILE_EVENTS_JSONL),
     ] {
         let mut diagnostics = Vec::new();
-        codes.push(crate::cmd_report::finish_report_live_with_privacy(
-            Ok(outcome.clone()),
+        codes.push(crate::cmd_report::write_plain_report(
+            outcome,
             format,
-            Some(&rundir.join(name)),
-            &crate::args::FilterArgs::default(),
-            None,
-            false,
-            false,
+            &rundir.join(name),
             &mut sink,
             &mut diagnostics,
         ));

@@ -13,6 +13,13 @@ any schema change requires an ADR plus a version bump.
   Unknown values are marked, never shown as zero.
 - A live-checked capture ends as failed when the kernel skipped a probe
   run, a hook gave up on a call, or the skip counters cannot be read.
+- Captures on FIPS hosts hold up to about 3,200 processes instead of about
+  200: the caller tables have up to 16,384 rows. Workload captures keep
+  1,024.
+- The human report adds up algorithms whose names only look the same. It
+  showed the calls of one of them.
+- A saved session ends as failed when caller identities cannot be read or
+  counted calls have no algorithm name.
 - `report --system --require-ready --session-out FILE` counts 32 test digests
   of its own before it calls itself live. A shortfall exits 4 with a typed
   reason.

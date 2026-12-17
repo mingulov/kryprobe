@@ -21,6 +21,7 @@ ADR your change touches, then the owning code.
 | [ADR-0011](decisions/ADR-0011.md) | fence proof scope — x86-64 TSO + zombie argument | Accepted (M1 Task 02, 2026-10-03; amends ADR-0010) |
 | [ADR-0012](decisions/ADR-0012.md) | M1 shared userland contract corrections (Stage 2A) | Accepted (M1 Stage 2A, 2026-10-09) |
 | [ADR-0013](decisions/ADR-0013.md) | Per-program BPF lanes + universal kernel-miss surfacing | Accepted (M1 Task 06, 2026-10-12) |
+| [ADR-0014](decisions/ADR-0014.md) | Caller-table sizes | Accepted (2026-12-17) |
 
 ADR-0001 predates the tree's records and is not reconstructed (see
 `docs/sources.md`).

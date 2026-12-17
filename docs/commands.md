@@ -114,7 +114,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   (validated event-v0 JSONL: session envelope records, same
   coverage verdict as the human trailer) to stdout or `--out`
   (exit 0 complete, 3 partial); `watch` renders the same
-  tables and uses the same coverage exits. `check` requires
+  tables, once, when the capture ends, and uses the same coverage exits. `check` requires
   `--policy` (no default policy; bad policy is exit 2, parsed before
   capture) and evaluates one capture against the explicit-rules
   policy: exit 10 prints `VIOLATION rule=…` plus stderr detail naming

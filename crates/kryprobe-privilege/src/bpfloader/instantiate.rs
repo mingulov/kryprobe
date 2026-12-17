@@ -15,8 +15,8 @@ use super::progload::{
     prog_load_raw,
 };
 use crate::bpfloader::{
-    KcryptoMaps, LifecycleMaps, LoadedKcrypto, LoadedLifecycle, LoadedSpine, LoaderError,
-    ParsedSpine, PointStatus, SpineMaps, SpineProgs,
+    ContextCapacity, KcryptoMaps, LifecycleMaps, LoadedKcrypto, LoadedLifecycle, LoadedSpine,
+    LoaderError, ParsedSpine, PointStatus, SpineMaps, SpineProgs,
 };
 use crate::btf_resolve::resolve_kfunc_ids;
 use crate::fd::OwnedFd;
@@ -164,6 +164,33 @@ pub fn load_kcrypto(
     attach_ids: &[(String, u32)],
     token_fd: Option<RawFd>,
 ) -> Result<(LoadedKcrypto, Vec<PointStatus>), LoaderError> {
+    load_kcrypto_sized(bytes, attach_ids, token_fd, ContextCapacity::OBJECT)
+}
+
+/// Creates a map with `wanted` entries. When the kernel is short of
+/// memory, tries half as many, but never fewer than `floor`.
+fn create_shrinking<T>(
+    wanted: u32,
+    floor: u32,
+    mut create: impl FnMut(u32) -> Result<T, i32>,
+) -> Result<T, i32> {
+    let mut entries = wanted;
+    loop {
+        match create(entries) {
+            Err(libc::ENOMEM) if entries > floor => entries = (entries / 2).max(floor),
+            result => return result,
+        }
+    }
+}
+
+/// [`load_kcrypto`] with chosen sizes for the two context tables. The
+/// object's own dims are still checked first.
+pub fn load_kcrypto_sized(
+    bytes: &[u8],
+    attach_ids: &[(String, u32)],
+    token_fd: Option<RawFd>,
+    capacity: ContextCapacity,
+) -> Result<(LoadedKcrypto, Vec<PointStatus>), LoaderError> {
     crate::kcrypto_backend::object::verify_runtime_object(
         crate::kcrypto_backend::object::OBJECT_FILE_NAME,
         bytes,
@@ -173,14 +200,17 @@ pub fn load_kcrypto(
     let parsed = parse_kcrypto_object(bytes)?;
     let mut fds: Vec<(String, OwnedFd)> = Vec::with_capacity(parsed.maps.len());
     for map in &parsed.maps {
-        let ret = map_create_raw(
-            map.dims.map_type,
-            map.dims.key_size,
-            map.dims.value_size,
-            map.dims.max_entries,
-            token_fd,
-        );
-        let fd = fd_or_errno(ret).map_err(|errno| LoaderError::MapFailed {
+        let wanted = capacity.entries(&map.name, map.dims);
+        let fd = create_shrinking(wanted, map.dims.max_entries, |entries| {
+            fd_or_errno(map_create_raw(
+                map.dims.map_type,
+                map.dims.key_size,
+                map.dims.value_size,
+                entries,
+                token_fd,
+            ))
+        })
+        .map_err(|errno| LoaderError::MapFailed {
             stage: map.name.clone(),
             errno,
         })?;
@@ -843,5 +873,44 @@ mod tests {
         for name in ["KCFG", "KAGG", "KTOT", "KIDN", "KRING", "kcrypto-link-0"] {
             assert!(check_pin_name(name).is_ok(), "{name} must pass");
         }
+    }
+}
+
+#[cfg(test)]
+mod create_shrinking_tests {
+    use super::create_shrinking;
+
+    fn run(wanted: u32, floor: u32, fits: u32, errno: i32) -> (Result<u32, i32>, Vec<u32>) {
+        let mut tried = Vec::new();
+        let result = create_shrinking(wanted, floor, |entries| {
+            tried.push(entries);
+            if entries <= fits {
+                Ok(entries)
+            } else {
+                Err(errno)
+            }
+        });
+        (result, tried)
+    }
+
+    #[test]
+    fn shrinks_only_for_lack_of_memory_and_stops_at_the_floor() {
+        assert_eq!(run(16_384, 1024, u32::MAX, 0), (Ok(16_384), vec![16_384]));
+        assert_eq!(
+            run(16_384, 2048, 4096, libc::ENOMEM),
+            (Ok(4096), vec![16_384, 8192, 4096])
+        );
+        assert_eq!(
+            run(4096, 2048, 0, libc::ENOMEM),
+            (Err(libc::ENOMEM), vec![4096, 2048])
+        );
+        assert_eq!(
+            run(16_384, 2048, 4096, libc::EPERM),
+            (Err(libc::EPERM), vec![16_384])
+        );
+        assert_eq!(
+            run(256, 256, 0, libc::ENOMEM),
+            (Err(libc::ENOMEM), vec![256])
+        );
     }
 }

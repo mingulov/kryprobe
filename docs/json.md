@@ -113,7 +113,9 @@ fixtures). `stop_reason` is the R4 reason when the readiness gate
 itself was cut, `sigint` when the window was cut post-live, the v1
 terminal reason when a terminal reconcile failed the session
 closed, `observation_cap` when the lifecycle observation cap ended
-capture early, else `null` on full-length runs.
+capture early, else `null` on full-length runs. When a cut session also
+failed, the failure is given; `verdict.interrupted` still says that it was
+cut.
 `excluded_selftest` is
 `{"excluded_rows": n, "excluded_calls": c, "raw_who_calls": r,
 "visible_who_calls": v}` with `raw = visible + excluded` over the
