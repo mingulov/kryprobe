@@ -5344,6 +5344,94 @@ mod tests {
     }
 
     #[test]
+    fn a_long_stop_reason_never_cuts_a_number() {
+        let scripted = q3_terminal_sample(52, 52, false);
+        let mut reconcile = crate::live::reconcile_terminal_sample(
+            &scripted.sample,
+            &scripted.closing_agg_calls,
+            scripted.closing_totals_calls,
+            5,
+            5,
+            Some(100),
+        )
+        .expect("reconcile runs");
+        reconcile.gap = Some(100);
+        reconcile.counted_agg_calls = 100;
+        reconcile.who_drops = 255;
+        reconcile.drops[0] = 1;
+        reconcile.drops[1] = 4;
+        let mut stashed = crate::live::stash_terminal(&scripted.sample).expect("stash");
+        stashed.who[0].kh ^= 1;
+        stashed.who[0].calls = 12_345;
+        // Every length of the middle reason moves the cut by one byte.
+        for digits in 1..=19 {
+            let refused = 10u64.pow(digits) - 1;
+            let session =
+                crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
+                    receipt: &scripted.receipt,
+                    boundary: Some(&scripted.boundary),
+                    stashed: &stashed,
+                    contexts: &crate::live::SessionContexts::new(),
+                    context_failure: Some(format!("terminal_contexts:refused={refused}")),
+                    reconcile: Some(&reconcile),
+                    interrupted: false,
+                    coverage: kryprobe_report::AttachCoverage::Complete,
+                })
+                .expect("assembles");
+            let reason = session.terminal.stop_reason.expect("failed");
+            assert!(reason.len() <= 256);
+            assert!(
+                reason.ends_with(";more") || reason.ends_with("terminal_unnamed:calls=12345"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_gate_also_names_lost_identities() {
+        let scripted = q3_terminal_sample(52, 52, false);
+        let mut receipt = scripted.receipt.clone();
+        receipt.live_since_ns = None;
+        receipt.failure_reason = Some("canary-timeout".to_owned());
+        let stashed = crate::live::stash_terminal(&scripted.sample).expect("stash");
+        let session = crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
+            receipt: &receipt,
+            boundary: None,
+            stashed: &stashed,
+            contexts: &crate::live::SessionContexts::new(),
+            context_failure: Some("terminal_contexts:refused=7".to_owned()),
+            reconcile: None,
+            interrupted: false,
+            coverage: kryprobe_report::AttachCoverage::Complete,
+        })
+        .expect("assembles");
+        assert_eq!(
+            session.terminal.stop_reason.as_deref(),
+            Some("canary-timeout;terminal_contexts:refused=7")
+        );
+    }
+
+    #[test]
+    fn an_interrupted_window_names_the_closing_failure() {
+        let mut outcome = gated_outcome();
+        outcome.interrupted = true;
+        outcome.api_session = Some(balanced_session(|_| {}, Ok((Vec::new(), 7)), true));
+        let cfg = crate::live::LiveConfig::default();
+        let window = crate::live::aggregate_capture_window(&cfg, &outcome);
+        assert_eq!(
+            window.stop_reason.as_deref(),
+            Some("terminal_contexts:refused=7")
+        );
+        // A clean capture still names the signal.
+        outcome.api_session = Some(balanced_session(|_| {}, Ok((Vec::new(), 0)), true));
+        let window = crate::live::aggregate_capture_window(&cfg, &outcome);
+        assert_eq!(
+            window.stop_reason.as_deref(),
+            Some(kryprobe_privilege::host::stop_signal_reason())
+        );
+    }
+
+    #[test]
     fn calls_without_an_algorithm_name_fail_the_session() {
         let session = balanced_session(
             |stashed| {

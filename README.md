@@ -79,7 +79,7 @@ typed `unsupported-in-thin-spine` marker; they never pretend success.
 
 `watch --system`, `report --system`, and `check --system` are the
 system-wide kcrypto commands: `--system` select-all is the only v0.1
-scope. `watch` renders continuous tables; `report` runs one bounded
+scope. `watch` runs until stopped and then prints its tables; `report` runs one bounded
 capture (human, `json`, or validated event-v0 `jsonl`); `check`
 evaluates one capture against an explicit policy file.
 `--token PATH` overrides token discovery on all three

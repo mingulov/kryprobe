@@ -486,8 +486,8 @@ exits: 0 ok; 1 internal failure; 2 usage/invalid input;
 const WATCH_HELP: &str = "\
 usage: kryprobe watch --system [--source kernel-crypto] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
-Continuous system-wide observe (live kcrypto capture), rendered as
-aggregated human tables. --system is required (system scope only).
+System-wide observe (live kcrypto capture) until stopped. Prints
+aggregated human tables once, when the capture ends. --system is required (system scope only).
 
 flags:
   --system               select-all scope (required)
