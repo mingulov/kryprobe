@@ -1909,9 +1909,7 @@ pub trait SessionSensor {
         barrier_id: u64,
         stop: &AtomicBool,
     ) -> Result<SnapshotRows, LiveError>;
-    /// Raw kallsyms text for this tick's who rows (read once per
-    /// tick, 2B-C2 — the counting seam for H-T3; the driver parses it
-    /// once via [`SymTable::parse`] with the text kept alive locally).
+    /// Fresh symbol table text for terminal caller rows with captured frames.
     fn kallsyms_text(&mut self) -> String;
     /// Who attribution rows for this tick (drops merge at finalize).
     fn snapshot_who(&mut self) -> Result<(Vec<WhoSnapshot>, u64), LiveError>;
@@ -2651,14 +2649,14 @@ fn drive_session_inner(
         let snap = sensor.snapshot_tick(barrier_id, stop)?;
         ingest_aggregate_rows(backend, &decode_ctx, &snap, &mut observations, &mut latest)?;
         let (whos, _) = sensor.snapshot_who()?;
-        let kallsyms = sensor.kallsyms_text();
-        ingest_who_rows(
-            &whos,
-            issuer,
-            &SymTable::parse(&kallsyms),
-            &mut observations,
-            &mut latest,
-        )?;
+        // A running caller projection is never emitted: the terminal sample
+        // replaces it. Still walk and validate the maps above and reserve
+        // its IDs so later observations keep exactly the same identity.
+        for _ in &whos {
+            issuer
+                .issue()
+                .map_err(|_| LiveError::Internal("live who id exhausted".to_owned()))?;
+        }
         overflow_identities = overflow_identities.saturating_add(snap.overflow_identities);
         ctx_overflow_identities =
             ctx_overflow_identities.saturating_add(snap.ctx_overflow_identities);
@@ -2708,11 +2706,18 @@ fn drive_session_inner(
         &mut observations,
         &mut latest,
     )?;
-    let kallsyms = sensor.kallsyms_text();
+    // Reading and sorting the whole symbol table only helps a caller with
+    // real stack frames. Use one fresh table for all terminal callers.
+    let kallsyms = terminal
+        .who
+        .iter()
+        .any(|who| !who.stack_ips.is_empty())
+        .then(|| sensor.kallsyms_text());
+    let table = kallsyms.as_deref().map(SymTable::parse).unwrap_or_default();
     ingest_who_rows(
         &terminal.who,
         issuer,
-        &SymTable::parse(&kallsyms),
+        &table,
         &mut observations,
         &mut latest,
     )?;

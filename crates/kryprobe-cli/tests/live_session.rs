@@ -1846,7 +1846,11 @@ impl kryprobe_cli::live::SessionSensor for ScriptedSensor {
     fn kallsyms_text(&mut self) -> String {
         self.tables
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        String::new()
+        if self.finished.load(std::sync::atomic::Ordering::Relaxed) {
+            "0000000000001000 T fixture_entry\n".to_owned()
+        } else {
+            "0000000000001000 T stale_entry\n".to_owned()
+        }
     }
 
     fn snapshot_who(
@@ -1855,10 +1859,8 @@ impl kryprobe_cli::live::SessionSensor for ScriptedSensor {
         (Vec<kryprobe_privilege::kcrypto_backend::WhoSnapshot>, u64),
         kryprobe_cli::live::LiveError,
     > {
-        // Three same-key rows per tick: latest-per-key still dedups to
-        // one who observation, but a per-row kallsyms parse (2B-C2)
-        // would cost 3 parses per tick instead of 1 — the H-T3(1)
-        // parse-count leg below discriminates exactly that.
+        // Three same-key running caller rows consume three IDs. Rendering
+        // these provisional rows must not be required for terminal output.
         Ok((
             vec![self.who.clone(), self.who.clone(), self.who.clone()],
             0,
@@ -2479,7 +2481,7 @@ fn live_success_path_scripted_sensor_three_ticks() {
         who: kryprobe_privilege::kcrypto_backend::WhoSnapshot {
             key: Default::default(),
             val: Default::default(),
-            stack_ips: Vec::new(),
+            stack_ips: vec![0x1004],
             first_errno: None,
             params: None,
         },
@@ -2504,8 +2506,7 @@ fn live_success_path_scripted_sensor_three_ticks() {
     };
     let stop = std::sync::atomic::AtomicBool::new(false);
     let mut sensor = sensor;
-    // The delta below counts REAL `SymTable::parse` calls — 1 per
-    // tick, not 1 per who row (guard held since test start).
+    // Count real symbol-table parses separately from symbol source reads.
     let parses_before = kryprobe_privilege::kallsyms::parse_calls();
     let outcome = kryprobe_cli::live::drive_session(
         &cfg,
@@ -2540,12 +2541,28 @@ fn live_success_path_scripted_sensor_three_ticks() {
             .clone(),
         vec![1, 2, 3]
     );
-    // Kallsyms seam: one table per tick (C2 counting leg, H-T3).
-    assert_eq!(sensor.tables.load(std::sync::atomic::Ordering::Relaxed), 4);
+    // Distinct ident rows keep the IDs they would have received when
+    // running caller projections still existed. Only terminal callers survive.
+    assert_eq!(
+        outcome
+            .observations
+            .iter()
+            .map(|o| o.id.get())
+            .collect::<Vec<_>>(),
+        vec![4, 11, 18, 22, 23, 24, 25]
+    );
+    let who = outcome.observations.last().unwrap();
+    assert_eq!(
+        who.backend_payload["stack"]["frames"],
+        serde_json::json!([{"ip": 0x1004, "sym": "fixture_entry"}])
+    );
+    // The terminal projection gets a fresh table. Earlier symbolization
+    // cannot affect any emitted caller row.
+    assert_eq!(sensor.tables.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(
         kryprobe_privilege::kallsyms::parse_calls() - parses_before,
-        4,
-        "one real parse per tick plus one for terminal who rows"
+        1,
+        "one real parse for the terminal caller frames"
     );
     // 1B-H4: the governed session ends Finalized, observably.
     assert_eq!(
@@ -3262,10 +3279,11 @@ fn live_observations_bounded_by_row_keys_not_ticks() {
         23,
         "5 ticks x (2 agg + totals + ident), then 3 terminal cumulative rows"
     );
+    assert_eq!(sensor.tables.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert_eq!(
         kryprobe_privilege::kallsyms::parse_calls() - parses_before,
-        6,
-        "one real parse per tick plus the cold terminal projection"
+        0,
+        "callers without frames never need a kernel symbol table"
     );
     assert_eq!(
         outcome.terminal_state,
