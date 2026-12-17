@@ -577,12 +577,16 @@ const STOP_REASON_MAX: usize = 256;
 
 impl TerminalReconcile {
     /// Fails the session closed when any terminal evidence shows
-    /// loss or an unproven read. Returns the stop-reason fragments
-    /// (each ≤ 256 chars combined — joined with `; `); `None`
-    /// means the terminal is clean. Every fragment names measured
-    /// values (complete evidence, zeros shown where a family fires).
+    /// loss or an unproven read: [`Self::reasons`] joined, `None`
+    /// when the terminal is clean.
     #[must_use]
     pub fn failed_reasons(&self) -> Option<String> {
+        join_reasons(&self.reasons())
+    }
+
+    /// One fragment per kind of loss. Every fragment names measured
+    /// values (complete evidence, zeros shown where a family fires).
+    fn reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
         match self.gap {
             Some(0) => {}
@@ -633,19 +637,24 @@ impl TerminalReconcile {
                 .collect();
             reasons.push(format!("terminal_drops:{}", sites.join(",")));
         }
-        let mut joined = reasons.first()?.clone();
-        for reason in &reasons[1..] {
-            // A session with too long a reason would be refused, and the
-            // evidence lost with it.
-            if joined.len() + reason.len() + ";more".len() >= STOP_REASON_MAX {
-                joined.push_str(";more");
-                break;
-            }
-            joined.push(';');
-            joined.push_str(reason);
-        }
-        Some(joined)
+        reasons
     }
+}
+
+/// Joins stop reasons with `;`. A session with too long a reason would be
+/// refused, and the evidence lost with it, so what does not fit becomes
+/// `;more`. Only whole reasons are dropped: a cut number would be wrong.
+fn join_reasons(reasons: &[String]) -> Option<String> {
+    let mut joined = reasons.first()?.clone();
+    for reason in &reasons[1..] {
+        if joined.len() + reason.len() + ";more".len() >= STOP_REASON_MAX {
+            joined.push_str(";more");
+            break;
+        }
+        joined.push(';');
+        joined.push_str(reason);
+    }
+    Some(joined)
 }
 
 /// Live capture outcome (brief-exact shape).
@@ -3932,20 +3941,21 @@ pub(crate) fn assemble_outcome_api_session(
 ) -> Result<ApiReturnSession, LiveError> {
     let terminal_rows = api_session_terminal_rows(inputs.stashed, inputs.contexts);
     let refused = inputs.receipt.live_since_ns.is_none();
-    // What this join itself lost; the reconcile cannot see it. A refused
-    // gate already has its verdict.
-    let reconciled = inputs.reconcile.and_then(|reconcile| {
-        let unnamed = unnamed_calls(inputs.stashed);
-        let reasons: Vec<String> = [
-            reconcile.failed_reasons(),
-            inputs.context_failure.clone(),
-            (unnamed > 0).then(|| format!("terminal_unnamed:calls={unnamed}")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        (!reasons.is_empty()).then(|| reasons.join("; "))
-    });
+    // What this join itself lost; the reconcile cannot see it.
+    let unnamed = unnamed_calls(inputs.stashed);
+    let join_losses = [
+        inputs.context_failure.clone(),
+        (unnamed > 0).then(|| format!("terminal_unnamed:calls={unnamed}")),
+    ]
+    .into_iter()
+    .flatten();
+    // Without a reconcile the gate refused, and that reason comes first.
+    let mut reasons = match inputs.reconcile {
+        Some(reconcile) => reconcile.reasons(),
+        None => inputs.receipt.failure_reason.iter().cloned().collect(),
+    };
+    reasons.extend(join_losses);
+    let reconciled = join_reasons(&reasons);
     let (state, stop_reason) = if let Some(reasons) = reconciled {
         (ApiTerminalState::Failed, Some(reasons))
     } else if inputs.interrupted {
@@ -4055,7 +4065,9 @@ pub(crate) fn aggregate_capture_window(
             )
         },
     );
-    let stop_reason = if outcome.interrupted {
+    let stop_reason = if let Some(reason) = outcome.closing_failure() {
+        Some(reason.to_owned())
+    } else if outcome.interrupted {
         Some(
             outcome
                 .canary_receipt
@@ -5275,8 +5287,15 @@ mod tests {
             window.stop_reason,
             Some("terminal_reconcile:agg=100,who=99".to_string())
         );
-        // R4 (gate cut): the receipt reason rides stop.
+        // A signal does not hide that failure.
         outcome.interrupted = true;
+        let window = aggregate_capture_window(&bare_config(Some(60)), &outcome);
+        assert_eq!(
+            window.stop_reason,
+            Some("terminal_reconcile:agg=100,who=99".to_string())
+        );
+        // R4 (gate cut): the receipt reason rides stop.
+        outcome.api_session = None;
         outcome.canary_receipt = Some(r4_receipt());
         let window = aggregate_capture_window(&bare_config(Some(60)), &outcome);
         assert_eq!(
