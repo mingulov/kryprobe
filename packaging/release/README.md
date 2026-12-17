@@ -33,6 +33,8 @@ build path, or artifact can cause a mismatch. Investigate it; do not just
 replace the pin.
 
 Only the final isolated job can attest and add assets to the existing draft.
+Do not move the source tag or publish the draft while staging runs: the final
+draft/target check and GitHub asset uploads are not one atomic operation.
 It runs no repository scripts or downloaded payloads, checks the tag still
 names the expected commit, refuses clobbering or deleting anything, and
 compares downloaded draft assets byte-for-byte with the reviewed set. A

@@ -316,6 +316,7 @@ impl WorkloadReport {
         };
         let version_word = match self.version {
             ReportVersion::V4 => "v4",
+            ReportVersion::V5 => "v5",
             // v2/v3 keep the historical header byte-identical.
             _ => "v2",
         };
@@ -392,7 +393,7 @@ impl WorkloadReport {
         let decisions = self.scope_decisions();
         let first_match = self.first_match_row(&decisions);
         text.push_str(&format!("rows ({}):\n", self.rows.len()));
-        if self.version == ReportVersion::V4 {
+        if self.version.carries_evidence() {
             text.push_str(
                 "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY AEAD_LENGTHS ALG_KEY_LENGTH\n",
             );
@@ -425,7 +426,7 @@ impl WorkloadReport {
                     .expect("omitted rows are a validated subset");
                 continue;
             }
-            if self.version == ReportVersion::V4 {
+            if self.version.carries_evidence() {
                 text.push_str(&format!(
                     "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
                     row.context.kh,
@@ -515,7 +516,7 @@ impl WorkloadReport {
         // `unknown` (unreachable on validated v4 — assembly and the
         // validator both require the actual — but the renderer never
         // fabricates).
-        if self.version == ReportVersion::V4
+        if self.version.carries_evidence()
             && let Some(window) = &self.window
         {
             text.push_str(&render_window_line(window));

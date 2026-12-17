@@ -125,7 +125,15 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
                 return Err(WorkloadBuildError::BadVersion);
             }
         }
-        ReportVersion::V4 => {
+        ReportVersion::V4 | ReportVersion::V5 => {
+            if version == ReportVersion::V5
+                && (boundary != ObservationBoundary::ApiReturn
+                    || readiness.as_ref().is_none_or(|r| r.counted_op != "final"))
+                || version == ReportVersion::V4
+                    && readiness.as_ref().is_some_and(|r| r.counted_op != "digest")
+            {
+                return Err(WorkloadBuildError::BadVersion);
+            }
             // Tier-2 U1 coherence: the profile pairs with the
             // boundary exactly (`api-returns`↔`api_return`,
             // `request-lifecycle`↔`lifecycle`), and lifecycle rows

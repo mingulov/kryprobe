@@ -34,7 +34,7 @@ use crate::workload::{
     LenJoin, ParsedNative, TerminalWorkload, WorkloadCapture, execution_kind_for_ctx, join_capture,
     mint_session_id,
 };
-use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, KOP_DIGEST, kh_of};
+use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, kh_of};
 use kryprobe_core::backend::{
     Backend, BackendRegistry, BackendSummary, ConfigureContext, DecodeContext, DetectContext,
     DriverReport, FinalizeContext, PlanContext, RawEvent,
@@ -2163,7 +2163,8 @@ fn upsert_latest(
 
 /// P2B terminal reconcile inputs, evaluated EXACTLY ONCE per
 /// session from the terminal sample: the KTOT-vs-sum gap plus the
-/// §5(e) counted-set who/agg sums (which parse the terminal rows
+/// §5(e) counted-set who/agg sums for the **same native operation** as the gate
+/// (which parse the terminal rows
 /// directly — the ingested observations decode through the backend
 /// into words; the reconcile needs raw numerics plus the
 /// exact-alg match), the drain-stop residue, the fence fact, and
@@ -2179,6 +2180,7 @@ pub(crate) fn reconcile_terminal_sample(
     overflow_identities: u64,
     ctx_overflow_identities: u64,
     kernel_misses: Option<u64>,
+    route: canary::CompletionRoute,
 ) -> Result<TerminalReconcile, LiveError> {
     let gap = ktot_gap_from_calls(closing_agg_calls, closing_totals_calls);
     let mut counted_khs = std::collections::HashSet::new();
@@ -2191,7 +2193,7 @@ pub(crate) fn reconcile_terminal_sample(
                 "live reconcile agg: unexpected row kind".to_owned(),
             ));
         };
-        if kagg.fam() == KFAM_AHASH && kagg.op() == KOP_DIGEST && canary::alg_is_canary(&kagg.alg())
+        if kagg.fam() == KFAM_AHASH && kagg.op() == route.op() && canary::alg_is_canary(&kagg.alg())
         {
             counted_khs.insert(kh_of(
                 kagg.fam(),
@@ -2266,6 +2268,41 @@ pub fn drive_session(
     controller: &mut SessionController,
     progress: Option<&TickProgress>,
 ) -> Result<LiveOutcome, LiveError> {
+    drive_session_after_gate(
+        cfg,
+        backend,
+        sensor,
+        stop,
+        attached_points,
+        expected_points,
+        families_darkened,
+        session,
+        generation,
+        issuer,
+        concrete,
+        controller,
+        progress,
+        canary::CompletionRoute::Digest,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_session_after_gate(
+    cfg: &LiveConfig,
+    backend: &dyn Backend,
+    sensor: &mut dyn SessionSensor,
+    stop: &AtomicBool,
+    attached_points: usize,
+    expected_points: usize,
+    families_darkened: u64,
+    session: SessionId,
+    generation: PlanGeneration,
+    issuer: &IdIssuer,
+    concrete: Option<&KCryptoBackend>,
+    controller: &mut SessionController,
+    progress: Option<&TickProgress>,
+    route: canary::CompletionRoute,
+) -> Result<LiveOutcome, LiveError> {
     let result = (|| {
         hop(controller, SessionState::Observing, "session start")?;
         drive_session_inner(
@@ -2282,6 +2319,7 @@ pub fn drive_session(
             controller,
             progress,
             concrete,
+            route,
         )
     })();
     if result.is_err() {
@@ -2618,6 +2656,7 @@ fn drive_session_inner(
     controller: &mut SessionController,
     progress: Option<&TickProgress>,
     concrete: Option<&KCryptoBackend>,
+    route: canary::CompletionRoute,
 ) -> Result<LiveOutcome, LiveError> {
     let baseline = IntegritySummary::default();
     let decode_ctx = DecodeContext {
@@ -2792,6 +2831,7 @@ fn drive_session_inner(
         overflow_identities,
         ctx_overflow_identities,
         kernel_misses,
+        route,
     )?;
     let gap = reconcile.gap;
     let coverage = session_coverage(&SessionMeasurements {
@@ -4453,7 +4493,7 @@ fn run_live_session_inner(
         let progress = |tick: u64, rows: u64, drops: u64| {
             eprintln!("kryprobe: progress tick={tick} rows={rows} drops={drops}");
         };
-        let mut outcome = drive_session(
+        let mut outcome = drive_session_after_gate(
             cfg,
             backend,
             &mut production,
@@ -4467,6 +4507,7 @@ fn run_live_session_inner(
             Some(concrete),
             controller,
             Some(&progress),
+            canary::CompletionRoute::for_receipt(canary_receipt.as_ref())?,
         )?;
         if let Ok(occupancy) = concrete.session_occupancy(generation) {
             eprintln!("{}", telemetry_occupancy_line(&occupancy));

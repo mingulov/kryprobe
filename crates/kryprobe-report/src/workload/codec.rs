@@ -435,7 +435,7 @@ impl WorkloadReport {
             if let Some(evidence) = &row.evidence {
                 obj.insert("attribution".to_string(), encode_evidence(evidence));
             }
-            if self.version == ReportVersion::V4 {
+            if self.version.carries_evidence() {
                 obj.insert("tfm_flags".to_string(), encode_tfm_flags(&row.tfm_flags));
                 obj.insert(
                     "setkey_presence".to_string(),
@@ -498,6 +498,7 @@ impl WorkloadReport {
             ReportVersion::V2 => crate::validate::workload_v2::SCHEMA_ID,
             ReportVersion::V3 => crate::validate::workload_v3::SCHEMA_ID,
             ReportVersion::V4 => crate::validate::workload_v4::SCHEMA_ID,
+            ReportVersion::V5 => crate::validate::workload_v4::FINAL_SCHEMA_ID,
         };
         let mut value = serde_json::json!({
             "schema": schema,
@@ -555,7 +556,7 @@ impl WorkloadReport {
         // windows encode the full measured window plus the paired
         // readiness carry-over (both present or both absent).
         if let Some(window) = &self.window {
-            let encoded = if self.version == ReportVersion::V4 {
+            let encoded = if self.version.carries_evidence() {
                 serde_json::json!({
                     "state": window_wire(window.state),
                     "requested_duration_ns": window.requested_duration_ns.map(|n| n.to_string()),
@@ -570,7 +571,7 @@ impl WorkloadReport {
                 .expect("report value is an object")
                 .insert("window".to_string(), encoded);
         }
-        if self.version == ReportVersion::V4 {
+        if self.version.carries_evidence() {
             if let Some(readiness) = &self.readiness {
                 value
                     .as_object_mut()
@@ -643,7 +644,9 @@ pub fn report_from_bytes(bytes: &[u8]) -> Result<WorkloadReport, WorkloadDecodeE
     // v0.4.0 B3: decode dispatches on the `schema` const; unknown
     // consts keep the existing v2 refusal (never a partial report).
     let schema_const = value.get("schema").and_then(Value::as_str);
-    let findings = if schema_const == Some(crate::validate::workload_v4::SCHEMA_ID) {
+    let findings = if schema_const == Some(crate::validate::workload_v4::FINAL_SCHEMA_ID) {
+        crate::validate::workload_v4::validate_workload_v5(&value)
+    } else if schema_const == Some(crate::validate::workload_v4::SCHEMA_ID) {
         crate::validate::workload_v4::validate_workload_v4(&value)
     } else if schema_const == Some(crate::validate::workload_v3::SCHEMA_ID) {
         crate::validate::workload_v3::validate_workload_v3(&value)
@@ -973,6 +976,7 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
     // to the absent default — frozen bytes unchanged.
     let version = match obj.get("schema").and_then(Value::as_str) {
         Some(crate::validate::workload_v4::SCHEMA_ID) => ReportVersion::V4,
+        Some(crate::validate::workload_v4::FINAL_SCHEMA_ID) => ReportVersion::V5,
         Some(crate::validate::workload_v3::SCHEMA_ID) => ReportVersion::V3,
         _ => ReportVersion::V2,
     };
@@ -1096,7 +1100,7 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
             .ok_or(WorkloadDecodeError::Inconsistent)?;
         let bare_default = !identity.is_resolved()
             && evidence == AttributionEvidence::unresolved(Relationship::HookContext);
-        let (tfm_flags, setkey_presence) = if version == ReportVersion::V4 {
+        let (tfm_flags, setkey_presence) = if version.carries_evidence() {
             (
                 decode_tfm_flags(
                     row.get("tfm_flags")
@@ -1115,7 +1119,7 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
                 SetkeyPresence::UnknownLifetime,
             )
         };
-        let (aead_lengths, key_length) = if version == ReportVersion::V4 {
+        let (aead_lengths, key_length) = if version.carries_evidence() {
             (
                 decode_aead_lengths(
                     row.get("aead_lengths")
@@ -1195,7 +1199,7 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
                 Some("interrupted") => WindowState::Interrupted,
                 _ => return Err(WorkloadDecodeError::Inconsistent),
             };
-            if version == ReportVersion::V4 {
+            if version.carries_evidence() {
                 // v4 requires the measured actual (legacy state-only
                 // v4 bytes refuse — the validator pins the same rule).
                 let actual = match shape.get("actual_duration_ns") {
@@ -1245,7 +1249,7 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
         }
     };
     if readiness.is_some() != pre_live_count.is_some()
-        || (version != ReportVersion::V4 && (readiness.is_some() || pre_live_count.is_some()))
+        || (!version.carries_evidence() && (readiness.is_some() || pre_live_count.is_some()))
     {
         return Err(WorkloadDecodeError::Inconsistent);
     }
@@ -1255,7 +1259,7 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
     // interval length, and the readiness↔window correlation (a
     // no-live failure receipt refuses `window.state=complete` —
     // each refusal signal independently).
-    if version == ReportVersion::V4
+    if version.carries_evidence()
         && let Some(window) = &window
     {
         let stop_ok = matches!(
@@ -1310,7 +1314,9 @@ fn convert_validated(value: &Value) -> Result<WorkloadReport, WorkloadDecodeErro
         // shape (typed conversion refuses, never a partial report).
         boundary: match (version, obj.get("boundary").and_then(Value::as_str)) {
             (_, Some("api_return")) => ObservationBoundary::ApiReturn,
-            (ReportVersion::V4, Some("lifecycle")) => ObservationBoundary::Lifecycle,
+            (ReportVersion::V4 | ReportVersion::V5, Some("lifecycle")) => {
+                ObservationBoundary::Lifecycle
+            }
             _ => return Err(WorkloadDecodeError::Inconsistent),
         },
         rows,

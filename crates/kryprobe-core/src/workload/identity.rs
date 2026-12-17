@@ -249,10 +249,7 @@ impl WorkloadIdentity {
     /// always uses the pod's own cluster.
     #[must_use]
     pub fn check_consistency(&self) -> bool {
-        match (&self.cluster, &self.pod) {
-            (Some(top), Some(pod)) => top == &pod.cluster,
-            _ => true,
-        }
+        clusters_consistent(self.cluster.as_deref(), self.pod.as_ref())
     }
 
     /// Selection-name equality (name + namespace): used to detect the
@@ -264,6 +261,14 @@ impl WorkloadIdentity {
             (None, None) => true,
             _ => false,
         }
+    }
+}
+
+/// The same cluster consistency rule applies on the metadata and output sides.
+pub(super) fn clusters_consistent(cluster: Option<&str>, pod: Option<&PodRef>) -> bool {
+    match (cluster, pod) {
+        (Some(top), Some(pod)) => top == pod.cluster,
+        _ => true,
     }
 }
 

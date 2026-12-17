@@ -914,7 +914,9 @@ fn measured_calls(session: &kryprobe_report::ApiReturnSession, tgid: u32) -> u64
         .rows
         .iter()
         .filter(|row| {
-            row.phase == kryprobe_report::RowPhase::Measured && row.tgid == tgid && is_counted(row)
+            row.phase == kryprobe_report::RowPhase::Measured
+                && row.tgid == tgid
+                && native_canary::is_counted(row, &session.readiness)
         })
         .map(|row| row.calls)
         .sum()
@@ -958,10 +960,8 @@ fn json_latest_calls(doc: &serde_json::Value, tgid: u32) -> BTreeMap<u64, u64> {
     latest
 }
 
-fn is_counted(row: &kryprobe_report::ApiReturnRow) -> bool {
-    use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, KOP_DIGEST};
-    row.family == KFAM_AHASH && row.op == KOP_DIGEST && row.algorithm == "sha256"
-}
+#[path = "support/native_canary.rs"]
+mod native_canary;
 
 /// Digest-key join check (P2D fix2, tier-2 finding 2): every counted
 /// digest key from the session/v1 measured rows at the oracle tgid
@@ -2513,7 +2513,9 @@ fn p2w_gated_full_batch() {
         .rows
         .iter()
         .filter(|row| {
-            row.phase == kryprobe_report::RowPhase::PreLive && row.tgid == own && is_counted(row)
+            row.phase == kryprobe_report::RowPhase::PreLive
+                && row.tgid == own
+                && native_canary::is_counted(row, &session.readiness)
         })
         .map(|row| row.calls)
         .sum();
@@ -2558,7 +2560,7 @@ fn p2w_gated_full_batch() {
     let mut measured_keys: BTreeMap<u64, u64> = BTreeMap::new();
     let mut pre_keys: BTreeMap<u64, u64> = BTreeMap::new();
     for row in &session.rows {
-        if row.tgid != oracle_tgid || !is_counted(row) {
+        if row.tgid != oracle_tgid || !native_canary::is_counted(row, &session.readiness) {
             continue;
         }
         let slot = if row.phase == kryprobe_report::RowPhase::Measured {
@@ -2738,7 +2740,9 @@ fn p2w_gated_exclude_selftest() {
         .rows
         .iter()
         .filter(|row| {
-            row.phase == kryprobe_report::RowPhase::PreLive && row.tgid == own && is_counted(row)
+            row.phase == kryprobe_report::RowPhase::PreLive
+                && row.tgid == own
+                && native_canary::is_counted(row, &session.readiness)
         })
         .map(|row| row.calls)
         .sum();
@@ -2808,7 +2812,7 @@ fn p2w_gated_exclude_selftest() {
     let mut measured_keys: BTreeMap<u64, u64> = BTreeMap::new();
     let mut pre_keys: BTreeMap<u64, u64> = BTreeMap::new();
     for row in &session.rows {
-        if row.tgid != oracle_tgid || !is_counted(row) {
+        if row.tgid != oracle_tgid || !native_canary::is_counted(row, &session.readiness) {
             continue;
         }
         let slot = if row.phase == kryprobe_report::RowPhase::Measured {
@@ -2908,7 +2912,14 @@ fn p2w_gated_workload() {
     // Rendered side: v4 shares the session id, carries the
     // receipt, and measures only (the canary never survives).
     let report = kryprobe_report::workload::report_from_bytes(&stdout).expect("v4 parses");
-    assert_eq!(report.version, kryprobe_report::workload::ReportVersion::V4);
+    assert_eq!(
+        report.version,
+        if session.readiness.counted_op == "digest" {
+            kryprobe_report::workload::ReportVersion::V4
+        } else {
+            kryprobe_report::workload::ReportVersion::V5
+        }
+    );
     assert_eq!(report.session.session_id, session.session_id);
     assert_eq!(report.readiness.as_ref(), Some(&session.readiness));
     assert_eq!(report.pre_live_count, Some(session.pre_live_count() as u64));
@@ -2923,7 +2934,7 @@ fn p2w_gated_workload() {
     assert!(
         report.rows.iter().all(|row| row.context.tgid != own
             || !(row.native.family == kryprobe_abi::kcrypto_agg::KFAM_AHASH
-                && row.native.op == kryprobe_abi::kcrypto_agg::KOP_DIGEST
+                && row.native.op == native_canary::op(&session.readiness)
                 && row.native.algorithm == "sha256")),
         "canary rows excluded from measured aggregates"
     );

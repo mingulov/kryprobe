@@ -598,6 +598,24 @@ pub(crate) fn test_reset_tmp_counter(value: u64) {
 /// directory-sync failure reports uncertain durability rather than a
 /// lost write.
 pub fn write_str_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    commit_text(path, text, false)
+}
+
+/// Install one of the two generated, public systemd unit texts, not a
+/// report or receipt. The name allowlist deliberately cannot be obtained
+/// by passing a mode to the private evidence writer.
+pub fn write_generated_unit_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("kryprobe-boot.service" | "kryprobe-boot-persist.service")
+        ),
+        "not a generated KryProbe service unit"
+    );
+    commit_text(path, text, true)
+}
+
+fn commit_text(path: &Path, text: &str, public_unit: bool) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -651,6 +669,13 @@ pub fn write_str_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     let outcome: anyhow::Result<()> = (|| {
         file.write_all(text.as_bytes())
             .with_context(|| format!("write temp {}", tmp.display()))?;
+        // Only these generated service files are public. Change the finished
+        // temp inode via its held fd, never through a destination path. A
+        // symlink at the old destination is replaced by rename, not followed.
+        if public_unit {
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .with_context(|| format!("set generated unit mode on {}", tmp.display()))?;
+        }
         file.sync_all()
             .with_context(|| format!("fsync temp {}", tmp.display()))?;
         drop(file);

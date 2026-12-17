@@ -132,10 +132,13 @@ gate-time SIGINT), the raw session id shared with the
 canary traffic included — so measured claims must come from the
 raw session's measured rows, never from summing this array.
 The block is a short form: `canary_seen` and the rest of the receipt
-are in the `--session-out` file.
+are in the `--session-out` file. A counted native ahash/digest keeps
+`kryprobe.api-return-session/v1` (workload v4); an observed native
+ahash/final uses session/v2 (workload v5). Neither route is inferred
+from a kernel version or by adding digest and final counts.
 
-`live_since_ns` is taken just before the read that showed all 32 test
-digests. No measured call is older than it. A call that ran during that
+`live_since_ns` is taken just before the read that showed all 32 native
+SHA-256 completions on the chosen route. No measured call is older than it. A call that ran during that
 read can fall on either side; work started after the `live canary=32/32`
 line is always measured.
 

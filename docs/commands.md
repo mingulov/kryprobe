@@ -154,16 +154,24 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 - `--require-ready --session-out FILE` (v0.5.0 P2W) is the opt-in
   readiness gate for `report --system`: the measurement window
   opens only after the counted canary declares live (32/32).
+  The program issues 32 single-shot SHA-256 requests and requires exactly
+  32 successful returns from its own process on **one** native ahash completion
+  hook: `digest`, or `final` when that hook's BTF signature and attached link
+  are verified. It never adds mixed routes or counts foreign traffic. The
+  measured operation is preserved in `readiness.counted_op`: digest sessions
+  retain session/v1 and workload v4; native final uses session/v2 and workload
+  v5. Wait for the live declaration, not a fixed attach delay or a kernel
+  version string. See [the gate contract](decisions/ADR-0015.md).
   Ordinary capture stays ungated; a requested gate never falls
   back silently. Supported pairings: api-returns human, json,
   and workload views only — the request-lifecycle profile and
   legacy `--format jsonl` refuse the gate (exit 2). Evidence
-  destinations: the canonical raw api-return-session/v1 persists
+  destinations: the canonical raw API-return session persists
   to `--session-out` before any render filtering, independently
   of the rendered report (`--out` or stdout — the two files must
   differ); the rendered report and the raw session share the
   session id (gated human prints it on the `readiness:` line,
-  gated JSON carries it in `readiness`, workload v4 shares it by
+  gated JSON carries it in `readiness`, the workload report shares it by
   construction). A decided refusal prints its typed reason to
   stderr, exits 4, withholds `live_since`, and omits the normal
   report; retained refusal evidence persists when available, and
@@ -204,6 +212,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   still match across lifetimes.
   `--filter-cgroup-id ID` narrows to one exact cgroup (0 refuses —
   the unreadable marker is never selectable).
+  For the metadata binding key, use [the exact capture scope,
+  not a bare kernel release](../schemas/workload-metadata-v1.md).
   `--workload-metadata FILE` binds operator metadata after capture
   through the confined helper: asserted (covering validity),
   stale (identity kept, row marked), or unresolved (raw IDs kept,
@@ -219,8 +229,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   numeric, as do rows past the display limit).
   Workload flags need the api-returns profile and
   combine only with `--format human` or `--format workload-json`
-  (v4 bytes when the readiness gate ran or a key or AEAD length was
-  observed; otherwise v2 when the window ran clean, and v3 with
+  (v5 for count-qualified native final, v4 for a digest gate or key/AEAD
+  lengths without the final route; otherwise v2 when the window ran clean, and v3 with
   `window.state = interrupted` when a signal cut it short). With the
   readiness gate, a capture that ran to its end but failed its closing
   loss check also reads `interrupted`, with the failure as

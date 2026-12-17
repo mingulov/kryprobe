@@ -2,10 +2,11 @@
 # Boot capture
 
 An opt-in systemd capture that reuses the Phase 2 readiness contract
-at boot: the same counted 32-row ahash digest canary gates
-`live_since`, the same `kryprobe.api-return-session/v1` bytes carry
-the readiness receipt and pre-live rows, and the same R-vocabulary
-names every refusal. No BPF, schema, or refusal-vocabulary changes.
+at boot: 32 successful own-process SHA-256 completions on a single observed
+ahash route gate `live_since`. The raw API-return session retains the
+native completion and pre-live rows: v1 for digest, v2 for final. A
+synthesized failure without an observed route remains a v1 refusal;
+it is not evidence that a digest occurred.
 
 ## Purpose
 
@@ -23,7 +24,9 @@ Both files live in `packaging/systemd/` and are generated from
 `kryprobe-cli/src/boot.rs` — regenerate with
 `kryprobe boot units --prefix <prefix>`, never hand-edit (a golden
 test refuses drift). Only the capture unit is enabled; the persist
-unit is trigger-only (no `[Install]` section):
+unit is trigger-only (no `[Install]` section). The two generated service
+files contain static commands and install as mode 0644; capture sessions,
+receipts and persisted evidence remain private:
 
 ```sh
 kryprobe boot units --prefix /usr/local --out-dir /etc/systemd/system
@@ -127,7 +130,7 @@ Active output (tmpfs, per boot):
 
 ```text
 /run/kryprobe/boot/<boot-id>/
-  session.json        canonical api-return-session/v1 bytes
+  session.json        canonical API-return session bytes (v1 digest / v2 final)
   readiness.json      extracted readiness receipt object
   report.txt          human render (live `report` bytes)
   report.json         JSON render (live `report` bytes)

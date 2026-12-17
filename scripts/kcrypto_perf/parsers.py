@@ -35,6 +35,7 @@ LOSS_COUNTERS = (
 WORKLOAD_REPORT_SCHEMA = "kryprobe.workload-report.v2"
 WORKLOAD_REPORT_SCHEMA_V3 = "kryprobe.workload-report.v3"
 WORKLOAD_REPORT_SCHEMA_V4 = "kryprobe.workload-report.v4"
+WORKLOAD_REPORT_SCHEMA_V5 = "kryprobe.workload-report.v5"
 
 _U64_MAX = 2 ** 64 - 1
 
@@ -90,7 +91,7 @@ def _wire_bool(doc: dict, path: Path, *keys: str) -> bool:
 def parse_workload_report(path: Path) -> dict:
     """Parse one workload-report ``workload-json`` document (M legs).
 
-    Accepts v2 to v4; exposes the capture-window state (``window``:
+    Accepts v2 to v5; exposes the capture-window state (``window``:
     ``None`` for v2, which carries no claim, else ``complete`` or
     ``interrupted``). Strict shape parse (required keys + wire
     types); campaign-value pins (profile, scope, ledger
@@ -104,10 +105,22 @@ def parse_workload_report(path: Path) -> dict:
     schema = doc.get("schema")
     if schema not in (WORKLOAD_REPORT_SCHEMA,
                       WORKLOAD_REPORT_SCHEMA_V3,
-                      WORKLOAD_REPORT_SCHEMA_V4):
+                      WORKLOAD_REPORT_SCHEMA_V4,
+                      WORKLOAD_REPORT_SCHEMA_V5):
         raise ParseError(
             f"{path}: schema {schema!r} is not a supported "
-            "workload report (v2, v3 or v4)")
+            "workload report (v2 through v5)")
+    # v4 may carry duration/length information without a readiness gate.
+    # v5 is specifically the native-final route. Do not relabel either
+    # as its sibling. This parser extracts metrics; full receipt validation
+    # is owned by the product's replay command.
+    ready = doc.get("readiness")
+    if schema == WORKLOAD_REPORT_SCHEMA_V5 or (
+            schema == WORKLOAD_REPORT_SCHEMA_V4 and ready is not None):
+        expected = "final" if schema == WORKLOAD_REPORT_SCHEMA_V5 else "digest"
+        if not isinstance(ready, dict) or ready.get("counted_op") != expected:
+            raise ParseError(f"{path}: {schema!r} requires {expected!r} completion")
+
     for key in ("session", "interval", "profile", "boundary",
                 "dictionary", "contexts", "ledger", "partition",
                 "selectors", "scope", "metadata", "coverage"):
