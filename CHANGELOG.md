@@ -25,10 +25,14 @@ any schema change requires an ADR plus a version bump.
   New final-only session/v2 and workload/v5 receipts preserve the native
   evidence. Existing digest receipts and ungated output keep their formats.
 
+- Workload metadata resolution preserves the exact first fitting response while
+  avoiding repeated complete JSON encodings under the 64 KiB wire budget.
+
 - The aggregate API-return sensor reads a validated fexit return slot rather
-  than depending on Linux 5.17+ helper 184. Unproved argument layouts do
-  not attach. The early-EL9 CI lane checks one exact kernel and workload;
-  it does not change the requirements of the request-lifecycle profile.
+  than requiring helper 184. Unproved argument layouts do not attach.
+  The native qualification runs the same stage on two pinned early EL9
+  kernels and reports their results separately. Do not infer live support
+  from successful old-userland packaging or from kernel version alone.
 
 ## 0.5.1
 

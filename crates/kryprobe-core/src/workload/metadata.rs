@@ -10,7 +10,7 @@
 use super::{
     AttributionStatus, ContainerRef, MAX_KERNEL_IDENTITY_BYTES, MAX_METADATA_BYTES,
     MAX_METADATA_ENTRIES, MAX_STRING_FIELD_BYTES, METHOD_METADATA_FILE, METHOD_METADATA_LABEL,
-    MetadataUnavailable, PodRef, ValidityInterval, WorkloadIdentity, WorkloadOrigin,
+    MetadataUnavailable, PodRef, ValidityInterval, WorkloadOrigin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -222,14 +222,7 @@ impl MetadataEntry {
                 return Err(MetadataUnavailable::BudgetExceeded);
             }
         }
-        let identity = WorkloadIdentity {
-            container: self.container.clone(),
-            pod: self.pod.clone(),
-            cluster: self.cluster.clone(),
-            node: self.node.clone(),
-            ancestor_container: self.ancestor_container.clone(),
-        };
-        if !identity.check_consistency() {
+        if !super::identity::clusters_consistent(self.cluster.as_deref(), self.pod.as_ref()) {
             return Err(MetadataUnavailable::ParseFailed);
         }
         self.binding.validate()
@@ -272,9 +265,7 @@ impl MetadataSnapshot {
 
     /// Encoded byte length of this snapshot (JSON).
     pub fn encoded_len(&self) -> Result<usize, MetadataUnavailable> {
-        serde_json::to_vec(self)
-            .map(|bytes| bytes.len())
-            .map_err(|_| MetadataUnavailable::ParseFailed)
+        super::snapshot::wire_len(self)
     }
 
     /// Full wire validation: parsed-value rules plus the byte budget.
