@@ -3679,6 +3679,8 @@ pub(crate) struct ApiSessionInputs<'a> {
     pub(crate) boundary: Option<&'a canary::BoundarySample>,
     pub(crate) stashed: &'a StashedTerminal,
     pub(crate) contexts: &'a SessionContexts,
+    /// Why caller identities are missing from `contexts`, if they are.
+    pub(crate) context_failure: Option<String>,
     /// Terminal reconcile (`None` on the refusal path, where the
     /// refusal itself is the terminal verdict and its reason already
     /// names any window loss).
@@ -3698,6 +3700,36 @@ pub(crate) struct SeenContext {
 
 /// Every identity the context map saw per `(kh, tgid)`.
 pub(crate) type SessionContexts = HashMap<(u64, u32), Vec<SeenContext>>;
+
+/// Collects the identities of one terminal `KCTX` read. The second value
+/// says why some are missing: the read failed, or the table refused calls.
+pub(crate) fn session_contexts<E: std::fmt::Display>(
+    walk: Result<(Vec<kryprobe_privilege::kcrypto_backend::CtxSnapshot>, u64), E>,
+) -> (SessionContexts, Option<String>) {
+    let mut contexts = SessionContexts::new();
+    let (rows, refused) = match walk {
+        Ok(read) => read,
+        Err(err) => {
+            return (
+                contexts,
+                Some(format!("terminal_contexts:unreadable ({err})")),
+            );
+        }
+    };
+    for row in &rows {
+        contexts
+            .entry((row.key.kh, row.key.tgid))
+            .or_default()
+            .push(SeenContext {
+                cgroup: row.key.cgroup,
+                uid: row.key.uid,
+                start_ns: row.key.start_ns,
+                calls: row.val.calls,
+            });
+    }
+    let failure = (refused > 0).then(|| format!("terminal_contexts:refused={refused}"));
+    (contexts, failure)
+}
 
 /// The uid the kernel itself uses for "no uid" (`(uid_t)-1`). With cgroup
 /// id 0 it marks a session row whose calls came from several identities.
@@ -3722,11 +3754,8 @@ pub(crate) fn api_session_kernel_identity() -> String {
 
 /// Joins terminal who rows to their native identities plus the KCTX
 /// lifetime enrichment: one [`SessionTerminalRow`] per `(kh, tgid)`.
-/// Dangling who rows (no agg identity) are skipped — unjoinable, so
-/// no v1 row can form. Unreachable at quiescence (KAGG updates land
-/// before KWHO inserts; a spill inserts neither), and torn-tolerant
-/// otherwise: loss itself is the gap's and the reconcile's job,
-/// never the join's. `start_ns` enriches only on a UNIQUE KCTX match —
+/// Who rows without a named identity are skipped, because no v1 row can
+/// form; [`unnamed_calls`] counts them and fails the session. `start_ns` enriches only on a UNIQUE KCTX match —
 /// ambiguous or unenriched rows read explicit 0, never a guessed
 /// lifetime. `KWHO` keeps the identity of a process's first call, so when
 /// the process changed cgroup or uid in between, or the context map does
@@ -3792,6 +3821,17 @@ fn api_session_terminal_rows(
 
 /// Stashes one terminal sample's producer inputs: parsed natives
 /// plus projected who rows plus the interval walls and fence fact.
+/// Counted calls that get no session row because their algorithm has no
+/// name.
+fn unnamed_calls(stashed: &StashedTerminal) -> u64 {
+    let named: std::collections::HashSet<u64> = stashed.natives.iter().map(|n| n.kh).collect();
+    stashed
+        .who
+        .iter()
+        .filter(|who| !named.contains(&who.kh))
+        .fold(0, |sum, who| sum.saturating_add(who.calls))
+}
+
 /// Crate-visible for the Q3 lane-substitution pins (scripted
 /// terminal sample → production stash → production v1 assembly).
 pub(crate) fn stash_terminal(
@@ -3892,7 +3932,20 @@ pub(crate) fn assemble_outcome_api_session(
 ) -> Result<ApiReturnSession, LiveError> {
     let terminal_rows = api_session_terminal_rows(inputs.stashed, inputs.contexts);
     let refused = inputs.receipt.live_since_ns.is_none();
-    let reconciled = inputs.reconcile.and_then(TerminalReconcile::failed_reasons);
+    // What this join itself lost; the reconcile cannot see it. A refused
+    // gate already has its verdict.
+    let reconciled = inputs.reconcile.and_then(|reconcile| {
+        let unnamed = unnamed_calls(inputs.stashed);
+        let reasons: Vec<String> = [
+            reconcile.failed_reasons(),
+            inputs.context_failure.clone(),
+            (unnamed > 0).then(|| format!("terminal_unnamed:calls={unnamed}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!reasons.is_empty()).then(|| reasons.join("; "))
+    });
     let (state, stop_reason) = if let Some(reasons) = reconciled {
         (ApiTerminalState::Failed, Some(reasons))
     } else if inputs.interrupted {
@@ -4348,27 +4401,14 @@ fn run_live_session_inner(
                         }
                     };
                     let stashed = stash_terminal(&sample)?;
-                    let ctx_rows = concrete
-                        .session_ctx_rows(generation)
-                        .map(|(rows, _)| rows)
-                        .unwrap_or_default();
-                    let mut contexts = SessionContexts::new();
-                    for row in &ctx_rows {
-                        contexts
-                            .entry((row.key.kh, row.key.tgid))
-                            .or_default()
-                            .push(SeenContext {
-                                cgroup: row.key.cgroup,
-                                uid: row.key.uid,
-                                start_ns: row.key.start_ns,
-                                calls: row.val.calls,
-                            });
-                    }
+                    let (contexts, context_failure) =
+                        session_contexts(concrete.session_ctx_rows(generation));
                     let api_session = match assemble_outcome_api_session(ApiSessionInputs {
                         receipt: &receipt,
                         boundary: None,
                         stashed: &stashed,
                         contexts: &contexts,
+                        context_failure,
                         reconcile: None,
                         interrupted: false,
                         coverage: attach_coverage,
@@ -4515,9 +4555,10 @@ fn run_live_session_inner(
                 })?;
                 // KCTX lifetime enrichment: the workload capture rows
                 // when present (no second walk), else one terminal
-                // walk (best-effort — a Pending fence refuses and
-                // rows enrich to explicit 0).
+                // walk. A failed walk fails the session: its rows would
+                // read "identity unavailable" with nothing to say why.
                 let mut contexts = SessionContexts::new();
+                let mut context_failure = None;
                 if let Some(capture) = outcome.workload_capture.as_ref() {
                     for row in &capture.rows {
                         contexts
@@ -4531,27 +4572,15 @@ fn run_live_session_inner(
                             });
                     }
                 } else {
-                    let walked = concrete
-                        .session_ctx_rows(generation)
-                        .map(|(rows, _)| rows)
-                        .unwrap_or_default();
-                    for row in &walked {
-                        contexts
-                            .entry((row.key.kh, row.key.tgid))
-                            .or_default()
-                            .push(SeenContext {
-                                cgroup: row.key.cgroup,
-                                uid: row.key.uid,
-                                start_ns: row.key.start_ns,
-                                calls: row.val.calls,
-                            });
-                    }
+                    (contexts, context_failure) =
+                        session_contexts(concrete.session_ctx_rows(generation));
                 }
                 assemble_outcome_api_session(ApiSessionInputs {
                     receipt: &receipt,
                     boundary: boundary.as_ref(),
                     stashed,
                     contexts: &contexts,
+                    context_failure,
                     reconcile: Some(reconcile),
                     interrupted: outcome.interrupted,
                     coverage: attach_coverage,

@@ -252,7 +252,7 @@ key material can land here by construction. A missing row means
 
 ## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 22 program slots)
 
-`KWHO`/`KERR`/`KPARAMS` insert-failure flag: each failure bumps the
+`KWHO`/`KERR`/`KPARAMS`/`KKEYLEN` insert-failure flag: each failure bumps the
 failing program's slot on the current CPU, each increment saturating
 at 255; the host folds CPU x program slots with saturation at 255
 into the `who_drops` diagnostic (kp2 §8: attribution loss surfaces
@@ -321,11 +321,11 @@ AEAD legs are the only tail writers — non-AEAD rows hold zeros.
 
 ## `KCTX_DROPS` / `KCTLCLOSED` / `KCTLCOUNT` / `KCTXOVF` (ctx-v1 control)
 
-- `KCTX_DROPS`: per-CPU array, 1 exact `u64` slot: refused `KCTX`
-  inserts (map full). Scalar count (kp2 §8/§9).
+- `KCTX_DROPS`: per-CPU array, one exact `u64` slot per program (22):
+  refused `KCTX` inserts (map full). The host adds all slots and CPUs. Scalar count (kp2 §8/§9).
 - `KCTLCLOSED`: array, 1 byte: fence closed flag (0 open, nonzero
   closed). Control flag, not an observation.
-- `KCTLCOUNT`: per-CPU array, 1 `u64` slot per lane: active-writer
+- `KCTLCOUNT`: per-CPU array, one `u64` slot per program (22): active-writer
   count for the fence drain-wait. Control count, not an observation.
 - `KCTXOVF`: hash map u64 → u8, 256 entries: first-per-`kh`
   `CTX_OVERFLOW` gate (key = `kh`, value = 1). Name-free gate (kp2 §7).
