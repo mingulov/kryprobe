@@ -437,18 +437,24 @@ pub fn split_capture_at_live(
             .push(index);
     }
     let mut rows = Vec::with_capacity(capture.rows.len());
+    // Calls the boundary read already counted although they came after
+    // `live_since` (the stamp precedes the read). Their rows are measured
+    // whole, so the ledger must not subtract them.
+    let mut counted_after_live = 0u64;
     for ((kh, tgid), indices) in &groups {
         let mut pre_sum = 0u64;
         let mut spanning = 0usize;
+        let mut after_live = 0u64;
         for index in indices {
             let row = &capture.rows[*index];
             if row.last_ns < live {
                 pre_sum = pre_sum.saturating_add(row.calls);
             } else if row.first_ns < live {
                 spanning += 1;
+            } else {
+                // Fully measured rows keep their terminal counts.
+                after_live = after_live.saturating_add(row.calls);
             }
-            // Fully measured rows (`first_ns >= live`) keep their
-            // terminal counts untouched.
         }
         if spanning > 1 {
             return Err(WorkloadError::AmbiguousLiveBoundary {
@@ -457,6 +463,10 @@ pub fn split_capture_at_live(
             });
         }
         let boundary_calls = boundary.get(&(*kh, *tgid)).copied().unwrap_or(0);
+        if spanning == 0 {
+            counted_after_live = counted_after_live
+                .saturating_add(boundary_calls.saturating_sub(pre_sum).min(after_live));
+        }
         for index in indices {
             let row = &capture.rows[*index];
             if row.last_ns < live {
@@ -481,7 +491,9 @@ pub fn split_capture_at_live(
     }
     Ok(WorkloadCapture {
         rows,
-        system_total: capture.system_total.saturating_sub(split.totals_calls),
+        system_total: capture
+            .system_total
+            .saturating_sub(split.totals_calls.saturating_sub(counted_after_live)),
         system_saturated: capture.system_saturated,
         refused_inserts: capture.refused_inserts,
         interval_start_ns: live,
@@ -1337,8 +1349,18 @@ fn finish_with_response(
     // R4 reason when the gate itself was cut, `sigint` when the
     // window was cut post-live).
     let gated = outcome.canary_receipt.is_some();
-    let window = if gated || outcome.interrupted || evidence {
-        let stop_reason = if outcome.interrupted {
+    // A capture that ran its full length but failed its closing loss
+    // check is not complete: say so, with the reason the session gives.
+    let failed = outcome
+        .api_session
+        .as_ref()
+        .filter(|session| session.terminal.state == kryprobe_report::ApiTerminalState::Failed)
+        .and_then(|session| session.terminal.stop_reason.clone());
+    let cut = outcome.interrupted || failed.is_some();
+    let window = if gated || cut || evidence {
+        let stop_reason = if failed.is_some() {
+            failed
+        } else if outcome.interrupted {
             Some(
                 outcome
                     .canary_receipt
@@ -1350,7 +1372,7 @@ fn finish_with_response(
             None
         };
         Some(WorkloadWindow {
-            state: if outcome.interrupted {
+            state: if cut {
                 WindowState::Interrupted
             } else {
                 WindowState::Complete
@@ -2455,6 +2477,25 @@ mod tests {
         assert_eq!(measured, 90);
     }
 
+    /// Calls made after `live_since` but before the boundary read ended
+    /// are in the boundary totals, yet they are measured: rows and
+    /// ledger agree on them.
+    #[test]
+    fn split_keeps_calls_made_during_the_boundary_read() {
+        let (capture, _) = split_fixture();
+        let split = split_capture_at_live(
+            &capture,
+            &LiveSplit {
+                live_since_ns: 500,
+                who_calls: vec![(7, 100, 30), (9, 101, 10), (11, 102, 4)],
+                totals_calls: 44,
+            },
+        )
+        .expect("splits");
+        let measured: u64 = split.rows.iter().map(|row| row.calls).sum();
+        assert_eq!((measured, split.system_total), (90, 90));
+    }
+
     /// A fully-pre group whose boundary overcounts (torn read)
     /// still drops — the terminal truth (last < live) decides, not
     /// the boundary magnitude.
@@ -2744,6 +2785,23 @@ mod tests {
         assert_eq!(report.rows.len(), 1);
         assert_eq!(report.rows[0].calls, 15);
         assert_eq!(report.ledger.system_total, 15);
+
+        // The same full-length window, but its closing check found loss.
+        let session = outcome.api_session.as_mut().expect("session");
+        session.terminal.state = kryprobe_report::ApiTerminalState::Failed;
+        session.terminal.stop_reason = Some("terminal_misses:kernel=7".to_string());
+        let finished = finish_workload_report(&outcome, &opts).expect("finishes");
+        let window = finished.report.window.as_ref().expect("window");
+        assert_eq!(window.state, WindowState::Interrupted);
+        assert_eq!(
+            window.stop_reason.as_deref(),
+            Some("terminal_misses:kernel=7")
+        );
+        let bytes = finished.report.to_json_bytes().expect("encodes");
+        assert_eq!(
+            kryprobe_report::report_from_bytes(&bytes).expect("replays"),
+            finished.report
+        );
     }
 
     /// A full-length capture without the gate keeps what it observed
