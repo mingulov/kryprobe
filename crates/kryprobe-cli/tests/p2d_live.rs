@@ -235,7 +235,15 @@ fn p2d_oracle_child() {
         std::fs::File::create(&path)
             .unwrap_or_else(|err| panic!("oracle stamps create {path}: {err}"))
     });
+    // Rounds follow a fixed schedule, so a slow start or slow rounds
+    // cannot move two oracles towards each other.
+    let start = std::env::var("P2D_ORACLE_START_NS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(monotonic_ns);
     for round in 0..rounds {
+        let due = start + round * sleep_ms * 1_000_000;
+        std::thread::sleep(Duration::from_nanos(due.saturating_sub(monotonic_ns())));
         let before = monotonic_ns();
         kryprobe_testkit::alg_fixture::hash_digest("sha256", digests).expect("oracle digests land");
         let after = monotonic_ns();
@@ -245,9 +253,6 @@ fn p2d_oracle_child() {
         }
         if fail_after == Some(round) {
             panic!("p2d_oracle_child: injected failure after round {round}");
-        }
-        if round + 1 < rounds {
-            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
         }
     }
     eprintln!(
@@ -607,25 +612,42 @@ fn in_window_batch(
     Ok((rounds, rounds.saturating_mul(digests_per_round)))
 }
 
-/// Takes the first oracle with no round in a guard band. The choice
+/// `(tgid, in_window_rounds, expected_digests)` of every oracle with
+/// no round in a guard band; at least one must be clear. The choice
 /// uses time stamps only, before any count is compared. Any other
-/// failure of an oracle fails the leg.
-fn clear_batch(
+/// failure of any oracle fails the leg.
+fn clear_batches(
     oracles: &[(u32, Vec<(u64, u64)>)],
     live_since: u64,
     window_end: u64,
     digests_per_round: u64,
     guard_ns: u64,
-) -> Result<(u32, u64, u64), String> {
+) -> Result<Vec<(u32, u64, u64)>, String> {
+    let mut clear = Vec::new();
     let mut blocked = Vec::new();
     for (tgid, stamps) in oracles {
         match in_window_batch(stamps, live_since, window_end, digests_per_round, guard_ns) {
-            Ok((rounds, digests)) => return Ok((*tgid, rounds, digests)),
+            Ok((rounds, digests)) => clear.push((*tgid, rounds, digests)),
             Err(msg) if msg.starts_with("INDETERMINATE") => blocked.push(msg),
             Err(msg) => return Err(msg),
         }
     }
-    Err(blocked.join("; "))
+    if clear.is_empty() {
+        return Err(blocked.join("; "));
+    }
+    Ok(clear)
+}
+
+/// Measured counted calls of one process.
+fn measured_calls(session: &kryprobe_report::ApiReturnSession, tgid: u32) -> u64 {
+    session
+        .rows
+        .iter()
+        .filter(|row| {
+            row.phase == kryprobe_report::RowPhase::Measured && row.tgid == tgid && is_counted(row)
+        })
+        .map(|row| row.calls)
+        .sum()
 }
 
 /// Digest-key join check (P2D fix2, tier-2 finding 2): every counted
@@ -710,11 +732,12 @@ struct Oracle {
     stamps: StampsDir,
 }
 
-fn spawn_oracle(tag: &str) -> Oracle {
+fn spawn_oracle(tag: &str, start_ns: u64) -> Oracle {
     let stamps = create_stamps_dir(tag);
     let child = spawn_child(
         "p2d_oracle_child",
         &[
+            ("P2D_ORACLE_START_NS", start_ns.to_string()),
             ("P2D_ORACLE_ROUNDS", oracle_rounds().to_string()),
             ("P2D_ORACLE_SLEEP_MS", oracle_sleep_ms().to_string()),
             ("P2D_ORACLE_DIGESTS", oracle_digests().to_string()),
@@ -728,9 +751,12 @@ fn spawn_oracle(tag: &str) -> Oracle {
 }
 
 fn spawn_oracle_pair(tag: &str) -> [Oracle; 2] {
-    let first = spawn_oracle(tag);
-    std::thread::sleep(Duration::from_millis(oracle_sleep_ms() / 2));
-    [first, spawn_oracle(tag)]
+    let start = monotonic_ns();
+    let half_round = oracle_sleep_ms() * 1_000_000 / 2;
+    [
+        spawn_oracle(tag, start),
+        spawn_oracle(tag, start + half_round),
+    ]
 }
 
 /// Every oracle must complete bounded with exit 0 — a child that
@@ -816,9 +842,8 @@ fn p2d_exclude_selftest_live() {
         "P2D oracle: degenerate window [{live_since}, {window_end}] (terminal stamp not after live_since)"
     );
     let digests = oracle_digests();
-    let (oracle_tgid, in_window_rounds, expected_live) =
-        clear_batch(&stamps, live_since, window_end, digests, WINDOW_GUARD_NS)
-            .unwrap_or_else(|msg| panic!("P2D oracle: {msg}: {stamps:?}"));
+    let clear = clear_batches(&stamps, live_since, window_end, digests, WINDOW_GUARD_NS)
+        .unwrap_or_else(|msg| panic!("P2D oracle: {msg}: {stamps:?}"));
     let own_pre: u64 = session
         .rows
         .iter()
@@ -828,35 +853,31 @@ fn p2d_exclude_selftest_live() {
         .map(|row| row.calls)
         .sum();
     assert_eq!(own_pre, 32, "canary oracle: exactly 32 pre-live own");
+    // The oracle batch assertion (P2D fix1, window-bound by fix2):
+    // measured-phase counted calls at the oracle tgid equal the
+    // independently-counted in-window expected total (in-window
+    // rounds x digests per round) — an asserted expected total, not
+    // a captured count.
+    for &(tgid, rounds, expected) in &clear {
+        let measured = measured_calls(session, tgid);
+        assert_eq!(
+            measured,
+            expected,
+            "oracle in-window batch: measured {measured} != expected {expected} \
+             ({rounds} in-window rounds x {digests}; tgid={tgid} live_since={live_since} \
+             window_end={window_end} coverage={:?}): {stamps:?}",
+            kryprobe_report::live_render::trailer_dims(&outcome.coverage)
+        );
+    }
+    // The key joins below follow one clear oracle.
+    let (oracle_tgid, _, expected_live) = clear[0];
+    let measured_oracle = measured_calls(session, oracle_tgid);
     let oracle_calls: u64 = session
         .rows
         .iter()
         .filter(|row| row.tgid == oracle_tgid && is_counted(row))
         .map(|row| row.calls)
         .sum();
-    // The oracle batch assertion (P2D fix1, window-bound by fix2):
-    // measured-phase counted calls at the oracle tgid equal the
-    // independently-counted in-window expected total (in-window
-    // rounds x digests per round) — an asserted expected total, not
-    // a captured count.
-    let measured_oracle: u64 = session
-        .rows
-        .iter()
-        .filter(|row| {
-            row.phase == kryprobe_report::RowPhase::Measured
-                && row.tgid == oracle_tgid
-                && is_counted(row)
-        })
-        .map(|row| row.calls)
-        .sum();
-    assert_eq!(
-        measured_oracle,
-        expected_live,
-        "oracle in-window batch: measured {measured_oracle} != expected {expected_live} \
-         ({in_window_rounds} in-window rounds x {digests}; tgid={oracle_tgid} live_since={live_since} \
-         window_end={window_end} coverage={:?}): {stamps:?}",
-        kryprobe_report::live_render::trailer_dims(&outcome.coverage),
-    );
     // Provenance cut on the real observations: every own-tgid
     // pre-live key hides (the canary's full traffic — counted ahash
     // digests plus the co-observed shash layer and the one alloc —
@@ -1097,15 +1118,17 @@ fn p2d_oracle_pair_always_has_a_clear_batch() {
     let mut alone_blocked = 0;
     for live_ms in 3000..6000 {
         let (live, end) = (live_ms * MS, (live_ms + 30_000) * MS);
-        let (tgid, count, digests) = clear_batch(&pair, live, end, 5, WINDOW_GUARD_NS)
+        let clear = clear_batches(&pair, live, end, 5, WINDOW_GUARD_NS)
             .unwrap_or_else(|msg| panic!("live at {live_ms} ms: {msg}"));
-        let stamps = &pair.iter().find(|(id, _)| *id == tgid).expect("tgid").1;
-        let inside = stamps.iter().filter(|(before, _)| *before > live).count() as u64;
-        assert_eq!(
-            (count, digests),
-            (inside, inside * 5),
-            "live at {live_ms} ms"
-        );
+        for (tgid, count, digests) in clear {
+            let stamps = &pair.iter().find(|(id, _)| *id == tgid).expect("tgid").1;
+            let inside = stamps.iter().filter(|(before, _)| *before > live).count() as u64;
+            assert_eq!(
+                (count, digests),
+                (inside, inside * 5),
+                "live at {live_ms} ms"
+            );
+        }
         alone_blocked +=
             u32::from(in_window_batch(&pair[0].1, live, end, 5, WINDOW_GUARD_NS).is_err());
     }
@@ -1115,13 +1138,16 @@ fn p2d_oracle_pair_always_has_a_clear_batch() {
     );
     // No clear oracle, and an oracle with no round in the window, both fail.
     let blocked = [(1, rounds(1000)), (2, rounds(1000))];
-    let err = clear_batch(&blocked, 3000 * MS, 33_000 * MS, 5, WINDOW_GUARD_NS)
+    let err = clear_batches(&blocked, 3000 * MS, 33_000 * MS, 5, WINDOW_GUARD_NS)
         .expect_err("both in the band");
     assert!(err.contains("INDETERMINATE"), "{err}");
-    let idle = [(1, vec![(MS, 2 * MS)]), (2, rounds(1500))];
-    let err = clear_batch(&idle, 3000 * MS, 33_000 * MS, 5, WINDOW_GUARD_NS)
-        .expect_err("an idle oracle is not skipped");
-    assert!(err.contains("no in-window batch"), "{err}");
+    let idle = (1, vec![(MS, 2 * MS)]);
+    let busy = (2, rounds(1500));
+    for oracles in [[idle.clone(), busy.clone()], [busy, idle]] {
+        let err = clear_batches(&oracles, 3000 * MS, 33_000 * MS, 5, WINDOW_GUARD_NS)
+            .expect_err("an idle oracle is not skipped");
+        assert!(err.contains("no in-window batch"), "{err}");
+    }
 }
 
 /// P2D fix2 pins (tier-2 finding 1, scripted — no lane needed;
