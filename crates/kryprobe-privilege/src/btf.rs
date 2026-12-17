@@ -1050,6 +1050,7 @@ impl<'a> Btf<'a> {
                 via: format!("{name}.arg0"),
             });
         }
+        self.single_word_fexit_args(id, name)?;
         Ok(id)
     }
 
@@ -1120,7 +1121,37 @@ impl<'a> Btf<'a> {
                 });
             }
         }
+        if name != "crypto_destroy_tfm" {
+            self.single_word_fexit_args(id, name)?;
+        }
         Ok(id)
+    }
+
+    /// The aggregate fexit result follows the traced arguments in the kernel
+    /// trampoline context. A count of arguments alone is not a count of ABI
+    /// slots: a by-value aggregate can occupy multiple words. All selected
+    /// production prototypes have only pointers and small integer words. Refuse
+    /// an unproved prototype rather than interpreting an argument as a return.
+    /// This also checks tail parameters that the sensor otherwise never reads.
+    fn single_word_fexit_args(&self, id: u32, name: &str) -> Result<(), BtfError> {
+        let proto = self.rec(self.rec(id)?.size_or_type)?;
+        for i in 0..proto.vlen as usize {
+            let ty = read_u32(self.bytes, proto.aux_at + i * 8 + 4, "fexit argument type")?;
+            if ty != 0 {
+                let rec = self.rec(self.chase_wrappers(ty)?)?;
+                if rec.kind == KIND_PTR
+                    || (matches!(rec.kind, KIND_INT | KIND_ENUM | KIND_ENUM64)
+                        && matches!(rec.size_or_type, 1 | 2 | 4 | 8))
+                {
+                    continue;
+                }
+            }
+            return Err(BtfError::BadPrototype {
+                name: name.to_owned(),
+                reason: format!("argument {i} has no proven single-word fexit slot"),
+            });
+        }
+        Ok(())
     }
 
     /// Prove the FUNC_PROTO return at `ret` is EXACTLY a SIGNED
@@ -2707,6 +2738,48 @@ mod tests {
     /// fixtures carry a single def per name, so the bind is trivial).
     fn bind(btf: &Btf, name: &str) -> u32 {
         btf.find_struct(name).expect("fixture binds")
+    }
+
+    #[test]
+    fn aggregate_return_slot_rejects_unread_multislot_argument() {
+        // The fourth shash argument is not otherwise consumed by the sensor;
+        // the return slot nevertheless follows its entire ABI footprint.
+        fn prototype(wide: bool) -> Vec<u8> {
+            let mut img = Img::new();
+            let n = img.str("shash_desc");
+            let desc = img.rec(n, KIND_STRUCT, 0, 8, b"");
+            let descptr = img.rec(0, KIND_PTR, 0, desc, b"");
+            let byte = img.int("unsigned char", 1);
+            let buf = img.rec(0, KIND_PTR, 0, byte, b"");
+            let uint = img.int("unsigned int", 4);
+            let ret = img.int("int", 4);
+            let n = img.str("two_words");
+            let big = img.rec(n, KIND_STRUCT, 0, 16, b"");
+            let fourth = if wide { big } else { buf };
+            let mut params = Vec::new();
+            for t in [descptr, buf, uint, fourth] {
+                params.extend_from_slice(&0_u32.to_le_bytes());
+                params.extend_from_slice(&t.to_le_bytes());
+            }
+            let proto = img.rec(0, KIND_FUNC_PROTO, 4, ret, &params);
+            let n = img.str("crypto_shash_digest");
+            img.rec(n, KIND_FUNC, 1, proto, b"");
+            img.image()
+        }
+        let ordinary = prototype(false);
+        assert!(
+            Btf::parse(&ordinary)
+                .unwrap()
+                .core_proto_id("crypto_shash_digest")
+                .is_ok()
+        );
+        let drifted = prototype(true);
+        assert!(matches!(
+            Btf::parse(&drifted)
+                .unwrap()
+                .core_proto_id("crypto_shash_digest"),
+            Err(BtfError::BadPrototype { .. })
+        ));
     }
 
     /// FUNC `name` with the exact shash-route shape
