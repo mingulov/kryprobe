@@ -208,7 +208,7 @@ python3 -B packaging/release/release.py --tag "v$VER" \
 
 ## Publish via the release workflow
 
-The manually dispatched `release.yml` takes any `vX.Y.Z` tag, the
+The legacy, manually dispatched `release.yml` takes a pre-0.6 `vX.Y.Z` tag, the
 pins-only descendant SHA, and an optional `tools_ref` naming the ref
 that carries `packaging/release/*`. It requires an existing
 owner-approved tag and staging draft, exact-commit CI green on the tag
@@ -243,8 +243,7 @@ fail closed), and the pins SHA is type-checked as a commit object after
 fetch.
 
 A tag without valid schema-2 pins is refused by `release.py` itself
-(missing, null or wrong-schema pins file), so the workflow carries no
-per-version gating.
+(missing, null or wrong-schema pins file), and the legacy workflow independently rejects 0.6+ tags before reaching its writer.
 
 Follow-ups explicitly not done here: the sparse-checkout single-file
 semantics need a first-dispatch smoke check, and splitting the
@@ -279,9 +278,10 @@ This still rebuilds both production BPF objects and the spine object from
 the checkout. Only the userspace Cargo invocation targets musl. All three
 host executables must be x86-64 ELFs with loadable segments, no
 `PT_INTERP`, and no `DT_NEEDED` entry. The existing byte-level object
-checks and profile pins still apply. The lone CLI can replay captures and
-run the synthetic selftest; full live observation uses its normal trusted
-object directory and the separate confined workload helper where needed.
+checks and profile pins still apply. A lone portable CLI can resolve its two
+embedded kernel sensors, replay captures, and run synthetic tests. A full
+installation uses the trusted on-disk objects and adds the separate confined
+workload helper and optional spine-test companion.
 Static linking does **not** make a kernel implement BTF, hooks, BPF features
 or permissions it lacks. It is not evidence that a specific RHEL 9 kernel
 supports live capture. This option does not change or publish older assets.

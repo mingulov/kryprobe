@@ -79,6 +79,22 @@ class DraftStage(unittest.TestCase):
         self.assertNotEqual(self.stage(draft=False).returncode, 0)
         self.assertEqual(list(self.remote.iterdir()), [])
 
+    def test_both_legacy_writers_refuse_the_portable_family(self):
+        base = Path(__file__).resolve().parents[2] / ".github/workflows"
+        # Execute exactly the product guards, not a Python recreation, without
+        # allowing any subsequent network or release operations.
+        legacy = (base/"release.yml").read_text()
+        start = legacy.index('case "$TAG" in', legacy.index("Never apply it to a 0.6+"))
+        four = legacy[start:legacy.index("esac", start)+4]
+        six = next(line.strip() for line in (base/"package.yml").read_text().splitlines()
+                   if 'use stage-portable.yml' in line)
+        for script in (four, six):
+            for tag, expected in (("v0.4.0",0),("v0.5.1",0),("v0.6.0",1),("v0.16.0",1),("v1.0.0",1)):
+                with self.subTest(tag=tag, guard=script):
+                    r = subprocess.run(["bash","-c",script], env={**os.environ,"TAG":tag},
+                                       capture_output=True, timeout=3)
+                    self.assertEqual(r.returncode, expected)
+
     def test_no_checkout_or_code_in_writing_job(self):
         build, stage = WORKFLOW.split("\n  stage:\n", 1)
         self.assertNotIn(": write", build)
