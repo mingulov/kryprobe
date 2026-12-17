@@ -33,12 +33,14 @@ release CLI and workload helper together. The CLI build requires
 `KRYPROBE_REQUIRE_PINS=1` and
 `KRYPROBE_PIN_OBJECTS=kcrypto.bpf.o=<sha256>,kcrypto-lifecycle.bpf.o=<sha256>`.
 Each digest is bound to its object name; swapping two trusted objects
-is refused. It stages the binary, helper and both objects atomically, writes
-`manifest.json` v3 and `sha256sums.txt` with that explicit payload set,
+is refused. It stages six files atomically: the binary, helper, both objects,
+`spine_fixture` and `spine.bpf.o`. It writes
+`manifest.json` v4 and `sha256sums.txt` with that explicit payload set,
 and verifies that staged `doctor --versions` reports
 `profile_pins_enforced: true` with both paths and digests. The installer
-requires this byte-exact v3 manifest and verifies all four payload
-files before copying. Older v1/v2 stages must be rebuilt. Never rebuild
+requires a byte-exact manifest and verifies every payload
+file before copying. It also accepts the four-file v3 stage of older
+releases; v1/v2 stages must be rebuilt. Never rebuild
 objects after pinning without rebuilding the host binary: the pin
 would name bytes that no longer exist. Later privileged lanes use an
 immutable staged executable owned by the task, never a mutable
@@ -51,15 +53,20 @@ $PREFIX/bin/kryprobe
 $PREFIX/bin/kryprobe-workload-helper
 $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o
 $PREFIX/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
-$PREFIX/share/kryprobe/install-receipt.v1
+$PREFIX/bin/spine_fixture                             (v0.5.0 stage only)
+$PREFIX/kryprobe-bpf/spine.bpf.o                       (v0.5.0 stage only)
+$PREFIX/share/kryprobe/install-receipt.v2              (v0.5.0 stage)
+$PREFIX/share/kryprobe/install-receipt.v1              (v3 stage or no stage)
 ```
 
 The helper is installed without file capabilities. The receipt is
-written only after all four copied payloads match their measured
+written only after all copied payloads match their measured
 sources. A `--destdir` packaging stage exits 0 after copying and
 explicitly skips live mint/verification. A live install with `--no-mint`
 or without root exits 3 with `INCOMPLETE: BPF load unavailable`; that
-status is not a completed deployment.
+status is not a completed deployment. Run live installs as root: an
+installation made by another user cannot be granted capabilities or
+uninstalled later, because both require files owned by root.
 
 `<exe-dir>/kryprobe-bpf/<object-name>` is the **trusted object
 path** for each profile: the middle tier of the D2 locator try order (`KRYPROBE_BPF_DIR`
@@ -114,7 +121,10 @@ together:
    $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o` and `token status`
    reports effective caps.
 4. **Re-mint after every binary swap.** No exceptions; step 2 is the
-   whole upgrade procedure.
+   whole upgrade procedure between installs with the same receipt version.
+   Between v0.4.0 or older and v0.5.0, in either direction, the receipt
+   version changes and the installer refuses. Uninstall first (below), then
+   install the other version.
 5. Rollback is the previous bundle + re-mint + `doctor` re-verify
    (binary + object + caps move as a unit in both directions).
 
@@ -124,7 +134,7 @@ To remove a verified installation, run `sudo packaging/install.sh
 package staging tree without root. Uninstall validates the fixed-path
 receipt and all surviving payload hashes before removing any file;
 changed, linked or symlinked files are refused. It removes capabilities
-from the installed executables when present, then removes only the four
+from the installed executables when present, then removes only the
 owned payloads and the receipt. It leaves unrelated files, shared
 directories, running processes and BPF pins alone. The receipt remains
 if a removal fails, allowing a checked retry. If there is no receipt
