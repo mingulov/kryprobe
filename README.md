@@ -181,6 +181,10 @@ agent workflow rules. Human contributors need three procedures:
 envelope. It never changes in place: any change requires an ADR plus a
 version bump, additive only.
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for what is planned after v0.5.0.
+
 ## License
 
 Userspace code is GPL-3.0-or-later: see `LICENSE` and
