@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Never publishes a release. Exact historical userlands sharing a runner
+# kernel qualify package installation and offline use, not old-kernel capture.
+name: Portable x86-64 packages
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/portable.yml"
+      - "packaging/**"
+      - "crates/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.98.0"
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Install build-only tools
+        run: |
+          sudo apt-get -q update
+          sudo apt-get -qy install --no-install-recommends rpm
+          rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
+          cargo install bpf-linker --version 0.10.4 --locked
+      - name: Build stage and native artifacts from this checkout
+        run: |
+          packaging/build-release.sh --portable --dest "$RUNNER_TEMP/stage"
+          cargo vendor --locked --sync crates/bpf-kcrypto/Cargo.toml --sync crates/bpf-spine/Cargo.toml "$RUNNER_TEMP/vendor" >/dev/null
+          python3 -B packaging/build-native.py --stage "$RUNNER_TEMP/stage" --vendor "$RUNNER_TEMP/vendor" --out "$RUNNER_TEMP/artifacts"
+          (cd "$RUNNER_TEMP/artifacts" && sha256sum -c SHA256SUMS)
+      - name: Install, validate all six bytesets, replay and uninstall on both OS floors
+        run: |
+          for target in rpm deb; do
+            case "$target" in
+              rpm) image=almalinux@sha256:93d94bdb451d24c7fdc55130bfb0e714060fb0b9b2ea8ca756845fb479b0a5ae ;;
+              deb) image=debian@sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba ;;
+            esac
+            docker run --rm --platform linux/amd64 --network=none --security-opt=no-new-privileges \
+              -v "$RUNNER_TEMP/artifacts:/artifacts:ro" -v "$RUNNER_TEMP/stage/sha256sums.txt:/stage-sha256sums.txt:ro" \
+              -v "$PWD/packaging/release/qualify-native.sh:/qualify.sh:ro" "$image" sh /qualify.sh "$target"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kryprobe-x86_64-candidate
+          path: ${{ runner.temp }}/artifacts/
+          if-no-files-found: error

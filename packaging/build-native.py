@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Build glibc-independent amd64/x86_64 distribution artifacts from a trusted v4 stage.
+
+Run on the source checkout that produced the stage; do not execute unknown stages.
+No root, postinstall scripts, file capabilities, container engine or network needed.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+PACK = ROOT / "packaging"
+HOST = ("kryprobe", "kryprobe-workload-helper", "spine_fixture")
+MUSL_NOTICE = "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+
+
+def run(*args, **kw):
+    return subprocess.run(list(map(str, args)), check=True, **kw)
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def populate(stage, vendor, root, version):
+    prefix = "/usr/lib/kryprobe"
+    run("sh", PACK / "install.sh", "--stage", stage, "--prefix", prefix,
+        "--destdir", root, "--no-mint")
+    (root / "usr/bin").mkdir(parents=True)
+    (root / "usr/bin/kryprobe").symlink_to("../lib/kryprobe/bin/kryprobe")
+    licenses = root / "usr/share/licenses/kryprobe"
+    licenses.mkdir(parents=True)
+    shutil.copyfile(ROOT / "LICENSES/GPL-3.0-or-later.txt", licenses / "GPL-3.0-or-later.txt")
+    shutil.copyfile(PACK / "release/GPL-2.txt", licenses / "GPL-2.0-only.txt")
+    musl = PACK / "release/license-texts/musl-1.2.5.txt"
+    if sha(musl) != MUSL_NOTICE:
+        raise ValueError("unexpected musl notice bytes")
+    shutil.copyfile(musl, licenses / "musl-COPYRIGHT")
+    rustlib = Path(run("rustc", "--print", "sysroot", capture_output=True,
+                       text=True).stdout.strip()) / "share/doc/rust"
+    shutil.copyfile(rustlib / "COPYRIGHT-library.html", licenses / "rust-library.html")
+    shutil.copytree(rustlib / "licenses", licenses / "rust-licenses")
+    run(sys.executable, "-B", PACK / "release/make-notices-v020.py",
+        "--vendor", vendor, "--out", licenses / "dependencies")
+    doc = root / "usr/share/doc/kryprobe"
+    doc.mkdir(parents=True)
+    (doc / "copyright").write_text(
+        f"KryProbe {version}\nSource: https://github.com/mingulov/kryprobe\n"
+        "Host code: GPL-3.0-or-later; BPF objects: GPL-2.0-only.\n"
+        "Full licenses and bundled dependency notices: /usr/share/licenses/kryprobe/\n")
+    shutil.copyfile(ROOT / "README.md", doc / "README.md")
+
+
+def archive_notices(licenses, path, epoch):
+    """The bare ELF and its standalone redistribution notices are companions."""
+    with tarfile.open(path, "w:xz", format=tarfile.PAX_FORMAT) as tar:
+        for name in sorted(licenses.rglob("*")):
+            info = tar.gettarinfo(str(name), "licenses/" + name.relative_to(licenses).as_posix())
+            if not (info.isdir() or info.isfile()):
+                raise ValueError(f"unexpected notice type: {name}")
+            info.uid = info.gid = 0
+            info.uname = info.gname = "root"
+            info.mtime = int(epoch)
+            info.mode = 0o755 if info.isdir() else 0o644
+            if info.isdir():
+                tar.addfile(info)
+            else:
+                with name.open("rb") as f:
+                    tar.addfile(info, f)
+
+
+def build(stage, vendor, out):
+    # The target label cannot establish static linkage. Refuse dynamic input
+    # before creating outputs or calling the stage installer.
+    run("sh", PACK / "check-static-host.sh", *(stage / "bin" / n for n in HOST))
+    manifest = json.loads((stage / "manifest.json").read_text())
+    if manifest.get("kryprobe_release_manifest") != 4:
+        raise ValueError("six-payload stage (manifest v4) required")
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("unsupported package version")
+    actual = run(stage / "bin/kryprobe", "--version", capture_output=True, text=True)
+    if actual.stdout.strip() != f"kryprobe {version}":
+        raise ValueError("stage and packaging source versions differ")
+    if out.exists():
+        raise ValueError("output must not already exist")
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch is None:
+        epoch = run("git", "-C", ROOT, "log", "-1", "--format=%ct",
+                    capture_output=True, text=True).stdout.strip()
+    if not re.fullmatch(r"[0-9]+", epoch):
+        raise ValueError("expected nonnegative integer SOURCE_DATE_EPOCH")
+    env = dict(os.environ, SOURCE_DATE_EPOCH=epoch, TZ="UTC", LC_ALL="C")
+    with tempfile.TemporaryDirectory(prefix="kryprobe-native-", dir=out.parent) as tmp:
+        tmp = Path(tmp)
+        root, dist = tmp / "root", tmp / "dist"
+        root.mkdir()
+        dist.mkdir()
+        populate(stage, vendor, root, version)
+        # Exact byte payload audit: the existing stage installer checks the
+        # six digests before and after the copy; recheck all three host ELFs.
+        run("sh", PACK / "check-static-host.sh", *(root / "usr/lib/kryprobe/bin" / n for n in HOST))
+        top = tmp / "rpmbuild"
+        top.mkdir()
+        run("rpmbuild", "-bb", "--define", f"_topdir {top}",
+            "--define", f"kryprobe_version {version}", PACK / "kryprobe.spec",
+            env=dict(env, KRYPROBE_FILETREE=str(root)))
+        rpms = list((top / "RPMS").rglob("*.rpm"))
+        if len(rpms) != 1:
+            raise ValueError(f"expected exactly one rpm, found {len(rpms)}")
+        rpm = dist / f"kryprobe-{version}-1.x86_64.rpm"
+        rpms[0].rename(rpm)
+        requires = run("rpm", "-qp", "--requires", rpm, env=env,
+                       capture_output=True, text=True).stdout.splitlines()
+        unexpected = [r for r in requires if not r.startswith("rpmlib(")]
+        if unexpected:
+            raise ValueError(f"unaccounted runtime RPM requirements: {unexpected}")
+        debian = root / "DEBIAN"
+        debian.mkdir()
+        (debian / "control").write_text(
+            f"Package: kryprobe\nVersion: {version}-1\nArchitecture: amd64\n"
+            "Maintainer: Denis Mingulov <denis@mingulov.com>\nSection: admin\nPriority: optional\n"
+            "Homepage: https://github.com/mingulov/kryprobe\n"
+            "Description: Linux kernel cryptographic observability\n"
+            " Inspect kernel cryptographic activity and replay saved sessions.\n"
+            " Installation does not grant capabilities or enable any service.\n")
+        deb = dist / f"kryprobe_{version}-1_amd64.deb"
+        run("dpkg-deb", "--root-owner-group", "-Zxz", "--build", root, deb, env=env)
+        single = dist / f"kryprobe-{version}-linux-x86_64"
+        shutil.copyfile(root / "usr/lib/kryprobe/bin/kryprobe", single)
+        single.chmod(0o755)
+        notice = dist / f"kryprobe-{version}-licenses.tar.xz"
+        archive_notices(root / "usr/share/licenses/kryprobe", notice, epoch)
+        (dist / "SHA256SUMS").write_text(
+            "".join(f"{sha(p)}  {p.name}\n" for p in sorted((single, deb, rpm, notice))))
+        dist.rename(out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("stage", "vendor", "out"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        build(args.stage.resolve(), args.vendor.resolve(), args.out.resolve())
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"build-native: refused: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

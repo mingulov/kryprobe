@@ -1028,15 +1028,13 @@ unsafe fn child_send_op(opfd: i32, op: u32, iv: &[u8; 16], input: &[u8; 32]) -> 
         iov_base: input.as_ptr() as *mut libc::c_void,
         iov_len: input.len(),
     };
-    let mut msg = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &iov as *const libc::iovec as *mut libc::iovec,
-        msg_iovlen: 1,
-        msg_control: cbuf.as_mut_ptr() as *mut libc::c_void,
-        msg_controllen: cbuf.len(),
-        msg_flags: 0,
-    };
+    // SAFETY: null pointers and zero lengths form an empty Linux msghdr;
+    // initialize libc-specific padding before supplying the two live buffers.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cbuf.len() as _;
     // SAFETY: `cbuf`/`iov` outlive the `sendmsg`; cmsg writes stay in
     // bounds (OP header + u32, then IV header + ivlen word + 16B).
     unsafe {
@@ -1046,7 +1044,7 @@ unsafe fn child_send_op(opfd: i32, op: u32, iv: &[u8; 16], input: &[u8; 32]) -> 
         }
         (*first).cmsg_level = libc::SOL_ALG;
         (*first).cmsg_type = 3; // ALG_SET_OP
-        (*first).cmsg_len = libc::CMSG_LEN(4) as usize;
+        (*first).cmsg_len = libc::CMSG_LEN(4) as _;
         (libc::CMSG_DATA(first) as *mut u32).write_unaligned(op);
         let second = libc::CMSG_NXTHDR(&msg, first);
         if second.is_null() {
@@ -1054,12 +1052,11 @@ unsafe fn child_send_op(opfd: i32, op: u32, iv: &[u8; 16], input: &[u8; 32]) -> 
         }
         (*second).cmsg_level = libc::SOL_ALG;
         (*second).cmsg_type = 2; // ALG_SET_IV
-        (*second).cmsg_len = libc::CMSG_LEN(20) as usize;
+        (*second).cmsg_len = libc::CMSG_LEN(20) as _;
         let iv_data = libc::CMSG_DATA(second);
         (iv_data as *mut u32).write_unaligned(iv.len() as u32);
         std::ptr::copy_nonoverlapping(iv.as_ptr(), iv_data.add(4), iv.len());
-        msg.msg_controllen =
-            (second as usize) + (*second).cmsg_len.next_multiple_of(8) - cbuf.as_ptr() as usize;
+        msg.msg_controllen = (libc::CMSG_SPACE(4) + libc::CMSG_SPACE(20)) as _;
         if libc::sendmsg(opfd, &msg, 0) < 0 {
             return -1;
         }
