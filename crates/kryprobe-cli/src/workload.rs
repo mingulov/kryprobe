@@ -2912,8 +2912,7 @@ mod tests {
                 ..VKeyLen::default()
             },
         };
-        outcome.workload_capture.as_mut().expect("capture").len_join =
-            Some(join(vec![observed.clone()]));
+        outcome.workload_capture.as_mut().expect("capture").len_join = Some(join(vec![observed]));
         let finished = finish_workload_report(&outcome, &opts).expect("finishes");
         let report = &finished.report;
         assert_eq!(report.version, ReportVersion::V4);
