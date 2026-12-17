@@ -1,7 +1,46 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # KryProbe release packaging
 
-## Six-file packages: v0.5.0 and later
+## Portable distribution, starting with 0.6.0
+
+The normal read-only [portable qualification](../../.github/workflows/portable.yml)
+builds one static x86-64 stage. The raw CLI, complete six-payload tarball, RPM
+and DEB contain the same CLI bytes. The tarball/RPM/DEB also carry the BPF
+objects and workload helper: use one of these for live modes. The separate
+license archive accompanies the raw ELF and the tarball; native packages
+include their own notices. The old EL9/Debian 11 installation checks exercise
+userspace and synthetic replay, not the target's kernel, BTF or privileges.
+
+**Only after separate owner approval** for a particular release: the owner
+creates the tag and a **draft** release with no unrelated assets. Run the
+read-only portable qualification on that exact tag and review/download the
+candidate, or reproduce it independently. After checking the bundle use the
+SHA-256 of its **whole SHA256SUMS file**, not a digest copied from an
+unreviewed build:
+
+```sh
+# Local verification of already reviewed bytes; no release operations.
+python3 -B packaging/release/check-portable-bundle.py vX.Y.Z ./dist "$REVIEWED_SUMS_SHA256"
+```
+
+If the owner then explicitly chooses to stage that reviewed set, select
+`stage-portable.yml` on **the tag**, not main, with `expect_sha256sums` set to
+that digest. It checks successful exact-commit ordinary CI (all required
+jobs), **rebuilds** using the same read-only qualification, installs the
+packages on both baseline userlands again, and checks every byte against
+the independently approved set. A changed compiler, distribution package,
+build path, or artifact can cause a mismatch. Investigate it; do not just
+replace the pin.
+
+Only the final isolated job can attest and add assets to the existing draft.
+It runs no repository scripts or downloaded payloads, checks the tag still
+names the expected commit, refuses clobbering or deleting anything, and
+compares downloaded draft assets byte-for-byte with the reviewed set. A
+failed partial upload remains a draft; retrying with the same bytes verifies
+existing assets and fills missing ones. Owner review/publication remains a
+separate decision. The workflow never makes a tag or publishes a release.
+
+## Six-file GNU-host packages: v0.5.0 and v0.5.1
 
 `.github/workflows/package.yml` builds the package in a pinned Fedora
 container, attests it, and uploads it to the GitHub release of the tag.

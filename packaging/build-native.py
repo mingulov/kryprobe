@@ -142,8 +142,13 @@ def build(stage, vendor, out):
         single.chmod(0o755)
         notice = dist / f"kryprobe-{version}-licenses.tar.xz"
         archive_notices(root / "usr/share/licenses/kryprobe", notice, epoch)
+        # Installable tar keeps the existing name and six-payload layout, but
+        # now contains the same checked, glibc-independent hosts as RPM/DEB.
+        archive = dist / f"kryprobe-v{version}-linux-x86_64.tar.gz"
+        run(sys.executable, "-B", PACK / "build-stage-archive.py",
+            "--stage", stage, "--out", archive)
         (dist / "SHA256SUMS").write_text(
-            "".join(f"{sha(p)}  {p.name}\n" for p in sorted((single, deb, rpm, notice))))
+            "".join(f"{sha(p)}  {p.name}\n" for p in sorted((single, deb, rpm, notice, archive))))
         dist.rename(out)
 
 
