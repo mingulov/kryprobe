@@ -19,13 +19,13 @@
 //! sessions); the typed model + validator live in
 //! [`api_return_session_v1`](crate::validate::api_return_session_v1).
 //!
-//! P2D-NOTES (tier-1 finding 1 — deferred, not implemented here):
-//! v4 carries no terminal-reconcile marker, so a terminally-failed
-//! session still yields `window.state=complete` in v4; only the
-//! shared `session_id` binds the failed v1. Contract-faithful per
-//! the P2C v4 field list. P2D/P2E/G v4-only consumers must join the
-//! v1 terminal state (or extend the v4 schema) before treating a
-//! v4 `complete` as validated.
+//! A failed session also marks the v4 workload report beside it: its
+//! window reads `interrupted` and its stop reason is the one given in
+//! the session. A v4 `complete` with a readiness receipt therefore
+//! means that the closing loss check passed. The shared `session_id`
+//! binds the two files. A capture without the readiness gate has no
+//! session file and no such check; its v4 report carries no receipt.
+//! Ledger and coverage stay partial in every live report.
 
 use crate::validate::api_return_session_v1::{
     ApiReturnRow, ApiReturnSession, ApiSessionTerminal, ReadinessReceipt, RowPhase,
