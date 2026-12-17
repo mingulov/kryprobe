@@ -11,6 +11,9 @@ any schema change requires an ADR plus a version bump.
   --portable`); the CLI, workload helper and test fixture are each checked
   for a dynamic interpreter and shared-library dependencies. This removes
   a userspace dependency, not BPF kernel or privilege requirements.
+- Build a standalone CLI, offline notices and native RPM/DEB candidates
+  from that same pinned stage. Neither package starts a service or grants
+  capabilities when installed.
 
 ## 0.5.1
 
