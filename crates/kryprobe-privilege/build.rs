@@ -6,7 +6,47 @@
 //! `KRYPROBE_PIN_DIGESTS` builds retain their flat allowlist, but do
 //! not qualify as profile-bound releases. Both empty = dev build.
 
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Only explicit portable packaging embeds objects. Copy the same bytes we
+/// read and verify before rustc includes them; do not reopen the input later.
+fn embedded(out: &Path, pins: &BTreeMap<String, String>) -> String {
+    let Some(dir) = std::env::var_os("KRYPROBE_EMBED_BPF_DIR").filter(|v| !v.is_empty()) else {
+        return String::new();
+    };
+    assert!(
+        pins.len() == 2,
+        "embedded BPF requires both name-bound release pins"
+    );
+    let mut rows = Vec::new();
+    for (name, expected) in pins {
+        let source = Path::new(&dir).join(name);
+        println!("cargo::rerun-if-changed={}", source.display());
+        let bytes = std::fs::read(&source).expect("read staged BPF object for embedding");
+        assert_eq!(
+            {
+                use std::fmt::Write;
+                let mut hex = String::with_capacity(64);
+                for byte in Sha256::digest(&bytes) {
+                    write!(hex, "{byte:02x}").expect("append to String");
+                }
+                hex
+            },
+            *expected,
+            "incorrect BPF bytes for {name}"
+        );
+        std::fs::write(out.join(name), &bytes).expect("persist verified embedded object");
+        rows.push(format!(
+            "({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/\", {name:?})).as_slice())"
+        ));
+    }
+    rows.join(", ")
+}
+
 fn main() {
+    println!("cargo::rerun-if-env-changed=KRYPROBE_EMBED_BPF_DIR");
     println!("cargo::rerun-if-env-changed=KRYPROBE_PIN_DIGESTS");
     println!("cargo::rerun-if-env-changed=KRYPROBE_PIN_OBJECTS");
     println!("cargo::rerun-if-env-changed=KRYPROBE_REQUIRE_PINS");
@@ -79,6 +119,7 @@ fn main() {
         .map(|d| format!("\"{d}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    let embedded = embedded(&out, &objects);
     let objects = objects
         .iter()
         .map(|(name, digest)| format!("({name:?}, {digest:?})"))
@@ -88,7 +129,8 @@ fn main() {
         out.join("pinned_digests.rs"),
         format!(
             "/// Legacy flat pins (empty in dev or profile-bound builds).\npub(crate) const PINNED_DIGESTS: &[&str] = &[{list}];\n\
-             /// Release object names bound to sha256 digests.\npub(crate) const PINNED_OBJECTS: &[(&str, &str)] = &[{objects}];\n"
+             /// Release object names bound to sha256 digests.\npub(crate) const PINNED_OBJECTS: &[(&str, &str)] = &[{objects}];\n\
+             /// Only populated by a name-verified portable build.\npub(crate) const EMBEDDED_OBJECTS: &[(&str, &[u8])] = &[{embedded}];\n"
         ),
     )
     .expect("write pinned digests");

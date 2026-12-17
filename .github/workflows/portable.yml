@@ -47,6 +47,7 @@ jobs:
       - name: Build stage and native artifacts from this checkout
         run: |
           packaging/build-release.sh --portable --dest "$RUNNER_TEMP/stage"
+          python3 -B packaging/release/qualify-standalone.py "$RUNNER_TEMP/stage"
           cargo vendor --locked --sync crates/bpf-kcrypto/Cargo.toml --sync crates/bpf-spine/Cargo.toml "$RUNNER_TEMP/vendor" >/dev/null
           python3 -B packaging/build-native.py --stage "$RUNNER_TEMP/stage" --vendor "$RUNNER_TEMP/vendor" --out "$RUNNER_TEMP/artifacts"
           (cd "$RUNNER_TEMP/artifacts" && sha256sum -c SHA256SUMS)

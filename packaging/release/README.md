@@ -307,9 +307,10 @@ Output: one raw CLI, its redistributable notices archive, one RPM, one
 DEB and their checksums. The native packages include all six stage files
 and the notices. The standalone ELF and notices should be distributed
 together; GitHub workflow artifact ZIPs may require `chmod +x` after
-extraction. The bare CLI supports offline replay and synthetic tests;
-full live functionality requires the trusted sidecars in the native
-packages. Native install provides `/usr/bin/kryprobe` pointing into
+extraction. The bare CLI supports replay, synthetic tests, and resolution
+of both built-in sensors for live kernel observation on qualified hosts.
+Helper-dependent workloads and the separate spine test fixture need the
+full distribution; see the single-binary details below. Native install provides `/usr/bin/kryprobe` pointing into
 `/usr/lib/kryprobe/bin`; installs no service, starts no collector and
 grants no file capabilities. Project and dependency licenses live under
 `/usr/share/licenses/kryprobe`. The musl notice is the upstream
@@ -335,3 +336,23 @@ reproducibility of rebuilding the whole Rust/BPF toolchain. This workflow
 uploads unsigned review candidates as Actions artifacts, never GitHub
 release assets. Publishing, signing/attestation and tagging remain
 separate owner decisions.
+
+
+### Portable single-binary sensor discovery
+
+The portable x86-64 executable includes the same two **profile-bound, SHA-256
+verified** kernel-crypto sensor objects as the packages. With just the CLI,
+`doctor --versions --json` exposes their source as `embedded`, their actual
+object name and digest, and `path: null`. They are loaded from memory, not
+written to a cache. This does not grant BPF permissions or replace kernel
+hook/BTF qualification. A real package installation continues to use its
+normal file-backed objects and reports their paths. An adjacent
+`kryprobe-bpf` directory (even incomplete) or an explicit, effective
+`KRYPROBE_BPF_DIR` selects normal filesystem lookup, not the embedded
+fallback. Elevated processes never trust the environment or CWD. Developer
+and legacy builds keep their previous behavior.
+
+The full distribution is still necessary when requesting features that need an
+external process: the isolated workload metadata helper, and the separate
+spine fixture/object for the dedicated live spine self-test. The standalone
+CLI does not implicitly download, install or execute helpers.

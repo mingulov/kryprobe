@@ -154,10 +154,13 @@ line per privileged operation (human formats stay silent):
 
 ```text
 {"audit": "object-load", "path": str, "sha256": str}
+{"audit": "object-load", "path": null, "source": "embedded", "object": str, "sha256": str}
 {"audit": "attach", "attached": u64, "expected": u64, "hooks": [str]?, "hooks_unavailable": str?}
 ```
 
-`object-load` names the staged BPF object and its digest;
+`object-load` names the staged BPF object and its digest. Only for an embedded
+portable sensor, `path` is null and `source:"embedded"` plus `object` name the
+same profile-bound bytes (the `sha256` field is unchanged);
 `attach` reports attached vs expected probe points. The
 api-returns session adds the `hooks` word list (retained
 per-point outcomes as `program=load-word`, then unvalidated
