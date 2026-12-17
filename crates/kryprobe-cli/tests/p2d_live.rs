@@ -607,6 +607,27 @@ fn in_window_batch(
     Ok((rounds, rounds.saturating_mul(digests_per_round)))
 }
 
+/// Takes the first oracle with no round in a guard band. The choice
+/// uses time stamps only, before any count is compared. Any other
+/// failure of an oracle fails the leg.
+fn clear_batch(
+    oracles: &[(u32, Vec<(u64, u64)>)],
+    live_since: u64,
+    window_end: u64,
+    digests_per_round: u64,
+    guard_ns: u64,
+) -> Result<(u32, u64, u64), String> {
+    let mut blocked = Vec::new();
+    for (tgid, stamps) in oracles {
+        match in_window_batch(stamps, live_since, window_end, digests_per_round, guard_ns) {
+            Ok((rounds, digests)) => return Ok((*tgid, rounds, digests)),
+            Err(msg) if msg.starts_with("INDETERMINATE") => blocked.push(msg),
+            Err(msg) => return Err(msg),
+        }
+    }
+    Err(blocked.join("; "))
+}
+
 /// Digest-key join check (P2D fix2, tier-2 finding 2): every counted
 /// digest key from the session/v1 measured rows at the oracle tgid
 /// must appear — with latest-wins-consistent counts — in BOTH WHO
@@ -648,83 +669,11 @@ fn check_digest_keys_joined(
     Ok(())
 }
 
-/// P2D live leg: gated capture with a same-algorithm foreign oracle
-/// across the window. Proves on real observations that the canary's
-/// 32 exclude exactly, the user workload stays visible, `raw =
-/// visible + excluded` holds, and the capture-window facts + JSON
-/// verdict words render.
-#[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
-fn p2d_exclude_selftest_live() {
-    let name = "p2d_exclude_selftest_live";
-    if !lane_ready(name) || !digest_hook_present(name) {
-        return;
-    }
-    if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
-        return;
-    }
-    stage_object();
-    let secs = window_secs();
-    let rounds = oracle_rounds();
-    let own = std::process::id();
-    // Exclusive stamps dir (P2D fix2, tier-2 finding 4): the stamps
-    // file lives inside a fresh 0700 dir — no predictable `/tmp`
-    // path shared with the root child by name.
-    let stamps_dir = create_stamps_dir("oracle-stamps");
-    let stamps_path = stamps_dir.file.clone();
-    let mut oracle = spawn_child(
-        "p2d_oracle_child",
-        &[
-            ("P2D_ORACLE_ROUNDS", rounds.to_string()),
-            ("P2D_ORACLE_SLEEP_MS", oracle_sleep_ms().to_string()),
-            ("P2D_ORACLE_DIGESTS", oracle_digests().to_string()),
-            (
-                "P2D_ORACLE_STAMPS",
-                stamps_path.to_string_lossy().into_owned(),
-            ),
-        ],
-    );
-    let oracle_tgid = oracle.0.as_ref().expect("oracle child").id();
-    let t0 = std::time::Instant::now();
-    let (outcome, receipt) =
-        kryprobe_cli::live::run_live_capture_with_canary(&live_config(secs), &lane_runtime())
-            .expect("gated capture goes live");
-    let receipt = receipt.expect("live receipt");
-    let wall_ms = t0.elapsed().as_millis();
-    // Gate receipt: 32/32 live, uninterrupted, our tgid scoped.
-    assert_eq!(receipt.seen, 32);
-    assert_eq!(receipt.expected, 32);
-    assert_eq!(receipt.failure_reason, None);
-    assert_eq!(receipt.own_tgid, own);
-    let live_since = receipt.live_since_ns.expect("live");
-    assert!(!outcome.interrupted);
-    // P2D fix1 (tier-2 finding 1): the oracle must complete bounded
-    // with exit 0 — a child that emits a batch and then fails (or
-    // hangs) fails the leg loudly here, never a PASS below.
-    let child_budget = Duration::from_millis(rounds.saturating_mul(oracle_sleep_ms()))
-        .saturating_add(Duration::from_secs(120));
-    join_oracle_child(
-        oracle.0.as_mut().expect("oracle child"),
-        Instant::now() + child_budget,
-    )
-    .unwrap_or_else(|msg| panic!("P2D oracle: {msg}"));
-    // The independently-counted in-window batch: every round the
-    // child stamped strictly inside `(live_since+δ, window_end-δ)`
-    // (both stamps on the same monotonic clock) completed after the
-    // boundary sample and before the terminal sample, so its digests
-    // are measured traffic — exactly (the gate stamps `live_since`
-    // after the first-seen sample; cumulative counts never
-    // un-occur). A round within δ of either edge — straddling it, or
-    // sitting wholly beside it inside the read→stamp gap window — is
-    // INDETERMINATE: loud retry, never a guess. An empty batch proves
-    // nothing, so it fails too.
-    let stamps_text = std::fs::read_to_string(&stamps_path).unwrap_or_else(|err| {
-        panic!(
-            "P2D oracle: stamps unreadable {}: {err}",
-            stamps_path.display()
-        )
-    });
+/// Reads one stamps file: one `before_ns after_ns` line per round.
+/// A short file fails loudly.
+fn read_stamps(path: &std::path::Path, rounds: u64) -> Vec<(u64, u64)> {
+    let stamps_text = std::fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("P2D oracle: stamps unreadable {}: {err}", path.display()));
     let stamps: Vec<(u64, u64)> = stamps_text
         .lines()
         .map(|line| {
@@ -750,6 +699,103 @@ fn p2d_exclude_selftest_live() {
         rounds,
         "oracle stamped every round (exit 0 + full stamps): {stamps_text:?}"
     );
+    stamps
+}
+
+/// One traffic child. The legs run two, half a round apart: the
+/// capture goes live at a moment no test controls, and one child
+/// alone has a round in the guard band there in one run of five.
+struct Oracle {
+    child: KillOnDrop,
+    stamps: StampsDir,
+}
+
+fn spawn_oracle(tag: &str) -> Oracle {
+    let stamps = create_stamps_dir(tag);
+    let child = spawn_child(
+        "p2d_oracle_child",
+        &[
+            ("P2D_ORACLE_ROUNDS", oracle_rounds().to_string()),
+            ("P2D_ORACLE_SLEEP_MS", oracle_sleep_ms().to_string()),
+            ("P2D_ORACLE_DIGESTS", oracle_digests().to_string()),
+            (
+                "P2D_ORACLE_STAMPS",
+                stamps.file.to_string_lossy().into_owned(),
+            ),
+        ],
+    );
+    Oracle { child, stamps }
+}
+
+fn spawn_oracle_pair(tag: &str) -> [Oracle; 2] {
+    let first = spawn_oracle(tag);
+    std::thread::sleep(Duration::from_millis(oracle_sleep_ms() / 2));
+    [first, spawn_oracle(tag)]
+}
+
+/// Every oracle must complete bounded with exit 0 — a child that
+/// emits a batch and then fails (or hangs) fails the leg loudly
+/// here, never a PASS below. Returns each tgid with its stamps.
+fn join_oracle_pair(oracles: &mut [Oracle; 2]) -> Vec<(u32, Vec<(u64, u64)>)> {
+    let rounds = oracle_rounds();
+    let budget = Duration::from_millis(rounds.saturating_mul(oracle_sleep_ms()))
+        .saturating_add(Duration::from_secs(120));
+    let deadline = Instant::now() + budget;
+    oracles
+        .iter_mut()
+        .map(|oracle| {
+            let child = oracle.child.0.as_mut().expect("oracle child");
+            let tgid = child.id();
+            join_oracle_child(child, deadline).unwrap_or_else(|msg| panic!("P2D oracle: {msg}"));
+            (tgid, read_stamps(&oracle.stamps.file, rounds))
+        })
+        .collect()
+}
+
+/// P2D live leg: gated capture with a same-algorithm foreign oracle
+/// across the window. Proves on real observations that the canary's
+/// 32 exclude exactly, the user workload stays visible, `raw =
+/// visible + excluded` holds, and the capture-window facts + JSON
+/// verdict words render.
+#[test]
+#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+fn p2d_exclude_selftest_live() {
+    let name = "p2d_exclude_selftest_live";
+    if !lane_ready(name) || !digest_hook_present(name) {
+        return;
+    }
+    if !kryprobe_privilege::canary::hash_alg_available("sha256") {
+        print_env_gate_skip(name, "afalg-hash-sha256");
+        return;
+    }
+    stage_object();
+    let secs = window_secs();
+    let own = std::process::id();
+    let mut oracles = spawn_oracle_pair("oracle-stamps");
+    let t0 = std::time::Instant::now();
+    let (outcome, receipt) =
+        kryprobe_cli::live::run_live_capture_with_canary(&live_config(secs), &lane_runtime())
+            .expect("gated capture goes live");
+    let receipt = receipt.expect("live receipt");
+    let wall_ms = t0.elapsed().as_millis();
+    // Gate receipt: 32/32 live, uninterrupted, our tgid scoped.
+    assert_eq!(receipt.seen, 32);
+    assert_eq!(receipt.expected, 32);
+    assert_eq!(receipt.failure_reason, None);
+    assert_eq!(receipt.own_tgid, own);
+    let live_since = receipt.live_since_ns.expect("live");
+    assert!(!outcome.interrupted);
+    let stamps = join_oracle_pair(&mut oracles);
+    // The independently-counted in-window batch: every round the
+    // child stamped strictly inside `(live_since+δ, window_end-δ)`
+    // (both stamps on the same monotonic clock) completed after the
+    // boundary sample and before the terminal sample, so its digests
+    // are measured traffic — exactly (the gate stamps `live_since`
+    // after the first-seen sample; cumulative counts never
+    // un-occur). A round within δ of either edge — straddling it, or
+    // sitting wholly beside it inside the read→stamp gap window — is
+    // INDETERMINATE: loud retry, never a guess. An empty batch proves
+    // nothing, so it fails too.
     // Session/v1: the canary's 32 are exactly pre-live at our tgid
     // (the pre-live oracle); the oracle child's in-window batch is
     // exactly the independently-counted expected total.
@@ -770,9 +816,9 @@ fn p2d_exclude_selftest_live() {
         "P2D oracle: degenerate window [{live_since}, {window_end}] (terminal stamp not after live_since)"
     );
     let digests = oracle_digests();
-    let (in_window_rounds, expected_live) =
-        in_window_batch(&stamps, live_since, window_end, digests, WINDOW_GUARD_NS)
-            .unwrap_or_else(|msg| panic!("P2D oracle: {msg}: {stamps_text:?}"));
+    let (oracle_tgid, in_window_rounds, expected_live) =
+        clear_batch(&stamps, live_since, window_end, digests, WINDOW_GUARD_NS)
+            .unwrap_or_else(|msg| panic!("P2D oracle: {msg}: {stamps:?}"));
     let own_pre: u64 = session
         .rows
         .iter()
@@ -808,7 +854,7 @@ fn p2d_exclude_selftest_live() {
         expected_live,
         "oracle in-window batch: measured {measured_oracle} != expected {expected_live} \
          ({in_window_rounds} in-window rounds x {digests}; tgid={oracle_tgid} live_since={live_since} \
-         window_end={window_end} coverage={:?}): {stamps_text:?}",
+         window_end={window_end} coverage={:?}): {stamps:?}",
         kryprobe_report::live_render::trailer_dims(&outcome.coverage),
     );
     // Provenance cut on the real observations: every own-tgid
@@ -963,7 +1009,9 @@ fn p2d_exclude_selftest_live() {
     );
     print!("{line}");
     write_report("exclude", &line);
-    stamps_dir.remove_best_effort();
+    for oracle in &oracles {
+        oracle.stamps.remove_best_effort();
+    }
 }
 
 /// P2D fix1 pin (tier-2 finding 1, scripted — no lane needed): a
@@ -1030,6 +1078,50 @@ fn p2d_oracle_join_verdicts() {
         "one clean round stamped: {stamped:?}"
     );
     stamps_dir.remove_best_effort();
+}
+
+/// Wherever the capture goes live, one of two oracles half a round
+/// apart is clear of the guard band. One oracle alone is not.
+#[test]
+fn p2d_oracle_pair_always_has_a_clear_batch() {
+    const MS: u64 = 1_000_000;
+    let rounds = |start: u64| -> Vec<(u64, u64)> {
+        (0..20)
+            .map(|round| {
+                let before = (start + round * 1001) * MS;
+                (before, before + MS)
+            })
+            .collect()
+    };
+    let pair = [(1, rounds(1000)), (2, rounds(1500))];
+    let mut alone_blocked = 0;
+    for live_ms in 3000..6000 {
+        let (live, end) = (live_ms * MS, (live_ms + 30_000) * MS);
+        let (tgid, count, digests) = clear_batch(&pair, live, end, 5, WINDOW_GUARD_NS)
+            .unwrap_or_else(|msg| panic!("live at {live_ms} ms: {msg}"));
+        let stamps = &pair.iter().find(|(id, _)| *id == tgid).expect("tgid").1;
+        let inside = stamps.iter().filter(|(before, _)| *before > live).count() as u64;
+        assert_eq!(
+            (count, digests),
+            (inside, inside * 5),
+            "live at {live_ms} ms"
+        );
+        alone_blocked +=
+            u32::from(in_window_batch(&pair[0].1, live, end, 5, WINDOW_GUARD_NS).is_err());
+    }
+    assert!(
+        alone_blocked > 500,
+        "one oracle hits the band: {alone_blocked}"
+    );
+    // No clear oracle, and an oracle with no round in the window, both fail.
+    let blocked = [(1, rounds(1000)), (2, rounds(1000))];
+    let err = clear_batch(&blocked, 3000 * MS, 33_000 * MS, 5, WINDOW_GUARD_NS)
+        .expect_err("both in the band");
+    assert!(err.contains("INDETERMINATE"), "{err}");
+    let idle = [(1, vec![(MS, 2 * MS)]), (2, rounds(1500))];
+    let err = clear_batch(&idle, 3000 * MS, 33_000 * MS, 5, WINDOW_GUARD_NS)
+        .expect_err("an idle oracle is not skipped");
+    assert!(err.contains("no in-window batch"), "{err}");
 }
 
 /// P2D fix2 pins (tier-2 finding 1, scripted — no lane needed;
