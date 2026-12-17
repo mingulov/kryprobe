@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# PID 1 of a diskless guest with no NIC, host shares, operator inputs or workload payloads.
+PATH=/bin; export PATH
+/bin/busybox mount -t devtmpfs devtmpfs /dev || exit 90
+exec </dev/console >/dev/console 2>&1
+umask 077
+finish() { echo "KQ:done=$1"; /bin/busybox poweroff -f; exit 91; }
+mount -t proc proc /proc || finish 0
+mount -t sysfs sysfs /sys || finish 0
+mount -t tracefs tracefs /sys/kernel/tracing || finish 0
+mount -t cgroup2 cgroup2 /sys/fs/cgroup || finish 0
+echo "KQ:release=$(uname -r)"
+K=/opt/kryprobe/bin/kryprobe
+emit() {
+    [ -f "$2" ] && [ "$(wc -c < "$2")" -le 524288 ] || return 1
+    printf 'KQ:%s=' "$1"; base64 -w 0 "$2" || return 1; printf '\n'
+}
+"$K" report --system --source kernel-crypto --duration 8 --require-ready --exclude-selftest \
+    --format json --out /run/render --session-out /run/session >/run/capture.out 2>/run/capture.err &
+watcher=$!
+# Driver begins only after the product itself declares a measured window.
+# No fixed startup sleep; terminal failure cannot be mistaken for readiness.
+while kill -0 "$watcher" 2>/dev/null && ! grep -q '^kryprobe: live canary=32/32 live_since_ns=' /run/capture.err; do
+    sleep 0.1
+done
+if grep -q '^kryprobe: live canary=32/32 live_since_ns=' /run/capture.err; then
+    /bin/el9_hash_witness & witness=$!
+    wait "$witness" || finish 0
+    echo "KQ:witness=$witness"
+fi
+wait "$watcher"; rc=$?; echo "KQ:live=$rc"
+if [ "$rc" != 0 ] && [ "$rc" != 3 ]; then
+    # A short *guest-only* diagnostic; no full capture or external payload.
+    head -c 2048 /run/capture.err; echo; finish 0
+fi
+"$K" report /run/session > /run/replay 2>/run/replay.err
+rc=$?; echo "KQ:replay_exit=$rc"
+[ "$rc" = 0 ] || finish 0
+emit session /run/session && emit render /run/render && emit replay /run/replay || finish 0
+finish 1

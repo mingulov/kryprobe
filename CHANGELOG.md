@@ -25,6 +25,11 @@ any schema change requires an ADR plus a version bump.
   New final-only session/v2 and workload/v5 receipts preserve the native
   evidence. Existing digest receipts and ungated output keep their formats.
 
+- The aggregate API-return sensor reads a validated fexit return slot rather
+  than depending on Linux 5.17+ helper 184. Unproved argument layouts do
+  not attach. The early-EL9 CI lane checks one exact kernel and workload;
+  it does not change the requirements of the request-lifecycle profile.
+
 ## 0.5.1
 
 - The package is built from the tag by GitHub Actions and has a build
