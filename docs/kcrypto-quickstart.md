@@ -80,10 +80,11 @@ the capture is continuous, the render is not.
   stack id) — supported inference, never a proved user origin.
 - `coverage.*`: per-dimension status + loss counters. Any
   nonzero unexpected-loss counter (`ring_drops`, `user_queue_drops`,
-  `overflow_identities`, `ctx_overflow_identities`, `predrop_*`
+  `overflow_identities`, `who_drops`, `predrop_*`
   except the C7-expected `destroy_skip`) takes the measurement
   outside the qualified envelope — re-run quieter or shorter, do
-  not ratio it.
+  not ratio it. `ctx_overflow_identities` is loss only in a
+  workload capture; other reports do not read that table.
 - `snapshot_gap_unreconciled` (older diagnostic alias `ktot_gap`) is
   the difference between separate terminal map reads, not a lost-call
   count. Zero does not establish an atomic sample or complete delivery;
