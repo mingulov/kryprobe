@@ -77,6 +77,11 @@ a match and never a clean miss.
 | `CLEAN` | 0 | At least one applicable `deny` was checked, all deny rules can be checked, none matched, and rule-dimension coverage is COMPLETE. |
 | `INCONCLUSIVE missing=…` | 3 | No `deny` matched but the capture or policy cannot prove absence. `policy-scope` includes missing sources, unsupported deny fields and policies with no deny rules. |
 
+A live `check` currently never reaches `CLEAN`. The system-wide check
+cannot prove that the kernel reported every call, and the per-cgroup check treats its snapshot as
+unproven (`missing=capture-gap`). Without a violation both exit 3. The
+verdict exists for library callers that supply complete evidence.
+
 ## Fail-closed rule (unevaluable rules)
 
 A `deny` rule is evaluated only against observations carrying every

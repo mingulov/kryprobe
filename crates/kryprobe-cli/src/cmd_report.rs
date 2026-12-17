@@ -51,7 +51,7 @@ const SNIFF_BUDGET: usize = kryprobe_report::MAX_VALIDATE_LINE_BYTES + 2;
 /// suffix for saved human surfaces (live `--out` human text and
 /// replayed interrupted reports) — never in the shared renderers, so
 /// `watch` and `render_text` stay byte-identical.
-const INTERRUPTED_WINDOW_LINE: &str = "window: interrupted by SIGINT (partial window)\n";
+const INTERRUPTED_WINDOW_LINE: &str = "window: interrupted (partial window)\n";
 
 /// `report FILE` dispatch: the first non-blank line's exact
 /// `schema` marker routes to its typed reader; anything else defers
@@ -466,15 +466,15 @@ fn live_validated(outcome: &LiveOutcome) -> bool {
         .is_none_or(|session| session.terminal.state == ApiTerminalState::Complete)
 }
 
-/// One live outcome's human `WINDOW` window: the interrupted flag is
-/// the state word (a full-length window reads `complete` even when
-/// coverage is partial — validation rides the verdict/exit, not the
-/// state), durations and stop reason ride the capture facts (an
+/// One live outcome's human `WINDOW` window: `interrupted` when a signal
+/// cut it or the live-checked session failed (a full-length window reads
+/// `complete` even when coverage is partial — validation rides the
+/// verdict/exit, not the state), durations and stop reason ride the capture facts (an
 /// absent window renders `unknown`/`none` — never fabricated).
 fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
     let window = outcome.capture_window.as_ref();
     WorkloadWindow {
-        state: if outcome.interrupted {
+        state: if outcome.interrupted || outcome.closing_failure().is_some() {
             WindowState::Interrupted
         } else {
             WindowState::Complete
@@ -1227,7 +1227,7 @@ fn finish_report_live(
     )
 }
 
-/// Crate-shared live finish (v0.5.0 P3A boot capture renders the same
+/// Crate-shared live finish (v0.5.0 boot capture renders the same
 /// human/JSON/JSONL bytes to its boot directory — one renderer, not a
 /// forked copy).
 #[allow(clippy::too_many_arguments)]
@@ -1274,9 +1274,10 @@ pub(crate) fn finish_report_live_with_privacy(
     }
     // v0.4.0 A5: the interruption notice is hoisted above the workload
     // dispatch (one site, every format): both workload formats name the
-    // SIGINT cut. Output failure still controls the final exit below.
+    // signal that cut it. Output failure still controls the final exit below.
     if outcome.interrupted {
-        let _ = writeln!(stderr, "report: interrupted by SIGINT — partial window");
+        let signal = kryprobe_privilege::host::stop_signal_name();
+        let _ = writeln!(stderr, "report: interrupted by {signal} — partial window");
     }
     if let Some(opts) = workload {
         return finish_report_workload(&outcome, opts, format, out, stdout, stderr);
@@ -1515,7 +1516,7 @@ fn preflight_out_writable(out: &Path) -> Option<String> {
 /// (or the encode defect) and returns false — the caller owns the
 /// exit, which stays 4 on the refusal path and turns 1 when a
 /// successful capture cannot land its evidence.
-/// Crate-shared session/v1 persistence (v0.5.0 P3A boot capture lands
+/// Crate-shared session/v1 persistence (v0.5.0 boot capture lands
 /// the same canonical bytes — one seam, not a copy).
 pub(crate) fn persist_gated_session(
     session: &ApiReturnSession,
@@ -3383,7 +3384,7 @@ mod tests {
         let (saved, diag) = report_stop_case(outcome, ReportFormat::Human, true, true, 3);
         assert!(mentions_stop(&diag));
         assert!(
-            saved.contains("window: interrupted by SIGINT (partial window)"),
+            saved.contains("window: interrupted (partial window)"),
             "saved workload-human marks the cut window:\n{saved}"
         );
     }
@@ -3469,13 +3470,13 @@ mod tests {
         assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
         let text = String::from_utf8(stdout).expect("utf-8");
         assert!(
-            text.contains("window: interrupted by SIGINT (partial window)"),
+            text.contains("window: interrupted (partial window)"),
             "replay marks the stored cut window:\n{text}"
         );
         // P2D: the v3 line stays byte-identical and state-only — no
         // full WINDOW line, no durations, no stop reason ever.
         assert!(
-            text.ends_with("window: interrupted by SIGINT (partial window)\n"),
+            text.ends_with("window: interrupted (partial window)\n"),
             "v3 suffix is the exact closing line:\n{text}"
         );
         assert!(
@@ -3821,7 +3822,7 @@ mod tests {
             boundary: vec![SessionBoundaryRow {
                 kh: 7,
                 tgid: 4242,
-                calls: 8,
+                calls: 32,
             }],
             pre_stamp_ns: 1_000,
             terminal_rows,
@@ -3947,7 +3948,7 @@ mod tests {
             "v4 replay carries the WINDOW line:\n{text}"
         );
         assert!(
-            !text.contains("window: interrupted by SIGINT (partial window)"),
+            !text.contains("window: interrupted (partial window)"),
             "no v3 suffix alongside the WINDOW line:\n{text}"
         );
     }
@@ -4213,7 +4214,7 @@ mod tests {
         assert_eq!(code, 3);
         let human = String::from_utf8(stdout).expect("utf-8");
         assert!(
-            human.contains("WINDOW state=complete")
+            human.contains("WINDOW state=interrupted")
                 && human.contains("stop_reason=terminal_reconcile:agg=100,who=99"),
             "human names the v1 failure: {human}"
         );
@@ -4270,7 +4271,7 @@ mod tests {
                 "exactly one WINDOW line (gated={gated}):\n{saved}"
             );
             assert!(
-                !saved.contains("window: interrupted by SIGINT"),
+                !saved.contains("window: interrupted"),
                 "no v3 suffix on the live path (gated={gated}):\n{saved}"
             );
             assert!(
@@ -5145,7 +5146,7 @@ mod tests {
     /// and exit 3.
     #[test]
     fn gated_terminal_gap_through_production_reconcile_stays_partial() {
-        let scripted = q3_terminal_sample(30, 33, false);
+        let scripted = q3_terminal_sample(52, 55, false);
         // Production reconcile (the tick driver's exact
         // function): positive ktot gap, counted set matched,
         // zero loss, quiescent fence.
@@ -5155,6 +5156,7 @@ mod tests {
             scripted.closing_totals_calls,
             0,
             0,
+            Some(0),
         )
         .expect("production reconcile runs");
         assert_eq!(reconcile.gap, Some(3));
@@ -5165,12 +5167,12 @@ mod tests {
         // Production stash + v1 assembly with the live receipt:
         // failed terminal, named stop, `live_since` intact.
         let stashed = crate::live::stash_terminal(&scripted.sample).expect("production stash");
-        let ctx_starts = std::collections::HashMap::new();
+        let contexts = crate::live::SessionContexts::new();
         let session = crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
             receipt: &scripted.receipt,
             boundary: Some(&scripted.boundary),
             stashed: &stashed,
-            ctx_starts: &ctx_starts,
+            contexts: &contexts,
             reconcile: Some(&reconcile),
             interrupted: false,
             coverage: kryprobe_report::AttachCoverage::Complete,
@@ -5243,7 +5245,7 @@ mod tests {
     /// diagnostic with the failed v1 persisted.
     #[test]
     fn gated_workload_pending_fence_through_production_reconcile_stays_exit_3() {
-        let scripted = q3_terminal_sample(30, 30, true);
+        let scripted = q3_terminal_sample(52, 52, true);
         // Production reconcile: zero gap, matched counted set,
         // but the fence never proved quiescence.
         let reconcile = crate::live::reconcile_terminal_sample(
@@ -5252,6 +5254,7 @@ mod tests {
             scripted.closing_totals_calls,
             0,
             0,
+            Some(0),
         )
         .expect("production reconcile runs");
         assert_eq!(reconcile.gap, Some(0));
@@ -5261,12 +5264,12 @@ mod tests {
             Some("terminal_fence_pending")
         );
         let stashed = crate::live::stash_terminal(&scripted.sample).expect("production stash");
-        let ctx_starts = std::collections::HashMap::new();
+        let contexts = crate::live::SessionContexts::new();
         let session = crate::live::assemble_outcome_api_session(crate::live::ApiSessionInputs {
             receipt: &scripted.receipt,
             boundary: Some(&scripted.boundary),
             stashed: &stashed,
-            ctx_starts: &ctx_starts,
+            contexts: &contexts,
             reconcile: Some(&reconcile),
             interrupted: false,
             coverage: kryprobe_report::AttachCoverage::Complete,
@@ -5295,13 +5298,14 @@ mod tests {
         outcome.canary_receipt = Some(scripted.receipt.clone());
         outcome.live_boundary = Some(crate::live::LiveBoundary {
             live_since_ns: 2_000,
+            read_end_ns: 2_000,
             pre_stamp_ns: 1_000,
             who: vec![crate::live::canary::BoundaryWho {
                 kh: scripted.kh,
                 tgid: 4242,
-                calls: 10,
+                calls: 32,
             }],
-            totals_calls: 10,
+            totals_calls: 32,
         });
         let cfg = crate::live::LiveConfig {
             duration_secs: Some(8),
@@ -5472,7 +5476,7 @@ mod tests {
             fence,
         };
         // Post-readiness gate: live declared at 2000, boundary
-        // strictly inside the terminal (10 ≤ 30 — production
+        // strictly inside the terminal (32 ≤ 52 — production
         // terminals never run below their boundary).
         let receipt = crate::live::canary::CanaryReceipt {
             seen: 32,
@@ -5487,8 +5491,8 @@ mod tests {
             live_since_ns: Some(2_000),
             failure_reason: None,
             foreign_error_rows: 0,
-            driven_agg_calls: 10,
-            driven_who_calls: 10,
+            driven_agg_calls: 32,
+            driven_who_calls: 32,
             ktot_gap: Some(0),
             own_tgid: 4242,
             progress: Vec::new(),
@@ -5498,9 +5502,10 @@ mod tests {
             who: vec![crate::live::canary::BoundaryWho {
                 kh,
                 tgid: 4242,
-                calls: 10,
+                calls: 32,
             }],
-            totals_calls: 10,
+            totals_calls: 32,
+            read_end_ns: 2_000,
             pre_stamp_ns: 1_000,
         };
         Q3Scripted {

@@ -13,11 +13,11 @@
 //! the whole snapshot as `SnapshotError::Map` (a broken
 //! post-attach read must be loud, never a silent zero).
 
-use kryprobe_abi::kcrypto_agg::{VKeyLen, vkeylen_from_bytes};
+use kryprobe_abi::kcrypto_agg::{VKeyLen, fold_vkeylen, vkeylen_from_bytes};
 
 use super::SnapshotError;
 use crate::btf_resolve::ConfiguredKcrypto;
-use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes};
+use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
 
 /// One resident `KKEYLEN` row: the setkey identity hash plus its
 /// key-length state.
@@ -34,6 +34,8 @@ pub struct KeyLenSnapshot {
 /// Snapshot the `KKEYLEN` map of a configured sensor: full key walk
 /// with a value lookup per key. Map order.
 pub fn snapshot_keylen(maps: &ConfiguredKcrypto) -> Result<Vec<KeyLenSnapshot>, SnapshotError> {
+    let lane_size = std::mem::size_of::<VKeyLen>();
+    let (_, buffer_len) = percpu_buffer_len(lane_size)?;
     let mut out = Vec::new();
     let mut key: Option<Vec<u8>> = None;
     loop {
@@ -57,14 +59,25 @@ pub fn snapshot_keylen(maps: &ConfiguredKcrypto) -> Result<Vec<KeyLenSnapshot>, 
                         errno: libc::EBADMSG,
                     })?,
             );
-        // SAFETY: KKEYLEN is HashMap<u64, VKeyLen>; VKeyLen is 32B
-        // (vkeylen_from_bytes).
-        let raw =
-            unsafe { map_lookup_bytes(&maps.loaded.maps.keylen, &k, 32, "snapshot/keylen-val") }?;
-        let state = vkeylen_from_bytes(&raw).ok_or_else(|| MapOpsError::LookupFailed {
-            stage: "snapshot/keylen-val".to_owned(),
-            errno: libc::EBADMSG,
-        })?;
+        // SAFETY: KKEYLEN is PerCpuHashMap<u64, VKeyLen>; VKeyLen is 32B
+        // (8-aligned, so lanes are unpadded) times the possible CPUs.
+        let raw = unsafe {
+            map_lookup_bytes(
+                &maps.loaded.maps.keylen,
+                &k,
+                buffer_len,
+                "snapshot/keylen-val",
+            )
+        }?;
+        let lanes = raw
+            .chunks_exact(lane_size)
+            .map(vkeylen_from_bytes)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| MapOpsError::LookupFailed {
+                stage: "snapshot/keylen-val".to_owned(),
+                errno: libc::EBADMSG,
+            })?;
+        let state = fold_vkeylen(&lanes);
         out.push(KeyLenSnapshot { ident, state });
     }
     Ok(out)

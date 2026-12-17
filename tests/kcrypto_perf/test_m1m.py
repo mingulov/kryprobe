@@ -12,6 +12,7 @@ product worktree root::
 """
 
 import importlib.util
+import itertools
 import json
 import subprocess
 import sys
@@ -490,9 +491,10 @@ class WorkloadParseTests(unittest.TestCase):
         self.assertIsNone(parsed["window"])
 
     def test_v3_window_state_exposed(self):
-        for state in ("complete", "interrupted"):
+        for version, state in itertools.product(
+                ("v3", "v4"), ("complete", "interrupted")):
             doc = _wreport()
-            doc["schema"] = "kryprobe.workload-report.v3"
+            doc["schema"] = f"kryprobe.workload-report.{version}"
             doc["window"] = {"state": state}
             parsed = kparsers.parse_workload_report(
                 write_tmp(json.dumps(doc)))

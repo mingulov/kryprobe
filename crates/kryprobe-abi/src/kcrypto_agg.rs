@@ -833,6 +833,35 @@ impl VKeyLen {
     ];
 }
 
+/// Fold one identity's per-CPU setkey lanes: tallies sum, and any two
+/// different successful lengths — within a lane or across lanes — read
+/// as mixed. Lanes carry no order between CPUs, so `first_len` and
+/// `last_len` are lane-order values (equal whenever `mixed` is zero) and
+/// `last_status` comes from one of the lanes that saw a failure.
+#[must_use]
+pub fn fold_vkeylen(lanes: &[VKeyLen]) -> VKeyLen {
+    let mut out = VKeyLen::default();
+    for lane in lanes {
+        if lane.success_obs > 0 {
+            if out.success_obs == 0 {
+                out.first_len = lane.first_len;
+            } else if lane.first_len != out.last_len {
+                out.mixed = 1;
+            }
+            if lane.mixed != 0 || lane.first_len != lane.last_len {
+                out.mixed = 1;
+            }
+            out.last_len = lane.last_len;
+            out.success_obs = out.success_obs.saturating_add(lane.success_obs);
+        }
+        if lane.failed_obs > 0 {
+            out.failed_obs = out.failed_obs.saturating_add(lane.failed_obs);
+            out.last_status = lane.last_status;
+        }
+    }
+    out
+}
+
 /// Pack a `KCtl.val0` attribution head: `fam | op<<8 | res<<16 | ctx<<24`
 /// (userspace helper; the BPF inlines the same shifts).
 #[must_use]

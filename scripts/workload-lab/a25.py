@@ -288,7 +288,7 @@ def _is_digit_str(value) -> bool:
 
 
 def check_workload_report(doc: dict) -> list:
-    """Offline workload-report-v2 re-verification (deterministic
+    """Offline workload-report (v2, v4) re-verification (deterministic
     rendering without runtime state): required keys, wire types,
     the recomputed row/ledger/partition identities. Scope-value
     pins (unscoped/none) stay with the calling journey. Pure —
@@ -304,7 +304,8 @@ def check_workload_report(doc: dict) -> list:
             reasons.append(f"lacks {key!r}")
     if reasons:
         return reasons
-    if doc["schema"] != "kryprobe.workload-report.v2":
+    if doc["schema"] not in ("kryprobe.workload-report.v2",
+                             "kryprobe.workload-report.v4"):
         reasons.append(f"schema {doc['schema']!r} refused")
     session_id = doc["session"].get("session_id", "")
     if len(session_id) != 32 or any(

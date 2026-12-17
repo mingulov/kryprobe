@@ -13,7 +13,7 @@ published v0.1.0 support claim.
 The [first-release notes](releases/v0.1.0.md) state the owner-approved
 scope and remaining qualification gaps. Full R1 performance qualification
 is incomplete. For the new stage and workload flow, use the
-[v0.4.0 quick start](kcrypto-quickstart-v0.4.0.md).
+[v0.5.0 quick start](kcrypto-quickstart-v0.5.0.md).
 
 ## 1. Install the release bundle
 
@@ -215,7 +215,8 @@ unreadable marker is never selectable). The scoped `check`
 evaluates that one cgroup view against a scoped policy: exit
 10 prints `VIOLATION` plus the exact scoped partition
 (`matched=/nonmatched=/unknown_match=`) on stderr, 0 prints
-`CLEAN`, 3 prints `INCONCLUSIVE`. Pod and runtime selectors
+`CLEAN` (no live check reaches it yet, see [policy](policy.md#verdicts)),
+3 prints `INCONCLUSIVE`. Pod and runtime selectors
 refuse until M2; `--filter-container` is unsupported (group by
 container instead).
 

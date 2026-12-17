@@ -492,12 +492,12 @@ fn dump_all_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
         let Some(k) = next else { break };
         out.extend_from_slice(&k);
         out.extend_from_slice(
-            // SAFETY: KKEYLEN value is VKeyLen, exactly 32B.
+            // SAFETY: KKEYLEN value is VKeyLen, 32B × possible_cpus.
             &unsafe {
                 map_lookup_bytes(
                     &sensor.loaded.maps.keylen,
                     &k,
-                    std::mem::size_of::<VKeyLen>(),
+                    std::mem::size_of::<VKeyLen>() * ncpu,
                     "canary/kkeylen-vals",
                 )
             }

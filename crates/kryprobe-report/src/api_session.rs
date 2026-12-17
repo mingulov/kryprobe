@@ -19,13 +19,13 @@
 //! sessions); the typed model + validator live in
 //! [`api_return_session_v1`](crate::validate::api_return_session_v1).
 //!
-//! P2D-NOTES (tier-1 finding 1 — deferred, not implemented here):
-//! v4 carries no terminal-reconcile marker, so a terminally-failed
-//! session still yields `window.state=complete` in v4; only the
-//! shared `session_id` binds the failed v1. Contract-faithful per
-//! the P2C v4 field list. P2D/P2E/G v4-only consumers must join the
-//! v1 terminal state (or extend the v4 schema) before treating a
-//! v4 `complete` as validated.
+//! A failed session also marks the v4 workload report beside it: its
+//! window reads `interrupted` and its stop reason is the one given in
+//! the session. A v4 `complete` with a readiness receipt therefore
+//! means that the closing loss check passed. The shared `session_id`
+//! binds the two files. A capture without the readiness gate has no
+//! session file and no such check; its v4 report carries no receipt.
+//! Ledger and coverage stay partial in every live report.
 
 use crate::validate::api_return_session_v1::{
     ApiReturnRow, ApiReturnSession, ApiSessionTerminal, ReadinessReceipt, RowPhase,
@@ -254,7 +254,7 @@ mod tests {
             driven_agg_calls: 40,
             driven_who_calls: 40,
             ktot_gap: Some(0),
-            capture_tgid: 4242,
+            capture_tgid: 100,
         }
     }
 
@@ -284,7 +284,7 @@ mod tests {
         }
     }
 
-    /// Oracle split: independently counted traffic before (30),
+    /// Oracle split: independently counted traffic before (32),
     /// across (10 pre + 25 post on one identity), and after (40 on
     /// a fresh identity) `live_since` — measured rows carry exactly
     /// the post-live counts and pre-live rows never enter a
@@ -299,18 +299,18 @@ mod tests {
                 SessionBoundaryRow {
                     kh: 7,
                     tgid: 100,
-                    calls: 30,
+                    calls: 32,
                 },
                 SessionBoundaryRow {
                     kh: 8,
-                    tgid: 100,
+                    tgid: 101,
                     calls: 10,
                 },
             ],
             pre_stamp_ns: PRE_STAMP,
             terminal_rows: vec![
-                terminal_row(7, 100, 30),
-                terminal_row(8, 100, 35),
+                terminal_row(7, 100, 32),
+                terminal_row(8, 101, 35),
                 terminal_row(9, 200, 40),
             ],
             terminal_ns: TERMINAL,
@@ -401,7 +401,7 @@ mod tests {
                 calls: 999,
             }],
             pre_stamp_ns: PRE_STAMP,
-            terminal_rows: vec![terminal_row(7, 100, 30)],
+            terminal_rows: vec![terminal_row(7, 100, 32)],
             terminal_ns: TERMINAL,
             started_ns: STARTED,
             consistency: SnapshotConsistency::Quiescent,
@@ -409,7 +409,7 @@ mod tests {
         })
         .expect("assembles");
         assert_eq!(session.pre_live_count(), 1);
-        assert_eq!(session.rows[0].calls, 30);
+        assert_eq!(session.rows[0].calls, 32);
         assert_eq!(session.measured_calls(), 0);
     }
 
@@ -422,12 +422,12 @@ mod tests {
             boundary: vec![SessionBoundaryRow {
                 kh: 8,
                 tgid: 100,
-                calls: 10,
+                calls: 32,
             }],
             pre_stamp_ns: PRE_STAMP,
             terminal_rows: vec![
                 terminal_row(7, 100, 0),
-                terminal_row(8, 100, 10),
+                terminal_row(8, 100, 32),
                 terminal_row(9, 200, 40),
             ],
             terminal_ns: TERMINAL,
@@ -452,7 +452,7 @@ mod tests {
             boundary: vec![SessionBoundaryRow {
                 kh: 7,
                 tgid: 100,
-                calls: 30,
+                calls: 32,
             }],
             pre_stamp_ns: PRE_STAMP,
             terminal_rows: vec![terminal_row(7, 100, 45)],

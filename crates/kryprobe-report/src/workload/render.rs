@@ -394,7 +394,7 @@ impl WorkloadReport {
         text.push_str(&format!("rows ({}):\n", self.rows.len()));
         if self.version == ReportVersion::V4 {
             text.push_str(
-                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY AEAD_LENGTHS KEY_LENGTH\n",
+                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY AEAD_LENGTHS ALG_KEY_LENGTH\n",
             );
         } else {
             text.push_str(
@@ -642,7 +642,9 @@ fn render_aead_lengths(evidence: &AeadRowEvidence) -> String {
     )
 }
 
-/// One v4 `KEY_LENGTH` cell: `<len>B(<ok>ok,<fail>failed)` when a
+/// One v4 `ALG_KEY_LENGTH` cell. The length belongs to the algorithm and
+/// driver, not to the row's workload: setkey calls are counted per
+/// algorithm, and the caller that set a key is not recorded. Form: `<len>B(<ok>ok,<fail>failed)` when a
 /// setkey succeeded, `failed(errno=<e>,attempts=<n>)` when none
 /// did, `unknown(<reason>)` otherwise.
 fn render_key_length(state: &KeyLenState) -> String {

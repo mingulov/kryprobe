@@ -101,7 +101,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   helper and no host queries, so replay-after-exit renders
   workloads that are long gone); v1 bytes render the legacy
   workload view. Replay describes stored coverage: a stored
-  interrupted window (v3) renders a `window: interrupted by SIGINT
+  interrupted window (v3) renders a `window: interrupted
   (partial window)` line and exits 3, while the original command's
   exit/stderr carried the stop reason.
 - `watch --system`, `report --system`, and `check --system` are the
@@ -118,7 +118,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   `--policy` (no default policy; bad policy is exit 2, parsed before
   capture) and evaluates one capture against the explicit-rules
   policy: exit 10 prints `VIOLATION rule=…` plus stderr detail naming
-  algorithm/driver/context/evidence, exit 0 prints `CLEAN`, exit 3
+  algorithm/driver/context/evidence, exit 0 prints `CLEAN` (no live
+  check reaches it yet, see [policy](policy.md#verdicts)), exit 3
   prints `INCONCLUSIVE missing=…`. Unusable lanes exit 4 in all
   three. Legacy workload selectors (`--pid`, `--tree`, `--cgroup`,
   `--unit`) stay deferred past v0.1 and are rejected naming the
@@ -175,7 +176,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   while measured claims (workload rows, the v1 measured rows)
   exclude pre-live traffic; the gated human render labels this
   on its `scope:` line and gated JSON in `readiness.scope`.
-- `boot capture|finalize|persist|units` (v0.5.0 P3A) are the opt-in
+- `boot capture|finalize|persist|units` (v0.5.0) are the opt-in
   boot capture legs (see `docs/kcrypto-boot-capture.md`): `capture`
   runs the gated canary capture into `/run/kryprobe/boot/<boot-id>/`
   (session + human/JSON/JSONL renders + timing) and notifies
@@ -218,8 +219,12 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   numeric, as do rows past the display limit).
   Workload flags need the api-returns profile and
   combine only with `--format human` or `--format workload-json`
-  (v2 bytes when the window ran clean, v3 bytes with
-  `window.state = interrupted` when SIGINT cut it short);
+  (v4 bytes when the readiness gate ran or a key or AEAD length was
+  observed; otherwise v2 when the window ran clean, and v3 with
+  `window.state = interrupted` when a signal cut it short). With the
+  readiness gate, a capture that ran to its end but failed its closing
+  loss check also reads `interrupted`, with the failure as
+  `window.stop_reason` (for example `terminal_misses:kernel=7`);
   `--format json|jsonl` and
   `--filter-pid/--filter-uid/--filter-comm` refuse with workload
   flags (those render or submitter-filter live observations, which
@@ -227,8 +232,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   cgroup view against a scoped policy (`--group-by` is not a check
   axis — grouping is a report rendering axis; system-wide checks
   take no `--workload-metadata`): exit 10 prints `VIOLATION` plus
-  the exact scoped partition on stderr, 0 prints `CLEAN`, 3 prints
-  `INCONCLUSIVE`. Pod and runtime selectors (`--filter-pod`,
+  the exact scoped partition on stderr, 0 prints `CLEAN` (not reached yet
+  either), 3 prints `INCONCLUSIVE`. Pod and runtime selectors (`--filter-pod`,
   `--filter-runtime`) refuse until M2; `--filter-container` is
   unsupported (container grouping via `--group-by container`).
 
@@ -249,7 +254,7 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   and actual durations, stop reason — stdout and saved files
   alike); live JSON carries the same facts as
   `verdict.interrupted` plus `capture_window.*` (see
-  `docs/json.md`). The state-only `window: interrupted by SIGINT
+  `docs/json.md`). The state-only `window: interrupted
   (partial window)` marker line stays v3-only: workload-report v3
   replay and saved v3 live-workload human text carry it, and
   nothing else does.

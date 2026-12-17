@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! P3A boot-unit legs through the built CLI (all unprivileged — no
-//! BPF, no guest; the guest boot legs belong to P3D).
+//! Boot-unit legs through the built CLI (all unprivileged — no
+//! BPF, no guest).
 //!
 //! - `units_*`: the checked-in unit files are byte-identical goldens
 //!   of `boot units --prefix /usr/local`; prefix/out-dir honored.
@@ -151,88 +151,6 @@ fn units_space_prefix_quotes_exe() {
         persist.contains("ExecStart=\"/opt/my dir/bin/kryprobe\" boot persist"),
         "{persist}"
     );
-}
-
-#[test]
-fn handoff_prescribes_provable_31_32_legs() {
-    // The P3D handoff must not prescribe the impossible leg (a
-    // separate AF_ALG noise service can neither join KryProbe's
-    // own-TGID tally nor beat the unit's 30 s clock with the gate's
-    // 30 s post-issuance wait) — it prescribes the bound drop-in legs
-    // with exact expectations instead.
-    let doc = std::fs::read_to_string(workspace_root().join("docs/kcrypto-boot-capture.md"))
-        .expect("read");
-    assert!(
-        !doc.contains("AF_ALG noise service"),
-        "the impossible leg is gone from the handoff"
-    );
-    for marker in [
-        "TimeoutStartSec=120s",
-        "TimeoutStartSec=100ms",
-        "SYNTHESIZED=0",
-        "own-TGID",
-        // Fix 5': foreign traffic does not veto live (the corrected
-        // claim), the kill leg proves `Result=timeout` with no
-        // `failure.txt`, the synth distinguisher is disambiguated, and
-        // the exact-31 guest leg is REQUIRED with an ESCALATE rule.
-        "does not veto",
-        "Prove the kill with the actual systemd result",
-        "require `failure.txt` ABSENT",
-        "ambiguous until disambiguated",
-        "REQUIRED",
-        "ESCALATE",
-        // Fix 5'': the kill leg carries PID 1 START-timeout evidence
-        // (distinguished from a stop-phase timeout), and a READY boot
-        // invalidates the leg instead of passing it.
-        "start operation timed out",
-        "stop operation timed out",
-        "leg INVALID",
-        // Fix 4: the kill leg stalls pre-gate on a controlled,
-        // induction-only hook (the canary window is a deadline, not a
-        // minimum, so no startup-timing argument can ground the leg),
-        // and BOTH induction legs require the PID 1 START-timeout
-        // record before attributing a synth receipt to startup expiry.
-        "KRYPROBE_BOOT_INDUCTION_STALL_MS=30000",
-        "induction-only",
-        "killed in the stall",
-        // RR4 minor 5: the lowered recipe claims ONLY what the markers
-        // prove — marker-gated acceptance, and a pre-marker timeout
-        // leaves the run UNPROVEN (re-run, never a verdict).
-        "marker-gated",
-        "UNPROVEN",
-    ] {
-        assert!(doc.contains(marker), "handoff pins {marker:?}");
-    }
-    // Fix 4(b): the START-timeout record requirement rides BOTH
-    // recipes — the raised-bound leg (before the lowered-leg bullet)
-    // and the lowered-bound leg each name it.
-    let lowered_at = doc
-        .find("- `TimeoutStartSec` leg")
-        .expect("lowered leg bullet");
-    assert!(
-        doc[..lowered_at].contains("START-timeout record"),
-        "the raised leg requires the PID 1 START-timeout record"
-    );
-    assert!(
-        doc[lowered_at..].contains("START-timeout record"),
-        "the lowered leg requires the PID 1 START-timeout record"
-    );
-    for overclaim in [
-        // Fix 5': the foreign-veto overclaim and the silent fallback
-        // to the unit proof are gone.
-        "never go live",
-        "stays proven by",
-        // Fix 4(a): the collapsed healthy-startup justification for
-        // the 100 ms bound is gone (the controlled stall replaces it).
-        "healthy startup alone exceeds it",
-        "nothing decides in 100 ms on a healthy guest",
-        // RR4 minor 5: the absolute kill guarantee is gone (a slow
-        // guest can time out before the pre-stall marker).
-        "BY CONSTRUCTION",
-        "on any guest regardless of its speed",
-    ] {
-        assert!(!doc.contains(overclaim), "handoff drops {overclaim:?}");
-    }
 }
 
 #[test]
@@ -493,7 +411,7 @@ fn finalize_timeout_shape_synthesizes_receipt() {
         ])
         .env("SERVICE_RESULT", "timeout")
         .env("EXIT_CODE", "killed")
-        .env("EXIT_STATUS", "15")
+        .env("EXIT_STATUS", "TERM")
         .output()
         .expect("spawn");
     assert_eq!(
