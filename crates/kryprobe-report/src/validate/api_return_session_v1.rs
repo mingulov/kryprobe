@@ -779,6 +779,12 @@ pub(crate) fn validate_readiness(
         u64::from(u32::MAX),
         findings,
     );
+    // Zero is the synthesized failure receipt's "no process".
+    if live_declared && readiness.get("capture_tgid").and_then(Value::as_u64) == Some(0) {
+        findings.push(V2Finding::InvalidCombination {
+            detail: "live declaration without a capturing process".to_string(),
+        });
+    }
     ReadinessFacts {
         live_declared,
         live_since,

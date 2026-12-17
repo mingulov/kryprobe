@@ -289,6 +289,10 @@ fn fence_dropped_bytes_stay_known_sums() {
     assert_eq!(ev.assoclen, LenState::Known { bytes: 100 });
     assert_eq!(ev.cryptlen, LenState::Known { bytes: 1120 });
     assert_eq!(ev.authsize, LenState::Known { bytes: 16 });
+    // The same with lengths that were read and are zero.
+    let ev = derive(0, 0, 0, 0, 0, 0, 1, 0, 0, 0);
+    assert_eq!(ev.assoclen, LenState::Known { bytes: 0 });
+    assert_eq!(ev.cryptlen, LenState::Known { bytes: 0 });
 }
 
 #[test]

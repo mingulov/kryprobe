@@ -3724,9 +3724,14 @@ fn api_session_terminal_rows(
         if who.calls == 0 {
             continue;
         }
-        let seen = contexts
+        // A context with no counted call says nothing about these calls.
+        let seen: Vec<SeenContext> = contexts
             .get(&(who.kh, who.tgid))
-            .map_or(&[][..], Vec::as_slice);
+            .into_iter()
+            .flatten()
+            .filter(|ctx| ctx.calls > 0)
+            .copied()
+            .collect();
         // Every counted call must belong to the identity shown. A context
         // map that filled up can hold one identity and miss the next.
         let confirmed = seen
@@ -3736,7 +3741,7 @@ fn api_session_terminal_rows(
                 .iter()
                 .try_fold(0u64, |sum, ctx| sum.checked_add(ctx.calls))
                 == Some(who.calls);
-        let (cgroup_id, uid, start_ns) = match seen {
+        let (cgroup_id, uid, start_ns) = match seen.as_slice() {
             _ if !confirmed => (0, UID_UNAVAILABLE, 0),
             [only] => (who.cgroup, who.uid, only.start_ns),
             _ => (who.cgroup, who.uid, 0),
@@ -6820,6 +6825,11 @@ mod tests {
             row(&[(42, 1000, 555, 60), (42, 1000, 777, 40)]),
             (42, 1000, 0, 100),
             "two lifetimes, one identity"
+        );
+        assert_eq!(
+            row(&[(42, 1000, 555, 100), (43, 0, 555, 0)]),
+            (42, 1000, 555, 100),
+            "a context without calls"
         );
         let unavailable = (0, UID_UNAVAILABLE, 0, 100);
         for (what, seen) in [
