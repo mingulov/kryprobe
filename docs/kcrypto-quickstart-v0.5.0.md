@@ -88,9 +88,10 @@ application hashed anything.
 
 For a policy check, write a policy with a `kernel-crypto` deny rule and
 run `kryprobe check --system --policy policy.yaml --duration 5`.
-Exit 10 means observed violation, 3 means inconclusive, and 0 means
-clean within the declared and complete observation boundary. An
-unmatched or mistyped source cannot silently become `CLEAN`.
+Exit 10 means a forbidden call was seen. Exit 3 means none was seen, but
+KryProbe cannot prove there was none. A live check in v0.5.0 always ends
+in one of these two: it never returns `CLEAN` (exit 0). Do not write a
+script that waits for exit 0.
 
 To capture the boot itself, including the unlock of an encrypted root,
 see the [initramfs guide](kcrypto-dracut-module.md).
@@ -104,5 +105,6 @@ sudo sh packaging/install.sh --uninstall
 The rootless stage smoke (`bash scripts/first-run-smoke.sh --stage "$stage"`) checks
 install, synthetic report and uninstall on a private prefix. It exits
 3 to mark capability mint, live capture, policy and helper lookup as
-not run. The separate privileged first-run receipt is still required
-before v0.5.0 can be called qualified.
+not run. Those were run as root, from the installed archive, on Rocky
+Linux 10.3 (kernel 6.12, FIPS on) and on Linux 7.2.6. The [release
+notes](releases/v0.5.0.md) say what is qualified and what is not.
