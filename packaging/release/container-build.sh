@@ -19,8 +19,11 @@ export PATH="$HOME/.cargo/bin:$PATH"
 rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
 cargo install bpf-linker --version 0.10.4 --locked
 
-git clone -q --depth 1 --branch "$tag" https://github.com/mingulov/kryprobe "$src"
+# The full ref name: a branch with the same name as the tag must not win.
+git init -q "$src"
 cd "$src"
+git fetch -q --depth 1 https://github.com/mingulov/kryprobe "refs/tags/$tag"
+git checkout -q --detach FETCH_HEAD
 git rev-parse HEAD > "$out/commit"
 packaging/build-release.sh --dest /tmp/stage
 python3 packaging/build-stage-archive.py --stage /tmp/stage --out "$out/kryprobe-$tag-linux-x86_64.tar.gz"

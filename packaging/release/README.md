@@ -15,8 +15,9 @@ podman run --rm -v "$PWD/packaging/release:/tools:ro,Z" -v "$PWD/out:/out:Z" \
 sha256sum out/*.tar.gz
 ```
 
-Create the GitHub release, then start the workflow with that checksum. It
-publishes nothing if its own build differs:
+Create a draft GitHub release, start the workflow with that checksum, and
+publish the draft when the workflow has finished. It uploads nothing if its
+own build differs:
 
 ```sh
 gh workflow run package.yml --ref vX.Y.Z -f tag=vX.Y.Z -f expect_sha256=<sha256>

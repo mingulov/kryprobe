@@ -6,8 +6,8 @@ The product version is `[workspace.package].version` in `Cargo.toml`.
 The published first release is `0.1.0` at Git tag `v0.1.0`.
 `0.3.0`, tagged `v0.3.0` without published assets, absorbs the
 unreleased `0.2.0` candidate, which was never published or tagged.
-`0.4.0` is tagged `v0.4.0`. `0.5.0` is prepared for release at Git tag
-`v0.5.0` (tag creation is a separate action, per the rule below).
+`0.4.0` is tagged `v0.4.0` without published assets. `0.5.0` and `0.5.1`
+are published at tags `v0.5.0` and `v0.5.1`.
 Preparation of release notes does not create a tag or publish it.
 Published tags identify immutable commits and are never moved to replace
 released bytes. Source and binary assets record their source revision and

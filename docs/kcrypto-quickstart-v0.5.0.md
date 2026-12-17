@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # KryProbe v0.5.0 quick start
 
-**Prepared for the v0.5.0 release.** These commands
+**For v0.5.0 and v0.5.1.** These commands
 are for an owned Linux x86-64 test host with the pinned toolchains and
 a kernel that passes the live capability probes. Read the
 [release limits](releases/v0.5.0.md) before using results.

@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (vX.Y.Z); its GitHub release must exist
+        description: Release tag (vX.Y.Z); its GitHub release must exist, a draft is enough
         required: true
       expect_sha256:
         description: SHA-256 the package must have; get it from a local container build
@@ -62,7 +62,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: package
-          path: out/*.tar.gz
+          path: out/kryprobe-${{ inputs.tag }}-linux-x86_64.tar.gz
           if-no-files-found: error
 
   publish:
@@ -86,9 +86,11 @@ jobs:
           sha256sum -c SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
-          subject-path: dist/*
+          subject-path: |
+            dist/kryprobe-${{ inputs.tag }}-linux-x86_64.tar.gz
+            dist/SHA256SUMS
       - name: upload to the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$TAG" --clobber dist/*
+        run: gh release upload "$TAG" --clobber "dist/kryprobe-$TAG-linux-x86_64.tar.gz" dist/SHA256SUMS

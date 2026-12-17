@@ -11,7 +11,7 @@ name = "bpf-kcrypto"
 # GPL-2.0-only like this crate (tier-2 C3 license MAJOR —
 # owner-approved option A): depending on GPL-3.0 `kryprobe-abi`
 # here would inline GPL-3 code into a GPL-2.0-only object.
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 # Intentional GPL-2.0-only (not the host GPL-3.0-or-later):
 # kernel-loadable objects need GPL-2.0 license compatibility.
