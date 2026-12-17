@@ -105,6 +105,11 @@ impl Resolver {
         }
     }
 
+    /// The validated operator input, borrowed for presentation after resolution.
+    pub(super) fn metadata(&self) -> Option<&MetadataSnapshot> {
+        self.metadata.as_ref()
+    }
+
     /// Saturation/error counters.
     pub fn counters(&mut self) -> &mut HelperCounters {
         self.cache.counters()
@@ -133,21 +138,28 @@ impl Resolver {
             .view
             .kernel_scope()
             .map_err(|_| MetadataUnavailable::UnsupportedEnvironment)?;
-        let effective = self.metadata.clone().unwrap_or_else(|| MetadataSnapshot {
-            collector: "kryprobe-workload-helper".to_string(),
-            snapshot_interval: SnapshotInterval {
-                start_ns: now_ns,
-                end_ns: now_ns,
-            },
-            kernel_identity: KernelIdentity::Known(host_kernel.clone()),
-            entries: Vec::new(),
-        });
-        let mut response = resolve(request, &effective)?;
+        let fallback;
+        let effective = match &self.metadata {
+            Some(snapshot) => snapshot,
+            None => {
+                fallback = MetadataSnapshot {
+                    collector: "kryprobe-workload-helper".to_string(),
+                    snapshot_interval: SnapshotInterval {
+                        start_ns: now_ns,
+                        end_ns: now_ns,
+                    },
+                    kernel_identity: KernelIdentity::Known(host_kernel.clone()),
+                    entries: Vec::new(),
+                };
+                &fallback
+            }
+        };
+        let mut response = resolve(request, effective)?;
         // Defense in depth (R2 D01): the frozen entry point already
         // honors an explicit file `stale` status, so this downgrade is
         // a post-merge no-op — kept so a stale file can never surface
         // as asserted through this path.
-        honor_explicit_stale(&mut response, &effective);
+        honor_explicit_stale(&mut response, effective);
         self.upgrade_unresolved(&mut response, &host_kernel, clock, start_ns, now_ns);
         truncate_to_budget(&mut response)?;
         response.validate()?;

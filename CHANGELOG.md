@@ -7,6 +7,9 @@ any schema change requires an ADR plus a version bump.
 
 ## Unreleased
 
+- Workload metadata helper: avoid copying validated operator snapshots and parsing the same JSON twice; retain all policy/validation gates and cap reads at one byte beyond the configured limit.
+
+
 - Long-running API-return captures resolve caller stack symbols at the final
   sample, rather than reading the whole kernel symbol table every tick.
   Captures without caller frames need no symbol table. Output is unchanged.
