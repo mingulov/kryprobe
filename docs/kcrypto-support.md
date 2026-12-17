@@ -13,6 +13,16 @@ re-verifies the cited guest cells on 7.0.14 + 7.2.6 with controls
 (see the T11 handoff); until then the kernel column carries the
 accepted prior verdicts forward, marked as such.
 
+## Early distributor kernels
+
+A distro kernel may expose the expected BTF function IDs without providing
+all newer tracing helpers. The aggregate sensor validates the fexit
+prototype and single-word argument layout before reading the return slot;
+it does not gate on a distribution name or the numeric kernel version.
+See the [exact early-EL9 qualification](../packaging/release/el9-kernel/README.md)
+for the distinction between a container installation, a genuine guest-kernel
+run, and the kernel/application scenarios not covered by that run.
+
 ## Hook basis (verified)
 
 api-returns (fexit, `KCRYPTO_SYMBOLS` in
