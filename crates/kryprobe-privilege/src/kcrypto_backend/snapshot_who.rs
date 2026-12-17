@@ -160,7 +160,7 @@ pub struct WhoJoins {
 /// Cross-tick who-join cache (H4): one entry per live `(kh, tgid)`
 /// key, each pinned to the `(last_ns, stack)` it was joined at. A
 /// hit reuses the joins (skips 3 map reads); any advance rejoins. The
-/// entry count is bounded by the live `KWHO` key set (≤2048 map
+/// entry count is bounded by the live `KWHO` key set (≤16,384
 /// entries); dead keys linger until the session ends (bounded, small:
 /// ~100B per entry worst case).
 ///

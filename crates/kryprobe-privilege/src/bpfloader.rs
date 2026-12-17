@@ -519,7 +519,7 @@ pub struct KcryptoMaps {
     pub ident: OwnedFd,
     /// `KRING` (ident record ring).
     pub ring: OwnedFd,
-    /// `KWHO` (per-cpu caller identity, 2048 entries).
+    /// `KWHO` (per-cpu caller identity; size: [`ContextCapacity`]).
     pub who: OwnedFd,
     /// `KSTACK` (kernel stack traces, 1024 entries).
     pub stack: OwnedFd,
@@ -533,7 +533,7 @@ pub struct KcryptoMaps {
     /// `KDROPS` (pre-`KTOT` skip sites, 8 per-CPU u64 counters per
     /// program — ADR-0013).
     pub drops: OwnedFd,
-    /// `KCTX` (ctx-v1 per-context counters, 1024 entries).
+    /// `KCTX` (ctx-v1 per-context counters; size: [`ContextCapacity`]).
     pub ctx: OwnedFd,
     /// `KCTX_DROPS` (ctx-v1 exact refused-insert count, 1 per-CPU u64).
     pub ctx_drops: OwnedFd,
