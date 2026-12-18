@@ -29,9 +29,21 @@ files contain static commands and install as mode 0644; capture sessions,
 receipts and persisted evidence remain private:
 
 ```sh
-kryprobe boot units --prefix /usr/local --out-dir /etc/systemd/system
+# Choose the binary from the intended installation, not the first PATH match.
+/usr/bin/kryprobe boot units --prefix /usr/lib/kryprobe --out-dir /etc/systemd/system
+# Default tar/source install instead:
+# /usr/local/bin/kryprobe boot units --prefix /usr/local --out-dir /etc/systemd/system
 systemctl enable kryprobe-boot.service
 ```
+
+The native package does not install or enable these units. If an older tar
+installation coexists, running bare `kryprobe` can select it. Preview the
+generator from the desired installation with `--out-dir` pointing to an empty
+directory and inspect **both** ExecStart lines and the KryProbe ExecStopPost.
+Existing units are not automatically rewritten by installation or upgrade.
+For a custom tar prefix, always pass it explicitly; a detached generator
+will refuse to guess if it also finds the native install. The checked-in
+goldens are the conventional `/usr/local` tar layout, not native units.
 
 `kryprobe-boot.service` (the capture unit):
 

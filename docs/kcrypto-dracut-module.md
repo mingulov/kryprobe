@@ -34,15 +34,40 @@ about 11 seconds on the tested guest (4 vCPUs).
 
 ## Install
 
-Install KryProbe under `/usr/local` first (`packaging/install.sh`). Then,
-as root, from the release or source tree:
+Choose the host layout deliberately. Native packages do not install the dracut
+module or change boot configuration. Use the module and update helper from
+the **matching full tarball or source**. For a native RPM/DEB install use
+`/usr/lib/kryprobe` as the build-host prefix. For a default tar install use
+`/usr/local`. Paths **inside the initramfs** stay at `/usr/local` in both
+cases; do not rewrite the module's unit.
+
+On a supported dracut host, if explicitly opting in with the native package,
+put this line in a root-owned `/etc/dracut.conf.d/90-kryprobe-prefix.conf`:
+
+```sh
+export KRYPROBE_PREFIX=/usr/lib/kryprobe
+```
+
+Using a persistent drop-in matters: an environment variable supplied to a
+single rebuild does not select the package at the next kernel upgrade.
+[dracut 107 sources these drop-ins before loading modules](https://github.com/dracut-ng/dracut/blob/107/dracut.sh#L939-L951).
+Remove or update this drop-in if switching back to a tar installation.
+For the default tar layout no drop-in is required. From a trusted, verified
+full tarball, run `sh packaging/install.sh --stage ./stage` from its extracted
+root first, as root, if its payload is not already installed. Do **not** run
+the tar installer for an RPM/DEB installation.
+
+As root, from the matching full tarball or source tree:
 
 ```sh
 cp -r packaging/dracut/87kryprobe /usr/lib/dracut/modules.d/
 sh packaging/dracut/update-initramfs.sh add
 
-# Store the evidence on every boot:
-kryprobe boot units --prefix /usr/local --out-dir /etc/systemd/system
+# Store the evidence on every boot. Choose ONE host generator:
+# native package:
+/usr/bin/kryprobe boot units --prefix /usr/lib/kryprobe --out-dir /etc/systemd/system
+# default tar instead:
+# /usr/local/bin/kryprobe boot units --prefix /usr/local --out-dir /etc/systemd/system
 systemctl daemon-reload
 systemctl add-wants multi-user.target kryprobe-boot-persist.service
 ```
@@ -104,7 +129,8 @@ sh packaging/dracut/update-initramfs.sh remove
 
 Then delete `/usr/lib/dracut/modules.d/87kryprobe`, the
 `multi-user.target.wants` link of `kryprobe-boot-persist.service` and the
-two unit files in `/etc/systemd/system`. Rebuild any other kernel's image
+two unit files in `/etc/systemd/system`. Remove the optional native-prefix
+drop-in if you created it. Rebuild any other kernel's image
 with `update-initramfs.sh remove <version>`. Once the host has booted
 without KryProbe, delete the leftover `/boot/*.pre-kryprobe`. Stored evidence under
 `/var/lib/kryprobe/boot/` stays until you delete it.
