@@ -7,6 +7,10 @@ any schema change requires an ADR plus a version bump.
 
 ## Unreleased
 
+- Per-caller snapshots no longer expand every possible CPU's full identity row
+  into a second array. All lanes are still read and checked for counts, time
+  bounds, saturation and provenance; wire formats and loss reporting are unchanged.
+
 - Workload metadata helper: avoid copying validated operator snapshots and parsing the same JSON twice; retain all policy/validation gates and cap reads at one byte beyond the configured limit.
 
 - Compare a saved API-return session with the documented RHEL 10.3 RNG count
