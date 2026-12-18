@@ -379,7 +379,7 @@ impl ApiReturnSession {
     }
 
     fn to_value(&self) -> Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "schema": if self.readiness.counted_op == "final" { FINAL_SCHEMA_ID } else { SCHEMA_ID },
             "session": {
                 "session_id": self.session_id,
@@ -392,13 +392,18 @@ impl ApiReturnSession {
                 "clock": "monotonic_boot",
             },
             "readiness": readiness_to_value(&self.readiness),
-            "rows": self.rows.iter().map(row_to_value).collect::<Vec<_>>(),
+            "rows": [],
             "terminal": {
                 "state": self.terminal.state.wire_name(),
                 "stop_reason": self.terminal.stop_reason,
                 "ended_ns": self.terminal.ended_ns.to_string(),
             },
-        })
+        });
+        // Inserting the completed array moves its row objects. Embedding a
+        // Vec<Value> expression inside json! would serialize it into another
+        // in-memory tree before the first one can be dropped.
+        value["rows"] = Value::Array(self.rows.iter().map(row_to_value).collect());
+        value
     }
 
     fn from_value(value: &Value) -> Result<Self, String> {
