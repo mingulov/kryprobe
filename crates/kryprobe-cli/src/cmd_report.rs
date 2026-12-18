@@ -142,9 +142,10 @@ fn classify_first_line(line: &[u8]) -> SniffClass {
         return SniffClass::Other;
     };
     match value.get("schema").and_then(serde_json::Value::as_str) {
-        Some(schema) if schema == kryprobe_report::KCRYPTO_LIFECYCLE_SESSION_V1 => {
-            SniffClass::Lifecycle
-        }
+        Some(
+            kryprobe_report::KCRYPTO_LIFECYCLE_SESSION_V1
+            | kryprobe_report::KCRYPTO_LIFECYCLE_SESSION_V2,
+        ) => SniffClass::Lifecycle,
         Some(schema) if schema == kryprobe_report::EVENT_SCHEMA_V0 => SniffClass::EventV0,
         Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
             SniffClass::WorkloadV1
@@ -221,12 +222,10 @@ fn buffer_report_prefix(
     if buf.len() > cap {
         return Ok((buf, true));
     }
-    let mut rest = Vec::new();
     let allowance = (cap - buf.len()) as u64 + 1;
-    if let Err(err) = reader.by_ref().take(allowance).read_to_end(&mut rest) {
+    if let Err(err) = reader.by_ref().take(allowance).read_to_end(&mut buf) {
         return Err(err.to_string());
     }
-    buf.extend_from_slice(&rest);
     let over_budget = buf.len() > cap;
     Ok((buf, over_budget))
 }
@@ -291,7 +290,7 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
             run_report_file_declared_workload(prefix, reader, class, file, stdout, stderr)
         }
         SniffClass::ApiSession(tag) => {
-            run_report_file_declared_session(prefix, reader, tag, file, stdout, stderr)
+            run_report_file_declared_session(prefix, reader, Some(tag), file, stdout, stderr)
         }
         SniffClass::Other => run_report_file_undecided(prefix, reader, file, stdout, stderr),
     }
@@ -359,15 +358,13 @@ fn declared_workload_malformed(class: SniffClass, stderr: &mut dyn Write) -> i32
     2
 }
 
-/// Replays a declared api-return-session/v1 doc (first-line
-/// marker): past the 64 MiB session budget the reader refuses
-/// (exit 2, never Legacy); EOF in budget parses as one JSON value
-/// — a session marker replays, anything else refuses on the
-/// declared route (exit 2, empty stdout — never Legacy).
+/// Read one session, bounded even when the sniff recognized a canonical
+/// producer preamble but has not yet seen the top-level version after rows.
+/// A prefix only selects the allocation budget. It never validates a document.
 fn run_report_file_declared_session(
     prefix: Vec<u8>,
     mut reader: impl BufRead,
-    tag: &str,
+    declared: Option<&str>,
     file: &Path,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -380,34 +377,34 @@ fn run_report_file_declared_session(
         Ok(buffered) => buffered,
         Err(detail) => return unreadable_report(file, detail, stderr),
     };
+    let label = match declared {
+        Some("v1") => "api-return-session-v1",
+        Some("v2") => "api-return-session-v2",
+        _ => "api-return-session",
+    };
     if over_budget {
         let _ = writeln!(
             stderr,
-            "report: api-return-session-{tag} invalid: session exceeds 67108864 bytes"
+            "report: {label} invalid: session exceeds 67108864 bytes"
         );
         return 2;
     }
-    match serde_json::from_slice::<serde_json::Value>(&buf) {
-        Ok(value) => match api_session_schema_of(&value) {
-            Some(version) => run_report_file_api_session(&buf, version, stdout, stderr),
-            // Unreachable in practice (the first line already
-            // parsed as a session object) — but a marker-less doc
-            // still refuses on the declared route, never Legacy.
-            None => declared_session_malformed(tag, stderr),
-        },
-        Err(_) => declared_session_malformed(tag, stderr),
+    // Drop the sniff value before the typed codec re-validates the document.
+    let version = serde_json::from_slice::<serde_json::Value>(&buf)
+        .ok()
+        .and_then(|value| api_session_schema_of(&value));
+    match version {
+        Some(tag) if declared.is_none_or(|expected| expected == tag) => {
+            run_report_file_api_session(&buf, tag, stdout, stderr)
+        }
+        _ => {
+            let _ = writeln!(
+                stderr,
+                "report: {label} invalid: not a single JSON session value"
+            );
+            2
+        }
     }
-}
-
-/// Declared-route session `Malformed` refusal (mirrors
-/// [`declared_workload_malformed`]): exit 2, empty stdout, never
-/// Legacy.
-fn declared_session_malformed(tag: &str, stderr: &mut dyn Write) -> i32 {
-    let _ = writeln!(
-        stderr,
-        "report: api-return-session-{tag} invalid: not a single JSON session value"
-    );
-    2
 }
 
 /// The whole-doc session marker, when the buffered doc carries the
@@ -518,10 +515,8 @@ fn render_excluded_line(totals: &SelftestExclusion) -> String {
 /// chain (bounded line reads, no size cap on streams). A pretty
 /// workload doc past 1 MiB lands here: its diagnostic is the legacy
 /// one, which differs from `TooLarge` (documented in
-/// `commands.md`). A compact session/v1 doc past 1 MiB is the one
-/// exception: its fixed `{"schema":…}` prefix re-budgets the probe
-/// to the 64 MiB session bound (legacy streams never match that
-/// prefix, so their buffering is unchanged).
+/// `commands.md`). Compact API sessions with an explicit version-first
+/// marker or the actual producer preamble get the separate session budget.
 fn run_report_file_undecided(
     prefix: Vec<u8>,
     mut reader: impl BufRead,
@@ -535,35 +530,16 @@ fn run_report_file_undecided(
         Err(detail) => return unreadable_report(file, detail, stderr),
     };
     if over_budget {
-        let Some(tag) = session_prefix_tag(&buf) else {
-            return run_report_file_legacy(
-                std::io::Cursor::new(buf).chain(reader),
-                file,
-                stdout,
-                stderr,
-            );
-        };
-        let (buf, over_budget) = match buffer_report_prefix(
-            buf,
-            &mut reader,
-            kryprobe_report::validate::api_return_session_v1::MAX_API_RETURN_SESSION_BYTES,
-        ) {
-            Ok(buffered) => buffered,
-            Err(detail) => return unreadable_report(file, detail, stderr),
-        };
-        if over_budget {
-            let _ = writeln!(
-                stderr,
-                "report: api-return-session-{tag} invalid: session exceeds 67108864 bytes"
-            );
-            return 2;
+        let declared = session_prefix_tag(&buf);
+        if declared.is_some() || canonical_session_preamble(&buf) {
+            return run_report_file_declared_session(buf, reader, declared, file, stdout, stderr);
         }
-        return match serde_json::from_slice::<serde_json::Value>(&buf) {
-            Ok(value) if api_session_schema_of(&value) == Some(tag) => {
-                run_report_file_api_session(&buf, tag, stdout, stderr)
-            }
-            _ => declared_session_malformed(tag, stderr),
-        };
+        return run_report_file_legacy(
+            std::io::Cursor::new(buf).chain(reader),
+            file,
+            stdout,
+            stderr,
+        );
     }
     match serde_json::from_slice::<serde_json::Value>(&buf) {
         Ok(value) => match workload_schema_of(&value) {
@@ -580,9 +556,7 @@ fn run_report_file_undecided(
     }
 }
 
-/// Whether the buffered bytes open a compact session/v1 doc: the
-/// producer emits `schema` first, so the prefix is fixed. Only this
-/// prefix re-budgets an over-budget undecided probe.
+/// Also recognize explicit schema-first compact API-session documents.
 fn session_prefix_tag(buf: &[u8]) -> Option<&'static str> {
     if buf.starts_with(br#"{"schema":"kryprobe.api-return-session/v1""#) {
         Some("v1")
@@ -591,6 +565,40 @@ fn session_prefix_tag(buf: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The compact writer sorts object keys: `interval`, `readiness`, `rows`,
+/// *then* `schema`. Its validated metadata has fixed-size fields and at
+/// most a 256-byte failure reason (at most 1,536 JSON-escaped bytes).
+/// Parse just the first two values, never scan rows or search nested text.
+/// A lookalike still must pass the whole-document schema and typed codec.
+fn canonical_session_preamble(bytes: &[u8]) -> bool {
+    fn member<'a>(bytes: &'a [u8], marker: &[u8]) -> Option<(serde_json::Value, &'a [u8])> {
+        let rest = bytes.strip_prefix(marker)?;
+        let mut values =
+            serde_json::Deserializer::from_slice(rest).into_iter::<serde_json::Value>();
+        let value = values.next()?.ok()?;
+        Some((value, &rest[values.byte_offset()..]))
+    }
+    let prefix = &bytes[..bytes.len().min(4096)];
+    let Some((interval, tail)) = member(prefix, br#"{"interval":"#) else {
+        return false;
+    };
+    if interval.get("clock").and_then(serde_json::Value::as_str) != Some("monotonic_boot") {
+        return false;
+    }
+    let Some((readiness, rows)) = member(tail, br#","readiness":"#) else {
+        return false;
+    };
+    rows.starts_with(br#","rows":["#)
+        && readiness
+            .get("counted_family")
+            .and_then(serde_json::Value::as_str)
+            == Some("ahash")
+        && readiness
+            .get("counted_algorithm")
+            .and_then(serde_json::Value::as_str)
+            == Some("sha256")
 }
 
 /// Replays stored v2/v3/v4 bytes: invalid bytes exit 2 (nothing renders),
