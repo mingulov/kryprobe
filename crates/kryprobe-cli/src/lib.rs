@@ -21,6 +21,7 @@ pub mod cmd_stub;
 pub mod cmd_token;
 pub mod cmd_watch;
 pub mod live;
+mod object_origin;
 mod privacy;
 pub mod request_filter;
 pub mod runtime_facts;

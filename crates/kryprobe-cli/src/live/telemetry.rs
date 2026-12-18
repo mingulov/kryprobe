@@ -20,8 +20,10 @@ fn count_json(count: Option<u64>) -> String {
 /// JSON-mode audit line for the privileged object load (4B-M4): the
 /// staged object path plus its sha256. Pure over inputs for tests;
 /// the shape is documented in `docs/json.md`.
-pub(crate) fn audit_object_line(path: &str, sha256: &str) -> String {
-    serde_json::json!({"audit": "object-load", "path": path, "sha256": sha256}).to_string()
+pub(crate) fn audit_object_line(origin: &kryprobe_privilege::ObjectOrigin, sha256: &str) -> String {
+    let mut row = crate::object_origin::receipt(origin, sha256);
+    row["audit"] = "object-load".into();
+    row.to_string()
 }
 
 /// JSON-mode audit line for the attach outcome (4B-M4): attached vs

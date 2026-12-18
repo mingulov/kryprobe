@@ -257,8 +257,8 @@ fn kcrypto_route_row() -> ProbeRow {
 /// path is inspectable, so a poisoned env/CWD shows up in `doctor`
 /// output. Informational, never blocks the verdict.
 fn kcrypto_object_row() -> ProbeRow {
-    let outcome = match kryprobe_privilege::locate_kcrypto_object_bytes() {
-        Ok((path, _)) => ProbeOutcome::pass(path.display().to_string()),
+    let outcome = match kryprobe_privilege::resolve_kcrypto_object() {
+        Ok((origin, _)) => ProbeOutcome::pass(origin.to_string()),
         Err(err) => ProbeOutcome::skipped(err.to_string()),
     };
     ProbeRow {
@@ -272,7 +272,7 @@ fn kcrypto_object_row() -> ProbeRow {
 /// `Err` is the exact skip reason it reports.
 fn kcrypto_object_bytes() -> Result<Vec<u8>, String> {
     let (_path, bytes) =
-        kryprobe_privilege::locate_kcrypto_object_bytes().map_err(|err| err.to_string())?;
+        kryprobe_privilege::resolve_kcrypto_object().map_err(|err| err.to_string())?;
     Ok(bytes)
 }
 
@@ -289,14 +289,14 @@ fn spine_object_candidates(exe_dir: &std::path::Path) -> [std::path::PathBuf; 2]
 /// Best-effort spine object identity (G6 M1): first readable
 /// candidate plus its sha256. `None` is environmental (thin spine
 /// loads no spine object; dev shells may not have built one).
-fn spine_object_identity() -> Option<(String, String)> {
+fn spine_object_identity() -> Option<(kryprobe_privilege::ObjectOrigin, String)> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))?;
     for candidate in spine_object_candidates(&exe_dir) {
         if let Ok(bytes) = std::fs::read(&candidate) {
             let digest = kryprobe_privilege::sha256_hex(&bytes);
-            return Some((candidate.display().to_string(), digest));
+            return Some((kryprobe_privilege::ObjectOrigin::File(candidate), digest));
         }
     }
     None
@@ -306,14 +306,14 @@ fn spine_object_identity() -> Option<(String, String)> {
 /// and pin enforcement. Pure over inputs for tests.
 fn versions_value(
     binary: &str,
-    kcrypto: Option<(String, String)>,
-    lifecycle: Option<(String, String)>,
-    spine: Option<(String, String)>,
+    kcrypto: Option<(kryprobe_privilege::ObjectOrigin, String)>,
+    lifecycle: Option<(kryprobe_privilege::ObjectOrigin, String)>,
+    spine: Option<(kryprobe_privilege::ObjectOrigin, String)>,
     pins_enforced: bool,
     profile_pins_enforced: bool,
 ) -> serde_json::Value {
-    let object = |identity: Option<(String, String)>| match identity {
-        Some((path, sha256)) => serde_json::json!({"path": path, "sha256": sha256}),
+    let object = |identity: Option<(kryprobe_privilege::ObjectOrigin, String)>| match identity {
+        Some((origin, sha256)) => crate::object_origin::receipt(&origin, &sha256),
         None => serde_json::Value::Null,
     };
     serde_json::json!({
@@ -330,10 +330,13 @@ fn versions_value(
 /// are data, not failure).
 fn run_versions(json: bool, stdout: &mut dyn Write) -> i32 {
     let binary = env!("CARGO_PKG_VERSION");
-    let kcrypto = kryprobe_privilege::locate_kcrypto_object_identity()
-        .map(|(path, digest)| (path.display().to_string(), digest));
-    let lifecycle = kryprobe_privilege::locate_lifecycle_object_identity()
-        .map(|(path, digest)| (path.display().to_string(), digest));
+    let identity = |(origin, bytes): (_, Vec<u8>)| (origin, kryprobe_privilege::sha256_hex(&bytes));
+    let kcrypto = kryprobe_privilege::resolve_kcrypto_object()
+        .ok()
+        .map(identity);
+    let lifecycle = kryprobe_privilege::resolve_lifecycle_object()
+        .ok()
+        .map(identity);
     let spine = spine_object_identity();
     let pins = kryprobe_privilege::pins_enforced();
     let profile_pins = kryprobe_privilege::profile_pins_enforced();
@@ -345,7 +348,7 @@ fn run_versions(json: bool, stdout: &mut dyn Write) -> i32 {
         );
         return 0;
     }
-    let word = |identity: &Option<(String, String)>| match identity {
+    let word = |identity: &Option<(kryprobe_privilege::ObjectOrigin, String)>| match identity {
         Some((path, digest)) => format!("{path} (sha256 {digest})"),
         None => "absent".to_owned(),
     };
@@ -1194,8 +1197,14 @@ mod tests {
     fn versions_value_pins_shape() {
         let value = versions_value(
             "0.1.0",
-            Some(("kcrypto.bpf.o".to_owned(), "aa".to_owned())),
-            Some(("kcrypto-lifecycle.bpf.o".to_owned(), "bb".to_owned())),
+            Some((
+                kryprobe_privilege::ObjectOrigin::File("kcrypto.bpf.o".into()),
+                "aa".to_owned(),
+            )),
+            Some((
+                kryprobe_privilege::ObjectOrigin::File("kcrypto-lifecycle.bpf.o".into()),
+                "bb".to_owned(),
+            )),
             None,
             true,
             true,
@@ -1210,6 +1219,21 @@ mod tests {
                 "pins_enforced": true,
                 "profile_pins_enforced": true,
             })
+        );
+        let embedded = versions_value(
+            "0.1.0",
+            Some((
+                kryprobe_privilege::ObjectOrigin::Embedded("kcrypto.bpf.o"),
+                "aa".into(),
+            )),
+            None,
+            None,
+            true,
+            true,
+        );
+        assert_eq!(
+            embedded["kcrypto"],
+            serde_json::json!({"path": null, "source": "embedded", "object": "kcrypto.bpf.o", "sha256": "aa"})
         );
         let absent = versions_value("0.1.0", None, None, None, false, false);
         assert_eq!(absent["kcrypto"], serde_json::Value::Null);
