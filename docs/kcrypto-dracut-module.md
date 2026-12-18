@@ -52,7 +52,10 @@ Using a persistent drop-in matters: an environment variable supplied to a
 single rebuild does not select the package at the next kernel upgrade.
 [dracut 107 sources these drop-ins before loading modules](https://github.com/dracut-ng/dracut/blob/107/dracut.sh#L939-L951).
 Remove or update this drop-in if switching back to a tar installation.
-For the default tar layout no drop-in is required.
+For the default tar layout no drop-in is required. From a trusted, verified
+full tarball, run `sh packaging/install.sh --stage ./stage` from its extracted
+root first, as root, if its payload is not already installed. Do **not** run
+the tar installer for an RPM/DEB installation.
 
 As root, from the matching full tarball or source tree:
 
