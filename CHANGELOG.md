@@ -34,6 +34,9 @@ any schema change requires an ADR plus a version bump.
 - Workload metadata resolution preserves the exact first fitting response while
   avoiding repeated complete JSON encodings under the 64 KiB wire budget.
 
+- Replay large canonical API-return session archives from a file or pipe;
+  complete and interrupted receipts preserve their status and bytes.
+
 ## 0.5.1
 
 - The package is built from the tag by GitHub Actions and has a build
