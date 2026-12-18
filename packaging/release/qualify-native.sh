@@ -22,13 +22,29 @@ test "$(readlink -f /usr/bin/kryprobe)" = /usr/lib/kryprobe/bin/kryprobe
 standalone=$(sha256sum /artifacts/*-linux-x86_64)
 installed=$(sha256sum /usr/bin/kryprobe)
 test "${standalone%% *}" = "${installed%% *}"
-# Qualification is offline: the installed README must lead to the guides,
-# not to repository-only paths absent from the package.
-for page in README.md SECURITY.md docs/commands.md docs/kcrypto-support.md \
-    docs/kcrypto-quickstart-v0.6.0.md docs/releases/v0.6.0.md \
-    docs/decisions/ADR-0016.md schemas/library-entry-counts-v1.schema.json; do
-    test -s "/usr/share/doc/kryprobe/$page"
-done
+# Check the real installed manual when package policy includes documentation.
+# Do not silently skip a missing page: print its name before failing.
+qualify_manual() {
+    for page in README.md SECURITY.md docs/commands.md docs/kcrypto-support.md \
+        docs/kcrypto-quickstart-v0.6.0.md docs/releases/v0.6.0.md \
+        docs/decisions/ADR-0016.md schemas/library-entry-counts-v1.schema.json; do
+        test -s "/usr/share/doc/kryprobe/$page" || {
+            echo "missing installed operator asset: $page" >&2; return 1;
+        }
+    done
+}
+case "$1" in
+    rpm) qualify_manual ;;
+    deb)
+        # This pinned slim image intentionally discards manuals. First prove
+        # that *its default installation* works with the policy untouched.
+        # The same actual package is installed again with docs explicitly
+        # included after the operational smoke below.
+        test -s /usr/share/doc/kryprobe/copyright
+        test ! -e /usr/share/doc/kryprobe/README.md
+        echo "qualified default Debian slim documentation exclusion"
+        ;;
+esac
 kryprobe --version
 # Offline command contract only, not a live-kernel qualification.
 kryprobe library-counts --help | grep -Fq -- '--system'
@@ -60,7 +76,22 @@ test -z "$(ls -A /tmp/kp-custom-units)"
 check_units /tmp/kp-custom-units /usr/local
 case "$1" in
   rpm) rpm -e kryprobe ;;
-  deb) dpkg -r kryprobe ;;
+  deb)
+    dpkg -r kryprobe
+    test ! -e /usr/bin/kryprobe
+    # One package only. No change to the image's persistent dpkg policy.
+    dpkg --path-include='/usr/share/doc/kryprobe' \
+         --path-include='/usr/share/doc/kryprobe/*' -i /artifacts/*.deb
+    test "$(dpkg-query -W -f='${Status}' kryprobe)" = "install ok installed"
+    qualify_manual
+    # Compare the entire installed manual, including all nested schemas, to
+    # what the candidate actually contains, not just the named entry pages.
+    dpkg-deb --extract /artifacts/*.deb /tmp/kp-package-reference
+    diff -r /tmp/kp-package-reference/usr/share/doc/kryprobe /usr/share/doc/kryprobe
+    (cd /usr/lib/kryprobe && sha256sum -c /stage-sha256sums.txt)
+    echo "qualified explicit Debian package manual, including nested files"
+    dpkg -r kryprobe
+    ;;
 esac
 test ! -e /usr/bin/kryprobe
 # Run a *separate copy* after removal. A working installed layout does not
