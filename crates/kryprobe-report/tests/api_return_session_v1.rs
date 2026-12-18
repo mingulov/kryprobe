@@ -947,3 +947,26 @@ fn final_route_uses_new_schema_and_retains_native_evidence() {
     value["rows"][1]["op"] = 5.into();
     assert!(ApiReturnSession::from_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
 }
+
+/// The typed writer has no license to sort, omit or rewrite a caller row.
+/// Compare its actual bytes with an independently assembled value, rather
+/// than just round-tripping a value through the same writer twice.
+#[test]
+fn many_distinct_callers_keep_canonical_bytes_and_order() {
+    let mut expected: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../tests/fixtures/p2g/p2g-integrity.json"
+    ))
+    .unwrap();
+    let rows = expected["rows"].as_array_mut().unwrap();
+    let measured = rows[1].clone();
+    rows.truncate(1);
+    for tgid in (10_000..11_024).rev() {
+        let mut caller = measured.clone();
+        caller["tgid"] = tgid.into();
+        rows.push(caller);
+    }
+    let bytes = serde_json::to_vec(&expected).unwrap();
+    let session = ApiReturnSession::from_bytes(&bytes).unwrap();
+    assert_eq!(session.rows.len(), 1_025);
+    assert_eq!(session.to_json_bytes().unwrap(), bytes);
+}
