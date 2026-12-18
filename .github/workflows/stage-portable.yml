@@ -1,17 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Manual ONLY. Rebuild and qualify independent reviewed bytes; stage only in an existing draft.
-# Never creates a tag, creates/publishes a release or overwrites an asset. Only the read-only
-# qualifier runs products; no checkout or execution of payloads in the writer.
+# Manual ONLY. Stage an independently reviewed, exact-source qualification.
+# Never creates/moves a tag, creates/publishes a release or overwrites an asset.
 name: stage qualified portable release
 on:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Existing release tag (vX.Y.Z); dispatch this workflow from the reviewed control branch
+        required: true
+      expected_release_commit:
+        description: Full commit SHA expected at the existing release tag
+        required: true
+      qualification_run_id:
+        description: Successful original manual Portable x86-64 packages run ID for that exact commit
+        required: true
       expect_sha256sums:
         description: Independently reviewed SHA-256 of the complete SHA256SUMS file
         required: true
 permissions: {}
 concurrency:
-  group: portable-staging-${{ github.ref }}
+  group: portable-staging-refs/tags/${{ inputs.release_tag }}
   cancel-in-progress: false
 
 jobs:
@@ -21,62 +29,112 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      artifact_id: ${{ steps.qualification.outputs.artifact_id }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.release_tag }}
+      SOURCE_SHA: ${{ inputs.expected_release_commit }}
+      QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
       PIN: ${{ inputs.expect_sha256sums }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Require an actual release tag, exact ready source and passed ordinary CI
+      - name: Require a reviewed control branch and the existing exact tag
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$PIN" =~ ^[0-9a-f]{64}$ ]]
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$GITHUB_REF_TYPE" == branch && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$PIN" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$QUALIFICATION_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          actual=$(git ls-remote "https://github.com/$GH_REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" |
+            awk -v want="refs/tags/$TAG" '$2==want {raw=$1} $2==want"^{}" {peeled=$1} END {print (peeled ? peeled : raw)}')
+          test "$actual" = "$SOURCE_SHA"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.expected_release_commit }}
+          persist-credentials: false
+      - name: Require the exact version and passed ordinary main CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$TAG" = "v$version"
           [[ "$version" != 0.[0-5].* ]]
-          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = "true"
-          ci=$(gh run list --workflow ci.yml --event push --commit "$GITHUB_SHA" --limit 100 \
+          ci=$(gh run list --workflow ci.yml --event push --branch main --commit "$SOURCE_SHA" --limit 100 \
             --json databaseId,status,conclusion --jq '[.[]|select(.status=="completed" and .conclusion=="success")][0].databaseId // empty')
-          [[ "$ci" =~ ^[1-9][0-9]+$ ]]
+          [[ "$ci" =~ ^[1-9][0-9]*$ ]]
           gh run view "$ci" --json headSha,status,conclusion,jobs > "$RUNNER_TEMP/ci.json"
-          python3 -B packaging/release/verify-release-ci.py --expected-sha "$GITHUB_SHA" \
+          python3 -B packaging/release/verify-release-ci.py --expected-sha "$SOURCE_SHA" \
             --run-json "$RUNNER_TEMP/ci.json" --ci-yml .github/workflows/ci.yml
-  build:
-    needs: preflight
-    permissions:
-      contents: read
-    # A local reusable workflow is loaded from the same immutable commit.
-    uses: ./.github/workflows/portable.yml
+      - name: Select the exact qualified portable artifact
+        id: qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          workflow=$(gh api "repos/$GH_REPO/actions/workflows/portable.yml" | jq -er '.id | tostring | select(test("^[1-9][0-9]*$"))')
+          path="repos/$GH_REPO/actions/runs/$QUALIFICATION_RUN_ID"
+          gh api "$path" | jq -e --arg repo "$GH_REPO" --arg sha "$SOURCE_SHA" \
+            --arg run "$QUALIFICATION_RUN_ID" --arg workflow "$workflow" '
+              (.id | tostring) == $run and (.workflow_id | tostring) == $workflow and
+              .head_repository.full_name == $repo and .head_sha == $sha and
+              .event == "workflow_dispatch" and .run_attempt == 1 and
+              .status == "completed" and .conclusion == "success"' >/dev/null
+          gh api "$path/jobs?filter=latest&per_page=100" | jq -e --arg sha "$SOURCE_SHA" --arg run "$QUALIFICATION_RUN_ID" '
+            .total_count == 1 and (.jobs | length) == 1 and
+            (.jobs[0] | .name == "qualify" and .head_sha == $sha and
+              (.run_id | tostring) == $run and .run_attempt == 1 and
+              .status == "completed" and .conclusion == "success")' >/dev/null
+          artifact_id=$(gh api "$path/artifacts?per_page=100" | jq -er \
+            --arg run "$QUALIFICATION_RUN_ID" --arg sha "$SOURCE_SHA" '
+              select(.total_count == 1 and (.artifacts | length) == 1) |
+              .artifacts[0] | select(.name == "kryprobe-x86_64-candidate" and .expired == false and
+                (.workflow_run.id | tostring) == $run and .workflow_run.head_sha == $sha) |
+              .id | tostring | select(test("^[1-9][0-9]*$"))')
+          printf 'artifact_id=%s\n' "$artifact_id" >> "$GITHUB_OUTPUT"
 
   verify:
-    needs: build
+    needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.verified.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.expected_release_commit }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.qualification_run_id }}
+          artifact-ids: ${{ needs.preflight.outputs.artifact_id }}
           merge-multiple: true
-          path: dist
-      - name: Match independent checksum and closed artifact set
+          path: ${{ runner.temp }}/dist
+      - name: Verify exact source and closed approved portable bundle
         env:
+          TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ inputs.expected_release_commit }}
           PIN: ${{ inputs.expect_sha256sums }}
-        run: python3 -B packaging/release/check-portable-bundle.py "$GITHUB_REF_NAME" dist "$PIN"
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 -B packaging/release/check-portable-bundle.py "$TAG" "$RUNNER_TEMP/dist" "$PIN"
+      # Relay only the independently checked closed set. The next job needs
+      # neither cross-run Actions access nor the release source checkout.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: verified
+        with:
+          name: kryprobe-verified-portable-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
 
   stage:
-    needs: [build, verify]
+    needs: [preflight, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -84,51 +142,70 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      # Same-run immutable artifact id; no checkout or repository scripts here.
+      # Only a same-run immutable verified artifact; no checkout or repository
+      # scripts and no cross-run GitHub Actions token here.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
           merge-multiple: true
           path: dist
-      - name: Check same tag, existing draft and transported bytes
+      - name: Check the exact tag and existing draft before writes
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ inputs.expected_release_commit }}
           PIN: ${{ inputs.expect_sha256sums }}
+          QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
+          QUALIFICATION_ARTIFACT_ID: ${{ needs.preflight.outputs.artifact_id }}
         run: |
-          set -eu
-          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft,tagName --jq '[.isDraft,.tagName] | @tsv')" = "$(printf 'true\t%s' "$GITHUB_REF_NAME")"
-          actual=$(git ls-remote "https://github.com/$GH_REPO.git" "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}" |
-            awk -v want="refs/tags/$GITHUB_REF_NAME" '$2==want {raw=$1} $2==want"^{}" {peeled=$1} END {print (peeled ? peeled : raw)}')
-          test "$actual" = "$GITHUB_SHA"
-          cd dist
-          printf '%s  SHA256SUMS\n' "$PIN" | sha256sum --strict -c -
-          sha256sum --strict -c SHA256SUMS
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+          set -euo pipefail
+          actual=$(git ls-remote "https://github.com/$GH_REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" |
+            awk -v want="refs/tags/$TAG" '$2==want {raw=$1} $2==want"^{}" {peeled=$1} END {print (peeled ? peeled : raw)}')
+          test "$actual" = "$SOURCE_SHA"
+          draft_id=$(gh release view "$TAG" --json isDraft,tagName,databaseId |
+            jq -er --arg tag "$TAG" 'select(.isDraft == true and .tagName == $tag) |
+              .databaseId | tostring | select(test("^[1-9][0-9]*$"))')
+          (cd dist; printf '%s  SHA256SUMS\n' "$PIN" | sha256sum --strict -c -; sha256sum --strict -c SHA256SUMS)
+          printf 'release_id=%s\n' "$draft_id" >> "$GITHUB_OUTPUT"
+          # This records promotion/verification, not a build in this workflow.
+          jq -n --arg repository "$GH_REPO" --arg tag "$TAG" --arg source "$SOURCE_SHA" \
+            --arg manifest "$PIN" --arg run "$QUALIFICATION_RUN_ID" --arg artifact "$QUALIFICATION_ARTIFACT_ID" '
+              {repository:$repository, releaseTag:$tag, sourceCommit:$source,
+               sha256sumsSha256:$manifest, qualificationRunId:$run, qualificationArtifactId:$artifact}' \
+              > "$RUNNER_TEMP/portable-promotion.json"
+      - name: Sign the qualification and promotion record
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: dist/*
+          predicate-type: https://github.com/mingulov/kryprobe/attestations/portable-promotion/v1
+          predicate-path: ${{ runner.temp }}/portable-promotion.json
       - name: Attach to draft without overwriting; read back every byte
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag }}
+          DRAFT_ID: ${{ steps.draft.outputs.release_id }}
         run: |
           set -euo pipefail
           mkdir readback
           # No unrelated draft assets silently travel along. A human may
           # resolve a conflict; do not delete or replace anything here.
           wanted=$(find dist -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
-          have=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | LC_ALL=C sort)
+          have=$(gh release view "$TAG" --json assets --jq '.assets[].name' | LC_ALL=C sort)
           if [[ -n "$have" ]]; then
             unknown=$(comm -23 <(printf '%s\n' "$have") <(printf '%s\n' "$wanted"))
             test -z "$unknown" || { echo "draft contains unrelated assets" >&2; exit 1; }
           fi
           for f in dist/*; do
             name=${f#dist/}
-            assets=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets)
-            jq -e '.isDraft==true' <<<"$assets" >/dev/null
+            assets=$(gh release view "$TAG" --json isDraft,tagName,databaseId,assets)
+            jq -e --arg tag "$TAG" --arg id "$DRAFT_ID" \
+              '.isDraft == true and .tagName == $tag and (.databaseId | tostring) == $id' <<<"$assets" >/dev/null
             if ! jq -e --arg name "$name" 'any(.assets[]; .name==$name)' <<<"$assets" >/dev/null; then
-              gh release upload "$GITHUB_REF_NAME" "$f"
+              gh release upload "$TAG" "$f"
             fi
-            gh release download "$GITHUB_REF_NAME" --pattern "$name" --dir readback
+            gh release download "$TAG" --pattern "$name" --dir readback
             cmp "$f" "readback/$name"
           done
