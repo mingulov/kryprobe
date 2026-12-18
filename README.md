@@ -21,14 +21,14 @@ policy checks (`check --system`), and token-delegated privileged
 bring-up (`token mint|status`). `docs/commands.md` is the command
 reference; this file is the overview.
 
-The published [v0.1.0 release](docs/releases/v0.1.0.md) has its own
-measured scope and limits. This tree is **v0.5.1**: FIPS flags, key
-length, key state and AEAD sizes, a counted readiness
-check for live captures, and capture during boot. The
-[v0.1.0 quick start](docs/kcrypto-quickstart.md) covers the first
-release. The [v0.5.0 quick start](docs/kcrypto-quickstart-v0.5.0.md)
-and [release notes](docs/releases/v0.5.0.md) cover its features;
-[v0.5.1](docs/releases/v0.5.1.md) does not change what KryProbe reports.
+This tree prepares **0.6.0**. The [candidate notes](docs/releases/v0.6.0.md)
+explain the standalone executable, native packages, live readiness and saved
+formats. The last published release is [0.5.1](docs/releases/v0.5.1.md);
+preparing these notes does not publish a new version. [Start with the 0.6.0
+operator guide](docs/kcrypto-quickstart-v0.6.0.md) for package choice,
+offline verification and a counted live window. The historical [0.5.0 quick
+start](docs/kcrypto-quickstart-v0.5.0.md) covers system and boot capture;
+[older releases](docs/releases/) retain their original measured scope.
 
 ## Backends
 
@@ -184,7 +184,7 @@ version bump, additive only.
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for what is planned after v0.5.0.
+See [ROADMAP.md](ROADMAP.md) for open work and what the 0.6.0 candidate does not yet guarantee.
 
 ## License
 

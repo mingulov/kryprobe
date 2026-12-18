@@ -53,7 +53,8 @@ any schema change requires an ADR plus a version bump.
   package installation still does not install units or enable services.
 
 - Replay large canonical API-return session archives from a file or pipe;
-  complete and interrupted receipts preserve their status and bytes.
+  complete and interrupted receipts preserve their status and bytes. High-cardinality
+  replay avoids duplicating the complete caller-row JSON tree.
 
 ## 0.5.1
 

@@ -33,6 +33,37 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+# Source-controlled, reviewable membership: never ship every file in a
+# checkout or a documentation directory (it may contain local drafts).
+# Keep relative targets valid under /usr/share/doc/kryprobe, including the
+# schema references and the ordinary text of the linked read-only workflow.
+OPERATOR_DOCS = (
+    "README.md", "ROADMAP.md", "SECURITY.md", "docs/commands.md", "docs/deployment.md",
+    "docs/decisions/ADR-0015.md", "docs/decisions/ADR-0016.md", "docs/dependencies/pins.md",
+    "docs/kcrypto-boot-capture.md", "docs/kcrypto-boot-recipes.md",
+    "docs/kcrypto-dracut-module.md", "docs/kcrypto-drbg-field-guide.md",
+    "docs/kcrypto-evidence.md", "docs/kcrypto-quickstart.md",
+    "docs/kcrypto-quickstart-v0.5.0.md", "docs/kcrypto-quickstart-v0.6.0.md",
+    "docs/kcrypto-support.md", "docs/policy.md", "docs/release-ledger.md",
+    "docs/releases/v0.1.0.md", "docs/releases/v0.2.0.md", "docs/releases/v0.3.0.md",
+    "docs/releases/v0.4.0.md", "docs/releases/v0.5.0.md", "docs/releases/v0.5.1.md",
+    "docs/releases/v0.6.0.md", "packaging/release/README.md",
+    "schemas/library-entry-counts-v1.schema.json", "schemas/rng-reference-v1.schema.json",
+    "schemas/workload-metadata-v1.md",
+    "schemas/workload-metadata-v1.schema.json", ".github/workflows/portable.yml",
+)
+
+
+def copy_operator_docs(dest):
+    for rel in OPERATOR_DOCS:
+        src = ROOT / rel
+        if not src.is_file() or src.resolve(strict=True) != src:
+            raise ValueError(f"missing or non-regular operator document: {rel}")
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
+
+
 def populate(stage, vendor, root, version):
     prefix = "/usr/lib/kryprobe"
     run("sh", PACK / "install.sh", "--stage", stage, "--prefix", prefix,
@@ -59,7 +90,7 @@ def populate(stage, vendor, root, version):
         f"KryProbe {version}\nSource: https://github.com/mingulov/kryprobe\n"
         "Host code: GPL-3.0-or-later; BPF objects: GPL-2.0-only.\n"
         "Full licenses and bundled dependency notices: /usr/share/licenses/kryprobe/\n")
-    shutil.copyfile(ROOT / "README.md", doc / "README.md")
+    copy_operator_docs(doc)
 
 
 def archive_notices(licenses, path, epoch):

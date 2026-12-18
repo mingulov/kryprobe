@@ -23,8 +23,22 @@ a public issue. Do not send keys, payloads or other secrets.
 ## Security boundaries
 
 KryProbe is a local kernel-crypto observer. Live BPF loading needs
-elevated authority; installed release executables load only their
-name-bound, digest-pinned BPF objects from the trusted install path.
+elevated authority. The production Crypto API return and request-lifecycle
+backends load two name-bound, digest-pinned BPF objects from the trusted
+installation. The standalone CLI can use the authenticated embedded copies
+when there is no adjacent sensor directory. An installed but incomplete
+layout is not repaired from embedded bytes; elevated loaders do not accept
+environment or working-directory paths.
+
+The opt-in `library-counts --system` command is a separate load path. The
+trusted CLI constructs a fixed count-only instruction sequence for two
+specific kernel-library entries; this sequence comes from the executable,
+not from either pinned sensor object. The kernel still must accept the
+program and its attachment to a typed target. There is no user-supplied
+bytecode, symbol or program path, and the counter reads no function
+arguments, return values or payloads. Its results are separate from API
+returns. See [the entry-count contract](docs/decisions/ADR-0016.md).
+
 The product is intended to observe operation metadata and coverage,
 not keys, payload bytes or arbitrary target memory. A privileged
 operator controls capture, report location and any sharing of output.
