@@ -22,7 +22,16 @@ test "$(readlink -f /usr/bin/kryprobe)" = /usr/lib/kryprobe/bin/kryprobe
 standalone=$(sha256sum /artifacts/*-linux-x86_64)
 installed=$(sha256sum /usr/bin/kryprobe)
 test "${standalone%% *}" = "${installed%% *}"
+# Qualification is offline: the installed README must lead to the guides,
+# not to repository-only paths absent from the package.
+for page in README.md SECURITY.md docs/commands.md docs/kcrypto-support.md \
+    docs/kcrypto-quickstart-v0.6.0.md docs/releases/v0.6.0.md \
+    docs/decisions/ADR-0016.md schemas/library-entry-counts-v1.schema.json; do
+    test -s "/usr/share/doc/kryprobe/$page"
+done
 kryprobe --version
+# Offline command contract only, not a live-kernel qualification.
+kryprobe library-counts --help | grep -Fq -- '--system'
 kryprobe doctor --versions --json >/tmp/kryprobe-doctor.json
 grep -Fq '"profile_pins_enforced":true' /tmp/kryprobe-doctor.json
 kryprobe selftest synthetic --out /tmp/kryprobe-test.json >/tmp/kryprobe-synthetic.log

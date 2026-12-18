@@ -37,7 +37,9 @@ jobs:
         with:
           toolchain: "1.98.0"
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Restore dependency build cache for ordinary PRs only
+        if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Install build-only tools
         run: |
           sudo apt-get -q update
@@ -54,7 +56,19 @@ jobs:
           version=$("$RUNNER_TEMP/stage/bin/kryprobe" --version | cut -d' ' -f2)
           digest=$(sha256sum "$RUNNER_TEMP/artifacts/SHA256SUMS" | cut -d' ' -f1)
           python3 -B packaging/release/check-portable-bundle.py "v$version" "$RUNNER_TEMP/artifacts" "$digest"
-          echo "Complete bundle manifest SHA-256: \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          # PR event head_sha identifies the proposal, not necessarily the checkout.
+          # The native package builder defaults SOURCE_DATE_EPOCH to that commit time.
+          {
+            printf 'Checked-out commit: `%s`\n' "$(git rev-parse --verify HEAD)"
+            printf 'Checked-out tree: `%s`\n' "$(git rev-parse --verify 'HEAD^{tree}')"
+            printf 'Packaging SOURCE_DATE_EPOCH: `%s`\n' "${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+            printf 'Build roots (checkout, Cargo home): `%s`, `%s`\n' "$(pwd -P)" "${CARGO_HOME:-$HOME/.cargo}"
+            printf 'Runner image: `%s` `%s`\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            printf 'Package tool: `%s`\n' "$(rpmbuild --version)"
+            printf 'Host compiler: `%s`\n' "$(rustc --version)"
+            printf 'BPF compiler: `%s`\n' "$(rustc +nightly-2026-09-16 --version)"
+            echo "Complete bundle manifest SHA-256: \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Install, validate all six bytesets, replay and uninstall on both OS floors
         run: |
           for target in rpm deb; do

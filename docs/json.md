@@ -139,8 +139,11 @@ from a kernel version or by adding digest and final counts.
 
 `live_since_ns` is taken just before the read that showed all 32 native
 SHA-256 completions on the chosen route. No measured call is older than it. A call that ran during that
-read can fall on either side; work started after the `live canary=32/32`
-line is always measured.
+read can fall on either side. Start the workload after the `live canary=32/32`
+line to place it on the measured side of this boundary while the collector is still
+active. This timing property does not establish that every operation was observed or
+attributed. Check terminal reconciliation, loss and hook coverage before using any
+count; an unsupported route or a failed session is not evidence of zero operations.
 
 In the session file each row belongs to one process (`tgid`). When that
 process changed cgroup or user during the capture, or the capture cannot

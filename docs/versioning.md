@@ -7,7 +7,8 @@ The published first release is `0.1.0` at Git tag `v0.1.0`.
 `0.3.0`, tagged `v0.3.0` without published assets, absorbs the
 unreleased `0.2.0` candidate, which was never published or tagged.
 `0.4.0` is tagged `v0.4.0` without published assets. `0.5.0` and `0.5.1`
-are published at tags `v0.5.0` and `v0.5.1`.
+are published at tags `v0.5.0` and `v0.5.1`. `0.6.0` is a development
+candidate until its own tag and release exist.
 Preparation of release notes does not create a tag or publish it.
 Published tags identify immutable commits and are never moved to replace
 released bytes. Source and binary assets record their source revision and
@@ -16,7 +17,7 @@ below or completion of every qualification milestone.
 
 ## Internal surfaces
 
-Seven markers version seven independent surfaces. Each marker versions
+The independent markers below are not product releases. Each marker versions
 exactly one surface; a change to one surface never bumps another
 marker's version.
 
@@ -29,7 +30,9 @@ marker's version.
 | policy `version` (`kryprobe-policy/src/rule.rs`) | policy YAML language | `u32`, exact match | `1` |
 | `KCRYPTO_LIFECYCLE_V1` (`kryprobe-report/src/lib.rs`) | kcrypto lifecycle payload `schema` (standalone report JSON; no v0 envelope carriage) | frozen string (bytes freeze after T05 review) | `kryprobe.kcrypto.lifecycle/v1` |
 | `KCRYPTO_LIFECYCLE_V2` (`kryprobe-report/src/lib.rs`) | enriched kcrypto lifecycle payload `schema` (v1 six keys + optional submit-pinned evidence words; tier-2 U2) | frozen string (bytes freeze after review) | `kryprobe.kcrypto.lifecycle/v2` |
-| workload-report `SCHEMA_ID` (`kryprobe-report/src/validate/workload_v*.rs`) | workload-report `schema` field | frozen strings, accept-N/N-1 | `kryprobe.workload-report.v3` |
+| lifecycle session envelope | streamed JSONL rows, one payload pin per session | closed reader per envelope | v1 / v2 |
+| API-return session | readiness and terminal reconciliation | closed reader per schema | v1; v2 for qualified native ahash/final |
+| workload report | stored workload evidence and human replay | closed reader per schema | v1 (legacy); v2, v3, v4 and v5 |
 
 ## Bump rules
 
@@ -44,8 +47,8 @@ marker's version.
 
 ## Reader tolerance
 
-All readers are strict (accept-N only, reject anything else), except
-the workload-report codec's documented accept-N/N-1 below:
+Input validation is version-specific. Supporting a newer wire format never
+changes what an old one can prove:
 
 - `split_header` rejects any `RawEventHeader.version != ABI_VERSION`.
 - The JSONL validator requires exactly `EVENT_SCHEMA_V0` on every
@@ -62,15 +65,15 @@ the workload-report codec's documented accept-N/N-1 below:
   and mixed-version records refuse fail-closed.
 - The policy parser accepts only `version: 1` (any other version is a
   usage error, exit 2).
-- The workload-report codec accepts exactly
-  `kryprobe.workload-report.v2` (no window claim) and
-  `kryprobe.workload-report.v3` (`window.state` required); any other
-  version refuses fail-closed (v0.4.0 B3 migration note: live output
-  emits v2 when the window ran clean, v3 when SIGINT cut it short).
+- Stored workload v1 follows its dedicated retained legacy route. V2
+  carries no window claim; v3 requires a window; v4 adds closed evidence
+  words and supports the original counted digest readiness receipt. V5
+  identifies a separately qualified native ahash/final receipt. A final
+  observation must not be relabelled as a digest to fit an older schema.
+- Raw API-return session v1 preserves its original digest receipt; v2 has
+  the native final-operation receipt. Both still require valid row,
+  readiness and terminal accounting. A reported algorithm name or successful
+  package installation alone never qualifies either live shape.
 
-Rationale: kryprobe versions its surfaces before it has more than one
-of anything — strictness keeps every incompatibility loud and
-attributed. If a second live version ever ships, the policy for that
-surface moves to accept-N/N-1 with a migration note recorded here;
-until then, strict rejection is the documented behavior, not an
-oversight.
+See the [frozen schemas](../schemas/), [release notes](releases/v0.6.0.md)
+and [profile/coverage limits](kcrypto-support.md).

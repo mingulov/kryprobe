@@ -42,6 +42,17 @@ class CiPins(unittest.TestCase):
                      ".github/workflows/stage-portable.yml"):
             self.assertIn(f'      - "{path}"', text)
 
+    def test_portable_exact_release_rebuild_must_not_restore_compiled_cargo_cache(self):
+        # The manual qualifier and staging's read-only reusable build are both
+        # non-PR runs. Only regular PRs may restore prior compiled cargo output.
+        text = PORTABLE.read_text()
+        steps = text.split("    steps:\n", 1)[1].split("\n      - ")
+        cached = [step for step in steps if "uses: Swatinem/rust-cache@" in step]
+        self.assertEqual(len(cached), 1)
+        self.assertIn("if: github.event_name == 'pull_request'", [line.strip() for line in cached[0].splitlines()])
+        self.assertIn("workflow_dispatch:", text)
+        self.assertIn("workflow_call:", text)
+
     def test_package_build_job_cannot_write(self):
         build, publish = PACKAGE.read_text().split("\n  publish:\n")
         self.assertNotIn(": write", build)

@@ -8,8 +8,20 @@ the runbook.)
 
 ## Install layout (the trusted path)
 
-One installer owns the layout: `packaging/install.sh` (`--prefix`,
-default `/usr/local`; `--destdir` for staged packaging). It copies
+Choose the distribution before following this runbook:
+
+- Native RPM/DEB: `/usr/bin/kryprobe` points into `/usr/lib/kryprobe/bin`.
+  The package manager owns that installation. Its installation does not grant
+  file capabilities, start services or enable boot capture.
+- Standalone portable CLI: run offline commands directly; only its two
+  production sensors are embedded, not the external helper or spine fixture.
+- Full tarball or source installation: the instructions below use
+  `packaging/install.sh` (`--prefix`, default `/usr/local`; `--destdir` for
+  staged packaging). Do not use this installer to remove a native package.
+
+For the native-package and tar migration procedure, see the
+[distribution guide](../packaging/release/README.md).
+The tar/source installer copies
 the binary, its workload helper and both kcrypto objects, records
 their digests, and — as root — grants file caps and verifies:
 
@@ -70,11 +82,15 @@ uninstalled later, because both require files owned by root.
 
 `<exe-dir>/kryprobe-bpf/<object-name>` is the **trusted object
 path** for each profile: the middle tier of the D2 locator try order (`KRYPROBE_BPF_DIR`
-→ exe-bundled → CWD dev path). An elevated kryprobe (euid 0 or
-effective `CAP_BPF`/`CAP_SYS_ADMIN`, i.e. every file-cap deployment)
-loads **only** this tier — env and CWD tiers are refused, so a missing
-object fails closed at exit 4 (`kcrypto_object_unreadable`) instead
-of loading a stray file. Release builds additionally require the
+→ exe-bundled → CWD dev path). For **file-backed** objects, an elevated kryprobe (euid 0 or
+effective `CAP_BPF`/`CAP_SYS_ADMIN`) loads **only** the exe-bundled
+tier: env and CWD are refused. An installed but incomplete/unreadable
+sensor layout fails closed rather than loading a stray file. A bare portable
+CLI with no adjacent sensor directory takes a different route: it reads the
+embedded bytes for the requested sensor and verifies that name's pinned
+digest. An effective unprivileged `KRYPROBE_BPF_DIR` selects the filesystem
+resolver instead. Never treat a missing/rejected installed file as proof of
+a bare layout. Release builds additionally require the
 name-bound sha256 baked into the binary. Legacy manual builds using
 `KRYPROBE_PIN_DIGESTS` retain a flat allowlist and report
 `profile_pins_enforced: false`; they are not accepted by the release
@@ -88,8 +104,10 @@ baked digests in the release evidence. `doctor` prints the resolved
 path (`kcrypto_object` row) so the effective configuration is
 inspectable, and `doctor --versions` reports the object digests
 under `kcrypto` and `kcrypto_lifecycle`, plus `pins_enforced` and
-`profile_pins_enforced`; any deviation from the path above in
-a deployment is a finding, not a configuration.
+`profile_pins_enforced`. For a standalone embedded sensor, `doctor --versions
+--json` reports `source: "embedded"` and `path: null`: the digest is for the
+selected object, not a fictitious file. Neither successful resolution nor
+pinning demonstrates live kernel attachment.
 
 ## Privilege model
 

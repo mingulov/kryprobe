@@ -6,8 +6,10 @@
 The normal read-only [portable qualification](../../.github/workflows/portable.yml)
 builds one static x86-64 stage. The raw CLI, complete six-payload tarball, RPM
 and DEB contain the same CLI bytes. The tarball/RPM/DEB also carry the BPF
-objects and workload helper: use one of these for live modes. The separate
-license archive accompanies the raw ELF and the tarball; native packages
+objects and workload helper. The standalone CLI also embeds the two production
+sensor objects and can use them on a qualifying host. Choose the full
+distribution for the external workload helper or the dedicated spine self-test.
+The separate license archive accompanies the raw ELF and the tarball; native packages
 include their own notices. The old EL9/Debian 11 installation checks exercise
 userspace and synthetic replay, not the target's kernel, BTF or privileges.
 
@@ -32,7 +34,18 @@ creates the tag and a **draft** release with no unrelated assets. Run the
 read-only portable qualification on that exact tag and review/download the
 candidate, or reproduce it independently. After checking the bundle use the
 SHA-256 of its **whole SHA256SUMS file**, not a digest copied from an
-unreviewed build:
+unreviewed build. In a pull-request run the job may have checked out GitHub’s
+synthetic merge commit rather than the submitted branch commit. Even when
+the source trees match, their commit times can differ; the default package
+timestamp comes from the actual checkout. Read the commit, tree and timestamp
+in the job summary together with the build roots and tool/runner versions.
+Rust dependency diagnostics and the development schema-drift locator can
+embed absolute paths in the compiled host executables. For independent
+rebuilds, use the same *physical* checkout and Cargo registry paths inside
+separate clean machines/containers, not just the same commit and epoch.
+Regular PR qualification may reuse the Cargo build cache; manual and
+staging builds deliberately do not restore it. A green PR bundle qualifies the proposed change, but
+does not replace the independent rebuilds of the final exact release input:
 
 ```sh
 # Local verification of already reviewed bytes; no release operations.
