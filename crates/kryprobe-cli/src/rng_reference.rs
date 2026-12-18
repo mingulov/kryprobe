@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional, offline presentation. A matching multiset of API returns does not
 //! identify its cause. Never alter source evidence or construct an RNG event.
-use kryprobe_abi::kcrypto_agg::{
-    KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KFAM_SHASH, KOP_FINAL, KOP_FINUP, KOP_UPDATE, KRES_OK,
-};
+use kryprobe_abi::kcrypto_agg::{KFAM_SHASH, KOP_FINAL, KOP_FINUP, KOP_UPDATE, KRES_OK};
 use kryprobe_core::workload::{ExecutionKind, SnapshotConsistency};
 use kryprobe_report::validate::api_return_session_v1::MAX_API_RETURN_SESSION_BYTES;
 use kryprobe_report::{ApiReturnSession, ApiTerminalState, RowPhase};
@@ -71,7 +69,7 @@ fn view(session: &ApiReturnSession, digest: &str) -> (Value, i32) {
             || r.uid == u32::MAX
             || r.tgid == 0
             || kind == "unknown"
-            || !matches!(r.context, KCTX_PROC | KCTX_KTHREAD | KCTX_SOFTIRQ)
+            || r.execution_kind != crate::workload::execution_kind_for_ctx(r.context)
         {
             unknown += n;
             continue;

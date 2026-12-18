@@ -169,3 +169,28 @@ fn unknown_or_unassigned_numeric_context_cannot_form_a_reference_shape() {
         assert!(got["groups"].as_array().unwrap().is_empty());
     }
 }
+
+#[test]
+fn archived_context_and_kind_must_agree_with_the_native_producer() {
+    let labels = ["proc", "kthread", "softirq"];
+    for (context, expected_kind) in labels.iter().enumerate() {
+        for kind in labels {
+            let mut s = seeded();
+            for row in &mut s["rows"].as_array_mut().unwrap()[1..] {
+                row["context"] = json!(context);
+                row["execution_kind"] = json!(kind);
+            }
+            let got = compare(&s, 0);
+            if kind == *expected_kind {
+                assert_eq!(
+                    got["groups"][0]["reference_shapes_in_observed_rows"]["max"],
+                    "1"
+                );
+                assert_eq!(got["unknown_identity_calls"], "0");
+            } else {
+                assert!(got["groups"].as_array().unwrap().is_empty());
+                assert_eq!(got["unknown_identity_calls"], "17300");
+            }
+        }
+    }
+}

@@ -76,7 +76,8 @@ The comparison uses only successful, measured `shash` returns, split by
 TGID, start time, cgroup, UID, execution kind, context and recorded driver.
 A missing driver is kept as missing (distinct unreported drivers may be
 pooled); a missing caller lifetime/identity or unknown/unassigned execution
-context is counted separately, never used to construct a match. Pre-live, failed and unrelated operations are
+context (including a recorded kind that disagrees with the native context
+code) is counted separately, never used to construct a match. Pre-live, failed and unrelated operations are
 not input to this classification.
 
 For a group's observed vector `(f,u,e)`, the largest number of full reference

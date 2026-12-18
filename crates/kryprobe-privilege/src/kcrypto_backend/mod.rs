@@ -40,9 +40,10 @@ pub(crate) use integrity::integrity_for_counts;
 pub(crate) use integrity::integrity_for_snapshot;
 pub(crate) use object::kcrypto_object_bytes;
 pub use object::{
-    LocateMiss, ObjectLocateError, kcrypto_object_candidates, lifecycle_object_candidates,
-    locate_kcrypto_object_bytes, locate_kcrypto_object_identity, locate_lifecycle_object_bytes,
-    locate_lifecycle_object_identity, pins_enforced, profile_pins_enforced, sha256_hex,
+    LocateMiss, ObjectLocateError, ObjectOrigin, kcrypto_object_candidates,
+    lifecycle_object_candidates, locate_kcrypto_object_bytes, locate_kcrypto_object_identity,
+    locate_lifecycle_object_bytes, locate_lifecycle_object_identity, pins_enforced,
+    profile_pins_enforced, resolve_kcrypto_object, resolve_lifecycle_object, sha256_hex,
 };
 pub use observe::{observation_for_ctx, observation_for_who};
 pub use snapshot_ctx::{CtxSnapshot, snapshot_ctx, snapshot_ctx_terminal};

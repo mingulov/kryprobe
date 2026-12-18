@@ -45,9 +45,10 @@ pub mod workload_launch;
 
 pub use inspect::{InspectError, TargetSnapshot};
 pub use kcrypto_backend::{
-    LocateMiss, ObjectLocateError, locate_kcrypto_object_bytes, locate_kcrypto_object_identity,
-    locate_lifecycle_object_bytes, locate_lifecycle_object_identity, pins_enforced,
-    profile_pins_enforced, sha256_hex,
+    LocateMiss, ObjectLocateError, ObjectOrigin, locate_kcrypto_object_bytes,
+    locate_kcrypto_object_identity, locate_lifecycle_object_bytes,
+    locate_lifecycle_object_identity, pins_enforced, profile_pins_enforced, resolve_kcrypto_object,
+    resolve_lifecycle_object, sha256_hex,
 };
 pub use kryprobe_core::ProgramId;
 pub use local::LocalPrivilegedAuthority;

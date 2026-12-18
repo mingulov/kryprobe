@@ -3646,17 +3646,14 @@ fn run_lifecycle_session_inner(
     // object (`kcrypto-lifecycle.bpf.o`), never the aggregate one —
     // the profile selects the object exactly as it selects the
     // decoder.
-    let (object_path, object_bytes) = kryprobe_privilege::locate_lifecycle_object_bytes()
+    let (object_path, object_bytes) = kryprobe_privilege::resolve_lifecycle_object()
         .map_err(|err| LiveError::Unusable(format!("lifecycle object: {err}")))?;
     // 4B-M4: the object load is a privileged operation — in JSON mode
     // it leaves one structured stderr line (path + sha256). The hash
     // runs only when the line will print.
     if cfg.json_audit {
         let digest = kryprobe_privilege::sha256_hex(&object_bytes);
-        emit_audit(
-            true,
-            &audit_object_line(&object_path.display().to_string(), &digest),
-        );
+        emit_audit(true, &audit_object_line(&object_path, &digest));
     }
     // Resolve authority after the object, before `configure` loads
     // anything. An explicit unqualified token never falls back to caps.
@@ -4248,17 +4245,14 @@ fn run_live_session_inner(
     if gated {
         readiness.enter(canary::STAGE_LOADING, stamp()?);
     }
-    let (object_path, object_bytes) = kryprobe_privilege::locate_kcrypto_object_bytes()
+    let (object_path, object_bytes) = kryprobe_privilege::resolve_kcrypto_object()
         .map_err(|err| LiveError::Unusable(format!("kcrypto object: {err}")))?;
     // 4B-M4: the object load is a privileged operation — in JSON mode
     // it leaves one structured stderr line (path + sha256). The hash
     // runs only when the line will print.
     if cfg.json_audit {
         let digest = kryprobe_privilege::sha256_hex(&object_bytes);
-        emit_audit(
-            true,
-            &audit_object_line(&object_path.display().to_string(), &digest),
-        );
+        emit_audit(true, &audit_object_line(&object_path, &digest));
     }
     // Resolve authority after the object, before `configure` loads
     // anything. An explicit unqualified token never falls back to caps;
@@ -4993,9 +4987,11 @@ mod tests {
         // 4B-M4: one structured stderr line per privileged operation
         // in JSON mode — object load carries path + sha256, attach
         // carries the attached/expected counts.
-        let object: serde_json::Value =
-            serde_json::from_str(&audit_object_line("/prefix/kcrypto.bpf.o", "aa"))
-                .expect("object line parses");
+        let object: serde_json::Value = serde_json::from_str(&audit_object_line(
+            &kryprobe_privilege::ObjectOrigin::File("/prefix/kcrypto.bpf.o".into()),
+            "aa",
+        ))
+        .expect("object line parses");
         assert_eq!(
             object,
             serde_json::json!({

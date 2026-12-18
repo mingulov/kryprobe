@@ -547,6 +547,14 @@ fn atomic_write_roundtrip_case() {
 }
 
 #[test]
+fn generated_unit_writer_refuses_an_evidence_path() {
+    let dir = kryprobe_testkit::TempDir::named("unit-name").unwrap();
+    let path = dir.path().join("session.json");
+    assert!(kryprobe_report::write_generated_unit_atomic(&path, "no").is_err());
+    assert!(!path.exists());
+}
+
+#[test]
 fn atomic_report_files_are_private_and_preserve_stricter_mode() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -130,6 +130,50 @@ fn units_prefix_and_out_dir() {
 }
 
 #[test]
+fn only_generated_units_are_world_readable_under_private_umask() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let scratch = scratch("unit-mode");
+    let p = scratch.path();
+    let sentinel = p.join("capture.json");
+    std::fs::write(&sentinel, "private capture").unwrap();
+    std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Replacement must rename a new inode, never chmod through the previous
+    // unit path. Also cover replacing a 0600 file made by older versions.
+    symlink(&sentinel, p.join("kryprobe-boot.service")).unwrap();
+    let persist = p.join("kryprobe-boot-persist.service");
+    std::fs::write(&persist, "old unit").unwrap();
+    std::fs::set_permissions(&persist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let run = Command::new("sh")
+        .args([
+            "-c",
+            "umask 077; exec \"$1\" boot units --out-dir \"$2\"",
+            "sh",
+            env!("CARGO_BIN_EXE_kryprobe"),
+        ])
+        .arg(p)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    for name in ["kryprobe-boot.service", "kryprobe-boot-persist.service"] {
+        let m = std::fs::symlink_metadata(p.join(name)).unwrap();
+        assert!(m.is_file());
+        assert_eq!(m.permissions().mode() & 0o7777, 0o644, "{name}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap(),
+        "private capture"
+    );
+    assert_eq!(
+        std::fs::metadata(&sentinel).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+}
+
+#[test]
 fn units_space_prefix_quotes_exe() {
     // A space-containing prefix (accepted by `install.sh`) renders
     // runnable quoted command lines — never a bare split path.

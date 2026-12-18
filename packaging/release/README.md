@@ -1,7 +1,48 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # KryProbe release packaging
 
-## Six-file packages: v0.5.0 and later
+## Portable distribution, starting with 0.6.0
+
+The normal read-only [portable qualification](../../.github/workflows/portable.yml)
+builds one static x86-64 stage. The raw CLI, complete six-payload tarball, RPM
+and DEB contain the same CLI bytes. The tarball/RPM/DEB also carry the BPF
+objects and workload helper: use one of these for live modes. The separate
+license archive accompanies the raw ELF and the tarball; native packages
+include their own notices. The old EL9/Debian 11 installation checks exercise
+userspace and synthetic replay, not the target's kernel, BTF or privileges.
+
+**Only after separate owner approval** for a particular release: the owner
+creates the tag and a **draft** release with no unrelated assets. Run the
+read-only portable qualification on that exact tag and review/download the
+candidate, or reproduce it independently. After checking the bundle use the
+SHA-256 of its **whole SHA256SUMS file**, not a digest copied from an
+unreviewed build:
+
+```sh
+# Local verification of already reviewed bytes; no release operations.
+python3 -B packaging/release/check-portable-bundle.py vX.Y.Z ./dist "$REVIEWED_SUMS_SHA256"
+```
+
+If the owner then explicitly chooses to stage that reviewed set, select
+`stage-portable.yml` on **the tag**, not main, with `expect_sha256sums` set to
+that digest. It checks successful exact-commit ordinary CI (all required
+jobs), **rebuilds** using the same read-only qualification, installs the
+packages on both baseline userlands again, and checks every byte against
+the independently approved set. A changed compiler, distribution package,
+build path, or artifact can cause a mismatch. Investigate it; do not just
+replace the pin.
+
+Only the final isolated job can attest and add assets to the existing draft.
+Do not move the source tag or publish the draft while staging runs: the final
+draft/target check and GitHub asset uploads are not one atomic operation.
+It runs no repository scripts or downloaded payloads, checks the tag still
+names the expected commit, refuses clobbering or deleting anything, and
+compares downloaded draft assets byte-for-byte with the reviewed set. A
+failed partial upload remains a draft; retrying with the same bytes verifies
+existing assets and fills missing ones. Owner review/publication remains a
+separate decision. The workflow never makes a tag or publishes a release.
+
+## Six-file GNU-host packages: v0.5.0 and v0.5.1
 
 `.github/workflows/package.yml` builds the package in a pinned Fedora
 container, attests it, and uploads it to the GitHub release of the tag.
@@ -169,7 +210,7 @@ python3 -B packaging/release/release.py --tag "v$VER" \
 
 ## Publish via the release workflow
 
-The manually dispatched `release.yml` takes any `vX.Y.Z` tag, the
+The legacy, manually dispatched `release.yml` takes a pre-0.6 `vX.Y.Z` tag, the
 pins-only descendant SHA, and an optional `tools_ref` naming the ref
 that carries `packaging/release/*`. It requires an existing
 owner-approved tag and staging draft, exact-commit CI green on the tag
@@ -204,8 +245,7 @@ fail closed), and the pins SHA is type-checked as a commit object after
 fetch.
 
 A tag without valid schema-2 pins is refused by `release.py` itself
-(missing, null or wrong-schema pins file), so the workflow carries no
-per-version gating.
+(missing, null or wrong-schema pins file), and the legacy workflow independently rejects 0.6+ tags before reaching its writer.
 
 Follow-ups explicitly not done here: the sparse-checkout single-file
 semantics need a first-dispatch smoke check, and splitting the
@@ -240,9 +280,10 @@ This still rebuilds both production BPF objects and the spine object from
 the checkout. Only the userspace Cargo invocation targets musl. All three
 host executables must be x86-64 ELFs with loadable segments, no
 `PT_INTERP`, and no `DT_NEEDED` entry. The existing byte-level object
-checks and profile pins still apply. The lone CLI can replay captures and
-run the synthetic selftest; full live observation uses its normal trusted
-object directory and the separate confined workload helper where needed.
+checks and profile pins still apply. A lone portable CLI can resolve its two
+embedded kernel sensors, replay captures, and run synthetic tests. A full
+installation uses the trusted on-disk objects and adds the separate confined
+workload helper and optional spine-test companion.
 Static linking does **not** make a kernel implement BTF, hooks, BPF features
 or permissions it lacks. It is not evidence that a specific RHEL 9 kernel
 supports live capture. This option does not change or publish older assets.
@@ -268,9 +309,10 @@ Output: one raw CLI, its redistributable notices archive, one RPM, one
 DEB and their checksums. The native packages include all six stage files
 and the notices. The standalone ELF and notices should be distributed
 together; GitHub workflow artifact ZIPs may require `chmod +x` after
-extraction. The bare CLI supports offline replay and synthetic tests;
-full live functionality requires the trusted sidecars in the native
-packages. Native install provides `/usr/bin/kryprobe` pointing into
+extraction. The bare CLI supports replay, synthetic tests, and resolution
+of both built-in sensors for live kernel observation on qualified hosts.
+Helper-dependent workloads and the separate spine test fixture need the
+full distribution; see the single-binary details below. Native install provides `/usr/bin/kryprobe` pointing into
 `/usr/lib/kryprobe/bin`; installs no service, starts no collector and
 grants no file capabilities. Project and dependency licenses live under
 `/usr/share/licenses/kryprobe`. The musl notice is the upstream
@@ -296,3 +338,23 @@ reproducibility of rebuilding the whole Rust/BPF toolchain. This workflow
 uploads unsigned review candidates as Actions artifacts, never GitHub
 release assets. Publishing, signing/attestation and tagging remain
 separate owner decisions.
+
+
+### Portable single-binary sensor discovery
+
+The portable x86-64 executable includes the same two **profile-bound, SHA-256
+verified** kernel-crypto sensor objects as the packages. With just the CLI,
+`doctor --versions --json` exposes their source as `embedded`, their actual
+object name and digest, and `path: null`. They are loaded from memory, not
+written to a cache. This does not grant BPF permissions or replace kernel
+hook/BTF qualification. A real package installation continues to use its
+normal file-backed objects and reports their paths. An adjacent
+`kryprobe-bpf` directory (even incomplete) or an explicit, effective
+`KRYPROBE_BPF_DIR` selects normal filesystem lookup, not the embedded
+fallback. Elevated processes never trust the environment or CWD. Developer
+and legacy builds keep their previous behavior.
+
+The full distribution is still necessary when requesting features that need an
+external process: the isolated workload metadata helper, and the separate
+spine fixture/object for the dedicated live spine self-test. The standalone
+CLI does not implicitly download, install or execute helpers.

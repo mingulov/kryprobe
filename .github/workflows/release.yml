@@ -96,6 +96,12 @@ jobs:
             case "$part3" in ""|*[!0-9]*) return 1 ;; esac
           }
           is_release_tag "$TAG" || { echo 'tag is not a vX.Y.Z release tag' >&2; exit 1; }
+          # The legacy writer publishes and replaces a four-file format.
+          # Never apply it to a 0.6+ portable draft.
+          case "$TAG" in
+            v0.[0-5].*) ;;
+            *) echo 'use stage-portable.yml for v0.6.0 and later' >&2; exit 1 ;;
+          esac
           # Whole-value SHA check: exactly 40 chars, all lowercase hex.
           is_full_sha() {
             case "$1" in

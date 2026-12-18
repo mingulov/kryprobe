@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Manual ONLY. Rebuild and qualify independent reviewed bytes; stage only in an existing draft.
+# Never creates a tag, creates/publishes a release or overwrites an asset. Only the read-only
+# qualifier runs products; no checkout or execution of payloads in the writer.
+name: stage qualified portable release
+on:
+  workflow_dispatch:
+    inputs:
+      expect_sha256sums:
+        description: Independently reviewed SHA-256 of the complete SHA256SUMS file
+        required: true
+permissions: {}
+concurrency:
+  group: portable-staging-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PIN: ${{ inputs.expect_sha256sums }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require an actual release tag, exact ready source and passed ordinary CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$PIN" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+          [[ "$version" != 0.[0-5].* ]]
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = "true"
+          ci=$(gh run list --workflow ci.yml --event push --commit "$GITHUB_SHA" --limit 100 \
+            --json databaseId,status,conclusion --jq '[.[]|select(.status=="completed" and .conclusion=="success")][0].databaseId // empty')
+          [[ "$ci" =~ ^[1-9][0-9]+$ ]]
+          gh run view "$ci" --json headSha,status,conclusion,jobs > "$RUNNER_TEMP/ci.json"
+          python3 -B packaging/release/verify-release-ci.py --expected-sha "$GITHUB_SHA" \
+            --run-json "$RUNNER_TEMP/ci.json" --ci-yml .github/workflows/ci.yml
+  build:
+    needs: preflight
+    permissions:
+      contents: read
+    # A local reusable workflow is loaded from the same immutable commit.
+    uses: ./.github/workflows/portable.yml
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist
+      - name: Match independent checksum and closed artifact set
+        env:
+          PIN: ${{ inputs.expect_sha256sums }}
+        run: python3 -B packaging/release/check-portable-bundle.py "$GITHUB_REF_NAME" dist "$PIN"
+
+  stage:
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      # Same-run immutable artifact id; no checkout or repository scripts here.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist
+      - name: Check same tag, existing draft and transported bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PIN: ${{ inputs.expect_sha256sums }}
+        run: |
+          set -eu
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft,tagName --jq '[.isDraft,.tagName] | @tsv')" = "$(printf 'true\t%s' "$GITHUB_REF_NAME")"
+          actual=$(git ls-remote "https://github.com/$GH_REPO.git" "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}" |
+            awk -v want="refs/tags/$GITHUB_REF_NAME" '$2==want {raw=$1} $2==want"^{}" {peeled=$1} END {print (peeled ? peeled : raw)}')
+          test "$actual" = "$GITHUB_SHA"
+          cd dist
+          printf '%s  SHA256SUMS\n' "$PIN" | sha256sum --strict -c -
+          sha256sum --strict -c SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: dist/*
+      - name: Attach to draft without overwriting; read back every byte
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir readback
+          # No unrelated draft assets silently travel along. A human may
+          # resolve a conflict; do not delete or replace anything here.
+          wanted=$(find dist -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          have=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | LC_ALL=C sort)
+          if [[ -n "$have" ]]; then
+            unknown=$(comm -23 <(printf '%s\n' "$have") <(printf '%s\n' "$wanted"))
+            test -z "$unknown" || { echo "draft contains unrelated assets" >&2; exit 1; }
+          fi
+          for f in dist/*; do
+            name=${f#dist/}
+            assets=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets)
+            jq -e '.isDraft==true' <<<"$assets" >/dev/null
+            if ! jq -e --arg name "$name" 'any(.assets[]; .name==$name)' <<<"$assets" >/dev/null; then
+              gh release upload "$GITHUB_REF_NAME" "$f"
+            fi
+            gh release download "$GITHUB_REF_NAME" --pattern "$name" --dir readback
+            cmp "$f" "readback/$name"
+          done
