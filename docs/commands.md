@@ -212,6 +212,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   still match across lifetimes.
   `--filter-cgroup-id ID` narrows to one exact cgroup (0 refuses —
   the unreadable marker is never selectable).
+  For the metadata binding key, use [the exact capture scope,
+  not a bare kernel release](../schemas/workload-metadata-v1.md).
   `--workload-metadata FILE` binds operator metadata after capture
   through the confined helper: asserted (covering validity),
   stale (identity kept, row marked), or unresolved (raw IDs kept,

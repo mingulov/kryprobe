@@ -201,8 +201,12 @@ MSGS=$(mktemp "${TMPDIR:-/tmp}/kryprobe-build-msgs.XXXXXXXXXX")
 BUILD_CODE=0
 # Keep the BPF-producing xtask native; only the host payloads target musl.
 set --
-if [ "$PORTABLE" = 1 ]; then set -- --target x86_64-unknown-linux-musl; fi
-KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_DIGESTS='' \
+EMBED_DIR=''
+if [ "$PORTABLE" = 1 ]; then
+    set -- --target x86_64-unknown-linux-musl
+    EMBED_DIR="$ROOT/target/kryprobe-bpf"
+fi
+KRYPROBE_EMBED_BPF_DIR="$EMBED_DIR" KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_DIGESTS='' \
     KRYPROBE_PIN_OBJECTS="kcrypto.bpf.o=$DIGEST,kcrypto-lifecycle.bpf.o=$LIFECYCLE_DIGEST" \
     "$CARGO_BIN" build --locked --release --message-format=json "$@" \
         -p kryprobe-cli -p kryprobe-workload-helper -p kryprobe-privilege >"$MSGS" || BUILD_CODE=$?

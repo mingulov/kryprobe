@@ -8,13 +8,23 @@ on:
       - ".github/workflows/portable.yml"
       - "packaging/**"
       - "crates/**"
+      - "xtask/**"
+      - ".cargo/**"
+      - ".github/workflows/stage-portable.yml"
       - "Cargo.lock"
       - "Cargo.toml"
       - "rust-toolchain.toml"
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      artifact_id:
+        description: Immutable id of the qualifying bundle in this run
+        value: ${{ jobs.qualify.outputs.artifact_id }}
 permissions: {}
 jobs:
   qualify:
+    outputs:
+      artifact_id: ${{ steps.assets.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -37,9 +47,14 @@ jobs:
       - name: Build stage and native artifacts from this checkout
         run: |
           packaging/build-release.sh --portable --dest "$RUNNER_TEMP/stage"
+          python3 -B packaging/release/qualify-standalone.py "$RUNNER_TEMP/stage"
           cargo vendor --locked --sync crates/bpf-kcrypto/Cargo.toml --sync crates/bpf-spine/Cargo.toml "$RUNNER_TEMP/vendor" >/dev/null
           python3 -B packaging/build-native.py --stage "$RUNNER_TEMP/stage" --vendor "$RUNNER_TEMP/vendor" --out "$RUNNER_TEMP/artifacts"
           (cd "$RUNNER_TEMP/artifacts" && sha256sum -c SHA256SUMS)
+          version=$("$RUNNER_TEMP/stage/bin/kryprobe" --version | cut -d' ' -f2)
+          digest=$(sha256sum "$RUNNER_TEMP/artifacts/SHA256SUMS" | cut -d' ' -f1)
+          python3 -B packaging/release/check-portable-bundle.py "v$version" "$RUNNER_TEMP/artifacts" "$digest"
+          echo "Complete bundle manifest SHA-256: \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Install, validate all six bytesets, replay and uninstall on both OS floors
         run: |
           for target in rpm deb; do
@@ -51,7 +66,8 @@ jobs:
               -v "$RUNNER_TEMP/artifacts:/artifacts:ro" -v "$RUNNER_TEMP/stage/sha256sums.txt:/stage-sha256sums.txt:ro" \
               -v "$PWD/packaging/release/qualify-native.sh:/qualify.sh:ro" "$image" sh /qualify.sh "$target"
           done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - id: assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: kryprobe-x86_64-candidate
           path: ${{ runner.temp }}/artifacts/

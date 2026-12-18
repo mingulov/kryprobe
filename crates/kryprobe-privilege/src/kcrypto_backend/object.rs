@@ -341,12 +341,74 @@ pub fn locate_lifecycle_object_identity() -> Option<(PathBuf, String)> {
     Some((path, sha256_hex(&bytes)))
 }
 
+/// Origin of the exact bytes returned by the runtime resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectOrigin {
+    /// Existing installation or development object.
+    File(PathBuf),
+    /// Sensor object compiled into a portable binary, not a filesystem path.
+    Embedded(&'static str),
+}
+
+impl std::fmt::Display for ObjectOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(path) => path.display().fmt(f),
+            Self::Embedded(name) => write!(f, "embedded:{name}"),
+        }
+    }
+}
+
+/// A standalone portable binary has neither an explicit unprivileged override
+/// nor an adjacent installation directory. Errors (including permission denied)
+/// and dangling installation symlinks are not evidence of an absent layout.
+fn bare_layout(env_is_effective: bool, exe: Option<&Path>) -> bool {
+    !env_is_effective
+        && exe.is_some_and(|dir| {
+            std::fs::symlink_metadata(dir.join("kryprobe-bpf"))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+fn resolve_object(file_name: &'static str) -> Result<(ObjectOrigin, Vec<u8>), ObjectLocateError> {
+    if let Some((_, bytes)) = EMBEDDED_OBJECTS.iter().find(|(name, _)| *name == file_name) {
+        let elevated = crate::elevate::process_is_elevated();
+        let exe = std::env::current_exe().ok();
+        if bare_layout(
+            !elevated && std::env::var_os("KRYPROBE_BPF_DIR").is_some(),
+            exe.as_deref().and_then(Path::parent),
+        ) {
+            // Same name-bound runtime check used by the file-backed loader.
+            // Embedding in an unpinned or legacy flat-pin binary is forbidden at build time.
+            verify_runtime_object(file_name, bytes, false).map_err(|detail| ObjectLocateError {
+                env_dir: None,
+                misses: vec![LocateMiss {
+                    candidate: PathBuf::from(format!("embedded:{file_name}")),
+                    error: detail,
+                }],
+            })?;
+            return Ok((ObjectOrigin::Embedded(file_name), bytes.to_vec()));
+        }
+    }
+    locate_object_bytes_for(file_name).map(|(path, bytes)| (ObjectOrigin::File(path), bytes))
+}
+
+/// Resolve and verify the runtime aggregate sensor without attaching it.
+pub fn resolve_kcrypto_object() -> Result<(ObjectOrigin, Vec<u8>), ObjectLocateError> {
+    resolve_object(OBJECT_FILE_NAME)
+}
+
+/// Resolve and verify the runtime lifecycle sensor without attaching it.
+pub fn resolve_lifecycle_object() -> Result<(ObjectOrigin, Vec<u8>), ObjectLocateError> {
+    resolve_object(LIFECYCLE_OBJECT_FILE_NAME)
+}
+
 /// Read the kcrypto BPF object via the consolidated locator.
 /// Missing/unreadable is `Unsupported` (environmental — the backend cannot
 /// attach, honestly reported, never a defect). The reason name is the K2
 /// spelling (stable surface).
 pub(crate) fn kcrypto_object_bytes() -> Result<Vec<u8>, BackendError> {
-    let (_path, bytes) = locate_kcrypto_object_bytes().map_err(|err| {
+    let (_origin, bytes) = resolve_kcrypto_object().map_err(|err| {
         BackendError::Unsupported(UnsupportedReason::with_detail(
             "kcrypto_object_unreadable",
             &err.to_string(),
@@ -359,7 +421,7 @@ pub(crate) fn kcrypto_object_bytes() -> Result<Vec<u8>, BackendError> {
 /// F8c: the backend's first user — same walk, lifecycle filename,
 /// same `Unsupported` surface as the aggregate twin).
 pub(crate) fn lifecycle_object_bytes() -> Result<Vec<u8>, BackendError> {
-    let (_path, bytes) = locate_lifecycle_object_bytes().map_err(|err| {
+    let (_origin, bytes) = resolve_lifecycle_object().map_err(|err| {
         BackendError::Unsupported(UnsupportedReason::with_detail(
             "lifecycle_object_unreadable",
             &err.to_string(),

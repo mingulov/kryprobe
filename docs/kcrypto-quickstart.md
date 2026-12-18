@@ -236,8 +236,13 @@ trailer:
   raw IDs. Install or repair the sibling and re-run; never
   hand-fill identities into the stored bytes.
 - `metadata: partial` with `kernel_mismatch` refusals: the
-  metadata snapshot came from a different kernel — the keys
-  refuse typed and the rows stay unresolved.
+  metadata scope did not match. On the capture host, set
+  `kernel_identity.known` to the exact, case-sensitive output of
+  `printf '%s/%s\n' "$(cat /proc/sys/kernel/osrelease)" "$(cat /proc/sys/kernel/random/boot_id)"`
+  from the capture's proc view. An osrelease alone, or a boot ID from
+  before a reboot, does not match. Use `"unknown"` if the collector
+  cannot establish the scope; unresolved rows stay numeric. See the
+  [metadata schema field guide](../schemas/workload-metadata-v1.md).
 - `attribution: partial` with stale rows: the identity is kept
   and shown, but its validity window does not cover the
   capture interval — the row is marked stale, never promoted.

@@ -35,6 +35,13 @@ class CiPins(unittest.TestCase):
         images = re.findall(r"image=([a-z]+)@sha256:([0-9a-f]{64}) ", workflow)
         self.assertEqual(sorted(name for name, _ in images), ["almalinux", "debian"])
 
+    def test_portable_qualification_covers_build_tooling(self):
+        # build-release uses cargo xtask build --bpf, not just the shipped crates.
+        text = PORTABLE.read_text()
+        for path in ("crates/**", "xtask/**", ".cargo/**", "packaging/**",
+                     ".github/workflows/stage-portable.yml"):
+            self.assertIn(f'      - "{path}"', text)
+
     def test_package_build_job_cannot_write(self):
         build, publish = PACKAGE.read_text().split("\n  publish:\n")
         self.assertNotIn(": write", build)
