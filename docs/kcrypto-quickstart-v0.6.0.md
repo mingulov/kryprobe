@@ -24,10 +24,18 @@ Set `kp=./kryprobe` for a bare, executable copy, or `kp=/usr/bin/kryprobe` after
 
 A bare portable binary on its own reports `source: embedded`, no file path and a SHA-256 for **each** kernel object. A package uses its own sidecars normally. “Pinned” verifies object identity; it does not establish permission to load the object or prove that a hook exists. The synthetic fixture replays **18 records**. That proves the CLI and offline reader work, not that your host was monitored.
 
-With a native package installed, the version-matched operator guide, command
-contract, coverage notes and linked schemas are available offline under
-`/usr/share/doc/kryprobe/`; start with its `README.md`. The standalone ELF
-and six-payload tar do not contain that documentation tree.
+The native packages ship the version-matched operator guide, command contract,
+coverage notes and linked schemas under `/usr/share/doc/kryprobe/`; start with
+its `README.md`. A minimal Debian image can deliberately exclude documentation
+at install time. The CLI still works. To read the manual without changing that
+policy or installing anything, extract your verified DEB into an empty directory:
+
+```sh
+dpkg-deb --extract ./kryprobe_0.6.0-1_amd64.deb ./kryprobe-offline
+less ./kryprobe-offline/usr/share/doc/kryprobe/README.md
+```
+
+The standalone ELF and six-payload tar do not contain that documentation tree.
 
 ## Moving from an existing tar installation to RPM or DEB
 
