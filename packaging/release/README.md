@@ -48,9 +48,14 @@ staging builds deliberately do not restore it. A green PR bundle qualifies the p
 does not replace the independent rebuilds of the final exact release input:
 
 ```sh
-# Local verification of already reviewed bytes; no release operations.
+# From a trusted source checkout, using Python 3.9 or later; no release operations.
 python3 -B packaging/release/check-portable-bundle.py vX.Y.Z ./dist "$REVIEWED_SUMS_SHA256"
 ```
+
+The offline verifier needs only Python's standard library and never executes
+the artifact. A minimal target image may have no Python; verify the same
+bytes on a trusted machine before transferring them. The expected digest
+must not be taken solely from the files being checked.
 
 If the owner then explicitly chooses to stage that reviewed set, select
 `stage-portable.yml` on **the tag**, not main, with `expect_sha256sums` set to

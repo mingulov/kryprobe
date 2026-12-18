@@ -47,6 +47,7 @@ jobs:
           rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
           cargo install bpf-linker --version 0.10.4 --locked
       - name: Build stage and native artifacts from this checkout
+        id: build
         run: |
           packaging/build-release.sh --portable --dest "$RUNNER_TEMP/stage"
           python3 -B packaging/release/qualify-standalone.py "$RUNNER_TEMP/stage"
@@ -56,6 +57,7 @@ jobs:
           version=$("$RUNNER_TEMP/stage/bin/kryprobe" --version | cut -d' ' -f2)
           digest=$(sha256sum "$RUNNER_TEMP/artifacts/SHA256SUMS" | cut -d' ' -f1)
           python3 -B packaging/release/check-portable-bundle.py "v$version" "$RUNNER_TEMP/artifacts" "$digest"
+          printf 'tag=v%s\nmanifest_sha256=%s\n' "$version" "$digest" >> "$GITHUB_OUTPUT"
           # PR event head_sha identifies the proposal, not necessarily the checkout.
           # The native package builder defaults SOURCE_DATE_EPOCH to that commit time.
           {
@@ -70,6 +72,9 @@ jobs:
             echo "Complete bundle manifest SHA-256: \`$digest\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Install, validate all six bytesets, replay and uninstall on both OS floors
+        env:
+          BUILT_TAG: ${{ steps.build.outputs.tag }}
+          BUILT_MANIFEST_SHA256: ${{ steps.build.outputs.manifest_sha256 }}
         run: |
           for target in rpm deb; do
             case "$target" in
@@ -78,7 +83,9 @@ jobs:
             esac
             docker run --rm --platform linux/amd64 --network=none --security-opt=no-new-privileges \
               -v "$RUNNER_TEMP/artifacts:/artifacts:ro" -v "$RUNNER_TEMP/stage/sha256sums.txt:/stage-sha256sums.txt:ro" \
-              -v "$PWD/packaging/release/qualify-native.sh:/qualify.sh:ro" "$image" sh /qualify.sh "$target"
+              -v "$PWD/packaging/release/check-portable-bundle.py:/verify-bundle.py:ro" \
+              -v "$PWD/packaging/release/qualify-native.sh:/qualify.sh:ro" "$image" \
+              sh /qualify.sh "$target" "$BUILT_TAG" "$BUILT_MANIFEST_SHA256"
           done
       - id: assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

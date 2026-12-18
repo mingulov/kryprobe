@@ -23,8 +23,11 @@ def verify(tag, directory, expected):
     # No user-controlled paths from SHA256SUMS. Recompute canonical bytes.
     lines = []
     for name in names:
+        digest = hashlib.sha256()
         with (directory / name).open("rb") as stream:
-            lines.append(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {name}\n")
+            while chunk := stream.read(256 * 1024):
+                digest.update(chunk)
+        lines.append(f"{digest.hexdigest()}  {name}\n")
     canonical = "".join(lines).encode("ascii")
     sums = directory / "SHA256SUMS"
     if sums.stat().st_size != len(canonical) or sums.read_bytes() != canonical:
