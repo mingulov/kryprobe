@@ -26,6 +26,8 @@ pub enum ProgramId {
     /// shape-authenticated loading as `KCryptoFexit` (own
     /// `load_lifecycle` entry, never the gated facet).
     KCryptoLifecycle,
+    /// Two fixed argument-free entry sensors. Not on the generic loader allowlist.
+    KCryptoLibraryCount,
 }
 
 #[cfg(test)]

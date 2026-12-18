@@ -40,6 +40,11 @@ any schema change requires an ADR plus a version bump.
   stored verdict still controls exit status and a mixed-version stream is
   refused; v1 rendering is unchanged.
 
+- Opt in to separate observed entry counts for two direct kernel-library
+  scatterlist functions using `library-counts --system --duration N`.
+  The per-point JSON distinguishes a zero from a missing/refused hook. API
+  returns retain their existing meaning; the two domains must not be summed.
+
 - Workload metadata resolution preserves the exact first fitting response while
   avoiding repeated complete JSON encodings under the 64 KiB wire budget.
 

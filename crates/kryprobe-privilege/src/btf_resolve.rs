@@ -2646,11 +2646,23 @@ pub fn resolve_callback_sites() -> Result<
 /// Bounded (refuses past the cap instead of looping forever);
 /// `ENOENT` mid-walk is a raced unload (skip, not evidence).
 pub fn find_module_btf(module: &str) -> Result<Option<OwnedFd>, i32> {
-    use crate::probe::bpf_sys::{btf_get_fd_by_id, btf_get_next_id, btf_kernel_name};
+    let mut name_buf = [0u8; 128];
+    find_btf_where(|fd| {
+        crate::probe::bpf_sys::btf_kernel_name(fd.as_raw_fd(), &mut name_buf)
+            .map(|name| name == module)
+    })
+}
+
+/// One bounded walk; match attributes of the held object, not a path which
+/// could resolve to a different generation. Existing lifecycle callers retain
+/// their original predicate; the fixed count domain requires kernel-owned BTF.
+pub(crate) fn find_btf_where(
+    mut matches: impl FnMut(&OwnedFd) -> Result<bool, i32>,
+) -> Result<Option<OwnedFd>, i32> {
+    use crate::probe::bpf_sys::{btf_get_fd_by_id, btf_get_next_id};
     const CAP: u32 = 65_536;
     let mut id = 0u32;
     let mut seen = 0u32;
-    let mut name_buf = [0u8; 128];
     loop {
         let Some(next) = btf_get_next_id(id)? else {
             return Ok(None);
@@ -2665,13 +2677,13 @@ pub fn find_module_btf(module: &str) -> Result<Option<OwnedFd>, i32> {
             Err(libc::ENOENT) => continue,
             Err(errno) => return Err(errno),
         };
-        let name = match btf_kernel_name(fd.as_raw_fd(), &mut name_buf) {
-            Ok(name) => name,
+        let qualified = match matches(&fd) {
+            Ok(qualified) => qualified,
             // Raced unload (the fd's object vanished) — skip it.
             Err(libc::ENOENT) => continue,
             Err(errno) => return Err(errno),
         };
-        if name == module {
+        if qualified {
             return Ok(Some(fd));
         }
     }

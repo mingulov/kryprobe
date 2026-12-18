@@ -20,6 +20,7 @@ pub mod cmd_selftest;
 pub mod cmd_stub;
 pub mod cmd_token;
 pub mod cmd_watch;
+mod library_counts;
 pub mod live;
 mod object_origin;
 mod privacy;
@@ -66,6 +67,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
     };
     match command {
         Command::Doctor { json, versions } => cmd_doctor::run(json, versions, stdout),
+        Command::LibraryCounts { duration } => library_counts::run(duration, stdout, stderr),
         Command::Backends { json } => cmd_backends::run(json, stdout, stderr),
         Command::Inspect { pid, json } => cmd_inspect::run(pid, json, stdout, stderr),
         Command::SelftestSynthetic { out } => selftest_synth::run(out.as_deref(), stdout, stderr),
