@@ -43,9 +43,9 @@ Rust dependency diagnostics and the development schema-drift locator can
 embed absolute paths in the compiled host executables. For independent
 rebuilds, use the same *physical* checkout and Cargo registry paths inside
 separate clean machines/containers, not just the same commit and epoch.
-Regular PR qualification may reuse the Cargo build cache; manual and
-staging builds deliberately do not restore it. A green PR bundle qualifies the proposed change, but
-does not replace the independent rebuilds of the final exact release input:
+Regular PR qualification may reuse the Cargo build cache; manual builds do
+not restore it. A green PR bundle qualifies the proposed change, but does not
+replace the independent rebuilds of the final exact release input:
 
 ```sh
 # From a trusted source checkout, using Python 3.9 or later; no release operations.
@@ -57,24 +57,43 @@ the artifact. A minimal target image may have no Python; verify the same
 bytes on a trusted machine before transferring them. The expected digest
 must not be taken solely from the files being checked.
 
-If the owner then explicitly chooses to stage that reviewed set, select
-`stage-portable.yml` on **the tag**, not main, with `expect_sha256sums` set to
-that digest. It checks successful exact-commit ordinary CI (all required
-jobs), **rebuilds** using the same read-only qualification, installs the
-packages on both baseline userlands again, and checks every byte against
-the independently approved set. A changed compiler, distribution package,
-build path, or artifact can cause a mismatch. Investigate it; do not just
-replace the pin.
+If the owner separately authorizes staging, select `stage-portable.yml` on
+the **reviewed control branch**, not the release tag. Select the branch at
+the reviewed workflow commit and supply:
 
-Only the final isolated job can attest and add assets to the existing draft.
-Do not move the source tag or publish the draft while staging runs: the final
-draft/target check and GitHub asset uploads are not one atomic operation.
-It runs no repository scripts or downloaded payloads, checks the tag still
-names the expected commit, refuses clobbering or deleting anything, and
-compares downloaded draft assets byte-for-byte with the reviewed set. A
-failed partial upload remains a draft; retrying with the same bytes verifies
-existing assets and fills missing ones. Owner review/publication remains a
-separate decision. The workflow never makes a tag or publishes a release.
+- `release_tag`: the existing `vX.Y.Z` tag;
+- `expected_release_commit`: the exact full commit SHA that tag must name;
+- `qualification_run_id`: one of the reviewed, successful original manual
+  **Portable x86-64 packages** runs for that commit, while its artifact is retained;
+- `expect_sha256sums`: the independently reviewed complete manifest digest.
+
+The control branch does not change the release tag or rebuild its packages.
+Read-only jobs check the tagged source's version, successful ordinary main CI
+on that exact commit, and the source, workflow, successful attempt and
+immutable artifact ID of the chosen qualification. They compare the closed
+artifact set byte-for-byte through the reviewed manifest before relaying it
+in the staging run. Prefer a new read-only exact-source qualification if
+the chosen artifact expired; independently verify the pin rather than
+changing it to accept a mismatch.
+
+Only the final job can see and write the unpublished draft. It does not
+check out or execute the source or payload. It rechecks the live tag,
+existing draft and transported bytes, then makes a signed **promotion**
+attestation that binds the source commit, original qualification run and
+artifact, and reviewed pin. This is not a claim that the control workflow
+built the bytes. Consumers can verify the artifact signature with:
+
+```sh
+gh attestation verify <file> --repo mingulov/kryprobe \
+  --predicate-type https://github.com/mingulov/kryprobe/attestations/portable-promotion/v1
+```
+
+Do not move the source tag, replace the draft, or publish it while staging
+runs: GitHub's final checks and uploads are not atomic. The writer does
+not overwrite or delete assets, and reads each asset back to check equality.
+A failed partial upload remains a draft; restarting with the same reviewed
+bytes verifies existing assets and fills missing ones. Staging does not
+create tags, create drafts, or publish releases.
 
 ## Six-file GNU-host packages: v0.5.0 and v0.5.1
 
