@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Finite CI contract: external action code is selected by immutable SHA."""
 
+import ast
+from fnmatch import fnmatchcase
 import re
 import unittest
 from pathlib import Path
@@ -41,6 +43,28 @@ class CiPins(unittest.TestCase):
         for path in ("crates/**", "xtask/**", ".cargo/**", "packaging/**",
                      ".github/workflows/stage-portable.yml"):
             self.assertIn(f'      - "{path}"', text)
+
+    def test_portable_qualification_covers_every_shipped_manual_input(self):
+        # Parse the real native package input manifest without importing the
+        # builder or requiring external RPM/DEB tools. Its inputs, not this
+        # test's list, determine which documentation changes need qualification.
+        root = WORKFLOWS.parents[1]
+        builder = ast.parse((root / "packaging/build-native.py").read_text())
+        manifests = [node.value for node in builder.body
+                     if isinstance(node, ast.Assign) and any(
+                         isinstance(t, ast.Name) and t.id == "OPERATOR_DOCS" for t in node.targets)]
+        self.assertEqual(len(manifests), 1)
+        docs = ast.literal_eval(manifests[0])
+        self.assertTrue(docs, "native distribution must ship an operator manual")
+        paths = PORTABLE.read_text().split("    paths:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
+        patterns = re.findall(r'(?m)^      - "([^"]+)"$', paths)
+        self.assertTrue(patterns, "read-only qualification must declare trigger paths")
+        self.assertTrue(all(not p.startswith("!") for p in patterns))
+        for src in (*docs, "LICENSES/GPL-3.0-or-later.txt"):
+            with self.subTest(src=src):
+                self.assertTrue((root / src).is_file(), f"missing shipped input: {src}")
+                self.assertTrue(any(fnmatchcase(src, pattern) for pattern in patterns),
+                                f"{src} is shipped but its ordinary PR would not qualify")
 
     def test_portable_exact_release_rebuild_must_not_restore_compiled_cargo_cache(self):
         # The manual qualifier and staging's read-only reusable build are both

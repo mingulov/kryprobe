@@ -79,3 +79,11 @@ starting at zero. [Interpret the comparison](kcrypto-drbg-field-guide.md)
 before using it; the raw session remains primary evidence.
 
 The package installation checks use AlmaLinux 9.0 and Debian 11 *userlands*. A separate exact-kernel test on Alma 9.0 and 9.2 [did not qualify live capture](https://github.com/mingulov/kryprobe/pull/24). Portable ELF linkage and offline success cannot qualify their native kernels. Actual support depends on the running kernel's BTF, attachments, permissions and measurement results. See the [support matrix](kcrypto-support.md) and [full command contract](commands.md).
+
+The packaged `api-returns` profile was also tested **live** on one named
+[AlmaLinux 9.6 x86-64 kernel](kcrypto-support.md#packaged-060-on-almalinux-96).
+That test reached counted readiness, preserved every independently driven
+SHA-256 return and replayed the saved session. The whole live report still
+exited 3: the broader coverage remains unknown even with a complete saved
+session. Do not wait a fixed time or use that kernel name as a readiness
+check; wait for the counted signal as described above.
