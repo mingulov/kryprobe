@@ -809,11 +809,24 @@ pub fn decode_response(bytes: &[u8]) -> Result<SnapshotResponse, MetadataUnavail
 /// Decode a metadata file: byte budget first, then parse, then the
 /// nesting guard, then typed conversion and validation.
 pub fn decode_metadata(bytes: &[u8]) -> Result<MetadataSnapshot, MetadataUnavailable> {
+    decode_metadata_with_policy(bytes, |_| Ok(()))
+}
+
+/// Validate a bounded metadata file with one additional read-only policy
+/// check. The policy sees the parsed input once, after the byte/syntax gates
+/// and before nesting, typed conversion and semantic validation. No validation
+/// can be skipped by accepting the policy check, and callers cannot supply
+/// a prebuilt value that evades the original byte bound.
+pub fn decode_metadata_with_policy(
+    bytes: &[u8],
+    policy: impl FnOnce(&serde_json::Value) -> Result<(), MetadataUnavailable>,
+) -> Result<MetadataSnapshot, MetadataUnavailable> {
     if bytes.len() > MAX_METADATA_BYTES {
         return Err(MetadataUnavailable::BudgetExceeded);
     }
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| MetadataUnavailable::ParseFailed)?;
+    policy(&value)?;
     check_json_nesting_depth(&value, MAX_METADATA_NESTING_DEPTH)?;
     let snapshot: MetadataSnapshot =
         serde_json::from_value(value).map_err(|_| MetadataUnavailable::ParseFailed)?;
