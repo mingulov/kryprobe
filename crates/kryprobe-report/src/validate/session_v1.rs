@@ -197,7 +197,7 @@ impl std::fmt::Display for SessionFinding {
             Self::Unparseable { line } => write!(f, "line {line}: not JSON"),
             Self::UnknownVersion { line } => write!(
                 f,
-                "line {line}: schema is not '{KCRYPTO_LIFECYCLE_SESSION_V1}'"
+                "line {line}: unknown or inconsistent lifecycle-session envelope version"
             ),
             Self::BadKind { line } => write!(f, "line {line}: kind outside the closed vocabulary"),
             Self::MissingKey { line, key } => write!(f, "line {line}: missing key '{key}'"),
@@ -347,6 +347,8 @@ struct CoverageCounters {
 /// observation bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LifecycleReplay {
+    /// Set only from the two explicitly recognized schemas; never raw archive input.
+    version_label: &'static str,
     verdict: LifecycleVerdict,
     receipt: ReceiptCounters,
     coverage: Option<CoverageCounters>,
@@ -364,7 +366,10 @@ impl LifecycleReplay {
     /// no coverage record).
     #[must_use]
     pub fn render_text(&self) -> String {
-        let mut text = format!("lifecycle-session v1 verdict={}\n", self.verdict);
+        let mut text = format!(
+            "lifecycle-session {} verdict={}\n",
+            self.version_label, self.verdict
+        );
         let receipt = self.receipt;
         text.push_str(&format!(
             "receipt: admitted={} emitted={} unfinished={} loss={} truncated={}\n",
@@ -817,8 +822,16 @@ impl SessionValidator {
             });
         }
         let replay = if self.findings.is_empty() {
+            // Header and payload matching were checked on every physical record.
+            let version_label = match self.envelope_schema {
+                Some(KCRYPTO_LIFECYCLE_SESSION_V1) => Some("v1"),
+                Some(KCRYPTO_LIFECYCLE_SESSION_V2) => Some("v2"),
+                _ => None,
+            };
             self.replay_receipt
-                .map(|(verdict, receipt)| LifecycleReplay {
+                .zip(version_label)
+                .map(|((verdict, receipt), version_label)| LifecycleReplay {
+                    version_label,
                     verdict,
                     receipt,
                     coverage: self.last_coverage,

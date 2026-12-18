@@ -142,9 +142,10 @@ fn classify_first_line(line: &[u8]) -> SniffClass {
         return SniffClass::Other;
     };
     match value.get("schema").and_then(serde_json::Value::as_str) {
-        Some(schema) if schema == kryprobe_report::KCRYPTO_LIFECYCLE_SESSION_V1 => {
-            SniffClass::Lifecycle
-        }
+        Some(
+            kryprobe_report::KCRYPTO_LIFECYCLE_SESSION_V1
+            | kryprobe_report::KCRYPTO_LIFECYCLE_SESSION_V2,
+        ) => SniffClass::Lifecycle,
         Some(schema) if schema == kryprobe_report::EVENT_SCHEMA_V0 => SniffClass::EventV0,
         Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
             SniffClass::WorkloadV1

@@ -28,6 +28,27 @@ grep -Fq '"profile_pins_enforced":true' /tmp/kryprobe-doctor.json
 kryprobe selftest synthetic --out /tmp/kryprobe-test.json >/tmp/kryprobe-synthetic.log
 kryprobe report /tmp/kryprobe-test.json >/tmp/kryprobe-replay.log
 grep -Fq '18 records' /tmp/kryprobe-replay.log
+# Preview only. The invoked package must not accidentally wire boot to an
+# older /usr/local install. All three KryProbe commands must agree.
+check_units() {
+    dir=$1 prefix=$2
+    grep -Fxq "ExecStart=$prefix/bin/kryprobe boot capture --duration 30" "$dir/kryprobe-boot.service"
+    grep -Fxq "ExecStopPost=$prefix/bin/kryprobe boot finalize" "$dir/kryprobe-boot.service"
+    grep -Fxq "ExecStart=$prefix/bin/kryprobe boot persist" "$dir/kryprobe-boot-persist.service"
+}
+mkdir /tmp/kp-package-units /tmp/kp-custom-units
+/usr/bin/kryprobe boot units --out-dir /tmp/kp-package-units
+check_units /tmp/kp-package-units /usr/lib/kryprobe
+# A detached executable alongside a registered package is ambiguous. No
+# default units may be written; an explicit, operator-selected path wins.
+cp /usr/bin/kryprobe /tmp/kp-detached
+status=0
+/tmp/kp-detached boot units --out-dir /tmp/kp-custom-units 2>/tmp/kp-unit-error || status=$?
+test "$status" -eq 2
+grep -Fq 'specify --prefix' /tmp/kp-unit-error
+test -z "$(ls -A /tmp/kp-custom-units)"
+/tmp/kp-detached boot units --prefix /usr/local --out-dir /tmp/kp-custom-units
+check_units /tmp/kp-custom-units /usr/local
 case "$1" in
   rpm) rpm -e kryprobe ;;
   deb) dpkg -r kryprobe ;;
