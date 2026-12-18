@@ -536,6 +536,35 @@ Cell notes:
 - 7.4 final gets its own cell when released; the rc6 pins
   do not admit it (see `PINNED_ROUTE_RELEASES`).
 
+## Packaged 0.6.0 on AlmaLinux 9.6
+
+In a diskless, networkless QEMU/TCG guest running the signed distribution
+kernel `5.14.0-570.12.1.el9_6.x86_64` and AlmaLinux **9.6** userspace, the
+[0.6.0 CI RPM](https://github.com/mingulov/kryprobe/actions/runs/50266294924/artifacts/17214200057)
+installed and passed `rpm -V`. The CI download is retention-limited, not a
+release asset. Installed and standalone executable SHA-256:
+`b71a6d9e90cc77dfbd94b0984d893e9b913fcfe2b9180dae5cb6da9a7ffa35a7`.
+
+| Check | Observed result |
+|---|---|
+| Applicable API-return hooks | **18/18** attached; `ahash_init`, `ahash_update` and both synchronous akcipher symbols were absent in this kernel's BTF. |
+| Independent SHA-256 workload | The canary counted **32/32** own `ahash/final` returns before declaring live. A second process started on that signal and all **7/7** successful AF_ALG requests were seen on the same native route after the boundary. |
+| Terminal accounting and self-test filter | Quiescent terminal; 41 cumulative totals and 41 aggregate calls, with zero reconciliation gap. Exactly two own pre-live rows (32 finals and one allocation) were excluded. The second process's seven finals and allocation remained. |
+| Coverage | Zero reported program misses, ring drops or userspace queue drops. Overall live return **3**, with aggregate/detailed delivery still `Unknown`; no general loss-free or absence claim. |
+| Saved receipt and standalone | Complete API-return session/v2, replay exit **0**. After uninstalling the RPM, the standalone recognized its embedded sensor hashes and produced byte-identical offline replay. |
+
+Two CI distributions with the same CLI and BPF bytes yielded those end-to-end
+results on separate boots. The time to readiness was 137–148 seconds under
+software emulation here, not a production latency estimate, and longer than
+the default boot start budget. The operator should wait for the counted
+readiness signal, not a fixed delay or systemd notification. This is scoped to
+the named kernel, stock non-FIPS guest, API-return profile and synthetic SHA-256
+workload. It does not certify RHEL, other 5.14 builds, FIPS, the direct-library
+or lifecycle profiles, native boot handover, or provider-wide operation counts.
+The [earlier Alma 9.0/9.2 kernel runs](https://github.com/mingulov/kryprobe/pull/24)
+are separate negative controls. Static packaging and offline replay success
+are not evidence of live operation on those earlier kernels.
+
 ## M1 workload attribution
 
 Workload views (`--group-by`, `--filter-cgroup-id`,

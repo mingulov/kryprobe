@@ -7,6 +7,13 @@ on:
     paths:
       - ".github/workflows/portable.yml"
       - "packaging/**"
+      # The native packages ship these manual and license inputs.
+      - "README.md"
+      - "ROADMAP.md"
+      - "SECURITY.md"
+      - "docs/**"
+      - "schemas/**"
+      - "LICENSES/**"
       - "crates/**"
       - "xtask/**"
       - ".cargo/**"
