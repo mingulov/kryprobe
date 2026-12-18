@@ -7,11 +7,13 @@ No root, postinstall scripts, file capabilities, container engine or network nee
 """
 import argparse
 import hashlib
+from itertools import chain
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -93,6 +95,22 @@ def populate(stage, vendor, root, version):
     copy_operator_docs(doc)
 
 
+def normalize_notices(licenses, epoch):
+    # Installed Rust notices are copied with their source metadata. Native
+    # archive tools retain earlier mtimes and ordinary file modes.
+    stamp = (int(epoch), int(epoch))
+    for path in chain((licenses,), licenses.rglob("*")):
+        kind = path.lstat().st_mode
+        if stat.S_ISDIR(kind):
+            mode = 0o755
+        elif stat.S_ISREG(kind):
+            mode = 0o644
+        else:
+            raise ValueError(f"unexpected notice type: {path}")
+        os.chmod(path, mode, follow_symlinks=False)
+        os.utime(path, stamp, follow_symlinks=False)
+
+
 def archive_notices(licenses, path, epoch):
     """The bare ELF and its standalone redistribution notices are companions."""
     with tarfile.open(path, "w:xz", format=tarfile.PAX_FORMAT) as tar:
@@ -140,13 +158,7 @@ def build(stage, vendor, out):
         dist.mkdir()
         populate(stage, vendor, root, version)
         licenses = root / "usr/share/licenses/kryprobe"
-        # copytree preserves installed Rust notice mtimes. Native package
-        # tools cap newer times at the epoch, but retain older ones.
-        # Canonicalize only the assembled notices, never their sources.
-        stamp = (int(epoch), int(epoch))
-        os.utime(licenses, stamp, follow_symlinks=False)
-        for path in licenses.rglob("*"):
-            os.utime(path, stamp, follow_symlinks=False)
+        normalize_notices(licenses, epoch)
         # Exact byte payload audit: the existing stage installer checks the
         # six digests before and after the copy; recheck all three host ELFs.
         run("sh", PACK / "check-static-host.sh", *(root / "usr/lib/kryprobe/bin" / n for n in HOST))
@@ -196,10 +208,15 @@ def main():
     for name in ("stage", "vendor", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
+    # This command assembles a private DESTDIR. Keep its created docs and DEB
+    # control/scaffolding modes independent of the invoking shell's umask.
+    previous_mask = os.umask(0o022)
     try:
         build(args.stage.resolve(), args.vendor.resolve(), args.out.resolve())
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"build-native: refused: {error}\n")
+    finally:
+        os.umask(previous_mask)
 
 
 if __name__ == "__main__":
