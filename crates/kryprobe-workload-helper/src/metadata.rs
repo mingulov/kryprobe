@@ -12,7 +12,7 @@
 //! 3. Helper policy: refuse files that select a helper executable
 //!    (`executable` / `helper_executable` keys anywhere in the document).
 //!    The helper binary is fixed at launch; metadata never names code.
-//! 4. Convert through the frozen [`decode_metadata`]: nesting guard, typed
+//! 4. Continue with the shared, already parsed value: nesting guard, typed
 //!    conversion, and snapshot validation.
 //!
 //! File-open/read failures refuse [`MetadataUnavailable::ParseFailed`]
@@ -20,10 +20,9 @@
 //!
 //! [`MAX_METADATA_BYTES`]: kryprobe_core::workload::MAX_METADATA_BYTES
 //! [`MetadataUnavailable`]: kryprobe_core::workload::MetadataUnavailable
-//! [`decode_metadata`]: kryprobe_core::workload::decode_metadata
 
 use kryprobe_core::workload::{
-    MAX_METADATA_BYTES, MetadataSnapshot, MetadataUnavailable, decode_metadata,
+    MAX_METADATA_BYTES, MetadataSnapshot, MetadataUnavailable, decode_metadata_with_policy,
 };
 use std::io::Read;
 use std::path::Path;
@@ -41,27 +40,32 @@ const READ_CHUNK_BYTES: usize = 65_536;
 /// refusal order.
 pub fn load_metadata_file(path: &Path) -> Result<MetadataSnapshot, MetadataUnavailable> {
     let mut file = std::fs::File::open(path).map_err(|_| MetadataUnavailable::ParseFailed)?;
+    read_metadata(&mut file)
+}
+
+fn read_metadata(file: &mut impl Read) -> Result<MetadataSnapshot, MetadataUnavailable> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; READ_CHUNK_BYTES];
     loop {
+        // One sentinel byte distinguishes an exact-limit file from an
+        // oversize stream; never append or allocate for rejected excess.
+        let room = MAX_METADATA_BYTES - bytes.len();
+        let want = chunk.len().min(room + 1);
         let read = file
-            .read(&mut chunk)
+            .read(&mut chunk[..want])
             .map_err(|_| MetadataUnavailable::ParseFailed)?;
         if read == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..read]);
-        if bytes.len() > MAX_METADATA_BYTES {
+        if read > room {
             return Err(MetadataUnavailable::BudgetExceeded);
         }
+        bytes.extend_from_slice(&chunk[..read]);
     }
     if bytes.is_empty() {
         return Err(MetadataUnavailable::ParseFailed);
     }
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| MetadataUnavailable::ParseFailed)?;
-    reject_executable_selection(&value)?;
-    decode_metadata(&bytes)
+    decode_metadata_with_policy(&bytes, reject_executable_selection)
 }
 
 /// Refuse documents that name executable code (recursive key scan; the
@@ -93,6 +97,15 @@ mod tests {
     use super::*;
     use kryprobe_core::workload::MAX_METADATA_ENTRIES;
     use std::io::Write;
+
+    #[test]
+    fn a_large_stream_consumes_only_one_sentinel_byte_over_the_limit() {
+        let mut r = std::io::repeat(b' ').take((MAX_METADATA_BYTES + READ_CHUNK_BYTES * 2) as u64);
+        let start = r.limit();
+        let err = super::read_metadata(&mut r).unwrap_err();
+        assert_eq!(err, MetadataUnavailable::BudgetExceeded);
+        assert_eq!(start - r.limit(), MAX_METADATA_BYTES as u64 + 1);
+    }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(

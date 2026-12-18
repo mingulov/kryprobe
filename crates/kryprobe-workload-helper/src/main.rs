@@ -169,7 +169,7 @@ fn run_serve(args: &Args) -> i32 {
     // backstop stays necessary and is retained: it bounds syscalls that
     // stall past every helper-side check.
     let clock = UptimeClock { view: &view };
-    let mut resolver = Resolver::new(view.clone(), snapshot.clone());
+    let mut resolver = Resolver::new(view.clone(), snapshot);
     let response = match resolver.resolve(&request, &clock, start_ns) {
         Ok(response) => response,
         Err(kind) => return refuse(kind),
@@ -184,7 +184,7 @@ fn run_serve(args: &Args) -> i32 {
     if write_response(stdout.lock(), &response).is_err() {
         return refuse(MetadataUnavailable::HelperRefused);
     }
-    if let Some(snapshot) = &snapshot
+    if let Some(snapshot) = resolver.metadata()
         && let Ok(names) = kryprobe_core::workload::display_names_for(&request, snapshot, &response)
         && let Some(line) = names.to_record_line(MAX_DISPLAY_NAMES_LINE_BYTES)
     {

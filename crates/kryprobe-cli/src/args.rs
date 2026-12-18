@@ -24,6 +24,8 @@ commands:
   report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                bounded system-wide capture + render (live kcrypto)
   report FILE                  validate + render a JSONL stream or workload report
+  report --compare-rng-reference FILE
+                               compare saved counts with one historical field reference
   check --system --policy F [--duration N] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
                                system-wide policy check (exit 10 on violation)
   boot capture|finalize|persist|units [...]
@@ -175,6 +177,11 @@ pub enum Command {
     /// Validate + render a stream.
     Report {
         /// Stream file to validate and render.
+        file: PathBuf,
+    },
+    /// Offline comparison of validated saved returns with one historical count shape.
+    RngReference {
+        /// Original API-return session, never changed.
         file: PathBuf,
     },
     /// Bounded system-wide capture + render (live kcrypto capture).
@@ -557,11 +564,16 @@ exits: 0 complete coverage; 1 internal failure; 2 usage/invalid
 
 const REPORT_HELP: &str = "\
 usage: kryprobe report FILE
+       kryprobe report --compare-rng-reference FILE
        kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out FILE] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
 Validate + render a stream or stored workload report (FILE), or
 bounded system-wide capture + render (live mode needs --system;
 default window 60s).
+
+Offline --compare-rng-reference: compare measured return counts with the documented
+RHEL 10.3 field reference. JSON only; no inferred reseeds or random-byte estimate.
+Returns 3 when the session is incomplete.
 
 flags (live mode):
   --system               select-all scope (required for live capture)
@@ -768,8 +780,9 @@ flags:
   --run-root DIR     active root (default /run/kryprobe/boot)
   --store-root DIR   persistent root (default /var/lib/kryprobe/boot)
   --boot-id ID       boot id (default: /proc/sys/kernel/random/boot_id)
-  --prefix P         install prefix for unit paths (absolute; default
-                     /usr/local)
+  --prefix P         absolute install prefix for unit paths: the installed
+                     native package uses /usr/lib/kryprobe; a default tar
+                     install uses /usr/local. Specify for mixed/custom layouts.
   --out-dir DIR      write both unit files here (must exist)
 
 Each flag beats its KRYPROBE_BOOT_RUN_ROOT / KRYPROBE_BOOT_STORE_ROOT

@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KryProbe historical RNG return-count reference comparison",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "kryprobe.rng-reference/v1"
+    },
+    "reference": {
+      "const": "issue-7-rhel10.3-6.12-fips-shash"
+    },
+    "origin": {
+      "const": "not_identifiable_from_counts"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "input_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "caller": {
+            "type": "object",
+            "properties": {
+              "tgid": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "start_ns": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "cgroup_id": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "uid": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "execution_kind": {
+                "enum": [
+                  "proc",
+                  "kthread",
+                  "softirq"
+                ]
+              },
+              "context": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "driver": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "tgid",
+              "start_ns",
+              "cgroup_id",
+              "uid",
+              "execution_kind",
+              "context",
+              "driver"
+            ],
+            "additionalProperties": false
+          },
+          "shash_sha3_256": {
+            "type": "object",
+            "properties": {
+              "finup": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "update": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "final": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              }
+            },
+            "required": [
+              "finup",
+              "update",
+              "final"
+            ],
+            "additionalProperties": false
+          },
+          "hmac_sha512_finals": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "exact_positive_multiple": {
+            "type": "boolean"
+          },
+          "reference_shapes_in_observed_rows": {
+            "type": "object",
+            "properties": {
+              "min": {
+                "const": "0"
+              },
+              "max": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "caller",
+          "shash_sha3_256",
+          "hmac_sha512_finals",
+          "exact_positive_multiple",
+          "reference_shapes_in_observed_rows"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "unknown_identity_calls": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$"
+    },
+    "status": {
+      "enum": [
+        "compared_observed_counts",
+        "withheld_incomplete_session"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "reference",
+    "origin",
+    "session_id",
+    "input_sha256",
+    "status"
+  ],
+  "additionalProperties": false,
+  "if": {
+    "properties": {
+      "status": {
+        "const": "compared_observed_counts"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "groups",
+      "unknown_identity_calls"
+    ]
+  },
+  "else": {
+    "not": {
+      "anyOf": [
+        {
+          "required": [
+            "groups"
+          ]
+        },
+        {
+          "required": [
+            "unknown_identity_calls"
+          ]
+        }
+      ]
+    }
+  }
+}

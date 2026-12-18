@@ -11,6 +11,22 @@ license archive accompanies the raw ELF and the tarball; native packages
 include their own notices. The old EL9/Debian 11 installation checks exercise
 userspace and synthetic replay, not the target's kernel, BTF or privileges.
 
+### Migrating a default tar installation to a native package
+
+These are different installation roots. A native upgrade does **not** remove
+or replace a tar install under `/usr/local`; a shell may still select the old
+binary. Before changing anything, check `command -v kryprobe`, compare the
+absolute binaries' `--version` and follow installed unit directives as well
+as the interactive command. Preview freshly generated units in an empty
+directory: `/usr/bin/kryprobe boot units --prefix /usr/lib/kryprobe --out-dir DIR`.
+Only after choosing which installation to retain, use the **original tar
+installer/receipt** to remove its default prefix, or the package manager to
+remove the native package. Never remove both and never point the tar
+uninstaller at a package-managed path. Refresh your shell's command cache
+and regenerate any host units pointing to the previous install. Optional
+initramfs deployments also require the [host-prefix and rollback checks](../../docs/kcrypto-dracut-module.md#install).
+A stale initramfs is not changed by a package install.
+
 **Only after separate owner approval** for a particular release: the owner
 creates the tag and a **draft** release with no unrelated assets. Run the
 read-only portable qualification on that exact tag and review/download the
