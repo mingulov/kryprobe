@@ -242,3 +242,15 @@ executes the crypto either way.
 Note — self-observation: `kryprobe` itself appears in `who`
 rows (~114 calls in a quiet window), so expect observer
 self-traffic when diffing captures.
+
+
+## API coverage is not all kernel cryptography
+
+The default API-returns profile cannot see a call that never reaches one of
+its API hooks. For example, upstream WireGuard [sends](https://github.com/torvalds/linux/blob/e5f0a698b34ed76002dc5cff3804a61c80233a7a/drivers/net/wireguard/send.c#L216)
+and [receives](https://github.com/torvalds/linux/blob/e5f0a698b34ed76002dc5cff3804a61c80233a7a/drivers/net/wireguard/receive.c#L278)
+data through separate ChaCha20-Poly1305 scatterlist library functions.
+A successful API canary or zero transport drops does not change this.
+[`library-counts`](decisions/ADR-0016.md) observes those two entries if they
+can be attached. It does not identify the caller. Never add its counts to
+API returns to estimate unique operations.

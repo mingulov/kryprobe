@@ -2,6 +2,7 @@
 //! Hand argument parser: globals, subcommands, usage errors (exit 2).
 
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
+use kryprobe_privilege::library_counts::CountSeconds;
 use std::path::PathBuf;
 
 /// Full usage text (also the `--help` output).
@@ -23,6 +24,8 @@ commands:
                                continuous system-wide observe (live kcrypto)
   report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                bounded system-wide capture + render (live kcrypto)
+  library-counts --system --duration N
+                               separate count-only kernel-library entries (JSON, 1..300s)
   report FILE                  validate + render a JSONL stream or workload report
   report --compare-rng-reference FILE
                                compare saved counts with one historical field reference
@@ -103,6 +106,11 @@ impl FilterArgs {
 /// Parsed command with merged `--json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// Explicit host-wide count-only kernel-library observation, independent of API returns.
+    LibraryCounts {
+        /// Requested sample duration in seconds (1..=300).
+        duration: CountSeconds,
+    },
     /// Probe matrix + backend rows.
     Doctor {
         /// Render JSON instead of human tables.
@@ -339,6 +347,34 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
     // it; anywhere else it is a usage error (exit 2), never silently
     // discarded.
     let command = match sub.as_str() {
+        "library-counts" => {
+            let mut system = false;
+            let mut duration = None;
+            let mut it = args.iter();
+            while let Some(word) = it.next() {
+                match word.as_str() {
+                    "--system" if !system => system = true,
+                    "--duration" if duration.is_none() => {
+                        duration = Some(
+                            it.next()
+                                .and_then(|s| s.parse::<u16>().ok())
+                                .and_then(CountSeconds::new)
+                                .ok_or_else(|| {
+                                    usage("library-counts: duration must be 1..=300 seconds")
+                                })?,
+                        );
+                    }
+                    _ => return Err(usage("library-counts: expected --system --duration N")),
+                }
+            }
+            if !system {
+                return Err(usage("library-counts: explicit --system required"));
+            }
+            Command::LibraryCounts {
+                duration: duration
+                    .ok_or_else(|| usage("library-counts: explicit --duration required"))?,
+            }
+        }
         "doctor" => parse_doctor(args, json)?,
         "backends" => parse_simple(args, json, "backends", |json| Command::Backends { json })?,
         "inspect" => crate::args_sub::parse_inspect(args, json)?,
@@ -424,6 +460,9 @@ fn parse_simple(
 #[must_use]
 pub fn subcommand_help(command: &str) -> Option<&'static str> {
     match command {
+        "library-counts" => Some(
+            "usage: kryprobe library-counts --system --duration N\nCount observed entries at two fixed kernel-library functions; not API returns, packets, or caller attribution. JSON only; 1..300 seconds. Exit 3 on partial evidence; 4 if none.\n",
+        ),
         "doctor" => Some(DOCTOR_HELP),
         "backends" => Some(BACKENDS_HELP),
         "inspect" => Some(INSPECT_HELP),

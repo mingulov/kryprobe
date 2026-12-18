@@ -23,6 +23,7 @@ ADR your change touches, then the owning code.
 | [ADR-0013](decisions/ADR-0013.md) | Per-program BPF lanes + universal kernel-miss surfacing | Accepted (M1 Task 06, 2026-10-12) |
 | [ADR-0014](decisions/ADR-0014.md) | Caller-table sizes | Accepted (2026-12-17) |
 | [ADR-0015](decisions/ADR-0015.md) | Native completion evidence for AF_ALG readiness | Proposed (0.6.0) |
+| [ADR-0016](decisions/ADR-0016.md) | Explicit count-only kernel library entries; no caller inference | Proposed for 0.6 |
 
 ADR-0001 predates the tree's records and is not reconstructed (see
 `docs/sources.md`).

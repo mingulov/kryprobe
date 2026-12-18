@@ -54,3 +54,5 @@ pub use kryprobe_core::ProgramId;
 pub use local::LocalPrivilegedAuthority;
 pub use probe::{ProbeMatrix, ProbeOutcome, run_probe_matrix};
 pub use refused::TokenBrokerStub;
+
+pub mod library_counts;

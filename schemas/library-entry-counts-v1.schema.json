@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KryProbe fixed kernel library entry counts v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "population", "edge", "clock", "sampling", "requested_seconds", "interrupted", "loss_known", "points"],
+  "properties": {
+    "schema": {"const": "kryprobe/library-entry-counts/v1"},
+    "population": {"const": "system"},
+    "edge": {"const": "entry"},
+    "clock": {"const": "monotonic_us_since_start"},
+    "sampling": {"const": "sequential_per_cpu_map_reads"},
+    "requested_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
+    "interrupted": {"type": "boolean"},
+    "loss_known": {"const": false},
+    "points": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "prefixItems": [
+        {"allOf": [{"$ref": "#/$defs/point"}, {"properties": {"symbol": {"const": "chacha20poly1305_encrypt_sg_inplace"}}}]},
+        {"allOf": [{"$ref": "#/$defs/point"}, {"properties": {"symbol": {"const": "chacha20poly1305_decrypt_sg_inplace"}}}]}
+      ], "items": false
+    }
+  },
+  "$defs": {
+    "word": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "bracket": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/word"}},
+    "point": {
+      "type": "object", "additionalProperties": false,
+      "required": ["symbol", "state", "observed_entries"],
+      "properties": {
+        "symbol": {"type": "string"},
+        "state": {"type": "string", "pattern": "^[a-z_]+$"},
+        "errno": {"type": ["integer", "null"]},
+        "observed_entries": {"oneOf": [{"$ref": "#/$defs/word"}, {"type": "null"}]},
+        "btf_owner": {"enum": ["vmlinux", "libchacha20poly1305"]},
+        "attach_us": {"$ref": "#/$defs/bracket"},
+        "sample_us": {"$ref": "#/$defs/bracket"}
+      },
+      "dependentRequired": {
+        "btf_owner": ["attach_us", "sample_us"],
+        "attach_us": ["btf_owner", "sample_us"],
+        "sample_us": ["btf_owner", "attach_us"]
+      },
+      "if": {"properties": {"state": {"const": "observed"}}},
+      "then": {
+        "required": ["btf_owner", "attach_us", "sample_us"],
+        "properties": {"observed_entries": {"$ref": "#/$defs/word"}},
+        "not": {"required": ["errno"]}
+      },
+      "else": {"required": ["errno"], "properties": {"observed_entries": {"type": "null"}}}
+    }
+  }
+}

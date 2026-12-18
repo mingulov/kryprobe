@@ -33,6 +33,7 @@ kryprobe selftest token-smoke
 kryprobe watch --system [--source S] [--duration N] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--source S] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F] [--exclude-selftest] [--require-ready --session-out FILE]
 kryprobe report FILE
+kryprobe library-counts --system --duration N    # JSON, 1..300 seconds
 kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe token mint [--bin PATH] [--receipt PATH] [--force]
 kryprobe token status [--bin PATH]
@@ -43,6 +44,11 @@ kryprobe boot units [--prefix P] [--out-dir DIR]
 kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 ```
 
+- `library-counts` is an opt-in system-wide entry counter for two fixed
+  kernel-library symbols, independent of the default Crypto API profile. It
+  never collects parameters, identifiers or traffic and never loads a kernel
+  module. A missing or refused attachment has a null count, not zero.
+  See [scope, field meanings and an operator example](decisions/ADR-0016.md).
 - `doctor` prints the capability probe matrix (`Pass`/`Denied`/
   `Skipped`, every denial naming stage + errno) plus backend rows;
   it exits 0 when ready and 3 when degraded.

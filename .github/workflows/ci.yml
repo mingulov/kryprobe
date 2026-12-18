@@ -47,6 +47,7 @@ jobs:
         run: cargo xtask check
       - name: campaign, performance, demo and release tests
         run: |
+          python3 -B -m unittest discover -s tests/direct_lib -p 'test_*.py' -v
           python3 -B -m unittest discover -s tests/kcrypto_campaign -p 'test_*.py' -v
           python3 -B -m unittest discover -s tests/kcrypto_perf -p 'test_*.py' -v
           python3 -B -m unittest discover -s tests/kcrypto_qemu_demo -p 'test_*.py' -v
@@ -153,6 +154,11 @@ jobs:
           assert not summary["counts"].get("FAIL"), "lane has FAIL bodies"
           print("sudo-lane verdict:", summary["counts"])
           EOF
+      - name: fixed direct-library count witness on an isolated WireGuard loop
+        run: |
+          sudo apt-get install -y --no-install-recommends wireguard-tools nftables
+          cargo build --locked -p kryprobe-cli --bin kryprobe
+          sudo unshare --net -- python3 -B tests/direct_lib/hosted.py target/debug/kryprobe
       - name: lane summary receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
