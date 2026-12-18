@@ -139,6 +139,14 @@ def build(stage, vendor, out):
         root.mkdir()
         dist.mkdir()
         populate(stage, vendor, root, version)
+        licenses = root / "usr/share/licenses/kryprobe"
+        # copytree preserves installed Rust notice mtimes. Native package
+        # tools cap newer times at the epoch, but retain older ones.
+        # Canonicalize only the assembled notices, never their sources.
+        stamp = (int(epoch), int(epoch))
+        os.utime(licenses, stamp, follow_symlinks=False)
+        for path in licenses.rglob("*"):
+            os.utime(path, stamp, follow_symlinks=False)
         # Exact byte payload audit: the existing stage installer checks the
         # six digests before and after the copy; recheck all three host ELFs.
         run("sh", PACK / "check-static-host.sh", *(root / "usr/lib/kryprobe/bin" / n for n in HOST))
@@ -172,7 +180,7 @@ def build(stage, vendor, out):
         shutil.copyfile(root / "usr/lib/kryprobe/bin/kryprobe", single)
         single.chmod(0o755)
         notice = dist / f"kryprobe-{version}-licenses.tar.xz"
-        archive_notices(root / "usr/share/licenses/kryprobe", notice, epoch)
+        archive_notices(licenses, notice, epoch)
         # Installable tar keeps the existing name and six-payload layout, but
         # now contains the same checked, glibc-independent hosts as RPM/DEB.
         archive = dist / f"kryprobe-v{version}-linux-x86_64.tar.gz"

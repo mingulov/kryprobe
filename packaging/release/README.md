@@ -366,9 +366,12 @@ of live observation on a distributor's booted kernel requires separate
 kernel, hook, BTF, privilege and loss verification. The existing native
 target and privileged project CI are unchanged.
 
-`SOURCE_DATE_EPOCH` defaults to the packaging checkout's commit time;
-repeatability of packaging *the same staged bytes* is distinct from
-reproducibility of rebuilding the whole Rust/BPF toolchain. This workflow
+`SOURCE_DATE_EPOCH` defaults to the packaging checkout's commit time.
+Native packages record that epoch for copied notices instead of inheriting
+timestamps from the installed Rust toolchain or dependency notices. This
+does not change notice contents or staged payload bytes. Repeatability of
+packaging *the same staged bytes* is distinct from reproducibility of
+rebuilding the whole Rust/BPF toolchain. This workflow
 uploads unsigned review candidates as Actions artifacts, never GitHub
 release assets. Publishing, signing/attestation and tagging remain
 separate owner decisions.
