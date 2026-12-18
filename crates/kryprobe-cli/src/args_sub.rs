@@ -1129,6 +1129,26 @@ fn parse_boot_root<'a>(
     }
 }
 
+const NATIVE_BOOT_EXE: &str = "/usr/lib/kryprobe/bin/kryprobe";
+const NATIVE_BOOT_PREFIX: &str = "/usr/lib/kryprobe";
+
+/// Infer only installed layouts with a fixed, trusted executable path. A
+/// detached CLI is a generator, not necessarily the intended boot binary.
+fn default_boot_unit_prefix(
+    exe: Option<&Path>,
+    native_slot: impl FnOnce() -> std::io::Result<bool>,
+) -> Result<&'static str, ArgsError> {
+    if exe == Some(Path::new(NATIVE_BOOT_EXE)) {
+        return Ok(NATIVE_BOOT_PREFIX);
+    }
+    if exe == Some(Path::new("/usr/local/bin/kryprobe")) || matches!(native_slot(), Ok(false)) {
+        return Ok(crate::boot::BOOT_DEFAULT_PREFIX);
+    }
+    Err(usage(
+        "boot units: cannot infer which installation to use; specify --prefix",
+    ))
+}
+
 /// Parses `boot capture|finalize|persist|units …` (v0.5.0).
 /// Unknown legs and flags refuse (exit 2); single-value flags occur
 /// at most once.
@@ -1202,15 +1222,14 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
         }
         "units" => {
             let what = "boot units";
-            let mut prefix = crate::boot::BOOT_DEFAULT_PREFIX.to_owned();
-            let mut prefix_set = false;
+            let mut prefix = None;
             let mut out_dir = None;
             let mut rest = rest;
             while let Some((arg, tail)) = rest.split_first() {
                 match arg.as_str() {
                     "--prefix" => {
                         let (value, next) = take_value(tail, "--prefix", what)?;
-                        if prefix_set {
+                        if prefix.is_some() {
                             return Err(usage(format!("{what}: --prefix may occur only once")));
                         }
                         if !value.starts_with('/') {
@@ -1259,11 +1278,8 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
                                  (systemd rejects backslash executable paths)"
                             )));
                         }
-                        prefix_set = true;
-                        prefix = value.trim_end_matches('/').to_owned();
-                        if prefix.is_empty() {
-                            prefix = String::from("/");
-                        }
+                        let trimmed = value.trim_end_matches('/');
+                        prefix = Some(if trimmed.is_empty() { "/" } else { trimmed }.to_owned());
                         rest = next;
                     }
                     "--out-dir" => {
@@ -1285,6 +1301,17 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
                     other => return Err(usage(format!("{what}: unexpected '{other}'"))),
                 }
             }
+            let prefix = match prefix {
+                Some(prefix) => prefix,
+                None => default_boot_unit_prefix(std::env::current_exe().ok().as_deref(), || {
+                    match std::fs::symlink_metadata(NATIVE_BOOT_EXE) {
+                        Ok(_) => Ok(true),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                        Err(err) => Err(err),
+                    }
+                })?
+                .to_owned(),
+            };
             Ok(Command::Boot {
                 action: BootAction::Units { prefix, out_dir },
             })
@@ -1292,5 +1319,45 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
         other => Err(usage(format!(
             "boot: unknown leg '{other}' (capture|finalize|persist|units)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod native_boot_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn installed_image_selects_its_own_prefix_without_consulting_other_files() {
+        let forbidden =
+            || -> std::io::Result<bool> { panic!("exact installed image must be sufficient") };
+        assert_eq!(
+            default_boot_unit_prefix(Some(Path::new("/usr/lib/kryprobe/bin/kryprobe")), forbidden)
+                .unwrap(),
+            "/usr/lib/kryprobe"
+        );
+        assert_eq!(
+            default_boot_unit_prefix(Some(Path::new("/usr/local/bin/kryprobe")), forbidden)
+                .unwrap(),
+            "/usr/local"
+        );
+    }
+
+    #[test]
+    fn ambiguous_images_require_explicit_prefix_without_inferring_from_a_suffix() {
+        for exe in [
+            None,
+            Some(Path::new("/tmp/usr/lib/kryprobe/bin/kryprobe")),
+            Some(Path::new("/usr/bin/kryprobe")),
+        ] {
+            assert!(default_boot_unit_prefix(exe, || Ok(true)).is_err());
+            assert!(
+                default_boot_unit_prefix(exe, || Err(std::io::ErrorKind::PermissionDenied.into()))
+                    .is_err()
+            );
+            assert_eq!(
+                default_boot_unit_prefix(exe, || Ok(false)).unwrap(),
+                "/usr/local"
+            );
+        }
     }
 }

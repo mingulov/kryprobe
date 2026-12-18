@@ -28,6 +28,10 @@ any schema change requires an ADR plus a version bump.
 - Workload metadata resolution preserves the exact first fitting response while
   avoiding repeated complete JSON encodings under the 64 KiB wire budget.
 
+- The native RPM/DEB executable now generates host boot units for its own
+  installation. Custom or mixed layouts can select an explicit `--prefix`;
+  package installation still does not install units or enable services.
+
 ## 0.5.1
 
 - The package is built from the tag by GitHub Actions and has a build

@@ -768,8 +768,9 @@ flags:
   --run-root DIR     active root (default /run/kryprobe/boot)
   --store-root DIR   persistent root (default /var/lib/kryprobe/boot)
   --boot-id ID       boot id (default: /proc/sys/kernel/random/boot_id)
-  --prefix P         install prefix for unit paths (absolute; default
-                     /usr/local)
+  --prefix P         absolute install prefix for unit paths: the installed
+                     native package uses /usr/lib/kryprobe; a default tar
+                     install uses /usr/local. Specify for mixed/custom layouts.
   --out-dir DIR      write both unit files here (must exist)
 
 Each flag beats its KRYPROBE_BOOT_RUN_ROOT / KRYPROBE_BOOT_STORE_ROOT
