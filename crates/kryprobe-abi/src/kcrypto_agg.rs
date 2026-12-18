@@ -1112,48 +1112,95 @@ pub fn try_fold_vagg(lanes: &[VAgg]) -> Option<VAgg> {
 /// `identity_present` value, or a saturated/overflowing `calls`
 /// sum. Stamps stay exempt (min/max-folded, never summed).
 pub fn try_fold_vwho(lanes: &[VWho]) -> Option<VWho> {
-    let mut marked: Option<usize> = None;
-    for (i, lane) in lanes.iter().enumerate() {
-        if lane.identity_present == KWHO_IDENTITY_PRESENT {
-            if marked.is_some() {
+    let plan = WhoFold::select(
+        lanes
+            .iter()
+            .map(|l| Some((l.calls, l.first_ns, l.last_ns, l.identity_present))),
+    )?;
+    Some(plan.finish(lanes.get(plan.source)?, lanes.get(plan.winner)?))
+}
+
+/// Fold an exact packed KWHO per-CPU value without expanding every lane.
+/// All lanes still participate in checked counts, stamps and provenance.
+/// Only the unique source and latest writer need the two full identity records.
+#[must_use]
+pub fn try_fold_vwho_bytes(bytes: &[u8]) -> Option<VWho> {
+    let (lanes, tail) = bytes.as_chunks::<88>();
+    if !tail.is_empty() {
+        return None;
+    }
+    let plan = WhoFold::select(lanes.iter().map(|l| {
+        Some((
+            lane_word(l, core::mem::offset_of!(VWho, calls))?,
+            lane_word(l, core::mem::offset_of!(VWho, first_ns))?,
+            lane_word(l, core::mem::offset_of!(VWho, last_ns))?,
+            lane_u32(l, core::mem::offset_of!(VWho, identity_present))?,
+        ))
+    }))?;
+    let source = vwho_from_bytes(lanes.get(plan.source)?)?;
+    let winner = if plan.winner == plan.source {
+        source
+    } else {
+        vwho_from_bytes(lanes.get(plan.winner)?)?
+    };
+    Some(plan.finish(&source, &winner))
+}
+
+struct WhoFold {
+    source: usize,
+    winner: usize,
+    calls: u64,
+    first_ns: u64,
+    last_ns: u64,
+}
+
+impl WhoFold {
+    fn select(values: impl Iterator<Item = Option<(u64, u64, u64, u32)>>) -> Option<Self> {
+        let mut source = None;
+        let (mut calls, mut first_ns, mut last_ns, mut winner) = (0u64, u64::MAX, 0, 0);
+        for (i, lane) in values.enumerate() {
+            let (n, first, last, mark) = lane?;
+            match mark {
+                0 => {}
+                KWHO_IDENTITY_PRESENT if source.is_none() => source = Some(i),
+                _ => return None,
+            }
+            if n == u64::MAX {
                 return None;
             }
-            marked = Some(i);
-        } else if lane.identity_present != 0 {
-            return None;
+            calls = calls.checked_add(n)?;
+            if n > 0 {
+                first_ns = first_ns.min(first);
+            }
+            if last > last_ns {
+                last_ns = last;
+                winner = i;
+            }
+        }
+        Some(Self {
+            source: source?,
+            winner,
+            calls,
+            first_ns: if calls == 0 { 0 } else { first_ns },
+            last_ns,
+        })
+    }
+    fn finish(&self, source: &VWho, winner: &VWho) -> VWho {
+        VWho {
+            calls: self.calls,
+            first_ns: self.first_ns,
+            last_ns: self.last_ns,
+            uid: source.uid,
+            cgroup: source.cgroup,
+            ppid: source.ppid,
+            pcomm: source.pcomm,
+            stack: source.stack,
+            comm: winner.comm,
+            tid: winner.tid,
+            identity_present: KWHO_IDENTITY_PRESENT,
+            ..VWho::default()
         }
     }
-    let source = lanes.get(marked?)?;
-    let mut out = VWho::default();
-    let mut first = u64::MAX;
-    let mut any = false;
-    let mut best = 0usize;
-    for (i, lane) in lanes.iter().enumerate() {
-        if lane.calls == u64::MAX {
-            return None;
-        }
-        out.calls = out.calls.checked_add(lane.calls)?;
-        if lane.calls > 0 {
-            any = true;
-            first = first.min(lane.first_ns);
-        }
-        if lane.last_ns > out.last_ns {
-            out.last_ns = lane.last_ns;
-            best = i;
-        }
-    }
-    out.first_ns = if any { first } else { 0 };
-    out.uid = source.uid;
-    out.cgroup = source.cgroup;
-    out.ppid = source.ppid;
-    out.pcomm = source.pcomm;
-    out.stack = source.stack;
-    if let Some(winner) = lanes.get(best) {
-        out.comm = winner.comm;
-        out.tid = winner.tid;
-    }
-    out.identity_present = KWHO_IDENTITY_PRESENT;
-    Some(out)
 }
 
 // ---------------------------------------------------------------------------

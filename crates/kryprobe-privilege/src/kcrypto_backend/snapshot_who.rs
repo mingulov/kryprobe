@@ -6,7 +6,7 @@ use crate::btf_resolve::ConfiguredKcrypto;
 use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
 use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_SLOTS, KQSKIP_SLOTS, KWhoKey, VParams, VWho, kattrloss_fold, kqskip_fold,
-    kwho_key_from_bytes, try_fold_vwho, vparams_from_bytes, vwho_from_bytes,
+    kwho_key_from_bytes, try_fold_vwho_bytes, vparams_from_bytes,
 };
 use std::collections::HashMap;
 
@@ -45,8 +45,9 @@ pub struct WhoSnapshot {
 /// or conflicting provenance (and saturated `calls`) — callers fail
 /// the snapshot loud via `snapshot/who-provenance`, never guess from
 /// numeric zeros.
+#[cfg(test)]
 pub(crate) fn fold_vwho(lanes: &[VWho]) -> Option<VWho> {
-    try_fold_vwho(lanes)
+    kryprobe_abi::kcrypto_agg::try_fold_vwho(lanes)
 }
 
 /// Decode one `KSTACK` value (1016B = 127 LE u64 frames, zero-padded)
@@ -293,16 +294,14 @@ pub fn snapshot_who(maps: &ConfiguredKcrypto) -> Result<(Vec<WhoSnapshot>, u64),
 /// [`snapshot_who`] with a caller-held join cache (H4): quiescent
 /// rows skip all three joins; changed rows join through the
 /// within-tick `kh` dedup (same crypto identity across tgids looks
-/// up `KERR`/`KPARAMS` once per tick, not once per row). The lane
-/// buffer is hoisted out of the row loop (M8: one alloc per snapshot,
-/// not per row).
+/// up `KERR`/`KPARAMS` once per tick, not once per row). Fold the raw per-CPU
+/// slice directly without materializing a second array of caller identities.
 pub fn snapshot_who_cached(
     maps: &ConfiguredKcrypto,
     cache: &mut WhoCache,
 ) -> Result<(Vec<WhoSnapshot>, u64), SnapshotError> {
-    let (ncpu, value_len) = percpu_buffer_len(88)?;
+    let (_, value_len) = percpu_buffer_len(88)?;
     let mut out = Vec::new();
-    let mut lanes: Vec<VWho> = Vec::with_capacity(ncpu);
     let mut tick_err: HashMap<u64, (Option<i32>, Option<VParams>)> = HashMap::new();
     let mut key: Option<Vec<u8>> = None;
     loop {
@@ -321,24 +320,20 @@ pub fn snapshot_who_cached(
             errno: libc::EBADMSG,
         })?;
         // SAFETY: KWHO is PerCpuHashMap<KWhoKey, VWho>; VWho is 88B
-        // (vwho_from_bytes); ncpu is possible_cpus.
+        // per possible CPU; the map lookup allocates the full padded value.
         let raw =
             unsafe { map_lookup_bytes(&maps.loaded.maps.who, &k, value_len, "snapshot/who-val") }?;
-        lanes.clear();
-        for c in 0..ncpu {
-            let lane = raw
-                .get(c * 88..(c + 1) * 88)
-                .and_then(vwho_from_bytes)
-                .ok_or_else(|| MapOpsError::LookupFailed {
-                    stage: "snapshot/who-lane".to_owned(),
-                    errno: libc::EBADMSG,
-                })?;
-            lanes.push(lane);
+        if raw.len() != value_len {
+            return Err(MapOpsError::LookupFailed {
+                stage: "snapshot/who-lane".to_owned(),
+                errno: libc::EBADMSG,
+            }
+            .into());
         }
         // Missing/conflicting insertion provenance (or saturated
         // calls) refuses the whole snapshot: a broken post-attach
         // read must be loud, never a silent zero identity.
-        let val = fold_vwho(&lanes).ok_or_else(|| MapOpsError::LookupFailed {
+        let val = try_fold_vwho_bytes(&raw).ok_or_else(|| MapOpsError::LookupFailed {
             stage: "snapshot/who-provenance".to_owned(),
             errno: libc::EBADMSG,
         })?;
