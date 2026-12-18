@@ -43,6 +43,9 @@ any schema change requires an ADR plus a version bump.
   installation. Custom or mixed layouts can select an explicit `--prefix`;
   package installation still does not install units or enable services.
 
+- Replay large canonical API-return session archives from a file or pipe;
+  complete and interrupted receipts preserve their status and bytes.
+
 ## 0.5.1
 
 - The package is built from the tag by GitHub Actions and has a build

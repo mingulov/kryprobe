@@ -80,7 +80,14 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
   everything else streams legacy byte-identically (a pretty
   workload doc past 1 MiB surfaces the legacy diagnostic, which
   differs from `TooLarge`; a first line past 1 MiB fails closed
-  with `line too large`, exit 2, empty stdout). A
+  with `line too large`, exit 2, empty stdout). Compact API-return session
+  v1/v2 files have a separate 64 MiB input limit. Above 1 MiB, use the
+  original bytes written by KryProbe or compact JSON with its registered
+  schema first. The writer places its schema *after* the rows; replay
+  recognizes its bounded metadata preamble and still validates the whole
+  session. Large, reformatted documents with arbitrary key order are not
+  promised. Neither the workload-document nor the JSONL record limit changes.
+
   A `kryprobe.kcrypto.lifecycle-session/v1` marker replays the
   stored session over the same handle with no workload cap (bounded
   per line only): the whole stream validates first, then the stored
