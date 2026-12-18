@@ -79,11 +79,11 @@ jobs:
             printf 'BPF compiler: `%s`\n' "$(rustc +nightly-2026-09-16 --version)"
             echo "Complete bundle manifest SHA-256: \`$digest\`"
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Check native artifacts ignore input Rust license mtimes
+      - name: Check deterministic native package permissions and notice mtimes
         env:
           KRYPROBE_TEST_PORTABLE_STAGE: ${{ runner.temp }}/stage
           KRYPROBE_TEST_PACKAGE_VENDOR: ${{ runner.temp }}/vendor
-        run: python3 -B -m unittest discover -s tests/release -p test_native_packages.py -k ignore_rust_notice_mtime
+        run: python3 -B -m unittest discover -s tests/release -p test_native_packages.py -k ignore_notice_metadata_and_caller_umask
       - name: Install, validate all six bytesets, replay and uninstall on both OS floors
         env:
           BUILT_TAG: ${{ steps.build.outputs.tag }}

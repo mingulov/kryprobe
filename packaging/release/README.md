@@ -367,9 +367,11 @@ kernel, hook, BTF, privilege and loss verification. The existing native
 target and privileged project CI are unchanged.
 
 `SOURCE_DATE_EPOCH` defaults to the packaging checkout's commit time.
-Native packages record that epoch for copied notices instead of inheriting
-timestamps from the installed Rust toolchain or dependency notices. This
-does not change notice contents or staged payload bytes. Repeatability of
+Native packages record that epoch and standard read-only notice permissions
+(0644 files, 0755 directories) instead of inheriting toolchain metadata.
+The native packager uses a 022 umask only in its own assembly process for
+manuals and package scaffolding. Neither rule changes notice contents,
+staged runtime payloads, nor the invoking shell's umask. Repeatability of
 packaging *the same staged bytes* is distinct from reproducibility of
 rebuilding the whole Rust/BPF toolchain. This workflow
 uploads unsigned review candidates as Actions artifacts, never GitHub

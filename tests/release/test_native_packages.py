@@ -7,6 +7,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -37,7 +38,7 @@ class PortableNativeArtifacts(unittest.TestCase):
         and os.environ.get("KRYPROBE_TEST_PACKAGE_VENDOR"),
         "requires the trusted stage and complete vendored notices from portable CI",
     )
-    def test_native_artifacts_ignore_rust_notice_mtime(self):
+    def test_native_artifacts_ignore_notice_metadata_and_caller_umask(self):
         stage = Path(os.environ["KRYPROBE_TEST_PORTABLE_STAGE"]).resolve()
         vendor = Path(os.environ["KRYPROBE_TEST_PACKAGE_VENDOR"]).resolve()
         rust = Path(subprocess.check_output(
@@ -61,39 +62,92 @@ class PortableNativeArtifacts(unittest.TestCase):
             env = dict(os.environ, SOURCE_DATE_EPOCH=str(epoch),
                        KRYPROBE_NOTICE_TEST_SYSROOT=str(root / "sysroot"),
                        PATH=str(root) + os.pathsep + os.environ["PATH"])
-            for label, timestamp in (("a", epoch - 20), ("b", epoch - 10)):
-                # Same source inode/path and bytes. Only this pre-epoch mtime
-                # differs; package tools normally clamp newer files only.
-                os.utime(notice, (epoch, timestamp))
-                opts = ["--stage", stage, "--vendor", vendor, "--out", root / label]
-                result = subprocess.run(
-                    [sys.executable, "-B", SOURCE / "packaging/build-native.py", *opts],
-                    env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(notice.stat().st_mtime, timestamp)
-                self.assertEqual(notice.read_bytes(), before)
-            left, right = root / "a", root / "b"
-            names = sorted(p.name for p in left.iterdir())
-            self.assertEqual(names, sorted(p.name for p in right.iterdir()))
-            self.assertEqual(len(names), 6)
-            self.assertIn("SHA256SUMS", names)
-            self.assertEqual(sum(name.endswith((".rpm", ".deb")) for name in names), 2)
-            differences = [name for name in names
-                           if not filecmp.cmp(left / name, right / name, shallow=False)]
-            self.assertEqual(differences, [],
-                             "Rust license input mtime affected released artifact bytes")
-            rel = "usr/share/licenses/kryprobe/rust-licenses/MIT.txt"
+            # Independent changes relative to an otherwise identical package build.
+            variants = (
+                ("baseline", epoch - 20, 0o644, 0o755, 0o022),
+                ("mtime", epoch - 10, 0o644, 0o755, 0o022),
+                ("file-mode", epoch - 20, 0o600, 0o755, 0o022),
+                ("directory-mode", epoch - 20, 0o644, 0o700, 0o022),
+                ("restricted-caller", epoch - 20, 0o644, 0o755, 0o077),
+                ("group-caller", epoch - 20, 0o644, 0o755, 0o002),
+            )
+            left = root / "baseline"
+            for label, timestamp, file_mode, dir_mode, mask in variants:
+                with self.subTest(input=label):
+                    notice.chmod(file_mode)
+                    notice.parent.chmod(dir_mode)
+                    os.utime(notice, (epoch, timestamp))
+                    target = root / label
+                    opts = ["--stage", stage, "--vendor", vendor, "--out", target]
+                    result = subprocess.run(
+                        [sys.executable, "-B", SOURCE / "packaging/build-native.py", *opts],
+                        env=env, umask=mask, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(notice.stat().st_mtime, timestamp)
+                    self.assertEqual(stat.S_IMODE(notice.stat().st_mode), file_mode)
+                    self.assertEqual(stat.S_IMODE(notice.parent.stat().st_mode), dir_mode)
+                    self.assertEqual(notice.read_bytes(), before)
+                    names = sorted(p.name for p in left.iterdir())
+                    self.assertEqual(names, sorted(p.name for p in target.iterdir()))
+                    self.assertEqual(len(names), 6)
+                    self.assertIn("SHA256SUMS", names)
+                    self.assertEqual(sum(name.endswith((".rpm", ".deb")) for name in names), 2)
+                    differences = [name for name in names
+                                   if not filecmp.cmp(left / name, target / name, shallow=False)]
+                    self.assertEqual(differences, [], "packaging ambient inputs changed artifact bytes")
+
+            directory = "usr/share/licenses/kryprobe/rust-licenses"
+            rel = directory + "/MIT.txt"
             rpm, = left.glob("*.rpm")
-            rpm_files = dict(line.rsplit("\t", 1) for line in subprocess.check_output(
-                ["rpm", "-qp", "--qf", "[%{FILENAMES}\t%{FILEMTIMES}\n]", rpm],
-                text=True).splitlines())
-            self.assertEqual(rpm_files["/" + rel], str(epoch))
+            rpm_fields = "%{FILENAMES}\t%{FILEMTIMES}\t%{FILEMODES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\n"
+            rpm_files = {}
+            for line in subprocess.check_output(
+                ["rpm", "-qp", "--qf", "[" + rpm_fields + "]", rpm], text=True
+            ).splitlines():
+                path, mtime, mode, owner, group = line.split("\t")
+                rpm_files[path] = (int(mtime), stat.S_IMODE(int(mode)), owner, group)
+            self.assertEqual(rpm_files["/" + rel], (epoch, 0o644, "root", "root"))
+            self.assertEqual(rpm_files["/" + directory], (epoch, 0o755, "root", "root"))
             deb, = left.glob("*.deb")
-            deb_tar = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", deb])
-            with tarfile.open(fileobj=io.BytesIO(deb_tar)) as payload:
+            data = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", deb])
+            with tarfile.open(fileobj=io.BytesIO(data)) as payload:
+                dirs = (".", "./usr", "./usr/bin", "./usr/lib", "./usr/share",
+                        "./usr/share/doc", "./usr/share/licenses", "./" + directory)
+                for path in dirs:
+                    node = payload.getmember(path)
+                    self.assertTrue(node.isdir(), path)
+                    self.assertEqual((node.mode, node.uid, node.gid), (0o755, 0, 0), path)
+                for path in ("./" + rel, "./usr/share/doc/kryprobe/README.md"):
+                    node = payload.getmember(path)
+                    self.assertTrue(node.isfile(), path)
+                    self.assertEqual((node.mode, node.uid, node.gid), (0o644, 0, 0), path)
                 member = payload.getmember("./" + rel)
                 self.assertEqual(member.mtime, epoch)
                 self.assertEqual(payload.extractfile(member).read(), before)
+            data = subprocess.check_output(["dpkg-deb", "--ctrl-tarfile", deb])
+            with tarfile.open(fileobj=io.BytesIO(data)) as control:
+                for path, expected in ((".", 0o755), ("./control", 0o644)):
+                    node = control.getmember(path)
+                    self.assertEqual((node.mode, node.uid, node.gid), (expected, 0, 0), path)
+
+    def test_notice_normalization_refuses_link_without_changing_its_target(self):
+        spec = importlib.util.spec_from_file_location("native", SOURCE / "packaging/build-native.py")
+        native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            notices = root / "notices"
+            notices.mkdir()
+            outside = root / "outside"
+            outside.write_text("unchanged")
+            outside.chmod(0o600)
+            timestamp = 1790000010
+            os.utime(outside, (timestamp, timestamp))
+            (notices / "fixture-link").symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "unexpected notice type"):
+                native.normalize_notices(notices, 1790000000)
+            self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o600)
+            self.assertEqual(outside.stat().st_mtime, timestamp)
 
     def test_installed_readme_and_operator_notes_have_local_link_targets(self):
         # Exercise the shipping installer layout. Stub only unrelated child
