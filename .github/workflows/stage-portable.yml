@@ -40,7 +40,14 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version"
           [[ "$version" != 0.[0-5].* ]]
-          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = "true"
+          # Draft releases are invisible to a read-only token, so a draft
+          # check here always fails; the write-privileged stage job below
+          # still requires an existing draft. Resolve the tag itself
+          # read-only instead (exact match; ls-remote patterns also match
+          # suffixes such as refs/original/...).
+          actual=$(git ls-remote "https://github.com/$GH_REPO.git" "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}" |
+            awk -v want="refs/tags/$GITHUB_REF_NAME" '$2==want {raw=$1} $2==want"^{}" {peeled=$1} END {print (peeled ? peeled : raw)}')
+          test "$actual" = "$GITHUB_SHA"
           ci=$(gh run list --workflow ci.yml --event push --commit "$GITHUB_SHA" --limit 100 \
             --json databaseId,status,conclusion --jq '[.[]|select(.status=="completed" and .conclusion=="success")][0].databaseId // empty')
           [[ "$ci" =~ ^[1-9][0-9]+$ ]]
