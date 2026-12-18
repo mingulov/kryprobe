@@ -39,6 +39,20 @@ class Bundle(unittest.TestCase):
         p = self.check()
         self.assertEqual(p.returncode, 0, p.stderr)
 
+    def test_streamed_member_binds_its_trailing_byte(self):
+        member = self.root / NAMES[2]
+        prefix = b"fixed payload" * 100_000
+        member.write_bytes(prefix + b"A")
+        expected = "".join(f"{digest((self.root / n).read_bytes())}  {n}\n"
+                           for n in sorted(NAMES)).encode()
+        self.manifest.write_bytes(expected)
+        pin = digest(expected)
+        self.assertEqual(self.check(pin=pin).returncode, 0)
+        member.write_bytes(prefix + b"B")
+        result = self.check(pin=pin)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SHA256SUMS does not match", result.stderr)
+
     def test_reject_missing_or_extra_or_wrong_version_assets(self):
         (self.root / NAMES[-1]).unlink()
         self.assertGreater(self.check().returncode, 0)

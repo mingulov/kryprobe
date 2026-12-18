@@ -6,6 +6,18 @@ set -eu
 . /etc/os-release
 case "$1:$ID:$VERSION_ID" in
     rpm:almalinux:9.0)
+        # Exercise the documented offline verifier on the real floor interpreter
+        # before installation. This CI pin comes from our separate build step;
+        # release consumers must obtain theirs from a trusted independent source.
+        python3 --version
+        python3 -B /verify-bundle.py "$2" /artifacts "$3"
+        if python3 -B /verify-bundle.py "$2" /artifacts \
+            0000000000000000000000000000000000000000000000000000000000000000 \
+            2>/tmp/kp-wrong-pin; then
+            echo "floor verifier accepted wrong pin" >&2; exit 1
+        fi
+        grep -Fq 'differs from the independently reviewed checksum' /tmp/kp-wrong-pin
+        echo "qualified old Python bundle verifier: exact set accepted, wrong pin refused"
         rpm --version
         rpm -Uvh /artifacts/*.rpm
         rpm -V kryprobe
