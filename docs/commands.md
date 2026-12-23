@@ -120,6 +120,14 @@ Arguments must be valid UTF-8 (exit 2).
   | truncated verdict | verdict + receipt + coverage | `stored receipt reports truncation` | 2 |
   | any finding (incl. missing receipt) | empty | `N finding(s)` listing | 2 |
 
+  A replayed `kryprobe.event/v0` session also exits on the stored
+  evidence: 0 when it ended `OBSERVED`; 3, with the reason on stderr,
+  when it ended with a weaker verdict or has a `session_start` but no
+  `session_end`. The writer puts the gap records last, so a stream that
+  was cut short is not evidence of complete coverage. Streams without a
+  `session_start` (`selftest synthetic`, old import shells) exit 0 when
+  they validate.
+
   Replayed workload reports exit on the stored evidence
   (0 asserted-complete, 3 on stored gaps or raw IDs — with no
   helper and no host queries, so replay-after-exit renders

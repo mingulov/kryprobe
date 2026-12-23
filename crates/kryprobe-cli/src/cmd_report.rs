@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `report`: validate a stream, then render its summary (exit 0 or 2);
+//! `report`: validate a stream, then render its summary (exit 0, 2, or
+//! 3 when the stored session is partial or cut short);
 //! plus `report --system`: one live capture rendered human or JSON
 //! (exit 0 complete, 3 partial, 4 unusable, 1 internal).
 //!
@@ -718,16 +719,97 @@ fn run_report_file_lifecycle(
     }
 }
 
-/// The historical streaming JSONL path over an open reader,
-/// byte-identical (same findings, same render gate, same drift
-/// checks — the file form only ever opened, then read).
+/// How an event-v0 stream ends, observed on the bytes the validator
+/// consumes. The live writer puts the coverage gaps and the verdict last,
+/// so a stream cut short renders fully covered unless its missing end is
+/// noticed. Streams without `session_start` (self-test, import shell)
+/// make no session claim.
+struct SessionEndScan<R> {
+    inner: R,
+    line: Vec<u8>,
+    open: bool,
+    weak_verdict: Option<String>,
+}
+
+impl<R> SessionEndScan<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            line: Vec::new(),
+            open: false,
+            weak_verdict: None,
+        }
+    }
+
+    fn end_line(&mut self) {
+        if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&self.line) {
+            match record["kind"].as_str() {
+                Some("session_start") => self.open = true,
+                Some("session_end") => {
+                    self.open = false;
+                    if let Some(verdict) = record["payload"]["verdict"].as_str()
+                        && verdict != "OBSERVED"
+                    {
+                        self.weak_verdict = Some(verdict.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.line.clear();
+    }
+
+    /// Why the stream proves less than a complete session, if it does.
+    fn gap(mut self) -> Option<String> {
+        self.end_line();
+        if self.open {
+            return Some("session_end missing; the stream was cut short".to_owned());
+        }
+        self.weak_verdict
+            .map(|verdict| format!("the stored session ended {verdict}"))
+    }
+}
+
+impl<R: BufRead> Read for SessionEndScan<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.fill_buf()?.read(buf)?;
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl<R: BufRead> BufRead for SessionEndScan<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        // The buffer handed out by `fill_buf` is still there.
+        let taken = self
+            .inner
+            .fill_buf()
+            .map_or_else(|_| Vec::new(), |buf| buf[..amount].to_vec());
+        self.inner.consume(amount);
+        for part in taken.split_inclusive(|byte| *byte == b'\n') {
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.end_line();
+            }
+        }
+    }
+}
+
+/// The streaming JSONL path over an open reader: findings refuse (2), a
+/// session that ended weaker than `OBSERVED` or never ended is partial
+/// (3), like the live command that wrote it.
 fn run_report_file_legacy(
     reader: impl BufRead,
     file: &Path,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    let (findings, summary) = kryprobe_report::validate_and_render_reader_resolved(reader);
+    let mut reader = SessionEndScan::new(reader);
+    let (findings, summary) = kryprobe_report::validate_and_render_reader_resolved(&mut reader);
     if !findings.is_empty() {
         let _ = writeln!(
             stderr,
@@ -741,7 +823,16 @@ fn run_report_file_legacy(
         return 2;
     }
     match summary {
-        Some(summary) => emit_stdout_text(stdout, stderr, "report", &summary, 0),
+        Some(summary) => {
+            let code = match reader.gap() {
+                Some(gap) => {
+                    let _ = writeln!(stderr, "report: partial evidence: {gap}");
+                    3
+                }
+                None => 0,
+            };
+            emit_stdout_text(stdout, stderr, "report", &summary, code)
+        }
         // Unreachable in practice (`None` always rides an `Unreadable`
         // finding, handled above); fail closed without rendering.
         None => {

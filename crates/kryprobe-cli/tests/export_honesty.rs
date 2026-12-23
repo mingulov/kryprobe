@@ -291,10 +291,15 @@ fn replay_never_strengthens_coverage() {
         .args(["report", file.to_str().expect("utf-8")])
         .output()
         .expect("spawn kryprobe");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "a stored PARTIAL session is not success: {stderr}"
+    );
     assert!(
-        output.status.success(),
-        "report exits 0: {}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("the stored session ended PARTIAL"),
+        "{stderr}"
     );
     let summary = String::from_utf8(output.stdout).expect("utf-8");
     // Unknown in, unknown out: replay must reproduce the input
@@ -377,6 +382,30 @@ fn complete_stream_replays_complete() {
         summary.contains("aggregate_counts: complete;"),
         "complete stays complete:\n{summary}"
     );
+}
+
+/// Gap records and the verdict close the stream, so a capture cut at a
+/// line boundary (`| head`, full disk) must not replay as complete.
+#[test]
+fn stream_without_session_end_is_not_complete() {
+    let obs = decode_agg(agg_spec(KRES_ERR, 5, 0, 5));
+    let text =
+        kryprobe_report::live_render::render_live_jsonl(&[obs], &live_like_coverage(), false)
+            .expect("renders");
+    let cut: String = text.split_inclusive('\n').take(2).collect();
+    let dir = kryprobe_testkit::TempDir::named("replay-cut").expect("scratch");
+    let file = dir.path().join("cut.jsonl");
+    // With and without the newline of its last record.
+    for content in [cut.as_str(), cut.trim_end()] {
+        std::fs::write(&file, content).expect("write");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_kryprobe"))
+            .args(["report", file.to_str().expect("utf-8")])
+            .output()
+            .expect("spawn kryprobe");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("session_end missing"), "{stderr}");
+    }
 }
 
 /// A real base-emitted import shell (retired `import` output, kept
