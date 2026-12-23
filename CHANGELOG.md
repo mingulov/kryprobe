@@ -116,6 +116,8 @@ version bump.
 
 - `doctor` says what to do next when a host is not ready. It no longer claims
   that the kernel supports BPF tokens when the kernel refused to say.
+- `doctor` no longer says `token_delegated: failed` to an ordinary user, who is
+  not allowed to look for a token.
 - `inspect` works for processes whose name or paths are not valid UTF-8, and
   describes the program file, not the link to it in `/proc`.
 - `-h` works like `--help`. The help texts are shorter and say what each exit

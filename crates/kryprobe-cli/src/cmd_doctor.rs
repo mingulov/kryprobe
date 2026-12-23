@@ -140,9 +140,10 @@ fn token_delegated_outcome_at(
         PinState::PresentUnverified { reason } => {
             ProbeOutcome::failed(format!("token pin {} unverified: {reason}", path.display()))
         }
-        PinState::Unknown { reason } => {
-            ProbeOutcome::failed(format!("token pin {} unknown: {reason}", path.display()))
-        }
+        PinState::Unknown { reason } => ProbeOutcome::skipped(format!(
+            "cannot see whether a token is pinned at {}: {reason}",
+            path.display()
+        )),
         PinState::Usable | PinState::Absent => ProbeOutcome::skipped(format!(
             "no token pin at {}; no effective BPF capability",
             path.display()
@@ -1423,6 +1424,14 @@ mod tests {
         assert!(
             matches!(row.outcome, ProbeOutcome::Denied { .. }),
             "regular file denies: {}",
+            human_outcome(&row.outcome)
+        );
+        // The place cannot be looked at, as `/sys/fs/bpf` for an ordinary
+        // user: nothing was tested, so nothing failed.
+        let row = token_delegated_row_at(&file.join("token"), &[]);
+        assert!(
+            matches!(row.outcome, ProbeOutcome::Skipped { .. }),
+            "uninspectable place skips: {}",
             human_outcome(&row.outcome)
         );
         // Caps rescue either shape (the pass arm is pin-independent).
