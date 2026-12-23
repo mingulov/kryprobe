@@ -24,6 +24,8 @@ commands:
                                continuous system-wide observe (live kcrypto)
   report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                bounded system-wide capture + render (live kcrypto)
+  report --system --interval N [--duration N] [--format human|jsonl] [--out F] [--token PATH]
+                               long capture that reports every N seconds
   library-counts --system --duration N
                                separate count-only kernel-library entries (JSON, 1..300s)
   report FILE                  validate + render a JSONL stream or workload report
@@ -617,11 +619,17 @@ exits: 0 complete coverage; 1 internal failure; 2 usage/invalid
 const REPORT_HELP: &str = "\
 usage: kryprobe report FILE
        kryprobe report --compare-rng-reference FILE
+       kryprobe report --system --interval N [--duration N] [--format human|jsonl] [--out F] [--token PATH]
        kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out FILE] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
 Validate + render a stream or stored workload report (FILE), or
 bounded system-wide capture + render (live mode needs --system;
 default window 60s).
+
+--interval N reports every N seconds (1..=86400) and runs until --duration is
+over or it is stopped (Ctrl-C, SIGTERM). Each call is in exactly one interval,
+and each interval says whether something is missing. JSON lines are appended to
+--out; renaming the file (log rotation) starts a new one.
 
 Offline --compare-rng-reference: compare measured return counts with the documented
 RHEL 10.3 field reference. JSON only; no inferred reseeds or random-byte estimate.

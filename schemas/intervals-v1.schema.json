@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KryProbe interval capture v1",
+  "description": "One line of a kryprobe.intervals/v1 stream (ADR-0017).",
+  "oneOf": [
+    {"$ref": "#/$defs/start"},
+    {"$ref": "#/$defs/calls"},
+    {"$ref": "#/$defs/interval"},
+    {"$ref": "#/$defs/rotated"},
+    {"$ref": "#/$defs/end"}
+  ],
+  "$defs": {
+    "schema": {"const": "kryprobe.intervals/v1"},
+    "session": {"type": "string", "minLength": 1},
+    "count": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "id32": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "number": {"type": "integer", "minimum": 1},
+    "time": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "start": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record", "schema", "session", "part", "next_seq", "version", "kernel", "boot_id", "time",
+        "monotonic_ns", "interval_seconds", "duration_seconds", "hooks_expected", "hooks_attached",
+        "hooks_unavailable", "caller_rows_max", "removes_ended_processes", "calls_before_start"
+      ],
+      "properties": {
+        "record": {"const": "start"},
+        "schema": {"$ref": "#/$defs/schema"},
+        "session": {"$ref": "#/$defs/session"},
+        "part": {"$ref": "#/$defs/number"},
+        "next_seq": {"$ref": "#/$defs/number"},
+        "version": {"type": "string"},
+        "kernel": {"type": "string"},
+        "boot_id": {"type": "string"},
+        "time": {"$ref": "#/$defs/time"},
+        "monotonic_ns": {"$ref": "#/$defs/count"},
+        "interval_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "duration_seconds": {"type": ["integer", "null"], "minimum": 1, "maximum": 86400},
+        "hooks_expected": {"$ref": "#/$defs/count"},
+        "hooks_attached": {"$ref": "#/$defs/count"},
+        "hooks_unavailable": {"type": "array", "items": {"type": "string"}},
+        "caller_rows_max": {"$ref": "#/$defs/number"},
+        "removes_ended_processes": {"type": "boolean"},
+        "calls_before_start": {"$ref": "#/$defs/count"}
+      }
+    },
+    "calls": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record", "schema", "session", "seq", "family", "algorithm", "driver", "operation", "result",
+        "context", "calls", "bytes", "tgid", "comm", "uid", "cgroup_id", "process_start_ns", "last_ns"
+      ],
+      "properties": {
+        "record": {"const": "calls"},
+        "schema": {"$ref": "#/$defs/schema"},
+        "session": {"$ref": "#/$defs/session"},
+        "seq": {"$ref": "#/$defs/number"},
+        "family": {"type": "string"},
+        "algorithm": {"type": "string"},
+        "driver": {"type": ["string", "null"]},
+        "operation": {"type": "string"},
+        "result": {"type": "string"},
+        "context": {"type": "string"},
+        "calls": {"$ref": "#/$defs/count"},
+        "bytes": {"$ref": "#/$defs/count"},
+        "tgid": {"$ref": "#/$defs/id32"},
+        "comm": {"type": ["string", "null"]},
+        "uid": {"$ref": "#/$defs/id32"},
+        "cgroup_id": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+        "process_start_ns": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+        "last_ns": {"$ref": "#/$defs/count"}
+      }
+    },
+    "interval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record", "schema", "session", "seq", "start_time", "end_time", "start_ns", "end_ns",
+        "read_ns", "rows", "calls", "complete", "loss"
+      ],
+      "properties": {
+        "record": {"const": "interval"},
+        "schema": {"$ref": "#/$defs/schema"},
+        "session": {"$ref": "#/$defs/session"},
+        "seq": {"$ref": "#/$defs/number"},
+        "start_time": {"$ref": "#/$defs/time"},
+        "end_time": {"$ref": "#/$defs/time"},
+        "start_ns": {"$ref": "#/$defs/count"},
+        "end_ns": {"$ref": "#/$defs/count"},
+        "read_ns": {"$ref": "#/$defs/count"},
+        "rows": {"$ref": "#/$defs/count"},
+        "calls": {"$ref": "#/$defs/count"},
+        "complete": {"type": "boolean"},
+        "loss": {"type": "array", "items": {"$ref": "#/$defs/loss"}}
+      },
+      "if": {"properties": {"complete": {"const": true}}},
+      "then": {"properties": {"loss": {"maxItems": 0}}},
+      "else": {"properties": {"loss": {"minItems": 1}}}
+    },
+    "loss": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "count"],
+      "properties": {
+        "reason": {
+          "enum": [
+            "caller_table_full", "algorithm_table_full", "unnamed_queued", "unreadable_calls",
+            "skipped_probes", "hooks_not_attached", "calls_still_running"
+          ]
+        },
+        "count": {"oneOf": [{"$ref": "#/$defs/number"}, {"type": "null"}]}
+      }
+    },
+    "rotated": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record", "schema", "session", "next_part", "next_seq", "time"],
+      "properties": {
+        "record": {"const": "rotated"},
+        "schema": {"$ref": "#/$defs/schema"},
+        "session": {"$ref": "#/$defs/session"},
+        "next_part": {"type": "integer", "minimum": 2},
+        "next_seq": {"$ref": "#/$defs/number"},
+        "time": {"$ref": "#/$defs/time"}
+      }
+    },
+    "end": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record", "schema", "session", "reason", "time", "intervals", "incomplete_intervals",
+        "calls", "unexplained_calls"
+      ],
+      "properties": {
+        "record": {"const": "end"},
+        "schema": {"$ref": "#/$defs/schema"},
+        "session": {"$ref": "#/$defs/session"},
+        "reason": {"enum": ["duration", "sigint", "sigterm"]},
+        "time": {"$ref": "#/$defs/time"},
+        "intervals": {"$ref": "#/$defs/count"},
+        "incomplete_intervals": {"$ref": "#/$defs/count"},
+        "calls": {"$ref": "#/$defs/count"},
+        "unexplained_calls": {"type": ["integer", "null"]}
+      }
+    }
+  }
+}

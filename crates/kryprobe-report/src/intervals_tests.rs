@@ -295,3 +295,65 @@ fn text_output_cannot_be_forged_by_a_command_name() {
     assert_eq!(text.lines().count(), 3, "{text}");
     assert!(!text.contains('\u{1b}'));
 }
+
+#[test]
+fn the_published_schema_names_the_same_fields() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../schemas/intervals-v1.schema.json"))
+            .expect("schema");
+    let keys = |value: &serde_json::Value| {
+        let mut keys: Vec<String> = match value {
+            serde_json::Value::Object(map) => map.keys().cloned().collect(),
+            serde_json::Value::Array(list) => list
+                .iter()
+                .map(|key| key.as_str().expect("name").to_owned())
+                .collect(),
+            _ => panic!("neither names nor fields"),
+        };
+        keys.sort();
+        keys
+    };
+    let loss = Loss {
+        reason: LossReason::SkippedProbes,
+        count: None,
+    };
+    let records = [
+        start(1, 1),
+        calls(1, "curl", 1),
+        interval(1, 0, 0, vec![loss.clone()]),
+        rotated(2, 2),
+        end(1, 0, 0, None),
+    ];
+    let mut kinds = Vec::new();
+    for record in records {
+        let value = serde_json::to_value(record).expect("record");
+        let kind = value["record"].as_str().expect("kind").to_owned();
+        let definition = &schema["$defs"][&kind];
+        assert_eq!(keys(&value), keys(&definition["required"]), "{kind}");
+        assert_eq!(keys(&value), keys(&definition["properties"]), "{kind}");
+        kinds.push(serde_json::json!({"$ref": format!("#/$defs/{kind}")}));
+    }
+    assert_eq!(schema["oneOf"], serde_json::Value::Array(kinds));
+    let definition = &schema["$defs"]["loss"];
+    let value = serde_json::to_value(loss).expect("loss");
+    assert_eq!(keys(&value), keys(&definition["required"]));
+    let reasons = [
+        LossReason::CallerTableFull,
+        LossReason::AlgorithmTableFull,
+        LossReason::UnnamedQueued,
+        LossReason::UnreadableCalls,
+        LossReason::SkippedProbes,
+        LossReason::HooksNotAttached,
+        LossReason::CallsStillRunning,
+    ];
+    assert_eq!(
+        definition["properties"]["reason"]["enum"],
+        serde_json::to_value(reasons).expect("reasons")
+    );
+    for reason in reasons {
+        assert_eq!(
+            serde_json::to_value(reason).expect("reason"),
+            reason.as_str()
+        );
+    }
+}

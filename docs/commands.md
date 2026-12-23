@@ -32,6 +32,7 @@ kryprobe selftest bpf [--calls N] [--out FILE]
 kryprobe selftest token-smoke
 kryprobe watch --system [--source S] [--duration N] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--source S] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F] [--exclude-selftest] [--require-ready --session-out FILE]
+kryprobe report --system --interval N [--duration N] [--format human|jsonl] [--out FILE] [--token PATH]
 kryprobe report FILE
 kryprobe report --compare-rng-reference FILE
 kryprobe library-counts --system --duration N    # JSON, 1..300 seconds
@@ -45,6 +46,9 @@ kryprobe boot units [--prefix P] [--out-dir DIR]
 kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 ```
 
+- `report --system --interval N` reports every N seconds until it is
+  stopped, for captures of hours or days. See
+  [Capture for hours or days](interval-capture.md).
 - `library-counts` is an opt-in system-wide entry counter for two fixed
   kernel-library symbols, independent of the default Crypto API profile. It
   never collects parameters, identifiers or traffic and never loads a kernel

@@ -153,6 +153,12 @@ account for every call, the row keeps its count and reads `cgroup_id` `"0"`,
 A workload row's `key_length` belongs to the row's algorithm and driver.
 It does not show that this workload set or used a key of that length.
 
+## `report --system --interval N --format jsonl`
+
+One `kryprobe.intervals/v1` record per line. See
+[Capture for hours or days](interval-capture.md) for the reading rules and
+`schemas/intervals-v1.schema.json` for the fields.
+
 ## JSON-mode audit trail (stderr, 4B-M4)
 
 `report --system --format json|jsonl` emits one structured stderr
