@@ -48,6 +48,69 @@ fn help_case() {
     assert!(stdout_of(&output).contains("usage:"));
 }
 
+/// `-h` is what people type first; it must never open a file of that name.
+#[test]
+fn short_help_flag_case() {
+    assert_eq!(run(&["-h"]).stdout, run(&["--help"]).stdout);
+    let output = run(&["report", "-h"]);
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    assert_eq!(output.stdout, run(&["report", "--help"]).stdout);
+}
+
+/// The reason must stay on the screen: a mistake in one command shows the
+/// usage of that command, not the list of all commands.
+#[test]
+fn usage_error_shows_only_the_command_in_question() {
+    let output = run(&["report", "--system", "--out"]);
+    assert_eq!(output.status.code(), Some(2));
+    let text = stderr_of(&output);
+    assert!(text.starts_with("report: --out needs a value\n"), "{text}");
+    assert!(text.contains("usage: kryprobe report FILE"), "{text}");
+    assert!(text.contains("kryprobe report --help"), "{text}");
+    assert!(!text.contains("commands:"), "{text}");
+    // Without a known command, the list of commands is the answer.
+    for args in [&[][..], &["frobnicate"][..]] {
+        assert!(stderr_of(&run(args)).contains("commands:"), "{args:?}");
+    }
+}
+
+/// KryProbe's own result documents look like input for `report FILE`.
+#[test]
+fn replay_names_a_finished_report_case() {
+    let scratch = kryprobe_testkit::TempDir::named("finished-output").unwrap();
+    for (name, document) in [
+        (
+            "report --format json",
+            r#"{"observations":[],"capture_window":{}}"#,
+        ),
+        (
+            "library-counts",
+            r#"{"schema":"kryprobe/library-entry-counts/v2"}"#,
+        ),
+    ] {
+        let file = scratch.path().join("result.json");
+        std::fs::write(&file, document).unwrap();
+        let output = run(&["report", file.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(2));
+        let text = stderr_of(&output);
+        assert!(text.contains(&format!("the output of {name}")), "{text}");
+        assert!(!text.contains("missing key"), "{text}");
+    }
+}
+
+/// `degraded: caps` alone does not say what to do.
+#[test]
+fn degraded_doctor_names_the_next_step() {
+    let output = run(&["doctor"]);
+    let stdout = stdout_of(&output);
+    let last = stdout.lines().last().expect("doctor prints");
+    if output.status.code() == Some(0) {
+        assert_eq!(last, "verdict: ready");
+    } else {
+        assert!(last.starts_with("next: "), "{stdout}");
+    }
+}
+
 #[test]
 fn backends_golden_case() {
     let output = run(&["backends"]);

@@ -9,6 +9,7 @@ on:
       - "packaging/**"
       # The native packages ship these manual and license inputs.
       - "README.md"
+      - "CHANGELOG.md"
       - "ROADMAP.md"
       - "SECURITY.md"
       - "docs/**"

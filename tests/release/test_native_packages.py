@@ -165,7 +165,10 @@ class PortableNativeArtifacts(unittest.TestCase):
                 native.populate(Path(work), Path(work), root, "test")
             doc = root / "usr/share/doc/kryprobe"
             seeds = [doc / p for p in ("README.md", "SECURITY.md", "docs/commands.md", "docs/kcrypto-support.md",
-                "docs/decisions/ADR-0016.md", "schemas/library-entry-counts-v1.schema.json")]
+                "docs/kcrypto-quickstart.md", "docs/interval-capture.md",
+                "docs/decisions/ADR-0016.md", "schemas/intervals-v1.schema.json",
+                "schemas/library-entry-counts-v1.schema.json",
+                "schemas/library-entry-counts-v2.schema.json")]
             for f in seeds:
                 self.assertTrue(f.is_file(), f"operator guide not installed: {f.relative_to(doc)}")
             # Resolve ordinary inline Markdown links, including wrapped labels

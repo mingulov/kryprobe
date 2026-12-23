@@ -98,7 +98,7 @@ Top-level keys (pinned order): `observations`, `coverage`,
 only under `--exclude-selftest`. `verdict` is
 `{"status": "complete"|"partial", "missing": [str], "interrupted": bool}`
 with `missing` naming the uncovered kp2 dimensions in core order
-and `interrupted` naming a SIGINT-cut window (a clean partial and
+and `interrupted` naming a window cut by SIGINT or SIGTERM (a clean partial and
 an interrupted window both read `partial` + exit 3 — the
 `interrupted` word plus `capture_window.stop_reason` tell them
 apart). `observations` is the `NativeObservation` serde shape;
@@ -114,7 +114,7 @@ workload-report v4 window fields
 str|null, "stop_reason": str|null}` — u64-as-string like the v4
 codec; `null` object where no capture ran, e.g. hand-fed
 fixtures). `stop_reason` is the R4 reason when the readiness gate
-itself was cut, `sigint` when the window was cut post-live, the v1
+itself was cut, `sigint` or `sigterm` when the window was cut post-live, the v1
 terminal reason when a terminal reconcile failed the session
 closed, `observation_cap` when the lifecycle observation cap ended
 capture early, else `null` on full-length runs. When a cut session also
@@ -157,17 +157,17 @@ account for every call, the row keeps its count and reads `cgroup_id` `"0"`,
 A workload row's `key_length` belongs to the row's algorithm and driver.
 It does not show that this workload set or used a key of that length.
 
-## `report --system --interval N --format jsonl`
-
-One `kryprobe.intervals/v1` record per line. See
-[Capture for hours or days](interval-capture.md) for the reading rules and
-`schemas/intervals-v1.schema.json` for the fields.
-
 Values inside `observations[].backend_payload` such as `key_hash`,
 `bytes`, `counts.*`, `cgroup` and `window.*_ns` are JSON numbers up to
 2^64-1. Read them with a 64-bit integer parser. A reader that turns
 numbers into doubles (JavaScript, older `jq`) changes `key_hash`, and
 the hash is what joins `agg` rows to `who` rows.
+
+## `report --system --interval N --format jsonl`
+
+One `kryprobe.intervals/v1` record per line. See
+[Capture for hours or days](interval-capture.md) for the reading rules and
+`schemas/intervals-v1.schema.json` for the fields.
 
 ## `report --system --format jsonl`
 
@@ -210,6 +210,15 @@ fields are easy to misread:
 - A row's `workload` is established only when `attribution.status` is
   `asserted` or `verified`. A `stale` row still shows the container that the
   metadata named, but nothing shows that this container made the calls.
+
+The `native` object of a row has numbers where the human report has words:
+
+| Field | Values |
+|---|---|
+| `family` | 0 any (generic allocation), 1 skcipher, 2 aead, 3 ahash, 4 shash, 5 akcipher, 6 rng |
+| `op` | 1 alloc, 2 destroy, 3 encrypt, 4 decrypt, 5 digest, 6 finup, 7 update, 8 final, 9 init, 10 setkey, 11 reset |
+| `result` | 0 ok, 1 error, 2 queued, 3 unobserved |
+| `context` | 0 process, 1 kernel thread, 2 softirq, 3 unknown |
 
 ## JSON-mode audit trail (stderr, 4B-M4)
 

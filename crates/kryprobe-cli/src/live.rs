@@ -4389,6 +4389,9 @@ fn run_live_session_inner(
     // first-seen deciding sample plus the pre-live stamp).
     let mut gate_boundary: Option<canary::BoundarySample> = None;
     let result = (|| {
+        // The next line comes after this step, 10 to 20 seconds later on
+        // some hosts: silence until then reads as a program that hangs.
+        kryprobe_privilege::note!("kryprobe: attaching to the kernel, this can take half a minute");
         let attached_points = production.open()?;
         // One BTF parse feeds all start-of-session counters.
         let (expected_points, coverage) = hook_coverage();
@@ -4411,6 +4414,11 @@ fn run_live_session_inner(
         // A readiness hook arms SIGTERM itself once the capture is live
         // (see `boot::production_capture`).
         arm_stop_signals(hook.is_none())?;
+        if !gated {
+            kryprobe_privilege::note!(
+                "kryprobe: attached; Ctrl-C ends the capture and keeps its result"
+            );
+        }
         let stop = Arc::new(AtomicBool::new(false));
         if cfg.duration_secs.is_none() {
             let _watcher = spawn_stdin_watcher(std::io::stdin(), Arc::clone(&stop))?;
