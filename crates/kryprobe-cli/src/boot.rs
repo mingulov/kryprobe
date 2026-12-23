@@ -2361,64 +2361,61 @@ struct MountEntry {
     root: PathBuf,
 }
 
-/// Decodes one mountinfo field's octal escapes (`\040` space, `\011`
-/// tab, `\012` newline, `\134` backslash); anything else passes
-/// through literally.
-fn unescape_mountinfo_field(field: &str) -> String {
-    let mut out = String::with_capacity(field.len());
-    let mut chars = field.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let code: String = chars.clone().take(3).collect();
-        let decoded = match code.as_str() {
-            "040" => Some(' '),
-            "011" => Some('\t'),
-            "012" => Some('\n'),
-            "134" => Some('\\'),
+/// Decodes one mountinfo path field's octal escapes (`\040` space,
+/// `\011` tab, `\012` newline, `\134` backslash); every other byte
+/// passes through literally (a mount path need not be UTF-8).
+fn unescape_mountinfo_path(field: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut out = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&byte, tail)) = rest.split_first() {
+        let decoded = match rest.get(..4) {
+            Some(b"\\040") => Some(b' '),
+            Some(b"\\011") => Some(b'\t'),
+            Some(b"\\012") => Some(b'\n'),
+            Some(b"\\134") => Some(b'\\'),
             _ => None,
         };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                chars.nth(2);
-            }
-            None => out.push('\\'),
-        }
+        out.push(decoded.unwrap_or(byte));
+        rest = if decoded.is_some() { &rest[4..] } else { tail };
     }
-    out
+    PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
-/// Parses `/proc/self/mountinfo` text into (mount ID, parent ID,
+/// Parses `/proc/self/mountinfo` bytes into (mount ID, parent ID,
 /// mountpoint, fstype, device, root) rows. Malformed lines are skipped
 /// (the empty-table refusal covers a wholly unparseable table). A
 /// malformed device field never matches a real `major:minor`, so it
 /// degrades to nomatch rather than misattributing; a malformed ID
 /// field drops the row for the same reason (ancestry over a
 /// half-parsed row could misattribute).
-fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
+fn parse_mountinfo(table: impl AsRef<[u8]>) -> Vec<MountEntry> {
+    let text = |field: &[u8]| String::from_utf8_lossy(field).into_owned();
     let mut mounts = Vec::new();
-    for line in text.lines() {
-        let Some((pre, post)) = line.split_once(" - ") else {
+    for line in table.as_ref().split(|&byte| byte == b'\n') {
+        let fields: Vec<&[u8]> = line
+            .split(|&byte| byte == b' ')
+            .filter(|field| !field.is_empty())
+            .collect();
+        // Spaces inside a field are escaped, so a lone `-` is always
+        // the separator before the filesystem type.
+        let Some(separator) = fields.iter().position(|field| *field == b"-") else {
             continue;
         };
-        let pre: Vec<&str> = pre.split_whitespace().collect();
-        let post: Vec<&str> = post.split_whitespace().collect();
+        let (pre, post) = (&fields[..separator], &fields[separator + 1..]);
         if pre.len() < 5 || post.is_empty() {
             continue;
         }
-        let (Some(id), Some(parent)) = (pre[0].parse().ok(), pre[1].parse().ok()) else {
+        let (Ok(id), Ok(parent)) = (text(pre[0]).parse(), text(pre[1]).parse()) else {
             continue;
         };
         mounts.push(MountEntry {
             id,
             parent,
-            mountpoint: PathBuf::from(unescape_mountinfo_field(pre[4])),
-            fstype: post[0].to_owned(),
-            device: pre[2].to_owned(),
-            root: PathBuf::from(unescape_mountinfo_field(pre[3])),
+            mountpoint: unescape_mountinfo_path(pre[4]),
+            fstype: text(post[0]),
+            device: text(pre[2]),
+            root: unescape_mountinfo_path(pre[3]),
         });
     }
     mounts
@@ -2429,13 +2426,13 @@ fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
 /// unreadable or empty table refuses — the no-activation promise
 /// needs the data.
 fn read_mount_table(mountinfo_path: &Path) -> Result<Vec<MountEntry>, String> {
-    let text = std::fs::read_to_string(mountinfo_path).map_err(|err| {
+    let table = std::fs::read(mountinfo_path).map_err(|err| {
         format!(
             "cannot read mount table {}: {err} (refusing without automount evidence)",
             mountinfo_path.display()
         )
     })?;
-    let mounts = parse_mountinfo(&text);
+    let mounts = parse_mountinfo(&table);
     if mounts.is_empty() {
         return Err(format!(
             "mount table {} parsed empty (refusing without automount evidence)",
@@ -7011,6 +7008,36 @@ mod tests {
             autofs_prefix_violation(&hidden, Path::new("/srv/store/x"), Some(1)).is_none(),
             "a provably shadowed automount cannot trigger"
         );
+    }
+
+    #[test]
+    fn persist_reads_mount_paths_that_are_not_utf8() {
+        // Mount paths are bytes. One odd mountpoint anywhere used to
+        // make the table unreadable, so no evidence was persisted.
+        use std::os::unix::ffi::OsStrExt as _;
+        let scratch = kryprobe_testkit::TempDir::named("boot-bytes").expect("temp dir");
+        let odd = scratch.path().join(std::ffi::OsStr::from_bytes(b"\xff"));
+        let mut table = b"1 1 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:40 / ".to_vec();
+        table.extend(odd.as_os_str().as_bytes());
+        table.extend(b" rw - autofs systemd-1 rw\n");
+        let fixture = scratch.path().join("mountinfo");
+        std::fs::write(&fixture, table).expect("write");
+        let layout = test_layout(scratch.path(), TEST_BOOT_ID);
+        seed_refusal_bundle(&layout.rundir);
+        let mut stderr = Vec::new();
+        let code = run_boot_persist_with_mountinfo(&layout, &mut stderr, &fixture, Some(1));
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+        // The odd row still counts: a store below it is refused.
+        let below = BootLayout {
+            storedir: odd.join(TEST_BOOT_ID),
+            store_root: odd,
+            ..layout
+        };
+        let mut stderr = Vec::new();
+        let code = run_boot_persist_with_mountinfo(&below, &mut stderr, &fixture, Some(1));
+        assert_eq!(code, 1);
+        let err = String::from_utf8_lossy(&stderr);
+        assert!(err.contains("crosses automount"), "{err}");
     }
 
     #[test]
