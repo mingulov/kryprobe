@@ -20,9 +20,10 @@ a `quiescent` close (below) is no writer in flight. A difference larger than
 table full: they are in the totals but in no row, and `aggregate_counts` is
 `Partial`. Zero
 difference and zero ring drops do not prove an atomic sample. They do not
-prove the kernel invoked the sensor for every operation: kernel-side
-skips (a hook that never ran, e.g. the G9 cryptd/kworker short-count
-signature) are invisible to every product counter.
+prove the kernel invoked the sensor for every operation: runs that the
+kernel skipped reach no map. They are counted as `kernel_misses` when the
+kernel's counters are readable, and can be a large share of the calls when
+several busy tasks [share a CPU](kcrypto-capture-allowlist.md).
 
 Accordingly a session without measured loss reports `aggregate_counts`,
 `detailed_events`, and `completion` coverage as `Unknown` (reason
