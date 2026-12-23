@@ -228,17 +228,46 @@ pub fn token_create_exists() -> ProbeOutcome {
         let _owned = unsafe { OwnedFd::from_raw_fd(ret as i32) };
         return ProbeOutcome::pass("BPF_TOKEN_CREATE accepted call");
     }
-    match last_errno() {
+    token_create_verdict(last_errno())
+}
+
+/// Reads the errno of `BPF_TOKEN_CREATE` on a bad bpffs fd.
+fn token_create_verdict(errno: i32) -> ProbeOutcome {
+    match errno {
         e if e == libc::EBADF => {
             ProbeOutcome::pass("BPF_TOKEN_CREATE recognized (EBADF on bad bpffs fd)")
         }
-        e if e == libc::EPERM || e == libc::EACCES => {
-            ProbeOutcome::pass("BPF_TOKEN_CREATE recognized (denied without privilege)")
-        }
+        e if e == libc::EPERM || e == libc::EACCES => ProbeOutcome::skipped(format!(
+            "BPF_TOKEN_CREATE indeterminate (errno {e}: bpf() refused before reading the command)"
+        )),
         e if e == libc::EINVAL => ProbeOutcome::skipped(
             "BPF_TOKEN_CREATE indeterminate (EINVAL: unknown cmd or rejected args)",
         ),
         e if e == libc::EOPNOTSUPP => ProbeOutcome::skipped("BPF_TOKEN_CREATE not supported"),
         e => ProbeOutcome::skipped(format!("BPF_TOKEN_CREATE unexpected errno {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_before_the_command_does_not_prove_tokens_exist() {
+        // A kernel with tokens looks up the bad fd before it checks
+        // any privilege, so it answers EBADF to everyone.
+        assert!(matches!(
+            token_create_verdict(libc::EBADF),
+            ProbeOutcome::Pass { .. }
+        ));
+        // EPERM/EACCES come from the check in front of all commands
+        // (5.14 with unprivileged BPF off, an LSM, seccomp): the same
+        // answer an unknown command gets.
+        for errno in [libc::EPERM, libc::EACCES] {
+            assert!(
+                matches!(token_create_verdict(errno), ProbeOutcome::Skipped { .. }),
+                "errno {errno}"
+            );
+        }
     }
 }
