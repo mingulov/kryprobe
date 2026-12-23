@@ -11,6 +11,7 @@ use kryprobe_core::enums::BackendId;
 use kryprobe_core::ids::{PlanGeneration, SessionId};
 use kryprobe_core::plan::PlanBudget;
 use kryprobe_privilege::bpfloader::ContextCapacity;
+use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_privilege::host;
 use kryprobe_privilege::kcrypto_backend::{
     CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend, RetireCandidate,
@@ -22,6 +23,17 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+/// The loss of each interval when hooks are not attached, or when the
+/// kernel lacks core hooks. Without it, no rows of an algorithm would look
+/// as if it had not been used.
+pub(super) fn hook_loss(not_attached: u64, gaps: AttachGaps) -> Option<Loss> {
+    let hooks = not_attached + gaps.core_unavailable;
+    (hooks > 0 || !gaps.is_empty()).then_some(Loss {
+        reason: LossReason::HooksNotAttached,
+        count: (hooks > 0).then_some(hooks),
+    })
+}
 
 /// How often a stop signal is looked for.
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -195,10 +207,6 @@ fn observe(
     signals.map_err(|err| refused(LiveError::Internal(format!("signal handlers: {err}"))))?;
 
     let not_attached = expected.saturating_sub(attached) as u64;
-    let hook_loss = (not_attached > 0 || !coverage.darkened.is_empty()).then(|| Loss {
-        reason: LossReason::HooksNotAttached,
-        count: (not_attached > 0).then_some(not_attached),
-    });
     let fact = |path: &str| {
         std::fs::read_to_string(path)
             .map(|text| text.trim().to_owned())
@@ -213,7 +221,7 @@ fn observe(
         hooks_expected: expected as u64,
         hooks_attached: attached as u64,
         hooks_unavailable: live::unavailable_hooks(&coverage),
-        hook_loss,
+        hook_loss: hook_loss(not_attached, coverage.gaps()),
         caller_rows_max: u64::from(capacity.ctx),
         process_gone: host::in_initial_pid_namespace()
             .then_some(&host::process_is_gone as &dyn Fn(u32) -> bool),

@@ -2,6 +2,7 @@
 use super::sink::{AppendFile, Sink};
 use super::testing::{FakeClock, NANOS, Script, caller, reading};
 use super::*;
+use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_report::intervals::IntervalSummary;
 use std::cell::Cell;
 use std::io::Write;
@@ -175,6 +176,23 @@ fn loss_and_missing_hooks_make_intervals_incomplete() {
     });
     let (outcome, _) = play(&darkened, &mut Script::new(&now, script()), None);
     assert_eq!(outcome.expect("finished").incomplete, 2);
+}
+
+#[test]
+fn a_core_hook_that_the_kernel_lacks_is_a_loss() {
+    use super::session::hook_loss;
+    let gaps = |families_darkened, core_unavailable| AttachGaps {
+        families_darkened,
+        core_unavailable,
+    };
+    let count = |loss: Option<Loss>| loss.map(|loss| (loss.reason, loss.count));
+    let lost = |count| Some((LossReason::HooksNotAttached, count));
+    assert_eq!(count(hook_loss(0, gaps(0, 0))), None);
+    assert_eq!(count(hook_loss(2, gaps(0, 0))), lost(Some(2)));
+    // RHEL 8: all its hooks are attached, but none sees a cipher.
+    assert_eq!(count(hook_loss(0, gaps(0, 5))), lost(Some(5)));
+    assert_eq!(count(hook_loss(1, gaps(0, 5))), lost(Some(6)));
+    assert_eq!(count(hook_loss(0, gaps(1, 0))), lost(None));
 }
 
 #[test]

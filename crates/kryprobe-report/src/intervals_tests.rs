@@ -345,6 +345,18 @@ fn loss_anywhere_makes_the_capture_incomplete() {
     let text = read(&unknown).expect("valid").render();
     assert!(text.contains("caller_table_full (not countable)"), "{text}");
 
+    // Hooks that are missing all the time are the same hooks each time.
+    let mut hooks = records.clone();
+    for (seq, record) in (1..).zip(&mut hooks[1..3]) {
+        let loss = Loss {
+            reason: LossReason::HooksNotAttached,
+            count: Some(5),
+        };
+        *record = interval(seq, 0, 0, vec![loss]);
+    }
+    let text = read(&hooks).expect("valid").render();
+    assert!(text.contains("hooks_not_attached (5)"), "{text}");
+
     // The last file alone must not look better than the whole capture.
     let last_file = [
         start(2, 9),

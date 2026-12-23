@@ -182,7 +182,7 @@ pub enum LossReason {
     UnreadableCalls,
     /// Probe runs that the kernel skipped.
     SkippedProbes,
-    /// Hooks that should be attached and are not.
+    /// Hooks that are not attached, or core hooks that the kernel lacks.
     HooksNotAttached,
     /// A probe was still counting when the counters were read last.
     ProbesStillRunning,
@@ -602,9 +602,11 @@ impl Reader {
                 .loss
                 .entry(loss.reason)
                 .and_modify(|sum| {
-                    *sum = sum
-                        .zip(loss.count)
-                        .map(|(sum, count)| sum.saturating_add(count));
+                    *sum = sum.zip(loss.count).map(|(sum, count)| match loss.reason {
+                        // The same hooks in each interval.
+                        LossReason::HooksNotAttached => sum.max(count),
+                        _ => sum.saturating_add(count),
+                    });
                 })
                 .or_insert(loss.count);
         }

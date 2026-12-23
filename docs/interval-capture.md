@@ -60,12 +60,13 @@ missing. Otherwise `loss` names what is missing and how much:
 | `unnamed_queued` | Queued calls whose algorithm could not be read safely |
 | `unreadable_calls` | Calls whose kernel data could not be read |
 | `skipped_probes` | Probe runs that the kernel skipped |
-| `hooks_not_attached` | Hooks that this kernel offers but that are not attached |
+| `hooks_not_attached` | Hooks that could not be attached, or core hooks that this kernel lacks, as RHEL 8 does for ciphers |
 | `probes_still_running` | Calls that a probe was still counting at the last reading |
 
-`complete` covers the hooks in the `start` record. Calls that no hook can see
-stay invisible, see [Kernel support](kcrypto-support.md) and
-`hooks_unavailable`.
+`complete` covers the hooks in the `start` record. `hooks_unavailable` there also
+names optional hooks, which differ between kernels: a complete interval can lack
+some of them. Calls that no hook can see stay invisible, see
+[Kernel support](kcrypto-support.md).
 
 Rows of ended processes are removed from the kernel table, so many
 short-lived processes do not fill it. This needs the initial PID namespace.
