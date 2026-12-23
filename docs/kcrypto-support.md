@@ -30,19 +30,32 @@ uses those. `sudo kryprobe doctor` shows the result for your kernel.
 | 6.6.160, mainline build | 20 of 20 | refused, needs 7.0 |
 | 6.1.0-59, Debian 12 | 18 of 18 | refused, needs 7.0 |
 | 6.1.196, mainline build | 18 of 18 | refused, needs 7.0 |
+| 5.19.17, 5.15.223 and 5.13.19, mainline builds | 18 of 18 | refused, needs 7.0 |
+| 5.15.0-217, Ubuntu 22.04 | 18 of 18 | refused, needs 7.0 |
 | 5.14.0-741, RHEL 9.9 in FIPS mode | 18 of 18 | refused, needs 7.0 |
+| 5.14.0-284 and 5.14.0-70, kernels of RHEL 9.2 and 9.0 | 18 of 18 | refused, needs 7.0 |
+| 5.10.0-32, Debian 11, and 5.10.276, mainline build | 18 of 18, never `complete` | refused, needs 7.0 |
+| 4.18.0-553, kernel of RHEL 8.10 | **10, hashes only** | refused, needs 7.0 |
 | 6.0.19, mainline build | **not usable**, type data ambiguous | refused, needs 7.0 |
-| 5.15.223, mainline build | **none** | refused, needs 7.0 |
 
 The number of hooks differs because kernels differ: 7.x has no separate
 function for some steps of a hash. In each case with all hooks a load of known
 size was counted exactly, in virtual machines with two CPUs.
 
-So KryProbe needs Linux 6.1, or RHEL 9, whose older kernel has newer BPF
-features from Red Hat. Before 0.7.0 it did not work on 6.1 and 6.6. In 6.0.19
-the kernel's type data has several definitions of the same structures, and
-KryProbe does not guess which one is right. On 5.15 no hook can be attached. In
-both cases `doctor` says `degraded` and exits 3.
+So KryProbe needs Linux 5.10 or newer. The kernels of RHEL 9.0, 9.2 and 8.10
+were tested as AlmaLinux builds. Version 0.6.0 needed Linux 6.10 or a late
+RHEL 9. The limits:
+
+- **5.10 and 5.11** do not tell how many probe runs they skipped. Each interval
+  is therefore incomplete, with the reason `skipped_probes` and no number. On
+  5.10, `library-counts` finds no functions.
+- **RHEL 8** compiles the cipher functions into their callers, so there is
+  nothing to hook. Only hashes, keys of AEAD ciphers and resets of random number
+  generators are seen. Its self-test with 32 hashes passed.
+- **6.0.19** has several definitions of the same structures in its type data,
+  and KryProbe does not guess which one is right.
+
+In the last two cases `doctor` says `degraded: symbols` and exits 3.
 
 ## Hook basis (verified)
 

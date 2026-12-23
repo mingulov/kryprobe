@@ -335,7 +335,8 @@ AEAD legs are the only tail writers — non-AEAD rows hold zeros.
 Per-CPU array, 8 entries: one exact `u64` counter per pre-`KTOT` skip
 site (`cfg_fail` / `fret_fail` / `arg_null` / `chase_fail` /
 `name_fail` / `destroy_skip` / two spares, reserved). Every BPF
-`return 0` before the `KTOT` update bumps its site; userspace folds
+`return 0` before the `KTOT` update bumps its site (`fret_fail` stays 0 since
+0.7.0: reading the return value cannot fail any more); userspace folds
 lanes and surfaces per-site coverage counters. Scalar skip counts
 only — no identities, no names (kp2 §8 capture integrity, kp2 §9
 scalar counts). The configured destroy site always counts (C7: live

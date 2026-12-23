@@ -18,9 +18,9 @@ version bump.
   code can call without the crypto API: ChaCha20-Poly1305, Curve25519, BLAKE2s,
   MD5, SHA-1, SHA-2, HMAC, ARC4, DES, AES and more. `--format text` prints a
   table. Without `--all` the output is unchanged.
-- KryProbe works on Linux 6.1 and 6.6, which Debian 12 and other long-term
-  distributions use. These kernels refused most of its programs. One binary
-  still serves all kernels: see
+- KryProbe works on Linux 5.10 to 6.6 and on all versions of RHEL 9, so also on
+  Debian 11 and 12 and Ubuntu 22.04. These kernels refused most or all of its
+  programs. On RHEL 8 it sees hashes. One binary still serves all kernels: see
   [Kernels tested](docs/kcrypto-support.md#kernels-tested-with-070).
 - A capture starts about ten times faster: the programs are shorter, and the
   kernel checks them side by side, without a log that nobody read. In a virtual

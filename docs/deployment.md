@@ -179,11 +179,11 @@ error directs the operator to inspect it.
 
 ## Kernel requirements
 
-Linux 6.1 or newer, or RHEL 9 or 10, with BTF
-(`/sys/kernel/btf/vmlinux`), fentry/fexit tracing and ringbuf. KryProbe does
-not compare version numbers: the probes of `doctor` decide, never `uname`, so
-an older kernel with these features backported works, as RHEL 9 shows. The
-request-lifecycle sensor needs fsession attach
+Linux 5.10 or newer with BTF (`/sys/kernel/btf/vmlinux`), fentry/fexit tracing
+and ringbuf. KryProbe does not compare version numbers: the probes of `doctor`
+decide, never `uname`, so an older kernel with these features backported can
+work too. The [table of tested kernels](kcrypto-support.md#kernels-tested-with-070)
+has the limits of 5.10 and RHEL 8. The request-lifecycle sensor needs fsession attach
 (type 58 — see ADR-0006); kernels without it refuse typed
 (`Unsupported`, never a silent no-op). The full profile × family
 × boundary × provider × kernel table is `docs/kcrypto-support.md`.

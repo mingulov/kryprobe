@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# The oldest, two long-term and the newest supported kernel. ci.yml has only
+# The oldest, four long-term and the newest supported kernel. ci.yml has only
 # the kernel of the runner, and an older one can refuse programs that it takes.
 # Not a required check: the kernels are downloaded from kernel.ubuntu.com.
 name: kernels
@@ -60,7 +60,7 @@ jobs:
       - name: exact counts, intervals and SIGTERM on each kernel
         # The check prints its summary, with the kernel, only if all passed.
         run: |
-          for kernel in v6.1.196 v6.6.160 v6.12.114 v7.4; do
+          for kernel in v5.10.276 v5.15.223 v6.1.196 v6.6.160 v6.12.114 v7.4; do
             echo "::group::$kernel"
             log="$RUNNER_TEMP/$kernel.log"
             timeout 300 script -qec "vng --verbose --force-9p -r $kernel --user root --cpus 2 --memory 2048 -- \
