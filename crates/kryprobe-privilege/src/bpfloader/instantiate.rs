@@ -609,16 +609,19 @@ fn in_parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T
 
 /// Loads a program, and repeats a refused load to learn the reason. With a
 /// log the verifier writes out every instruction it visits, which takes most
-/// of the time of a load, so a load that succeeds must not ask for one.
+/// of the time of a load, so a load that succeeds must not ask for one. The
+/// error is that of the first load: the second can also fail because the log
+/// is longer than the buffer.
 fn load_or_explain(
     name: &str,
     mut load: impl FnMut(&mut [u8]) -> c_long,
 ) -> Result<OwnedFd, LoaderError> {
-    if let Ok(fd) = load_prog_fd(|| load(&mut [])) {
-        return Ok(fd);
-    }
+    let errno = match load_prog_fd(|| load(&mut [])) {
+        Ok(fd) => return Ok(fd),
+        Err(errno) => errno,
+    };
     let mut log = vec![0u8; LOG_CAP];
-    load_prog_fd(|| load(&mut log)).map_err(|errno| LoaderError::LoadFailed {
+    load_prog_fd(|| load(&mut log)).map_err(|_| LoaderError::LoadFailed {
         stage: name.to_owned(),
         errno,
         log: log_tail(&log),
@@ -881,8 +884,13 @@ mod tests {
             if let Some(start) = log.get_mut(..7) {
                 start.copy_from_slice(b"because");
             }
-            // SAFETY: never a valid descriptor; sets errno to EBADF.
-            unsafe { libc::close(-1) }.into()
+            if log.is_empty() {
+                // SAFETY: never a valid descriptor; sets errno to EBADF.
+                unsafe { libc::close(-1) }.into()
+            } else {
+                // SAFETY: refused before anything is read; sets EINVAL.
+                unsafe { libc::fcntl(2, -1) }.into()
+            }
         });
         assert_eq!(sizes, [0, LOG_CAP]);
         assert!(
