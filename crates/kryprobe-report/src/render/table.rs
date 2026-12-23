@@ -30,7 +30,8 @@ pub(super) fn coverage_table(summary: &Summary, interval: &str) -> Vec<String> {
     for (dim, stat) in SCHEMA_DIMS.iter().zip(summary.gaps.iter()) {
         if stat.count == 0 {
             lines.push(format!(
-                "  {dim}: complete; no gaps recorded during {interval}"
+                "  {dim}: {}; no gaps recorded during {interval}",
+                summary.gapless_status()
             ));
             continue;
         }

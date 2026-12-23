@@ -1,4 +1,5 @@
 session session:demo: 7 records
+verdict: PARTIAL; final barrier: validated; unresolved gaps: 1
 phase discovered: no discovered-phase operations observed during 0..6000ns; event_transport: complete
 phase selected: no selected-phase operations observed during 0..6000ns; event_transport: complete
 phase entered: 1 observations

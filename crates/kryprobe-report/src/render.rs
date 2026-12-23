@@ -58,6 +58,22 @@ pub(crate) struct DimStat {
     gmax: Option<u64>,
 }
 
+/// What the stored `session_end` record says about the whole stream.
+struct EndRecord {
+    verdict: String,
+    barrier: String,
+    unresolved_gaps: usize,
+}
+
+impl EndRecord {
+    /// Whether the session closed in a state where "no gap recorded"
+    /// is evidence of coverage. A failed, refused or barrier-less
+    /// session recorded no gap because it stopped, not because it held.
+    fn closed(&self) -> bool {
+        matches!(self.verdict.as_str(), "OBSERVED" | "PARTIAL") && self.barrier == "validated"
+    }
+}
+
 /// Single-pass summary state: counts, clock bounds, and per-dimension gap
 /// statistics. Memory is O(1) in the record count (plus one entry per
 /// distinct non-schema dimension name, a fixed backend vocabulary).
@@ -77,6 +93,7 @@ pub(crate) struct Summary {
     snapshots: u64,
     worst_count: Option<String>,
     worst_event: Option<String>,
+    end: Option<EndRecord>,
 }
 
 impl Summary {
@@ -110,6 +127,21 @@ impl Summary {
                 }
             }
             "coverage_gap" => self.push_gap(&rec.payload),
+            "session_end" => {
+                let word = |key| {
+                    payload_str(&rec.payload, key)
+                        .map_or_else(|| "unknown".to_owned(), |text| sanitize_cell(&text))
+                };
+                self.end = Some(EndRecord {
+                    verdict: word("verdict"),
+                    barrier: word("final_barrier"),
+                    unresolved_gaps: rec
+                        .payload
+                        .get("unresolved_gap_ids")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len),
+                });
+            }
             "aggregate_snapshot" => {
                 self.snapshots += 1;
                 let count = payload_str(&rec.payload, "count_integrity")
@@ -175,14 +207,43 @@ impl Summary {
         }
     }
 
-    /// Weakest gap impact for schema dimension `dim`, or `complete`.
+    /// Status of a dimension with no recorded gap: `complete` only when
+    /// the stream's own end record supports it, else `unknown`.
+    fn gapless_status(&self) -> &'static str {
+        if self.end.as_ref().is_some_and(EndRecord::closed) {
+            "complete"
+        } else {
+            "unknown"
+        }
+    }
+
+    /// The stored verdict, or that the stream has none.
+    fn verdict_line(&self) -> String {
+        match &self.end {
+            None => "verdict: missing; the stream has no session_end record and may be cut off"
+                .to_owned(),
+            Some(end) => {
+                let gaps = match end.unresolved_gaps {
+                    0 => "none".to_owned(),
+                    count => count.to_string(),
+                };
+                format!(
+                    "verdict: {}; final barrier: {}; unresolved gaps: {gaps}",
+                    end.verdict, end.barrier
+                )
+            }
+        }
+    }
+
+    /// Weakest gap impact for schema dimension `dim`, or the gapless
+    /// status.
     fn dim_status(&self, dim: &str) -> &str {
         self.gaps
             .iter()
             .zip(table::SCHEMA_DIMS)
             .find(|(_, want)| *want == dim)
             .and_then(|(stat, _)| stat.worst.as_deref())
-            .unwrap_or("complete")
+            .unwrap_or_else(|| self.gapless_status())
     }
 
     pub(crate) fn finish(&self) -> String {
@@ -193,6 +254,7 @@ impl Summary {
             let interval = self.interval();
             let session = self.session.as_deref().unwrap_or("unknown");
             lines.push(format!("session {}: {} records", session, self.records));
+            lines.push(self.verdict_line());
             for (phase, count) in PHASES.iter().zip(self.phases) {
                 if count == 0 {
                     lines.push(format!(
