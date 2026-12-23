@@ -56,6 +56,8 @@ pub(crate) struct DimStat {
     worst: Option<String>,
     gmin: Option<u64>,
     gmax: Option<u64>,
+    /// At least one gap has no recorded end.
+    open: bool,
 }
 
 /// What the stored `session_end` record says about the whole stream.
@@ -94,6 +96,9 @@ pub(crate) struct Summary {
     worst_count: Option<String>,
     worst_event: Option<String>,
     end: Option<EndRecord>,
+    /// Records read after the first `session_end`.
+    after_end: bool,
+    gap_records: usize,
 }
 
 impl Summary {
@@ -106,6 +111,7 @@ impl Summary {
             return;
         };
         self.records += 1;
+        self.after_end |= self.end.is_some();
         if self.session.is_none() {
             self.session = rec.session.clone();
         }
@@ -168,6 +174,7 @@ impl Summary {
     }
 
     fn push_gap(&mut self, payload: &Value) {
+        self.gap_records += 1;
         // A gap without a string dimension is malformed input, counted
         // like any other malformed line — never silently dropped.
         let Some(dimension) = payload_str(payload, "dimension") else {
@@ -192,8 +199,9 @@ impl Summary {
             {
                 stat.gmin = Some(stat.gmin.map_or(begin, |min: u64| min.min(begin)));
             }
-            if let Some(end) = payload_str(payload, "end_ns").and_then(|text| text.parse().ok()) {
-                stat.gmax = Some(stat.gmax.map_or(end, |max: u64| max.max(end)));
+            match payload_str(payload, "end_ns").and_then(|text| text.parse().ok()) {
+                Some(end) => stat.gmax = Some(stat.gmax.map_or(end, |max: u64| max.max(end))),
+                None => stat.open = true,
             }
         } else {
             self.others.insert(dimension);
@@ -207,10 +215,22 @@ impl Summary {
         }
     }
 
+    /// Why the stream cannot be the one its writer closed, if it cannot.
+    fn damage(&self) -> Option<&'static str> {
+        let end = self.end.as_ref()?;
+        if self.after_end {
+            Some("records follow session_end")
+        } else if end.unresolved_gaps > self.gap_records {
+            Some("session_end names more unresolved gaps than the stream carries")
+        } else {
+            None
+        }
+    }
+
     /// Status of a dimension with no recorded gap: `complete` only when
     /// the stream's own end record supports it, else `unknown`.
     fn gapless_status(&self) -> &'static str {
-        if self.end.as_ref().is_some_and(EndRecord::closed) {
+        if self.end.as_ref().is_some_and(EndRecord::closed) && self.damage().is_none() {
             "complete"
         } else {
             "unknown"
@@ -255,6 +275,9 @@ impl Summary {
             let session = self.session.as_deref().unwrap_or("unknown");
             lines.push(format!("session {}: {} records", session, self.records));
             lines.push(self.verdict_line());
+            if let Some(damage) = self.damage() {
+                lines.push(format!("damaged: {damage}"));
+            }
             for (phase, count) in PHASES.iter().zip(self.phases) {
                 if count == 0 {
                     lines.push(format!(

@@ -102,3 +102,65 @@ fn summary_of_a_closed_stream_keeps_complete_dimensions() {
     );
     assert!(row(&summary, "  attachment").starts_with("  attachment: complete;"));
 }
+
+fn gap(seq: u64, dimension: &str, begin: &str, end: Value, impact: &str) -> String {
+    line(
+        seq,
+        "coverage_gap",
+        json!({
+            "target_id": null,
+            "backend": "kcrypto",
+            "dimension": dimension,
+            "reason": "loader_state_unknown",
+            "begin_ns": begin,
+            "end_ns": end,
+            "impact": impact,
+            "omitted_count": null,
+        }),
+    )
+}
+
+#[test]
+fn summary_of_a_stream_missing_a_named_gap_is_not_complete() {
+    // The gap record itself was lost; only the end record still names it.
+    let summary = summary_of(&(start(1) + &end(3, "PARTIAL", "validated", &["record:2"])));
+    assert_eq!(
+        row(&summary, "damaged"),
+        "damaged: session_end names more unresolved gaps than the stream carries"
+    );
+    assert!(!summary.contains(": complete"), "{summary}");
+}
+
+#[test]
+fn summary_of_records_after_session_end_is_not_complete() {
+    let summary = summary_of(&(start(1) + &end(2, "OBSERVED", "validated", &[]) + &start(3)));
+    assert_eq!(
+        row(&summary, "damaged"),
+        "damaged: records follow session_end"
+    );
+    assert!(!summary.contains(": complete"), "{summary}");
+}
+
+#[test]
+fn summary_shows_an_open_gap_as_open() {
+    let stream = start(1)
+        + &gap(2, "attachment", "700", Value::Null, "partial")
+        + &gap(3, "attribution", "100", json!("200"), "unknown")
+        + &gap(4, "attribution", "300", Value::Null, "unknown")
+        + &end(
+            5,
+            "PARTIAL",
+            "validated",
+            &["record:2", "record:3", "record:4"],
+        );
+    let summary = summary_of(&stream);
+    assert_eq!(
+        row(&summary, "  attachment"),
+        "  attachment: partial; 1 gap from 700ns, no recorded end"
+    );
+    // One closed gap must not put an end on the other.
+    assert_eq!(
+        row(&summary, "  attribution"),
+        "  attribution: unknown; 2 gaps from 100ns, no recorded end"
+    );
+}
