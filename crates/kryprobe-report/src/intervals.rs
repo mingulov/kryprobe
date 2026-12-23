@@ -184,8 +184,8 @@ pub enum LossReason {
     SkippedProbes,
     /// Hooks that should be attached and are not.
     HooksNotAttached,
-    /// Calls were still running when the capture ended.
-    CallsStillRunning,
+    /// A probe was still counting when the counters were read last.
+    ProbesStillRunning,
 }
 
 impl LossReason {
@@ -199,7 +199,7 @@ impl LossReason {
             Self::UnreadableCalls => "unreadable_calls",
             Self::SkippedProbes => "skipped_probes",
             Self::HooksNotAttached => "hooks_not_attached",
-            Self::CallsStillRunning => "calls_still_running",
+            Self::ProbesStillRunning => "probes_still_running",
         }
     }
 }

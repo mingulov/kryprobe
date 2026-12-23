@@ -245,7 +245,7 @@ fn capture(
         change.loss.extend(setup.hook_loss.clone());
         if last.as_ref().is_some_and(|last| !last.quiescent) {
             change.loss.push(Loss {
-                reason: LossReason::CallsStillRunning,
+                reason: LossReason::ProbesStillRunning,
                 count: None,
             });
         }

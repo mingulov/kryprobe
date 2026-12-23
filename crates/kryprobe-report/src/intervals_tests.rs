@@ -477,7 +477,7 @@ fn the_published_schema_names_the_same_fields() {
         LossReason::UnreadableCalls,
         LossReason::SkippedProbes,
         LossReason::HooksNotAttached,
-        LossReason::CallsStillRunning,
+        LossReason::ProbesStillRunning,
     ];
     assert_eq!(
         definition["properties"]["reason"]["enum"],

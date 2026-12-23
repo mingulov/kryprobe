@@ -178,7 +178,7 @@ fn loss_and_missing_hooks_make_intervals_incomplete() {
 }
 
 #[test]
-fn calls_that_still_run_at_the_end_are_reported() {
+fn a_probe_that_still_runs_at_the_end_is_reported() {
     let now = Cell::new(0);
     let mut script = Script::new(&now, vec![reading(&[]), reading(&[])]);
     script.quiescent = false;
@@ -187,7 +187,7 @@ fn calls_that_still_run_at_the_end_are_reported() {
     assert_eq!((outcome.incomplete, outcome.unexplained_calls), (1, None));
     assert_eq!(
         intervals(&text)[0].loss[0].reason,
-        LossReason::CallsStillRunning
+        LossReason::ProbesStillRunning
     );
 }
 
