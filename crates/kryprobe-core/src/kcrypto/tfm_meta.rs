@@ -9,10 +9,9 @@
 //! - A measured flags word of 0 is KNOWN zero, never unknown.
 //! - Unknown always names its coverage reason; a stale or unproven
 //!   association renders unknown, never a guessed word.
-//! - The FIPS-compliance bit is validated per target kernel
-//!   (single-bit proof); the raw word is captured regardless, and
-//!   the compliance interpretation stays unknown until a bit for
-//!   the target kernel is validated — never assumed.
+//! - The FIPS interpretation is "yes" or unknown, never "no": it
+//!   repeats a mark that some kernels set on one kind of transform
+//!   ([`FIPS_MARK`]), and a missing mark says nothing.
 //! - Setkey presence distinguishes no-observed / successful /
 //!   failed / pre-attach / evicted / unknown-lifetime. A failed
 //!   rekey attempt never erases a proven successful keying (the
@@ -74,18 +73,24 @@ impl TfmUnknownReason {
     }
 }
 
+/// `CRYPTO_TFM_FIPS_COMPLIANCE`, which only Red Hat's kernels (RHEL,
+/// CentOS Stream, Fedora) have. They set it when a `seqiv(...)` AEAD is
+/// created: AES-GCM meets the FIPS rules only when the kernel makes the
+/// nonce itself, as this template does for IPsec. No other transform is
+/// marked, approved or not, and no mainline kernel uses the bit.
+pub const FIPS_MARK: u32 = 0x8000_0000;
+
 /// Allocation-time `crypto_tfm.crt_flags` evidence for one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TfmFlagsState {
     /// The word was read at allocation return for the bound
-    /// generation. `fips_compliance` is `Some` only when a
-    /// single-bit FIPS-compliance definition was validated for
-    /// the target kernel; `None` keeps the raw word known while
-    /// the compliance interpretation stays unknown.
+    /// generation. `fips_compliance` is `Some(true)` when the kernel
+    /// marked the transform. `Some(false)` comes only from files of
+    /// KryProbe 0.6 and earlier, where it means "not marked".
     Known {
         /// Verbatim allocation-time flags word (0 is measured).
         flags: u32,
-        /// FIPS-compliance bit interpretation, when validated.
+        /// What the kernel says about FIPS, if anything.
         fips_compliance: Option<bool>,
     },
     /// No proven flags word; the reason is the coverage fact.
@@ -110,13 +115,15 @@ impl TfmFlagsState {
         }
     }
 
-    /// Build the known state for a measured word under an optional
-    /// target-validated FIPS bit.
+    /// The state for a measured word of a transform of `driver`. The
+    /// place of the mark identifies it, so that no kernel version or
+    /// distribution has to be known.
     #[must_use]
-    pub fn known(flags: u32, fips_bit: Option<FipsComplianceBit>) -> Self {
+    pub fn known(flags: u32, driver: &str) -> Self {
+        let marked = flags & FIPS_MARK != 0 && driver.starts_with("seqiv(");
         Self::Known {
             flags,
-            fips_compliance: fips_bit.map(|bit| bit.applies(flags)),
+            fips_compliance: marked.then_some(true),
         }
     }
 }
@@ -198,185 +205,4 @@ pub struct TfmMeta {
     pub flags: TfmFlagsState,
     /// Setkey-presence state at submit.
     pub setkey: SetkeyPresence,
-}
-
-/// A FIPS-compliance bit definition validated for ONE target
-/// kernel: exactly one bit set. The bit value itself comes from
-/// the target kernel's headers at qualification time — this type
-/// proves the shape (nonzero single bit) and nothing more; an
-/// unvalidated or assumed bit never reaches here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FipsComplianceBit(u32);
-
-impl FipsComplianceBit {
-    /// Validate a candidate bit definition: refuses 0 and any
-    /// multi-bit mask.
-    pub fn validate(bit: u32) -> Result<Self, FipsBitError> {
-        if bit == 0 {
-            return Err(FipsBitError::Zero);
-        }
-        if bit & bit.wrapping_sub(1) != 0 {
-            return Err(FipsBitError::MultipleBits);
-        }
-        Ok(Self(bit))
-    }
-
-    /// The validated bit mask.
-    #[must_use]
-    pub fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Whether `flags` carries the validated compliance bit.
-    #[must_use]
-    pub fn applies(self, flags: u32) -> bool {
-        flags & self.0 != 0
-    }
-}
-
-/// Why a FIPS-bit candidate refused validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FipsBitError {
-    /// The bit mask was 0 (no bit defined).
-    Zero,
-    /// More than one bit set (not a single-bit definition).
-    MultipleBits,
-}
-
-impl std::fmt::Display for FipsBitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Zero => write!(f, "FIPS-compliance bit is zero"),
-            Self::MultipleBits => write!(f, "FIPS-compliance bit sets multiple bits"),
-        }
-    }
-}
-
-impl std::error::Error for FipsBitError {}
-
-/// One pinned per-target-kernel FIPS-compliance bit definition
-/// (Task G3): the single-bit mask for one kernel family
-/// (`"major.minor"`), qualified from that kernel's headers at
-/// pinning time. `source` cites the qualification evidence; a pin
-/// without a source is a guess and must never land here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PinnedFipsBit {
-    /// Kernel family the pin covers (`"major.minor"`).
-    pub kernel_family: &'static str,
-    /// Proven single-bit mask on that family.
-    pub bit: u32,
-    /// Qualification citation (kernel headers / BTF survey record).
-    pub source: &'static str,
-}
-
-/// Production pinned table (Task G3, qualified at U-INT4).
-/// One entry per tested target family, each read from that
-/// family's own kernel headers (`CRYPTO_TFM_FIPS_COMPLIANCE` in
-/// `include/linux/crypto.h`): `#define` flag values never appear
-/// in BTF, so no BTF-derived proof exists for the value itself
-/// (BTF proves the `crt_flags` member shape at arm; the table
-/// proves the value). Families without an entry refuse as
-/// unproven — fail-closed. Never guess a pin here: a pin without
-/// a header citation must not land.
-pub const PINNED_FIPS_BITS: &[PinnedFipsBit] = &[
-    PinnedFipsBit {
-        kernel_family: "5.14",
-        bit: 0x80000000,
-        source: "Rocky 9 kernel-devel-5.14.0-741.22.1.el9_9 \
-                 include/linux/crypto.h:155",
-    },
-    PinnedFipsBit {
-        kernel_family: "6.12",
-        bit: 0x80000000,
-        source: "kernel-devel-6.12.0-264.16.1.el10_3 \
-                 include/linux/crypto.h:138 (in-guest)",
-    },
-    PinnedFipsBit {
-        kernel_family: "7.3",
-        bit: 0x80000000,
-        source: "kernel-devel 7.3.8-300.fc45 \
-                 include/linux/crypto.h:155",
-    },
-];
-
-/// Why a FIPS-bit candidate refused per-target proof.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FipsProofError {
-    /// The candidate is not a single-bit mask (shape refusal).
-    BadShape(FipsBitError),
-    /// No pin covers the running kernel family (or the identity
-    /// carries no parseable family).
-    UnprovenKernel,
-    /// A pin covers the family but names a different bit.
-    BitMismatch,
-}
-
-impl std::fmt::Display for FipsProofError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BadShape(err) => write!(f, "FIPS-compliance bit unproven: {err}"),
-            Self::UnprovenKernel => {
-                write!(
-                    f,
-                    "FIPS-compliance bit unproven for the running kernel family"
-                )
-            }
-            Self::BitMismatch => {
-                write!(
-                    f,
-                    "FIPS-compliance bit differs from the pinned per-kernel bit"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for FipsProofError {}
-
-/// The `"major.minor"` family of a kernel identity string
-/// (`"6.12.0-243.el10.x86_64"` -> `"6.12"`), or `None` when the
-/// leading dotted numerics do not parse as two numeric parts.
-#[must_use]
-pub fn kernel_family_of(kernel_identity: &str) -> Option<&str> {
-    let head: String = kernel_identity
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let mut parts = head.split('.');
-    let major = parts.next()?;
-    let minor = parts.next()?;
-    if major.is_empty() || minor.is_empty() {
-        return None;
-    }
-    if !major.bytes().all(|b| b.is_ascii_digit()) || !minor.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // The family is a prefix of the identity (major + '.' + minor).
-    let len = major.len() + 1 + minor.len();
-    kernel_identity.get(..len)
-}
-
-/// Per-target proof (Task G3): a candidate bit proves only when
-/// it is a valid single bit AND equals the pinned bit for the
-/// running kernel family. Shape-valid but unpinned candidates
-/// refuse — env-supplied trust alone never interprets compliance.
-pub fn prove_fips_bit(
-    kernel_identity: &str,
-    candidate: u32,
-    table: &[PinnedFipsBit],
-) -> Result<FipsComplianceBit, FipsProofError> {
-    let validated = FipsComplianceBit::validate(candidate).map_err(FipsProofError::BadShape)?;
-    let Some(family) = kernel_family_of(kernel_identity) else {
-        return Err(FipsProofError::UnprovenKernel);
-    };
-    for pin in table {
-        if pin.kernel_family == family {
-            return if pin.bit == candidate {
-                Ok(validated)
-            } else {
-                Err(FipsProofError::BitMismatch)
-            };
-        }
-    }
-    Err(FipsProofError::UnprovenKernel)
 }

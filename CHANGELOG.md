@@ -79,6 +79,11 @@ version bump.
   built into the kernel, as in Fedora 45. These requests ended `unknown`.
 - The `request-lifecycle` profile stopped accepting requests after 4096 that
   never finished. It now ends the oldest as `unknown` and counts them.
+- `fips=true` in the `request-lifecycle` profile needs no setting any more. It
+  repeats a mark that Red Hat and Fedora kernels set on IPsec AES-GCM, and is
+  recognised on any kernel version. `fips=false` is gone: it was shown for
+  approved algorithms such as AES-CBC when `KRYPROBE_FIPS_COMPLIANCE_BIT` was
+  set. The variable has no effect now.
 - A key change whose return value could not be read took a slot of the
   `request-lifecycle` profile for good.
 - Kernels with very large BTF types were refused with a misleading error.

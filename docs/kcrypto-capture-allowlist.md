@@ -424,7 +424,7 @@ submit-pinned evidence words below ride payload-v2 only
 | Field | Source | WHY (kp2 §9) |
 |---|---|---|
 | `tfm_flags` | allocation-time `crypto_tfm.crt_flags` word pinned at submit (the `tfm_flags_off` chase below), u32 or null | transform flags class |
-| `tfm_flags_state` | closed evidence word derived at submit from the flags read (`known`/`known_fips_true`/`known_fips_false`, else the unknown-reason word) or null | evidence-quality class |
+| `tfm_flags_state` | closed evidence word derived at submit from the flags read (`known`/`known_fips_true`/`known_fips_false`, else the unknown-reason word) or null. `known_fips_true`: the kernel itself marked this transform, which Red Hat kernels do for `seqiv(...)` AEADs only (AES-GCM for IPsec, where the kernel makes the nonce). Every other transform is `known`, also approved ones: a missing mark says nothing. `known_fips_false` was written by 0.6 and earlier when `KRYPROBE_FIPS_COMPLIANCE_BIT` was set, and means "not marked" | evidence-quality class |
 | `setkey_presence` | per-transform setkey state pinned at submit (host tracker join over the `KSETKEY` map + ring errno) or null | setkey state class |
 
 Semantics: all three are optional in v2 and absent reads as

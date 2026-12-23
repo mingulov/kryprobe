@@ -597,7 +597,7 @@ fn choose_bounded(total: usize, cap: usize, reserved: &[usize]) -> Vec<usize> {
 }
 
 /// One v4 `TFM_FLAGS` cell: `<word>/fips=<true|false|unknown>`
-/// (a measured zero reads `0/fips=false`, never `unknown`), or
+/// (a measured zero reads `0/fips=unknown`, never a bare `unknown`), or
 /// `unknown(<reason>)` — known/unknown distinguishable at a
 /// glance, matching the stored v4 evidence exactly.
 fn render_tfm_flags(state: &TfmFlagsState) -> String {

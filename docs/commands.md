@@ -366,7 +366,6 @@ explains it.
 | `KRYPROBE_FIXTURE` | `selftest bpf`, benches | `spine_fixture` binary path (dev-only override). Ignored when elevated — an elevated selftest never executes an env-steered helper. |
 | `KRYPROBE_TOKEN_WORKER` | lane tests | `token_worker` binary path (dev-only override, same elevated rule). |
 | `KRYPROBE_TOKEN` | `watch`/`report`/`check`, `doctor`, `token status` | Preferred token-pin diagnostic path; pinned-token capture is unqualified. Without an explicit `--token`, an unusable candidate can fall back to file capabilities. |
-| `KRYPROBE_FIPS_COMPLIANCE_BIT` | `--kcrypto-profile request-lifecycle` | The transform flag that marks FIPS-approved algorithms, for the `fips=` field. Red Hat and Fedora kernels have it: `0x80000000`. Other kernels do not, so it is never assumed; without it every row says `fips=unknown`. Accepted on kernels 5.14, 6.12 and 7.3 only. |
 | `KRYPROBE_BOOT_RUN_ROOT` | `boot` legs | Active root override (default `/run/kryprobe/boot`); each flag beats its env override. |
 | `KRYPROBE_BOOT_STORE_ROOT` | `boot` legs | Persistent root override (default `/var/lib/kryprobe/boot`). |
 | `KRYPROBE_BOOT_ID` | `boot` legs | Boot-id override (default `/proc/sys/kernel/random/boot_id`); validated UUID-shaped. |

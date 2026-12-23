@@ -14,7 +14,4 @@ pub use reducer::{
     AeadMeta, CallbackDisposition, Edge, GapReason, LifecycleFamily, LifecycleReducer, OpDirection,
     PairEntry, PairingFacts, ReducerStats, RequestMeta, RequestRecord, ReturnDisposition, Terminal,
 };
-pub use tfm_meta::{
-    FipsBitError, FipsComplianceBit, FipsProofError, PINNED_FIPS_BITS, PinnedFipsBit,
-    SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason, kernel_family_of, prove_fips_bit,
-};
+pub use tfm_meta::{FIPS_MARK, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason};

@@ -30,9 +30,7 @@ use kryprobe_abi::kcrypto_lifecycle::{
     LTFM_SITE_ALLOC_AEAD, LTFM_SITE_ALLOC_SK, LTFM_SITE_DESTROY, LTFM_SITE_SETAUTHSIZE,
     LTFM_SITE_SETKEY_AEAD, LTFM_SITE_SETKEY_SK, LTFM_TFMFLAGS_OK, LTFM_TRUNCATED, LTFM_VERSION,
 };
-use kryprobe_core::kcrypto::{
-    FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason,
-};
+use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason};
 use std::collections::{HashMap, VecDeque};
 
 /// Record twin size: `LTfm` is 112 bytes on the ring.
@@ -728,10 +726,6 @@ pub struct TransformTracker {
     /// never merge). Indices shift on tombstone eviction (fixed up
     /// there — eviction is rare, lookups are per-op).
     live: HashMap<u64, usize>,
-    /// Target-validated FIPS-compliance bit (arm-supplied; `None`
-    /// keeps the compliance interpretation unknown — never an
-    /// assumed bit). Raw flags words are captured regardless.
-    fips_bit: Option<FipsComplianceBit>,
     /// Canonical base → retired-history state (P1/P4 evidence for
     /// binds after a lifetime ended): bounded at 2× capacity
     /// entries, FIFO with Retired→Evicted flipping (see
@@ -778,7 +772,6 @@ impl TransformTracker {
             pending: HashMap::new(),
             generations: Vec::new(),
             live: HashMap::new(),
-            fips_bit: None,
             base_history: HashMap::new(),
             base_history_order: VecDeque::new(),
             stats: TfmStats::default(),
@@ -1466,15 +1459,6 @@ impl TransformTracker {
         }
     }
 
-    /// Supply (or clear) the target-validated FIPS-compliance
-    /// bit for op-evidence derivation. The bit definition is
-    /// per-target-kernel evidence supplied by the arm path —
-    /// never assumed here; `None` keeps every compliance
-    /// interpretation unknown while raw words stay known.
-    pub fn set_fips_compliance_bit(&mut self, bit: Option<FipsComplianceBit>) {
-        self.fips_bit = bit;
-    }
-
     /// Record one retired canonical base in the bounded history
     /// (P1/P4): fresh entries land `Retired`; past 2× capacity
     /// the oldest entry flips `Retired → Evicted` (requeued at
@@ -1550,7 +1534,7 @@ impl TransformTracker {
                 TfmFlagsState::Unknown(TfmUnknownReason::PreAttachAllocation)
             } else {
                 match info.tfm_flags {
-                    Some(word) => TfmFlagsState::known(word, self.fips_bit),
+                    Some(word) => TfmFlagsState::known(word, &info.drv_name),
                     None => TfmFlagsState::Unknown(TfmUnknownReason::LayoutUnavailable),
                 }
             };

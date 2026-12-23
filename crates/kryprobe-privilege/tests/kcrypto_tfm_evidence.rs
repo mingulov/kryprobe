@@ -12,12 +12,10 @@ use kryprobe_abi::kcrypto_lifecycle::{
     LTFM_SITE_SETAUTHSIZE, LTFM_SITE_SETKEY_SK, LTFM_TFMFLAGS_OK, LTFM_VERSION,
 };
 use kryprobe_core::kcrypto::Terminal;
-use kryprobe_core::kcrypto::{
-    FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason,
-};
+use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason};
 use kryprobe_core::workload::{ContextIdentity, ExecutionKind};
 use kryprobe_privilege::kcrypto_lifecycle::backend::pairing_context_for_record;
-use kryprobe_privilege::kcrypto_lifecycle::sensor::{FipsBitProvenance, SensorCore};
+use kryprobe_privilege::kcrypto_lifecycle::sensor::SensorCore;
 use kryprobe_privilege::kcrypto_lifecycle::tfm::{TransformTracker, decode_tfm_record};
 
 const FRONT_OFF: u32 = 8;
@@ -161,7 +159,7 @@ fn known_flags_and_fips_interpretation_carry_to_ops() {
     let meta = tr
         .op_evidence_for_frontend(FRONT, false)
         .expect("bound generation carries evidence");
-    // No validated FIPS bit yet: raw word known, interpretation open.
+    // No mark of the kernel: raw word known, interpretation open.
     assert_eq!(
         meta.flags,
         TfmFlagsState::Known {
@@ -170,16 +168,6 @@ fn known_flags_and_fips_interpretation_carry_to_ops() {
         }
     );
     assert_eq!(meta.setkey, SetkeyPresence::NoObservedSetkey);
-    //supplying the target-validated bit derives the interpretation.
-    tr.set_fips_compliance_bit(Some(FipsComplianceBit::validate(0x20).expect("single bit")));
-    let meta = tr.op_evidence_for_frontend(FRONT, false).expect("bound");
-    assert_eq!(
-        meta.flags,
-        TfmFlagsState::Known {
-            flags: 0x21,
-            fips_compliance: Some(true)
-        }
-    );
     let gens = tr.generations();
     assert_eq!(gens[0].tfm_flags, Some(0x21));
 }
@@ -188,13 +176,12 @@ fn known_flags_and_fips_interpretation_carry_to_ops() {
 fn measured_zero_flags_are_known_not_unknown() {
     let mut tr = tracker(16, false);
     alloc_pair(&mut tr, 0x4002, FRONT, 0, true);
-    tr.set_fips_compliance_bit(Some(FipsComplianceBit::validate(0x20).expect("single bit")));
     let meta = tr.op_evidence_for_frontend(FRONT, false).expect("bound");
     assert_eq!(
         meta.flags,
         TfmFlagsState::Known {
             flags: 0,
-            fips_compliance: Some(false)
+            fips_compliance: None
         }
     );
 }
@@ -588,8 +575,8 @@ fn sensor_ingest_pins_tfm_meta_onto_completed_op() {
     // I1(a): end-to-end sensor pin path — alloc-return (flags
     // 0x20, OK bit) + setkey success + op submit/return through
     // `SensorCore::ingest_records` lands the proven evidence on
-    // the completed record (no FIPS bit supplied yet: raw word
-    // known, interpretation unknown).
+    // the completed record (no FIPS mark: raw word known,
+    // interpretation unknown).
     let mut core = SensorCore::new(16, 16, 16, FRONT_OFF, FRONT_OFF, false);
     core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
     core.ingest_records(&sensor_setkey_success_bytes(0x4004));
@@ -662,95 +649,25 @@ fn sensor_ingest_pins_tfm_meta_onto_completed_op() {
 }
 
 #[test]
-fn sensor_bring_up_supplied_fips_bit_derives_compliance() {
-    // G3: a candidate bit at sensor bring-up derives compliance
-    // only after per-kernel proof (pinned table for the running
-    // family); provenance records "proven".
+fn the_kernels_fips_mark_reaches_the_completed_op() {
+    // The word and driver of an IPsec transform on Fedora 45.
     let mut core = SensorCore::new(16, 16, 16, FRONT_OFF, FRONT_OFF, false);
-    let table = [kryprobe_core::kcrypto::PinnedFipsBit {
-        kernel_family: "6.12",
-        bit: 0x20,
-        source: "test fixture (kernel headers, 6.12)",
-    }];
-    assert_eq!(
-        core.supply_fips_compliance_bit_proven("6.12.0-test", Some(0x20), &table),
-        FipsBitProvenance::Supplied { bit: 0x20 }
-    );
-    assert_eq!(core.fips_bit_provenance().as_str(), "proven");
-    core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
-    core.ingest_records(&sensor_setkey_success_bytes(0x4004));
-    assert_eq!(
-        core.ingest_records(&[
-            op_edge(LEDGE_SUBMIT, 300, 0xabc, 0x9000, FRONT, 0),
-            op_edge(LEDGE_RETURN, 350, 0xabc, 0x9000, 0, 0),
-        ]),
-        1
-    );
-    let done = core.take_completed();
-    assert_eq!(
-        done[0].meta.tfm_meta,
-        Some(TfmMeta {
-            flags: TfmFlagsState::Known {
-                flags: 0x20,
-                fips_compliance: Some(true)
-            },
-            setkey: SetkeyPresence::Successful,
-        })
-    );
-}
-
-#[test]
-fn sensor_bring_up_unsupplied_fips_bit_warns_and_renders_unknown() {
-    // I4/R-A2: absent or invalid bit NEVER refuses capture — the
-    // core records "bit unsupplied", warns (stderr), and rows
-    // render fips=unknown with the raw word still known.
-    let mut core = SensorCore::new(16, 16, 16, FRONT_OFF, FRONT_OFF, false);
-    assert_eq!(
-        core.supply_fips_compliance_bit(None),
-        FipsBitProvenance::Unsupplied
-    );
-    assert_eq!(core.fips_bit_provenance().as_str(), "bit unsupplied");
-    assert_eq!(
-        core.supply_fips_compliance_bit(Some(0b11)),
-        FipsBitProvenance::Unsupplied,
-        "multi-bit mask refuses validation and falls back unsupplied"
-    );
-    // G3: shape-valid but UNPROVEN on the running kernel (the
-    // production pinned table asserts no value) refuses the
-    // interpretation — env shape alone never proves.
-    assert_eq!(
-        core.supply_fips_compliance_bit(Some(0x20)),
-        FipsBitProvenance::Unsupplied,
-        "unproven candidate refuses compliance interpretation"
-    );
-    // Wrong-family pin likewise refuses even with a table present.
-    let table = [kryprobe_core::kcrypto::PinnedFipsBit {
-        kernel_family: "5.15",
-        bit: 0x20,
-        source: "test fixture (other family)",
-    }];
-    assert_eq!(
-        core.supply_fips_compliance_bit_proven("6.12.0-test", Some(0x20), &table),
-        FipsBitProvenance::Unsupplied,
-        "pin for another family never proves this kernel"
-    );
-    core.ingest_records(&sensor_alloc_bytes(0x4002, 0x20));
-    assert_eq!(
-        core.ingest_records(&[
-            op_edge(LEDGE_SUBMIT, 300, 0xabc, 0x9000, FRONT, 0),
-            op_edge(LEDGE_RETURN, 350, 0xabc, 0x9000, 0, 0),
-        ]),
-        1,
-        "unsupplied bit never refuses the op"
-    );
+    let mut alloc = sensor_alloc_bytes(0x4002, 0x8000_0001);
+    let driver = b"seqiv(rfc4106-gcm-aesni-avx)";
+    alloc[1][48..112].fill(0);
+    alloc[1][48..48 + driver.len()].copy_from_slice(driver);
+    core.ingest_records(&alloc);
+    core.ingest_records(&[
+        op_edge(LEDGE_SUBMIT, 300, 0xabc, 0x9000, FRONT, 0),
+        op_edge(LEDGE_RETURN, 350, 0xabc, 0x9000, 0, 0),
+    ]);
     let done = core.take_completed();
     assert_eq!(
         done[0].meta.tfm_meta.expect("bound evidence").flags,
         TfmFlagsState::Known {
-            flags: 0x20,
-            fips_compliance: None
-        },
-        "raw flags known, compliance unknown (fail-closed)"
+            flags: 0x8000_0001,
+            fips_compliance: Some(true)
+        }
     );
 }
 
