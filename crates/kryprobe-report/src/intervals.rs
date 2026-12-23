@@ -80,8 +80,8 @@ pub struct Start {
     pub caller_rows_max: u64,
     /// Whether rows of ended processes are removed to make room.
     pub removes_ended_processes: bool,
-    /// Calls counted before the first interval, while hooks were attached
-    /// and while the counters were read for the first time.
+    /// Calls counted before the first interval: after the last hook was
+    /// attached, until the counters were read for the first time.
     pub calls_before_start: u64,
 }
 

@@ -90,6 +90,8 @@ The format is `kryprobe.intervals/v1`
 ([schema](../schemas/intervals-v1.schema.json)):
 
 1. `start`: versions, boot ID, hooks and the size of the caller table.
+   `calls_before_start` is the number of calls in the short time between
+   attaching the last hook and the first interval.
 2. For each interval, its `calls` rows and then one `interval` record.
 3. `end`: totals, and `unexplained_calls` from the final check.
 
