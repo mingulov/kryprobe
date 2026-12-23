@@ -2,6 +2,7 @@
 //! Where interval records go: standard output or a file that is only ever
 //! appended to.
 
+use kryprobe_privilege::nofollow;
 use kryprobe_report::intervals::starts_stream;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -102,7 +103,12 @@ impl AppendFile {
     /// records. A last line that was cut off gets its line break.
     pub(super) fn open(path: &Path) -> Result<Self, String> {
         let failed = |err: std::io::Error| format!("cannot write {}: {err}", path.display());
-        let file = kryprobe_privilege::nofollow::open_append_nofollow(path).map_err(failed)?;
+        let file = nofollow::open_append_nofollow(path).map_err(|err| {
+            if nofollow::is_symlink_refusal(&err) {
+                return format!("cannot write {}: it is a symbolic link", path.display());
+            }
+            failed(err)
+        })?;
         file.try_lock().map_err(|err| match err {
             std::fs::TryLockError::WouldBlock => {
                 format!("cannot write {}: another capture uses it", path.display())
@@ -282,7 +288,8 @@ mod tests {
         std::fs::write(&path, LINE).expect("prepare");
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&path, &link).expect("symlink");
-        assert!(AppendFile::open(&link).is_err(), "symlink");
+        let err = AppendFile::open(&link).err().expect("symlink");
+        assert!(err.ends_with("link: it is a symbolic link"), "{err}");
         let alias = dir.path().join("alias");
         std::fs::hard_link(&path, &alias).expect("hard link");
         assert!(AppendFile::open(&path).is_err(), "hard link");
