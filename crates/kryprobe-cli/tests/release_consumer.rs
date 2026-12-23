@@ -191,7 +191,7 @@ if [ "$#" -eq 3 ] && [ "$1" = doctor ] && [ "$2" = --versions ] && [ "$3" = --js
     lifecycle=$(sha256sum "$objects/kcrypto-lifecycle.bpf.o")
     printf '{"pins_enforced":true,"profile_pins_enforced":true,"kcrypto":{"path":"%s/kcrypto.bpf.o","sha256":"%s"},"kcrypto_lifecycle":{"path":"%s/kcrypto-lifecycle.bpf.o","sha256":"%s"}}\n' "$objects" "${aggregate%% *}" "$objects" "${lifecycle%% *}"
 elif [ "$#" -eq 4 ] && [ "$1" = token ] && [ "$3" = --bin ] && [ "$4" = "$0" ]; then
-    case "$2" in mint|status) : ;; *) exit 98 ;; esac
+    case "$2" in mint) : ;; status) exit "${KRYPROBE_TEST_TOKEN_STATUS:-0}" ;; *) exit 98 ;; esac
 elif [ "$#" -eq 1 ] && [ "$1" = doctor ]; then
     cat "$KRYPROBE_TEST_DOCTOR_OUT"
     printf '%s\n' 'doctor diagnostic on stderr' >&2
@@ -242,6 +242,9 @@ fi
         }
         Some("destdir") => {
             cmd.arg("--destdir").arg(scratch.path().join("destdir"));
+        }
+        Some("token-status") => {
+            cmd.env("KRYPROBE_TEST_TOKEN_STATUS", "4");
         }
         Some("non-root") => {}
         None => {}
@@ -360,6 +363,18 @@ fn installer_requires_one_well_formed_row_per_selected_predicate() {
             assert!(!String::from_utf8_lossy(&out.stdout).contains("+ install verified"));
         }
     }
+}
+
+#[test]
+fn installer_names_a_failed_token_status() {
+    let out = install_doctor_fixture(b"doctor must not run\n", 7, Some("token-status"));
+    assert_eq!(out.status.code(), Some(4), "token status is preserved");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("install.sh: token status verify failed (exit 4)"),
+        "{stderr}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("+ install verified"));
 }
 
 #[test]

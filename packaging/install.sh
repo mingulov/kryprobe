@@ -625,7 +625,12 @@ fi
 "$BIN_DST" token mint --bin "$BIN_DST" \
     || { echo "install.sh: token mint failed" >&2; exit 1; }
 echo "+ file caps granted; verifying"
-"$BIN_DST" token status --bin "$BIN_DST"
+TOKEN_STATUS=0
+"$BIN_DST" token status --bin "$BIN_DST" || TOKEN_STATUS=$?
+if [ "$TOKEN_STATUS" -ne 0 ]; then
+    echo "install.sh: token status verify failed (exit $TOKEN_STATUS)" >&2
+    exit "$TOKEN_STATUS"
+fi
 # Preserve doctor's process status, then require exactly one passing row per mandatory
 # aggregate predicate. Unselected probes (including lifecycle support) are
 # informational here. Keep stdout byte-exact until validation: a shell
