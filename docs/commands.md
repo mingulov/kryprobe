@@ -35,7 +35,7 @@ kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json
 kryprobe report --system --interval N [--duration N] [--format human|jsonl] [--out FILE] [--token PATH]
 kryprobe report FILE
 kryprobe report --compare-rng-reference FILE
-kryprobe library-counts --system --duration N    # JSON, 1..300 seconds
+kryprobe library-counts --system --duration N [--all] [--format json|text]    # 1..300 seconds
 kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe token mint [--bin PATH] [--receipt PATH] [--force]
 kryprobe token status [--bin PATH]
@@ -49,10 +49,13 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 - `report --system --interval N` reports every N seconds until it is
   stopped, for captures of hours or days. See
   [Capture for hours or days](interval-capture.md).
-- `library-counts` is an opt-in system-wide entry counter for two fixed
-  kernel-library symbols, independent of the default Crypto API profile. It
-  never collects parameters, identifiers or traffic and never loads a kernel
-  module. A missing or refused attachment has a null count, not zero.
+- `library-counts` is an opt-in system-wide entry counter for kernel crypto
+  library functions, which callers such as WireGuard use without the Crypto
+  API. By default it counts the two ChaCha20-Poly1305 scatterlist functions;
+  `--all` counts every function in its fixed list (MD5, SHA-1, SHA-2, HMAC,
+  ARC4, DES, Curve25519 and more). It never collects parameters, identifiers
+  or traffic and never loads a kernel module. A function that was not counted
+  has a null count and a reason, not zero.
   See [scope, field meanings and an operator example](decisions/ADR-0016.md).
 - `doctor` prints the capability probe matrix (`Pass`/`Denied`/
   `Skipped`, every denial naming stage + errno) plus backend rows;

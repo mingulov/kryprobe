@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KryProbe kernel library entry counts v2 (library-counts --all)",
+  "description": "One row per listed function, in a fixed order. Rows overlap: never add them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "population", "edge", "clock", "sampling", "requested_seconds", "interrupted", "loss_known", "points"],
+  "properties": {
+    "schema": {"const": "kryprobe/library-entry-counts/v2"},
+    "population": {"const": "system"},
+    "edge": {"const": "entry"},
+    "clock": {"const": "monotonic_us_since_start"},
+    "sampling": {"const": "sequential_per_cpu_map_reads"},
+    "requested_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
+    "interrupted": {"type": "boolean"},
+    "loss_known": {"const": false},
+    "points": {"type": "array", "minItems": 49, "maxItems": 49, "items": {"$ref": "#/$defs/point"}}
+  },
+  "$defs": {
+    "word": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "bracket": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/word"}},
+    "point": {
+      "type": "object", "additionalProperties": false,
+      "required": ["algorithm", "symbol", "state", "observed_entries"],
+      "properties": {
+        "algorithm": {"enum": ["chacha20poly1305", "xchacha20poly1305", "curve25519", "blake2s", "md5", "hmac-md5", "sha1", "hmac-sha1", "sha256", "hmac-sha256", "sha512", "hmac-sha512", "arc4", "des", "des3_ede", "aes", "aesgcm"]},
+        "symbol": {"enum": [
+          "chacha20poly1305_encrypt_sg_inplace",
+          "chacha20poly1305_decrypt_sg_inplace",
+          "chacha20poly1305_encrypt",
+          "chacha20poly1305_decrypt",
+          "xchacha20poly1305_encrypt",
+          "xchacha20poly1305_decrypt",
+          "curve25519",
+          "curve25519_generate_public",
+          "curve25519_arch",
+          "curve25519_base_arch",
+          "blake2s_update",
+          "blake2s_final",
+          "md5",
+          "md5_update",
+          "md5_final",
+          "hmac_md5",
+          "hmac_md5_usingrawkey",
+          "hmac_md5_final",
+          "sha1",
+          "sha1_init",
+          "sha1_update",
+          "sha1_transform",
+          "sha1_final",
+          "hmac_sha1",
+          "hmac_sha1_usingrawkey",
+          "hmac_sha1_final",
+          "sha256",
+          "sha256_final",
+          "hmac_sha256",
+          "hmac_sha256_usingrawkey",
+          "hmac_sha256_final",
+          "sha512",
+          "sha512_final",
+          "hmac_sha512",
+          "hmac_sha512_usingrawkey",
+          "hmac_sha512_final",
+          "arc4_setkey",
+          "arc4_crypt",
+          "des_expand_key",
+          "des_encrypt",
+          "des_decrypt",
+          "des3_ede_expand_key",
+          "des3_ede_encrypt",
+          "des3_ede_decrypt",
+          "aes_expandkey",
+          "aes_preparekey",
+          "aes_prepareenckey",
+          "aesgcm_encrypt",
+          "aesgcm_decrypt"
+        ]},
+        "state": {
+          "description": "observed: counted. not_in_base_or_loaded_library_btf: this kernel has no such function now. module_loaded_after_start: it appeared during the capture and was not counted. Any other value: it could not be counted.",
+          "type": "string", "pattern": "^[a-z_]+$"
+        },
+        "errno": {"type": ["integer", "null"]},
+        "observed_entries": {"oneOf": [{"$ref": "#/$defs/word"}, {"type": "null"}]},
+        "btf_owner": {"enum": ["vmlinux", "curve25519_x86_64", "libaes", "libaesgcm", "libarc4", "libblake2s", "libchacha20poly1305", "libcurve25519", "libdes", "libmd5", "libsha1", "libsha256", "libsha512"]},
+        "attach_us": {"$ref": "#/$defs/bracket"},
+        "sample_us": {"$ref": "#/$defs/bracket"}
+      },
+      "dependentRequired": {
+        "btf_owner": ["attach_us", "sample_us"],
+        "attach_us": ["btf_owner", "sample_us"],
+        "sample_us": ["btf_owner", "attach_us"]
+      },
+      "if": {"properties": {"state": {"const": "observed"}}},
+      "then": {
+        "required": ["btf_owner", "attach_us", "sample_us"],
+        "properties": {"observed_entries": {"$ref": "#/$defs/word"}},
+        "not": {"required": ["errno"]}
+      },
+      "else": {"required": ["errno"], "properties": {"observed_entries": {"type": "null"}}}
+    }
+  }
+}

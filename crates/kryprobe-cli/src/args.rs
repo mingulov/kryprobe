@@ -2,7 +2,7 @@
 //! Hand argument parser: globals, subcommands, usage errors (exit 2).
 
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
-use kryprobe_privilege::library_counts::CountSeconds;
+use kryprobe_privilege::library_counts::{CountSeconds, LibrarySet};
 use std::path::PathBuf;
 
 /// Full usage text (also the `--help` output).
@@ -26,8 +26,8 @@ commands:
                                bounded system-wide capture + render (live kcrypto)
   report --system --interval N [--duration N] [--format human|jsonl] [--out F] [--token PATH]
                                long capture that reports every N seconds
-  library-counts --system --duration N
-                               separate count-only kernel-library entries (JSON, 1..300s)
+  library-counts --system --duration N [--all] [--format json|text]
+                               separate count-only kernel-library entries (1..300s)
   report FILE                  validate + render a JSONL stream or workload report
   report --compare-rng-reference FILE
                                compare saved counts with one historical field reference
@@ -112,6 +112,10 @@ pub enum Command {
     LibraryCounts {
         /// Requested sample duration in seconds (1..=300).
         duration: CountSeconds,
+        /// Which compiled-in functions to count.
+        set: LibrarySet,
+        /// Print a table instead of the JSON document.
+        text: bool,
     },
     /// Probe matrix + backend rows.
     Doctor {
@@ -362,34 +366,7 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
     // it; anywhere else it is a usage error (exit 2), never silently
     // discarded.
     let command = match sub.as_str() {
-        "library-counts" => {
-            let mut system = false;
-            let mut duration = None;
-            let mut it = args.iter();
-            while let Some(word) = it.next() {
-                match word.as_str() {
-                    "--system" if !system => system = true,
-                    "--duration" if duration.is_none() => {
-                        duration = Some(
-                            it.next()
-                                .and_then(|s| s.parse::<u16>().ok())
-                                .and_then(CountSeconds::new)
-                                .ok_or_else(|| {
-                                    usage("library-counts: duration must be 1..=300 seconds")
-                                })?,
-                        );
-                    }
-                    _ => return Err(usage("library-counts: expected --system --duration N")),
-                }
-            }
-            if !system {
-                return Err(usage("library-counts: explicit --system required"));
-            }
-            Command::LibraryCounts {
-                duration: duration
-                    .ok_or_else(|| usage("library-counts: explicit --duration required"))?,
-            }
-        }
+        "library-counts" => parse_library_counts(args, json)?,
         "doctor" => parse_doctor(args, json)?,
         "backends" => parse_simple(args, json, "backends", |json| Command::Backends { json })?,
         "inspect" => crate::args_sub::parse_inspect(args, json)?,
@@ -470,13 +447,80 @@ fn parse_simple(
     Ok(build(json))
 }
 
+fn parse_library_counts(args: &[String], json: bool) -> Result<Command, ArgsError> {
+    let usage = |text: &str| usage(format!("library-counts: {text}"));
+    let mut system = false;
+    let mut all = false;
+    let mut duration = None;
+    let mut text = None;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--system" if !system => system = true,
+            "--all" if !all => all = true,
+            "--duration" if duration.is_none() => {
+                duration = Some(
+                    words
+                        .next()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .and_then(CountSeconds::new)
+                        .ok_or_else(|| usage("duration must be 1..=300 seconds"))?,
+                );
+            }
+            "--format" if text.is_none() => {
+                text = Some(match words.next().map(String::as_str) {
+                    Some("json") => false,
+                    Some("text") => true,
+                    _ => return Err(usage("format must be json or text")),
+                });
+            }
+            _ => {
+                return Err(usage(
+                    "expected --system --duration N [--all] [--format json|text]",
+                ));
+            }
+        }
+    }
+    if !system {
+        return Err(usage("explicit --system required"));
+    }
+    if json && text == Some(true) {
+        return Err(usage("--json and --format text contradict each other"));
+    }
+    Ok(Command::LibraryCounts {
+        duration: duration.ok_or_else(|| usage("explicit --duration required"))?,
+        set: if all {
+            LibrarySet::All
+        } else {
+            LibrarySet::Scatterlist
+        },
+        text: text.unwrap_or(false),
+    })
+}
+
 /// Per-command help (`<command> --help`, exit 0). `None` for unknown
 /// names (the caller then reports unknown-subcommand, exit 2).
 #[must_use]
 pub fn subcommand_help(command: &str) -> Option<&'static str> {
     match command {
         "library-counts" => Some(
-            "usage: kryprobe library-counts --system --duration N\nCount observed entries at two fixed kernel-library functions; not API returns, packets, or caller attribution. JSON only; 1..300 seconds. Exit 3 on partial evidence; 4 if none.\n",
+            "usage: kryprobe library-counts --system --duration N [--all] [--format json|text]
+
+Count observed entries to kernel crypto library functions, which callers such
+as WireGuard use without the Crypto API. The entries are not API returns,
+packets or callers, and rows overlap: never add them.
+
+  --system       count for the whole system (required)
+  --duration N   1..300 seconds (required)
+  --all          count every function KryProbe knows (ChaCha20-Poly1305,
+                 Curve25519, BLAKE2s, MD5, SHA-1, SHA-2, HMAC, ARC4, DES, AES
+                 key setup); without it only the two ChaCha20-Poly1305
+                 scatterlist functions
+  --format F     json (default) or text
+
+A function is named with the reason when it was not counted. Exit 3 when
+something could not be counted, 4 when nothing could.
+",
         ),
         "doctor" => Some(DOCTOR_HELP),
         "backends" => Some(BACKENDS_HELP),

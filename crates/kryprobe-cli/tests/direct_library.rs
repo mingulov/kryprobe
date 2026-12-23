@@ -18,7 +18,15 @@ fn discover_count_only_and_preserve_default_profile() {
         String::from_utf8_lossy(&help.stderr)
     );
     let txt = String::from_utf8(help.stdout).unwrap();
-    for term in ["--system", "--duration", "entries", "not", "API"] {
+    for term in [
+        "--system",
+        "--duration",
+        "--all",
+        "--format",
+        "entries",
+        "not",
+        "API",
+    ] {
         assert!(txt.contains(term), "{term}: {txt}");
     }
     assert!(
@@ -39,9 +47,15 @@ fn require_system_explicit_bounded_duration_no_dynamic_targets() {
         vec!["--system", "--duration", "301"],
         vec!["--system", "--duration", "1", "--symbol", "any"],
         vec!["--system", "--duration", "1", "--filter-pid", "1"],
+        vec!["--system", "--duration", "1", "--all", "--all"],
+        vec!["--system", "--duration", "1", "--format"],
+        vec!["--system", "--duration", "1", "--format", "yaml"],
     ] {
         let mut args = vec!["library-counts"];
         args.extend(tail);
         assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
     }
+    let mixed = "--json library-counts --system --duration 1 --format text";
+    let mixed: Vec<_> = mixed.split(' ').collect();
+    assert_eq!(run(&mixed).status.code(), Some(2));
 }

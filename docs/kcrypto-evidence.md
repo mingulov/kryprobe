@@ -252,5 +252,6 @@ and [receives](https://github.com/torvalds/linux/blob/e5f0a698b34ed76002dc5cff38
 data through separate ChaCha20-Poly1305 scatterlist library functions.
 A successful API canary or zero transport drops does not change this.
 [`library-counts`](decisions/ADR-0016.md) observes those two entries if they
-can be attached. It does not identify the caller. Never add its counts to
-API returns to estimate unique operations.
+can be attached, and with `--all` the other direct library functions too (MD5,
+SHA-1, SHA-2, HMAC, ARC4, DES, Curve25519 and more). It does not identify the
+caller. Never add its counts to API returns to estimate unique operations.

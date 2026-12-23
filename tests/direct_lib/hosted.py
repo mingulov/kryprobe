@@ -66,9 +66,10 @@ def live_programs():
     return {p["id"] for p in doc if p.get("name") == "kp_libentry" and p.get("type") == "tracing"}
 
 
-def sample(binary, seconds, work, *, stop=False):
+def observe(binary, seconds, work, *options, stop=False):
+    """One capture around work(): (attached functions, functions asked, document)."""
     baseline = live_programs()
-    with subprocess.Popen([binary, "library-counts", "--system", "--duration", str(seconds)],
+    with subprocess.Popen([binary, "library-counts", "--system", "--duration", str(seconds), *options],
                           text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as observer:
         try:
             with selectors.DefaultSelector() as ready:
@@ -76,11 +77,12 @@ def sample(binary, seconds, work, *, stop=False):
                 if not ready.select(timeout=20):
                     raise RuntimeError("no attachment receipt within fixture budget")
                 line = observer.stderr.readline().strip()
-            if line != "library-counts: attached 2/2; sample window open":
+            receipt = re.fullmatch(r"library-counts: attached (\d+)/(\d+); sample window open", line)
+            if not receipt:
                 if observer.poll() is None and line:
                     observer.send_signal(signal.SIGTERM)
                 out, err = observer.communicate(timeout=3)
-                raise AssertionError(f"no qualified two-point witness: {line} {out} {err}")
+                raise AssertionError(f"no qualified witness: {line} {out} {err}")
             work()
             if stop:
                 observer.send_signal(signal.SIGTERM)
@@ -90,18 +92,47 @@ def sample(binary, seconds, work, *, stop=False):
             if observer.poll() is None:
                 observer.kill()
     doc = json.loads(out)
-    assert doc["schema"] == "kryprobe/library-entry-counts/v1"
     assert doc["interrupted"] is stop and doc["loss_known"] is False
-    assert [p["symbol"] for p in doc["points"]] == list(POINTS)
-    assert all(p["state"] == "observed" and type(p["observed_entries"]) is int
-               and 0 <= p["attach_us"][0] <= p["attach_us"][1] <= p["sample_us"][0] <= p["sample_us"][1]
-               for p in doc["points"]), doc
     until = time.monotonic() + 5
     while live_programs() != baseline:
         if time.monotonic() >= until:
             raise AssertionError("fixed sensor still retained after process exit")
         time.sleep(0.05)
+    return int(receipt[1]), int(receipt[2]), doc
+
+
+def sample(binary, seconds, work, *, stop=False):
+    attached, asked, doc = observe(binary, seconds, work, stop=stop)
+    assert (attached, asked) == (2, 2), (attached, asked, doc)
+    assert doc["schema"] == "kryprobe/library-entry-counts/v1"
+    assert [p["symbol"] for p in doc["points"]] == list(POINTS)
+    assert all(p["state"] == "observed" and type(p["observed_entries"]) is int
+               and 0 <= p["attach_us"][0] <= p["attach_us"][1] <= p["sample_us"][0] <= p["sample_us"][1]
+               for p in doc["points"]), doc
     return [(p["btf_owner"], p["observed_entries"]) for p in doc["points"]]
+
+
+def sample_all(binary, seconds, work):
+    """The full set: observed entries by function, and the absent functions."""
+    attached, asked, doc = observe(binary, seconds, work, "--all")
+    assert doc["schema"] == "kryprobe/library-entry-counts/v2"
+    assert len(doc["points"]) == asked == len({p["symbol"] for p in doc["points"]})
+    entries = {p["symbol"]: p["observed_entries"] for p in doc["points"] if p["state"] == "observed"}
+    absent = [p["symbol"] for p in doc["points"] if p["state"] == "not_in_base_or_loaded_library_btf"]
+    # Exit 0 was checked: every function is counted or absent, none refused.
+    assert len(entries) == attached and attached + len(absent) == asked, doc
+    return entries, absent
+
+
+def expect_handshake(entries):
+    """One WireGuard handshake is fixed by the protocol: the initiation seals
+    the static key and the timestamp, the response seals an empty payload, and
+    the peer opens all three. None of it uses the scatterlist functions, which
+    carry the ping and its reply."""
+    exact = {"chacha20poly1305_encrypt": 3, "chacha20poly1305_decrypt": 3, POINTS[0]: 2, POINTS[1]: 2}
+    actual = {name: entries.get(name) for name in exact}
+    assert actual == exact, (actual, exact)
+    assert entries.get("blake2s_final", 0) > 0, "handshake hashing not observed"
 
 
 def api_only_sha():
@@ -150,7 +181,15 @@ def main(binary):
             assert re.search(rf"^{count} packets transmitted, {count} (?:packets )?received, 0% packet loss",
                              summary, re.MULTILINE), "incomplete independent ICMP control"
 
-        exchange(1)  # establish the session outside counted traffic
+        # The kernel hashes every BPF program it loads: a capture that counts
+        # its own start shows one entry per function attached later. Another
+        # program loading in this short window would only add a few.
+        quiet, _ = sample_all(binary, 1, lambda: None)
+        own = {k: v for k, v in quiet.items() if k in ("sha1", "sha1_init", "sha256") and v > 3}
+        assert not own, ("capture counts its own program loads", own)
+        # Establishes the session outside the two-function windows below.
+        handshake, absent = sample_all(binary, 4, lambda: exchange(1))
+        expect_handshake(handshake)
         command("nft","-f","-",stdin="""
 table inet kp31 {
     counter sent { }
@@ -197,7 +236,8 @@ add rule inet kp31 undelivered oifname "lo" udp dport 50132 counter name dropped
         short = sample(binary,15,lambda:None,stop=True)
         assert [x[1] for x in short] == [0,0], ("interrupted quiet control",short)
         print(json.dumps({"runner_kernel":os.uname().release,"negative_api_digests":96,
-              "quiet_library_entries":zero,"ping_echoes":n,"udp_sent_received":delta,
+              "quiet_library_entries":zero,"handshake_entries":{k:v for k,v in handshake.items() if v},
+              "absent_functions":absent,"ping_echoes":n,"udp_sent_received":delta,
               "positive_library_entries":observed,"asymmetric_encrypted_received_dropped":direction,
               "asymmetric_library_entries":asymmetric,"interrupted_entries":short,
               "post_exit_program_set_restored":True},sort_keys=True))

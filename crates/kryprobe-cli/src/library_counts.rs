@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use kryprobe_privilege::library_counts::CountSeconds;
+//! `library-counts`: one window of kernel library function entries.
+use kryprobe_privilege::library_counts::{CountSeconds, LibrarySet};
 use kryprobe_privilege::{LocalPrivilegedAuthority, host};
+use serde_json::Value;
 use std::{
+    fmt::Write as _,
     io::Write,
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-pub(crate) fn run(seconds: CountSeconds, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub(crate) fn run(
+    set: LibrarySet,
+    seconds: CountSeconds,
+    text: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     if host::install_sigint_flag()
         .and_then(|()| host::install_sigterm_flag())
         .is_err()
@@ -14,12 +23,13 @@ pub(crate) fn run(seconds: CountSeconds, out: &mut dyn Write, err: &mut dyn Writ
         let _ = writeln!(err, "library-counts: could not install stop handler");
         return 4;
     }
-    let window = LocalPrivilegedAuthority.start_library_counts(seconds);
+    let window = LocalPrivilegedAuthority.start_library_counts(set, seconds);
     let attached = window.attached();
     if attached > 0 {
         if writeln!(
             err,
-            "library-counts: attached {attached}/2; sample window open"
+            "library-counts: attached {attached}/{}; sample window open",
+            set.size()
         )
         .and_then(|()| err.flush())
         .is_err()
@@ -36,9 +46,116 @@ pub(crate) fn run(seconds: CountSeconds, out: &mut dyn Write, err: &mut dyn Writ
         }
     }
     let (code, value) = window.finish(host::SIGINT_SEEN.load(Ordering::Relaxed));
-    if serde_json::to_writer(&mut *out, &value).is_err() || writeln!(out).is_err() {
-        1
+    let document = if text {
+        render(&value)
     } else {
-        code
+        format!("{value}\n")
+    };
+    match out
+        .write_all(document.as_bytes())
+        .and_then(|()| out.flush())
+    {
+        Ok(()) => code,
+        Err(_) => 1,
+    }
+}
+
+/// The document as a table: counted functions with entries, then those
+/// without, then what was not counted and why.
+fn render(document: &Value) -> String {
+    let word = |point: &Value, key: &str| point[key].as_str().unwrap_or("?").to_owned();
+    let points = document["points"].as_array().map_or(&[][..], Vec::as_slice);
+    let (counted, missing): (Vec<_>, Vec<_>) =
+        points.iter().partition(|p| p["state"] == "observed");
+    let (entered, quiet): (Vec<_>, Vec<_>) = counted
+        .into_iter()
+        .partition(|p| p["observed_entries"] != 0);
+
+    let mut text = format!(
+        "Kernel library functions entered, whole system, {} s requested{}\n",
+        document["requested_seconds"],
+        if document["interrupted"] == true {
+            " (interrupted)"
+        } else {
+            ""
+        }
+    );
+    for point in &entered {
+        let _ = writeln!(
+            text,
+            "  {:<36} {:>12}",
+            word(point, "symbol"),
+            // `Value` ignores the width.
+            point["observed_entries"].to_string()
+        );
+    }
+    if entered.is_empty() {
+        text.push_str("  none observed\n");
+    }
+    // One line per reason; the functions are the useful part.
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let quiet = quiet
+        .into_iter()
+        .map(|p| ("no entry observed".to_owned(), p));
+    let missing = missing.into_iter().map(|p| {
+        let reason = match p["errno"].as_i64() {
+            Some(errno) => format!("not counted, {} (errno {errno})", word(p, "state")),
+            None if p["state"] == "not_in_base_or_loaded_library_btf" => {
+                "not in this kernel or its loaded modules".to_owned()
+            }
+            None => format!("not counted, {}", word(p, "state")),
+        };
+        (reason, p)
+    });
+    for (reason, point) in quiet.chain(missing) {
+        let name = word(point, "symbol");
+        match groups.iter_mut().find(|(known, _)| *known == reason) {
+            Some((_, names)) => names.push(name),
+            None => groups.push((reason, vec![name])),
+        }
+    }
+    for (reason, names) in groups {
+        let _ = writeln!(text, "{reason}:");
+        for name in names {
+            let _ = writeln!(text, "  {name}");
+        }
+    }
+    text.push_str(
+        "Rows overlap and can miss entries: do not add them or add them to API returns.\n",
+    );
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_table_never_shows_an_uncounted_function_as_quiet() {
+        let point = |symbol, state, errno: Option<i32>, entries: Option<u64>| json!({"symbol": symbol, "state": state, "errno": errno, "observed_entries": entries});
+        let text = render(&json!({
+            "requested_seconds": 5, "interrupted": true,
+            "points": [
+                point("sha1_final", "observed", None, Some(12)),
+                point("md5_final", "observed", None, Some(0)),
+                point("arc4_crypt", "attach_refused", Some(22), None),
+                point("des_encrypt", "not_in_base_or_loaded_library_btf", None, None),
+                point("des_decrypt", "not_in_base_or_loaded_library_btf", None, None),
+                point("sha512", "module_loaded_after_start", None, None),
+            ],
+        }));
+        assert_eq!(
+            text,
+            "Kernel library functions entered, whole system, 5 s requested (interrupted)\n\
+            \x20 sha1_final                                     12\n\
+            no entry observed:\n  md5_final\n\
+            not counted, attach_refused (errno 22):\n  arc4_crypt\n\
+            not in this kernel or its loaded modules:\n  des_encrypt\n  des_decrypt\n\
+            not counted, module_loaded_after_start:\n  sha512\n\
+            Rows overlap and can miss entries: do not add them or add them to API returns.\n"
+        );
+        let quiet = render(&json!({"requested_seconds": 1, "interrupted": false, "points": []}));
+        assert!(quiet.contains("none observed"), "{quiet}");
     }
 }
