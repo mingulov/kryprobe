@@ -1546,10 +1546,12 @@ fn write_live_report(
 /// `symlink_metadata` (never following): a symlink to a directory
 /// PASSES (the atomic rename replaces the link itself), as do a
 /// missing destination and a broken symlink; only an ACTUAL
-/// directory refuses. Parent links resolve: a parent symlinking to
-/// a directory passes (the seam would succeed), anything else
-/// refuses. Returns the refusal detail, if any.
-fn preflight_out_writable(out: &Path) -> Option<String> {
+/// directory refuses. A FIFO, socket or device refuses too, also
+/// through a link or as `/dev/stdout`: the rename would replace the
+/// node and its reader would get nothing. Parent links resolve: a
+/// parent symlinking to a directory passes (the seam would succeed),
+/// anything else refuses. Returns the refusal detail, if any.
+pub(crate) fn preflight_out_writable(out: &Path) -> Option<String> {
     match out.file_name() {
         Some(name) if !name.is_empty() => {}
         _ => {
@@ -1567,6 +1569,13 @@ fn preflight_out_writable(out: &Path) -> Option<String> {
             ));
         }
         Ok(_) | Err(_) => {}
+    }
+    let special = std::fs::metadata(out).is_ok_and(|meta| !meta.is_file() && !meta.is_dir());
+    if special || std::fs::read_link(out).is_ok_and(|target| target.starts_with("/proc")) {
+        return Some(format!(
+            "cannot write {}: destination is not a regular file",
+            out.display()
+        ));
     }
     let parent = out
         .parent()
@@ -3207,6 +3216,49 @@ mod tests {
             !std::fs::symlink_metadata(&link).unwrap().is_symlink(),
             "the link itself was replaced"
         );
+    }
+
+    /// The atomic rename would replace a FIFO, socket or device node
+    /// (as root even `/dev/null`) and its reader would get nothing,
+    /// yet the command would say `wrote`. Links to such a node, and
+    /// procfs links like `/dev/stdout`, are the same request.
+    #[test]
+    #[cfg(unix)]
+    fn special_file_destinations_refuse_and_stay_in_place() {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        let tmp = kryprobe_testkit::TempDir::named("output-special").unwrap();
+        let socket = tmp.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let to_socket = tmp.path().join("to-socket");
+        symlink(&socket, &to_socket).unwrap();
+        // `/dev/stdout` with stdout redirected to a regular file.
+        let regular = std::fs::File::create(tmp.path().join("redirected")).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&regular);
+        let to_fd = tmp.path().join("to-fd");
+        symlink(format!("/proc/self/fd/{fd}"), &to_fd).unwrap();
+        assert!(std::fs::metadata(&to_fd).unwrap().is_file());
+        for out in [&socket, &to_socket, &to_fd, Path::new("/dev/null")] {
+            assert!(
+                preflight_out_writable(out)
+                    .is_some_and(|detail| detail.contains("not a regular file")),
+                "{} refuses",
+                out.display()
+            );
+        }
+        let mut stderr = Vec::new();
+        let code = crate::selftest_synth::run(Some(&socket), &mut Vec::new(), &mut stderr);
+        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&stderr));
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "the node survives"
+        );
+        // A link to an ordinary file is still replaced, not followed.
+        let to_file = tmp.path().join("to-file");
+        symlink(tmp.path().join("redirected"), &to_file).unwrap();
+        assert_eq!(preflight_out_writable(&to_file), None);
     }
 
     #[test]

@@ -102,6 +102,10 @@ fn classify_selftest(
 
 /// Runs `selftest bpf`: 0 clean, 3 partial, 4 denied/missing, 1 failure.
 pub fn run(calls: u64, out: Option<&Path>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    if let Some(detail) = out.and_then(crate::cmd_report::preflight_out_writable) {
+        let _ = writeln!(stderr, "selftest bpf: {detail}");
+        return 1;
+    }
     let Some(object) = locate_bpf_object() else {
         let _ = writeln!(
             stderr,

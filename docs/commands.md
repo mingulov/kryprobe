@@ -334,6 +334,8 @@ Arguments must be valid UTF-8 (exit 2).
   `selftest token-smoke` experiment passes an FD within a user namespace.
 - Report and selftest files written with `--out` are private (at most
   mode `0600`); replacing a regular file retains stricter owner permissions.
+  A FIFO, socket, device or `/dev/stdout` is refused (exit 1) before any
+  capture; omit `--out` to write to stdout.
 
 ## Environment overrides
 
