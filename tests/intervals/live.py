@@ -89,7 +89,9 @@ def intervals(binary, directory):
     ended = (code, end["reason"], end["incomplete_intervals"], end["unexplained_calls"])
     assert ended == (0, "sigterm", 0, 0), (ended, records[-2])
     for pid, calls in expected.items():
-        mine = [r for r in rows if r["tgid"] == pid and r["operation"] == "encrypt"]
+        # Before 6.15 one call also enters the inner `__cbc(aes)`.
+        mine = [r for r in rows if (r["tgid"], r["algorithm"]) == (pid, "cbc(aes)")
+                and r["operation"] == "encrypt"]
         got = (sum(r["calls"] for r in mine), sum(r["bytes"] for r in mine))
         assert got == (calls, calls * BYTES), (pid, got, mine)
     assert len({r["seq"] for r in rows if r["tgid"] in expected}) > 1, "one interval only"
