@@ -73,7 +73,7 @@ impl std::fmt::Display for WorkloadDecodeError {
             Self::Unreadable => write!(f, "report reader failed"),
             Self::Malformed => write!(f, "report is not valid JSON"),
             Self::SchemaDefects { count } => {
-                write!(f, "workload-report-v2 schema defects: {count}")
+                write!(f, "workload-report schema defects: {count}")
             }
             Self::IncoherentRow => write!(f, "row identity contradicts its evidence"),
             Self::DuplicateContext => write!(f, "two rows share one accounting key"),

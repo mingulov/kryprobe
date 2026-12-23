@@ -222,7 +222,7 @@ impl std::fmt::Display for SessionFinding {
             }
             Self::BadObservation { line, nested } => write!(
                 f,
-                "line {line}: embedded record fails payload-v1 ({nested} findings)"
+                "line {line}: embedded record fails its payload schema ({nested} findings)"
             ),
             Self::MissingReceipt => write!(f, "stream has no terminal receipt (truncated)"),
             Self::ReceiptNotLast { line } => {
