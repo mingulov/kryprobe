@@ -533,8 +533,9 @@ packets or callers, and rows overlap: never add them.
                  scatterlist functions
   --format F     json (default) or text
 
-A function is named with the reason when it was not counted. Exit 3 when
-something could not be counted, 4 when nothing could.
+It needs root; the capabilities of `token mint` are not enough. A function is
+named with the reason when it was not counted. Exit 3 when something could not
+be counted, 4 when nothing could.
 ",
         ),
         "doctor" => Some(DOCTOR_HELP),
