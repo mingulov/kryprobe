@@ -3849,7 +3849,7 @@ fn live_lifecycle_scripted_session_drives_green() {
         &kryprobe_privilege::kcrypto_lifecycle::profile::manifest(
             kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::RequestLifecycle,
         ),
-        kryprobe_privilege::kcrypto_lifecycle::profile::module_present,
+        &kryprobe_privilege::kallsyms::read_kallsyms(),
     );
     let outcome = kryprobe_cli::live::drive_lifecycle_session(
         &cfg,

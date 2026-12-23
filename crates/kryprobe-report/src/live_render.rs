@@ -831,8 +831,10 @@ pub fn render_watch_tables_filtered_trailer_extra(
             counts.admitted, counts.filtered, counts.unknown
         ));
     }
-    let misses = coverage.aggregate_counts.counters.iter();
-    for skipped in misses.filter(|c| c.name == "kernel_misses" && c.value > 0) {
+    // The second name is that of the lifecycle profile.
+    let is_skipped = |name: &str| matches!(name, "kernel_misses" | "prog_miss_delta");
+    let counters = coverage.aggregate_counts.counters.iter();
+    for skipped in counters.filter(|c| is_skipped(&c.name) && c.value > 0) {
         text.push_str(&format!(
             "MISSED: the kernel skipped {} probe runs; the counts are too low\n",
             skipped.value

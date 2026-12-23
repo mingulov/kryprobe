@@ -150,11 +150,15 @@ fn clock() -> Result<u64, BackendError> {
     crate::host::monotonic_ns().map_err(|err| protocol("kcrypto_reading_clock", &err.to_string()))
 }
 
-/// Skipped probe runs since attach, `None` when either end is unreadable.
+/// Skipped probe runs since the counting began, until now or until it
+/// ended. `None` when either reading failed.
 fn skipped_runs(state: &ConfiguredSession) -> Option<u64> {
     let baseline = state.miss_baseline.as_ref()?;
-    let current = snapshot_agg_misses(&state.sensor.loaded.progs, &state.miss_sections).ok()?;
-    match miss_terminal_from_join(join_agg_miss_deltas(baseline, &current)) {
+    let current = state.misses_at_end.clone().unwrap_or_else(|| {
+        snapshot_agg_misses(&state.sensor.loaded.progs, &state.miss_sections)
+            .map_err(|err| err.to_string())
+    });
+    match miss_terminal_from_join(join_agg_miss_deltas(baseline, &current.ok()?)) {
         MissTerminal::Available(deltas) => Some(
             deltas
                 .iter()

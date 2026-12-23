@@ -87,11 +87,19 @@ fn h01_lifecycle_manifest_requires_both_sites() {
 /// The capture reported `attach` as missing on every machine, because
 /// it waited for a hook in the module of our own tests.
 #[test]
-fn a_hook_is_expected_only_where_its_module_is_loaded() {
-    let lc = manifest(LifecycleProfile::RequestLifecycle);
-    assert_eq!(expected_points(&lc, |_| false), 10);
-    assert_eq!(expected_points(&lc, |module| module == "cryptd"), 11);
-    assert_eq!(expected_points(&lc, |_| true), max_programs(&lc));
+fn a_hook_is_expected_only_where_the_kernel_has_the_function() {
+    let expected = |text| expected_points(&manifest(LifecycleProfile::RequestLifecycle), text);
+    let other = "0000000000000000 T crypto_skcipher_encrypt\n\
+                 0000000000000000 t __pfx_cryptd_skcipher_complete\n";
+    assert_eq!(expected(other), 10);
+    // Built in, as in Fedora 45: not in /sys/module.
+    let built_in = format!("{other}0000000000000000 t cryptd_skcipher_complete\n");
+    assert_eq!(expected(&built_in), 11);
+    let module = format!("{other}0000000000000000 t cryptd_skcipher_complete\t[cryptd]\n");
+    assert_eq!(expected(&module), 11);
+    let fixture = format!("{module}0000000000000000 t kxc_complete\t[kcrypto_fixture]\n");
+    assert_eq!(expected(&fixture), 12);
+    assert_eq!(expected(""), 12, "an unreadable list proves no absence");
 }
 
 #[test]

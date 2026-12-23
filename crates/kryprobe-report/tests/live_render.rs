@@ -687,30 +687,23 @@ fn filtered_tables_carry_exact_filter_line() {
 #[test]
 fn skipped_probe_runs_are_named_above_the_trailer() {
     // Without this line the table looks exact although calls are missing.
-    let with = |misses: Option<u64>| {
+    let with = |name: &str, value| {
         let mut coverage = healthy_coverage();
-        if let Some(value) = misses {
-            coverage
-                .aggregate_counts
-                .counters
-                .push(kryprobe_core::evidence::DimensionCounter {
-                    name: "kernel_misses".to_owned(),
-                    value,
-                });
-        }
-        render_watch_tables(&[], &coverage, None, false)
+        let counter = kryprobe_core::evidence::DimensionCounter {
+            name: name.to_owned(),
+            value,
+        };
+        coverage.aggregate_counts.counters.push(counter);
+        render_watch_tables(&[], &coverage, None, name == "prog_miss_delta")
     };
-    let plain = with(None);
-    assert_eq!(with(Some(0)), plain, "nothing skipped, nothing to say");
-    let text = with(Some(1234));
-    assert_eq!(
-        text.replace(
-            "MISSED: the kernel skipped 1234 probe runs; the counts are too low\n",
-            ""
-        ),
-        plain
-    );
-    assert_ne!(text, plain);
+    for (name, lifecycle) in [("kernel_misses", false), ("prog_miss_delta", true)] {
+        let plain = render_watch_tables(&[], &healthy_coverage(), None, lifecycle);
+        assert_eq!(with(name, 0), plain, "nothing skipped, nothing to say");
+        let line = "MISSED: the kernel skipped 1234 probe runs; the counts are too low\n";
+        let text = with(name, 1234);
+        assert!(text.contains(line), "{name}: {text}");
+        assert_eq!(text.replace(line, ""), plain);
+    }
 }
 
 #[test]

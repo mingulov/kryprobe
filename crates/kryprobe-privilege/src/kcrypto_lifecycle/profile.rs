@@ -431,23 +431,23 @@ pub fn max_programs(manifest: &ProfileManifest) -> usize {
     manifest.required.len() + manifest.callbacks.len()
 }
 
-/// Programs that can attach on this machine: the callback sites are in
-/// modules, and a module that is not loaded completes no request. Ask at
-/// the end of a capture too: a module loaded in between is a gap.
+/// Programs that can attach on this machine, from `/proc/kallsyms`: the
+/// callback functions are in modules or built in, and without them no
+/// request completes there. Ask at the end of a capture too: a module
+/// loaded in between is a gap.
 #[must_use]
-pub fn expected_points(manifest: &ProfileManifest, loaded: impl Fn(&str) -> bool) -> usize {
+pub fn expected_points(manifest: &ProfileManifest, kallsyms: &str) -> usize {
+    let present = |symbol| {
+        kallsyms.is_empty()
+            || kallsyms
+                .lines()
+                .any(|line| line.split_ascii_whitespace().nth(2) == Some(symbol))
+    };
     let absent = manifest
         .callbacks
         .iter()
-        .filter(|site| !loaded(site.module));
+        .filter(|site| !present(site.symbol));
     max_programs(manifest) - absent.count()
-}
-
-/// Whether `name` is loaded or built in (then it needs a parameter to
-/// be listed, which `cryptd` has).
-#[must_use]
-pub fn module_present(name: &str) -> bool {
-    std::path::Path::new("/sys/module").join(name).exists()
 }
 
 /// Section allowlist for a profile: `fsession/X` (nonempty target)

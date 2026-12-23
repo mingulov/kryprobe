@@ -67,9 +67,7 @@ use kryprobe_privilege::kcrypto_fence::CloseOutcome;
 use kryprobe_privilege::kcrypto_lifecycle::backend::{
     LifecycleBackend, lifecycle_event_paired, pairing_context_for_record,
 };
-use kryprobe_privilege::kcrypto_lifecycle::profile::{
-    LifecycleProfile, expected_points, manifest, module_present,
-};
+use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, expected_points, manifest};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
     DrainOutcome, EnrichmentStatus, LifecycleLedger, QuietOutcome,
 };
@@ -3458,7 +3456,7 @@ fn drive_lifecycle_session_inner(
         attached_points,
         expected_points(
             &manifest(LifecycleProfile::RequestLifecycle),
-            module_present,
+            &read_kallsyms(),
         ),
         report.observations().len() as u64,
         &close,
@@ -3826,7 +3824,7 @@ fn run_lifecycle_session_inner(
         .map_err(|err| backend_err("lifecycle attach count", err))?;
     let expected_points = expected_points(
         &manifest(LifecycleProfile::RequestLifecycle),
-        module_present,
+        &read_kallsyms(),
     );
     // 4B-M4: the attach outcome is the second audit line.
     emit_audit(

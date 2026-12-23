@@ -38,15 +38,15 @@ violations — only unprovable absence degrades.
 Duration, stdin EOF, SIGINT and SIGTERM close the backend's owned links, join its
 collector, decode every forwarded tail record once, and take one terminal
 map sample with fresh who joins. Cumulative terminal rows replace running
-rows. The interval starts when all hooks are attached and ends after the
-terminal map reads; contradictory nonzero timestamps fail the capture. Hooks
-attach one after another, which takes seconds. Until the last one is attached
-none of them counts. Up to 0.6 the interval included that time, although some
-hooks were still missing.
+rows. The interval starts when all hooks are attached and ends before the first
+is detached; contradictory nonzero timestamps fail the capture. Hooks attach
+and detach one after another, which takes seconds, and none of them counts in
+that time. Up to 0.6 the interval included it, although some hooks were
+missing.
 
 The api-returns profile closes a kernel fence before the terminal
-reads: detach first (no new invocations), then CLOSED + drain with
-a deadline. The outcome renders as its own evidence line (`FENCE
+reads: CLOSED (all hooks stop counting), detach (no new invocations),
+then drain with a deadline. The outcome renders as its own evidence line (`FENCE
 quiescent fence_ns=<completion>` or `FENCE pending (drain deadline
 exhausted; terminal sample non-atomic)`) in human output and as the
 `fence` key (`{"state":"quiescent","fence_ns":"<completion>"}` /

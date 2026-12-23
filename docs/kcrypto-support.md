@@ -13,6 +13,32 @@ re-verifies the cited guest cells on 7.0.14 + 7.2.6 with controls
 (see the T11 handoff); until then the kernel column carries the
 accepted prior verdicts forward, marked as such.
 
+## Kernels tested with 0.7.0
+
+One binary for all of them. It has no list of kernels: at each start it looks
+at the functions, types and program kinds that the running kernel has, and
+uses those. `sudo kryprobe doctor` shows the result for your kernel.
+
+| Kernel | Hooks of `report` and `watch` | `request-lifecycle` |
+|---|---|---|
+| 7.4.0, mainline build | 17 of 17 | works |
+| 7.3.9, Fedora 45 | 17 of 17 | works |
+| 7.0.14, mainline build | 17 of 17 | works |
+| 6.18.58, mainline build | 17 of 17 | refused, needs 7.0 |
+| 6.12.114, mainline build | 20 of 20 | refused, needs 7.0 |
+| 6.12.0-264, RHEL 10.3 in FIPS mode | 20 of 20 | refused, needs 7.0 |
+| 5.14.0-741, RHEL 9.9 in FIPS mode | 16 of 16 | refused, needs 7.0 |
+| 6.6.160, 6.1.196 and 5.15.223, mainline builds | **not supported** | refused, needs 7.0 |
+
+The number of hooks differs because kernels differ: 7.x has no separate
+function for some steps of a hash. In each supported case a load of known size
+was counted exactly, in virtual machines with two CPUs.
+
+On the last three the kernel refuses to load most of the programs. `doctor`
+then says `degraded: attach`, and `report` ends as failed or partial. RHEL 9
+works although its version is older, because Red Hat has added newer BPF
+features to it.
+
 ## Hook basis (verified)
 
 api-returns (fexit, `KCRYPTO_SYMBOLS` in
