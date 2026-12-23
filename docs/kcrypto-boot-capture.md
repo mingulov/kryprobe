@@ -180,6 +180,7 @@ copies (they name only the binary plus the leg).
   attach coverage, `live_since_ns` XOR `failure_reason`, F2/F10
   decision evidence), retained `pre_live` rows, measured rows, and
   the terminal receipt. Replays through `kryprobe report FILE`.
+  Calls made while the hooks are being attached are not in it.
 - `readiness.json` is the embedded `readiness` object, value-equal.
 - `timing.json` is
   `{"started_monotonic_ns":"…"|"unknown","live_since_ns":"…"|null,"exec_to_live_ms":"…"|null}`

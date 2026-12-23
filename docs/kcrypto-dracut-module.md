@@ -29,8 +29,8 @@ Boot continues on every failure. If the capture is not live within 30
 seconds, systemd kills it, unlocks the disk as usual, and the evidence
 directory holds an explicit failure receipt.
 
-**Cost:** attaching delays the passphrase prompt on every boot. It took
-about 11 seconds on the tested guest (4 vCPUs).
+**Cost:** attaching delays the passphrase prompt on every boot. In a test
+machine with 2 CPUs on a busy host it took 6 seconds.
 
 ## Install
 

@@ -20,9 +20,9 @@ version bump.
   table. Without `--all` the output is unchanged.
 - A capture starts about three times faster: the kernel now checks the
   programs side by side and without a log that nobody read. In a test machine
-  with two CPUs it took 4 seconds instead of 11. Boot capture, which holds up
-  the boot until it is ready, was ready there after 7 seconds; 0.6.0 needed more
-  than 40.
+  with two CPUs it took 4 seconds instead of 11. Boot capture holds up
+  the boot until it is ready: 6 seconds in the same machine under load, where
+  0.6.0 needed 30.
 - SIGTERM now ends a capture like Ctrl-C does: the result so far is kept, with
   the stop reason `sigterm`. Before, it was lost.
 
