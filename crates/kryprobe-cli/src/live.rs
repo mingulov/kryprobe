@@ -67,7 +67,9 @@ use kryprobe_privilege::kcrypto_fence::CloseOutcome;
 use kryprobe_privilege::kcrypto_lifecycle::backend::{
     LifecycleBackend, lifecycle_event_paired, pairing_context_for_record,
 };
-use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, manifest, max_programs};
+use kryprobe_privilege::kcrypto_lifecycle::profile::{
+    LifecycleProfile, expected_points, manifest, module_present,
+};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
     DrainOutcome, EnrichmentStatus, LifecycleLedger, QuietOutcome,
 };
@@ -3454,7 +3456,10 @@ fn drive_lifecycle_session_inner(
     let coverage = lifecycle_coverage(
         &ledger,
         attached_points,
-        max_programs(&manifest(LifecycleProfile::RequestLifecycle)),
+        expected_points(
+            &manifest(LifecycleProfile::RequestLifecycle),
+            module_present,
+        ),
         report.observations().len() as u64,
         &close,
         ValidityInterval {
@@ -3814,12 +3819,15 @@ fn run_lifecycle_session_inner(
     // drains the backend's own sensor in place (no handle
     // duplication — the sensor is `!Clone` by design), and `finalize`
     // assesses that same sensor. Attached points count the live links
-    // (links exist only for attached points); expected points derive
-    // from the lifecycle manifest (one program per required edge).
+    // (links exist only for attached points); expected points are the
+    // hooks of the lifecycle manifest that this kernel has now.
     let attached_points = concrete
         .attached_points()
         .map_err(|err| backend_err("lifecycle attach count", err))?;
-    let expected_points = max_programs(&manifest(LifecycleProfile::RequestLifecycle));
+    let expected_points = expected_points(
+        &manifest(LifecycleProfile::RequestLifecycle),
+        module_present,
+    );
     // 4B-M4: the attach outcome is the second audit line.
     emit_audit(
         cfg.json_audit,

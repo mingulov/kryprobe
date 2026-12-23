@@ -431,6 +431,25 @@ pub fn max_programs(manifest: &ProfileManifest) -> usize {
     manifest.required.len() + manifest.callbacks.len()
 }
 
+/// Programs that can attach on this machine: the callback sites are in
+/// modules, and a module that is not loaded completes no request. Ask at
+/// the end of a capture too: a module loaded in between is a gap.
+#[must_use]
+pub fn expected_points(manifest: &ProfileManifest, loaded: impl Fn(&str) -> bool) -> usize {
+    let absent = manifest
+        .callbacks
+        .iter()
+        .filter(|site| !loaded(site.module));
+    max_programs(manifest) - absent.count()
+}
+
+/// Whether `name` is loaded or built in (then it needs a parameter to
+/// be listed, which `cryptd` has).
+#[must_use]
+pub fn module_present(name: &str) -> bool {
+    std::path::Path::new("/sys/module").join(name).exists()
+}
+
 /// Section allowlist for a profile: `fsession/X` (nonempty target)
 /// plus the two EXACT `fentry/` callback sections for lifecycle (no
 /// open `fentry/` prefix — a new attach class admits named sections

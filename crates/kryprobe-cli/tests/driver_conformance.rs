@@ -62,7 +62,9 @@ use kryprobe_privilege::kcrypto_backend::KDROP_SITES;
 use kryprobe_privilege::kcrypto_lifecycle::async_adapter::AdapterStats;
 use kryprobe_privilege::kcrypto_lifecycle::backend::lifecycle_event;
 use kryprobe_privilege::kcrypto_lifecycle::decode::DecodeStats;
-use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, manifest, max_programs};
+use kryprobe_privilege::kcrypto_lifecycle::profile::{
+    LifecycleProfile, expected_points, manifest, module_present,
+};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
     DrainOutcome, EnrichmentStatus, LifecycleLedger, QuietOutcome,
 };
@@ -1325,7 +1327,10 @@ fn batch_vs_live_lifecycle_agree() {
         stop: &stop,
     };
     let live_backend = ConformanceLifecycleBackend::new();
-    let attached = max_programs(&manifest(LifecycleProfile::RequestLifecycle));
+    let attached = expected_points(
+        &manifest(LifecycleProfile::RequestLifecycle),
+        module_present,
+    );
     let live = drive_lifecycle_session(
         &cfg,
         &live_backend,

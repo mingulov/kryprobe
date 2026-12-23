@@ -47,9 +47,9 @@ fn test_offsets() -> LifecycleOffsets {
 }
 use kryprobe_privilege::kcrypto_lifecycle::profile::{
     ConfigVerifyError, LCFG_VALUE_LEN, LIFECYCLE_MAPS, LifecycleProfile, SessionBusy,
-    acquire_kcrypto_session, disarm_config_bytes, lifecycle_config_bytes, manifest, max_programs,
-    missing_required_points, parse_lifecycle_object, required_gate_error, section_allowed,
-    validate_lifecycle_config, validate_member, verify_lifecycle_config_bytes,
+    acquire_kcrypto_session, disarm_config_bytes, expected_points, lifecycle_config_bytes,
+    manifest, max_programs, missing_required_points, parse_lifecycle_object, required_gate_error,
+    section_allowed, validate_lifecycle_config, validate_member, verify_lifecycle_config_bytes,
 };
 
 #[test]
@@ -82,6 +82,16 @@ fn h01_lifecycle_manifest_requires_both_sites() {
             "crypto_alloc_aead"
         ]
     );
+}
+
+/// The capture reported `attach` as missing on every machine, because
+/// it waited for a hook in the module of our own tests.
+#[test]
+fn a_hook_is_expected_only_where_its_module_is_loaded() {
+    let lc = manifest(LifecycleProfile::RequestLifecycle);
+    assert_eq!(expected_points(&lc, |_| false), 10);
+    assert_eq!(expected_points(&lc, |module| module == "cryptd"), 11);
+    assert_eq!(expected_points(&lc, |_| true), max_programs(&lc));
 }
 
 #[test]

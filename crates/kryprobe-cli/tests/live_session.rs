@@ -3844,13 +3844,12 @@ fn live_lifecycle_scripted_session_drives_green() {
     };
     let backend = kryprobe_privilege::kcrypto_lifecycle::backend::LifecycleBackend::new();
     let cfg = lifecycle_live_config();
-    // Fully-attached scripted session: the attached count tracks the
-    // manifest's program boundary (P4 adds the two fentry callbacks,
-    // 7 -> 9) so attachment stays Complete.
-    let attached_points = kryprobe_privilege::kcrypto_lifecycle::profile::max_programs(
+    // Fully-attached scripted session, so attachment stays Complete.
+    let attached_points = kryprobe_privilege::kcrypto_lifecycle::profile::expected_points(
         &kryprobe_privilege::kcrypto_lifecycle::profile::manifest(
             kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::RequestLifecycle,
         ),
+        kryprobe_privilege::kcrypto_lifecycle::profile::module_present,
     );
     let outcome = kryprobe_cli::live::drive_lifecycle_session(
         &cfg,
