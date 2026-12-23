@@ -25,7 +25,7 @@ version bump.
 - A capture starts about ten times faster: the programs are shorter, and the
   kernel checks them side by side, without a log that nobody read. In a virtual
   machine with two CPUs it took 2 seconds instead of 19 on Linux 7.4, and 3
-  instead of 48 on 6.12. Boot capture holds up the boot until it is ready: up to
+  instead of 48 on 6.12. Boot capture, which the boot waits for, was ready after
   3 seconds on 7.4, where 0.6.0 needed 25.
 - SIGTERM now ends a capture like Ctrl-C does: the result so far is kept, with
   the stop reason `sigterm`. Before, it was lost.
