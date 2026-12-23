@@ -65,9 +65,9 @@ $PREFIX/bin/kryprobe
 $PREFIX/bin/kryprobe-workload-helper
 $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o
 $PREFIX/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
-$PREFIX/bin/spine_fixture                             (v0.5.0 stage only)
-$PREFIX/kryprobe-bpf/spine.bpf.o                       (v0.5.0 stage only)
-$PREFIX/share/kryprobe/install-receipt.v2              (v0.5.0 stage)
+$PREFIX/bin/spine_fixture                             (since v0.5.0)
+$PREFIX/kryprobe-bpf/spine.bpf.o                       (since v0.5.0)
+$PREFIX/share/kryprobe/install-receipt.v2              (since v0.5.0)
 $PREFIX/share/kryprobe/install-receipt.v1              (v3 stage or no stage)
 ```
 

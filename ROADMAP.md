@@ -1,24 +1,26 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Roadmap
 
-The [0.6.0 candidate](docs/releases/v0.6.0.md) improves saved-session replay,
-userland portability and qualified readiness. The following work is still open;
-order and dates are not fixed.
+Open work. Order and dates are not fixed. What is done is in the
+[changelog](CHANGELOG.md).
 
-- **Periodic output for long captures.** One capture runs for hours or days
-  and adds its results to a JSONL file at a set interval. Each interval says
-  whether it is complete, so other tools can check it. This requires an
-  exact-once boundary and bounded tables while remaining attached. Repeated
-  captures still leave gaps; they do not implement this guarantee.
-  ([#12](https://github.com/mingulov/kryprobe/issues/12))
-- **RNG attribution.** The offline count-reference comparison can bound the
-  number of copies of a historical pattern, including zero. Identifying
-  which calls *came from* the kernel RNG requires independent attribution
-  evidence; matching a count is not enough.
+- **RNG attribution.** `report --compare-rng-reference` says how many copies of
+  a known pattern fit into a capture, including zero. Which calls *came from*
+  the kernel random number generator needs independent evidence; matching a
+  count is not enough.
   ([#10](https://github.com/mingulov/kryprobe/issues/10))
-- **Internal cleanup.** Remove duplicate decoding code.
+- **Internal cleanup.** Remove duplicate decoding code. Workload identity and
+  attribution are done.
   ([#11](https://github.com/mingulov/kryprobe/issues/11))
 
-See the [candidate evidence boundaries](docs/releases/v0.6.0.md#evidence-boundaries)
-and [kernel- and profile-specific support](docs/kcrypto-support.md). Older
-release notes retain their original scope.
+Done in 0.7:
+
+- **Periodic output for long captures**, with each call in exactly one
+  interval: [`report --interval`](docs/interval-capture.md).
+  ([#12](https://github.com/mingulov/kryprobe/issues/12))
+- **Direct kernel library calls**, as opt-in counts without callers:
+  [`library-counts --all`](docs/decisions/ADR-0016.md).
+  ([#31](https://github.com/mingulov/kryprobe/issues/31))
+
+Limits of the current release are in its [release notes](docs/releases/v0.7.0.md)
+and in [kernel support](docs/kcrypto-support.md).

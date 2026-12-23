@@ -22,7 +22,7 @@ ADR your change touches, then the owning code.
 | [ADR-0012](decisions/ADR-0012.md) | M1 shared userland contract corrections (Stage 2A) | Accepted (M1 Stage 2A, 2026-10-09) |
 | [ADR-0013](decisions/ADR-0013.md) | Per-program BPF lanes + universal kernel-miss surfacing | Accepted (M1 Task 06, 2026-10-12) |
 | [ADR-0014](decisions/ADR-0014.md) | Caller-table sizes | Accepted (2026-12-17) |
-| [ADR-0015](decisions/ADR-0015.md) | Native completion evidence for AF_ALG readiness | Proposed (0.6.0) |
+| [ADR-0015](decisions/ADR-0015.md) | Native completion evidence for AF_ALG readiness | Accepted (released in 0.6.0) |
 | [ADR-0016](decisions/ADR-0016.md) | Explicit count-only kernel library entries; no caller inference | Accepted; extended in 0.7 |
 | [ADR-0017](decisions/ADR-0017.md) | Interval captures are differences of cumulative counters | Accepted (0.7.0) |
 
