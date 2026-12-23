@@ -85,7 +85,8 @@ is required. `report` captures for a fixed time, `watch` until it is stopped,
 and `check` compares one capture with a policy file. `report --interval N`
 reports every N seconds and can run for days. `--filter-pid`, `--filter-uid`
 and `--filter-comm` choose which callers are shown; the capture and the totals
-stay system-wide.
+stay system-wide. A live capture needs Linux 6.1 or newer, or RHEL 9 or 10. The
+same binary works on all of them.
 
 `--kcrypto-profile` selects `api-returns` (default, needs BTF + fexit +
 ringbuf) or `request-lifecycle` (single requests, needs kernel 7.0+). The table

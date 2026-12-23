@@ -18,6 +18,10 @@ version bump.
   code can call without the crypto API: ChaCha20-Poly1305, Curve25519, BLAKE2s,
   MD5, SHA-1, SHA-2, HMAC, ARC4, DES, AES and more. `--format text` prints a
   table. Without `--all` the output is unchanged.
+- KryProbe works on Linux 6.1 and 6.6, which Debian 12 and other long-term
+  distributions use. These kernels refused most of its programs. One binary
+  still serves all kernels: see
+  [Kernels tested](docs/kcrypto-support.md#kernels-tested-with-070).
 - A capture starts about three times faster: the kernel now checks the
   programs side by side and without a log that nobody read. In a test machine
   with two CPUs it took 4 seconds instead of 11. Boot capture holds up
@@ -128,6 +132,8 @@ version bump.
 
 ### Fixed: diagnosis and messages
 
+- `doctor` says `degraded` when a kernel lacks one of the nine core hooks. It
+  said `ready` on a kernel with one of them.
 - `doctor` says what to do next when a host is not ready. It no longer claims
   that the kernel supports BPF tokens when the kernel refused to say.
 - `doctor` no longer says `token_delegated: failed` to an ordinary user, who is

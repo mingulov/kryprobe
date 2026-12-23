@@ -27,17 +27,22 @@ uses those. `sudo kryprobe doctor` shows the result for your kernel.
 | 6.18.58, mainline build | 17 of 17 | refused, needs 7.0 |
 | 6.12.114, mainline build | 20 of 20 | refused, needs 7.0 |
 | 6.12.0-264, RHEL 10.3 in FIPS mode | 20 of 20 | refused, needs 7.0 |
+| 6.10.14, mainline build | 20 of 20 | refused, needs 7.0 |
+| 6.6.160, mainline build | 18 of 18 | refused, needs 7.0 |
+| 6.1.196, mainline build | 16 of 16 | refused, needs 7.0 |
 | 5.14.0-741, RHEL 9.9 in FIPS mode | 16 of 16 | refused, needs 7.0 |
-| 6.6.160, 6.1.196 and 5.15.223, mainline builds | **not supported** | refused, needs 7.0 |
+| 6.0.19, mainline build | **1 of 9**, type data unusable | refused, needs 7.0 |
+| 5.15.223, mainline build | **none** | refused, needs 7.0 |
 
 The number of hooks differs because kernels differ: 7.x has no separate
-function for some steps of a hash. In each supported case a load of known size
-was counted exactly, in virtual machines with two CPUs.
+function for some steps of a hash. In each case with all hooks a load of known
+size was counted exactly, in virtual machines with two CPUs.
 
-On the last three the kernel refuses to load most of the programs. `doctor`
-then says `degraded: attach`, and `report` ends as failed or partial. RHEL 9
-works although its version is older, because Red Hat has added newer BPF
-features to it.
+So KryProbe needs Linux 6.1, or RHEL 9, whose older kernel has newer BPF
+features from Red Hat. Before 0.7.0 it did not work on 6.1 and 6.6. In 6.0.19
+the kernel's type data has several definitions of the same structures, and
+KryProbe does not guess which one is right. On 5.15 the kernel refuses all
+programs. In both cases `doctor` says `degraded` and exits 3.
 
 ## Hook basis (verified)
 

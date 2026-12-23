@@ -7,8 +7,8 @@ result. `VERSION` stands for the release that you downloaded, for example
 `0.7.0`.
 
 Reading saved files needs no privileges and no special kernel. A live
-capture needs privileges and a kernel with BTF; `kryprobe doctor` tells
-whether a host qualifies.
+capture needs privileges and Linux 6.1 or newer, or RHEL 9 or 10, with BTF.
+`kryprobe doctor` tells whether a host qualifies.
 
 ## 1. Install
 
