@@ -259,10 +259,12 @@ fn a_row_without_an_algorithm_stops_the_capture() {
     assert!(!summary.is_complete());
 }
 
-/// Renames the output file while the capture waits.
+/// Does something to the output file while the capture waits for its second
+/// interval.
 struct Rotating<'a> {
     clock: FakeClock<'a>,
     path: &'a Path,
+    rotate: fn(&Path),
     waits: u32,
 }
 
@@ -270,7 +272,7 @@ impl Clock for Rotating<'_> {
     fn wait_until(&mut self, deadline_ns: u64) -> Result<Option<&'static str>, LiveError> {
         self.waits += 1;
         if self.waits == 2 {
-            std::fs::rename(self.path, self.path.with_extension("1")).expect("rotate");
+            (self.rotate)(self.path);
         }
         self.clock.wait_until(deadline_ns)
     }
@@ -284,10 +286,8 @@ impl Clock for Rotating<'_> {
     }
 }
 
-#[test]
-fn a_rotated_file_and_its_successor_are_both_whole() {
-    let dir = kryprobe_testkit::TempDir::named("interval-rotate").expect("temp dir");
-    let path = dir.path().join("crypto.jsonl");
+/// Three intervals into a file that `rotate` changes during the second one.
+fn drive_rotating(path: &Path, rotate: fn(&Path)) {
     let now = Cell::new(0);
     let mut script = Script::new(
         &now,
@@ -303,25 +303,64 @@ fn a_rotated_file_and_its_successor_are_both_whole() {
             now: &now,
             signal_at_ns: None,
         },
-        path: &path,
+        path,
+        rotate,
         waits: 0,
     };
-    let sink = Sink::File(AppendFile::open(&path).expect("open"));
+    let sink = Sink::File(AppendFile::open(path).expect("open"));
     drive(&setup(Some(30)), &mut script, &mut clock, sink, false).expect("finished");
+}
+
+fn numbered_calls(text: &str) -> Vec<(u64, u64)> {
+    intervals(text)
+        .iter()
+        .map(|one| (one.seq, one.calls))
+        .collect()
+}
+
+#[test]
+fn a_rotated_file_and_its_successor_are_both_whole() {
+    let dir = kryprobe_testkit::TempDir::named("interval-rotate").expect("temp dir");
+    let path = dir.path().join("crypto.jsonl");
+    drive_rotating(&path, |path| {
+        std::fs::rename(path, path.with_extension("1")).expect("rotate");
+    });
     let old = std::fs::read_to_string(path.with_extension("1")).expect("old file");
     let new = std::fs::read_to_string(&path).expect("new file");
-    let calls = |text: &str| {
-        intervals(text)
-            .iter()
-            .map(|one| (one.seq, one.calls))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(calls(&old), [(1, 1)]);
-    assert_eq!(calls(&new), [(2, 2), (3, 4)]);
+    assert_eq!(numbered_calls(&old), [(1, 1)]);
+    assert_eq!(numbered_calls(&new), [(2, 2), (3, 4)]);
     for text in [old, new] {
         let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
         assert!(summary.is_complete());
     }
+}
+
+#[test]
+fn an_emptied_file_gets_one_new_start() {
+    let dir = kryprobe_testkit::TempDir::named("interval-emptied").expect("temp dir");
+    let path = dir.path().join("crypto.jsonl");
+    drive_rotating(&path, |path| {
+        std::fs::write(path, "").expect("copytruncate");
+    });
+    let text = std::fs::read_to_string(&path).expect("file");
+    assert_eq!(text.matches("\"record\":\"start\"").count(), 1, "{text}");
+    assert_eq!(numbered_calls(&text), [(2, 2), (3, 4)]);
+    let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
+    assert!(summary.is_complete());
+}
+
+#[test]
+fn a_file_cut_inside_a_line_stays_readable() {
+    let dir = kryprobe_testkit::TempDir::named("interval-cut").expect("temp dir");
+    let path = dir.path().join("crypto.jsonl");
+    drive_rotating(&path, |path| {
+        let file = std::fs::File::options().write(true).open(path);
+        file.and_then(|file| file.set_len(700)).expect("cut");
+    });
+    let text = std::fs::read_to_string(&path).expect("file");
+    let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
+    assert!(!summary.is_complete(), "interval 1 is gone");
+    assert!(summary.render().contains("part 2: 2 intervals"), "{text}");
 }
 
 /// Accepts a number of writes, then fails like a closed pipe.

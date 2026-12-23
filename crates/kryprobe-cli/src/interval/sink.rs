@@ -24,7 +24,7 @@ pub(super) enum Destination {
     Same,
     /// The name now points to another file, or to none (log rotation).
     Moved,
-    /// The file was emptied.
+    /// The file was emptied or cut.
     Emptied,
 }
 
@@ -41,7 +41,7 @@ impl Sink<'_> {
     }
 
     /// Looks where the next block would go.
-    pub(super) fn destination(&self) -> Result<Destination, String> {
+    pub(super) fn destination(&mut self) -> Result<Destination, String> {
         match self {
             Sink::Stdout(_) => Ok(Destination::Same),
             Sink::File(file) => file.destination(),
@@ -61,7 +61,7 @@ impl Sink<'_> {
 pub(super) struct AppendFile {
     path: PathBuf,
     file: File,
-    /// Length after the last write; the file never gets shorter.
+    /// Length after the last write. Only somebody else makes it shorter.
     len: u64,
 }
 
@@ -70,34 +70,41 @@ impl AppendFile {
     /// records. A last line that was cut off gets its line break.
     pub(super) fn open(path: &Path) -> Result<Self, String> {
         let failed = |err: std::io::Error| format!("cannot write {}: {err}", path.display());
-        let mut file = kryprobe_privilege::nofollow::open_append_nofollow(path).map_err(failed)?;
+        let file = kryprobe_privilege::nofollow::open_append_nofollow(path).map_err(failed)?;
         file.try_lock().map_err(|err| match err {
             std::fs::TryLockError::WouldBlock => {
                 format!("cannot write {}: another capture uses it", path.display())
             }
             std::fs::TryLockError::Error(err) => failed(err),
         })?;
-        let mut len = file.metadata().map_err(failed)?.len();
-        if len > 0 {
-            if !holds_intervals(&file).map_err(failed)? {
-                return Err(format!(
-                    "cannot write {}: it holds something else than interval records",
-                    path.display()
-                ));
-            }
-            let mut last = [0];
-            file.seek(SeekFrom::End(-1)).map_err(failed)?;
-            file.read_exact(&mut last).map_err(failed)?;
-            if last != *b"\n" {
-                file.write_all(b"\n").map_err(failed)?;
-                len += 1;
-            }
+        let len = file.metadata().map_err(failed)?.len();
+        if len > 0 && !holds_intervals(&file).map_err(failed)? {
+            return Err(format!(
+                "cannot write {}: it holds something else than interval records",
+                path.display()
+            ));
         }
-        Ok(Self {
+        let mut opened = Self {
             path: path.to_owned(),
             file,
             len,
-        })
+        };
+        opened.end_last_line().map_err(failed)?;
+        Ok(opened)
+    }
+
+    /// Adds the line break that a cut-off last line does not have.
+    fn end_last_line(&mut self) -> std::io::Result<()> {
+        if self.len > 0 {
+            let mut last = [0];
+            self.file.seek(SeekFrom::Start(self.len - 1))?;
+            self.file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                self.file.write_all(b"\n")?;
+                self.len += 1;
+            }
+        }
+        Ok(())
     }
 
     fn write(&mut self, block: &str) -> Result<(), String> {
@@ -109,16 +116,18 @@ impl AppendFile {
         Ok(())
     }
 
-    fn destination(&self) -> Result<Destination, String> {
-        let failed = |err: std::io::Error| format!("cannot check {}: {err}", self.path.display());
+    fn destination(&mut self) -> Result<Destination, String> {
+        let shown = self.path.display().to_string();
+        let failed = |err: std::io::Error| format!("cannot check {shown}: {err}");
         let open = self.file.metadata().map_err(failed)?;
         match std::fs::symlink_metadata(&self.path) {
             Ok(named) if (named.dev(), named.ino()) == (open.dev(), open.ino()) => {
-                Ok(if open.len() < self.len {
-                    Destination::Emptied
-                } else {
-                    Destination::Same
-                })
+                if open.len() >= self.len {
+                    return Ok(Destination::Same);
+                }
+                self.len = open.len();
+                self.end_last_line().map_err(failed)?;
+                Ok(Destination::Emptied)
             }
             Ok(_) => Ok(Destination::Moved),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Destination::Moved),
@@ -252,5 +261,7 @@ mod tests {
 
         std::fs::write(&path, "").expect("copytruncate");
         assert_eq!(sink.destination(), Ok(Destination::Emptied));
+        sink.write(LINE).expect("write");
+        assert_eq!(sink.destination(), Ok(Destination::Same), "only once");
     }
 }
