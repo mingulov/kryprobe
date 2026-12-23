@@ -294,7 +294,7 @@ impl Clock for Rotating<'_> {
 }
 
 /// Three intervals into a file that `rotate` changes during the second one.
-fn drive_rotating(path: &Path, rotate: fn(&Path)) {
+fn drive_rotating(path: &Path, rotate: fn(&Path)) -> Result<Outcome, Failure> {
     let now = Cell::new(0);
     let mut script = Script::new(
         &now,
@@ -315,7 +315,7 @@ fn drive_rotating(path: &Path, rotate: fn(&Path)) {
         waits: 0,
     };
     let sink = Sink::File(AppendFile::open(path).expect("open"));
-    drive(&setup(Some(30)), &mut script, &mut clock, sink, false).expect("finished");
+    drive(&setup(Some(30)), &mut script, &mut clock, sink, false)
 }
 
 fn numbered_calls(text: &str) -> Vec<(u64, u64)> {
@@ -331,7 +331,8 @@ fn a_rotated_file_and_its_successor_are_both_whole() {
     let path = dir.path().join("crypto.jsonl");
     drive_rotating(&path, |path| {
         std::fs::rename(path, path.with_extension("1")).expect("rotate");
-    });
+    })
+    .expect("finished");
     let old = std::fs::read_to_string(path.with_extension("1")).expect("old file");
     let new = std::fs::read_to_string(&path).expect("new file");
     assert_eq!(numbered_calls(&old), [(1, 1)]);
@@ -343,12 +344,29 @@ fn a_rotated_file_and_its_successor_are_both_whole() {
 }
 
 #[test]
+fn a_file_without_a_successor_does_not_claim_one() {
+    let dir = kryprobe_testkit::TempDir::named("interval-no-successor").expect("temp dir");
+    let path = dir.path().join("crypto.jsonl");
+    let failure = drive_rotating(&path, |path| {
+        std::fs::rename(path, path.with_extension("1")).expect("rotate");
+        std::fs::write(path, "my notes\n").expect("foreign file");
+    })
+    .expect_err("no place to continue");
+    assert_eq!(failure.finished_intervals, 1);
+    assert_eq!(std::fs::read(&path).expect("foreign file"), b"my notes\n");
+    let old = std::fs::read_to_string(path.with_extension("1")).expect("old file");
+    let summary = IntervalSummary::read(old.as_bytes()).expect("valid");
+    assert!(!summary.is_complete(), "{old}");
+}
+
+#[test]
 fn an_emptied_file_gets_one_new_start() {
     let dir = kryprobe_testkit::TempDir::named("interval-emptied").expect("temp dir");
     let path = dir.path().join("crypto.jsonl");
     drive_rotating(&path, |path| {
         std::fs::write(path, "").expect("copytruncate");
-    });
+    })
+    .expect("finished");
     let text = std::fs::read_to_string(&path).expect("file");
     assert_eq!(text.matches("\"record\":\"start\"").count(), 1, "{text}");
     assert_eq!(numbered_calls(&text), [(2, 2), (3, 4)]);
@@ -363,7 +381,8 @@ fn a_file_cut_inside_a_line_stays_readable() {
     drive_rotating(&path, |path| {
         let file = std::fs::File::options().write(true).open(path);
         file.and_then(|file| file.set_len(700)).expect("cut");
-    });
+    })
+    .expect("finished");
     let text = std::fs::read_to_string(&path).expect("file");
     let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
     assert!(!summary.is_complete(), "interval 1 is gone");

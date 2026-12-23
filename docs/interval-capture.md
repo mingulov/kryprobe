@@ -42,7 +42,10 @@ nothing happened.
 
 The capture measures from the `start_ns` of the first interval to the `end_ns`
 of the last one. The hooks are detached after that, so calls that return later
-are missing or, in the last `read_ns`, may be missing.
+are missing or, in the last `read_ns`, may be missing. Reading the counters
+takes some milliseconds. Calls in that time count for the interval before or
+after it, so the first interval can hold a few that are older than its
+`start_ns`.
 
 `comm` is `null` when the name is not certain: process IDs are used again, and
 the kernel table keeps only the name of the last user.

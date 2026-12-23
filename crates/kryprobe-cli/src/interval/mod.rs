@@ -138,8 +138,7 @@ impl Output<'_, '_> {
                         time: time.to_owned(),
                     }),
                 )?;
-                self.sink.write(&last)?;
-                self.sink.reopen()?;
+                self.sink.move_on(&last)?;
                 push_line(&mut block, &self.start(next_seq, time))?;
             }
         }

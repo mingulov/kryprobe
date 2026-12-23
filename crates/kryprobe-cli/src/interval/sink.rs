@@ -51,10 +51,14 @@ impl Sink<'_> {
         }
     }
 
-    /// Continues in the file that the name points to now.
-    pub(super) fn reopen(&mut self) -> Result<(), String> {
+    /// Continues in the file that the name points to now. The old file gets
+    /// `last_line` when that file is open: it must not name a successor
+    /// that does not exist.
+    pub(super) fn move_on(&mut self, last_line: &str) -> Result<(), String> {
         if let Sink::File(file) = self {
-            *file = AppendFile::open(&file.path)?;
+            let next = AppendFile::open(&file.path)?;
+            file.write(last_line)?;
+            *file = next;
         }
         Ok(())
     }
@@ -325,8 +329,7 @@ mod tests {
         );
         std::fs::write(&path, "").expect("logrotate creates it");
         assert_eq!(sink.destination(), Ok(Destination::Moved));
-        sink.write(LINE).expect("the old file still takes a line");
-        sink.reopen().expect("reopen");
+        sink.move_on(LINE).expect("the old file still takes a line");
         assert_eq!(sink.destination(), Ok(Destination::Same));
         sink.write(LINE).expect("write");
         assert_eq!(text(&old), LINE.repeat(2));
