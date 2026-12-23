@@ -18,6 +18,8 @@ use std::os::fd::RawFd;
 pub const BPF_MAP_CREATE: u32 = 0;
 /// `BPF_PROG_LOAD` command id.
 pub const BPF_PROG_LOAD: u32 = 5;
+/// `BPF_RAW_TRACEPOINT_OPEN` command id.
+pub const BPF_RAW_TRACEPOINT_OPEN: u32 = 17;
 /// `BPF_LINK_CREATE` command id.
 pub const BPF_LINK_CREATE: u32 = 28;
 /// `BPF_TOKEN_CREATE` command id.
@@ -222,6 +224,21 @@ pub struct LinkTracing {
 }
 
 const _: () = assert!(size_of::<LinkTracing>() == 64);
+
+/// `BPF_RAW_TRACEPOINT_OPEN` attr (16 bytes, UAPI order).
+#[repr(C)]
+#[derive(Debug)]
+pub struct RawTracepointOpen {
+    /// Name of the tracepoint; 0 for tracing programs, whose target is
+    /// already bound at load time.
+    pub name: u64,
+    /// Program fd to attach.
+    pub prog_fd: u32,
+    /// Padding, must be zero.
+    pub pad: u32,
+}
+
+const _: () = assert!(size_of::<RawTracepointOpen>() == 16);
 
 /// `BPF_OBJ_GET_INFO_BY_FD` attr (16 bytes, UAPI order).
 #[repr(C)]
