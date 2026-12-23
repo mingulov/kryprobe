@@ -9,6 +9,7 @@ type Topology = (Option<&'static str>, u32);
 thread_local! {
     static TOPOLOGY: Cell<Option<Topology>> = const { Cell::new(None) };
     static BPF_CALLS: Cell<usize> = const { Cell::new(0) };
+    static FORCED_ERRNO: Cell<Option<i32>> = const { Cell::new(None) };
 }
 
 pub(super) fn topology() -> Option<Topology> {
@@ -18,7 +19,24 @@ pub(super) fn topology() -> Option<Topology> {
 // Observe the real syscall boundary; never emulate a successful lookup.
 pub(super) unsafe fn bpf(cmd: u32, attr: *mut c_void, size: u32) -> core::ffi::c_long {
     BPF_CALLS.set(BPF_CALLS.get() + 1);
+    if let Some(errno) = FORCED_ERRNO.get() {
+        // SAFETY: errno is thread-local; this only injects a failure.
+        unsafe { *libc::__errno_location() = errno };
+        return -1;
+    }
     unsafe { crate::probe::bpf_sys::bpf(cmd, attr, size) }
+}
+
+/// Run with every map syscall failing with `errno` (never succeeding).
+pub(crate) fn with_failing_bpf<T>(errno: i32, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<i32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCED_ERRNO.set(self.0);
+        }
+    }
+    let _restore = Restore(FORCED_ERRNO.replace(Some(errno)));
+    run()
 }
 
 pub(crate) fn with_topology<T>(text: Option<&'static str>, run: impl FnOnce() -> T) -> (T, usize) {
