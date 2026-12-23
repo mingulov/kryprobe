@@ -18,6 +18,9 @@ version bump.
   code can call without the crypto API: ChaCha20-Poly1305, Curve25519, BLAKE2s,
   MD5, SHA-1, SHA-2, HMAC, ARC4, DES, AES and more. `--format text` prints a
   table. Without `--all` the output is unchanged.
+- A capture starts about three times faster: the kernel now checks the
+  programs side by side and without a log that nobody read. In a test machine
+  with two CPUs it took 4 seconds instead of 11.
 - SIGTERM now ends a capture like Ctrl-C does: the result so far is kept, with
   the stop reason `sigterm`. Before, it was lost.
 
@@ -41,6 +44,8 @@ version bump.
 - The human tables of `--group-by` show family, operation, result and context
   as words, not numbers. The columns `FAM`, `RES` and `CTX` are now `FAMILY`,
   `RESULT` and `CONTEXT`. JSON keeps the numbers.
+- `actual_duration_ns` and the coverage intervals no longer include the time of
+  attaching, and calls in that time are not counted.
 - `--group-by container` counts calls with a stale container name as `unknown`,
   no longer for that container.
 - Stored files in which a JSON object has the same key twice are refused.
@@ -53,6 +58,9 @@ version bump.
 
 ### Fixed: capture
 
+- A capture begins when all hooks are attached. Before, the reported time
+  included the seconds of attaching, when some hooks were still missing: a
+  capture of 4 seconds could claim 15 complete seconds.
 - Errors and parameters that were recorded after a caller went quiet were
   missing from live output.
 - The first-seen time of a row could be 0 during a capture.

@@ -176,10 +176,19 @@ pub fn bpf_admit_twins(
     (admit, release)
 }
 
-/// Open the kernel fence after map creation, before attach: write
-/// `CLOSED = 0` explicitly (fresh maps read zero, but the protocol
-/// step is explicit — admission is open by construction from the
-/// first attach).
+/// Hold the kernel fence before the first attach: hooks attach one after
+/// another, and none may count before the last one does.
+pub fn hold_kernel_fence(maps: &KcryptoMaps) -> Result<(), MapOpsError> {
+    map_update_bytes(
+        &maps.ctl_closed,
+        &0u32.to_le_bytes(),
+        &[KCTLCLOSED_CLOSED],
+        "fence/hold",
+    )
+}
+
+/// Open the kernel fence once all hooks are attached: from here on every
+/// hook counts.
 pub fn open_kernel_fence(maps: &KcryptoMaps) -> Result<(), MapOpsError> {
     map_update_bytes(
         &maps.ctl_closed,

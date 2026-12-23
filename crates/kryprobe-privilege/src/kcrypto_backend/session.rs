@@ -29,7 +29,7 @@ pub struct AggregateTerminalSample {
     pub drops: [u64; 8],
     /// Joined transport statistics, including bounded-sweep residue.
     pub drain: DrainStats,
-    /// Monotonic lower bound recorded before the first possible attach.
+    /// Monotonic time at which all hooks were attached and began to count.
     pub started_ns: u64,
     /// ctx-v1 writer-fence outcome: `Quiescent` (with the completion
     /// bound) proves no admitted writer remained when the terminal

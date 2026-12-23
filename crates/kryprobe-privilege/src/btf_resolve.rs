@@ -1843,6 +1843,9 @@ pub struct ConfiguredKcrypto {
     /// live attach audit and doctor — load verdicts for every
     /// parsed program, attach verdicts for loaded ones).
     pub points: Vec<ConfiguredPoint>,
+    /// Monotonic time just before the fence opened: no row is older, and
+    /// from here on every attached hook counts.
+    pub counting_since_ns: u64,
 }
 
 /// Configured bring-up failure: resolution, load, KCFG write, group
@@ -2252,8 +2255,8 @@ pub fn load_kcrypto_staged_sized(
     })
 }
 
-/// Staged bring-up, second half: fence-open + attach every loaded
-/// point system-wide. Consumes the [`StagedKcrypto`] (the SAME
+/// Staged bring-up, second half: attach every loaded point system-wide
+/// behind the closed fence, then open it. Consumes the [`StagedKcrypto`] (the SAME
 /// program handles — program identities are exact across the stage
 /// boundary, never re-loaded).
 ///
@@ -2288,9 +2291,9 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
         statuses,
         gated,
     } = staged;
-    // ctx-v1 fence open (ADR-0009): explicit `CLOSED = 0` before the
-    // first attach — admission is open by construction from here on.
-    crate::kcrypto_fence::open_kernel_fence(&loaded.maps).map_err(ConfiguredError::Configure)?;
+    // ADR-0009 fence: closed while hooks attach, so that no hook counts
+    // before all of them do.
+    crate::kcrypto_fence::hold_kernel_fence(&loaded.maps).map_err(ConfiguredError::Configure)?;
     let authority = LocalPrivilegedAuthority;
     let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
     let guard = GenerationGuard {
@@ -2355,18 +2358,23 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
     if let Some(refusal) = gated_attach_refusal(&gated, &points) {
         return Err(refusal);
     }
+    let counting_since_ns =
+        crate::host::monotonic_ns().map_err(|err| ConfiguredError::AttachSetup {
+            detail: format!("start clock: {err}"),
+        })?;
+    crate::kcrypto_fence::open_kernel_fence(&loaded.maps).map_err(ConfiguredError::Configure)?;
     Ok(ConfiguredKcrypto {
         loaded,
         links,
         points,
+        counting_since_ns,
     })
 }
 
 /// Single configured entry for K2: staged load (see
 /// [`load_kcrypto_staged`]) followed by immediate attach (see
-/// [`attach_kcrypto_staged`]). Order-preserving: resolve, load,
-/// write-KCFG, fence-open, attach — byte-for-byte the pre-F03
-/// sequence. Callers that read a miss baseline (BPF1) use the staged
+/// [`attach_kcrypto_staged`]). Order: resolve, load, write-KCFG, attach,
+/// fence-open. Callers that read a miss baseline (BPF1) use the staged
 /// halves directly so the baseline lands between load and first
 /// attach; doctor/canary/ctx callers keep this atomic entry.
 pub fn load_kcrypto_configured(

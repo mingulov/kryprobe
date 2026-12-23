@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Interval captures and SIGTERM on a real kernel, with a load of known size.
+"""Interval captures, SIGTERM and the capture window on a real kernel.
 
 Needs root. The load is AF_ALG work on fixed public bytes. Files are written
 to a private temporary directory, and nothing outside it changes.
@@ -118,6 +118,27 @@ def sigterm_keeps_the_report(binary, directory):
         code, document["verdict"], window)
 
 
+def the_window_is_what_was_asked(binary, directory):
+    """Hooks take seconds to attach; that time is not part of the capture."""
+    path = directory / "report.json"
+    seconds = 3
+    pid = load(1_000_000, 0.001)
+    try:
+        subprocess.run(
+            [binary, "report", "--system", "--duration", str(seconds), "--format", "json",
+             "--out", path], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    finally:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    document = json.loads(path.read_text())
+    actual = int(document["capture_window"]["actual_duration_ns"]) / 1e9
+    assert seconds <= actual < seconds + 2, actual
+    start = int(document["coverage"]["aggregate_counts"]["interval"]["start_ns"])
+    first = [int(row["started_ns"]) for row in document["observations"] if row["started_ns"]]
+    assert first and min(first) >= start, (start, first)
+    return {"seconds": round(actual, 2)}
+
+
 def main(binary):
     if os.getuid() != 0:
         raise SystemExit("needs root")
@@ -125,7 +146,8 @@ def main(binary):
     os.environ["KRYPROBE_ALLOW_UNPINNED"] = "1"
     summary = {"kernel": os.uname().release}
     with tempfile.TemporaryDirectory(prefix="kryprobe-intervals-") as scratch:
-        for name, check in [("intervals", intervals), ("sigterm", sigterm_keeps_the_report)]:
+        for name, check in [("intervals", intervals), ("sigterm", sigterm_keeps_the_report),
+                            ("window", the_window_is_what_was_asked)]:
             directory = Path(scratch) / name
             directory.mkdir()
             summary[name] = check(binary, directory) or "ok"

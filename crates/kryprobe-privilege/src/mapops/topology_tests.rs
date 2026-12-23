@@ -85,6 +85,7 @@ pub(crate) fn sensor() -> crate::btf_resolve::ConfiguredKcrypto {
         },
         links: Vec::new(),
         points: Vec::new(),
+        counting_since_ns: 0,
     }
 }
 

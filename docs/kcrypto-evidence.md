@@ -33,8 +33,11 @@ violations — only unprovable absence degrades.
 Duration, stdin EOF and SIGINT close the backend's owned links, join its
 collector, decode every forwarded tail record once, and take one terminal
 map sample with fresh who joins. Cumulative terminal rows replace running
-rows. The interval starts before attachment and ends after the terminal
-map reads; contradictory nonzero timestamps fail the capture.
+rows. The interval starts when all hooks are attached and ends after the
+terminal map reads; contradictory nonzero timestamps fail the capture. Hooks
+attach one after another, which takes seconds. Until the last one is attached
+none of them counts. Up to 0.6 the interval included that time, although some
+hooks were still missing.
 
 The api-returns profile closes a kernel fence before the terminal
 reads: detach first (no new invocations), then CLOSED + drain with

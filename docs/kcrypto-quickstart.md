@@ -81,7 +81,7 @@ what to do. See also the [runbook](runbook.md).
 sudo kryprobe report --system --interval 10 --duration 60
 ```
 
-Attaching to the kernel can take half a minute on a small host. Then a
+Attaching to the kernel takes a few seconds, more on a small host. Then a
 table appears every 10 seconds:
 
 ```text
@@ -134,7 +134,7 @@ these two, or `interrupted`, mean that this capture missed more than usual.
 | `TOTAL(api-returns)` | Calls of all algorithms together |
 | `FENCE quiescent` | No probe was running when the counters were read |
 | `KH TGID COMM UID CALLS` | Callers: process ID, thread name and user ID. `KH` identifies the algorithm row; `--interval`, `--group-by cgroup` and JSON name the algorithm instead |
-| `WINDOW` | Requested and actual time. The actual time includes attaching |
+| `WINDOW` | Requested and actual time. It begins when all hooks are attached |
 
 Lines on stderr that start with `kryprobe:` are progress and diagnostics.
 [JSON output](json.md) describes the fields of the other formats.
