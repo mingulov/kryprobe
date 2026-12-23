@@ -148,6 +148,84 @@ fn duplicate_status_bin_is_ambiguous() {
     expect_usage(&["token", "status", "--bin", "first", "--bin", "second"]);
 }
 
+fn usage_text(words: &[&str]) -> String {
+    match parse(words) {
+        Err(ArgsError::Usage(reason)) => reason,
+        other => panic!("expected a usage refusal for {words:?}, got {other:?}"),
+    }
+}
+
+/// Every single-value flag of the live commands, with a valid value.
+const LIVE_VALUE_FLAGS: [(&str, &str, &str); 25] = [
+    ("watch", "--source", "kernel-crypto"),
+    ("watch", "--duration", "1"),
+    ("watch", "--token", "t"),
+    ("watch", "--kcrypto-profile", "api-returns"),
+    ("watch", "--filter-pid", "1"),
+    ("watch", "--filter-uid", "1"),
+    ("watch", "--filter-comm", "dd"),
+    ("watch", "--group-by", "none"),
+    ("watch", "--filter-cgroup-id", "1"),
+    ("watch", "--workload-metadata", "m"),
+    ("report", "--source", "kernel-crypto"),
+    ("report", "--duration", "1"),
+    ("report", "--token", "t"),
+    ("report", "--format", "human"),
+    ("report", "--kcrypto-profile", "api-returns"),
+    ("report", "--filter-pid", "1"),
+    ("report", "--filter-uid", "1"),
+    ("report", "--filter-comm", "dd"),
+    ("report", "--group-by", "none"),
+    ("report", "--filter-cgroup-id", "1"),
+    ("report", "--workload-metadata", "m"),
+    ("check", "--source", "kernel-crypto"),
+    ("check", "--duration", "1"),
+    ("check", "--token", "t"),
+    ("check", "--kcrypto-profile", "api-returns"),
+];
+
+#[test]
+fn repeated_live_value_flags_are_ambiguous() {
+    for (command, flag, value) in LIVE_VALUE_FLAGS {
+        let mut words = vec![command, "--system"];
+        if command == "check" {
+            words.extend(["--policy", "p"]);
+        }
+        words.extend([flag, value]);
+        assert!(parse(&words).is_ok(), "single {command} {flag} stays valid");
+        words.extend([flag, value]);
+        assert_eq!(
+            usage_text(&words),
+            format!("{command}: {flag} may occur only once")
+        );
+    }
+    expect_usage(&["check", "--system", "--policy", "a", "--policy", "b"]);
+    expect_usage(&["selftest", "bpf", "--calls", "3", "--calls", "4"]);
+    // Repeating a switch cannot change its meaning: still accepted.
+    assert!(parse(&["watch", "--system", "--system"]).is_ok());
+}
+
+/// A forgotten value must not swallow the next option: the option
+/// would be dropped and its name used as a path or a filter.
+#[test]
+fn an_option_is_never_taken_as_a_value() {
+    for words in [
+        &["report", "--system", "--out", "--exclude-selftest"][..],
+        &["report", "--system", "--filter-comm", "--expose-stack-ips"],
+        &["watch", "--system", "--token", "--duration", "5"],
+        &["check", "--system", "--policy", "--duration", "5"],
+        &["selftest", "synthetic", "--out", "--out"],
+        &["selftest", "bpf", "--out", "--calls", "3"],
+        &["token", "mint", "--receipt", "--force"],
+        &["boot", "capture", "--run-root", "--store-root", "/x"],
+    ] {
+        let reason = usage_text(words);
+        assert!(reason.contains("needs a value"), "{words:?}: {reason}");
+    }
+    // The explicit spelling of such a file name still works.
+    assert!(parse(&["report", "--system", "--out", "./--exclude-selftest"]).is_ok());
+}
+
 fn lists_exit(command: &str, code: u8) -> bool {
     let help = args::subcommand_help(command).expect("documented command");
     let section = help.split_once("exits:").expect("exit code list").1;

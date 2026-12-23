@@ -45,6 +45,11 @@ kryprobe boot units [--prefix P] [--out-dir DIR]
 kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 ```
 
+An option that takes a value may occur only once, and its value never
+starts with `--` (exit 2): `--out --format json` is a forgotten file
+name, not a file called `--format`. Write `./--name` for such a file.
+Arguments must be valid UTF-8 (exit 2).
+
 - `library-counts` is an opt-in system-wide entry counter for two fixed
   kernel-library symbols, independent of the default Crypto API profile. It
   never collects parameters, identifiers or traffic and never loads a kernel
