@@ -211,8 +211,8 @@ pub fn open_kernel_fence(maps: &KcryptoMaps) -> Result<(), MapOpsError> {
 /// visibility latency). After the grace any such store is visible,
 /// and no NEW admission can start past `CLOSED` (refused entrants
 /// touch nothing) — so the second all-zero read proves quiescence.
-/// Callers detach links BEFORE calling (see
-/// `detach_and_close_fence`): no new invocations can start at all
+/// Callers detach links BEFORE calling (see `end_counting`): no new
+/// invocations can start at all
 /// past detach, and the polls drain the stragglers.
 pub fn close_kernel_fence(maps: &KcryptoMaps) -> Result<CloseOutcome, MapOpsError> {
     map_update_bytes(

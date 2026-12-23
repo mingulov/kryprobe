@@ -512,7 +512,7 @@ impl Sensor {
     /// FIRST (stops new BPF invocations at the source), then close
     /// the kernel fence and require the `Quiescent` receipt — the
     /// lane mirrors the product F1 order
-    /// (`detach_and_close_fence`). Every oracle read below
+    /// (`end_counting`, whose first close it skips). Every read below
     /// (`dump_kagg`/`dump_ktot`/`dump_kqskip`/`drain_ring`/
     /// `dump_kerr`/KWHO joins) runs past this call, so the three
     /// non-atomic map dumps compare settled maps, never live ones.

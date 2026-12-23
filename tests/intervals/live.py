@@ -14,6 +14,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 SOL_ALG, SET_KEY, SET_IV, SET_OP = 279, 1, 2, 3
@@ -132,17 +133,21 @@ def the_window_is_what_was_asked(binary, directory):
                 [binary, "report", "--system", "--duration", str(seconds), "--format", "json",
                  "--out", path], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 text=True) as process:
+            limit = threading.Timer(120, process.kill)
+            limit.start()
             for line in process.stderr:
                 for word in ("attaching", "attached"):
                     if f"kryprobe: {word}" in line:
                         seen.setdefault(word, time.monotonic())
+            limit.cancel()
+        assert process.returncode in (0, 3), process.returncode
     finally:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
     document = json.loads(path.read_text())
     actual = int(document["capture_window"]["actual_duration_ns"]) / 1e9
-    # Attaching alone took 10 s when it was still part of the window.
-    assert seconds <= actual < seconds + 5, actual
+    # Attaching took 10 s and detaching 2 s when they were part of it.
+    assert seconds <= actual < seconds + 1.8, actual
     assert seen["attaching"] - begin < seen["attached"] - seen["attaching"], (begin, seen)
     start = int(document["coverage"]["aggregate_counts"]["interval"]["start_ns"])
     first = [int(row["started_ns"]) for row in document["observations"] if row["started_ns"]]

@@ -1848,7 +1848,7 @@ mod tests {
     fn finish_session_quiescent_under_hammer_freezes_terminal() {
         // F1 (M1 review): the adversarial close — 4 threads hammering
         // AF_ALG roundtrips while `finish_session` runs the
-        // detach-first + CLOSED + polls + grace/rescan sequence. The
+        // CLOSED + detach + polls + grace/rescan sequence. The
         // close must still return `Quiescent` (fast, no deadline
         // slog: detach stops new invocations at the source), and the
         // terminal ctx read must be contradiction-free (all-Some — a
@@ -1860,11 +1860,11 @@ mod tests {
         // red-green pair (the old race window is microseconds per
         // close — see the old-order control outcome in the freeze
         // record). The order itself is proven by construction (see
-        // `detach_and_close_fence` + ADR-0009/ADR-0010/ADR-0011):
+        // `end_counting` + ADR-0009/ADR-0010/ADR-0011):
         // CLOSED refuses laggards (refused entrants touch nothing —
         // the admit gate is top-of-path in every hook), the polls
         // drain stragglers, the grace+rescan closes the
-        // increment-visibility race; detach-first bounds the wait.
+        // increment-visibility race; the detach before them bounds the wait.
         // N1 strengthening: a per-thread ready barrier PROVES the
         // hammers overlapped the close (no probabilistic overlap),
         // and the first terminal read happens BEFORE stop/join —
@@ -1992,10 +1992,15 @@ mod tests {
         }
 
         let t0 = Instant::now();
+        let stop_ns = crate::host::monotonic_ns().expect("clock");
         let sample = backend
             .finish_session(generation)
             .expect("finish under hammer");
         let close_dt = t0.elapsed();
+        // All hooks stop counting together, before the first is detached.
+        let tail = Duration::from_nanos(sample.snapshot.monotonic_ns - stop_ns);
+        println!("counting ended after {tail:?}, the close after {close_dt:?}");
+        assert!(tail * 3 < close_dt, "late end: {tail:?} of {close_dt:?}");
 
         assert!(
             sample.fence.is_quiescent_receipt(),
