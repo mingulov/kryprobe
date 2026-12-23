@@ -22,11 +22,11 @@ version bump.
   distributions use. These kernels refused most of its programs. One binary
   still serves all kernels: see
   [Kernels tested](docs/kcrypto-support.md#kernels-tested-with-070).
-- A capture starts about three times faster: the kernel now checks the
-  programs side by side and without a log that nobody read. In a test machine
-  with two CPUs it took 4 seconds instead of 11. Boot capture holds up
-  the boot until it is ready: 6 seconds in the same machine under load, where
-  0.6.0 needed 30.
+- A capture starts about ten times faster: the programs are shorter, and the
+  kernel checks them side by side, without a log that nobody read. In a virtual
+  machine with two CPUs it took 2 seconds instead of 19 on Linux 7.4, and 3
+  instead of 48 on 6.12. Boot capture holds up the boot until it is ready: up to
+  3 seconds on 7.4, where 0.6.0 needed 25.
 - SIGTERM now ends a capture like Ctrl-C does: the result so far is kept, with
   the stop reason `sigterm`. Before, it was lost.
 

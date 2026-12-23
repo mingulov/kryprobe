@@ -21,17 +21,17 @@ uses those. `sudo kryprobe doctor` shows the result for your kernel.
 
 | Kernel | Hooks of `report` and `watch` | `request-lifecycle` |
 |---|---|---|
-| 7.4.0, mainline build | 17 of 17 | works |
-| 7.3.9, Fedora 45 | 17 of 17 | works |
-| 7.0.14, mainline build | 17 of 17 | works |
-| 6.18.58, mainline build | 17 of 17 | refused, needs 7.0 |
-| 6.12.114, mainline build | 20 of 20 | refused, needs 7.0 |
-| 6.12.0-264, RHEL 10.3 in FIPS mode | 20 of 20 | refused, needs 7.0 |
-| 6.10.14, mainline build | 20 of 20 | refused, needs 7.0 |
-| 6.6.160, mainline build | 18 of 18 | refused, needs 7.0 |
-| 6.1.196, mainline build | 16 of 16 | refused, needs 7.0 |
-| 5.14.0-741, RHEL 9.9 in FIPS mode | 16 of 16 | refused, needs 7.0 |
-| 6.0.19, mainline build | **1 of 9**, type data unusable | refused, needs 7.0 |
+| 7.4.0 and 7.2.6, mainline builds | 19 of 19 | works |
+| 7.3.9, Fedora 45 | 19 of 19 | works |
+| 7.0.14, mainline build | 19 of 19 | works |
+| 6.18.58, mainline build | 19 of 19 | refused, needs 7.0 |
+| 6.12.114 and 6.10.14, mainline builds | 22 of 22 | refused, needs 7.0 |
+| 6.12.0-264, RHEL 10.3 in FIPS mode | 22 of 22 | refused, needs 7.0 |
+| 6.6.160, mainline build | 20 of 20 | refused, needs 7.0 |
+| 6.1.0-59, Debian 12 | 18 of 18 | refused, needs 7.0 |
+| 6.1.196, mainline build | 18 of 18 | refused, needs 7.0 |
+| 5.14.0-741, RHEL 9.9 in FIPS mode | 18 of 18 | refused, needs 7.0 |
+| 6.0.19, mainline build | **not usable**, type data ambiguous | refused, needs 7.0 |
 | 5.15.223, mainline build | **none** | refused, needs 7.0 |
 
 The number of hooks differs because kernels differ: 7.x has no separate
@@ -41,8 +41,8 @@ size was counted exactly, in virtual machines with two CPUs.
 So KryProbe needs Linux 6.1, or RHEL 9, whose older kernel has newer BPF
 features from Red Hat. Before 0.7.0 it did not work on 6.1 and 6.6. In 6.0.19
 the kernel's type data has several definitions of the same structures, and
-KryProbe does not guess which one is right. On 5.15 the kernel refuses all
-programs. In both cases `doctor` says `degraded` and exits 3.
+KryProbe does not guess which one is right. On 5.15 no hook can be attached. In
+both cases `doctor` says `degraded` and exits 3.
 
 ## Hook basis (verified)
 

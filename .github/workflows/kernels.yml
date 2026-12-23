@@ -49,7 +49,7 @@ jobs:
       - name: virtual machines
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends virtme-ng qemu-system-x86 virtiofsd busybox-static
+          sudo apt-get install -y --no-install-recommends virtme-ng qemu-system-x86 busybox-static
           sudo chmod 666 /dev/kvm
       - name: exact counts, intervals and SIGTERM on each kernel
         # The check prints its summary, with the kernel, only if all passed.
@@ -57,9 +57,9 @@ jobs:
           for kernel in v6.1.196 v6.6.160 v6.12.114 v7.4; do
             echo "::group::$kernel"
             log="$RUNNER_TEMP/$kernel.log"
-            timeout 600 script -qec "vng -r $kernel --user root --cpus 2 --memory 2048 -- \
+            timeout 300 script -qec "vng --verbose --force-9p -r $kernel --user root --cpus 2 --memory 2048 -- \
               sh -c 'modprobe -a algif_skcipher algif_hash; python3 -B tests/intervals/live.py target/debug/kryprobe'" \
-              /dev/null </dev/null | tee "$log"
+              "$log" | grep -v 'downloading kernel' || true
             echo "::endgroup::"
             grep -F "\"kernel\": \"${kernel#v}" "$log"
           done
