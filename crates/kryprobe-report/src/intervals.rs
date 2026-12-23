@@ -45,7 +45,6 @@ pub enum IntervalRecord {
 
 /// `start`: what is measured, and how.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Start {
     /// [`INTERVALS_V1`].
     pub schema: String,
@@ -87,7 +86,6 @@ pub struct Start {
 
 /// `calls`: one caller, one algorithm, one kind of call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Calls {
     /// [`INTERVALS_V1`].
     pub schema: String,
@@ -128,7 +126,6 @@ pub struct Calls {
 
 /// `interval`: totals of a finished interval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Interval {
     /// [`INTERVALS_V1`].
     pub schema: String,
@@ -160,7 +157,6 @@ pub struct Interval {
 
 /// Something an interval does not show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Loss {
     /// What happened.
     pub reason: LossReason,
@@ -206,7 +202,6 @@ impl LossReason {
 
 /// `rotated`: the last line of a file whose name now points elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Rotated {
     /// [`INTERVALS_V1`].
     pub schema: String,
@@ -222,7 +217,6 @@ pub struct Rotated {
 
 /// `end`: totals of the whole capture, over all files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct End {
     /// [`INTERVALS_V1`].
     pub schema: String,

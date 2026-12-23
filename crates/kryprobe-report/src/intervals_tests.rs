@@ -422,9 +422,25 @@ fn contradictions_are_refused() {
     assert!(IntervalSummary::read(complete_with_loss.as_bytes()).is_err());
     let other_schema = text(&whole()).replacen("intervals/v1", "intervals/v2", 1);
     assert!(IntervalSummary::read(other_schema.as_bytes()).is_err());
-    let unknown_field = text(&whole()).replacen("\"part\":1", "\"part\":1,\"x\":1", 1);
-    assert!(IntervalSummary::read(unknown_field.as_bytes()).is_err());
     assert!(IntervalSummary::read(&b""[..]).is_err());
+}
+
+#[test]
+fn fields_of_a_later_version_are_ignored() {
+    let old = text(&whole());
+    let new = old.replace("{\"record\"", "{\"later\":{\"x\":[1]},\"record\"");
+    assert_ne!(old, new);
+    let new = IntervalSummary::read(new.as_bytes()).expect("valid");
+    assert_eq!(new.render(), read(&whole()).expect("valid").render());
+    // A field that is missing, or another kind of record, is no such case.
+    for (from, to) in [
+        ("\"rows\":", "\"later\":"),
+        ("\"record\":\"interval\"", "\"record\":\"later\""),
+    ] {
+        let text = old.replacen(from, to, 1);
+        assert_ne!(old, text);
+        assert!(IntervalSummary::read(text.as_bytes()).is_err(), "{from}");
+    }
 }
 
 #[test]

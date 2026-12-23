@@ -96,6 +96,9 @@ The format is `kryprobe.intervals/v1`
 2. For each interval, its `calls` rows and then one `interval` record.
 3. `end`: totals, and `unexplained_calls` from the final check.
 
+Later versions of KryProbe can add fields to these records. Ignore fields that
+you do not know. Any other change gets a new format version.
+
 A program that reads the file while it grows must collect `calls` rows until
 their `interval` record arrives. Rows that are followed by a new `start`, or
 by nothing, belong to an interval that was never finished. A line that was
