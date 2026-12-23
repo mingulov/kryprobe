@@ -120,14 +120,12 @@ DEV_PIN_WARNING = (
     "kryprobe: BPF object pin check SKIPPED (empty pins in dev build); "
     "set KRYPROBE_PIN_OBJECTS at compile time or KRYPROBE_REQUIRE_PINS=1 to fail closed"
 )
-# F-C1: request-lifecycle manifest (P5): 10 required fsession sites +
-# 2 optional fentry callbacks, attach-if-present, never gating
-# (`profile.rs::manifest(RequestLifecycle)`). Bring-up is
-# all-or-nothing on the required set, so a live sensor reports
-# attached in 10..12 against expected 12.
+# The request-lifecycle profile has 10 hooks that it needs and 2 that it
+# expects only where the kernel has the function (`profile.rs::
+# expected_points`). Root can attach everything, so in this lane the two
+# numbers of the announcement must be equal.
 LIFECYCLE_REQUIRED = 10
-LIFECYCLE_CALLBACKS = 2
-LIFECYCLE_EXPECTED = LIFECYCLE_REQUIRED + LIFECYCLE_CALLBACKS
+LIFECYCLE_MAX = LIFECYCLE_REQUIRED + 2
 # F-C3: environment-gated bodies. Each entry maps (package, target,
 # body) to the tuple of prerequisite tokens the body's loud env-gate
 # markers may name — one exact `SKIP (env-gated): <body> requires
@@ -993,9 +991,9 @@ def lifecycle_verdict(code, output):
                 continue
             attached = row.get("attached")
             if (code in (0, 3) and set(row) == {"audit", "attached", "expected"}
-                    and row["audit"] == "attach" and row["expected"] == LIFECYCLE_EXPECTED
-                    and type(attached) is int
-                    and LIFECYCLE_REQUIRED <= attached <= LIFECYCLE_EXPECTED):
+                    and row["audit"] == "attach" and type(attached) is int
+                    and type(row["expected"]) is int and attached == row["expected"]
+                    and LIFECYCLE_REQUIRED <= attached <= LIFECYCLE_MAX):
                 return "PASS"
     return "FAIL"
 
