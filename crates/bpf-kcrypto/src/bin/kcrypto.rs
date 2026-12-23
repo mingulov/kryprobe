@@ -1131,6 +1131,8 @@ fn emit_ctl(kind: u8, key_hash: u64, head: u64, lens: u64, now: u64) {
             pad = pad.add(1);
             i += 1;
         }
+        // The compiler's own padding before `key_hash` is ring memory too.
+        ptr.cast::<u32>().add(1).write_volatile(0);
         core::ptr::addr_of_mut!((*ptr).key_hash).write(key_hash);
         core::ptr::addr_of_mut!((*ptr).val0).write(head);
         core::ptr::addr_of_mut!((*ptr).val1).write(lens);
