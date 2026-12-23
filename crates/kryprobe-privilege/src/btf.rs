@@ -2335,15 +2335,27 @@ impl SplitBtf<'_, '_, '_, '_> {
     /// pointee is NEVER validated — opaque to the adapter, mirroring
     /// setkey's key-buffer discipline), and a VOID return.
     pub(crate) fn cryptd_proto_id(&self, name: &str, sreq_entry: u32) -> Result<u32, BtfError> {
-        let bad_proto = |reason: String| BtfError::BadPrototype {
-            name: name.to_owned(),
-            reason,
-        };
         let id = self
             .module_func_id(name)?
             .ok_or_else(|| BtfError::MissingFunc {
                 name: name.to_owned(),
             })?;
+        self.cryptd_shape(id, name, sreq_entry)
+    }
+
+    /// The prototype proof of [`Self::cryptd_proto_id`] for the FUNC
+    /// `id` of either image: a cryptd built into the kernel has its
+    /// function in the base.
+    pub(crate) fn cryptd_shape(
+        &self,
+        id: u32,
+        name: &str,
+        sreq_entry: u32,
+    ) -> Result<u32, BtfError> {
+        let bad_proto = |reason: String| BtfError::BadPrototype {
+            name: name.to_owned(),
+            reason,
+        };
         let target = match self.rec(id)? {
             Routed::Base(rec) | Routed::Module(rec) => rec.size_or_type,
         };
@@ -4692,6 +4704,51 @@ mod tests {
                 .expect("cryptd shape"),
             6
         );
+    }
+
+    /// Kernel image with a built-in cryptd whose arg0 has type `arg0`:
+    /// the split fixture's records, all in one image.
+    fn built_in_cryptd(arg0: u32) -> Vec<u8> {
+        let mut img = Img::new();
+        let sreq = img.str("skcipher_request");
+        img.rec(sreq, KIND_STRUCT, 0, 64, &[]);
+        img.int("int", 4);
+        let anon = img.anon();
+        let ptr = img.rec(anon, KIND_PTR, 0, 1, &[]);
+        assert_eq!(ptr, 3);
+        let aux = proto_aux(&[(0, arg0), (0, 2), (0, 3)]);
+        img.rec(anon, KIND_FUNC_PROTO, 3, 0, &aux);
+        let func = img.str("cryptd_skcipher_complete");
+        img.rec(func, KIND_FUNC, 0, 4, &[]);
+        let func = img.str("kxc_complete");
+        img.rec(func, KIND_FUNC, 0, 4, &[]);
+        img.image()
+    }
+
+    #[test]
+    fn a_built_in_cryptd_resolves_in_the_kernel_image() {
+        use crate::btf_resolve::built_in_callback;
+        use crate::kcrypto_lifecycle::profile::{LifecycleProfile, manifest};
+        let sites = manifest(LifecycleProfile::RequestLifecycle).callbacks;
+        let [cryptd, fixture] = sites else {
+            panic!("two callback sites: {sites:?}");
+        };
+        let image = built_in_cryptd(3);
+        let kernel = Btf::parse(&image).expect("kernel parses");
+        assert_eq!(built_in_callback(&kernel, cryptd, 1), Ok(Some(5)));
+        // The fixture is never part of a kernel, whatever carries its name.
+        assert_eq!(built_in_callback(&kernel, fixture, 1), Ok(None));
+        // Another prototype is refused, not attached and not "absent".
+        let image = built_in_cryptd(2);
+        let kernel = Btf::parse(&image).expect("kernel parses");
+        assert!(matches!(
+            built_in_callback(&kernel, cryptd, 1),
+            Err(BtfError::BadPrototype { .. })
+        ));
+        // cryptd is a module that is not loaded.
+        let image = split_base();
+        let kernel = Btf::parse(&image).expect("kernel parses");
+        assert_eq!(built_in_callback(&kernel, cryptd, 1), Ok(None));
     }
 
     #[test]

@@ -657,6 +657,8 @@ fn func_ret(ctx: &FExitContext) -> Option<u64> {
 /// Classify an `int`-returning crypto call: 0 → ok; `-EINPROGRESS`/
 /// `-EBUSY` → queued; other `<0` → errors. Positive returns are
 /// unexpected from these entry points and count as ok (non-error).
+/// Only for calls that can queue; a synchronous call (shash, akcipher,
+/// rng) has no later completion and uses [`classify_sync_ret`].
 #[inline(always)]
 fn classify_ret(ret: i32) -> u8 {
     if ret == 0 {
@@ -1129,6 +1131,8 @@ fn emit_ctl(kind: u8, key_hash: u64, head: u64, lens: u64, now: u64) {
             pad = pad.add(1);
             i += 1;
         }
+        // The compiler's own padding before `key_hash` is ring memory too.
+        ptr.cast::<u32>().add(1).write_volatile(0);
         core::ptr::addr_of_mut!((*ptr).key_hash).write(key_hash);
         core::ptr::addr_of_mut!((*ptr).val0).write(head);
         core::ptr::addr_of_mut!((*ptr).val1).write(lens);
@@ -2570,7 +2574,7 @@ fn kcrypto_shash_inner(ctx: FExitContext) -> i32 {
         KPROG_SHASH,
         KFAM_SHASH,
         KOP_DIGEST,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         len,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2623,7 +2627,7 @@ fn kcrypto_finup_inner(ctx: FExitContext) -> i32 {
         KPROG_FINUP,
         KFAM_SHASH,
         KOP_FINUP,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         len,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2851,7 +2855,7 @@ fn kcrypto_shashupdate_inner(ctx: FExitContext) -> i32 {
         KPROG_SHASHUPDATE,
         KFAM_SHASH,
         KOP_UPDATE,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         len,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2903,7 +2907,7 @@ fn kcrypto_shashfinal_inner(ctx: FExitContext) -> i32 {
         KPROG_SHASHFINAL,
         KFAM_SHASH,
         KOP_FINAL,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         0,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),

@@ -114,7 +114,7 @@ workload-report v4 window fields
 str|null, "stop_reason": str|null}` — u64-as-string like the v4
 codec; `null` object where no capture ran, e.g. hand-fed
 fixtures). `stop_reason` is the R4 reason when the readiness gate
-itself was cut, `sigint` or `sigterm` when the window was cut post-live, the v1
+itself was cut, `sigint` or `sigterm` when that signal cut the window post-live, the v1
 terminal reason when a terminal reconcile failed the session
 closed, `observation_cap` when the lifecycle observation cap ended
 capture early, else `null` on full-length runs. When a cut session also
@@ -130,7 +130,7 @@ counts; see `docs/commands.md`).
 `{"live_since_ns": str|null, "session_id": str, "scope":
 "all-session"}`: the gate's live declaration (u64-as-string like
 the v4 codec; `null` when the gate never declared live, e.g.
-gate-time SIGINT), the raw session id shared with the
+a signal at gate time), the raw session id shared with the
 `--session-out` bytes, and the observation scope. Gated
 `observations` are all-session terminal cumulatives — pre-live
 canary traffic included — so measured claims must come from the

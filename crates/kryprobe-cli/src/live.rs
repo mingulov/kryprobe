@@ -1515,12 +1515,16 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     }
     // Only measured pre-KTOT skips or identity overflows establish loss.
     // Non-atomic map skew remains Unknown even when the difference is zero.
+    // After a quiescent close there is no skew: calls in the totals but in
+    // no row, other than the counted queued ones, found the table full.
     let measured_misses = m.kernel_misses.unwrap_or(0);
+    let table_full = m.snapshot_quiescent && m.ktot_gap.unwrap_or(0) > m.queued_omissions;
     let mut aggregate_counts = dim(
         if unexpected_drops(&m.drops) > 0
             || m.overflow_identities > 0
             || m.ctx_overflow_identities > 0
             || measured_misses > 0
+            || table_full
         {
             CoverageStatus::Partial
         } else {
@@ -5976,6 +5980,27 @@ mod tests {
             None,
             "reverse sample cannot become a clean zero"
         );
+    }
+
+    #[test]
+    fn calls_without_a_row_after_a_quiescent_close_are_measured_loss() {
+        // The kernel side sends no event for an algorithm that finds the
+        // table full, so only the totals show those calls.
+        let status = |quiescent, queued_omissions| {
+            let mut m = measurements();
+            m.agg_calls = Some(1408);
+            m.totals_calls = Some(4400);
+            m.ktot_gap = Some(2992);
+            m.snapshot_quiescent = quiescent;
+            m.queued_omissions = queued_omissions;
+            session_coverage(&m).aggregate_counts.status
+        };
+        assert_eq!(status(true, 0), CoverageStatus::Partial);
+        assert_eq!(status(true, 2991), CoverageStatus::Partial);
+        // Queued calls without a name have their own counter, and a write
+        // still in flight can explain any difference.
+        assert_eq!(status(true, 2992), CoverageStatus::Unknown);
+        assert_eq!(status(false, 0), CoverageStatus::Unknown);
     }
 
     #[test]

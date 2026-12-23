@@ -730,6 +730,14 @@ impl LifecycleDecoder {
         self.outstanding.len()
     }
 
+    /// Release what is kept for requests older than `oldest`, which the
+    /// reducer has given up. A return that still arrives counts as
+    /// `unknown_invoc_returns`.
+    pub fn forget_before(&mut self, oldest: u64) {
+        self.outstanding.retain(|_, open| open.id >= oldest);
+        self.adapter.forget_before(oldest);
+    }
+
     /// Current callback-adapter loss counters (the P4 feed:
     /// submits cover, sync returns and gaps retire, callbacks
     /// resolve through the relation).

@@ -223,15 +223,38 @@ fn tainted_edges_refuse_quietly() {
 }
 
 #[test]
-fn pending_table_bound_refuses() {
+fn a_full_pending_table_gives_up_its_oldest_attempt() {
     let mut tracker = TransformTracker::new(1, 8, 8, true);
     tracker.feed(&alloc_entry(2, b"first", 0, 0));
     tracker.feed(&alloc_entry(4, b"second", 0, 0));
     assert_eq!(tracker.stats().table_full, 1, "overflow counted");
-    // The refused attempt never pairs.
-    tracker.feed(&alloc_return_ok(4, 0xFFFF_8880_0000_1000, b"drv"));
-    assert_eq!(tracker.stats().unknown_returns, 1, "refused stays refused");
+    // The attempt that was given up never pairs.
+    tracker.feed(&alloc_return_ok(2, 0xFFFF_8880_0000_1000, b"drv"));
+    assert_eq!(tracker.stats().unknown_returns, 1);
     assert_eq!(tracker.generations().len(), 0, "no phantom");
+    tracker.feed(&alloc_return_ok(4, 0xFFFF_8880_0000_2000, b"drv"));
+    let generations = tracker.generations();
+    assert_eq!(generations.len(), 1);
+    assert_eq!(generations[0].req_name, "second");
+}
+
+#[test]
+fn lost_returns_do_not_end_transform_tracking() {
+    // A full ring loses returns. Their entries used to fill the table for
+    // good, and every later transform went unobserved.
+    let mut tracker = TransformTracker::new(8, 8, 8, true);
+    for token in 1..=100 {
+        tracker.feed(&alloc_entry(2 * token, b"lost", 0, 0));
+    }
+    tracker.feed(&alloc_entry(1000, b"seen", 0, 0));
+    tracker.feed(&alloc_return_ok(1000, 0xFFFF_8880_0000_1000, b"drv"));
+    let generations = tracker.generations();
+    assert_eq!(generations.len(), 1);
+    assert_eq!(generations[0].req_name, "seen");
+    // Every lost attempt is counted once, given up early or at the end.
+    tracker.finish();
+    let stats = tracker.stats();
+    assert_eq!(stats.table_full + stats.unfinished, 100);
 }
 
 #[test]

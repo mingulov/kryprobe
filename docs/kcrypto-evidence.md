@@ -14,7 +14,11 @@ One count is one observed API-invocation return — not one delivered
 kernel operation and not one completed request. Totals and aggregate
 rows are read separately. Their difference (`snapshot_gap_unreconciled`,
 also retained under the older `ktot_gap` diagnostic name) is not a lost-call
-count: an in-flight writer can advance one read after the other. Zero
+count: an in-flight writer can advance one read after the other. Only after
+a `quiescent` close (below) is no writer in flight. A difference larger than
+`queued_omissions` then means calls of algorithms that found the 256-row
+table full: they are in the totals but in no row, and `aggregate_counts` is
+`Partial`. Zero
 difference and zero ring drops do not prove an atomic sample. They do not
 prove the kernel invoked the sensor for every operation: kernel-side
 skips (a hook that never ran, e.g. the G9 cryptd/kworker short-count
@@ -30,7 +34,7 @@ violations — only unprovable absence degrades.
 
 ## Checked stop and terminal sampling
 
-Duration, stdin EOF and SIGINT close the backend's owned links, join its
+Duration, stdin EOF, SIGINT and SIGTERM close the backend's owned links, join its
 collector, decode every forwarded tail record once, and take one terminal
 map sample with fresh who joins. Cumulative terminal rows replace running
 rows. The interval starts when all hooks are attached and ends after the

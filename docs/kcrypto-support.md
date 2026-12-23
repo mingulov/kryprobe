@@ -273,7 +273,8 @@ request-lifecycle (fsession required + fentry callbacks,
   `crypto_alloc_aead`, `crypto_aead_setauthsize`,
   `crypto_aead_setkey`
 - callbacks (attach-if-present, never gating):
-  `cryptd_skcipher_complete` (module `cryptd`),
+  `cryptd_skcipher_complete` (module `cryptd`, or built into the
+  kernel),
   `kxc_complete` (module `kcrypto_fixture`)
 
 No hash hooks exist under request-lifecycle. Under api-returns,

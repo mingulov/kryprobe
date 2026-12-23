@@ -2556,11 +2556,12 @@ pub enum CallbackSiteOutcome {
     Ready {
         /// Global BTF FUNC id (split-image address).
         func_id: u32,
-        /// Module BTF object fd (`attach_btf_obj_fd` at load).
+        /// BTF object fd (`attach_btf_obj_fd` at load): the module's,
+        /// or the kernel's own for a built-in provider.
         obj_fd: OwnedFd,
     },
-    /// Module BTF file absent (module not loaded or built without
-    /// BTF): quiet skip — the sensor runs submit/return-only and
+    /// No module BTF file and no such function in the kernel image
+    /// (module not loaded or built without BTF): quiet skip — the sensor runs submit/return-only and
     /// the point records `Missing`, never a refusal.
     Absent,
     /// Module present but unusable (unreadable/ unparseable BTF,
@@ -2596,47 +2597,34 @@ pub fn resolve_callback_sites() -> Result<
     let mut out = Vec::with_capacity(table.callbacks.len());
     for site in table.callbacks {
         let path = format!("{MODULE_BTF_DIR}/{}", site.module);
-        let module_bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                out.push((*site, CallbackSiteOutcome::Absent));
-                continue;
-            }
-            Err(err) => {
-                out.push((
-                    *site,
-                    CallbackSiteOutcome::Refused {
-                        detail: format!("{path}: {err}"),
-                    },
-                ));
-                continue;
-            }
-        };
-        let outcome = match Btf::parse(&module_bytes) {
-            Ok(module) => {
+        // The proven FUNC id and the name of the BTF object holding it.
+        let found = match std::fs::read(&path) {
+            Ok(bytes) => Btf::parse(&bytes).and_then(|module| {
                 let split = SplitBtf::new(&base, &module);
-                let proto = match site.shape {
+                match site.shape {
                     CallbackShape::Cryptd => split.cryptd_proto_id(site.symbol, sreq_entry),
                     CallbackShape::FixtureOp => split.kxc_proto_id(site.symbol),
-                };
-                match proto {
-                    Ok(func_id) => match find_module_btf(site.module) {
-                        Ok(Some(obj_fd)) => CallbackSiteOutcome::Ready { func_id, obj_fd },
-                        Ok(None) => CallbackSiteOutcome::Refused {
-                            detail: format!(
-                                "module BTF file present but no BTF object named '{}'",
-                                site.module
-                            ),
-                        },
-                        Err(errno) => CallbackSiteOutcome::Refused {
-                            detail: format!("BTF object discovery errno {errno}"),
-                        },
-                    },
-                    Err(err) => CallbackSiteOutcome::Refused {
-                        detail: err.to_string(),
-                    },
                 }
+                .map(|id| Some((id, site.module)))
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                built_in_callback(&base, site, sreq_entry).map(|id| id.map(|id| (id, "vmlinux")))
             }
+            Err(err) => Err(BtfError::Io {
+                detail: format!("{path}: {err}"),
+            }),
+        };
+        let outcome = match found {
+            Ok(None) => CallbackSiteOutcome::Absent,
+            Ok(Some((func_id, object))) => match find_module_btf(object) {
+                Ok(Some(obj_fd)) => CallbackSiteOutcome::Ready { func_id, obj_fd },
+                Ok(None) => CallbackSiteOutcome::Refused {
+                    detail: format!("BTF file present but no BTF object named '{object}'"),
+                },
+                Err(errno) => CallbackSiteOutcome::Refused {
+                    detail: format!("BTF object discovery errno {errno}"),
+                },
+            },
             Err(err) => CallbackSiteOutcome::Refused {
                 detail: err.to_string(),
             },
@@ -2644,6 +2632,24 @@ pub fn resolve_callback_sites() -> Result<
         out.push((*site, outcome));
     }
     Ok(out)
+}
+
+/// The site's FUNC id in the kernel image, for a provider that is built
+/// in (`CONFIG_CRYPTO_CRYPTD=y`) and so has no module BTF. `None`: the
+/// kernel has no such function, so its module is not loaded.
+pub(crate) fn built_in_callback(
+    base: &Btf<'_>,
+    site: &crate::kcrypto_lifecycle::profile::CallbackSite,
+    sreq_entry: u32,
+) -> Result<Option<u32>, BtfError> {
+    use crate::kcrypto_lifecycle::profile::CallbackShape;
+    match (site.shape, base.func_id(site.symbol)?) {
+        (CallbackShape::Cryptd, Some(id)) => SplitBtf::new(base, base)
+            .cryptd_shape(id, site.symbol, sreq_entry)
+            .map(Some),
+        // The test fixture exists only as a module.
+        (CallbackShape::FixtureOp, _) | (_, None) => Ok(None),
+    }
 }
 
 /// BTF object discovery (P4, privileged): iterate kernel BTF objects

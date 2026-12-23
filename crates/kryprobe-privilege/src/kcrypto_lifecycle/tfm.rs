@@ -202,7 +202,8 @@ pub struct TfmStats {
     /// Tainted edges refused quietly (BPF could not pair them —
     /// nothing disturbed).
     pub tainted_refused: u64,
-    /// Entries refused past the pending table bound.
+    /// Attempts lost to the pending table bound: the oldest are given up
+    /// for a new one.
     pub table_full: u64,
     /// Returns predating their entry (corruption or replay —
     /// refused with the attempt kept; ties join).
@@ -1016,21 +1017,50 @@ impl TransformTracker {
     pub fn finish(&mut self) {
         for (_, attempt) in std::mem::take(&mut self.pending) {
             self.stats.unfinished += 1;
-            let PendingAttempt::Destroy {
-                mem,
-                bound_id: Some(bound),
-                ..
-            } = attempt
-            else {
-                continue;
-            };
-            // Destroy keys are canonical bases (T07-03 — direct
-            // lookup, never normalized).
-            if let Some(&idx) = self.live.get(&mem)
-                && self.generations[idx].info.id == bound
-            {
-                self.generations[idx].info.ambiguous = true;
-                self.stats.ambiguous_releases += 1;
+            self.give_up(&attempt);
+        }
+    }
+
+    /// An attempt that will not be joined: a destroy leaves the end of
+    /// its generation unknown.
+    fn give_up(&mut self, attempt: &PendingAttempt) {
+        let PendingAttempt::Destroy {
+            mem,
+            bound_id: Some(bound),
+            ..
+        } = attempt
+        else {
+            return;
+        };
+        // Destroy keys are canonical bases (T07-03 — direct
+        // lookup, never normalized).
+        if let Some(&idx) = self.live.get(mem)
+            && self.generations[idx].info.id == *bound
+        {
+            self.generations[idx].info.ambiguous = true;
+            self.stats.ambiguous_releases += 1;
+        }
+    }
+
+    /// Give up the oldest 1/64 of a full pending table (at least one
+    /// attempt). An attempt whose return was lost never completes; to
+    /// refuse new ones instead would end transform tracking for the rest
+    /// of the capture.
+    fn make_room(&mut self) {
+        if self.pending.len() < self.capacity {
+            return;
+        }
+        let mut oldest: Vec<(u64, u64)> = self
+            .pending
+            .iter()
+            .map(|(token, attempt)| (attempt.ts_ns(), *token))
+            .collect();
+        oldest.sort_unstable();
+        oldest.truncate((self.capacity / 64).max(1));
+        for (_, token) in oldest {
+            if let Some(attempt) = self.pending.remove(&token) {
+                self.stats.table_full += 1;
+                self.give_up(&attempt);
             }
         }
     }
@@ -1038,13 +1068,15 @@ impl TransformTracker {
     /// Park an entry under a fresh pending attempt, keyed by its
     /// token. A same-token resubmit (BPF tokens are unique — this
     /// is twin drift or a replay) refuses with the FIRST entry
-    /// standing (fail closed: first-seen wins). A full table or an
-    /// exhausted id space refuses (counted, no phantom).
+    /// standing (fail closed: first-seen wins). A full table gives up its
+    /// oldest attempts; an exhausted id space refuses (counted, no
+    /// phantom).
     fn submit(&mut self, raw: RawTfm) {
         if self.pending.contains_key(&raw.token) {
             self.stats.submit_refused += 1;
             return;
         }
+        self.make_room();
         if self.pending.len() >= self.capacity {
             self.stats.table_full += 1;
             return;

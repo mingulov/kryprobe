@@ -511,6 +511,21 @@ impl AsyncAdapter {
         self.retire(req_key, token);
     }
 
+    /// Tombstone every live token older than `oldest`: their requests
+    /// were given up, so a later submit that reuses the storage owns its
+    /// callbacks alone.
+    pub fn forget_before(&mut self, oldest: u64) {
+        let given_up: Vec<(u64, u64)> = self
+            .live
+            .iter()
+            .flat_map(|(key, tokens)| tokens.iter().map(|token| (*key, *token)))
+            .filter(|(_, token)| *token < oldest)
+            .collect();
+        for (key, token) in given_up {
+            self.retire(key, token);
+        }
+    }
+
     /// Resolve a callback naming `req_key` to its join action
     /// (contract §8 dispatch): exactly-one-live joins (terminal
     /// callbacks retire live → dead; progress never retires),
