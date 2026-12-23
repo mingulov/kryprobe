@@ -1,258 +1,231 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# KryProbe kernel-crypto quick start (v0.1.0)
+# Quick start
 
-Observe kernel crypto API use (skcipher/AEAD/hash call returns,
-transform selection, submitter attribution) on a supported Linux
-kernel. This page goes from a release bundle to a first verified
-capture in five steps; `docs/deployment.md` is the full privilege
-runbook and `docs/kcrypto-support.md` is the support table with
-the release's measured limits. Section 6 describes M1 workload
-views prepared for v0.3.0; those recipes are not part of the
-published v0.1.0 support claim.
+KryProbe shows which programs use the crypto API of the Linux kernel, with
+which algorithms and how often. This page goes from a download to a first
+result. `VERSION` stands for the release that you downloaded, for example
+`0.7.0`.
 
-The [first-release notes](releases/v0.1.0.md) state the owner-approved
-scope and remaining qualification gaps. Full R1 performance qualification
-is incomplete. For the new stage and workload flow, use the
-[v0.5.0 quick start](kcrypto-quickstart-v0.5.0.md).
+Reading saved files needs no privileges and no special kernel. A live
+capture needs privileges and a kernel with BTF; `kryprobe doctor` tells
+whether a host qualifies.
 
-## 1. Install the release bundle
+## 1. Install
 
-From a pinned release stage (built by
-`packaging/build-release.sh`, shipped with `manifest.json` v2 +
-`sha256sums.txt`):
+| Download | Contents |
+|---|---|
+| `kryprobe-VERSION-1.x86_64.rpm`, `kryprobe_VERSION-1_amd64.deb` | Everything, and this manual. The best choice for most hosts. |
+| `kryprobe-VERSION-linux-x86_64` | One static program file for a quick look. It cannot use `--workload-metadata` or `selftest bpf`. |
+| `kryprobe-vVERSION-linux-x86_64.tar.gz` | Everything, with an installer for `/usr/local` and the dracut module for [boot capture](kcrypto-dracut-module.md) |
+
+Check the download, then install it:
 
 ```sh
-sudo packaging/install.sh --stage /owned/pkg-YYYYMMDD
+sha256sum --ignore-missing -c SHA256SUMS
+gh attestation verify kryprobe-VERSION-1.x86_64.rpm --repo mingulov/kryprobe
+sudo dnf install ./kryprobe-VERSION-1.x86_64.rpm       # Fedora, RHEL and similar
+sudo apt install ./kryprobe_VERSION-1_amd64.deb        # Debian, Ubuntu
 ```
 
-This installs the binary plus both kcrypto BPF objects into
-`$PREFIX/bin/kryprobe{,-bpf/}`, grants file capabilities, and
-verifies the install. It refuses anything but a byte-exact v2
-stage — a missing or swapped object fails closed, never loads
-a stray file.
+The attestation shows that GitHub Actions built the file from this repository.
+A checksum from the same page shows only that the download is complete. The
+packages have no OpenPGP signature, so `rpm -U` of RPM 6 refuses them; use
+`dnf`, or `rpm -U --nosignature` after the check above.
 
-Startup is capability-based: after install + token mint, the
-file-cap binary captures as its owner — `watch`, `report` and
-`check` need no sudo. Root is only for install/mint (and
-re-mint after every binary swap). `token status` + `doctor`
-(§2) prove usability before the first capture.
-
-## 2. Verify the install
+The packages start no service and grant no privileges. For the tarball:
 
 ```sh
-kryprobe doctor --versions
+tar -xzf kryprobe-vVERSION-linux-x86_64.tar.gz
+cd kryprobe-stage
+sudo sh packaging/install.sh --stage "$PWD/stage"      # --uninstall removes it
+```
+
+If you change from the tarball to a package, remove the old installation
+first. Otherwise `/usr/local/bin/kryprobe` stays first in the search path; see
+[the packaging guide](../packaging/release/README.md#migrating-a-default-tar-installation-to-a-native-package).
+
+## 2. Try it without privileges
+
+```sh
+kryprobe selftest synthetic --out demo.jsonl
+kryprobe report demo.jsonl
+```
+
+This writes and reads a scripted session of 18 records. It has no end record,
+so the summary says `verdict: missing`. Nothing on your host was observed.
+
+## 3. Give it privileges
+
+A live capture needs the capabilities `CAP_BPF` and `CAP_PERFMON`. Either run
+it with `sudo`, as below, or grant them once to the program file:
+
+```sh
+sudo kryprobe token mint
 kryprobe token status
-kryprobe doctor
 ```
 
-`doctor --versions` must report `pins_enforced: true` with both
-object digests; `token status` shows the file-cap grant;
-`doctor` shows the capability probe matrix (`Pass` on the
-validated kcrypto attach points — all nine on a full kernel,
-fewer on a supported partial kernel, e.g. `8/8 attached`).
-
-## 3. First capture (bounded, unprivileged-readable output)
+Then **every** user who may start the program can capture without `sudo`. An
+update replaces the file and removes the capabilities, so repeat the command
+after each update. The tarball installer runs it for you.
 
 ```sh
-kryprobe report --system --duration 30 --format json --out first.json
-kryprobe watch --system --duration 30
+sudo kryprobe doctor
 ```
 
-`report --system` attaches the api-returns sensor for 30 seconds
-and renders aggregate call counts, caller attribution (who
-rows), and a coverage receipt. Exit 0/3 with a `partial`
-verdict is normal (completion is unobserved by design — see
-step 5). Exit 4 names the missing capability instead of
-guessing (see `docs/runbook.md` for the exit-4 triage tree).
+The last line must be `verdict: ready`. If it is not, the `next:` line says
+what to do. See also the [runbook](runbook.md).
 
-Streams: per-tick progress + telemetry go to stderr
-(human-only, unstable — never script on them); the final
-tables (or `--format` bytes) go to stdout or `--out`. Both
-`watch` and `report` render once at the end of the window —
-the capture is continuous, the render is not.
-
-## 4. Read the output
-
-- `observations[]` with `"row": "agg"`: per (family, op,
-  result) call counts and bytes — the supported quantitative
-  boundary.
-- `"row": "who"`: submitter attribution (tgid/comm/uid, sampled
-  stack id) — supported inference, never a proved user origin.
-- `coverage.*`: per-dimension status + loss counters. Any
-  nonzero unexpected-loss counter (`ring_drops`, `user_queue_drops`,
-  `overflow_identities`, `ctx_overflow_identities`, `predrop_*`
-  except the C7-expected `destroy_skip`) takes the measurement
-  outside the qualified envelope — re-run quieter or shorter, do
-  not ratio it.
-- `snapshot_gap_unreconciled` (older diagnostic alias `ktot_gap`) is
-  the difference between separate terminal map reads, not a lost-call
-  count. Zero does not establish an atomic sample or complete delivery;
-  see [evidence semantics](kcrypto-evidence.md).
-- `verdict: partial` with `missing: [capture-integrity,
-  completion]` is the declared honest state, not a failure.
-- A large sha3-256 burst under a randomness consumer can match a reseed
-  pattern seen on RHEL 10.3 / 6.12 FIPS. A total or even an exact count
-  vector does **not** establish its origin. Compare the saved session with
-  `kryprobe report --compare-rng-reference FILE` and read the
-  [DRBG/CRNG field guide](kcrypto-drbg-field-guide.md) before attributing it.
-
-For per-request detail (submit/terminal/status/latency rows)
-use `--kcrypto-profile request-lifecycle` — supported on 7.x
-only (typed refusal on the 6.12 floor), bounded at 100,000
-observations per capture with explicit truncation, and hash
-lifecycles are not observed under either profile. Measured
-detail bound (P9 campaign): detail captures retaining more
-than ~4096 observations report counted
-`tombstone_evictions` loss in the session receipt (4096-entry
-adapter FIFO) — size captures to stay below it, or treat
-the loss as disqualifying, never as free headroom.
-
-## 5. Know the limits (read before publishing numbers)
-
-- Measured aggregation overhead (P9 campaign, 4 KiB skcipher
-  at ~41–47k ops/s): ~18–20% throughput cost and ~20–22%
-  tail-latency cost vs tracing-disabled — the release does
-  NOT meet a ≤5%/≤10% budget there (both kernels FAIL).
-  The measured 7.x 1 MiB workloads cost ~3–6% throughput; the
-  7.0.14 budget verdict remains INCONCLUSIVE. The corrected
-  6.12 floor measurements show ~26.1%/11.0% throughput cost
-  at 4 KiB/1 MiB, with no predefined budget. Never
-  publish an overhead number without its workload rate.
-- Completion is unobserved: api-returns rows prove API returns,
-  never provider-body execution or async completion. Do not
-  claim work the rows do not show.
-- The bundled performance envelopes (`docs/bench-thresholds.md`
-  P9 section, `docs/kcrypto-support.md` §P9) hold only for
-  qualified cells: exact driver/product reconciliation, zero
-  unexpected loss, rc 0/3, quiet lane. Any measured rate with
-  unexplained loss is outside the envelope regardless of
-  overhead.
-- Async terminals under request-lifecycle are `Unknown` unless
-  a callback site attaches; never publish an async latency
-  percentile without terminal coverage.
-- Pre-attach boot traffic is unobserved. Transform state from
-  before attach has unknown provenance (never a fabricated
-  allocation).
-- The boot demo is initramfs-local: three fresh boots plus late/broken
-  observer controls. Continuous capture through `switch_root` is deferred.
-
-Support window, kernel floor, and accepted residuals:
-`docs/kcrypto-support.md`. Release identity and evidence map:
-`docs/release-ledger.md`.
-
-## 5b. Visible and bypassed crypto paths
-
-The sensor hooks the kernel crypto API layer
-(`crypto_alloc_tfm_node`, `crypto_destroy_tfm`, the
-skcipher/AEAD encrypt/decrypt entries, the ahash/shash digest
-legs plus route init/update/final/finup). Anything that flows
-through those entries while attached is visible:
-
-- dm-crypt: block I/O encrypts through the skcipher API —
-  visible (proven by task-R02 / R02-7014: exact per-direction
-  byte equality under load).
-- AF_ALG: the userspace socket front-end to the same API —
-  visible (it is the standard positive-control traffic).
-- Software IPsec (XFRM/ESP via the kernel crypto API) —
-  visible (proven by task-R03 / R03-7014).
-- Runtime IMA hashing through the hash API — visible while
-  attached.
-
-Bypassed (never observed, by construction):
-
-- NIC-offloaded IPsec: the crypto runs on the NIC, the kernel
-  API is never invoked — no hook fires.
-- Pre-attach traffic: transforms allocated and IMA measurements
-  taken before attach have unknown provenance (§5) — boot-time
-  IMA is missed, late observer sees only post-attach returns.
-
-## 6. Workload reports: what ran where (M1)
-
-Workload views join per-workload crypto call counts to kernel
-context (event-time cgroup, thread-group, start time) and,
-when metadata binds, to operator workload identities. Context
-is observed execution — never a proved user origin, never a
-guessed label. All three recipes need the api-returns profile
-(the default) and a privileged capture (§1–§3); workload flags
-refuse `--format json|jsonl` and the submitter filters
-(`--filter-pid/--filter-uid/--filter-comm`), which render or
-constrain live observations that carry no workload rows.
-
-### Recipe 1 — what ran: grouped crypto counts
+## 4. See who uses what
 
 ```sh
-kryprobe report --system --duration 30 --group-by cgroup
-kryprobe report --system --duration 30 --group-by cgroup --format workload-json --out wl.json
-kryprobe report wl.json
+sudo kryprobe report --system --interval 10 --duration 60
 ```
 
-The first command renders per-cgroup call counts with a
-coverage trailer (four dimensions: capture, attribution,
-metadata, correlation). The second stores the same report as
-`kryprobe.workload-report.v2` bytes; the third replays those
-bytes with no helper and no host queries — replay-after-exit
-renders workloads that are long gone, with exits on the stored
-evidence (0 asserted-complete, 3 on stored gaps or raw IDs).
+Attaching to the kernel takes a few seconds, more on a small host. Then a
+table appears every 10 seconds:
 
-Expect exit 3 on a live capture: the ledger gap is exported
-unreconciled by disposition and at least one coverage
-dimension reads below complete. Exit 3 with named gaps is the
-honest state, not a failure — read the trailer before the
-counts.
+```text
+2026-12-23T18:24:13Z .. 2026-12-23T18:24:18Z  681 calls
+  COMMAND  FAMILY    ALGORITHM  DRIVER         OPERATION  RESULT  CALLS  BYTES
+  python3  ahash     sha256     sha256-lib     digest     ok        227  14528
+  python3  shash     sha256     sha256-lib     digest     ok        227  14528
+  python3  skcipher  cbc(aes)   cbc-aes-aesni  encrypt    ok        227  14528
+```
 
-### Recipe 2 — which cgroups: narrow to one workload
+- `ALGORITHM` is the kernel's name for the algorithm, `DRIVER` the
+  implementation that was used.
+- `FAMILY` is the part of the kernel API: `skcipher` ciphers, `aead`
+  authenticated ciphers, `ahash` and `shash` hashes, `akcipher` public keys,
+  `rng` random numbers.
+- One request can give two rows, because the kernel uses one part of the API
+  through another. Above, 227 digests were requested, not 454. Do not add rows.
+- `RESULT` `queued` means that the kernel finishes the call later. KryProbe
+  did not see the end of it.
+- Work for the disk or the network often runs in a kernel thread such as
+  `kworker`, not in the program that asked for it.
 
-Read the cgroup ids from a recipe-1 capture, then narrow:
+No rows? The API was not used in that time, or only in ways that KryProbe
+[cannot see](#what-kryprobe-cannot-see). To produce a row, run
+`sudo modprobe algif_hash` and then:
 
 ```sh
-kryprobe report --system --duration 30 --filter-cgroup-id 4021
-kryprobe check --system --policy scoped.yaml --filter-cgroup-id 4021
+sudo python3 -c 'import socket
+s = socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET); s.bind(("hash", "sha256"))
+c, _ = s.accept(); c.send(b"test"); print(c.recv(32).hex())'
 ```
 
-`--filter-cgroup-id` takes one exact id (0 refuses — the
-unreadable marker is never selectable). The scoped `check`
-evaluates that one cgroup view against a scoped policy: exit
-10 prints `VIOLATION` plus the exact scoped partition
-(`matched=/nonmatched=/unknown_match=`) on stderr, 0 prints
-`CLEAN` (no live check reaches it yet, see [policy](policy.md#verdicts)),
-3 prints `INCONCLUSIVE`. Pod and runtime selectors
-refuse until M2; `--filter-container` is unsupported (group by
-container instead).
+To run for days and write JSON lines to a file, see
+[Capture for hours or days](interval-capture.md).
 
-### Recipe 3 — why origin unknown: read the raw IDs
+## 5. Take one detailed report
 
-Rows without bound metadata render as raw IDs (numeric
-cgroup, thread-group, start time — no names, no labels). That
-is the product refusing to guess. Diagnose from the coverage
-trailer:
+```sh
+sudo kryprobe report --system --duration 30
+sudo kryprobe report --system --duration 30 --format json --out report.json
+```
 
-- `metadata: unavailable` + a `HelperRefused` note: the helper
-  sibling is missing (v0.1.0 fresh release-stage installs carry
-  none until the Stage-6 layout freezes — a stage install over an
-  existing sibling preserves that file instead; dev installs ship
-  it; v0.3.0 stages carry the helper as a fourth payload),
-  crashed, or refused attestation — capture still completes, with
-  raw IDs. Install or repair the sibling and re-run; never
-  hand-fill identities into the stored bytes.
-- `metadata: partial` with `kernel_mismatch` refusals: the
-  metadata scope did not match. On the capture host, set
-  `kernel_identity.known` to the exact, case-sensitive output of
+**These commands normally exit with 3 and say `PARTIAL`.** That is not an
+error. The API-return view cannot show that every call was delivered or
+finished, and says so with `capture-integrity,completion`. More names than
+these two, or `interrupted`, mean that this capture missed more than usual.
+
+| Line | Meaning |
+|---|---|
+| `TOTAL(api-returns)` | Calls of all algorithms together |
+| `FENCE quiescent` | No probe was running when the counters were read |
+| `KH TGID COMM UID CALLS` | Callers: process ID, thread name and user ID. `KH` identifies the algorithm row; `--interval`, `--group-by cgroup` and JSON name the algorithm instead |
+| `WINDOW` | Requested and actual time. It begins when all hooks are attached |
+
+Lines on stderr that start with `kryprobe:` are progress and diagnostics.
+[JSON output](json.md) describes the fields of the other formats.
+
+To compare a known workload with its counts, let KryProbe prove first that it
+is counting. It issues 32 test digests of its own:
+
+```sh
+sudo kryprobe report --system --duration 30 --require-ready --session-out session.json
+```
+
+Start the workload after the line `kryprobe: live canary=32/32`, not after a
+fixed delay. If the digests are not all seen, the command gives the reason and
+exits 4. `report session.json` checks the saved session and prints it as JSON.
+
+Since Linux 7.3 the test digests need root, because the kernel keeps SHA-256
+through AF_ALG for privileged processes (`/proc/sys/crypto/af_alg_restrict`).
+The capabilities of step 3 are not enough there: the command says
+`canary_alg_refused`.
+
+## 6. Calls for each cgroup or container
+
+```sh
+sudo kryprobe report --system --duration 30 --group-by cgroup
+sudo kryprobe report --system --duration 30 --group-by cgroup --format workload-json --out workload.json
+kryprobe report workload.json
+sudo kryprobe report --system --duration 30 --filter-cgroup-id 4021
+```
+
+The rows name the cgroup by its number, which is the inode number of its
+directory (`stat -c %i /sys/fs/cgroup/system.slice`). Take the number for
+`--filter-cgroup-id` from a report. A saved report can be read later on another
+host, also when the containers are gone.
+
+KryProbe does not guess container names. They come from a file that you pass
+with `--workload-metadata`; the [field guide](../schemas/workload-metadata-v1.md)
+has its format. If names are missing, the report says why:
+
+- `metadata: unavailable (no_principal)`: the capture ran as root. The file is
+  read only for an ordinary user, so use the capabilities of step 3 and no
+  `sudo`.
+- `metadata: unavailable (helper_refused)`: the program
+  `kryprobe-workload-helper` is missing or was refused. It is part of the
+  packages and the tarball.
+- All rows `unresolved`, and `metadata=partial`: the file is for another host
+  or another boot. `kernel_identity.known` must be the output of
   `printf '%s/%s\n' "$(cat /proc/sys/kernel/osrelease)" "$(cat /proc/sys/kernel/random/boot_id)"`
-  from the capture's proc view. An osrelease alone, or a boot ID from
-  before a reboot, does not match. Use `"unknown"` if the collector
-  cannot establish the scope; unresolved rows stay numeric. See the
-  [metadata schema field guide](../schemas/workload-metadata-v1.md).
-- `attribution: partial` with stale rows: the identity is kept
-  and shown, but its validity window does not cover the
-  capture interval — the row is marked stale, never promoted.
-- Principal rows reading raw IDs under root: root captures
-  carry no trusted non-root principal (`NoPrincipal`), so
-  launch-scoped metadata cannot bind. Capture as the owning
-  user through the file-cap binary instead.
+  on the capture host. It changes with every boot.
+- `stale`: the entry is not valid for the whole time of the capture. The row
+  shows the container ID with this mark, and its calls are not counted for that
+  container.
 
-The privileged CLI never parses metadata itself: when no
-verified helper can serve the lookup, the rows stay raw and
-the coverage says why. Anything stricter than raw IDs needs a
-covering metadata file (`--workload-metadata FILE`, bound
-after capture through the confined helper) — and even then,
-attribution is asserted evidence, not proof of origin.
+## 7. Check a policy
+
+```yaml
+version: 1
+rules:
+  - id: no-md5
+    source: kernel-crypto
+    match: {stage: returned, algorithm: md5}
+    decision: deny
+```
+
+```sh
+sudo kryprobe check --system --policy policy.yaml --duration 30
+```
+
+Exit 10 means that a forbidden call was seen. Exit 3 means that none was seen;
+KryProbe cannot prove that there was none, so a live check never exits 0.
+See the [policy guide](policy.md).
+
+## What KryProbe cannot see
+
+- **Calls before it was attached.**
+- **Kernel code that uses the crypto library directly**, without the crypto
+  API. WireGuard is the best-known example.
+  `sudo kryprobe library-counts --system --duration 10 --all --format text`
+  counts such calls, without callers. It needs root; the capabilities of step 3
+  are not enough. See
+  [its rules](decisions/ADR-0016.md), and do not add these counts to a report.
+- **Crypto in hardware**, for example IPsec offloaded to a network card.
+- **Crypto in programs** (OpenSSL and others) that never enters the kernel.
+- **Functions that this kernel does not offer to probes.** The report and
+  `doctor` name them.
+
+Observation costs time: the kernel does extra work for each call. The
+[measurements](kcrypto-support.md#p9-measured-performance-and-first-release-limits-t14)
+of v0.1.0 show 18 to 26 percent less throughput for 4 KiB requests and 3 to 11
+percent less for 1 MiB requests.
+
+Next: [all commands](commands.md), [kernel support](kcrypto-support.md),
+[what the numbers prove](kcrypto-evidence.md), [deployment](deployment.md),
+[boot capture](kcrypto-boot-capture.md),
+[random-number bursts](kcrypto-drbg-field-guide.md).

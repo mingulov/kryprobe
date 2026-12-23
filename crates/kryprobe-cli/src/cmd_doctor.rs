@@ -83,6 +83,22 @@ fn kcrypto_symbols_row() -> ProbeRow {
     }
 }
 
+/// What to do about the first missing part. The parts are listed in the
+/// order in which they have to be solved.
+fn next_step(missing: &str) -> Option<&'static str> {
+    Some(match missing {
+        "symbols" => "this kernel has none of the functions that KryProbe observes",
+        "caps" => {
+            "a live capture needs privileges: run it as root, or run \
+             'sudo kryprobe token mint' once. Saved files can be read without them"
+        }
+        "btf" => "this kernel has no readable type information (/sys/kernel/btf/vmlinux)",
+        "attach" => "the kernel refused the probes; see 'probe kcrypto_attach' above",
+        "object" => "a sensor file is missing or damaged: install KryProbe again",
+        _ => return None,
+    })
+}
+
 /// Attach privilege: tracing links need CAP_BPF (or CAP_SYS_ADMIN).
 fn is_privileged(caps: &[String]) -> bool {
     crate::runtime_facts::caps_allow_bpf_bringup(caps)
@@ -826,6 +842,9 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
         let _ = writeln!(stdout, "verdict: ready");
     } else {
         let _ = writeln!(stdout, "verdict: degraded: {}", missing.join(","));
+        if let Some(step) = missing.first().and_then(|first| next_step(first)) {
+            let _ = writeln!(stdout, "next: {step}");
+        }
     }
     if status == "ready" { 0 } else { 3 }
 }

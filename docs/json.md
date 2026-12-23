@@ -211,6 +211,15 @@ fields are easy to misread:
   `asserted` or `verified`. A `stale` row still shows the container that the
   metadata named, but nothing shows that this container made the calls.
 
+The `native` object of a row has numbers where the human report has words:
+
+| Field | Values |
+|---|---|
+| `family` | 0 any (generic allocation), 1 skcipher, 2 aead, 3 ahash, 4 shash, 5 akcipher, 6 rng |
+| `op` | 1 alloc, 2 destroy, 3 encrypt, 4 decrypt, 5 digest, 6 finup, 7 update, 8 final, 9 init, 10 setkey, 11 reset |
+| `result` | 0 ok, 1 error, 2 queued, 3 unobserved |
+| `context` | 0 process, 1 kernel thread, 2 softirq, 3 unknown |
+
 ## JSON-mode audit trail (stderr, 4B-M4)
 
 `report --system --format json|jsonl` emits one structured stderr

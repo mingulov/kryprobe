@@ -37,6 +37,10 @@ fn bpf_object_candidates(
     out
 }
 
+/// Said when [`locate_bpf_object`] finds nothing.
+pub(crate) const MISSING_SPINE: &str = "spine.bpf.o is missing. It is part of the packages and \
+     the full tar, not of the single program file; in a source tree, run `cargo xtask build --bpf`";
+
 /// Locates the spine object: `KRYPROBE_BPF_OBJ`, else exe-relative
 /// `target/kryprobe-bpf/spine.bpf.o`, else CWD-relative (env/CWD tiers
 /// refused when elevated).

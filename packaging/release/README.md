@@ -300,7 +300,7 @@ Attestations cover all five published assets; the two archives above are
 the minimum a consumer should verify.
 
 
-### Portable x86-64 host payload (unreleased)
+### Portable x86-64 host payload
 
 Install the locked toolchain's `x86_64-unknown-linux-musl` target with
 `rustup target add x86_64-unknown-linux-musl`. From a checkout with the
@@ -323,7 +323,9 @@ or permissions it lacks. It is not evidence that a specific RHEL 9 kernel
 supports live capture. This option does not change or publish older assets.
 
 
-### Native package candidates (never a release by themselves)
+### Building the native packages
+
+Packages from a local or CI build are candidates, never a release by themselves.
 
 On x86-64 Linux, install current `rpmbuild`/`rpm`, `dpkg-deb`, Python 3.11+,
 readelf, the pinned Rust toolchain, and normal BPF build prerequisites. No

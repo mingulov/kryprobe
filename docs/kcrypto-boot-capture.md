@@ -174,7 +174,8 @@ copies (they name only the binary plus the leg).
 
 ## Receipt shapes
 
-- `session.json` is canonical session/v1: the readiness receipt
+- `session.json` is a canonical API-return session (v1, or v2 on kernels
+  that finish the test digests through `ahash/final`): the readiness receipt
   (`canary_seen`/`canary_expected=32`, `ahash`/`digest`/`sha256`,
   attach coverage, `live_since_ns` XOR `failure_reason`, F2/F10
   decision evidence), retained `pre_live` rows, measured rows, and
@@ -230,7 +231,7 @@ proves the verdict belongs to the killed retry); a manual
 double-finalize likewise preserves idempotently.
 Persist validates bundle completeness from the rundir BEFORE copying
 and exits 1 on any gap, without writing a partial store: every bundle
-must carry `session.json` (valid session/v1, establishing the
+must carry `session.json` (a valid session, establishing the
 verdict), `readiness.json`, `timing.json`, and `service-result.txt`,
 plus the three renders iff the verdict is live. Companions bind to
 the verdict by content, not just name: `readiness.json` must equal

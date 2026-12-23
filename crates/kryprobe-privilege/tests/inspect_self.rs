@@ -20,7 +20,7 @@ fn inspect_self_matches_proc_self_exe() {
         !snap.maps_first_dev.is_empty(),
         "first maps device must be present"
     );
-    let meta = std::fs::symlink_metadata("/proc/self/exe").expect("self exe metadata");
+    let meta = std::fs::metadata("/proc/self/exe").expect("self exe metadata");
     assert_eq!(snap.exe_dev, meta.dev());
     assert_eq!(snap.exe_ino, meta.ino());
     assert_eq!(snap.exe_size, meta.size());

@@ -41,10 +41,11 @@ def pad_first_line(data, content_len, terminator=b"\n"):
 
 class StreamReplay(unittest.TestCase):
     def test_control_single_session(self):
-        for file in (DEMO, IMPORT):
+        # The demo session ended PARTIAL; the import has no session_start.
+        for file, code in ((DEMO, 3), (IMPORT, 0)):
             data = file.read_bytes()
             p = replay(data)
-            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.returncode, code, p.stderr)
             session = json.loads(data.splitlines()[0])["session_id"]
             self.assertIn(session.encode(), p.stdout)
 
@@ -75,7 +76,7 @@ class StreamReplay(unittest.TestCase):
     def test_event_v0_pipe_matches_file(self):
         payload = DEMO.read_bytes()
         regular, stream = replay(payload), replay(payload, pipe=True)
-        self.assertEqual(regular.returncode, 0, regular.stderr)
+        self.assertEqual(regular.returncode, 3, regular.stderr)
         self.assertEqual(stream.returncode, regular.returncode, stream.stderr)
         self.assertEqual(stream.stdout, regular.stdout)
 
@@ -162,8 +163,8 @@ class StreamReplay(unittest.TestCase):
     def test_blank_leading_lines_replay_verbatim(self):
         blanks = b"\n  \n\t\n"
         demo, padded_demo = replay(DEMO.read_bytes()), replay(blanks + DEMO.read_bytes())
-        self.assertEqual(demo.returncode, 0, demo.stderr)
-        self.assertEqual(padded_demo.returncode, 0, padded_demo.stderr)
+        self.assertEqual(demo.returncode, 3, demo.stderr)
+        self.assertEqual(padded_demo.returncode, 3, padded_demo.stderr)
         self.assertEqual(padded_demo.stdout, demo.stdout)
         v2, padded_v2 = replay(V2.read_bytes()), replay(blanks + V2.read_bytes())
         self.assertEqual(v2.returncode, 0, v2.stderr)

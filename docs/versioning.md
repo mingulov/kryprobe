@@ -7,9 +7,9 @@ The published first release is `0.1.0` at Git tag `v0.1.0`.
 `0.3.0`, tagged `v0.3.0` without published assets, absorbs the
 unreleased `0.2.0` candidate, which was never published or tagged.
 `0.4.0` is tagged `v0.4.0` without published assets. `0.5.0` and `0.5.1`
-are published at tags `v0.5.0` and `v0.5.1`. `0.6.0` is a development
-candidate until its own tag and release exist.
-Preparation of release notes does not create a tag or publish it.
+are published at tags `v0.5.0` and `v0.5.1`, `0.6.0` at `v0.6.0`. Release
+notes in the source tree do not mean that a version is published; the
+[releases page](https://github.com/mingulov/kryprobe/releases) shows that.
 Published tags identify immutable commits and are never moved to replace
 released bytes. Source and binary assets record their source revision and
 checksums. A product release does not imply a bump of the internal markers
@@ -33,6 +33,9 @@ marker's version.
 | lifecycle session envelope | streamed JSONL rows, one payload pin per session | closed reader per envelope | v1 / v2 |
 | API-return session | readiness and terminal reconciliation | closed reader per schema | v1; v2 for qualified native ahash/final |
 | workload report | stored workload evidence and human replay | closed reader per schema | v1 (legacy); v2, v3, v4 and v5 |
+| interval capture | JSONL of `report --interval`, read back by `report FILE` | frozen string in every record | `kryprobe.intervals/v1` |
+| library entry counts | JSON of `library-counts`; not readable by `report FILE` | frozen string | `kryprobe/library-entry-counts/v1`; `/v2` with `--all` |
+| RNG reference comparison | JSON of `report --compare-rng-reference` | frozen string | `kryprobe.rng-reference/v1` |
 
 ## Bump rules
 
@@ -75,5 +78,5 @@ changes what an old one can prove:
   readiness and terminal accounting. A reported algorithm name or successful
   package installation alone never qualifies either live shape.
 
-See the [frozen schemas](../schemas/), [release notes](releases/v0.6.0.md)
+See the [frozen schemas](../schemas/), [release notes](releases/)
 and [profile/coverage limits](kcrypto-support.md).

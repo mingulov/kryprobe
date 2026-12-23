@@ -23,19 +23,19 @@ def phase_counts(rows, kind):
 
 
 class SyntheticRoundtrip(unittest.TestCase):
-    def cli(self, *args):
+    def cli(self, *args, code=0):
         p = subprocess.run(
             [os.environ["KRYPROBE"], *args], timeout=10,
             capture_output=True, check=False,
         )
-        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.returncode, code, p.stderr)
         return p
 
-    def replay(self, data):
+    def replay(self, data, code=0):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "script.jsonl"
             report.write_bytes(data)
-            return self.cli("report", report).stdout.decode()
+            return self.cli("report", report, code=code).stdout.decode()
 
     def check_phase_summary(self, text, rows):
         counts = phase_counts(rows, "synthetic_observation")
@@ -71,7 +71,8 @@ class SyntheticRoundtrip(unittest.TestCase):
         data = ORDINARY.read_bytes()
         count = phase_counts(records(data), "operation_observation")["returned"]
         self.assertEqual(count, 3)
-        self.assertIn(f"phase returned: {count} observations", self.replay(data))
+        # The stored session ended PARTIAL.
+        self.assertIn(f"phase returned: {count} observations", self.replay(data, code=3))
 
     def test_selftest_names_its_own_phase_counts(self):
         run = self.cli("selftest", "synthetic")

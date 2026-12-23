@@ -1,24 +1,18 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Command reference
 
-`cargo xtask` is the only supported orchestration entry point; `kryprobe`
-is the product CLI. Exit codes (kp2 family): 0 clean/ok, 1 internal
-defect, 2 usage/invalid input, 3 inconclusive/PARTIAL (ran, gaps
-noted, never silent), 4 environment-unusable (denied, missing
-artifacts, uninstalled backends), 5 same-boot retry refusal (`boot
-capture` only), 10 confirmed policy violation (`check` only).
+`kryprobe` is the product CLI. New here? Begin with the
+[quick start](kcrypto-quickstart.md).
 
-## `cargo xtask` lanes
-
-| Lane | Command | Notes |
-|------|---------|-------|
-| Gate | `cargo xtask check` | Pinned toolchain + fmt + clippy + host tests; exit 0 is `BUILD_DONE`/`CHECK_EXIT=0`. |
-| Build | `cargo xtask build` | `cargo build --locked --workspace` (host only). |
-| BPF build | `cargo xtask build --bpf` | Nightly build of `spine.bpf.o`, dead-strip, copy to `target/kryprobe-bpf/`. |
-| BPF lane | `cargo xtask test bpf` | Builds bins + object, runs privileged suites incl. `--include-ignored`; honest `Denied` without caps. |
-| Host tests | `cargo xtask test host` | `cargo test --locked --workspace`. |
-| Verify | `cargo xtask verify generated` | Regeneration goldens byte-identical. |
-| Bench | `cargo xtask bench` | attach/drain/elf/e2e receipts (or typed denials); needs privilege for attach/drain rows. |
+| Exit code | Meaning |
+|---|---|
+| 0 | clean/ok |
+| 1 | internal failure, or output that could not be written |
+| 2 | wrong usage or invalid input |
+| 3 | inconclusive or `PARTIAL`: it ran, and something is not proven. This is the normal result of a live `report`, `watch` or `check`; `report --interval` can reach 0 |
+| 4 | this environment cannot run it: privileges, kernel, or a missing part |
+| 5 | `boot capture` only: refused to run twice in one boot |
+| 10 | `check` only: a policy violation was seen |
 
 ## `kryprobe` commands
 
@@ -49,7 +43,8 @@ kryprobe plan|observe|run ...   # stub: exit 4, typed marker
 An option that takes a value may occur only once, and its value never
 starts with `--` (exit 2): `--out --format json` is a forgotten file
 name, not a file called `--format`. Write `./--name` for such a file.
-Arguments must be valid UTF-8 (exit 2).
+Arguments must be valid UTF-8 (exit 2). `--help` or `-h` after a command
+explains it.
 
 - `report --system --interval N` reports every N seconds until it is
   stopped, for captures of hours or days. See
@@ -59,12 +54,13 @@ Arguments must be valid UTF-8 (exit 2).
   API. By default it counts the two ChaCha20-Poly1305 scatterlist functions;
   `--all` counts every function in its fixed list (MD5, SHA-1, SHA-2, HMAC,
   ARC4, DES, Curve25519 and more). It never collects parameters, identifiers
-  or traffic and never loads a kernel module. A function that was not counted
+  or traffic and never loads a kernel module. It needs root: the
+  capabilities of `token mint` are not enough. A function that was not counted
   has a null count and a reason, not zero.
   See [scope, field meanings and an operator example](decisions/ADR-0016.md).
 - `doctor` prints the capability probe matrix (`Pass`/`Denied`/
   `Skipped`, every denial naming stage + errno) plus backend rows;
-  it exits 0 when ready and 3 when degraded.
+  it exits 0 when ready and 3 when degraded, and then says what to do next.
   `doctor --versions [--json]` prints artifact versions instead:
   binary + kcrypto/spine object paths + sha256 + the
   `pins_enforced` bit (see `docs/json.md`).
@@ -129,8 +125,9 @@ Arguments must be valid UTF-8 (exit 2).
 
   A replayed `kryprobe.event/v0` session also exits on the stored
   evidence: 0 when it ended `OBSERVED`; 3, with the reason on stderr,
-  when it ended with a weaker verdict or has a `session_start` but no
-  `session_end`. The writer puts the gap records last, so a stream that
+  when it ended with a weaker verdict, has a `session_start` but no
+  `session_end`, or is damaged (records are missing, repeated or out of
+  order). The writer puts the gap records last, so a stream that
   was cut short is not evidence of complete coverage. Streams without a
   `session_start` (`selftest synthetic`, old import shells) exit 0 when
   they validate.
@@ -143,9 +140,12 @@ Arguments must be valid UTF-8 (exit 2).
   interrupted window (v3) renders a `window: interrupted
   (partial window)` line and exits 3, while the original command's
   exit/stderr carried the stop reason.
+
+  The output of `--format json`, `--compare-rng-reference` and
+  `library-counts` is a finished result and cannot be read back (exit 2).
 - `watch --system`, `report --system`, and `check --system` are the
-  system-wide kcrypto commands (kp2 §2–§3): `--system` select-all is
-  the only v0.1 scope, so fork/exec, new containers, and module loads
+  system-wide kcrypto commands: `--system` is required and the only
+  scope, so fork/exec, new containers, and module loads
   need no new probes. `--duration` is a window in seconds (`1..=86400`,
   60s default for `report`/`check`); `--source` accepts only
   `kernel-crypto` (kernel-only scope, ADR-0004); live
@@ -160,9 +160,8 @@ Arguments must be valid UTF-8 (exit 2).
   algorithm/driver/context/evidence, exit 0 prints `CLEAN` (no live
   check reaches it yet, see [policy](policy.md#verdicts)), exit 3
   prints `INCONCLUSIVE missing=…`. Unusable lanes exit 4 in all
-  three. Legacy workload selectors (`--pid`, `--tree`, `--cgroup`,
-  `--unit`) stay deferred past v0.1 and are rejected naming the
-  deferral; `--comm` filters are unchanged.
+  three. The selectors `--pid`, `--tree`, `--cgroup` and `--unit` of
+  early plans do not exist and are refused; use the filters below.
 - `--filter-pid`/`--filter-uid`/`--filter-comm` are WHO display
   filters: they hide or show WHO attribution rows after capture
   ingestion, per request. `--filter-pid` selects the observed
@@ -204,7 +203,9 @@ Arguments must be valid UTF-8 (exit 2).
   v5. Wait for the live declaration, not a fixed attach delay or a kernel
   version string. See [the gate contract](decisions/ADR-0015.md).
   Ordinary capture stays ungated; a requested gate never falls
-  back silently. Supported pairings: api-returns human, json,
+  back silently. Since Linux 7.3 the test digests need root
+  (`/proc/sys/crypto/af_alg_restrict`); file capabilities alone give
+  `canary_alg_refused`, exit 4. Supported pairings: api-returns human, json,
   and workload views only — the request-lifecycle profile and
   legacy `--format jsonl` refuse the gate (exit 2). Evidence
   destinations: the canonical raw API-return session persists
@@ -240,7 +241,7 @@ Arguments must be valid UTF-8 (exit 2).
   under `packaging/systemd/` are its goldens). Each
   `--run-root`/`--store-root`/`--boot-id` flag beats its
   `KRYPROBE_BOOT_*` env override.
-- M1 workload views (`watch`/`report --system`, `check --system`):
+- Workload views (`watch`/`report --system`, `check --system`):
   `--group-by cgroup|container` renders the common typed workload
   report (per-workload crypto call counts joined to kernel
   context; `none` keeps the historical tables). `container`
@@ -393,6 +394,20 @@ pin set fails the build instead of shipping unpinned. `doctor`
 prints the resolved object path (`kcrypto_object` row) so the
 effective configuration is inspectable. The normative trusted path
 is `docs/deployment.md`.
+
+## Building and testing: `cargo xtask` lanes
+
+`cargo xtask` is the only supported entry point for builds and tests.
+
+| Lane | Command | Notes |
+|------|---------|-------|
+| Gate | `cargo xtask check` | Pinned toolchain + fmt + clippy + host tests; exit 0 is `BUILD_DONE`/`CHECK_EXIT=0`. |
+| Build | `cargo xtask build` | `cargo build --locked --workspace` (host only). |
+| BPF build | `cargo xtask build --bpf` | Nightly build of `spine.bpf.o`, dead-strip, copy to `target/kryprobe-bpf/`. |
+| BPF lane | `cargo xtask test bpf` | Builds bins + object, runs privileged suites incl. `--include-ignored`; honest `Denied` without caps. |
+| Host tests | `cargo xtask test host` | `cargo test --locked --workspace`. |
+| Verify | `cargo xtask verify generated` | Regeneration goldens byte-identical. |
+| Bench | `cargo xtask bench` | attach/drain/elf/e2e receipts (or typed denials); needs privilege for attach/drain rows. |
 
 ## Privileged runs
 

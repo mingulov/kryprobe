@@ -282,6 +282,11 @@ route hooks above wherever the running kernel provides them
 out-of-line (`ahash/update` stays `Missing` on 5.14, where it is
 a static inline).
 
+`report --interval` uses the api-returns hooks and has the same support
+([Capture for hours or days](interval-capture.md)). `library-counts` does not
+use this table: it counts kernel library functions, and says for each one
+whether this kernel has it ([ADR-0016](decisions/ADR-0016.md)).
+
 ## api-returns
 
 | Family | Boundary (what rows prove) | Provider / completion | 6.12.111 | 7.0.14 | 7.2.6 | Tests |
@@ -630,12 +635,12 @@ profiles above.
     `crypto_rng_reset(tfm, seed, slen)` is the out-of-line setup
     boundary (seed pointer + unsigned seed length, both passed to
     the `seed` callback — length metadata exists, but seed bytes
-    stay in the never-capture list above). Kept outside D3 (no RNG
-    verdict this release). Not hooked.
+    stay in the never-capture list above). Hooked since v0.5.0, see
+    [the hook list](#hook-basis-verified).
   - `givencrypt`: no such symbols on any surveyed kernel (dead
     API). Not hooked.
   - `setkey` (`crypto_skcipher_setkey`, `crypto_aead_setkey`,
-    `crypto_shash_setkey`): FEASIBLE — out-of-line on all
-    surveyed kernels — but deferred to the M5 length-hook batch.
-    When hooked: key-length metadata only; key bytes stay in the
+    `crypto_shash_setkey`): out-of-line on all surveyed kernels.
+    The first two are hooked since v0.5.0, for key-length metadata only;
+    `crypto_shash_setkey` is not. Key bytes stay in the
     never-capture list above.

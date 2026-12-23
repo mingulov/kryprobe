@@ -318,7 +318,8 @@ fn token_authority_with(
         return Ok(None);
     }
     Err(format!(
-        "no BPF capability: run 'kryprobe token mint' once as root ({})",
+        "no BPF capability: run 'kryprobe token mint' once as root, \
+         or run this command as root (no usable token either: {})",
         first_failure.unwrap_or_else(|| "no token candidate".to_owned())
     ))
 }

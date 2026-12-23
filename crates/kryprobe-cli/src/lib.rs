@@ -65,7 +65,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             }
         },
         Err(ArgsError::Usage(reason)) => {
-            let _ = writeln!(stderr, "{reason}\n{USAGE}");
+            let _ = writeln!(stderr, "{reason}\n{}", args::usage_after_error(argv));
             return 2;
         }
     };

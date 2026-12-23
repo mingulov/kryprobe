@@ -3258,7 +3258,7 @@ mod tests {
             "named asserted row:\n{text}"
         );
         assert!(
-            text.contains("9 43 101 1000 555 proc 10 4 2 0 0 md5 md5-generic unknown unresolved -"),
+            text.contains("9 43 101 1000 555 proc 10 shash destroy ok process md5 md5-generic unknown unresolved -"),
             "unresolved row stays numeric:\n{text}"
         );
         assert!(
@@ -3744,11 +3744,11 @@ mod tests {
             "typed unavailability renders:\n{text}"
         );
         assert!(
-            text.contains("7 42 100 1000 555 proc 20 1 2 0 0 cbc(aes) aesni unknown unresolved -"),
+            text.contains("7 42 100 1000 555 proc 20 skcipher destroy ok process cbc(aes) aesni unknown unresolved -"),
             "cgroup-42 row numeric:\n{text}"
         );
         assert!(
-            text.contains("9 43 101 1000 555 proc 10 1 2 0 0 md5 md5-generic unknown unresolved -"),
+            text.contains("9 43 101 1000 555 proc 10 skcipher destroy ok process md5 md5-generic unknown unresolved -"),
             "cgroup-43 row numeric:\n{text}"
         );
         assert!(!text.contains("name:"), "no name cell:\n{text}");
