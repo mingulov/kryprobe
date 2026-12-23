@@ -160,6 +160,69 @@ fn a_new_capture_may_follow_a_killed_one_in_the_same_file() {
     assert_eq!(summary.captures[1].calls, 11);
 }
 
+/// Two captures in one file, the first one cut off after `length` bytes. The
+/// command name has characters of more than one byte.
+fn cut_and_continued(first: &[u8], length: usize) -> Vec<u8> {
+    let mut stream = first[..length].to_vec();
+    if length > 0 && !stream.ends_with(b"\n") {
+        stream.push(b'\n');
+    }
+    stream.extend(text(&whole()).replace(SESSION, "another").into_bytes());
+    stream
+}
+
+#[test]
+fn a_file_cut_at_any_byte_is_readable_and_never_complete() {
+    let first = text(&whole()).replace("curl", "caf\u{e9}\u{fffd}");
+    let first = first.as_bytes();
+    let sealed = |length: usize| {
+        let whole_lines = String::from_utf8_lossy(&first[..length])
+            .lines()
+            .filter(|line| line.starts_with("{\"record\":\"interval\"") && line.ends_with('}'))
+            .count();
+        [0, 7, 7, 11][whole_lines]
+    };
+    for length in 1..first.len() {
+        let alone = IntervalSummary::read(&first[..length]);
+        // The last byte is only the line break.
+        let finished = length == first.len() - 1;
+        match alone {
+            Ok(summary) => {
+                assert_eq!(summary.is_complete(), finished, "{length}");
+                assert_eq!(summary.captures[0].calls, sealed(length), "{length}");
+            }
+            // Not even the first record is whole.
+            Err(err) => assert_eq!(err.detail, "no start record", "{length}"),
+        }
+        let both = IntervalSummary::read(&cut_and_continued(first, length)[..])
+            .unwrap_or_else(|err| panic!("cut after {length} bytes: {err}"));
+        assert_eq!(both.is_complete(), finished, "{length}");
+        let calls: u64 = both.captures.iter().map(|capture| capture.calls).sum();
+        assert_eq!(calls, sealed(length) + 11, "{length}");
+    }
+}
+
+#[test]
+fn a_disk_that_stays_full_can_cut_off_several_captures() {
+    let cut = "{\"record\":\"start\",\"sch\n";
+    let stream = format!(
+        "{}{cut}{cut}{}",
+        text(&whole()[..4]),
+        text(&whole()).replace(SESSION, "b")
+    );
+    let summary = IntervalSummary::read(stream.as_bytes()).expect("valid");
+    assert_eq!(summary.captures.len(), 2);
+    // Also a capture that never got further than its first line is a gap.
+    let stream = format!("{}{cut}", text(&whole()));
+    let summary = IntervalSummary::read(stream.as_bytes()).expect("valid");
+    assert!(!summary.is_complete());
+    assert!(
+        summary.render().contains("cut-off lines"),
+        "{}",
+        summary.render()
+    );
+}
+
 #[test]
 fn a_cut_off_line_inside_a_running_capture_is_invalid() {
     let records = whole();

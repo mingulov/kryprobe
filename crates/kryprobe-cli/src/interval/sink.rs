@@ -2,7 +2,7 @@
 //! Where interval records go: standard output or a file that is only ever
 //! appended to.
 
-use kryprobe_report::intervals::INTERVALS_V1;
+use kryprobe_report::intervals::starts_stream;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -174,14 +174,7 @@ fn holds_intervals(file: &File) -> std::io::Result<bool> {
     BufReader::new(file)
         .take(MAX_FIRST_LINE)
         .read_until(b'\n', &mut first)?;
-    let record: serde_json::Value = match serde_json::from_slice(&first) {
-        Ok(record) => record,
-        // A capture that was killed during its very first write.
-        Err(err) => {
-            return Ok(err.is_eof() && first.starts_with(b"{\"record\":\"start\""));
-        }
-    };
-    Ok(record["schema"] == INTERVALS_V1)
+    Ok(starts_stream(&first))
 }
 
 #[cfg(test)]
@@ -269,6 +262,7 @@ mod tests {
                 .write(LINE)
                 .expect("write");
             assert_eq!(text(&path), format!("{cut}\n{LINE}"));
+            AppendFile::open(&path).expect("once more");
         }
     }
 

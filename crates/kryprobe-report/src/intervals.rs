@@ -7,7 +7,7 @@
 //! that was never finished and do not count.
 
 use crate::sanitize_cell;
-use crate::validate::{CappedLine, next_line_capped};
+use crate::validate::{CappedLine, next_bytes_capped};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -15,6 +15,17 @@ use std::io::BufRead;
 
 /// Schema name on every line.
 pub const INTERVALS_V1: &str = "kryprobe.intervals/v1";
+
+/// Whether the first line of a file belongs to an interval capture. That line
+/// can be cut off: a crash or a full disk during the very first write.
+#[must_use]
+pub fn starts_stream(first_line: &[u8]) -> bool {
+    // A line break inside a string is another error than its end.
+    match serde_json::from_slice::<serde_json::Value>(first_line.trim_ascii_end()) {
+        Ok(record) => record["schema"] == INTERVALS_V1,
+        Err(err) => err.is_eof() && first_line.starts_with(b"{\"record\":\"start\""),
+    }
+}
 
 /// One line of the stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +265,8 @@ impl std::error::Error for InvalidStream {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IntervalSummary {
     captures: Vec<Capture>,
+    /// Lines that end in the middle of a record.
+    cut_lines: u64,
     totals: Totals,
 }
 
@@ -326,7 +339,7 @@ impl IntervalSummary {
         let mut line_number = 0;
         loop {
             line_number += 1;
-            let line = match next_line_capped(&mut reader) {
+            let line = match next_bytes_capped(&mut reader) {
                 CappedLine::Line(line) => line,
                 CappedLine::Eof => break,
                 CappedLine::Unreadable(detail) => {
@@ -336,7 +349,7 @@ impl IntervalSummary {
                     });
                 }
             };
-            if line.trim().is_empty() {
+            if line.trim_ascii().is_empty() {
                 continue;
             }
             state
@@ -359,16 +372,17 @@ impl IntervalSummary {
     /// known to be missing.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.captures.iter().all(|capture| {
-            capture.incomplete == 0
-                && match &capture.finish {
-                    Finish::Open => false,
-                    Finish::Rotated => true,
-                    Finish::Ended(end) => {
-                        end.incomplete_intervals == 0 && end.unexplained_calls == Some(0)
+        self.cut_lines == 0
+            && self.captures.iter().all(|capture| {
+                capture.incomplete == 0
+                    && match &capture.finish {
+                        Finish::Open => false,
+                        Finish::Rotated => true,
+                        Finish::Ended(end) => {
+                            end.incomplete_intervals == 0 && end.unexplained_calls == Some(0)
+                        }
                     }
-                }
-        })
+            })
     }
 
     /// The summary as text.
@@ -377,6 +391,13 @@ impl IntervalSummary {
         let mut out = String::new();
         for capture in &self.captures {
             capture.render(&mut out);
+        }
+        if self.cut_lines > 0 {
+            let _ = writeln!(
+                out,
+                "cut-off lines (crash, full disk, or still being written): {}",
+                self.cut_lines
+            );
         }
         out.push('\n');
         out.push_str(&render_totals(&self.totals));
@@ -452,16 +473,18 @@ struct Reader {
     /// Rows of the interval that is not sealed yet.
     pending: Vec<Calls>,
     next_seq: u64,
-    /// A line that is not JSON; only allowed directly before a `start`.
+    /// A line that was cut off. Only allowed before a `start`, or before
+    /// more of its kind: the disk may still have been full.
     torn: Option<u64>,
 }
 
 impl Reader {
-    fn push(&mut self, line: &str, number: u64) -> Result<(), String> {
-        let record: IntervalRecord = match serde_json::from_str(line) {
+    fn push(&mut self, line: &[u8], number: u64) -> Result<(), String> {
+        let record: IntervalRecord = match serde_json::from_slice(line) {
             Ok(record) => record,
-            Err(err) if err.is_eof() && self.torn.is_none() => {
-                self.torn = Some(number);
+            Err(err) if err.is_eof() => {
+                self.torn.get_or_insert(number);
+                self.summary.cut_lines += 1;
                 return Ok(());
             }
             Err(err) => return Err(err.to_string()),
