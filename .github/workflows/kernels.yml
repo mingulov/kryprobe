@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The oldest, two long-term and the newest supported kernel. ci.yml has only
+# the kernel of the runner, and an older one can refuse programs that it takes.
+# Not a required check: the kernels are downloaded from kernel.ubuntu.com.
+name: kernels
+
+on:
+  pull_request:
+    paths:
+      - "crates/bpf-kcrypto/**"
+      - "crates/kryprobe-bpf-shared/**"
+      - "crates/kryprobe-privilege/**"
+      - "tests/intervals/**"
+      - ".github/workflows/kernels.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: kernels-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  live:
+    name: live check in virtual machines
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.98.0"
+      - name: BPF nightly
+        run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: bpf-linker-0.10.4
+      - name: pinned linker
+        run: cargo install bpf-linker --version 0.10.4 --locked
+      - name: build
+        run: |
+          cargo xtask build --bpf
+          cargo build --locked -p kryprobe-cli --bin kryprobe
+          cp -rT target/kryprobe-bpf target/debug/kryprobe-bpf
+      - name: virtual machines
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends virtme-ng qemu-system-x86 virtiofsd busybox-static
+          sudo chmod 666 /dev/kvm
+      - name: exact counts, intervals and SIGTERM on each kernel
+        # The check prints its summary, with the kernel, only if all passed.
+        run: |
+          for kernel in v6.1.196 v6.6.160 v6.12.114 v7.4; do
+            echo "::group::$kernel"
+            log="$RUNNER_TEMP/$kernel.log"
+            timeout 600 script -qec "vng -r $kernel --user root --cpus 2 --memory 2048 -- \
+              sh -c 'modprobe -a algif_skcipher algif_hash; python3 -B tests/intervals/live.py target/debug/kryprobe'" \
+              /dev/null </dev/null | tee "$log"
+            echo "::endgroup::"
+            grep -F "\"kernel\": \"${kernel#v}" "$log"
+          done
