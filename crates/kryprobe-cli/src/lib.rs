@@ -20,6 +20,7 @@ pub mod cmd_selftest;
 pub mod cmd_stub;
 pub mod cmd_token;
 pub mod cmd_watch;
+mod interval;
 mod library_counts;
 pub mod live;
 mod object_origin;
@@ -134,6 +135,23 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             group_by,
             filter_cgroup_id,
             workload_metadata.as_deref(),
+            stdout,
+            stderr,
+        ),
+        Command::ReportIntervals {
+            interval,
+            duration,
+            jsonl,
+            out,
+            token,
+        } => interval::run(
+            &interval::Request {
+                interval_seconds: interval,
+                duration_seconds: duration,
+                human: !jsonl,
+                out: out.as_deref(),
+                token: token.as_deref(),
+            },
             stdout,
             stderr,
         ),

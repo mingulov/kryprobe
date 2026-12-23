@@ -87,6 +87,33 @@ pub fn open_write_nofollow(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+/// Opens a file for appending (create if absent, mode `0600` at creation),
+/// refusing symlinks, hard-link aliases and anything but a regular file.
+/// Existing content and mode are kept. The handle can also read, so that the
+/// caller can check what it is about to append to.
+pub fn open_append_nofollow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let problem = if !meta.is_file() {
+        "is not a regular file"
+    } else if meta.nlink() != 1 {
+        "has other hard links"
+    } else {
+        return Ok(file);
+    };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{} {problem}; refusing to append", path.display()),
+    ))
+}
+
 /// Whether an open failure is the kernel's symlink refusal (`ELOOP`
 /// from `O_NOFOLLOW`) rather than a plain I/O error.
 #[must_use]
@@ -206,5 +233,28 @@ mod tests {
             .expect("read");
         assert_eq!(text, "foreign");
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn append_keeps_content_and_mode_and_refuses_aliases() {
+        let dir = kryprobe_testkit::TempDir::named("nofollow-append").expect("temp dir");
+        let path = dir.path().join("log");
+        std::fs::write(&path, b"old,").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        let mut file = open_append_nofollow(&path).expect("opens");
+        file.write_all(b"new").expect("append");
+        assert_eq!(std::fs::read(&path).expect("read"), b"old,new");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        assert!(is_symlink_refusal(
+            &open_append_nofollow(&link).expect_err("symlink")
+        ));
+        std::fs::hard_link(&path, dir.path().join("alias")).expect("hard link");
+        assert!(is_hardlink_refusal(
+            &open_append_nofollow(&path).expect_err("alias")
+        ));
     }
 }

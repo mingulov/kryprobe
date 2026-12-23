@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Where interval records go: standard output or a file that is only ever
+//! appended to.
+
+use kryprobe_report::intervals::INTERVALS_V1;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// The longest `start` record that is accepted when checking an old file.
+const MAX_FIRST_LINE: u64 = 64 * 1024;
+
+/// A destination for blocks of whole lines.
+pub(super) enum Sink<'a> {
+    Stdout(&'a mut dyn Write),
+    File(AppendFile),
+}
+
+/// Whether the next block needs a `start` record of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Destination {
+    /// Same file as before.
+    Same,
+    /// The name now points to another file, or to none (log rotation).
+    Moved,
+    /// The file was emptied.
+    Emptied,
+}
+
+impl Sink<'_> {
+    /// Writes `block` completely and hands it to the system.
+    pub(super) fn write(&mut self, block: &str) -> Result<(), String> {
+        match self {
+            Sink::Stdout(out) => out
+                .write_all(block.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|err| format!("cannot write standard output: {err}")),
+            Sink::File(file) => file.write(block),
+        }
+    }
+
+    /// Looks where the next block would go.
+    pub(super) fn destination(&self) -> Result<Destination, String> {
+        match self {
+            Sink::Stdout(_) => Ok(Destination::Same),
+            Sink::File(file) => file.destination(),
+        }
+    }
+
+    /// Continues in the file that the name points to now.
+    pub(super) fn reopen(&mut self) -> Result<(), String> {
+        if let Sink::File(file) = self {
+            *file = AppendFile::open(&file.path)?;
+        }
+        Ok(())
+    }
+}
+
+/// An open output file, locked against a second capture.
+pub(super) struct AppendFile {
+    path: PathBuf,
+    file: File,
+    /// Length after the last write; the file never gets shorter.
+    len: u64,
+}
+
+impl AppendFile {
+    /// Opens or creates `path`. An old file must be empty or hold interval
+    /// records. A last line that was cut off gets its line break.
+    pub(super) fn open(path: &Path) -> Result<Self, String> {
+        let failed = |err: std::io::Error| format!("cannot write {}: {err}", path.display());
+        let mut file = kryprobe_privilege::nofollow::open_append_nofollow(path).map_err(failed)?;
+        file.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => {
+                format!("cannot write {}: another capture uses it", path.display())
+            }
+            std::fs::TryLockError::Error(err) => failed(err),
+        })?;
+        let mut len = file.metadata().map_err(failed)?.len();
+        if len > 0 {
+            if !holds_intervals(&file).map_err(failed)? {
+                return Err(format!(
+                    "cannot write {}: it holds something else than interval records",
+                    path.display()
+                ));
+            }
+            let mut last = [0];
+            file.seek(SeekFrom::End(-1)).map_err(failed)?;
+            file.read_exact(&mut last).map_err(failed)?;
+            if last != *b"\n" {
+                file.write_all(b"\n").map_err(failed)?;
+                len += 1;
+            }
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            len,
+        })
+    }
+
+    fn write(&mut self, block: &str) -> Result<(), String> {
+        self.file
+            .write_all(block.as_bytes())
+            .and_then(|()| self.file.sync_data())
+            .map_err(|err| format!("cannot write {}: {err}", self.path.display()))?;
+        self.len += block.len() as u64;
+        Ok(())
+    }
+
+    fn destination(&self) -> Result<Destination, String> {
+        let failed = |err: std::io::Error| format!("cannot check {}: {err}", self.path.display());
+        let open = self.file.metadata().map_err(failed)?;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(named) if (named.dev(), named.ino()) == (open.dev(), open.ino()) => {
+                Ok(if open.len() < self.len {
+                    Destination::Emptied
+                } else {
+                    Destination::Same
+                })
+            }
+            Ok(_) => Ok(Destination::Moved),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Destination::Moved),
+            Err(err) => Err(failed(err)),
+        }
+    }
+}
+
+/// Whether the first line belongs to an interval stream.
+fn holds_intervals(file: &File) -> std::io::Result<bool> {
+    let mut first = Vec::new();
+    BufReader::new(file)
+        .take(MAX_FIRST_LINE)
+        .read_until(b'\n', &mut first)?;
+    let record: serde_json::Value = match serde_json::from_slice(&first) {
+        Ok(record) => record,
+        // A capture that was killed during its very first write.
+        Err(err) => {
+            return Ok(err.is_eof() && first.starts_with(b"{\"record\":\"start\""));
+        }
+    };
+    Ok(record["schema"] == INTERVALS_V1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const LINE: &str = "{\"record\":\"start\",\"schema\":\"kryprobe.intervals/v1\"}\n";
+
+    fn scratch() -> kryprobe_testkit::TempDir {
+        kryprobe_testkit::TempDir::named("interval-sink").expect("temp dir")
+    }
+
+    fn text(path: &Path) -> String {
+        std::fs::read_to_string(path).expect("read")
+    }
+
+    #[test]
+    fn a_new_file_is_private_and_an_old_one_is_continued() {
+        let dir = scratch();
+        let path = dir.path().join("out.jsonl");
+        let mut file = AppendFile::open(&path).expect("new");
+        file.write(LINE).expect("write");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(file);
+        AppendFile::open(&path)
+            .expect("again")
+            .write(LINE)
+            .expect("write");
+        assert_eq!(text(&path), LINE.repeat(2));
+    }
+
+    #[test]
+    fn a_line_that_was_cut_off_is_closed_first() {
+        let dir = scratch();
+        let path = dir.path().join("out.jsonl");
+        for cut in [
+            format!("{LINE}{{\"record\":\"ca"),
+            "{\"record\":\"start\",\"sch".to_owned(),
+        ] {
+            std::fs::write(&path, &cut).expect("prepare");
+            AppendFile::open(&path)
+                .expect("open")
+                .write(LINE)
+                .expect("write");
+            assert_eq!(text(&path), format!("{cut}\n{LINE}"));
+        }
+    }
+
+    #[test]
+    fn foreign_files_links_and_directories_are_refused_unchanged() {
+        let dir = scratch();
+        let path = dir.path().join("notes");
+        for foreign in [
+            "my notes\n",
+            "{\"schema\":\"kryprobe.event/v0\"}\n",
+            "{\"a\"",
+        ] {
+            std::fs::write(&path, foreign).expect("prepare");
+            assert!(AppendFile::open(&path).is_err(), "{foreign}");
+            assert_eq!(text(&path), foreign);
+        }
+        std::fs::write(&path, LINE).expect("prepare");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        assert!(AppendFile::open(&link).is_err(), "symlink");
+        let alias = dir.path().join("alias");
+        std::fs::hard_link(&path, &alias).expect("hard link");
+        assert!(AppendFile::open(&path).is_err(), "hard link");
+        assert!(AppendFile::open(dir.path()).is_err(), "directory");
+        assert_eq!(text(&path), LINE);
+    }
+
+    #[test]
+    fn two_captures_cannot_share_a_file() {
+        let dir = scratch();
+        let path = dir.path().join("out.jsonl");
+        let first = AppendFile::open(&path).expect("first");
+        let err = AppendFile::open(&path).err().expect("second is refused");
+        assert!(err.contains("another capture"), "{err}");
+        drop(first);
+        AppendFile::open(&path).expect("free again");
+    }
+
+    #[test]
+    fn rotation_and_truncation_are_noticed() {
+        let dir = scratch();
+        let path = dir.path().join("out.jsonl");
+        let mut sink = Sink::File(AppendFile::open(&path).expect("open"));
+        sink.write(LINE).expect("write");
+        assert_eq!(sink.destination(), Ok(Destination::Same));
+
+        let old = dir.path().join("out.jsonl.1");
+        std::fs::rename(&path, &old).expect("rotate");
+        assert_eq!(
+            sink.destination(),
+            Ok(Destination::Moved),
+            "no new file yet"
+        );
+        std::fs::write(&path, "").expect("logrotate creates it");
+        assert_eq!(sink.destination(), Ok(Destination::Moved));
+        sink.write(LINE).expect("the old file still takes a line");
+        sink.reopen().expect("reopen");
+        assert_eq!(sink.destination(), Ok(Destination::Same));
+        sink.write(LINE).expect("write");
+        assert_eq!(text(&old), LINE.repeat(2));
+        assert_eq!(text(&path), LINE);
+
+        std::fs::write(&path, "").expect("copytruncate");
+        assert_eq!(sink.destination(), Ok(Destination::Emptied));
+    }
+}

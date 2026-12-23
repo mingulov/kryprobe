@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Cumulative readings of a running aggregate session (ADR-0017).
+//!
+//! An interval capture subtracts two readings of the same counters. This
+//! module reads them and removes the rows of processes that no longer exist.
+//! It never resets a counter.
+
+use super::session::{ConfiguredSession, SessionPhase, configured, protocol};
+use super::snapshot_who::read_kqskip;
+use super::{
+    CtxSnapshot, KCryptoBackend, KDROP_DESTROY, MissTerminal, join_agg_miss_deltas,
+    miss_terminal_from_join, observe, snapshot_agg_misses, snapshot_ctx, snapshot_drops,
+};
+use crate::btf_resolve::ConfiguredKcrypto;
+use crate::kcrypto_fence::CloseOutcome;
+use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row, read_running_tables, take_overflows};
+use crate::mapops::{MapOpsError, map_delete, map_lookup_bytes, percpu_buffer_len};
+use kryprobe_abi::kcrypto_agg::{KWhoKey, kh_of, try_fold_vwho_bytes};
+use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCTX_SIZE, try_fold_vctx, vctx_from_bytes};
+use kryprobe_core::error::BackendError;
+use kryprobe_core::ids::PlanGeneration;
+use std::collections::HashMap;
+
+/// What one counted row is about: the words behind a row hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallIdentity {
+    /// Algorithm family (`skcipher`, `aead`, `ahash`, …).
+    pub family: &'static str,
+    /// Operation (`encrypt`, `digest`, …).
+    pub operation: &'static str,
+    /// Result class (`ok`, `error`, `queued`).
+    pub result: &'static str,
+    /// Execution context (`process`, `kthread`, `softirq`, …).
+    pub context: &'static str,
+    /// Algorithm name as the kernel gives it.
+    pub algorithm: String,
+    /// Driver name; `None` when no driver was chosen yet (allocation).
+    pub driver: Option<String>,
+}
+
+/// Loss counters since the hooks were attached. All of them only grow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LossTotals {
+    /// Counted calls that got no row because the caller table was full.
+    pub caller_table_full: u64,
+    /// Probe runs that could not read what they needed to count a call.
+    pub unreadable_calls: u64,
+    /// Queued calls that were counted without a name.
+    pub unnamed_queued: u64,
+    /// Probe runs that the kernel skipped (`None`: counter unreadable).
+    pub skipped_runs: Option<u64>,
+}
+
+/// One reading of every counter an interval needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CumulativeReading {
+    /// Monotonic time before the first counter was read.
+    pub read_start_ns: u64,
+    /// Monotonic time after the last counter was read.
+    pub read_end_ns: u64,
+    /// Every caller row, summed over CPUs.
+    pub callers: Vec<CtxSnapshot>,
+    /// Row hash to names. Read after `callers`, so every row has one.
+    pub identities: HashMap<u64, CallIdentity>,
+    /// `true` when the table of algorithm rows has no free entry. A new
+    /// algorithm is then counted in `total_calls` only, and the kernel side
+    /// cannot say so: its table of already reported rows is full as well.
+    pub identity_table_full: bool,
+    /// Rows refused by that table since the previous reading.
+    pub identity_overflows: u64,
+    /// All counted calls (`KTOT`).
+    pub total_calls: u64,
+    /// Loss counters.
+    pub losses: LossTotals,
+}
+
+/// The last reading, taken after the hooks were detached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalReading {
+    /// The counters.
+    pub reading: CumulativeReading,
+    /// `true` when no probe could still be running. Only then do the
+    /// counters have to add up exactly.
+    pub quiescent: bool,
+}
+
+/// A row that may be removed: its key and the call count last read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetireCandidate {
+    /// Row key.
+    pub key: KCtxKey,
+    /// Calls at the previous readings. A row that moved is kept.
+    pub calls: u64,
+}
+
+fn read_all(
+    sensor: &ConfiguredKcrypto,
+    skipped_runs: Option<u64>,
+    identity_overflows: u64,
+) -> Result<CumulativeReading, String> {
+    let read_start_ns = crate::host::monotonic_ns().map_err(|err| err.to_string())?;
+    let (callers, caller_table_full) = snapshot_ctx(sensor).map_err(|err| err.to_string())?;
+    let tables = read_running_tables(sensor).map_err(|err| err.to_string())?;
+    let mut identities = HashMap::with_capacity(tables.rows.len());
+    for row in &tables.rows {
+        let ParsedRow::Agg { kagg, .. } =
+            parse_snapshot_row(row.as_bytes()).map_err(|err| err.to_string())?
+        else {
+            return Err("algorithm table: unexpected row kind".to_owned());
+        };
+        let (alg, drv) = (kagg.alg(), kagg.drv());
+        let driver = observe::name_from_words(&drv);
+        identities.insert(
+            kh_of(kagg.fam(), kagg.op(), kagg.res(), kagg.ctx(), &alg, &drv),
+            CallIdentity {
+                family: observe::family_name(kagg.fam()),
+                operation: observe::op_name(kagg.op()),
+                result: observe::result_name(kagg.res()),
+                context: observe::context_name(kagg.ctx()),
+                algorithm: observe::name_from_words(&alg),
+                driver: (!driver.is_empty()).then_some(driver),
+            },
+        );
+    }
+    let drops = snapshot_drops(sensor).map_err(|err| err.to_string())?;
+    let unnamed_queued = read_kqskip(sensor).map_err(|err| err.to_string())?;
+    let read_end_ns = crate::host::monotonic_ns().map_err(|err| err.to_string())?;
+    Ok(CumulativeReading {
+        read_start_ns,
+        read_end_ns,
+        callers,
+        identities,
+        identity_table_full: tables.identity_table_full,
+        identity_overflows,
+        total_calls: tables.total_calls,
+        losses: LossTotals {
+            caller_table_full,
+            unreadable_calls: drops[..KDROP_DESTROY]
+                .iter()
+                .fold(0, |sum, n| sum.saturating_add(*n)),
+            unnamed_queued,
+            skipped_runs,
+        },
+    })
+}
+
+/// Skipped probe runs since attach, `None` when either end is unreadable.
+fn skipped_runs(state: &ConfiguredSession) -> Option<u64> {
+    let baseline = state.miss_baseline.as_ref()?;
+    let current = snapshot_agg_misses(&state.sensor.loaded.progs, &state.miss_sections).ok()?;
+    match miss_terminal_from_join(join_agg_miss_deltas(baseline, &current)) {
+        MissTerminal::Available(deltas) => Some(
+            deltas
+                .iter()
+                .fold(0, |sum, delta| sum.saturating_add(delta.miss_delta)),
+        ),
+        MissTerminal::Unavailable { .. } => None,
+    }
+}
+
+impl KCryptoBackend {
+    /// Read every counter of a running session once.
+    ///
+    /// # Errors
+    ///
+    /// Any unreadable map except the skipped-run counters, which are
+    /// optional kernel statistics and read as `None`.
+    pub fn session_reading(
+        &self,
+        generation: PlanGeneration,
+        barrier: u64,
+    ) -> Result<CumulativeReading, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = configured(&mut guard, generation)?;
+        state.active()?;
+        let result = (|| {
+            let drain = state
+                .drain
+                .as_ref()
+                .ok_or_else(|| protocol("kcrypto_drain_missing", "open session first"))?;
+            let overflows = take_overflows(drain, barrier)
+                .map_err(|err| protocol("kcrypto_reading_events", &err.to_string()))?;
+            read_all(&state.sensor, skipped_runs(state), overflows)
+                .map_err(|err| protocol("kcrypto_reading", &err))
+        })();
+        if let Err(err) = &result {
+            state.phase = SessionPhase::Failed(err.clone());
+        }
+        result
+    }
+
+    /// Read the counters after [`KCryptoBackend::finish_session`].
+    /// `identity_overflows` is the number that its sample reported.
+    ///
+    /// # Errors
+    ///
+    /// The session was not finished, or a map is unreadable.
+    pub fn session_final_reading(
+        &self,
+        generation: PlanGeneration,
+        identity_overflows: u64,
+    ) -> Result<FinalReading, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = configured(&mut guard, generation)?;
+        let quiescent = match state.fence_outcome {
+            Some(CloseOutcome::Quiescent(_)) => true,
+            Some(CloseOutcome::Pending) => false,
+            None => {
+                return Err(protocol(
+                    "kcrypto_final_reading_unfenced",
+                    "final reading before the hooks were detached",
+                ));
+            }
+        };
+        let reading = read_all(&state.sensor, skipped_runs(state), identity_overflows)
+            .map_err(|err| protocol("kcrypto_final_reading", &err))?;
+        Ok(FinalReading { reading, quiescent })
+    }
+
+    /// Command names of callers, in the order asked. `None` when the
+    /// caller has no row in `KWHO` (yet).
+    ///
+    /// # Errors
+    ///
+    /// The map cannot be read.
+    pub fn session_commands(
+        &self,
+        generation: PlanGeneration,
+        callers: &[(u64, u32)],
+    ) -> Result<Vec<Option<String>>, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = configured(&mut guard, generation)?;
+        callers
+            .iter()
+            .map(|(kh, tgid)| {
+                command_of(&state.sensor, *kh, *tgid)
+                    .map_err(|err| protocol("kcrypto_command", &err.to_string()))
+            })
+            .collect()
+    }
+
+    /// Delete the rows of processes that no longer exist and return the
+    /// deleted keys. The caller has seen each row unchanged while the
+    /// process was already gone; both are checked again here.
+    ///
+    /// # Errors
+    ///
+    /// The map cannot be read or written.
+    pub fn session_retire(
+        &self,
+        generation: PlanGeneration,
+        candidates: &[RetireCandidate],
+    ) -> Result<Vec<KCtxKey>, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = configured(&mut guard, generation)?;
+        state.active()?;
+        let mut retired = Vec::new();
+        for candidate in candidates {
+            if !crate::host::process_is_gone(candidate.key.tgid) {
+                continue;
+            }
+            if retire_row(&state.sensor, candidate)
+                .map_err(|err| protocol("kcrypto_retire", &err.to_string()))?
+            {
+                retired.push(candidate.key);
+            }
+        }
+        Ok(retired)
+    }
+}
+
+/// `KCtxKey` in map byte order (32 bytes, the inverse of
+/// `kctx_key_from_bytes`).
+fn ctx_key_bytes(key: &KCtxKey) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&key.kh.to_le_bytes());
+    bytes[8..16].copy_from_slice(&key.cgroup.to_le_bytes());
+    bytes[16..20].copy_from_slice(&key.tgid.to_le_bytes());
+    bytes[20..24].copy_from_slice(&key.uid.to_le_bytes());
+    bytes[24..].copy_from_slice(&key.start_ns.to_le_bytes());
+    bytes
+}
+
+/// `KWhoKey` in map byte order (16 bytes).
+fn who_key_bytes(kh: u64, tgid: u32) -> [u8; 16] {
+    let key = KWhoKey { kh, tgid, _pad: 0 };
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&key.kh.to_le_bytes());
+    bytes[8..12].copy_from_slice(&key.tgid.to_le_bytes());
+    bytes
+}
+
+fn command_of(
+    sensor: &ConfiguredKcrypto,
+    kh: u64,
+    tgid: u32,
+) -> Result<Option<String>, MapOpsError> {
+    let (_, value_len) = percpu_buffer_len(88)?;
+    // SAFETY: KWHO is PerCpuHashMap<KWhoKey, VWho> with a 16-byte key and
+    // an 88-byte value per possible CPU; `value_len` covers all of them.
+    let raw = match unsafe {
+        map_lookup_bytes(
+            &sensor.loaded.maps.who,
+            &who_key_bytes(kh, tgid),
+            value_len,
+            "interval/command",
+        )
+    } {
+        Ok(raw) => raw,
+        Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    // A row that is just being inserted has no identity yet.
+    Ok(try_fold_vwho_bytes(&raw).map(|who| command_text(&who.comm)))
+}
+
+fn command_text(comm: &[u8; 16]) -> String {
+    let end = comm.iter().position(|b| *b == 0).unwrap_or(comm.len());
+    String::from_utf8_lossy(&comm[..end]).into_owned()
+}
+
+/// Delete one caller row if its count did not move. The `KWHO` row of the
+/// same caller goes with it: it only holds names, never counts.
+fn retire_row(
+    sensor: &ConfiguredKcrypto,
+    candidate: &RetireCandidate,
+) -> Result<bool, MapOpsError> {
+    let (ncpu, value_len) = percpu_buffer_len(VCTX_SIZE)?;
+    let key = ctx_key_bytes(&candidate.key);
+    // SAFETY: KCTX is PerCpuHashMap<KCtxKey, VCtx> with a 32-byte key and a
+    // VCTX_SIZE value per possible CPU; `value_len` covers all of them.
+    let raw = match unsafe {
+        map_lookup_bytes(
+            &sensor.loaded.maps.ctx,
+            &key,
+            value_len,
+            "interval/retire-read",
+        )
+    } {
+        Ok(raw) => raw,
+        Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let lanes: Option<Vec<_>> = (0..ncpu)
+        .map(|cpu| {
+            raw.get(cpu * VCTX_SIZE..(cpu + 1) * VCTX_SIZE)
+                .and_then(vctx_from_bytes)
+        })
+        .collect();
+    let current = lanes.and_then(|lanes| try_fold_vctx(&lanes));
+    if current.is_none_or(|row| row.calls != candidate.calls) {
+        return Ok(false);
+    }
+    if !map_delete(&sensor.loaded.maps.ctx, &key, "interval/retire")? {
+        return Ok(false);
+    }
+    map_delete(
+        &sensor.loaded.maps.who,
+        &who_key_bytes(candidate.key.kh, candidate.key.tgid),
+        "interval/retire-name",
+    )?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kryprobe_abi::kcrypto_agg::kwho_key_from_bytes;
+    use kryprobe_abi::kcrypto_ctx::kctx_key_from_bytes;
+
+    #[test]
+    fn row_keys_round_trip_through_the_map_decoders() {
+        let key = KCtxKey {
+            kh: 0x0102_0304_0506_0708,
+            cgroup: 0x1112_1314_1516_1718,
+            tgid: 0x2122_2324,
+            uid: 0x3132_3334,
+            start_ns: 0x4142_4344_4546_4748,
+        };
+        assert_eq!(kctx_key_from_bytes(&ctx_key_bytes(&key)), Some(key));
+        let who = kwho_key_from_bytes(&who_key_bytes(key.kh, key.tgid)).expect("16 bytes");
+        assert_eq!((who.kh, who.tgid, who._pad), (key.kh, key.tgid, 0));
+    }
+
+    #[test]
+    fn command_text_stops_at_the_terminator_and_survives_a_full_name() {
+        assert_eq!(command_text(b"curl\0garbage\0\0\0\0"), "curl");
+        assert_eq!(command_text(b"sixteen-chars-ab"), "sixteen-chars-ab");
+        assert_eq!(command_text(&[0; 16]), "");
+    }
+}

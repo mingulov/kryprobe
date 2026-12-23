@@ -21,6 +21,8 @@
 //! attachment and map access reuse the existing privileged authority paths.
 
 pub(crate) mod integrity;
+mod interval;
+pub use interval::{CallIdentity, CumulativeReading, FinalReading, LossTotals, RetireCandidate};
 pub(crate) mod object;
 pub(crate) mod observe;
 mod session;

@@ -36,8 +36,8 @@ use crate::workload::{
 };
 use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, kh_of};
 use kryprobe_core::backend::{
-    Backend, BackendRegistry, BackendSummary, ConfigureContext, DecodeContext, DetectContext,
-    DriverReport, FinalizeContext, PlanContext, RawEvent,
+    Backend, BackendPlan, BackendRegistry, BackendSummary, ConfigureContext, DecodeContext,
+    DetectContext, DriverReport, FinalizeContext, PlanContext, RawEvent,
 };
 use kryprobe_core::budget::BudgetManager;
 use kryprobe_core::capability::RuntimeCapabilities;
@@ -146,7 +146,7 @@ fn emit_audit(json_audit: bool, line: &str) {
 /// and passes the pieces down; the end-of-session note re-reads
 /// deliberately — freshness after capture costs one parse
 /// against a minutes-long session.
-fn hook_coverage() -> (usize, HookCoverage) {
+pub(crate) fn hook_coverage() -> (usize, HookCoverage) {
     let coverage = resolve_hook_coverage().unwrap_or_default();
     let expected =
         expected_attach_points_for(&coverage, kryprobe_privilege::perf_fields::active_config());
@@ -1233,7 +1233,7 @@ pub fn emit_stdout_text(
 /// Gate check: every required capability must have probed present, else
 /// `Unusable` naming each missing gate (1B-H1: the gate vocabulary is
 /// core's [`RuntimeCapabilities::missing_gates`] — no CLI copy).
-fn gate_check(
+pub(crate) fn gate_check(
     stage: &str,
     required: &CapabilityRequirements,
     runtime: &RuntimeCapabilities,
@@ -1249,6 +1249,140 @@ fn gate_check(
     }
 }
 
+/// Finds the kernel crypto instance and plans its capture.
+pub(crate) fn plan_capture(
+    backend: &dyn Backend,
+    session: SessionId,
+    runtime: &RuntimeCapabilities,
+) -> Result<BackendPlan, LiveError> {
+    let instances = backend
+        .detect(&DetectContext { session, runtime })
+        .map_err(|err| backend_err("kcrypto detect", err))?;
+    let Some(instance) = instances.into_iter().next() else {
+        return Err(LiveError::Unusable(
+            "kcrypto detect found no instances".to_owned(),
+        ));
+    };
+    let plan = backend
+        .plan(
+            &PlanContext { session, runtime },
+            &instance,
+            CaptureMode::Trace,
+        )
+        .map_err(|err| backend_err("kcrypto plan", err))?;
+    gate_check("plan", &plan.required, runtime)?;
+    Ok(plan)
+}
+
+/// The BPF object of the profile and the authority to load it.
+pub(crate) fn load_inputs(cfg: &LiveConfig) -> Result<(Vec<u8>, Option<std::fs::File>), LiveError> {
+    let (object_path, object_bytes) = match cfg.profile {
+        LifecycleProfile::ApiReturns => kryprobe_privilege::resolve_kcrypto_object()
+            .map_err(|err| LiveError::Unusable(format!("kcrypto object: {err}"))),
+        LifecycleProfile::RequestLifecycle => kryprobe_privilege::resolve_lifecycle_object()
+            .map_err(|err| LiveError::Unusable(format!("lifecycle object: {err}"))),
+    }?;
+    // 4B-M4: the object load is a privileged operation — in JSON mode
+    // it leaves one structured stderr line (path + sha256). The hash
+    // runs only when the line will print.
+    if cfg.json_audit {
+        let digest = kryprobe_privilege::sha256_hex(&object_bytes);
+        emit_audit(true, &audit_object_line(&object_path, &digest));
+    }
+    // Resolve authority after the object, before `configure` loads
+    // anything. An explicit unqualified token never falls back to caps;
+    // without one, a usable file-capability grant may supply authority.
+    let token = capture_token_authority(
+        cfg.token.as_deref(),
+        crate::runtime_facts::process_has_bpf_caps(),
+    )?;
+    Ok((object_bytes, token))
+}
+
+/// Writes the attach audit line and one note for each hook that is not
+/// observed on this kernel.
+pub(crate) fn report_attach(
+    json_audit: bool,
+    points: Result<&[ConfiguredPoint], &BackendError>,
+    attached_points: usize,
+    expected_points: usize,
+    coverage: &HookCoverage,
+) {
+    let audit = match points {
+        Ok(points) => audit_attach_line_hooks(
+            attached_points,
+            expected_points,
+            &audit_hook_words(points, coverage),
+        ),
+        Err(err) => {
+            audit_attach_line_unavailable(attached_points, expected_points, &err.to_string())
+        }
+    };
+    emit_audit(json_audit, &audit);
+    // Hook coverage rides the human stderr channel (never
+    // the frozen envelopes): a kernel without some hook BTF is
+    // ordinary variation, but a silent zero must name it — a
+    // drifted hook must name its reason (never attached), and
+    // a layout-darkened family must name its family + reason.
+    for name in coverage
+        .core
+        .missing
+        .iter()
+        .chain(coverage.route.missing.iter())
+    {
+        eprintln!("kryprobe: note: hook {name} unavailable on this kernel (no BTF)");
+    }
+    for drift in coverage
+        .core
+        .incompatible
+        .iter()
+        .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
+        .chain(
+            coverage
+                .route
+                .incompatible
+                .iter()
+                .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
+        )
+    {
+        eprintln!(
+            "kryprobe: note: hook {} present but incompatible (not attached): {}",
+            drift.0, drift.1
+        );
+    }
+    for darken in &coverage.darkened {
+        eprintln!(
+            "kryprobe: note: {} family darkened by layout (hooks validated, not attached): {}",
+            darken.family.display(),
+            darken.reason
+        );
+    }
+}
+
+/// Kernel functions that KryProbe knows and cannot observe on this kernel.
+pub(crate) fn unavailable_hooks(coverage: &HookCoverage) -> Vec<String> {
+    let (core, route) = (&coverage.core, &coverage.route);
+    let mut names: Vec<String> = Vec::new();
+    names.extend(
+        core.missing
+            .iter()
+            .chain(&route.missing)
+            .map(ToString::to_string),
+    );
+    names.extend(
+        core.incompatible
+            .iter()
+            .map(|drift| drift.symbol.to_string()),
+    );
+    names.extend(
+        route
+            .incompatible
+            .iter()
+            .map(|drift| drift.symbol.to_string()),
+    );
+    names
+}
+
 fn capture_token_authority(
     explicit: Option<&std::path::Path>,
     has_caps: bool,
@@ -1261,7 +1395,7 @@ fn capture_token_authority(
 /// instability, fired safety rules, ambiguous identity, corrupt input
 /// — stays `Unusable` (exit 4: retry/fix env). Only
 /// `BackendError::Internal` is a kryprobe defect (`Internal`, exit 1).
-fn backend_err(stage: &str, err: BackendError) -> LiveError {
+pub(crate) fn backend_err(stage: &str, err: BackendError) -> LiveError {
     match err {
         BackendError::Internal(_) => LiveError::Internal(format!("{stage}: {err}")),
         _ => LiveError::Unusable(format!("{stage}: {err}")),
@@ -2487,7 +2621,7 @@ fn ingest_who_rows(
 /// Context-table sizes for one capture. A workload report holds at
 /// most 1,024 rows and is refused above that, so workload captures keep
 /// the object's sizes: there the excess is counted as unknown instead.
-fn context_capacity(workload: bool, cpus: Option<u32>) -> ContextCapacity {
+pub(crate) fn context_capacity(workload: bool, cpus: Option<u32>) -> ContextCapacity {
     match cpus {
         Some(cpus) if !workload => ContextCapacity::for_cpus(cpus),
         _ => ContextCapacity::OBJECT,
@@ -3624,43 +3758,14 @@ fn run_lifecycle_session_inner(
     let issuer = IdIssuer::default();
     // Qualified -> Discovering: targets and objects resolve now.
     hop(controller, SessionState::Discovering, "session discover")?;
-    let instances = backend
-        .detect(&DetectContext { session, runtime })
-        .map_err(|err| backend_err("kcrypto detect", err))?;
-    let Some(instance) = instances.into_iter().next() else {
-        return Err(LiveError::Unusable(
-            "kcrypto detect found no instances".to_owned(),
-        ));
-    };
-    let plan = backend
-        .plan(
-            &PlanContext { session, runtime },
-            &instance,
-            CaptureMode::Trace,
-        )
-        .map_err(|err| backend_err("kcrypto plan", err))?;
-    gate_check("plan", &plan.required, runtime)?;
+    let plan = plan_capture(backend, session, runtime)?;
     // Object bytes resolve once here (H1(b)/M2 twin): staged into the
     // backend below so `configure` loads the single sensor from them
     // instead of locating + reading a second time. The lifecycle
     // object (`kcrypto-lifecycle.bpf.o`), never the aggregate one —
     // the profile selects the object exactly as it selects the
     // decoder.
-    let (object_path, object_bytes) = kryprobe_privilege::resolve_lifecycle_object()
-        .map_err(|err| LiveError::Unusable(format!("lifecycle object: {err}")))?;
-    // 4B-M4: the object load is a privileged operation — in JSON mode
-    // it leaves one structured stderr line (path + sha256). The hash
-    // runs only when the line will print.
-    if cfg.json_audit {
-        let digest = kryprobe_privilege::sha256_hex(&object_bytes);
-        emit_audit(true, &audit_object_line(&object_path, &digest));
-    }
-    // Resolve authority after the object, before `configure` loads
-    // anything. An explicit unqualified token never falls back to caps.
-    let token = capture_token_authority(
-        cfg.token.as_deref(),
-        crate::runtime_facts::process_has_bpf_caps(),
-    )?;
+    let (object_bytes, token) = load_inputs(cfg)?;
     concrete.stage_session_inputs(object_bytes, token);
     // Discovering -> Attaching: the plan is validated and inputs are
     // staged; `configure` loads and attaches the single sensor.
@@ -4223,44 +4328,14 @@ fn run_live_session_inner(
     if gated {
         readiness.enter(canary::STAGE_RESOLVING, stamp()?);
     }
-    let instances = backend
-        .detect(&DetectContext { session, runtime })
-        .map_err(|err| backend_err("kcrypto detect", err))?;
-    let Some(instance) = instances.into_iter().next() else {
-        return Err(LiveError::Unusable(
-            "kcrypto detect found no instances".to_owned(),
-        ));
-    };
-    let plan = backend
-        .plan(
-            &PlanContext { session, runtime },
-            &instance,
-            CaptureMode::Trace,
-        )
-        .map_err(|err| backend_err("kcrypto plan", err))?;
-    gate_check("plan", &plan.required, runtime)?;
+    let plan = plan_capture(backend, session, runtime)?;
     // Object bytes resolve once here (H1(b)/M2): staged into the
     // backend below so `configure` loads the single sensor from them
     // instead of locating + reading a second time.
     if gated {
         readiness.enter(canary::STAGE_LOADING, stamp()?);
     }
-    let (object_path, object_bytes) = kryprobe_privilege::resolve_kcrypto_object()
-        .map_err(|err| LiveError::Unusable(format!("kcrypto object: {err}")))?;
-    // 4B-M4: the object load is a privileged operation — in JSON mode
-    // it leaves one structured stderr line (path + sha256). The hash
-    // runs only when the line will print.
-    if cfg.json_audit {
-        let digest = kryprobe_privilege::sha256_hex(&object_bytes);
-        emit_audit(true, &audit_object_line(&object_path, &digest));
-    }
-    // Resolve authority after the object, before `configure` loads
-    // anything. An explicit unqualified token never falls back to caps;
-    // without one, a usable file-capability grant may supply authority.
-    let token = capture_token_authority(
-        cfg.token.as_deref(),
-        crate::runtime_facts::process_has_bpf_caps(),
-    )?;
+    let (object_bytes, token) = load_inputs(cfg)?;
     if let Some(concrete) = concrete {
         concrete.stage_session_inputs(object_bytes, token);
         concrete.stage_context_capacity(context_capacity(
@@ -4308,55 +4383,13 @@ fn run_live_session_inner(
         // Retained once: the audit renders it, and the P2A gate (below)
         // reuses the same verdicts for its R7 link check (no second fetch).
         let points = concrete.session_points(generation);
-        let audit = match points.as_ref() {
-            Ok(points) => audit_attach_line_hooks(
-                attached_points,
-                expected_points,
-                &audit_hook_words(points, &coverage),
-            ),
-            Err(err) => {
-                audit_attach_line_unavailable(attached_points, expected_points, &err.to_string())
-            }
-        };
-        emit_audit(cfg.json_audit, &audit);
-        // Hook coverage rides the human stderr channel (never
-        // the frozen envelopes): a kernel without some hook BTF is
-        // ordinary variation, but a silent zero must name it — a
-        // drifted hook must name its reason (never attached), and
-        // a layout-darkened family must name its family + reason.
-        for name in coverage
-            .core
-            .missing
-            .iter()
-            .chain(coverage.route.missing.iter())
-        {
-            eprintln!("kryprobe: note: hook {name} unavailable on this kernel (no BTF)");
-        }
-        for drift in coverage
-            .core
-            .incompatible
-            .iter()
-            .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
-            .chain(
-                coverage
-                    .route
-                    .incompatible
-                    .iter()
-                    .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
-            )
-        {
-            eprintln!(
-                "kryprobe: note: hook {} present but incompatible (not attached): {}",
-                drift.0, drift.1
-            );
-        }
-        for darken in &coverage.darkened {
-            eprintln!(
-                "kryprobe: note: {} family darkened by layout (hooks validated, not attached): {}",
-                darken.family.display(),
-                darken.reason
-            );
-        }
+        report_attach(
+            cfg.json_audit,
+            points.as_deref(),
+            attached_points,
+            expected_points,
+            &coverage,
+        );
         kryprobe_privilege::host::install_sigint_flag()
             .map_err(|err| LiveError::Internal(format!("live SIGINT handler: {err}")))?;
         let stop = Arc::new(AtomicBool::new(false));

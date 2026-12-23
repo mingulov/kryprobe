@@ -71,6 +71,8 @@ enum SniffClass {
     WorkloadV4,
     /// Native final-route readiness workload.
     WorkloadV5,
+    /// `kryprobe.intervals/v1`: interval capture.
+    Intervals,
     /// `kryprobe.api-return-session/v1`: declared session doc.
     ApiSession(&'static str),
     /// No marker (unparsable line, missing schema, unknown id, EOF
@@ -156,6 +158,7 @@ fn classify_first_line(line: &[u8]) -> SniffClass {
         Some(schema) if schema == kryprobe_report::validate::workload_v3::SCHEMA_ID => {
             SniffClass::WorkloadV3
         }
+        Some(kryprobe_report::intervals::INTERVALS_V1) => SniffClass::Intervals,
         Some(kryprobe_report::validate::workload_v4::SCHEMA_ID) => SniffClass::WorkloadV4,
         Some(kryprobe_report::validate::workload_v4::FINAL_SCHEMA_ID) => SniffClass::WorkloadV5,
         Some(kryprobe_report::validate::api_return_session_v1::SCHEMA_ID) => {
@@ -292,8 +295,40 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         SniffClass::ApiSession(tag) => {
             run_report_file_declared_session(prefix, reader, Some(tag), file, stdout, stderr)
         }
+        SniffClass::Intervals => run_report_file_intervals(
+            std::io::Cursor::new(prefix).chain(reader),
+            file,
+            stdout,
+            stderr,
+        ),
         SniffClass::Other => run_report_file_undecided(prefix, reader, file, stdout, stderr),
     }
+}
+
+/// Checks an interval capture and adds up its finished intervals. Exit 3
+/// when something is known to be missing or the capture has no end.
+fn run_report_file_intervals(
+    reader: impl BufRead,
+    file: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let summary = match kryprobe_report::intervals::IntervalSummary::read(reader) {
+        Ok(summary) => summary,
+        Err(invalid) => {
+            let _ = writeln!(stderr, "report: 1 finding(s) in {}:", file.display());
+            let _ = writeln!(stderr, "  {invalid}");
+            return 2;
+        }
+    };
+    let written = stdout
+        .write_all(summary.render().as_bytes())
+        .and_then(|()| stdout.flush());
+    if let Err(err) = written {
+        let _ = writeln!(stderr, "report: cannot write standard output: {err}");
+        return 1;
+    }
+    if summary.is_complete() { 0 } else { 3 }
 }
 
 /// Replays a declared workload doc (first-line marker): past its
@@ -1927,6 +1962,38 @@ mod tests {
     }
 
     #[test]
+    fn saved_interval_captures_are_replayed() {
+        let scratch = kryprobe_testkit::TempDir::named("report-intervals").expect("temp dir");
+        let file = scratch.path().join("crypto.jsonl");
+        let start = concat!(
+            r#"{"record":"start","schema":"kryprobe.intervals/v1","session":"s","part":1,"#,
+            r#""next_seq":1,"version":"0.7.0","kernel":"6.12","boot_id":"b","time":"T0","#,
+            r#""monotonic_ns":1,"interval_seconds":60,"duration_seconds":null,"#,
+            r#""hooks_expected":1,"hooks_attached":1,"hooks_unavailable":[],"#,
+            r#""caller_rows_max":1024,"removes_ended_processes":true,"calls_before_start":0}"#,
+            "\n"
+        );
+        let end = concat!(
+            r#"{"record":"end","schema":"kryprobe.intervals/v1","session":"s","reason":"sigint","#,
+            r#""time":"T1","intervals":0,"incomplete_intervals":0,"calls":0,"#,
+            r#""unexplained_calls":0}"#,
+            "\n"
+        );
+        let cases = [
+            (format!("{start}{end}"), 0),
+            (start.to_owned(), 3),
+            (format!("{start}{end}{end}"), 2),
+        ];
+        for (text, expected) in cases {
+            std::fs::write(&file, &text).expect("write");
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            assert_eq!(run(&file, &mut stdout, &mut stderr), expected, "{text}");
+            assert_eq!(stdout.is_empty(), expected == 2);
+            assert_eq!(stderr.is_empty(), expected != 2);
+        }
+    }
+
+    #[test]
     fn sniff_classification_table() {
         // First-non-blank-line marker → route class. Exact schema ids
         // route; every misshapen or foreign marker defers (Other).
@@ -1957,6 +2024,10 @@ mod tests {
                 SniffClass::Other,
             ),
             ("{\"schema\":\"KRYPROBE.EVENT/V0\"}\n", SniffClass::Other),
+            (
+                "{\"record\":\"start\",\"schema\":\"kryprobe.intervals/v1\"}\n",
+                SniffClass::Intervals,
+            ),
             ("{\"kind\":\"session_start\"}\n", SniffClass::Other),
             ("{\"schema\":42}\n", SniffClass::Other),
             ("{\"schema\":null}\n", SniffClass::Other),

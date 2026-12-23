@@ -9,6 +9,7 @@ pub mod adapters;
 pub mod api_session;
 pub mod checker;
 pub mod cover;
+pub mod intervals;
 pub mod live_render;
 pub mod observe;
 pub mod rel;

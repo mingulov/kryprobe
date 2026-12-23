@@ -231,6 +231,19 @@ pub enum Command {
         /// Optional workload metadata file feeding the helper.
         workload_metadata: Option<PathBuf>,
     },
+    /// Live capture that reports every `interval` seconds (ADR-0017).
+    ReportIntervals {
+        /// Length of one interval in seconds.
+        interval: u64,
+        /// Capture window in seconds; `None` runs until it is stopped.
+        duration: Option<u64>,
+        /// JSON lines instead of text.
+        jsonl: bool,
+        /// File to append to (JSON lines only), or stdout when `None`.
+        out: Option<PathBuf>,
+        /// Explicit BPF token path (overrides env + default pin).
+        token: Option<PathBuf>,
+    },
     /// System-wide policy check (live kcrypto capture evaluated
     /// against the policy; exit 10 on confirmed violation).
     Check {
@@ -1074,6 +1087,70 @@ mod tests {
                 assert_eq!(parsed_duration, Some(expected), "{command}");
             }
         }
+    }
+
+    #[test]
+    fn interval_report_takes_its_own_options_only() {
+        let base = ["report", "--system", "--interval", "60"];
+        let with = |extra: &[&str]| {
+            let args: Vec<_> = base.iter().chain(extra).copied().collect();
+            parse(&argv(&args)).map(|parsed| parsed.command)
+        };
+        assert_eq!(
+            with(&[
+                "--format",
+                "jsonl",
+                "--out",
+                "f",
+                "--duration",
+                "300",
+                "--token",
+                "t"
+            ])
+            .expect("valid"),
+            Command::ReportIntervals {
+                interval: 60,
+                duration: Some(300),
+                jsonl: true,
+                out: Some(PathBuf::from("f")),
+                token: Some(PathBuf::from("t")),
+            }
+        );
+        assert!(matches!(
+            with(&[]).expect("valid"),
+            Command::ReportIntervals {
+                duration: None,
+                jsonl: false,
+                out: None,
+                ..
+            }
+        ));
+        for refused in [
+            &["--out", "f"][..],
+            &["--format", "json"],
+            &["--format", "workload-json"],
+            &["--group-by", "cgroup"],
+            &["--filter-cgroup-id", "7"],
+            &["--workload-metadata", "f"],
+            &["--filter-pid", "1"],
+            &["--filter-comm", "curl"],
+            &["--expose-stack-ips"],
+            &["--exclude-selftest"],
+            &["--require-ready"],
+            &["--session-out", "f"],
+            &["--kcrypto-profile", "request-lifecycle"],
+            &["--interval", "5"],
+        ] {
+            assert!(
+                matches!(with(refused), Err(ArgsError::Usage(_))),
+                "{refused:?}"
+            );
+        }
+        for seconds in ["0", "86401", "-1", "1.5", "", "60s"] {
+            let args = ["report", "--system", "--interval", seconds];
+            assert!(parse(&argv(&args)).is_err(), "{seconds:?}");
+        }
+        assert!(parse(&argv(&["report", "--interval", "60"])).is_err());
     }
 
     #[test]

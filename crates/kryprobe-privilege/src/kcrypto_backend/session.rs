@@ -137,7 +137,7 @@ impl ConfiguredSession {
         }
     }
 
-    fn active(&self) -> Result<(), BackendError> {
+    pub(super) fn active(&self) -> Result<(), BackendError> {
         match &self.phase {
             SessionPhase::Active => Ok(()),
             _ => Err(protocol(
@@ -152,7 +152,7 @@ pub(super) fn protocol(reason: &'static str, detail: &str) -> BackendError {
     BackendError::Internal(InternalError::with_detail(reason, detail))
 }
 
-fn configured(
+pub(super) fn configured(
     state: &mut Option<ConfiguredSession>,
     generation: PlanGeneration,
 ) -> Result<&mut ConfiguredSession, BackendError> {

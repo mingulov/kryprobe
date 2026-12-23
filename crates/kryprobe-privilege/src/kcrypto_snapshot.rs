@@ -569,6 +569,9 @@ fn read_kidn_drops(sensor: &ConfiguredKcrypto) -> Result<u8, MapOpsError> {
     }
 }
 
+/// `KAGG` max entries (`KCRYPTO_MAPS` dims).
+const KAGG_MAX_ENTRIES: usize = 256;
+
 /// `KRING` max entries: the 1MiB ringbuf (`KCRYPTO_MAPS` dims; the K1
 /// suites hardcode the same `1 << 20`, and K1 dims are frozen).
 const KRING_MAX_ENTRIES: u32 = 1 << 20;
@@ -865,6 +868,43 @@ pub fn snapshot_rows_with_drain(
         monotonic_ns,
         lagmax_ns,
     })
+}
+
+/// What one interval reading needs from the aggregate maps.
+pub(crate) struct RunningTables {
+    /// Every `KAGG` row.
+    pub(crate) rows: Vec<RowBytes>,
+    /// `KAGG` has no free entry.
+    pub(crate) identity_table_full: bool,
+    /// `KTOT` calls, summed without saturation.
+    pub(crate) total_calls: u64,
+}
+
+/// Read the aggregate maps of a running or finished session.
+pub(crate) fn read_running_tables(
+    sensor: &ConfiguredKcrypto,
+) -> Result<RunningTables, MapOpsError> {
+    let rows = walk_kagg(sensor)?;
+    let missing = |stage: &str| MapOpsError::LookupFailed {
+        stage: stage.to_owned(),
+        errno: libc::EBADMSG,
+    };
+    let totals = read_ktot_checked(sensor)?.ok_or_else(|| missing("reading/total-calls"))?;
+    let total_calls = match parse_snapshot_row(totals.as_bytes()) {
+        Ok(ParsedRow::Totals { vagg }) => vagg.calls,
+        _ => return Err(missing("reading/total-calls-row")),
+    };
+    Ok(RunningTables {
+        identity_table_full: rows.len() >= KAGG_MAX_ENTRIES,
+        rows,
+        total_calls,
+    })
+}
+
+/// Empty the event queue and return how many rows the algorithm table
+/// refused since the last call.
+pub(crate) fn take_overflows(drain: &DrainThread, barrier: u64) -> Result<u64, MapOpsError> {
+    drain_idents_with(drain, barrier).map(|(_, overflows, _, _)| overflows)
 }
 
 /// Read final maps and decode the joined host tail. This is a non-atomic

@@ -123,6 +123,32 @@ pub fn monotonic_ns() -> std::io::Result<u64> {
     Ok((ts.tv_sec.max(0) as u64) * 1_000_000_000 + (ts.tv_nsec.max(0) as u64))
 }
 
+/// Whether no process or thread has this ID any more. `kill` with signal 0
+/// answers `EPERM` for a process of another user and works with `hidepid`,
+/// so a hidden process is never taken for a dead one. ID 0 is the idle task
+/// and always exists. Only meaningful in the initial PID namespace, see
+/// [`in_initial_pid_namespace`].
+#[must_use]
+pub fn process_is_gone(tgid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(tgid) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: signal 0 sends nothing; it only checks that the ID exists.
+    let ret = unsafe { libc::kill(pid, 0) };
+    ret != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Whether this process sees the process IDs that BPF programs report. The
+/// inode number of the initial PID namespace is a kernel constant
+/// (`PROC_PID_INIT_INO`).
+#[must_use]
+pub fn in_initial_pid_namespace() -> bool {
+    std::fs::read_link("/proc/self/ns/pid").is_ok_and(|link| link.as_os_str() == "pid:[4026531836]")
+}
+
 /// Splits one `st_dev` device number into `(major, minor)` (the
 /// `major:minor` identity mountinfo carries per row). The CLI owns no
 /// `libc` (ADR-0002 Rule B), so the split lives here behind this plain
@@ -850,5 +876,19 @@ mod tests {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
         }
         super::SIGINT_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn only_an_unused_process_id_is_gone() {
+        assert!(!process_is_gone(std::process::id()));
+        assert!(!process_is_gone(1), "another user's process answers EPERM");
+        assert!(!process_is_gone(0), "the idle task always exists");
+        assert!(!process_is_gone(u32::MAX), "not a process ID");
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        let id = child.id();
+        // Not reaped yet: even a zombie still has its ID.
+        assert!(!process_is_gone(id));
+        child.wait().expect("reap");
+        assert!(process_is_gone(id));
     }
 }

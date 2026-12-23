@@ -103,7 +103,7 @@ fn class_for_op(op: u8) -> OperationClass {
     }
 }
 
-fn family_name(fam: u8) -> &'static str {
+pub(crate) fn family_name(fam: u8) -> &'static str {
     match fam {
         KFAM_ANY => "any",
         KFAM_SK => "skcipher",
@@ -116,7 +116,7 @@ fn family_name(fam: u8) -> &'static str {
     }
 }
 
-fn op_name(op: u8) -> &'static str {
+pub(crate) fn op_name(op: u8) -> &'static str {
     match op {
         KOP_ALLOC => "alloc",
         KOP_DESTROY => "destroy",
@@ -132,7 +132,7 @@ fn op_name(op: u8) -> &'static str {
     }
 }
 
-fn result_name(res: u8) -> &'static str {
+pub(crate) fn result_name(res: u8) -> &'static str {
     match res {
         KRES_OK => "ok",
         KRES_ERR => "error",
@@ -143,7 +143,7 @@ fn result_name(res: u8) -> &'static str {
 }
 
 /// `ctx → payload.context` (D8 verbatim spellings).
-fn context_name(ctx: u8) -> &'static str {
+pub(crate) fn context_name(ctx: u8) -> &'static str {
     match ctx {
         KCTX_PROC => "process",
         KCTX_KTHREAD => "kthread",

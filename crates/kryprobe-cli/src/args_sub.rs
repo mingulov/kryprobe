@@ -509,6 +509,19 @@ fn parse_duration(value: &str, what: &str) -> Result<u64, ArgsError> {
     Ok(seconds)
 }
 
+/// Length of one interval in seconds, with the same bounds as a capture.
+fn parse_interval(value: &str) -> Result<u64, ArgsError> {
+    value
+        .parse()
+        .ok()
+        .filter(|seconds| (1..=MAX_DURATION_SECS).contains(seconds))
+        .ok_or_else(|| {
+            usage(format!(
+                "report: --interval must be 1..={MAX_DURATION_SECS} seconds"
+            ))
+        })
+}
+
 /// Capture profile by exact name; anything else is invalid input
 /// (exit 2), never a silent default.
 fn parse_profile(value: &str, what: &str) -> Result<LifecycleProfile, ArgsError> {
@@ -700,6 +713,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
     let mut system = false;
     let mut source = KERNEL_CRYPTO_SOURCE.to_owned();
     let mut duration = None;
+    let mut interval = None;
     let mut format = ReportFormat::Human;
     let mut out = None;
     let mut token = None;
@@ -732,6 +746,12 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             "--duration" => {
                 let (value, next) = take_value(tail, "--duration", "report")?;
                 duration = Some(parse_duration(value, "report")?);
+                rest = next;
+            }
+            "--interval" => {
+                let (value, next) = take_value(tail, "--interval", "report")?;
+                reject_repeat(&interval, "--interval", "report")?;
+                interval = Some(parse_interval(value)?);
                 rest = next;
             }
             "--format" => {
@@ -823,6 +843,40 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
         || filter_cgroup_id.is_some()
         || workload_metadata.is_some()
         || format == ReportFormat::WorkloadJson;
+    if let Some(interval) = interval {
+        let single = [
+            (profile != LifecycleProfile::ApiReturns, "--kcrypto-profile"),
+            (expose_stack_ips, "--expose-stack-ips"),
+            (exclude_selftest, "--exclude-selftest"),
+            (require_ready, "--require-ready"),
+            (session_out.is_some(), "--session-out"),
+            (
+                filter.is_active(),
+                "--filter-pid/--filter-uid/--filter-comm",
+            ),
+            (workload, "workload options"),
+        ];
+        if let Some((_, flag)) = single.iter().find(|(given, _)| *given) {
+            return Err(usage(format!(
+                "report: --interval cannot be combined with {flag}"
+            )));
+        }
+        if format == ReportFormat::Json {
+            return Err(usage("report: --interval needs --format human or jsonl"));
+        }
+        if out.is_some() && format != ReportFormat::Jsonl {
+            return Err(usage(
+                "report: --interval writes files only with --format jsonl",
+            ));
+        }
+        return Ok(Command::ReportIntervals {
+            interval,
+            duration,
+            jsonl: format == ReportFormat::Jsonl,
+            out,
+            token,
+        });
+    }
     check_workload_profile("report", workload, profile)?;
     check_workload_filters("report", workload, &filter)?;
     // The brief-exact JSON doc and the JSONL envelopes render live
