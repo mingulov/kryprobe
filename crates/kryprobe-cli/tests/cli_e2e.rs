@@ -489,6 +489,31 @@ fn usage_errors_case() {
 
 use kryprobe_cli::args::{ArgsError, Command as CliCommand, parse};
 
+/// An argument that is not UTF-8 refuses instead of being rewritten:
+/// a lossy path would name (and write) a different file, exit 0.
+#[test]
+fn non_utf8_argument_refuses_without_writing_case() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch("non-utf8-arg");
+    let output = Command::new(kryprobe())
+        .current_dir(dir.path())
+        .args(["selftest", "synthetic", "--out"])
+        .arg(std::ffi::OsStr::from_bytes(b"bad\xffname.jsonl"))
+        .output()
+        .expect("spawn kryprobe");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
+    assert!(
+        stderr_of(&output).contains("argument 4 is not valid UTF-8"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).expect("list").count(),
+        0,
+        "nothing written under another name"
+    );
+}
+
 fn parsed(argv: &[&str]) -> Result<kryprobe_cli::args::Args, ArgsError> {
     let owned: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
     parse(&owned)

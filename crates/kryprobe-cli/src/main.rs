@@ -97,9 +97,20 @@ fn main() {
     // `install_sigint_flag` never clears (pre-set arrivals must
     // survive into the capture); the CLI wipes once here instead.
     kryprobe_privilege::host::SIGINT_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
-    let argv: Vec<String> = std::env::args_os()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    // Never rewrite an argument: a lossy path would silently name
+    // (and write) another file.
+    let mut argv = Vec::new();
+    for (index, arg) in std::env::args_os().enumerate() {
+        match arg.into_string() {
+            Ok(arg) => argv.push(arg),
+            // argv[0] is never parsed.
+            Err(arg) if index == 0 => argv.push(arg.to_string_lossy().into_owned()),
+            Err(arg) => {
+                eprintln!("kryprobe: argument {index} is not valid UTF-8: {arg:?}");
+                std::process::exit(2);
+            }
+        }
+    }
     // P7-N1: production stdout is the interruptible fd writer (a
     // fresh SIGINT aborts a stalled terminal emit within ~50 ms
     // instead of hanging a blocked write under `SA_RESTART`).
