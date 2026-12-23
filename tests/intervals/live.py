@@ -87,8 +87,15 @@ def intervals(binary, directory):
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert records[0]["record"] == "start" and records[-1]["record"] == "end", records[-1]
     end, rows = records[-1], [r for r in records if r["record"] == "calls"]
+    intervals = [r for r in records if r["record"] == "interval"]
+    # Linux before 5.12 does not say how many probe runs it skipped, so no
+    # interval can be complete there. Nothing else may be missing.
+    unknown = tuple(map(int, os.uname().release.split(".")[:2])) < (5, 12)
+    loss = [{"reason": "skipped_probes", "count": None}] if unknown else []
+    assert all(r["loss"] == loss for r in intervals), intervals
     ended = (code, end["reason"], end["incomplete_intervals"], end["unexplained_calls"])
-    assert ended == (0, "sigterm", 0, 0), (ended, records[-2])
+    status = 3 if unknown else 0
+    assert ended == (status, "sigterm", len(intervals) if unknown else 0, 0), (ended, records[-2])
     for pid, calls in expected.items():
         # Before 6.15 one call also enters the inner `__cbc(aes)`.
         mine = [r for r in rows if (r["tgid"], r["algorithm"]) == (pid, "cbc(aes)")
@@ -97,8 +104,8 @@ def intervals(binary, directory):
         assert got == (calls, calls * BYTES), (pid, got, mine)
     assert len({r["seq"] for r in rows if r["tgid"] in expected}) > 1, "one interval only"
     replay = subprocess.run([binary, "report", path], capture_output=True, text=True)
-    assert replay.returncode == 0, (replay.returncode, replay.stderr)
-    return {"intervals": sum(r["record"] == "interval" for r in records), "rows": len(rows)}
+    assert replay.returncode == status, (replay.returncode, replay.stderr)
+    return {"intervals": len(intervals), "rows": len(rows)}
 
 
 def sigterm_keeps_the_report(binary, directory):
