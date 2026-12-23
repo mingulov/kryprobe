@@ -21,7 +21,7 @@ use crate::bpfloader::{
 use crate::btf_resolve::resolve_kfunc_ids;
 use crate::fd::OwnedFd;
 use crate::kcrypto_lifecycle::profile::{missing_required_points, required_gate_error};
-use crate::probe::bpf_sys::{BPF_OBJ_PIN, bpf, fd_or_errno, last_errno};
+use crate::probe::bpf_sys::{BPF_OBJ_PIN, bpf, fd_or_errno, last_errno, load_prog_fd};
 use core::ffi::{c_long, c_void};
 use std::ffi::CString;
 use std::os::fd::RawFd;
@@ -578,16 +578,18 @@ fn load_fentry_program(
     }
     let bytes = insns_to_bytes(insns);
     let mut log = vec![0u8; LOG_CAP];
-    let ret = prog_load_fentry_raw(
-        name,
-        &bytes,
-        insns.len() as u32,
-        attach_btf_id,
-        attach_btf_obj_fd,
-        &mut log,
-        token_fd,
-    );
-    match fd_or_errno(ret) {
+    let loaded = load_prog_fd(|| {
+        prog_load_fentry_raw(
+            name,
+            &bytes,
+            insns.len() as u32,
+            attach_btf_id,
+            attach_btf_obj_fd,
+            &mut log,
+            token_fd,
+        )
+    });
+    match loaded {
         Ok(fd) => Ok(fd),
         Err(errno) => Err(LoaderError::LoadFailed {
             stage: name.to_owned(),
@@ -621,15 +623,17 @@ fn load_tracing_program(
     }
     let bytes = insns_to_bytes(insns);
     let mut log = vec![0u8; LOG_CAP];
-    let ret = prog_load_fsession_raw(
-        name,
-        &bytes,
-        insns.len() as u32,
-        attach_btf_id,
-        &mut log,
-        token_fd,
-    );
-    match fd_or_errno(ret) {
+    let loaded = load_prog_fd(|| {
+        prog_load_fsession_raw(
+            name,
+            &bytes,
+            insns.len() as u32,
+            attach_btf_id,
+            &mut log,
+            token_fd,
+        )
+    });
+    match loaded {
         Ok(fd) => Ok(fd),
         Err(errno) => Err(LoaderError::LoadFailed {
             stage: name.to_owned(),
@@ -679,15 +683,17 @@ fn load_fexit_program(
     }
     let bytes = insns_to_bytes(insns);
     let mut log = vec![0u8; LOG_CAP];
-    let ret = prog_load_fexit_raw(
-        name,
-        &bytes,
-        insns.len() as u32,
-        attach_btf_id,
-        &mut log,
-        token_fd,
-    );
-    match fd_or_errno(ret) {
+    let loaded = load_prog_fd(|| {
+        prog_load_fexit_raw(
+            name,
+            &bytes,
+            insns.len() as u32,
+            attach_btf_id,
+            &mut log,
+            token_fd,
+        )
+    });
+    match loaded {
         Ok(fd) => Ok(fd),
         Err(errno) => Err(LoaderError::LoadFailed {
             stage: name.to_owned(),
@@ -773,8 +779,8 @@ fn load_program(
     }
     let bytes = insns_to_bytes(insns);
     let mut log = vec![0u8; LOG_CAP];
-    let ret = prog_load_raw(name, &bytes, insns.len() as u32, &mut log, token);
-    match fd_or_errno(ret) {
+    let loaded = load_prog_fd(|| prog_load_raw(name, &bytes, insns.len() as u32, &mut log, token));
+    match loaded {
         Ok(fd) => Ok(fd),
         Err(errno) => Err(LoaderError::LoadFailed {
             stage: name.to_owned(),

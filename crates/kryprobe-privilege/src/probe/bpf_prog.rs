@@ -4,7 +4,7 @@
 use super::bpf_sys::{
     BPF_LINK_CREATE, BPF_PROG_LOAD, BPF_PROG_TYPE_KPROBE, BPF_PROG_TYPE_TRACING, BPF_TOKEN_CREATE,
     BPF_TRACE_FSESSION, BPF_TRACE_UPROBE_MULTI, Insn, LinkUprobeMulti, ProgAttr, TokenAttr, bpf,
-    denied_or_skipped, fd_or_errno, last_errno,
+    denied_or_skipped, fd_or_errno, last_errno, load_prog_fd,
 };
 use crate::elfread::{ElfBytes, MmapGuard, symbol_file_offset};
 use crate::fd::OwnedFd;
@@ -39,14 +39,13 @@ fn load_minimal(attach_type: u32) -> Result<OwnedFd, i32> {
     // uapi offset 68 is expected_attach_type: high half of rest[5].
     attr.rest[5] = (attach_type as u64) << 32;
     // SAFETY: `attr` (+ pointed-to insns/license) outlive the syscall.
-    let ret = unsafe {
+    load_prog_fd(|| unsafe {
         bpf(
             BPF_PROG_LOAD,
             (&raw mut attr).cast::<c_void>(),
             size_of::<ProgAttr>() as u32,
         )
-    };
-    fd_or_errno(ret)
+    })
 }
 
 /// Loads a 2-insn program, plain kprobe type and uprobe_multi variant.
@@ -102,14 +101,13 @@ pub(crate) fn load_minimal_fsession(attach_btf_id: u32) -> Result<OwnedFd, i32> 
     attr.rest[5] = (u64::from(BPF_TRACE_FSESSION)) << 32;
     attr.rest[10] = (u64::from(attach_btf_id)) << 32;
     // SAFETY: `attr` (+ pointed-to insns/license) outlive the syscall.
-    let ret = unsafe {
+    load_prog_fd(|| unsafe {
         bpf(
             BPF_PROG_LOAD,
             (&raw mut attr).cast::<c_void>(),
             size_of::<ProgAttr>() as u32,
         )
-    };
-    fd_or_errno(ret)
+    })
 }
 
 fn libc_path() -> Option<String> {

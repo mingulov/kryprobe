@@ -87,6 +87,21 @@ pub fn fd_or_errno(ret: c_long) -> Result<OwnedFd, i32> {
     }
 }
 
+/// Runs one `BPF_PROG_LOAD` call and takes the program fd.
+///
+/// The verifier gives up with `EAGAIN` when a signal is pending for the
+/// loading thread; that says nothing about the program, so the load is
+/// tried again, up to five times in all (as libbpf does).
+pub(crate) fn load_prog_fd(mut load: impl FnMut() -> c_long) -> Result<OwnedFd, i32> {
+    let mut retries = 4;
+    loop {
+        match fd_or_errno(load()) {
+            Err(libc::EAGAIN) if retries > 0 => retries -= 1,
+            result => return result,
+        }
+    }
+}
+
 /// EPERM/EACCES is an honest capability denial; anything else is Skipped.
 pub fn denied_or_skipped(stage: &str, errno: i32) -> ProbeOutcome {
     if errno == libc::EPERM || errno == libc::EACCES {
@@ -425,6 +440,43 @@ mod tests {
         info[24..28].copy_from_slice(&name_len.to_le_bytes());
         info[28..32].copy_from_slice(&kernel_btf.to_le_bytes());
         info
+    }
+
+    /// A stand-in for the syscall: fails with `errnos` in turn, then
+    /// returns a real fd.
+    fn load_after(errnos: &[i32]) -> (Result<OwnedFd, i32>, usize) {
+        let mut calls = 0;
+        let result = load_prog_fd(|| {
+            let errno = errnos.get(calls).copied();
+            calls += 1;
+            match errno {
+                Some(errno) => {
+                    // SAFETY: errno is this thread's own.
+                    unsafe { *libc::__errno_location() = errno };
+                    -1
+                }
+                // SAFETY: a literal path; the caller owns the fd.
+                None => unsafe { c_long::from(libc::open(c"/dev/null".as_ptr(), libc::O_CLOEXEC)) },
+            }
+        });
+        (result, calls)
+    }
+
+    #[test]
+    fn a_signal_during_program_load_does_not_drop_the_hook() {
+        // The verifier stops with EAGAIN when a signal is pending
+        // (Ctrl-Z and `fg`, suspend and resume).
+        let (loaded, calls) = load_after(&[libc::EAGAIN, libc::EAGAIN]);
+        assert!(loaded.is_ok(), "{loaded:?}");
+        assert_eq!(calls, 3);
+
+        // It does not loop forever, and a real refusal is final.
+        let (refused, calls) = load_after(&[libc::EAGAIN; 50]);
+        assert_eq!(refused.unwrap_err(), libc::EAGAIN);
+        assert_eq!(calls, 5);
+        let (refused, calls) = load_after(&[libc::EACCES]);
+        assert_eq!(refused.unwrap_err(), libc::EACCES);
+        assert_eq!(calls, 1);
     }
 
     #[test]
