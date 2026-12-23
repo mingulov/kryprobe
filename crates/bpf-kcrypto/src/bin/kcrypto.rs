@@ -550,14 +550,14 @@ fn try_read_u32(addr: u64) -> Option<u32> {
 /// merely zeroed after the fact; the caller pre-zeroed the lane so
 /// the uncopied tail stays zero-padded). `bound` clamps to the 128B
 /// lane. `false` = unreadable source, fail-closed by the caller.
-/// The `min` is straight-line (one range merge, no loop dataflow —
-/// the latch loop takes no bound input, see `canon_len`).
 #[inline(always)]
 fn read_name(src: u64, dst: *mut u8, bound: u32) -> bool {
     if src == 0 {
         return false;
     }
-    let len = bound.min(128) as usize;
+    // `black_box` puts the bound in one register. Otherwise LLVM can test
+    // one copy and pass another to the helper, which 6.6 refuses.
+    let len = core::hint::black_box(bound).min(128) as usize;
     // SAFETY: `dst` spans 128 exclusive stack bytes (caller
     // contract) and `len <= 128` (clamp above).
     let slice = unsafe { core::slice::from_raw_parts_mut(dst, len) };
@@ -1020,81 +1020,32 @@ fn kh_of(key: &KAgg) -> u64 {
     hash
 }
 
-/// NUL-scan one 128B name (bounded `strnlen`, the C5 `val1` input)
-/// AND NUL-canonicalize it in place, single pass (fix wave, G-I1):
-/// zero every byte at/after the first NUL so the `KAGG` map key — and
-/// the hashes over it — are canonical (kernel heap padding past the
-/// NUL used to split logical identities into phantom keys, burning
-/// the 256-entry map). Returns the first-NUL index (128 when the name
-/// has no NUL). One 128-iteration pass (the scan and the rewrite
-/// fused): fewer hot-path instructions means a smaller preemption
-/// window means fewer `bpf_prog_active` guard-skips (G-C1 root cause —
-/// every skip is an event whose program never runs, uncountable
-/// in-product, so the window is minimized, not merely bounded).
-/// Branchless prefix latch — NO early exit: a `break` produces 129
-/// exact-len paths that multiply every downstream loop past the
-/// verifier's 1M-insn budget (observed E2BIG); this yields one range
-/// state instead (the `byte != 0` diamonds rejoin within each
-/// iteration). The keep-mask is `black_box`'d: LLVM otherwise proves
-/// the `{0, 0xFF}` range and rewrites the byte-select as branches,
-/// defeating verifier state-merging (observed E2BIG); opaque, it
-/// emits one straight-line AND. Register scalars only — no new stack
-/// slots (the 512B frame binds).
-/// R4-M1 `bound`: the resolved field extent (loader-clamped to
-/// 128). The probe read already stops at the bound (R5-M1), and a
-/// SECOND pass zeroes `[bound, 128)` while the length clamps to
-/// `min(len0, bound)`: copy bytes at/after the bound never count,
-/// even when the field holds no in-bounds NUL (a stranger byte
-/// there would otherwise join the key). The second pass normally
-/// re-zeroes zeroes — it stands as the backstop that keeps
-/// `canon_len` correct standalone for any bound. The bound lives
-/// ONLY in the second pass — folding it into the pass-1 latch
-/// (comparison, u32 arithmetic, or u64 borrow alike) breaks program
-/// load (observed: the verifier grinds, then refuses every
-/// `observe()` program with ENOSPC); the second pass is a plain
-/// bounded zeroing loop whose only runtime input is its START.
-/// The `bound >= 128` early return refines the runtime bound UP
-/// FRONT (one value, one check — every downstream copy inherits
-/// the bounded range). Refining at the loop guard or a `min`
-/// instead lets LLVM split `bound` into two zero-extension chains
-/// where the refinement lands on the wrong copy and the store
-/// offset stays unbounded (observed EACCES `invalid unbounded
-/// variable-offset write to stack`). Volatile stores:
-/// plain zero chains fuse into `memset` calls and break R4 (same
-/// hazard as the key-zeroing loop in `observe`). Correct for ANY
-/// u32 bound; a bound above 128 degrades to the historical full
-/// scan (the early return skips the second loop — but the loader
-/// never emits one).
+/// Length of a name in its 128 bytes, and zeros from the first NUL on:
+/// the bytes are part of map keys and hashes, and the kernel leaves
+/// garbage behind the NUL. Bytes past the end of the kernel's field are
+/// zero already: the caller zeroes all 128, and [`read_name`] stops there.
+///
+/// Only arithmetic, no branch on a byte. The verifier follows both sides
+/// of a branch, 128 times over: that took 30,000 steps of the budget in
+/// 6.6 and more than the allowed million in 6.1. `black_box` keeps LLVM
+/// from turning the arithmetic back into branches.
 #[inline(always)]
-fn canon_len(name: *mut u8, bound: u32) -> u32 {
-    let mut len0 = 0u32;
-    let mut nz = 1u32;
-    let mut i = 0u32;
+fn canon_len(name: *mut u8) -> u32 {
+    let mut len = 0u64;
+    let mut inside = 1u64;
+    let mut i = 0usize;
     while i < 128 {
-        let byte = unsafe { *name.add(i as usize) };
-        nz &= u32::from(byte != 0);
-        len0 += nz;
-        // `nz` (post-update) is 1 iff byte `i` is still inside the
-        // leading-nonzero prefix — it already encodes keep/drop.
-        let keep = core::hint::black_box((nz * 0xFF) as u8);
+        let byte = u64::from(unsafe { *name.add(i) });
+        // The top bit of `-byte` is set unless the byte is zero.
+        inside &= core::hint::black_box(byte.wrapping_neg()) >> 63;
+        len += inside;
+        let keep = core::hint::black_box(inside.wrapping_neg());
         unsafe {
-            *name.add(i as usize) = byte & keep;
+            *name.add(i) = (byte & keep) as u8;
         }
         i += 1;
     }
-    // Up-front bound refinement (see doc above): past the lane,
-    // the full scan stands and no second pass runs.
-    if bound >= 128 {
-        return len0;
-    }
-    let mut j = bound;
-    while j < 128 {
-        unsafe {
-            name.add(j as usize).write_volatile(0);
-        }
-        j += 1;
-    }
-    if len0 < bound { len0 } else { bound }
+    len as u32
 }
 
 /// Emit one control event (`val0` = packed head, `val1` = packed name
@@ -1893,9 +1844,9 @@ fn fill_row_key(
     // pre-zeroed, so its length is 0 without a wasted scan. Runs before
     // any `key_ref` borrow of the slot (no shared borrow live across
     // the mutation).
-    let alg_len = canon_len(unsafe { base.add(4) }, alg_bound);
+    let alg_len = canon_len(unsafe { base.add(4) });
     let drv_len = if drv_src != 0 {
-        canon_len(unsafe { base.add(132) }, cfg.alg_drv_len)
+        canon_len(unsafe { base.add(132) })
     } else {
         0
     };
@@ -3203,8 +3154,8 @@ fn setkey_observe(
         drop_inc(prog, KDROPS_NAME);
         return 0;
     }
-    canon_len(lane, cfg.alg_name_len);
-    canon_len(unsafe { lane.add(128) }, cfg.alg_drv_len);
+    canon_len(lane);
+    canon_len(unsafe { lane.add(128) });
     let key = setkey_hash(fam, lane as *const u8, unsafe {
         lane.add(128) as *const u8
     });

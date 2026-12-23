@@ -918,10 +918,10 @@ pub struct AggregateOffsets {
     pub alg_drv: u32,
     /// `crypto_alg.cra_name` array extent in bytes (R5-M1: the BPF
     /// stops its alg probe read at this length, so the copy window
-    /// never crosses the field; the R4-M1 scan bound backstops it).
+    /// never crosses the field).
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` array extent in bytes (same
-    /// R5-M1 read bound + R4-M1 scan backstop for the driver copy).
+    /// R5-M1 read bound for the driver copy).
     pub alg_drv_len: u32,
     /// `task_struct.flags`.
     pub task_flags: u32,

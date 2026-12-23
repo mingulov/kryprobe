@@ -353,12 +353,10 @@ pub struct KConfig {
     /// Reserved, zero.
     pub _pad4: [u8; 3],
     /// `crypto_alg.cra_name` array extent in bytes, clamped to 128
-    /// (R5-M1: the BPF stops its alg probe read at this length; the
-    /// R4-M1 scan bound backstops it).
+    /// (R5-M1: the BPF stops its alg probe read at this length).
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` array extent in bytes, clamped
-    /// to 128 (same R5-M1 read bound + R4-M1 scan backstop for the
-    /// driver copy).
+    /// to 128 (same R5-M1 read bound for the driver copy).
     pub alg_drv_len: u32,
     /// `crypto_type.tfmsize` member offset (bytes; D3 alloc-chase
     /// fix — `crypto_alloc_tfm_node` returns the frontend-tfm
