@@ -217,7 +217,7 @@ Arguments must be valid UTF-8 (exit 2).
   stderr, exits 4, withholds `live_since`, and omits the normal
   report; retained refusal evidence persists when available, and
   retention/cleanup failure surfaces on stderr with exit 4
-  preserved. Gate-time SIGINT (R4), post-live SIGINT, and
+  preserved. SIGINT or SIGTERM at gate time (R4) or post-live, and
   terminal reconcile failure stay partial at exit 3 with their
   window evidence. Count scopes: gated human/JSON aggregates
   (aggregate rows, TOTAL, JSON observations) are all-session
@@ -296,8 +296,9 @@ Arguments must be valid UTF-8 (exit 2).
   truncated evidence never exits 0. Nonzero commands keep their own
   code (still nonzero, still honest).
 
-- Live sessions and SIGINT (4B-M5): Ctrl-C never kills a capture
-  mid-flight. The session finalizes, renders the partial window it
+- Live sessions, SIGINT and SIGTERM (4B-M5): Ctrl-C or `kill` never kills
+  a running capture. While the probes are still being loaded there is no
+  capture yet, and the signal ends the command without a report. The session finalizes, renders the partial window it
   captured, and exits 3 (`check` still exits 10 when the verdict
   fired on the cut-short window). The stderr interruption notice
   covers every format including workload human/json. Live human

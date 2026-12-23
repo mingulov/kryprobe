@@ -34,7 +34,7 @@ violations — only unprovable absence degrades.
 
 ## Checked stop and terminal sampling
 
-Duration, stdin EOF and SIGINT close the backend's owned links, join its
+Duration, stdin EOF, SIGINT and SIGTERM close the backend's owned links, join its
 collector, decode every forwarded tail record once, and take one terminal
 map sample with fresh who joins. Cumulative terminal rows replace running
 rows. The interval starts before attachment and ends after the terminal
