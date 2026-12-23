@@ -1647,6 +1647,48 @@ mod tests {
     }
 
     #[test]
+    fn failed_fence_close_ends_the_session() {
+        // The links are gone once `finish_session` starts, so a fence
+        // that cannot close must leave nothing admissible behind: a
+        // later tick would read a detached sensor as live, and a second
+        // finish would retry a close that was already refused.
+        let backend = KCryptoBackend::new();
+        let generation = PlanGeneration::new(4);
+        *backend.state.lock().unwrap() = Some(ConfiguredSession::new(
+            generation,
+            configured_with_non_map_fds(),
+            10,
+            std::collections::HashMap::new(),
+            None,
+        ));
+        let first = backend.finish_session(generation).unwrap_err().to_string();
+        assert!(first.contains("kcrypto_fence_close"), "{first}");
+        for (what, err) in [
+            (
+                "tick",
+                backend.session_tick(generation, 0).unwrap_err().to_string(),
+            ),
+            (
+                "who",
+                backend.session_who(generation).unwrap_err().to_string(),
+            ),
+            (
+                "finish",
+                backend.finish_session(generation).unwrap_err().to_string(),
+            ),
+        ] {
+            assert!(err.contains("kcrypto_session_closed"), "{what}: {err}");
+        }
+        let ctx = FinalizeContext {
+            session: SessionId::new(1),
+            coverage: &kryprobe_core::evidence::CoverageSummary::not_run(),
+            integrity: &IntegritySummary::default(),
+        };
+        let refused = backend.finalize(&ctx).unwrap_err().to_string();
+        assert!(refused.contains("kcrypto_session_failed"), "{refused}");
+    }
+
+    #[test]
     fn repeated_finalize_returns_the_staged_summary_without_new_reads() {
         let backend = KCryptoBackend::new();
         let mut state = ConfiguredSession::new(

@@ -2649,7 +2649,7 @@ pub fn find_module_btf(module: &str) -> Result<Option<OwnedFd>, i32> {
     let mut name_buf = [0u8; 128];
     find_btf_where(|fd| {
         crate::probe::bpf_sys::btf_kernel_name(fd.as_raw_fd(), &mut name_buf)
-            .map(|name| name == module)
+            .map(|name| name.as_deref() == Some(module))
     })
 }
 

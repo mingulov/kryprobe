@@ -78,38 +78,25 @@ pub fn snapshot_ctx(maps: &ConfiguredKcrypto) -> Result<(Vec<CtxSnapshot>, u64),
 }
 
 /// Read the exact `KCTX_DROPS` refused-insert count (folded over
-/// lanes × per-program slots, ADR-0013). Absent slot-0 key reads
-/// healthy-zero; any other errno fails loud (same rule as the
-/// `snapshot_who` tail). Cross-slot accumulation is checked: an
-/// overflow refuses with `EOVERFLOW` (ADR-0008 §(e), same contract
-/// as [`sum_u64_lanes`]).
+/// lanes × per-program slots, ADR-0013). Any lookup failure fails
+/// loud, a missing slot included (same rule as the `snapshot_who`
+/// loss counters). Cross-slot accumulation is checked: an overflow
+/// refuses with `EOVERFLOW` (ADR-0008 §(e), same contract as
+/// [`sum_u64_lanes`]).
 pub(crate) fn read_kctx_drops(maps: &ConfiguredKcrypto) -> Result<u64, SnapshotError> {
     let (ncpu, value_len) = percpu_buffer_len(8)?;
     let mut total = 0u64;
     for prog in 0..KCTX_DROPS_SLOTS {
         // SAFETY: KCTX_DROPS is PerCpuArray<u64> with one slot per
         // program (bpf-kcrypto map def); value_len is ncpu * 8.
-        let raw = match unsafe {
+        let raw = unsafe {
             map_lookup_bytes(
                 &maps.loaded.maps.ctx_drops,
                 &prog.to_le_bytes(),
                 value_len,
                 "snapshot/ctx-drops",
             )
-        } {
-            Ok(raw) => raw,
-            Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => {
-                if prog == 0 {
-                    return Ok(0);
-                }
-                return Err(MapOpsError::LookupFailed {
-                    stage: "snapshot/ctx-drops-slot".to_owned(),
-                    errno,
-                }
-                .into());
-            }
-            Err(err) => return Err(err.into()),
-        };
+        }?;
         let folded = sum_u64_lanes(&raw, ncpu)?;
         total = total.checked_add(folded).ok_or_else(|| {
             SnapshotError::Map(MapOpsError::LookupFailed {
@@ -221,6 +208,37 @@ mod tests {
                 calls,
                 ..VCtx::default()
             },
+        }
+    }
+
+    /// Every per-CPU array slot exists while the map does, so a missing
+    /// one means the wrong map: none of the loss counters may read it
+    /// as "nothing was lost".
+    #[test]
+    fn missing_loss_counter_slot_refuses_instead_of_reading_zero() {
+        use crate::kcrypto_backend::snapshot_who::{read_kqskip, read_kwho_drops};
+        use crate::mapops::topology_tests::{sensor, with_failing_bpf, with_topology};
+        let sensor = sensor();
+        let read = |read: fn(&ConfiguredKcrypto) -> Result<u64, SnapshotError>| {
+            with_failing_bpf(libc::ENOENT, || {
+                with_topology(Some("0-3"), || read(&sensor)).0
+            })
+        };
+        for (name, result) in [
+            ("KATTRLOSS", read(read_kwho_drops)),
+            ("KQSKIP", read(read_kqskip)),
+            ("KCTX_DROPS", read(read_kctx_drops)),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(SnapshotError::Map(MapOpsError::LookupFailed {
+                        errno: libc::ENOENT,
+                        ..
+                    }))
+                ),
+                "{name}: {result:?}"
+            );
         }
     }
 

@@ -256,19 +256,19 @@ impl KCryptoBackend {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let state = configured(&mut guard, generation)?;
         state.active()?;
-        // ctx-v1 fence close (ADR-0009, F1 order): detach FIRST, then
-        // refuse + drain — a `Quiescent` receipt proves the terminal
-        // reads below saw no admitted writer (nothing can start past
-        // detach+CLOSED; the grace+rescan closes the
-        // increment-visibility race). A `Pending` close keeps the
-        // sample a non-atomic sample (never exact).
-        let fence = Self::detach_and_close_fence(state)?;
-        // F-01: the receipt gates the terminal ctx read below — a
-        // `Pending` close must omit the line, never print a sample as
-        // terminal. Recorded before the drain stop so it survives a
-        // later drain failure (the fence fact stays factual).
-        state.fence_outcome = Some(fence);
         let result = (|| {
+            // ctx-v1 fence close (ADR-0009, F1 order): detach FIRST, then
+            // refuse + drain — a `Quiescent` receipt proves the terminal
+            // reads below saw no admitted writer (nothing can start past
+            // detach+CLOSED; the grace+rescan closes the
+            // increment-visibility race). A `Pending` close keeps the
+            // sample a non-atomic sample (never exact).
+            let fence = Self::detach_and_close_fence(state)?;
+            // F-01: the receipt gates the terminal ctx read below — a
+            // `Pending` close must omit the line, never print a sample as
+            // terminal. Recorded before the drain stop so it survives a
+            // later drain failure (the fence fact stays factual).
+            state.fence_outcome = Some(fence);
             let drain = state
                 .drain
                 .take()

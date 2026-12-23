@@ -123,8 +123,12 @@ impl<'a> Btf<'a> {
             let name_off = read_u32(bytes, pos, "type name_off")?;
             let info = read_u32(bytes, pos + 4, "type info")?;
             let size_or_type = read_u32(bytes, pos + 8, "type size/type")?;
-            let (kind, vlen, kind_flag) =
-                (((info >> 24) & 0x1f) as u8, info & 0xffff, info >> 31 == 1);
+            // `linux/btf.h`: vlen 0-23, kind 24-30, kind_flag 31.
+            let (kind, vlen, kind_flag) = (
+                ((info >> 24) & 0x7f) as u8,
+                info & 0x00ff_ffff,
+                info >> 31 == 1,
+            );
             let aux_len = aux_len(kind, vlen)?;
             let aux_at = pos + 12;
             if aux_at + aux_len > type_end {
@@ -2573,7 +2577,7 @@ fn aux_len(kind: u8, vlen: u32) -> Result<usize, BtfError> {
         KIND_FUNC => linkage(0),
         KIND_VAR => linkage(4),
         KIND_ARRAY => fixed(12),
-        // `vlen` is 16 bits: `vlen * 12` (max 786,420) cannot
+        // `vlen` is 24 bits: `vlen * 12` (under 2^28) cannot
         // overflow `usize` on any supported target.
         KIND_STRUCT | KIND_UNION | KIND_DATASEC | KIND_ENUM64 => Ok(vlen as usize * 12),
         KIND_ENUM | KIND_FUNC_PROTO => Ok(vlen as usize * 8),
@@ -2639,7 +2643,7 @@ mod tests {
         ) -> u32 {
             let id = self.next_id;
             self.next_id += 1;
-            let info = ((kind as u32) << 24) | (vlen & 0xffff);
+            let info = ((kind as u32) << 24) | (vlen & 0x00ff_ffff);
             self.types.extend_from_slice(&name_off.to_le_bytes());
             self.types.extend_from_slice(&info.to_le_bytes());
             self.types.extend_from_slice(&size_or_type.to_le_bytes());
@@ -2700,6 +2704,31 @@ mod tests {
             out.extend_from_slice(&self.strs);
             out
         }
+    }
+
+    #[test]
+    fn info_word_uses_the_whole_vlen_and_kind_fields() {
+        // `linux/btf.h`: vlen is bits 0-23 and kind bits 24-30. They
+        // were 16 and 5 bits before; the bits in between were always
+        // zero, so the wide masks read older images the same way.
+        let mut img = Img::new();
+        let entries = 0x1_0000u32;
+        img.rec(0, KIND_ENUM, entries, 4, &vec![0u8; entries as usize * 8]);
+        let after = img.int("after", 4);
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("a large type does not end the walk");
+        assert_eq!(btf.type_count(), after);
+
+        // A kind this build does not know must be refused by its real
+        // number, not read as the known kind sharing its low bits.
+        let mut img = Img::new();
+        let name = img.str("not_a_func");
+        img.rec(name, 0x20 | KIND_FUNC, 0, 0, &[]);
+        let bytes = img.image();
+        let Err(BtfError::BadBtf { reason }) = Btf::parse(&bytes) else {
+            panic!("an unknown kind must refuse");
+        };
+        assert!(reason.contains("unknown BTF kind 44"), "{reason}");
     }
 
     /// Bind `name` the way the resolver does (T07-R3-09: one

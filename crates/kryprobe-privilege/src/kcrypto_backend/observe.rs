@@ -14,6 +14,7 @@ use kryprobe_abi::kcrypto_agg::{
     KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_RESET,
     KOP_UPDATE, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, VAgg, kctl_unpack_lens, kh_of,
 };
+use kryprobe_abi::kcrypto_ctx::KCTL_CTX_OVERFLOW;
 use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
 use kryprobe_core::evidence::{
     IntegrityRef, NativeObservation, NativeResult, SafeTextId,
@@ -283,6 +284,7 @@ pub(crate) fn observation_for_ident(kctl: &KCtl, id: ObservationId) -> NativeObs
     let ident_kind = match kctl.kind {
         KCTL_IDENT => "ident",
         KCTL_OVERFLOW => "overflow",
+        KCTL_CTX_OVERFLOW => "ctx_overflow",
         _ => "unknown",
     };
     NativeObservation {
@@ -627,5 +629,28 @@ mod tests {
             obs.native_name.as_ref().map(|n| n.as_str()),
             Some("crypto_rng_reset")
         );
+    }
+
+    #[test]
+    fn every_forwarded_control_record_kind_is_named() {
+        // The snapshot forwards exactly these three kinds; the context
+        // table's own overflow must not read as an unrecognised record.
+        for (kind, name) in [
+            (KCTL_IDENT, "ident"),
+            (KCTL_OVERFLOW, "overflow"),
+            (KCTL_CTX_OVERFLOW, "ctx_overflow"),
+        ] {
+            let kctl = KCtl {
+                kind,
+                _p: [0; 3],
+                key_hash: 0xabcd,
+                val0: u64::from(KFAM_SK) | (u64::from(KOP_ENC) << 8),
+                val1: 0,
+                val2: 99,
+                val3: 0,
+            };
+            let obs = observation_for_ident(&kctl, ObservationId::new(9));
+            assert_eq!(obs.backend_payload["ident_kind"], name, "kind {kind}");
+        }
     }
 }
