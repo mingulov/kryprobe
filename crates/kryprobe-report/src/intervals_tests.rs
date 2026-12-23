@@ -37,7 +37,7 @@ fn calls(seq: u64, comm: &str, calls: u64) -> IntervalRecord {
         result: "ok".to_owned(),
         context: "process".to_owned(),
         calls,
-        bytes: calls * 16,
+        bytes: calls.saturating_mul(16),
         tgid: 42,
         comm: Some(comm.to_owned()),
         uid: 0,
@@ -160,6 +160,69 @@ fn a_new_capture_may_follow_a_killed_one_in_the_same_file() {
     assert_eq!(summary.captures[1].calls, 11);
 }
 
+/// Two captures in one file, the first one cut off after `length` bytes. The
+/// command name has characters of more than one byte.
+fn cut_and_continued(first: &[u8], length: usize) -> Vec<u8> {
+    let mut stream = first[..length].to_vec();
+    if length > 0 && !stream.ends_with(b"\n") {
+        stream.push(b'\n');
+    }
+    stream.extend(text(&whole()).replace(SESSION, "another").into_bytes());
+    stream
+}
+
+#[test]
+fn a_file_cut_at_any_byte_is_readable_and_never_complete() {
+    let first = text(&whole()).replace("curl", "caf\u{e9}\u{fffd}");
+    let first = first.as_bytes();
+    let sealed = |length: usize| {
+        let whole_lines = String::from_utf8_lossy(&first[..length])
+            .lines()
+            .filter(|line| line.starts_with("{\"record\":\"interval\"") && line.ends_with('}'))
+            .count();
+        [0, 7, 7, 11][whole_lines]
+    };
+    for length in 1..first.len() {
+        let alone = IntervalSummary::read(&first[..length]);
+        // The last byte is only the line break.
+        let finished = length == first.len() - 1;
+        match alone {
+            Ok(summary) => {
+                assert_eq!(summary.is_complete(), finished, "{length}");
+                assert_eq!(summary.captures[0].calls, sealed(length), "{length}");
+            }
+            // Not even the first record is whole.
+            Err(err) => assert_eq!(err.detail, "no start record", "{length}"),
+        }
+        let both = IntervalSummary::read(&cut_and_continued(first, length)[..])
+            .unwrap_or_else(|err| panic!("cut after {length} bytes: {err}"));
+        assert_eq!(both.is_complete(), finished, "{length}");
+        let calls: u64 = both.captures.iter().map(|capture| capture.calls).sum();
+        assert_eq!(calls, sealed(length) + 11, "{length}");
+    }
+}
+
+#[test]
+fn a_disk_that_stays_full_can_cut_off_several_captures() {
+    let cut = "{\"record\":\"start\",\"sch\n";
+    let stream = format!(
+        "{}{cut}{cut}{}",
+        text(&whole()[..4]),
+        text(&whole()).replace(SESSION, "b")
+    );
+    let summary = IntervalSummary::read(stream.as_bytes()).expect("valid");
+    assert_eq!(summary.captures.len(), 2);
+    // Also a capture that never got further than its first line is a gap.
+    let stream = format!("{}{cut}", text(&whole()));
+    let summary = IntervalSummary::read(stream.as_bytes()).expect("valid");
+    assert!(!summary.is_complete());
+    assert!(
+        summary.render().contains("cut-off lines"),
+        "{}",
+        summary.render()
+    );
+}
+
 #[test]
 fn a_cut_off_line_inside_a_running_capture_is_invalid() {
     let records = whole();
@@ -189,6 +252,76 @@ fn rotated_files_are_each_complete() {
     ];
     assert!(read(&first).expect("first").is_complete());
     assert!(read(&second).expect("second").is_complete());
+}
+
+#[test]
+fn joined_files_are_added_up_only_when_nothing_is_repeated() {
+    let part = |number: u64, seq: u64, last: IntervalRecord| {
+        [
+            start(number, seq),
+            calls(seq, "curl", 5),
+            interval(seq, 1, 5, vec![]),
+            last,
+        ]
+    };
+    let first = part(1, 1, rotated(2, 2));
+    let second = part(2, 2, rotated(3, 3));
+    let third = part(3, 3, end(3, 0, 15, Some(0)));
+
+    let all = read(&[first.clone(), second.clone(), third.clone()].concat()).expect("in order");
+    assert!(all.is_complete());
+    assert_eq!(all.totals.values().map(|total| total.0).sum::<u64>(), 15);
+
+    // One file is missing: its calls are, too.
+    let gap = read(&[first.clone(), third.clone()].concat()).expect("valid");
+    assert!(!gap.is_complete());
+    let text = gap.render();
+    assert!(text.contains("missing: intervals 2 to 2"), "{text}");
+
+    for (name, files) in [
+        ("the same file twice", [&first, &first]),
+        ("a finished file twice", [&third, &third]),
+        ("newest first", [&second, &first]),
+    ] {
+        let err = read(&files.map(|file| file.to_vec()).concat()).expect_err(name);
+        assert_eq!(err.line, 5, "{name}: {err}");
+    }
+}
+
+#[test]
+fn impossible_numbers_are_refused_and_do_not_overflow() {
+    for records in [
+        vec![end(0, 0, 0, Some(0))],
+        vec![rotated(2, 1)],
+        vec![start(1, 1), end(u64::MAX, 0, 0, Some(0))],
+        vec![start(u64::MAX, 2), rotated(1, 2)],
+        vec![
+            start(2, u64::MAX),
+            IntervalRecord::Interval(Interval {
+                start_time: String::new(),
+                end_time: String::new(),
+                start_ns: 0,
+                end_ns: 1,
+                read_ns: 0,
+                schema: INTERVALS_V1.to_owned(),
+                session: SESSION.to_owned(),
+                seq: u64::MAX,
+                rows: 0,
+                calls: 0,
+                complete: true,
+                loss: vec![],
+            }),
+        ],
+    ] {
+        assert!(read(&records).is_err(), "{records:?}");
+    }
+    let huge = [
+        start(1, 1),
+        calls(1, "a", u64::MAX / 16),
+        calls(1, "b", u64::MAX),
+        interval(1, 2, u64::MAX, vec![]),
+    ];
+    assert!(read(&huge).is_err(), "the sum of the rows does not fit");
 }
 
 #[test]
@@ -344,7 +477,7 @@ fn the_published_schema_names_the_same_fields() {
         LossReason::UnreadableCalls,
         LossReason::SkippedProbes,
         LossReason::HooksNotAttached,
-        LossReason::CallsStillRunning,
+        LossReason::ProbesStillRunning,
     ];
     assert_eq!(
         definition["properties"]["reason"]["enum"],

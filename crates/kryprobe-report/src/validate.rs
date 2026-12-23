@@ -432,9 +432,9 @@ fn validate_and_summarize_resolved(
 pub const MAX_VALIDATE_LINE_BYTES: usize = 1 << 20;
 
 /// Outcome of one bounded line read.
-pub(crate) enum CappedLine {
-    /// A line (newline/`\r\n` stripped, UTF-8 checked).
-    Line(String),
+pub(crate) enum CappedLine<T = String> {
+    /// A line (newline/`\r\n` stripped, UTF-8 checked when a `String`).
+    Line(T),
     /// Clean EOF (no bytes).
     Eof,
     /// I/O error, invalid UTF-8, or overlong line (fail-closed detail).
@@ -446,6 +446,19 @@ pub(crate) enum CappedLine {
 /// hostile overlong line refuses instead of OOMing (M-SEC-02).
 /// Otherwise identical to `BufRead::lines` (`\n`/`\r\n` stripped).
 pub(crate) fn next_line_capped(reader: &mut impl BufRead) -> CappedLine {
+    match next_bytes_capped(reader) {
+        CappedLine::Line(buf) => match String::from_utf8(buf) {
+            Ok(line) => CappedLine::Line(line),
+            Err(err) => CappedLine::Unreadable(err.to_string()),
+        },
+        CappedLine::Eof => CappedLine::Eof,
+        CappedLine::Unreadable(detail) => CappedLine::Unreadable(detail),
+    }
+}
+
+/// [`next_line_capped`] without the UTF-8 check: a line that was cut off
+/// can end inside a character.
+pub(crate) fn next_bytes_capped(reader: &mut impl BufRead) -> CappedLine<Vec<u8>> {
     let mut buf = Vec::new();
     match reader
         .by_ref()
@@ -467,10 +480,7 @@ pub(crate) fn next_line_capped(reader: &mut impl BufRead) -> CappedLine {
             "line too large (over {MAX_VALIDATE_LINE_BYTES} bytes)"
         ));
     }
-    match String::from_utf8(buf) {
-        Ok(line) => CappedLine::Line(line),
-        Err(err) => CappedLine::Unreadable(err.to_string()),
-    }
+    CappedLine::Line(buf)
 }
 
 /// Streaming [`validate_str`]: same findings, O(1) records in memory.

@@ -12,8 +12,10 @@ sudo kryprobe report --system --interval 60 --format jsonl --out /var/log/krypro
 The first form prints a table for each interval. The second appends JSON
 lines to a file, which can be read while the capture runs.
 
-- `--duration N` ends the capture after N seconds. Without it, Ctrl-C or
-  SIGTERM ends it. Both finish the running interval first.
+- `--duration N` ends the capture after N seconds, at most 86400 (one day).
+  Without it, the capture runs until Ctrl-C or SIGTERM. These close the
+  running interval early and write it. A signal while the hooks are still
+  being attached ends the program at once; nothing was measured then.
 - Closing standard input does not stop it, so it can run as a service.
 - It uses the `api-returns` profile. Views, filters and the readiness gate
   belong to single-window reports and are refused.
@@ -33,9 +35,20 @@ capture d4173c8c-877b-4f09-af11-960448237c72 part 1: 5 intervals of 2 s, 2026-12
 
 ## What the numbers mean
 
-Each call is counted in exactly one interval, also when it happens while the
-counters are read. An interval without calls is still written, so a gap in
-the numbering means that a line is missing, not that nothing happened.
+A call is counted when it returns, in exactly one interval, also when that
+happens while the counters are read. An interval without calls is still
+written, so a gap in the numbering means that a line is missing, not that
+nothing happened.
+
+The capture measures from the `start_ns` of the first interval to the `end_ns`
+of the last one. The hooks are detached after that, so calls that return later
+are missing or, in the last `read_ns`, may be missing. Reading the counters
+takes some milliseconds. Calls in that time count for the interval before or
+after it, so the first interval can hold a few that are older than its
+`start_ns`.
+
+`comm` is `null` when the name is not certain: process IDs are used again, and
+the kernel table keeps only the name of the last user.
 
 An interval says `"complete": true` when KryProbe knows of nothing that is
 missing. Otherwise `loss` names what is missing and how much:
@@ -48,7 +61,7 @@ missing. Otherwise `loss` names what is missing and how much:
 | `unreadable_calls` | Calls whose kernel data could not be read |
 | `skipped_probes` | Probe runs that the kernel skipped |
 | `hooks_not_attached` | Hooks that this kernel offers but that are not attached |
-| `calls_still_running` | Calls that had not returned when the capture ended |
+| `probes_still_running` | Calls that a probe was still counting at the last reading |
 
 `complete` covers the hooks in the `start` record. Calls that no hook can see
 stay invisible, see [Kernel support](kcrypto-support.md) and
@@ -77,6 +90,8 @@ The format is `kryprobe.intervals/v1`
 ([schema](../schemas/intervals-v1.schema.json)):
 
 1. `start`: versions, boot ID, hooks and the size of the caller table.
+   `calls_before_start` is the number of calls in the short time between
+   attaching the last hook and the first interval.
 2. For each interval, its `calls` rows and then one `interval` record.
 3. `end`: totals, and `unexplained_calls` from the final check.
 
@@ -86,13 +101,13 @@ by nothing, belong to an interval that was never finished. A line that was
 cut off by a crash is followed by a new `start`.
 
 `start_ns`, `end_ns`, `last_ns` and `process_start_ns` count since boot and
-are only comparable within one `boot_id`. `last_ns` and the interval bounds do
-not advance during suspend; `process_start_ns` does.
+are only comparable within one `boot_id`. They do not advance during suspend.
 
-Calls per minute and algorithm, for finished intervals only:
+Calls per interval, command and algorithm, for finished intervals only. A line
+that was cut off is skipped:
 
 ```sh
-jq -rn 'foreach inputs as $r ({rows: []};
+jq -rnR 'foreach (inputs | fromjson? // {}) as $r ({rows: []};
     if $r.record == "calls" then .done = [] | .rows += [$r]
     elif $r.record == "interval" then .done = .rows | .rows = [] | .at = $r.end_time
     else .done = [] | .rows = [] end;
@@ -121,7 +136,8 @@ the same file with its own `session`.
 
 ## Log rotation
 
-The file must be renamed, not copied. KryProbe notices the new name at the
+The file should be renamed, not copied: with `copytruncate`, lines that are
+written between the copy and the truncation are lost. KryProbe notices the new name at the
 end of the interval, ends the old file with `rotated` and continues in a new
 file; no signal is needed. The old file is used for up to one more interval,
 so compress it only in the next round:
@@ -137,7 +153,9 @@ so compress it only in the next round:
 }
 ```
 
-`session` and `part` connect the files of one capture. New files are readable
+`session` and `part` connect the files of one capture. `report FILE` accepts
+them joined, oldest first, and names intervals that are missing in between. New
+files are readable
 by root only; they name processes and users. An existing file keeps its
 permissions. KryProbe refuses files that hold something else, symbolic links,
 and a file that another capture is writing.

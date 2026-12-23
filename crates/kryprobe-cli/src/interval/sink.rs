@@ -2,14 +2,19 @@
 //! Where interval records go: standard output or a file that is only ever
 //! appended to.
 
-use kryprobe_report::intervals::INTERVALS_V1;
+use kryprobe_privilege::nofollow;
+use kryprobe_report::intervals::starts_stream;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The longest `start` record that is accepted when checking an old file.
 const MAX_FIRST_LINE: u64 = 64 * 1024;
+
+/// How long a stopped capture waits for somebody to read standard output.
+const STALL_LIMIT: Duration = Duration::from_secs(5);
 
 /// A destination for blocks of whole lines.
 pub(super) enum Sink<'a> {
@@ -24,7 +29,7 @@ pub(super) enum Destination {
     Same,
     /// The name now points to another file, or to none (log rotation).
     Moved,
-    /// The file was emptied.
+    /// The file was emptied or cut.
     Emptied,
 }
 
@@ -32,36 +37,68 @@ impl Sink<'_> {
     /// Writes `block` completely and hands it to the system.
     pub(super) fn write(&mut self, block: &str) -> Result<(), String> {
         match self {
-            Sink::Stdout(out) => out
-                .write_all(block.as_bytes())
-                .and_then(|()| out.flush())
+            Sink::Stdout(out) => write_patiently(*out, block.as_bytes(), STALL_LIMIT)
                 .map_err(|err| format!("cannot write standard output: {err}")),
             Sink::File(file) => file.write(block),
         }
     }
 
     /// Looks where the next block would go.
-    pub(super) fn destination(&self) -> Result<Destination, String> {
+    pub(super) fn destination(&mut self) -> Result<Destination, String> {
         match self {
             Sink::Stdout(_) => Ok(Destination::Same),
             Sink::File(file) => file.destination(),
         }
     }
 
-    /// Continues in the file that the name points to now.
-    pub(super) fn reopen(&mut self) -> Result<(), String> {
+    /// Continues in the file that the name points to now. The old file gets
+    /// `last_line` when that file is open: it must not name a successor
+    /// that does not exist.
+    pub(super) fn move_on(&mut self, last_line: &str) -> Result<(), String> {
         if let Sink::File(file) = self {
-            *file = AppendFile::open(&file.path)?;
+            let next = AppendFile::open(&file.path)?;
+            file.write(last_line)?;
+            *file = next;
         }
         Ok(())
     }
+}
+
+/// Like `write_all`, but ends when nothing was read for `patience` and the
+/// capture was told to stop. `InterruptibleWriter` reports that state as
+/// `Interrupted`, which `write_all` would retry for ever.
+fn write_patiently(
+    out: &mut dyn Write,
+    mut block: &[u8],
+    patience: Duration,
+) -> std::io::Result<()> {
+    let mut progress = Instant::now();
+    while !block.is_empty() {
+        match out.write(block) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(taken) => {
+                block = &block[taken..];
+                progress = Instant::now();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                if progress.elapsed() >= patience {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "nobody reads it, and the capture was told to stop",
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    out.flush()
 }
 
 /// An open output file, locked against a second capture.
 pub(super) struct AppendFile {
     path: PathBuf,
     file: File,
-    /// Length after the last write; the file never gets shorter.
+    /// Length after the last write. Only somebody else makes it shorter.
     len: u64,
 }
 
@@ -70,34 +107,46 @@ impl AppendFile {
     /// records. A last line that was cut off gets its line break.
     pub(super) fn open(path: &Path) -> Result<Self, String> {
         let failed = |err: std::io::Error| format!("cannot write {}: {err}", path.display());
-        let mut file = kryprobe_privilege::nofollow::open_append_nofollow(path).map_err(failed)?;
+        let file = nofollow::open_append_nofollow(path).map_err(|err| {
+            if nofollow::is_symlink_refusal(&err) {
+                return format!("cannot write {}: it is a symbolic link", path.display());
+            }
+            failed(err)
+        })?;
         file.try_lock().map_err(|err| match err {
             std::fs::TryLockError::WouldBlock => {
                 format!("cannot write {}: another capture uses it", path.display())
             }
             std::fs::TryLockError::Error(err) => failed(err),
         })?;
-        let mut len = file.metadata().map_err(failed)?.len();
-        if len > 0 {
-            if !holds_intervals(&file).map_err(failed)? {
-                return Err(format!(
-                    "cannot write {}: it holds something else than interval records",
-                    path.display()
-                ));
-            }
-            let mut last = [0];
-            file.seek(SeekFrom::End(-1)).map_err(failed)?;
-            file.read_exact(&mut last).map_err(failed)?;
-            if last != *b"\n" {
-                file.write_all(b"\n").map_err(failed)?;
-                len += 1;
-            }
+        let len = file.metadata().map_err(failed)?.len();
+        if len > 0 && !holds_intervals(&file).map_err(failed)? {
+            return Err(format!(
+                "cannot write {}: it holds something else than interval records",
+                path.display()
+            ));
         }
-        Ok(Self {
+        let mut opened = Self {
             path: path.to_owned(),
             file,
             len,
-        })
+        };
+        opened.end_last_line().map_err(failed)?;
+        Ok(opened)
+    }
+
+    /// Adds the line break that a cut-off last line does not have.
+    fn end_last_line(&mut self) -> std::io::Result<()> {
+        if self.len > 0 {
+            let mut last = [0];
+            self.file.seek(SeekFrom::Start(self.len - 1))?;
+            self.file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                self.file.write_all(b"\n")?;
+                self.len += 1;
+            }
+        }
+        Ok(())
     }
 
     fn write(&mut self, block: &str) -> Result<(), String> {
@@ -109,16 +158,18 @@ impl AppendFile {
         Ok(())
     }
 
-    fn destination(&self) -> Result<Destination, String> {
-        let failed = |err: std::io::Error| format!("cannot check {}: {err}", self.path.display());
+    fn destination(&mut self) -> Result<Destination, String> {
+        let shown = self.path.display().to_string();
+        let failed = |err: std::io::Error| format!("cannot check {shown}: {err}");
         let open = self.file.metadata().map_err(failed)?;
         match std::fs::symlink_metadata(&self.path) {
             Ok(named) if (named.dev(), named.ino()) == (open.dev(), open.ino()) => {
-                Ok(if open.len() < self.len {
-                    Destination::Emptied
-                } else {
-                    Destination::Same
-                })
+                if open.len() >= self.len {
+                    return Ok(Destination::Same);
+                }
+                self.len = open.len();
+                self.end_last_line().map_err(failed)?;
+                Ok(Destination::Emptied)
             }
             Ok(_) => Ok(Destination::Moved),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Destination::Moved),
@@ -133,14 +184,7 @@ fn holds_intervals(file: &File) -> std::io::Result<bool> {
     BufReader::new(file)
         .take(MAX_FIRST_LINE)
         .read_until(b'\n', &mut first)?;
-    let record: serde_json::Value = match serde_json::from_slice(&first) {
-        Ok(record) => record,
-        // A capture that was killed during its very first write.
-        Err(err) => {
-            return Ok(err.is_eof() && first.starts_with(b"{\"record\":\"start\""));
-        }
-    };
-    Ok(record["schema"] == INTERVALS_V1)
+    Ok(starts_stream(&first))
 }
 
 #[cfg(test)]
@@ -156,6 +200,46 @@ mod tests {
 
     fn text(path: &Path) -> String {
         std::fs::read_to_string(path).expect("read")
+    }
+
+    /// Refuses some writes like the interruptible standard output does while
+    /// a stop signal waits and the pipe is full.
+    struct Stalling {
+        refusals: u32,
+        taken: Vec<u8>,
+    }
+
+    impl Write for Stalling {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.refusals > 0 {
+                self.refusals -= 1;
+                std::thread::sleep(Duration::from_millis(1));
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let taken = buf.len().min(7);
+            self.taken.extend_from_slice(&buf[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reader_that_stopped_reading_cannot_keep_the_capture_alive() {
+        let stalling = |refusals| {
+            let mut out = Stalling {
+                refusals,
+                taken: Vec::new(),
+            };
+            let written = write_patiently(&mut out, LINE.as_bytes(), Duration::from_millis(50));
+            (written.map_err(|err| err.kind()), out.taken)
+        };
+        assert_eq!(stalling(3), (Ok(()), LINE.as_bytes().to_vec()), "slow");
+        let (result, taken) = stalling(u32::MAX);
+        assert_eq!(result, Err(std::io::ErrorKind::TimedOut));
+        assert!(taken.is_empty());
     }
 
     #[test]
@@ -188,6 +272,7 @@ mod tests {
                 .write(LINE)
                 .expect("write");
             assert_eq!(text(&path), format!("{cut}\n{LINE}"));
+            AppendFile::open(&path).expect("once more");
         }
     }
 
@@ -207,7 +292,8 @@ mod tests {
         std::fs::write(&path, LINE).expect("prepare");
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&path, &link).expect("symlink");
-        assert!(AppendFile::open(&link).is_err(), "symlink");
+        let err = AppendFile::open(&link).err().expect("symlink");
+        assert!(err.ends_with("link: it is a symbolic link"), "{err}");
         let alias = dir.path().join("alias");
         std::fs::hard_link(&path, &alias).expect("hard link");
         assert!(AppendFile::open(&path).is_err(), "hard link");
@@ -243,8 +329,7 @@ mod tests {
         );
         std::fs::write(&path, "").expect("logrotate creates it");
         assert_eq!(sink.destination(), Ok(Destination::Moved));
-        sink.write(LINE).expect("the old file still takes a line");
-        sink.reopen().expect("reopen");
+        sink.move_on(LINE).expect("the old file still takes a line");
         assert_eq!(sink.destination(), Ok(Destination::Same));
         sink.write(LINE).expect("write");
         assert_eq!(text(&old), LINE.repeat(2));
@@ -252,5 +337,7 @@ mod tests {
 
         std::fs::write(&path, "").expect("copytruncate");
         assert_eq!(sink.destination(), Ok(Destination::Emptied));
+        sink.write(LINE).expect("write");
+        assert_eq!(sink.destination(), Ok(Destination::Same), "only once");
     }
 }

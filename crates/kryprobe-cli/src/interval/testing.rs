@@ -62,8 +62,12 @@ pub(super) struct Script<'a> {
     pub(super) readings: std::vec::IntoIter<CumulativeReading>,
     pub(super) quiescent: bool,
     pub(super) now: &'a std::cell::Cell<u64>,
+    /// Rows whose name is not known (any more).
+    pub(super) nameless: Vec<KCtxKey>,
     /// How long each reading takes.
     pub(super) read_time_ns: u64,
+    /// How long it takes to detach the hooks.
+    pub(super) detach_time_ns: u64,
     pub(super) retired: Vec<KCtxKey>,
     pub(super) finished: bool,
 }
@@ -74,7 +78,9 @@ impl<'a> Script<'a> {
             readings: readings.into_iter(),
             quiescent: true,
             now,
+            nameless: Vec::new(),
             read_time_ns: 5,
+            detach_time_ns: 0,
             retired: Vec::new(),
             finished: false,
         }
@@ -98,10 +104,10 @@ impl Counters for Script<'_> {
         self.next()
     }
 
-    fn commands(&mut self, callers: &[(u64, u32)]) -> Result<Vec<Option<String>>, LiveError> {
+    fn commands(&mut self, callers: &[KCtxKey]) -> Result<Vec<Option<String>>, LiveError> {
         Ok(callers
             .iter()
-            .map(|(_, tgid)| (*tgid != 404).then(|| format!("cmd{tgid}")))
+            .map(|key| (!self.nameless.contains(key)).then(|| format!("cmd{}", key.tgid)))
             .collect())
     }
 
@@ -113,6 +119,7 @@ impl Counters for Script<'_> {
 
     fn finish(&mut self) -> Result<FinalReading, LiveError> {
         self.finished = true;
+        self.now.set(self.now.get() + self.detach_time_ns);
         Ok(FinalReading {
             reading: self.next()?,
             quiescent: self.quiescent,
@@ -137,6 +144,10 @@ impl Clock for FakeClock<'_> {
         }
         self.now.set(until);
         Ok(None)
+    }
+
+    fn now(&self) -> Result<u64, LiveError> {
+        Ok(self.now.get())
     }
 
     fn utc(&self) -> String {

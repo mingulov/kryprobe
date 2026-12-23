@@ -241,7 +241,7 @@ impl Counters for LiveCounters<'_, '_> {
             .map_err(|err| live::backend_err("interval reading", err))
     }
 
-    fn commands(&mut self, callers: &[(u64, u32)]) -> Result<Vec<Option<String>>, LiveError> {
+    fn commands(&mut self, callers: &[KCtxKey]) -> Result<Vec<Option<String>>, LiveError> {
         self.backend
             .session_commands(self.generation, callers)
             .map_err(|err| live::backend_err("interval commands", err))
@@ -269,13 +269,18 @@ impl Clock for SystemClock {
             if host::SIGINT_SEEN.load(Ordering::Relaxed) {
                 return Ok(Some(host::stop_signal_reason()));
             }
-            let now = host::monotonic_ns()
-                .map_err(|err| LiveError::Internal(format!("interval clock: {err}")))?;
-            let Some(left) = deadline_ns.checked_sub(now).filter(|left| *left > 0) else {
+            let Some(left) = deadline_ns
+                .checked_sub(self.now()?)
+                .filter(|left| *left > 0)
+            else {
                 return Ok(None);
             };
             std::thread::sleep(Duration::from_nanos(left).min(STOP_POLL));
         }
+    }
+
+    fn now(&self) -> Result<u64, LiveError> {
+        host::monotonic_ns().map_err(|err| LiveError::Internal(format!("interval clock: {err}")))
     }
 
     fn utc(&self) -> String {

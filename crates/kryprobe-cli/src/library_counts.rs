@@ -46,6 +46,13 @@ pub(crate) fn run(
         }
     }
     let (code, value) = window.finish(host::SIGINT_SEEN.load(Ordering::Relaxed));
+    if needs_root(&value) {
+        let _ = writeln!(
+            err,
+            "library-counts: permission denied; run it as root, for example with sudo. The \
+             capabilities of `kryprobe token mint` are not enough: it needs CAP_SYS_ADMIN"
+        );
+    }
     let document = if text {
         render(&value)
     } else {
@@ -90,7 +97,13 @@ fn render(document: &Value) -> String {
         );
     }
     if entered.is_empty() {
-        text.push_str("  none observed\n");
+        text.push_str(if !quiet.is_empty() {
+            "  none observed\n"
+        } else if needs_root(document) {
+            "  nothing was counted: permission denied, run it as root\n"
+        } else {
+            "  nothing was counted\n"
+        });
     }
     // One line per reason; the functions are the useful part.
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
@@ -126,6 +139,14 @@ fn render(document: &Value) -> String {
     text
 }
 
+/// Whether the kernel refused the first step for lack of privileges. Looking
+/// up its type information by ID needs `CAP_SYS_ADMIN`.
+fn needs_root(document: &Value) -> bool {
+    const EPERM: i32 = 1;
+    let first = &document["points"][0];
+    first["state"] == "base_btf_discovery_refused" && first["errno"] == EPERM
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,7 +176,44 @@ mod tests {
             not counted, module_loaded_after_start:\n  sha512\n\
             Rows overlap and can miss entries: do not add them or add them to API returns.\n"
         );
-        let quiet = render(&json!({"requested_seconds": 1, "interrupted": false, "points": []}));
-        assert!(quiet.contains("none observed"), "{quiet}");
+    }
+
+    #[test]
+    fn nothing_counted_is_not_nothing_observed() {
+        let document = |state: &str, errno: Option<i32>, entries: Option<u64>| {
+            json!({"requested_seconds": 1, "interrupted": false, "points": [
+                {"symbol": "sha1", "state": state, "errno": errno, "observed_entries": entries},
+                {"symbol": "md5", "state": "attach_refused", "errno": 22, "observed_entries": null},
+            ]})
+        };
+        let quiet = render(&document("observed", None, Some(0)));
+        assert!(
+            quiet.contains("\n  none observed\nno entry observed:\n  sha1\n"),
+            "{quiet}"
+        );
+
+        let user = document("base_btf_discovery_refused", Some(1), None);
+        let text = render(&user);
+        assert!(!text.contains("none observed"), "{text}");
+        assert!(
+            text.contains("\n  nothing was counted: permission denied, run it as root\n"),
+            "{text}"
+        );
+        assert!(text.contains("not counted, base_btf_discovery_refused (errno 1):"));
+        assert!(needs_root(&user));
+
+        // Other reasons are not solved by root.
+        for (state, errno) in [
+            ("base_btf_unavailable", None),
+            ("base_btf_discovery_refused", Some(23)),
+            ("attach_refused", Some(1)),
+        ] {
+            let other = document(state, errno, None);
+            assert!(!needs_root(&other), "{state}");
+            assert!(
+                render(&other).contains("\n  nothing was counted\n"),
+                "{state}"
+            );
+        }
     }
 }

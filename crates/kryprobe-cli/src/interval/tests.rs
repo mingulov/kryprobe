@@ -83,7 +83,8 @@ fn intervals_follow_each_other_without_gaps_and_add_up() {
         .iter()
         .map(|interval| (interval.start_ns, interval.end_ns, interval.calls))
         .collect();
-    let at = |seconds: u64| (3 + seconds) * NANOS;
+    // The first reading takes 5 ns, and counting begins after it.
+    let at = |seconds: u64| (3 + seconds) * NANOS + 5;
     assert_eq!(
         grid,
         [(at(0), at(10), 5), (at(10), at(20), 0), (at(20), at(25), 6)]
@@ -99,19 +100,39 @@ fn intervals_follow_each_other_without_gaps_and_add_up() {
 }
 
 #[test]
+fn no_interval_covers_time_in_which_calls_were_not_measured() {
+    // Calls during the first reading can be in `calls_before_start`, and
+    // calls after the first hook is gone are not seen at all.
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&[])]);
+    script.read_time_ns = NANOS;
+    script.detach_time_ns = 2 * NANOS;
+    let (outcome, text) = play(&setup(Some(10)), &mut script, None);
+    outcome.expect("finished");
+    let Some(IntervalRecord::Start(start)) = records(&text).into_iter().next() else {
+        panic!("no start record");
+    };
+    assert_eq!(start.monotonic_ns, NANOS, "after the first reading");
+    let only = &intervals(&text)[0];
+    assert_eq!((only.start_ns, only.end_ns), (NANOS, 11 * NANOS));
+    assert_eq!(only.read_ns, 3 * NANOS, "detaching and reading");
+}
+
+#[test]
 fn a_slow_reading_does_not_shift_the_grid() {
     let now = Cell::new(0);
     let mut script = Script::new(&now, vec![reading(&[]); 5]);
     script.read_time_ns = 13 * NANOS;
-    let (outcome, text) = play(&setup(None), &mut script, Some(45 * NANOS));
+    let (outcome, text) = play(&setup(None), &mut script, Some(58 * NANOS));
     outcome.expect("finished");
     let ends: Vec<_> = intervals(&text)
         .iter()
         .map(|interval| interval.end_ns / NANOS)
         .collect();
-    // Readings take 13 s: the boundaries at 10, 20, 30 and 40 are each
-    // served as soon as the reading before them is done.
-    assert_eq!(ends, [13, 26, 39, 52]);
+    // Readings take 13 s, and counting begins after the first one. The
+    // boundaries at 23, 33, 43 and 53 are each served as soon as the
+    // reading before them is done.
+    assert_eq!(ends, [23, 36, 49, 62]);
     assert!(
         IntervalSummary::read(text.as_bytes())
             .expect("valid")
@@ -157,7 +178,7 @@ fn loss_and_missing_hooks_make_intervals_incomplete() {
 }
 
 #[test]
-fn calls_that_still_run_at_the_end_are_reported() {
+fn a_probe_that_still_runs_at_the_end_is_reported() {
     let now = Cell::new(0);
     let mut script = Script::new(&now, vec![reading(&[]), reading(&[])]);
     script.quiescent = false;
@@ -166,7 +187,7 @@ fn calls_that_still_run_at_the_end_are_reported() {
     assert_eq!((outcome.incomplete, outcome.unexplained_calls), (1, None));
     assert_eq!(
         intervals(&text)[0].loss[0].reason,
-        LossReason::CallsStillRunning
+        LossReason::ProbesStillRunning
     );
 }
 
@@ -198,15 +219,21 @@ fn ended_processes_make_room_only_after_their_last_calls_are_written() {
 #[test]
 fn names_are_only_given_when_they_belong_to_the_process() {
     let now = Cell::new(0);
+    let older = caller(1, 3);
     let mut newer = caller(1, 1);
     newer.key.start_ns += 50;
+    // The same process after it changed its user.
+    let mut as_root = newer.clone();
+    as_root.key.uid = 0;
     let mut unreadable = caller(404, 1);
     unreadable.key.cgroup = 0;
     unreadable.key.start_ns = 0;
+    let nameless = vec![older.key, as_root.key, unreadable.key];
     let mut script = Script::new(
         &now,
-        vec![reading(&[]), reading(&[caller(1, 3), newer, unreadable])],
+        vec![reading(&[]), reading(&[older, newer, as_root, unreadable])],
     );
+    script.nameless = nameless;
     let (outcome, text) = play(&setup(Some(10)), &mut script, None);
     outcome.expect("finished");
     let rows: Vec<_> = records(&text)
@@ -220,9 +247,10 @@ fn names_are_only_given_when_they_belong_to_the_process() {
         .iter()
         .map(|row| (row.calls, row.comm.as_deref()))
         .collect();
-    assert_eq!(names, [(3, None), (1, Some("cmd1")), (1, None)]);
-    assert_eq!(rows[2].cgroup_id, None);
-    assert_eq!(rows[2].process_start_ns, None);
+    let cmd1 = (1, Some("cmd1"));
+    assert_eq!(names, [(3, None), cmd1, cmd1, (1, None)]);
+    assert_eq!(rows[3].cgroup_id, None);
+    assert_eq!(rows[3].process_start_ns, None);
 }
 
 #[test]
@@ -238,10 +266,12 @@ fn a_row_without_an_algorithm_stops_the_capture() {
     assert!(!summary.is_complete());
 }
 
-/// Renames the output file while the capture waits.
+/// Does something to the output file while the capture waits for its second
+/// interval.
 struct Rotating<'a> {
     clock: FakeClock<'a>,
     path: &'a Path,
+    rotate: fn(&Path),
     waits: u32,
 }
 
@@ -249,9 +279,13 @@ impl Clock for Rotating<'_> {
     fn wait_until(&mut self, deadline_ns: u64) -> Result<Option<&'static str>, LiveError> {
         self.waits += 1;
         if self.waits == 2 {
-            std::fs::rename(self.path, self.path.with_extension("1")).expect("rotate");
+            (self.rotate)(self.path);
         }
         self.clock.wait_until(deadline_ns)
+    }
+
+    fn now(&self) -> Result<u64, LiveError> {
+        self.clock.now()
     }
 
     fn utc(&self) -> String {
@@ -259,10 +293,8 @@ impl Clock for Rotating<'_> {
     }
 }
 
-#[test]
-fn a_rotated_file_and_its_successor_are_both_whole() {
-    let dir = kryprobe_testkit::TempDir::named("interval-rotate").expect("temp dir");
-    let path = dir.path().join("crypto.jsonl");
+/// Three intervals into a file that `rotate` changes during the second one.
+fn drive_rotating(path: &Path, rotate: fn(&Path)) -> Result<Outcome, Failure> {
     let now = Cell::new(0);
     let mut script = Script::new(
         &now,
@@ -278,25 +310,83 @@ fn a_rotated_file_and_its_successor_are_both_whole() {
             now: &now,
             signal_at_ns: None,
         },
-        path: &path,
+        path,
+        rotate,
         waits: 0,
     };
-    let sink = Sink::File(AppendFile::open(&path).expect("open"));
-    drive(&setup(Some(30)), &mut script, &mut clock, sink, false).expect("finished");
+    let sink = Sink::File(AppendFile::open(path).expect("open"));
+    drive(&setup(Some(30)), &mut script, &mut clock, sink, false)
+}
+
+fn numbered_calls(text: &str) -> Vec<(u64, u64)> {
+    intervals(text)
+        .iter()
+        .map(|one| (one.seq, one.calls))
+        .collect()
+}
+
+#[test]
+fn a_rotated_file_and_its_successor_are_both_whole() {
+    let dir = kryprobe_testkit::TempDir::named("interval-rotate").expect("temp dir");
+    let path = dir.path().join("crypto.jsonl");
+    drive_rotating(&path, |path| {
+        std::fs::rename(path, path.with_extension("1")).expect("rotate");
+    })
+    .expect("finished");
     let old = std::fs::read_to_string(path.with_extension("1")).expect("old file");
     let new = std::fs::read_to_string(&path).expect("new file");
-    let calls = |text: &str| {
-        intervals(text)
-            .iter()
-            .map(|one| (one.seq, one.calls))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(calls(&old), [(1, 1)]);
-    assert_eq!(calls(&new), [(2, 2), (3, 4)]);
+    assert_eq!(numbered_calls(&old), [(1, 1)]);
+    assert_eq!(numbered_calls(&new), [(2, 2), (3, 4)]);
     for text in [old, new] {
         let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
         assert!(summary.is_complete());
     }
+}
+
+#[test]
+fn a_file_without_a_successor_does_not_claim_one() {
+    let dir = kryprobe_testkit::TempDir::named("interval-no-successor").expect("temp dir");
+    let path = dir.path().join("crypto.jsonl");
+    let failure = drive_rotating(&path, |path| {
+        std::fs::rename(path, path.with_extension("1")).expect("rotate");
+        std::fs::write(path, "my notes\n").expect("foreign file");
+    })
+    .expect_err("no place to continue");
+    assert_eq!(failure.finished_intervals, 1);
+    assert_eq!(std::fs::read(&path).expect("foreign file"), b"my notes\n");
+    let old = std::fs::read_to_string(path.with_extension("1")).expect("old file");
+    let summary = IntervalSummary::read(old.as_bytes()).expect("valid");
+    assert!(!summary.is_complete(), "{old}");
+}
+
+#[test]
+fn an_emptied_file_gets_one_new_start() {
+    let dir = kryprobe_testkit::TempDir::named("interval-emptied").expect("temp dir");
+    let path = dir.path().join("crypto.jsonl");
+    drive_rotating(&path, |path| {
+        std::fs::write(path, "").expect("copytruncate");
+    })
+    .expect("finished");
+    let text = std::fs::read_to_string(&path).expect("file");
+    assert_eq!(text.matches("\"record\":\"start\"").count(), 1, "{text}");
+    assert_eq!(numbered_calls(&text), [(2, 2), (3, 4)]);
+    let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
+    assert!(summary.is_complete());
+}
+
+#[test]
+fn a_file_cut_inside_a_line_stays_readable() {
+    let dir = kryprobe_testkit::TempDir::named("interval-cut").expect("temp dir");
+    let path = dir.path().join("crypto.jsonl");
+    drive_rotating(&path, |path| {
+        let file = std::fs::File::options().write(true).open(path);
+        file.and_then(|file| file.set_len(700)).expect("cut");
+    })
+    .expect("finished");
+    let text = std::fs::read_to_string(&path).expect("file");
+    let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
+    assert!(!summary.is_complete(), "interval 1 is gone");
+    assert!(summary.render().contains("part 2: 2 intervals"), "{text}");
 }
 
 /// Accepts a number of writes, then fails like a closed pipe.

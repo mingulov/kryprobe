@@ -141,6 +141,9 @@ fn workload_schema_of(value: &serde_json::Value) -> Option<SniffClass> {
 /// Classifies one raw first-non-blank line (terminator included or
 /// not): an exact schema-id match routes, anything else defers.
 fn classify_first_line(line: &[u8]) -> SniffClass {
+    if kryprobe_report::intervals::starts_stream(line) {
+        return SniffClass::Intervals;
+    }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
         return SniffClass::Other;
     };
@@ -159,7 +162,6 @@ fn classify_first_line(line: &[u8]) -> SniffClass {
         Some(schema) if schema == kryprobe_report::validate::workload_v3::SCHEMA_ID => {
             SniffClass::WorkloadV3
         }
-        Some(kryprobe_report::intervals::INTERVALS_V1) => SniffClass::Intervals,
         Some(kryprobe_report::validate::workload_v4::SCHEMA_ID) => SniffClass::WorkloadV4,
         Some(kryprobe_report::validate::workload_v4::FINAL_SCHEMA_ID) => SniffClass::WorkloadV5,
         Some(kryprobe_report::validate::api_return_session_v1::SCHEMA_ID) => {
@@ -2044,6 +2046,8 @@ mod tests {
             (format!("{start}{end}"), 0),
             (start.to_owned(), 3),
             (format!("{start}{end}{end}"), 2),
+            // The capture before this one died in its very first write.
+            (format!("{}\n{start}{end}", &start[..40]), 3),
         ];
         for (text, expected) in cases {
             std::fs::write(&file, &text).expect("write");
