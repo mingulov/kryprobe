@@ -48,8 +48,8 @@ const SNIFF_BUDGET: usize = kryprobe_report::MAX_VALIDATE_LINE_BYTES + 2;
 
 /// Saved-human interruption marker (v0.4.0 B3): a cmd_report-owned
 /// suffix for saved human surfaces (live `--out` human text and
-/// replayed interrupted reports) — never in the shared renderers, so
-/// `watch` and `render_text` stay byte-identical.
+/// replayed interrupted reports) — never in the shared workload
+/// renderers, whose bytes do not depend on the interruption.
 const INTERRUPTED_WINDOW_LINE: &str = "window: interrupted (partial window)\n";
 
 /// `report FILE` dispatch: the first non-blank line's exact
@@ -477,7 +477,7 @@ fn live_validated(outcome: &LiveOutcome) -> bool {
 /// `complete` even when coverage is partial — validation rides the
 /// verdict/exit, not the state), durations and stop reason ride the capture facts (an
 /// absent window renders `unknown`/`none` — never fabricated).
-fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
+pub(crate) fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
     let window = outcome.capture_window.as_ref();
     WorkloadWindow {
         state: if outcome.interrupted || outcome.closing_failure().is_some() {

@@ -865,7 +865,9 @@ fn build_release_builds_cold_target_dir() {
 
 /// `--dest` accepts relative and absolute directories: both stage a
 /// pin-enforced release. The relative form is resolved against the
-/// caller's directory before the script changes directory.
+/// caller's directory before the script changes directory; the
+/// absolute form goes through a symlinked directory, which the staged
+/// binary reports by its physical path.
 #[test]
 fn build_release_accepts_relative_and_absolute_dest() {
     let scratch = kryprobe_testkit::TempDir::named("dest-paths").expect("scratch");
@@ -879,7 +881,8 @@ fn build_release_accepts_relative_and_absolute_dest() {
         "relative --dest stages: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let abs = scratch.path().join("abs-pkg");
+    std::os::unix::fs::symlink(".", scratch.path().join("link")).expect("link");
+    let abs = scratch.path().join("link/abs-pkg");
     assert!(abs.is_absolute(), "test premise: absolute control");
     let out = run(Command::new("sh").arg(&script).args(["--dest"]).arg(&abs));
     assert!(
