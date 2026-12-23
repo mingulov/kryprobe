@@ -331,7 +331,8 @@ SPINE_SRC=
 FIXTURE_DIGEST=
 SPINE_DIGEST=
 if [ -n "$STAGE" ]; then
-    STAGE_ABS=$(CDPATH='' cd "$STAGE" && pwd) || {
+    # Physical path: the staged binary reports its own location that way.
+    STAGE_ABS=$(CDPATH='' cd "$STAGE" && pwd -P) || {
         echo "install.sh: stage is not a directory: $STAGE" >&2
         exit 1
     }

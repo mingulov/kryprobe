@@ -93,7 +93,7 @@ if [ ! -d "$DEST_PARENT" ]; then
     echo "build-release.sh: dest parent missing: $DEST_PARENT" >&2
     exit 1
 fi
-DEST="$(CDPATH='' cd -- "$DEST_PARENT" && pwd)/$(basename -- "$DEST")"
+DEST="$(CDPATH='' cd -- "$DEST_PARENT" && pwd -P)/$(basename -- "$DEST")"
 # Caller-relative cargo: a $CARGO/--cargo spelling containing `/`
 # resolves against the caller's directory, but both build phases and
 # verification run after `cd` — absolutize the parent now, before the

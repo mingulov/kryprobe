@@ -532,6 +532,22 @@ fn stage_upgrade_does_not_modify_hardlinked_old_payloads() {
     }
 }
 
+/// The staged binary reports its physical location, so a stage reached
+/// through a symlinked directory (`/home` on image-based Fedora, a
+/// linked build directory) must be compared by its physical path.
+#[test]
+fn stage_below_a_symlinked_directory_installs() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    tree.stage("real/stage");
+    std::os::unix::fs::symlink("real", tree.root.join("link")).expect("link");
+    let out = tree.install_stage(&tree.root.join("link/stage"));
+    assert!(
+        out.status.success(),
+        "exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The installer explains that the helper is part of the stage.
 #[test]
 fn stage_help_names_the_helper() {
