@@ -131,7 +131,7 @@ fn sockaddr_alg(salg_type: &str, name: &str) -> [u8; 88] {
 /// `socket(AF_ALG, SOCK_SEQPACKET)` + `bind` to `type(name)`.
 fn alg_bind(salg_type: &'static str, name: &'static str) -> Result<AlgFd, CanaryError> {
     // SAFETY: plain socket creation; no pointers.
-    let fd = unsafe { libc::socket(libc::AF_ALG, libc::SOCK_SEQPACKET, 0) };
+    let fd = unsafe { libc::socket(libc::AF_ALG, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(CanaryError::Syscall {
             stage: "socket",
@@ -167,7 +167,14 @@ fn alg_bind(salg_type: &'static str, name: &'static str) -> Result<AlgFd, Canary
 /// `accept(tfm)` (one op socket per issuance).
 fn op_socket(tfm: &AlgFd) -> Result<AlgFd, CanaryError> {
     // SAFETY: no address capture.
-    let op = unsafe { libc::accept(tfm.0, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let op = unsafe {
+        libc::accept4(
+            tfm.0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            libc::SOCK_CLOEXEC,
+        )
+    };
     if op < 0 {
         return Err(CanaryError::Syscall {
             stage: "accept",
