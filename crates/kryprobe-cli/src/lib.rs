@@ -7,6 +7,9 @@
 //! artifacts, uninstalled backends); 10 confirmed policy violation
 //! (`check` only).
 
+// A write error on stderr must not end a capture: use `note!`.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 pub mod args;
 mod args_sub;
 pub mod boot;

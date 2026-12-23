@@ -126,7 +126,7 @@ pub type TickProgress = dyn Fn(u64, u64, u64);
 /// (4B-M4: stderr stays human-only outside JSON mode).
 fn emit_audit(json_audit: bool, line: &str) {
     if json_audit {
-        eprintln!("{line}");
+        kryprobe_privilege::note!("{line}");
     }
 }
 
@@ -285,7 +285,7 @@ fn note_setup_without_ops(observations: &[NativeObservation]) {
         } else {
             drift.join(", ")
         };
-        eprintln!(
+        kryprobe_privilege::note!(
             "kryprobe: note: transform setup captured but zero operation rows — \
              idle transforms, or traffic on unhookable paths \
              (hooks missing here: {missing}; incompatible here: {drift})"
@@ -298,9 +298,9 @@ fn note_setup_without_ops(observations: &[NativeObservation]) {
 pub struct LiveConfig {
     /// Capture source; only [`LIVE_SOURCE`] is supported.
     pub source: String,
-    /// Window length; `None` runs until SIGINT or closed stdin. SIGINT
-    /// is caught (4B-M5): the session finalizes, renders the partial
-    /// window, and exits 3. Closed stdin stops gracefully through a
+    /// Window length; `None` runs until SIGINT, SIGTERM or closed stdin.
+    /// The signals are caught (4B-M5): the session finalizes, renders the
+    /// partial window, and exits 3. Closed stdin stops gracefully through a
     /// watcher thread sharing the session stop flag. A finite window
     /// must be nonzero and representable by the monotonic clock.
     pub duration_secs: Option<u64>,
@@ -1330,7 +1330,9 @@ pub(crate) fn report_attach(
         .iter()
         .chain(coverage.route.missing.iter())
     {
-        eprintln!("kryprobe: note: hook {name} unavailable on this kernel (no BTF)");
+        kryprobe_privilege::note!(
+            "kryprobe: note: hook {name} unavailable on this kernel (no BTF)"
+        );
     }
     for drift in coverage
         .core
@@ -1345,13 +1347,14 @@ pub(crate) fn report_attach(
                 .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
         )
     {
-        eprintln!(
+        kryprobe_privilege::note!(
             "kryprobe: note: hook {} present but incompatible (not attached): {}",
-            drift.0, drift.1
+            drift.0,
+            drift.1
         );
     }
     for darken in &coverage.darkened {
-        eprintln!(
+        kryprobe_privilege::note!(
             "kryprobe: note: {} family darkened by layout (hooks validated, not attached): {}",
             darken.family.display(),
             darken.reason
@@ -2840,7 +2843,7 @@ fn drive_session_inner(
                 u64::from(snap.drops),
             );
         }
-        eprintln!(
+        kryprobe_privilege::note!(
             "{}",
             telemetry_tick_line(barrier_id, snap.lagmax_ns.map(|ns| ns / 1000))
         );
@@ -2955,7 +2958,7 @@ fn drive_session_inner(
         concrete.and_then(|c| c.session_miss_terminal(generation).ok())
     };
     if let Some(misses) = &api_misses {
-        eprintln!("{}", telemetry_miss_line(misses));
+        kryprobe_privilege::note!("{}", telemetry_miss_line(misses));
     }
     let kernel_misses = api_misses.as_ref().and_then(measured_misses);
     let reconcile = reconcile_terminal_sample(
@@ -3326,7 +3329,7 @@ fn drive_lifecycle_session_inner(
             }
             // R1 drain-lag telemetry (machine-readable; the progress
             // line above stays human-only by contract).
-            eprintln!(
+            kryprobe_privilege::note!(
                 "{}",
                 telemetry_tick_line(barrier_id, display_lagmax_ns.map(|ns| ns / 1000))
             );
@@ -3479,7 +3482,7 @@ fn drive_lifecycle_session_inner(
     // R1 occupancy telemetry (machine-readable): the ledger
     // equation + close backlog. Emitted after the span closes
     // (telemetry never measures itself).
-    eprintln!(
+    kryprobe_privilege::note!(
         "{}",
         telemetry_detail_occupancy_line(
             lifecycle_totals.admitted,
@@ -3701,6 +3704,22 @@ pub fn run_live_capture_with_registry(
     }
 }
 
+/// Makes Ctrl-C and, with `sigterm`, a plain `kill`, `timeout` or
+/// `systemctl stop` end the window with its evidence. Without this the
+/// signal kills the process and everything captured so far is lost.
+fn arm_stop_signals(sigterm: bool) -> Result<(), LiveError> {
+    use kryprobe_privilege::host::{install_sigint_flag, install_sigterm_flag};
+    install_sigint_flag()
+        .and_then(|()| {
+            if sigterm {
+                install_sigterm_flag()
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|err| LiveError::Internal(format!("live stop-signal handler: {err}")))
+}
+
 /// Lifecycle orchestrator (T06 item 4 twin of [`run_live_session`]):
 /// the same bring-up machine (`Created -> Qualified -> Discovering
 /// -> Attaching`) over the lifecycle object + concrete backend, then
@@ -3796,10 +3815,9 @@ fn run_lifecycle_session_inner(
         &audit_attach_line(attached_points, expected_points),
     );
     // Stop machinery: a session-local flag; the stdin watcher feeds it
-    // for unbounded runs, and the SIGINT recorder (4B-M5) ends any run
-    // with finalize + partial render + exit 3 instead of dying.
-    kryprobe_privilege::host::install_sigint_flag()
-        .map_err(|err| LiveError::Internal(format!("live SIGINT handler: {err}")))?;
+    // for unbounded runs, and a stop signal (4B-M5) ends any run with
+    // finalize + partial render + exit 3 instead of dying.
+    arm_stop_signals(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     if cfg.duration_secs.is_none() {
         let _watcher = spawn_stdin_watcher(std::io::stdin(), Arc::clone(&stop))?;
@@ -3810,7 +3828,7 @@ fn run_lifecycle_session_inner(
     let mut production = RealLifecycleSensor::new(concrete);
     // 4B-M5 liveness line (stderr, human-only/unstable — never script on it).
     let progress = |tick: u64, rows: u64, records: u64| {
-        eprintln!("kryprobe: progress tick={tick} rows={rows} records={records}");
+        kryprobe_privilege::note!("kryprobe: progress tick={tick} rows={rows} records={records}");
     };
     drive_lifecycle_session(
         cfg,
@@ -4390,8 +4408,9 @@ fn run_live_session_inner(
             expected_points,
             &coverage,
         );
-        kryprobe_privilege::host::install_sigint_flag()
-            .map_err(|err| LiveError::Internal(format!("live SIGINT handler: {err}")))?;
+        // A readiness hook arms SIGTERM itself once the capture is live
+        // (see `boot::production_capture`).
+        arm_stop_signals(hook.is_none())?;
         let stop = Arc::new(AtomicBool::new(false));
         if cfg.duration_secs.is_none() {
             let _watcher = spawn_stdin_watcher(std::io::stdin(), Arc::clone(&stop))?;
@@ -4401,7 +4420,7 @@ fn run_live_session_inner(
         if gated {
             let attach_ms = stamp()?.saturating_sub(attach_start_ns) / 1_000_000;
             if attach_ms > canary::ATTACH_WAIT_SECS * 1000 {
-                eprintln!(
+                kryprobe_privilege::note!(
                     "kryprobe: note: attach took {attach_ms}ms (budget {}s)",
                     canary::ATTACH_WAIT_SECS
                 );
@@ -4499,7 +4518,7 @@ fn run_live_session_inner(
                     }) {
                         Ok(session) => Some(Box::new(session)),
                         Err(assembly_err) => {
-                            eprintln!(
+                            kryprobe_privilege::note!(
                                 "kryprobe: note: refused-session retention failed ({assembly_err}); receipt rides the error"
                             );
                             None
@@ -4524,7 +4543,7 @@ fn run_live_session_inner(
             }
         }
         let progress = |tick: u64, rows: u64, drops: u64| {
-            eprintln!("kryprobe: progress tick={tick} rows={rows} drops={drops}");
+            kryprobe_privilege::note!("kryprobe: progress tick={tick} rows={rows} drops={drops}");
         };
         let mut outcome = drive_session_after_gate(
             cfg,
@@ -4543,13 +4562,13 @@ fn run_live_session_inner(
             canary::CompletionRoute::for_receipt(canary_receipt.as_ref())?,
         )?;
         if let Ok(occupancy) = concrete.session_occupancy(generation) {
-            eprintln!("{}", telemetry_occupancy_line(&occupancy));
+            kryprobe_privilege::note!("{}", telemetry_occupancy_line(&occupancy));
         }
         // M1 terminal ctx account (same frozen maps, next line): a
         // session-state failure omits the line and the M1 judge fails
         // the leg closed (no attribution evidence, no validity).
         if let Ok(ctx) = concrete.session_ctx_terminal(generation) {
-            eprintln!("{}", telemetry_ctx_line(&ctx));
+            kryprobe_privilege::note!("{}", telemetry_ctx_line(&ctx));
         }
         outcome.workload_preflight = workload_preflight;
         // M1 workload join: the post-finish `KCTX` walk (same frozen
@@ -4574,7 +4593,7 @@ fn run_live_session_inner(
                     reason: "miss terminal read refused (fence unproven)".to_owned(),
                 },
             };
-            eprintln!("{}", telemetry_miss_line(&misses));
+            kryprobe_privilege::note!("{}", telemetry_miss_line(&misses));
             if let Some(reconcile) = outcome.terminal_reconcile.as_mut() {
                 reconcile.kernel_misses = measured_misses(&misses);
             }
@@ -4594,7 +4613,7 @@ fn run_live_session_inner(
             let retain_session = gated && canary_receipt.is_some();
             match join_workload_capture(outcome.workload_terminal.as_ref(), walk, retain_session)? {
                 WorkloadJoinOutcome::AttributionUnavailable(detail) => {
-                    eprintln!(
+                    kryprobe_privilege::note!(
                         "kryprobe: note: workload attribution unavailable ({detail}); session retained"
                     );
                     outcome.workload_attribution_error = Some(detail);
@@ -4613,7 +4632,7 @@ fn run_live_session_inner(
                             capture.len_join = Some(LenJoin::from_snapshots(&ctx_rows, snap));
                         }
                         Err(err) => {
-                            eprintln!(
+                            kryprobe_privilege::note!(
                                 "kryprobe: note: length evidence unavailable ({err}); workload report omits P2/P3 fields"
                             );
                         }

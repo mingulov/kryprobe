@@ -263,7 +263,7 @@ pub fn arm_lifecycle_config(
     if let Some(config) = field_config {
         let word = [bytes[84], bytes[85], bytes[86], bytes[87]];
         let present = u32::from_le_bytes(word) != 0;
-        eprintln!(
+        crate::note!(
             "{}",
             crate::perf_fields::render_evidence(
                 config,

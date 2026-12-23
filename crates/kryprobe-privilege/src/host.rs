@@ -85,8 +85,8 @@ pub fn install_sigint_flag() -> std::io::Result<()> {
 }
 
 /// Makes SIGTERM end the window like SIGINT does: the capture
-/// finalizes and keeps its evidence instead of dying with it. Opt-in
-/// for service-managed captures (`boot capture` arms it once live).
+/// finalizes and keeps its evidence instead of dying with it. Separate
+/// from SIGINT because `boot capture` arms it only once live.
 pub fn install_sigterm_flag() -> std::io::Result<()> {
     install_stop_flag(libc::SIGTERM)
 }
@@ -103,6 +103,25 @@ fn install_stop_flag(signal: libc::c_int) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Writes one diagnostic line to stderr. Unlike `eprintln!` it never
+/// panics: a closed pipe or a full disk behind stderr must not end a
+/// running capture, whose evidence goes somewhere else.
+pub fn note_line(line: std::fmt::Arguments<'_>) {
+    write_note(&mut std::io::stderr().lock(), line);
+}
+
+fn write_note(stderr: &mut dyn std::io::Write, line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(stderr, "{line}");
+}
+
+/// [`host::note_line`](crate::host::note_line) with `format!` arguments.
+#[macro_export]
+macro_rules! note {
+    ($($arg:tt)*) => {
+        $crate::host::note_line(::std::format_args!($($arg)*))
+    };
 }
 
 /// `CLOCK_MONOTONIC` now in nanoseconds (unprivileged; the ring-clock
@@ -403,6 +422,18 @@ mod tests {
     /// raisers would deliver SIGINT under another test's restored
     /// default and kill the test binary).
     static SIGINT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_note_survives_an_unwritable_stderr() {
+        let mut full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("opens");
+        super::write_note(&mut full, format_args!("lost"));
+        let mut kept = Vec::new();
+        super::write_note(&mut kept, format_args!("tick={}", 1));
+        assert_eq!(kept, b"tick=1\n");
+    }
 
     #[test]
     fn device_major_minor_splits_known_devices() {

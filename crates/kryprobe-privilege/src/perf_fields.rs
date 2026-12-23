@@ -234,7 +234,7 @@ pub fn active_config() -> Option<FieldConfig> {
     match parse_config(&raw) {
         Some(config) => Some(config),
         None => {
-            eprintln!(
+            crate::note!(
                 "kryprobe: WARNING: {ENV_VAR}={raw:?} is not a known field config; keeping legacy gates"
             );
             None

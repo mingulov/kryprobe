@@ -236,7 +236,7 @@ impl ReadinessProgress {
         }
         self.open = Some((state, now_ns));
         if self.emit {
-            eprintln!("kryprobe: readiness state={state}");
+            kryprobe_privilege::note!("kryprobe: readiness state={state}");
         }
     }
 
@@ -408,21 +408,21 @@ fn live_line(receipt: &CanaryReceipt) -> Option<String> {
 /// Emits the live terminal line (human stderr, P2D owns render).
 pub fn emit_live(receipt: &CanaryReceipt) {
     if let Some(line) = live_line(receipt) {
-        eprintln!("{line}");
+        kryprobe_privilege::note!("{line}");
     }
 }
 
 /// Emits the refusal terminal line (spike UX: stderr `not live: …`).
 pub fn emit_not_live(receipt: &CanaryReceipt) {
     if let Some(reason) = &receipt.failure_reason {
-        eprintln!("kryprobe: not live: {reason}");
+        kryprobe_privilege::note!("kryprobe: not live: {reason}");
     }
 }
 
 /// Emits the stopped-before-decision line (not a refusal — the gate never
 /// decided, so no `failure_reason` vocabulary applies).
 pub fn emit_stopped() {
-    eprintln!(
+    kryprobe_privilege::note!(
         "kryprobe: readiness: session stopped before the canary decided (no live declaration)"
     );
 }

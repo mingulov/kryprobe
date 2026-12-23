@@ -8,6 +8,9 @@
 //! Program identities live in [`kryprobe_core::ProgramId`]
 //! (re-exported here for convenience).
 
+// A write error on stderr must not end a capture: use `note!`.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 pub mod attach;
 pub mod bpfloader;
 pub mod bpfselftest;

@@ -2222,7 +2222,7 @@ pub fn load_kcrypto_staged_sized(
     // only). The api-returns sensor never consults LCFG, so
     // tfm_flags_present reports 0 (inactive on this profile).
     if let Some(config) = field_config {
-        eprintln!(
+        crate::note!(
             "{}",
             crate::perf_fields::render_evidence(
                 config,
@@ -2237,7 +2237,7 @@ pub fn load_kcrypto_staged_sized(
         // this line + the gate words above + row counts). Unmasked
         // configs print nothing further.
         if let Some(line) = crate::perf_fields::render_unattached_masked(config) {
-            eprintln!("{line}");
+            crate::note!("{line}");
         }
     }
     // AF round 3: carry the gated triples across the stage

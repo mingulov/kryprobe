@@ -507,7 +507,7 @@ pub fn fips_compliance_bit_config() -> Option<u32> {
     match parsed {
         Ok(bit) => Some(bit),
         Err(_) => {
-            eprintln!(
+            crate::note!(
                 "kryprobe: WARNING: KRYPROBE_FIPS_COMPLIANCE_BIT is not a u32 \
                  (decimal or 0x hex); treating the FIPS bit as unsupplied \
                  (fips=unknown on every row)"
@@ -640,7 +640,7 @@ impl SensorCore {
                     self.fips_provenance = FipsBitProvenance::Supplied { bit: raw };
                 }
                 Err(err) => {
-                    eprintln!(
+                    crate::note!(
                         "kryprobe: WARNING: candidate FIPS-compliance bit \
                          {raw:#x} refused per-kernel proof ({err}); treating the bit as \
                          unsupplied (fips=unknown on every row)"
@@ -650,7 +650,7 @@ impl SensorCore {
                 }
             },
             None => {
-                eprintln!(
+                crate::note!(
                     "kryprobe: WARNING: no per-target FIPS-compliance bit supplied \
                      at sensor bring-up (KRYPROBE_FIPS_COMPLIANCE_BIT unset); \
                      bit unsupplied — fips=unknown on every row"
