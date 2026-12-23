@@ -306,23 +306,22 @@ pub fn read_boot_id_from(proc_root: &Path) -> Result<String, String> {
 /// overrides and never touch process env.
 pub fn resolve_layout(overrides: &LayoutOverrides) -> Result<BootLayout, LayoutError> {
     let run_root = overrides.run_root.clone().unwrap_or_else(|| {
-        std::env::var(BOOT_ENV_RUN_ROOT)
-            .ok()
+        std::env::var_os(BOOT_ENV_RUN_ROOT)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(BOOT_RUN_ROOT))
     });
     let store_root = overrides.store_root.clone().unwrap_or_else(|| {
-        std::env::var(BOOT_ENV_STORE_ROOT)
-            .ok()
+        std::env::var_os(BOOT_ENV_STORE_ROOT)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(BOOT_STORE_ROOT))
     });
     let boot_id = match overrides.boot_id.clone() {
         Some(id) => id,
-        None => match std::env::var(BOOT_ENV_BOOT_ID)
-            .ok()
+        // A lossy id carries U+FFFD, which the validation refuses.
+        None => match std::env::var_os(BOOT_ENV_BOOT_ID)
+            .map(|v| v.to_string_lossy().into_owned())
             .filter(|v| !v.is_empty())
         {
             Some(id) => id,
@@ -3944,6 +3943,29 @@ mod tests {
             std::env::remove_var(BOOT_ENV_RUN_ROOT);
             std::env::remove_var(BOOT_ENV_STORE_ROOT);
             std::env::remove_var(BOOT_ENV_BOOT_ID);
+        }
+        // A root that is not UTF-8 is still the operator's choice:
+        // falling back would put evidence where nobody looks.
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = std::ffi::OsStr::from_bytes(b"/env/\xff");
+        for name in [BOOT_ENV_RUN_ROOT, BOOT_ENV_STORE_ROOT, BOOT_ENV_BOOT_ID] {
+            // SAFETY: same lock.
+            unsafe { std::env::set_var(name, odd) };
+        }
+        let explicit_id = LayoutOverrides {
+            boot_id: Some(TEST_BOOT_ID.to_owned()),
+            ..LayoutOverrides::default()
+        };
+        let layout = resolve_layout(&explicit_id).expect("resolves");
+        assert_eq!(layout.run_root.as_os_str(), odd);
+        assert_eq!(layout.store_root.as_os_str(), odd);
+        assert!(matches!(
+            resolve_layout(&LayoutOverrides::default()),
+            Err(LayoutError::InvalidBootId(_))
+        ));
+        for name in [BOOT_ENV_RUN_ROOT, BOOT_ENV_STORE_ROOT, BOOT_ENV_BOOT_ID] {
+            // SAFETY: same lock.
+            unsafe { std::env::remove_var(name) };
         }
         // Defaults (real /proc id — readable unprivileged).
         let default = resolve_layout(&LayoutOverrides::default()).expect("resolves");
