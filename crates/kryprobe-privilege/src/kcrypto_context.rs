@@ -85,9 +85,9 @@ pub fn read_start_marker(pid: u32) -> Option<u64> {
     let file = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
     file.take(64 * 1024).read_to_end(&mut buf).ok()?;
-    let text = std::str::from_utf8(&buf).ok()?;
-    // Field 1 is `(comm)` and may contain spaces/parens: the fields
-    // after it start past the LAST `)`.
+    // Field 1 is `(comm)`: raw bytes that need not be UTF-8 and may
+    // contain spaces/parens. The fields after it start past the LAST `)`.
+    let text = String::from_utf8_lossy(&buf);
     let after = text.rsplit(')').next()?;
     let mut fields = after.split_whitespace();
     // Fields 3..=21 precede field 22 (9 fields to skip after `)`:

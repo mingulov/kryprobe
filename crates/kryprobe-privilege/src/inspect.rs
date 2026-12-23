@@ -81,14 +81,16 @@ fn map_io(stage: &'static str, err: std::io::Error) -> InspectError {
     }
 }
 
-/// Read one `/proc` file with a hard byte cap.
+/// Read one `/proc` file with a hard byte cap. Process names and mapped
+/// paths are raw bytes and the cap can split a character, so decoding is
+/// lossy: every field used here is ASCII.
 fn read_capped(path: &str, stage: &'static str) -> Result<String, InspectError> {
     let file = std::fs::File::open(path).map_err(|err| map_io(stage, err))?;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(READ_CAP)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|err| map_io(stage, err))?;
-    Ok(text)
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Parse field 22 (starttime) from `/proc/<pid>/stat` text.
@@ -208,5 +210,43 @@ mod tests {
             Err(InspectError::TargetGone)
         );
         assert_eq!(inspect_pid(u32::MAX), Err(InspectError::TargetGone));
+    }
+
+    /// A process name is raw bytes (the kernel also cuts it at 15, which
+    /// can split a character): a readable target must not be reported as
+    /// denied because of its name.
+    #[test]
+    fn target_with_a_non_utf8_name_is_not_denied() {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", r"printf '\377x' > /proc/$$/comm; echo ready; read x"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh spawns");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("child reports");
+        let comm = std::fs::read(format!("/proc/{}/comm", child.id())).expect("comm reads");
+        let inspected = inspect_pid(child.id());
+        let marker = crate::kcrypto_context::read_start_marker(child.id());
+        drop(child.stdin.take());
+        child.wait().expect("child reaps");
+        assert_eq!(comm, b"\xffx\n", "the child really has the raw name");
+        let snapshot = inspected.expect("a same-uid target is readable");
+        assert_eq!(marker, Some(snapshot.starttime));
+    }
+
+    /// The byte cap can end a read inside a multi-byte path character.
+    #[test]
+    fn capped_read_may_end_inside_a_character() {
+        let scratch = kryprobe_testkit::TempDir::named("inspect-cap").expect("scratch");
+        let path = scratch.path().join("maps");
+        let mut text = "a".repeat(READ_CAP as usize - 1);
+        text.push('\u{e9}');
+        std::fs::write(&path, &text).expect("write");
+        let read = read_capped(path.to_str().expect("utf-8 path"), "maps");
+        assert_eq!(read.expect("readable").lines().count(), 1);
     }
 }
