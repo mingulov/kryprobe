@@ -296,8 +296,8 @@ Arguments must be valid UTF-8 (exit 2).
   truncated evidence never exits 0. Nonzero commands keep their own
   code (still nonzero, still honest).
 
-- Live sessions and SIGINT (4B-M5): Ctrl-C never kills a capture
-  mid-flight. The session finalizes, renders the partial window it
+- Live sessions and SIGINT (4B-M5): Ctrl-C or SIGTERM never kills a
+  capture mid-flight. The session finalizes, renders the partial window it
   captured, and exits 3 (`check` still exits 10 when the verdict
   fired on the cut-short window). The stderr interruption notice
   covers every format including workload human/json. Live human
@@ -318,8 +318,9 @@ Arguments must be valid UTF-8 (exit 2).
   observation. Prefer bounded `--duration` (minutes, not days; the
   60s default is sized for triage, and hour-long windows stay under
   ~100MB on quiet hosts but grow with crypto activity). Unbounded
-  `watch` is for attended use with closed-stdin/SIGINT stops. A
-  streaming sink that removes the bound is tracked as 2B-H2.
+  `watch` is for attended use with closed-stdin/SIGINT stops. For
+  hours or days use `report --system --interval N`, whose memory does
+  not grow with time ([Capture for hours or days](interval-capture.md)).
 - `import FILE` is retired (ADR-0004): any `import` argv is an
   unknown subcommand (exit 2) and reads nothing. Historical
   `import_shell` records (`schema: kryprobe/shell/v1`, shape in
