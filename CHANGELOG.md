@@ -5,7 +5,7 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
-## 0.7.0 - unreleased
+## 0.7.0 - 2026-12-24
 
 ### New
 
