@@ -106,7 +106,10 @@ fn main() {
             // argv[0] is never parsed.
             Err(arg) if index == 0 => argv.push(arg.to_string_lossy().into_owned()),
             Err(arg) => {
-                eprintln!("kryprobe: argument {index} is not valid UTF-8: {arg:?}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "kryprobe: argument {index} is not valid UTF-8: {arg:?}"
+                );
                 std::process::exit(2);
             }
         }
@@ -122,7 +125,7 @@ fn main() {
     let mut stdout = match kryprobe_privilege::host::InterruptibleWriter::stdout() {
         Ok(writer) => StdoutGuard::new(writer),
         Err(err) => {
-            eprintln!("kryprobe: stdout unusable: {err}");
+            let _ = writeln!(std::io::stderr(), "kryprobe: stdout unusable: {err}");
             std::process::exit(STDOUT_FAILED);
         }
     };

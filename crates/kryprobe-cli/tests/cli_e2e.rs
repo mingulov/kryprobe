@@ -514,6 +514,22 @@ fn non_utf8_argument_refuses_without_writing_case() {
     );
 }
 
+/// A diagnostic that cannot be written must not turn the documented
+/// exit code into a panic (101).
+#[test]
+fn unwritable_stderr_keeps_the_usage_exit_code() {
+    use std::os::unix::ffi::OsStrExt;
+    for arg in [&b"\xff"[..], b"no-such-command"] {
+        let full = std::fs::File::create("/dev/full").expect("open /dev/full");
+        let status = Command::new(kryprobe())
+            .arg(std::ffi::OsStr::from_bytes(arg))
+            .stderr(full)
+            .status()
+            .expect("spawn kryprobe");
+        assert_eq!(status.code(), Some(2), "{arg:?}");
+    }
+}
+
 fn parsed(argv: &[&str]) -> Result<kryprobe_cli::args::Args, ArgsError> {
     let owned: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
     parse(&owned)
