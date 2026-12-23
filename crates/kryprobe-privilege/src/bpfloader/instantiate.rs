@@ -560,6 +560,24 @@ pub fn load_lifecycle(
     ))
 }
 
+/// Loads a program, and repeats a refused load to learn the reason. With a
+/// log the verifier writes out every instruction it visits, which takes most
+/// of the time of a load, so a load that succeeds must not ask for one.
+fn load_or_explain(
+    name: &str,
+    mut load: impl FnMut(&mut [u8]) -> c_long,
+) -> Result<OwnedFd, LoaderError> {
+    if let Ok(fd) = load_prog_fd(|| load(&mut [])) {
+        return Ok(fd);
+    }
+    let mut log = vec![0u8; LOG_CAP];
+    load_prog_fd(|| load(&mut log)).map_err(|errno| LoaderError::LoadFailed {
+        stage: name.to_owned(),
+        errno,
+        log: log_tail(&log),
+    })
+}
+
 /// Load one lifecycle callback program (P4): `fentry/` sections
 /// ride [`prog_load_fentry_raw`] with the module BTF id + object fd.
 /// A refused load records `Unsupported` at the call site (never
@@ -577,26 +595,17 @@ fn load_fentry_program(
         });
     }
     let bytes = insns_to_bytes(insns);
-    let mut log = vec![0u8; LOG_CAP];
-    let loaded = load_prog_fd(|| {
+    load_or_explain(name, |log| {
         prog_load_fentry_raw(
             name,
             &bytes,
             insns.len() as u32,
             attach_btf_id,
             attach_btf_obj_fd,
-            &mut log,
+            log,
             token_fd,
         )
-    });
-    match loaded {
-        Ok(fd) => Ok(fd),
-        Err(errno) => Err(LoaderError::LoadFailed {
-            stage: name.to_owned(),
-            errno,
-            log: log_tail(&log),
-        }),
-    }
+    })
 }
 
 /// Load one lifecycle session program (T06 W8): `FSESSION` sections
@@ -622,25 +631,24 @@ fn load_tracing_program(
         });
     }
     let bytes = insns_to_bytes(insns);
-    let mut log = vec![0u8; LOG_CAP];
-    let loaded = load_prog_fd(|| {
+    load_or_explain(name, |log| {
         prog_load_fsession_raw(
             name,
             &bytes,
             insns.len() as u32,
             attach_btf_id,
-            &mut log,
+            log,
             token_fd,
         )
-    });
-    match loaded {
-        Ok(fd) => Ok(fd),
-        Err(errno) => Err(LoaderError::LoadFailed {
-            stage: name.to_owned(),
+    })
+    .map_err(|err| match err {
+        LoaderError::LoadFailed { stage, errno, log } => LoaderError::LoadFailed {
+            stage,
             errno,
-            log: fsession_einval_hint(errno, log_tail(&log)),
-        }),
-    }
+            log: fsession_einval_hint(errno, log),
+        },
+        other => other,
+    })
 }
 
 /// EINVAL hint for fsession loads (W8 floor story, guest-proven):
@@ -682,25 +690,16 @@ fn load_fexit_program(
         });
     }
     let bytes = insns_to_bytes(insns);
-    let mut log = vec![0u8; LOG_CAP];
-    let loaded = load_prog_fd(|| {
+    load_or_explain(name, |log| {
         prog_load_fexit_raw(
             name,
             &bytes,
             insns.len() as u32,
             attach_btf_id,
-            &mut log,
+            log,
             token_fd,
         )
-    });
-    match loaded {
-        Ok(fd) => Ok(fd),
-        Err(errno) => Err(LoaderError::LoadFailed {
-            stage: name.to_owned(),
-            errno,
-            log: log_tail(&log),
-        }),
-    }
+    })
 }
 
 /// Pin-name gate (R3 — `evidence/k0/P1-attach-matrix.txt`): bpffs
@@ -800,8 +799,40 @@ fn log_tail(log: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_pin_name, fsession_einval_hint, load_kcrypto, load_lifecycle};
+    use super::{
+        LOG_CAP, check_pin_name, fsession_einval_hint, load_kcrypto, load_lifecycle,
+        load_or_explain,
+    };
     use crate::bpfloader::LoaderError;
+
+    /// The log costs more than half of the time of a load.
+    #[test]
+    fn only_a_refused_load_is_repeated_with_a_log() {
+        let mut sizes = Vec::new();
+        let loaded = load_or_explain("good", |log| {
+            sizes.push(log.len());
+            // SAFETY: a fresh descriptor for the loader to own.
+            unsafe { libc::dup(2) }.into()
+        });
+        assert!(loaded.is_ok());
+        assert_eq!(sizes, [0]);
+
+        let mut sizes = Vec::new();
+        let refused = load_or_explain("bad", |log| {
+            sizes.push(log.len());
+            if let Some(start) = log.get_mut(..7) {
+                start.copy_from_slice(b"because");
+            }
+            // SAFETY: never a valid descriptor; sets errno to EBADF.
+            unsafe { libc::close(-1) }.into()
+        });
+        assert_eq!(sizes, [0, LOG_CAP]);
+        assert!(
+            matches!(&refused, Err(LoaderError::LoadFailed { stage, errno: libc::EBADF, log })
+                if stage == "bad" && log == "because"),
+            "{refused:?}"
+        );
+    }
 
     #[test]
     fn delegated_profile_loads_check_pins_before_parsing_or_syscalls() {
