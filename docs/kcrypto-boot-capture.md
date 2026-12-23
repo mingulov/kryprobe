@@ -95,8 +95,9 @@ when several rows share the device — a same-device overmount hides the
 longest-prefix child) in the journal, so bytes landing on an underlying
 dir instead of the intended mount are visible evidence — and when no
 table mount matches the device, or ancestry cannot single one out, the
-note says so loudly instead of pairing a mismatched mount. Store paths must be
-symlink-free: persist
+note says so loudly instead of pairing a mismatched mount. On btrfs
+that note is normal, because a subvolume has its own device number.
+Store paths must be symlink-free: persist
 refuses any symlink component in the store path before resolving
 anything (a symlinked store root could redirect under an automount
 that no spelling names); run roots keep the operator-spelling rule.

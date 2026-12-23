@@ -3430,13 +3430,25 @@ pub fn run_boot_persist_with_mountinfo_and_cwd(
                     );
                 }
                 LandingAttribution::NoDeviceMatch => {
+                    // A btrfs subvolume always lands here: `stat`
+                    // reports its own device number, never the
+                    // mount's. No reason to doubt the storage.
+                    let on_btrfs = mounts
+                        .iter()
+                        .filter(|mount| canonical.starts_with(&mount.mountpoint))
+                        .max_by_key(|mount| mount.mountpoint.components().count())
+                        .is_some_and(|mount| mount.fstype == "btrfs");
                     let _ = writeln!(
                         stderr,
                         "boot persist: store {} on device {} ({want}) matches no mount in the \
-                         table — refusing to attribute a mount (the mount is unidentified; \
-                         verify the store filesystem)",
+                         table — refusing to attribute a mount ({})",
                         canonical.display(),
                         meta.dev(),
+                        if on_btrfs {
+                            "expected on btrfs: subvolumes have their own device numbers"
+                        } else {
+                            "the mount is unidentified; verify the store filesystem"
+                        },
                     );
                 }
                 LandingAttribution::Ambiguous => {
@@ -7008,6 +7020,33 @@ mod tests {
             autofs_prefix_violation(&hidden, Path::new("/srv/store/x"), Some(1)).is_none(),
             "a provably shadowed automount cannot trigger"
         );
+    }
+
+    #[test]
+    fn persist_note_explains_btrfs_device_numbers() {
+        // A btrfs subvolume reports a device number that no mount row
+        // has, so every healthy btrfs boot takes the no-match note: it
+        // must not read as a storage problem there, and still must
+        // elsewhere.
+        let scratch = kryprobe_testkit::TempDir::named("boot-btrfs").expect("temp dir");
+        let layout = test_layout(scratch.path(), TEST_BOOT_ID);
+        seed_refusal_bundle(&layout.rundir);
+        let fixture = scratch.path().join("mountinfo");
+        for (fstype, expected) in [("btrfs", true), ("ext4", false)] {
+            let table = format!("1 1 999:7 / / rw - {fstype} /dev/sda1 rw\n");
+            std::fs::write(&fixture, table).expect("write");
+            let mut stderr = Vec::new();
+            let code = run_boot_persist_with_mountinfo(&layout, &mut stderr, &fixture, Some(1));
+            let err = String::from_utf8_lossy(&stderr);
+            assert_eq!(code, 0, "{err}");
+            assert!(err.contains("matches no mount in the table"), "{err}");
+            assert_eq!(err.contains("expected on btrfs"), expected, "{err}");
+            assert_eq!(
+                err.contains("verify the store filesystem"),
+                !expected,
+                "{err}"
+            );
+        }
     }
 
     #[test]
