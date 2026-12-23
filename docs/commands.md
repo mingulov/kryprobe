@@ -159,7 +159,9 @@ Arguments must be valid UTF-8 (exit 2).
 - `--filter-pid`/`--filter-uid`/`--filter-comm` are WHO display
   filters: they hide or show WHO attribution rows after capture
   ingestion, per request. `--filter-pid` selects the observed
-  submitter's process ID (TGID), not a single thread ID. Aggregate
+  submitter's process ID (TGID), not a single thread ID.
+  `--filter-comm` compares the whole thread name; the kernel keeps only
+  its first 15 bytes, so a longer value is refused (exit 2). Aggregate
   rows and TOTAL remain system-wide under any filter (a filtered
   and an unfiltered capture of the same fixture render identical
   aggregate totals) and are labeled as such in human output. JSON

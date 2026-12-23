@@ -226,6 +226,26 @@ fn an_option_is_never_taken_as_a_value() {
     assert!(parse(&["report", "--system", "--out", "./--exclude-selftest"]).is_ok());
 }
 
+/// The kernel cuts a thread name to 15 bytes, so a longer filter would
+/// hide every row and read as "this program made no calls".
+#[test]
+fn comm_filter_that_no_thread_name_can_match_is_refused() {
+    for command in ["watch", "report"] {
+        let filter = |comm| parse(&[command, "--system", "--filter-comm", comm]);
+        assert!(
+            usage_text(&[command, "--system", "--filter-comm", "systemd-journald"])
+                .contains("'systemd-journal'"),
+            "{command}: names the spelling that matches"
+        );
+        assert!(filter("systemd-journal").is_ok());
+        // Two bytes each: seven fit, eight do not.
+        assert!(filter("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_ok());
+        assert!(filter("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_err());
+        // One invalid raw byte prints as one three-byte U+FFFD.
+        assert!(filter("\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}").is_ok());
+    }
+}
+
 /// The metadata file is an input: naming it as a destination would
 /// replace it with the report.
 #[test]

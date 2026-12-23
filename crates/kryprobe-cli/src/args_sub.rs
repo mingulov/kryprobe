@@ -516,6 +516,24 @@ fn parse_filter_id(value: &str, flag: &str, what: &str) -> Result<u32, ArgsError
     })
 }
 
+/// Thread-name filter. The kernel keeps 15 bytes of a name, so a longer
+/// value would match nothing and hide every row. An invalid raw byte is
+/// shown, and matched, as one U+FFFD.
+fn parse_filter_comm(value: &str, what: &str) -> Result<String, ArgsError> {
+    const MAX_COMM_BYTES: usize = 15;
+    let raw_len: usize = value
+        .chars()
+        .map(|c| if c == '\u{fffd}' { 1 } else { c.len_utf8() })
+        .sum();
+    if raw_len > MAX_COMM_BYTES {
+        let kept = String::from_utf8_lossy(&value.as_bytes()[..MAX_COMM_BYTES]);
+        return Err(usage(format!(
+            "{what}: --filter-comm '{value}' can match nothing: the kernel cuts thread names to {MAX_COMM_BYTES} bytes; use '{kept}'"
+        )));
+    }
+    Ok(value.to_owned())
+}
+
 /// Workload row grouping by exact name; anything else is invalid
 /// input (exit 2), never a silent default.
 fn parse_group_by(
@@ -634,7 +652,7 @@ pub(crate) fn parse_watch(args: &[String]) -> Result<Command, ArgsError> {
             }
             "--filter-comm" => {
                 let (value, next) = take_value(tail, "--filter-comm", "watch")?;
-                filter.comm = Some(value.to_owned());
+                filter.comm = Some(parse_filter_comm(value, "watch")?);
                 rest = next;
             }
             "--group-by" => {
@@ -775,7 +793,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             }
             "--filter-comm" => {
                 let (value, next) = take_value(tail, "--filter-comm", "report")?;
-                filter.comm = Some(value.to_owned());
+                filter.comm = Some(parse_filter_comm(value, "report")?);
                 rest = next;
             }
             "--group-by" => {
