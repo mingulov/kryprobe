@@ -10,7 +10,7 @@ version bump.
 ### New
 
 - `report --system --interval N` reports every N seconds and can run for hours
-  or days. Each call is in exactly one interval, and each interval says whether
+  or days. Each counted call is in exactly one interval, and each says whether
   something is missing. With `--format jsonl --out FILE` it appends to a file
   that log rotation may rename. `report FILE` checks and adds up such a file.
   See [Capture for hours or days](docs/interval-capture.md).
@@ -47,11 +47,14 @@ version bump.
   as words, not numbers. The columns `FAM`, `RES` and `CTX` are now `FAMILY`,
   `RESULT` and `CONTEXT`. JSON keeps the numbers.
 - `actual_duration_ns` and the coverage intervals no longer include the time of
-  attaching, and calls in that time are not counted.
+  attaching and detaching, and calls in that time are not counted.
 - A synchronous hash that returns "busy" or "in progress" is counted as an
   error, not as queued: nothing completes it later.
 - `aggregate_counts` is `partial` when calls belong to algorithms beyond the 256
   rows of the table. Before, it stayed `unknown`.
+- The tables of `report` and `watch` have a line `MISSED` when the kernel
+  skipped probe runs, so that the counts are too low. Before, only JSON and
+  `PARTIAL: capture-integrity` told it.
 - The caller table of `report` and `watch` has two more columns, `OP` and
   `ALGORITHM`, so that it shows who used what.
 - `--group-by container` counts calls with a stale container name as `unknown`,
@@ -69,6 +72,9 @@ version bump.
 - A capture begins when all hooks are attached. Before, the reported time
   included the seconds of attaching, when some hooks were still missing: a
   capture of 4 seconds could claim 15 complete seconds.
+- All hooks stop counting at the same moment. Before, they were detached one
+  after another, which took 2 to 3 seconds on RHEL: a capture of 18 seconds
+  counted some calls for 21 seconds.
 - Errors and parameters that were recorded after a caller went quiet were
   missing from live output.
 - The first-seen time of a row could be 0 during a capture.
@@ -76,7 +82,10 @@ version bump.
   leave a hook out of the whole capture.
 - The `request-lifecycle` profile found no asynchronous completions when
   another program had loaded its own BPF type information, or when `cryptd` is
-  built into the kernel, as in Fedora 45. These requests ended `unknown`.
+  built into the kernel, as in Fedora 45. These requests ended `unknown`. For
+  a built-in `cryptd` it needs root.
+- The `request-lifecycle` profile no longer says that a hook is missing on
+  every machine. It waited for one that only our tests have.
 - The `request-lifecycle` profile stopped accepting requests after 4096 that
   never finished. It now ends the oldest as `unknown` and counts them.
 - `fips=true` in the `request-lifecycle` profile needs no setting any more. It

@@ -23,7 +23,7 @@ difference and zero ring drops do not prove an atomic sample. They do not
 prove the kernel invoked the sensor for every operation: runs that the
 kernel skipped reach no map. They are counted as `kernel_misses` when the
 kernel's counters are readable, and can be a large share of the calls when
-several busy tasks [share a CPU](kcrypto-capture-allowlist.md).
+several busy tasks share a CPU.
 
 Accordingly a session without measured loss reports `aggregate_counts`,
 `detailed_events`, and `completion` coverage as `Unknown` (reason
