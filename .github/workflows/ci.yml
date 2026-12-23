@@ -81,8 +81,11 @@ jobs:
           toolchain: "1.98.0"
       - name: BPF nightly
         run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
-      # Before the linker, so that a cached one is not compiled again.
+      # Before the linker, so that a cached one is not compiled again. Its
+      # version is in the key: a cache that matches is never saved again.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: bpf-linker-0.10.4
       - name: pinned linker
         run: cargo install bpf-linker --version 0.10.4 --locked
       - name: build objects
@@ -105,8 +108,11 @@ jobs:
           toolchain: "1.98.0"
       - name: BPF nightly
         run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
-      # Before the linker, so that a cached one is not compiled again.
+      # Before the linker, so that a cached one is not compiled again. Its
+      # version is in the key: a cache that matches is never saved again.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: bpf-linker-0.10.4
       - name: pinned linker
         run: cargo install bpf-linker --version 0.10.4 --locked
       - name: build objects
