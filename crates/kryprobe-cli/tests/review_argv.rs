@@ -226,6 +226,24 @@ fn an_option_is_never_taken_as_a_value() {
     assert!(parse(&["report", "--system", "--out", "./--exclude-selftest"]).is_ok());
 }
 
+/// The metadata file is an input: naming it as a destination would
+/// replace it with the report.
+#[test]
+fn report_never_overwrites_its_metadata_input() {
+    let gated = ["report", "--system", "--require-ready"];
+    for (out, session) in [("./meta.json", "raw.json"), ("view.txt", "meta.json")] {
+        let mut words = gated.to_vec();
+        words.extend(["--out", out, "--session-out", session]);
+        assert!(parse(&words).is_ok());
+        words.extend(["--workload-metadata", "meta.json"]);
+        assert!(usage_text(&words).contains("--workload-metadata"));
+    }
+    let mut words = gated.to_vec();
+    words.extend(["--out", "view.txt", "--session-out", "raw.json"]);
+    words.extend(["--workload-metadata", "meta.json"]);
+    assert!(parse(&words).is_ok());
+}
+
 fn lists_exit(command: &str, code: u8) -> bool {
     let help = args::subcommand_help(command).expect("documented command");
     let section = help.split_once("exits:").expect("exit code list").1;

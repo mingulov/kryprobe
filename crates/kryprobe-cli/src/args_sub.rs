@@ -882,6 +882,17 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
                 .to_string(),
         ));
     }
+    // The metadata file is an input: a destination naming it would
+    // replace it with the report.
+    if let Some(metadata) = workload_metadata.as_ref() {
+        for (flag, dest) in [("--out", &out), ("--session-out", &session_out)] {
+            if dest.as_ref().is_some_and(|d| same_output_file(d, metadata)) {
+                return Err(usage(format!(
+                    "report: {flag} and --workload-metadata must differ (the report would replace its input)"
+                )));
+            }
+        }
+    }
     // P2D: the proven-provenance cut covers the historical live
     // views only. The jsonl envelopes are raw evidence exports
     // (filtering would destroy evidence, not view it), and gated
