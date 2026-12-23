@@ -7,10 +7,10 @@ use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor}
 use serde_json::{Map, Value};
 
 /// Why [`from_slice`] refuses a repeated key (never echoes the key).
-pub(crate) const REPEATED_KEY: &str = "an object names one key twice";
+pub const REPEATED_KEY: &str = "an object names one key twice";
 
 /// Parses one JSON document.
-pub(crate) fn from_slice(bytes: &[u8]) -> serde_json::Result<Value> {
+pub fn from_slice(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice::<Strict>(bytes).map(|Strict(value)| value)
 }
 

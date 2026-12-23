@@ -278,6 +278,23 @@ impl Summary {
         }
     }
 
+    /// Why the stream proves less than a session that ran to its end
+    /// with full coverage, if it does. Only a stream with a
+    /// `session_start` claims to be a session (the import shell does not).
+    pub(crate) fn shortfall(&self) -> Option<String> {
+        if self.headless && self.end.is_none() {
+            return None;
+        }
+        match (&self.end, self.damage()) {
+            (None, _) => Some("session_end missing; the stream was cut short".to_owned()),
+            (Some(_), Some(damage)) => Some(format!("damaged: {damage}")),
+            (Some(end), None) if end.verdict != "OBSERVED" => {
+                Some(format!("the stored session ended {}", end.verdict))
+            }
+            (Some(_), None) => None,
+        }
+    }
+
     /// Weakest gap impact for schema dimension `dim`, or the gapless
     /// status.
     fn dim_status(&self, dim: &str) -> &str {

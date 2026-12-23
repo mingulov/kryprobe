@@ -12,6 +12,7 @@
 use crate::fd::OwnedFd;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 /// Maximum bytes read from any single `/proc` file (bounded reads only).
 const READ_CAP: u64 = 64 * 1024;
@@ -99,15 +100,36 @@ fn parse_starttime(stat: &str) -> Option<u64> {
     after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
-/// Device field of the first maps line (`""` when there is none).
-fn parse_first_dev(maps: &str) -> String {
-    match maps.lines().next() {
-        Some(line) => match line.split_whitespace().nth(3) {
-            Some(dev) => dev.to_owned(),
-            None => String::new(),
-        },
-        None => String::new(),
+/// The executable behind a `/proc/<pid>/exe` link, not the link itself.
+/// `None` for a kernel thread: its link exists and leads nowhere.
+fn executable(link: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(link) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::symlink_metadata(link).map(|_| None)
+        }
+        Err(err) => Err(err),
     }
+}
+
+/// Number of mappings, and the device field of the first one (`""` when
+/// there is none). One line at a time: the kernel limits their number, but
+/// a large process has megabytes of them.
+fn count_maps(maps: impl std::io::BufRead) -> std::io::Result<(u64, String)> {
+    let mut count = 0;
+    let mut first_dev = String::new();
+    for line in maps.split(b'\n') {
+        let line = line?;
+        if count == 0 {
+            first_dev = String::from_utf8_lossy(&line)
+                .split_whitespace()
+                .nth(3)
+                .unwrap_or_default()
+                .to_owned();
+        }
+        count += 1;
+    }
+    Ok((count, first_dev))
 }
 
 /// `CapEff` hex value from `/proc/<pid>/status` text.
@@ -165,12 +187,12 @@ pub(crate) fn inspect_pid(pid: u32) -> Result<TargetSnapshot, InspectError> {
     };
 
     let exe_path = format!("/proc/{pid}/exe");
-    let exe_meta = std::fs::symlink_metadata(&exe_path).map_err(|err| map_io("exe", err))?;
+    let exe = executable(Path::new(&exe_path)).map_err(|err| map_io("exe", err))?;
 
     let maps_path = format!("/proc/{pid}/maps");
-    let maps = read_capped(&maps_path, "maps")?;
-    let maps_lines = maps.lines().count() as u64;
-    let maps_first_dev = parse_first_dev(&maps);
+    let (maps_lines, maps_first_dev) = std::fs::File::open(maps_path)
+        .and_then(|file| count_maps(std::io::BufReader::new(file)))
+        .map_err(|err| map_io("maps", err))?;
 
     let yama_scope = match read_capped("/proc/sys/kernel/yama/ptrace_scope", "yama") {
         Ok(text) => match text.trim().parse::<u32>() {
@@ -188,9 +210,9 @@ pub(crate) fn inspect_pid(pid: u32) -> Result<TargetSnapshot, InspectError> {
     Ok(TargetSnapshot {
         pid,
         starttime,
-        exe_dev: exe_meta.dev(),
-        exe_ino: exe_meta.ino(),
-        exe_size: exe_meta.size(),
+        exe_dev: exe.as_ref().map_or(0, MetadataExt::dev),
+        exe_ino: exe.as_ref().map_or(0, MetadataExt::ino),
+        exe_size: exe.as_ref().map_or(0, MetadataExt::size),
         maps_lines,
         maps_first_dev,
         yama_scope,
@@ -210,6 +232,34 @@ mod tests {
             Err(InspectError::TargetGone)
         );
         assert_eq!(inspect_pid(u32::MAX), Err(InspectError::TargetGone));
+    }
+
+    /// The link in procfs has its own device and inode and no size: they
+    /// say nothing about the program.
+    #[test]
+    fn inspect_describes_the_executable_not_its_link() {
+        let snapshot = inspect_pid(std::process::id()).expect("own process");
+        let exe = std::fs::metadata(std::env::current_exe().expect("exe")).expect("stat");
+        assert_eq!(
+            (snapshot.exe_dev, snapshot.exe_ino, snapshot.exe_size),
+            (exe.dev(), exe.ino(), exe.size())
+        );
+        // A kernel thread's link leads nowhere, which is not "gone".
+        let scratch = kryprobe_testkit::TempDir::named("inspect-exe").expect("scratch");
+        let link = scratch.path().join("exe");
+        std::os::unix::fs::symlink(scratch.path().join("none"), &link).expect("link");
+        assert!(executable(&link).expect("no executable").is_none());
+        assert!(executable(&scratch.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn every_mapping_is_counted_however_many_there_are() {
+        let line = "7f0000000000-7f0000001000 r--p 00000000 fd:01 42 /lib/\u{e9}.so\n";
+        let maps = line.repeat(5_000);
+        assert!(maps.len() as u64 > READ_CAP);
+        let counted = count_maps(maps.as_bytes()).expect("reads");
+        assert_eq!(counted, (5_000, "fd:01".to_owned()));
+        assert_eq!(count_maps(&b""[..]).expect("reads"), (0, String::new()));
     }
 
     /// A process name is raw bytes (the kernel also cuts it at 15, which

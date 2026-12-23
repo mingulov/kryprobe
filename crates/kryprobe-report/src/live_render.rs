@@ -959,12 +959,13 @@ fn gap_ctx_for(dimension: CoverageDimension, dim: &DimensionCoverage) -> GapCtx 
 /// weaken coverage, never strengthen it. Native op/algorithm names
 /// come from the payload (`op` / `algorithm` keys); shapes without
 /// them (totals, who) report `unknown` rather than inventing names.
-/// `interrupted` (4B-M5: a SIGINT-cut window) forces `PARTIAL` and
-/// emits a continuity gap even when every measured dimension held.
+/// `cut_short` (4B-M5: a signal ended the window, or the session failed
+/// before its end) forces `PARTIAL` and emits a continuity gap even when
+/// every measured dimension held.
 pub fn render_live_jsonl(
     observations: &[NativeObservation],
     coverage: &CoverageSummary,
-    interrupted: bool,
+    cut_short: bool,
 ) -> Result<String, ReportError> {
     let mut writer = JsonlWriter::new(LIVE_SESSION_ID);
     writer.session_start(&SessionStart {
@@ -1021,7 +1022,7 @@ pub fn render_live_jsonl(
             gaps.push(gap);
         }
     }
-    if interrupted {
+    if cut_short {
         // A cut window is itself a continuity gap even when every
         // measured dimension held (4B-M5), so replay cannot complete it.
         gaps.push(CoverageGap {
@@ -1042,7 +1043,7 @@ pub fn render_live_jsonl(
     let unresolved_gap_ids: Vec<String> = (0..gaps.len() as u64)
         .map(|offset| format!("record:{}", first_gap_record + offset))
         .collect();
-    let verdict = if !interrupted && trailer_dims(coverage).is_empty() {
+    let verdict = if !cut_short && trailer_dims(coverage).is_empty() {
         SessionVerdict::Observed
     } else {
         SessionVerdict::Partial
