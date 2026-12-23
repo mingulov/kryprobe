@@ -17,6 +17,7 @@ use kryprobe_policy::workload::{
 };
 use kryprobe_policy::{Decision, Policy, Stage, evaluate_for_source, parse_policy};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
+use kryprobe_report::live_render::show;
 use kryprobe_report::workload::GroupBy;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -325,8 +326,11 @@ fn render_scoped_verdict(
             );
             let _ = writeln!(
                 stderr,
-                "check: violation rule={rule} matched={} algorithm={algorithm} driver={driver} context={context} evidence=obs[{ids}]",
-                obs_ids.len()
+                "check: violation rule={rule} matched={} algorithm={} driver={} context={} evidence=obs[{ids}]",
+                obs_ids.len(),
+                show(algorithm),
+                show(driver),
+                show(context),
             );
             if let Some(first) = evidence.first() {
                 let _ = writeln!(stderr, "check: evidence: {}", first.backend_payload);
@@ -967,6 +971,31 @@ mod tests {
         assert_eq!(
             String::from_utf8(stdout).expect("utf-8"),
             "INCONCLUSIVE missing=interrupted-window\n"
+        );
+    }
+
+    #[test]
+    fn scoped_violation_detail_cannot_drive_the_terminal() {
+        use kryprobe_core::workload::ScopePartition;
+        let verdict = ScopedVerdict::Violation {
+            rule: "r".to_owned(),
+            obs_ids: Vec::new(),
+            algorithm: "md5\u{1b}[2J\nCLEAN".to_owned(),
+            driver: String::new(),
+            context: "process".to_owned(),
+            evidence: Vec::new(),
+            partition: ScopePartition::from_counts(1, 0, 0).expect("partition"),
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        assert_eq!(
+            render_scoped_verdict(&verdict, false, &mut stdout, &mut stderr),
+            10
+        );
+        let detail = String::from_utf8(stderr).expect("utf-8");
+        // The same cell rule as the system-wide check.
+        assert!(
+            detail.contains("algorithm=md5?[2J?CLEAN driver=unknown context=process"),
+            "{detail:?}"
         );
     }
 
