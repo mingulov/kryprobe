@@ -494,7 +494,7 @@ impl SessionValidator {
             out.push(SessionFinding::Overlong { line: no });
             return;
         }
-        let parsed: Value = match serde_json::from_str(line) {
+        let parsed: Value = match crate::strict_json::from_slice(line.as_bytes()) {
             Ok(value) => value,
             Err(_) => {
                 out.push(SessionFinding::Unparseable { line: no });

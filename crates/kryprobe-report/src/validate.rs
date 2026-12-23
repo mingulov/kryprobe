@@ -258,7 +258,7 @@ impl LineValidator<'_> {
             return;
         }
         self.seen_record = true;
-        if let Ok(record) = serde_json::from_str::<Value>(line)
+        if let Ok(record) = crate::strict_json::from_slice(line.as_bytes())
             && let Some(found) = record.get("schema").and_then(Value::as_str)
             && found != EVENT_SCHEMA_V0
         {

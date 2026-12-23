@@ -640,7 +640,8 @@ pub fn report_from_bytes(bytes: &[u8]) -> Result<WorkloadReport, WorkloadDecodeE
     if bytes.len() > MAX_REPORT_V2_BYTES {
         return Err(WorkloadDecodeError::TooLarge);
     }
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| WorkloadDecodeError::Malformed)?;
+    let value: Value =
+        crate::strict_json::from_slice(bytes).map_err(|_| WorkloadDecodeError::Malformed)?;
     // v0.4.0 B3: decode dispatches on the `schema` const; unknown
     // consts keep the existing v2 refusal (never a partial report).
     let schema_const = value.get("schema").and_then(Value::as_str);

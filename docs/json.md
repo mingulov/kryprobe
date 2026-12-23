@@ -21,6 +21,10 @@ new named counters or their magnitudes. A validated final host barrier
 does not establish a kernel writer fence. See
 [aggregate evidence semantics](kcrypto-evidence.md).
 
+Stored files (`report FILE`) are refused when a JSON object names one
+key twice: readers disagree on which value counts. KryProbe never
+writes such an object.
+
 Stderr is human-only and unstable (4B-M4): progress lines
 (`kryprobe: progress …`), warnings, and diagnostics may change or
 vanish without notice — never script on them. The one exception is

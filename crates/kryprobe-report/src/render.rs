@@ -28,7 +28,7 @@ pub(crate) struct Rec {
 }
 
 fn parse_line(line: &str) -> Option<Rec> {
-    let value = serde_json::from_str::<Value>(line).ok()?;
+    let value = crate::strict_json::from_slice(line.as_bytes()).ok()?;
     let object = value.as_object()?;
     let kind = object
         .get("kind")

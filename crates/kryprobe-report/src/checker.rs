@@ -228,10 +228,16 @@ fn check_record(
     first_session: &mut Option<String>,
     sink: &mut Sink,
 ) {
-    let record: Value = match serde_json::from_str(line) {
+    let record: Value = match crate::strict_json::from_slice(line.as_bytes()) {
         Ok(record) => record,
-        Err(_) => {
-            sink.push(|| bad_shape(line_no, "record", line));
+        Err(err) => {
+            // The line itself looks valid when only a key repeats.
+            let detail = if err.is_data() {
+                crate::strict_json::REPEATED_KEY
+            } else {
+                line
+            };
+            sink.push(|| bad_shape(line_no, "record", detail));
             return;
         }
     };
