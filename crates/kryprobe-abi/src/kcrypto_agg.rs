@@ -204,9 +204,9 @@ pub const KIDN_DROPS: u64 = u64::MAX;
 /// not per-operation data).
 pub const KKEYLEN_MAX_ENTRIES: u32 = 256;
 
-/// Rows of the tables with one row for each algorithm, driver, operation
-/// and result: `KAGG`, `KIDN`, `KERR` and `KPARAMS`. The self-tests of a
-/// RHEL 10 boot in FIPS mode need 301, and 256 was too few for them.
+/// Rows of the tables with one row for each algorithm, driver, operation,
+/// result and context: `KAGG`, `KIDN`, `KERR` and `KPARAMS`. A RHEL 10
+/// boot in FIPS mode, with the kernel's self-tests, needs 464.
 pub const KAGG_MAX_ENTRIES: u32 = 1024;
 
 /// `KATTRLOSS` slots: one per fexit program ordinal (F02/BPF2 —

@@ -81,9 +81,9 @@ version bump.
   counted some calls for 21 seconds.
 - Errors and parameters that were recorded after a caller went quiet were
   missing from live output.
-- The table of algorithms has 1024 rows instead of 256. A kernel in FIPS mode
-  tests about 300 combinations of algorithm, driver and result while it boots, so
-  every boot capture there lost calls and ended as a failed unit.
+- The table of algorithms has 1024 rows instead of 256. A boot of RHEL 10 in FIPS
+  mode needs 464, because the kernel tests its algorithms. Each boot capture there
+  had calls without a name and ended as a failed unit.
 - The first-seen time of a row could be 0 during a capture.
 - A suspend, or stopping and resuming the terminal job, during startup could
   leave a hook out of the whole capture.
