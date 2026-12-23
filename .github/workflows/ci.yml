@@ -160,7 +160,10 @@ jobs:
           cargo build --locked -p kryprobe-cli --bin kryprobe
           sudo unshare --net -- python3 -B tests/direct_lib/hosted.py target/debug/kryprobe
       - name: interval capture and SIGTERM with a load of known size
-        run: sudo python3 -B tests/intervals/live.py target/debug/kryprobe
+        # As root the CLI takes its objects only from beside the binary.
+        run: |
+          cp -rT target/kryprobe-bpf target/debug/kryprobe-bpf
+          sudo python3 -B tests/intervals/live.py target/debug/kryprobe
       - name: lane summary receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
