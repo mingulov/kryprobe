@@ -241,7 +241,7 @@ impl Counters for LiveCounters<'_, '_> {
             .map_err(|err| live::backend_err("interval reading", err))
     }
 
-    fn commands(&mut self, callers: &[(u64, u32)]) -> Result<Vec<Option<String>>, LiveError> {
+    fn commands(&mut self, callers: &[KCtxKey]) -> Result<Vec<Option<String>>, LiveError> {
         self.backend
             .session_commands(self.generation, callers)
             .map_err(|err| live::backend_err("interval commands", err))

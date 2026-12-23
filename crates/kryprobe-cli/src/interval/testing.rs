@@ -62,6 +62,8 @@ pub(super) struct Script<'a> {
     pub(super) readings: std::vec::IntoIter<CumulativeReading>,
     pub(super) quiescent: bool,
     pub(super) now: &'a std::cell::Cell<u64>,
+    /// Rows whose name is not known (any more).
+    pub(super) nameless: Vec<KCtxKey>,
     /// How long each reading takes.
     pub(super) read_time_ns: u64,
     /// How long it takes to detach the hooks.
@@ -76,6 +78,7 @@ impl<'a> Script<'a> {
             readings: readings.into_iter(),
             quiescent: true,
             now,
+            nameless: Vec::new(),
             read_time_ns: 5,
             detach_time_ns: 0,
             retired: Vec::new(),
@@ -101,10 +104,10 @@ impl Counters for Script<'_> {
         self.next()
     }
 
-    fn commands(&mut self, callers: &[(u64, u32)]) -> Result<Vec<Option<String>>, LiveError> {
+    fn commands(&mut self, callers: &[KCtxKey]) -> Result<Vec<Option<String>>, LiveError> {
         Ok(callers
             .iter()
-            .map(|(_, tgid)| (*tgid != 404).then(|| format!("cmd{tgid}")))
+            .map(|key| (!self.nameless.contains(key)).then(|| format!("cmd{}", key.tgid)))
             .collect())
     }
 

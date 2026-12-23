@@ -26,8 +26,8 @@ const NANOS: u64 = 1_000_000_000;
 /// The kernel side of a capture.
 trait Counters {
     fn read(&mut self) -> Result<CumulativeReading, LiveError>;
-    /// Command names for (row hash, process) pairs, in the same order.
-    fn commands(&mut self, callers: &[(u64, u32)]) -> Result<Vec<Option<String>>, LiveError>;
+    /// Command names of the processes behind these rows, in the same order.
+    fn commands(&mut self, callers: &[KCtxKey]) -> Result<Vec<Option<String>>, LiveError>;
     /// Removes rows and returns the removed ones.
     fn retire(&mut self, rows: &[RetireCandidate]) -> Result<Vec<KCtxKey>, LiveError>;
     /// Detaches all hooks and reads the counters for the last time.
@@ -331,22 +331,19 @@ fn rows(
             row.key.uid,
         )
     });
-    let callers: Vec<_> = change
-        .rows
-        .iter()
-        .map(|row| (row.key.kh, row.key.tgid))
-        .collect();
+    let callers: Vec<_> = change.rows.iter().map(|row| row.key).collect();
     let commands = counters.commands(&callers)?;
     if commands.len() != callers.len() {
         return Err(LiveError::Internal("command names do not match".to_owned()));
     }
-    // The name table does not know the start time. When a process ID was used
-    // twice in one interval, the name belongs to the newer process.
-    let mut newest: HashMap<(u64, u32), u64> = HashMap::new();
-    for row in &change.rows {
-        let start = newest.entry((row.key.kh, row.key.tgid)).or_default();
-        *start = (*start).max(row.key.start_ns);
-    }
+    // A process that changed its user or cgroup has several rows, and only
+    // the one with its last call has the name.
+    let same_process: HashMap<_, _> = callers
+        .iter()
+        .zip(&commands)
+        .filter(|(key, command)| key.start_ns != 0 && command.is_some())
+        .map(|(key, command)| ((key.kh, key.tgid, key.start_ns), command.clone()))
+        .collect();
     change
         .rows
         .iter()
@@ -369,7 +366,10 @@ fn rows(
                 calls: row.calls,
                 bytes: row.bytes,
                 tgid: key.tgid,
-                comm: command.filter(|_| newest[&(key.kh, key.tgid)] == key.start_ns),
+                comm: command.or_else(|| {
+                    let process = (key.kh, key.tgid, key.start_ns);
+                    same_process.get(&process).cloned().flatten()
+                }),
                 uid: key.uid,
                 cgroup_id: (key.cgroup != 0).then_some(key.cgroup),
                 process_start_ns: (key.start_ns != 0).then_some(key.start_ns),

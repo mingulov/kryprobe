@@ -16,7 +16,7 @@ use crate::kcrypto_fence::CloseOutcome;
 use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row, read_running_tables, take_overflows};
 use crate::mapops::{MapOpsError, map_delete, map_lookup_bytes, percpu_buffer_len};
 use kryprobe_abi::kcrypto_agg::{KWhoKey, kh_of, try_fold_vwho_bytes};
-use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCTX_SIZE, try_fold_vctx, vctx_from_bytes};
+use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCTX_SIZE, VCtx, try_fold_vctx, vctx_from_bytes};
 use kryprobe_core::error::BackendError;
 use kryprobe_core::ids::PlanGeneration;
 use std::collections::HashMap;
@@ -229,8 +229,9 @@ impl KCryptoBackend {
         Ok(FinalReading { reading, quiescent })
     }
 
-    /// Command names of callers, in the order asked. `None` when the
-    /// caller has no row in `KWHO` (yet).
+    /// Command names of callers, in the order asked. `None` when `KWHO`
+    /// has no name for the caller, or that of another process: its key has
+    /// the process ID only, and the ID can be in use again.
     ///
     /// # Errors
     ///
@@ -238,14 +239,14 @@ impl KCryptoBackend {
     pub fn session_commands(
         &self,
         generation: PlanGeneration,
-        callers: &[(u64, u32)],
+        callers: &[KCtxKey],
     ) -> Result<Vec<Option<String>>, BackendError> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let state = configured(&mut guard, generation)?;
         callers
             .iter()
-            .map(|(kh, tgid)| {
-                command_of(&state.sensor, *kh, *tgid)
+            .map(|key| {
+                command_of(&state.sensor, key)
                     .map_err(|err| protocol("kcrypto_command", &err.to_string()))
             })
             .collect()
@@ -302,18 +303,14 @@ fn who_key_bytes(kh: u64, tgid: u32) -> [u8; 16] {
     bytes
 }
 
-fn command_of(
-    sensor: &ConfiguredKcrypto,
-    kh: u64,
-    tgid: u32,
-) -> Result<Option<String>, MapOpsError> {
+fn command_of(sensor: &ConfiguredKcrypto, key: &KCtxKey) -> Result<Option<String>, MapOpsError> {
     let (_, value_len) = percpu_buffer_len(88)?;
     // SAFETY: KWHO is PerCpuHashMap<KWhoKey, VWho> with a 16-byte key and
     // an 88-byte value per possible CPU; `value_len` covers all of them.
     let raw = match unsafe {
         map_lookup_bytes(
             &sensor.loaded.maps.who,
-            &who_key_bytes(kh, tgid),
+            &who_key_bytes(key.kh, key.tgid),
             value_len,
             "interval/command",
         )
@@ -323,7 +320,51 @@ fn command_of(
         Err(err) => return Err(err),
     };
     // A row that is just being inserted has no identity yet.
-    Ok(try_fold_vwho_bytes(&raw).map(|who| command_text(&who.comm)))
+    let Some(who) = try_fold_vwho_bytes(&raw) else {
+        return Ok(None);
+    };
+    // Read after the name: a call is counted before its name is stored.
+    let row = caller_row(sensor, key, "interval/command-owner")?;
+    Ok(row
+        .filter(|row| name_is_of(key, row.last_ns, who.last_ns))
+        .map(|_| command_text(&who.comm)))
+}
+
+/// Whether the caller made the call that stored a name at `named_ns`. Both
+/// tables get the same time for one call. An earlier user of the process ID
+/// stored it before the caller started, a later one after its last call.
+fn name_is_of(key: &KCtxKey, last_call_ns: u64, named_ns: u64) -> bool {
+    (key.start_ns..=last_call_ns).contains(&named_ns)
+}
+
+/// One caller row, summed over CPUs.
+fn caller_row(
+    sensor: &ConfiguredKcrypto,
+    key: &KCtxKey,
+    what: &'static str,
+) -> Result<Option<VCtx>, MapOpsError> {
+    let (ncpu, value_len) = percpu_buffer_len(VCTX_SIZE)?;
+    // SAFETY: KCTX is PerCpuHashMap<KCtxKey, VCtx> with a 32-byte key and a
+    // VCTX_SIZE value per possible CPU; `value_len` covers all of them.
+    let raw = match unsafe {
+        map_lookup_bytes(
+            &sensor.loaded.maps.ctx,
+            &ctx_key_bytes(key),
+            value_len,
+            what,
+        )
+    } {
+        Ok(raw) => raw,
+        Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let lanes: Option<Vec<_>> = (0..ncpu)
+        .map(|cpu| {
+            raw.get(cpu * VCTX_SIZE..(cpu + 1) * VCTX_SIZE)
+                .and_then(vctx_from_bytes)
+        })
+        .collect();
+    Ok(lanes.and_then(|lanes| try_fold_vctx(&lanes)))
 }
 
 fn command_text(comm: &[u8; 16]) -> String {
@@ -337,29 +378,8 @@ fn retire_row(
     sensor: &ConfiguredKcrypto,
     candidate: &RetireCandidate,
 ) -> Result<bool, MapOpsError> {
-    let (ncpu, value_len) = percpu_buffer_len(VCTX_SIZE)?;
+    let current = caller_row(sensor, &candidate.key, "interval/retire-read")?;
     let key = ctx_key_bytes(&candidate.key);
-    // SAFETY: KCTX is PerCpuHashMap<KCtxKey, VCtx> with a 32-byte key and a
-    // VCTX_SIZE value per possible CPU; `value_len` covers all of them.
-    let raw = match unsafe {
-        map_lookup_bytes(
-            &sensor.loaded.maps.ctx,
-            &key,
-            value_len,
-            "interval/retire-read",
-        )
-    } {
-        Ok(raw) => raw,
-        Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    let lanes: Option<Vec<_>> = (0..ncpu)
-        .map(|cpu| {
-            raw.get(cpu * VCTX_SIZE..(cpu + 1) * VCTX_SIZE)
-                .and_then(vctx_from_bytes)
-        })
-        .collect();
-    let current = lanes.and_then(|lanes| try_fold_vctx(&lanes));
     if current.is_none_or(|row| row.calls != candidate.calls) {
         return Ok(false);
     }
@@ -392,6 +412,21 @@ mod tests {
         assert_eq!(kctx_key_from_bytes(&ctx_key_bytes(&key)), Some(key));
         let who = kwho_key_from_bytes(&who_key_bytes(key.kh, key.tgid)).expect("16 bytes");
         assert_eq!((who.kh, who.tgid, who._pad), (key.kh, key.tgid, 0));
+    }
+
+    #[test]
+    fn a_name_belongs_to_the_process_that_made_the_call_it_came_with() {
+        let key = KCtxKey {
+            kh: 1,
+            cgroup: 1,
+            tgid: 324,
+            uid: 0,
+            start_ns: 100,
+        };
+        assert!(!name_is_of(&key, 150, 99), "from before it started");
+        assert!(name_is_of(&key, 150, 100));
+        assert!(name_is_of(&key, 150, 150), "its last call");
+        assert!(!name_is_of(&key, 150, 151), "the next user of the ID");
     }
 
     #[test]

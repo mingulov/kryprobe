@@ -219,15 +219,21 @@ fn ended_processes_make_room_only_after_their_last_calls_are_written() {
 #[test]
 fn names_are_only_given_when_they_belong_to_the_process() {
     let now = Cell::new(0);
+    let older = caller(1, 3);
     let mut newer = caller(1, 1);
     newer.key.start_ns += 50;
+    // The same process after it changed its user.
+    let mut as_root = newer.clone();
+    as_root.key.uid = 0;
     let mut unreadable = caller(404, 1);
     unreadable.key.cgroup = 0;
     unreadable.key.start_ns = 0;
+    let nameless = vec![older.key, as_root.key, unreadable.key];
     let mut script = Script::new(
         &now,
-        vec![reading(&[]), reading(&[caller(1, 3), newer, unreadable])],
+        vec![reading(&[]), reading(&[older, newer, as_root, unreadable])],
     );
+    script.nameless = nameless;
     let (outcome, text) = play(&setup(Some(10)), &mut script, None);
     outcome.expect("finished");
     let rows: Vec<_> = records(&text)
@@ -241,9 +247,10 @@ fn names_are_only_given_when_they_belong_to_the_process() {
         .iter()
         .map(|row| (row.calls, row.comm.as_deref()))
         .collect();
-    assert_eq!(names, [(3, None), (1, Some("cmd1")), (1, None)]);
-    assert_eq!(rows[2].cgroup_id, None);
-    assert_eq!(rows[2].process_start_ns, None);
+    let cmd1 = (1, Some("cmd1"));
+    assert_eq!(names, [(3, None), cmd1, cmd1, (1, None)]);
+    assert_eq!(rows[3].cgroup_id, None);
+    assert_eq!(rows[3].process_start_ns, None);
 }
 
 #[test]
