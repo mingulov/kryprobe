@@ -26,8 +26,8 @@
 //! bounds + v0.5.0 P2/P3 tail → 124B projection) and
 //! [`load_kcrypto_configured`] (the single resolve → load → write-KCFG
 //! → attach entry; F03 splits it into [`load_kcrypto_staged`] +
-//! [`attach_kcrypto_staged`] so K2 reads the miss baseline between
-//! load and first attach). K5 Task 3 adds [`resolve_kcrypto_offsets`]
+//! [`attach_kcrypto_staged`] + [`start_counting`] so K2 reads the miss
+//! baseline just before the first call counts). K5 Task 3 adds [`resolve_kcrypto_offsets`]
 //! (fail-soft parent/params offsets + flags for the KCFG tail).
 
 use crate::attach::OwnedLink;
@@ -1844,7 +1844,7 @@ pub struct ConfiguredKcrypto {
     /// parsed program, attach verdicts for loaded ones).
     pub points: Vec<ConfiguredPoint>,
     /// Monotonic time just before the fence opened: no row is older, and
-    /// from here on every attached hook counts.
+    /// from here on every attached hook counts. 0 before [`start_counting`].
     pub counting_since_ns: u64,
 }
 
@@ -2042,11 +2042,7 @@ fn gated_attach_refusal(
 
 /// Aggregate programs loaded (and KCFG-written) but NOT yet
 /// attached: the F03 staged bring-up state (BPF1). Holds the exact
-/// loaded maps + program handles; the miss baseline reads HERE,
-/// after program load and before the first attach can admit any
-/// execution (no program runs before its link exists, so the
-/// baseline shares the admitted capture's start — never a
-/// post-attach subtraction window). Consumed by
+/// loaded maps + program handles. Consumed by
 /// [`attach_kcrypto_staged`]; drop closes progs/maps with no links.
 #[derive(Debug)]
 pub struct StagedKcrypto {
@@ -2256,7 +2252,7 @@ pub fn load_kcrypto_staged_sized(
 }
 
 /// Staged bring-up, second half: attach every loaded point system-wide
-/// behind the closed fence, then open it. Consumes the [`StagedKcrypto`] (the SAME
+/// behind the closed fence. Nothing counts until [`start_counting`]. Consumes the [`StagedKcrypto`] (the SAME
 /// program handles — program identities are exact across the stage
 /// boundary, never re-loaded).
 ///
@@ -2358,31 +2354,38 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
     if let Some(refusal) = gated_attach_refusal(&gated, &points) {
         return Err(refusal);
     }
-    let counting_since_ns =
-        crate::host::monotonic_ns().map_err(|err| ConfiguredError::AttachSetup {
-            detail: format!("start clock: {err}"),
-        })?;
-    crate::kcrypto_fence::open_kernel_fence(&loaded.maps).map_err(ConfiguredError::Configure)?;
     Ok(ConfiguredKcrypto {
         loaded,
         links,
         points,
-        counting_since_ns,
+        counting_since_ns: 0,
     })
+}
+
+/// Staged bring-up, last step: take the start time and open the fence. From
+/// here on every attached hook counts.
+pub fn start_counting(sensor: &mut ConfiguredKcrypto) -> Result<(), ConfiguredError> {
+    sensor.counting_since_ns =
+        crate::host::monotonic_ns().map_err(|err| ConfiguredError::AttachSetup {
+            detail: format!("start clock: {err}"),
+        })?;
+    crate::kcrypto_fence::open_kernel_fence(&sensor.loaded.maps).map_err(ConfiguredError::Configure)
 }
 
 /// Single configured entry for K2: staged load (see
 /// [`load_kcrypto_staged`]) followed by immediate attach (see
 /// [`attach_kcrypto_staged`]). Order: resolve, load, write-KCFG, attach,
-/// fence-open. Callers that read a miss baseline (BPF1) use the staged
-/// halves directly so the baseline lands between load and first
-/// attach; doctor/canary/ctx callers keep this atomic entry.
+/// fence-open. Callers that read a miss baseline (BPF1) use the steps
+/// directly so the baseline lands just before the fence opens;
+/// doctor/canary/ctx callers keep this atomic entry.
 pub fn load_kcrypto_configured(
     object_bytes: &[u8],
     token_fd: Option<RawFd>,
 ) -> Result<ConfiguredKcrypto, ConfiguredError> {
     let staged = load_kcrypto_staged(object_bytes, token_fd)?;
-    attach_kcrypto_staged(staged)
+    let mut sensor = attach_kcrypto_staged(staged)?;
+    start_counting(&mut sensor)?;
+    Ok(sensor)
 }
 
 /// Resolve one struct-member byte offset from live vmlinux BTF.

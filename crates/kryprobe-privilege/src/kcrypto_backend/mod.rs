@@ -80,8 +80,8 @@ use crate::bpfloader::KCRYPTO_MAPS;
 use crate::bpfloader::PointStatus;
 use crate::btf_resolve::{
     AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, HookCoverage,
-    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, StagedKcrypto, attach_kcrypto_staged,
-    drift_reason_for_program, load_kcrypto_staged_sized, resolve_hook_coverage,
+    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, attach_kcrypto_staged, drift_reason_for_program,
+    load_kcrypto_staged_sized, resolve_hook_coverage, start_counting,
 };
 use crate::kcrypto_lifecycle::profile::{LifecycleProfile, SessionGuard, acquire_kcrypto_session};
 #[cfg(test)]
@@ -632,10 +632,9 @@ impl Backend for KCryptoBackend {
         // loader-knowledge duplication).
         let miss_sections = miss_sections_for_object(&bytes).unwrap_or_default();
         // Staged bring-up through the F03 sequencing seam (BPF1):
-        // load (unattached) → baseline-read → attach. The baseline
-        // reads the loaded-but-unattached programs — before
-        // fence-open and the first attach, so no admitted execution
-        // precedes it and bring-up misses share the capture's start.
+        // load → attach behind the closed fence → baseline-read →
+        // fence-open. No admitted execution precedes the baseline, and
+        // a probe skipped while hooks attach is not reported as loss.
         // Fail-soft — an unreadable counter yields unavailable
         // telemetry, never a failed configure.
         // (`loader`, not `staged`: the `StagedBringup` inputs above
@@ -649,8 +648,9 @@ impl Backend for KCryptoBackend {
         .map_err(configured_error_to_backend)?;
         let (sensor, miss_baseline) = run_bringup_with_baseline(
             loader,
-            |loader: &StagedKcrypto| snapshot_agg_misses(&loader.loaded.progs, &miss_sections).ok(),
             attach_kcrypto_staged,
+            |held: &ConfiguredKcrypto| snapshot_agg_misses(&held.loaded.progs, &miss_sections).ok(),
+            start_counting,
         )
         .map_err(configured_error_to_backend)?;
         // Charge only after the load succeeds (a failed configure charges

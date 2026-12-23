@@ -2547,10 +2547,10 @@ fn driver_bringup_misses_share_admission_interval() {
 
     // Driver-level F03/BPF1 oracle: the PUBLIC bring-up sequencing +
     // join + terminal mapping over two scripted programs. The
-    // bring-up window injects 5 guard misses (one program) plus known
-    // admitted calls (both), with no later misses; the terminal must
-    // count the five or declare unavailability — never measured zero.
-    // (The pre-F03 attach-then-baseline order fails this.)
+    // attach step injects 3 guard misses behind the closed fence, the
+    // open step 5 more (one program) plus known admitted calls (both),
+    // with no later misses; the terminal must count exactly the five or
+    // declare unavailability — never measured zero.
     const SECTIONS: [(&str, u32); 2] = [("fexit/enc", 41), ("fexit/dec", 42)];
     let snap = |kernel: &RefCell<Vec<(u64, u64, u64)>>| {
         let got = kernel.borrow();
@@ -2569,15 +2569,19 @@ fn driver_bringup_misses_share_admission_interval() {
     let kernel = RefCell::new(vec![(0u64, 0u64, 0u64); 2]);
     let (sensor, baseline) = run_bringup_with_baseline(
         &kernel,
-        |staged: &&RefCell<Vec<(u64, u64, u64)>>| Some(snap(staged)),
         |staged: &RefCell<Vec<(u64, u64, u64)>>| -> Result<_, std::convert::Infallible> {
-            let mut got = staged.borrow_mut();
+            staged.borrow_mut()[0].0 += 3;
+            Ok(staged)
+        },
+        |held: &&RefCell<Vec<(u64, u64, u64)>>| Some(snap(held)),
+        |held: &mut &RefCell<Vec<(u64, u64, u64)>>| {
+            let mut got = held.borrow_mut();
             got[0].0 += 5;
             got[0].1 += 11;
             got[0].2 += 11;
             got[1].1 += 13;
             got[1].2 += 13;
-            Ok(staged)
+            Ok(())
         },
     )
     .expect("scripted bring-up");

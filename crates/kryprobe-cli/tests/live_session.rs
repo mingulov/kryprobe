@@ -5442,11 +5442,10 @@ fn live_bringup_misses_share_admission_interval() {
     // CLI-level F03/BPF1 oracle: scripted bring-up through the public
     // sequencing + join + terminal mapping, rendered by the REAL
     // `telemetry_miss_line` (the stderr shape twinned with the Python
-    // `parse_telemetry` consumer). Five misses + seven known admitted
-    // calls in the bring-up window, no later misses: the terminal
-    // line must count the five or declare unavailability — never a
-    // measured zero. (The pre-F03 attach-then-baseline order fails
-    // this.)
+    // `parse_telemetry` consumer). Three misses behind the closed fence,
+    // then five misses + seven known admitted calls from the moment it
+    // opens, no later misses: the terminal line must count the five or
+    // declare unavailability — never a measured zero.
     let snap = |kernel: &RefCell<(u64, u64, u64)>| {
         let got = kernel.borrow();
         vec![AggProgMissAbs {
@@ -5460,13 +5459,17 @@ fn live_bringup_misses_share_admission_interval() {
     let kernel = RefCell::new((0u64, 0u64, 0u64));
     let (sensor, baseline) = run_bringup_with_baseline(
         &kernel,
-        |staged: &&RefCell<(u64, u64, u64)>| Some(snap(staged)),
         |staged: &RefCell<(u64, u64, u64)>| -> Result<_, std::convert::Infallible> {
-            let mut got = staged.borrow_mut();
+            staged.borrow_mut().0 += 3;
+            Ok(staged)
+        },
+        |held: &&RefCell<(u64, u64, u64)>| Some(snap(held)),
+        |held: &mut &RefCell<(u64, u64, u64)>| {
+            let mut got = held.borrow_mut();
             got.0 += 5;
             got.1 += 7;
             got.2 += 7;
-            Ok(staged)
+            Ok(())
         },
     )
     .expect("scripted bring-up");

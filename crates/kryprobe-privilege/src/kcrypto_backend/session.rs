@@ -471,7 +471,7 @@ impl KCryptoBackend {
 
     /// Terminal program-miss account from one post-finish read (M1
     /// Stage 1): per-program guard-skip deltas joined by (`section`,
-    /// `program_id`) bijection against the pre-attach baseline.
+    /// `program_id`) bijection against the baseline.
     /// Fail-closed on the fence receipt (same F-01 rule as ctx):
     /// `Pending` (or no fence attempt yet) is a protocol error, never
     /// a terminal read. Fail-SOFT on the telemetry itself: an
