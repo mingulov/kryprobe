@@ -269,13 +269,18 @@ impl Clock for SystemClock {
             if host::SIGINT_SEEN.load(Ordering::Relaxed) {
                 return Ok(Some(host::stop_signal_reason()));
             }
-            let now = host::monotonic_ns()
-                .map_err(|err| LiveError::Internal(format!("interval clock: {err}")))?;
-            let Some(left) = deadline_ns.checked_sub(now).filter(|left| *left > 0) else {
+            let Some(left) = deadline_ns
+                .checked_sub(self.now()?)
+                .filter(|left| *left > 0)
+            else {
                 return Ok(None);
             };
             std::thread::sleep(Duration::from_nanos(left).min(STOP_POLL));
         }
+    }
+
+    fn now(&self) -> Result<u64, LiveError> {
+        host::monotonic_ns().map_err(|err| LiveError::Internal(format!("interval clock: {err}")))
     }
 
     fn utc(&self) -> String {

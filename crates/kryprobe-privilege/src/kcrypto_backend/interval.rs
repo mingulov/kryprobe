@@ -93,12 +93,14 @@ pub struct RetireCandidate {
     pub calls: u64,
 }
 
+/// `read_start_ns` is the time before the first counter was read, including
+/// the two that the caller passes: a loss after it may be in none of them.
 fn read_all(
     sensor: &ConfiguredKcrypto,
+    read_start_ns: u64,
     skipped_runs: Option<u64>,
     identity_overflows: u64,
 ) -> Result<CumulativeReading, String> {
-    let read_start_ns = crate::host::monotonic_ns().map_err(|err| err.to_string())?;
     let (callers, caller_table_full) = snapshot_ctx(sensor).map_err(|err| err.to_string())?;
     let tables = read_running_tables(sensor).map_err(|err| err.to_string())?;
     let mut identities = HashMap::with_capacity(tables.rows.len());
@@ -144,6 +146,10 @@ fn read_all(
     })
 }
 
+fn clock() -> Result<u64, BackendError> {
+    crate::host::monotonic_ns().map_err(|err| protocol("kcrypto_reading_clock", &err.to_string()))
+}
+
 /// Skipped probe runs since attach, `None` when either end is unreadable.
 fn skipped_runs(state: &ConfiguredSession) -> Option<u64> {
     let baseline = state.miss_baseline.as_ref()?;
@@ -178,9 +184,10 @@ impl KCryptoBackend {
                 .drain
                 .as_ref()
                 .ok_or_else(|| protocol("kcrypto_drain_missing", "open session first"))?;
+            let read_start_ns = clock()?;
             let overflows = take_overflows(drain, barrier)
                 .map_err(|err| protocol("kcrypto_reading_events", &err.to_string()))?;
-            read_all(&state.sensor, skipped_runs(state), overflows)
+            read_all(&state.sensor, read_start_ns, skipped_runs(state), overflows)
                 .map_err(|err| protocol("kcrypto_reading", &err))
         })();
         if let Err(err) = &result {
@@ -212,8 +219,13 @@ impl KCryptoBackend {
                 ));
             }
         };
-        let reading = read_all(&state.sensor, skipped_runs(state), identity_overflows)
-            .map_err(|err| protocol("kcrypto_final_reading", &err))?;
+        let reading = read_all(
+            &state.sensor,
+            clock()?,
+            skipped_runs(state),
+            identity_overflows,
+        )
+        .map_err(|err| protocol("kcrypto_final_reading", &err))?;
         Ok(FinalReading { reading, quiescent })
     }
 

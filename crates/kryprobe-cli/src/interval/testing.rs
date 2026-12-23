@@ -64,6 +64,8 @@ pub(super) struct Script<'a> {
     pub(super) now: &'a std::cell::Cell<u64>,
     /// How long each reading takes.
     pub(super) read_time_ns: u64,
+    /// How long it takes to detach the hooks.
+    pub(super) detach_time_ns: u64,
     pub(super) retired: Vec<KCtxKey>,
     pub(super) finished: bool,
 }
@@ -75,6 +77,7 @@ impl<'a> Script<'a> {
             quiescent: true,
             now,
             read_time_ns: 5,
+            detach_time_ns: 0,
             retired: Vec::new(),
             finished: false,
         }
@@ -113,6 +116,7 @@ impl Counters for Script<'_> {
 
     fn finish(&mut self) -> Result<FinalReading, LiveError> {
         self.finished = true;
+        self.now.set(self.now.get() + self.detach_time_ns);
         Ok(FinalReading {
             reading: self.next()?,
             quiescent: self.quiescent,
@@ -137,6 +141,10 @@ impl Clock for FakeClock<'_> {
         }
         self.now.set(until);
         Ok(None)
+    }
+
+    fn now(&self) -> Result<u64, LiveError> {
+        Ok(self.now.get())
     }
 
     fn utc(&self) -> String {

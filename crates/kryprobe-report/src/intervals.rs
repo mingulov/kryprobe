@@ -52,7 +52,8 @@ pub struct Start {
     pub boot_id: String,
     /// Wall clock time (UTC).
     pub time: String,
-    /// Monotonic time at which counting begins.
+    /// Monotonic time at which the first interval begins, after the first
+    /// reading. That interval can include calls made during the reading.
     pub monotonic_ns: u64,
     /// Requested interval length.
     pub interval_seconds: u64,
@@ -68,7 +69,8 @@ pub struct Start {
     pub caller_rows_max: u64,
     /// Whether rows of ended processes are removed to make room.
     pub removes_ended_processes: bool,
-    /// Calls counted before the first interval, while hooks were attached.
+    /// Calls counted before the first interval, while hooks were attached
+    /// and while the counters were read for the first time.
     pub calls_before_start: u64,
 }
 
@@ -132,7 +134,8 @@ pub struct Interval {
     /// Monotonic time at the end. The next interval begins here.
     pub end_ns: u64,
     /// How long reading the counters took. A call in this time after
-    /// `end_ns` can be in this interval or in the next one.
+    /// `end_ns` can be in this interval or in the next one. For the last
+    /// interval it includes detaching the hooks, and there is no next one.
     pub read_ns: u64,
     /// `calls` records before this one.
     pub rows: u64,

@@ -83,7 +83,8 @@ fn intervals_follow_each_other_without_gaps_and_add_up() {
         .iter()
         .map(|interval| (interval.start_ns, interval.end_ns, interval.calls))
         .collect();
-    let at = |seconds: u64| (3 + seconds) * NANOS;
+    // The first reading takes 5 ns, and counting begins after it.
+    let at = |seconds: u64| (3 + seconds) * NANOS + 5;
     assert_eq!(
         grid,
         [(at(0), at(10), 5), (at(10), at(20), 0), (at(20), at(25), 6)]
@@ -99,19 +100,39 @@ fn intervals_follow_each_other_without_gaps_and_add_up() {
 }
 
 #[test]
+fn no_interval_covers_time_in_which_calls_were_not_measured() {
+    // Calls during the first reading can be in `calls_before_start`, and
+    // calls after the first hook is gone are not seen at all.
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&[])]);
+    script.read_time_ns = NANOS;
+    script.detach_time_ns = 2 * NANOS;
+    let (outcome, text) = play(&setup(Some(10)), &mut script, None);
+    outcome.expect("finished");
+    let Some(IntervalRecord::Start(start)) = records(&text).into_iter().next() else {
+        panic!("no start record");
+    };
+    assert_eq!(start.monotonic_ns, NANOS, "after the first reading");
+    let only = &intervals(&text)[0];
+    assert_eq!((only.start_ns, only.end_ns), (NANOS, 11 * NANOS));
+    assert_eq!(only.read_ns, 3 * NANOS, "detaching and reading");
+}
+
+#[test]
 fn a_slow_reading_does_not_shift_the_grid() {
     let now = Cell::new(0);
     let mut script = Script::new(&now, vec![reading(&[]); 5]);
     script.read_time_ns = 13 * NANOS;
-    let (outcome, text) = play(&setup(None), &mut script, Some(45 * NANOS));
+    let (outcome, text) = play(&setup(None), &mut script, Some(58 * NANOS));
     outcome.expect("finished");
     let ends: Vec<_> = intervals(&text)
         .iter()
         .map(|interval| interval.end_ns / NANOS)
         .collect();
-    // Readings take 13 s: the boundaries at 10, 20, 30 and 40 are each
-    // served as soon as the reading before them is done.
-    assert_eq!(ends, [13, 26, 39, 52]);
+    // Readings take 13 s, and counting begins after the first one. The
+    // boundaries at 23, 33, 43 and 53 are each served as soon as the
+    // reading before them is done.
+    assert_eq!(ends, [23, 36, 49, 62]);
     assert!(
         IntervalSummary::read(text.as_bytes())
             .expect("valid")
@@ -252,6 +273,10 @@ impl Clock for Rotating<'_> {
             std::fs::rename(self.path, self.path.with_extension("1")).expect("rotate");
         }
         self.clock.wait_until(deadline_ns)
+    }
+
+    fn now(&self) -> Result<u64, LiveError> {
+        self.clock.now()
     }
 
     fn utc(&self) -> String {

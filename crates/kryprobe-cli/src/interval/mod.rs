@@ -38,6 +38,8 @@ trait Counters {
 trait Clock {
     /// Waits for a monotonic time. Returns why the capture must stop now.
     fn wait_until(&mut self, deadline_ns: u64) -> Result<Option<&'static str>, LiveError>;
+    /// Monotonic time.
+    fn now(&self) -> Result<u64, LiveError>;
     /// Wall clock time (UTC).
     fn utc(&self) -> String;
 }
@@ -178,10 +180,11 @@ fn capture(
     human: bool,
     finished_intervals: &mut u64,
 ) -> Result<Outcome, LiveError> {
-    let mut time = clock.utc();
     let first = counters.read()?;
+    let mut time = clock.utc();
     let mut ledger = Ledger::begin(&first);
-    let begin_ns = first.read_start_ns;
+    // A call during this reading may already be in `calls_before_start`.
+    let begin_ns = first.read_end_ns;
     let mut output = Output {
         sink,
         human,
@@ -213,7 +216,14 @@ fn capture(
         let seq = *finished_intervals + 1;
         let end_time = clock.utc();
         let last = match reason {
-            Some(_) => Some(counters.finish()?),
+            Some(_) => {
+                // The hooks go one after another: from here on, calls can
+                // be missing.
+                let stopped_ns = clock.now()?;
+                let mut last = counters.finish()?;
+                last.reading.read_start_ns = stopped_ns;
+                Some(last)
+            }
             None => None,
         };
         let running = match last {
