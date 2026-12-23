@@ -48,6 +48,10 @@ version bump.
   `RESULT` and `CONTEXT`. JSON keeps the numbers.
 - `actual_duration_ns` and the coverage intervals no longer include the time of
   attaching, and calls in that time are not counted.
+- A synchronous hash that returns "busy" or "in progress" is counted as an
+  error, not as queued: nothing completes it later.
+- `aggregate_counts` is `partial` when calls belong to algorithms beyond the 256
+  rows of the table. Before, it stayed `unknown`.
 - The caller table of `report` and `watch` has two more columns, `OP` and
   `ALGORITHM`, so that it shows who used what.
 - `--group-by container` counts calls with a stale container name as `unknown`,
@@ -71,7 +75,12 @@ version bump.
 - A suspend, or stopping and resuming the terminal job, during startup could
   leave a hook out of the whole capture.
 - The `request-lifecycle` profile found no asynchronous completions when
-  another program had loaded its own BPF type information.
+  another program had loaded its own BPF type information, or when `cryptd` is
+  built into the kernel, as in Fedora 45. These requests ended `unknown`.
+- The `request-lifecycle` profile stopped accepting requests after 4096 that
+  never finished. It now ends the oldest as `unknown` and counts them.
+- A key change whose return value could not be read took a slot of the
+  `request-lifecycle` profile for good.
 - Kernels with very large BTF types were refused with a misleading error.
 - A capture that could not be closed properly, or that lost its counter of
   missed callers, now ends as failed. It could look valid before.
