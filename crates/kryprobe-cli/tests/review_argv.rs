@@ -271,6 +271,38 @@ fn selftest_help_lists_partial_and_unavailable_exits() {
     assert!(missing.is_empty(), "selftest help omits exits {missing:?}");
 }
 
+/// A denied target exits 4 (a process of another user); help must not send readers to "internal failure".
+#[test]
+fn inspect_help_lists_denied_exit() {
+    assert!(lists_exit("inspect", 4));
+}
+
+/// The command reference names every option that `--help` offers.
+#[test]
+fn command_reference_lists_every_option() {
+    let reference = include_str!("../../../docs/commands.md");
+    let mut missing = Vec::new();
+    for command in [
+        "doctor", "inspect", "selftest", "token", "watch", "report", "check", "boot",
+    ] {
+        let documented: String = reference
+            .lines()
+            .filter(|line| line.starts_with(&format!("kryprobe {command} ")))
+            .collect();
+        let help = args::subcommand_help(command).expect("documented command");
+        let synopsis = help.split("\n\n").next().expect("usage lines");
+        for word in synopsis.split([' ', '[', ']', '\n']) {
+            if word.starts_with("--")
+                && !documented.contains(&format!("{word} "))
+                && !documented.contains(&format!("{word}]"))
+            {
+                missing.push(format!("{command} {word}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "docs/commands.md omits {missing:?}");
+}
+
 // Tier-2 P2W finding 5: one destination inside/through the other
 // refuses at parse time (exit 2), before any capture — either
 // direction; independent pairs parse.

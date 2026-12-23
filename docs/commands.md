@@ -5,8 +5,8 @@
 is the product CLI. Exit codes (kp2 family): 0 clean/ok, 1 internal
 defect, 2 usage/invalid input, 3 inconclusive/PARTIAL (ran, gaps
 noted, never silent), 4 environment-unusable (denied, missing
-artifacts, uninstalled backends), 10 confirmed policy violation
-(`check` only).
+artifacts, uninstalled backends), 5 same-boot retry refusal (`boot
+capture` only), 10 confirmed policy violation (`check` only).
 
 ## `cargo xtask` lanes
 
@@ -30,12 +30,12 @@ kryprobe inspect --pid N [--json]
 kryprobe selftest synthetic [--out FILE]
 kryprobe selftest bpf [--calls N] [--out FILE]
 kryprobe selftest token-smoke
-kryprobe watch --system [--source S] [--duration N] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
-kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--source S] [--token PATH] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F] [--exclude-selftest] [--require-ready --session-out FILE]
+kryprobe watch --system [--source S] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
+kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F] [--exclude-selftest] [--require-ready --session-out FILE]
 kryprobe report FILE
 kryprobe report --compare-rng-reference FILE
 kryprobe library-counts --system --duration N    # JSON, 1..300 seconds
-kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--filter-cgroup-id ID] [--workload-metadata F]
+kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe token mint [--bin PATH] [--receipt PATH] [--force]
 kryprobe token status [--bin PATH]
 kryprobe boot capture [--duration N] [--token PATH] [--run-root DIR] [--store-root DIR] [--boot-id ID]
@@ -352,8 +352,9 @@ Arguments must be valid UTF-8 (exit 2).
 | `KRYPROBE_ALLOW_UNPINNED` | debug-assertion builds | `1` explicitly permits elevated or delegated kcrypto-profile dev loads without baked object pins. Release builds ignore this opt-out. |
 | `KRYPROBE_SMOKE_WORKER` | `token_worker` | Internal spawn marker (`=1` only; set by the spawner, not operators). |
 | `KRYPROBE_UPDATE_GOLDENS` | testkit golden tests | When `=1`, a golden mismatch rewrites the file instead of failing (tests only, never product). |
-| `KRYPROBE_PIN_DIGESTS` | `kryprobe-privilege` build | Comma-separated sha256 pins for release BPF objects (build-time; see below). |
-| `KRYPROBE_REQUIRE_PINS` | `kryprobe-privilege` build | When `=1`, an empty `KRYPROBE_PIN_DIGESTS` fails the build instead of baking a silently unpinned binary (release packaging sets this). |
+| `KRYPROBE_PIN_OBJECTS` | `kryprobe-privilege` build | Comma-separated `object-name=sha256` pins, one for each kcrypto profile object (build-time; release packaging sets this). |
+| `KRYPROBE_PIN_DIGESTS` | `kryprobe-privilege` build | Older form of the pin set: comma-separated sha256 values not bound to a profile. Setting both forms fails the build. |
+| `KRYPROBE_REQUIRE_PINS` | `kryprobe-privilege` build | When `=1`, an empty pin set fails the build instead of baking a silently unpinned binary (release packaging sets this). |
 
 Object-locator try order (D2): `KRYPROBE_BPF_DIR` (or file as-is) →
 exe-relative `kryprobe-bpf/kcrypto.bpf.o` (the bundled/install tier)
@@ -363,7 +364,7 @@ only. An elevated process (euid 0 or effective `CAP_BPF`/
 `CAP_SYS_ADMIN`, i.e. any file-cap deployment) loads only the
 exe-bundled tier — so a hand-rolled deploy fails closed (exit 4,
 `kcrypto_object_unreadable`) instead of loading a stray object — and
-pinned builds (non-empty `KRYPROBE_PIN_DIGESTS` baked at compile
+pinned builds (a non-empty pin set baked at compile
 time) additionally refuse any object whose sha256 is not in the pin
 set. Elevated or delegated kcrypto-profile loads with empty pins refuse unless a debug
 build explicitly sets `KRYPROBE_ALLOW_UNPINNED=1`; unprivileged dev

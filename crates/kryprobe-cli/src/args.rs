@@ -22,7 +22,7 @@ commands:
   token status [--bin PATH]     file caps + token-pin usability (never privileged)
   watch --system [--source S] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                continuous system-wide observe (live kcrypto)
-  report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
+  report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out F] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                bounded system-wide capture + render (live kcrypto)
   library-counts --system --duration N
                                separate count-only kernel-library entries (JSON, 1..300s)
@@ -41,7 +41,8 @@ globals:
   --json                       JSON output (commands that support it)
 
 exit codes: 0 clean/ok; 1 internal failure; 2 usage/invalid input;
-  3 inconclusive/PARTIAL; 4 environment-unusable; 10 policy violation.
+  3 inconclusive/PARTIAL; 4 environment-unusable; 5 same-boot retry
+  refusal (boot capture); 10 policy violation.
 
 `<command> --help` prints per-command help with examples (exit 0).
 ";
@@ -499,7 +500,8 @@ usage: kryprobe inspect --pid N [--json]
 
 Snapshot one process (--pid exactly once).
 
-exits: 0 ok; 1 internal failure; 2 usage/invalid input.
+exits: 0 ok; 1 internal failure or no such process; 2 usage/invalid
+  input; 4 denied (another user's process needs privilege).
 ";
 
 const SELFTEST_HELP: &str = "\
