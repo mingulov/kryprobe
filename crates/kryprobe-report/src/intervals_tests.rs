@@ -37,7 +37,7 @@ fn calls(seq: u64, comm: &str, calls: u64) -> IntervalRecord {
         result: "ok".to_owned(),
         context: "process".to_owned(),
         calls,
-        bytes: calls * 16,
+        bytes: calls.saturating_mul(16),
         tgid: 42,
         comm: Some(comm.to_owned()),
         uid: 0,
@@ -252,6 +252,76 @@ fn rotated_files_are_each_complete() {
     ];
     assert!(read(&first).expect("first").is_complete());
     assert!(read(&second).expect("second").is_complete());
+}
+
+#[test]
+fn joined_files_are_added_up_only_when_nothing_is_repeated() {
+    let part = |number: u64, seq: u64, last: IntervalRecord| {
+        [
+            start(number, seq),
+            calls(seq, "curl", 5),
+            interval(seq, 1, 5, vec![]),
+            last,
+        ]
+    };
+    let first = part(1, 1, rotated(2, 2));
+    let second = part(2, 2, rotated(3, 3));
+    let third = part(3, 3, end(3, 0, 15, Some(0)));
+
+    let all = read(&[first.clone(), second.clone(), third.clone()].concat()).expect("in order");
+    assert!(all.is_complete());
+    assert_eq!(all.totals.values().map(|total| total.0).sum::<u64>(), 15);
+
+    // One file is missing: its calls are, too.
+    let gap = read(&[first.clone(), third.clone()].concat()).expect("valid");
+    assert!(!gap.is_complete());
+    let text = gap.render();
+    assert!(text.contains("missing: intervals 2 to 2"), "{text}");
+
+    for (name, files) in [
+        ("the same file twice", [&first, &first]),
+        ("a finished file twice", [&third, &third]),
+        ("newest first", [&second, &first]),
+    ] {
+        let err = read(&files.map(|file| file.to_vec()).concat()).expect_err(name);
+        assert_eq!(err.line, 5, "{name}: {err}");
+    }
+}
+
+#[test]
+fn impossible_numbers_are_refused_and_do_not_overflow() {
+    for records in [
+        vec![end(0, 0, 0, Some(0))],
+        vec![rotated(2, 1)],
+        vec![start(1, 1), end(u64::MAX, 0, 0, Some(0))],
+        vec![start(u64::MAX, 2), rotated(1, 2)],
+        vec![
+            start(2, u64::MAX),
+            IntervalRecord::Interval(Interval {
+                start_time: String::new(),
+                end_time: String::new(),
+                start_ns: 0,
+                end_ns: 1,
+                read_ns: 0,
+                schema: INTERVALS_V1.to_owned(),
+                session: SESSION.to_owned(),
+                seq: u64::MAX,
+                rows: 0,
+                calls: 0,
+                complete: true,
+                loss: vec![],
+            }),
+        ],
+    ] {
+        assert!(read(&records).is_err(), "{records:?}");
+    }
+    let huge = [
+        start(1, 1),
+        calls(1, "a", u64::MAX / 16),
+        calls(1, "b", u64::MAX),
+        interval(1, 2, u64::MAX, vec![]),
+    ];
+    assert!(read(&huge).is_err(), "the sum of the rows does not fit");
 }
 
 #[test]

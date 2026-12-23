@@ -278,6 +278,8 @@ struct Capture {
     incomplete: u64,
     calls: u64,
     last_time: String,
+    /// First and last interval between the part before this one and this one.
+    skipped: Option<(u64, u64)>,
     loss: BTreeMap<LossReason, Option<u64>>,
     finish: Finish,
 }
@@ -375,6 +377,7 @@ impl IntervalSummary {
         self.cut_lines == 0
             && self.captures.iter().all(|capture| {
                 capture.incomplete == 0
+                    && capture.skipped.is_none()
                     && match &capture.finish {
                         Finish::Open => false,
                         Finish::Rotated => true,
@@ -433,6 +436,12 @@ impl Capture {
         );
         for (reason, count) in &self.loss {
             let _ = writeln!(out, "  missing: {}", loss_text(*reason, *count));
+        }
+        if let Some((first, last)) = self.skipped {
+            let _ = writeln!(
+                out,
+                "  missing: intervals {first} to {last}, before this part"
+            );
         }
         if !start.hooks_unavailable.is_empty() {
             let _ = writeln!(
@@ -523,6 +532,19 @@ impl Reader {
         if start.part == 0 || start.next_seq == 0 || (start.part == 1 && start.next_seq != 1) {
             return Err("start: impossible part or interval number".to_owned());
         }
+        // Joined files of one capture: nothing may be added up twice.
+        let mut skipped = None;
+        let mut captures = self.summary.captures.iter();
+        if let Some(earlier) = captures.rfind(|c| c.start.session == start.session) {
+            let next = earlier.start.next_seq + earlier.intervals;
+            if matches!(earlier.finish, Finish::Ended(_)) || start.next_seq < next {
+                return Err(format!(
+                    "part {} of capture {} after part {}: repeated, or not in order",
+                    start.part, start.session, earlier.start.part
+                ));
+            }
+            skipped = (start.next_seq > next).then_some((next, start.next_seq - 1));
+        }
         // Rows without a seal: their interval was never finished.
         self.pending.clear();
         self.next_seq = start.next_seq;
@@ -532,6 +554,7 @@ impl Reader {
             intervals: 0,
             incomplete: 0,
             calls: 0,
+            skipped,
             loss: BTreeMap::new(),
             finish: Finish::Open,
         });
@@ -555,6 +578,9 @@ impl Reader {
         if interval.seq != expected {
             return Err(format!("interval {}, not {expected}", interval.seq));
         }
+        let next_seq = expected
+            .checked_add(1)
+            .ok_or("the interval number does not fit")?;
         let calls = rows
             .iter()
             .try_fold(0u64, |sum, row| sum.checked_add(row.calls));
@@ -583,7 +609,7 @@ impl Reader {
                 .or_insert(loss.count);
         }
         add_rows(&mut self.summary.totals, &rows);
-        self.next_seq += 1;
+        self.next_seq = next_seq;
         Ok(())
     }
 
@@ -591,7 +617,9 @@ impl Reader {
         let expected = self.next_seq;
         self.sealed("rotated")?;
         let capture = self.open(&rotated.schema, &rotated.session)?;
-        if rotated.next_seq != expected || rotated.next_part != capture.start.part + 1 {
+        if rotated.next_seq != expected
+            || Some(rotated.next_part) != capture.start.part.checked_add(1)
+        {
             return Err("rotated: does not continue this file".to_owned());
         }
         capture.finish = Finish::Rotated;
@@ -599,12 +627,12 @@ impl Reader {
     }
 
     fn end(&mut self, end: End) -> Result<(), String> {
-        let expected = self.next_seq - 1;
+        let expected = self.next_seq;
         self.sealed("end")?;
         let capture = self.open(&end.schema, &end.session)?;
         // Only a capture that is whole in this file can be added up.
         let whole = capture.start.part == 1;
-        if end.intervals != expected
+        if Some(expected) != end.intervals.checked_add(1)
             || (whole
                 && (end.calls != capture.calls || end.incomplete_intervals != capture.incomplete))
         {
