@@ -123,10 +123,38 @@ fn gap(seq: u64, dimension: &str, begin: &str, end: Value, impact: &str) -> Stri
 #[test]
 fn summary_of_a_stream_missing_a_named_gap_is_not_complete() {
     // The gap record itself was lost; only the end record still names it.
-    let summary = summary_of(&(start(1) + &end(3, "PARTIAL", "validated", &["record:2"])));
+    let summary = summary_of(&(start(1) + &end(2, "PARTIAL", "validated", &["record:9"])));
     assert_eq!(
         row(&summary, "damaged"),
         "damaged: session_end names more unresolved gaps than the stream carries"
+    );
+    assert!(!summary.contains(": complete"), "{summary}");
+}
+
+#[test]
+fn summary_of_lost_or_repeated_lines_is_not_complete() {
+    let observed = |seq| gap(seq, "attribution", "1", json!("2"), "partial");
+    let last = end(4, "PARTIAL", "validated", &["record:2", "record:3"]);
+    let whole = start(1) + &observed(2) + &observed(3) + &last;
+    assert!(!summary_of(&whole).contains("damaged"));
+    let repeated = start(1) + &observed(2) + &observed(2) + &observed(3) + &last;
+    let lost = start(1) + &observed(3) + &last;
+    for stream in [lost, repeated] {
+        let summary = summary_of(&stream);
+        assert_eq!(
+            row(&summary, "damaged"),
+            "damaged: record numbers are not consecutive; lines were lost or repeated"
+        );
+        assert!(!summary.contains(": complete"), "{summary}");
+    }
+}
+
+#[test]
+fn summary_of_a_stream_without_its_beginning_is_not_complete() {
+    let summary = summary_of(&end(2, "OBSERVED", "validated", &[]));
+    assert_eq!(
+        row(&summary, "damaged"),
+        "damaged: the stream does not begin with session_start"
     );
     assert!(!summary.contains(": complete"), "{summary}");
 }

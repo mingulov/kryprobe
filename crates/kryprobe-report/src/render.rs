@@ -23,6 +23,8 @@ const PHASES: [&str; 5] = ["discovered", "selected", "entered", "returned", "com
 pub(crate) struct Rec {
     kind: String,
     session: Option<String>,
+    /// A `record_id` that ends in a number, split before that number.
+    number: Option<(String, u64)>,
     clock: Option<u64>,
     payload: Value,
 }
@@ -44,6 +46,11 @@ fn parse_line(line: &str) -> Option<Rec> {
             .get("session_id")
             .and_then(Value::as_str)
             .map(sanitize_cell),
+        number: object
+            .get("record_id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.split_once(':'))
+            .and_then(|(prefix, number)| Some((prefix.to_owned(), number.parse().ok()?))),
         clock,
         payload: object.get("payload").cloned().unwrap_or(Value::Null),
     })
@@ -98,6 +105,11 @@ pub(crate) struct Summary {
     end: Option<EndRecord>,
     /// Records read after the first `session_end`.
     after_end: bool,
+    /// The stream opens with something other than `session_start`.
+    headless: bool,
+    last_number: Option<(String, u64)>,
+    /// Two neighbouring records are not numbered one apart.
+    renumbered: bool,
     gap_records: usize,
     /// Records outside every line of the summary: unknown kind or phase.
     unlisted: u64,
@@ -114,6 +126,12 @@ impl Summary {
         };
         self.records += 1;
         self.after_end |= self.end.is_some();
+        self.headless |= self.records == 1 && rec.kind != "session_start";
+        if let (Some((prefix, last)), Some((next_prefix, next))) = (&self.last_number, &rec.number)
+        {
+            self.renumbered |= prefix == next_prefix && last.checked_add(1) != Some(*next);
+        }
+        self.last_number = rec.number;
         if self.session.is_none() {
             self.session = rec.session.clone();
         }
@@ -221,6 +239,10 @@ impl Summary {
         let end = self.end.as_ref()?;
         if self.after_end {
             Some("records follow session_end")
+        } else if self.headless {
+            Some("the stream does not begin with session_start")
+        } else if self.renumbered {
+            Some("record numbers are not consecutive; lines were lost or repeated")
         } else if end.unresolved_gaps > self.gap_records {
             Some("session_end names more unresolved gaps than the stream carries")
         } else {
