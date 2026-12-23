@@ -57,24 +57,9 @@ fn json_outcome(outcome: &ProbeOutcome) -> serde_json::Value {
 /// The kcrypto symbols validate post-darken (unprivileged) or the
 /// BTF read fails; `Denied` never (resolution needs no privilege).
 fn kcrypto_symbols_row() -> ProbeRow {
-    // D4.1: validated fractions (post-darken), not presence —
-    // ready needs ≥1 validated hook (zero validated refuses the
-    // session, so the verdict must not claim symbols).
+    // D4.1: validated fractions (post-darken), not presence.
     let outcome = match resolve_hook_coverage() {
-        Ok(coverage) => {
-            let validated = coverage.core.ids.len() + coverage.route.ids.len();
-            if validated == 0 {
-                ProbeOutcome::skipped(String::from("no hook validated on this kernel"))
-            } else {
-                ProbeOutcome::pass(format!(
-                    "{}/{} core + {}/{} route",
-                    coverage.core.ids.len(),
-                    KCRYPTO_SYMBOLS.len(),
-                    coverage.route.ids.len(),
-                    KCRYPTO_ROUTE_SYMBOLS.len(),
-                ))
-            }
-        }
+        Ok(coverage) => symbols_outcome(coverage.core.ids.len(), coverage.route.ids.len()),
         Err(err) => ProbeOutcome::skipped(format!("bpf_btf_unreadable: {err}")),
     };
     ProbeRow {
@@ -83,11 +68,31 @@ fn kcrypto_symbols_row() -> ProbeRow {
     }
 }
 
+/// Every core hook must be usable: 6.0 had one of nine, and with that
+/// `ready` promised a report that misses nearly all calls. The route
+/// hooks do not count: many kernels do not have all of them.
+fn symbols_outcome(core: usize, route: usize) -> ProbeOutcome {
+    let detail = format!(
+        "{core}/{} core + {route}/{} route",
+        KCRYPTO_SYMBOLS.len(),
+        KCRYPTO_ROUTE_SYMBOLS.len(),
+    );
+    if core == KCRYPTO_SYMBOLS.len() {
+        ProbeOutcome::pass(detail)
+    } else if core + route == 0 {
+        ProbeOutcome::skipped(String::from("no hook validated on this kernel"))
+    } else {
+        ProbeOutcome::failed(detail)
+    }
+}
+
 /// What to do about the first missing part. The parts are listed in the
 /// order in which they have to be solved.
 fn next_step(missing: &str) -> Option<&'static str> {
     Some(match missing {
-        "symbols" => "this kernel has none of the functions that KryProbe observes",
+        "symbols" => {
+            "this kernel lacks functions that KryProbe observes; see 'probe kcrypto_core' above"
+        }
         "caps" => {
             "a live capture needs privileges: run it as root, or run \
              'sudo kryprobe token mint' once. Saved files can be read without them"
@@ -731,7 +736,7 @@ fn fips_row() -> ProbeRow {
     }
 }
 
-/// Ready rule (D11): symbols ≥1 validated ∧ btf ∧ (CAP_BPF ∨ CAP_SYS_ADMIN) ∧
+/// Ready rule (D11): all core symbols validated ∧ btf ∧ (CAP_BPF ∨ CAP_SYS_ADMIN) ∧
 /// (priv → attach proven). Lockdown never blocks. Missing pieces in
 /// brief order: symbols, caps, btf, attach, object.
 fn coverage_verdict(
@@ -1260,6 +1265,17 @@ mod tests {
         assert_eq!(absent["kcrypto_lifecycle"], serde_json::Value::Null);
         assert_eq!(absent["pins_enforced"], serde_json::json!(false));
         assert_eq!(absent["profile_pins_enforced"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn a_kernel_without_every_core_hook_is_not_ready() {
+        let all = KCRYPTO_SYMBOLS.len();
+        let passes =
+            |core, route| matches!(symbols_outcome(core, route), ProbeOutcome::Pass { .. });
+        assert!(passes(all, 0), "many kernels lack some route hooks");
+        assert!(!passes(all - 1, KCRYPTO_ROUTE_SYMBOLS.len()));
+        assert!(!passes(1, 0));
+        assert!(!passes(0, 0));
     }
 
     #[test]
