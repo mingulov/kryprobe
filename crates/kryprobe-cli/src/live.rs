@@ -3708,6 +3708,12 @@ pub fn run_live_capture_with_registry(
     }
 }
 
+/// Loading and attaching takes seconds on some hosts, and nothing else is
+/// printed until it is done: silence reads as a program that hangs.
+pub(crate) fn note_attaching() {
+    kryprobe_privilege::note!("kryprobe: attaching to the kernel, this can take several seconds");
+}
+
 /// Makes Ctrl-C and, with `sigterm`, a plain `kill`, `timeout` or
 /// `systemctl stop` end the window with its evidence. Without this the
 /// signal kills the process and everything captured so far is lost.
@@ -3793,6 +3799,7 @@ fn run_lifecycle_session_inner(
     // Discovering -> Attaching: the plan is validated and inputs are
     // staged; `configure` loads and attaches the single sensor.
     hop(controller, SessionState::Attaching, "session attach")?;
+    note_attaching();
     backend
         .configure(
             &mut ConfigureContext {
@@ -4375,6 +4382,7 @@ fn run_live_session_inner(
     if gated {
         readiness.enter(canary::STAGE_ATTACHING, attach_start_ns);
     }
+    note_attaching();
     backend
         .configure(
             &mut ConfigureContext {
@@ -4393,9 +4401,6 @@ fn run_live_session_inner(
     // first-seen deciding sample plus the pre-live stamp).
     let mut gate_boundary: Option<canary::BoundarySample> = None;
     let result = (|| {
-        // The next line comes after this step, 10 to 20 seconds later on
-        // some hosts: silence until then reads as a program that hangs.
-        kryprobe_privilege::note!("kryprobe: attaching to the kernel, this can take half a minute");
         let attached_points = production.open()?;
         // One BTF parse feeds all start-of-session counters.
         let (expected_points, coverage) = hook_coverage();

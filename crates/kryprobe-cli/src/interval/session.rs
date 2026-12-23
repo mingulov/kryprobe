@@ -156,6 +156,7 @@ fn configure(
     concrete.stage_session_inputs(object, token);
     concrete.stage_context_capacity(capacity);
     let mut budget = BudgetManager::new(PlanBudget::open());
+    live::note_attaching();
     backend
         .configure(
             &mut ConfigureContext {

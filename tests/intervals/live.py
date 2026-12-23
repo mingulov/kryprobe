@@ -119,20 +119,29 @@ def sigterm_keeps_the_report(binary, directory):
 
 
 def the_window_is_what_was_asked(binary, directory):
-    """Hooks take seconds to attach; that time is not part of the capture."""
+    """Hooks take seconds to attach; that time is announced, and it is not
+    part of the capture."""
     path = directory / "report.json"
     seconds = 3
     pid = load(1_000_000, 0.001)
     try:
-        subprocess.run(
-            [binary, "report", "--system", "--duration", str(seconds), "--format", "json",
-             "--out", path], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        seen, begin = {}, time.monotonic()
+        with subprocess.Popen(
+                [binary, "report", "--system", "--duration", str(seconds), "--format", "json",
+                 "--out", path], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True) as process:
+            for line in process.stderr:
+                for word in ("attaching", "attached"):
+                    if f"kryprobe: {word}" in line:
+                        seen.setdefault(word, time.monotonic())
     finally:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
     document = json.loads(path.read_text())
     actual = int(document["capture_window"]["actual_duration_ns"]) / 1e9
-    assert seconds <= actual < seconds + 2, actual
+    # Attaching alone took 10 s when it was still part of the window.
+    assert seconds <= actual < seconds + 5, actual
+    assert seen["attaching"] - begin < seen["attached"] - seen["attaching"], (begin, seen)
     start = int(document["coverage"]["aggregate_counts"]["interval"]["start_ns"])
     first = [int(row["started_ns"]) for row in document["observations"] if row["started_ns"]]
     assert first and min(first) >= start, (start, first)
