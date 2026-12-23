@@ -376,17 +376,33 @@ const BTF_INFO_LEN: usize = 32;
 /// matches `name` against the manifest module — `vmlinux` for the
 /// base image, the module name for module BTF). `name_buf` is the
 /// bounded name sink (module names fit 64; the caller sizes it).
+/// `Ok(None)` for BTF that a program loaded from userspace: it is
+/// neither the kernel image nor a module, and has no name.
 /// Fails closed on short info, a missing NUL, or invalid UTF-8 —
 /// never a truncated match.
-pub fn btf_kernel_name(fd: RawFd, name_buf: &mut [u8]) -> Result<String, i32> {
+pub fn btf_kernel_name(fd: RawFd, name_buf: &mut [u8]) -> Result<Option<String>, i32> {
     let mut info = [0u8; BTF_INFO_LEN];
     info[16..24].copy_from_slice(&(name_buf.as_mut_ptr() as u64).to_le_bytes());
     info[24..28].copy_from_slice(&(name_buf.len() as u32).to_le_bytes());
     let got = obj_get_info(fd, &mut info)?;
+    kernel_name_from_info(got, &info, name_buf)
+}
+
+/// Decodes the info [`btf_kernel_name`] fetched (`got`: struct length
+/// the kernel reported).
+fn kernel_name_from_info(
+    got: u32,
+    info: &[u8; BTF_INFO_LEN],
+    name_buf: &[u8],
+) -> Result<Option<String>, i32> {
     if (got as usize) < BTF_INFO_LEN {
         return Err(libc::EIO);
     }
-    let name_len = u32::from_le_bytes([info[24], info[25], info[26], info[27]]) as usize;
+    let word = |at: usize| u32::from_le_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
+    if word(28) == 0 {
+        return Ok(None);
+    }
+    let name_len = word(24) as usize;
     if name_len == 0 || name_len > name_buf.len() {
         return Err(libc::EIO);
     }
@@ -395,5 +411,37 @@ pub fn btf_kernel_name(fd: RawFd, name_buf: &mut [u8]) -> Result<String, i32> {
         .position(|b| *b == 0)
         .and_then(|nul| name_buf.get(..nul))
         .ok_or(libc::EIO)?;
-    String::from_utf8(name.to_vec()).map_err(|_| libc::EIO)
+    String::from_utf8(name.to_vec())
+        .map(Some)
+        .map_err(|_| libc::EIO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(name_len: u32, kernel_btf: u32) -> [u8; BTF_INFO_LEN] {
+        let mut info = [0u8; BTF_INFO_LEN];
+        info[24..28].copy_from_slice(&name_len.to_le_bytes());
+        info[28..32].copy_from_slice(&kernel_btf.to_le_bytes());
+        info
+    }
+
+    #[test]
+    fn btf_loaded_by_other_programs_does_not_end_the_module_search() {
+        // libbpf tools load their own BTF, which has no name. Such an
+        // object is not a module; an error here would stop the walk
+        // before it reaches a module loaded later.
+        assert_eq!(
+            kernel_name_from_info(32, &info(0, 0), b"\0stale\0"),
+            Ok(None)
+        );
+
+        let named = |got, len, name: &[u8]| kernel_name_from_info(got, &info(len, 1), name);
+        assert_eq!(named(32, 6, b"cryptd\0\0"), Ok(Some("cryptd".to_owned())));
+        // Kernel BTF without a readable name still refuses.
+        assert_eq!(named(32, 0, b"\0"), Err(libc::EIO));
+        assert_eq!(named(32, 6, b"cryptd"), Err(libc::EIO));
+        assert_eq!(named(24, 6, b"cryptd\0"), Err(libc::EIO));
+    }
 }
