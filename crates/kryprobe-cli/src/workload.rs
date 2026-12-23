@@ -994,7 +994,12 @@ pub fn observations_for_rows(
     use kryprobe_core::evidence::payload_keys as K;
     let mut by_kh: HashMap<u64, &NativeObservation> = HashMap::with_capacity(agg_obs.len());
     for obs in agg_obs {
-        if let Some(kh) = obs.backend_payload.get("key_hash").and_then(|v| v.as_u64()) {
+        // Identity and caller rows carry the same `key_hash`, but neither
+        // names the algorithm: only an aggregate row is a template.
+        let payload = &obs.backend_payload;
+        if payload.get(K::ROW).and_then(|v| v.as_str()) == Some("agg")
+            && let Some(kh) = payload.get(K::KEY_HASH).and_then(|v| v.as_u64())
+        {
             by_kh.entry(kh).or_insert(obs);
         }
     }

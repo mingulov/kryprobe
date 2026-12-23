@@ -720,6 +720,46 @@ mod tests {
     }
 
     #[test]
+    fn scoped_violation_survives_first_seen_identity_rows() {
+        // A live outcome lists the identity rows of the running ticks
+        // before the terminal aggregate rows. They carry the same
+        // `key_hash` but no algorithm and phase `Discovered`, so they
+        // must never stand in for the aggregate row.
+        let mut outcome = workload_outcome_returned();
+        let mut ident = outcome.observations[1].clone();
+        ident.phase = kryprobe_core::enums::EvidencePhase::Discovered;
+        ident.backend_payload = serde_json::json!({
+            "row": "ident",
+            "ident_kind": "ident",
+            "key_hash": 9u64,
+            "family": "hash",
+            "op": "digest",
+            "result": "ok",
+            "context": "process",
+            "name_lens": {"alg": 3, "drv": 11},
+            "first_seen_ns": 1,
+            "capture_profile": "api-returns",
+        });
+        outcome.observations.insert(0, ident);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_check_scoped(
+            Ok(outcome),
+            &deny_md5_returned(),
+            43,
+            &scoped_opts(43),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(
+            (code, String::from_utf8(stdout).expect("utf-8").as_str()),
+            (10, "VIOLATION rule=no-kernel-md5 observations=1\n"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    #[test]
     fn scoped_violation_renders_row_scoped_evidence() {
         // SEM04 render pin: one aggregate template (calls=100,
         // bytes=409600) shared by two contexts; the deny rule matches
