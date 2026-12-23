@@ -7,9 +7,13 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The longest `start` record that is accepted when checking an old file.
 const MAX_FIRST_LINE: u64 = 64 * 1024;
+
+/// How long a stopped capture waits for somebody to read standard output.
+const STALL_LIMIT: Duration = Duration::from_secs(5);
 
 /// A destination for blocks of whole lines.
 pub(super) enum Sink<'a> {
@@ -32,9 +36,7 @@ impl Sink<'_> {
     /// Writes `block` completely and hands it to the system.
     pub(super) fn write(&mut self, block: &str) -> Result<(), String> {
         match self {
-            Sink::Stdout(out) => out
-                .write_all(block.as_bytes())
-                .and_then(|()| out.flush())
+            Sink::Stdout(out) => write_patiently(*out, block.as_bytes(), STALL_LIMIT)
                 .map_err(|err| format!("cannot write standard output: {err}")),
             Sink::File(file) => file.write(block),
         }
@@ -55,6 +57,36 @@ impl Sink<'_> {
         }
         Ok(())
     }
+}
+
+/// Like `write_all`, but ends when nothing was read for `patience` and the
+/// capture was told to stop. `InterruptibleWriter` reports that state as
+/// `Interrupted`, which `write_all` would retry for ever.
+fn write_patiently(
+    out: &mut dyn Write,
+    mut block: &[u8],
+    patience: Duration,
+) -> std::io::Result<()> {
+    let mut progress = Instant::now();
+    while !block.is_empty() {
+        match out.write(block) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(taken) => {
+                block = &block[taken..];
+                progress = Instant::now();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                if progress.elapsed() >= patience {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "nobody reads it, and the capture was told to stop",
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    out.flush()
 }
 
 /// An open output file, locked against a second capture.
@@ -165,6 +197,46 @@ mod tests {
 
     fn text(path: &Path) -> String {
         std::fs::read_to_string(path).expect("read")
+    }
+
+    /// Refuses some writes like the interruptible standard output does while
+    /// a stop signal waits and the pipe is full.
+    struct Stalling {
+        refusals: u32,
+        taken: Vec<u8>,
+    }
+
+    impl Write for Stalling {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.refusals > 0 {
+                self.refusals -= 1;
+                std::thread::sleep(Duration::from_millis(1));
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let taken = buf.len().min(7);
+            self.taken.extend_from_slice(&buf[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reader_that_stopped_reading_cannot_keep_the_capture_alive() {
+        let stalling = |refusals| {
+            let mut out = Stalling {
+                refusals,
+                taken: Vec::new(),
+            };
+            let written = write_patiently(&mut out, LINE.as_bytes(), Duration::from_millis(50));
+            (written.map_err(|err| err.kind()), out.taken)
+        };
+        assert_eq!(stalling(3), (Ok(()), LINE.as_bytes().to_vec()), "slow");
+        let (result, taken) = stalling(u32::MAX);
+        assert_eq!(result, Err(std::io::ErrorKind::TimedOut));
+        assert!(taken.is_empty());
     }
 
     #[test]

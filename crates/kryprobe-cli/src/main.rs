@@ -44,6 +44,9 @@ impl StdoutGuard<kryprobe_privilege::host::InterruptibleWriter> {
 impl<W: Write> Write for StdoutGuard<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self.inner.write(buf) {
+            // Not a failure: the caller repeats the write, or says itself
+            // that it gave up.
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Err(err),
             Err(err) if self.failed.is_none() => {
                 self.failed = Some(err.to_string());
                 Err(err)
@@ -175,6 +178,29 @@ mod tests {
         // A second failure does not overwrite the first.
         assert!(guard.write(b"boom").is_err());
         assert_eq!(guard.failed(), Some("boom"));
+    }
+
+    /// A reader that is slow while a stop signal waits: the write is
+    /// repeated and succeeds, so nothing is missing and 0 stays 0.
+    #[test]
+    fn a_repeated_write_is_not_a_failure() {
+        struct SlowOnce(bool);
+        impl Write for SlowOnce {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut guard = StdoutGuard::new(SlowOnce(true));
+        guard.write_all(b"evidence").expect("retried");
+        let mut stderr = Vec::new();
+        assert_eq!(finish(0, &mut guard, &mut stderr), 0);
+        assert!(stderr.is_empty());
     }
 
     /// P2r2/R2(b): a flush-ONLY failure (writes succeed, the final
