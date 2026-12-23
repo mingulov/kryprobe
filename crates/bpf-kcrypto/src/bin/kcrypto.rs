@@ -270,11 +270,10 @@ pub struct KConfig {
     /// Reserved, zero.
     pub _pad4: [u8; 3],
     /// `crypto_alg.cra_name` extent (bytes, loader-clamped to 128):
-    /// the R5-M1 read bound + R4-M1 scan backstop for the alg copy.
+    /// the R5-M1 read bound for the alg copy.
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` extent (bytes, loader-clamped
-    /// to 128): the R5-M1 read bound + R4-M1 scan backstop for the
-    /// driver copy.
+    /// to 128): the R5-M1 read bound for the driver copy.
     pub alg_drv_len: u32,
     /// `crypto_type.tfmsize` member offset (bytes; the alloc chase
     /// reads the frontend's `tfmsize` here — the returned pointer
@@ -1838,10 +1837,8 @@ fn fill_row_key(
         *base.add(2) = res;
         *base.add(3) = ctx_class;
     }
-    // G-I1: two-pass scan + rewrite BEFORE the hashes (each pass
-    // yields one range state, so the rewritten bytes stay single-state
-    // through them — see `ident_hash`). The alloc path's drv bytes are
-    // pre-zeroed, so its length is 0 without a wasted scan. Runs before
+    // G-I1: scan and rewrite BEFORE the hashes. The alloc path's drv bytes
+    // are pre-zeroed, so its length is 0 without a wasted scan. Runs before
     // any `key_ref` borrow of the slot (no shared borrow live across
     // the mutation).
     let alg_len = canon_len(unsafe { base.add(4) });
