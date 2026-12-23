@@ -216,8 +216,7 @@ fn capture(
         let end_time = clock.utc();
         let last = match reason {
             Some(_) => {
-                // The hooks go one after another: from here on, calls can
-                // be missing.
+                // The hooks stop counting right after this moment.
                 let stopped_ns = clock.now()?;
                 let mut last = counters.finish()?;
                 last.reading.read_start_ns = stopped_ns;
