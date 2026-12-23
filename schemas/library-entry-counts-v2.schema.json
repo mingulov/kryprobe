@@ -76,7 +76,7 @@
           "aesgcm_decrypt"
         ]},
         "state": {
-          "description": "observed: counted. not_in_base_or_loaded_library_btf: this kernel has no such function now. module_loaded_after_start: it appeared during the capture and was not counted. Any other value: it could not be counted.",
+          "description": "observed: counted. not_in_base_or_loaded_library_btf: this kernel has no such function now. module_loaded_after_start: it appeared during the capture and was not counted. module_without_btf: a module that may have it is loaded without type information. Any other value: it could not be counted.",
           "type": "string", "pattern": "^[a-z_]+$"
         },
         "errno": {"type": ["integer", "null"]},

@@ -22,6 +22,8 @@ use targets::{SCATTERLIST, TARGETS, Target};
 const ABSENT: &str = "not_in_base_or_loaded_library_btf";
 /// Was absent, but a module that may define it was loaded since.
 const LOADED_LATER: &str = "module_loaded_after_start";
+/// Not found, but a module that may define it is loaded without BTF.
+const WITHOUT_BTF: &str = "module_without_btf";
 const MAX_BTF: usize = 32 * 1024 * 1024;
 
 /// Explicit requested duration, validated before attempting a privileged operation.
@@ -326,9 +328,10 @@ impl LibraryWindow {
     /// Bound the actual attachment and map sample per target. This is NOT a
     /// global cut; the maps are sampled sequentially and no counts are added.
     pub fn finish(self, stopped: bool) -> (i32, Value) {
-        // A module that cannot be looked up now may be there: not absent.
-        self.finish_with(stopped, sample_map, |name| {
-            !matches!(named_kernel_btf(name), Ok(None))
+        self.finish_with(stopped, sample_map, |name| match named_kernel_btf(name) {
+            Ok(None) => loaded_module(name).then_some(WITHOUT_BTF),
+            // Also when it cannot be looked up now: it may be there.
+            _ => Some(LOADED_LATER),
         })
     }
 
@@ -336,7 +339,7 @@ impl LibraryWindow {
         self,
         stopped: bool,
         mut sample: impl FnMut(&OwnedFd) -> Result<u64>,
-        now_loaded: impl Fn(&str) -> bool,
+        doubt: impl Fn(&str) -> Option<&'static str>,
     ) -> (i32, Value) {
         let attached_count = self.attached();
         let all = self.set == LibrarySet::All;
@@ -359,18 +362,21 @@ impl LibraryWindow {
             });
             rows.push((target, row, result));
         }
-        let appeared: Vec<_> = self
+        // Modules that may hold a function which was not found, and why.
+        let doubts: Vec<_> = self
             .unloaded
             .into_iter()
-            .filter(|m| now_loaded(m))
+            .filter_map(|module| doubt(module).map(|why| (module, why)))
             .collect();
         let points: Vec<_> = rows
             .into_iter()
             .map(|(target, mut row, mut result)| {
-                if result == Err(Refusal::new(ABSENT))
-                    && target.modules.iter().any(|m| appeared.contains(m))
+                let doubt = doubts.iter().find(|(m, _)| target.modules.contains(m));
+                if let Some((_, why)) = doubt
+                    && all
+                    && result == Err(Refusal::new(ABSENT))
                 {
-                    result = Err(Refusal::new(LOADED_LATER));
+                    result = Err(Refusal::new(why));
                 }
                 // No kernel has every function, so in the full set an absent
                 // one is a complete answer. The released pair keeps its rule.
@@ -403,6 +409,14 @@ impl LibraryWindow {
             json!({"schema":format!("kryprobe/library-entry-counts/v{version}"),"population":"system","edge":"entry","clock":"monotonic_us_since_start","sampling":"sequential_per_cpu_map_reads","requested_seconds":self.requested.get(),"interrupted":stopped,"loss_known":false,"points":points}),
         )
     }
+}
+
+/// Whether `name` is loaded as a module. Built-in code has no `initstate`.
+fn loaded_module(name: &str) -> bool {
+    std::path::Path::new("/sys/module")
+        .join(name)
+        .join("initstate")
+        .exists()
 }
 
 fn sample_map(map: &OwnedFd) -> Result<u64> {
@@ -463,7 +477,7 @@ mod tests {
                     Ok(n)
                 }
             };
-            let (code, x) = window.finish_with(stopped, read, |_| false);
+            let (code, x) = window.finish_with(stopped, read, |_| None);
             assert_eq!(code, 3);
             assert_eq!(x["interrupted"], stopped);
             assert_eq!(x["loss_known"], false);
@@ -482,9 +496,15 @@ mod tests {
     }
     fn finish_all(
         outcome: impl Fn(&Target) -> Result<()>,
-        now_loaded: impl Fn(&str) -> bool,
+        doubt: impl Fn(&str) -> Option<&'static str>,
     ) -> (i32, Value) {
-        let set = LibrarySet::All;
+        finish_set(LibrarySet::All, outcome, doubt)
+    }
+    fn finish_set(
+        set: LibrarySet,
+        outcome: impl Fn(&Target) -> Result<()>,
+        doubt: impl Fn(&str) -> Option<&'static str>,
+    ) -> (i32, Value) {
         let rows = set.targets().iter().map(|target| {
             outcome(target).map(|()| Attached {
                 map: pipe_fd().1,
@@ -499,9 +519,9 @@ mod tests {
             requested: CountSeconds::new(2).unwrap(),
             epoch: Instant::now(),
             rows: rows.collect(),
-            unloaded: vec!["libdes", "libarc4"],
+            unloaded: vec!["libdes", "libarc4", "libchacha20poly1305"],
         }
-        .finish_with(false, |_| Ok(3), now_loaded)
+        .finish_with(false, |_| Ok(3), doubt)
     }
     fn state<'a>(document: &'a Value, symbol: &str) -> &'a Value {
         let points = document["points"].as_array().unwrap();
@@ -514,7 +534,7 @@ mod tests {
             "des" | "arc4" => Err(Refusal::new(ABSENT)),
             _ => Ok(()),
         };
-        let (code, doc) = finish_all(absent, |_| false);
+        let (code, doc) = finish_all(absent, |_| None);
         assert_eq!(
             (code, &doc["schema"]),
             (0, &json!("kryprobe/library-entry-counts/v2"))
@@ -525,19 +545,31 @@ mod tests {
         assert!(state(&doc, "des_encrypt")["observed_entries"].is_null());
 
         // A module loaded during the window could be called uncounted.
-        let (code, doc) = finish_all(absent, |module| module == "libdes");
+        // So could one that is loaded but has no type information.
+        for doubt in [LOADED_LATER, WITHOUT_BTF] {
+            let (code, doc) = finish_all(absent, |module| (module == "libdes").then_some(doubt));
+            assert_eq!(code, 3);
+            assert_eq!(state(&doc, "des_encrypt")["state"], doubt);
+            assert_eq!(state(&doc, "arc4_crypt")["state"], ABSENT);
+        }
+
+        // Version 1 was released without these states.
+        let one_absent = |t: &Target| match t.symbol {
+            "chacha20poly1305_encrypt_sg_inplace" => Err(Refusal::new(ABSENT)),
+            _ => Ok(()),
+        };
+        let (code, doc) = finish_set(LibrarySet::Scatterlist, one_absent, |_| Some(LOADED_LATER));
         assert_eq!(code, 3);
-        assert_eq!(state(&doc, "des_encrypt")["state"], LOADED_LATER);
-        assert_eq!(state(&doc, "arc4_crypt")["state"], ABSENT);
+        assert_eq!(doc["points"][0]["state"], ABSENT);
 
         let refused = |t: &Target| match t.symbol {
             "sha1_transform" => Err(Refusal::os("attach_refused", libc::EINVAL)),
             _ => Ok(()),
         };
-        let (code, doc) = finish_all(refused, |_| false);
+        let (code, doc) = finish_all(refused, |_| None);
         assert_eq!(code, 3);
         assert_eq!(state(&doc, "sha1_transform")["errno"], libc::EINVAL);
-        assert_eq!(finish_all(|_| Err(Refusal::new(ABSENT)), |_| false).0, 4);
+        assert_eq!(finish_all(|_| Err(Refusal::new(ABSENT)), |_| None).0, 4);
     }
     #[test]
     fn kernel_name_evidence_is_bound_to_object_kind_size_and_exact_name() {
