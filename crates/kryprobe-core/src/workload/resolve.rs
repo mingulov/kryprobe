@@ -163,7 +163,7 @@ fn resolve_one_key(
                     identity,
                     evidence: AttributionEvidence::new(
                         Relationship::HookContext,
-                        METHOD_METADATA_FILE,
+                        &entry.binding.method,
                         WorkloadOrigin::OperatorMetadataFile,
                         AttributionStatus::Stale,
                         entry.binding.validity,
@@ -178,7 +178,7 @@ fn resolve_one_key(
                     identity,
                     evidence: AttributionEvidence::asserted_metadata(
                         Relationship::HookContext,
-                        METHOD_METADATA_FILE,
+                        &entry.binding.method,
                         entry.binding.validity,
                     ),
                 });
@@ -189,7 +189,7 @@ fn resolve_one_key(
                     identity,
                     evidence: AttributionEvidence::new(
                         Relationship::HookContext,
-                        METHOD_METADATA_FILE,
+                        &entry.binding.method,
                         WorkloadOrigin::OperatorMetadataFile,
                         AttributionStatus::Stale,
                         entry.binding.validity,

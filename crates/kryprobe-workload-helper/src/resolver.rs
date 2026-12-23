@@ -43,10 +43,9 @@ use crate::host_reader::{HostReadError, HostView, RealFs, ScanBudget};
 use kryprobe_core::workload::ResponseStatus;
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, HELPER_REQUEST_TIMEOUT_NS, KernelIdentity,
-    METHOD_METADATA_FILE, MetadataSnapshot, MetadataUnavailable, Relationship, ResolvedAssociation,
-    SnapshotErrorCode, SnapshotInterval, SnapshotKeyDetail, SnapshotKeyError, SnapshotRequest,
-    SnapshotResponse, ValidityInterval, WorkloadIdentity, WorkloadOrigin, resolve,
-    truncate_to_budget,
+    MetadataSnapshot, MetadataUnavailable, Relationship, ResolvedAssociation, SnapshotErrorCode,
+    SnapshotInterval, SnapshotKeyDetail, SnapshotKeyError, SnapshotRequest, SnapshotResponse,
+    ValidityInterval, WorkloadIdentity, WorkloadOrigin, resolve, truncate_to_budget,
 };
 
 /// Boot-nanosecond clock (uptime-derived in production, scripted in
@@ -407,7 +406,7 @@ fn honor_explicit_stale(response: &mut SnapshotResponse, effective: &MetadataSna
         if entry.binding.status == AttributionStatus::Stale {
             assoc.evidence = AttributionEvidence::new(
                 Relationship::HookContext,
-                METHOD_METADATA_FILE,
+                &entry.binding.method,
                 WorkloadOrigin::OperatorMetadataFile,
                 AttributionStatus::Stale,
                 entry.binding.validity,
