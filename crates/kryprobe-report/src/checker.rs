@@ -371,13 +371,13 @@ pub(crate) fn render(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "<unprintable>".to_string())
 }
 
+/// File content for a finding: bounded, and safe to print.
 pub(crate) fn shorten(value: &str) -> String {
     const LIMIT: usize = 160;
-    if value.len() <= LIMIT {
-        return value.to_string();
+    match value.char_indices().nth(LIMIT) {
+        None => crate::sanitize_cell(value),
+        Some((cut, _)) => format!("{}...", crate::sanitize_cell(&value[..cut])),
     }
-    let truncated: String = value.chars().take(LIMIT).collect();
-    format!("{truncated}...")
 }
 
 /// Matches `^(0|[1-9][0-9]*)$`: all digits, no leading zero unless `"0"`.

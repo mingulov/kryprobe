@@ -26,9 +26,9 @@ pub use session_v1::{
     validate_lifecycle_session, validate_lifecycle_session_reader,
 };
 
-use self::kinds::KIND_TABLE;
+pub(crate) use self::kinds::KIND_TABLE;
 use crate::EVENT_SCHEMA_V0;
-use crate::checker::{DEFAULT_MAX_FINDINGS, StreamChecker, StreamFinding};
+use crate::checker::{DEFAULT_MAX_FINDINGS, StreamChecker, StreamFinding, shorten};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -269,7 +269,7 @@ impl LineValidator<'_> {
             }
             self.mismatches.push(ValidationFinding::SchemaMismatch {
                 line: line_no,
-                found: found.to_owned(),
+                found: shorten(found),
             });
         }
     }

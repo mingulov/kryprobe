@@ -164,3 +164,73 @@ fn summary_shows_an_open_gap_as_open() {
         "  attribution: unknown; 2 gaps from 100ns, no recorded end"
     );
 }
+
+#[test]
+fn summary_counts_records_it_cannot_classify() {
+    let odd_phase = json!({
+        "observation_id": "observation:1", "target_id": null, "implementation_id": null,
+        "backend": "kcrypto", "boundary": "api", "phase": "Returned",
+        "call_kind": "operation", "operation_class": "encrypt", "outcome": "success",
+        "native_namespace": "kcrypto", "native_operation": "encrypt",
+        "native_result": "0", "duration_ns": null,
+        "algorithm": {"safe_native_name": null, "canonical_id": null, "resolution": "unknown"},
+    });
+    let stream = start(1)
+        + &line(2, "operation_observation", odd_phase)
+        + &line(3, "operation_observed", json!({}))
+        + &end(4, "OBSERVED", "validated", &[]);
+    let summary = summary_of(&stream);
+    assert_eq!(
+        row(&summary, "not shown"),
+        "not shown: 2 records with a kind or phase this summary does not cover"
+    );
+    let known = summary_of(&(start(1) + &end(2, "OBSERVED", "validated", &[])));
+    assert!(!known.contains("not shown"), "{known}");
+}
+
+/// Escape, bidi override, isolate, line separator and zero-width space.
+const HOSTILE: &str = "a\u{1b}[2Jb\u{202e}c\u{2066}d\u{2028}e\u{200b}f";
+
+fn assert_printable(text: &str) {
+    for c in ['\u{1b}', '\u{202e}', '\u{2066}', '\u{2028}', '\u{200b}'] {
+        assert!(!text.contains(c), "{:?} reached {text:?}", c);
+    }
+}
+
+#[test]
+fn summary_never_prints_control_or_bidi_characters_from_the_file() {
+    let mut snapshot = json!({
+        "target_id": null, "backend": "kcrypto", "implementation_id": null, "unit": "calls",
+        "count": "1", "count_integrity": HOSTILE, "begin_ns": "0", "end_ns": "1",
+        "final": true, "barrier_status": "validated", "event_integrity": HOSTILE,
+    });
+    snapshot["unit"] = json!("operations");
+    let stream = start(1)
+        + &gap(2, "attachment", "0", json!("1"), HOSTILE)
+        + &gap(3, HOSTILE, "0", json!("1"), "partial")
+        + &line(4, "aggregate_snapshot", snapshot)
+        + &end(5, HOSTILE, HOSTILE, &["record:2", "record:3"]);
+    assert_printable(&summary_of(&stream));
+}
+
+#[test]
+fn findings_never_print_control_or_bidi_characters_from_the_file() {
+    let mut wrong_schema: Value = serde_json::from_str(&start(1)).expect("record");
+    wrong_schema["schema"] = json!(HOSTILE);
+    wrong_schema["session_id"] = json!(HOSTILE);
+    let stream = format!("{HOSTILE}\n{{\"kind\": \"{HOSTILE}\n{wrong_schema}\n");
+    let findings = validate_str(&stream, SCHEMA);
+    assert!(findings.len() >= 4, "{findings:?}");
+    for finding in findings {
+        assert_printable(&finding.to_string());
+    }
+}
+
+#[test]
+fn a_wrong_schema_finding_stays_short() {
+    let mut record: Value = serde_json::from_str(&start(1)).expect("record");
+    record["schema"] = json!("x".repeat(100_000));
+    let findings = validate_str(&format!("{record}\n"), SCHEMA);
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].to_string().len() < 400);
+}

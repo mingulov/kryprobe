@@ -11,7 +11,7 @@
 
 mod table;
 
-use crate::validate::{CappedLine, next_line_capped};
+use crate::validate::{CappedLine, KIND_TABLE, next_line_capped};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::BufRead;
@@ -43,7 +43,7 @@ fn parse_line(line: &str) -> Option<Rec> {
         session: object
             .get("session_id")
             .and_then(Value::as_str)
-            .map(str::to_owned),
+            .map(sanitize_cell),
         clock,
         payload: object.get("payload").cloned().unwrap_or(Value::Null),
     })
@@ -99,6 +99,8 @@ pub(crate) struct Summary {
     /// Records read after the first `session_end`.
     after_end: bool,
     gap_records: usize,
+    /// Records outside every line of the summary: unknown kind or phase.
+    unlisted: u64,
 }
 
 impl Summary {
@@ -122,22 +124,20 @@ impl Summary {
         match rec.kind.as_str() {
             "operation_observation" | "synthetic_observation" => {
                 let scripted = rec.kind == "synthetic_observation";
-                if let Some(phase) = payload_str(&rec.payload, "phase")
-                    && let Some(slot) = PHASES.iter().position(|want| *want == phase)
+                let phase = payload_str(&rec.payload, "phase");
+                match PHASES
+                    .iter()
+                    .position(|want| Some(*want) == phase.as_deref())
                 {
-                    if scripted {
-                        self.synthetic[slot] += 1;
-                    } else {
-                        self.phases[slot] += 1;
-                    }
+                    Some(slot) if scripted => self.synthetic[slot] += 1,
+                    Some(slot) => self.phases[slot] += 1,
+                    None => self.unlisted += 1,
                 }
             }
             "coverage_gap" => self.push_gap(&rec.payload),
             "session_end" => {
-                let word = |key| {
-                    payload_str(&rec.payload, key)
-                        .map_or_else(|| "unknown".to_owned(), |text| sanitize_cell(&text))
-                };
+                let word =
+                    |key| payload_str(&rec.payload, key).unwrap_or_else(|| "unknown".to_owned());
                 self.end = Some(EndRecord {
                     verdict: word("verdict"),
                     barrier: word("final_barrier"),
@@ -169,6 +169,7 @@ impl Summary {
                     self.worst_event = Some(event);
                 }
             }
+            kind if !KIND_TABLE.iter().any(|(known, _)| *known == kind) => self.unlisted += 1,
             _ => {}
         }
     }
@@ -320,6 +321,13 @@ impl Summary {
                 ));
             }
         }
+        if self.unlisted > 0 {
+            let plural = if self.unlisted == 1 { "" } else { "s" };
+            lines.push(format!(
+                "not shown: {} record{plural} with a kind or phase this summary does not cover",
+                self.unlisted
+            ));
+        }
         if self.malformed > 0 {
             lines.push(format!("skipped {} malformed lines", self.malformed));
         }
@@ -329,8 +337,9 @@ impl Summary {
     }
 }
 
-pub(crate) fn payload_str(payload: &Value, key: &str) -> Option<String> {
-    kryprobe_core::evidence::payload_str_opt(payload, key).map(str::to_owned)
+/// A payload string, safe to print.
+fn payload_str(payload: &Value, key: &str) -> Option<String> {
+    kryprobe_core::evidence::payload_str_opt(payload, key).map(sanitize_cell)
 }
 
 /// Table-driven rank (1A-L5): position in the table, or the table
@@ -365,26 +374,35 @@ pub fn render_summary(stream: &str) -> String {
     summary.finish()
 }
 
-/// Streaming [`render_summary`]: same bytes, O(1) records in memory.
-/// Stops fail-closed with the I/O error (including invalid UTF-8).
-/// Sanitizes one human-table cell (L-SEC-01): kernel-sourced strings
-/// (`comm`, algorithm/driver/family names) can carry control bytes
-/// (`PR_SET_NAME`, hostile modules) that inject terminal escapes or
-/// split table rows — every control char renders as `?`. Unicode
-/// printing characters pass through; JSON output is unaffected
-/// (`serde_json` escapes by construction).
-#[must_use]
-pub fn sanitize_cell(cell: &str) -> String {
-    if cell.chars().any(char::is_control) {
-        cell.chars()
-            .map(|c| if c.is_control() { '?' } else { c })
-            .collect()
-    } else {
-        cell.to_owned()
-    }
+/// Characters that move the cursor, reorder text or take no width: control
+/// characters, line/paragraph separators and Unicode format characters
+/// (bidi overrides and isolates, zero-width marks, tags).
+fn is_unprintable(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}')
 }
 
-/// Renders a summary from a buffered stream reader (single pass).
+/// Sanitizes one human-table cell (L-SEC-01): kernel-sourced strings
+/// (`comm`, algorithm/driver/family names) and stored files can carry
+/// bytes that inject terminal escapes, split table rows or reorder the
+/// line — every such character renders as `?`. Other Unicode passes
+/// through; JSON output is unaffected (`serde_json` escapes by
+/// construction).
+#[must_use]
+pub fn sanitize_cell(cell: &str) -> String {
+    cell.chars()
+        .map(|c| if is_unprintable(c) { '?' } else { c })
+        .collect()
+}
+
+/// Streaming [`render_summary`]: same bytes, O(1) records in memory.
+/// Stops fail-closed with the I/O error (including invalid UTF-8).
 pub fn render_summary_reader(mut reader: impl BufRead) -> std::io::Result<String> {
     let mut summary = Summary::default();
     loop {
