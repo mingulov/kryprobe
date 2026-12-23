@@ -219,7 +219,8 @@ bound may be a drop-in override, so no stock number stands in).
 journal instead. When `timing.json` is absent beside a retained live
 session, finalize's backstop recovers the session-declared
 `live_since` from that session; without a t0 the start renders
-`"unknown"` and the total stays null. On the retry verdict (capture
+`"unknown"` and the total stays null. An absent `readiness.json` is
+restored from the session the same way. On the retry verdict (capture
 exit 5) finalize preserves the prior invocation byte-identically —
 it writes nothing, so the old session is never rebound under the
 retry's verdict. A retry killed before returning exit 5 preserves the

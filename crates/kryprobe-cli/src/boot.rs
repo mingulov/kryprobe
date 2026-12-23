@@ -1424,6 +1424,18 @@ pub fn synthesize_reason(
 /// `live_since` into the backstopped timing). The execution total is
 /// NOT recovered here: the caller measures it only from a genuine t0.
 fn recover_live_since(session_path: &Path) -> Result<Option<u64>, String> {
+    let Some(bytes) = read_retained_session(session_path)? else {
+        return Ok(None);
+    };
+    let Ok(session) = ApiReturnSession::from_bytes(&bytes) else {
+        return Ok(None);
+    };
+    Ok(session.readiness.live_since_ns)
+}
+
+/// The retained session's bytes through a link-refusing open:
+/// `Ok(None)` when absent or unreadable, `Err` for a link.
+fn read_retained_session(session_path: &Path) -> Result<Option<Vec<u8>>, String> {
     let mut file = match kryprobe_privilege::nofollow::open_read_nofollow(session_path) {
         Ok(file) => file,
         Err(err) if kryprobe_privilege::nofollow::is_symlink_refusal(&err) => {
@@ -1443,10 +1455,7 @@ fn recover_live_since(session_path: &Path) -> Result<Option<u64>, String> {
     if file.read_to_end(&mut bytes).is_err() {
         return Ok(None);
     }
-    let Ok(session) = ApiReturnSession::from_bytes(&bytes) else {
-        return Ok(None);
-    };
-    Ok(session.readiness.live_since_ns)
+    Ok(Some(bytes))
 }
 
 /// Runs the finalize leg (the unit's owned failure handler): ensures
@@ -1749,6 +1758,28 @@ pub fn run_boot_finalize(
                 "boot finalize: cannot write {BOOT_FILE_TIMING}: {err}"
             );
         }
+    }
+    // Readiness backstop: the same kill window one write earlier. The
+    // file is a pure projection of the session, and persist refuses a
+    // bundle without it. A link or an unreadable session restores
+    // nothing here; persist names that refusal.
+    let readiness_path = rundir.join(BOOT_FILE_READINESS);
+    let readiness_absent = std::fs::symlink_metadata(&readiness_path)
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+    if readiness_absent
+        && let Ok(Some(bytes)) = read_retained_session(&session_path)
+        && let Ok(readiness) = extract_readiness_json(&bytes)
+    {
+        let _ = match write_rundir_file(rundir, BOOT_FILE_READINESS, &readiness) {
+            Ok(()) => writeln!(
+                stderr,
+                "boot finalize: restored {BOOT_FILE_READINESS} from the retained session"
+            ),
+            Err(err) => writeln!(
+                stderr,
+                "boot finalize: cannot write {BOOT_FILE_READINESS}: {err}"
+            ),
+        };
     }
     if let Err(err) = write_rundir_file(
         rundir,
@@ -5102,6 +5133,50 @@ mod tests {
         assert_eq!(timing["started_monotonic_ns"], "1000");
         assert_eq!(timing["live_since_ns"], serde_json::Value::Null);
         assert_eq!(timing["exec_to_live_ms"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn finalize_restores_readiness_so_the_session_persists() {
+        // Killed between the session and readiness writes: the
+        // projection is a pure function of the session, and without it
+        // persist refuses the bundle and the evidence dies with /run.
+        let scratch = kryprobe_testkit::TempDir::named("boot-rback").expect("temp dir");
+        let layout = test_layout(scratch.path(), TEST_BOOT_ID);
+        std::fs::create_dir_all(&layout.rundir).expect("mkdir");
+        let refused = refused_session_doc().to_json_bytes().expect("encodes");
+        std::fs::write(layout.rundir.join(BOOT_FILE_SESSION), &refused).expect("write");
+        std::fs::write(layout.rundir.join(BOOT_FILE_STARTED), "1000\n").expect("write");
+        let finalize = || {
+            let mut stderr = Vec::new();
+            run_boot_finalize(
+                &layout,
+                &timeout_service(),
+                2_000_000_000,
+                "6.12.0-test",
+                Some(TEST_SESSION_ID),
+                &mut stderr,
+            );
+            String::from_utf8(stderr).expect("utf-8")
+        };
+        let err = finalize();
+        assert_eq!(
+            std::fs::read_to_string(layout.rundir.join(BOOT_FILE_READINESS)).expect("restored"),
+            extract_readiness_json(&refused).expect("extracts"),
+            "{err}"
+        );
+        let mut stderr = Vec::new();
+        let code = run_boot_persist(&layout, &mut stderr);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+
+        // Only an absent file is filled in: a planted companion stays
+        // for persist to refuse.
+        std::fs::write(layout.rundir.join(BOOT_FILE_READINESS), "{}").expect("write");
+        std::fs::remove_file(layout.rundir.join(BOOT_FILE_SERVICE_RESULT)).expect("reset");
+        finalize();
+        assert_eq!(
+            std::fs::read(layout.rundir.join(BOOT_FILE_READINESS)).expect("read"),
+            b"{}"
+        );
     }
 
     #[test]
