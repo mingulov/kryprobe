@@ -285,12 +285,12 @@ impl RequestRecord {
 /// Cumulative lifecycle counters. Every admitted id is accounted:
 /// `admitted == emitted + live`, where live is the current
 /// pending-set size (not a counter). `unfinished` is the subset of
-/// `emitted` drained truthless by `finish`.
+/// `emitted` drained truthless by `finish` or an expiry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReducerStats {
     /// Submits that opened a lifecycle.
     pub admitted: u64,
-    /// Records produced via `apply` or `finish`.
+    /// Records produced via `apply`, `finish` or an expiry.
     pub emitted: u64,
     /// Edges for ids absent from both the live set and retained
     /// tombstones: never-admitted ids, or admitted ids whose
@@ -306,7 +306,7 @@ pub struct ReducerStats {
     pub ambiguous: u64,
     /// Fresh submits refused because the live set was full.
     pub admission_failed: u64,
-    /// Emitted records drained truthless by `finish` (subset of
+    /// Emitted records drained truthless by `finish` or an expiry (subset of
     /// `emitted`, never double-counted against `admitted`).
     pub unfinished: u64,
 }
@@ -729,12 +729,34 @@ impl LifecycleReducer {
         self.drain_ids(stale)
     }
 
+    /// Whether the next fresh submit would be refused.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.pending.len() >= self.capacity
+    }
+
+    /// The oldest live id. Ids are issued in submit order.
+    #[must_use]
+    pub fn oldest_pending(&self) -> Option<u64> {
+        self.pending.keys().min().copied()
+    }
+
+    /// Drains the oldest 1/64 of the live capacity (at least one id)
+    /// exactly like [`Self::finish`]. Several at a time share one scan for
+    /// the oldest ids; many at a time would stall the reader of the ring.
+    pub fn expire_oldest(&mut self) -> Vec<RequestRecord> {
+        let mut ids: Vec<u64> = self.pending.keys().copied().collect();
+        ids.sort_unstable();
+        ids.truncate((self.capacity / 64).max(1));
+        self.drain_ids(ids)
+    }
+
     /// Drains the given pending ids in ascending id order: ids with
     /// retained terminal truth emit it; the rest emit
     /// [`Terminal::Unknown`] with no duration and count as
     /// [`ReducerStats::unfinished`]. Drained ids are tombstoned.
-    /// Shared by [`Self::finish`] (all ids) and
-    /// [`Self::expire_before`] (stale ids) — one drain path, one
+    /// Shared by [`Self::finish`] (all ids), [`Self::expire_oldest`]
+    /// and [`Self::expire_before`] (stale ids) — one drain path, one
     /// accounting rule.
     fn drain_ids(&mut self, mut ids: Vec<u64>) -> Vec<RequestRecord> {
         ids.sort_unstable();

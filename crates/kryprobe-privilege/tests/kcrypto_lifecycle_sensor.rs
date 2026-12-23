@@ -8,8 +8,8 @@
 //! same `ingest_records` and is covered by the VM canary lane.
 
 use kryprobe_abi::kcrypto_lifecycle::{
-    LEDGE_RETURN, LEDGE_SUBMIT, LTFM_MAGIC, LTFM_SITE_ALLOC_SK, LTFM_SITE_DESTROY,
-    LTFM_SITE_SETAUTHSIZE, LTFM_SITE_SETKEY_SK, LTFM_VERSION,
+    LEDGE_CALLBACK, LEDGE_RETURN, LEDGE_SUBMIT, LSITE_CB_CRYPTD, LTFM_MAGIC, LTFM_SITE_ALLOC_SK,
+    LTFM_SITE_DESTROY, LTFM_SITE_SETAUTHSIZE, LTFM_SITE_SETKEY_SK, LTFM_VERSION,
 };
 use kryprobe_core::kcrypto::Terminal;
 use kryprobe_privilege::kcrypto_lifecycle::async_adapter::AdapterStats;
@@ -17,7 +17,7 @@ use kryprobe_privilege::kcrypto_lifecycle::canary::{
     SensorBaseline, SensorView, parse_transcript, verdict,
 };
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
-    EnrichmentStatus, SensorCore, SessionContext, fold_loss_lanes,
+    EnrichmentStatus, LifecycleLedger, SensorCore, SessionContext, fold_loss_lanes,
 };
 
 /// Clean session context (verified identity, zero baselines).
@@ -933,4 +933,125 @@ fn invalid_authsize_records_failure_without_epoch_at_ingest() {
     assert_eq!(info.last_config_errno, -22, "native errno kept");
     assert!(!info.ambiguous, "classified failure is not ambiguity");
     assert!(tracker.reuse_exact(), "truth keeps reuse exact");
+}
+
+/// Records of request `n`: its submit, and the return that says the
+/// provider queued it. Every request has its own storage and invocation
+/// (even: bit 0 marks a poisoned one).
+fn queued_request(n: u64) -> [Vec<u8>; 2] {
+    let (key, invoc, ts) = (0x10_0000 + n * 0x100, 0x4000 + 2 * n, 1_000 + n * 10);
+    [
+        edge_bytes_invoc(LEDGE_SUBMIT, 1, key, ts, 0, 0, invoc),
+        edge_bytes_invoc(LEDGE_RETURN, 1, key, ts + 1, -libc::EINPROGRESS, 0, invoc),
+    ]
+}
+
+/// The cryptd completion of request `n`.
+fn completion(n: u64) -> Vec<u8> {
+    let mut out = edge_bytes_invoc(
+        LEDGE_CALLBACK,
+        LSITE_CB_CRYPTD,
+        0x10_0000 + n * 0x100,
+        1_000 + n * 10 + 5,
+        0,
+        0,
+        0,
+    );
+    out[52..54].fill(0);
+    out
+}
+
+fn sync_request(n: u64) -> [Vec<u8>; 2] {
+    let mut records = queued_request(n);
+    records[1][24..28].fill(0);
+    records
+}
+
+fn terminals(core: &mut SensorCore) -> Vec<(u64, Terminal)> {
+    core.take_completed()
+        .iter()
+        .map(|record| (record.id, record.terminal))
+        .collect()
+}
+
+fn final_ledger(core: &mut SensorCore) -> LifecycleLedger {
+    core.finish(u64::MAX);
+    core.ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .expect("empty miss join")
+}
+
+#[test]
+fn requests_without_an_observed_completion_do_not_blind_the_capture() {
+    // Most asynchronous providers complete where no hook sees it. Their
+    // requests used to fill the table for good: every later request, also
+    // a synchronous one, was refused until the end of the capture.
+    let mut core = SensorCore::new(8, 8, 4096, 8, 8, true);
+    for n in 0..100 {
+        core.ingest_records(&queued_request(n));
+    }
+    for n in 100..110 {
+        core.ingest_records(&sync_request(n));
+    }
+    let ledger = final_ledger(&mut core);
+    let done = terminals(&mut core);
+    let sync: Vec<u64> = done
+        .iter()
+        .filter(|(_, terminal)| *terminal == Terminal::Sync(0))
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(sync, (101..=110).collect::<Vec<u64>>());
+    // Each request is reported once; the unobserved ones as unknown.
+    assert_eq!(done.len(), 110);
+    assert_eq!(ledger.reducer.admitted, 110);
+    assert_eq!(ledger.reducer.emitted, 110);
+    assert_eq!(ledger.reducer.unfinished, 100);
+    assert_eq!(ledger.reducer.admission_failed, 0);
+    assert_eq!(ledger.decode.submit_refused, 0);
+    assert_eq!(ledger.adapter.cover_refused, 0);
+}
+
+#[test]
+fn requests_without_an_observed_return_do_not_blind_the_capture() {
+    // A full ring loses returns, so their submits stay open.
+    let mut core = SensorCore::new(8, 8, 4096, 8, 8, true);
+    for n in 0..100 {
+        core.ingest_records(&queued_request(n)[..1]);
+    }
+    core.ingest_records(&sync_request(100));
+    let ledger = final_ledger(&mut core);
+    let done = terminals(&mut core);
+    assert!(done.contains(&(101, Terminal::Sync(0))), "{done:?}");
+    assert_eq!(done.len(), 101);
+    assert_eq!(ledger.reducer.unfinished, 100);
+    assert_eq!(ledger.decode.submit_refused, 0);
+}
+
+#[test]
+fn only_a_full_table_gives_up_its_oldest_requests() {
+    let mut core = SensorCore::new(8, 8, 4096, 8, 8, true);
+    for n in 0..8 {
+        core.ingest_records(&queued_request(n));
+    }
+    assert!(terminals(&mut core).is_empty(), "eight requests fit");
+    // The ninth ends the oldest one, and nothing else.
+    core.ingest_records(&queued_request(8));
+    assert_eq!(terminals(&mut core), [(1, Terminal::Unknown)]);
+    // A completion of a request that was given up changes nothing.
+    core.ingest_records(&[completion(0)]);
+    assert!(terminals(&mut core).is_empty());
+    // All others still complete as themselves.
+    for n in 1..9 {
+        core.ingest_records(&[completion(n)]);
+    }
+    assert_eq!(
+        terminals(&mut core),
+        (2..=9)
+            .map(|id| (id, Terminal::Callback(0)))
+            .collect::<Vec<_>>()
+    );
+    let ledger = final_ledger(&mut core);
+    assert!(terminals(&mut core).is_empty());
+    assert_eq!(ledger.reducer.unfinished, 1);
+    assert_eq!(ledger.reducer.duplicate, 1);
+    assert_eq!(ledger.adapter.callback_orphans, 0);
 }

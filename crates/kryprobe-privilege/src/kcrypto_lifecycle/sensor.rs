@@ -721,6 +721,24 @@ impl SensorCore {
             .saturating_add(self.reducer.pending_len()) as u64
     }
 
+    /// End the oldest requests as `unknown` (counted `unfinished`) when no
+    /// further one fits. A request whose return or completion is never
+    /// observed holds its place forever, and most asynchronous providers
+    /// complete where no hook sees it; refusing new submits instead would
+    /// blind the rest of the capture. The reducer holds every request that
+    /// the decoder tables hold, so its bound is the one that counts.
+    fn make_room(&mut self) -> usize {
+        if !self.reducer.is_full() {
+            return 0;
+        }
+        let done = self.reducer.expire_oldest();
+        let ended = done.len();
+        self.retain(done);
+        self.decoder
+            .forget_before(self.reducer.oldest_pending().unwrap_or(u64::MAX));
+        ended
+    }
+
     /// Ingest raw ring records: validate once, tally the per-hook hit,
     /// join to edges, apply to the reducer, append completions to the
     /// ledger. Returns the newly completed record count.
@@ -785,6 +803,7 @@ impl SensorCore {
                     // (in-flight handling) and counts the refusal.
                     self.decoder.join(raw)
                 } else {
+                    newly += self.make_room();
                     let aead = raw.family == LifecycleFamily::Aead;
                     self.tfm
                         .admit_first_seen(raw.tfm, &raw.drv, raw.truncated, aead);
