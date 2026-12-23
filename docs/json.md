@@ -173,6 +173,9 @@ Event-v0 JSONL is a frozen, small format. What it can and cannot say:
 - Rows other than aggregate rows (totals, first-seen names, callers) are
   exported too. They read `outcome: "not_applicable"` and never carry an
   outcome. Do not count them as operations.
+- Under `--filter-pid`, `--filter-uid` or `--filter-comm`, caller rows that do
+  not match are left out and nothing in the stream says so. Ordinary JSON
+  counts them in `coverage.attribution.counters` (`filter_filtered`).
 - `native_result` is null when only the result class is known.
   `duration_ns` is null because API-return rows have no per-call duration.
 - `safe_native_name` is null when the row has no algorithm name, or when
@@ -198,6 +201,9 @@ fields are easy to misread:
   between the system total and the rows was not measured.
 - A `cgroup_id` or `start_ns` of `"0"` means that the value could not be
   read.
+- A row's `workload` is established only when `attribution.status` is
+  `asserted` or `verified`. A `stale` row still shows the container that the
+  metadata named, but nothing shows that this container made the calls.
 
 ## JSON-mode audit trail (stderr, 4B-M4)
 
