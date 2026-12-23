@@ -585,10 +585,38 @@ fn run_report_file_undecided(
             }
             None => match api_session_schema_of(&value) {
                 Some(tag) => run_report_file_api_session(&buf, tag, stdout, stderr),
-                None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+                None => match finished_output(&value) {
+                    Some(what) => {
+                        let _ = writeln!(
+                            stderr,
+                            "report: {} is the output of {what}. It is already a finished \
+                             report and cannot be read back; use a JSON tool such as jq",
+                            file.display()
+                        );
+                        2
+                    }
+                    None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+                },
             },
         },
         Err(_) => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+    }
+}
+
+/// KryProbe's own JSON documents that are results, not captures. Without
+/// this, the reader is told that keys of an unrelated format are missing.
+fn finished_output(value: &serde_json::Value) -> Option<&'static str> {
+    match value.get("schema").and_then(serde_json::Value::as_str) {
+        Some(schema) if schema.starts_with("kryprobe/library-entry-counts/") => {
+            Some("library-counts")
+        }
+        Some(schema) if schema.starts_with("kryprobe.rng-reference/") => {
+            Some("report --compare-rng-reference")
+        }
+        None if value.get("observations").is_some() && value.get("capture_window").is_some() => {
+            Some("report --format json")
+        }
+        _ => None,
     }
 }
 
@@ -1765,6 +1793,14 @@ fn finish_gated_capture(
                 "a decided refusal withholds live_since"
             );
             let _ = writeln!(stderr, "report: live session unusable: {reason}");
+            if reason.starts_with("canary_alg_refused") {
+                let _ = writeln!(
+                    stderr,
+                    "report: the kernel refused the test digests. Since Linux 7.3 SHA-256 \
+                     through AF_ALG needs privileges (/proc/sys/crypto/af_alg_restrict): \
+                     run this command as root"
+                );
+            }
             if let Some(cleanup) = cleanup_error.as_deref() {
                 let _ = writeln!(stderr, "report: cleanup also failed: {cleanup}");
             }
@@ -4795,6 +4831,36 @@ mod tests {
             progress: Vec::new(),
             exec_to_live_ms: None,
         }
+    }
+
+    /// Linux 7.3 keeps SHA-256 over `AF_ALG` for privileged processes, so
+    /// the test digests fail for a user who relies on file capabilities.
+    #[test]
+    fn a_refused_test_algorithm_says_what_to_do() {
+        let reason = "canary_alg_refused:alg=sha256";
+        let scratch = kryprobe_testkit::TempDir::named("alg-refused").expect("scratch dir");
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = finish_gated_capture(
+            Err(LiveError::CanaryRefused {
+                reason: reason.to_owned(),
+                receipt: Box::new(refused_receipt(reason)),
+                cleanup_error: None,
+                api_session: Some(Box::new(refused_session(reason))),
+            }),
+            &scratch.path().join("raw.json"),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 4);
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(errors.contains("af_alg_restrict"), "{errors}");
+        assert!(errors.contains("as root"), "{errors}");
     }
 
     /// P2W: a decided refusal through the gated finish — typed
