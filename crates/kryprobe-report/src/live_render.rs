@@ -831,6 +831,13 @@ pub fn render_watch_tables_filtered_trailer_extra(
             counts.admitted, counts.filtered, counts.unknown
         ));
     }
+    let misses = coverage.aggregate_counts.counters.iter();
+    for skipped in misses.filter(|c| c.name == "kernel_misses" && c.value > 0) {
+        text.push_str(&format!(
+            "MISSED: the kernel skipped {} probe runs; the counts are too low\n",
+            skipped.value
+        ));
+    }
     let mut dims: Vec<&str> = Vec::with_capacity(extra_trailer.len() + 8);
     dims.extend(trailer_dims(coverage));
     dims.extend(extra_trailer.iter().copied());

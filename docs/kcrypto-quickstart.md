@@ -127,13 +127,15 @@ sudo kryprobe report --system --duration 30 --format json --out report.json
 **These commands normally exit with 3 and say `PARTIAL`.** That is not an
 error. The API-return view cannot show that every call was delivered or
 finished, and says so with `capture-integrity,completion`. More names than
-these two, or `interrupted`, mean that this capture missed more than usual.
+these two, `interrupted`, or a line `MISSED` mean that this capture missed
+more than usual.
 
 | Line | Meaning |
 |---|---|
 | `TOTAL(api-returns)` | Calls of all algorithms together |
 | `FENCE quiescent` | No probe was running when the counters were read |
 | `KH TGID COMM UID CALLS OP ALGORITHM` | Callers: process ID, thread name, user ID, and what they called. `KH` identifies the row of the first table |
+| `MISSED` | The kernel skipped probe runs, so the counts are too low. It happens when several busy tasks share a CPU |
 | `WINDOW` | Requested and actual time. It begins when all hooks are attached |
 
 Lines on stderr that start with `kryprobe:` are progress and diagnostics.

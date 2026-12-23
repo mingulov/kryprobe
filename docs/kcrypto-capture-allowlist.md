@@ -352,8 +352,10 @@ No path inside the programs can see this, so `KDROPS` stays zero.
 
 The kernel counts these skips for each program. Reports carry the sum as
 `kernel_misses` ([ADR-0013](decisions/ADR-0013.md)), and any skip makes
-`aggregate_counts` partial. The number is exact: calls seen plus
-`kernel_misses` equalled the calls made in every guest run below.
+`aggregate_counts` partial. It counts probe
+runs, not calls: some calls run two probes. For `cbc(aes)`, which runs one,
+calls seen plus `kernel_misses` equalled the calls made in every guest run
+below.
 
 How many calls are lost depends on how many busy tasks share a CPU, not
 on the call rate alone. On 7.3.9 with 2 CPUs, 200,000 64-byte
