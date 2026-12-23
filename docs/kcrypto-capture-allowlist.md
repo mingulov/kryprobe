@@ -342,22 +342,26 @@ scalar counts). The configured destroy site always counts (C7: live
 transform identity is unavailable at the exit edge); it is separately keyed and excluded from loss
 verdicts, still counted (never silent).
 
-## Known-uncountable remainder: fexit guard-skips (fix wave, G-C1)
+## Calls the kernel skips: fexit guard-skips (fix wave, G-C1)
 
-`KDROPS` proves every in-program skip path reads zero — yet dual-
-observer (bpftrace oracle) comparisons show a small load-coupled
-shortfall (≤0.2% at flood scale under load, 0 when quiet/idle).
-Root cause, proven by experiment: the kernel's per-CPU
-`bpf_prog_active` recursion guard silently skips a same-program fexit
-re-entry when the outer task is preempted mid-program and the middle
-task's same-symbol fexit re-enters on that CPU. The skipped program
-never executes, and the kernel counts nothing — no in-product
-counter CAN exist for these (pre-existing since K1; RT-pinned
-traffic shows delta-0 under identical load, confirming preemption as
-the driver). The loss is therefore attributed externally (oracle
-differential, measured ceiling) rather than silently absorbed: every
-countable path is zero by `KDROPS`, and the remainder is bounded,
-characterized, and disclosed here — never unexamined.
+The kernel does not run a program on a CPU where a run of the same
+program has not ended. A task that is preempted inside a probe leaves
+such a run open for as long as it waits, and the calls that other tasks
+make through the same function on that CPU meanwhile are not observed.
+No path inside the programs can see this, so `KDROPS` stays zero.
+
+The kernel counts these skips for each program. Reports carry the sum as
+`kernel_misses` ([ADR-0013](decisions/ADR-0013.md)), and any skip makes
+`aggregate_counts` partial. The number is exact: calls seen plus
+`kernel_misses` equalled the calls made in every guest run below.
+
+How many calls are lost depends on how many busy tasks share a CPU, not
+on the call rate alone. On 7.3.9 with 2 CPUs, 200,000 64-byte
+`cbc(aes)` encryptions at full speed lost none with one process per CPU,
+26 % with two and 40 % with three; 600,000 from six unpinned processes
+lost 31 % to 48 %.
+Earlier versions of this page gave 0.2 % as the ceiling and called the
+loss uncountable. Neither holds.
 
 ## Attribution: `ctx` classifier, no raw IDs (v0.1; K5 supersedes)
 
