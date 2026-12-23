@@ -532,6 +532,80 @@ fn stage_upgrade_does_not_modify_hardlinked_old_payloads() {
     }
 }
 
+/// The staged binary reports its physical location, so a stage reached
+/// through a symlinked directory (`/home` on image-based Fedora, a
+/// linked build directory) must be compared by its physical path.
+#[test]
+fn stage_below_a_symlinked_directory_installs() {
+    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
+    tree.stage("real/stage");
+    std::os::unix::fs::symlink("real", tree.root.join("link")).expect("link");
+    let out = tree.install_stage(&tree.root.join("link/stage"));
+    assert!(
+        out.status.success(),
+        "exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A copy that fails half-way (disk full) must leave the installed
+/// version complete: it is the only working one.
+#[test]
+fn failed_upgrade_leaves_the_installed_version_untouched() {
+    let tree = FakeTree::new("cargo-target/debug", b"old-bin\n", b"old-helper\n");
+    let target = tree.root.join("cargo-target");
+    assert!(tree.install(target.to_str(), None).status.success());
+    let installed = [
+        "bin/kryprobe",
+        "bin/kryprobe-bpf/kcrypto.bpf.o",
+        "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
+        "bin/kryprobe-workload-helper",
+        "share/kryprobe/install-receipt.v1",
+    ];
+    let snapshot = || installed.map(|rel| sha256_of(&tree.dest().join(rel)));
+    let before = snapshot();
+    // The new binary fits below the file-size limit, the helper does not.
+    std::fs::write(target.join("debug/kryprobe"), b"new-bin\n").expect("new bin");
+    std::fs::write(
+        target.join("debug/kryprobe-workload-helper"),
+        vec![b'x'; 64 * 1024],
+    )
+    .expect("new helper");
+    let upgrade = |limit: &str| {
+        Command::new("sh")
+            .args(["-c", &format!("{limit} exec sh \"$@\""), "sh"])
+            .arg(tree.script())
+            .args(["--prefix", "/t", "--no-mint", "--destdir"])
+            .arg(tree.root.join("dest"))
+            .env("CARGO_TARGET_DIR", &target)
+            .output()
+            .expect("runs")
+    };
+    let out = upgrade("ulimit -c 0; ulimit -f 16;");
+    assert!(!out.status.success(), "the copy cannot fit");
+    assert_eq!(snapshot(), before, "old version complete");
+    let bin_entries = || {
+        let mut names: Vec<_> = std::fs::read_dir(tree.dest().join("bin"))
+            .expect("bin")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        bin_entries(),
+        ["kryprobe", "kryprobe-bpf", "kryprobe-workload-helper"],
+        "no partial copy left behind"
+    );
+    let out = upgrade("");
+    assert!(
+        out.status.success(),
+        "retry works: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(tree.uninstall().status.success(), "receipt matches");
+}
+
 /// The installer explains that the helper is part of the stage.
 #[test]
 fn stage_help_names_the_helper() {

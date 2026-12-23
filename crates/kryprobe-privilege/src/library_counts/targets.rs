@@ -137,7 +137,7 @@ mod tests {
         let point = &schema["$defs"]["point"]["properties"];
         assert_eq!(
             point["symbol"]["enum"],
-            serde_json::json!(TARGETS.map(|t| t.symbol))
+            serde_json::json!(TARGETS.map(|t| t.symbol).to_vec())
         );
         assert_eq!(schema["properties"]["points"]["minItems"], TARGETS.len());
         for target in TARGETS {

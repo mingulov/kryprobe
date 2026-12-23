@@ -13,6 +13,7 @@
 //! facts + test fixtures.
 
 use crate::args::FilterArgs;
+use crate::cmd_report::live_window_of;
 use crate::live::{
     DEFAULT_TICK_MS, LiveConfig, LiveError, LiveOutcome, emit_stdout_text, run_live_capture,
 };
@@ -24,7 +25,7 @@ use crate::workload::{
     workload_exit_code,
 };
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
-use kryprobe_report::workload::GroupBy;
+use kryprobe_report::workload::{GroupBy, render_window_line};
 use std::io::Write;
 use std::path::Path;
 
@@ -65,13 +66,18 @@ fn finish_watch(
                     unknown: view.tally.unknown,
                 });
             }
-            // One emit (P7/T12): the tables + enrichment line
+            // One emit (P7/T12): tables, enrichment and WINDOW line
             // finalize together — a torn stream reports 1, never a
-            // silent capture code. Bytes identical to the two-write
-            // form on success.
+            // silent capture code. An interrupted window never prints
+            // COMPLETE, like `report --system`.
             let t_render = std::time::Instant::now();
             let fence = outcome.fence.map(crate::live::fence_line);
-            let mut text = kryprobe_report::live_render::render_watch_tables_filtered(
+            let extra_trailer: &[&str] = if outcome.interrupted {
+                &["interrupted"]
+            } else {
+                &[]
+            };
+            let mut text = kryprobe_report::live_render::render_watch_tables_filtered_trailer_extra(
                 &outcome.observations,
                 &outcome.coverage,
                 filter_counts,
@@ -79,8 +85,10 @@ fn finish_watch(
                 // Codex T1 MAJOR: the session profile drives the
                 // lifecycle render — never inferred from rows.
                 outcome.lifecycle_totals.is_some(),
+                extra_trailer,
             );
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
+            text.push_str(&render_window_line(&live_window_of(&outcome)));
             // 4B-M5: an interrupted window is partial evidence even
             // when every measured dimension held — exit 3, with the
             // tables above as the preserved evidence.
@@ -855,11 +863,9 @@ mod tests {
             &mut stderr,
         );
         assert_eq!(code, 0);
-        assert!(
-            String::from_utf8(stdout)
-                .expect("utf-8")
-                .contains("COMPLETE")
-        );
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert!(text.contains("COMPLETE\n"), "{text}");
+        assert!(text.contains("WINDOW state=complete "), "{text}");
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -943,12 +949,13 @@ mod tests {
             &mut stderr,
         );
         assert_eq!(code, 3);
-        assert!(
-            String::from_utf8(stdout)
-                .expect("utf-8")
-                .contains("COMPLETE"),
-            "evidence still renders"
-        );
+        // The saved tables must not claim more than the exit code:
+        // same trailer and WINDOW line as `report --system`.
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert!(text.contains("TOTAL(api-returns)"), "tables render: {text}");
+        assert!(text.contains("PARTIAL: interrupted\n"), "{text}");
+        assert!(!text.contains("COMPLETE"), "{text}");
+        assert!(text.contains("WINDOW state=interrupted "), "{text}");
         assert!(
             String::from_utf8(stderr)
                 .expect("utf-8")
@@ -978,7 +985,7 @@ mod tests {
             assert!(
                 String::from_utf8(stdout)
                     .expect("utf-8")
-                    .contains("COMPLETE"),
+                    .contains("TOTAL(api-returns)"),
                 "stdout preserved (interrupted={interrupted})"
             );
             let err_text = String::from_utf8(stderr).expect("utf-8");

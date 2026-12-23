@@ -306,23 +306,22 @@ pub fn read_boot_id_from(proc_root: &Path) -> Result<String, String> {
 /// overrides and never touch process env.
 pub fn resolve_layout(overrides: &LayoutOverrides) -> Result<BootLayout, LayoutError> {
     let run_root = overrides.run_root.clone().unwrap_or_else(|| {
-        std::env::var(BOOT_ENV_RUN_ROOT)
-            .ok()
+        std::env::var_os(BOOT_ENV_RUN_ROOT)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(BOOT_RUN_ROOT))
     });
     let store_root = overrides.store_root.clone().unwrap_or_else(|| {
-        std::env::var(BOOT_ENV_STORE_ROOT)
-            .ok()
+        std::env::var_os(BOOT_ENV_STORE_ROOT)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(BOOT_STORE_ROOT))
     });
     let boot_id = match overrides.boot_id.clone() {
         Some(id) => id,
-        None => match std::env::var(BOOT_ENV_BOOT_ID)
-            .ok()
+        // A lossy id carries U+FFFD, which the validation refuses.
+        None => match std::env::var_os(BOOT_ENV_BOOT_ID)
+            .map(|v| v.to_string_lossy().into_owned())
             .filter(|v| !v.is_empty())
         {
             Some(id) => id,
@@ -1424,6 +1423,18 @@ pub fn synthesize_reason(
 /// `live_since` into the backstopped timing). The execution total is
 /// NOT recovered here: the caller measures it only from a genuine t0.
 fn recover_live_since(session_path: &Path) -> Result<Option<u64>, String> {
+    let Some(bytes) = read_retained_session(session_path)? else {
+        return Ok(None);
+    };
+    let Ok(session) = ApiReturnSession::from_bytes(&bytes) else {
+        return Ok(None);
+    };
+    Ok(session.readiness.live_since_ns)
+}
+
+/// The retained session's bytes through a link-refusing open:
+/// `Ok(None)` when absent or unreadable, `Err` for a link.
+fn read_retained_session(session_path: &Path) -> Result<Option<Vec<u8>>, String> {
     let mut file = match kryprobe_privilege::nofollow::open_read_nofollow(session_path) {
         Ok(file) => file,
         Err(err) if kryprobe_privilege::nofollow::is_symlink_refusal(&err) => {
@@ -1443,10 +1454,7 @@ fn recover_live_since(session_path: &Path) -> Result<Option<u64>, String> {
     if file.read_to_end(&mut bytes).is_err() {
         return Ok(None);
     }
-    let Ok(session) = ApiReturnSession::from_bytes(&bytes) else {
-        return Ok(None);
-    };
-    Ok(session.readiness.live_since_ns)
+    Ok(Some(bytes))
 }
 
 /// Runs the finalize leg (the unit's owned failure handler): ensures
@@ -1750,6 +1758,28 @@ pub fn run_boot_finalize(
             );
         }
     }
+    // Readiness backstop: the same kill window one write earlier. The
+    // file is a pure projection of the session, and persist refuses a
+    // bundle without it. A link or an unreadable session restores
+    // nothing here; persist names that refusal.
+    let readiness_path = rundir.join(BOOT_FILE_READINESS);
+    let readiness_absent = std::fs::symlink_metadata(&readiness_path)
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+    if readiness_absent
+        && let Ok(Some(bytes)) = read_retained_session(&session_path)
+        && let Ok(readiness) = extract_readiness_json(&bytes)
+    {
+        let _ = match write_rundir_file(rundir, BOOT_FILE_READINESS, &readiness) {
+            Ok(()) => writeln!(
+                stderr,
+                "boot finalize: restored {BOOT_FILE_READINESS} from the retained session"
+            ),
+            Err(err) => writeln!(
+                stderr,
+                "boot finalize: cannot write {BOOT_FILE_READINESS}: {err}"
+            ),
+        };
+    }
     if let Err(err) = write_rundir_file(
         rundir,
         BOOT_FILE_SERVICE_RESULT,
@@ -1774,6 +1804,9 @@ pub fn run_boot_finalize(
 /// stored bytes.
 fn write_verified(dst: &Path, name: &str, want: &[u8]) -> Result<(u64, String), String> {
     use std::io::{Read, Seek, SeekFrom, Write};
+    if let Some(stored) = keep_stored(dst, want) {
+        return Ok(stored);
+    }
     // The dest handle arrives validated (regular, exactly one hard
     // link), mode-set 0600, and truncated — all inside the open, so
     // validation and modes precede any truncate and a perms failure
@@ -1800,8 +1833,36 @@ fn write_verified(dst: &Path, name: &str, want: &[u8]) -> Result<(u64, String), 
             "{name}: stored bytes differ from the validated bytes"
         ));
     }
+    // Read-back only proves the page cache. The manifest and exit 0
+    // promise stored evidence, so it must survive a power loss too.
+    dst_file
+        .sync_all()
+        .map_err(|err| format!("cannot sync {name}: {err}"))?;
     let bytes = u64::try_from(back.len()).unwrap_or(u64::MAX);
     Ok((bytes, kryprobe_privilege::sha256_hex(&back)))
+}
+
+/// A repeated persist finds its own earlier copy. Rewriting it would
+/// truncate good evidence first, and an interruption would then lose
+/// it: keep a regular file that already holds exactly the validated
+/// bytes (still `0600` and synced). `None` sends every other shape,
+/// including links and any failure here, through the full write.
+fn keep_stored(dst: &Path, want: &[u8]) -> Option<(u64, String)> {
+    use std::io::Read as _;
+    let mut file = kryprobe_privilege::nofollow::open_read_nofollow(dst).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut stored = Vec::new();
+    file.read_to_end(&mut stored).ok()?;
+    if stored != want {
+        return None;
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .ok()?;
+    file.sync_all().ok()?;
+    let bytes = u64::try_from(stored.len()).unwrap_or(u64::MAX);
+    Some((bytes, kryprobe_privilege::sha256_hex(&stored)))
 }
 
 /// The rundir files persist requires on EVERY verdict: the session
@@ -2300,64 +2361,61 @@ struct MountEntry {
     root: PathBuf,
 }
 
-/// Decodes one mountinfo field's octal escapes (`\040` space, `\011`
-/// tab, `\012` newline, `\134` backslash); anything else passes
-/// through literally.
-fn unescape_mountinfo_field(field: &str) -> String {
-    let mut out = String::with_capacity(field.len());
-    let mut chars = field.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let code: String = chars.clone().take(3).collect();
-        let decoded = match code.as_str() {
-            "040" => Some(' '),
-            "011" => Some('\t'),
-            "012" => Some('\n'),
-            "134" => Some('\\'),
+/// Decodes one mountinfo path field's octal escapes (`\040` space,
+/// `\011` tab, `\012` newline, `\134` backslash); every other byte
+/// passes through literally (a mount path need not be UTF-8).
+fn unescape_mountinfo_path(field: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut out = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&byte, tail)) = rest.split_first() {
+        let decoded = match rest.get(..4) {
+            Some(b"\\040") => Some(b' '),
+            Some(b"\\011") => Some(b'\t'),
+            Some(b"\\012") => Some(b'\n'),
+            Some(b"\\134") => Some(b'\\'),
             _ => None,
         };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                chars.nth(2);
-            }
-            None => out.push('\\'),
-        }
+        out.push(decoded.unwrap_or(byte));
+        rest = if decoded.is_some() { &rest[4..] } else { tail };
     }
-    out
+    PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
-/// Parses `/proc/self/mountinfo` text into (mount ID, parent ID,
+/// Parses `/proc/self/mountinfo` bytes into (mount ID, parent ID,
 /// mountpoint, fstype, device, root) rows. Malformed lines are skipped
 /// (the empty-table refusal covers a wholly unparseable table). A
 /// malformed device field never matches a real `major:minor`, so it
 /// degrades to nomatch rather than misattributing; a malformed ID
 /// field drops the row for the same reason (ancestry over a
 /// half-parsed row could misattribute).
-fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
+fn parse_mountinfo(table: impl AsRef<[u8]>) -> Vec<MountEntry> {
+    let text = |field: &[u8]| String::from_utf8_lossy(field).into_owned();
     let mut mounts = Vec::new();
-    for line in text.lines() {
-        let Some((pre, post)) = line.split_once(" - ") else {
+    for line in table.as_ref().split(|&byte| byte == b'\n') {
+        let fields: Vec<&[u8]> = line
+            .split(|&byte| byte == b' ')
+            .filter(|field| !field.is_empty())
+            .collect();
+        // Spaces inside a field are escaped, so a lone `-` is always
+        // the separator before the filesystem type.
+        let Some(separator) = fields.iter().position(|field| *field == b"-") else {
             continue;
         };
-        let pre: Vec<&str> = pre.split_whitespace().collect();
-        let post: Vec<&str> = post.split_whitespace().collect();
+        let (pre, post) = (&fields[..separator], &fields[separator + 1..]);
         if pre.len() < 5 || post.is_empty() {
             continue;
         }
-        let (Some(id), Some(parent)) = (pre[0].parse().ok(), pre[1].parse().ok()) else {
+        let (Ok(id), Ok(parent)) = (text(pre[0]).parse(), text(pre[1]).parse()) else {
             continue;
         };
         mounts.push(MountEntry {
             id,
             parent,
-            mountpoint: PathBuf::from(unescape_mountinfo_field(pre[4])),
-            fstype: post[0].to_owned(),
-            device: pre[2].to_owned(),
-            root: PathBuf::from(unescape_mountinfo_field(pre[3])),
+            mountpoint: unescape_mountinfo_path(pre[4]),
+            fstype: text(post[0]),
+            device: text(pre[2]),
+            root: unescape_mountinfo_path(pre[3]),
         });
     }
     mounts
@@ -2368,13 +2426,13 @@ fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
 /// unreadable or empty table refuses — the no-activation promise
 /// needs the data.
 fn read_mount_table(mountinfo_path: &Path) -> Result<Vec<MountEntry>, String> {
-    let text = std::fs::read_to_string(mountinfo_path).map_err(|err| {
+    let table = std::fs::read(mountinfo_path).map_err(|err| {
         format!(
             "cannot read mount table {}: {err} (refusing without automount evidence)",
             mountinfo_path.display()
         )
     })?;
-    let mounts = parse_mountinfo(&text);
+    let mounts = parse_mountinfo(&table);
     if mounts.is_empty() {
         return Err(format!(
             "mount table {} parsed empty (refusing without automount evidence)",
@@ -3372,13 +3430,25 @@ pub fn run_boot_persist_with_mountinfo_and_cwd(
                     );
                 }
                 LandingAttribution::NoDeviceMatch => {
+                    // A btrfs subvolume always lands here: `stat`
+                    // reports its own device number, never the
+                    // mount's. No reason to doubt the storage.
+                    let on_btrfs = mounts
+                        .iter()
+                        .filter(|mount| canonical.starts_with(&mount.mountpoint))
+                        .max_by_key(|mount| mount.mountpoint.components().count())
+                        .is_some_and(|mount| mount.fstype == "btrfs");
                     let _ = writeln!(
                         stderr,
                         "boot persist: store {} on device {} ({want}) matches no mount in the \
-                         table — refusing to attribute a mount (the mount is unidentified; \
-                         verify the store filesystem)",
+                         table — refusing to attribute a mount ({})",
                         canonical.display(),
                         meta.dev(),
+                        if on_btrfs {
+                            "expected on btrfs: subvolumes have their own device numbers"
+                        } else {
+                            "the mount is unidentified; verify the store filesystem"
+                        },
                     );
                 }
                 LandingAttribution::Ambiguous => {
@@ -3882,6 +3952,29 @@ mod tests {
             std::env::remove_var(BOOT_ENV_RUN_ROOT);
             std::env::remove_var(BOOT_ENV_STORE_ROOT);
             std::env::remove_var(BOOT_ENV_BOOT_ID);
+        }
+        // A root that is not UTF-8 is still the operator's choice:
+        // falling back would put evidence where nobody looks.
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = std::ffi::OsStr::from_bytes(b"/env/\xff");
+        for name in [BOOT_ENV_RUN_ROOT, BOOT_ENV_STORE_ROOT, BOOT_ENV_BOOT_ID] {
+            // SAFETY: same lock.
+            unsafe { std::env::set_var(name, odd) };
+        }
+        let explicit_id = LayoutOverrides {
+            boot_id: Some(TEST_BOOT_ID.to_owned()),
+            ..LayoutOverrides::default()
+        };
+        let layout = resolve_layout(&explicit_id).expect("resolves");
+        assert_eq!(layout.run_root.as_os_str(), odd);
+        assert_eq!(layout.store_root.as_os_str(), odd);
+        assert!(matches!(
+            resolve_layout(&LayoutOverrides::default()),
+            Err(LayoutError::InvalidBootId(_))
+        ));
+        for name in [BOOT_ENV_RUN_ROOT, BOOT_ENV_STORE_ROOT, BOOT_ENV_BOOT_ID] {
+            // SAFETY: same lock.
+            unsafe { std::env::remove_var(name) };
         }
         // Defaults (real /proc id — readable unprivileged).
         let default = resolve_layout(&LayoutOverrides::default()).expect("resolves");
@@ -5071,6 +5164,50 @@ mod tests {
         assert_eq!(timing["started_monotonic_ns"], "1000");
         assert_eq!(timing["live_since_ns"], serde_json::Value::Null);
         assert_eq!(timing["exec_to_live_ms"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn finalize_restores_readiness_so_the_session_persists() {
+        // Killed between the session and readiness writes: the
+        // projection is a pure function of the session, and without it
+        // persist refuses the bundle and the evidence dies with /run.
+        let scratch = kryprobe_testkit::TempDir::named("boot-rback").expect("temp dir");
+        let layout = test_layout(scratch.path(), TEST_BOOT_ID);
+        std::fs::create_dir_all(&layout.rundir).expect("mkdir");
+        let refused = refused_session_doc().to_json_bytes().expect("encodes");
+        std::fs::write(layout.rundir.join(BOOT_FILE_SESSION), &refused).expect("write");
+        std::fs::write(layout.rundir.join(BOOT_FILE_STARTED), "1000\n").expect("write");
+        let finalize = || {
+            let mut stderr = Vec::new();
+            run_boot_finalize(
+                &layout,
+                &timeout_service(),
+                2_000_000_000,
+                "6.12.0-test",
+                Some(TEST_SESSION_ID),
+                &mut stderr,
+            );
+            String::from_utf8(stderr).expect("utf-8")
+        };
+        let err = finalize();
+        assert_eq!(
+            std::fs::read_to_string(layout.rundir.join(BOOT_FILE_READINESS)).expect("restored"),
+            extract_readiness_json(&refused).expect("extracts"),
+            "{err}"
+        );
+        let mut stderr = Vec::new();
+        let code = run_boot_persist(&layout, &mut stderr);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+
+        // Only an absent file is filled in: a planted companion stays
+        // for persist to refuse.
+        std::fs::write(layout.rundir.join(BOOT_FILE_READINESS), "{}").expect("write");
+        std::fs::remove_file(layout.rundir.join(BOOT_FILE_SERVICE_RESULT)).expect("reset");
+        finalize();
+        assert_eq!(
+            std::fs::read(layout.rundir.join(BOOT_FILE_READINESS)).expect("read"),
+            b"{}"
+        );
     }
 
     #[test]
@@ -6883,6 +7020,63 @@ mod tests {
             autofs_prefix_violation(&hidden, Path::new("/srv/store/x"), Some(1)).is_none(),
             "a provably shadowed automount cannot trigger"
         );
+    }
+
+    #[test]
+    fn persist_note_explains_btrfs_device_numbers() {
+        // A btrfs subvolume reports a device number that no mount row
+        // has, so every healthy btrfs boot takes the no-match note: it
+        // must not read as a storage problem there, and still must
+        // elsewhere.
+        let scratch = kryprobe_testkit::TempDir::named("boot-btrfs").expect("temp dir");
+        let layout = test_layout(scratch.path(), TEST_BOOT_ID);
+        seed_refusal_bundle(&layout.rundir);
+        let fixture = scratch.path().join("mountinfo");
+        for (fstype, expected) in [("btrfs", true), ("ext4", false)] {
+            let table = format!("1 1 999:7 / / rw - {fstype} /dev/sda1 rw\n");
+            std::fs::write(&fixture, table).expect("write");
+            let mut stderr = Vec::new();
+            let code = run_boot_persist_with_mountinfo(&layout, &mut stderr, &fixture, Some(1));
+            let err = String::from_utf8_lossy(&stderr);
+            assert_eq!(code, 0, "{err}");
+            assert!(err.contains("matches no mount in the table"), "{err}");
+            assert_eq!(err.contains("expected on btrfs"), expected, "{err}");
+            assert_eq!(
+                err.contains("verify the store filesystem"),
+                !expected,
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn persist_reads_mount_paths_that_are_not_utf8() {
+        // Mount paths are bytes. One odd mountpoint anywhere used to
+        // make the table unreadable, so no evidence was persisted.
+        use std::os::unix::ffi::OsStrExt as _;
+        let scratch = kryprobe_testkit::TempDir::named("boot-bytes").expect("temp dir");
+        let odd = scratch.path().join(std::ffi::OsStr::from_bytes(b"\xff"));
+        let mut table = b"1 1 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:40 / ".to_vec();
+        table.extend(odd.as_os_str().as_bytes());
+        table.extend(b" rw - autofs systemd-1 rw\n");
+        let fixture = scratch.path().join("mountinfo");
+        std::fs::write(&fixture, table).expect("write");
+        let layout = test_layout(scratch.path(), TEST_BOOT_ID);
+        seed_refusal_bundle(&layout.rundir);
+        let mut stderr = Vec::new();
+        let code = run_boot_persist_with_mountinfo(&layout, &mut stderr, &fixture, Some(1));
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+        // The odd row still counts: a store below it is refused.
+        let below = BootLayout {
+            storedir: odd.join(TEST_BOOT_ID),
+            store_root: odd,
+            ..layout
+        };
+        let mut stderr = Vec::new();
+        let code = run_boot_persist_with_mountinfo(&below, &mut stderr, &fixture, Some(1));
+        assert_eq!(code, 1);
+        let err = String::from_utf8_lossy(&stderr);
+        assert!(err.contains("crosses automount"), "{err}");
     }
 
     #[test]

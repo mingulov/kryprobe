@@ -148,6 +148,122 @@ fn duplicate_status_bin_is_ambiguous() {
     expect_usage(&["token", "status", "--bin", "first", "--bin", "second"]);
 }
 
+fn usage_text(words: &[&str]) -> String {
+    match parse(words) {
+        Err(ArgsError::Usage(reason)) => reason,
+        other => panic!("expected a usage refusal for {words:?}, got {other:?}"),
+    }
+}
+
+/// Every single-value flag of the live commands, with a valid value.
+const LIVE_VALUE_FLAGS: [(&str, &str, &str); 25] = [
+    ("watch", "--source", "kernel-crypto"),
+    ("watch", "--duration", "1"),
+    ("watch", "--token", "t"),
+    ("watch", "--kcrypto-profile", "api-returns"),
+    ("watch", "--filter-pid", "1"),
+    ("watch", "--filter-uid", "1"),
+    ("watch", "--filter-comm", "dd"),
+    ("watch", "--group-by", "none"),
+    ("watch", "--filter-cgroup-id", "1"),
+    ("watch", "--workload-metadata", "m"),
+    ("report", "--source", "kernel-crypto"),
+    ("report", "--duration", "1"),
+    ("report", "--token", "t"),
+    ("report", "--format", "human"),
+    ("report", "--kcrypto-profile", "api-returns"),
+    ("report", "--filter-pid", "1"),
+    ("report", "--filter-uid", "1"),
+    ("report", "--filter-comm", "dd"),
+    ("report", "--group-by", "none"),
+    ("report", "--filter-cgroup-id", "1"),
+    ("report", "--workload-metadata", "m"),
+    ("check", "--source", "kernel-crypto"),
+    ("check", "--duration", "1"),
+    ("check", "--token", "t"),
+    ("check", "--kcrypto-profile", "api-returns"),
+];
+
+#[test]
+fn repeated_live_value_flags_are_ambiguous() {
+    for (command, flag, value) in LIVE_VALUE_FLAGS {
+        let mut words = vec![command, "--system"];
+        if command == "check" {
+            words.extend(["--policy", "p"]);
+        }
+        words.extend([flag, value]);
+        assert!(parse(&words).is_ok(), "single {command} {flag} stays valid");
+        words.extend([flag, value]);
+        assert_eq!(
+            usage_text(&words),
+            format!("{command}: {flag} may occur only once")
+        );
+    }
+    expect_usage(&["check", "--system", "--policy", "a", "--policy", "b"]);
+    expect_usage(&["selftest", "bpf", "--calls", "3", "--calls", "4"]);
+    // Repeating a switch cannot change its meaning: still accepted.
+    assert!(parse(&["watch", "--system", "--system"]).is_ok());
+}
+
+/// A forgotten value must not swallow the next option: the option
+/// would be dropped and its name used as a path or a filter.
+#[test]
+fn an_option_is_never_taken_as_a_value() {
+    for words in [
+        &["report", "--system", "--out", "--exclude-selftest"][..],
+        &["report", "--system", "--filter-comm", "--expose-stack-ips"],
+        &["watch", "--system", "--token", "--duration", "5"],
+        &["check", "--system", "--policy", "--duration", "5"],
+        &["selftest", "synthetic", "--out", "--out"],
+        &["selftest", "bpf", "--out", "--calls", "3"],
+        &["token", "mint", "--receipt", "--force"],
+        &["boot", "capture", "--run-root", "--store-root", "/x"],
+    ] {
+        let reason = usage_text(words);
+        assert!(reason.contains("needs a value"), "{words:?}: {reason}");
+    }
+    // The explicit spelling of such a file name still works.
+    assert!(parse(&["report", "--system", "--out", "./--exclude-selftest"]).is_ok());
+}
+
+/// The kernel cuts a thread name to 15 bytes, so a longer filter would
+/// hide every row and read as "this program made no calls".
+#[test]
+fn comm_filter_that_no_thread_name_can_match_is_refused() {
+    for command in ["watch", "report"] {
+        let filter = |comm| parse(&[command, "--system", "--filter-comm", comm]);
+        assert!(
+            usage_text(&[command, "--system", "--filter-comm", "systemd-journald"])
+                .contains("'systemd-journal'"),
+            "{command}: names the spelling that matches"
+        );
+        assert!(filter("systemd-journal").is_ok());
+        // Two bytes each: seven fit, eight do not.
+        assert!(filter("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_ok());
+        assert!(filter("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_err());
+        // One invalid raw byte prints as one three-byte U+FFFD.
+        assert!(filter("\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}").is_ok());
+    }
+}
+
+/// The metadata file is an input: naming it as a destination would
+/// replace it with the report.
+#[test]
+fn report_never_overwrites_its_metadata_input() {
+    let gated = ["report", "--system", "--require-ready"];
+    for (out, session) in [("./meta.json", "raw.json"), ("view.txt", "meta.json")] {
+        let mut words = gated.to_vec();
+        words.extend(["--out", out, "--session-out", session]);
+        assert!(parse(&words).is_ok());
+        words.extend(["--workload-metadata", "meta.json"]);
+        assert!(usage_text(&words).contains("--workload-metadata"));
+    }
+    let mut words = gated.to_vec();
+    words.extend(["--out", "view.txt", "--session-out", "raw.json"]);
+    words.extend(["--workload-metadata", "meta.json"]);
+    assert!(parse(&words).is_ok());
+}
+
 fn lists_exit(command: &str, code: u8) -> bool {
     let help = args::subcommand_help(command).expect("documented command");
     let section = help.split_once("exits:").expect("exit code list").1;
@@ -173,6 +289,38 @@ fn selftest_help_lists_partial_and_unavailable_exits() {
         .filter(|n| !lists_exit("selftest", *n))
         .collect();
     assert!(missing.is_empty(), "selftest help omits exits {missing:?}");
+}
+
+/// A denied target exits 4 (a process of another user); help must not send readers to "internal failure".
+#[test]
+fn inspect_help_lists_denied_exit() {
+    assert!(lists_exit("inspect", 4));
+}
+
+/// The command reference names every option that `--help` offers.
+#[test]
+fn command_reference_lists_every_option() {
+    let reference = include_str!("../../../docs/commands.md");
+    let mut missing = Vec::new();
+    for command in [
+        "doctor", "inspect", "selftest", "token", "watch", "report", "check", "boot",
+    ] {
+        let documented: String = reference
+            .lines()
+            .filter(|line| line.starts_with(&format!("kryprobe {command} ")))
+            .collect();
+        let help = args::subcommand_help(command).expect("documented command");
+        let synopsis = help.split("\n\n").next().expect("usage lines");
+        for word in synopsis.split([' ', '[', ']', '\n']) {
+            if word.starts_with("--")
+                && !documented.contains(&format!("{word} "))
+                && !documented.contains(&format!("{word}]"))
+            {
+                missing.push(format!("{command} {word}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "docs/commands.md omits {missing:?}");
 }
 
 // Tier-2 P2W finding 5: one destination inside/through the other

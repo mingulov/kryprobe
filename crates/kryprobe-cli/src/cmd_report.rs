@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `report`: validate a stream, then render its summary (exit 0 or 2);
+//! `report`: validate a stream, then render its summary (exit 0, 2, or
+//! 3 when the stored session is partial or cut short);
 //! plus `report --system`: one live capture rendered human or JSON
 //! (exit 0 complete, 3 partial, 4 unusable, 1 internal).
 //!
@@ -48,8 +49,8 @@ const SNIFF_BUDGET: usize = kryprobe_report::MAX_VALIDATE_LINE_BYTES + 2;
 
 /// Saved-human interruption marker (v0.4.0 B3): a cmd_report-owned
 /// suffix for saved human surfaces (live `--out` human text and
-/// replayed interrupted reports) — never in the shared renderers, so
-/// `watch` and `render_text` stay byte-identical.
+/// replayed interrupted reports) — never in the shared workload
+/// renderers, whose bytes do not depend on the interruption.
 const INTERRUPTED_WINDOW_LINE: &str = "window: interrupted (partial window)\n";
 
 /// `report FILE` dispatch: the first non-blank line's exact
@@ -512,7 +513,7 @@ fn live_validated(outcome: &LiveOutcome) -> bool {
 /// `complete` even when coverage is partial — validation rides the
 /// verdict/exit, not the state), durations and stop reason ride the capture facts (an
 /// absent window renders `unknown`/`none` — never fabricated).
-fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
+pub(crate) fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
     let window = outcome.capture_window.as_ref();
     WorkloadWindow {
         state: if outcome.interrupted || outcome.closing_failure().is_some() {
@@ -753,16 +754,97 @@ fn run_report_file_lifecycle(
     }
 }
 
-/// The historical streaming JSONL path over an open reader,
-/// byte-identical (same findings, same render gate, same drift
-/// checks — the file form only ever opened, then read).
+/// How an event-v0 stream ends, observed on the bytes the validator
+/// consumes. The live writer puts the coverage gaps and the verdict last,
+/// so a stream cut short renders fully covered unless its missing end is
+/// noticed. Streams without `session_start` (self-test, import shell)
+/// make no session claim.
+struct SessionEndScan<R> {
+    inner: R,
+    line: Vec<u8>,
+    open: bool,
+    weak_verdict: Option<String>,
+}
+
+impl<R> SessionEndScan<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            line: Vec::new(),
+            open: false,
+            weak_verdict: None,
+        }
+    }
+
+    fn end_line(&mut self) {
+        if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&self.line) {
+            match record["kind"].as_str() {
+                Some("session_start") => self.open = true,
+                Some("session_end") => {
+                    self.open = false;
+                    if let Some(verdict) = record["payload"]["verdict"].as_str()
+                        && verdict != "OBSERVED"
+                    {
+                        self.weak_verdict = Some(verdict.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.line.clear();
+    }
+
+    /// Why the stream proves less than a complete session, if it does.
+    fn gap(mut self) -> Option<String> {
+        self.end_line();
+        if self.open {
+            return Some("session_end missing; the stream was cut short".to_owned());
+        }
+        self.weak_verdict
+            .map(|verdict| format!("the stored session ended {verdict}"))
+    }
+}
+
+impl<R: BufRead> Read for SessionEndScan<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.fill_buf()?.read(buf)?;
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl<R: BufRead> BufRead for SessionEndScan<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        // The buffer handed out by `fill_buf` is still there.
+        let taken = self
+            .inner
+            .fill_buf()
+            .map_or_else(|_| Vec::new(), |buf| buf[..amount].to_vec());
+        self.inner.consume(amount);
+        for part in taken.split_inclusive(|byte| *byte == b'\n') {
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.end_line();
+            }
+        }
+    }
+}
+
+/// The streaming JSONL path over an open reader: findings refuse (2), a
+/// session that ended weaker than `OBSERVED` or never ended is partial
+/// (3), like the live command that wrote it.
 fn run_report_file_legacy(
     reader: impl BufRead,
     file: &Path,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    let (findings, summary) = kryprobe_report::validate_and_render_reader_resolved(reader);
+    let mut reader = SessionEndScan::new(reader);
+    let (findings, summary) = kryprobe_report::validate_and_render_reader_resolved(&mut reader);
     if !findings.is_empty() {
         let _ = writeln!(
             stderr,
@@ -776,7 +858,16 @@ fn run_report_file_legacy(
         return 2;
     }
     match summary {
-        Some(summary) => emit_stdout_text(stdout, stderr, "report", &summary, 0),
+        Some(summary) => {
+            let code = match reader.gap() {
+                Some(gap) => {
+                    let _ = writeln!(stderr, "report: partial evidence: {gap}");
+                    3
+                }
+                None => 0,
+            };
+            emit_stdout_text(stdout, stderr, "report", &summary, code)
+        }
         // Unreachable in practice (`None` always rides an `Unreadable`
         // finding, handled above); fail closed without rendering.
         None => {
@@ -1581,10 +1672,12 @@ fn write_live_report(
 /// `symlink_metadata` (never following): a symlink to a directory
 /// PASSES (the atomic rename replaces the link itself), as do a
 /// missing destination and a broken symlink; only an ACTUAL
-/// directory refuses. Parent links resolve: a parent symlinking to
-/// a directory passes (the seam would succeed), anything else
-/// refuses. Returns the refusal detail, if any.
-fn preflight_out_writable(out: &Path) -> Option<String> {
+/// directory refuses. A FIFO, socket or device refuses too, also
+/// through a link or as `/dev/stdout`: the rename would replace the
+/// node and its reader would get nothing. Parent links resolve: a
+/// parent symlinking to a directory passes (the seam would succeed),
+/// anything else refuses. Returns the refusal detail, if any.
+pub(crate) fn preflight_out_writable(out: &Path) -> Option<String> {
     match out.file_name() {
         Some(name) if !name.is_empty() => {}
         _ => {
@@ -1602,6 +1695,13 @@ fn preflight_out_writable(out: &Path) -> Option<String> {
             ));
         }
         Ok(_) | Err(_) => {}
+    }
+    let special = std::fs::metadata(out).is_ok_and(|meta| !meta.is_file() && !meta.is_dir());
+    if special || std::fs::read_link(out).is_ok_and(|target| target.starts_with("/proc")) {
+        return Some(format!(
+            "cannot write {}: destination is not a regular file",
+            out.display()
+        ));
     }
     let parent = out
         .parent()
@@ -3278,6 +3378,49 @@ mod tests {
             !std::fs::symlink_metadata(&link).unwrap().is_symlink(),
             "the link itself was replaced"
         );
+    }
+
+    /// The atomic rename would replace a FIFO, socket or device node
+    /// (as root even `/dev/null`) and its reader would get nothing,
+    /// yet the command would say `wrote`. Links to such a node, and
+    /// procfs links like `/dev/stdout`, are the same request.
+    #[test]
+    #[cfg(unix)]
+    fn special_file_destinations_refuse_and_stay_in_place() {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        let tmp = kryprobe_testkit::TempDir::named("output-special").unwrap();
+        let socket = tmp.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let to_socket = tmp.path().join("to-socket");
+        symlink(&socket, &to_socket).unwrap();
+        // `/dev/stdout` with stdout redirected to a regular file.
+        let regular = std::fs::File::create(tmp.path().join("redirected")).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&regular);
+        let to_fd = tmp.path().join("to-fd");
+        symlink(format!("/proc/self/fd/{fd}"), &to_fd).unwrap();
+        assert!(std::fs::metadata(&to_fd).unwrap().is_file());
+        for out in [&socket, &to_socket, &to_fd, Path::new("/dev/null")] {
+            assert!(
+                preflight_out_writable(out)
+                    .is_some_and(|detail| detail.contains("not a regular file")),
+                "{} refuses",
+                out.display()
+            );
+        }
+        let mut stderr = Vec::new();
+        let code = crate::selftest_synth::run(Some(&socket), &mut Vec::new(), &mut stderr);
+        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&stderr));
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "the node survives"
+        );
+        // A link to an ordinary file is still replaced, not followed.
+        let to_file = tmp.path().join("to-file");
+        symlink(tmp.path().join("redirected"), &to_file).unwrap();
+        assert_eq!(preflight_out_writable(&to_file), None);
     }
 
     #[test]

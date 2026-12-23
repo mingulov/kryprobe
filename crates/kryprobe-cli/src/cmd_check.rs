@@ -17,6 +17,7 @@ use kryprobe_policy::workload::{
 };
 use kryprobe_policy::{Decision, Policy, Stage, evaluate_for_source, parse_policy};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
+use kryprobe_report::live_render::show;
 use kryprobe_report::workload::GroupBy;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -325,8 +326,11 @@ fn render_scoped_verdict(
             );
             let _ = writeln!(
                 stderr,
-                "check: violation rule={rule} matched={} algorithm={algorithm} driver={driver} context={context} evidence=obs[{ids}]",
-                obs_ids.len()
+                "check: violation rule={rule} matched={} algorithm={} driver={} context={} evidence=obs[{ids}]",
+                obs_ids.len(),
+                show(algorithm),
+                show(driver),
+                show(context),
             );
             if let Some(first) = evidence.first() {
                 let _ = writeln!(stderr, "check: evidence: {}", first.backend_payload);
@@ -720,6 +724,46 @@ mod tests {
     }
 
     #[test]
+    fn scoped_violation_survives_first_seen_identity_rows() {
+        // A live outcome lists the identity rows of the running ticks
+        // before the terminal aggregate rows. They carry the same
+        // `key_hash` but no algorithm and phase `Discovered`, so they
+        // must never stand in for the aggregate row.
+        let mut outcome = workload_outcome_returned();
+        let mut ident = outcome.observations[1].clone();
+        ident.phase = kryprobe_core::enums::EvidencePhase::Discovered;
+        ident.backend_payload = serde_json::json!({
+            "row": "ident",
+            "ident_kind": "ident",
+            "key_hash": 9u64,
+            "family": "hash",
+            "op": "digest",
+            "result": "ok",
+            "context": "process",
+            "name_lens": {"alg": 3, "drv": 11},
+            "first_seen_ns": 1,
+            "capture_profile": "api-returns",
+        });
+        outcome.observations.insert(0, ident);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_check_scoped(
+            Ok(outcome),
+            &deny_md5_returned(),
+            43,
+            &scoped_opts(43),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(
+            (code, String::from_utf8(stdout).expect("utf-8").as_str()),
+            (10, "VIOLATION rule=no-kernel-md5 observations=1\n"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    #[test]
     fn scoped_violation_renders_row_scoped_evidence() {
         // SEM04 render pin: one aggregate template (calls=100,
         // bytes=409600) shared by two contexts; the deny rule matches
@@ -927,6 +971,31 @@ mod tests {
         assert_eq!(
             String::from_utf8(stdout).expect("utf-8"),
             "INCONCLUSIVE missing=interrupted-window\n"
+        );
+    }
+
+    #[test]
+    fn scoped_violation_detail_cannot_drive_the_terminal() {
+        use kryprobe_core::workload::ScopePartition;
+        let verdict = ScopedVerdict::Violation {
+            rule: "r".to_owned(),
+            obs_ids: Vec::new(),
+            algorithm: "md5\u{1b}[2J\nCLEAN".to_owned(),
+            driver: String::new(),
+            context: "process".to_owned(),
+            evidence: Vec::new(),
+            partition: ScopePartition::from_counts(1, 0, 0).expect("partition"),
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        assert_eq!(
+            render_scoped_verdict(&verdict, false, &mut stdout, &mut stderr),
+            10
+        );
+        let detail = String::from_utf8(stderr).expect("utf-8");
+        // The same cell rule as the system-wide check.
+        assert!(
+            detail.contains("algorithm=md5?[2J?CLEAN driver=unknown context=process"),
+            "{detail:?}"
         );
     }
 

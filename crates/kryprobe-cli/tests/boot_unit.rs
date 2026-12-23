@@ -573,6 +573,41 @@ fn persist_roundtrip_hashes_and_second_boot() {
     }
 }
 
+/// Running persist again must not put evidence that is already
+/// stored at risk: an interruption used to leave a truncated
+/// `session.json` where a verified one had been.
+#[test]
+fn interrupted_repeat_persist_keeps_the_stored_evidence() {
+    let dir = scratch("persist-repeat");
+    let run = dir.path().join("run");
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(run.join(BOOT_ID)).expect("mkdir");
+    std::fs::write(run.join(BOOT_ID).join("started_ns"), "1000000\n").expect("write");
+    let leg = |leg: &str, limit: &str| {
+        Command::new("sh")
+            .args(["-c", &format!("{limit} exec \"$@\""), "sh"])
+            .arg(env!("CARGO_BIN_EXE_kryprobe"))
+            .args(["boot", leg, "--boot-id", BOOT_ID, "--run-root"])
+            .arg(&run)
+            .arg("--store-root")
+            .arg(&store)
+            .env("SERVICE_RESULT", "exit-code")
+            .env("EXIT_CODE", "exited")
+            .env("EXIT_STATUS", "4")
+            .output()
+            .expect("spawn")
+    };
+    assert!(leg("finalize", "").status.success());
+    assert!(leg("persist", "").status.success());
+    let session = store.join(BOOT_ID).join("session.json");
+    let stored = std::fs::read(&session).expect("stored session");
+    // One block: no file of the session's size can be written.
+    assert!(stored.len() > 512);
+    leg("persist", "ulimit -c 0; ulimit -f 1;");
+    assert_eq!(std::fs::read(&session).expect("still stored"), stored);
+    assert!(leg("persist", "").status.success());
+}
+
 #[test]
 fn persist_missing_rundir_fails() {
     let dir = scratch("persist-missing");
