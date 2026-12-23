@@ -86,6 +86,9 @@ version bump.
   FIPS mode needs 464, because the kernel tests its algorithms. With 256 rows, a
   boot capture that saw these tests had calls without a name and ended as a
   failed unit.
+- The call stacks in JSON gave wrong names to KryProbe's own probes, such as
+  `xfs_qm_init`, or the name of another probe. These frames, and addresses that
+  are not certainly code of a known function, now have `"sym": null`.
 - The first-seen time of a row could be 0 during a capture.
 - A suspend, or stopping and resuming the terminal job, during startup could
   leave a hook out of the whole capture.

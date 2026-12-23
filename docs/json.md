@@ -21,6 +21,13 @@ new named counters or their magnitudes. A validated final host barrier
 does not establish a kernel writer fence. See
 [aggregate evidence semantics](kcrypto-evidence.md).
 
+A caller row has the kernel call stack of its first call in `stack.frames`,
+innermost first. `sym` is null for a frame without a certain name: KryProbe's
+own probes (usually the first two frames), and addresses between known
+functions. The names are read at the end of the capture. So a function that the
+kernel freed before, such as the start code of a module, can have the name of
+newer code at the same address.
+
 Stored files (`report FILE`) are refused when a JSON object names one
 key twice: readers disagree on which value counts. KryProbe never
 writes such an object.

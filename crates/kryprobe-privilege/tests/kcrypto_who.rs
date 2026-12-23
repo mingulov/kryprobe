@@ -61,6 +61,29 @@ fn k5_symbolize_fixture_file() {
     assert_eq!(out[0].sym.as_deref(), Some("crypto_alloc_tfm_node"));
 }
 
+/// An address between two symbols need not be code of the first one.
+#[test]
+fn an_address_outside_known_code_has_no_name() {
+    let map = "ffffffff81001000 T hash_sendmsg\n\
+        ffffffff81002000 D some_table\n\
+        ffffffffc0001000 t hash_bind\t[algif_hash]\n\
+        ffffffffc0002000 d alg_types\t[algif_hash]\n\
+        ffffffffc0005000 t bpf_prog_69e9648668e32c54_kcrypto_shash\t[bpf]\n\
+        ffffffffc0006000 t bpf_prog_bc432849855bd3da_kcrypto_skdec\t[bpf]\n\
+        ffffffffc0009000 t xfs_qm_init\t[xfs]\n";
+    let name = |ip| symbolize(&[ip], map).remove(0).sym;
+    assert_eq!(name(0xffffffff81001010).as_deref(), Some("hash_sendmsg"));
+    assert_eq!(name(0xffffffff81002010), None, "data is not code");
+    assert_eq!(name(0xffffffffc0001010).as_deref(), Some("hash_bind"));
+    assert_eq!(name(0xffffffffc0002010), None, "data of a module");
+    // KryProbe's own probes. After the detach their trampolines have no
+    // symbol, and would get the name of another probe.
+    assert_eq!(name(0xffffffffc0005010), None, "a BPF program");
+    assert_eq!(name(0xffffffffc0006010), None, "a detached trampoline");
+    // RHEL lists no BPF symbols: here the last module ends somewhere.
+    assert_eq!(name(0xffffffffc0009010), None, "behind the last module");
+}
+
 #[test]
 fn k5_symbolize_ignores_hidden_and_unparseable() {
     // `kptr_restrict` hides addresses as zero: zero entries must not

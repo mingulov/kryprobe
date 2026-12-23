@@ -197,7 +197,8 @@ as observed identity.
 `BPF_MAP_TYPE_STACK_TRACE`, 1024 entries: key u32 stack id → value
 127 × u64 kernel IPs. Written implicitly by `bpf_get_stackid`
 (first-seen per key only, never per event). Symbolized userspace-side
-against `/proc/kallsyms` (best-effort; unreadable → raw IPs kept).
+against `/proc/kallsyms` (best-effort; an IP without a certain name keeps
+`sym: null`).
 
 ## `KERR`: first ERR return per `kh` (K5)
 

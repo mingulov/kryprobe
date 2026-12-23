@@ -17,6 +17,12 @@
 //! `kptr_restrict` hiding addresses every line reads `00000000...`, and
 //! a zero floor would misattribute every IP — spec §2.2 pins hidden
 //! addrs to `sym: null`.
+//!
+//! The file has no sizes, so the nearest symbol can be far from the IP. A
+//! wrong name is worse than none. Hence a floor has a name only when it is
+//! code and the next symbol belongs to the same module. BPF code never has
+//! one: a detached trampoline has no symbol, and would get the name of
+//! another probe.
 
 /// One symbolized frame: the raw IP plus its nearest-below symbol (or
 /// `None` when unresolvable — empty/unparseable map, hidden addresses,
@@ -35,7 +41,8 @@ pub struct Frame {
 /// The table borrows the text; the empty default needs no parse or storage.
 #[derive(Debug, Clone, Default)]
 pub struct SymTable<'a> {
-    entries: Vec<(u64, &'a str)>,
+    /// Start address, and the name if an IP from there on can have it.
+    entries: Vec<(u64, Option<&'a str>)>,
 }
 
 /// Lifetime count of [`SymTable::parse`] calls in this process.
@@ -58,10 +65,11 @@ impl<'a> SymTable<'a> {
     #[must_use]
     pub fn parse(kallsyms: &'a str) -> Self {
         PARSE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut entries: Vec<(u64, &str)> = Vec::new();
+        let mut symbols = Vec::new();
         for line in kallsyms.lines() {
             let mut fields = line.split_whitespace();
-            let (Some(addr), Some(_ty), Some(name)) = (fields.next(), fields.next(), fields.next())
+            let (Some(addr), Some(kind), Some(name)) =
+                (fields.next(), fields.next(), fields.next())
             else {
                 continue;
             };
@@ -72,22 +80,29 @@ impl<'a> SymTable<'a> {
                 // Hidden by kptr_restrict: never a floor (see module docs).
                 continue;
             }
-            entries.push((start, name));
+            let is_code = matches!(kind, "t" | "T" | "w" | "W");
+            symbols.push((start, is_code.then_some(name), fields.next()));
         }
-        entries.sort_by_key(|entry| entry.0);
+        symbols.sort_by_key(|symbol| symbol.0);
+        let module_after = |i: usize| symbols.get(i + 1).and_then(|next| next.2);
+        let entries = symbols
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, name, module))| {
+                let known = module == module_after(i) && module != Some("[bpf]");
+                (start, name.filter(|_| known))
+            })
+            .collect();
         Self { entries }
     }
 
     /// Nearest-below floor for `ip`: the symbol with the greatest start
-    /// address `<= ip`, or `None` when no floor exists below the IP.
+    /// address `<= ip`, or `None` when no floor exists below the IP, or
+    /// when the IP need not be code of that symbol (see module docs).
     #[must_use]
     pub fn floor(&self, ip: u64) -> Option<&str> {
         let n = self.entries.partition_point(|entry| entry.0 <= ip);
-        if n == 0 {
-            None
-        } else {
-            Some(self.entries[n - 1].1)
-        }
+        self.entries[..n].last().and_then(|entry| entry.1)
     }
 }
 
