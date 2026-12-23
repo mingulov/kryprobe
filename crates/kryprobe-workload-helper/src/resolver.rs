@@ -43,9 +43,9 @@ use crate::host_reader::{HostReadError, HostView, RealFs, ScanBudget};
 use kryprobe_core::workload::ResponseStatus;
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, HELPER_REQUEST_TIMEOUT_NS, KernelIdentity,
-    METHOD_METADATA_FILE, MetadataSnapshot, MetadataUnavailable, Relationship, ResolvedAssociation,
-    SnapshotErrorCode, SnapshotInterval, SnapshotKeyDetail, SnapshotKeyError, SnapshotRequest,
-    SnapshotResponse, ValidityInterval, WorkloadOrigin, resolve, truncate_to_budget,
+    MetadataSnapshot, MetadataUnavailable, Relationship, ResolvedAssociation, SnapshotErrorCode,
+    SnapshotInterval, SnapshotKeyDetail, SnapshotKeyError, SnapshotRequest, SnapshotResponse,
+    ValidityInterval, WorkloadIdentity, WorkloadOrigin, resolve, truncate_to_budget,
 };
 
 /// Boot-nanosecond clock (uptime-derived in production, scripted in
@@ -155,6 +155,15 @@ impl Resolver {
             }
         };
         let mut response = resolve(request, effective)?;
+        for assoc in &mut response.associations {
+            assoc.identity.retain_reportable();
+            if assoc.evidence.status != AttributionStatus::Ambiguous
+                && !assoc.identity.is_resolved()
+            {
+                assoc.identity = WorkloadIdentity::none();
+                assoc.evidence = AttributionEvidence::unresolved(Relationship::HookContext);
+            }
+        }
         // Defense in depth (R2 D01): the frozen entry point already
         // honors an explicit file `stale` status, so this downgrade is
         // a post-merge no-op — kept so a stale file can never surface
@@ -397,7 +406,7 @@ fn honor_explicit_stale(response: &mut SnapshotResponse, effective: &MetadataSna
         if entry.binding.status == AttributionStatus::Stale {
             assoc.evidence = AttributionEvidence::new(
                 Relationship::HookContext,
-                METHOD_METADATA_FILE,
+                &entry.binding.method,
                 WorkloadOrigin::OperatorMetadataFile,
                 AttributionStatus::Stale,
                 entry.binding.validity,
@@ -454,13 +463,14 @@ fn convert_list_to_unsupported(response: &mut SnapshotResponse, indices: &[usize
 mod tests {
     use super::*;
     use kryprobe_core::workload::{
-        BindingProvenance, ContainerRef, KernelIdentity, MetadataEntry, SnapshotInterval,
-        SnapshotKey, SnapshotRequest, WorkloadOrigin, decode_response,
+        BindingProvenance, ContainerRef, KernelIdentity, MetadataEntry, PodRef, SnapshotInterval,
+        SnapshotKey, SnapshotRequest, WorkloadIdentity, WorkloadOrigin, decode_response,
     };
     use std::os::unix::fs::MetadataExt;
 
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
     const SCOPE: &str = "7.0.0-test/test-boot-id-001";
+    const FULL_ID: &str = "70f16eb35cd4991d07a1545beb8522e7f3f59b6642aa2f2afecff68f2be2eb57";
     const NOW: u64 = 100_000_000_000;
 
     struct TFixture {
@@ -558,7 +568,7 @@ mod tests {
             entries: vec![MetadataEntry {
                 container: Some(ContainerRef {
                     runtime: "rt".to_string(),
-                    id: "id".to_string(),
+                    id: FULL_ID.to_string(),
                     lifetime: None,
                 }),
                 pod: None,
@@ -574,6 +584,51 @@ mod tests {
                     validity: None,
                 },
             }],
+        }
+    }
+
+    /// The report format holds full container ids only and refuses the
+    /// whole capture over one it cannot hold (runtimes print shortened
+    /// ids, some use names). Such an entry must cost its own identity,
+    /// not the report.
+    #[test]
+    fn an_unusable_container_id_never_leaves_the_helper() {
+        for id in ["70f16eb35cd4", "web-1", "", &FULL_ID.to_uppercase()] {
+            let fixture = TFixture::create("short-id");
+            let mut meta = metadata_for(1000);
+            meta.entries[0].binding.validity = Some(ValidityInterval::monotonic(500, 2500));
+            let full = meta.entries[0].clone();
+            meta.entries[0].container.as_mut().unwrap().id = id.to_string();
+            // The same mistake beside a pod: the pod still identifies it.
+            let mut with_pod = meta.entries[0].clone();
+            with_pod.cgroup_id = Some(1001);
+            with_pod.pod = Some(PodRef {
+                cluster: "c".to_string(),
+                uid: "u".to_string(),
+                name: "web".to_string(),
+                namespace: "prod".to_string(),
+            });
+            let mut good = full;
+            good.cgroup_id = Some(1002);
+            good.ancestor_container = meta.entries[0].container.clone();
+            meta.entries.extend([with_pod, good]);
+            let mut resolver = Resolver::new(fixture.view(), Some(meta));
+            let clock = ScriptedClock::new(vec![NOW]);
+            let keys = vec![key(1000, 1), key(1001, 2), key(1002, 3)];
+            let response = resolver
+                .resolve(&request_with_capture(keys, 1000, 2000), &clock, NOW)
+                .expect("resolves");
+            let [bad, pod, good] = &response.associations[..] else {
+                panic!("three associations: {response:?}");
+            };
+            assert_eq!(bad.evidence.status, AttributionStatus::Unresolved, "{id}");
+            assert_eq!(bad.identity, WorkloadIdentity::none());
+            assert_eq!(pod.evidence.status, AttributionStatus::Asserted);
+            assert!(pod.identity.container.is_none() && pod.identity.pod.is_some());
+            assert_eq!(good.evidence.status, AttributionStatus::Asserted);
+            assert!(good.identity.container.is_some());
+            assert!(good.identity.ancestor_container.is_none());
+            assert_eq!(response.counters.resolved, 2);
         }
     }
 
@@ -1167,7 +1222,7 @@ mod tests {
             entries.push(MetadataEntry {
                 container: Some(ContainerRef {
                     runtime: format!("rt-{big_id}-{i}")[..256].to_string(),
-                    id: format!("{big_id}-{i:03}")[..256].to_string(),
+                    id: format!("{i:064x}"),
                     lifetime: Some(big_id.clone()),
                 }),
                 pod: None,

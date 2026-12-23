@@ -861,8 +861,9 @@ pub fn mint_live_session_id() -> String {
 
 /// Fixed qualification label for live JSONL export: a live capture
 /// carries no qualification stamp — a qualification harness stamps
-/// its own id when it adopts the stream.
-pub const LIVE_QUALIFICATION_ID: &str = "live";
+/// its own id when it adopts the stream. Releases before v0.7.0 wrote
+/// a bare `live`, which the schema's prefixed-id pattern rejects.
+pub const LIVE_QUALIFICATION_ID: &str = "qualification:live";
 
 /// Honest export boundary for one live observation:
 /// api-returns rows crossed the API boundary, never kernel

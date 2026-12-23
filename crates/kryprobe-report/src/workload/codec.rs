@@ -73,7 +73,7 @@ impl std::fmt::Display for WorkloadDecodeError {
             Self::Unreadable => write!(f, "report reader failed"),
             Self::Malformed => write!(f, "report is not valid JSON"),
             Self::SchemaDefects { count } => {
-                write!(f, "workload-report-v2 schema defects: {count}")
+                write!(f, "workload-report schema defects: {count}")
             }
             Self::IncoherentRow => write!(f, "row identity contradicts its evidence"),
             Self::DuplicateContext => write!(f, "two rows share one accounting key"),
@@ -640,7 +640,8 @@ pub fn report_from_bytes(bytes: &[u8]) -> Result<WorkloadReport, WorkloadDecodeE
     if bytes.len() > MAX_REPORT_V2_BYTES {
         return Err(WorkloadDecodeError::TooLarge);
     }
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| WorkloadDecodeError::Malformed)?;
+    let value: Value =
+        crate::strict_json::from_slice(bytes).map_err(|_| WorkloadDecodeError::Malformed)?;
     // v0.4.0 B3: decode dispatches on the `schema` const; unknown
     // consts keep the existing v2 refusal (never a partial report).
     let schema_const = value.get("schema").and_then(Value::as_str);
@@ -697,7 +698,7 @@ fn decode_consistency(value: Option<&Value>) -> Option<SnapshotConsistency> {
     }
 }
 
-fn decode_execution_kind(value: Option<&Value>) -> Option<ExecutionKind> {
+pub(crate) fn decode_execution_kind(value: Option<&Value>) -> Option<ExecutionKind> {
     match value?.as_str()? {
         "proc" => Some(ExecutionKind::Proc),
         "kthread" => Some(ExecutionKind::Kthread),
@@ -874,7 +875,7 @@ fn decode_container(obj: &Map<String, Value>) -> Option<ContainerRef> {
     })
 }
 
-fn decode_identity(value: &Value) -> Option<WorkloadIdentity> {
+pub(crate) fn decode_identity(value: &Value) -> Option<WorkloadIdentity> {
     let obj = value.as_object()?;
     let container = match obj.get("container") {
         None => None,
@@ -908,7 +909,7 @@ fn decode_identity(value: &Value) -> Option<WorkloadIdentity> {
     })
 }
 
-fn decode_evidence(value: &Value) -> Option<AttributionEvidence> {
+pub(crate) fn decode_evidence(value: &Value) -> Option<AttributionEvidence> {
     let obj = value.as_object()?;
     let validity = match obj.get("validity") {
         None => None,

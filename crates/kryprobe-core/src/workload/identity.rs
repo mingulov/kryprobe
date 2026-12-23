@@ -44,6 +44,15 @@ pub struct ContainerRef {
     pub lifetime: Option<String>,
 }
 
+/// Full container id (frozen): exactly 64 lowercase hex characters, the
+/// only form selectors and stored reports accept.
+pub(super) fn is_full_container_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 /// A pod reference: cluster + UID identity, name display-only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,6 +203,18 @@ impl WorkloadIdentity {
             });
         }
         keys
+    }
+
+    /// Drops the associations a stored report cannot hold: containers
+    /// without a runtime or a full id, pods without a cluster or UID.
+    /// Operator metadata may carry them (`docker ps` shortens ids, LXC
+    /// uses names), and one would otherwise refuse the whole report.
+    pub fn retain_reportable(&mut self) {
+        for container in [&mut self.container, &mut self.ancestor_container] {
+            container.take_if(|c| c.runtime.is_empty() || !is_full_container_id(&c.id));
+        }
+        self.pod
+            .take_if(|p| p.cluster.is_empty() || p.uid.is_empty());
     }
 
     /// Whether at least one association is established. Unresolved

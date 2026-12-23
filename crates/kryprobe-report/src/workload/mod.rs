@@ -24,6 +24,7 @@ mod render;
 
 pub use assemble::assemble;
 pub use codec::{WorkloadDecodeError, WorkloadWriteError, report_from_bytes, report_from_reader};
+pub(crate) use codec::{decode_evidence, decode_execution_kind, decode_identity};
 pub use legacy::{LegacyV1Error, render_legacy_v1};
 pub use lifecycle::{
     LifecycleEvidenceError, LifecycleEvidenceKey, ProvenAssociation, ProvenLifecycleEvidence,

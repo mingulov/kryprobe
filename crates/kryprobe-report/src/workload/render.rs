@@ -21,8 +21,8 @@ use super::model::{
 };
 use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, LenState, TfmFlagsState};
 use kryprobe_core::workload::{
-    AttributionEvidence, AttributionStatus, DisplayNames, ObservationBoundary, Relationship,
-    ScopeDecision, SnapshotConsistency, WorkloadIdentity, decide_workload_scope,
+    AttributionEvidence, AttributionStatus, ContainerRef, DisplayNames, ObservationBoundary,
+    Relationship, ScopeDecision, SnapshotConsistency, WorkloadIdentity, decide_workload_scope,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -60,7 +60,8 @@ pub enum GroupKey {
         lifetime: Option<String>,
     },
     /// Rows with no groupable identity (unknown cgroup, or no resolved
-    /// container under container grouping). Sorts last.
+    /// container under container grouping: none named, or only by a stale
+    /// or ambiguous binding). Sorts last.
     Unknown,
 }
 
@@ -107,7 +108,7 @@ impl WorkloadReport {
                 let mut groups: BTreeMap<(String, String, Option<String>), u64> = BTreeMap::new();
                 let mut unknown: u64 = 0;
                 for row in &self.rows {
-                    match row.workload.as_ref().and_then(|w| w.container.as_ref()) {
+                    match groupable_container(row) {
                         Some(container) => {
                             let total = groups
                                 .entry((
@@ -166,7 +167,7 @@ impl WorkloadReport {
                     GroupKey::Cgroup(row.context.cgroup)
                 }
             }
-            GroupBy::Container => match row.workload.as_ref().and_then(|w| w.container.as_ref()) {
+            GroupBy::Container => match groupable_container(row) {
                 Some(container) => GroupKey::Container {
                     runtime: container.runtime.clone(),
                     id: container.id.clone(),
@@ -706,6 +707,24 @@ fn render_driver(row: &super::model::ReportRow) -> String {
     }
 }
 
+/// Whether the row's workload identity is established: a stale or
+/// ambiguous binding keeps its identity but proves nothing about the
+/// calls.
+fn has_usable_binding(row: &ReportRow) -> bool {
+    matches!(
+        row.evidence.as_ref().map(|e| e.status),
+        Some(AttributionStatus::Verified | AttributionStatus::Asserted)
+    )
+}
+
+/// The container whose total the row's calls count toward.
+fn groupable_container(row: &ReportRow) -> Option<&ContainerRef> {
+    row.workload
+        .as_ref()
+        .filter(|_| has_usable_binding(row))
+        .and_then(|workload| workload.container.as_ref())
+}
+
 /// The display name for one row's binding, if the row may show
 /// it: the binding must be usable (`Asserted`/`Verified`), the
 /// cgroup readable, and the row's triple one of the name's
@@ -713,11 +732,7 @@ fn render_driver(row: &super::model::ReportRow) -> String {
 /// the row cells and the trailer count, so the two can never
 /// disagree about which rows a name shows beside.
 fn row_name<'n>(row: &ReportRow, names: &'n DisplayNames) -> Option<&'n str> {
-    let usable = matches!(
-        row.evidence.as_ref().map(|e| e.status),
-        Some(AttributionStatus::Verified) | Some(AttributionStatus::Asserted)
-    );
-    if !usable || row.context.cgroup == 0 {
+    if !has_usable_binding(row) || row.context.cgroup == 0 {
         return None;
     }
     names.get_for_binding(row.context.cgroup, row.context.tgid, row.context.start_ns)
@@ -875,8 +890,8 @@ mod tests {
             context: ContextIdentity::new(7, cgroup, 1000, 1000, 150, ExecutionKind::Proc),
             calls,
             native: NativeIdentity::new(1, 2, 0, 1, "cbc(aes)", Some("cbc-aes-aesni")),
+            evidence: workload.as_ref().map(|_| asserted_evidence()),
             workload,
-            evidence: None,
             tfm_flags: TfmFlagsState::unknown_default(),
             setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::UnknownLifetime,
             aead_lengths: AeadRowEvidence::absent_default(),
@@ -1043,6 +1058,28 @@ mod tests {
         );
         assert!(text.contains(&row), "stale row stays numeric:\n{text}");
         assert!(!text.contains("name:"), "no name cell anywhere:\n{text}");
+    }
+
+    /// A group total says that a container made those calls, which a
+    /// stale binding does not establish: such calls count as unknown,
+    /// like they do for a container selector.
+    #[test]
+    fn a_stale_binding_adds_nothing_to_a_container_total() {
+        let report = agreement_report(
+            GroupBy::Container,
+            vec![
+                named_row(42, Some(asserted_evidence())),
+                named_row(43, Some(stale_evidence())),
+            ],
+        );
+        let text = report.render_text();
+        let groups = text.split_once("groups (").expect("group section").1;
+        assert!(groups.contains(":\"life-a\" calls=5\n"), "{text}");
+        assert!(groups.contains("unknown calls=5\n"), "{text}");
+        assert!(
+            text.contains(" stale -\n"),
+            "the row keeps its mark:\n{text}"
+        );
     }
 
     #[test]

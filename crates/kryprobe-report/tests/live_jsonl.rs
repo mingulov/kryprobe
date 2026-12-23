@@ -209,3 +209,127 @@ fn live_jsonl_marks_partial_verdict_on_gap() {
             .contains("\"PARTIAL\"")
     );
 }
+
+/// Checks one value against the string rules the event-v0 schema uses:
+/// `const`, `enum`, length bounds and the prefixed-id pattern, through
+/// `anyOf` and nested objects. Panics on the first broken rule.
+fn assert_schema_value(schema: &serde_json::Value, value: &serde_json::Value, path: &str) {
+    if let Some(options) = schema["anyOf"].as_array() {
+        let wanted = if value.is_null() { "null" } else { "string" };
+        if let Some(option) = options.iter().find(|option| option["type"] == wanted) {
+            assert_schema_value(option, value, path);
+        }
+        return;
+    }
+    if let Some(expected) = schema.get("const") {
+        assert_eq!(value, expected, "{path}");
+    }
+    if let Some(words) = schema["enum"].as_array() {
+        assert!(words.contains(value), "{path}: {value} not in {words:?}");
+    }
+    if let Some(text) = value.as_str() {
+        let len = text.chars().count() as u64;
+        assert!(
+            len >= schema["minLength"].as_u64().unwrap_or(0),
+            "{path}: empty"
+        );
+        assert!(
+            len <= schema["maxLength"].as_u64().unwrap_or(u64::MAX),
+            "{path}: {len} characters"
+        );
+        if schema["pattern"]
+            .as_str()
+            .is_some_and(|pattern| pattern.starts_with("^[a-z]"))
+        {
+            let (scope, name) = text.split_once(':').unwrap_or_default();
+            assert!(
+                scope.starts_with(|c: char| c.is_ascii_lowercase()) && !name.is_empty(),
+                "{path}: '{text}' is not a prefixed id"
+            );
+        }
+    }
+    if let Some(properties) = schema["properties"].as_object() {
+        let object = value.as_object().expect("object");
+        for (key, member) in object {
+            let rule = properties
+                .get(key)
+                .unwrap_or_else(|| panic!("{path}.{key} is not in the schema"));
+            assert_schema_value(rule, member, &format!("{path}.{key}"));
+        }
+        for key in schema["required"].as_array().into_iter().flatten() {
+            let key = key.as_str().expect("key name");
+            assert!(object.contains_key(key), "{path}.{key} is missing");
+        }
+    }
+}
+
+/// Every record of `text` obeys the published event-v0 schema.
+fn assert_matches_schema(text: &str) {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../schemas/event-v0.schema.json"))
+            .expect("schema parses");
+    for line in text.lines() {
+        let record: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
+        let branch = schema["oneOf"]
+            .as_array()
+            .expect("kinds")
+            .iter()
+            .find(|branch| branch["properties"]["kind"]["const"] == record["kind"])
+            .unwrap_or_else(|| panic!("kind {} is not in the schema", record["kind"]));
+        for (key, value) in record.as_object().expect("record") {
+            assert_schema_value(&schema["properties"][key], value, key);
+        }
+        let payload = &branch["properties"]["payload"];
+        assert_schema_value(payload, &record["payload"], "payload");
+    }
+}
+
+#[test]
+fn live_jsonl_matches_the_published_schema() {
+    let ok = NativeResult::KCrypto { status: 0 };
+    let rows = [
+        kcrypto_obs(1, Some("encrypt"), Some("cbc(aes)"), ok),
+        kcrypto_obs(2, None, None, ok),
+    ];
+    for status in [
+        CoverageStatus::CompleteForDeclaredBoundary,
+        CoverageStatus::Partial,
+        CoverageStatus::Unknown,
+        CoverageStatus::NotRun,
+        CoverageStatus::Unsupported,
+    ] {
+        let mut dim = complete_dim();
+        dim.status = status;
+        let coverage = CoverageSummary {
+            target_population: dim.clone(),
+            object_discovery: dim.clone(),
+            attachment: dim.clone(),
+            aggregate_counts: dim.clone(),
+            detailed_events: dim.clone(),
+            attribution: dim.clone(),
+            correlation: dim.clone(),
+            completion: dim,
+        };
+        assert_matches_schema(&render_live_jsonl(&rows, &coverage, true).expect("renders"));
+    }
+}
+
+#[test]
+fn live_jsonl_nulls_an_algorithm_name_the_schema_cannot_carry() {
+    let ok = NativeResult::KCrypto { status: 0 };
+    // Kernel names reach 127 bytes, the frozen field holds 96 characters.
+    // A shortened name would be a different algorithm.
+    let long = format!("authenc({})", "x".repeat(110));
+    for name in ["", long.as_str()] {
+        let text = render_live_jsonl(
+            &[kcrypto_obs(1, Some("encrypt"), Some(name), ok)],
+            &healthy_coverage(),
+            false,
+        )
+        .expect("renders");
+        assert_matches_schema(&text);
+        let row: serde_json::Value =
+            serde_json::from_str(text.lines().nth(1).expect("row")).expect("JSON");
+        assert!(row["payload"]["algorithm"]["safe_native_name"].is_null());
+    }
+}

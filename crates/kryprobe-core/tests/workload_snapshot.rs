@@ -108,6 +108,40 @@ fn unknown_snapshot_kernel_is_refused() {
     assert_eq!(response.errors[0].code, SnapshotErrorCode::UnknownKernel);
 }
 
+/// The response repeats how the operator's tool obtained the binding:
+/// `metadata_label` is not rewritten to `metadata_file`.
+#[test]
+fn resolved_evidence_keeps_the_declared_method() {
+    use kryprobe_core::workload::{METHOD_METADATA_FILE, METHOD_METADATA_LABEL};
+    let req = request_with_capture(vec![key(KERNEL_A, 43812)], 1000, 2000);
+    let covering = Some(ValidityInterval::monotonic(500, 2500));
+    let too_short = Some(ValidityInterval::monotonic(500, 1500));
+    for method in [METHOD_METADATA_LABEL, METHOD_METADATA_FILE] {
+        for (declared, validity, resolved) in [
+            (
+                AttributionStatus::Asserted,
+                covering,
+                AttributionStatus::Asserted,
+            ),
+            (
+                AttributionStatus::Asserted,
+                too_short,
+                AttributionStatus::Stale,
+            ),
+            (AttributionStatus::Stale, covering, AttributionStatus::Stale),
+        ] {
+            let mut bound = entry(43812, validity);
+            bound.binding.method = method.to_string();
+            bound.binding.status = declared;
+            let snap = snapshot(KernelIdentity::Known(KERNEL_A.to_string()), vec![bound]);
+            let response = kryprobe_core::workload::resolve(&req, &snap).expect("resolver runs");
+            let evidence = &response.associations[0].evidence;
+            assert_eq!(evidence.status, resolved);
+            assert_eq!(evidence.method, method);
+        }
+    }
+}
+
 /// A same-kernel cgroup match whose validity COVERS the capture
 /// interval resolves to an asserted association; the pure path never
 /// corroborates past asserted.

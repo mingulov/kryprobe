@@ -3,6 +3,7 @@
 //! (ADR-0008 §(g), spec F05): `observed = matched + nonmatched +
 //! unknown_match` with checked arithmetic.
 
+use super::identity::is_full_container_id;
 use super::{
     AttributionEvidence, AttributionStatus, ContextIdentity, MAX_STRING_FIELD_BYTES,
     WorkloadIdentity,
@@ -112,11 +113,6 @@ impl ScopePartition {
         ScopeDecision::Unknown
     }
 }
-
-/// Full container id shape (frozen): 64 lowercase hex chars — the
-/// same shape [`ContextIdentity::qualified_container_candidate`]
-/// admits and the v2 report schema enforces.
-const CONTAINER_ID_HEX_CHARS: usize = 64;
 
 /// A workload selector: the M1 post-ingestion view kinds. Pod,
 /// runtime, subtree, name, and path selectors do not exist in M1 and
@@ -229,14 +225,6 @@ impl WorkloadSelector {
             "unsupported selector kind (M1 supports cgroup-id and container-id only)",
         )
     }
-}
-
-/// Full-id shape check: exactly 64 lowercase hex chars.
-fn is_full_container_id(id: &str) -> bool {
-    id.len() == CONTAINER_ID_HEX_CHARS
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Whether an association status supports definite comparison: the

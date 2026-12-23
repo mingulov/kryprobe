@@ -16,6 +16,7 @@ pub mod rel;
 pub mod render;
 pub mod session;
 pub mod snapshot;
+mod strict_json;
 pub mod validate;
 pub mod workload;
 pub mod writer;

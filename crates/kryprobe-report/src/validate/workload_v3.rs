@@ -75,7 +75,7 @@ pub fn validate_bytes(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > MAX_REPORT_V3_BYTES {
         return Err(format!("report exceeds {MAX_REPORT_V3_BYTES} bytes"));
     }
-    let value: Value = serde_json::from_slice(bytes)
+    let value: Value = crate::strict_json::from_slice(bytes)
         .map_err(|_| format!("report is not valid JSON for schema '{SCHEMA_ID}'"))?;
     let findings = validate_workload_v3(&value);
     if findings.is_empty() {

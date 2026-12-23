@@ -30,15 +30,19 @@ pub(super) fn coverage_table(summary: &Summary, interval: &str) -> Vec<String> {
     for (dim, stat) in SCHEMA_DIMS.iter().zip(summary.gaps.iter()) {
         if stat.count == 0 {
             lines.push(format!(
-                "  {dim}: complete; no gaps recorded during {interval}"
+                "  {dim}: {}; no gaps recorded during {interval}",
+                summary.gapless_status()
             ));
             continue;
         }
-        let gmin = stat.gmin.unwrap_or(0);
-        let gmax = stat.gmax.unwrap_or(gmin);
+        let span = match (stat.gmin, stat.gmax) {
+            (None, _) => "with an unknown interval".to_owned(),
+            (Some(begin), Some(end)) if !stat.open => format!("during {begin}..{end}ns"),
+            (Some(begin), _) => format!("from {begin}ns, no recorded end"),
+        };
         let plural = if stat.count == 1 { "" } else { "s" };
         lines.push(format!(
-            "  {dim}: {}; {} gap{plural} during {gmin}..{gmax}ns",
+            "  {dim}: {}; {} gap{plural} {span}",
             stat.worst.as_deref().unwrap_or("partial"),
             stat.count
         ));

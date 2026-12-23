@@ -126,7 +126,7 @@ pub fn dispatch_schema(schema: &str) -> Result<(), String> {
 /// Validate raw report bytes: parse, then [`validate_workload_v1`].
 /// Returns `Ok(())` only when the report validates clean.
 pub fn validate_bytes(bytes: &[u8]) -> Result<(), String> {
-    let value: Value = serde_json::from_slice(bytes)
+    let value: Value = crate::strict_json::from_slice(bytes)
         .map_err(|_| format!("report is not valid JSON for schema '{SCHEMA_ID}'"))?;
     let findings = validate_workload_v1(&value);
     if findings.is_empty() {

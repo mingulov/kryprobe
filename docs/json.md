@@ -21,6 +21,10 @@ new named counters or their magnitudes. A validated final host barrier
 does not establish a kernel writer fence. See
 [aggregate evidence semantics](kcrypto-evidence.md).
 
+Stored files (`report FILE`) are refused when a JSON object names one
+key twice: readers disagree on which value counts. KryProbe never
+writes such an object.
+
 Stderr is human-only and unstable (4B-M4): progress lines
 (`kryprobe: progress …`), warnings, and diagnostics may change or
 vanish without notice — never script on them. The one exception is
@@ -100,7 +104,7 @@ an interrupted window both read `partial` + exit 3 — the
 apart). `observations` is the `NativeObservation` serde shape;
 `coverage` the `CoverageSummary` serde shape. `fence` is the
 terminal kernel-fence outcome (`{"state": "quiescent", "fence_ns":
-str} / `{"state": "pending"}` / `null` where no kcrypto fence
+str}` / `{"state": "pending"}` / `null` where no kcrypto fence
 closed); `fips` is the host FIPS mode read at finalize
 (`"enabled"|"disabled"|"unreadable"`, `null` where never read);
 `enrichment` is the registry-snapshot verdict object or `null`
@@ -158,6 +162,54 @@ It does not show that this workload set or used a key of that length.
 One `kryprobe.intervals/v1` record per line. See
 [Capture for hours or days](interval-capture.md) for the reading rules and
 `schemas/intervals-v1.schema.json` for the fields.
+
+Values inside `observations[].backend_payload` such as `key_hash`,
+`bytes`, `counts.*`, `cgroup` and `window.*_ns` are JSON numbers up to
+2^64-1. Read them with a 64-bit integer parser. A reader that turns
+numbers into doubles (JavaScript, older `jq`) changes `key_hash`, and
+the hash is what joins `agg` rows to `who` rows.
+
+## `report --system --format jsonl`
+
+Event-v0 JSONL is a frozen, small format. What it can and cannot say:
+
+- One `operation_observation` is one **row**, not one operation, and the
+  format has no field for the number of calls. Use `--format json` or
+  `workload-json` when a count matters.
+- Rows other than aggregate rows (totals, first-seen names, callers) are
+  exported too. They read `outcome: "not_applicable"` and never carry an
+  outcome. Do not count them as operations.
+- Under `--filter-pid`, `--filter-uid` or `--filter-comm`, caller rows that do
+  not match are left out and nothing in the stream says so. Ordinary JSON
+  counts them in `coverage.attribution.counters` (`filter_filtered`).
+- `native_result` is null when only the result class is known.
+  `duration_ns` is null because API-return rows have no per-call duration.
+- `safe_native_name` is null when the row has no algorithm name, or when
+  the field cannot hold it (it takes 1 to 96 characters, the kernel allows
+  127). A name is never shortened.
+- `monotonic_ns` numbers the records in steps of 1000. It is not a capture
+  time. `begin_ns` and `end_ns` of a `coverage_gap` are capture times.
+- Every live export has the session id `live:run`. It does not identify a run.
+- `verdict: "PARTIAL"` with `coverage_gap` records names what was not
+  covered. A null `omitted_count` means the loss was not counted, not that
+  it was zero. `final_barrier: "validated"` covers the host stream only.
+- A stream without a final `session_end`, or whose `record_id` numbers skip
+  or repeat, is incomplete. `report FILE` prints `verdict: missing` or a
+  `damaged:` line for it and no longer calls any dimension complete.
+
+## `report --system --format workload-json`
+
+The schemas are `schemas/workload-report-v2.schema.json` to `-v5`. Two
+fields are easy to misread:
+
+- `ledger.unknown` is a count only when `ledger.gap_unreconciled` is false.
+  With `gap_unreconciled: true` it is `"0"` as a placeholder: the difference
+  between the system total and the rows was not measured.
+- A `cgroup_id` or `start_ns` of `"0"` means that the value could not be
+  read.
+- A row's `workload` is established only when `attribution.status` is
+  `asserted` or `verified`. A `stale` row still shows the container that the
+  metadata named, but nothing shows that this container made the calls.
 
 ## JSON-mode audit trail (stderr, 4B-M4)
 
