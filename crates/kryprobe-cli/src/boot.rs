@@ -1774,6 +1774,9 @@ pub fn run_boot_finalize(
 /// stored bytes.
 fn write_verified(dst: &Path, name: &str, want: &[u8]) -> Result<(u64, String), String> {
     use std::io::{Read, Seek, SeekFrom, Write};
+    if let Some(stored) = keep_stored(dst, want) {
+        return Ok(stored);
+    }
     // The dest handle arrives validated (regular, exactly one hard
     // link), mode-set 0600, and truncated — all inside the open, so
     // validation and modes precede any truncate and a perms failure
@@ -1800,8 +1803,36 @@ fn write_verified(dst: &Path, name: &str, want: &[u8]) -> Result<(u64, String), 
             "{name}: stored bytes differ from the validated bytes"
         ));
     }
+    // Read-back only proves the page cache. The manifest and exit 0
+    // promise stored evidence, so it must survive a power loss too.
+    dst_file
+        .sync_all()
+        .map_err(|err| format!("cannot sync {name}: {err}"))?;
     let bytes = u64::try_from(back.len()).unwrap_or(u64::MAX);
     Ok((bytes, kryprobe_privilege::sha256_hex(&back)))
+}
+
+/// A repeated persist finds its own earlier copy. Rewriting it would
+/// truncate good evidence first, and an interruption would then lose
+/// it: keep a regular file that already holds exactly the validated
+/// bytes (still `0600` and synced). `None` sends every other shape,
+/// including links and any failure here, through the full write.
+fn keep_stored(dst: &Path, want: &[u8]) -> Option<(u64, String)> {
+    use std::io::Read as _;
+    let mut file = kryprobe_privilege::nofollow::open_read_nofollow(dst).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut stored = Vec::new();
+    file.read_to_end(&mut stored).ok()?;
+    if stored != want {
+        return None;
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .ok()?;
+    file.sync_all().ok()?;
+    let bytes = u64::try_from(stored.len()).unwrap_or(u64::MAX);
+    Some((bytes, kryprobe_privilege::sha256_hex(&stored)))
 }
 
 /// The rundir files persist requires on EVERY verdict: the session

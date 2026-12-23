@@ -245,14 +245,16 @@ parity); `failure.txt` stays optional. A required file vanishing
 after the gate fails loudly, and a failed persist publishes no
 manifest at all (a subset manifest would certify a partial bundle).
 `SHA256SUMS` covers only this invocation's verified copies —
-destination leftovers are never hashed in. Persist exits 0 on a
-complete verdict-appropriate bundle and 1 on incompleteness or any
-I/O/verification/confinement failure.
+destination leftovers are never hashed in. Persist exits 0 once a
+complete verdict-appropriate bundle is synced to disk and 1 on
+incompleteness or any I/O/verification/confinement failure. Running it
+again keeps stored files that already hold the same bytes, so an
+interrupted repeat cannot damage them.
 A same-boot retry into a rundir holding a prior invocation's
 artifacts refuses loudly (exit 5, nothing written): retries must not
 mix invocations — clear the rundir first for an explicit retry. The
 refused chain is a clean no-op end-to-end: finalize preserves on the
-retry verdict and a later persist re-copies the unchanged bundle.
+retry verdict and a later persist finds the unchanged bundle stored.
 
 ## Overrides (tests and induction)
 
