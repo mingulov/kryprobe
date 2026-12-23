@@ -133,7 +133,7 @@ these two, or `interrupted`, mean that this capture missed more than usual.
 |---|---|
 | `TOTAL(api-returns)` | Calls of all algorithms together |
 | `FENCE quiescent` | No probe was running when the counters were read |
-| `KH TGID COMM UID CALLS` | Callers: process ID, thread name and user ID. `KH` identifies the algorithm row; `--interval`, `--group-by cgroup` and JSON name the algorithm instead |
+| `KH TGID COMM UID CALLS OP ALGORITHM` | Callers: process ID, thread name, user ID, and what they called. `KH` identifies the row of the first table |
 | `WINDOW` | Requested and actual time. It begins when all hooks are attached |
 
 Lines on stderr that start with `kryprobe:` are progress and diagnostics.

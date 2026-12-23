@@ -137,7 +137,7 @@ fn k5_policy_uid_exact_matches_who_rows() {
 }
 
 // ---------------------------------------------------------------------------
-// WHO block render (K5: `KH TGID COMM UID CALLS`, top 32 by calls).
+// WHO block render (top 32 by calls).
 // ---------------------------------------------------------------------------
 
 /// `n` distinct who rows (one id each; calls 1..=n so row `i` sorts
@@ -188,17 +188,23 @@ fn k5_who_block_sorts_calls_desc_latest_wins() {
         who_obs(2, "small", 1000, 200, 0xbbbb, 3),
         who_obs(3, "new", 1000, 100, 0xaaaa, 7),
     ];
+    let mut rows = rows;
+    let mut call = who_obs(4, "", 0, 0, 0xaaaa, 0);
+    call.backend_payload = serde_json::json!({
+        "row": "agg", "key_hash": 0xaaaa, "op": "encrypt", "algorithm": "cbc(aes)",
+    });
+    rows.push(call);
     let text = kryprobe_report::live_render::render_who_block(&rows);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "KH TGID COMM UID CALLS");
+    assert_eq!(lines[0], "KH TGID COMM UID CALLS OP ALGORITHM");
     assert_eq!(lines.len(), 3, "header + 2 rows, no trailer:\n{text}");
     assert!(
-        lines[1].contains(" 100 ") && lines[1].ends_with(" 7"),
+        lines[1].contains(" 100 ") && lines[1].ends_with(" 7 encrypt cbc(aes)"),
         "{text:?}"
     );
     assert!(lines[1].contains("new"), "{text:?}");
     assert!(
-        lines[2].contains("small") && lines[2].ends_with(" 3"),
+        lines[2].contains("small") && lines[2].ends_with(" 3 unknown unknown"),
         "{text:?}"
     );
 }

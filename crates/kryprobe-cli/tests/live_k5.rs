@@ -1119,8 +1119,8 @@ mod gate_outcome_tests {
         let stdout = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n\
              ahash digest sha256 generic 0 0 0 0 0\n\
              TOTAL(api-returns) - - - 0 0 0 0 0\n\
-             KH TGID COMM UID CALLS\n\
-             00000000000000c1 4242 alloc 1000 7\n\
+             KH TGID COMM UID CALLS OP ALGORITHM\n\
+             00000000000000c1 4242 alloc 1000 7 digest sha256\n\
              PARTIAL: attach\n";
         assert!(!gate_text_fired(stdout, "crypto_ahash_digest"));
         assert!(!gate_text_fired(stdout, "crypto_alloc_tfm_node"));

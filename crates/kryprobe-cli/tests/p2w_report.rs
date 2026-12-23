@@ -1247,7 +1247,8 @@ fn p2w_filtered_key_join_negative_control() {
     // Missing counted key with a non-counted row still present
     // at the tgid: the old any-row check passed this; the join
     // must fail it.
-    let missing = "KH TGID COMM UID CALLS\nbbbbbbbbbbbbbbbb 4242 other 0 50\n";
+    let missing =
+        "KH TGID COMM UID CALLS OP ALGORITHM\nbbbbbbbbbbbbbbbb 4242 other 0 50 digest sha256\n";
     let rendered = human_latest_calls(missing, 4242).expect("parses");
     assert_eq!(rendered, BTreeMap::from([(0xbbbbbbbbbbbbbbbbu64, 50u64)]));
     let err = check_digest_keys_joined(&measured, &pre, &rendered, &rendered)
@@ -1257,13 +1258,15 @@ fn p2w_filtered_key_join_negative_control() {
         "loud missing key: {err}"
     );
     // Swapped count on the counted key fails.
-    let swapped = "KH TGID COMM UID CALLS\n000000000000dead 4242 somecomm 0 49\n";
+    let swapped =
+        "KH TGID COMM UID CALLS OP ALGORITHM\n000000000000dead 4242 somecomm 0 49 digest sha256\n";
     let rendered = human_latest_calls(swapped, 4242).expect("parses");
     let err = check_digest_keys_joined(&measured, &pre, &rendered, &rendered)
         .expect_err("swapped count fails");
     assert!(err.contains("terminal 50"), "loud count drift: {err}");
     // The exact render (pre + measured terminal) joins.
-    let exact = "KH TGID COMM UID CALLS\n000000000000dead 4242 somecomm 0 50\n";
+    let exact =
+        "KH TGID COMM UID CALLS OP ALGORITHM\n000000000000dead 4242 somecomm 0 50 digest sha256\n";
     let rendered = human_latest_calls(exact, 4242).expect("parses");
     assert_eq!(
         check_digest_keys_joined(&measured, &pre, &rendered, &rendered),
@@ -1272,13 +1275,13 @@ fn p2w_filtered_key_join_negative_control() {
     );
     // Rows at other tgids (or unknown) skip; the block ends at
     // the next section; a truncated block refuses loudly.
-    let scoped = "KH TGID COMM UID CALLS\n000000000000dead 9999 other 0 7\n000000000000dead unknown other 0 7\n000000000000dead 4242 somecomm 0 50\nPARTIAL: x\n";
+    let scoped = "KH TGID COMM UID CALLS OP ALGORITHM\n000000000000dead 9999 other 0 7 digest sha256\n000000000000dead unknown other 0 7 digest sha256\n000000000000dead 4242 somecomm 0 50 digest sha256\nPARTIAL: x\n";
     assert_eq!(
         human_latest_calls(scoped, 4242).expect("parses"),
         BTreeMap::from([(0xdeadu64, 50u64)]),
         "only the tgid's rows join"
     );
-    let truncated = "KH TGID COMM UID CALLS\n000000000000dead 4242 somecomm 0 50\n+3 more\n";
+    let truncated = "KH TGID COMM UID CALLS OP ALGORITHM\n000000000000dead 4242 somecomm 0 50 digest sha256\n+3 more\n";
     let err = human_latest_calls(truncated, 4242).expect_err("truncation refuses");
     assert!(err.contains("truncated"), "loud truncation: {err}");
     assert!(
@@ -2650,11 +2653,11 @@ fn human_latest_calls(human: &str, tgid: u32) -> Result<BTreeMap<u64, u64>, Stri
                 "WHO block truncated ({line:?}) — a hidden key cannot join"
             ));
         }
-        // A WHO row: five cells, hex `KH`, numeric trailing
-        // `CALLS`. Anything else ends the block (the next
-        // section); rows at other tgids (or unknown) skip.
+        // A WHO row: seven cells, hex `KH`, numeric `CALLS`.
+        // Anything else ends the block (the next section); rows at
+        // other tgids (or unknown) skip.
         let cells: Vec<&str> = line.split_whitespace().collect();
-        let row = if cells.len() == 5 {
+        let row = if cells.len() == 7 {
             u64::from_str_radix(cells[0], 16)
                 .ok()
                 .zip(cells[4].parse::<u64>().ok())

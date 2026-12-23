@@ -46,6 +46,8 @@ version bump.
   `RESULT` and `CONTEXT`. JSON keeps the numbers.
 - `actual_duration_ns` and the coverage intervals no longer include the time of
   attaching, and calls in that time are not counted.
+- The caller table of `report` and `watch` has two more columns, `OP` and
+  `ALGORITHM`, so that it shows who used what.
 - `--group-by container` counts calls with a stale container name as `unknown`,
   no longer for that container.
 - Stored files in which a JSON object has the same key twice are refused.

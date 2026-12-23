@@ -651,9 +651,8 @@ impl SensorCore {
             },
             None => {
                 crate::note!(
-                    "kryprobe: WARNING: no per-target FIPS-compliance bit supplied \
-                     at sensor bring-up (KRYPROBE_FIPS_COMPLIANCE_BIT unset); \
-                     bit unsupplied — fips=unknown on every row"
+                    "kryprobe: note: fips=unknown on every row \
+                     (KRYPROBE_FIPS_COMPLIANCE_BIT is not set, see docs/commands.md)"
                 );
                 self.tfm.set_fips_compliance_bit(None);
                 self.fips_provenance = FipsBitProvenance::Unsupplied;

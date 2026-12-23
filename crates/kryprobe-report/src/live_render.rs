@@ -55,8 +55,8 @@ pub const WATCH_READ_KEYS: &[&str] = &[
 /// Exact table header (brief-exact column set).
 const HEADER: &str = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS";
 
-/// WHO block column header (spec §2.3: `KH TGID COMM UID CALLS`).
-pub const WHO_HEADER: &str = "KH TGID COMM UID CALLS";
+/// WHO block column header.
+pub const WHO_HEADER: &str = "KH TGID COMM UID CALLS OP ALGORITHM";
 
 /// Max WHO rows rendered; the rest collapse into the `+N more` trailer.
 pub const WHO_MAX_ROWS: usize = 32;
@@ -301,24 +301,27 @@ fn project_who(obs: &NativeObservation) -> WhoProj<'_> {
 /// observations feed it; latest wins per (key_hash, tgid) (cumulative
 /// per-tick snapshots, the agg-table idiom); rows sort by calls desc
 /// (ties by (kh, tgid) asc, deterministic); the top 32 render as
-/// `KH TGID COMM UID CALLS` (`KH` is 16-digit lowercase hex) and the
+/// [`WHO_HEADER`] says (`KH` is 16-digit lowercase hex; operation and
+/// algorithm come from the call row with the same `KH`) and the
 /// rest collapse into a `+N more` trailer. Empty renders `WHO: none`.
 #[must_use]
 pub fn render_who_block(obs: &[NativeObservation]) -> String {
     // M4: one projection pass (each row's JSON walks once), then
     // plain-struct dedup/sort/render — no per-comparison walks.
     let mut latest: BTreeMap<WhoKey, WhoProj<'_>> = BTreeMap::new();
+    let mut calls_of: BTreeMap<u64, RowKey<'_>> = BTreeMap::new();
     for ob in obs {
-        if ob
-            .backend_payload
-            .get(K::ROW)
-            .and_then(serde_json::Value::as_str)
-            != Some("who")
-        {
-            continue;
+        match raw(&ob.backend_payload, K::ROW) {
+            "who" => {
+                let proj = project_who(ob);
+                latest.insert(WhoKey::of(proj.kh, proj.tgid), proj);
+            }
+            "agg" => {
+                let key = row_key(ob);
+                calls_of.insert(key.key_hash, key);
+            }
+            _ => {}
         }
-        let proj = project_who(ob);
-        latest.insert(WhoKey::of(proj.kh, proj.tgid), proj);
     }
     if latest.is_empty() {
         return String::from("WHO: none\n");
@@ -334,8 +337,11 @@ pub fn render_who_block(obs: &[NativeObservation]) -> String {
     let mut text = String::from(WHO_HEADER);
     text.push('\n');
     for row in rows.iter().take(WHO_MAX_ROWS) {
+        let (op, algorithm) = calls_of
+            .get(&row.kh)
+            .map_or(("", ""), |key| (key.op, key.algorithm));
         text.push_str(&format!(
-            "{kh:016x} {tgid} {comm} {uid} {calls}\n",
+            "{kh:016x} {tgid} {comm} {uid} {calls} {op} {algorithm}\n",
             kh = row.kh,
             tgid = row
                 .tgid
@@ -346,7 +352,9 @@ pub fn render_who_block(obs: &[NativeObservation]) -> String {
                 .uid
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| String::from("unknown")),
-            calls = row.calls
+            calls = row.calls,
+            op = show(op),
+            algorithm = show(algorithm),
         ));
     }
     if rows.len() > WHO_MAX_ROWS {
