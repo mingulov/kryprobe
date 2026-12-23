@@ -35,8 +35,8 @@
 //! the ring reuses [`DrainThread`], time is unprivileged `clock_gettime`.
 
 use kryprobe_abi::kcrypto_agg::{
-    KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCtl, KDROPS_SLOTS, KIDN_DROPS, KTOT_SLOTS, VAgg, fold_vagg,
-    kagg_from_bytes, kctl_from_bytes, try_fold_vagg, vagg_from_bytes,
+    KAGG_MAX_ENTRIES, KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCtl, KDROPS_SLOTS, KIDN_DROPS, KTOT_SLOTS,
+    VAgg, fold_vagg, kagg_from_bytes, kctl_from_bytes, try_fold_vagg, vagg_from_bytes,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTL_CTX_OVERFLOW, KCtxKey, VCtx, fold_vctx};
 use kryprobe_abi::{ABI_VERSION, BACKEND_KCRYPTO, EVENT_OBSERVATION, RawEventHeader};
@@ -569,19 +569,17 @@ fn read_kidn_drops(sensor: &ConfiguredKcrypto) -> Result<u8, MapOpsError> {
     }
 }
 
-/// `KAGG` max entries (`KCRYPTO_MAPS` dims).
-const KAGG_MAX_ENTRIES: usize = 256;
-
 /// `KRING` max entries: the 1MiB ringbuf (`KCRYPTO_MAPS` dims; the K1
 /// suites hardcode the same `1 << 20`, and K1 dims are frozen).
 const KRING_MAX_ENTRIES: u32 = 1 << 20;
 
 /// Short-lived drain budgets: deep enough that KIDN-gated record counts
-/// (at most one `IDENT` + one `OVERFLOW` per identity, 256 identities)
+/// (at most one `IDENT` + one `OVERFLOW` for each of the
+/// [`KAGG_MAX_ENTRIES`] identities)
 /// can never fill the queue behind a concurrently-draining receiver.
 const DRAIN_BUDGET: DrainConfig = DrainConfig {
     max_events_per_iter: 1024,
-    queue_depth: 1024,
+    queue_depth: 2 * KAGG_MAX_ENTRIES as u64,
     poll_timeout_ms: 10,
 };
 
@@ -895,7 +893,7 @@ pub(crate) fn read_running_tables(
         _ => return Err(missing("reading/total-calls-row")),
     };
     Ok(RunningTables {
-        identity_table_full: rows.len() >= KAGG_MAX_ENTRIES,
+        identity_table_full: rows.len() >= KAGG_MAX_ENTRIES as usize,
         rows,
         total_calls,
     })

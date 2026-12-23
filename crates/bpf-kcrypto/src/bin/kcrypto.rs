@@ -135,7 +135,7 @@ const KIDN_DROPS: u64 = u64::MAX;
 
 // (F02/BPF2: the K5 attribution-insert-failure counter left `KIDN`
 // for its own `KATTRLOSS` array — a lazily inserted marker went blind
-// exactly when the identity gate filled. `KIDN` keeps all 256 entries
+// exactly when the identity gate filled. `KIDN` keeps all its entries
 // for identity gating; no silent capacity reduction.)
 
 /// `VWho.identity_present` marker: `who_upsert` writes this into the
@@ -444,12 +444,14 @@ const _: () = assert!(size_of::<VKeyLen>() == 32);
 
 #[map]
 static KCFG: Array<KConfig> = Array::with_max_entries(1, 0);
+/// Twin: `KAGG_MAX_ENTRIES` in `kryprobe-abi/src/kcrypto_agg.rs`.
+const KAGG_MAX_ENTRIES: u32 = 1024;
 #[map]
-static KAGG: PerCpuHashMap<KAgg, VAgg> = PerCpuHashMap::with_max_entries(256, 0);
+static KAGG: PerCpuHashMap<KAgg, VAgg> = PerCpuHashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 #[map]
 static KTOT: PerCpuArray<VAgg> = PerCpuArray::with_max_entries(N_KPROGS, 0);
 #[map]
-static KIDN: HashMap<u64, u8> = HashMap::with_max_entries(256, 0);
+static KIDN: HashMap<u64, u8> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 #[map]
 static KRING: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 #[map]
@@ -457,9 +459,9 @@ static KWHO: PerCpuHashMap<KWhoKey, VWho> = PerCpuHashMap::with_max_entries(2048
 #[map]
 static KSTACK: StackTrace = StackTrace::with_max_entries(1024, 0);
 #[map]
-static KERR: HashMap<u64, i32> = HashMap::with_max_entries(256, 0);
+static KERR: HashMap<u64, i32> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 #[map]
-static KPARAMS: HashMap<u64, VParams> = HashMap::with_max_entries(256, 0);
+static KPARAMS: HashMap<u64, VParams> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 // v0.5.0 P2: per-identity setkey-length state, written by the setkey
 // fexit legs only. Per-CPU: two CPUs setting different lengths at once
 // must not overwrite each other; the host folds the lanes (insert-zero + in-place update; a full map counts

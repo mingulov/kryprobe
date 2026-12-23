@@ -34,7 +34,7 @@ pub use parse::{
 
 use crate::fd::OwnedFd;
 use kryprobe_abi::kcrypto_agg::{
-    KATTRLOSS_SLOTS, KDROPS_SLOTS, KKEYLEN_MAX_ENTRIES, KQSKIP_SLOTS, KTOT_SLOTS,
+    KAGG_MAX_ENTRIES, KATTRLOSS_SLOTS, KDROPS_SLOTS, KKEYLEN_MAX_ENTRIES, KQSKIP_SLOTS, KTOT_SLOTS,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS, KCTX_MAX_ENTRIES};
 use kryprobe_core::ProgramId;
@@ -135,7 +135,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             map_type: 5,
             key_size: 260,
             value_size: 120,
-            max_entries: 256,
+            max_entries: KAGG_MAX_ENTRIES,
         },
     ),
     (
@@ -153,7 +153,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             map_type: 1,
             key_size: 8,
             value_size: 1,
-            max_entries: 256,
+            max_entries: KAGG_MAX_ENTRIES,
         },
     ),
     (
@@ -189,7 +189,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             map_type: 1,
             key_size: 8,
             value_size: 4,
-            max_entries: 256,
+            max_entries: KAGG_MAX_ENTRIES,
         },
     ),
     (
@@ -198,7 +198,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             map_type: 1,
             key_size: 8,
             value_size: 16,
-            max_entries: 256,
+            max_entries: KAGG_MAX_ENTRIES,
         },
     ),
     (
@@ -523,9 +523,9 @@ pub struct KcryptoMaps {
     pub who: OwnedFd,
     /// `KSTACK` (kernel stack traces, 1024 entries).
     pub stack: OwnedFd,
-    /// `KERR` (first errno per row hash, 256 entries).
+    /// `KERR` (first errno per row hash).
     pub err: OwnedFd,
-    /// `KPARAMS` (crypto params per row hash, 256 entries).
+    /// `KPARAMS` (crypto params per row hash).
     pub params: OwnedFd,
     /// `KKEYLEN` (v0.5.0 P2 setkey-length state per identity hash,
     /// 256 entries).

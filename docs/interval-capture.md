@@ -56,7 +56,7 @@ missing. Otherwise `loss` names what is missing and how much:
 | Reason | Meaning |
 |---|---|
 | `caller_table_full` | Calls of further callers, because the table had no free row |
-| `algorithm_table_full` | More than 255 kinds of calls; new kinds have no row |
+| `algorithm_table_full` | More than 1023 kinds of calls; new kinds have no row |
 | `unnamed_queued` | Queued calls whose algorithm could not be read safely |
 | `unreadable_calls` | Calls whose kernel data could not be read |
 | `skipped_probes` | Probe runs that the kernel skipped |

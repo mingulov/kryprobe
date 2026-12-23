@@ -201,7 +201,7 @@ against `/proc/kallsyms` (best-effort; unreadable → raw IPs kept).
 
 ## `KERR`: first ERR return per `kh` (K5)
 
-Plain hash `u64 → i32`, 256 entries, insert-if-absent only: the raw
+Plain hash `u64 → i32`, 1024 entries, insert-if-absent only: the raw
 `i32` return of the first ERR-verdict event for that `kh` (ERR-only
 gate — a positive return such as decrypt's output length, or a
 queued return, is not an errno and records 0, never consuming the
@@ -210,7 +210,7 @@ records). Return/error class (kp2 §9; kp2 §5).
 
 ## `KPARAMS`: per-`kh` crypto parameters (16B `VParams`, K5)
 
-Plain hash `u64 → VParams`, 256 entries, insert-if-absent only,
+Plain hash `u64 → VParams`, 1024 entries, insert-if-absent only,
 written iff `params_ok` and the `crypto_alg` address is known (failed
 allocs have no `alg`: no row, and userspace omits the keys — never
 zero-filled). Per-family BTF member reads, fail-soft zeros on probe
@@ -260,7 +260,7 @@ here instead of vanishing; separate from `KIDN_DROPS` so ring loss
 and attribution loss stay distinguishable). The flag is independent
 of `KIDN` capacity (a full identity gate no longer hides caller-map
 insertion loss), and it is a flag, never an exact lost-call count —
-`KIDN` keeps all 256 entries for identity gating. A missing or
+`KIDN` keeps all its entries for identity gating. A missing or
 unreadable map refuses measurement (never healthy-zero).
 (Insert failures only — queued chase-skips ride `KQSKIP` below.)
 

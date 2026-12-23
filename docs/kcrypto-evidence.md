@@ -16,7 +16,7 @@ rows are read separately. Their difference (`snapshot_gap_unreconciled`,
 also retained under the older `ktot_gap` diagnostic name) is not a lost-call
 count: an in-flight writer can advance one read after the other. Only after
 a `quiescent` close (below) is no writer in flight. A difference larger than
-`queued_omissions` then means calls of algorithms that found the 256-row
+`queued_omissions` then means calls of algorithms that found the 1024-row
 table full: they are in the totals but in no row, and `aggregate_counts` is
 `Partial`. Zero
 difference and zero ring drops do not prove an atomic sample. They do not
