@@ -54,8 +54,8 @@ use kryprobe_core::session::{SessionController, SessionState};
 use kryprobe_core::workload::SnapshotConsistency;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::{
-    ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points_for,
-    resolve_hook_coverage,
+    AttachGaps, ConfiguredPoint, HookCoverage, drift_reason_for_program,
+    expected_attach_points_for, resolve_hook_coverage,
 };
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
@@ -1433,10 +1433,8 @@ fn ktot_gap_from_calls(agg_calls: &[u64], totals_calls: Option<u64>) -> Option<u
 struct SessionMeasurements {
     attached_points: usize,
     expected_points: usize,
-    /// Families layout-darkened at bring-up (D4.2: validated
-    /// hooks the session could not attach — explicit partial
-    /// coverage, distinct from hooks never validated here).
-    families_darkened: u64,
+    /// Core hooks and families that this kernel does not offer.
+    gaps: AttachGaps,
     totals_present: bool,
     ktot_gap: Option<u64>,
     agg_calls: Option<u64>,
@@ -1489,14 +1487,14 @@ fn counter(name: &str, value: u64) -> DimensionCounter {
 /// absence claims stay inconclusive.
 fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     let dim = |status| DimensionCoverage::new(status, m.interval);
-    // Attach: counted at bring-up (always measured). Darkened
-    // families force Partial (D4.2): their hooks validated but
-    // the session could not attach them — explicit partial
-    // coverage (missing/drifted hooks were never attachable
-    // here, so they stay out of `expected` without forcing
-    // Partial — named on stderr, in the audit, and by doctor).
+    // Attach: counted at bring-up (always measured). A family or
+    // core hook that this kernel does not offer is not in
+    // `expected`, but forces Partial: no rows of its algorithms
+    // must not read as "not used". Missing route hooks do not:
+    // they differ between kernels, and stderr, the audit and
+    // doctor name them.
     let mut attachment = dim(
-        if m.attached_points == m.expected_points && m.families_darkened == 0 {
+        if m.attached_points == m.expected_points && m.gaps.is_empty() {
             CoverageStatus::CompleteForDeclaredBoundary
         } else {
             CoverageStatus::Partial
@@ -1508,10 +1506,13 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     attachment
         .counters
         .push(counter("probes_expected", m.expected_points as u64));
-    if m.families_darkened > 0 {
-        attachment
-            .counters
-            .push(counter("uncovered:families_darkened", m.families_darkened));
+    for (name, value) in [
+        ("uncovered:families_darkened", m.gaps.families_darkened),
+        ("uncovered:core_hooks_unavailable", m.gaps.core_unavailable),
+    ] {
+        if value > 0 {
+            attachment.counters.push(counter(name, value));
+        }
     }
     // Only measured pre-KTOT skips or identity overflows establish loss.
     // Non-atomic map skew remains Unknown even when the difference is zero.
@@ -2416,7 +2417,10 @@ pub fn drive_session(
         stop,
         attached_points,
         expected_points,
-        families_darkened,
+        AttachGaps {
+            families_darkened,
+            core_unavailable: 0,
+        },
         session,
         generation,
         issuer,
@@ -2435,7 +2439,7 @@ fn drive_session_after_gate(
     stop: &AtomicBool,
     attached_points: usize,
     expected_points: usize,
-    families_darkened: u64,
+    gaps: AttachGaps,
     session: SessionId,
     generation: PlanGeneration,
     issuer: &IdIssuer,
@@ -2453,7 +2457,7 @@ fn drive_session_after_gate(
             stop,
             attached_points,
             expected_points,
-            families_darkened,
+            gaps,
             session,
             generation,
             issuer,
@@ -2790,7 +2794,7 @@ fn drive_session_inner(
     stop: &AtomicBool,
     attached_points: usize,
     expected_points: usize,
-    families_darkened: u64,
+    gaps: AttachGaps,
     session: SessionId,
     generation: PlanGeneration,
     issuer: &IdIssuer,
@@ -2978,11 +2982,10 @@ fn drive_session_inner(
     let coverage = session_coverage(&SessionMeasurements {
         attached_points,
         expected_points,
-        // Start-of-session count threaded through (tier-1 MN-2):
-        // families darkened at bring-up force Partial attach,
-        // and a fresh end-of-session BTF re-read could fail soft
-        // to 0 and silently upgrade the attachment to Complete.
-        families_darkened,
+        // Taken at the start and passed down (tier-1 MN-2): a new BTF
+        // read at the end could fail soft to no gaps, and so upgrade
+        // the attachment to Complete.
+        gaps,
         totals_present: terminal.snapshot.totals.is_some(),
         ktot_gap: gap,
         agg_calls: closing_agg_calls
@@ -4457,7 +4460,7 @@ fn run_live_session_inner(
         // implies complete).
         let attach_coverage = match &points {
             Err(_) => AttachCoverage::Unavailable,
-            Ok(_) if coverage.darkened.is_empty() && attached_points == expected_points => {
+            Ok(_) if coverage.gaps().is_empty() && attached_points == expected_points => {
                 AttachCoverage::Complete
             }
             Ok(_) => AttachCoverage::Partial,
@@ -4575,7 +4578,7 @@ fn run_live_session_inner(
             &stop,
             attached_points,
             expected_points,
-            coverage.darkened.len() as u64,
+            coverage.gaps(),
             session,
             generation,
             &issuer,
@@ -5347,7 +5350,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             foreign_error_rows: 0,
             driven_agg_calls: 0,
             driven_who_calls: 0,
@@ -5435,7 +5438,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             foreign_error_rows: 0,
             driven_agg_calls: 31,
             driven_who_calls: 31,
@@ -5511,7 +5514,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             foreign_error_rows: 0,
             driven_agg_calls: 0,
             driven_who_calls: 0,
@@ -5597,7 +5600,7 @@ mod tests {
             attached_points: 9,
             expected_points: 9,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             live_since_ns,
             failure_reason,
             foreign_error_rows: 0,
@@ -5708,7 +5711,7 @@ mod tests {
         SessionMeasurements {
             attached_points: 9,
             expected_points: 9,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             totals_present: true,
             ktot_gap: Some(0),
             agg_calls: Some(30),
@@ -5838,7 +5841,7 @@ mod tests {
         // attached (9 == 9 here); zero darkened stays Complete
         // per the healthy test.
         let mut m = measurements();
-        m.families_darkened = 2;
+        m.gaps.families_darkened = 2;
         let coverage = session_coverage(&m);
         let attach = &coverage.attachment;
         assert_eq!(attach.status, CoverageStatus::Partial);
@@ -5848,6 +5851,21 @@ mod tests {
             .find(|c| c.name == "uncovered:families_darkened")
             .expect("darkened counter kept");
         assert_eq!(darkened.value, 2);
+    }
+
+    #[test]
+    fn coverage_missing_core_hooks_mark_attach_partial() {
+        // RHEL 8 has no function to hook for ciphers. All hooks that it
+        // has are attached, but a report without cipher rows must not
+        // look as if there had been no such calls.
+        let mut m = measurements();
+        m.gaps.core_unavailable = 5;
+        let attach = session_coverage(&m).attachment;
+        assert_eq!(attach.status, CoverageStatus::Partial);
+        let gap = |c: &&DimensionCounter| c.name == "uncovered:core_hooks_unavailable";
+        assert_eq!(attach.counters.iter().find(gap).expect("counter").value, 5);
+        let healthy = session_coverage(&measurements()).attachment;
+        assert!(!healthy.counters.iter().any(|c| gap(&c)));
     }
 
     #[test]

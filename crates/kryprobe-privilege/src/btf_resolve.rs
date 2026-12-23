@@ -1593,6 +1593,35 @@ pub struct HookCoverage {
     pub darkened: Vec<FamilyDarken>,
 }
 
+/// What a session cannot observe because of the kernel, even when every
+/// hook that it can use is attached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttachGaps {
+    /// Families darkened by layout.
+    pub families_darkened: u64,
+    /// Core hooks that this kernel lacks, or has in an unknown form.
+    /// Those of a darkened family count too.
+    pub core_unavailable: u64,
+}
+
+impl AttachGaps {
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl HookCoverage {
+    /// The gaps of this kernel. Route hooks differ between kernels and
+    /// are no gap.
+    pub fn gaps(&self) -> AttachGaps {
+        AttachGaps {
+            families_darkened: self.darkened.len() as u64,
+            core_unavailable: (self.core.missing.len() + self.core.incompatible.len()) as u64,
+        }
+    }
+}
+
 /// [`resolve_kcrypto_offsets`] over an injected BTF image (test seam).
 fn resolve_kcrypto_offsets_from(bytes: &[u8]) -> Result<KcryptoOffsets, ResolveError> {
     let btf = Btf::parse(bytes).map_err(|err| match err {

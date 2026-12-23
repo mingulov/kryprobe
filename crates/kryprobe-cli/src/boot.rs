@@ -3732,7 +3732,7 @@ mod tests {
             attached_points: 9,
             expected_points: 9,
             digest_link: true,
-            families_darkened: 0,
+            gaps: Default::default(),
             // Realistic ordering vs the 1_000_000 capture t0 (live comes
             // 120 ms after leg entry). The receipt's own `exec_to_live_ms`
             // is deliberately WRONG (7): boot timing must recompute from
@@ -3759,7 +3759,7 @@ mod tests {
             attached_points: 9,
             expected_points: 9,
             digest_link: true,
-            families_darkened: 0,
+            gaps: Default::default(),
             live_since_ns: None,
             failure_reason: Some("canary_undercount:seen=31,expected=32".to_owned()),
             foreign_error_rows: 0,

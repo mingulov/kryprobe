@@ -20,7 +20,8 @@ version bump.
   table. Without `--all` the output is unchanged.
 - KryProbe works on Linux 5.10 to 6.6 and on all versions of RHEL 9, so also on
   Debian 11 and 12 and Ubuntu 22.04. These kernels refused most or all of its
-  programs. On RHEL 8 it sees hashes. One binary still serves all kernels: see
+  programs. Two limits: 6.0 is not usable, and on RHEL 8 only hashes are seen. One
+  binary still serves all kernels: see
   [Kernels tested](docs/kcrypto-support.md#kernels-tested-with-070).
 - A capture starts about ten times faster: the programs are shorter, and the
   kernel checks them side by side, without a log that nobody read. In a virtual
@@ -136,6 +137,8 @@ version bump.
 
 ### Fixed: diagnosis and messages
 
+- When a kernel lacks one of the nine core hooks, `attachment` in JSON is
+  `partial`, and `--require-ready` refuses. Before, only stderr named the hook.
 - `doctor` says `degraded` when a kernel lacks one of the nine core hooks. It
   said `ready` on a kernel with one of them.
 - `doctor` says what to do next when a host is not ready. It no longer claims

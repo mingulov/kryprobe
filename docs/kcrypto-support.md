@@ -47,11 +47,17 @@ were tested as AlmaLinux builds. Version 0.6.0 needed Linux 6.10 or a late
 RHEL 9. The limits:
 
 - **5.10 and 5.11** do not tell how many probe runs they skipped. Each interval
-  is therefore incomplete, with the reason `skipped_probes` and no number. On
-  5.10, `library-counts` finds no functions.
+  is therefore incomplete, with the reason `skipped_probes` and no number. For the
+  same reason a session of `--require-ready` or of boot capture ends as `failed`:
+  its rows are kept, but the boot unit exits 3.
+- **`library-counts`** finds fewer of its 49 functions on older kernels. In these
+  tests: 34 to 36 on 6.18 and newer, 19 on RHEL 10.3, 17 on RHEL 9.9, 7 on 6.1 to
+  6.12, 5 on 5.15 and RHEL 9.0, 2 on RHEL 8 and none on 5.10. Its output names the
+  others with the reason.
 - **RHEL 8** compiles the cipher functions into their callers, so there is
   nothing to hook. Only hashes, keys of AEAD ciphers and resets of random number
-  generators are seen. Its self-test with 32 hashes passed.
+  generators are seen. A JSON report has `attachment` as `partial` there, and
+  `--require-ready` refuses with the name of the missing hook.
 - **6.0.19** has several definitions of the same structures in its type data,
   and KryProbe does not guess which one is right.
 

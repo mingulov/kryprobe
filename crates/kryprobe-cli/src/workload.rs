@@ -1410,13 +1410,12 @@ fn finish_with_response(
     // pre-live row count (both or neither — ungated captures carry
     // no receipt, and assembly refuses a half-present pair).
     let readiness = outcome.canary_receipt.as_ref().map(|receipt| {
-        let coverage = if receipt.families_darkened == 0
-            && receipt.attached_points == receipt.expected_points
-        {
-            AttachCoverage::Complete
-        } else {
-            AttachCoverage::Partial
-        };
+        let coverage =
+            if receipt.gaps.is_empty() && receipt.attached_points == receipt.expected_points {
+                AttachCoverage::Complete
+            } else {
+                AttachCoverage::Partial
+            };
         ReadinessReceipt {
             canary_seen: receipt.seen,
             canary_expected: u32::try_from(receipt.expected).expect("canary_expected is 32"),
@@ -2720,7 +2719,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: Default::default(),
             live_since_ns: Some(500),
             failure_reason: None,
             foreign_error_rows: 0,
@@ -3006,7 +3005,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: Default::default(),
             live_since_ns: None,
             failure_reason: Some("canary_interrupted:seen=0".to_owned()),
             foreign_error_rows: 0,
