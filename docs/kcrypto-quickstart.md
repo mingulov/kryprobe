@@ -40,6 +40,9 @@ cd kryprobe-stage
 sudo sh packaging/install.sh --stage "$PWD/stage"      # --uninstall removes it
 ```
 
+The installer needs `cmp`, `getcap` and `setcap`, which only very small systems
+and container images lack.
+
 If you change from the tarball to a package, remove the old installation
 first. Otherwise `/usr/local/bin/kryprobe` stays first in the search path; see
 [the packaging guide](../packaging/release/README.md#migrating-a-default-tar-installation-to-a-native-package).
