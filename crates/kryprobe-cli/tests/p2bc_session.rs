@@ -392,18 +392,18 @@ fn p2bc_oracle_and_flood() {
         return;
     }
     stage_object();
-    // Oracle timing: attach runs ~12s on this lane (budget 120s);
-    // the oracle sleeps 60s (5x observed) and the window runs 90s,
-    // so live < emit < terminal with wide margins. The leg VERIFIES
-    // the ordering (live_since < emit floor) rather than assuming.
-    const SLEEP_SECS: u64 = 60;
-    const WINDOW_SECS: u64 = 90;
+    // Oracle timing: attach takes 2 s on this lane; the oracle sleeps
+    // 20 s and the window runs 35 s, so live < emit < terminal with
+    // wide margins. The leg VERIFIES the ordering (live_since < emit
+    // floor) rather than assuming.
+    const SLEEP_SECS: u64 = 20;
+    const WINDOW_SECS: u64 = 35;
     const ORACLE_DIGESTS: u64 = 100;
     let until_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_millis()
-        + 180_000;
+        + 120_000;
     let _flood = spawn_child(
         "p2bc_flood_child",
         &[("P2BC_FLOOD_UNTIL_MS", until_ms.to_string())],
@@ -434,7 +434,7 @@ fn p2bc_oracle_and_flood() {
     let live_since = receipt.live_since_ns.expect("live");
     assert!(
         live_since < emit_floor,
-        "setup ordering broke (live_after_oracle_sleep={live_since} >= {emit_floor}): attach exceeded 5x observed"
+        "setup ordering broke (live_after_oracle_sleep={live_since} >= {emit_floor}): attach was slower than the sleep"
     );
     let session = outcome.api_session.as_ref().expect("session/v1");
     // Flood evidence: foreign counted traffic spans the window

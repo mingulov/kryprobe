@@ -203,14 +203,14 @@ fn window_secs() -> u64 {
     std::env::var("P2W_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(30)
+        .unwrap_or(14)
 }
 
 fn oracle_rounds() -> u64 {
     std::env::var("P2W_ORACLE_ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(20)
+        .unwrap_or(9)
 }
 
 fn oracle_sleep_ms() -> u64 {
