@@ -48,9 +48,6 @@ pub const KCTLCLOSED_CLOSED: u8 = 1;
 /// all lanes × slots at drain-wait.
 pub const KCTLCOUNT_SLOTS: u32 = super::kcrypto_agg::N_KPROGS;
 
-/// `KCTXOVF` capacity: first-per-`kh` overflow gate entries.
-pub const KCTXOVF_MAX_ENTRIES: u32 = 256;
-
 /// `KCTX` key: accounting identity (32B, `repr(C)`, align 8, no padding).
 ///
 /// `kh` is [`crate::kcrypto_agg::kh_of`] over the full `KAgg` row;

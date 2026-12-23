@@ -8,7 +8,7 @@
 
 use kryprobe_abi::kcrypto_ctx::{
     KCTL_CTX_OVERFLOW, KCTLCLOSED_CLOSED, KCTLCLOSED_OPEN, KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS,
-    KCTX_MAX_ENTRIES, KCTXOVF_MAX_ENTRIES, KCtxKey, VCtx, kctx_entry_bytes, kctx_map_bytes,
+    KCTX_MAX_ENTRIES, KCtxKey, VCtx, kctx_entry_bytes, kctx_map_bytes,
 };
 
 #[test]
@@ -59,7 +59,6 @@ fn capacity_fence_and_overflow_consts_pinned() {
     assert_eq!(KCTLCLOSED_OPEN, 0);
     assert_eq!(KCTLCLOSED_CLOSED, 1);
     assert_eq!(KCTLCOUNT_SLOTS, 22);
-    assert_eq!(KCTXOVF_MAX_ENTRIES, 256);
 }
 
 #[test]

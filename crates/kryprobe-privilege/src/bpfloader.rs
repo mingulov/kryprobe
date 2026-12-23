@@ -34,7 +34,7 @@ pub use parse::{
 
 use crate::fd::OwnedFd;
 use kryprobe_abi::kcrypto_agg::{
-    KAGG_MAX_ENTRIES, KATTRLOSS_SLOTS, KDROPS_SLOTS, KKEYLEN_MAX_ENTRIES, KQSKIP_SLOTS, KTOT_SLOTS,
+    KAGG_MAX_ENTRIES, KATTRLOSS_SLOTS, KDROPS_SLOTS, KQSKIP_SLOTS, KTOT_SLOTS,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS, KCTX_MAX_ENTRIES};
 use kryprobe_core::ProgramId;
@@ -207,7 +207,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             map_type: 5,
             key_size: 8,
             value_size: 32,
-            max_entries: KKEYLEN_MAX_ENTRIES,
+            max_entries: KAGG_MAX_ENTRIES,
         },
     ),
     (
@@ -252,7 +252,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             map_type: 1,
             key_size: 8,
             value_size: 1,
-            max_entries: 256,
+            max_entries: KAGG_MAX_ENTRIES,
         },
     ),
     (
@@ -527,8 +527,7 @@ pub struct KcryptoMaps {
     pub err: OwnedFd,
     /// `KPARAMS` (crypto params per row hash).
     pub params: OwnedFd,
-    /// `KKEYLEN` (v0.5.0 P2 setkey-length state per identity hash,
-    /// 256 entries).
+    /// `KKEYLEN` (v0.5.0 P2 setkey-length state per identity hash).
     pub keylen: OwnedFd,
     /// `KDROPS` (pre-`KTOT` skip sites, 8 per-CPU u64 counters per
     /// program — ADR-0013).
@@ -539,7 +538,7 @@ pub struct KcryptoMaps {
     pub ctx_drops: OwnedFd,
     /// `KCTLCLOSED` (ctx-v1 fence closed flag, 1 byte).
     pub ctl_closed: OwnedFd,
-    /// `KCTXOVF` (ctx-v1 first-per-`kh` overflow gate, 256 entries).
+    /// `KCTXOVF` (ctx-v1 first-per-`kh` overflow gate).
     pub ctx_ovf: OwnedFd,
     /// `KCTLCOUNT` (ctx-v1 per-CPU active-writer count, one per-CPU
     /// u64 lane per program — ADR-0013).

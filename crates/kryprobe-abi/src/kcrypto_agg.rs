@@ -199,14 +199,10 @@ pub const KCTL_HEALTH: u8 = 5;
 /// corrupt (the value only ever saturates upward).
 pub const KIDN_DROPS: u64 = u64::MAX;
 
-/// `KKEYLEN` capacity: per-identity setkey-length rows (v0.5.0 P2 —
-/// the `KERR`/`KPARAMS` 256-entry precedent: identity-scoped state,
-/// not per-operation data).
-pub const KKEYLEN_MAX_ENTRIES: u32 = 256;
-
 /// Rows of the tables with one row for each algorithm, driver, operation,
-/// result and context: `KAGG`, `KIDN`, `KERR` and `KPARAMS`. A RHEL 10
-/// boot in FIPS mode, with the kernel's self-tests, needs 464.
+/// result and context (`KAGG`, `KIDN`, `KERR`, `KPARAMS`, `KCTXOVF`) or for
+/// some of these (`KKEYLEN`). A RHEL 10 boot in FIPS mode, with the
+/// kernel's self-tests, needs 464.
 pub const KAGG_MAX_ENTRIES: u32 = 1024;
 
 /// `KATTRLOSS` slots: one per fexit program ordinal (F02/BPF2 —
@@ -1032,7 +1028,7 @@ pub fn kh_of(fam: u8, op: u8, res: u8, ctx: u8, alg: &[u64; 16], drv: &[u64; 16]
 /// `first_ns == 0`, and so does a busy lane that a live read catches
 /// between its first count and its stamp; neither may poison the min);
 /// `last_ns` is the maximum; both stamps are 0 when no lane holds one. BPF-full-path overflow needs
-/// 256+ distinct identities, so it is untestable live — the synthetic
+/// more than [`KAGG_MAX_ENTRIES`] distinct identities, so it is untestable live — the synthetic
 /// fold tests + no-overflow gates are the backstop.
 #[must_use]
 pub fn fold_vagg(lanes: &[VAgg]) -> VAgg {

@@ -644,7 +644,7 @@ fn push_ident_record(
     })?;
     // R1 drain lag: consume-time minus event-time, saturating (a
     // post-ingest clock step never underflows into a huge lag).
-    // Control records are rare (~512/lifetime), so a clock read
+    // Control records are rare (2048/lifetime), so a clock read
     // per record is affordable and exact.
     if kctl.kind == KCTL_IDENT || kctl.kind == KCTL_OVERFLOW || kctl.kind == KCTL_CTX_OVERFLOW {
         let lag = monotonic_now()?.saturating_sub(kctl.val2);

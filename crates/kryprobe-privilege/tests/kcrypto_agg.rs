@@ -1548,7 +1548,7 @@ fn assert_totals_conservation(rows: &[AggRow], tot: &VAgg, qskip: u64, what: &st
 }
 
 /// No-overflow gate: no `OVERFLOW` ring event, drops counter zero, and
-/// small maps (far from the 256-entry caps). Call BEFORE any fold that
+/// small maps (far from the caps). Call BEFORE any fold that
 /// assumes overflow-freedom (totals conservation, exactness).
 fn assert_no_overflow(sensor: &Sensor, ring: &[KCtl], what: &str) {
     assert!(

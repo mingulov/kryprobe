@@ -225,7 +225,7 @@ faults.
 
 ## `KKEYLEN`: per-identity setkey-length state (32B `VKeyLen`, v0.5.0 P2)
 
-Per-CPU hash `u64 → VKeyLen`, 256 entries, written by the
+Per-CPU hash `u64 → VKeyLen`, 1024 entries, written by the
 skcipher/AEAD setkey fexit legs only. The host folds the CPUs; lengths
 that differ between them read as mixed.
 The key is the setkey identity hash (family + canonical
@@ -327,7 +327,7 @@ AEAD legs are the only tail writers — non-AEAD rows hold zeros.
   closed). Control flag, not an observation.
 - `KCTLCOUNT`: per-CPU array, one `u64` slot per program (22): active-writer
   count for the fence drain-wait. Control count, not an observation.
-- `KCTXOVF`: hash map u64 → u8, 256 entries: first-per-`kh`
+- `KCTXOVF`: hash map u64 → u8, 1024 entries: first-per-`kh`
   `CTX_OVERFLOW` gate (key = `kh`, value = 1). Name-free gate (kp2 §7).
 
 ## `KDROPS`: pre-`KTOT` skip sites (8 per-CPU u64, fix wave)

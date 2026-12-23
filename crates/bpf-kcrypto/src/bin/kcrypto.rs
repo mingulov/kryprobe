@@ -467,7 +467,7 @@ static KPARAMS: HashMap<u64, VParams> = HashMap::with_max_entries(KAGG_MAX_ENTRI
 // must not overwrite each other; the host folds the lanes (insert-zero + in-place update; a full map counts
 // `KATTRLOSS` like any other caller-map insert failure).
 #[map]
-static KKEYLEN: PerCpuHashMap<u64, VKeyLen> = PerCpuHashMap::with_max_entries(256, 0);
+static KKEYLEN: PerCpuHashMap<u64, VKeyLen> = PerCpuHashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 #[map]
 static KDROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS * 8, 0);
 // ctx-v1 maps (ADR-0008): per-context accounting + fence + overflow gate.
@@ -480,7 +480,7 @@ static KCTLCLOSED: Array<u8> = Array::with_max_entries(1, 0);
 #[map]
 static KCTLCOUNT: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS, 0);
 #[map]
-static KCTXOVF: HashMap<u64, u8> = HashMap::with_max_entries(256, 0);
+static KCTXOVF: HashMap<u64, u8> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 // F02/BPF2: dedicated WHO-loss flag, one slot per program ordinal
 // (a lazy `KIDN` marker went blind exactly when the identity gate
 // filled, so caller-map insertion loss rides its own fixed-capacity
@@ -1052,7 +1052,7 @@ fn canon_len(name: *mut u8) -> u32 {
 /// Emit one control event (`val0` = packed head, `val1` = packed name
 /// lengths, `val2` = event `now`, `val3` = reserved zero — C5).
 /// Reserve failure feeds the [`KIDN_DROPS`] saturating counter instead
-/// (control-event volume is identity-bounded to ~512 per attach lifetime
+/// (control-event volume is identity-bounded to 2048 per attach lifetime
 /// against ~18k ring capacity, so this is defensive-only — but never
 /// silent).
 #[inline(always)]
@@ -1971,7 +1971,7 @@ fn observe(
     // First-seen gate: exactly one `IDENT` per identity (the `is_ok`
     // resolves the concurrent-inserter race). A full `KIDN` (insert
     // failed AND the key is still absent — not a lost race) stays SILENT
-    // by design (C9): the 257th+ distinct identity gets no ring event,
+    // by design (C9): an identity beyond the table size gets no ring event,
     // because a per-observation `OVERFLOW` here would flood the ring
     // (kp2 S7: rare control events only). Observable via the
     // `KTOT`-vs-sum gap (K2 `attribution_overflow`) + the `KIDN` dump

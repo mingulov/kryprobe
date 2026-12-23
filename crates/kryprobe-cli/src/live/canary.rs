@@ -1043,8 +1043,8 @@ fn tally_for_route(sample: &CanarySample, own_tgid: u32, route: CompletionRoute)
 ///    (`KWHO` insert loss is flagged directly — `who_drops` → R6 —
 ///    never silent; pre-`KTOT` skips remove the row from who as well,
 ///    so they surface as undercount, never false live.)
-/// 3. The residual is FOREIGN silent spills (257+ distinct identities
-///    filling both maps while ours stays intact): live is then emitted
+/// 3. The residual is FOREIGN silent spills (more distinct identities
+///    than rows, filling both maps while ours stays intact): live is then emitted
 ///    over a nonzero true gap, violating §5(d)-as-written. That is the
 ///    amended evaluation point, not a shipped hole: the loss is
 ///    terminally visible (sticky counters + gap) and fails the session
