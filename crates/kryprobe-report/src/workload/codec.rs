@@ -698,7 +698,7 @@ fn decode_consistency(value: Option<&Value>) -> Option<SnapshotConsistency> {
     }
 }
 
-fn decode_execution_kind(value: Option<&Value>) -> Option<ExecutionKind> {
+pub(crate) fn decode_execution_kind(value: Option<&Value>) -> Option<ExecutionKind> {
     match value?.as_str()? {
         "proc" => Some(ExecutionKind::Proc),
         "kthread" => Some(ExecutionKind::Kthread),
@@ -875,7 +875,7 @@ fn decode_container(obj: &Map<String, Value>) -> Option<ContainerRef> {
     })
 }
 
-fn decode_identity(value: &Value) -> Option<WorkloadIdentity> {
+pub(crate) fn decode_identity(value: &Value) -> Option<WorkloadIdentity> {
     let obj = value.as_object()?;
     let container = match obj.get("container") {
         None => None,
@@ -909,7 +909,7 @@ fn decode_identity(value: &Value) -> Option<WorkloadIdentity> {
     })
 }
 
-fn decode_evidence(value: &Value) -> Option<AttributionEvidence> {
+pub(crate) fn decode_evidence(value: &Value) -> Option<AttributionEvidence> {
     let obj = value.as_object()?;
     let validity = match obj.get("validity") {
         None => None,
