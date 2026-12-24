@@ -49,7 +49,9 @@ report is incomplete or could not be saved, it ends with 3 or 1.
 - **`report`** records the whole system for 60 seconds, or for `--duration`,
   and shows one table. With `--interval` it makes a report again and again, for
   hours or days: see [capture for hours or days](interval-capture.md).
-- **`watch`** is `report --interval 5s`.
+- **`watch`** is `report --interval 5s`. In a terminal, each table takes the place of the last one and
+  has as many rows as fit; a line that ends with `>` is cut. With `--json`, `--out` or a pipe, all is
+  written one after the other. To keep the tables in a terminal too, use `report --interval 5s`.
 - **`run`** starts a command in a cgroup of its own and records only that
   cgroup, so child processes belong to it, and nothing else does. It needs root.
   Under `sudo` the command runs as the user who called `sudo`. The report goes

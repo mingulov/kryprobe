@@ -556,7 +556,11 @@ fn capture(
         incomplete += u64::from(!interval.complete);
         time = end_time;
         start_ns = interval.end_ns;
-        if let Some(view) = output.human {
+        if let Some(mut view) = output.human {
+            if view.screen.is_some() {
+                // The window can have another size now.
+                view.screen = kryprobe_privilege::host::terminal_size();
+            }
             output
                 .sink
                 .write(&render_interval(&interval, &rows, &library_rows, view))

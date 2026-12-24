@@ -28,7 +28,11 @@ A smaller project: about 100,000 lines less, most of them tools for measuring an
   packages.
 - **Short pages** for [installation](docs/deployment.md), [problems](docs/runbook.md) and
   [the meaning of the numbers](docs/kcrypto-evidence.md), and a list of
-  [everything KryProbe reads](docs/kcrypto-capture-allowlist.md).
+  [everything KryProbe reads](docs/kcrypto-capture-allowlist.md). A new page says [what stays stable](docs/versioning.md).
+- **`watch` is a live view** in a terminal: each table takes the place of the last one and fits the window.
+- **An example** of a saved report is in the packages: `kryprobe report /usr/share/doc/kryprobe/docs/example.jsonl`.
+- **The installer** of the tar package says what to do next, has a short `--help`, and names the packages with the
+  programs that it needs.
 
 ### For developers
 

@@ -24,6 +24,8 @@ pub struct View {
     pub all: bool,
     /// Facts about the capture itself.
     pub verbose: bool,
+    /// Lines and columns of the terminal that the text must fit in.
+    pub screen: Option<(usize, usize)>,
 }
 
 /// A column of a table, without process ID, calls and bytes.
@@ -120,6 +122,8 @@ pub(super) struct Totals {
     inner_calls: u64,
     /// Calls that do not match the filter.
     filtered_calls: u64,
+    /// The most rows that there is room for on a screen.
+    room: Option<usize>,
 }
 
 /// What rows of the table differ in.
@@ -205,11 +209,16 @@ impl Totals {
         }
     }
 
+    fn rows_shown(&self) -> usize {
+        let limit = if self.view.all { usize::MAX } else { ROWS_MAX };
+        (self.rows.len().min(limit)).min(self.room.unwrap_or(limit))
+    }
+
     /// The most frequent calls first.
     pub(super) fn render(&self) -> String {
         let mut rows: Vec<_> = self.rows.iter().collect();
         rows.sort_by(|a, b| b.1.calls.cmp(&a.1.calls).then_with(|| a.0.cmp(b.0)));
-        let shown = if self.view.all { rows.len() } else { ROWS_MAX };
+        let shown = self.rows_shown();
         let hidden = rows.split_off(shown.min(rows.len()));
         let mut out = String::new();
         if rows.is_empty() {
@@ -423,17 +432,55 @@ pub fn render_interval(
     for loss in &interval.loss {
         let _ = writeln!(out, "  missing: {}", loss_text(&loss.reason, loss.count));
     }
+    let mut of_library = Totals::of_library(view);
+    of_library.add(library_rows);
+    if let Some((lines, _)) = view.screen {
+        // Two heads, the heading between them, and lines below the tables.
+        let room = lines.saturating_sub(out.lines().count() + 9);
+        let (first, second) = share(room, totals.rows_shown(), of_library.rows_shown());
+        (totals.room, of_library.room) = (Some(first), Some(second));
+    }
     out.push_str(&totals.render());
     if let Some(library) = &interval.library {
-        let mut totals = Totals::of_library(view);
-        totals.add(library_rows);
-        totals.leave_out(library.filtered_calls);
+        of_library.leave_out(library.filtered_calls);
         let _ = writeln!(out, "{LIBRARY_HEADING}");
-        out.push_str(&totals.render());
+        out.push_str(&of_library.render());
         if !library.functions_unavailable.is_empty() {
             let names = library.functions_unavailable.join(", ");
             let _ = writeln!(out, "  cannot be observed: {}", sanitize_cell(&names));
         }
+    }
+    match view.screen {
+        Some(size) => on_screen(&out, size),
+        None => out,
+    }
+}
+
+/// How many of `room` lines each of two tables gets. One that needs less than
+/// half leaves the rest to the other.
+fn share(room: usize, first: usize, second: usize) -> (usize, usize) {
+    let half = room / 2;
+    if first <= half {
+        (first, room - first)
+    } else if second <= half {
+        (room - second, second)
+    } else {
+        (half, room - half)
+    }
+}
+
+/// `text` in place of what the terminal shows now. A line that is too long
+/// would take the room of two, so it is cut and ends with `>`.
+fn on_screen(text: &str, (lines, columns): (usize, usize)) -> String {
+    let mut out = String::from("\x1b[H\x1b[J");
+    for line in text.lines().take(lines.saturating_sub(1)) {
+        if line.chars().count() > columns {
+            out.extend(line.chars().take(columns.saturating_sub(1)));
+            out.push('>');
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
     }
     out
 }
@@ -447,12 +494,56 @@ mod tests {
         wide: false,
         all: true,
         verbose: false,
+        screen: None,
     };
 
     fn table(rows: &[Calls], view: View) -> String {
         let mut totals = Totals::new(view);
         totals.add(rows);
         totals.render()
+    }
+
+    #[test]
+    fn a_screen_shows_both_tables_and_not_more_than_fits() {
+        // A number that is cut must not look like another number.
+        assert_eq!(
+            on_screen("ab\n1234\n12345\n", (9, 4)),
+            "\x1b[H\x1b[Jab\n1234\n123>\n"
+        );
+        assert_eq!(share(20, 3, 50), (3, 17));
+        assert_eq!(share(20, 50, 3), (17, 3));
+        assert_eq!(share(21, 50, 50), (10, 11));
+
+        let interval = super::super::reader::tests::interval_with_library();
+        let many = |name: &str| -> Vec<_> {
+            (0..40)
+                .map(|i| row(&format!("{name}-{i:02}-with-a-long-name"), 100 - i))
+                .collect()
+        };
+        let (api, library) = (many("api"), many("lib"));
+        let view = |screen| View {
+            screen,
+            ..View::default()
+        };
+        let text = render_interval(&interval, &api, &library, view(Some((24, 50))));
+        let text = text
+            .strip_prefix("\x1b[H\x1b[J")
+            .expect("clears the screen");
+        assert!(text.lines().count() < 24, "{text}");
+        assert!(
+            text.lines().all(|line| line.chars().count() <= 50),
+            "{text}"
+        );
+        for shown in [
+            "api-00",
+            "lib-00",
+            "more rows",
+            LIBRARY_HEADING.get(..40).unwrap(),
+        ] {
+            assert!(text.contains(shown), "{shown}: {text}");
+        }
+        let all = render_interval(&interval, &api, &library, view(None));
+        assert!(!all.contains('\x1b') && all.lines().count() > 60);
     }
 
     #[test]

@@ -296,6 +296,7 @@ mod tests {
         wide: false,
         all: true,
         verbose: false,
+        screen: None,
     };
 
     fn with_key(comm: &str, bits: u32) -> Calls {

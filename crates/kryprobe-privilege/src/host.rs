@@ -297,6 +297,22 @@ pub fn be_brief() {
     BRIEF.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Lines and columns of the terminal that standard output is, or `None` when it
+/// is none.
+#[must_use]
+pub fn terminal_size() -> Option<(usize, usize)> {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the kernel writes one `winsize` there.
+    let done = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) };
+    (done == 0 && size.ws_row > 0 && size.ws_col > 0)
+        .then(|| (size.ws_row.into(), size.ws_col.into()))
+}
+
 /// Whether [`be_brief`] was called.
 #[must_use]
 pub fn is_brief() -> bool {

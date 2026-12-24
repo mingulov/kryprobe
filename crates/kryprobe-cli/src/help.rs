@@ -126,9 +126,10 @@ exit codes: 0 complete; 3 something is missing, and the report says what;
 const WATCH: &str = "\
 usage: kryprobe watch [--interval T] [--duration T] [filters]
 
-Shows a table of the kernel's crypto calls every 5 seconds until Ctrl-C. It is
-`kryprobe report --interval 5s`, and takes the same options: see
-`kryprobe report --help`.
+Shows a table of the kernel's crypto calls every 5 seconds until Ctrl-C. In a
+terminal each table takes the place of the last one, with as many rows as fit.
+It takes the options of `kryprobe report --interval 5s`, which shows one table
+below the other: see `kryprobe report --help`.
 
 With --group-by, --workload-metadata or --kcrypto-profile request-lifecycle it
 shows one older report at the end, after at most one day.
