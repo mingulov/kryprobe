@@ -2,17 +2,18 @@
 //! Match a unique library function in kernel BTF. No runtime arguments are
 //! read. Split modules use their own concatenated ID/string space.
 use super::*;
-use kryprobe_abi::kcrypto_library::{LibraryFunction, RETURNS_BOOL, RETURNS_ERROR};
+use kryprobe_abi::kcrypto_library::{LibraryFunction, OF_CALLER, RETURNS_BOOL, RETURNS_ERROR};
 use std::collections::HashMap;
 
 /// Names of arguments that say how long the data is.
-const DATA_LENGTHS: [&str; 9] = [
+const DATA_LENGTHS: [&str; 10] = [
     "len",
     "data_len",
     "src_len",
     "crypt_len",
     "inlen",
     "in_len",
+    "message_len",
     "msg_len",
     "bytes",
     "nbytes",
@@ -21,6 +22,10 @@ const DATA_LENGTHS: [&str; 9] = [
 const KEY_LENGTHS: [&str; 5] = ["key_len", "raw_key_len", "keylen", "keysize", "pk_len"];
 /// Where a prepared key keeps its length.
 const KEY_LENGTH_IN: [(&str, &str); 2] = [("aes_enckey", "len"), ("crypto_aes_ctx", "key_length")];
+/// The type of an argument that is one of two kinds of prepared key. Both begin
+/// with the structure named here. The type information has a union without
+/// members for it, so its name is all there is.
+const EITHER_KEY: (&str, &str) = ("aes_encrypt_arg", "aes_enckey");
 /// Names of arguments that say how long the tag is.
 const TAG_LENGTHS: [&str; 2] = ["authtag_len", "authsize"];
 /// Where a prepared key keeps the length of the tag.
@@ -198,8 +203,9 @@ impl SplitBtf<'_, '_, '_, '_> {
         }
         let mut shape = LibraryFunction {
             arguments: p.vlen as u8,
-            known: 1,
+            known: OF_CALLER,
             pieces: 1,
+            keys: 1,
             ..LibraryFunction::default()
         };
         if p.size_or_type != 0 {
@@ -235,15 +241,19 @@ impl SplitBtf<'_, '_, '_, '_> {
                 }
                 continue;
             }
-            // One of two kinds of prepared key, which begin in the same way.
-            let pointer = match record.kind == KIND_UNION && record.vlen > 0 {
-                true => self.aux_u32(id, 1)?,
-                false => kind,
-            };
-            let Some(target) = self.pointee(pointer)?.filter(|_| shape.key_in == 0) else {
+            if shape.key_in != 0 {
+                continue;
+            }
+            if self.name_is(kind, EITHER_KEY.0)? {
+                if let Some(offset) = self.offset_inside(EITHER_KEY.1, &KEY_LENGTH_IN) {
+                    (shape.key_in, shape.key_in_offset) = (position, offset);
+                }
+                continue;
+            }
+            let Some(target) = self.pointee(kind)? else {
                 continue;
             };
-            let length = |target| self.first_inside(target, &KEY_LENGTH_IN, 0);
+            let length = |target| self.first_inside(target, &KEY_LENGTH_IN, false, 0);
             let (key_via, key) = match length(target) {
                 Some(_) => (0, target),
                 None => self.key_behind(target)?.unwrap_or((0, target)),
@@ -252,7 +262,8 @@ impl SplitBtf<'_, '_, '_, '_> {
                 shape.key_in = position;
                 shape.key_via = key_via;
                 shape.key_in_offset = offset;
-                shape.tag_in_offset = self.first_inside(key, &TAG_LENGTH_IN, 0).unwrap_or(0);
+                shape.tag_in_offset =
+                    (self.first_inside(key, &TAG_LENGTH_IN, false, 0)).unwrap_or(0);
             }
         }
         Ok(shape)
@@ -485,14 +496,26 @@ mod tests {
         rec(&mut t, names.at("aes_gcm_key"), 4, 16, 2, &gcm); // #6
         rec(&mut t, 0, 2, 5, 0, &[]); // #7 aes_enckey *
         rec(&mut t, 0, 2, 6, 0, &[]); // #8 aes_gcm_key *
-        rec(&mut t, 0, 5, 8, 1, &[names.at("enc_key"), 7, 0]); // #9 union
+        rec(&mut t, 0, 5, 8, 0, &[]); // #9 union, without members in all kernels
         rec(&mut t, names.at("aes_encrypt_arg"), 8, 9, 0, &[]); // #10
         rec(&mut t, names.at("shash_desc"), 4, 8, 0, &[]); // #11
         rec(&mut t, 0, 2, 11, 0, &[]); // #12 shash_desc *
         let stream = [names.at("partial"), 1, 0, names.at("key"), 8, 64];
         rec(&mut t, names.at("aes_gcm_ctx"), 4, 16, 2, &stream); // #13
         rec(&mut t, 0, 2, 13, 0, &[]); // #14 aes_gcm_ctx *
-        let mut id = 14;
+        // The state of a cipher, with as many elements as a prepared key has
+        // bytes: none of them is a length.
+        rec(&mut t, names.at("u32"), 1, 4, 0, &[32]); // #15
+        rec(&mut t, 0, 3, 0, 0, &[15, 1, 8]); // #16 u32[8]
+        rec(&mut t, names.at("u8"), 1, 1, 0, &[8]); // #17
+        rec(&mut t, 0, 3, 0, 0, &[17, 1, 8]); // #18 u8[8]
+        let arc4 = [names.at("S"), 16, 0];
+        rec(&mut t, names.at("arc4_ctx"), 4, 32, 1, &arc4); // #19
+        rec(&mut t, 0, 2, 19, 0, &[]); // #20 arc4_ctx *
+        let bytes = [names.at("block"), 18, 0];
+        rec(&mut t, names.at("other_ctx"), 4, 8, 1, &bytes); // #21
+        rec(&mut t, 0, 2, 21, 0, &[]); // #22 other_ctx *
+        let mut id = 22;
         let mut define = |symbol: &str, result: u32, arguments: &[(&str, u32)]| {
             let words: Vec<_> = arguments
                 .iter()
@@ -525,6 +548,8 @@ mod tests {
                 ("data_len", 1),
             ],
         );
+        define("arc4_crypt", 0, &[("ctx", 20), ("out", 4), ("len", 1)]);
+        define("sm3_update", 0, &[("ctx", 22), ("data", 4), ("len", 1)]);
         define("sha256", 0, &[("desc", 12), ("len", 1)]);
         define("nh", 0, &[("key", 4)]);
         define("nh", 0, &[("key", 4)]);
@@ -539,14 +564,17 @@ mod tests {
             "aes_gcm_preparekey",
             "aes_ecb_encrypt",
             "hmac_sha256_usingrawkey",
+            "arc4_crypt",
+            "sm3_update",
             "sha256",
             "nh",
             "missing",
         ];
         let found = view.library_functions(&wanted, false).unwrap();
         let shape = LibraryFunction {
-            known: 1,
+            known: OF_CALLER,
             pieces: 1,
+            keys: 1,
             ..LibraryFunction::default()
         };
         assert_eq!(
@@ -610,9 +638,18 @@ mod tests {
                 }
             )
         );
+        // Secret state is never taken for the length of a key.
+        for name in ["arc4_crypt", "sm3_update"] {
+            let shape = &found[name].as_ref().unwrap().1;
+            assert_eq!((shape.data_len, shape.key_in), (3, 0), "{name}");
+        }
+        // Bytes can be such a structure where one is known to be: in the
+        // context of a driver. Numbers of four bytes never are.
+        assert_eq!(view.offset_inside("other_ctx", &KEY_LENGTH_IN), Some(4));
+        assert_eq!(view.offset_inside("arc4_ctx", &KEY_LENGTH_IN), None);
         // One belongs to the crypto API, one is there twice.
         assert!(found["nh"].is_err());
-        assert_eq!(found.len(), 6);
+        assert_eq!(found.len(), 8);
         assert!(view.library_functions(&wanted, true).unwrap().is_empty());
     }
 

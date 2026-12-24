@@ -20,7 +20,7 @@ pub struct LibraryFunction {
     pub key_in: u8,
     /// [`RETURNS_ERROR`], [`RETURNS_BOOL`] or 0 for nothing.
     pub returns: u8,
-    /// 0 when nothing was filled in.
+    /// [`OF_CALLER`], [`OF_NOBODY`], or 0 when nothing was filled in.
     pub known: u8,
     /// So many pieces of data with this length.
     pub pieces: u8,
@@ -38,9 +38,16 @@ pub struct LibraryFunction {
     pub tag_bytes: u16,
     /// Position of the length of the tag.
     pub tag_len: u8,
-    /// Always 0.
-    pub _pad: u8,
+    /// The structure at `key_in` has so many keys, with the length of one.
+    pub keys: u8,
 }
+
+/// Each caller of this function has rows of its own.
+pub const OF_CALLER: u8 = 1;
+/// The kernel calls this function for itself, whatever process runs: the rows
+/// have no process. BLAKE2s, which the random number generator uses whenever a
+/// process ends.
+pub const OF_NOBODY: u8 = 2;
 
 /// The function returns 0, or a negative error.
 pub const RETURNS_ERROR: u8 = 1;
@@ -67,6 +74,7 @@ impl LibraryFunction {
         bytes[16..20].copy_from_slice(&self.tag_in_offset.to_le_bytes());
         bytes[20..22].copy_from_slice(&self.tag_bytes.to_le_bytes());
         bytes[22] = self.tag_len;
+        bytes[23] = self.keys;
         bytes
     }
 }
@@ -120,13 +128,13 @@ mod tests {
             tag_in_offset: 0x0506_0708,
             tag_bytes: 16,
             tag_len: 4,
-            _pad: 0,
+            keys: 2,
         };
         assert_eq!(size_of::<LibraryFunction>(), 24);
         assert_eq!(
             function.to_bytes(),
             [
-                7, 3, 0, 5, 2, 1, 1, 9, 4, 3, 2, 1, 32, 0, 0, 0, 8, 7, 6, 5, 16, 0, 4, 0
+                7, 3, 0, 5, 2, 1, 1, 9, 4, 3, 2, 1, 32, 0, 0, 0, 8, 7, 6, 5, 16, 0, 4, 2
             ]
         );
     }

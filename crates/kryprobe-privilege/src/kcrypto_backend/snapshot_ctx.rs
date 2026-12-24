@@ -12,6 +12,7 @@ use super::SnapshotError;
 use crate::btf_resolve::ConfiguredKcrypto;
 use crate::fd::OwnedFd;
 use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
+use kryprobe_abi::kcrypto_agg::KPROG_LIBRARY;
 use kryprobe_abi::kcrypto_ctx::{
     KCTX_DROPS_SLOTS, KCTX_KEY_SIZE, KCtxKey, VCTX_SIZE, VCtx, kctx_key_from_bytes, try_fold_vctx,
     vctx_from_bytes,
@@ -125,9 +126,22 @@ pub(crate) fn caller_rows(table: &OwnedFd) -> Result<Vec<CtxSnapshot>, SnapshotE
 /// refuses with `EOVERFLOW` (ADR-0008 §(e), same contract as
 /// [`sum_u64_lanes`]).
 pub(crate) fn read_kctx_drops(maps: &ConfiguredKcrypto) -> Result<u64, SnapshotError> {
+    sum_kctx_drops(maps, 0..KCTX_DROPS_SLOTS)
+}
+
+/// The two parts of [`read_kctx_drops`]: for the crypto API, and for its library.
+pub(crate) fn read_drops_by_table(maps: &ConfiguredKcrypto) -> Result<(u64, u64), SnapshotError> {
+    let api = sum_kctx_drops(maps, 0..KPROG_LIBRARY)?;
+    Ok((api, sum_kctx_drops(maps, KPROG_LIBRARY..KCTX_DROPS_SLOTS)?))
+}
+
+fn sum_kctx_drops(
+    maps: &ConfiguredKcrypto,
+    programs: std::ops::Range<u32>,
+) -> Result<u64, SnapshotError> {
     let (ncpu, value_len) = percpu_buffer_len(8)?;
     let mut total = 0u64;
-    for prog in 0..KCTX_DROPS_SLOTS {
+    for prog in programs {
         // SAFETY: KCTX_DROPS is PerCpuArray<u64> with one slot per
         // program (bpf-kcrypto map def); value_len is ncpu * 8.
         let raw = unsafe {

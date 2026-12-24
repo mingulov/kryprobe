@@ -2406,7 +2406,7 @@ impl SplitBtf<'_, '_, '_, '_> {
                 .map(|(_, id)| id)
                 .collect();
         }
-        let mut found = ids.into_iter().map(|id| self.first_inside(id, wanted, 0));
+        let mut found = (ids.into_iter()).map(|id| self.first_inside(id, wanted, true, 0));
         let first = found.next()??;
         found.all(|other| other == Some(first)).then_some(first)
     }
@@ -2416,7 +2416,15 @@ impl SplitBtf<'_, '_, '_, '_> {
             .is_ok_and(|name| name == want.as_bytes())
     }
 
-    fn first_inside(&self, id: u32, wanted: &[(&str, &str)], depth: usize) -> Option<u32> {
+    /// `bytes_too`: bytes with the size of a wanted struct are one. Only right
+    /// where such a struct is known to be there.
+    fn first_inside(
+        &self,
+        id: u32,
+        wanted: &[(&str, &str)],
+        bytes_too: bool,
+        depth: usize,
+    ) -> Option<u32> {
         if depth > DESCENT_CAP {
             return None;
         }
@@ -2445,7 +2453,8 @@ impl SplitBtf<'_, '_, '_, '_> {
                             }
                         }
                         None => {
-                            if let Some(inside) = self.first_inside(inner, wanted, depth + 1) {
+                            let inside = self.first_inside(inner, wanted, bytes_too, depth + 1);
+                            if let Some(inside) = inside {
                                 return start.checked_add(inside);
                             }
                         }
@@ -2454,7 +2463,12 @@ impl SplitBtf<'_, '_, '_, '_> {
                 None
             }
             // Room for a struct, as bytes: `u8 raw_ctx[sizeof(struct x)]`.
-            KIND_ARRAY => {
+            KIND_ARRAY if bytes_too => {
+                let element = self.chase(self.aux_u32(id, 0).ok()?).ok()?;
+                let (Routed::Base(rec) | Routed::Module(rec)) = self.rec(element).ok()?;
+                if rec.kind != KIND_INT || rec.size_or_type != 1 {
+                    return None;
+                }
                 let bytes = self.aux_u32(id, 2).ok()?;
                 wanted.iter().find_map(|(of, member)| {
                     let root = self.base.find_struct(of).ok()?;

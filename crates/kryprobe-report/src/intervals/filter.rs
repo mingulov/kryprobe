@@ -168,8 +168,8 @@ impl Filter {
 impl Field {
     /// Whether the row says what this filter looks at.
     fn is_known(self, row: &Calls) -> bool {
-        // Work in a softirq belongs to no process and no cgroup.
-        let of_nobody = row.context == "softirq";
+        // Such work belongs to no process and no cgroup.
+        let of_nobody = row.is_of_nobody();
         match self {
             Self::Cgroup | Self::Container | Self::Service => {
                 of_nobody || row.cgroup_path.is_some()
@@ -185,8 +185,7 @@ impl Field {
 
     fn matches(self, value: &str, row: &Calls) -> bool {
         let name = |text: Option<&str>| text.is_some_and(|text| like(value, text));
-        // Work in a softirq belongs to no process.
-        let nobody = row.context == "softirq";
+        let nobody = row.is_of_nobody();
         match self {
             Self::Algorithm => like(value, &row.algorithm),
             Self::Cgroup => row.cgroup_path.as_deref().is_some_and(|path| {
@@ -353,6 +352,15 @@ mod tests {
             assert!(!matches(&[values], &row), "{values:?}");
         }
         assert!(matches(&[("comm", "(softirq)")], &row));
+        // The kernel hashes for itself in whatever process runs.
+        row.context = "process".to_owned();
+        for values in [("pid", "0"), ("uid", "4294967295"), ("cgroup", "/")] {
+            assert!(!matches(&[values], &row), "{values:?}");
+        }
+        assert!(matches(&[("comm", "(kernel)")], &row));
+        let mut filter = Filter::default();
+        filter.add("service", "job.service").expect("filter");
+        assert_eq!(filter.verdict(&row), Verdict::LeftOut, "known, not unknown");
     }
 
     #[test]

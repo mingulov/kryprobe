@@ -420,14 +420,24 @@ impl ContextCapacity {
             .unwrap_or(Self::OBJECT)
     }
 
-    /// The same with room for callers of the crypto library: a quarter, because
-    /// few programs cause calls there, and nothing on kernels without it.
+    /// The same with room for callers of the crypto library: for as many as the
+    /// other tables have, or for a half or a quarter when that would take more
+    /// than half of [`Self::BUDGET_BYTES`] on a host with `cpus` possible CPUs.
     #[must_use]
-    pub fn with_library(self) -> Self {
-        Self {
-            library: self.ctx / 4,
-            ..self
-        }
+    pub fn with_library(self, cpus: u32) -> Self {
+        let bytes = |rows| {
+            let library = Self {
+                ctx: rows,
+                who: rows,
+                library: 1,
+            };
+            library.bytes(cpus)
+        };
+        let library = [self.ctx, self.ctx / 2]
+            .into_iter()
+            .find(|rows| bytes(*rows) <= Self::BUDGET_BYTES / 2)
+            .unwrap_or(self.ctx / 4);
+        Self { library, ..self }
     }
 
     /// Bytes of keys and per-CPU values when both tables are full.
@@ -838,6 +848,10 @@ mod capacity_tests {
             assert_eq!((size.ctx, size.who), (rows, rows), "{cpus} CPUs");
         }
         assert_eq!(ContextCapacity::for_cpus(1024), ContextCapacity::OBJECT);
+        for (cpus, rows) in [(1, 16_384), (17, 16_384), (18, 8192), (64, 4096)] {
+            let size = ContextCapacity::for_cpus(cpus).with_library(cpus);
+            assert_eq!(size.library, rows, "{cpus} CPUs");
+        }
         for cpus in 1..=4096 {
             let size = ContextCapacity::for_cpus(cpus);
             assert!(size.ctx >= ContextCapacity::OBJECT.ctx);

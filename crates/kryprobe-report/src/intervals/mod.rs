@@ -237,6 +237,12 @@ impl Calls {
     pub fn is_outer(&self) -> bool {
         self.inner != Some(true)
     }
+
+    /// Whether the kernel made these calls for no process: in a softirq, or for
+    /// itself in a function like those of BLAKE2s.
+    pub(crate) fn is_of_nobody(&self) -> bool {
+        self.context == "softirq" || self.uid == u32::MAX
+    }
 }
 
 /// `driver`: facts from `/proc/crypto`, before the first `interval` record of
@@ -322,6 +328,10 @@ pub struct LibraryTotals {
     pub inner_calls: u64,
     /// Calls that do not match the filters, without inner ones.
     pub filtered_calls: u64,
+    /// Functions of a module that was loaded in this interval and that cannot be
+    /// observed. Like those in [`Library`], from now on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions_unavailable: Vec<String>,
 }
 
 /// Probe runs that the kernel skipped at one function.
@@ -348,6 +358,9 @@ pub struct Loss {
 pub enum LossReason {
     /// Calls without a row because the caller table was full.
     CallerTableFull,
+    /// The same for the table of the crypto library only: the rows of the crypto
+    /// API are complete.
+    LibraryCallerTableFull,
     /// The algorithm table is full: calls of new algorithms have no row.
     AlgorithmTableFull,
     /// Queued calls whose algorithm could not be read safely.
@@ -377,6 +390,7 @@ impl LossReason {
     pub fn as_str(&self) -> &str {
         match self {
             Self::CallerTableFull => "caller_table_full",
+            Self::LibraryCallerTableFull => "library_caller_table_full",
             Self::AlgorithmTableFull => "algorithm_table_full",
             Self::UnnamedQueued => "unnamed_queued",
             Self::UnreadableCalls => "unreadable_calls",
@@ -394,6 +408,7 @@ impl From<String> for LossReason {
     fn from(word: String) -> Self {
         [
             Self::CallerTableFull,
+            Self::LibraryCallerTableFull,
             Self::AlgorithmTableFull,
             Self::UnnamedQueued,
             Self::UnreadableCalls,

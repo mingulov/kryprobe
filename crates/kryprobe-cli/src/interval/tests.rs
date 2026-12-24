@@ -976,6 +976,7 @@ fn a_hash_without_its_update_function_has_unknown_bytes() {
         algorithm: "sha256".to_owned(),
         driver: None,
         library_function: None,
+        bytes_known: true,
     };
     assert!(!shows_bytes(&setup, &identity("shash", "final")));
     assert!(shows_bytes(&setup, &identity("shash", "digest")));
@@ -1058,4 +1059,80 @@ fn a_module_that_is_loaded_later_makes_its_interval_incomplete() {
         count: Some(3),
     };
     assert_eq!(intervals(&text)[0].loss, [late]);
+}
+
+/// A function that cannot be observed is no loss, but it has a name.
+#[test]
+fn hidden_functions_of_a_later_module_are_named_once() {
+    let hides = |names: &[&str], late_hooks| {
+        let mut reading = reading(&[]);
+        reading.library_unavailable = names.iter().map(|name| (*name).to_owned()).collect();
+        reading.losses.late_hooks = late_hooks;
+        reading
+    };
+    let both = ["aes_ccm_encrypt", "chacha20poly1305_encrypt"];
+    let readings = vec![
+        hides(&both[..1], 0),
+        hides(&both, 1),
+        hides(&both, 1),
+        hides(&both, 1),
+    ];
+    let observed = Setup {
+        library: Some((90, vec!["aes_ccm_encrypt".to_owned()])),
+        ..setup(Some(30))
+    };
+    let now = Cell::new(0);
+    let (_, text) = play(&observed, &mut Script::new(&now, readings.clone()), None);
+    let named: Vec<_> = intervals(&text)
+        .into_iter()
+        .map(|one| {
+            let library = one.library.expect("observed");
+            (one.complete, library.functions_unavailable)
+        })
+        .collect();
+    let new = vec!["chacha20poly1305_encrypt".to_owned()];
+    assert_eq!(named, [(false, new), (true, vec![]), (true, vec![])]);
+    let text = summary(&text).expect("valid").render();
+    assert!(
+        text.contains("cannot be observed: 2 (-v names them)"),
+        "{text}"
+    );
+    // Somebody who looks at tables sees the name too.
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, readings);
+    let mut clock = FakeClock {
+        now: script.now,
+        signal_at_ns: None,
+        begun_at_ns: None,
+    };
+    let mut out = Vec::new();
+    let view = Some(View::default());
+    let sink = Sink::Stdout(&mut out);
+    drive(&observed, &mut script, &mut clock, sink, view).expect("finished");
+    let text = String::from_utf8(out).expect("text");
+    let line = "  cannot be observed: chacha20poly1305_encrypt\n";
+    assert_eq!(text.matches(line).count(), 1, "{text}");
+}
+
+#[test]
+fn a_function_that_does_not_say_how_much_data_it_gets_has_unknown_bytes() {
+    let with = |bytes_known| {
+        let mut last = reading(&[library_caller(1, 3)]);
+        for identity in last.identities.values_mut() {
+            identity.bytes_known = bytes_known;
+        }
+        let observed = Setup {
+            library: Some((90, Vec::new())),
+            ..setup(Some(10))
+        };
+        let now = Cell::new(0);
+        let mut script = Script::new(&now, vec![reading(&[]), last]);
+        let (_, text) = play(&observed, &mut script, None);
+        let bytes = records(&text).into_iter().find_map(|record| match record {
+            IntervalRecord::LibraryCalls(row) => Some(row.bytes),
+            _ => None,
+        });
+        bytes.expect("a row")
+    };
+    assert_eq!((with(true), with(false)), (Some(48), None));
 }

@@ -62,6 +62,7 @@ pub(super) fn reading(callers: &[CtxSnapshot]) -> CumulativeReading {
         algorithm: "sha256".to_owned(),
         driver: None,
         library_function: Some("sha256"),
+        bytes_known: true,
     };
     CumulativeReading {
         read_start_ns: 0,
@@ -78,6 +79,7 @@ pub(super) fn reading(callers: &[CtxSnapshot]) -> CumulativeReading {
                     algorithm: "cbc(aes)".to_owned(),
                     driver: Some("cbc-aes-aesni".to_owned()),
                     library_function: None,
+                    bytes_known: true,
                 },
             ),
             (LIBRARY_ROW, library),
@@ -92,6 +94,7 @@ pub(super) fn reading(callers: &[CtxSnapshot]) -> CumulativeReading {
             ..LossTotals::default()
         },
         skipped_at: BTreeMap::new(),
+        library_unavailable: Vec::new(),
     }
 }
 

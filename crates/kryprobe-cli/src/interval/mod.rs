@@ -24,7 +24,7 @@ use kryprobe_report::intervals::{
 use ledger::{Change, Ledger};
 use sink::{Destination, Sink};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const NANOS: u64 = 1_000_000_000;
 
@@ -141,6 +141,9 @@ struct Output<'a, 'out> {
     monotonic_ns: u64,
     calls_before_start: u64,
     library_calls_before_start: u64,
+    /// Functions of the crypto library that cannot be observed. More can come
+    /// with a module.
+    library_unavailable: BTreeSet<String>,
     waiting: &'a mut Waiting,
     /// The user knows that the capture goes on in a file with another name.
     noted_old_file: bool,
@@ -174,9 +177,9 @@ impl Output<'_, '_> {
             arch: Some(std::env::consts::ARCH.to_owned()),
             fips: setup.fips.clone(),
             filters: (!setup.filter.is_empty()).then(|| setup.filter.describe()),
-            library: (setup.library.as_ref()).map(|(observed, unavailable)| Library {
+            library: (setup.library.as_ref()).map(|(observed, _)| Library {
                 functions_observed: *observed,
-                functions_unavailable: unavailable.clone(),
+                functions_unavailable: self.library_unavailable.iter().cloned().collect(),
                 calls_before_start: self.library_calls_before_start,
             }),
         })
@@ -315,6 +318,8 @@ struct Collected {
     identities: HashMap<u64, CallIdentity>,
     loss: Vec<Loss>,
     missed: BTreeMap<String, u64>,
+    /// What was not known at the start.
+    library_unavailable: Vec<String>,
 }
 
 #[derive(Default)]
@@ -418,6 +423,9 @@ fn capture(
         monotonic_ns: begin_ns,
         calls_before_start: first.total_calls,
         library_calls_before_start: first.library_calls,
+        library_unavailable: (setup.library.iter())
+            .flat_map(|(_, unavailable)| unavailable.iter().cloned())
+            .collect(),
         waiting,
         noted_old_file: false,
     };
@@ -475,6 +483,11 @@ fn capture(
             .advance(reading, process_gone)
             .map_err(LiveError::Internal)?;
         collected.add(counters, reading, &change)?;
+        for name in &reading.library_unavailable {
+            if output.library_unavailable.insert(name.clone()) {
+                collected.library_unavailable.push(name.clone());
+            }
+        }
         if counters.switched_off() {
             collected.lose(&Loss {
                 reason: LossReason::HooksNotAttached,
@@ -498,6 +511,7 @@ fn capture(
         }
         let mut loss = std::mem::take(&mut whole.loss);
         let missed = std::mem::take(&mut whole.missed);
+        let library_unavailable = std::mem::take(&mut whole.library_unavailable);
         let (mut library_rows, mut rows): (Vec<_>, Vec<_>) = (rows(setup, seq, whole, counters)?
             .into_iter())
         .partition(|row| row.function.is_some());
@@ -519,6 +533,7 @@ fn capture(
             calls: sum(&library_rows, false),
             inner_calls: sum(&library_rows, true),
             filtered_calls: filtered_library_calls,
+            functions_unavailable: library_unavailable,
         });
         let interval = Interval {
             schema: INTERVALS_V2.to_owned(),
@@ -659,7 +674,7 @@ fn rows(
             result: identity.result.to_owned(),
             context: identity.context.to_owned(),
             calls: row.calls,
-            bytes: shows_bytes(setup, identity).then_some(row.bytes),
+            bytes: (identity.bytes_known && shows_bytes(setup, identity)).then_some(row.bytes),
             tgid: key.tgid,
             comm: caller.command,
             uid: key.uid,

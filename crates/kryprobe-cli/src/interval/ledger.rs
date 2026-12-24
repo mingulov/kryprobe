@@ -155,6 +155,7 @@ impl Ledger {
             .sum::<i128>()
             + i128::from(self.retired_calls)
             + i128::from(last.reading.losses.caller_table_full)
+            + i128::from(last.reading.losses.library_table_full)
             + i128::from(last.reading.losses.unnamed_queued);
         last.quiescent
             .then(|| {
@@ -181,6 +182,10 @@ impl Ledger {
         lost(
             LossReason::CallerTableFull,
             grown(old.caller_table_full, new.caller_table_full)?,
+        );
+        lost(
+            LossReason::LibraryCallerTableFull,
+            grown(old.library_table_full, new.library_table_full)?,
         );
         if reading.identity_table_full || reading.identity_overflows > 0 {
             lost(LossReason::AlgorithmTableFull, None);
@@ -352,7 +357,7 @@ mod tests {
         assert_eq!(ledger.unexplained_calls(&last), Some(0));
         last.reading.total_calls = 9;
         assert_eq!(ledger.unexplained_calls(&last), Some(2));
-        last.reading.losses.caller_table_full = 1;
+        last.reading.losses.library_table_full = 1;
         last.reading.losses.unnamed_queued = 1;
         assert_eq!(ledger.unexplained_calls(&last), Some(0));
         last.reading.total_calls = 8;
@@ -364,9 +369,12 @@ mod tests {
     #[test]
     fn each_loss_is_reported_in_the_interval_in_which_it_grew() {
         type Set = fn(&mut CumulativeReading);
-        let cases: [(LossReason, Set); 5] = [
+        let cases: [(LossReason, Set); 6] = [
             (LossReason::CallerTableFull, |r| {
                 r.losses.caller_table_full += 3
+            }),
+            (LossReason::LibraryCallerTableFull, |r| {
+                r.losses.library_table_full += 3;
             }),
             (LossReason::UnnamedQueued, |r| r.losses.unnamed_queued += 3),
             (LossReason::UnreadableCalls, |r| {

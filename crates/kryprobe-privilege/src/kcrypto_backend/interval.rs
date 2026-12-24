@@ -6,11 +6,11 @@
 //! It never resets a counter.
 
 use super::session::{ConfiguredSession, SessionPhase, configured, protocol};
-use super::snapshot_ctx::caller_rows;
+use super::snapshot_ctx::{caller_rows, read_drops_by_table};
 use super::snapshot_who::{join_stack, read_kqskip};
 use super::{
     CtxSnapshot, KCryptoBackend, KDROP_DESTROY, MissTerminal, join_agg_miss_deltas,
-    miss_terminal_from_join, observe, snapshot_agg_misses, snapshot_ctx_rows, snapshot_drops,
+    miss_terminal_from_join, observe, snapshot_agg_misses, snapshot_drops,
 };
 use crate::btf_resolve::{ConfiguredKcrypto, KCRYPTO_TWIN_SECTIONS};
 use crate::call_origin::{Origin, Origins};
@@ -83,12 +83,25 @@ pub struct CallIdentity {
     pub driver: Option<String>,
     /// The function of the crypto library; `None` for the crypto API.
     pub library_function: Option<&'static str>,
+    /// `false`: these calls work on data, but nothing says how much.
+    pub bytes_known: bool,
 }
+
+/// Operations of library functions that get no data.
+const WITHOUT_DATA: [&str; 7] = [
+    "decrypt-final",
+    "derive",
+    "encrypt-final",
+    "final",
+    "generate",
+    "init",
+    "setkey",
+];
 
 impl CallIdentity {
     /// What a row of the crypto library is about, `None` when its number is
-    /// unknown.
-    fn of_library(kh: u64) -> Option<Self> {
+    /// unknown. `has_length`: whether this function says how long its data is.
+    fn of_library(kh: u64, has_length: impl Fn(u16) -> bool) -> Option<Self> {
         let call = LibraryCall::of_hash(kh);
         let function = library_calls::function(call.function)?;
         Some(Self {
@@ -99,6 +112,7 @@ impl CallIdentity {
             algorithm: function.algorithm.to_owned(),
             driver: None,
             library_function: Some(function.symbol),
+            bytes_known: WITHOUT_DATA.contains(&function.operation) || has_length(call.function),
         })
     }
 
@@ -121,6 +135,8 @@ impl CallIdentity {
 pub struct LossTotals {
     /// Counted calls that got no row because the caller table was full.
     pub caller_table_full: u64,
+    /// The same for the caller table of the crypto library.
+    pub library_table_full: u64,
     /// Probe runs that could not read what they needed to count a call.
     pub unreadable_calls: u64,
     /// Queued calls that were counted without a name.
@@ -130,8 +146,8 @@ pub struct LossTotals {
     pub skipped_runs: Option<u64>,
     /// The same at functions of the crypto library.
     pub skipped_library_runs: Option<u64>,
-    /// Functions of the crypto library that got their hook only after their
-    /// module was loaded.
+    /// Functions of the crypto library in modules that were loaded meanwhile:
+    /// they got their hook late, or none.
     pub late_hooks: u64,
 }
 
@@ -160,6 +176,9 @@ pub struct CumulativeReading {
     pub losses: LossTotals,
     /// Skipped probe runs of each kernel function with some.
     pub skipped_at: BTreeMap<String, u64>,
+    /// Functions of the crypto library that cannot be observed. More can come
+    /// with a module.
+    pub library_unavailable: Vec<String>,
 }
 
 /// The last reading, taken after the hooks were detached.
@@ -189,9 +208,10 @@ fn read_all(
     skipped: Option<Skipped>,
     identity_overflows: u64,
 ) -> Result<CumulativeReading, String> {
-    let (mut callers, caller_table_full) =
-        snapshot_ctx_rows(sensor).map_err(|err| err.to_string())?;
+    let mut callers = caller_rows(&sensor.loaded.maps.ctx).map_err(|err| err.to_string())?;
     let library = caller_rows(&sensor.loaded.maps.library).map_err(|err| err.to_string())?;
+    let (caller_table_full, library_table_full) =
+        read_drops_by_table(sensor).map_err(|err| err.to_string())?;
     let tables = read_running_tables(sensor).map_err(|err| err.to_string())?;
     let mut identities = HashMap::with_capacity(tables.rows.len());
     for row in &tables.rows {
@@ -218,12 +238,17 @@ fn read_all(
                 algorithm: observe::name_from_words(&alg),
                 driver: (!driver.is_empty()).then_some(driver),
                 library_function: None,
+                bytes_known: true,
             },
         );
     }
+    let has_length = |number| {
+        let hooks = sensor.library.as_ref();
+        hooks.is_some_and(|hooks| hooks.has_length(number))
+    };
     for row in &library {
         let kh = row.key.kh;
-        let identity = CallIdentity::of_library(kh)
+        let identity = CallIdentity::of_library(kh, has_length)
             .ok_or_else(|| format!("library row {kh:#x} has no function"))?;
         identities.insert(kh, identity);
     }
@@ -242,6 +267,7 @@ fn read_all(
         library_calls: tables.library_calls,
         losses: LossTotals {
             caller_table_full,
+            library_table_full,
             unreadable_calls: drops[..KDROP_DESTROY]
                 .iter()
                 .fold(0, |sum, n| sum.saturating_add(*n)),
@@ -255,6 +281,8 @@ fn read_all(
             runs.api.append(&mut runs.library);
             runs.api
         }),
+        library_unavailable: (sensor.library.as_ref())
+            .map_or_else(Vec::new, LibraryHooks::unavailable),
     })
 }
 
@@ -629,6 +657,7 @@ mod tests {
                 algorithm: String::new(),
                 driver: None,
                 library_function: None,
+                bytes_known: true,
             };
             assert_eq!(identity.hook(), function);
         }

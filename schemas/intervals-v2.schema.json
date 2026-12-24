@@ -363,7 +363,12 @@
             "rows": {"$ref": "#/$defs/count"},
             "calls": {"$ref": "#/$defs/count"},
             "inner_calls": {"$ref": "#/$defs/count"},
-            "filtered_calls": {"$ref": "#/$defs/count"}
+            "filtered_calls": {"$ref": "#/$defs/count"},
+            "functions_unavailable": {
+              "description": "Functions of a module that was loaded in this interval and that cannot be observed. Without this field there are none",
+              "type": "array",
+              "items": {"type": "string"}
+            }
           }
         }
       },
@@ -379,6 +384,7 @@
           "type": "string",
           "examples": [
             "caller_table_full",
+            "library_caller_table_full",
             "algorithm_table_full",
             "unnamed_queued",
             "unreadable_calls",

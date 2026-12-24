@@ -275,7 +275,7 @@ fn configure(
     let cpus = kryprobe_privilege::mapops::possible_cpus().ok();
     let mut capacity = live::context_capacity(false, cpus);
     if request.library {
-        capacity = capacity.with_library();
+        capacity = capacity.with_library(cpus.unwrap_or(u32::MAX));
     }
     concrete.stage_session_inputs(object);
     concrete.stage_context_capacity(capacity);
@@ -365,6 +365,15 @@ fn observe(
         process_gone: host::in_initial_pid_namespace()
             .then_some(&host::process_is_gone as &dyn Fn(u32) -> bool),
     };
+    let hidden = (setup.library.as_ref()).map_or(0, |(_, unavailable)| unavailable.len());
+    if request.tables.is_some_and(|view| !view.verbose) && hidden > 0 {
+        // A capture without intervals says it in its report.
+        kryprobe_privilege::note!(
+            "{}: functions of the crypto library that cannot be observed here: {hidden} (-v names \
+             them)",
+            request.command
+        );
+    }
     let seen_off = Cell::new(false);
     let mut counters = LiveCounters {
         backend: concrete,

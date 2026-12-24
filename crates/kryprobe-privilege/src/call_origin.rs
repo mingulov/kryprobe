@@ -329,9 +329,17 @@ impl CallOrigin {
 }
 
 /// Whether this function only passes a call on: another way to make it, for the
-/// convenience of the caller.
+/// convenience of the caller. No hook counts these, so a call inside of them is
+/// inside of nothing that a report shows.
 fn is_other_name(function: &str) -> bool {
-    function.starts_with("crypto_alloc_") || function == "crypto_shash_tfm_digest"
+    function.starts_with("crypto_alloc_")
+        || [
+            "crypto_shash_tfm_digest",
+            // Linux 6.5 to 6.12. The algorithm behind it is counted.
+            "crypto_sig_sign",
+            "crypto_sig_verify",
+        ]
+        .contains(&function)
 }
 
 impl Origin {
@@ -383,17 +391,49 @@ pub struct Origins {
     observed: Observed,
 }
 
+/// Put before the name of a function in a module of drivers when nothing in that
+/// name says that it is crypto. It then matches `crypto_*` in [`FUNCTIONS`].
+const OF_DRIVER: &str = "crypto_driver ";
+
+/// The modules that drivers of the crypto API are in, from `/proc/crypto`.
+fn driver_modules(proc_crypto: &str) -> HashSet<&str> {
+    let lines = proc_crypto.lines().filter_map(|line| line.split_once(':'));
+    lines
+        .filter(|(field, _)| field.trim_end() == "module")
+        .map(|(_, module)| module.trim())
+        .collect()
+}
+
+/// Where the functions of these modules begin, from the kernel's list.
+fn functions_of(modules: &HashSet<&str>, kallsyms: &str) -> HashSet<u64> {
+    let functions = kallsyms.lines().filter_map(|line| {
+        let (function, module) = line.split_once('\t')?;
+        let module = module.strip_prefix('[')?.strip_suffix(']')?;
+        let address = function.split(' ').next()?;
+        (modules.contains(module)).then_some(u64::from_str_radix(address, 16).ok()?)
+    });
+    functions.collect()
+}
+
 impl Origins {
-    fn read_table(&mut self, symbols: &SymTable) {
+    /// `of_drivers`: where functions of drivers begin.
+    fn read_table(&mut self, symbols: &SymTable, of_drivers: &HashSet<u64>) {
         let mut names = String::new();
         let mut place = |name: &str| {
             let start = names.len() as u32;
             names.push_str(name);
             start..names.len() as u32
         };
+        let in_driver =
+            |start, name| of_drivers.contains(&start) && Function::of_name(name) == Function::Other;
         let mut code: Vec<_> = symbols
             .entries()
-            .map(|(start, name)| (start, place(name.unwrap_or_default())))
+            .map(|(start, name)| match name {
+                Some(name) if in_driver(start, name) => {
+                    (start, place(&format!("{OF_DRIVER}{name}")))
+                }
+                name => (start, place(name.unwrap_or_default())),
+            })
             .collect();
         // Data between two functions.
         code.dedup_by(|next, kept| next.1.is_empty() && kept.1.is_empty());
@@ -467,7 +507,10 @@ impl Origins {
             })
             .collect();
         if self.modules.as_ref() != Some(&modules) {
-            self.read_table(&SymTable::parse(&symbols()));
+            let symbols = symbols();
+            let drivers = std::fs::read_to_string("/proc/crypto").unwrap_or_default();
+            let of_drivers = functions_of(&driver_modules(&drivers), &symbols);
+            self.read_table(&SymTable::parse(&symbols), &of_drivers);
             self.modules = Some(modules);
         }
     }
@@ -494,7 +537,7 @@ mod tests {
         let ips: Vec<u64> = (1..=stack.len() as u64).map(|i| i * 0x1000 + 9).collect();
         let table = SymTable::parse(&text);
         let mut origins = Origins::default();
-        origins.read_table(&table);
+        origins.read_table(&table, &HashSet::new());
         let origin = origins.of_stack(&ips, hook, 0);
         let frames = crate::kallsyms::symbolize_with(&ips, &table);
         let kind = origin.as_ref().map(|origin| origin.kind);
@@ -793,10 +836,13 @@ mod tests {
     #[test]
     fn a_missing_caller_is_put_into_its_place() {
         let mut origins = Origins::default();
-        origins.read_table(&SymTable::parse(
-            "1000 t crypto_skcipher_encrypt\n2000 t crypto_ccm_encrypt\n\
+        origins.read_table(
+            &SymTable::parse(
+                "1000 t crypto_skcipher_encrypt\n2000 t crypto_ccm_encrypt\n\
              3000 t _aead_recvmsg\n4000 t aead_recvmsg\n5000 t smb3_crypt\n6000 T _etext\n",
-        ));
+            ),
+            &HashSet::new(),
+        );
         let of = |stack: &[u64], caller| {
             let origin = origins.of_stack(stack, "crypto_skcipher_encrypt", caller);
             let origin = origin.expect("names");
@@ -881,5 +927,56 @@ mod tests {
         ];
         let (_, function, inner) = of(&driver, "sha256", &["sha256"]);
         assert_eq!((function.as_str(), inner), ("ima_calc", true));
+        // No hook counts `crypto_sig_verify()`, but one counts the first of the
+        // two functions that it calls.
+        let signature = [
+            "rsa_enc",
+            "pkcs1pad_verify",
+            "crypto_sig_verify",
+            "public_key_verify_signature",
+        ];
+        let observed = ["rsa_enc", "pkcs1pad_verify"];
+        for (stack, inner) in [(&signature[..], true), (&signature[1..], false)] {
+            let (kind, function, is_inner) = of(stack, stack[0], &observed);
+            assert_eq!(kind, CallOrigin::Signature);
+            assert_eq!(function, "public_key_verify_signature");
+            assert_eq!(is_inner, inner, "{}", stack[0]);
+        }
+    }
+
+    #[test]
+    fn functions_in_the_module_of_a_driver_are_crypto() {
+        let proc_crypto = "name         : cbc(des3_ede)\n\
+                           driver       : cbc-des3_ede-asm\n\
+                           module       : des3_ede_x86_64\n\n\
+                           name         : sha256\n\
+                           module       : kernel\n";
+        let modules = driver_modules(proc_crypto);
+        assert_eq!(modules, HashSet::from(["des3_ede_x86_64", "kernel"]));
+        // Two functions with the same name, and only one is in a driver.
+        let kallsyms = "1000 T des3_ede_expand_key\t[libdes]\n\
+                        1800 d table\t[libdes]\n\
+                        2000 t set_the_key.isra.0\t[des3_ede_x86_64]\n\
+                        2800 d table\t[des3_ede_x86_64]\n\
+                        3000 T crypto_skcipher_setkey\n\
+                        4000 t set_the_key\t[cifs]\n\
+                        4800 d table\t[cifs]\n\
+                        5000 T vfs_read\n\
+                        6000 T _etext\n";
+        let of_drivers = functions_of(&modules, kallsyms);
+        assert_eq!(of_drivers, HashSet::from([0x2000, 0x2800]));
+        let mut origins = Origins::default();
+        origins.read_table(&SymTable::parse(kallsyms), &of_drivers);
+        let of = |stack: &[u64]| {
+            let origin = origins.of_stack(stack, "des3_ede_expand_key", 0);
+            let origin = origin.expect("names");
+            (origin.function.unwrap_or_default(), origin.inner)
+        };
+        let user = || "set_the_key".to_owned();
+        assert_eq!(
+            of(&[0x1001, 0x2001, 0x3001, 0x4001, 0x5001]),
+            (user(), true)
+        );
+        assert_eq!(of(&[0x1001, 0x4001, 0x5001]), (user(), false));
     }
 }

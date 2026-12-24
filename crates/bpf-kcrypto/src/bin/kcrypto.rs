@@ -510,7 +510,8 @@ pub struct LibraryFunction {
     pub key_in: u8,
     /// One of the `RETURNS_…` constants.
     pub returns: u8,
-    /// 0 when nothing was filled in.
+    /// Whose calls they are: 1 of each caller, [`OF_NOBODY`]; 0 when nothing was
+    /// filled in.
     pub known: u8,
     /// So many pieces of data with this length.
     pub pieces: u8,
@@ -527,8 +528,12 @@ pub struct LibraryFunction {
     pub tag_bytes: u16,
     /// Position of the length of the tag.
     pub tag_len: u8,
-    pub _pad: u8,
+    /// The structure at `key_in` has so many keys, with the length of one.
+    pub keys: u8,
 }
+
+/// The kernel calls this function for itself, whatever process runs.
+const OF_NOBODY: u8 = 2;
 
 /// The function returns 0, or a negative error. Without one of these numbers it
 /// returns nothing, and cannot fail.
@@ -1689,7 +1694,7 @@ fn ctx_overflow_path(prog: u32, kh: u64, head: u64, lens: u64, now: u64) {
 #[inline(always)]
 fn build_ctx_key(
     kh: u64,
-    ctx_class: u8,
+    of_nobody: bool,
     key_bytes: u32,
     errno: i32,
     caller: u64,
@@ -1700,7 +1705,7 @@ fn build_ctx_key(
         core::ptr::addr_of_mut!((*key_slot).key_bytes).write(key_bytes);
         core::ptr::addr_of_mut!((*key_slot).errno).write(errno);
     }
-    if ctx_class == KCTX_SOFTIRQ {
+    if of_nobody {
         unsafe {
             core::ptr::addr_of_mut!((*key_slot).kh).write(kh);
             core::ptr::addr_of_mut!((*key_slot).cgroup).write_volatile(0);
@@ -1763,7 +1768,8 @@ unsafe fn ctx_record(
     lens: u64,
     key_slot: *mut KCtxKey,
 ) {
-    build_ctx_key(kh, ctx_class, key_bytes, errno, caller, key_slot);
+    let of_nobody = ctx_class == KCTX_SOFTIRQ;
+    build_ctx_key(kh, of_nobody, key_bytes, errno, caller, key_slot);
     // SAFETY: fully initialized above.
     match ctx_row::<OfApi>(unsafe { &*key_slot }) {
         Some(row) => unsafe { update_ctx_slot(row, nbytes, now, res) },
@@ -3405,7 +3411,7 @@ fn aeadlen_observe(prog: u32, op: u8, call: Call) -> i32 {
     let key_slot = base.cast::<KCtxKey>();
     build_ctx_key(
         kh,
-        ctx_class,
+        ctx_class == KCTX_SOFTIRQ,
         key_length(KFAM_AEAD, tfm, alg, kh),
         kerr_for_res(res, ret as i32),
         call.caller,
@@ -3526,7 +3532,12 @@ fn library_lengths(function: &LibraryFunction, argument: impl Fn(u8) -> u64) -> 
         if function.key_via != 0 {
             structure = read_u64(structure.wrapping_add((function.key_via as u64 - 1) * 8));
         }
-        key = read_u32(structure.wrapping_add(function.key_in_offset as u64));
+        // Only these are lengths of AES keys. Nothing else is kept: the kernel
+        // can have changed what is at this place.
+        key = match read_u32(structure.wrapping_add(function.key_in_offset as u64)) {
+            length @ (16 | 24 | 32) => length.wrapping_mul(function.keys as u32),
+            _ => 0,
+        };
         if function.tag_in_offset != 0 {
             tag = read_u32(structure.wrapping_add(function.tag_in_offset as u64));
         }
@@ -3574,7 +3585,7 @@ fn library_call(number: u64, function: &LibraryFunction, call: LibraryCall) {
     let key_slot = unsafe { scratch.add(KEY_AT) }.cast::<KCtxKey>();
     build_ctx_key(
         kh,
-        ctx_class,
+        ctx_class == KCTX_SOFTIRQ || function.known == OF_NOBODY,
         call.lengths.key,
         errno,
         call.caller,
@@ -3589,7 +3600,10 @@ fn library_call(number: u64, function: &LibraryFunction, call: LibraryCall) {
     };
     unsafe {
         update_ctx_slot(row, nbytes, now, res);
-        update_tag(row, call.lengths.tag as u32);
+        // Without this, a function without a tag would have one of 0 bytes.
+        if call.lengths.tag != 0 {
+            update_tag(row, call.lengths.tag as u32);
+        }
     }
     who_record::<OfLibrary>(KPROG_LIBRARY, call.ctx, ctx_class, now, scratch);
 }

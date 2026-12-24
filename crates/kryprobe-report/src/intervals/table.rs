@@ -98,6 +98,9 @@ fn library_columns(view: View) -> &'static [Column] {
     }
 }
 
+/// The command of calls that the kernel makes for itself, whatever process runs.
+const KERNEL_CALLER: &str = "(kernel)";
+
 /// The heading of a table with calls to the crypto library.
 pub(super) const LIBRARY_HEADING: &str =
     "Crypto library and public keys, not included in the calls above:";
@@ -196,7 +199,7 @@ impl Totals {
             sum.calls = sum.calls.saturating_add(row.calls);
             sum.unknown_bytes |= row.bytes.is_none();
             sum.bytes = sum.bytes.saturating_add(row.bytes.unwrap_or(0));
-            if row.context != "softirq" && sum.processes.len() < PROCESSES_MAX {
+            if !row.is_of_nobody() && sum.processes.len() < PROCESSES_MAX {
                 sum.processes.insert(process);
             }
         }
@@ -261,15 +264,15 @@ pub(super) fn head(columns: &[Column], numbers: &[&str]) -> Vec<String> {
 
 /// Cells of a row, without process ID, calls and bytes.
 fn cells(row: &Calls, columns: &[Column], view: View) -> Vec<String> {
-    let softirq = row.context == "softirq";
+    let of_nobody = row.is_of_nobody();
     let cell = |column: &Column| match column {
         Column::Command => match &row.program {
-            Some(program) if view.wide && !softirq => program.clone(),
-            _ if view.all && !softirq => row.comm.clone().unwrap_or_else(|| "?".to_owned()),
+            Some(program) if view.wide && !of_nobody => program.clone(),
+            _ if view.all && !of_nobody => row.comm.clone().unwrap_or_else(|| "?".to_owned()),
             _ => command(row),
         },
         Column::Thread => short_name(row, row.comm.as_deref()),
-        Column::Uid if softirq => "-".to_owned(),
+        Column::Uid if of_nobody => "-".to_owned(),
         Column::Uid => row.uid.to_string(),
         Column::Place => place(row),
         Column::Family => row.family.clone(),
@@ -323,6 +326,9 @@ pub(super) fn command(row: &Calls) -> String {
 fn short_name(row: &Calls, name: Option<&str>) -> String {
     if row.context == "softirq" {
         return SOFTIRQ_CALLER.to_owned();
+    }
+    if row.is_of_nobody() {
+        return KERNEL_CALLER.to_owned();
     }
     match name.map(|name| (name, name.split_once('/'))) {
         // Such as kworker/3:1 and ksoftirqd/3: one for each CPU, or more.
@@ -424,6 +430,10 @@ pub fn render_interval(
         totals.leave_out(library.filtered_calls);
         let _ = writeln!(out, "{LIBRARY_HEADING}");
         out.push_str(&totals.render());
+        if !library.functions_unavailable.is_empty() {
+            let names = library.functions_unavailable.join(", ");
+            let _ = writeln!(out, "  cannot be observed: {}", sanitize_cell(&names));
+        }
     }
     out
 }

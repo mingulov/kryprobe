@@ -71,8 +71,11 @@ pub(crate) struct LibraryHooks {
     observed: BTreeSet<u16>,
     /// Modules with functions of the list that were not loaded so far.
     not_loaded: BTreeSet<&'static str>,
-    /// Functions whose hooks came after the begin of the capture.
+    /// Functions of modules that came after the begin of the capture: with a
+    /// late hook, or with none.
     late: u64,
+    /// Functions with an argument that says how long the data is.
+    with_length: BTreeSet<u16>,
     /// Skipped runs when the counting began and when it ended.
     skipped_before: Option<SkippedRuns>,
     skipped_until: Option<Option<SkippedRuns>>,
@@ -97,43 +100,70 @@ impl LibraryHooks {
         hooks.not_loaded = absent;
         hooks.add_from_kernel(loaded);
         hooks.add_from_modules(loaded, &present);
-        hooks.forget_inline_functions();
-        for (name, reason) in &hooks.refused {
-            crate::detail!("crypto library: {name}() is not observed: {reason}");
-        }
+        hooks.name_refused(&BTreeSet::new());
         hooks
     }
 
-    /// An inline function has type information in some kernels, but no code of
-    /// its own to observe. Nothing is missing when its parts are observed.
-    fn forget_inline_functions(&mut self) {
-        let observed: BTreeSet<_> = self.observed().collect();
-        let candidates: Vec<_> = (self.refused.keys().copied())
-            .filter_map(|name| Some((name, parts(name, &observed)?)))
-            .collect();
-        if candidates.is_empty() {
-            return;
-        }
-        let kallsyms = read_kallsyms();
-        for (name, parts) in candidates {
-            if is_inline(name, &parts, &kallsyms) {
-                self.refused.remove(name);
-            }
+    /// Says why these functions have no hook, apart from those that were
+    /// `known` before.
+    fn name_refused(&mut self, known: &BTreeSet<&'static str>) {
+        self.forget_functions_without_code();
+        for (name, reason) in self
+            .refused
+            .iter()
+            .filter(|(name, _)| !known.contains(*name))
+        {
+            crate::detail!("crypto library: {name}() is not observed: {reason}");
         }
     }
 
-    /// Attaches the functions of modules that were loaded meanwhile.
-    pub(crate) fn follow_modules(&mut self, loaded: &LoadedKcrypto) {
-        let now: BTreeSet<_> = (self.not_loaded.iter().copied())
-            .filter(|name| loaded_module(name))
-            .collect();
-        if now.is_empty() {
+    /// What this kernel has no code for cannot be missing.
+    fn forget_functions_without_code(&mut self) {
+        if self.refused.is_empty() {
             return;
         }
-        self.not_loaded.retain(|name| !now.contains(name));
-        let before = self.observed.len();
-        self.add_from_modules(loaded, &now);
-        self.late += (self.observed.len() - before) as u64;
+        let kallsyms = read_kallsyms();
+        let observed: BTreeSet<_> = self.observed().collect();
+        let code = code_of(&kallsyms, |name| self.refused.contains_key(name));
+        self.refused
+            .retain(|name, _| kallsyms.is_empty() || has_code(name, &code, &observed));
+    }
+
+    /// The modules of the list that were loaded since the last look.
+    fn new_modules(&mut self) -> BTreeSet<&'static str> {
+        let (new, absent) = (std::mem::take(&mut self.not_loaded).into_iter())
+            .partition(|name| loaded_module(name));
+        self.not_loaded = absent;
+        new
+    }
+
+    /// Attaches the functions of modules that were loaded meanwhile. Nobody saw
+    /// their first calls, and none of those that cannot be observed.
+    pub(crate) fn follow_modules(&mut self, loaded: &LoadedKcrypto) {
+        let new = self.new_modules();
+        if new.is_empty() {
+            return;
+        }
+        let observed = self.observed.len();
+        let refused: BTreeSet<_> = self.refused.keys().copied().collect();
+        self.add_from_modules(loaded, &new);
+        self.name_refused(&refused);
+        let hidden = self.refused.keys().filter(|name| !refused.contains(*name));
+        self.late += (self.observed.len() - observed + hidden.count()) as u64;
+    }
+
+    /// Counts the functions of modules that were loaded after the last look.
+    /// There is nothing left to observe.
+    fn count_unseen(&mut self, modules: &BTreeSet<&'static str>) {
+        let refused: BTreeSet<_> = self.refused.keys().copied().collect();
+        let mut unseen = 0;
+        for name in modules {
+            let functions = (self.search_module(name)).map_or(0, |(found, _)| found.len());
+            unseen += functions as u64;
+        }
+        self.name_refused(&refused);
+        let hidden = self.refused.keys().filter(|name| !refused.contains(*name));
+        self.late += unseen + hidden.count() as u64;
     }
 
     /// Names of the observed functions.
@@ -146,10 +176,15 @@ impl LibraryHooks {
         self.refused.keys().map(|name| (*name).to_owned()).collect()
     }
 
-    /// Functions that had calls which nobody saw, because their module was
-    /// loaded during the capture.
+    /// Functions that can have had calls which nobody saw, because their module
+    /// was loaded during the capture.
     pub(crate) fn late(&self) -> u64 {
         self.late
+    }
+
+    /// Whether the function with this number says how long its data is.
+    pub(crate) fn has_length(&self, number: u16) -> bool {
+        self.with_length.contains(&number)
     }
 
     /// What the kernel skips from now on is missing from a count.
@@ -159,6 +194,7 @@ impl LibraryHooks {
 
     /// Nothing is counted any more: detaches all hooks.
     pub(crate) fn end_counting(&mut self) {
+        let new = self.new_modules();
         self.skipped_until = Some(self.skipped().ok());
         let links: Vec<_> = (self.links.drain(..))
             .map(|(_, link)| Mutex::new(Some(link)))
@@ -167,6 +203,7 @@ impl LibraryHooks {
         in_parallel(links.len(), |index| {
             drop(links[index].lock().map(|mut link| link.take()));
         });
+        self.count_unseen(&new);
     }
 
     /// Runs that the kernel skipped between these two moments, or until now.
@@ -214,22 +251,31 @@ impl LibraryHooks {
 
     fn add_from_modules(&mut self, loaded: &LoadedKcrypto, names: &BTreeSet<&'static str>) {
         for name in names {
-            let module = module_btf(name)
-                .and_then(|module| module.ok_or_else(|| "it has no type information".to_owned()));
-            let found = module.and_then(|(object, bytes)| {
-                Ok((self.search(vmlinux_btf_bytes()?, Some(&bytes))?, object))
-            });
-            match found {
-                Ok((found, object)) => self.add(loaded, &found, Some(&object)),
-                Err(reason) => {
-                    let of_module = |function: &&Function| function.modules.contains(name);
-                    for function in FUNCTIONS.iter().filter(of_module) {
-                        let reason = format!("module {name}: {reason}");
-                        self.refused.entry(function.symbol).or_insert(reason);
-                    }
-                }
+            if let Some((found, object)) = self.search_module(name) {
+                self.add(loaded, &found, Some(&object));
             }
         }
+    }
+
+    /// The functions of a module that a hook can be attached to. When nothing
+    /// is known about it, all that it can have are refused.
+    fn search_module(&mut self, name: &'static str) -> Option<(Vec<Found>, OwnedFd)> {
+        let module = module_btf(name)
+            .and_then(|module| module.ok_or_else(|| "it has no type information".to_owned()));
+        let found = module.and_then(|(object, bytes)| {
+            Ok((self.search(vmlinux_btf_bytes()?, Some(&bytes))?, object))
+        });
+        found
+            .map_err(|reason| {
+                let of_module = |(number, function): &(u16, &Function)| {
+                    function.modules.contains(&name) && !self.observed.contains(number)
+                };
+                for (_, function) in (0u16..).zip(FUNCTIONS).filter(of_module) {
+                    let reason = format!("module {name}: {reason}");
+                    self.refused.entry(function.symbol).or_insert(reason);
+                }
+            })
+            .ok()
     }
 
     /// Looks for functions that have no hook yet, in the kernel image or in one
@@ -256,11 +302,22 @@ impl LibraryHooks {
                 Ok((id, shape)) => {
                     let known = &FUNCTIONS[usize::from(number)];
                     let shape = LibraryFunction {
+                        known: known.callers,
                         key_bytes: known.key_bytes,
+                        // The call can be the one that writes that structure.
+                        key_in: if known.key_bytes == 0 {
+                            shape.key_in
+                        } else {
+                            0
+                        },
+                        keys: known.keys,
                         tag_bytes: known.tag_bytes,
                         pieces: known.pieces,
                         ..shape
                     };
+                    if shape.data_len != 0 {
+                        self.with_length.insert(number);
+                    }
                     found.push(Found { number, id, shape });
                 }
                 Err(err) => {
@@ -356,20 +413,25 @@ fn sessions_miss_nothing() -> bool {
     read_facts().is_ok_and(|facts| facts.session && facts.multi && !facts.shared_return_slots)
 }
 
-/// The two functions that do the work of `name()`, if both are observed.
-fn parts(name: &str, observed: &BTreeSet<&'static str>) -> Option<[String; 2]> {
-    let parts = ["update", "final"].map(|part| format!("{name}_{part}"));
-    (parts.iter().all(|part| observed.contains(part.as_str()))).then_some(parts)
+/// The `wanted` names of the kernel's list, as they are there. The compiler
+/// renames what it makes of an inline function in one file, for example to
+/// `blake2s.constprop.0`.
+fn code_of(kallsyms: &str, wanted: impl Fn(&str) -> bool) -> BTreeSet<&str> {
+    (kallsyms.lines())
+        .filter_map(|line| line.split_whitespace().nth(2))
+        .filter(|name| wanted(name.split('.').next().unwrap_or(name)))
+        .collect()
 }
 
-/// Whether the kernel has code for the parts but none with the name itself.
-/// The compiler renames what it makes of an inline function in one file, for
-/// example to `blake2s.constprop.0`.
-fn is_inline(name: &str, parts: &[String; 2], kallsyms: &str) -> bool {
-    let symbols: BTreeSet<_> = (kallsyms.lines())
-        .filter_map(|line| line.split_whitespace().nth(2))
-        .collect();
-    !symbols.contains(name) && parts.iter().all(|part| symbols.contains(part.as_str()))
+/// Whether calls of `name()` can be missing. An inline function has type
+/// information in some kernels, but no code: its calls are those of what it
+/// calls. Its renamed copies are no loss when both of its parts are observed.
+fn has_code(name: &str, code: &BTreeSet<&str>, observed: &BTreeSet<&'static str>) -> bool {
+    let parts = ["update", "final"].map(|part| format!("{name}_{part}"));
+    let copies = code
+        .iter()
+        .any(|found| found.split('.').next() == Some(name));
+    code.contains(name) || (copies && !parts.iter().all(|part| observed.contains(part.as_str())))
 }
 
 fn attach_fexit(program: &OwnedFd) -> Result<OwnedLink, AttachError> {
@@ -401,15 +463,22 @@ mod tests {
     #[test]
     fn an_inline_function_is_seen_by_its_parts() {
         let observed = BTreeSet::from(["blake2s_update", "blake2s_final", "sha256_update"]);
-        assert_eq!(parts("chacha_crypt", &observed), None);
-        assert_eq!(parts("sha256", &observed), None, "only one part");
-        let parts = parts("blake2s", &observed).expect("both parts");
-        let of_parts = "ffff1 T blake2s_update\nffff2 T blake2s_final\n";
-        let renamed = format!("{of_parts}ffff3 t blake2s.constprop.0\n");
-        assert!(is_inline("blake2s", &parts, &renamed));
-        // A function with code of its own, and a list that cannot be read.
-        let own = format!("{of_parts}ffff3 T blake2s\n");
-        assert!(!is_inline("blake2s", &parts, &own));
-        assert!(!is_inline("blake2s", &parts, ""));
+        let names = ["blake2s", "sha256", "curve25519", "chacha_crypt"];
+        let kallsyms = "ffff1 T blake2s_update\nffff2 T blake2s_final\n\
+                        ffff3 t blake2s.constprop.0\nffff4 t sha256.isra.0\n\
+                        ffff5 T curve25519\t[libcurve25519]\n";
+        let code = code_of(kallsyms, |name| names.contains(&name));
+        assert_eq!(
+            Vec::from_iter(&code),
+            [&"blake2s.constprop.0", &"curve25519", &"sha256.isra.0"]
+        );
+        // Both parts of the first one are observed, one of the second, and the
+        // last one is nowhere.
+        assert_eq!(
+            names.map(|name| has_code(name, &code, &observed)),
+            [false, true, true, false]
+        );
+        let own = code_of("ffff3 T blake2s\n", |name| name == "blake2s");
+        assert!(has_code("blake2s", &own, &observed), "code of its own");
     }
 }

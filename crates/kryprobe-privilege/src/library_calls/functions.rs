@@ -14,6 +14,8 @@
 //!
 //! `tests/intervals/surface.py` compares this list with the running kernel.
 
+use kryprobe_abi::kcrypto_library::{OF_CALLER, OF_NOBODY};
+
 /// One function of the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Function {
@@ -30,6 +32,10 @@ pub(crate) struct Function {
     pub(crate) tag_bytes: u16,
     /// It works on so many pieces of data of the same length.
     pub(crate) pieces: u8,
+    /// A prepared key has so many keys of the same length.
+    pub(crate) keys: u8,
+    /// Whose calls they are: `OF_CALLER` or `OF_NOBODY`.
+    pub(crate) callers: u8,
 }
 
 const fn library(
@@ -47,6 +53,8 @@ const fn library(
         key_bytes: 0,
         tag_bytes: 0,
         pieces: 1,
+        keys: 1,
+        callers: OF_CALLER,
     }
 }
 
@@ -66,6 +74,22 @@ const fn public_key(
 const fn keyed(key_bytes: u32, function: Function) -> Function {
     Function {
         key_bytes,
+        ..function
+    }
+}
+
+/// XTS: one key for the data and one for the tweak.
+const fn two_keys(function: Function) -> Function {
+    Function {
+        keys: 2,
+        ..function
+    }
+}
+
+/// The kernel calls it for itself, whatever process runs.
+const fn of_nobody(function: Function) -> Function {
+    Function {
+        callers: OF_NOBODY,
         ..function
     }
 }
@@ -114,8 +138,8 @@ pub(crate) const FUNCTIONS: &[Function] = &[
     library("ctr(aes)", "crypt", "aes_ctr", AES),
     library("xctr(aes)", "crypt", "aes_xctr", AES),
     library("xts(aes)", "setkey", "aes_xts_preparekey", AES),
-    library("xts(aes)", "encrypt", "aes_xts_encrypt", AES),
-    library("xts(aes)", "decrypt", "aes_xts_decrypt", AES),
+    two_keys(library("xts(aes)", "encrypt", "aes_xts_encrypt", AES)),
+    two_keys(library("xts(aes)", "decrypt", "aes_xts_decrypt", AES)),
     library("gcm(aes)", "setkey", "aes_gcm_preparekey", AES),
     library("gcm(aes)", "encrypt", "aes_gcm_encrypt", AES),
     library("gcm(aes)", "decrypt", "aes_gcm_decrypt", AES),
@@ -208,10 +232,15 @@ pub(crate) const FUNCTIONS: &[Function] = &[
     library("blake2b", "update", "blake2b_update", BLAKE2B),
     library("blake2b", "final", "blake2b_final", BLAKE2B),
     // Before 6.18 a call with all data at once is one function.
-    library("blake2s", "digest", "blake2s", BLAKE2S),
-    library("blake2s", "update", "blake2s_update", BLAKE2S),
-    library("blake2s", "final", "blake2s_final", BLAKE2S),
-    library("hmac(blake2s)", "digest", "blake2s256_hmac", BLAKE2S),
+    of_nobody(library("blake2s", "digest", "blake2s", BLAKE2S)),
+    of_nobody(library("blake2s", "update", "blake2s_update", BLAKE2S)),
+    of_nobody(library("blake2s", "final", "blake2s_final", BLAKE2S)),
+    of_nobody(library(
+        "hmac(blake2s)",
+        "digest",
+        "blake2s256_hmac",
+        BLAKE2S,
+    )),
     library("nh", "digest", "nh", NH),
     // Hashes with a key.
     library("hmac(md5)", "setkey", "hmac_md5_preparekey", MD5),

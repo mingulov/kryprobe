@@ -69,6 +69,9 @@ pub(super) struct Capture {
     /// Calls that the filters of the capture left out.
     filtered_calls: u64,
     filtered_library_calls: u64,
+    /// Functions of the crypto library that could not be observed, also those of
+    /// modules that were loaded later.
+    pub(super) library_unavailable: BTreeSet<String>,
     pub(super) last_time: String,
     /// First and last interval between the part before this one and this one.
     skipped: Option<(u64, u64)>,
@@ -417,13 +420,11 @@ impl Capture {
         if !start.removes_ended_processes {
             out.push_str("  captured in a container: process IDs are those of the host\n");
         }
-        let hidden_library = (start.library.as_ref())
-            .map(|library| library.functions_unavailable.as_slice())
-            .unwrap_or_default();
+        let hidden_library = &self.library_unavailable;
         if !view.verbose && !hidden_library.is_empty() {
             let _ = writeln!(
                 out,
-                "  functions of the crypto library that this kernel hides: {} (-v names them)",
+                "  functions of the crypto library that cannot be observed: {} (-v names them)",
                 hidden_library.len()
             );
         }
@@ -438,7 +439,7 @@ impl Capture {
             if !hidden.is_empty() {
                 let _ = writeln!(
                     out,
-                    "  not observable on this kernel: {}",
+                    "  cannot be observed: {}",
                     sanitize_cell(&hidden.join(", "))
                 );
             }
@@ -589,6 +590,9 @@ impl Reader {
         let part = self.summary.captures.len();
         self.parts.insert(start.session.clone(), part);
         self.summary.captures.push(Capture {
+            library_unavailable: (start.library.iter())
+                .flat_map(|library| library.functions_unavailable.iter().cloned())
+                .collect(),
             last_time: start.time.clone(),
             start,
             intervals: 0,
@@ -673,6 +677,7 @@ impl Reader {
         capture.filtered_calls = (capture.filtered_calls).saturating_add(interval.filtered_calls);
         capture.filtered_library_calls =
             (capture.filtered_library_calls).saturating_add(library.filtered_calls);
+        (capture.library_unavailable).extend(library.functions_unavailable);
         capture.last_time.clone_from(&interval.end_time);
         for loss in &interval.loss {
             capture

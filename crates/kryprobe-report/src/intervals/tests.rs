@@ -195,6 +195,7 @@ pub(in crate::intervals) fn whole_with_library(rows: &[Calls]) -> Vec<IntervalRe
                     calls,
                     inner_calls: inner.clone().map(|row| row.calls).sum(),
                     filtered_calls: 0,
+                    functions_unavailable: Vec::new(),
                 });
             }
             IntervalRecord::End(end) => end.library_calls = Some(calls),
@@ -796,6 +797,7 @@ fn the_published_schema_names_the_same_fields() {
     assert_eq!(keys(&value), keys(&definition["required"]));
     let reasons = [
         LossReason::CallerTableFull,
+        LossReason::LibraryCallerTableFull,
         LossReason::AlgorithmTableFull,
         LossReason::UnnamedQueued,
         LossReason::UnreadableCalls,
@@ -1012,7 +1014,7 @@ fn the_crypto_library_has_its_own_table_and_no_common_sum() {
         library.contains("20 calls that the kernel made inside these"),
         "{text}"
     );
-    let hidden = "functions of the crypto library that this kernel hides: 1 (-v names them)";
+    let hidden = "functions of the crypto library that cannot be observed: 1 (-v names them)";
     assert!(text.contains(hidden), "{text}");
     let view = View {
         verbose: true,
@@ -1023,7 +1025,7 @@ fn the_crypto_library_has_its_own_table_and_no_common_sum() {
     let text = summary.expect("valid").render();
     assert!(!text.contains(hidden), "{text}");
     assert!(
-        text.contains("not observable on this kernel: aes_ccm_encrypt"),
+        text.contains("cannot be observed: aes_ccm_encrypt"),
         "{text}"
     );
 }
