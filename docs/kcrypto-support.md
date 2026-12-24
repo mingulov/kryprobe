@@ -124,9 +124,9 @@ runs that the kernel skipped, which can be more than the number of calls.
 library while a probe runs on the same CPU, and the kernel then skips the inner probe. The random number generator does that
 up to once a second on each CPU. Measured on 7.4, with CPUs that did nothing but crypto calls: 2 missed calls beside 2,500,000
 counted ones. The report then says `missing: skipped_library_probes (1)` and ends with exit code 3. The table of the crypto
-API is complete all the same. Very rarely the skipped probe is one of the crypto API: on 7.0.14 that was
-1 call of 3,600,000, in one of 20 captures. The report then says `missing: skipped_probes (1)`. With `--no-library` there
-was no loss in 20 captures.
+API is complete all the same. Rarely the skipped probe is one of the crypto API. On 7.0.14, with
+180,000 calls in each capture, 7 of 247 captures missed 2 or 4 calls. The report then says `missing: skipped_probes (2)`.
+On 7.4 none of 56 captures missed one.
 
 **What to do on 5.12 to 6.13 with the mode `full`:** start the kernel with the option
 `preempt=voluntary`. `doctor` says so when it applies.
