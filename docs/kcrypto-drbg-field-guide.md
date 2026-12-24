@@ -11,6 +11,10 @@ bytes-per-HMAC range is r4's wording; Issue 7 says ~42.7.)
 Nothing here is a universal kernel constant: re-verify the
 signature before applying it to another kernel or profile.
 
+**Since 0.8.0 reports show this directly:** calls that the random number
+generator made have the [origin](call-origin.md) `random`. It comes from the
+call stack, not from the counts below.
+
 ## Attribution warning
 
 **On the reported RHEL 10.3 FIPS kernel, draining randomness triggered

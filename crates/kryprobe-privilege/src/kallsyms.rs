@@ -104,6 +104,11 @@ impl<'a> SymTable<'a> {
         Self { entries }
     }
 
+    /// Start addresses in order, with the name if [`Self::floor`] gives it.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (u64, Option<&str>)> {
+        self.entries.iter().copied()
+    }
+
     /// Nearest-below floor for `ip`: the symbol with the greatest start
     /// address `<= ip`, or `None` when no floor exists below the IP, or
     /// when the IP need not be code of that symbol (see module docs).

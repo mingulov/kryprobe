@@ -28,6 +28,9 @@ functions. The names are read at the end of the capture. So a function that the
 kernel freed before, such as the start code of a module, can have the name of
 newer code at the same address, or newer code the name of the freed function.
 
+`origin` tells what made that first call. Its values and limits are in
+[Where calls come from](call-origin.md). It is null when the origin is unknown.
+
 Stored files (`report FILE`) are refused when a JSON object names one
 key twice: readers disagree on which value counts. KryProbe never
 writes such an object.

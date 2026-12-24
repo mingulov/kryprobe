@@ -12,7 +12,9 @@ pub(crate) use session::{Request, run};
 
 use crate::live::LiveError;
 use kryprobe_abi::kcrypto_ctx::KCtxKey;
-use kryprobe_privilege::kcrypto_backend::{CumulativeReading, FinalReading, RetireCandidate};
+use kryprobe_privilege::kcrypto_backend::{
+    Caller, CumulativeReading, FinalReading, RetireCandidate,
+};
 use kryprobe_report::intervals::{
     Calls, End, INTERVALS_V1, Interval, IntervalRecord, Loss, LossReason, Rotated, Start,
     render_interval,
@@ -26,8 +28,8 @@ const NANOS: u64 = 1_000_000_000;
 /// The kernel side of a capture.
 trait Counters {
     fn read(&mut self) -> Result<CumulativeReading, LiveError>;
-    /// Command names of the processes behind these rows, in the same order.
-    fn commands(&mut self, callers: &[KCtxKey]) -> Result<Vec<Option<String>>, LiveError>;
+    /// Names and origins of these callers, in the same order.
+    fn callers(&mut self, keys: &[KCtxKey]) -> Result<Vec<Caller>, LiveError>;
     /// Removes rows and returns the removed ones.
     fn retire(&mut self, rows: &[RetireCandidate]) -> Result<Vec<KCtxKey>, LiveError>;
     /// Detaches all hooks and reads the counters for the last time.
@@ -329,25 +331,33 @@ fn rows(
             row.key.uid,
         )
     });
-    let callers: Vec<_> = change.rows.iter().map(|row| row.key).collect();
-    let commands = counters.commands(&callers)?;
-    if commands.len() != callers.len() {
-        return Err(LiveError::Internal("command names do not match".to_owned()));
+    let keys: Vec<_> = change.rows.iter().map(|row| row.key).collect();
+    let callers = counters.callers(&keys)?;
+    if callers.len() != keys.len() {
+        return Err(LiveError::Internal("callers do not match".to_owned()));
     }
     // A process that changed its user or cgroup has several rows, and only
     // the one with its last call has the name.
-    let same_process: HashMap<_, _> = callers
+    // The same is true for the origin and its first call.
+    let mut same_process: HashMap<_, Caller> = HashMap::new();
+    for (key, caller) in keys
         .iter()
-        .zip(&commands)
-        .filter(|(key, command)| key.start_ns != 0 && command.is_some())
-        .map(|(key, command)| ((key.kh, key.tgid, key.start_ns), command.clone()))
-        .collect();
+        .zip(&callers)
+        .filter(|(key, _)| key.start_ns != 0)
+    {
+        let known = same_process
+            .entry((key.kh, key.tgid, key.start_ns))
+            .or_default();
+        known.command = known.command.take().or_else(|| caller.command.clone());
+        known.origin = known.origin.or(caller.origin);
+    }
     change
         .rows
         .iter()
-        .zip(commands)
-        .map(|(row, command)| {
+        .zip(callers)
+        .map(|(row, caller)| {
             let key = row.key;
+            let process = same_process.get(&(key.kh, key.tgid, key.start_ns));
             let identity = reading.identities.get(&key.kh).ok_or_else(|| {
                 LiveError::Internal(format!("row {:#x} has no algorithm", key.kh))
             })?;
@@ -364,14 +374,17 @@ fn rows(
                 calls: row.calls,
                 bytes: row.bytes,
                 tgid: key.tgid,
-                comm: command.or_else(|| {
-                    let process = (key.kh, key.tgid, key.start_ns);
-                    same_process.get(&process).cloned().flatten()
-                }),
+                comm: caller
+                    .command
+                    .or_else(|| process.and_then(|process| process.command.clone())),
                 uid: key.uid,
                 cgroup_id: (key.cgroup != 0).then_some(key.cgroup),
                 process_start_ns: (key.start_ns != 0).then_some(key.start_ns),
                 last_ns: row.last_ns,
+                origin: caller
+                    .origin
+                    .or_else(|| process.and_then(|process| process.origin))
+                    .map(|origin| origin.as_str().to_owned()),
             })
         })
         .collect()

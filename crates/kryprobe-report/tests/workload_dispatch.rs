@@ -96,3 +96,61 @@ fn v3_dispatch_pins_schema_and_refuses_others() {
         "refusal must name the schema mismatch, got: {err}"
     );
 }
+
+/// Guard the intentional differences between validators before extracting
+/// shared conversion routines. Use each report's own frozen fixture.
+fn guard_versions(pointer: &str, replacement: &str, v1: bool, v2: bool) {
+    type Validate = fn(&[u8]) -> Result<(), String>;
+    let cases: [(&[u8], Validate, bool); 2] = [
+        (
+            include_bytes!("../../../tests/fixtures/workload_report_v1_sample.json"),
+            workload_v1::validate_bytes,
+            v1,
+        ),
+        (
+            include_bytes!("fixtures/workload-v2/complete-raw-ids.json"),
+            workload_v2::validate_bytes,
+            v2,
+        ),
+    ];
+    for (bytes, validate, expected) in cases {
+        validate(bytes).expect("unchanged fixture must validate");
+        let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        *document.pointer_mut(pointer).expect("field exists") = replacement.into();
+        let mutated = serde_json::to_vec(&document).unwrap();
+        assert_eq!(
+            validate(&mutated).is_ok(),
+            expected,
+            "{} {pointer}",
+            document["schema"]
+        );
+    }
+}
+
+#[test]
+fn version_guards_kernel_tag_units() {
+    // v1's schema measures characters. The v2 consumer also enforces
+    // the kernel tag's non-empty, 128-byte bound (ADR-0012).
+    let path = "/session/kernel_identity";
+    guard_versions(path, "", true, false);
+    guard_versions(path, &"Å".repeat(64), true, true);
+    guard_versions(path, &"Å".repeat(65), true, false);
+    guard_versions(path, &"x".repeat(129), false, false);
+}
+
+#[test]
+fn version_guards_coverage_vocabulary() {
+    guard_versions("/coverage/capture", "future-value", true, false);
+}
+
+#[test]
+fn version_guards_digit_grammar() {
+    // This spelling is legal in workload partitions, not in event/v0.
+    guard_versions("/partition/nonmatched", "00", true, true);
+    let stream = include_str!("goldens/writer_v0.jsonl");
+    let schema = include_bytes!("../../../schemas/event-v0.schema.json");
+    assert!(validate_str(stream, schema).is_empty());
+    let changed = stream.replacen(r#""monotonic_ns":"0""#, r#""monotonic_ns":"00""#, 1);
+    assert_ne!(stream, changed);
+    assert!(!validate_str(&changed, schema).is_empty());
+}

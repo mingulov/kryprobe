@@ -263,10 +263,10 @@ fn names_are_only_given_when_they_belong_to_the_process() {
         .collect();
     let names: Vec<_> = rows
         .iter()
-        .map(|row| (row.calls, row.comm.as_deref()))
+        .map(|row| (row.calls, row.comm.as_deref(), row.origin.as_deref()))
         .collect();
-    let cmd1 = (1, Some("cmd1"));
-    assert_eq!(names, [(3, None), cmd1, cmd1, (1, None)]);
+    let cmd1 = (1, Some("cmd1"), Some("random"));
+    assert_eq!(names, [(3, None, None), cmd1, cmd1, (1, None, None)]);
     assert_eq!(rows[3].cgroup_id, None);
     assert_eq!(rows[3].process_start_ns, None);
 }

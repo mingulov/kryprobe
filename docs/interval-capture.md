@@ -28,10 +28,12 @@ capture d4173c8c-877b-4f09-af11-960448237c72 part 1: 5 intervals of 2 s, 2026-12
   calls: 778; incomplete intervals: 0
   ended: duration
 
-  COMMAND  FAMILY    ALGORITHM  DRIVER         OPERATION  RESULT  CALLS  BYTES
-  python3  skcipher  cbc(aes)   cbc-aes-aesni  encrypt    ok        777  49728
-  python3  any       cbc(aes)   -              alloc      ok          1      0
+  COMMAND  FAMILY    ALGORITHM  DRIVER         OPERATION  RESULT  ORIGIN  CALLS  BYTES
+  python3  skcipher  cbc(aes)   cbc-aes-aesni  encrypt    ok      af_alg    777  49728
+  python3  any       cbc(aes)   -              alloc      ok      af_alg      1      0
 ```
+
+`ORIGIN` tells [where the calls come from](call-origin.md).
 
 ## What the numbers mean
 

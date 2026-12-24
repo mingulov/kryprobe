@@ -4,7 +4,7 @@
 KryProbe shows which programs use the crypto API of the Linux kernel, with
 which algorithms and how often. This page goes from a download to a first
 result. `VERSION` stands for the release that you downloaded, for example
-`0.7.0`.
+`0.8.0`.
 
 Reading saved files needs no privileges and no special kernel. A live
 capture needs privileges and Linux 5.10 or newer (not 6.0) with BTF, for
@@ -90,10 +90,10 @@ table appears every 10 seconds:
 
 ```text
 2026-12-23T18:24:13Z .. 2026-12-23T18:24:18Z  681 calls
-  COMMAND  FAMILY    ALGORITHM  DRIVER         OPERATION  RESULT  CALLS  BYTES
-  python3  ahash     sha256     sha256-lib     digest     ok        227  14528
-  python3  shash     sha256     sha256-lib     digest     ok        227  14528
-  python3  skcipher  cbc(aes)   cbc-aes-aesni  encrypt    ok        227  14528
+  COMMAND  FAMILY    ALGORITHM  DRIVER         OPERATION  RESULT  ORIGIN  CALLS  BYTES
+  python3  ahash     sha256     sha256-lib     digest     ok      af_alg    227  14528
+  python3  shash     sha256     sha256-lib     digest     ok      af_alg    227  14528
+  python3  skcipher  cbc(aes)   cbc-aes-aesni  encrypt    ok      af_alg    227  14528
 ```
 
 - `ALGORITHM` is the kernel's name for the algorithm, `DRIVER` the
@@ -103,6 +103,9 @@ table appears every 10 seconds:
   `rng` random numbers.
 - One request can give two rows, because the kernel uses one part of the API
   through another. Above, 227 digests were requested, not 454. Do not add rows.
+- `ORIGIN` tells what made the calls: `af_alg` is a program that uses the kernel
+  API, `random` the kernel's random number generator, `dm-crypt` disk
+  encryption. See [Where calls come from](call-origin.md).
 - `RESULT` `queued` means that the kernel finishes the call later. KryProbe
   did not see the end of it.
 - Work for the disk or the network often runs in a kernel thread such as
@@ -138,8 +141,9 @@ more than usual.
 |---|---|
 | `TOTAL(api-returns)` | Calls of all algorithms together |
 | `FENCE quiescent` | No probe was running when the counters were read |
-| `KH TGID COMM UID CALLS OP ALGORITHM` | Callers: process ID, thread name, user ID, and what they called. `KH` identifies the row of the first table |
-| `MISSED` | The kernel skipped probe runs, so the counts are too low. It happens when several busy tasks share a CPU |
+| `KH TGID COMM UID CALLS OP ALGORITHM ORIGIN` | Callers: process ID, thread name, user ID, what they called, and [where the calls come from](call-origin.md). `KH` identifies the row of the first table |
+| `ORIGIN of calls` | The calls of all callers by origin |
+| `MISSED` | The kernel skipped probe runs, so the counts are too low. It happens when several busy tasks share a CPU, on kernels with [certain preemption modes](kcrypto-support.md#missed-calls-on-busy-cpus) |
 | `WINDOW` | Requested and actual time. It begins when all hooks are attached |
 
 Lines on stderr that start with `kryprobe:` are progress and diagnostics.

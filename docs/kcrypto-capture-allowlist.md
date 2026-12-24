@@ -364,6 +364,10 @@ on the call rate alone. On 7.3.9 with 2 CPUs, 200,000 64-byte
 `cbc(aes)` encryptions at full speed lost none with one process per CPU,
 26 % with two and 40 % with three; 600,000 from six unpinned processes
 lost 31 % to 48 %.
+
+It also depends on the preemption mode of the kernel: see [missed calls on busy
+CPUs](kcrypto-support.md#missed-calls-on-busy-cpus).
+
 Earlier versions of this page gave 0.2 % as the ceiling and called the
 loss uncountable. Neither holds.
 

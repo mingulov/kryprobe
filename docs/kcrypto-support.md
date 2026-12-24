@@ -13,11 +13,12 @@ re-verifies the cited guest cells on 7.0.14 + 7.2.6 with controls
 (see the T11 handoff); until then the kernel column carries the
 accepted prior verdicts forward, marked as such.
 
-## Kernels tested with 0.7.0
+## Kernels tested
 
 One binary for all of them. It has no list of kernels: at each start it looks
 at the functions, types and program kinds that the running kernel has, and
-uses those. `sudo kryprobe doctor` shows the result for your kernel.
+uses those. `sudo kryprobe doctor` shows the result for your kernel. All of these
+kernels were tested with 0.8.0:
 
 | Kernel | Hooks of `report` and `watch` | `request-lifecycle` |
 |---|---|---|
@@ -63,6 +64,28 @@ RHEL 9. The limits:
   and KryProbe does not guess which one is right.
 
 In the last two cases `doctor` says `degraded: symbols` and exits 3.
+
+## Missed calls on busy CPUs
+
+The kernel does not run a probe on a CPU where a run of the same probe has not
+ended. A task that is stopped inside a probe blocks it for the other tasks on that
+CPU, and their calls are missed. A report then has a line `MISSED`, and an interval
+the loss `skipped_probes`.
+
+This needs several busy tasks on one CPU, and it depends on the preemption mode of
+the kernel. Measured with 2 CPUs and 50,000 calls for each process:
+
+| Mode | 1 process per CPU | 2 | 3 |
+|---|---|---|---|
+| `voluntary`, 6.12.114 | 0 % missed | 0 % | 0 % |
+| `lazy`, 7.4 | 0 % | 23 % | 44 % |
+| `full`, 6.12.114 | 0 % | 41 % | 59 % |
+
+With `none` or `voluntary` the kernel never stops a task inside a probe.
+`sudo dmesg | grep 'Dynamic Preempt'` shows the mode after a boot. Up to Linux 6.18
+the boot option `preempt=voluntary` selects it. Linux 7.0 and later refuse it on
+x86-64 and have only `full` and `lazy`, so there the loss cannot be avoided yet
+([#43](https://github.com/mingulov/kryprobe/issues/43)).
 
 ## Hook basis (verified)
 

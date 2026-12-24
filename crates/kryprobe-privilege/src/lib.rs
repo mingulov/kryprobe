@@ -16,6 +16,7 @@ pub mod bpfloader;
 pub mod bpfselftest;
 mod btf;
 pub mod btf_resolve;
+pub mod call_origin;
 pub mod canary;
 pub mod capture_gate;
 pub mod decoy;

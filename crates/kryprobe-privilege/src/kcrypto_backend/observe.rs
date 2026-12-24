@@ -7,6 +7,7 @@ use super::{CtxSnapshot, WhoSnapshot};
 /// void destroy path carries this class, and it emits no rows).
 const UNOBSERVED_NOTE: &str = "unobserved: void return carries no result class (destroy path)";
 
+use crate::call_origin::CallOrigin;
 use crate::kallsyms::{SymTable, symbolize_with};
 use kryprobe_abi::kcrypto_agg::{
     KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KCtl,
@@ -347,7 +348,8 @@ fn render_first_errno(first_errno: Option<i32>) -> Option<i32> {
 /// `kh`, straight from the `KWHO` key — joins the agg `key_hash`),
 /// identity (`tgid`/`tid`/`comm`/`uid`/`cgroup`), parent
 /// (`ppid`/`pcomm`), `stack` (`{id, frames: [{ip, sym|null}]}`,
-/// symbolized through a shared [`SymTable`](crate::kallsyms::SymTable)), tallies
+/// symbolized through a shared [`SymTable`](crate::kallsyms::SymTable)),
+/// `origin` (what made the first call, `null` without a stack), tallies
 /// (`calls`/`first_ns`/`last_ns`), crypto params
 /// (`blocksize`/`ivsize`/`min_keysize`/`max_keysize`), `first_errno`.
 ///
@@ -364,6 +366,8 @@ pub fn observation_for_who(
     table: &SymTable,
 ) -> NativeObservation {
     let parent_resolved = who.val.ppid != 0 || who.val.pcomm != [0u8; 16];
+    let frames = symbolize_with(&who.stack_ips, table);
+    let origin = CallOrigin::of_frames(&frames);
     let mut payload = json!({
         "row": "who",
         "key_hash": who.key.kh,
@@ -374,10 +378,11 @@ pub fn observation_for_who(
         "cgroup": who.val.cgroup,
         "stack": {
             "id": who.val.stack,
-            "frames": symbolize_with(&who.stack_ips, table).into_iter().map(|frame| {
+            "frames": frames.into_iter().map(|frame| {
                 json!({"ip": frame.ip, "sym": frame.sym})
             }).collect::<Vec<_>>(),
         },
+        "origin": origin.map(CallOrigin::as_str),
         "calls": who.val.calls,
         "first_ns": who.val.first_ns,
         "last_ns": who.val.last_ns,

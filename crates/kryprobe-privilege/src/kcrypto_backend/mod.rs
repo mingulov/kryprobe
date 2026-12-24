@@ -22,7 +22,9 @@
 
 pub(crate) mod integrity;
 mod interval;
-pub use interval::{CallIdentity, CumulativeReading, FinalReading, LossTotals, RetireCandidate};
+pub use interval::{
+    CallIdentity, Caller, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
+};
 pub(crate) mod object;
 pub(crate) mod observe;
 mod session;

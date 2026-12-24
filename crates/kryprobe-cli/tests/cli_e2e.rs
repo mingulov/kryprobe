@@ -37,7 +37,7 @@ fn golden_path(name: &str) -> PathBuf {
 fn version_exact_case() {
     let output = run(&["--version"]);
     assert!(output.status.success());
-    let want = "kryprobe 0.7.0\n";
+    let want = "kryprobe 0.8.0\n";
     assert_eq!(stdout_of(&output), want);
 }
 

@@ -10,6 +10,10 @@ use crate::probe::ProbeOutcome;
 use crate::probe::bpf_prog::load_minimal_fsession;
 use crate::probe::{cap_names, yama_verdict};
 
+/// What a kernel without fsession programs means for the user.
+const ONLY_LIFECYCLE: &str = "Linux before 7.0 does not have this, and only the profile \
+                              request-lifecycle needs it";
+
 /// Gate: can this kernel run the lifecycle sensor (T06 W8)? Pass
 /// requires a minimal `TRACING` load with `expected_attach_type = 58`
 /// against our real attach target (ratification C: the kfunc filter
@@ -26,13 +30,13 @@ pub fn fsession_capable() -> ProbeOutcome {
     match resolve_kfunc_ids() {
         Ok(ids) if ids.len() != 2 => {
             return ProbeOutcome::failed(format!(
-                "session kfuncs incomplete ({} of 2 resolved; kernel 7.0+ required)",
+                "session kfuncs incomplete ({} of 2 resolved); {ONLY_LIFECYCLE}",
                 ids.len()
             ));
         }
         Err(err) => {
             return ProbeOutcome::failed(format!(
-                "session kfuncs absent ({err}; kcrypto lifecycle needs kernel 7.0+)"
+                "session kfuncs absent ({err}); {ONLY_LIFECYCLE}"
             ));
         }
         Ok(_) => {}
@@ -55,10 +59,19 @@ pub fn fsession_capable() -> ProbeOutcome {
         Err(errno) if errno == libc::EPERM || errno == libc::EACCES => {
             ProbeOutcome::denied("fsession_load (session kfuncs present)", errno)
         }
-        Err(errno) => ProbeOutcome::failed(format!(
-            "attach type 58 refused (errno {errno}) despite session kfuncs"
-        )),
+        Err(errno) => ProbeOutcome::failed(refused_fsession(errno)),
     }
+}
+
+/// `EINVAL` is the normal answer of a kernel that does not know the attach
+/// type: nothing is broken.
+fn refused_fsession(errno: i32) -> String {
+    let reason = if errno == libc::EINVAL {
+        ONLY_LIFECYCLE
+    } else {
+        "despite session kfuncs"
+    };
+    format!("attach type 58 refused (errno {errno}); {reason}")
 }
 
 /// Info-only: is vmlinux BTF present on this host?
@@ -179,5 +192,20 @@ pub fn uretprobe_seccomp_fork() -> ProbeOutcome {
     match wait_child(pid) {
         Some(0) => ProbeOutcome::pass("fork-ok, no hazard signal"),
         _ => ProbeOutcome::skipped("fork child reported a hazard signal"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_kernel_feature_is_explained() {
+        let normal = refused_fsession(libc::EINVAL);
+        assert!(normal.contains(ONLY_LIFECYCLE));
+        // `lifecycle_verdict` in scripts/sudo_lane.py looks for these words.
+        assert!(normal.starts_with("attach type 58 refused (errno 22)"));
+        assert!(refused_fsession(libc::ENOMEM).contains("errno 12"));
+        assert!(!refused_fsession(libc::ENOMEM).contains(ONLY_LIFECYCLE));
     }
 }

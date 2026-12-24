@@ -27,6 +27,7 @@ kryprobe library-counts --system --duration 10 --all --format text   # direct ke
 
 - [Command reference](docs/commands.md) and [JSON output](docs/json.md)
 - [Capture for hours or days](docs/interval-capture.md)
+- [Where calls come from](docs/call-origin.md)
 - [Kernel support and limits](docs/kcrypto-support.md) and
   [what the numbers prove](docs/kcrypto-evidence.md)
 - [Changes](CHANGELOG.md), [release notes](docs/releases/) and
