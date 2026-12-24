@@ -486,6 +486,11 @@ static KOUTER: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
 /// The number of names that could not be allocated and have a row of their own.
 #[map]
 static KFAILED: Array<u64> = Array::with_max_entries(1, 0);
+/// The value of a new row: zeros. Nothing writes to this map. On the stack, which
+/// has only 512 bytes, the zeros would need a quarter of the room.
+#[map]
+static KZERO: Array<VAgg> = Array::with_max_entries(1, 0);
+const _: () = assert!(size_of::<VCtx>() <= size_of::<VAgg>());
 #[map]
 static KDROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS * 8, 0);
 // ctx-v1 maps (ADR-0008): per-context accounting + fence + overflow gate.
@@ -1141,29 +1146,29 @@ unsafe fn update_slot(slot: *mut VAgg, nbytes: u64, now: u64, res: u8) {
     }
 }
 
-/// Zero a `VAgg` init slot in place (volatile stores: plain zero
-/// chains fuse into `memset` calls and break R4). The caller borrows
-/// the slot directly (`&*slot.as_ptr()`): no `assume_init` copy, so the
-/// miss path holds exactly one 120B value next to the 260B key (the BPF
-/// frame is 512B and an `assume_init` copy of either slot overflows it).
+/// The value of `key` in `KAGG` on this CPU. A new row begins with zeros; when
+/// another CPU makes it first, that row is used. `None`: the table is full.
 #[inline(always)]
-fn vagg_zero_slot(slot: *mut VAgg) {
-    unsafe {
-        core::ptr::addr_of_mut!((*slot).calls).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).bytes).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).ok).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).errors).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).queued).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).first_ns).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).last_ns).write_volatile(0);
-        let mut lane = core::ptr::addr_of_mut!((*slot).lat).cast::<u64>();
-        let mut b = 0u32;
-        while b < 8 {
-            lane.write_volatile(0);
-            lane = lane.add(1);
-            b += 1;
-        }
+fn agg_row(key: &KAgg) -> Option<*mut VAgg> {
+    if let Some(row) = KAGG.get_ptr_mut(key) {
+        return Some(row);
     }
+    let zero = KZERO.get_ptr(0)?;
+    // SAFETY: a value of an array map that nothing writes to.
+    let _ = KAGG.insert(key, unsafe { &*zero }, BPF_NOEXIST);
+    KAGG.get_ptr_mut(key)
+}
+
+/// The same for `KCTX`.
+#[inline(always)]
+fn ctx_row(key: &KCtxKey) -> Option<*mut VCtx> {
+    if let Some(row) = KCTX.get_ptr_mut(key) {
+        return Some(row);
+    }
+    let zero = KZERO.get_ptr(0)?;
+    // SAFETY: as above; `VCtx` is not larger than `VAgg`.
+    let _ = KCTX.insert(key, unsafe { &*zero.cast::<VCtx>() }, BPF_NOEXIST);
+    KCTX.get_ptr_mut(key)
 }
 
 /// Identity hash over `(fam, op, alg bytes, drv bytes)` (twinned FNV-1a:
@@ -1454,28 +1459,6 @@ unsafe fn update_ctx_slot(slot: *mut VCtx, nbytes: u64, now: u64, res: u8) {
     }
 }
 
-/// Zero a `VCtx` init slot in place (volatile stores: R4, no memset).
-#[inline(always)]
-fn vctx_zero_slot(slot: *mut VCtx) {
-    unsafe {
-        core::ptr::addr_of_mut!((*slot).calls).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).bytes).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).ok).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).errors).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).queued).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).first_ns).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).last_ns).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).assoclen_bytes).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).assoclen_unknown).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).cryptlen_bytes).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).cryptlen_unknown).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).authsize_value).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).authsize_mixed).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).authsize_known).write_volatile(0);
-        core::ptr::addr_of_mut!((*slot).authsize_unknown).write_volatile(0);
-    }
-}
-
 /// `KCTX`-full path (ADR-0008 §(d), refuse-new): totals already
 /// updated; bump the exact per-CPU `KCTX_DROPS` count and emit one
 /// `CTX_OVERFLOW` event on the first refusal per `kh` (gated by
@@ -1555,28 +1538,16 @@ fn build_ctx_key(kh: u64, ctx_class: u8, key_slot: *mut KCtxKey) {
     }
 }
 
-/// Record one context-qualified observation (row hash `kh`,
-/// precomputed): build the 32B `KCtxKey` and update-or-insert `KCTX`
-/// with the KAGG insert-zero/`BPF_NOEXIST` discipline. Runs after
-/// the `KAGG` update (never disturbs `KTOT`/`KAGG`); refusal counts
-/// `KCTX_DROPS` only.
-///
-/// The key AND the `VCtx` zero both carve from the caller scratch
-/// (`VCtx` @ 0..112, `KCtxKey` @ 112..144): disjoint regions, both
-/// 8-aligned. The caller passes its dead 260B key slot (the `KAGG`
-/// key bytes are dead once the aggregate update lands — reusing the
-/// slot keeps the 112B value frame-neutral instead of growing the
-/// 120B init scratch past the 512B frame).
+/// Records one call in the table of callers (`KCTX`), after the `KAGG` update.
+/// A full table counts in `KCTX_DROPS`.
 ///
 /// # Safety
 ///
-/// `scratch` must span at least 144 exclusive, 8-aligned stack bytes
-/// with no live borrow anywhere inside (the caller proves deadness:
-/// `observe` passes a fresh `slot.as_mut_ptr()`, which cannot
-/// compile while its `key_ref` borrow lives).
+/// `key_slot` must be the start of 32 stack bytes, aligned to 8, that nobody
+/// uses any more.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn ctx_record(
+unsafe fn ctx_record(
     prog: u32,
     kh: u64,
     ctx_class: u8,
@@ -1585,33 +1556,13 @@ fn ctx_record(
     res: u8,
     head: u64,
     lens: u64,
-    scratch: *mut u8,
+    key_slot: *mut KCtxKey,
 ) {
-    // SAFETY: `scratch` spans 144+ bytes; the carves below (0..112,
-    // 112..144) are inside it, disjoint, and 8-aligned.
-    let key_slot = unsafe { scratch.add(112) } as *mut KCtxKey;
     build_ctx_key(kh, ctx_class, key_slot);
     // SAFETY: fully initialized above.
-    let key_ref: &KCtxKey = unsafe { &*key_slot };
-    if let Some(found) = KCTX.get_ptr_mut(key_ref) {
-        unsafe {
-            update_ctx_slot(found, nbytes, now, res);
-        }
-    } else {
-        // SAFETY: `scratch` @ 0..112 is the `VCtx` carve (disjoint
-        // from the key carve @ 112..144 above).
-        vctx_zero_slot(scratch as *mut VCtx);
-        // SAFETY: fully zeroed above.
-        let zero_ref: &VCtx = unsafe { &*(scratch as *const VCtx) };
-        let _ = KCTX.insert(key_ref, zero_ref, BPF_NOEXIST);
-        match KCTX.get_ptr_mut(key_ref) {
-            Some(filled) => unsafe {
-                update_ctx_slot(filled, nbytes, now, res);
-            },
-            None => {
-                ctx_overflow_path(prog, kh, head, lens, now);
-            }
-        }
+    match ctx_row(unsafe { &*key_slot }) {
+        Some(row) => unsafe { update_ctx_slot(row, nbytes, now, res) },
+        None => ctx_overflow_path(prog, kh, head, lens, now),
     }
 }
 
@@ -1808,7 +1759,7 @@ unsafe fn who_upsert(
         // Zero tallies + stamps: the percpu insert lands this
         // value on the inserting lane only (the kernel zeroes the
         // rest), so idle lanes hold calls == 0 with zero stamps
-        // (the KAGG `vagg_zero_slot` precedent); the re-lookup
+        // (like a new row of `KAGG`); the re-lookup
         // below stamps the inserting lane via `update_who_slot`
         // (first_ns = last_ns = now, calls = 1).
         core::ptr::addr_of_mut!((*base).calls).write_volatile(0);
@@ -1898,8 +1849,7 @@ fn record_kerr(prog: u32, kh: u64, kerr: i32) {
 /// disturbing the already-recorded aggregate observation. Identity
 /// chases (parent, stack, params) run on miss only, never per event.
 ///
-/// `scratch` is the caller's 120B init scratch (the shared `aux`
-/// slot in `observe()`), carved as `VWho` @ 0 (88B miss init, then
+/// `scratch` is the slot of `observe()`, carved as `VWho` @ 0 (88B miss init, then
 /// `VParams` @ 0 — disjoint: the who insert copies the value into the
 /// map first), `KWhoKey` @ 88, `comm` @ 104 (120B used exactly). No
 /// separate allocas: the 512B frame fits no more slots (every
@@ -2020,7 +1970,8 @@ fn observe_queued_unattributed(prog: u32, nbytes: u64) -> i32 {
 ///
 /// # Safety
 ///
-/// `base` must span 260 exclusive stack bytes.
+/// `base` must be the start of 264 stack bytes, aligned to 8, that nobody else
+/// uses.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn fill_row_key(
@@ -2034,13 +1985,11 @@ fn fill_row_key(
     cfg: &Cfg,
     base: *mut u8,
 ) -> Option<(u32, u32)> {
-    let mut p = base;
-    let mut i = 0u32;
-    while i < 260 {
-        unsafe {
-            p.write_volatile(0);
-        }
-        p = unsafe { p.add(1) };
+    let words = base.cast::<u64>();
+    let mut i = 0usize;
+    while i < 33 {
+        // SAFETY: inside the slot, see above.
+        unsafe { words.add(i).write_volatile(0) };
         i += 1;
     }
     // R5-m1/R6-M1: the alloc path's requested name is NOT a
@@ -2170,10 +2119,8 @@ fn observe(
     kerr: i32,
     ctx: *mut c_void,
 ) -> i32 {
-    // 264B 8-aligned key slot (the 260B `KAgg` bytes + 4 slack):
-    // every access below goes through byte pointers (as before),
-    // and the 8-alignment lets `ctx_record` carve its `VCtx` zero +
-    // `KCtxKey` from the dead slot (frame-neutral — no new stack).
+    // The only large thing on the stack: first the key with both names, 260
+    // bytes, later the keys and values of the other tables.
     let mut slot = MaybeUninit::<[u64; 33]>::uninit();
     let base = slot.as_mut_ptr().cast::<u8>();
     let ctx_class = classify_ctx(cfg.task_flags, cfg.pf_kthread);
@@ -2199,61 +2146,34 @@ fn observe(
     let lens = (alg_len as u64) | ((drv_len as u64) << 32);
     // SAFETY: helper with no pointer arguments.
     let now = unsafe { bpf_ktime_get_ns() };
-    // Shared 120B init scratch (the 512B frame fits no second large
-    // slot): the `VAgg` insert-zero below, then the `VWho` (88B) and
-    // `VParams` (16B) init values in `who_record` — disjoint lifetimes,
-    // raw-pointer-typed at each use (LLVM stack coloring is not
-    // trusted to merge separate slots on this backend).
-    let mut aux = MaybeUninit::<[u64; 15]>::uninit();
     // Totals FIRST: always updated, even on attribution overflow.
     if let Some(tot) = KTOT.get_ptr_mut(prog) {
         unsafe {
             update_slot(tot, nbytes, now, res);
         }
     }
-    if let Some(found) = KAGG.get_ptr_mut(key_ref) {
-        unsafe {
-            update_slot(found, nbytes, now, res);
-        }
-    } else {
-        // Insert-zero + in-place fill: correct under every percpu
-        // broadcast semantic (a fresh key has no events on any CPU yet)
-        // and race-safe via `BPF_NOEXIST` (a concurrent winner's row is
-        // found by the re-lookup below and updated normally). The zero
-        // value lives in the shared init slot (borrowed, never copied).
-        // SAFETY: `aux` spans 120 exclusive stack bytes, 8-aligned.
-        vagg_zero_slot(aux.as_mut_ptr() as *mut VAgg);
-        // SAFETY: fully zeroed by `vagg_zero_slot` above.
-        let zero_ref: &VAgg = unsafe { &*(aux.as_ptr() as *const VAgg) };
-        let _ = KAGG.insert(key_ref, zero_ref, BPF_NOEXIST);
-        match KAGG.get_ptr_mut(key_ref) {
-            Some(filled) => unsafe {
-                update_slot(filled, nbytes, now, res);
-            },
-            None => {
-                overflow_path(hash, head, lens, now);
-                return 0;
-            }
-        }
+    let Some(row) = agg_row(key_ref) else {
+        overflow_path(hash, head, lens, now);
+        return 0;
+    };
+    // SAFETY: a live value of this CPU.
+    unsafe { update_slot(row, nbytes, now, res) };
+    // The names are in the map now. From here on `slot` is room for other keys
+    // and values: the borrow of `key_ref` has ended.
+    // SAFETY: 264 stack bytes, aligned to 8.
+    unsafe {
+        ctx_record(
+            prog,
+            kh,
+            ctx_class,
+            now,
+            nbytes,
+            res,
+            head,
+            lens,
+            slot.as_mut_ptr().cast::<KCtxKey>(),
+        );
     }
-    // ctx-v1 context accounting: after the `KAGG` update (never
-    // disturbs `KTOT`/`KAGG` — a ctx-path refusal counts `KCTX_DROPS`
-    // only and the observation still lands in the aggregates). The
-    // scratch is the dead 260B key slot (the `KAGG` update above is
-    // `key_ref`'s last use — the fresh `slot.as_mut_ptr()` cannot
-    // compile while that borrow lives, so deadness is borrowcked,
-    // not merely commented).
-    ctx_record(
-        prog,
-        kh,
-        ctx_class,
-        now,
-        nbytes,
-        res,
-        head,
-        lens,
-        slot.as_mut_ptr().cast::<u8>(),
-    );
     // First-seen gate: exactly one `IDENT` per identity (the `is_ok`
     // resolves the concurrent-inserter race). A full `KIDN` (insert
     // failed AND the key is still absent — not a lost race) stays SILENT
@@ -2276,9 +2196,8 @@ fn observe(
     // `kerr_for_res`: only ERR returns reach `record_kerr`, on
     // every leg).
     let kerr = kerr_for_res(res, kerr);
-    // SAFETY: `aux` spans 120 exclusive stack bytes, 8-aligned; the
-    // `VAgg` zero above is dead (copied into the map by the insert, or
-    // never built on the hit path).
+    // SAFETY: `slot` spans 264 stack bytes, aligned to 8, and the key of the
+    // caller in it is copied.
     who_record(
         prog,
         ctx,
@@ -2287,7 +2206,7 @@ fn observe(
         now,
         alg,
         kerr,
-        aux.as_mut_ptr() as *mut u8,
+        slot.as_mut_ptr().cast::<u8>(),
     );
     0
 }
@@ -3604,34 +3523,14 @@ fn aeadlen_observe(prog: u32, op: u8, call: Call) -> i32 {
         valid: 0,
     };
     read_aead_lens(&mut lens, req, tfm, cfg.aead_cryptlen_off);
-    // The key bytes are dead (hashed above), so the `VCtx` zero +
-    // `KCtxKey` carve from the dead slot (`VCtx` @ 0..112, `KCtxKey`
-    // @ 112..144 — the same frame-neutral carve as `ctx_record`).
-    // SAFETY: `base` spans the 264B 8-aligned slot; the carves are
-    // inside it, disjoint, and 8-aligned.
-    vctx_zero_slot(base as *mut VCtx);
-    let key_slot = unsafe { base.add(112) } as *mut KCtxKey;
+    // The names are hashed, so their place is free for the key of the caller.
+    let key_slot = base.cast::<KCtxKey>();
     build_ctx_key(kh, ctx_class, key_slot);
-    // SAFETY: fully initialized above.
-    let ctx_ref: &KCtxKey = unsafe { &*key_slot };
-    if let Some(found) = KCTX.get_ptr_mut(ctx_ref) {
-        unsafe {
-            update_aead_tail(found, &lens);
-        }
-    } else {
-        // SAFETY: zeroed above (head zeros — the twin NEVER writes
-        // head words, so no attach order double-counts `calls`).
-        let zero_ref: &VCtx = unsafe { &*(base as *const VCtx) };
-        let _ = KCTX.insert(ctx_ref, zero_ref, BPF_NOEXIST);
-        // Insert refused: the main leg counts this observation's
-        // refusal exactly (`KCTX_DROPS`) — the twin counting again
-        // would double-charge. Silent here is correct, not a loss
-        // hiding.
-        if let Some(filled) = KCTX.get_ptr_mut(ctx_ref) {
-            unsafe {
-                update_aead_tail(filled, &lens);
-            }
-        }
+    // SAFETY: fully initialized above. A new row has no calls yet: the main
+    // program counts them, whichever of the two comes first. It also counts
+    // the drop when the table is full.
+    if let Some(row) = ctx_row(unsafe { &*key_slot }) {
+        unsafe { update_aead_tail(row, &lens) };
     }
     0
 }

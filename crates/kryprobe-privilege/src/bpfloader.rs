@@ -239,6 +239,15 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         },
     ),
     (
+        "KZERO",
+        MapDims {
+            map_type: 2,
+            key_size: 4,
+            value_size: 120,
+            max_entries: 1,
+        },
+    ),
+    (
         "KDROPS",
         MapDims {
             map_type: 6,

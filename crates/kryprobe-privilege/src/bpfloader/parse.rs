@@ -611,8 +611,8 @@ mod tests {
         // 5 ctx-v1 maps (KCTX, KCTX_DROPS, KCTLCLOSED, KCTLCOUNT,
         // KCTXOVF; ADR-0009) + KATTRLOSS (F02 WHO-loss flag) +
         // KQSKIP (tier-2 C5 queued-omission counter) + KCALL and KOUTER
-        // (calls that run now) + KFAILED (names that do not exist).
-        assert_eq!(good.len(), 21);
+        // (calls that run now) + KFAILED (names that do not exist) + KZERO.
+        assert_eq!(good.len(), 22);
         assert!(valid_kcrypto_dims(&good));
         for ctx in ["KCTX", "KCTX_DROPS", "KCTLCLOSED", "KCTLCOUNT", "KCTXOVF"] {
             assert!(
