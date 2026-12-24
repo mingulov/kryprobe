@@ -54,11 +54,12 @@ crypto_skcipher_encrypt crypto_skcipher_export crypto_skcipher_import crypto_skc
 crypto_spawn_tfm crypto_spawn_tfm2 crypto_type_has_alg crypto_wait_for_test
 """.split()
 
-# How the names of the crypto library begin.
+# How the names of the crypto library begin. Not `shake_folio` (memory) and
+# `slhc_compress` (network headers).
 LIBRARY = re.compile(
     r"_*(aes|arc4|blake|chacha|cmac|curve|des_|des3|dh_|ecc_|ecdh|ecdsa|ed25519|gcm|gf128|ghash"
     r"|hchacha|hkdf|hmac|kdf|kyber|md[45]|ml_?dsa|ml_?kem|nh$|poly1305|polyval|rsa|serpent|sha\d"
-    r"|shake|slh|sm[234]|twofish|x25519|xchacha|xts_)")
+    r"|shake(?!_folio)|slh_|sm[234]|twofish|x25519|xchacha|xts_)")
 
 # Functions of the library that KryProbe leaves out on purpose: they work on one
 # block, only begin something, or are parts that other functions use. Tables of

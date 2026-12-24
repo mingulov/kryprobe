@@ -861,6 +861,24 @@ pub fn render_watch_tables_filtered_trailer_extra(
             unnamed.value
         ));
     }
+    if is_lifecycle {
+        // This profile counts events, so each lost one is missing in its totals.
+        let is_lost = |name: &str| {
+            matches!(
+                name,
+                "ring_drops" | "retained_dropped" | "agg_residual_unexplained"
+            )
+        };
+        let counters = coverage.detailed_events.counters.iter();
+        let lost = counters
+            .filter(|c| is_lost(&c.name))
+            .fold(0u64, |sum, c| sum.saturating_add(c.value));
+        if lost > 0 {
+            text.push_str(&format!(
+                "MISSED: {lost} events of requests were lost; the counts are too low\n"
+            ));
+        }
+    }
     let mut dims: Vec<&str> = Vec::with_capacity(extra_trailer.len() + 8);
     dims.extend(trailer_dims(coverage));
     dims.extend(extra_trailer.iter().copied());
