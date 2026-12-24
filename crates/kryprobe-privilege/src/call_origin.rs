@@ -6,7 +6,8 @@
 //! random number generator, and 27 % from the self-tests of the algorithms.
 
 use crate::kallsyms::{Frame, SymTable, read_kallsyms};
-use std::collections::HashMap;
+use crate::library_calls::functions::is_listed;
+use std::collections::{HashMap, HashSet};
 
 /// The code that made a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub enum CallOrigin {
     Ipsec,
     /// Network encryption with TLS in the kernel.
     Tls,
+    /// Network encryption with WireGuard.
+    WireGuard,
     /// A program uses `AF_ALG` sockets.
     AfAlg,
     /// Something else.
@@ -34,11 +37,12 @@ pub enum CallOrigin {
 pub struct Origin {
     /// The code that made the call.
     pub kind: CallOrigin,
-    /// The first function outside of the crypto API; `None` without a name.
+    /// The first function outside of the crypto API and library; `None` without
+    /// a name.
     pub function: Option<String>,
-    /// The crypto API made the call itself, as a part of another call: a
-    /// cipher mode calls the cipher. A layer that only passes a call on can
-    /// be missing in the stack.
+    /// The crypto API or library made the call itself, as a part of another call
+    /// that is counted too: a cipher mode calls the cipher. A layer that only
+    /// passes a call on can be missing in the stack.
     pub inner: bool,
 }
 
@@ -49,6 +53,8 @@ enum Function {
     Of(CallOrigin),
     /// The crypto API itself.
     Crypto,
+    /// The crypto library itself.
+    Library,
     /// The part of the kernel that calls the `sendmsg` of any socket.
     Socket,
     /// What follows did not make the call: it was interrupted by a device, a
@@ -65,15 +71,28 @@ enum Function {
 ///
 /// A kernel with frame pointers leaves the direct caller of the crypto API out
 /// of the stack, so the callers of that function must be here too.
-const FUNCTIONS: [(Function, &[&str]); 10] = [
+const FUNCTIONS: [(Function, &[&str]); 11] = [
     (
         Function::Of(CallOrigin::SelfTest),
         &["alg_test", "cryptomgr_test"],
     ),
     (
         Function::Of(CallOrigin::Random),
-        &["drbg_*", "jent_*", "crypto_devrandom_*"],
+        &[
+            "drbg_*",
+            "jent_*",
+            "crypto_devrandom_*",
+            // `drivers/char/random.c`, which uses the crypto library.
+            "add_device_randomness",
+            "add_timer_randomness",
+            "mix_interrupt_randomness",
+            "extract_entropy",
+            "crng_*",
+            "_get_random_bytes",
+            "get_random_*",
+        ],
     ),
+    (Function::Of(CallOrigin::WireGuard), &["wg_*"]),
     (
         Function::Of(CallOrigin::Signature),
         &[
@@ -201,6 +220,29 @@ const FUNCTIONS: [(Function, &[&str]); 10] = [
     ),
 ];
 
+/// How the names of functions inside the crypto library begin, without the
+/// underscores before them.
+const INSIDE_THE_LIBRARY: [&str; 18] = [
+    "aes_",
+    "aesgcm_",
+    "blake2b",
+    "blake2s",
+    "chacha20poly1305_",
+    "chacha_",
+    "curve25519",
+    "hmac_md5",
+    "hmac_sha",
+    "md5_",
+    "mldsa_",
+    "poly1305_",
+    "polyval_",
+    "sha1",
+    "sha2",
+    "sha3",
+    "sha5",
+    "xchacha20poly1305_",
+];
+
 impl Function {
     fn of(name: Option<&str>) -> Self {
         name.map_or(Self::Nameless, Self::of_name)
@@ -208,6 +250,14 @@ impl Function {
 
     fn of_name(name: &str) -> Self {
         let name = name.split('.').next().unwrap_or(name);
+        let bare = name.trim_start_matches('_');
+        if is_listed(name)
+            || INSIDE_THE_LIBRARY
+                .iter()
+                .any(|start| bare.starts_with(start))
+        {
+            return Self::Library;
+        }
         let is = |pattern: &&str| match pattern.strip_suffix('*') {
             Some(start) => name.starts_with(start),
             None => name == *pattern,
@@ -216,6 +266,10 @@ impl Function {
             .iter()
             .find(|(_, functions)| functions.iter().any(is))
             .map_or(Self::Other, |(function, _)| *function)
+    }
+
+    fn is_crypto(self) -> bool {
+        matches!(self, Self::Crypto | Self::Library)
     }
 }
 
@@ -230,6 +284,7 @@ impl CallOrigin {
             Self::DmCrypt => "dm-crypt",
             Self::Ipsec => "ipsec",
             Self::Tls => "tls",
+            Self::WireGuard => "wireguard",
             Self::AfAlg => "af_alg",
             Self::Other => "other",
         }
@@ -260,9 +315,11 @@ impl CallOrigin {
                 // The function of the `AF_ALG` socket is missing. No other
                 // socket calls the crypto API directly.
                 Function::Socket if only_crypto => Self::AfAlg,
-                Function::Socket | Function::Crypto | Function::Other => Self::Other,
+                Function::Socket | Function::Crypto | Function::Library | Function::Other => {
+                    Self::Other
+                }
             };
-            only_crypto &= function == Function::Crypto;
+            only_crypto &= function.is_crypto();
             if matches!(origin, None | Some(Self::Other)) {
                 origin = Some(found);
             }
@@ -271,16 +328,41 @@ impl CallOrigin {
     }
 }
 
-/// Whether this function only passes a call on: another way to make it, for the
-/// convenience of the caller.
-fn is_other_name(function: &str) -> bool {
-    function.starts_with("crypto_alloc_") || function == "crypto_shash_tfm_digest"
+/// Whether a call inside of this function says nothing about a counted call
+/// around it: the function belongs to the crypto API, but no hook counts it.
+///
+/// These are all exported functions of Linux 5.10 to 7.4 that call a hooked one
+/// and are not a part of an algorithm. A function that is only known to be in the
+/// module of a driver can be called by anybody: `crypto_sig_verify()` calls
+/// `ecdsa_x962_verify()`.
+fn proves_nothing(function: &str) -> bool {
+    const STARTS: [&str; 7] = [
+        OF_DRIVER,
+        "crypto_alloc_",
+        "crypto_clone_",
+        "crypto_get_default_",
+        "crypto_kdf108_",
+        "crypto_krb5_",
+        "crypto_put_default_",
+    ];
+    const NAMES: [&str; 7] = [
+        "crypto_del_default_rng",
+        "crypto_hash_digest",
+        "crypto_shash_tfm_digest",
+        "crypto_shash_update_sg",
+        // Linux 6.5 to 6.12. The algorithm behind it is counted.
+        "crypto_sig_sign",
+        "crypto_sig_verify",
+        "crypto_stdrng_get_bytes",
+    ];
+    STARTS.iter().any(|start| function.starts_with(start)) || NAMES.contains(&function)
 }
 
 impl Origin {
     /// The origin of a call of `hook`; `stack` holds the function names,
-    /// innermost first.
-    fn of_stack(stack: &[Option<&str>], hook: &str) -> Option<Self> {
+    /// innermost first. Of the crypto library, only `observed` functions are
+    /// counted.
+    fn of_stack(stack: &[Option<&str>], hook: &str, observed: &Observed) -> Option<Self> {
         let kind = CallOrigin::of_stack(stack.iter().map(|name| Function::of(*name)))?;
         let names = stack.iter().flatten().map(|name| {
             // Without the suffix that a compiler adds to a copy.
@@ -289,12 +371,13 @@ impl Origin {
         // With some probes the called function itself is the first one.
         let mut callers = names
             .enumerate()
-            .filter(|(i, name)| (*i > 0 || *name != hook) && !is_other_name(name))
-            .map(|(_, name)| (Function::of_name(name), name))
-            .peekable();
-        let inner = matches!(callers.peek(), Some((Function::Crypto, _)));
+            .filter(|(i, name)| (*i > 0 || *name != hook) && !proves_nothing(name))
+            .map(|(_, name)| (Function::of_name(name), name));
+        let inner = (callers.clone())
+            .take_while(|(function, _)| function.is_crypto())
+            .any(|(function, name)| function == Function::Crypto || observed.contains(name));
         let function = callers
-            .find(|(function, _)| *function != Function::Crypto)
+            .find(|(function, _)| !function.is_crypto())
             .filter(|(function, _)| *function != Function::End)
             .map(|(_, name)| name.to_owned());
         Some(Self {
@@ -304,6 +387,9 @@ impl Origin {
         })
     }
 }
+
+/// Functions of the crypto library.
+type Observed = HashSet<&'static str>;
 
 /// Finds the origins of call stacks. It can live as long as a capture: it
 /// reads the names of the kernel again only when the modules have changed.
@@ -318,19 +404,52 @@ pub struct Origins {
     /// The kernel keeps the stack of an ID. Only when two processors store the
     /// first stacks of an ID at the same moment, one of them gets the other's.
     by_id: HashMap<(i32, u64), Option<Origin>>,
+    observed: Observed,
+}
+
+/// Put before the name of a function in a module of drivers when nothing in that
+/// name says that it is crypto. It then matches `crypto_*` in [`FUNCTIONS`].
+const OF_DRIVER: &str = "crypto_driver ";
+
+/// The modules that drivers of the crypto API are in, from `/proc/crypto`.
+fn driver_modules(proc_crypto: &str) -> HashSet<&str> {
+    let lines = proc_crypto.lines().filter_map(|line| line.split_once(':'));
+    lines
+        .filter(|(field, _)| field.trim_end() == "module")
+        .map(|(_, module)| module.trim())
+        .collect()
+}
+
+/// Where the functions of these modules begin, from the kernel's list.
+fn functions_of(modules: &HashSet<&str>, kallsyms: &str) -> HashSet<u64> {
+    let functions = kallsyms.lines().filter_map(|line| {
+        let (function, module) = line.split_once('\t')?;
+        let module = module.strip_prefix('[')?.strip_suffix(']')?;
+        let address = function.split(' ').next()?;
+        (modules.contains(module)).then_some(u64::from_str_radix(address, 16).ok()?)
+    });
+    functions.collect()
 }
 
 impl Origins {
-    fn read_table(&mut self, symbols: &SymTable) {
+    /// `of_drivers`: where functions of drivers begin.
+    fn read_table(&mut self, symbols: &SymTable, of_drivers: &HashSet<u64>) {
         let mut names = String::new();
         let mut place = |name: &str| {
             let start = names.len() as u32;
             names.push_str(name);
             start..names.len() as u32
         };
+        let in_driver =
+            |start, name| of_drivers.contains(&start) && Function::of_name(name) == Function::Other;
         let mut code: Vec<_> = symbols
             .entries()
-            .map(|(start, name)| (start, place(name.unwrap_or_default())))
+            .map(|(start, name)| match name {
+                Some(name) if in_driver(start, name) => {
+                    (start, place(&format!("{OF_DRIVER}{name}")))
+                }
+                name => (start, place(name.unwrap_or_default())),
+            })
             .collect();
         // Data between two functions.
         code.dedup_by(|next, kept| next.1.is_empty() && kept.1.is_empty());
@@ -356,7 +475,13 @@ impl Origins {
         {
             names.insert(called + 1, Some(name));
         }
-        Origin::of_stack(&names, hook)
+        Origin::of_stack(&names, hook, &self.observed)
+    }
+
+    /// Calls of these functions of the crypto library are counted: what such a
+    /// function calls in turn is a part of its call.
+    pub(crate) fn observe(&mut self, functions: impl Iterator<Item = &'static str>) {
+        self.observed.extend(functions);
     }
 
     /// The origin of the stack with this ID, that of a call of the kernel
@@ -398,7 +523,10 @@ impl Origins {
             })
             .collect();
         if self.modules.as_ref() != Some(&modules) {
-            self.read_table(&SymTable::parse(&symbols()));
+            let symbols = symbols();
+            let drivers = std::fs::read_to_string("/proc/crypto").unwrap_or_default();
+            let of_drivers = functions_of(&driver_modules(&drivers), &symbols);
+            self.read_table(&SymTable::parse(&symbols), &of_drivers);
             self.modules = Some(modules);
         }
     }
@@ -425,7 +553,7 @@ mod tests {
         let ips: Vec<u64> = (1..=stack.len() as u64).map(|i| i * 0x1000 + 9).collect();
         let table = SymTable::parse(&text);
         let mut origins = Origins::default();
-        origins.read_table(&table);
+        origins.read_table(&table, &HashSet::new());
         let origin = origins.of_stack(&ips, hook, 0);
         let frames = crate::kallsyms::symbolize_with(&ips, &table);
         let kind = origin.as_ref().map(|origin| origin.kind);
@@ -724,10 +852,13 @@ mod tests {
     #[test]
     fn a_missing_caller_is_put_into_its_place() {
         let mut origins = Origins::default();
-        origins.read_table(&SymTable::parse(
-            "1000 t crypto_skcipher_encrypt\n2000 t crypto_ccm_encrypt\n\
+        origins.read_table(
+            &SymTable::parse(
+                "1000 t crypto_skcipher_encrypt\n2000 t crypto_ccm_encrypt\n\
              3000 t _aead_recvmsg\n4000 t aead_recvmsg\n5000 t smb3_crypt\n6000 T _etext\n",
-        ));
+            ),
+            &HashSet::new(),
+        );
         let of = |stack: &[u64], caller| {
             let origin = origins.of_stack(stack, "crypto_skcipher_encrypt", caller);
             let origin = origin.expect("names");
@@ -765,5 +896,154 @@ mod tests {
         };
         origins.by_id.insert((3, 0), Some(tls.clone()));
         assert_eq!(origins.of_id(3, 0, "", || Err(())), Ok(Some(tls)));
+    }
+
+    #[test]
+    fn a_call_inside_the_library_is_inner_only_when_the_outer_one_is_counted() {
+        let of = |stack: &[&str], hook: &str, observed: &[&'static str]| {
+            let stack: Vec<_> = stack.iter().map(|name| Some(*name)).collect();
+            let observed = observed.iter().copied().collect();
+            let origin = Origin::of_stack(&stack, hook, &observed).expect("names");
+            (
+                origin.kind,
+                origin.function.unwrap_or_default(),
+                origin.inner,
+            )
+        };
+        let packet = [
+            "chacha_crypt",
+            "chacha20poly1305_crypt_sg_inplace",
+            "chacha20poly1305_encrypt_sg_inplace",
+            "encrypt_packet",
+            "wg_packet_encrypt_worker",
+        ];
+        let expected = |inner| (CallOrigin::WireGuard, "encrypt_packet".to_owned(), inner);
+        let outer = "chacha20poly1305_encrypt_sg_inplace";
+        assert_eq!(
+            of(&packet, "chacha_crypt", &["chacha_crypt", outer]),
+            expected(true)
+        );
+        assert_eq!(
+            of(&packet, "chacha_crypt", &["chacha_crypt"]),
+            expected(false)
+        );
+        // Another function with a name of the library, inside the generator.
+        let entropy = ["blake2s_final", "blake2s", "extract_entropy", "crng_reseed"];
+        let (kind, function, inner) = of(&entropy, "blake2s_final", &["blake2s_final"]);
+        assert_eq!(
+            (kind, function.as_str(), inner),
+            (CallOrigin::Random, "extract_entropy", false)
+        );
+        // The driver of an algorithm of the crypto API.
+        let driver = [
+            "sha256",
+            "crypto_sha256_digest",
+            "crypto_shash_digest",
+            "ima_calc",
+        ];
+        let (_, function, inner) = of(&driver, "sha256", &["sha256"]);
+        assert_eq!((function.as_str(), inner), ("ima_calc", true));
+        // No hook counts `crypto_sig_verify()`, but one counts the first of the
+        // two functions that it calls.
+        let signature = [
+            "rsa_enc",
+            "pkcs1pad_verify",
+            "crypto_sig_verify",
+            "public_key_verify_signature",
+        ];
+        let observed = ["rsa_enc", "pkcs1pad_verify"];
+        for (stack, inner) in [(&signature[..], true), (&signature[1..], false)] {
+            let (kind, function, is_inner) = of(stack, stack[0], &observed);
+            assert_eq!(kind, CallOrigin::Signature);
+            assert_eq!(function, "public_key_verify_signature");
+            assert_eq!(is_inner, inner, "{}", stack[0]);
+        }
+    }
+
+    #[test]
+    fn a_function_that_no_hook_counts_does_not_hide_the_calls_inside() {
+        let driver = format!("{OF_DRIVER}ecdsa_x962_verify");
+        let of = |stack: &[&str]| {
+            let names: Vec<_> = stack.iter().map(|name| Some(*name)).collect();
+            let origin = Origin::of_stack(&names, stack[0], &HashSet::from(["ecdsa_verify"]));
+            let origin = origin.expect("names");
+            (origin.function.unwrap_or_default(), origin.inner)
+        };
+        let shown = |user: &str| (user.to_owned(), false);
+        // Linux 6.13 and newer, where `ecdsa_generic` is a module.
+        let signature = [
+            "ecdsa_verify",
+            driver.as_str(),
+            "crypto_sig_verify",
+            "public_key_verify_signature",
+        ];
+        assert_eq!(of(&signature), shown("public_key_verify_signature"));
+        // `keyctl dh_compute_kdf`.
+        let derived = [
+            "crypto_shash_update",
+            "crypto_kdf108_ctr_generate",
+            "keyctl_dh_compute_kdf",
+        ];
+        assert_eq!(of(&derived), shown("keyctl_dh_compute_kdf"));
+        for wrapper in [
+            "crypto_alloc_shash",
+            "crypto_clone_ahash",
+            "crypto_del_default_rng",
+            "crypto_get_default_rng",
+            "crypto_hash_digest",
+            "crypto_kdf108_setkey",
+            "crypto_krb5_calc_PRFplus",
+            "crypto_put_default_null_skcipher",
+            "crypto_shash_update_sg",
+            "crypto_stdrng_get_bytes",
+        ] {
+            assert_eq!(of(&["hook", wrapper, "user"]), shown("user"), "{wrapper}");
+        }
+        // These are parts of a call that is counted.
+        for part in [
+            "crypto_authenc_encrypt",
+            "hmac_setkey",
+            "cryptd_hash_digest",
+        ] {
+            let (user, inner) = of(&["hook", part, "user"]);
+            assert_eq!((user.as_str(), inner), ("user", true), "{part}");
+        }
+    }
+
+    #[test]
+    fn functions_in_the_module_of_a_driver_are_crypto() {
+        let proc_crypto = "name         : cbc(des3_ede)\n\
+                           driver       : cbc-des3_ede-asm\n\
+                           module       : des3_ede_x86_64\n\n\
+                           name         : sha256\n\
+                           module       : kernel\n";
+        let modules = driver_modules(proc_crypto);
+        assert_eq!(modules, HashSet::from(["des3_ede_x86_64", "kernel"]));
+        // Two functions with the same name, and only one is in a driver.
+        let kallsyms = "1000 T des3_ede_expand_key\t[libdes]\n\
+                        1800 d table\t[libdes]\n\
+                        2000 t set_the_key.isra.0\t[des3_ede_x86_64]\n\
+                        2800 d table\t[des3_ede_x86_64]\n\
+                        3000 T crypto_skcipher_setkey\n\
+                        3800 T crypto_skcipher_encrypt\n\
+                        4000 t set_the_key\t[cifs]\n\
+                        4800 d table\t[cifs]\n\
+                        5000 T vfs_read\n\
+                        6000 T _etext\n";
+        let of_drivers = functions_of(&modules, kallsyms);
+        assert_eq!(of_drivers, HashSet::from([0x2000, 0x2800]));
+        let mut origins = Origins::default();
+        origins.read_table(&SymTable::parse(kallsyms), &of_drivers);
+        let of = |stack: &[u64]| {
+            let origin = origins.of_stack(stack, "des3_ede_expand_key", 0);
+            let origin = origin.expect("names");
+            (origin.function.unwrap_or_default(), origin.inner)
+        };
+        let user = || "set_the_key".to_owned();
+        assert_eq!(
+            of(&[0x1001, 0x2001, 0x3001, 0x4001, 0x5001]),
+            (user(), true)
+        );
+        assert_eq!(of(&[0x1001, 0x4001, 0x5001]), (user(), false));
     }
 }

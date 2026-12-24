@@ -59,10 +59,14 @@ report is incomplete or could not be saved, it ends with 3 or 1.
   to standard error or to `--out`, so the output of the command stays as it is.
   When processes of the command still run at the end, KryProbe leaves them
   alone and says so. When a capture fails, the command still runs to its end.
-- **`library-counts`** counts calls of the kernel's crypto library, which
-  WireGuard and others use without the crypto API. It cannot tell who called. It prints a
-  table in a terminal and JSON otherwise; `--format` chooses.
+- **`library-counts`** only counts calls of the kernel's crypto library. `report` shows them with
+  their callers. It prints a table in a terminal and JSON otherwise; `--format` chooses.
   See [the meaning of its numbers](decisions/ADR-0016.md).
+
+These commands show two tables: calls of the kernel's crypto API, and calls of its crypto
+library, which WireGuard and other parts of the kernel use directly. They are never added
+up, because the API uses the library too. `--no-library` leaves the second one out and
+makes the start faster, most of all on kernels before 6.14.
 
 Ctrl-C, `kill` and a closed terminal end a capture, and the report for the time
 until then follows. When you asked for a duration and it was shorter, the exit

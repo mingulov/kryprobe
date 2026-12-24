@@ -41,23 +41,39 @@ row with `context` `softirq`, `tgid` 0, `uid` 4294967295 and `comm` `null`; tabl
 the command `(softirq)`. On a realtime kernel (`PREEMPT_RT`) they are charged to the
 process that runs at that moment.
 
+Calls of the BLAKE2s functions belong to no process either. The kernel makes them for itself, for
+example for its random numbers or for WireGuard, in whatever process runs at that moment. They have `tgid` 0,
+`uid` 4294967295 and `comm` `null` too, and tables show the command `(kernel)`. Their origin is known.
+
 An interval says `"complete": true` when KryProbe knows of nothing that is missing.
 Otherwise `loss` names what is missing and how much:
 
 | Reason | Meaning |
 |---|---|
 | `caller_table_full` | Calls of further callers, because the table had no free row |
+| `library_caller_table_full` | The same for the table of the crypto library only. The calls of the crypto API are complete |
 | `algorithm_table_full` | More than 1023 kinds of calls; new kinds have no row. Names that could not be allocated do not fill the table: after 128 of them, new ones share the row `(other names)` |
 | `unnamed_queued` | Queued calls whose algorithm could not be read safely |
 | `unreadable_calls` | Calls whose kernel data could not be read |
 | `skipped_probes` | Probe runs that the kernel skipped; `missed` names the functions. See [missed calls on busy CPUs](kcrypto-support.md#missed-calls-on-busy-cpus) |
+| `skipped_library_probes` | The same for functions of the crypto library only. The calls of the crypto API are complete |
 | `hooks_not_attached` | Hooks that could not be attached, or core hooks that this kernel lacks. Without a number: somebody has switched the function tracing of the kernel off (`kernel.ftrace_enabled=0`), and nothing is seen until it is on again |
 | `probes_still_running` | Calls that a probe was still counting at the last reading |
 | `not_known_to_filter` | Calls that a filter left out although it could not decide. For example, the service of a process that has ended before KryProbe looked is not known |
 
 `complete` covers the hooks in the `start` record. `hooks_unavailable` there also names
-functions that this kernel does not have. Calls that no hook can see stay invisible:
-see [kernel support](kcrypto-support.md).
+functions that this kernel does not have, and `library.functions_unavailable` functions of the
+crypto library that this kernel does not let KryProbe observe. Calls that no hook can see stay
+invisible: see [kernel support](kcrypto-support.md).
+
+When a kernel module with functions of the crypto library is loaded during a capture, KryProbe
+observes them from its next look at the tables on, at most 5 seconds later. That interval has the
+loss `hooks_not_attached`, also when the capture ends before that look. `library.functions_unavailable` of
+the interval names new functions that cannot be observed. A module that is loaded, used
+and removed again between two looks is not noticed: its calls are missing, and the report cannot say so.
+
+While KryProbe observes functions of a module, that module cannot be removed: `modprobe -r` says that
+it is in use until the capture ends.
 
 KryProbe reads the kernel tables at least every 5 seconds, also in a longer interval,
 and removes the rows of ended processes. So the table must have room only for the

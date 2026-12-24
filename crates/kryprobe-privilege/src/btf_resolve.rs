@@ -35,6 +35,7 @@ use crate::bpfloader::kfunc::PreemptCount;
 use crate::bpfloader::{ContextCapacity, LoadedKcrypto, LoaderError, PointStatus, load_kcrypto_as};
 use crate::btf::{Btf, SplitBtf};
 use crate::fd::OwnedFd;
+use crate::library_calls::LibraryHooks;
 use crate::local::LocalPrivilegedAuthority;
 use crate::mapops::{MapOpsError, map_update_bytes};
 use crate::probe::bpf_sys::{BPF_TRACE_FENTRY, BPF_TRACE_KPROBE_SESSION};
@@ -1945,6 +1946,8 @@ pub struct ConfiguredKcrypto {
     /// live attach audit and doctor — load verdicts for every
     /// parsed program, attach verdicts for loaded ones).
     pub points: Vec<ConfiguredPoint>,
+    /// Hooks on the crypto library, when the tables have room for its callers.
+    pub(crate) library: Option<LibraryHooks>,
     /// Monotonic time just before the fence opened: no row is older, and
     /// from here on every attached hook counts. 0 before [`start_counting`].
     pub counting_since_ns: u64,
@@ -2469,6 +2472,7 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
         links,
         start_links,
         points,
+        library: None,
         counting_since_ns: 0,
     })
 }
@@ -2476,6 +2480,9 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
 /// Staged bring-up, last step: take the start time and open the fence. From
 /// here on every attached hook counts.
 pub fn start_counting(sensor: &mut ConfiguredKcrypto) -> Result<(), ConfiguredError> {
+    if let Some(library) = &mut sensor.library {
+        library.begin_counting();
+    }
     sensor.counting_since_ns =
         crate::host::monotonic_ns().map_err(|err| ConfiguredError::AttachSetup {
             detail: format!("start clock: {err}"),
@@ -2487,6 +2494,17 @@ pub fn start_counting(sensor: &mut ConfiguredKcrypto) -> Result<(), ConfiguredEr
 /// misses no call on this kernel. When the kernel refuses one of them, all
 /// hooks go back to fexit, so that one capture has one kind of probe.
 pub fn attach_kcrypto(
+    object_bytes: &[u8],
+    capacity: ContextCapacity,
+) -> Result<ConfiguredKcrypto, ConfiguredError> {
+    let mut sensor = attach_hooks(object_bytes, capacity)?;
+    if capacity.library > ContextCapacity::OBJECT.library {
+        sensor.library = Some(LibraryHooks::attach(&sensor.loaded));
+    }
+    Ok(sensor)
+}
+
+fn attach_hooks(
     object_bytes: &[u8],
     capacity: ContextCapacity,
 ) -> Result<ConfiguredKcrypto, ConfiguredError> {

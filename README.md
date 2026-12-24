@@ -2,14 +2,14 @@
 # KryProbe
 
 KryProbe shows which cryptography the Linux kernel does, and for whom: which programs and
-which parts of the kernel use the kernel's crypto API, with which algorithms, drivers and
-key sizes, how often, and with which errors. For example:
+which parts of the kernel use the kernel's crypto API and its crypto library, with which
+algorithms, drivers and key sizes, how often, and with which errors. For example:
 
 ```console
 $ sudo kryprobe report
 2026-12-24T12:00:51Z .. 2026-12-24T12:01:51Z
-  KryProbe 0.10.0 on web1, kernel 6.12.114 x86_64, FIPS mode disabled
-  83374 calls, nothing is missing
+  KryProbe 0.11.0 on web1, kernel 6.12.114 x86_64, FIPS mode disabled
+  83374 calls to the crypto API and 1096 to its library, nothing is missing
 
   COMMAND    PID     ALGORITHM                 KEY  OPERATION  RESULT   ORIGIN    CALLS     BYTES
   kworker/*  4 PIDs  xts(aes)                  512  encrypt    ok       dm-crypt  81920  41943040
@@ -20,6 +20,15 @@ $ sudo kryprobe report
   backup     154     gcm(aes)                  256  decrypt    EBADMSG  af_alg        3       192
   backup     154     cbc(aes)                  -    alloc      ok       af_alg        1         0
   83402 calls that the kernel made inside these are not shown (--all shows them)
+
+Crypto library and public keys, not included in the calls above:
+  COMMAND    PID     ALGORITHM         KEY  OPERATION  RESULT  ORIGIN     CALLS   BYTES
+  kworker/*  6 PIDs  chacha20poly1305  256  decrypt    ok      wireguard    303  374492
+  kworker/*  6 PIDs  chacha20poly1305  256  encrypt    ok      wireguard    303  369644
+  (kernel)   -       blake2s           -    update     ok      wireguard    216    9074
+  (kernel)   -       blake2s           -    update     ok      random       158    1012
+  (kernel)   -       blake2s           -    final      ok      wireguard    110       0
+  kworker/*  3 PIDs  curve25519        256  derive     ok      wireguard      6       0
 ```
 
 It works on x86-64 with Linux 5.10 or newer (not 6.0), for example Debian 11, Ubuntu 22.04
@@ -39,7 +48,6 @@ follow the [quick start](docs/kcrypto-quickstart.md).
 | `kryprobe watch` | shows a new table every 5 seconds |
 | `kryprobe run -- COMMAND` | shows what one command does |
 | `kryprobe report FILE`, `kryprobe diff OLD NEW` | show and compare saved files |
-| `kryprobe library-counts --duration 10s --all` | counts calls of the kernel's crypto library, which do not use the crypto API |
 
 Recording needs root, or `sudo kryprobe caps grant` once.
 

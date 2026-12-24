@@ -10,7 +10,9 @@
 
 use super::SnapshotError;
 use crate::btf_resolve::ConfiguredKcrypto;
+use crate::fd::OwnedFd;
 use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
+use kryprobe_abi::kcrypto_agg::KPROG_LIBRARY;
 use kryprobe_abi::kcrypto_ctx::{
     KCTX_DROPS_SLOTS, KCTX_KEY_SIZE, KCtxKey, VCTX_SIZE, VCtx, kctx_key_from_bytes, try_fold_vctx,
     vctx_from_bytes,
@@ -70,30 +72,30 @@ fn merge(rows: Vec<CtxSnapshot>) -> Result<Vec<CtxSnapshot>, MapOpsError> {
 pub fn snapshot_ctx_rows(
     maps: &ConfiguredKcrypto,
 ) -> Result<(Vec<CtxSnapshot>, u64), SnapshotError> {
+    let rows = caller_rows(&maps.loaded.maps.ctx)?;
+    Ok((rows, read_kctx_drops(maps)?))
+}
+
+/// Every row of a table of callers: `KCTX`, or `KLIB` for the crypto library.
+pub(crate) fn caller_rows(table: &OwnedFd) -> Result<Vec<CtxSnapshot>, SnapshotError> {
     let (ncpu, value_len) = percpu_buffer_len(VCTX_SIZE)?;
     let mut out = Vec::new();
     let mut lanes: Vec<VCtx> = Vec::with_capacity(ncpu);
     let mut key: Option<Vec<u8>> = None;
     loop {
-        // SAFETY: KCTX key is KCtxKey, KCTX_KEY_SIZE bytes (bpf-kcrypto map def).
-        let next = unsafe {
-            map_get_next_key(
-                &maps.loaded.maps.ctx,
-                key.as_deref(),
-                KCTX_KEY_SIZE,
-                "snapshot/ctx-iter",
-            )
-        }?;
+        // SAFETY: the key of both tables is KCtxKey, KCTX_KEY_SIZE bytes
+        // (bpf-kcrypto map defs).
+        let next =
+            unsafe { map_get_next_key(table, key.as_deref(), KCTX_KEY_SIZE, "snapshot/ctx-iter") }?;
         let Some(k) = next else { break };
         key = Some(k.clone());
         let ctx_key = kctx_key_from_bytes(&k).ok_or_else(|| MapOpsError::LookupFailed {
             stage: "snapshot/ctx-key".to_owned(),
             errno: libc::EBADMSG,
         })?;
-        // SAFETY: KCTX is PerCpuHashMap<KCtxKey, VCtx>; VCtx is
+        // SAFETY: both are PerCpuHashMap<KCtxKey, VCtx>; VCtx is
         // VCTX_SIZE bytes (vctx_from_bytes); ncpu is possible_cpus.
-        let raw =
-            unsafe { map_lookup_bytes(&maps.loaded.maps.ctx, &k, value_len, "snapshot/ctx-val") }?;
+        let raw = unsafe { map_lookup_bytes(table, &k, value_len, "snapshot/ctx-val") }?;
         lanes.clear();
         for c in 0..ncpu {
             let lane = raw
@@ -114,8 +116,7 @@ pub fn snapshot_ctx_rows(
         })?;
         out.push(CtxSnapshot { key: ctx_key, val });
     }
-    let drops = read_kctx_drops(maps)?;
-    Ok((out, drops))
+    Ok(out)
 }
 
 /// Read the exact `KCTX_DROPS` refused-insert count (folded over
@@ -125,9 +126,22 @@ pub fn snapshot_ctx_rows(
 /// refuses with `EOVERFLOW` (ADR-0008 §(e), same contract as
 /// [`sum_u64_lanes`]).
 pub(crate) fn read_kctx_drops(maps: &ConfiguredKcrypto) -> Result<u64, SnapshotError> {
+    sum_kctx_drops(maps, 0..KCTX_DROPS_SLOTS)
+}
+
+/// The two parts of [`read_kctx_drops`]: for the crypto API, and for its library.
+pub(crate) fn read_drops_by_table(maps: &ConfiguredKcrypto) -> Result<(u64, u64), SnapshotError> {
+    let api = sum_kctx_drops(maps, 0..KPROG_LIBRARY)?;
+    Ok((api, sum_kctx_drops(maps, KPROG_LIBRARY..KCTX_DROPS_SLOTS)?))
+}
+
+fn sum_kctx_drops(
+    maps: &ConfiguredKcrypto,
+    programs: std::ops::Range<u32>,
+) -> Result<u64, SnapshotError> {
     let (ncpu, value_len) = percpu_buffer_len(8)?;
     let mut total = 0u64;
-    for prog in 0..KCTX_DROPS_SLOTS {
+    for prog in programs {
         // SAFETY: KCTX_DROPS is PerCpuArray<u64> with one slot per
         // program (bpf-kcrypto map def); value_len is ncpu * 8.
         let raw = unsafe {

@@ -37,6 +37,8 @@ pub(super) enum Column {
     Family,
     Algorithm,
     Driver,
+    /// Of the crypto library.
+    Function,
     Key,
     Operation,
     /// With the name of the error.
@@ -60,6 +62,7 @@ impl Column {
             Self::Family => "FAMILY",
             Self::Algorithm => "ALGORITHM",
             Self::Driver => "DRIVER",
+            Self::Function => "FUNCTION",
             Self::Key => "KEY",
             Self::Operation => "OPERATION",
             Self::Result | Self::Outcome => "RESULT",
@@ -81,6 +84,27 @@ fn columns(view: View) -> &'static [Column] {
     }
 }
 
+/// The same for the crypto library.
+fn library_columns(view: View) -> &'static [Column] {
+    use Column::{
+        Algorithm, Command, Family, Function, Key, Operation, Origin, Place, Result, Uid,
+    };
+    if view.wide {
+        &[
+            Command, Uid, Place, Family, Algorithm, Function, Key, Operation, Result, Origin,
+        ]
+    } else {
+        columns(view)
+    }
+}
+
+/// The command of calls that the kernel makes for itself, whatever process runs.
+const KERNEL_CALLER: &str = "(kernel)";
+
+/// The heading of a table with calls to the crypto library.
+pub(super) const LIBRARY_HEADING: &str =
+    "Crypto library and public keys, not included in the calls above:";
+
 /// Rows added up for a table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Totals {
@@ -94,6 +118,8 @@ pub(super) struct Totals {
     /// Those of `calls` that can be inside others: nobody knows.
     unsorted_calls: u64,
     inner_calls: u64,
+    /// Calls that do not match the filter.
+    filtered_calls: u64,
 }
 
 /// What rows of the table differ in.
@@ -124,6 +150,14 @@ impl Totals {
         }
     }
 
+    /// For the crypto library, which has no drivers.
+    pub(super) fn of_library(view: View) -> Self {
+        Self {
+            columns: library_columns(view),
+            ..Self::new(view)
+        }
+    }
+
     /// All rows, with these columns.
     pub(super) fn with_columns(columns: &'static [Column]) -> Self {
         Self {
@@ -131,6 +165,11 @@ impl Totals {
             with_inner: true,
             ..Self::default()
         }
+    }
+
+    /// Mentions so many calls that are in no row.
+    pub(super) fn leave_out(&mut self, calls: u64) {
+        self.filtered_calls = self.filtered_calls.saturating_add(calls);
     }
 
     /// Cells and calls of each row.
@@ -160,7 +199,7 @@ impl Totals {
             sum.calls = sum.calls.saturating_add(row.calls);
             sum.unknown_bytes |= row.bytes.is_none();
             sum.bytes = sum.bytes.saturating_add(row.bytes.unwrap_or(0));
-            if row.context != "softirq" && sum.processes.len() < PROCESSES_MAX {
+            if !row.is_of_nobody() && sum.processes.len() < PROCESSES_MAX {
                 sum.processes.insert(process);
             }
         }
@@ -203,6 +242,13 @@ impl Totals {
                 self.inner_calls
             );
         }
+        if self.filtered_calls > 0 {
+            let _ = writeln!(
+                out,
+                "  {} other calls do not match the filter",
+                self.filtered_calls
+            );
+        }
         out
     }
 }
@@ -218,20 +264,21 @@ pub(super) fn head(columns: &[Column], numbers: &[&str]) -> Vec<String> {
 
 /// Cells of a row, without process ID, calls and bytes.
 fn cells(row: &Calls, columns: &[Column], view: View) -> Vec<String> {
-    let softirq = row.context == "softirq";
+    let of_nobody = row.is_of_nobody();
     let cell = |column: &Column| match column {
         Column::Command => match &row.program {
-            Some(program) if view.wide && !softirq => program.clone(),
-            _ if view.all && !softirq => row.comm.clone().unwrap_or_else(|| "?".to_owned()),
+            Some(program) if view.wide && !of_nobody => program.clone(),
+            _ if view.all && !of_nobody => row.comm.clone().unwrap_or_else(|| "?".to_owned()),
             _ => command(row),
         },
         Column::Thread => short_name(row, row.comm.as_deref()),
-        Column::Uid if softirq => "-".to_owned(),
+        Column::Uid if of_nobody => "-".to_owned(),
         Column::Uid => row.uid.to_string(),
         Column::Place => place(row),
         Column::Family => row.family.clone(),
         Column::Algorithm => row.algorithm.clone(),
         Column::Driver => row.driver.clone().unwrap_or_else(|| "-".to_owned()),
+        Column::Function => row.function.clone().unwrap_or_else(|| "-".to_owned()),
         Column::Key => key_bits(row),
         Column::Operation => row.operation.clone(),
         Column::Result => row.error.as_ref().unwrap_or(&row.result).clone(),
@@ -279,6 +326,9 @@ pub(super) fn command(row: &Calls) -> String {
 fn short_name(row: &Calls, name: Option<&str>) -> String {
     if row.context == "softirq" {
         return SOFTIRQ_CALLER.to_owned();
+    }
+    if row.is_of_nobody() {
+        return KERNEL_CALLER.to_owned();
     }
     match name.map(|name| (name, name.split_once('/'))) {
         // Such as kworker/3:1 and ksoftirqd/3: one for each CPU, or more.
@@ -347,11 +397,18 @@ pub(crate) fn aligned(table: &[Vec<String>], numbers: usize) -> String {
     out
 }
 
-/// One interval as text: a heading and its rows, busiest first.
+/// One interval as text: a heading and its rows, busiest first. Then those of
+/// the crypto library, if it is observed.
 #[must_use]
-pub fn render_interval(interval: &Interval, rows: &[Calls], view: View) -> String {
+pub fn render_interval(
+    interval: &Interval,
+    rows: &[Calls],
+    library_rows: &[Calls],
+    view: View,
+) -> String {
     let mut totals = Totals::new(view);
     totals.add(rows);
+    totals.leave_out(interval.filtered_calls);
     let mut out = format!(
         "{} .. {}  {} calls{}\n",
         interval.start_time,
@@ -367,12 +424,16 @@ pub fn render_interval(interval: &Interval, rows: &[Calls], view: View) -> Strin
         let _ = writeln!(out, "  missing: {}", loss_text(&loss.reason, loss.count));
     }
     out.push_str(&totals.render());
-    if interval.filtered_calls > 0 {
-        let _ = writeln!(
-            out,
-            "  {} other calls do not match the filter",
-            interval.filtered_calls
-        );
+    if let Some(library) = &interval.library {
+        let mut totals = Totals::of_library(view);
+        totals.add(library_rows);
+        totals.leave_out(library.filtered_calls);
+        let _ = writeln!(out, "{LIBRARY_HEADING}");
+        out.push_str(&totals.render());
+        if !library.functions_unavailable.is_empty() {
+            let names = library.functions_unavailable.join(", ");
+            let _ = writeln!(out, "  cannot be observed: {}", sanitize_cell(&names));
+        }
     }
     out
 }

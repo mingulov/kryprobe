@@ -3407,7 +3407,7 @@ fn p2w_ungated_control() {
     );
     assert_eq!(
         code_human == 0,
-        human.contains("calls, nothing is missing"),
+        human.contains(", nothing is missing"),
         "P2W ungated: exit {code_human} matches the text: {human}"
     );
     assert!(

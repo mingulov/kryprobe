@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::sink::{AppendFile, Sink};
-use super::testing::{FakeClock, INSIDE_THE_API, NANOS, Script, caller, reading};
+use super::testing::{FakeClock, INSIDE_THE_API, NANOS, Script, caller, library_caller, reading};
 use super::*;
 use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_report::intervals::{IntervalSummary, InvalidStream};
@@ -26,6 +26,7 @@ fn setup(duration_seconds: Option<u64>) -> Setup<'static> {
         probes: Some("fexit".to_owned()),
         origins_known: true,
         softirqs_known: true,
+        library: None,
         hook_loss: None,
         caller_rows_max: 16_384,
         read_every_ns: u64::MAX,
@@ -227,6 +228,33 @@ fn probes_that_the_kernel_does_not_run_are_a_loss() {
     assert_eq!(counts, [vec![Some(2)], vec![None], vec![Some(2)]]);
 }
 
+/// Two modules came within one interval, and the kernel lacks other hooks.
+#[test]
+fn hooks_of_several_late_modules_are_added_up() {
+    let now = Cell::new(0);
+    let late = |hooks| {
+        let mut later = reading(&[]);
+        later.losses.late_hooks = hooks;
+        later
+    };
+    let mut script = Script::new(&now, vec![late(0), late(3), late(8), late(8)]);
+    let often = Setup {
+        read_every_ns: 5 * NANOS,
+        hook_loss: Some(Loss {
+            reason: LossReason::HooksNotAttached,
+            count: Some(2),
+        }),
+        ..setup(Some(15))
+    };
+    let (outcome, text) = play(&often, &mut script, None);
+    outcome.expect("finished");
+    let counts: u64 = (intervals(&text).iter())
+        .flat_map(|one| one.loss.iter().map(|loss| loss.count.expect("known")))
+        .sum();
+    // The missing hooks are a loss of each interval.
+    assert_eq!(counts, 8 + 2 * intervals(&text).len() as u64);
+}
+
 #[test]
 fn a_core_hook_that_the_kernel_lacks_is_a_loss() {
     use super::session::hook_loss;
@@ -350,7 +378,7 @@ fn each_place_that_calls_tells_whether_its_calls_are_inner_ones() {
 fn a_row_without_an_algorithm_stops_the_capture() {
     let now = Cell::new(0);
     let mut unknown = caller(1, 1);
-    unknown.key.kh = 2;
+    unknown.key.kh = 99;
     let mut script = Script::new(&now, vec![reading(&[]), reading(&[]), reading(&[unknown])]);
     let (outcome, text) = play(&setup(None), &mut script, None);
     let failure = outcome.expect_err("refused");
@@ -974,8 +1002,164 @@ fn a_hash_without_its_update_function_has_unknown_bytes() {
         context: "process",
         algorithm: "sha256".to_owned(),
         driver: None,
+        library_function: None,
+        bytes_known: true,
     };
     assert!(!shows_bytes(&setup, &identity("shash", "final")));
     assert!(shows_bytes(&setup, &identity("shash", "digest")));
     assert!(shows_bytes(&setup, &identity("ahash", "final")));
+}
+
+#[test]
+fn calls_to_the_library_have_their_own_records_and_totals() {
+    let now = Cell::new(0);
+    let mut script = Script::new(
+        &now,
+        vec![
+            reading(&[library_caller(1, 100)]),
+            reading(&[caller(1, 5), library_caller(1, 130)]),
+            reading(&[caller(1, 5), library_caller(1, 130), library_caller(2, 4)]),
+        ],
+    );
+    let observed = Setup {
+        library: Some((90, vec!["aes_ccm_encrypt".to_owned()])),
+        ..setup(Some(20))
+    };
+    let (outcome, text) = play(&observed, &mut script, None);
+    assert_eq!(outcome.expect("finished").unexplained_calls, Some(0));
+    let records = records(&text);
+    let IntervalRecord::Start(start) = &records[0] else {
+        panic!("no start: {text}");
+    };
+    let library = start.library.as_ref().expect("observed");
+    assert_eq!(
+        (start.calls_before_start, library.calls_before_start),
+        (0, 100)
+    );
+    assert_eq!(library.functions_observed, 90);
+    let of_library: Vec<_> = (records.iter())
+        .filter_map(|record| match record {
+            IntervalRecord::LibraryCalls(row) => {
+                Some((row.seq, row.tgid, row.function.as_deref(), row.calls))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        of_library,
+        [(1, 1, Some("sha256"), 30), (2, 2, Some("sha256"), 4)]
+    );
+    assert!(
+        calls_records(&text)
+            .iter()
+            .all(|row| row.function.is_none())
+    );
+    let totals: Vec<_> = intervals(&text)
+        .into_iter()
+        .map(|one| {
+            (
+                one.rows,
+                one.calls,
+                one.library.map(|library| library.calls),
+            )
+        })
+        .collect();
+    assert_eq!(totals, [(1, 5, Some(30)), (0, 0, Some(4))]);
+    let Some(IntervalRecord::End(end)) = records.last() else {
+        panic!("no end: {text}");
+    };
+    assert_eq!((end.calls, end.library_calls), (5, Some(34)));
+    assert!(summary(&text).expect("valid").is_complete());
+}
+
+#[test]
+fn a_module_that_is_loaded_later_makes_its_interval_incomplete() {
+    let now = Cell::new(0);
+    let mut later = reading(&[]);
+    later.losses.late_hooks = 3;
+    let readings = vec![reading(&[]), later.clone(), later];
+    let mut script = Script::new(&now, readings);
+    let (outcome, text) = play(&setup(Some(20)), &mut script, None);
+    assert_eq!(outcome.expect("finished").incomplete, 1);
+    let late = Loss {
+        reason: LossReason::HooksNotAttached,
+        count: Some(3),
+    };
+    assert_eq!(intervals(&text)[0].loss, [late]);
+}
+
+/// A function that cannot be observed is no loss, but it has a name.
+#[test]
+fn hidden_functions_of_a_later_module_are_named_once() {
+    let hides = |names: &[&str], late_hooks| {
+        let mut reading = reading(&[]);
+        reading.library_unavailable = names.iter().map(|name| (*name).to_owned()).collect();
+        reading.losses.late_hooks = late_hooks;
+        reading
+    };
+    let both = ["aes_ccm_encrypt", "chacha20poly1305_encrypt"];
+    let readings = vec![
+        hides(&both[..1], 0),
+        hides(&both, 1),
+        hides(&both, 1),
+        hides(&both, 1),
+    ];
+    let observed = Setup {
+        library: Some((90, vec!["aes_ccm_encrypt".to_owned()])),
+        ..setup(Some(30))
+    };
+    let now = Cell::new(0);
+    let (_, text) = play(&observed, &mut Script::new(&now, readings.clone()), None);
+    let named: Vec<_> = intervals(&text)
+        .into_iter()
+        .map(|one| {
+            let library = one.library.expect("observed");
+            (one.complete, library.functions_unavailable)
+        })
+        .collect();
+    let new = vec!["chacha20poly1305_encrypt".to_owned()];
+    assert_eq!(named, [(false, new), (true, vec![]), (true, vec![])]);
+    let text = summary(&text).expect("valid").render();
+    assert!(
+        text.contains("cannot be observed: 2 (-v names them)"),
+        "{text}"
+    );
+    // Somebody who looks at tables sees the name too.
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, readings);
+    let mut clock = FakeClock {
+        now: script.now,
+        signal_at_ns: None,
+        begun_at_ns: None,
+    };
+    let mut out = Vec::new();
+    let view = Some(View::default());
+    let sink = Sink::Stdout(&mut out);
+    drive(&observed, &mut script, &mut clock, sink, view).expect("finished");
+    let text = String::from_utf8(out).expect("text");
+    let line = "  cannot be observed: chacha20poly1305_encrypt\n";
+    assert_eq!(text.matches(line).count(), 1, "{text}");
+}
+
+#[test]
+fn a_function_that_does_not_say_how_much_data_it_gets_has_unknown_bytes() {
+    let with = |bytes_known| {
+        let mut last = reading(&[library_caller(1, 3)]);
+        for identity in last.identities.values_mut() {
+            identity.bytes_known = bytes_known;
+        }
+        let observed = Setup {
+            library: Some((90, Vec::new())),
+            ..setup(Some(10))
+        };
+        let now = Cell::new(0);
+        let mut script = Script::new(&now, vec![reading(&[]), last]);
+        let (_, text) = play(&observed, &mut script, None);
+        let bytes = records(&text).into_iter().find_map(|record| match record {
+            IntervalRecord::LibraryCalls(row) => Some(row.bytes),
+            _ => None,
+        });
+        bytes.expect("a row")
+    };
+    assert_eq!((with(true), with(false)), (Some(48), None));
 }

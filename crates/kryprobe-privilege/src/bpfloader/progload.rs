@@ -270,6 +270,7 @@ pub(crate) fn prog_load_kprobe_raw(
 ///
 /// `TRACING(26)` + expected `FEXIT(25)` + per-prog `attach_btf_id` at
 /// load (R1), a 116-byte attr. No prog BTF (K0 P1 attaches without it).
+/// `attach_btf_obj_fd` is that of the module with the function, or 0.
 ///
 /// Crate-private: reached only via [`load_kcrypto`](super::instantiate::load_kcrypto).
 pub(crate) fn prog_load_fexit_raw(
@@ -277,6 +278,7 @@ pub(crate) fn prog_load_fexit_raw(
     insn_bytes: &[u8],
     insn_cnt: u32,
     attach_btf_id: u32,
+    attach_btf_obj_fd: RawFd,
     log: &mut [u8],
 ) -> c_long {
     let (log_level, log_ptr, log_len) = log_request(log, KCRYPTO_LOG_LEVEL);
@@ -292,7 +294,7 @@ pub(crate) fn prog_load_fexit_raw(
             log_len,
             expected_attach_type: BPF_TRACE_FEXIT,
             attach_btf_id,
-            attach_union: 0,
+            attach_union: attach_btf_obj_fd as u32,
         });
         bpf(
             BPF_PROG_LOAD,

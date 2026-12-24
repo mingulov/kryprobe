@@ -48,6 +48,10 @@ pub enum IntervalRecord {
     Start(Start),
     /// Calls of one caller with one algorithm in one interval.
     Calls(Calls),
+    /// Calls of one caller to one function of the crypto library. Such calls do
+    /// not go through the crypto API. Since 0.11.
+    #[serde(rename = "library_calls")]
+    LibraryCalls(Calls),
     /// What the kernel says about a driver in the rows. Since version 2.
     Driver(Driver),
     /// An interval is finished; seals the `calls` records before it.
@@ -128,9 +132,23 @@ pub struct Start {
     /// `null`: everything.
     #[serde(default)]
     pub filters: Option<BTreeMap<String, Vec<String>>>,
+    /// The crypto library; `null` when it is not observed.
+    #[serde(default)]
+    pub library: Option<Library>,
 }
 
-/// `calls`: one caller, one algorithm, one kind of call.
+/// Which functions of the kernel's crypto library are observed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Library {
+    /// Functions with a hook. More can follow when a module is loaded.
+    pub functions_observed: u64,
+    /// Functions of this kernel that KryProbe knows but cannot observe here.
+    pub functions_unavailable: Vec<String>,
+    /// Like `calls_before_start` of the crypto API.
+    pub calls_before_start: u64,
+}
+
+/// `calls` and `library_calls`: one caller, one algorithm, one kind of call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Calls {
     /// [`INTERVALS_V2`] or [`INTERVALS_V1`].
@@ -147,6 +165,9 @@ pub struct Calls {
     pub driver: Option<String>,
     /// Operation.
     pub operation: String,
+    /// The function that was called. In `library_calls` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
     /// Result class.
     pub result: String,
     /// Execution context.
@@ -216,6 +237,12 @@ impl Calls {
     pub fn is_outer(&self) -> bool {
         self.inner != Some(true)
     }
+
+    /// Whether the kernel made these calls for no process: in a softirq, or for
+    /// itself in a function like those of BLAKE2s.
+    pub(crate) fn is_of_nobody(&self) -> bool {
+        self.context == "softirq" || self.uid == u32::MAX
+    }
 }
 
 /// `driver`: facts from `/proc/crypto`, before the first `interval` record of
@@ -273,8 +300,8 @@ pub struct Interval {
     pub complete: bool,
     /// What is missing.
     pub loss: Vec<Loss>,
-    /// Which functions the kernel skipped probes for, as a part of the loss
-    /// `skipped_probes`.
+    /// Which functions the kernel skipped probes for, as a part of the losses
+    /// `skipped_probes` and `skipped_library_probes`.
     #[serde(default)]
     pub missed: Vec<Missed>,
     /// Those of `calls` that are in rows with `inner`.
@@ -284,6 +311,27 @@ pub struct Interval {
     /// that were made inside other calls.
     #[serde(default)]
     pub filtered_calls: u64,
+    /// The same totals for the crypto library; `null` when it is not observed.
+    /// `complete` and `loss` are about both.
+    #[serde(default)]
+    pub library: Option<LibraryTotals>,
+}
+
+/// Totals of the `library_calls` records of an interval.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryTotals {
+    /// `library_calls` records.
+    pub rows: u64,
+    /// Sum of their calls.
+    pub calls: u64,
+    /// Those that were made inside other calls, of the crypto API or library.
+    pub inner_calls: u64,
+    /// Calls that do not match the filters, without inner ones.
+    pub filtered_calls: u64,
+    /// Functions of a module that was loaded in this interval and that cannot be
+    /// observed. Like those in [`Library`], from now on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions_unavailable: Vec<String>,
 }
 
 /// Probe runs that the kernel skipped at one function.
@@ -310,6 +358,9 @@ pub struct Loss {
 pub enum LossReason {
     /// Calls without a row because the caller table was full.
     CallerTableFull,
+    /// The same for the table of the crypto library only: the rows of the crypto
+    /// API are complete.
+    LibraryCallerTableFull,
     /// The algorithm table is full: calls of new algorithms have no row.
     AlgorithmTableFull,
     /// Queued calls whose algorithm could not be read safely.
@@ -318,7 +369,11 @@ pub enum LossReason {
     UnreadableCalls,
     /// Probe runs that the kernel skipped.
     SkippedProbes,
-    /// Hooks that are not attached, or core hooks that the kernel lacks.
+    /// The same at functions of the crypto library only: calls of the crypto
+    /// API are complete.
+    SkippedLibraryProbes,
+    /// Hooks that are not attached, or core hooks that the kernel lacks. Also
+    /// functions of a module that was loaded during the interval.
     HooksNotAttached,
     /// A probe was still counting when the counters were read last.
     ProbesStillRunning,
@@ -335,10 +390,12 @@ impl LossReason {
     pub fn as_str(&self) -> &str {
         match self {
             Self::CallerTableFull => "caller_table_full",
+            Self::LibraryCallerTableFull => "library_caller_table_full",
             Self::AlgorithmTableFull => "algorithm_table_full",
             Self::UnnamedQueued => "unnamed_queued",
             Self::UnreadableCalls => "unreadable_calls",
             Self::SkippedProbes => "skipped_probes",
+            Self::SkippedLibraryProbes => "skipped_library_probes",
             Self::HooksNotAttached => "hooks_not_attached",
             Self::ProbesStillRunning => "probes_still_running",
             Self::NotKnownToFilter => "not_known_to_filter",
@@ -351,10 +408,12 @@ impl From<String> for LossReason {
     fn from(word: String) -> Self {
         [
             Self::CallerTableFull,
+            Self::LibraryCallerTableFull,
             Self::AlgorithmTableFull,
             Self::UnnamedQueued,
             Self::UnreadableCalls,
             Self::SkippedProbes,
+            Self::SkippedLibraryProbes,
             Self::HooksNotAttached,
             Self::ProbesStillRunning,
             Self::NotKnownToFilter,
@@ -414,6 +473,10 @@ pub struct End {
     pub incomplete_intervals: u64,
     /// Calls in all intervals.
     pub calls: u64,
+    /// Calls to the crypto library in all intervals; `null` when it is not
+    /// observed.
+    #[serde(default)]
+    pub library_calls: Option<u64>,
     /// Calls that the kernel counted and that are neither in an interval
     /// nor in a counted loss. `null` when the final counters could still
     /// move.

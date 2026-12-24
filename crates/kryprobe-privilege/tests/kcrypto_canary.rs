@@ -1040,11 +1040,12 @@ fn configured_entry_writes_kcfg_from_resolver() {
     );
     let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
     // The `kprobe.session` form of each hook, and the programs for the start of
-    // a call, belong to one of these.
+    // a call, belong to one of these. The program for the crypto library is loaded
+    // once for each of its functions, later than the points.
     let object_programs: HashSet<&str> = parsed
         .programs
         .iter()
-        .filter(|prog| prog.section.starts_with("fexit/"))
+        .filter(|prog| prog.section.starts_with("fexit/") && prog.name != "library_fexit")
         .map(|prog| prog.name.as_str())
         .collect();
     let route_names: HashSet<&str> = unique

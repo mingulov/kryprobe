@@ -4,15 +4,17 @@
 Open work. Order and dates are not fixed. What is done is in the
 [changelog](CHANGELOG.md).
 
-- **0.11: the crypto library of the kernel.** More and more kernel code uses it
-  instead of the crypto API. `library-counts` counts those calls; they should have
-  callers and origins too.
 - **0.12: a smaller and simpler project,** and better manuals.
 - **0.13: use by other programs,** for example a CBOM export and metrics for
   Prometheus.
 
 Other ideas and problems are welcome as
 [issues](https://github.com/mingulov/kryprobe/issues).
+
+Done in 0.11:
+
+- **The crypto library of the kernel.** More and more kernel code uses it instead of the crypto
+  API. Reports show those calls with callers and origins, and public-key operations too.
 
 Done in 0.10:
 
@@ -46,5 +48,5 @@ Done in 0.7:
   [`library-counts --all`](docs/decisions/ADR-0016.md).
   ([#31](https://github.com/mingulov/kryprobe/issues/31))
 
-Limits of the current release are in its [release notes](docs/releases/v0.10.0.md)
+Limits of the current release are in its [release notes](docs/releases/v0.11.0.md)
 and in [kernel support](docs/kcrypto-support.md).

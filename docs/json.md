@@ -14,11 +14,12 @@ error is for people and can change at any time.
 ## `report --json`
 
 ```json
-{"record":"start","schema":"kryprobe.intervals/v2","session":"4c1f9a52-6b0e-4f7e-9d0b-2f6f3a1f7c11","part":1,"next_seq":1,"version":"0.10.0","kernel":"6.12.0-264.el10.x86_64","boot_id":"9be1c0b8-93b5-4a64-8c39-3b0d2a4a6f10","time":"2026-12-24T11:13:44Z","monotonic_ns":81000000000,"interval_seconds":null,"duration_seconds":60,"hooks_expected":23,"hooks_attached":23,"hooks_unavailable":[],"caller_rows_max":16384,"removes_ended_processes":true,"calls_before_start":0,"probes":"fexit","origins_known":true,"softirqs_known":true,"host":"web1","arch":"x86_64","fips":"enabled","filters":null}
+{"record":"start","schema":"kryprobe.intervals/v2","session":"4c1f9a52-6b0e-4f7e-9d0b-2f6f3a1f7c11","part":1,"next_seq":1,"version":"0.11.0","kernel":"6.12.0-264.el10.x86_64","boot_id":"9be1c0b8-93b5-4a64-8c39-3b0d2a4a6f10","time":"2026-12-24T11:13:44Z","monotonic_ns":81000000000,"interval_seconds":null,"duration_seconds":60,"hooks_expected":23,"hooks_attached":23,"hooks_unavailable":[],"caller_rows_max":16384,"removes_ended_processes":true,"calls_before_start":0,"probes":"fexit","origins_known":true,"softirqs_known":true,"host":"web1","arch":"x86_64","fips":"enabled","filters":null,"library":{"functions_observed":41,"functions_unavailable":[],"calls_before_start":0}}
 {"record":"driver","schema":"kryprobe.intervals/v2","session":"4c1f9a52-6b0e-4f7e-9d0b-2f6f3a1f7c11","seq":1,"driver":"cbc-aes-aesni","algorithm":"cbc(aes)","module":"aesni_intel","priority":400,"selftest":"passed","fips":true,"internal":false}
 {"record":"calls","schema":"kryprobe.intervals/v2","session":"4c1f9a52-6b0e-4f7e-9d0b-2f6f3a1f7c11","seq":1,"family":"skcipher","algorithm":"cbc(aes)","driver":"cbc-aes-aesni","operation":"encrypt","result":"ok","context":"process","calls":50,"bytes":3200,"tgid":4242,"comm":"worker-1","uid":1000,"cgroup_id":4021,"process_start_ns":79000000000,"last_ns":82000000000,"origin":"af_alg","origin_function":null,"inner":false,"error":null,"key_bytes":16,"iv_bytes":16,"tag_bytes":null,"process":"backup","program":"/usr/bin/backup","cgroup_path":"/system.slice/backup.service","service":"backup.service","container":null}
-{"record":"interval","schema":"kryprobe.intervals/v2","session":"4c1f9a52-6b0e-4f7e-9d0b-2f6f3a1f7c11","seq":1,"start_time":"2026-12-24T11:13:44Z","end_time":"2026-12-24T11:14:44Z","start_ns":81000000000,"end_ns":141000000000,"read_ns":900000,"rows":1,"calls":50,"complete":true,"loss":[],"missed":[],"inner_calls":0,"filtered_calls":0}
-{"record":"end","schema":"kryprobe.intervals/v2","session":"4c1f9a52-6b0e-4f7e-9d0b-2f6f3a1f7c11","reason":"duration","time":"2026-12-24T11:14:44Z","intervals":1,"incomplete_intervals":0,"calls":50,"unexplained_calls":0}
+{"record":"library_calls","schema":"kryprobe.intervals/v2","session":"4c1f9a52-6b0e-4f7e-9d0b-2f6f3a1f7c11","seq":1,"family":"library","algorithm":"chacha20poly1305","driver":null,"operation":"encrypt","function":"chacha20poly1305_encrypt_sg_inplace","result":"ok","context":"kthread","calls":7,"bytes":896,"tgid":311,"comm":"kworker/0:2","uid":0,"cgroup_id":1,"process_start_ns":3000000000,"last_ns":82500000000,"origin":"wireguard","origin_function":null,"inner":false,"error":null,"key_bytes":32,"iv_bytes":null,"tag_bytes":16,"process":"kworker/0:2","program":null,"cgroup_path":"/","service":null,"container":null}
+{"record":"interval","schema":"kryprobe.intervals/v2","session":"4c1f9a52-6b0e-4f7e-9d0b-2f6f3a1f7c11","seq":1,"start_time":"2026-12-24T11:13:44Z","end_time":"2026-12-24T11:14:44Z","start_ns":81000000000,"end_ns":141000000000,"read_ns":900000,"rows":1,"calls":50,"complete":true,"loss":[],"missed":[],"inner_calls":0,"filtered_calls":0,"library":{"rows":1,"calls":7,"inner_calls":0,"filtered_calls":0}}
+{"record":"end","schema":"kryprobe.intervals/v2","session":"4c1f9a52-6b0e-4f7e-9d0b-2f6f3a1f7c11","reason":"duration","time":"2026-12-24T11:14:44Z","intervals":1,"incomplete_intervals":0,"calls":50,"library_calls":7,"unexplained_calls":0}
 ```
 
 | Record | Contents |
@@ -26,6 +27,7 @@ error is for people and can change at any time.
 | `start` | The computer, the kernel, the capture and its limits |
 | `driver` | What the kernel says about a driver, once in each file |
 | `calls` | One process with one algorithm, driver, key size, operation, result and error |
+| `library_calls` | The same for calls of the crypto library that do not go through the crypto API |
 | `interval` | Totals. It seals the `calls` before it, and says whether they are complete |
 | `rotated` | The capture goes on in another file |
 | `end` | Totals of the whole capture |
@@ -41,6 +43,15 @@ rules for a program that reads them:
   layers: `gcm(aes)` calls `ctr(aes)`, and both have a row. With `"inner": null` nobody
   knows: all rows are like that when `"origins_known"` is `false`, and then one operation
   can count several times. See [how sure is it](call-origin.md#how-sure-is-it).
+- **Do not add `library_calls` to `calls`.** Drivers of the crypto API call the library too, so
+  one operation can be in both. `library` in `interval` has the totals of the library, all
+  other totals are those of the API. A row names its `function`; one operation can take
+  several, for example `sha256_update` and `sha256_final`, and rows of parts of an observed
+  call have `"inner": true`. `family` is `library` or `public-key`.
+- **`library.functions_unavailable`** in `start` names functions of the library that this kernel
+  has and that KryProbe cannot observe. Their calls are missing, and no `loss` says so. An `interval`
+  has the same field when a module with such functions was loaded in it. Without
+  `library` (0.10, or `--no-library`) no call of the library was observed.
 - **`"result": "queued"`** means that the kernel finishes the call later. KryProbe does not
   see its end.
 - **Collect `calls` until their `interval` arrives**, and compare their number with its

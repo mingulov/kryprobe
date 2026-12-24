@@ -24,10 +24,11 @@ SOL_ALG, SET_KEY, SET_IV, SET_OP = 279, 1, 2, 3
 BYTES = 64
 
 
-def encrypt(times, pause, key=16):
-    """Exactly `times` calls of crypto_skcipher_encrypt, 64 bytes each."""
+def encrypt(times, pause, key=16, algorithm="cbc(aes)"):
+    """Exactly `times` calls of crypto_skcipher_encrypt, 64 bytes each. `key` is
+    a key, or the length of one."""
     with socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET, 0) as tfm:
-        tfm.bind(("skcipher", "cbc(aes)"))
+        tfm.bind(("skcipher", algorithm))
         tfm.setsockopt(SOL_ALG, SET_KEY, bytes(key))
         control = [(SOL_ALG, SET_OP, struct.pack("=I", 1)),
                    (SOL_ALG, SET_IV, struct.pack("=I", 16) + bytes(16))]
@@ -144,8 +145,9 @@ def busy_cpus(binary, directory):
         if row["record"] == "calls" and row["tgid"] in seen and (
                 row["algorithm"], row["operation"]) == ("cbc(aes)", "encrypt"):
             seen[row["tgid"]] += row["calls"]
+    # An interrupt can call the library while a probe runs. The kernel skips that call.
     lost = sum(loss["count"] or 0 for row in records if row["record"] == "interval"
-               for loss in row["loss"])
+               for loss in row["loss"] if loss["reason"] != "skipped_library_probes")
     expected, counted = calls * len(loads), sum(seen.values())
     result = {"probes": records[0].get("probes"), "expected": expected, "counted": counted,
               "lost": lost}
@@ -398,6 +400,51 @@ def one_command_and_what_differs(binary, directory):
     assert sizes == [("cbc(aes)", "128"), ("cbc(aes)", "256")], done.stdout
 
 
+def key_sizes_of_the_library(binary, directory):
+    """The crypto library gets the same keys as the API, which calls it since
+    Linux 7.0. Older kernels have rows of the API only."""
+    keys = {"xts(aes)": bytes(range(64)), "cbc(aes)": bytes(range(32))}
+
+    def work():
+        for algorithm, key in keys.items():
+            encrypt(5, 0, key, algorithm)
+
+    _, _, records = captured(binary, directory, 1, work)
+    seen = {"calls": {}, "library_calls": {}}
+    for row in records:
+        if row["record"] in seen and row["comm"] == "python3" and row["algorithm"] in keys:
+            sizes = seen[row["record"]].setdefault(row["algorithm"], set())
+            if row["operation"] != "alloc":
+                sizes.add(row["key_bytes"])
+    expected = {algorithm: {len(key)} for algorithm, key in keys.items()}
+    assert seen["calls"] == expected, seen
+    library = seen["library_calls"]
+    assert all(sizes == expected[algorithm] for algorithm, sizes in library.items()), seen
+    return {"in the library": sorted(library)}
+
+
+def a_late_module_is_a_loss(binary, directory):
+    """Nobody saw the first calls of a module that is loaded while KryProbe
+    runs, however short the capture is."""
+    def can_come(name):
+        known = subprocess.run(["modprobe", "--dry-run", name], capture_output=True)
+        return known.returncode == 0 and not Path("/sys/module", name).exists()
+
+    # Both have the same functions in all kernels.
+    module = next(filter(can_come, ["libarc4", "libdes"]), None)
+    if module is None:
+        return "not tested: this kernel has no such module that is not loaded"
+    try:
+        _, code, records = captured(
+            binary, directory, 100, lambda: subprocess.run(["modprobe", module], check=True))
+    finally:
+        subprocess.run(["modprobe", "--remove", module])
+    loss = [loss["reason"] for row in records if row["record"] == "interval"
+            for loss in row["loss"]]
+    assert "hooks_not_attached" in loss and code == 3, (module, code, loss)
+    return module
+
+
 def the_window_is_what_was_asked(binary, directory):
     """Hooks take seconds to attach; that time is announced, and it is not
     part of the capture."""
@@ -449,6 +496,8 @@ def main(binary):
                             ("terminal", a_terminal_does_not_end_the_capture),
                             ("table", a_terminal_gets_a_table),
                             ("run", one_command_and_what_differs),
+                            ("keys", key_sizes_of_the_library),
+                            ("module", a_late_module_is_a_loss),
                             ("window", the_window_is_what_was_asked)]:
             directory = Path(scratch) / name
             directory.mkdir()

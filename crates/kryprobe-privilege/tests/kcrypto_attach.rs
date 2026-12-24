@@ -104,6 +104,8 @@ fn parse_finds_all_hooks_in_both_forms() {
         .programs
         .iter()
         .filter(|prog| !prog.section.starts_with("fentry/"))
+        // One program for all functions of the crypto library.
+        .filter(|prog| !prog.section.ends_with("/library"))
         .partition(|prog| prog.section.starts_with("fexit/"));
     // What runs at the start of a call, next to the fexit form.
     let starts: BTreeSet<&str> = parsed
@@ -132,6 +134,11 @@ fn parse_finds_all_hooks_in_both_forms() {
     };
     assert_eq!((fexit.len(), session.len()), (25, 25));
     assert_eq!(hooks(&fexit), hooks(&session));
+    for section in ["fexit/library", "kprobe.session/library"] {
+        let programs = parsed.programs.iter();
+        let count = programs.filter(|prog| prog.section == section).count();
+        assert_eq!(count, 1, "{section}");
+    }
     let mut suffixes: Vec<&str> = Vec::with_capacity(25);
     for prog in fexit {
         let suffix = prog.section.strip_prefix("fexit/").unwrap_or_else(|| {

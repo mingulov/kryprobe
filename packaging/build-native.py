@@ -42,7 +42,7 @@ def sha(path):
 OPERATOR_DOCS = (
     "README.md", "CHANGELOG.md", "ROADMAP.md", "SECURITY.md", "docs/commands.md",
     "docs/decisions/ADR-0015.md", "docs/decisions/ADR-0016.md", "docs/decisions/ADR-0017.md",
-    "docs/decisions/ADR-0018.md",
+    "docs/decisions/ADR-0018.md", "docs/decisions/ADR-0019.md",
     "docs/call-origin.md", "docs/dependencies/pins.md", "docs/deployment.md", "docs/interval-capture.md",
     "docs/json.md", "docs/older-reports.md",
     "docs/kcrypto-boot-capture.md", "docs/kcrypto-boot-recipes.md",
@@ -54,6 +54,7 @@ OPERATOR_DOCS = (
     "docs/releases/v0.4.0.md", "docs/releases/v0.5.0.md", "docs/releases/v0.5.1.md",
     "docs/releases/v0.6.0.md", "docs/releases/v0.7.0.md", "docs/releases/v0.8.0.md",
     "docs/releases/v0.9.0.md", "docs/releases/v0.10.0.md",
+    "docs/releases/v0.11.0.md",
     "packaging/release/README.md",
     "schemas/event-v0.schema.json",
     "schemas/intervals-v1.schema.json", "schemas/intervals-v2.schema.json",
