@@ -156,14 +156,41 @@ fn check_len(text: &str, what: &str) -> Result<(), PolicyError> {
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T, PolicyError> {
-    serde_json::from_str(text).map_err(|err| {
-        let hint = if text.trim_start().starts_with('{') {
+    // Some editors on Windows write it.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let invalid = |err: serde_json::Error| {
+        let is_json = text.trim_start().starts_with('{')
+            && !err.to_string().starts_with("key must be a string");
+        let hint = if is_json {
             ""
         } else {
             "\nSince KryProbe 0.12 policies are JSON, not YAML. docs/policy.md says how to convert a file."
         };
         PolicyError::new(format!("invalid {what}: {err}{hint}"))
-    })
+    };
+    let parsed = serde_json::from_str(text).map_err(invalid)?;
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(invalid)?;
+    // `serde` also takes the fields of an object from a list, without names.
+    let rules = value.get_mut("rules").map(serde_json::Value::take);
+    let mut objects = match rules {
+        Some(serde_json::Value::Array(rules)) => rules,
+        _ => Vec::new(),
+    };
+    objects.push(value);
+    if objects.iter().any(has_list) {
+        return Err(PolicyError::new(format!(
+            "invalid {what}: a list where an object with names is wanted"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn has_list(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(_) => true,
+        serde_json::Value::Object(fields) => fields.values().any(has_list),
+        _ => false,
+    }
 }
 
 /// Parses one rule: exact shape, unknown keys rejected.
@@ -290,8 +317,27 @@ mod tests {
         assert!(parse_rule(r#"{"id": "x", "match": {"bogus": 1}}"#).is_err());
     }
 
+    /// `serde` would take the fields of an object from a list, too.
+    #[test]
+    fn a_list_is_not_an_object() {
+        let rule = r#"{"id": "r", "source": "kernel-crypto", "match": {}, "decision": "deny"}"#;
+        let policy = |rule: &str| format!(r#"{{"version": 1, "rules": [{rule}]}}"#);
+        parse_policy(&policy(rule)).expect("valid");
+        for wrong in [
+            "[1, []]".to_owned(),
+            policy(r#"["r", "kernel-crypto", {}, "deny"]"#),
+            policy(&rule.replace("{}", "[]")),
+        ] {
+            let err = parse_policy(&wrong).expect_err(&wrong).to_string();
+            assert!(err.contains("a list where an object"), "{wrong}: {err}");
+        }
+        parse_policy(&format!("\u{feff}{}", policy(rule))).expect("a byte order mark");
+    }
+
     #[test]
     fn a_yaml_file_is_told_from_broken_json() {
+        let flow = parse_policy("{version: 1, rules: []}").expect_err("YAML in one line");
+        assert!(flow.to_string().contains("not YAML"), "{flow}");
         let yaml = parse_policy("version: 1\nrules: []\n").expect_err("YAML");
         assert!(yaml.to_string().contains("not YAML"), "{yaml}");
         let json = parse_policy("{\"version\": 1, \"rules\": [}").expect_err("broken");
