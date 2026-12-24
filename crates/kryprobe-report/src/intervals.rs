@@ -123,8 +123,8 @@ pub struct Calls {
     /// Monotonic time of the last call.
     pub last_ns: u64,
     /// What made the first call of this process with this algorithm:
-    /// `random`, `self-test`, `af_alg` or `other`. `null` when unknown, and
-    /// absent in files of version 0.7.
+    /// `self-test`, `random`, `signature`, `dm-crypt`, `ipsec`, `tls`,
+    /// `af_alg` or `other`. `null` when unknown, absent in files of 0.7.
     #[serde(default)]
     pub origin: Option<String>,
 }

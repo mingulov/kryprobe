@@ -71,7 +71,7 @@
         "last_ns": {"$ref": "#/$defs/count"},
         "origin": {
           "description": "What made the first call of this process with this algorithm. Not in files of version 0.7.",
-          "enum": ["random", "self-test", "af_alg", "other", null]
+          "enum": ["self-test", "random", "signature", "dm-crypt", "ipsec", "tls", "af_alg", "other", null]
         }
       }
     },

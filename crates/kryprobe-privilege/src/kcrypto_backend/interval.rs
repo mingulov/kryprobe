@@ -351,7 +351,7 @@ fn caller_of(
     };
     let is_of_caller = |at_ns| name_is_of(key, row.last_ns, at_ns);
     let origin = if is_of_caller(who.first_ns) {
-        origins.of_stack(who.stack, || join_stack(sensor, who.stack))?
+        origins.of_id(who.stack, || join_stack(sensor, who.stack))?
     } else {
         None
     };

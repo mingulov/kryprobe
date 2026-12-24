@@ -104,12 +104,9 @@ impl<'a> SymTable<'a> {
         Self { entries }
     }
 
-    /// Every function with a certain name: where it begins, where the next
-    /// symbol begins, and its name.
-    pub fn functions(&self) -> impl Iterator<Item = (u64, u64, &str)> {
-        self.entries
-            .windows(2)
-            .filter_map(|pair| Some((pair[0].0, pair[1].0, pair[0].1?)))
+    /// Start addresses in order, with the name if [`Self::floor`] gives it.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (u64, Option<&str>)> {
+        self.entries.iter().copied()
     }
 
     /// Nearest-below floor for `ip`: the symbol with the greatest start

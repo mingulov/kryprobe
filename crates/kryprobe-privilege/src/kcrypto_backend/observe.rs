@@ -366,6 +366,8 @@ pub fn observation_for_who(
     table: &SymTable,
 ) -> NativeObservation {
     let parent_resolved = who.val.ppid != 0 || who.val.pcomm != [0u8; 16];
+    let frames = symbolize_with(&who.stack_ips, table);
+    let origin = CallOrigin::of_frames(&frames);
     let mut payload = json!({
         "row": "who",
         "key_hash": who.key.kh,
@@ -376,11 +378,11 @@ pub fn observation_for_who(
         "cgroup": who.val.cgroup,
         "stack": {
             "id": who.val.stack,
-            "frames": symbolize_with(&who.stack_ips, table).into_iter().map(|frame| {
+            "frames": frames.into_iter().map(|frame| {
                 json!({"ip": frame.ip, "sym": frame.sym})
             }).collect::<Vec<_>>(),
         },
-        "origin": CallOrigin::of_stack(&who.stack_ips, table).map(CallOrigin::as_str),
+        "origin": origin.map(CallOrigin::as_str),
         "calls": who.val.calls,
         "first_ns": who.val.first_ns,
         "last_ns": who.val.last_ns,

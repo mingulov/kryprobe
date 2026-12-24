@@ -124,8 +124,8 @@ fn a_finished_capture_is_complete_and_adds_up() {
             .map(|line| line.split_whitespace().collect::<Vec<_>>())
             .expect("row")
     };
-    assert_eq!(row("curl")[6..], ["9", "144"]);
-    assert_eq!(row("sshd")[6..], ["2", "32"]);
+    assert_eq!(row("curl")[6..], ["af_alg", "9", "144"]);
+    assert_eq!(row("sshd")[6..], ["af_alg", "2", "32"]);
     assert!(text.find("curl") < text.find("sshd"), "busiest first");
 }
 
@@ -144,7 +144,7 @@ fn a_killed_capture_keeps_its_finished_intervals_only() {
         .lines()
         .find(|line| line.contains("curl"))
         .expect("row");
-    assert_eq!(curl.split_whitespace().nth(6), Some("5"));
+    assert_eq!(curl.split_whitespace().nth(7), Some("5"));
 }
 
 #[test]
