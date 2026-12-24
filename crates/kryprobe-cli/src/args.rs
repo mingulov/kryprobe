@@ -153,6 +153,13 @@ pub enum Command {
         /// Which rows.
         filter: Filter,
     },
+    /// Prints a unit of systemd.
+    Service {
+        /// What the service gives to the program.
+        arguments: Vec<String>,
+        /// A file outside the folder of the service.
+        metrics_file: Option<PathBuf>,
+    },
     /// Offline comparison of validated saved returns with one historical count shape.
     RngReference {
         /// Original API-return session, never changed.
@@ -341,7 +348,10 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
     };
     let mut args = args.to_vec();
     // One set of options for all of these.
-    if matches!(sub.as_str(), "report" | "watch" | "run" | "diff" | "export") {
+    if matches!(
+        sub.as_str(),
+        "report" | "watch" | "run" | "diff" | "export" | "service"
+    ) {
         if json {
             args.insert(0, "--json".to_owned());
         }
@@ -353,6 +363,7 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
             "watch" => crate::args_report::parse_watch(&args),
             "run" => crate::args_report::parse_run(&args),
             "export" => crate::args_report::parse_export(&args),
+            "service" => crate::args_report::parse_service(&args),
             _ => crate::args_report::parse_diff(&args),
         };
     }

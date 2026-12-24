@@ -575,6 +575,47 @@ pub(crate) fn parse_export(args: &[String]) -> Result<Args, ArgsError> {
     }))
 }
 
+/// `service`: the options of a capture without an end.
+pub(crate) fn parse_service(args: &[String]) -> Result<Args, ArgsError> {
+    let mut options = Options::read("service", args)?;
+    if !options.words.is_empty() {
+        return Err(usage(format!(
+            "service: unexpected '{}'; it takes only options",
+            options.words[0]
+        )));
+    }
+    options.refuse(
+        "service",
+        &["--duration"],
+        "is not possible: a service records until it is stopped",
+    )?;
+    options.refuse(
+        "service",
+        &["--json", "--format", "--out", "--wide", "--all"],
+        &format!(
+            "is not possible: it writes {}",
+            crate::cmd_service::LOG_FILE
+        ),
+    )?;
+    if (options.metrics_file.as_ref()).is_some_and(|file| !file.is_absolute()) {
+        return Err(usage("service: --metrics-file needs a path from / on"));
+    }
+    let mut arguments = vec!["report".to_owned()];
+    if options.interval.is_none() {
+        arguments.extend(["--interval".to_owned(), "60s".to_owned()]);
+    }
+    let output = ["--json", "--out", crate::cmd_service::LOG_FILE];
+    arguments.extend(output.map(str::to_owned));
+    arguments.extend_from_slice(args);
+    // What the service cannot start with is refused here.
+    parse_report(&arguments[1..])?;
+    let metrics_file = options.metrics_file.take();
+    Ok(options.with(Command::Service {
+        arguments,
+        metrics_file,
+    }))
+}
+
 /// A report of 0.8 and before. `because` is the option that asks for it.
 fn older_report(
     options: &Options,

@@ -22,6 +22,7 @@ read saved files:
 prepare:
   doctor                   whether KryProbe can work on this computer
   caps grant|status|revoke captures without root
+  service                  a unit of systemd that records all the time
 
 more:
   check --policy FILE      compare the whole system with a policy
@@ -49,6 +50,7 @@ pub fn of_command(command: &str) -> Option<&'static str> {
         "run" => RUN,
         "diff" => DIFF,
         "export" => EXPORT,
+        "service" => SERVICE,
         "library-counts" => LIBRARY_COUNTS,
         "doctor" => DOCTOR,
         "caps" | "token" => CAPS,
@@ -208,6 +210,27 @@ exit codes: 0 complete; 3 something is missing in the file; 2 wrong usage or
   damaged file; 1 internal error.
 ";
 
+const SERVICE: &str = "\
+usage: kryprobe service [--interval T] [--metrics-file FILE] [filters]
+
+Prints a unit of systemd that records all the time into
+/var/log/kryprobe/crypto.jsonl. It changes nothing on this computer.
+
+  --interval T         a report every T (default: 60s)
+  --metrics-file FILE  also write the totals so far for Prometheus
+  --no-library, filters  see `kryprobe report --help`
+
+examples:
+  kryprobe service | sudo tee /etc/systemd/system/kryprobe.service
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now kryprobe.service
+  sudo kryprobe report /var/log/kryprobe/crypto.jsonl
+
+The file grows without a limit: docs/monitoring.md has a setting for logrotate.
+
+exit codes: 0 printed; 2 wrong usage; 1 internal error.
+";
+
 const LIBRARY_COUNTS: &str = "\
 usage: kryprobe library-counts --duration T [--all] [--format json|human]
 
@@ -347,6 +370,7 @@ mod tests {
             "run",
             "diff",
             "export",
+            "service",
             "library-counts",
             "doctor",
             "caps",
