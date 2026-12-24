@@ -4,7 +4,7 @@
 KryProbe shows which programs use the crypto API of the Linux kernel, with
 which algorithms and how often. This page goes from a download to a first
 result. `VERSION` stands for the release that you downloaded, for example
-`0.10.0`.
+`0.11.0`.
 
 Reading saved files needs no privileges and no special kernel. A live
 capture needs privileges and Linux 5.10 or newer (not 6.0) with BTF, for
@@ -70,7 +70,7 @@ after Ctrl-C, a table appears:
 
 ```text
 2026-12-24T11:13:44Z .. 2026-12-24T11:14:44Z
-  KryProbe 0.10.0 on web1, kernel 6.12.0-264.el10.x86_64 x86_64, FIPS mode enabled
+  KryProbe 0.11.0 on web1, kernel 6.12.0-264.el10.x86_64 x86_64, FIPS mode enabled
   51 calls, nothing is missing
 
   COMMAND  PID   ALGORITHM  KEY  OPERATION  RESULT  ORIGIN  CALLS  BYTES
@@ -169,11 +169,10 @@ cannot prove that there was none, so this command never exits 0. See the
 ## What KryProbe cannot see
 
 - **Calls before it was attached.**
-- **Kernel code that uses the crypto library directly**, without the crypto API. WireGuard is
-  the best-known example, and newer kernels do this in more and more places.
-  `sudo kryprobe library-counts --duration 10s --all` counts such calls, without
-  callers. It needs root. See [its rules](decisions/ADR-0016.md), and do not add these counts to a
-  report.
+- **Some functions of the crypto library.** Kernel code can call it directly, without the crypto
+  API, as WireGuard does. Reports have a second table for these calls. KryProbe knows about 130
+  functions; those that this kernel has and does not let it observe are named by `report -v`.
+  Work on single blocks is left out, for example `aes_encrypt()`.
 - **Crypto in hardware**, for example IPsec in a network card.
 - **Crypto in programs** (OpenSSL and others) that never enters the kernel.
 - **Functions that this kernel does not offer to probes.** `doctor` names them.

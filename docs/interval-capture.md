@@ -56,8 +56,13 @@ Otherwise `loss` names what is missing and how much:
 | `not_known_to_filter` | Calls that a filter left out although it could not decide. For example, the service of a process that has ended before KryProbe looked is not known |
 
 `complete` covers the hooks in the `start` record. `hooks_unavailable` there also names
-functions that this kernel does not have. Calls that no hook can see stay invisible:
-see [kernel support](kcrypto-support.md).
+functions that this kernel does not have, and `library.functions_unavailable` functions of the
+crypto library that this kernel does not let KryProbe observe. Calls that no hook can see stay
+invisible: see [kernel support](kcrypto-support.md).
+
+When a kernel module with functions of the crypto library is loaded during a capture, KryProbe
+observes them from its next look at the tables on, at most 5 seconds later. That interval has the
+loss `hooks_not_attached`.
 
 KryProbe reads the kernel tables at least every 5 seconds, also in a longer interval,
 and removes the rows of ended processes. So the table must have room only for the

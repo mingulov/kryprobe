@@ -12,11 +12,12 @@ So all tables have a column `ORIGIN`, and JSON a field `origin`:
 | Origin | What made the calls |
 |---|---|
 | `self-test` | The kernel tests an algorithm before its first use |
-| `random` | The random number generator of the crypto API, for any use of its numbers |
+| `random` | The random number generators of the kernel, for any use of their numbers: that of the crypto API and `/dev/urandom` |
 | `signature` | A signature check, for example of a kernel module |
 | `dm-crypt` | Disk encryption, such as LUKS |
 | `ipsec` | IPsec (ESP and AH) |
 | `tls` | TLS in the kernel |
+| `wireguard` | WireGuard |
 | `af_alg` | A program that uses the crypto API through `AF_ALG` sockets |
 | `other` | Something else. Tables show the function of the kernel that called, and JSON has it as `origin_function` |
 | `unknown`, in JSON `null` | There is no usable call stack, see below |
@@ -27,15 +28,15 @@ is encrypted twice, once for `tls` and once for `ipsec`. A self-test is always a
 
 ## How sure is it?
 
-KryProbe counts each place in the kernel that calls the crypto API for itself. For the
+KryProbe counts each place in the kernel that calls the crypto API or library for itself. For the
 **first call** of a process from such a place, it reads the kernel call stack and looks for
 functions that only one of these users has. All further calls of this process from the
 same place get that origin. This can only be wrong for a function of the kernel that
-calls the crypto API for several users: the first of them gives the origin. The numbers of
+calls for several users: the first of them gives the origin. The numbers of
 calls and bytes do not depend on it.
 
-The place also tells whether calls are `inner`: made inside another crypto call, such as
-`ctr(aes)` by `ccm(aes)`.
+The place also tells whether calls are `inner`: made inside another crypto call that is
+counted too, such as `ctr(aes)` by `ccm(aes)`.
 
 Work that the kernel hands to another thread before it calls the crypto API can
 be `other`, because the stack of that thread does not show who asked for it. An

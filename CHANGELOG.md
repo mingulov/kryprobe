@@ -5,6 +5,29 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
+## 0.11.0 - not released
+
+Reports show for whom the kernel uses its crypto library, not only the crypto API.
+
+### Can affect your scripts
+
+- **`report`, `watch` and `run` can have a second table**, for the crypto library. The first table
+  and its total are as before. `--no-library` switches the second one off.
+- **JSON lines have the new record `library_calls`**, and `start`, `interval` and `end` have fields for
+  the library. The format is still `kryprobe.intervals/v2`, and 0.10 can read these files: it says that they have
+  records it does not know, and ends with exit code 3.
+
+### New
+
+- **Calls of the crypto library**, which WireGuard, TCP-MD5, BLAKE2s of the random number generator and, in
+  newer kernels, more and more others make without the crypto API: about 130 functions, with callers, origin,
+  key size, tag size and failed authentication.
+- **Public-key operations** by algorithm: RSA, ECDSA, ML-DSA, DH, ECDH and Curve25519.
+- The origin `wireguard`. The random number generator of `/dev/urandom` has the origin `random`.
+- Reports say how many functions of the library the running kernel hides, and `-v` names them.
+- Functions of modules that are loaded during a capture are observed from then on. That interval says that
+  something is missing.
+
 ## 0.10.0 - 2026-12-24
 
 One good report: the same rows for people and for programs, with key sizes, errors and the

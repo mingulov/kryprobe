@@ -69,6 +69,30 @@ These numbers are functions. `report -v` and the first record of the JSON output
 probes, which can be two more: the functions for AEAD ciphers have a second probe for the
 lengths.
 
+## The crypto library
+
+`report`, `watch` and `run` observe about 130 functions of the crypto library, but no kernel has
+all of them, and some have functions that KryProbe cannot observe. `report` says how many there
+are, and `report -v` names them.
+
+| Kernel | Observed | Not observed |
+|---|---|---|
+| 7.4.0 | 118 | none |
+| 7.2.6 | 96 | none |
+| 6.18.58 | 76 | none |
+| 6.12.114, 6.6.160 | 31 | none |
+| 6.1.196 | 28 | 4: `chacha20poly1305_encrypt`, `chacha20poly1305_decrypt` and the same two with `x` |
+| 5.19.17, 5.15.223, 5.13.19 | 27, 25, 26 | 5: these four and `sha1_init` |
+| 5.10.276 | 15 | 17: `sha1_init`, and all functions in modules |
+
+These are the functions of the kernel itself and of the modules that were loaded in the test. The
+kernels up to 6.1 cannot hook a function with more than six arguments, and modules have
+type information only since 5.11. Functions that are not observed do not make a report incomplete:
+the report names them, and says nothing about their calls.
+
+A driver of the crypto API can have the same name as a function of the library, for example
+`md5_update` on RHEL 9. Its calls are in the first table, so it is not observed again.
+
 ## Missed calls on busy CPUs
 
 Up to Linux 7.4 the kernel does not run a probe on a CPU where a run of the same probe

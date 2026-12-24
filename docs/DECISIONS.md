@@ -26,6 +26,7 @@ ADR your change touches, then the owning code.
 | [ADR-0016](decisions/ADR-0016.md) | Explicit count-only kernel library entries; no caller inference | Accepted; extended in 0.7 |
 | [ADR-0017](decisions/ADR-0017.md) | Interval captures are differences of cumulative counters | Accepted (0.7.0) |
 | [ADR-0018](decisions/ADR-0018.md) | One set of rows for tables, files and programs | Accepted (0.10.0) |
+| [ADR-0019](decisions/ADR-0019.md) | Calls of the crypto library are rows of their own | Accepted (0.11.0) |
 
 ADR-0001 predates the tree's records and is not reconstructed (see
 `docs/sources.md`).
