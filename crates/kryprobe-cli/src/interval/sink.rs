@@ -80,7 +80,7 @@ impl Sink<'_> {
 /// Like `write_all`, but ends when nothing was read for `patience` and the
 /// capture was told to stop. `InterruptibleWriter` reports that state as
 /// `Interrupted`, which `write_all` would retry for ever.
-fn write_patiently(
+pub(super) fn write_patiently(
     out: &mut dyn Write,
     mut block: &[u8],
     patience: Duration,
@@ -183,15 +183,19 @@ impl AppendFile {
     fn write(&mut self, block: &str) -> Result<(), String> {
         let written = self.write_whole(block);
         if written.is_err() && self.file.set_len(self.len).is_err() {
-            self.cut = true;
-            self.len = self.file.metadata().map_or(self.len, |open| open.len());
+            let len = self.file.metadata().map_or(self.len, |open| open.len());
+            self.cut |= len > self.len;
+            self.len = len;
         }
         written.map_err(|err| format!("cannot write {}: {err}", self.path.display()))
     }
 
     fn write_whole(&mut self, block: &str) -> std::io::Result<()> {
         if self.cut {
-            self.end_last_line()?;
+            // Whole or not, the last line must look damaged: the reader then
+            // expects that text comes again.
+            self.file.write_all(b"!\n")?;
+            self.len += 2;
             self.cut = false;
         }
         self.file.write_all(block.as_bytes())?;
@@ -380,13 +384,13 @@ mod tests {
         let read_only = File::open(&path).expect("read only");
         let writable = std::mem::replace(&mut file.file, read_only);
         file.write(LINE).expect_err("read only");
-        assert!(file.cut, "it could not be cut either");
-        // What the failed write left behind.
+        assert!(!file.cut, "it left nothing behind");
         (&writable).write_all(b"{\"rec").expect("part");
-        file.len = writable.metadata().expect("length").len();
+        file.write(LINE).expect_err("read only");
+        assert!(file.cut, "it could not be cut either");
         file.file = writable;
         file.write(LINE).expect("write");
-        assert_eq!(text(&path), format!("{LINE}{{\"rec\n{LINE}"));
+        assert_eq!(text(&path), format!("{LINE}{{\"rec!\n{LINE}"));
         assert_eq!(file.len, text(&path).len() as u64);
     }
 

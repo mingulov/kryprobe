@@ -163,6 +163,22 @@ fn a_new_capture_may_follow_a_killed_one_in_the_same_file() {
     assert_eq!(summary.captures[1].calls, 11);
 }
 
+/// A write that failed after some bytes, on a file that cannot be shortened:
+/// all of its text follows again.
+#[test]
+fn text_that_comes_again_counts_once() {
+    let once = text(&whole());
+    for length in 0..=once.len() {
+        let stream = format!("{}!\n{once}", &once[..length]);
+        let summary = IntervalSummary::read(stream.as_bytes())
+            .unwrap_or_else(|err| panic!("again after {length} bytes: {err}"));
+        assert_eq!(summary.captures.len(), 1, "{length}");
+        let capture = &summary.captures[0];
+        assert_eq!((capture.intervals, capture.calls), (3, 11), "{length}");
+        assert!(!summary.render().contains("missing"), "{length}");
+    }
+}
+
 /// Two captures in one file, the first one cut off after `length` bytes. The
 /// command name has characters of more than one byte.
 fn cut_and_continued(first: &[u8], length: usize) -> Vec<u8> {

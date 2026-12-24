@@ -633,6 +633,9 @@ impl Reader {
         let mut skipped = None;
         if let Some(part) = self.parts.get(&start.session) {
             let earlier = &self.summary.captures[*part];
+            if self.damaged && earlier.start == start {
+                return Ok(()); // Like the intervals: see `is_repeated`.
+            }
             let next = earlier.next_seq();
             if matches!(earlier.finish, Finish::Ended(_)) || start.next_seq < next {
                 return Err(format!(
@@ -662,8 +665,17 @@ impl Reader {
         Ok(())
     }
 
+    /// After a failed write that could not be undone, the writer repeats all of
+    /// its text behind the damaged line. What was whole before is known already.
+    fn is_repeated(&self, seq: u64) -> bool {
+        self.damaged && seq < self.next_seq
+    }
+
     fn calls(&mut self, row: Calls) -> Result<(), String> {
         self.open(&row.schema, &row.session)?;
+        if self.is_repeated(row.seq) {
+            return Ok(());
+        }
         if !self.reaches(row.seq) {
             let expected = self.next_seq;
             return Err(format!("calls of interval {}, not {expected}", row.seq));
@@ -674,13 +686,21 @@ impl Reader {
 
     fn interval(&mut self, interval: &Interval) -> Result<(), String> {
         self.open(&interval.schema, &interval.session)?;
+        if self.is_repeated(interval.seq) {
+            return Ok(());
+        }
         if !self.reaches(interval.seq) {
             let expected = self.next_seq;
             return Err(format!("interval {}, not {expected}", interval.seq));
         }
         let next_seq = (interval.seq.checked_add(1)).ok_or("the interval number does not fit")?;
-        let rows = std::mem::take(&mut self.pending);
+        let mut rows = std::mem::take(&mut self.pending);
         let damaged = std::mem::take(&mut self.damaged);
+        if damaged {
+            // Rows before the damaged line came again behind it.
+            let all = usize::try_from(interval.rows).unwrap_or(usize::MAX);
+            rows.drain(..rows.len().saturating_sub(all));
+        }
         let capture = self.open(&interval.schema, &interval.session)?;
         let calls = rows
             .iter()

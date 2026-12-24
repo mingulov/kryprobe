@@ -102,6 +102,14 @@ pub(crate) fn tracing_is_off() -> bool {
     read_to_string("/proc/sys/kernel/ftrace_enabled").is_ok_and(|value| value.trim() == "0")
 }
 
+/// Says that this happened during a capture.
+pub(crate) fn note_tracing_off() {
+    kryprobe_privilege::note!(
+        "report: somebody switched the function tracing of the kernel off \
+         (kernel.ftrace_enabled=0); no call is seen until it is switched on"
+    );
+}
+
 /// A capture that sees no operation at all must not start: its report would
 /// look as if nothing used the crypto API.
 pub(crate) fn check_attached(points: &[ConfiguredPoint]) -> Result<(), LiveError> {

@@ -30,6 +30,7 @@
 //! [`register_kcrypto_profile`], so they can never choose different
 //! profiles/decoders.
 
+use crate::obstacles;
 use crate::workload::{
     LenJoin, ParsedNative, TerminalWorkload, WorkloadCapture, execution_kind_for_ctx, join_capture,
     mint_session_id,
@@ -1293,7 +1294,7 @@ pub(crate) fn load_inputs(cfg: &LiveConfig) -> Result<(Vec<u8>, Option<std::fs::
         let digest = kryprobe_privilege::sha256_hex(&object_bytes);
         emit_audit(true, &audit_object_line(&object_path, &digest));
     }
-    if let Some(obstacle) = crate::obstacles::find() {
+    if let Some(obstacle) = obstacles::find() {
         return Err(LiveError::Unusable(obstacle));
     }
     // Resolve authority after the object, before `configure` loads
@@ -2846,9 +2847,14 @@ fn drive_session_inner(
     let mut ctx_overflow_identities = 0u64;
     let mut barrier_id = 0u64;
     let mut interrupted = false;
+    let mut tracing_off = false;
     // Cancellation is checked before admitting another full running tick.
     // Even a pre-stopped session receives the terminal sample.
     loop {
+        if !tracing_off && obstacles::tracing_is_off() {
+            tracing_off = true;
+            obstacles::note_tracing_off();
+        }
         interrupted |= SIGINT_SEEN.load(Ordering::Relaxed);
         if stop.load(Ordering::Relaxed)
             || interrupted
@@ -3038,6 +3044,11 @@ fn drive_session_inner(
     });
     let missed = api_misses.iter().flat_map(missed_functions);
     coverage.aggregate_counts.counters.extend(missed);
+    if tracing_off {
+        let off = counter("function_tracing_switched_off", 1);
+        coverage.attachment.status = CoverageStatus::Partial;
+        coverage.attachment.counters.push(off);
+    }
     // Unhooked-route diagnostic (human stderr only): setup rows
     // without operation rows mean idle transforms or unhookable
     // traffic — either way the zero must not stand unexplained.
@@ -4459,7 +4470,7 @@ fn run_live_session_inner(
             &coverage,
         );
         if let Ok(points) = &points {
-            crate::obstacles::check_attached(points)?;
+            obstacles::check_attached(points)?;
         }
         // A readiness hook arms SIGTERM itself once the capture is live
         // (see `boot::production_capture`).

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Starts and stops the kernel side of an interval capture.
 
-use super::sink::{AppendFile, Sink};
+use super::sink::{AppendFile, Sink, write_patiently};
 use super::{Clock, Counters, Failure, INTERVAL_ROWS_MAX, Outcome, READ_EVERY_NS, Setup, drive};
 use crate::live::{self, LIVE_SOURCE, LiveConfig, LiveError, RealSensor, SessionSensor};
 use crate::obstacles;
@@ -14,7 +14,7 @@ use kryprobe_core::plan::PlanBudget;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_privilege::call_origin::Origins;
-use kryprobe_privilege::host;
+use kryprobe_privilege::host::{self, STALL_LIMIT};
 use kryprobe_privilege::kallsyms;
 use kryprobe_privilege::kcrypto_backend::{
     Caller, CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend, RetireCandidate,
@@ -23,6 +23,7 @@ use kryprobe_privilege::kcrypto_backend::{
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::probe_kind::{self, ProbeKind};
 use kryprobe_report::intervals::{Loss, LossReason};
+use std::cell::Cell;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -87,9 +88,7 @@ pub(crate) fn run(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Wr
                     stderr,
                     "report: the records that are missing in the file follow on standard output"
                 );
-                let _ = stdout
-                    .write_all(failure.unwritten.as_bytes())
-                    .and_then(|()| stdout.flush());
+                let _ = write_patiently(stdout, failure.unwritten.as_bytes(), STALL_LIMIT);
             }
             if failure.finished_intervals > 0 {
                 let _ = writeln!(
@@ -252,6 +251,7 @@ fn observe(
         process_gone: host::in_initial_pid_namespace()
             .then_some(&host::process_is_gone as &dyn Fn(u32) -> bool),
     };
+    let seen_off = Cell::new(false);
     let mut counters = LiveCounters {
         backend: concrete,
         sensor,
@@ -261,9 +261,13 @@ fn observe(
         // Only this kind can miss calls when tasks are paused.
         pausing_noted: setup.probes.as_deref() != Some(ProbeKind::Trampoline.name())
             || probe_kind::tasks_can_pause() != Some(false),
+        seen_off: &seen_off,
         off_noted: false,
     };
-    drive(&setup, &mut counters, &mut SystemClock, sink, request.human)
+    let mut clock = SystemClock {
+        seen_off: &seen_off,
+    };
+    drive(&setup, &mut counters, &mut clock, sink, request.human)
 }
 
 struct LiveCounters<'a, 'b> {
@@ -273,6 +277,7 @@ struct LiveCounters<'a, 'b> {
     barrier: u64,
     origins: Origins,
     pausing_noted: bool,
+    seen_off: &'a Cell<bool>,
     off_noted: bool,
 }
 
@@ -311,20 +316,21 @@ impl Counters for LiveCounters<'_, '_> {
                  now on, and are counted as skipped_probes. A new capture uses other probes"
             );
         }
-        let off = obstacles::tracing_is_off();
+        let off = self.seen_off.take() || obstacles::tracing_is_off();
         if off && !std::mem::replace(&mut self.off_noted, true) {
-            kryprobe_privilege::note!(
-                "report: somebody switched the function tracing of the kernel off \
-                 (kernel.ftrace_enabled=0); no call is seen until it is switched on"
-            );
+            obstacles::note_tracing_off();
         }
         off
     }
 }
 
-struct SystemClock;
+/// Between two readings, the clock looks whether somebody has switched the
+/// function tracing off.
+struct SystemClock<'a> {
+    seen_off: &'a Cell<bool>,
+}
 
-impl Clock for SystemClock {
+impl Clock for SystemClock<'_> {
     fn wait_until(&mut self, deadline_ns: u64) -> Result<Option<&'static str>, LiveError> {
         loop {
             if host::SIGINT_SEEN.load(Ordering::Relaxed) {
@@ -336,6 +342,9 @@ impl Clock for SystemClock {
             else {
                 return Ok(None);
             };
+            if obstacles::tracing_is_off() {
+                self.seen_off.set(true);
+            }
             std::thread::sleep(Duration::from_nanos(left).min(STOP_POLL));
         }
     }
