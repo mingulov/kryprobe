@@ -255,7 +255,7 @@ fn aead_twins_fold_assoclen_and_authsize() {
         "aeadlen_observe must route reads through read_aead_lens"
     );
     assert!(
-        shared.contains("update_aead_tail(found, &lens)"),
+        shared.contains("ctx_row(") && shared.contains("update_aead_tail("),
         "aeadlen_observe must fold into the live lane"
     );
     let reader = fn_body(src, "fn read_aead_lens");
