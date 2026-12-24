@@ -55,8 +55,8 @@ pub use workload::{
     lifecycle_tfm_meta_for_observation, render_legacy_v1, report_from_bytes, report_from_reader,
 };
 pub use writer::{
-    JsonlWriter, ReportError, SessionWriteError, SessionWriter, write_generated_unit_atomic,
-    write_str_atomic,
+    JsonlWriter, ReportError, SessionWriteError, SessionWriter, check_atomic_write,
+    write_generated_unit_atomic, write_str_atomic,
 };
 
 /// Frozen event-envelope schema const; every record must carry exactly this.

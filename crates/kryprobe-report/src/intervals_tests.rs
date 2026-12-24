@@ -22,6 +22,8 @@ fn start(part: u64, next_seq: u64) -> IntervalRecord {
         caller_rows_max: 16_384,
         removes_ended_processes: true,
         calls_before_start: 3,
+        probes: Some("kprobe.session".to_owned()),
+        origins_known: Some(true),
     })
 }
 
@@ -218,23 +220,96 @@ fn a_disk_that_stays_full_can_cut_off_several_captures() {
     let summary = IntervalSummary::read(stream.as_bytes()).expect("valid");
     assert!(!summary.is_complete());
     assert!(
-        summary.render().contains("cut-off lines"),
+        summary.render().contains("cut-off or damaged lines"),
         "{}",
         summary.render()
     );
 }
 
+/// A crash of the computer can leave zero bytes, or a part of a line.
 #[test]
-fn a_cut_off_line_inside_a_running_capture_is_invalid() {
+fn a_damaged_line_costs_only_its_own_interval() {
     let records = whole();
-    let stream = format!(
-        "{}{{\"record\":\"cal\n{}",
-        text(&records[..4]),
-        text(&records[4..])
+    let stream = text(&records);
+    let lines: Vec<&str> = stream.lines().collect();
+    let too_long = format!("{{\"record\":\"{}\"}}", "x".repeat(2 << 20));
+    for damage in ["\0\0\0\0", "{\"record\":\"cal", "}garbage{", &too_long] {
+        // Several lines next to each other can be damaged as well.
+        for (first, count) in (0..lines.len()).flat_map(|line| [(line, 1), (line, 2), (line, 4)]) {
+            let damaged = first..(first + count).min(lines.len());
+            let mut stream = String::new();
+            for (number, line) in lines.iter().enumerate() {
+                stream.push_str(if damaged.contains(&number) {
+                    damage
+                } else {
+                    line
+                });
+                stream.push('\n');
+            }
+            // Another capture follows.
+            stream.push_str(&text(&whole()).replace(SESSION, "another"));
+            let summary = IntervalSummary::read(stream.as_bytes()).expect("readable");
+            assert!(!summary.is_complete());
+            assert_eq!(summary.damaged_lines, damaged.len() as u64);
+
+            let seq_of = |record: &IntervalRecord| match record {
+                IntervalRecord::Calls(row) => Some(row.seq),
+                IntervalRecord::Interval(interval) => Some(interval.seq),
+                _ => None,
+            };
+            let lost: Vec<u64> = records[damaged.clone()].iter().filter_map(seq_of).collect();
+            let expected: u64 = records
+                .iter()
+                .map(|record| match record {
+                    IntervalRecord::Interval(one) if !lost.contains(&one.seq) => one.calls,
+                    _ => 0,
+                })
+                .sum();
+            let started = damaged.start > 0;
+            let read: u64 = summary.captures.iter().map(|one| one.calls).sum();
+            let expected = if started { expected + 11 } else { 11 };
+            assert_eq!(read, expected, "{damaged:?}\n{}", summary.render());
+            assert_eq!(summary.captures.len(), 1 + usize::from(started));
+        }
+    }
+}
+
+#[test]
+fn damaged_intervals_are_named() {
+    let records = whole();
+    let damaged = |lines: &[usize]| {
+        let mut stream = String::new();
+        for (number, record) in records.iter().enumerate() {
+            let line = text(std::slice::from_ref(record));
+            stream.push_str(if lines.contains(&number) {
+                "\0\n"
+            } else {
+                &line
+            });
+        }
+        IntervalSummary::read(stream.as_bytes())
+            .expect("readable")
+            .render()
+    };
+    let last_interval = records
+        .iter()
+        .rposition(|record| matches!(record, IntervalRecord::Interval(_)))
+        .expect("interval");
+    let one = damaged(&[1]);
+    assert!(one.contains("missing: interval 1 (damaged lines)"), "{one}");
+    let two = damaged(&[1, last_interval]);
+    assert!(
+        two.contains("missing: 2 intervals between 1 and 3 (damaged lines)"),
+        "{two}"
     );
-    let err = IntervalSummary::read(stream.as_bytes()).expect_err("invalid");
-    assert_eq!(err.line, 6);
-    assert!(err.detail.contains("line 5 is cut off"), "{err}");
+}
+
+/// Without a damaged line, a gap is a contradiction.
+#[test]
+fn a_missing_line_is_not_a_damaged_line() {
+    let mut records = whole();
+    records.remove(1);
+    read(&records).expect_err("the totals do not match");
 }
 
 #[test]
@@ -287,6 +362,20 @@ fn joined_files_are_added_up_only_when_nothing_is_repeated() {
         let err = read(&files.map(|file| file.to_vec()).concat()).expect_err(name);
         assert_eq!(err.line, 5, "{name}: {err}");
     }
+}
+
+/// Work in a softirq was asked for by no process.
+#[test]
+fn softirq_calls_have_a_caller_of_their_own() {
+    let IntervalRecord::Calls(mut row) = calls(1, "unused", 4) else {
+        unreachable!()
+    };
+    row.context = "softirq".to_owned();
+    row.comm = None;
+    let mut totals = Totals::new();
+    add_rows(&mut totals, &[row]);
+    let text = render_totals(&totals);
+    assert!(text.contains("(softirq)  skcipher"), "{text}");
 }
 
 #[test]
@@ -525,9 +614,9 @@ fn the_published_schema_names_the_same_fields() {
         let kind = value["record"].as_str().expect("kind").to_owned();
         let definition = &schema["$defs"][&kind];
         assert_eq!(keys(&value), keys(&definition["properties"]), "{kind}");
-        // Version 0.7 wrote no origin.
+        // Added after version 0.7.
         let mut always = keys(&value);
-        always.retain(|key| key != "origin");
+        always.retain(|key| !["origin", "origins_known", "probes"].contains(&key.as_str()));
         assert_eq!(always, keys(&definition["required"]), "{kind}");
         kinds.push(serde_json::json!({"$ref": format!("#/$defs/{kind}")}));
     }

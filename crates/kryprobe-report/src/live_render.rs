@@ -125,6 +125,15 @@ pub fn show(cell: &str) -> String {
     }
 }
 
+/// Counters of the skipped probe runs of one kernel function begin with this.
+pub const MISSED_IN: &str = "kernel_misses:";
+
+/// Counter of the calls that are in the total, but in no row.
+pub const CALLS_WITHOUT_ROW: &str = "uncovered:calls_without_row";
+
+/// What a table shows as the caller of work that no process asked for.
+pub(crate) const SOFTIRQ_CALLER: &str = "(softirq)";
+
 /// One `counts` sub-counter (0 when the shape is absent — real decodes
 /// always carry it; only hand-fed shapes can miss it).
 fn count(payload: &serde_json::Value, key: &str) -> u64 {
@@ -369,21 +378,25 @@ pub fn render_who_block(obs: &[NativeObservation]) -> String {
     let mut text = String::from(WHO_HEADER);
     text.push('\n');
     for row in rows.iter().take(WHO_MAX_ROWS) {
-        let (op, algorithm) = calls_of
+        let (op, algorithm, context) = calls_of
             .get(&row.kh)
-            .map_or(("", ""), |key| (key.op, key.algorithm));
+            .map_or(("", "", ""), |key| (key.op, key.algorithm, key.context));
+        let softirq = context == "softirq";
+        let number = |value: Option<String>| match value {
+            _ if softirq => String::from("-"),
+            Some(value) => value,
+            None => String::from("unknown"),
+        };
         text.push_str(&format!(
             "{kh:016x} {tgid} {comm} {uid} {calls} {op} {algorithm} {origin}\n",
             kh = row.kh,
-            tgid = row
-                .tgid
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| String::from("unknown")),
-            comm = show(row.comm),
-            uid = row
-                .uid
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| String::from("unknown")),
+            tgid = number(row.tgid.map(|value| value.to_string())),
+            comm = if softirq {
+                SOFTIRQ_CALLER.to_owned()
+            } else {
+                show(row.comm)
+            },
+            uid = number(row.uid.map(|value| value.to_string())),
             calls = row.calls,
             op = show(op),
             algorithm = show(algorithm),
@@ -872,6 +885,21 @@ pub fn render_watch_tables_filtered_trailer_extra(
         text.push_str(&format!(
             "MISSED: the kernel skipped {} probe runs; the counts are too low\n",
             skipped.value
+        ));
+    }
+    let counters = coverage.aggregate_counts.counters.iter();
+    for (function, skipped) in counters.filter_map(|c| Some((c.name.strip_prefix(MISSED_IN)?, c))) {
+        text.push_str(&format!(
+            "  {} {}\n",
+            crate::sanitize_cell(function),
+            skipped.value
+        ));
+    }
+    let counters = coverage.aggregate_counts.counters.iter();
+    for unnamed in counters.filter(|c| c.name == CALLS_WITHOUT_ROW) {
+        text.push_str(&format!(
+            "MISSED: {} calls have no row above, because the table of algorithms is full\n",
+            unnamed.value
         ));
     }
     let mut dims: Vec<&str> = Vec::with_capacity(extra_trailer.len() + 8);

@@ -41,7 +41,15 @@
         "hooks_unavailable": {"type": "array", "items": {"type": "string"}},
         "caller_rows_max": {"$ref": "#/$defs/number"},
         "removes_ended_processes": {"type": "boolean"},
-        "calls_before_start": {"$ref": "#/$defs/count"}
+        "calls_before_start": {"$ref": "#/$defs/count"},
+        "probes": {
+          "description": "Kind of probe on the hooks, such as `fexit` or `kprobe.session`; `null` when unknown, absent before 0.9",
+          "type": ["string", "null"]
+        },
+        "origins_known": {
+          "description": "`false`: every `origin` is `null`, because the names of kernel functions are hidden from this user; absent before 0.9",
+          "type": ["boolean", "null"]
+        }
       }
     },
     "calls": {
@@ -135,7 +143,7 @@
         "record": {"const": "end"},
         "schema": {"$ref": "#/$defs/schema"},
         "session": {"$ref": "#/$defs/session"},
-        "reason": {"enum": ["duration", "sigint", "sigterm"]},
+        "reason": {"type": "string", "examples": ["duration", "sigint", "sigterm", "sighup"]},
         "time": {"$ref": "#/$defs/time"},
         "intervals": {"$ref": "#/$defs/count"},
         "incomplete_intervals": {"$ref": "#/$defs/count"},

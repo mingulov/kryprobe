@@ -1272,6 +1272,30 @@ fn container_selector_matches_both_lifetimes() {
     assert_eq!(report.partition.unknown_match(), 0);
 }
 
+/// Somebody who asks for one cgroup must not get the calls of the others.
+#[test]
+fn a_selected_cgroup_shows_neither_rows_nor_calls_of_others() {
+    let mut rows: Vec<ReportRowInput> = (0..3).map(|i| asserted_other(i, 10)).collect();
+    let (identity, evidence) = unresolved();
+    rows.push(row(9, 43812, 1000, 150, 20, native(), identity, evidence));
+    // Its cgroup could not be read, so it can belong to the selected one.
+    let (identity, evidence) = unresolved();
+    rows.push(row(9, 0, 1000, 0, 5, native(), identity, evidence));
+    let mut input = base_input(rows, 55);
+    input.selector = WorkloadSelector::CgroupId(43812);
+    input.partition = ScopePartition::from_counts(20, 30, 5).expect("valid partition");
+    input.group_by = GroupBy::Cgroup;
+    let text = assemble(input).expect("assembles").render_text();
+    assert!(!text.contains(" 42000 "), "another cgroup:\n{text}");
+    for line in [
+        "rows (2):",
+        "groups (group_by=cgroup, 2):",
+        "total: 25 calls across 2 rows (whole system: 55 calls across 5 rows)",
+    ] {
+        assert!(text.lines().any(|found| found == line), "{line}:\n{text}");
+    }
+}
+
 /// A4+B2 helper: one asserted nonmatch row with a distinct container id
 /// (valid full-hex shape, never the selected key).
 fn asserted_other(index: usize, calls: u64) -> ReportRowInput {
@@ -1332,12 +1356,10 @@ fn reservation_collision_dedups_to_one_group_slot() {
         "matched row renders:\n{text}"
     );
     assert!(
-        text.lines().any(|line| line
-            == "+1 more rows omitted (10 calls; matched=0 nonmatched=10 unknown_match=0)"),
-        "row trailer partitions the displaced row:\n{text}"
+        !text.contains("more rows omitted"),
+        "one row is left:\n{text}"
     );
-    // The unknown group renders exactly once (deduped reservation) and
-    // the group cap still holds: 64 lines + a 1-group trailer.
+    // The unknown group renders exactly once (deduped reservation).
     assert_eq!(
         text.lines()
             .filter(|line| *line == "unknown calls=20")
@@ -1346,25 +1368,16 @@ fn reservation_collision_dedups_to_one_group_slot() {
         "unknown group renders once:\n{text}"
     );
     assert!(
-        text.lines()
-            .any(|line| line == "+1 more groups omitted (10 calls)"),
-        "one named group displaced:\n{text}"
+        !text.contains("more groups omitted"),
+        "one group is left:\n{text}"
     );
-    let group_lines = text
-        .lines()
-        .skip_while(|line| !line.starts_with("groups ("))
-        .skip(1)
-        .take_while(|line| !line.starts_with('+') && !line.starts_with("total:"))
-        .count();
-    assert_eq!(group_lines, 64, "group cap holds:\n{text}");
 }
 
 /// B2 guard: a row with unresolved evidence (hence no established key —
 /// coherence bars a keyed identity there) decides `Unknown` under the
-/// shared classifier, so it can never reserve — the overflow drops it
-/// and the trailer says so.
+/// shared classifier. It can belong to the selected container, so it stays.
 #[test]
-fn unresolved_evidence_never_reserves_a_row() {
+fn a_row_that_cannot_be_decided_is_shown() {
     let (no_identity, no_evidence) = unresolved();
     let mut rows: Vec<ReportRowInput> = (0..64).map(|i| asserted_other(i, 10)).collect();
     // Same late key slot as a match would take, but no association.
@@ -1390,13 +1403,8 @@ fn unresolved_evidence_never_reserves_a_row() {
     assert_eq!(report.partition.unknown_match(), 20);
     let text = report.render_text();
     assert!(
-        !text.lines().any(|line| line.starts_with("9 ")),
-        "unresolved late row is not reserved:\n{text}"
-    );
-    assert!(
-        text.lines().any(|line| line
-            == "+1 more rows omitted (20 calls; matched=0 nonmatched=0 unknown_match=20)"),
-        "row trailer carries the unknown displacement:\n{text}"
+        text.lines().any(|line| line.starts_with("9 43812 ")),
+        "{text}"
     );
     assert!(
         !text.contains("more groups omitted"),

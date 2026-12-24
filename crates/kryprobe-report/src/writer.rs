@@ -615,26 +615,17 @@ pub fn write_generated_unit_atomic(path: &Path, text: &str) -> anyhow::Result<()
     commit_text(path, text, true)
 }
 
-fn commit_text(path: &Path, text: &str, public_unit: bool) -> anyhow::Result<()> {
+/// Creates the temporary file for a write to `name` in `parent`.
+fn create_temporary(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    mode: u32,
+) -> anyhow::Result<(std::path::PathBuf, std::fs::File)> {
     use anyhow::Context;
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("atomic write needs a file name"))?;
-    let mode = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => metadata.permissions().mode() & 0o600,
-        Ok(_) => 0o600,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o600,
-        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
-    };
+    use std::os::unix::fs::OpenOptionsExt;
     let pid = std::process::id();
     let mut retries = 0u32;
-    let (tmp, mut file) = loop {
+    loop {
         let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = format!(".kryprobe-{pid}-{unique}.tmp");
         // Never create a temp AT the destination: skip a candidate
@@ -650,7 +641,7 @@ fn commit_text(path: &Path, text: &str, public_unit: bool) -> anyhow::Result<()>
             .mode(mode)
             .open(&tmp)
         {
-            Ok(file) => break (tmp, file),
+            Ok(file) => return Ok((tmp, file)),
             Err(err)
                 if err.kind() == std::io::ErrorKind::AlreadyExists
                     && retries < TMP_OPEN_RETRIES =>
@@ -665,7 +656,41 @@ fn commit_text(path: &Path, text: &str, public_unit: bool) -> anyhow::Result<()>
                 return Err(err).with_context(|| format!("create temp {}", tmp.display()));
             }
         }
+    }
+}
+
+/// The folder of `path`, and its file name.
+fn split_destination(path: &Path) -> anyhow::Result<(&Path, &std::ffi::OsStr)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("atomic write needs a file name"))?;
+    Ok((parent, name))
+}
+
+/// Whether [`write_str_atomic`] could write to `path` now. Leaves nothing
+/// behind.
+pub fn check_atomic_write(path: &Path) -> anyhow::Result<()> {
+    let (parent, name) = split_destination(path)?;
+    let (tmp, _file) = create_temporary(parent, name, 0o600)?;
+    Ok(std::fs::remove_file(tmp)?)
+}
+
+fn commit_text(path: &Path, text: &str, public_unit: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let (parent, name) = split_destination(path)?;
+    let mode = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata.permissions().mode() & 0o600,
+        Ok(_) => 0o600,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o600,
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
     };
+    let (tmp, mut file) = create_temporary(parent, name, mode)?;
     let outcome: anyhow::Result<()> = (|| {
         file.write_all(text.as_bytes())
             .with_context(|| format!("write temp {}", tmp.display()))?;
