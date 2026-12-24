@@ -195,15 +195,6 @@ pub const BOOT_ENV_RUN_ROOT: &str = "KRYPROBE_BOOT_RUN_ROOT";
 pub const BOOT_ENV_STORE_ROOT: &str = "KRYPROBE_BOOT_STORE_ROOT";
 /// Env override for the boot id (tests and induced-failure boots).
 pub const BOOT_ENV_BOOT_ID: &str = "KRYPROBE_BOOT_ID";
-/// Induction-only pre-gate stall in ms (fix 4): honored ONLY via the
-/// induced-failure drop-in (the packaged units never set it — pinned),
-/// slept after the t0 stamp write and before the gate wait so the
-/// lowered-bound kill provably lands pre-READY. Deliberately NOT in
-/// the overrides table: it is not production surface.
-pub const BOOT_ENV_INDUCTION_STALL_MS: &str = "KRYPROBE_BOOT_INDUCTION_STALL_MS";
-/// Stall cap: 1 hour (the recipe needs 30 s; the cap fails typos fast
-/// instead of hanging a leg — and the unit bound kills first anyway).
-pub const BOOT_STALL_MAX_MS: u64 = 3_600_000;
 
 /// Maximum boot-id length (a UUID is 36; 128 leaves headroom while
 /// bounding the path).
@@ -725,11 +716,6 @@ pub struct BootCaptureConfig {
     pub started_ns: u64,
     /// `NOTIFY_SOCKET` value (`None` records the skip).
     pub notify_socket: Option<String>,
-    /// Induction-only pre-gate stall in ms (fix 4): slept after the
-    /// t0 stamp write, before the gate wait — `None` in production
-    /// (the packaged units never set it), `Some` only via a test
-    /// induction drop-in. Pre-validated (`parse_induction_stall_ms`).
-    pub induction_stall_ms: Option<u64>,
 }
 
 /// Writes text atomically into the rundir (the shared atomic seam —
@@ -834,48 +820,6 @@ fn prior_invocation_files(rundir: &Path) -> Vec<&'static str> {
         .collect()
 }
 
-/// Parses one induction-stall value: strict ASCII digits,
-/// `1..=BOOT_STALL_MAX_MS` (`None` on empty, non-digits, zero,
-/// overflow, or over-cap — a malformed stall must fail the leg at the
-/// parse layer, never silently unstall it).
-pub fn parse_induction_stall_ms(raw: &str) -> Option<u64> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    match raw.parse::<u64>() {
-        Ok(ms) if (1..=BOOT_STALL_MAX_MS).contains(&ms) => Some(ms),
-        _ => None,
-    }
-}
-
-/// Reads the induction-only stall from the environment: `Ok(None)`
-/// when unset or empty (empty means unset, like every `BOOT_ENV_*`),
-/// `Ok(Some(ms))` when well-formed, `Err` (loud, at the caller — exit
-/// 2, operator input) when malformed or non-UTF-8 (RR4 minor 4: a
-/// non-UTF-8 value must fail the leg, never silently unstall it).
-pub fn induction_stall_from_env() -> Result<Option<u64>, String> {
-    let raw = match std::env::var(BOOT_ENV_INDUCTION_STALL_MS) {
-        Err(std::env::VarError::NotPresent) => return Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(format!(
-                "{BOOT_ENV_INDUCTION_STALL_MS} is not valid Unicode \
-                 (strict digits, 1..={} ms)",
-                BOOT_STALL_MAX_MS,
-            ));
-        }
-        Ok(raw) => raw,
-    };
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    parse_induction_stall_ms(&raw).map(Some).ok_or_else(|| {
-        format!(
-            "{BOOT_ENV_INDUCTION_STALL_MS}={raw:?} is malformed (strict digits, 1..={} ms)",
-            BOOT_STALL_MAX_MS,
-        )
-    })
-}
-
 /// Runs one capture leg with an injected capture function: production
 /// passes [`production_capture`]; tests pass scripted outcomes (live,
 /// 31-of-32 refusal, missing-object error, timeout shape) without
@@ -941,24 +885,6 @@ pub fn run_boot_capture_with(
         notify.backstop_failure("the time of the start cannot be written");
         drain_notify(&notify, stderr);
         return 1;
-    }
-    // Fix 4(a): the induction-only pre-READY stall — slept AFTER the
-    // t0 stamp write (so the stamp survives the induction kill and the
-    // elapsed measures it) and BEFORE the gate wait (so a guest that
-    // reaches the stall is killed pre-gate, pre-READY — `None` in
-    // production, where the packaged units never set the var). A slow
-    // guest can time out before the pre-stall marker, so acceptance is
-    // marker-gated (see the lowered recipe): the pre-stall line plus an
-    // absent post-stall line plus the PID 1 START-timeout record prove
-    // the kill landed in the stall.
-    if let Some(ms) = cfg.induction_stall_ms {
-        let _ = writeln!(
-            stderr,
-            "boot capture: induction stall: sleeping {ms} ms before the gate \
-             ({BOOT_ENV_INDUCTION_STALL_MS} — induction only, never set in production)"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-        let _ = writeln!(stderr, "boot capture: induction stall complete");
     }
     match capture(&notify) {
         Ok((outcome, receipt)) => {
@@ -4449,7 +4375,6 @@ mod tests {
             duration_secs: 30,
             started_ns: 1_000_000,
             notify_socket: None,
-            induction_stall_ms: None,
         }
     }
 
@@ -4848,7 +4773,6 @@ mod tests {
             duration_secs: 30,
             started_ns: 1_000_000,
             notify_socket: None,
-            induction_stall_ms: None,
         };
         let mut stderr = Vec::new();
         let code = run_boot_capture_with(
@@ -4914,7 +4838,6 @@ mod tests {
             duration_secs: 30,
             started_ns: 1_000_000,
             notify_socket: None,
-            induction_stall_ms: None,
         };
         let mut stderr = Vec::new();
         let code = run_boot_capture_with(
@@ -7570,41 +7493,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_honors_induction_stall() {
-        // Fix 4(a): the induction-only pre-READY stall fires after the
-        // t0 stamp write and before the gate wait, loudly. (The
-        // 50 ms value keeps the suite fast; the recipe's 30 s value
-        // rides the handoff pin.)
-        let scratch = kryprobe_testkit::TempDir::named("boot-stall").expect("temp dir");
-        let mut cfg = capture_cfg(scratch.path(), TEST_BOOT_ID);
-        cfg.started_ns = 1_000;
-        cfg.induction_stall_ms = Some(50);
-        let mut stderr = Vec::new();
-        let mut receipt = live_gate_receipt();
-        receipt.live_since_ns = Some(5_000);
-        let mut outcome = live_outcome();
-        outcome.canary_receipt = Some(receipt.clone());
-        let start = std::time::Instant::now();
-        let code = run_boot_capture_with(&cfg, |_| Ok((outcome, Some(receipt))), &mut stderr);
-        let elapsed = start.elapsed();
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-        assert!(
-            elapsed >= std::time::Duration::from_millis(50),
-            "the stall actually stalls: {elapsed:?}"
-        );
-        let err = String::from_utf8_lossy(&stderr);
-        assert!(err.contains("induction stall"), "{err}");
-        assert!(
-            cfg.layout.rundir.join(BOOT_FILE_SESSION).is_file(),
-            "capture runs after the stall"
-        );
-        assert!(
-            cfg.layout.rundir.join(BOOT_FILE_STARTED).is_file(),
-            "the t0 stamp precedes the stall"
-        );
-    }
-
-    #[test]
     fn persist_relative_store_root_under_autofs_refuses() {
         // Fix 1(a): a RELATIVE store root never meets the absolute
         // mountpoints, so an automount at the resolved location is
@@ -7754,34 +7642,6 @@ mod tests {
                 .is_none(),
             "a clean canonical path passes"
         );
-    }
-
-    #[test]
-    fn induction_stall_value_table() {
-        // Fix 4(a): strict digits, 1..=BOOT_STALL_MAX_MS — zero,
-        // blanks, signs, over-cap, and overflow all refuse (a
-        // malformed stall must fail the leg, never silently unstall
-        // it). Pure-fn table — arrives with the implementation.
-        assert_eq!(parse_induction_stall_ms("50"), Some(50));
-        assert_eq!(parse_induction_stall_ms("30000"), Some(30_000));
-        assert_eq!(
-            parse_induction_stall_ms(&BOOT_STALL_MAX_MS.to_string()),
-            Some(BOOT_STALL_MAX_MS)
-        );
-        for bad in [
-            "",
-            "0",
-            "-5",
-            "+50",
-            "50 ",
-            " 50",
-            "5x",
-            "0x32",
-            "3600001",
-            "99999999999999999999999",
-        ] {
-            assert_eq!(parse_induction_stall_ms(bad), None, "{bad:?} refuses");
-        }
     }
 
     /// The scratch filesystem's real `major:minor` device identity,
@@ -9239,22 +9099,6 @@ mod tests {
                 parse_service_result_text(bad).is_none(),
                 "strict shape still refuses: {bad:?}"
             );
-        }
-    }
-
-    #[test]
-    fn generated_units_carry_no_induction_stall() {
-        // Fix 4(a) regression pin: the stall is induction-only — the
-        // packaged units must never bake it in (it rides a test
-        // drop-in, never the generator).
-        for prefix in ["/usr/local", "/opt/k"] {
-            let (capture, persist) = render_units(prefix);
-            for (tag, unit) in [("capture", capture), ("persist", persist)] {
-                assert!(
-                    !unit.contains("KRYPROBE_BOOT_INDUCTION_STALL_MS"),
-                    "{tag} unit bakes in the induction stall: {unit}"
-                );
-            }
         }
     }
 
