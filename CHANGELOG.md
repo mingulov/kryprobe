@@ -5,7 +5,7 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
-## 0.13.0 - not released
+## 0.13.0 - 2026-12-24
 
 KryProbe can run all the time, and other programs can use what it finds.
 
