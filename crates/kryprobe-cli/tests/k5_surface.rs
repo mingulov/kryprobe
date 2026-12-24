@@ -210,6 +210,23 @@ fn k5_who_block_sorts_calls_desc_latest_wins() {
     );
 }
 
+/// Work in a softirq was asked for by no process.
+#[test]
+fn a_softirq_row_names_no_process() {
+    let mut who = who_obs(1, "", 0, 0, 0xaaaa, 9);
+    who.backend_payload["uid"] = serde_json::Value::Null;
+    let mut call = who_obs(2, "", 0, 0, 0xaaaa, 0);
+    call.backend_payload = serde_json::json!({
+        "row": "agg", "key_hash": 0xaaaa, "op": "decrypt",
+        "algorithm": "gcm(aes)", "context": "softirq",
+    });
+    let text = kryprobe_report::live_render::render_who_block(&[who, call]);
+    assert!(
+        text.ends_with(" - (softirq) - 9 decrypt gcm(aes) unknown\n"),
+        "{text:?}"
+    );
+}
+
 /// The rows are cut at 32, but the origins are of all calls.
 #[test]
 fn the_origins_of_all_calls_are_added_up() {

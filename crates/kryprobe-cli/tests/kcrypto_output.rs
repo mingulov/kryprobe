@@ -327,6 +327,26 @@ fn output_interrupted_with_witness_aborts_torn() {
     SIGINT_SEEN.store(false, Ordering::Relaxed);
 }
 
+/// A signal ended the capture, and nobody reads the output: whoever sent the
+/// signal waits for the end of the process.
+#[test]
+fn output_after_a_stop_does_not_wait_for_a_reader_for_ever() {
+    use kryprobe_privilege::host::{InterruptibleWriter, STALL_LIMIT};
+    use std::os::fd::AsRawFd;
+    let _sigint = reset_sigint();
+    SIGINT_SEEN.store(true, Ordering::Relaxed);
+    let (_reader, writer) = std::io::pipe().expect("pipe");
+    let mut stdout = InterruptibleWriter::new(writer.as_raw_fd());
+    let mut stderr = Vec::new();
+    let start = std::time::Instant::now();
+    let text = "x".repeat(1 << 20);
+    let code = emit_stdout_text(&mut stdout, &mut stderr, "report", &text, 3);
+    assert!(start.elapsed() >= STALL_LIMIT);
+    assert_eq!(code, 1);
+    let stderr = String::from_utf8(stderr).expect("text");
+    assert!(stderr.contains("nobody reads it"), "{stderr}");
+}
+
 /// Writer failing its first `write` with a SPURIOUS `Interrupted`
 /// (witness clear — a foreign signal cut the write, not ours): the
 /// emit retries and the full text lands with the code preserved —

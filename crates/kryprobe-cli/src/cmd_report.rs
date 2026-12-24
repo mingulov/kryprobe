@@ -1305,24 +1305,9 @@ fn finish_report_workload(
         }
     };
     let code = workload_exit_code(&finished.report, outcome.interrupted);
-    match out {
-        Some(path) => match write_str_atomic(path, &text) {
-            Ok(()) => {
-                let _ = writeln!(stderr, "wrote {}", path.display());
-                crate::live::emit_stop_line(outcome, t_render, stderr);
-                code
-            }
-            Err(err) => {
-                let _ = writeln!(stderr, "report: cannot write {}: {err}", path.display());
-                1
-            }
-        },
-        None => {
-            let code = emit_stdout_text(stdout, stderr, "report", &text, code);
-            crate::live::emit_stop_line(outcome, t_render, stderr);
-            code
-        }
-    }
+    let code = emit_captured_text(out, &text, code, stdout, stderr);
+    crate::live::emit_stop_line(outcome, t_render, stderr);
+    code
 }
 
 /// Finishes a live capture: human tables, the JSON doc, or the
@@ -1621,22 +1606,37 @@ fn write_live_report(
             }
         }
     };
-    match out {
-        Some(path) => match write_str_atomic(path, &text) {
-            Ok(()) => {
-                let _ = writeln!(stderr, "wrote {}", path.display());
-                crate::live::emit_stop_line(outcome, t_render, stderr);
-                code
-            }
-            Err(err) => {
-                let _ = writeln!(stderr, "report: cannot write {}: {err}", path.display());
-                1
-            }
-        },
-        None => {
-            let code = emit_stdout_text(stdout, stderr, "report", &text, code);
-            crate::live::emit_stop_line(outcome, t_render, stderr);
+    let code = emit_captured_text(out, &text, code, stdout, stderr);
+    crate::live::emit_stop_line(outcome, t_render, stderr);
+    code
+}
+
+/// Writes the result of a capture to its file, or to standard output. When the
+/// file cannot be written, the result still goes to standard output: nobody
+/// can repeat the capture. Returns the exit code.
+fn emit_captured_text(
+    out: Option<&Path>,
+    text: &str,
+    code: i32,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let Some(path) = out else {
+        return emit_stdout_text(stdout, stderr, "report", text, code);
+    };
+    match write_str_atomic(path, text) {
+        Ok(()) => {
+            let _ = writeln!(stderr, "wrote {}", path.display());
             code
+        }
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "report: cannot write {}: {err:#}; the report follows on standard output",
+                path.display()
+            );
+            emit_stdout_text(stdout, stderr, "report", text, 1);
+            1
         }
     }
 }
@@ -1649,14 +1649,13 @@ fn write_live_report(
 /// deterministically on every host, instead of burning a capture
 /// first. Bare filenames (no parent) and existing parents pass
 /// through to the write seam, which reports real failures
-/// (TOCTOU-safe: the seam still owns the write). No probe-writes:
-/// every check is a stat. The destination entry is checked with
-/// `symlink_metadata` (never following): a symlink to a directory
-/// PASSES (the atomic rename replaces the link itself), as do a
-/// missing destination and a broken symlink; only an ACTUAL
-/// directory refuses. A FIFO, socket or device refuses too, also
+/// (TOCTOU-safe: the seam still owns the write). The last check makes the
+/// seam's temporary file and removes it. A symbolic link refuses, like with
+/// `--interval`: the rename would replace the link, not its target. A FIFO,
+/// socket or device refuses too, also
 /// through a link or as `/dev/stdout`: the rename would replace the
-/// node and its reader would get nothing. Parent links resolve: a
+/// node and its reader would get nothing. So does the file of an interval
+/// capture that runs now. Parent links resolve: a
 /// parent symlinking to a directory passes (the seam would succeed),
 /// anything else refuses. Returns the refusal detail, if any.
 pub(crate) fn preflight_out_writable(out: &Path) -> Option<String> {
@@ -1685,22 +1684,42 @@ pub(crate) fn preflight_out_writable(out: &Path) -> Option<String> {
             out.display()
         ));
     }
-    let parent = out
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())?;
-    match std::fs::metadata(parent) {
-        Ok(meta) if meta.is_dir() => None,
-        Ok(_) => Some(format!(
-            "cannot write {}: parent {} is not a directory",
-            out.display(),
-            parent.display()
-        )),
-        Err(_) => Some(format!(
-            "cannot write {}: no such parent directory {}",
-            out.display(),
-            parent.display()
-        )),
+    if std::fs::symlink_metadata(out).is_ok_and(|meta| meta.is_symlink()) {
+        return Some(format!(
+            "cannot write {}: it is a symbolic link",
+            out.display()
+        ));
     }
+    let taken = std::fs::File::open(out)
+        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    if taken {
+        return Some(format!(
+            "cannot write {}: another capture uses it",
+            out.display()
+        ));
+    }
+    if let Some(parent) = out.parent().filter(|path| !path.as_os_str().is_empty()) {
+        match std::fs::metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Some(format!(
+                    "cannot write {}: parent {} is not a directory",
+                    out.display(),
+                    parent.display()
+                ));
+            }
+            Err(_) => {
+                return Some(format!(
+                    "cannot write {}: no such parent directory {}",
+                    out.display(),
+                    parent.display()
+                ));
+            }
+        }
+    }
+    kryprobe_report::check_atomic_write(out)
+        .err()
+        .map(|err| format!("cannot write {}: {err:#}", out.display()))
 }
 
 /// Persists one raw session/v1 to `--session-out` (canonical
@@ -1747,7 +1766,7 @@ pub(crate) fn persist_gated_session(
         Err(err) => {
             let _ = writeln!(
                 stderr,
-                "report: cannot write session {}: {err}",
+                "report: cannot write session {}: {err:#}",
                 path.display()
             );
             false
@@ -2954,7 +2973,7 @@ mod tests {
             std::fs::read(&human).expect("read human out file"),
             human_text.as_bytes()
         );
-        // Unwritable destination fails closed (exit 1, nothing on stdout).
+        // Nobody can repeat the capture: what cannot be written is printed.
         let missing = scratch.path().join("no-such-dir").join("report.json");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -2968,7 +2987,7 @@ mod tests {
             &mut stderr,
         );
         assert_eq!(code, 1);
-        assert!(stdout.is_empty());
+        assert_eq!(stdout, std::fs::read(&file).expect("the same report"));
         assert!(
             String::from_utf8(stderr)
                 .expect("utf-8")
@@ -3380,27 +3399,29 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn review_output_symlink_to_directory_passes_preflight() {
-        // A6: a destination symlinking to a directory PASSES preflight
-        // (the atomic rename replaces the link itself); only an
-        // ACTUAL directory refuses. The writer agrees offline.
-        let tmp = kryprobe_testkit::TempDir::named("output-symlink-dir").unwrap();
-        let target = tmp.path().join("real");
-        std::fs::create_dir(&target).unwrap();
-        let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_eq!(
-            preflight_out_writable(&link),
-            None,
-            "symlink-to-dir destination passes"
-        );
-        write_str_atomic(&link, "sample").expect("writer replaces the link");
-        assert!(target.is_dir(), "link target dir must survive");
-        assert_eq!(std::fs::read(&link).unwrap(), b"sample");
-        assert!(
-            !std::fs::symlink_metadata(&link).unwrap().is_symlink(),
-            "the link itself was replaced"
-        );
+    fn a_symbolic_link_is_neither_replaced_nor_followed() {
+        let tmp = kryprobe_testkit::TempDir::named("output-symlink").unwrap();
+        let (folder, file) = (tmp.path().join("folder"), tmp.path().join("file"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, "old").unwrap();
+        for target in [folder, file, tmp.path().join("absent")] {
+            let link = target.with_extension("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let refusal = preflight_out_writable(&link).expect("refused");
+            assert!(refusal.ends_with("it is a symbolic link"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn the_file_of_a_running_capture_is_not_replaced() {
+        let tmp = kryprobe_testkit::TempDir::named("output-in-use").unwrap();
+        let path = tmp.path().join("intervals.jsonl");
+        let capture = std::fs::File::create(&path).unwrap();
+        capture.try_lock().unwrap();
+        let refusal = preflight_out_writable(&path).expect("refused");
+        assert!(refusal.ends_with("another capture uses it"), "{refusal}");
+        drop(capture);
+        assert_eq!(preflight_out_writable(&path), None);
     }
 
     /// The atomic rename would replace a FIFO, socket or device node
@@ -3440,10 +3461,6 @@ mod tests {
                 .is_socket(),
             "the node survives"
         );
-        // A link to an ordinary file is still replaced, not followed.
-        let to_file = tmp.path().join("to-file");
-        symlink(tmp.path().join("redirected"), &to_file).unwrap();
-        assert_eq!(preflight_out_writable(&to_file), None);
     }
 
     #[test]

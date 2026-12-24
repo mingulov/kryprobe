@@ -3559,27 +3559,6 @@ mod tests {
         );
     }
 
-    /// Launch-fixture binary built by `cargo test -p
-    /// kryprobe-privilege` (any all-target build, including `xtask
-    /// check`): `<profile>/examples/kryprobe_launch_fixture` next to
-    /// this test executable's `deps` dir.
-    fn fixture_binary_path() -> std::path::PathBuf {
-        let test_exe = std::env::current_exe().expect("test exe");
-        let bin = test_exe
-            .parent()
-            .expect("deps dir")
-            .parent()
-            .expect("profile dir")
-            .join("examples")
-            .join("kryprobe_launch_fixture");
-        assert!(
-            bin.is_file(),
-            "fixture binary built at {} (run all-target `cargo test -p kryprobe-privilege`)",
-            bin.display()
-        );
-        bin
-    }
-
     /// Stage the fixture binary at `dir/name` with its stem sidecar.
     fn stage_fixture(
         dir: &std::path::Path,
@@ -3588,7 +3567,11 @@ mod tests {
     ) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let dst = dir.join(name);
-        std::fs::copy(fixture_binary_path(), &dst).expect("fixture staged");
+        std::fs::copy(
+            kryprobe_testkit::example_program("kryprobe_launch_fixture"),
+            &dst,
+        )
+        .expect("fixture staged");
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let stem = std::path::Path::new(name)
             .file_stem()

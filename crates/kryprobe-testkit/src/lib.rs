@@ -21,3 +21,18 @@ pub use alg_fixture::{
 };
 pub use golden::{UPDATE_ENV_VAR, assert_golden};
 pub use tempdir::TempDir;
+
+/// The program `name` from the `examples` folder of a crate. Every `cargo test`
+/// of the whole workspace builds it; with one test only, build it first with
+/// `cargo build --example`. Cargo decides how far above the test program its
+/// folder is.
+#[must_use]
+pub fn example_program(name: &str) -> std::path::PathBuf {
+    let test = std::env::current_exe().expect("path of the test program");
+    let mut places = test
+        .ancestors()
+        .map(|folder| folder.join("examples").join(name));
+    places
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("{name} is not built: run `cargo test --workspace --no-run`"))
+}

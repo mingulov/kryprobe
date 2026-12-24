@@ -279,41 +279,6 @@ fn finish_opts() -> WorkloadFinishOpts {
     }
 }
 
-/// Built launch fixture binary (`kryprobe-privilege` Cargo example,
-/// next to this test executable's `deps` dir). The example location
-/// is the test-only gate (default `cargo build` never produces it,
-/// default `cargo install` never ships it — explicit selection
-/// (`--example`/`--examples`/`--all-targets`) can also build it).
-/// Every all-target `cargo test`
-/// builds it
-/// (including the `xtask check` gate); focused `--test` runs must
-/// build it first (`cargo build -p kryprobe-privilege --example
-/// kryprobe_launch_fixture`) — the assert says so loudly.
-fn fixture_binary_path() -> std::path::PathBuf {
-    let test_exe = std::env::current_exe().expect("test exe");
-    let bin = test_exe
-        .parent()
-        .expect("deps dir")
-        .parent()
-        .expect("profile dir")
-        .join("examples")
-        .join("kryprobe_launch_fixture");
-    assert!(
-        bin.is_file(),
-        "fixture binary built at {} (run all-target `cargo test --workspace`)",
-        bin.display()
-    );
-    // Layout pin: the Cargo test-only gate IS this directory — a
-    // fixture resolving anywhere else (e.g. back in the profile dir
-    // as a `src/bin` target) would ship with normal builds.
-    assert_eq!(
-        bin.parent().and_then(|dir| dir.file_name()),
-        Some(std::ffi::OsStr::new("examples")),
-        "fixture resolves from Cargo examples (test-only)"
-    );
-    bin
-}
-
 /// Stage the fixture binary at `dir/name` with its stem sidecar.
 /// The launcher verifies the real confinement of every fixture
 /// serve below (same shape as the launch-module fixtures).
@@ -323,7 +288,11 @@ fn stage_fixture(
     sidecar: serde_json::Value,
 ) -> std::path::PathBuf {
     let dst = dir.join(name);
-    std::fs::copy(fixture_binary_path(), &dst).expect("fixture staged");
+    std::fs::copy(
+        kryprobe_testkit::example_program("kryprobe_launch_fixture"),
+        &dst,
+    )
+    .expect("fixture staged");
     std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let stem = std::path::Path::new(name)
         .file_stem()

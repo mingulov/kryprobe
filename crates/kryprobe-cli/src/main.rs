@@ -109,13 +109,14 @@ fn main() {
     }
     // Ctrl-C ends a write that nobody reads. Nothing is buffered.
     let mut stdout = StdoutGuard::new(kryprobe_privilege::host::InterruptibleWriter::stdout());
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = kryprobe_privilege::host::messages();
     let code = kryprobe_cli::run(
         &argv,
         &mut stdout as &mut dyn Write,
         &mut stderr as &mut dyn Write,
     );
     let code = finish(code, &mut stdout, &mut stderr);
+    let _ = stderr.flush();
     std::process::exit(code);
 }
 

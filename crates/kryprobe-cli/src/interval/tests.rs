@@ -20,8 +20,12 @@ fn setup(duration_seconds: Option<u64>) -> Setup<'static> {
         hooks_expected: 20,
         hooks_attached: 20,
         hooks_unavailable: Vec::new(),
+        probes: Some("fexit".to_owned()),
+        origins_known: true,
         hook_loss: None,
         caller_rows_max: 16_384,
+        read_every_ns: u64::MAX,
+        rows_max: usize::MAX,
         process_gone: None,
     }
 }
@@ -178,6 +182,29 @@ fn loss_and_missing_hooks_make_intervals_incomplete() {
     assert_eq!(outcome.expect("finished").incomplete, 2);
 }
 
+/// `sysctl kernel.ftrace_enabled=0` leaves the probes attached.
+#[test]
+fn probes_that_the_kernel_does_not_run_are_a_loss() {
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, vec![reading(&[]); 7]);
+    script.switched_off_ns = 12 * NANOS..18 * NANOS;
+    let often = Setup {
+        read_every_ns: 5 * NANOS,
+        hook_loss: Some(Loss {
+            reason: LossReason::HooksNotAttached,
+            count: Some(2),
+        }),
+        ..setup(Some(30))
+    };
+    let (outcome, text) = play(&often, &mut script, None);
+    outcome.expect("finished");
+    let counts: Vec<_> = intervals(&text)
+        .iter()
+        .map(|one| one.loss.iter().map(|loss| loss.count).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(counts, [vec![Some(2)], vec![None], vec![Some(2)]]);
+}
+
 #[test]
 fn a_core_hook_that_the_kernel_lacks_is_a_loss() {
     use super::session::hook_loss;
@@ -311,6 +338,27 @@ impl Clock for Rotating<'_> {
     }
 }
 
+/// Does something before each wait.
+struct Changing<'a> {
+    clock: FakeClock<'a>,
+    change: &'a mut dyn FnMut(),
+}
+
+impl Clock for Changing<'_> {
+    fn wait_until(&mut self, deadline_ns: u64) -> Result<Option<&'static str>, LiveError> {
+        (self.change)();
+        self.clock.wait_until(deadline_ns)
+    }
+
+    fn now(&self) -> Result<u64, LiveError> {
+        self.clock.now()
+    }
+
+    fn utc(&self) -> String {
+        self.clock.utc()
+    }
+}
+
 /// Three intervals into a file that `rotate` changes during the second one.
 fn drive_rotating(path: &Path, rotate: fn(&Path)) -> Result<Outcome, Failure> {
     let now = Cell::new(0);
@@ -361,20 +409,167 @@ fn a_rotated_file_and_its_successor_are_both_whole() {
     }
 }
 
+/// The name can go away: the folder has a new name, or something else has the
+/// name now.
 #[test]
-fn a_file_without_a_successor_does_not_claim_one() {
+fn a_file_without_a_successor_goes_on_and_does_not_claim_one() {
     let dir = kryprobe_testkit::TempDir::named("interval-no-successor").expect("temp dir");
+    let folder = dir.path().join("logs");
+    std::fs::create_dir(&folder).expect("folder");
+    drive_rotating(&folder.join("crypto.jsonl"), |path| {
+        let folder = path.parent().expect("folder");
+        std::fs::rename(folder, folder.with_extension("old")).expect("rename");
+    })
+    .expect("finished");
     let path = dir.path().join("crypto.jsonl");
-    let failure = drive_rotating(&path, |path| {
+    drive_rotating(&path, |path| {
         std::fs::rename(path, path.with_extension("1")).expect("rotate");
         std::fs::write(path, "my notes\n").expect("foreign file");
     })
-    .expect_err("no place to continue");
-    assert_eq!(failure.finished_intervals, 1);
+    .expect("finished");
     assert_eq!(std::fs::read(&path).expect("foreign file"), b"my notes\n");
-    let old = std::fs::read_to_string(path.with_extension("1")).expect("old file");
-    let summary = IntervalSummary::read(old.as_bytes()).expect("valid");
-    assert!(!summary.is_complete(), "{old}");
+    for old in [
+        dir.path().join("logs.old/crypto.jsonl"),
+        path.with_extension("1"),
+    ] {
+        let old = std::fs::read_to_string(old).expect("old file");
+        assert_eq!(numbered_calls(&old), [(1, 1), (2, 2), (3, 4)]);
+        let summary = IntervalSummary::read(old.as_bytes()).expect("valid");
+        assert!(summary.is_complete(), "{old}");
+    }
+}
+
+/// The file and its folder are deleted: nothing can be written until somebody
+/// makes the folder again.
+#[test]
+fn records_wait_for_a_file_that_can_be_written() {
+    let dir = kryprobe_testkit::TempDir::named("interval-waiting").expect("temp dir");
+    let folder = dir.path().join("logs");
+    let path = folder.join("crypto.jsonl");
+    for returns in [true, false] {
+        std::fs::create_dir(&folder).expect("folder");
+        let now = Cell::new(0);
+        let readings = [0, 1, 3, 7, 15].map(|calls| reading(&[caller(1, calls)]));
+        let mut script = Script::new(&now, readings.to_vec());
+        let mut waits = 0;
+        let mut clock = Changing {
+            clock: FakeClock {
+                now: &now,
+                signal_at_ns: None,
+            },
+            change: &mut || {
+                waits += 1;
+                match waits {
+                    2 => std::fs::remove_dir_all(&folder).expect("remove"),
+                    4 if returns => std::fs::create_dir(&folder).expect("folder again"),
+                    _ => {}
+                }
+            },
+        };
+        let sink = Sink::File(AppendFile::open(&path).expect("open"));
+        let result = drive(&setup(Some(40)), &mut script, &mut clock, sink, false);
+        let text = if returns {
+            result.expect("finished");
+            let text = std::fs::read_to_string(&path).expect("new file");
+            std::fs::remove_dir_all(&folder).expect("remove");
+            text
+        } else {
+            result.expect_err("no file").unwritten
+        };
+        assert_eq!(numbered_calls(&text), [(2, 2), (3, 4), (4, 8)]);
+        let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
+        assert!(summary.is_complete(), "{text}");
+    }
+}
+
+/// The tables are read more often than an interval ends.
+#[test]
+fn processes_that_end_inside_an_interval_make_room_and_keep_their_calls() {
+    let now = Cell::new(0);
+    let mut script = Script::new(
+        &now,
+        vec![
+            reading(&[]),
+            reading(&[caller(1, 1), caller(2, 5)]),
+            reading(&[caller(1, 1), caller(2, 6)]),
+            // Process 1 has been removed.
+            reading(&[caller(2, 6), caller(3, 4)]),
+            reading(&[caller(2, 9), caller(3, 4)]),
+        ],
+    );
+    let mut clock = FakeClock {
+        now: &now,
+        signal_at_ns: None,
+    };
+    let gone = |tgid| tgid == 1;
+    let mut text = Vec::new();
+    let setup = Setup {
+        read_every_ns: 5 * NANOS,
+        process_gone: Some(&gone),
+        ..setup(Some(20))
+    };
+    drive(
+        &setup,
+        &mut script,
+        &mut clock,
+        Sink::Stdout(&mut text),
+        false,
+    )
+    .expect("finished");
+    assert_eq!(script.retired, [caller(1, 1).key]);
+    let text = String::from_utf8(text).expect("text");
+    let calls: Vec<_> = records(&text)
+        .into_iter()
+        .filter_map(|record| match record {
+            IntervalRecord::Calls(row) => Some((row.seq, row.tgid, row.calls, row.bytes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [(1, 1, 1, 16), (1, 2, 6, 96), (2, 2, 3, 48), (2, 3, 4, 64)]
+    );
+    assert_eq!(numbered_calls(&text), [(1, 7), (2, 7)]);
+}
+
+/// The callers of an interval are kept in memory.
+#[test]
+fn an_interval_with_too_many_callers_ends_early() {
+    let now = Cell::new(0);
+    let three: Vec<_> = (1..4).map(|tgid| caller(tgid, 1)).collect();
+    let mut script = Script::new(
+        &now,
+        vec![
+            reading(&[]),
+            reading(&three),
+            reading(&three),
+            reading(&three),
+        ],
+    );
+    let mut clock = FakeClock {
+        now: &now,
+        signal_at_ns: None,
+    };
+    let mut text = Vec::new();
+    let setup = Setup {
+        read_every_ns: 5 * NANOS,
+        rows_max: 3,
+        ..setup(Some(10))
+    };
+    drive(
+        &setup,
+        &mut script,
+        &mut clock,
+        Sink::Stdout(&mut text),
+        false,
+    )
+    .expect("finished");
+    let text = String::from_utf8(text).expect("text");
+    let ends: Vec<_> = intervals(&text)
+        .iter()
+        .map(|one| (one.seq, one.end_ns / NANOS, one.calls))
+        .collect();
+    assert_eq!(ends, [(1, 5, 3), (2, 10, 0)]);
 }
 
 #[test]

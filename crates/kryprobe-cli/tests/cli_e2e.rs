@@ -37,7 +37,7 @@ fn golden_path(name: &str) -> PathBuf {
 fn version_exact_case() {
     let output = run(&["--version"]);
     assert!(output.status.success());
-    let want = "kryprobe 0.8.0\n";
+    let want = "kryprobe 0.9.0\n";
     assert_eq!(stdout_of(&output), want);
 }
 
@@ -183,7 +183,7 @@ fn backends_json_shape_case() {
     }
 }
 
-const PROBE_NAMES: [&str; 23] = [
+const PROBE_NAMES: [&str; 24] = [
     "kernel_release",
     "bpf_syscall",
     "map_create",
@@ -210,6 +210,8 @@ const PROBE_NAMES: [&str; 23] = [
     // attach probe that consumes it.
     "kcrypto_object",
     "kcrypto_attach",
+    // Which kind of probe is used on this kernel, and why.
+    "probe_kind",
     "lockdown",
     // D4.6: kernel FIPS mode, informational, ahead of the
     // delegation probe that stays last.
@@ -308,7 +310,7 @@ fn doctor_json_shape_case() {
     let output = run(&["doctor", "--json"]);
     let json: serde_json::Value = serde_json::from_str(&stdout_of(&output)).expect("doctor json");
     let probes = json["probes"].as_array().expect("probes array");
-    assert_eq!(probes.len(), 23);
+    assert_eq!(probes.len(), PROBE_NAMES.len());
     for (probe, want) in probes.iter().zip(PROBE_NAMES) {
         assert_eq!(probe["name"], want);
         let outcome = probe["outcome"].as_str().expect("outcome");

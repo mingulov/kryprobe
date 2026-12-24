@@ -63,7 +63,10 @@ pub(crate) fn run(
         .and_then(|()| out.flush())
     {
         Ok(()) => code,
-        Err(_) => 1,
+        Err(problem) => {
+            let _ = writeln!(err, "library-counts: cannot write the result: {problem}");
+            1
+        }
     }
 }
 

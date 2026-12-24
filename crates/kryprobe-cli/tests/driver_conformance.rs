@@ -980,7 +980,7 @@ impl Backend for ConformanceLifecycleBackend {
 
     fn note_output_omissions(&self, omitted: u64) {
         self.output_omissions
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
                 |current| Some(current.saturating_add(omitted)),

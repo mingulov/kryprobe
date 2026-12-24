@@ -178,6 +178,10 @@ pub fn run_mint(
         );
         return 4;
     }
+    if let Some(obstacle) = crate::obstacles::of_mint() {
+        let _ = writeln!(stderr, "token mint: {obstacle}");
+        return 4;
+    }
     let target = match target {
         Ok(target) => target,
         Err(reason) => {
