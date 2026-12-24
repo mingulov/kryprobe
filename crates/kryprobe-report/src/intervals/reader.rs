@@ -59,8 +59,10 @@ pub(super) struct Capture {
     incomplete: u64,
     /// Calls of all rows.
     calls: u64,
-    /// Those of `calls` that were made inside other calls.
-    inner_calls: u64,
+    /// Those that pass the filter and were not made inside other calls.
+    own_calls: u64,
+    /// The part before this one is not in the stream.
+    alone: bool,
     /// Calls that the filters of the capture left out.
     filtered_calls: u64,
     pub(super) last_time: String,
@@ -151,8 +153,9 @@ impl IntervalSummary {
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = String::new();
+        let clean = self.damaged_lines == 0 && self.unknown_records == 0;
         for capture in &self.captures {
-            capture.render(self.view, &mut out);
+            capture.render(self.view, clean, &mut out);
         }
         if self.damaged_lines > 0 {
             let _ = writeln!(
@@ -245,7 +248,9 @@ impl Capture {
     /// Whether the capture was finished and nothing is known to be missing.
     fn is_whole(&self) -> bool {
         self.incomplete == 0
+            && self.loss.is_empty()
             && self.skipped.is_none()
+            && self.unreadable.is_none()
             && match &self.finish {
                 Finish::Open => false,
                 Finish::Rotated => true,
@@ -253,6 +258,25 @@ impl Capture {
                     end.incomplete_intervals == 0 && end.unexplained_calls == Some(0)
                 }
             }
+    }
+
+    /// What the capture was limited to.
+    pub(super) fn filters(&self) -> Option<String> {
+        let filters = self.start.filters.as_ref()?.iter();
+        let filters = filters.map(|(name, values)| format!("{name} {}", values.join(" or ")));
+        Some(sanitize_cell(&filters.collect::<Vec<_>>().join(", ")))
+    }
+
+    /// What the words "nothing is missing" are true for.
+    fn extent(&self) -> &'static str {
+        match &self.finish {
+            _ if self.alone => " in this part",
+            Finish::Rotated => " in this part",
+            Finish::Ended(end) if end.reason != "duration" && end.reason != "command" => {
+                " until it was stopped"
+            }
+            Finish::Ended(_) | Finish::Open => "",
+        }
     }
 
     /// The number of the interval after those in this part.
@@ -273,7 +297,8 @@ impl Capture {
         });
     }
 
-    fn render(&self, view: View, out: &mut String) {
+    /// `clean`: all lines of the stream could be read.
+    fn render(&self, view: View, clean: bool, out: &mut String) {
         let start = &self.start;
         let _ = write!(
             out,
@@ -299,14 +324,10 @@ impl Capture {
             part(" ", &start.arch),
             part(", FIPS mode ", &start.fips),
         );
-        if let Some(filters) = &start.filters {
-            let filters: Vec<_> = (filters.iter())
-                .map(|(name, values)| format!("{name} {}", values.join(" or ")))
-                .collect();
+        if let Some(filters) = self.filters() {
             let _ = writeln!(
                 out,
-                "  captured only: {}; {} other calls were left out",
-                sanitize_cell(&filters.join(", ")),
+                "  captured only: {filters}; {} other calls were left out",
                 self.filtered_calls
             );
         }
@@ -314,7 +335,7 @@ impl Capture {
         if view.verbose || hooks_missing {
             let _ = writeln!(
                 out,
-                "  hooks {}/{}{}",
+                "  probes {} of {}{}",
                 start.hooks_attached,
                 start.hooks_expected,
                 match &start.probes {
@@ -331,9 +352,11 @@ impl Capture {
                 start.part
             );
         }
-        let calls = self.calls - self.inner_calls;
+        let calls = self.own_calls;
         let _ = match self.incomplete {
-            0 if self.is_whole() => writeln!(out, "  {calls} calls, nothing is missing"),
+            0 if clean && self.is_whole() => {
+                writeln!(out, "  {calls} calls, nothing is missing{}", self.extent())
+            }
             0 => writeln!(out, "  {calls} calls"),
             some => writeln!(
                 out,
@@ -344,11 +367,21 @@ impl Capture {
         for (reason, count) in &self.loss {
             let _ = writeln!(out, "  missing: {}", loss_text(reason, *count));
         }
-        if let Some((first, last)) = self.skipped {
-            let _ = writeln!(
-                out,
-                "  missing: intervals {first} to {last}, before this part"
-            );
+        match self.skipped {
+            Some((first, last)) if first == last => {
+                let _ = writeln!(out, "  missing: interval {first}, before this part");
+            }
+            Some((first, last)) => {
+                let _ = writeln!(
+                    out,
+                    "  missing: intervals {first} to {last}, before this part"
+                );
+            }
+            None => {}
+        }
+        if self.alone {
+            let part = start.part;
+            let _ = writeln!(out, "  part {part}; what came before is in another file");
         }
         if let Some(Unreadable { count, first, last }) = self.unreadable {
             let _ = match count {
@@ -404,7 +437,8 @@ impl Reader {
     fn push(&mut self, line: &[u8]) -> Result<(), String> {
         let record: IntervalRecord = match serde_json::from_slice(line) {
             Ok(record) => record,
-            Err(err) if err.is_eof() || err.is_syntax() => {
+            // The end of a record can begin with a value of its own.
+            Err(err) if err.is_eof() || err.is_syntax() || !line.trim_ascii().starts_with(b"{") => {
                 self.damaged = true;
                 self.summary.damaged_lines += 1;
                 return Ok(());
@@ -489,6 +523,7 @@ impl Reader {
         }
         // Joined files of one capture: nothing may be added up twice.
         let mut skipped = None;
+        let alone = start.part > 1 && !self.parts.contains_key(&start.session);
         if let Some(part) = self.parts.get(&start.session) {
             let earlier = &self.summary.captures[*part];
             if self.damaged && earlier.start == start {
@@ -515,7 +550,8 @@ impl Reader {
             intervals: 0,
             incomplete: 0,
             calls: 0,
-            inner_calls: 0,
+            own_calls: 0,
+            alone,
             filtered_calls: 0,
             skipped,
             unreadable: None,
@@ -581,10 +617,7 @@ impl Reader {
         }
         capture.intervals += 1;
         capture.incomplete += u64::from(!interval.complete);
-        let inner = |sum: u64, row: &Calls| sum.saturating_add(row.calls);
-        let inner = rows.iter().filter(|row| !row.is_outer()).fold(0, inner);
         capture.calls = capture.calls.saturating_add(interval.calls);
-        capture.inner_calls = capture.inner_calls.saturating_add(inner);
         capture.filtered_calls = (capture.filtered_calls).saturating_add(interval.filtered_calls);
         capture.last_time.clone_from(&interval.end_time);
         for loss in &interval.loss {
@@ -600,15 +633,18 @@ impl Reader {
                 })
                 .or_insert(loss.count);
         }
-        let filter = &self.summary.filter;
-        let mut filtered = 0u64;
-        rows.retain(|row| {
-            let passes = filter.matches(row);
-            if !passes && row.is_outer() {
-                filtered = filtered.saturating_add(row.calls);
+        let (filtered, unknown) = self.summary.filter.apply(&mut rows);
+        // `open` lends the whole reader.
+        if let Some(capture) = self.summary.captures.last_mut() {
+            let own = rows.iter().filter(|row| row.is_outer());
+            let own = own.fold(0, |sum: u64, row| sum.saturating_add(row.calls));
+            capture.own_calls = capture.own_calls.saturating_add(own);
+            if unknown > 0 {
+                let loss = capture.loss.entry(LossReason::NotKnownToFilter);
+                let count = loss.or_insert(Some(0));
+                *count = count.map(|sum| sum.saturating_add(unknown));
             }
-            passes
-        });
+        }
         self.summary.filtered_calls = self.summary.filtered_calls.saturating_add(filtered);
         self.summary.totals.add(&rows);
         if self.summary.view.verbose {

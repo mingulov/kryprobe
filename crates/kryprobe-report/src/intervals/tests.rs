@@ -61,7 +61,7 @@ pub(in crate::intervals) fn row(comm: &str, calls: u64) -> Calls {
         last_ns: 5,
         origin: Some("af_alg".to_owned()),
         origin_function: None,
-        inner: None,
+        inner: Some(false),
         error: None,
         key_bytes: None,
         iv_bytes: None,
@@ -309,7 +309,14 @@ fn a_damaged_line_costs_only_its_own_interval() {
     let stream = text(&records);
     let lines: Vec<&str> = stream.lines().collect();
     let too_long = format!("{{\"record\":\"{}\"}}", "x".repeat(2 << 20));
-    for damage in ["\0\0\0\0", "{\"record\":\"cal", "}garbage{", &too_long] {
+    for damage in [
+        "\0\0\0\0",
+        "{\"record\":\"cal",
+        "}garbage{",
+        "\"bytes\":3200,\"tgid\":42}",
+        "3200}",
+        &too_long,
+    ] {
         // Several lines next to each other can be damaged as well.
         for (first, count) in (0..lines.len()).flat_map(|line| [(line, 1), (line, 2), (line, 4)]) {
             let damaged = first..(first + count).min(lines.len());
@@ -326,6 +333,7 @@ fn a_damaged_line_costs_only_its_own_interval() {
             stream.push_str(&text(&whole()).replace(SESSION, "another"));
             let summary = read_bytes(stream.as_bytes()).expect("readable");
             assert!(!summary.is_complete());
+            assert!(!summary.render().contains("nothing is missing"));
             assert_eq!(summary.damaged_lines, damaged.len() as u64);
 
             let seq_of = |record: &IntervalRecord| match record {
@@ -400,8 +408,15 @@ fn rotated_files_are_each_complete() {
         interval(2, 1, 1, vec![]),
         end(2, 0, 6, Some(0)),
     ];
-    assert!(read(&first).expect("first").is_complete());
-    assert!(read(&second).expect("second").is_complete());
+    let [first, second] = [read(&first), read(&second)].map(|part| part.expect("a part"));
+    assert!(first.is_complete() && second.is_complete());
+    let text = first.render();
+    assert!(text.contains("nothing is missing in this part\n"), "{text}");
+    assert!(text.contains("continues in the next file"), "{text}");
+    let text = second.render();
+    assert!(text.contains("nothing is missing in this part\n"), "{text}");
+    let earlier = "part 2; what came before is in another file";
+    assert!(text.contains(earlier), "{text}");
 }
 
 #[test]
@@ -426,7 +441,10 @@ fn joined_files_are_added_up_only_when_nothing_is_repeated() {
     let gap = read(&[first.clone(), third.clone()].concat()).expect("valid");
     assert!(!gap.is_complete());
     let text = gap.render();
-    assert!(text.contains("missing: intervals 2 to 2"), "{text}");
+    assert!(
+        text.contains("missing: interval 2, before this part"),
+        "{text}"
+    );
 
     for (name, files) in [
         ("the same file twice", [&first, &first]),
@@ -627,6 +645,18 @@ fn fields_of_a_later_version_are_ignored() {
 
 #[test]
 fn text_output_cannot_be_forged_by_a_command_name() {
+    let loss = Loss {
+        reason: LossReason::Other("\u{1b}[31m".to_owned()),
+        count: None,
+    };
+    let records = [
+        start(1, 1),
+        calls(1, "curl", 5),
+        interval(1, 1, 5, vec![loss]),
+    ];
+    let text = read(&records).expect("valid").render();
+    assert!(text.contains("missing: ") && !text.contains('\u{1b}'));
+
     let rows = [match calls(1, "a\nroot\u{1b}[2J", 1) {
         IntervalRecord::Calls(row) => row,
         _ => unreachable!(),
@@ -703,6 +733,7 @@ fn the_published_schema_names_the_same_fields() {
         LossReason::SkippedProbes,
         LossReason::HooksNotAttached,
         LossReason::ProbesStillRunning,
+        LossReason::NotKnownToFilter,
     ];
     for reason in &reasons {
         let word = serde_json::json!(reason);
@@ -755,6 +786,22 @@ fn records_and_words_of_a_later_version_are_skipped_and_counted() {
 }
 
 #[test]
+fn a_filter_that_cannot_decide_makes_the_summary_incomplete() {
+    let mut known = row("curl", 5);
+    known.cgroup_path = Some("/system.slice/web.service".to_owned());
+    known.service = Some("web.service".to_owned());
+    let stream = whole_with(&[known, row("job", 3)]);
+    let mut filter = Filter::default();
+    assert_eq!(filter.add("service", "web.service"), Ok(true));
+    let summary = IntervalSummary::read(stream.as_bytes(), View::default(), filter).expect("valid");
+    assert!(!summary.is_complete());
+    let text = summary.render();
+    assert!(text.contains("\n  5 calls\n"), "{text}");
+    assert!(text.contains("missing: not_known_to_filter (3)"), "{text}");
+    assert!(!text.contains("other calls"), "{text}");
+}
+
+#[test]
 fn a_filter_limits_the_rows_and_says_what_it_leaves_out() {
     let mut filter = Filter::default();
     assert_eq!(filter.add("comm", "curl"), Ok(true));
@@ -762,6 +809,7 @@ fn a_filter_limits_the_rows_and_says_what_it_leaves_out() {
     let text = summary.expect("valid").render();
     assert!(text.contains("curl") && !text.contains("sshd"), "{text}");
     assert!(text.contains("  2 other calls do not match the filter"));
+    assert!(text.contains("\n  9 calls, nothing is missing"), "{text}");
 }
 
 #[test]

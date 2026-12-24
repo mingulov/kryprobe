@@ -283,6 +283,7 @@ impl ApiReturnSession {
         if let Some(reason) = &self.terminal.stop_reason {
             let _ = write!(out, ": {}", sanitize_cell(reason));
         }
+        out.push_str("\n  calls inside other calls count too, such as ctr(aes) for gcm(aes)");
         let before = (self.pre_live_rows()).fold(0u64, |sum, row| sum.saturating_add(row.calls));
         if before > 0 {
             let _ = write!(

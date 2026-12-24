@@ -147,15 +147,15 @@
         "process_start_ns": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
         "last_ns": {"$ref": "#/$defs/count"},
         "origin": {
-          "description": "What made the first call of this process with this algorithm, such as `af_alg`, `dm-crypt` or `other`",
+          "description": "What made these calls, such as `af_alg`, `dm-crypt` or `other`",
           "type": ["string", "null"]
         },
         "origin_function": {
-          "description": "Kernel function outside of the crypto API that made the first call",
+          "description": "Kernel function outside of the crypto API that made these calls",
           "type": ["string", "null"]
         },
         "inner": {
-          "description": "`true`: the first of these calls was made inside a call of another row; do not add them to numbers of operations",
+          "description": "`true`: these calls were made inside those of another row; do not add them to numbers of operations",
           "type": ["boolean", "null"]
         },
         "error": {
@@ -273,7 +273,7 @@
           }
         },
         "inner_calls": {"description": "Those of `calls` that are in rows with `inner`", "$ref": "#/$defs/count"},
-        "filtered_calls": {"description": "Calls that the filters left out; not in `calls`", "$ref": "#/$defs/count"}
+        "filtered_calls": {"description": "Calls that do not match the filters; not in `calls`, and without inner calls", "$ref": "#/$defs/count"}
       },
       "if": {"properties": {"complete": {"const": true}}},
       "then": {"properties": {"loss": {"maxItems": 0}}},
@@ -292,7 +292,8 @@
             "unreadable_calls",
             "skipped_probes",
             "hooks_not_attached",
-            "probes_still_running"
+            "probes_still_running",
+            "not_known_to_filter"
           ]
         },
         "count": {"oneOf": [{"$ref": "#/$defs/number"}, {"type": "null"}]}

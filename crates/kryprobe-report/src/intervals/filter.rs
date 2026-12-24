@@ -6,8 +6,7 @@ use super::table::command;
 use std::collections::BTreeMap;
 
 /// Limits a capture to some of its rows. Values of one filter are
-/// alternatives; a row must pass every filter. What is not known about a row
-/// does not match.
+/// alternatives; a row must pass every filter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     by: BTreeMap<Field, Vec<String>>,
@@ -27,6 +26,18 @@ enum Field {
     Result,
     Service,
     Uid,
+}
+
+/// What the filters say about a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It matches.
+    Shown,
+    /// It does not.
+    LeftOut,
+    /// What a filter looks at is not known about this row. It is left out too,
+    /// and that is a loss.
+    Unknown,
 }
 
 /// Option name (`--filter-NAME`) and field.
@@ -114,16 +125,64 @@ impl Filter {
             .collect()
     }
 
-    /// Whether a row passes.
+    /// Leaves only the rows that pass, and returns the calls of the others: those
+    /// that do not match, and those where that is not known. Like all sums, without
+    /// calls inside other calls.
+    pub fn apply(&self, rows: &mut Vec<Calls>) -> (u64, u64) {
+        let (mut left_out, mut unknown) = (0u64, 0u64);
+        rows.retain(|row| {
+            let sum = match self.verdict(row) {
+                Verdict::Shown => return true,
+                Verdict::LeftOut => &mut left_out,
+                Verdict::Unknown => &mut unknown,
+            };
+            if row.is_outer() {
+                *sum = sum.saturating_add(row.calls);
+            }
+            false
+        });
+        (left_out, unknown)
+    }
+
+    /// What the filters say about a row.
     #[must_use]
-    pub fn matches(&self, row: &Calls) -> bool {
-        self.by
-            .iter()
-            .all(|(field, values)| values.iter().any(|value| field.matches(value, row)))
+    pub fn verdict(&self, row: &Calls) -> Verdict {
+        let mut unknown = false;
+        for (field, values) in &self.by {
+            if values.iter().any(|value| field.matches(value, row)) {
+                continue;
+            }
+            if field.is_known(row) {
+                return Verdict::LeftOut;
+            }
+            unknown = true;
+        }
+        if unknown {
+            Verdict::Unknown
+        } else {
+            Verdict::Shown
+        }
     }
 }
 
 impl Field {
+    /// Whether the row says what this filter looks at.
+    fn is_known(self, row: &Calls) -> bool {
+        // Work in a softirq belongs to no process and no cgroup.
+        let of_nobody = row.context == "softirq";
+        match self {
+            Self::Cgroup | Self::Container | Self::Service => {
+                of_nobody || row.cgroup_path.is_some()
+            }
+            Self::CgroupId => of_nobody || row.cgroup_id.is_some(),
+            Self::Command => of_nobody || row.comm.is_some() || row.process.is_some(),
+            Self::Origin => row.origin.is_some(),
+            // Files of 0.7 to 0.9 have no names of errors.
+            Self::Result => row.result != "error" || row.error.is_some(),
+            Self::Algorithm | Self::Driver | Self::Pid | Self::Uid => true,
+        }
+    }
+
     fn matches(self, value: &str, row: &Calls) -> bool {
         let name = |text: Option<&str>| text.is_some_and(|text| like(value, text));
         // Work in a softirq belongs to no process.
@@ -145,7 +204,7 @@ impl Field {
             Self::Container => row
                 .container
                 .as_deref()
-                .is_some_and(|id| like(value, id) || (value.len() >= 12 && id.starts_with(value))),
+                .is_some_and(|id| like(value, id) || id.starts_with(value)),
             Self::Driver => name(row.driver.as_deref()),
             Self::Origin => name(row.origin.as_deref()) || name(row.origin_function.as_deref()),
             Self::Pid => !nobody && value.parse() == Ok(row.tgid),
@@ -188,6 +247,49 @@ mod tests {
         filter
     }
 
+    fn matches(values: &[(&str, &str)], row: &Calls) -> bool {
+        filter(values).verdict(row) == Verdict::Shown
+    }
+
+    #[test]
+    fn what_is_not_known_is_not_the_same_as_no_match() {
+        use Verdict::{LeftOut, Shown, Unknown};
+        let mut short_lived = row("job", 5);
+        (short_lived.cgroup_id, short_lived.origin) = (Some(7), None);
+        let mut known = short_lived.clone();
+        known.cgroup_path = Some("/user.slice".to_owned());
+        let mut old_error = short_lived.clone();
+        old_error.result = "error".to_owned();
+        let mut softirq = short_lived.clone();
+        softirq.context = "softirq".to_owned();
+        for (values, row, expected) in [
+            (&[("service", "job.service")][..], &short_lived, Unknown),
+            (&[("service", "job.service")], &known, LeftOut),
+            (&[("service", "job.service")], &softirq, LeftOut),
+            (&[("cgroup", "/user.slice")], &short_lived, Unknown),
+            (&[("container", "0123456789ab")], &short_lived, Unknown),
+            (&[("cgroup-id", "7")], &short_lived, Shown),
+            (&[("origin", "af_alg")], &short_lived, Unknown),
+            (&[("result", "EBADMSG")], &old_error, Unknown),
+            (&[("result", "error")], &old_error, Shown),
+            (&[("result", "EBADMSG")], &short_lived, LeftOut),
+            // One filter that does not match is enough.
+            (
+                &[("service", "job.service"), ("comm", "curl")],
+                &short_lived,
+                LeftOut,
+            ),
+        ] {
+            assert_eq!(filter(values).verdict(row), expected, "{values:?}");
+        }
+        let mut inner = short_lived.clone();
+        inner.inner = Some(true);
+        let mut rows = vec![short_lived, known, inner];
+        let service = filter(&[("service", "job.service")]);
+        assert_eq!(service.apply(&mut rows), (5, 5));
+        assert!(rows.is_empty());
+    }
+
     #[test]
     fn a_star_stands_for_any_characters() {
         for (pattern, text, matches) in [
@@ -209,7 +311,7 @@ mod tests {
     #[test]
     fn values_are_alternatives_and_filters_add_up() {
         let row = row("curl", 5);
-        for (values, matches) in [
+        for (values, expected) in [
             (vec![], true),
             (vec![("pid", "42")], true),
             (vec![("pid", "43")], false),
@@ -221,16 +323,16 @@ mod tests {
             (vec![("result", "error")], false),
             (vec![("uid", "0"), ("driver", "*aesni")], true),
         ] {
-            assert_eq!(filter(&values).matches(&row), matches, "{values:?}");
+            assert_eq!(matches(&values, &row), expected, "{values:?}");
         }
     }
 
     #[test]
     fn a_cgroup_includes_those_below_it() {
         let mut row = row("curl", 5);
-        assert!(!filter(&[("cgroup", "/")]).matches(&row), "path not known");
+        assert!(!matches(&[("cgroup", "/")], &row), "path not known");
         row.cgroup_path = Some("/system.slice/web.service".to_owned());
-        for (path, matches) in [
+        for (path, expected) in [
             ("/", true),
             ("/system.slice", true),
             ("/system.slice/", true),
@@ -238,7 +340,7 @@ mod tests {
             ("/system", false),
             ("*/web.service", true),
         ] {
-            assert_eq!(filter(&[("cgroup", path)]).matches(&row), matches, "{path}");
+            assert_eq!(matches(&[("cgroup", path)], &row), expected, "{path}");
         }
     }
 
@@ -248,17 +350,17 @@ mod tests {
         row.context = "softirq".to_owned();
         (row.tgid, row.uid, row.comm, row.cgroup_id) = (0, u32::MAX, None, None);
         for values in [("pid", "0"), ("uid", "4294967295"), ("cgroup", "/")] {
-            assert!(!filter(&[values]).matches(&row), "{values:?}");
+            assert!(!matches(&[values], &row), "{values:?}");
         }
-        assert!(filter(&[("comm", "(softirq)")]).matches(&row));
+        assert!(matches(&[("comm", "(softirq)")], &row));
     }
 
     #[test]
     fn an_error_is_found_by_its_name() {
         let mut row = row("curl", 5);
         (row.result, row.error) = ("error".to_owned(), Some("EBADMSG".to_owned()));
-        for (value, matches) in [("error", true), ("EBADMSG", true), ("EINVAL", false)] {
-            assert_eq!(filter(&[("result", value)]).matches(&row), matches);
+        for (value, expected) in [("error", true), ("EBADMSG", true), ("EINVAL", false)] {
+            assert_eq!(matches(&[("result", value)], &row), expected);
         }
     }
 

@@ -3,7 +3,7 @@
 
 use super::reader::{IntervalSummary, InvalidStream};
 use super::table::{Column, Totals, aligned, head};
-use super::{Filter, INTERVALS_V2, View};
+use super::{Filter, INTERVALS_V2, Start, View};
 use crate::sanitize_cell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -36,6 +36,16 @@ const KEY: &[Column] = &[
     Column::Origin,
 ];
 
+/// The same without what a user without root cannot find out.
+const KEY_WITHOUT_ORIGIN: &[Column] = &[
+    Column::Command,
+    Column::Algorithm,
+    Column::Driver,
+    Column::Key,
+    Column::Operation,
+    Column::Result,
+];
+
 /// The part of it that files of 0.7 to 0.9 have too.
 const OLD_KEY: &[Column] = &[
     Column::Thread,
@@ -44,6 +54,13 @@ const OLD_KEY: &[Column] = &[
     Column::Operation,
     Column::Outcome,
     Column::OriginKind,
+];
+const OLD_KEY_WITHOUT_ORIGIN: &[Column] = &[
+    Column::Thread,
+    Column::Algorithm,
+    Column::Driver,
+    Column::Operation,
+    Column::Outcome,
 ];
 
 /// One of the two files.
@@ -62,6 +79,8 @@ pub struct Comparison {
     new: IntervalSummary,
     view: View,
     key: &'static [Column],
+    /// A file does not tell which calls are inner ones, so all are compared.
+    all: bool,
 }
 
 type Rows = BTreeMap<Vec<String>, u64>;
@@ -83,17 +102,23 @@ impl Comparison {
             .map_err(|invalid| (Side::Old, invalid))?;
         let new = IntervalSummary::read_into(totals(), new, view, filter.clone())
             .map_err(|invalid| (Side::New, invalid))?;
-        let mut captures = old.captures.iter().chain(&new.captures);
-        let key = if captures.all(|capture| capture.start.schema == INTERVALS_V2) {
-            KEY
-        } else {
-            OLD_KEY
+        let all = |is: fn(&Start) -> bool| {
+            (old.captures.iter().chain(&new.captures)).all(|capture| is(&capture.start))
+        };
+        let origins_known = all(|start| start.origins_known == Some(true));
+        let version_2 = all(|start| start.schema == INTERVALS_V2);
+        let key = match (version_2, origins_known) {
+            (true, true) => KEY,
+            (true, false) => KEY_WITHOUT_ORIGIN,
+            (false, true) => OLD_KEY,
+            (false, false) => OLD_KEY_WITHOUT_ORIGIN,
         };
         Ok(Self {
             old,
             new,
             view,
             key,
+            all: view.all || !version_2 || !origins_known,
         })
     }
 
@@ -102,11 +127,9 @@ impl Comparison {
         let place = |wanted: &Column| COLUMNS.iter().position(|column| column == wanted);
         let places: Vec<_> = self.key.iter().filter_map(place).collect();
         let layer = place(&Column::Layer).unwrap_or_default();
-        // Old files do not tell which calls are inner ones.
-        let all = self.view.all || self.key == OLD_KEY;
         let mut rows = Rows::new();
         for (cells, calls) in file.totals.cells_and_calls() {
-            if all || cells[layer] == "outer" {
+            if self.all || cells[layer] == "outer" {
                 let key = places.iter().map(|place| cells[*place].clone());
                 let sum = rows.entry(key.collect()).or_default();
                 *sum = sum.saturating_add(calls);
@@ -141,11 +164,24 @@ impl Comparison {
                     ", incomplete: rows can be missing"
                 },
             );
+            for filters in file.captures.iter().filter_map(|one| one.filters()) {
+                let _ = writeln!(out, "     captured only: {filters}");
+            }
         }
-        if self.key == OLD_KEY {
+        if !self.key.contains(&Column::Key) {
             out.push_str("Files of KryProbe 0.9 and before have no key sizes and error names.\n");
         }
+        if !self.key.contains(&Column::Origin) && !self.key.contains(&Column::OriginKind) {
+            out.push_str(
+                "One of the captures does not know where calls came from: compared without it,\n\
+                 and with the calls that the kernel makes inside others.\n",
+            );
+        }
         let (old, new) = (self.rows(&self.old), self.rows(&self.new));
+        if old.is_empty() && new.is_empty() {
+            out.push_str("\nno calls in either of them\n");
+            return out;
+        }
         let only = |rows: &Rows, others: &Rows| {
             let rows = rows
                 .iter()
@@ -272,6 +308,54 @@ mod tests {
     }
 
     /// After an update of KryProbe itself, new columns are no differences.
+    #[test]
+    fn captures_without_origins_are_compared_without_them() {
+        let mut own = row("curl", 5);
+        own.origin_function = Some("skcipher_recvmsg".to_owned());
+        let mut inner = own.clone();
+        (inner.algorithm, inner.inner) = ("ecb(aes)".to_owned(), Some(true));
+        let root = whole_with(&[own.clone(), inner.clone()]);
+        for row in [&mut own, &mut inner] {
+            (row.origin, row.origin_function, row.inner) = (None, None, None);
+        }
+        let user =
+            whole_with(&[own, inner]).replace("\"origins_known\":true", "\"origins_known\":false");
+        let text = compare(&root, &user, View::default()).render();
+        assert!(text.contains("in both: 2 rows"), "{text}");
+        assert!(text.contains("does not know where calls came from"));
+        assert!(!text.contains("ORIGIN"), "{text}");
+    }
+
+    #[test]
+    fn filters_of_a_capture_are_named() {
+        let old = whole_with(&[row("curl", 5)]);
+        let new = old.replace("\"filters\":null", "\"filters\":{\"comm\":[\"curl\"]}");
+        let text = compare(&old, &new, View::default()).render();
+        assert_eq!(text.matches("captured only: comm curl").count(), 1);
+    }
+
+    #[test]
+    fn no_calls_at_all_are_not_called_the_same() {
+        let one = whole_with(&[row("curl", 5)]);
+        let mut filter = Filter::default();
+        filter.add("comm", "sshd").expect("filter");
+        let (old, new) = (one.as_bytes(), one.as_bytes());
+        let none = Comparison::read(old, new, View::default(), &filter).expect("valid");
+        assert!(none.render().ends_with("\nno calls in either of them\n"));
+    }
+
+    /// The numbers behind the name change all the time.
+    #[test]
+    fn kernel_threads_of_old_files_are_one_caller() {
+        let of = |name| {
+            let mut row = row(name, 5);
+            row.context = "kthread".to_owned();
+            whole_with(&[row]).replace(INTERVALS_V2, INTERVALS_V1)
+        };
+        let text = compare(&of("kworker/u8:1"), &of("kworker/u8:3"), View::default()).render();
+        assert!(text.contains("in both: 1 row"), "{text}");
+    }
+
     #[test]
     fn an_old_file_is_compared_by_what_it_has() {
         let mut new = with_key("worker-1", 256);

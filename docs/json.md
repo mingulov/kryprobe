@@ -38,13 +38,14 @@ rules for a program that reads them:
   names the reasons. Without `end`, the capture still runs or was stopped by force.
 - **`null` means unknown**, never zero or "none". Some facts exist only on some kernels.
 - **Count operations without the rows that have `"inner": true`.** The kernel works in
-  layers: `gcm(aes)` calls `ctr(aes)`, and both have a row. See
-  [how sure is it](call-origin.md#how-sure-is-it).
+  layers: `gcm(aes)` calls `ctr(aes)`, and both have a row. With `"inner": null` nobody
+  knows: all rows are like that when `"origins_known"` is `false`, and then one operation
+  can count several times. See [how sure is it](call-origin.md#how-sure-is-it).
 - **`"result": "queued"`** means that the kernel finishes the call later. KryProbe does not
   see its end.
-- **Collect `calls` until their `interval` arrives.** Rows that are followed by a new
-  `start`, or by nothing, belong to an interval that was never finished. A crash can cut
-  off a line.
+- **Collect `calls` until their `interval` arrives**, and compare their number with its
+  `rows`. Rows that are followed by a new `start`, or by nothing, belong to an interval
+  that was never finished. A crash can damage a line, and then its interval is not whole.
 - **Add up rows that are equal** in the fields that you use. A row can come twice.
 - **Ignore records, fields and words that you do not know.** Later versions add some.
   Any other change gets a new format version.
@@ -58,10 +59,12 @@ rules for a program that reads them:
 Calls for each command and algorithm, for finished intervals only:
 
 ```sh
-jq -rnR 'foreach (inputs | fromjson? // {}) as $r ({rows: []};
-    if $r.record == "calls" then .done = [] | .rows += [$r]
-    elif $r.record == "interval" then .done = .rows | .rows = [] | .at = $r.end_time
-    else .done = [] | .rows = [] end;
+jq -rnR 'foreach (inputs | fromjson? // {}) as $r ({rows: []}; .done = [] |
+    if $r.record == "calls" then .rows += [$r]
+    elif $r.record == "start" then .rows = []
+    elif $r.record == "interval" then
+      (if (.rows | length) == $r.rows then .done = .rows else . end) | .rows = [] | .at = $r.end_time
+    else . end;
     .at as $at | .done[] | select(.inner != true)
     | [$at, .process // .comm, .algorithm, .operation, .calls] | @tsv)' crypto.jsonl
 ```
@@ -143,7 +146,7 @@ interrupted `caps grant` a receipt can have `"status": "pending"` and
 
 ### Audit lines on standard error
 
-Captures with JSON output or `-v` write one line for each privileged operation:
+Captures with `-v`, those with `--format json`, and `boot capture` write one line for each privileged operation:
 
 ```text
 {"audit": "object-load", "path": str|null, "sha256": str}

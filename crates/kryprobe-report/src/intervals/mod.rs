@@ -16,11 +16,12 @@ mod reader;
 mod table;
 
 pub use diff::{Comparison, Side};
-pub use filter::{Filter, InvalidPattern};
+pub use filter::{Filter, InvalidPattern, Verdict};
 pub use reader::{IntervalSummary, InvalidStream};
 pub(crate) use table::aligned;
 pub use table::{View, render_interval};
 
+use crate::sanitize_cell;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -33,10 +34,9 @@ pub const INTERVALS_V2: &str = "kryprobe.intervals/v2";
 /// can be cut off: a crash or a full disk during the very first write.
 #[must_use]
 pub fn starts_stream(first_line: &[u8]) -> bool {
-    // A line break inside a string is another error than its end.
     match serde_json::from_slice::<serde_json::Value>(first_line.trim_ascii_end()) {
         Ok(record) => record["schema"] == INTERVALS_V1 || record["schema"] == INTERVALS_V2,
-        Err(err) => err.is_eof() && first_line.starts_with(b"{\"record\":\"start\""),
+        Err(_) => first_line.starts_with(b"{\"record\":\"start\""),
     }
 }
 
@@ -169,15 +169,15 @@ pub struct Calls {
     pub process_start_ns: Option<u64>,
     /// Monotonic time of the last call.
     pub last_ns: u64,
-    /// What made the first call of this process with this algorithm:
+    /// What made these calls:
     /// `self-test`, `random`, `signature`, `dm-crypt`, `ipsec`, `tls`,
     /// `af_alg` or `other`. `null` when unknown, absent in files of 0.7.
     #[serde(default)]
     pub origin: Option<String>,
-    /// Kernel function outside of the crypto API that made the first call.
+    /// Kernel function outside of the crypto API that made these calls.
     #[serde(default)]
     pub origin_function: Option<String>,
-    /// Whether the first of these calls was made inside a call of another row:
+    /// Whether these calls were made inside those of another row:
     /// the kernel works in layers. Not added to numbers of operations.
     #[serde(default)]
     pub inner: Option<bool>,
@@ -280,7 +280,8 @@ pub struct Interval {
     /// Those of `calls` that are in rows with `inner`.
     #[serde(default)]
     pub inner_calls: u64,
-    /// Calls that the filters left out; not in `calls`.
+    /// Calls that do not match the filters; not in `calls`, and without those
+    /// that were made inside other calls.
     #[serde(default)]
     pub filtered_calls: u64,
 }
@@ -321,6 +322,9 @@ pub enum LossReason {
     HooksNotAttached,
     /// A probe was still counting when the counters were read last.
     ProbesStillRunning,
+    /// Calls that are left out although nobody knows whether a filter matches:
+    /// what it looks at is not known about them.
+    NotKnownToFilter,
     /// A word of a newer KryProbe.
     Other(String),
 }
@@ -337,6 +341,7 @@ impl LossReason {
             Self::SkippedProbes => "skipped_probes",
             Self::HooksNotAttached => "hooks_not_attached",
             Self::ProbesStillRunning => "probes_still_running",
+            Self::NotKnownToFilter => "not_known_to_filter",
             Self::Other(word) => word,
         }
     }
@@ -352,6 +357,7 @@ impl From<String> for LossReason {
             Self::SkippedProbes,
             Self::HooksNotAttached,
             Self::ProbesStillRunning,
+            Self::NotKnownToFilter,
         ]
         .into_iter()
         .find(|reason| reason.as_str() == word)
@@ -368,9 +374,10 @@ impl From<LossReason> for String {
 /// `reason` or `reason (count)`.
 #[must_use]
 pub fn loss_text(reason: &LossReason, count: Option<u64>) -> String {
+    let reason = sanitize_cell(reason.as_str());
     match count {
-        Some(count) => format!("{} ({count})", reason.as_str()),
-        None => format!("{} (not countable)", reason.as_str()),
+        Some(count) => format!("{reason} ({count})"),
+        None => format!("{reason} (not countable)"),
     }
 }
 

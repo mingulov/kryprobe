@@ -89,9 +89,10 @@ pub(super) struct Totals {
     /// Also rows of calls inside other calls.
     with_inner: bool,
     rows: BTreeMap<Key, Sum>,
-    /// Calls and bytes of all rows that are not inside others.
+    /// Calls of all rows that are not inside others.
     pub(super) calls: u64,
-    pub(super) bytes: u64,
+    /// Those of `calls` that can be inside others: nobody knows.
+    unsorted_calls: u64,
     inner_calls: u64,
 }
 
@@ -141,7 +142,9 @@ impl Totals {
         for row in rows {
             if row.is_outer() {
                 self.calls = self.calls.saturating_add(row.calls);
-                self.bytes = self.bytes.saturating_add(row.bytes.unwrap_or(0));
+                if row.inner.is_none() {
+                    self.unsorted_calls = self.unsorted_calls.saturating_add(row.calls);
+                }
             } else {
                 self.inner_calls = self.inner_calls.saturating_add(row.calls);
                 if !self.with_inner {
@@ -186,6 +189,13 @@ impl Totals {
                 hidden.len()
             );
         }
+        if self.unsorted_calls > 0 {
+            let _ = writeln!(
+                out,
+                "  {} calls can be parts of others; KryProbe could not tell",
+                self.unsorted_calls
+            );
+        }
         if self.inner_calls > 0 && !self.view.all {
             let _ = writeln!(
                 out,
@@ -215,8 +225,7 @@ fn cells(row: &Calls, columns: &[Column], view: View) -> Vec<String> {
             _ if view.all && !softirq => row.comm.clone().unwrap_or_else(|| "?".to_owned()),
             _ => command(row),
         },
-        Column::Thread if softirq => SOFTIRQ_CALLER.to_owned(),
-        Column::Thread => row.comm.clone().unwrap_or_else(|| "?".to_owned()),
+        Column::Thread => short_name(row, row.comm.as_deref()),
         Column::Uid if softirq => "-".to_owned(),
         Column::Uid => row.uid.to_string(),
         Column::Place => place(row),
@@ -262,10 +271,15 @@ fn line(key: &Key, sum: &Sum) -> Vec<String> {
 
 /// The name that people know a caller by.
 pub(super) fn command(row: &Calls) -> String {
+    short_name(row, row.process.as_deref().or(row.comm.as_deref()))
+}
+
+/// This name of the caller of a row; the same one for kernel threads that do
+/// the same work.
+fn short_name(row: &Calls, name: Option<&str>) -> String {
     if row.context == "softirq" {
         return SOFTIRQ_CALLER.to_owned();
     }
-    let name = row.process.as_deref().or(row.comm.as_deref());
     match name.map(|name| (name, name.split_once('/'))) {
         // Such as kworker/3:1 and ksoftirqd/3: one for each CPU, or more.
         Some((_, Some((group, _)))) if row.context == "kthread" => format!("{group}/*"),
@@ -416,6 +430,16 @@ mod tests {
         assert!(text.contains("5 calls that the kernel made inside these are not shown"));
         let text = table(&rows, ALL);
         assert!(text.contains("__cbc(aes)") && text.contains("af_alg, inner"));
+    }
+
+    #[test]
+    fn calls_that_can_be_inside_others_are_named() {
+        let mut rows = vec![row("curl", 5), row("curl", 7)];
+        rows[1].inner = None;
+        let note = "  7 calls can be parts of others; KryProbe could not tell\n";
+        assert!(table(&rows, View::default()).ends_with(note));
+        assert!(table(&rows, ALL).ends_with(note));
+        assert!(!table(&rows[..1], ALL).contains("parts of others"));
     }
 
     #[test]
