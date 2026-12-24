@@ -71,7 +71,7 @@ are, and `report -v` names them.
 | 6.12.114, 6.6.160 | 31 | none |
 | 6.1.196 | 28 | 4: `chacha20poly1305_encrypt`, `chacha20poly1305_decrypt` and the same two with `x` |
 | 5.19.17, 5.15.223, 5.13.19 | 27, 25, 26 | 5: these four and `sha1_init` |
-| 5.10.276 | 15 | 13: `sha1_init` and 12 in modules |
+| 5.10.276 | 15 | 14: `sha1_init` and 13 in modules |
 
 These are the functions of the kernel itself and of the modules that were loaded in the test. The
 kernels up to 6.1 cannot hook a function with more than six arguments, and modules have
@@ -124,9 +124,9 @@ runs that the kernel skipped, which can be more than the number of calls.
 library while a probe runs on the same CPU, and the kernel then skips the inner probe. The random number generator does that
 up to once a second on each CPU. Measured on 7.4, with CPUs that did nothing but crypto calls: 2 missed calls beside 2,500,000
 counted ones. The report then says `missing: skipped_library_probes (1)` and ends with exit code 3. The table of the crypto
-API is complete all the same. Very rarely the skipped probe is one of the crypto API: on 7.0.14 that was
-1 call of 3,600,000, in one of 20 captures. The report then says `missing: skipped_probes (1)`. With `--no-library` there
-was no loss in 20 captures.
+API is complete all the same. Rarely the skipped probe is one of the crypto API. On 7.0.14, with
+180,000 calls in each capture, 7 of 247 captures missed 2 or 4 calls. The report then says `missing: skipped_probes (2)`.
+On 7.4 none of 56 captures missed one.
 
 **What to do on 5.12 to 6.13 with the mode `full`:** start the kernel with the option
 `preempt=voluntary`. `doctor` says so when it applies.

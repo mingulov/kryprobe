@@ -15,10 +15,10 @@ exclude = ["crates/bpf-kcrypto", "crates/kryprobe-bpf-shared"]
 [workspace.package]
 # Not for crates.io. The dependencies on each other need no version for that.
 publish = false
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-rust-version = "1.100"
+rust-version = "1.101"
 
 [workspace.dependencies]
 kryprobe-abi = { path = "crates/kryprobe-abi" }
@@ -47,5 +47,9 @@ useless_conversion = "warn"
 
 # Line numbers in a backtrace, without the rest: the test programs link much
 # faster.
+[profile.release]
+# The same bytes in every folder: no paths of this computer in the program.
+trim-paths = "object"
+
 [profile.dev]
 debug = "line-tables-only"

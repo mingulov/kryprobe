@@ -1591,7 +1591,7 @@ pub fn kconfig_from_offsets(
         aead_len_ok: u8::from(k5.aead_len_ok),
         setkey_ok: u8::from(k5.setkey_ok),
         ahash_base_ok: u8::from(k5.ahash_base_off.is_some()),
-        _pad5: 0,
+        follow_keys: 0,
         ahash_base_off: k5.ahash_base_off.unwrap_or(0),
         // It cannot be the first member, so 0 says "not known".
         alg_flags_off: k5.alg_flags_off.unwrap_or(0),
@@ -1857,7 +1857,8 @@ pub fn load_kcrypto_staged(
     }
     let (loaded, statuses) =
         load_kcrypto_as(kind, object_bytes, &entries, capacity).map_err(ConfiguredError::Load)?;
-    let cfg = kconfig_from_offsets(off, k5, akcipher_base);
+    let mut cfg = kconfig_from_offsets(off, k5, akcipher_base);
+    cfg.follow_keys = u8::from(capacity.follows_keys());
     map_update_bytes(
         &loaded.maps.config,
         &0u32.to_le_bytes(),

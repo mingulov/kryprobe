@@ -31,8 +31,127 @@ fn setup(duration_seconds: Option<u64>) -> Setup<'static> {
         caller_rows_max: 16_384,
         read_every_ns: u64::MAX,
         rows_max: usize::MAX,
+        metrics_file: None,
         process_gone: None,
     }
+}
+
+#[test]
+fn each_interval_has_its_own_part_of_the_cost() {
+    let now = Cell::new(0);
+    let readings = vec![reading(&[]), reading(&[caller(1, 5)]), reading(&[])];
+    let mut script = Script::new(&now, readings);
+    script.measured = true;
+    let (outcome, text) = play(&setup(Some(20)), &mut script, None);
+    outcome.expect("finished");
+    let runs: Vec<_> = (intervals(&text).iter())
+        .map(|interval| interval.cost.expect("measured").probe_runs)
+        .collect();
+    assert_eq!(runs, [30, 30]);
+    let shown = summary(&text).expect("valid").render();
+    let line = "  cost of KryProbe: 0.0 ms in 60 runs of its probes, 0.0 ms in its process\n";
+    assert!(shown.contains(line), "{shown}");
+}
+
+#[test]
+fn keys_with_the_same_names_and_length_share_a_row() {
+    let now = Cell::new(0);
+    let kh = caller(1, 5).key.kh;
+    let mut second = reading(&[caller(1, 5)]);
+    for (kh, family, algorithm) in [
+        (3, "aead", "rfc4106(gcm(aes))"),
+        (4, "ahash", "sha256"),
+        (5, "ahash", "hmac(sha256)"),
+    ] {
+        let mut identity = second.identities[&1].clone();
+        (identity.family, identity.algorithm) = (family, algorithm.to_owned());
+        second.identities.insert(kh, identity);
+    }
+    let mut script = Script::new(&now, vec![reading(&[]), second.clone(), second]);
+    let key = |kh, key_bytes, set_ns, calls| KeyInUse {
+        kh,
+        key_bytes,
+        set_ns,
+        calls,
+        bytes: 16 * calls,
+    };
+    script.keys = Some(vec![
+        key(kh, Some(16), Some(1), 3),
+        key(kh, Some(32), Some(2), 9),
+        key(kh, Some(16), None, 4),
+        // As in the rows of calls, without the salt.
+        key(3, Some(20), Some(1), 2),
+        // A hash without a key, and one whose key is older than the capture.
+        key(4, None, None, 8),
+        key(5, None, None, 1),
+        // The table of names was full.
+        key(77, Some(16), Some(1), 1),
+    ]);
+    script.keys_without_place = 6;
+    let old_kernel = Setup {
+        hooks_unavailable: vec!["crypto_ahash_update".to_owned()],
+        ..setup(Some(20))
+    };
+    let (outcome, text) = play(&old_kernel, &mut script, None);
+    outcome.expect("finished");
+    // First the keys, then the reading with the names of their last calls. At the
+    // end nothing is called any more, and the order does not matter.
+    assert_eq!(script.readings_after_keys, [2, 0]);
+    let interval = intervals(&text).remove(0);
+    let keys = interval.keys.expect("asked for");
+    let rows: Vec<_> = (keys.iter())
+        .map(|row| {
+            let name = row.algorithm.split('(').next().expect("a name");
+            let counts = (row.keys, row.keys_of_unknown_age);
+            (name, row.key_bytes, counts, row.calls_max, row.bytes_max)
+        })
+        .collect();
+    let expected = [
+        ("cbc", Some(32), (1, 0), 9, Some(144)),
+        ("cbc", Some(16), (2, 1), 4, Some(64)),
+        ("rfc4106", Some(16), (1, 0), 2, Some(32)),
+        // The bytes came with steps that this kernel hides.
+        ("hmac", None, (1, 1), 1, None),
+    ];
+    assert_eq!(rows, expected);
+    // Missing keys are a loss as any other. Each interval names the same ones.
+    let loss = Loss {
+        reason: LossReason::KeyTableFull,
+        count: Some(6),
+    };
+    assert_eq!((interval.complete, interval.loss), (false, vec![loss]));
+    let shown = summary(&text).expect("valid").render();
+    assert!(shown.contains("key_table_full (6)"), "{shown}");
+}
+
+/// The numbers of the file are totals, and stay correct over intervals.
+#[test]
+fn the_metrics_file_adds_up_the_intervals() {
+    let directory = kryprobe_testkit::TempDir::named("metrics").expect("temporary directory");
+    let path = directory.path().join("kryprobe.prom");
+    let now = Cell::new(0);
+    let readings = vec![
+        reading(&[]),
+        reading(&[caller(1, 5)]),
+        reading(&[caller(1, 7), caller(2, 4)]),
+    ];
+    let with_file = Setup {
+        metrics_file: Some(&path),
+        ..setup(Some(20))
+    };
+    let (outcome, _) = play(&with_file, &mut Script::new(&now, readings), None);
+    assert_eq!(outcome.expect("finished").intervals, 2);
+    let text = std::fs::read_to_string(&path).expect("written");
+    let calls: Vec<_> = (text.lines())
+        .filter(|line| line.starts_with("kryprobe_calls_total{"))
+        .collect();
+    let of = |service: &str, count: &str| {
+        let line = calls.iter().find(|line| line.contains(service));
+        assert!(line.expect(service).ends_with(count), "{text}");
+    };
+    of("service=\"job1.service\"", "} 7");
+    of("service=\"job2.service\"", "} 4");
+    assert!(text.contains("kryprobe_intervals_total 2\n"), "{text}");
 }
 
 fn summary(text: &str) -> Result<IntervalSummary, InvalidStream> {

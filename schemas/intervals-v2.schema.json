@@ -370,6 +370,35 @@
               "items": {"type": "string"}
             }
           }
+        },
+        "cost": {
+          "description": "Processor time that KryProbe itself used, only with `--cost`. The first interval has the time for the start, too. Since 0.13",
+          "type": "object",
+          "required": ["probe_runs", "probe_ns", "process_ns"],
+          "properties": {
+            "probe_runs": {"$ref": "#/$defs/count"},
+            "probe_ns": {"description": "Time in the probes, without entering and leaving them", "$ref": "#/$defs/count"},
+            "process_ns": {"description": "Time of the process that reads the counters", "$ref": "#/$defs/count"}
+          }
+        },
+        "keys": {
+          "description": "The keys that were in use at the end of the interval, only with `--keys`: those of transforms of the crypto API with a call. Never the keys themselves. Since 0.13",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["family", "algorithm", "driver", "key_bytes", "keys", "keys_of_unknown_age", "oldest_ns", "calls_max", "bytes_max"],
+            "properties": {
+              "family": {"type": "string"},
+              "algorithm": {"type": "string"},
+              "driver": {"type": ["string", "null"]},
+              "key_bytes": {"description": "Length of each key, as in `calls`; `null` when it is unknown", "$ref": "#/$defs/calls/properties/key_bytes"},
+              "keys": {"description": "How many keys", "$ref": "#/$defs/number"},
+              "keys_of_unknown_age": {"description": "Those of them that were set before the capture, or copied from another one. Their earlier calls are not counted", "$ref": "#/$defs/count"},
+              "oldest_ns": {"description": "Age of the oldest of the others; `null` when there is none", "oneOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]},
+              "calls_max": {"description": "Calls with the key that has the most", "$ref": "#/$defs/number"},
+              "bytes_max": {"description": "Bytes of the key that has the most; `null` when the kernel does not tell them", "oneOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]}
+            }
+          }
         }
       },
       "if": {"properties": {"complete": {"const": true}}},
@@ -392,7 +421,8 @@
             "skipped_library_probes",
             "hooks_not_attached",
             "probes_still_running",
-            "not_known_to_filter"
+            "not_known_to_filter",
+            "key_table_full"
           ]
         },
         "count": {"oneOf": [{"$ref": "#/$defs/number"}, {"type": "null"}]}

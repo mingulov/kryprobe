@@ -607,7 +607,7 @@ enum Kind {
     /// Its owner: this user, or this process when `None`.
     Private(Option<(u32, u32)>),
     /// Everybody.
-    Unit,
+    Public,
 }
 
 /// Install one of the two generated, public systemd unit texts, not a
@@ -621,7 +621,17 @@ pub fn write_generated_unit_atomic(path: &Path, text: &str) -> anyhow::Result<()
         ),
         "not a generated KryProbe service unit"
     );
-    commit_text(path, text, Kind::Unit)
+    commit_text(path, text, Kind::Public)
+}
+
+/// Replaces a file with numbers for a monitoring system, which runs as another
+/// user.
+///
+/// # Errors
+///
+/// The old file stays when the new one cannot be written.
+pub fn write_metrics_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    commit_text(path, text, Kind::Public)
 }
 
 /// Creates the temporary file for a write to `name` in `parent`.
@@ -711,7 +721,7 @@ fn commit_text(path: &Path, text: &str, kind: Kind) -> anyhow::Result<()> {
         // Only these generated service files are public. Change the finished
         // temp inode via its held fd, never through a destination path. A
         // symlink at the old destination is replaced by rename, not followed.
-        if kind == Kind::Unit {
+        if kind == Kind::Public {
             file.set_permissions(std::fs::Permissions::from_mode(0o644))
                 .with_context(|| format!("set generated unit mode on {}", tmp.display()))?;
         }

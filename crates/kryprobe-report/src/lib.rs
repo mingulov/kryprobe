@@ -50,7 +50,7 @@ pub use workload::{
 };
 pub use writer::{
     JsonlWriter, ReportError, SessionWriteError, SessionWriter, check_atomic_write,
-    write_generated_unit_atomic, write_str_atomic, write_str_atomic_for,
+    write_generated_unit_atomic, write_metrics_atomic, write_str_atomic, write_str_atomic_for,
 };
 
 /// Frozen event-envelope schema const; every record must carry exactly this.

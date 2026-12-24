@@ -29,6 +29,7 @@ pub mod mapops;
 pub mod nofollow;
 pub mod places;
 pub mod probe;
+pub mod probe_cost;
 pub mod probe_kind;
 pub mod workload_launch;
 
@@ -44,3 +45,4 @@ pub use probe::{ProbeMatrix, ProbeOutcome, run_probe_matrix};
 mod key_place;
 mod library_calls;
 pub mod library_counts;
+mod module_loads;

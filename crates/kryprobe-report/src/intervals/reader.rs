@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reads captures back, checks them and adds them up.
 
+use super::keys::{keys_that_pass, render_keys};
 use super::table::{LIBRARY_HEADING, Totals, aligned};
 use super::{
-    Calls, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord, LossReason,
-    Rotated, Start, View, loss_text,
+    Calls, Cost, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord, Keys,
+    LossReason, Rotated, Start, View, loss_text,
 };
 use crate::sanitize_cell;
 use crate::validate::MAX_VALIDATE_LINE_BYTES;
@@ -77,7 +78,11 @@ pub(super) struct Capture {
     skipped: Option<(u64, u64)>,
     /// Intervals of this part that damaged lines belong to.
     unreadable: Option<Unreadable>,
-    loss: BTreeMap<LossReason, Option<u64>>,
+    pub(super) loss: BTreeMap<LossReason, Option<u64>>,
+    /// `None` when no interval has it.
+    cost: Option<Cost>,
+    /// Those of the last interval.
+    keys: Option<Vec<Keys>>,
     finish: Finish,
 }
 
@@ -112,15 +117,45 @@ impl IntervalSummary {
         Self::read_into(tables, reader, view, filter)
     }
 
+    /// Reads and checks a stream, and calls `each` for every finished interval
+    /// with its rows that pass `filter`. `true` when the stream is complete.
+    ///
+    /// # Errors
+    ///
+    /// Like `read`; `each` was called for the intervals before that line.
+    pub fn for_each(
+        reader: impl BufRead,
+        filter: Filter,
+        mut each: impl FnMut(&Start, &Interval, &[Calls], &[Calls]) -> bool,
+    ) -> Result<bool, InvalidStream> {
+        let state = Reader {
+            each: Some(&mut each),
+            ..Reader::default()
+        };
+        let none = Totals::outer(&[], View::default());
+        let tables = (none.clone(), none);
+        let summary = Self::read_with(state, tables, reader, View::default(), filter)?;
+        Ok(summary.is_complete())
+    }
+
     /// Like `read`, with other tables: one for the crypto API, one for the
     /// library.
     pub(super) fn read_into(
+        tables: (Totals, Totals),
+        reader: impl BufRead,
+        view: View,
+        filter: Filter,
+    ) -> Result<Self, InvalidStream> {
+        Self::read_with(Reader::default(), tables, reader, view, filter)
+    }
+
+    fn read_with(
+        mut state: Reader<'_>,
         (totals, library): (Totals, Totals),
         mut reader: impl BufRead,
         view: View,
         filter: Filter,
     ) -> Result<Self, InvalidStream> {
-        let mut state = Reader::default();
         state.summary.totals = totals;
         state.summary.library = library;
         state.summary.view = view;
@@ -139,6 +174,9 @@ impl IntervalSummary {
             }
             if !line.trim_ascii().is_empty() {
                 state.push(&line).map_err(invalid)?;
+                if state.stopped {
+                    break;
+                }
             }
         }
         if state.summary.captures.is_empty() {
@@ -198,6 +236,19 @@ impl IntervalSummary {
         if self.has_library() {
             let _ = writeln!(out, "\n{LIBRARY_HEADING}");
             out.push_str(&self.library.render());
+        }
+        let keys = self
+            .captures
+            .last()
+            .and_then(|capture| capture.keys.clone());
+        match keys.map(|keys| keys_that_pass(keys, &self.filter)) {
+            Some(Some(keys)) => {
+                let _ = write!(out, "\n{}", render_keys(&keys, self.view.all));
+            }
+            Some(None) => {
+                out.push_str("\nkeys are not shown: this filter cannot be used for them\n")
+            }
+            None => {}
         }
         if self.view.verbose {
             self.render_drivers(&mut out);
@@ -274,9 +325,7 @@ impl Capture {
 
     /// What the capture was limited to.
     pub(super) fn filters(&self) -> Option<String> {
-        let filters = self.start.filters.as_ref()?.iter();
-        let filters = filters.map(|(name, values)| format!("{name} {}", values.join(" or ")));
-        Some(sanitize_cell(&filters.collect::<Vec<_>>().join(", ")))
+        self.start.filters.as_ref().map(filter_text)
     }
 
     /// What the words "nothing is missing" are true for.
@@ -404,6 +453,9 @@ impl Capture {
             }
             None => {}
         }
+        if let Some(cost) = self.cost {
+            out.push_str(&cost.line());
+        }
         if self.alone {
             let part = start.part;
             let _ = writeln!(out, "  part {part}; what came before is in another file");
@@ -463,8 +515,19 @@ impl Capture {
     }
 }
 
+/// What gets each finished interval: its capture, its API rows, its library rows.
+/// Filters as words.
+pub(super) fn filter_text(filters: &BTreeMap<String, Vec<String>>) -> String {
+    let filters = filters.iter();
+    let filters = filters.map(|(name, values)| format!("{name} {}", values.join(" or ")));
+    sanitize_cell(&filters.collect::<Vec<_>>().join(", "))
+}
+
+/// `false` ends the reading.
+type Each<'a> = &'a mut dyn FnMut(&Start, &Interval, &[Calls], &[Calls]) -> bool;
+
 #[derive(Default)]
-struct Reader {
+struct Reader<'a> {
     summary: IntervalSummary,
     /// Rows of the interval that is not sealed yet.
     pending: Vec<Calls>,
@@ -475,9 +538,12 @@ struct Reader {
     damaged: bool,
     /// The last part of each capture.
     parts: HashMap<String, usize>,
+    each: Option<Each<'a>>,
+    /// `each` needs no more.
+    stopped: bool,
 }
 
-impl Reader {
+impl Reader<'_> {
     fn push(&mut self, line: &[u8]) -> Result<(), String> {
         let record: IntervalRecord = match serde_json::from_slice(line) {
             Ok(record) => record,
@@ -601,6 +667,8 @@ impl Reader {
             own_calls: 0,
             library_calls: 0,
             own_library_calls: 0,
+            cost: None,
+            keys: None,
             alone,
             filtered_calls: 0,
             filtered_library_calls: 0,
@@ -679,16 +747,17 @@ impl Reader {
             (capture.filtered_library_calls).saturating_add(library.filtered_calls);
         (capture.library_unavailable).extend(library.functions_unavailable);
         capture.last_time.clone_from(&interval.end_time);
+        if let Some(cost) = interval.cost {
+            capture.cost.get_or_insert_default().add(cost);
+        }
+        capture.keys.clone_from(&interval.keys);
         for loss in &interval.loss {
             capture
                 .loss
                 .entry(loss.reason.clone())
                 .and_modify(|sum| {
-                    *sum = sum.zip(loss.count).map(|(sum, count)| match loss.reason {
-                        // The same hooks in each interval.
-                        LossReason::HooksNotAttached => sum.max(count),
-                        _ => sum.saturating_add(count),
-                    });
+                    let both = sum.zip(loss.count);
+                    *sum = both.map(|(sum, count)| loss.reason.together(sum, count));
                 })
                 .or_insert(loss.count);
         }
@@ -714,6 +783,9 @@ impl Reader {
                 let count = loss.or_insert(Some(0));
                 *count = count.map(|sum| sum.saturating_add(unknown));
             }
+        }
+        if let (Some(each), Some(capture)) = (&mut self.each, self.summary.captures.last()) {
+            self.stopped = !each(&capture.start, interval, &rows, &library_rows);
         }
         if self.summary.view.verbose {
             let drivers = rows.iter().filter_map(|row| row.driver.as_ref());

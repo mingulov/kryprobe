@@ -69,85 +69,6 @@ fn wait_readable(fd: RawFd, max_wait: Duration) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod activity_wait_tests {
-    #[test]
-    fn unavailable_topology_refuses_lifecycle_counters_before_bpf() {
-        use crate::bpfloader::{LifecycleMaps, LoadedLifecycle};
-        use crate::kcrypto_lifecycle::ConfiguredLifecycle;
-        use crate::mapops::topology_tests::{assert_refused, bad_fd, with_topology};
-        let sensor = ConfiguredLifecycle {
-            loaded: LoadedLifecycle {
-                maps: LifecycleMaps {
-                    config: bad_fd(),
-                    ring: bad_fd(),
-                    loss: bad_fd(),
-                    agg: bad_fd(),
-                    ctr: bad_fd(),
-                    setkey: bad_fd(),
-                    setkey_tok: bad_fd(),
-                    setkey_loss: bad_fd(),
-                },
-                progs: Vec::new(),
-            },
-            links: Vec::new(),
-        };
-        let (result, calls) = with_topology(None, || super::read_kernel_counters(&sensor));
-        assert_refused(result, calls, libc::ENODATA);
-    }
-
-    use super::wait_readable;
-    use std::io::{Read, Write};
-    use std::os::{fd::AsRawFd, unix::net::UnixStream};
-    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
-    use std::time::Duration;
-
-    #[test]
-    fn activity_wait_wakes_on_arrival_without_consuming_transport() {
-        let (mut input, mut producer) = UnixStream::pair().unwrap();
-        let (entered_tx, entered_rx) = sync_channel(1);
-        let (done_tx, done_rx) = sync_channel(1);
-        std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| {
-                entered_tx.send(()).unwrap();
-                done_tx
-                    .send(wait_readable(input.as_raw_fd(), Duration::from_secs(5)))
-                    .unwrap();
-            });
-            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            let before_data = done_rx.recv_timeout(Duration::from_millis(50));
-            producer.write_all(b"edge").unwrap();
-            let after_data = if before_data.is_err() {
-                Some(done_rx.recv_timeout(Duration::from_secs(2)))
-            } else {
-                None
-            };
-            waiter.join().unwrap();
-            assert!(
-                matches!(before_data, Err(RecvTimeoutError::Timeout)),
-                "empty transport must wait, not busy-loop: {before_data:?}"
-            );
-            after_data
-                .expect("wait still pending")
-                .expect("arrival wakes wait")
-                .unwrap();
-        });
-        let mut retained = [0; 4];
-        input.read_exact(&mut retained).unwrap();
-        assert_eq!(&retained, b"edge", "only the drain consumes transport");
-    }
-
-    #[test]
-    fn activity_wait_reports_broken_transport() {
-        let (input, producer) = UnixStream::pair().unwrap();
-        drop(producer);
-        assert!(
-            wait_readable(input.as_raw_fd(), Duration::ZERO).is_err(),
-            "hangup is an error, not a successful quiet wait"
-        );
-    }
-}
-
 /// Tally slot for a validated raw op edge: `[enc-submit, enc-return,
 /// dec-submit, dec-return]` (lanes 0–3 of the 22-wide tally) and
 /// the P5 AEAD pairs (lanes 18–21). Validated inputs only
@@ -1272,4 +1193,83 @@ pub struct QuietOutcome {
     pub quiet: bool,
     /// `producer - consumer` after the last round.
     pub backlog_bytes: u64,
+}
+
+#[cfg(test)]
+mod activity_wait_tests {
+    #[test]
+    fn unavailable_topology_refuses_lifecycle_counters_before_bpf() {
+        use crate::bpfloader::{LifecycleMaps, LoadedLifecycle};
+        use crate::kcrypto_lifecycle::ConfiguredLifecycle;
+        use crate::mapops::topology_tests::{assert_refused, bad_fd, with_topology};
+        let sensor = ConfiguredLifecycle {
+            loaded: LoadedLifecycle {
+                maps: LifecycleMaps {
+                    config: bad_fd(),
+                    ring: bad_fd(),
+                    loss: bad_fd(),
+                    agg: bad_fd(),
+                    ctr: bad_fd(),
+                    setkey: bad_fd(),
+                    setkey_tok: bad_fd(),
+                    setkey_loss: bad_fd(),
+                },
+                progs: Vec::new(),
+            },
+            links: Vec::new(),
+        };
+        let (result, calls) = with_topology(None, || super::read_kernel_counters(&sensor));
+        assert_refused(result, calls, libc::ENODATA);
+    }
+
+    use super::wait_readable;
+    use std::io::{Read, Write};
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::time::Duration;
+
+    #[test]
+    fn activity_wait_wakes_on_arrival_without_consuming_transport() {
+        let (mut input, mut producer) = UnixStream::pair().unwrap();
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let (done_tx, done_rx) = sync_channel(1);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                entered_tx.send(()).unwrap();
+                done_tx
+                    .send(wait_readable(input.as_raw_fd(), Duration::from_secs(5)))
+                    .unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let before_data = done_rx.recv_timeout(Duration::from_millis(50));
+            producer.write_all(b"edge").unwrap();
+            let after_data = if before_data.is_err() {
+                Some(done_rx.recv_timeout(Duration::from_secs(2)))
+            } else {
+                None
+            };
+            waiter.join().unwrap();
+            assert!(
+                matches!(before_data, Err(RecvTimeoutError::Timeout)),
+                "empty transport must wait, not busy-loop: {before_data:?}"
+            );
+            after_data
+                .expect("wait still pending")
+                .expect("arrival wakes wait")
+                .unwrap();
+        });
+        let mut retained = [0; 4];
+        input.read_exact(&mut retained).unwrap();
+        assert_eq!(&retained, b"edge", "only the drain consumes transport");
+    }
+
+    #[test]
+    fn activity_wait_reports_broken_transport() {
+        let (input, producer) = UnixStream::pair().unwrap();
+        drop(producer);
+        assert!(
+            wait_readable(input.as_raw_fd(), Duration::ZERO).is_err(),
+            "hangup is an error, not a successful quiet wait"
+        );
+    }
 }

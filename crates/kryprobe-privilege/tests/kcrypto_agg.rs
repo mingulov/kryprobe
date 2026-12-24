@@ -246,7 +246,7 @@ impl Sensor {
             aead_len_ok: u8::from(k5.aead_len_ok),
             setkey_ok: u8::from(k5.setkey_ok),
             ahash_base_ok: 0,
-            _pad5: 0,
+            follow_keys: 0,
             ahash_base_off: 0,
             alg_flags_off: 0,
         };
@@ -1979,7 +1979,7 @@ fn kcfg_roundtrip_matches_resolver() {
         aead_len_ok: u8::from(k5.aead_len_ok),
         setkey_ok: u8::from(k5.setkey_ok),
         ahash_base_ok: 0,
-        _pad5: 0,
+        follow_keys: 0,
         ahash_base_off: 0,
         alg_flags_off: 0,
     };

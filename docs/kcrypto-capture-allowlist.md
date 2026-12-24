@@ -59,7 +59,8 @@ The program adds calls up. No single call is stored.
 | Table | What is in it |
 |---|---|
 | `KKEYLEN` | per algorithm and driver: `success_obs` and `failed_obs` (calls that set a key), `first_len`, `last_len`, `mixed` (there were different lengths), `last_status` (error code of a failure) |
-| `KTFMKEY` | address of a transform → length of its key. Entries go away with the transform |
+| `KTFMKEY` | address of a transform → length of its key (`key_bytes`), its algorithm (`alg`), and when it was set (`set_ns`). Entries go away with the transform |
+| `KKEYUSE` | only with `--keys`: address of a transform → its `calls` and `bytes` since its key was set, and the row of the last call (`kh`). Entries go away with the key |
 | `KKEYAT` | per algorithm: at which distance its driver keeps the length of a key. KryProbe fills it from type data of the kernel. For a key set before the start, the program reads this one number and drops it unless it is 16, 24 or 32 |
 
 ## Crypto library
@@ -99,7 +100,8 @@ distances and flags, no data of calls:
 `task_group_leader_off`, `gl_ok`, `aead_cryptlen_off`, `aead_assoclen_off`,
 `aead_authsize_off`, `aead_base_off`, `aead_len_ok`, `ahash_nbytes_off`,
 `ahash_base_off`, `ahash_base_ok`, `shash_base`, `akcipher_base`, `sk_base_off`,
-`setkey_ok`. `_pad2`, `_pad3`, `_pad4` and `_pad5` are 0.
+`setkey_ok`. `follow_keys` says whether somebody asked for `--keys`. `_pad2`, `_pad3`
+and `_pad4` are 0.
 
 ## `request-lifecycle`
 

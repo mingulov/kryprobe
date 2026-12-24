@@ -144,8 +144,17 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         MapDims {
             map_type: 1,
             key_size: 8,
-            value_size: 16,
+            value_size: 24,
             max_entries: 16_384,
+        },
+    ),
+    (
+        "KKEYUSE",
+        MapDims {
+            map_type: 5,
+            key_size: 8,
+            value_size: 24,
+            max_entries: 1,
         },
     ),
     (
@@ -296,6 +305,8 @@ pub struct ContextCapacity {
     pub who: u32,
     /// Entries of `KLIB` and of `KLIBWHO`: callers of the crypto library.
     pub library: u32,
+    /// Entries of `KKEYUSE`: keys whose calls are counted.
+    pub keys: u32,
 }
 
 impl ContextCapacity {
@@ -304,6 +315,7 @@ impl ContextCapacity {
         ctx: KCTX_MAX_ENTRIES,
         who: 2 * KCTX_MAX_ENTRIES,
         library: 1,
+        keys: 1,
     };
 
     /// Most bytes both tables may take, unless the object's own sizes
@@ -324,6 +336,7 @@ impl ContextCapacity {
                 ctx: rows,
                 who: rows,
                 library: 1,
+                keys: 1,
             })
             .find(|size| size.bytes(cpus) <= Self::BUDGET_BYTES)
             .unwrap_or(Self::OBJECT)
@@ -339,6 +352,7 @@ impl ContextCapacity {
                 ctx: rows,
                 who: rows,
                 library: 1,
+                keys: 1,
             };
             library.bytes(cpus)
         };
@@ -347,6 +361,23 @@ impl ContextCapacity {
             .find(|rows| bytes(*rows) <= Self::BUDGET_BYTES / 2)
             .unwrap_or(self.ctx / 4);
         Self { library, ..self }
+    }
+
+    /// The same with room for the use of many keys. One key of a user can be
+    /// three of the kernel: a driver has drivers inside.
+    #[must_use]
+    pub fn with_keys(self, cpus: u32) -> Self {
+        const BYTES: u64 = 32 * 1024 * 1024;
+        let fits = |keys: &u32| u64::from(*keys) * 24 * u64::from(cpus) <= BYTES;
+        let sizes = [65_536, 32_768, 16_384, 8192];
+        let keys = sizes.into_iter().find(fits).unwrap_or(4096);
+        Self { keys, ..self }
+    }
+
+    /// Whether the calls of each key are counted.
+    #[must_use]
+    pub(crate) fn follows_keys(self) -> bool {
+        self.keys > Self::OBJECT.keys
     }
 
     /// Bytes of keys and per-CPU values when both tables are full.
@@ -363,6 +394,8 @@ impl ContextCapacity {
             "KCTX" => self.ctx,
             "KWHO" => self.who,
             "KLIB" | "KLIBWHO" => self.library,
+            "KKEYUSE" => self.keys,
+            "KTFMKEY" => dims.max_entries.max(self.keys),
             // The library has other call stacks than the API.
             "KSTACK" if self.library > 1 => 4 * dims.max_entries,
             _ => dims.max_entries,
@@ -516,6 +549,10 @@ pub struct KcryptoMaps {
     pub keylen: OwnedFd,
     /// `KKEYAT` (where a driver keeps the length of a key, per row hash).
     pub key_at: OwnedFd,
+    /// `KTFMKEY` (the key that a transform has now).
+    pub keys: OwnedFd,
+    /// `KKEYUSE` (what was done with it; size: [`ContextCapacity`]).
+    pub key_use: OwnedFd,
     /// `KDROPS` (pre-`KTOT` skip sites, 8 per-CPU u64 counters per
     /// program — ADR-0013).
     pub drops: OwnedFd,
@@ -708,6 +745,16 @@ mod capacity_tests {
             let size = ContextCapacity::for_cpus(cpus).with_library(cpus);
             assert_eq!(size.library, rows, "{cpus} CPUs");
         }
+        for (cpus, keys) in [
+            (1, 65_536),
+            (21, 65_536),
+            (22, 32_768),
+            (128, 8192),
+            (4096, 4096),
+        ] {
+            let size = ContextCapacity::for_cpus(cpus).with_keys(cpus);
+            assert_eq!(size.keys, keys, "{cpus} CPUs");
+        }
         for cpus in 1..=4096 {
             let size = ContextCapacity::for_cpus(cpus);
             assert!(size.ctx >= ContextCapacity::OBJECT.ctx);
@@ -726,12 +773,15 @@ mod capacity_tests {
             ctx: 8192,
             who: 16_384,
             library: 2048,
+            keys: 32_768,
         };
         for (name, d) in KCRYPTO_MAPS {
             let want = match *name {
                 "KCTX" => 8192,
                 "KWHO" => 16_384,
                 "KLIB" | "KLIBWHO" => 2048,
+                "KKEYUSE" => 32_768,
+                "KTFMKEY" => 32_768,
                 "KSTACK" => 4 * d.max_entries,
                 _ => d.max_entries,
             };

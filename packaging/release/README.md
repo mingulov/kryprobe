@@ -37,8 +37,8 @@ python3 -B packaging/build-native.py --stage "$PWD/stage" --vendor "$PWD/vendor"
 (cd artifacts && sha256sum -c SHA256SUMS)
 ```
 
-To get the same bytes as a release, use its commit, the same folders for the checkout and for Cargo, and the same
-versions of the tools. The release text lists them under "Built with", from 0.12 on.
+To get the same bytes as a release, use its commit and the same versions of the tools. The folders do not matter
+since 0.13. The release text lists them under "Built with", from 0.12 on.
 
 `packaging/release/check-portable-bundle.py vV DIR SHA256` checks that a folder has exactly these files. `SHA256`
 is that of `SHA256SUMS`, and must not come from the same folder.

@@ -12,6 +12,8 @@ kryprobe report --compare-rng-reference FILE
 kryprobe watch [--interval T] [--duration T] [--wide] [--all] [filters]
 kryprobe run [--json] [--out FILE] [--wide] [--all] [filters] -- COMMAND [ARGUMENT...]
 kryprobe diff [--all] [filters] OLD NEW
+kryprobe export --format cyclonedx|otlp [filters] FILE
+kryprobe service [--interval T] [--metrics-file FILE] [filters]
 kryprobe library-counts --duration T [--all] [--format json|human]
 kryprobe doctor [--json] [--versions]
 kryprobe caps grant [--bin PATH] [--receipt PATH] [--force]
@@ -61,6 +63,20 @@ report is incomplete or could not be saved, it ends with 3 or 1.
 - **`library-counts`** only counts calls of the kernel's crypto library. `report` shows them with
   their callers. It prints a table in a terminal and JSON otherwise; `--format` chooses.
   See [the meaning of its numbers](decisions/ADR-0016.md).
+
+`report`, `watch` and `run` can also tell:
+
+- **`--keys`**: the keys in use at the end of a report or interval, by algorithm and key size: how
+  many, how old the oldest is, and how many calls and bytes the most used one had. This shows
+  keys that are used for too long. Never the keys themselves. The age is `unknown` for a key from
+  before the start, and only its calls since then count. One key can have a row for each layer of the
+  kernel, for example `gcm(aes)` and `ctr(aes)`. Only keys of the crypto API are in the table, without public keys, and nobody
+  knows whose they are, so only `--filter-algorithm` and `--filter-driver` can be used with it.
+- **`--cost`**: how much processor time KryProbe itself took, in its probes and in its process. It
+  needs root. Until the end of the capture the kernel measures all BPF programs of the computer.
+
+`report --interval` can also write its totals into a [file for Prometheus](monitoring.md#prometheus),
+with `--metrics-file`.
 
 These commands show two tables: calls of the kernel's crypto API, and calls of its crypto
 library, which WireGuard and other parts of the kernel use directly. They are never added
@@ -118,12 +134,15 @@ exit code is 3. `--filter-origin` needs root.
   calls and process IDs do not matter. Exit 0, also when there are differences.
   Files of 0.7 to 0.9 have fewer facts, so with one of them only those are
   compared. The same is true for the origin when one capture ran without root.
+- **`export FILE`** writes a file in the format of another program: a [CBOM](monitoring.md#cbom), or metrics
+  for [OpenTelemetry](monitoring.md#opentelemetry).
 
 ## Prepare
 
 - **`doctor`** tells in a few lines whether KryProbe can record here, and what to do
   if not. `-v` shows every check. Exit 0 when ready, 3 when not. `--versions` shows
   the versions of the program and of its BPF files.
+- **`service`** prints a unit of systemd that [records all the time](monitoring.md).
 - **`caps grant`** gives the program file the capabilities `CAP_BPF` and
   `CAP_PERFMON`, so that `report`, `watch` and `check` need no root. Every user who may
   start the program can then record the whole system. The file and all directories

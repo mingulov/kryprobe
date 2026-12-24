@@ -17,11 +17,12 @@ use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_privilege::host::{self, STALL_LIMIT};
 use kryprobe_privilege::kallsyms;
 use kryprobe_privilege::kcrypto_backend::{
-    CallIdentity, Caller, Callers, CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend,
-    RetireCandidate, register_kcrypto_profile,
+    CallIdentity, Caller, Callers, CumulativeReading, FinalReading, KCryptoBackend, KeyInUse,
+    ProfileBackend, RetireCandidate, register_kcrypto_profile,
 };
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::{ProcCryptoEntry, snapshot_proc_crypto};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
+use kryprobe_privilege::probe_cost::{Measuring, ProbeCost};
 use kryprobe_privilege::probe_kind::{self, ProbeKind};
 use kryprobe_report::intervals::{Filter, IntervalSummary, Loss, LossReason};
 use std::cell::Cell;
@@ -275,6 +276,9 @@ fn configure(
         capacity = capacity.with_library(cpus.unwrap_or(u32::MAX));
     }
     concrete.stage_session_inputs(object);
+    if request.keys {
+        capacity = capacity.with_keys(cpus.unwrap_or(u32::MAX));
+    }
     concrete.stage_context_capacity(capacity);
     live::note_attaching();
     backend
@@ -303,6 +307,11 @@ fn observe(
         unwritten: String::new(),
     };
     let generation = PlanGeneration::new(1);
+    let measuring = (request.cost.then(Measuring::begin).transpose()).map_err(|err| {
+        refused(LiveError::Unusable(format!(
+            "--cost is not possible: {err}"
+        )))
+    })?;
     let attached = sensor.open().map_err(refused)?;
     let (expected, coverage) = live::hook_coverage();
     let points = concrete.session_points(generation);
@@ -357,6 +366,7 @@ fn observe(
         caller_rows_max: u64::from(capacity.ctx),
         read_every_ns: READ_EVERY_NS,
         rows_max: INTERVAL_ROWS_MAX,
+        metrics_file: request.metrics_file.as_deref(),
         process_gone: host::in_initial_pid_namespace()
             .then_some(&host::process_is_gone as &dyn Fn(u32) -> bool),
     };
@@ -380,6 +390,8 @@ fn observe(
         // Only this kind can miss calls when tasks are paused.
         pausing_noted: setup.probes.as_deref() != Some(ProbeKind::Trampoline.name())
             || probe_kind::tasks_can_pause() != Some(false),
+        measuring,
+        keys_max: request.keys.then_some(capacity.keys),
         seen_off: &seen_off,
         off_noted: false,
     };
@@ -415,6 +427,10 @@ struct LiveCounters<'a, 'b> {
     /// Those that were asked for; `None`: the kernel does not list it.
     drivers: HashMap<String, Option<ProcCryptoEntry>>,
     pausing_noted: bool,
+    /// The kernel measures as long as this lives.
+    measuring: Option<Measuring>,
+    /// Room for keys, when somebody asked for them.
+    keys_max: Option<u32>,
     seen_off: &'a Cell<bool>,
     off_noted: bool,
 }
@@ -457,6 +473,23 @@ impl Counters for LiveCounters<'_, '_> {
         self.backend
             .session_final_reading(self.generation, sample.snapshot.overflow_identities)
             .map_err(|err| live::backend_err("interval final reading", err))
+    }
+
+    fn cost(&mut self) -> Result<Option<ProbeCost>, LiveError> {
+        if self.measuring.is_none() {
+            return Ok(None);
+        }
+        self.backend
+            .session_cost(self.generation)
+            .map(Some)
+            .map_err(|err| live::backend_err("own cost", err))
+    }
+
+    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, u64)>, LiveError> {
+        self.keys_max
+            .map(|max| self.backend.session_keys(self.generation, max))
+            .transpose()
+            .map_err(|err| live::backend_err("keys", err))
     }
 
     fn switched_off(&mut self) -> bool {

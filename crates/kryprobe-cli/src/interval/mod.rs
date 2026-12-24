@@ -3,6 +3,7 @@
 //! counters again and again, and reports what changed (ADR-0017, ADR-0018).
 
 mod ledger;
+mod metrics_file;
 mod session;
 mod sink;
 #[cfg(test)]
@@ -13,18 +14,22 @@ pub(crate) use session::{Subject, run, run_with};
 use crate::live::LiveError;
 use kryprobe_abi::kcrypto_ctx::KCtxKey;
 use kryprobe_privilege::kcrypto_backend::{
-    CallIdentity, Caller, CumulativeReading, FinalReading, RetireCandidate,
+    CallIdentity, Caller, CumulativeReading, FinalReading, KeyInUse, RetireCandidate,
 };
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
 use kryprobe_privilege::places::{container_of, service_of};
+use kryprobe_privilege::probe_cost::ProbeCost;
 use kryprobe_report::intervals::{
-    Calls, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Library, LibraryTotals,
-    Loss, LossReason, Missed, Rotated, Start, View, render_interval,
+    Calls, Cost, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Keys, Library,
+    LibraryTotals, Loss, LossReason, Missed, Rotated, Start, View, has_key, keys_that_pass,
+    render_interval,
 };
 use ledger::{Change, Ledger};
+use metrics_file::MetricsFile;
 use sink::{Destination, Sink};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 const NANOS: u64 = 1_000_000_000;
 
@@ -51,6 +56,15 @@ trait Counters {
     fn finish(&mut self) -> Result<FinalReading, LiveError>;
     /// Whether the kernel runs no probes now, although they are attached.
     fn switched_off(&mut self) -> bool;
+    /// What observing cost so far, when somebody asked for it.
+    fn cost(&mut self) -> Result<Option<ProbeCost>, LiveError> {
+        Ok(None)
+    }
+    /// The keys in use now, when somebody asked for them, and how many new keys
+    /// and calls found no place for them.
+    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, u64)>, LiveError> {
+        Ok(None)
+    }
 }
 
 /// Time and stop requests.
@@ -93,6 +107,8 @@ struct Setup<'a> {
     read_every_ns: u64,
     /// An interval with so many callers ends early.
     rows_max: usize,
+    /// File with the totals so far.
+    metrics_file: Option<&'a Path>,
     /// Tells whether a process is gone; `None` when that cannot be known.
     process_gone: Option<&'a dyn Fn(u32) -> bool>,
 }
@@ -426,6 +442,12 @@ fn capture(
     if human.is_none() {
         output.begin(&time).map_err(LiveError::Internal)?;
     }
+    let mut metrics_file = match (setup.metrics_file, output.start(1, &time)) {
+        (Some(path), IntervalRecord::Start(start)) => {
+            Some(MetricsFile::begin(path, start).map_err(LiveError::Internal)?)
+        }
+        _ => None,
+    };
     clock.begun();
     let interval_ns = match setup.interval_seconds {
         Some(seconds) => seconds.saturating_mul(NANOS),
@@ -438,6 +460,7 @@ fn capture(
     let mut last_reading_ns = begin_ns;
     let mut collected = Collected::default();
     let (mut calls, mut library_calls) = (0u64, 0u64);
+    let mut cost_before = ProbeCost::default();
     let mut incomplete = 0;
     loop {
         // Boundaries stay on a fixed grid, however long a reading takes.
@@ -459,6 +482,11 @@ fn capture(
                 Some(last)
             }
             None => None,
+        };
+        // Before the reading, so that this one has the names of all of them.
+        let mut keys = match &last {
+            None if until >= deadline => counters.keys()?,
+            _ => None,
         };
         let running = match last {
             Some(_) => None,
@@ -529,6 +557,19 @@ fn capture(
             filtered_calls: filtered_library_calls,
             functions_unavailable: library_unavailable,
         });
+        if keys.is_none() {
+            // The interval ends here because its table is full, or the capture ends.
+            keys = counters.keys()?;
+        }
+        let keys = keys.map(|(keys, without_place)| {
+            if without_place > 0 {
+                loss.push(Loss {
+                    reason: LossReason::KeyTableFull,
+                    count: Some(without_place),
+                });
+            }
+            keys_in_use(&keys, reading, setup)
+        });
         let interval = Interval {
             schema: INTERVALS_V2.to_owned(),
             session: setup.session.clone(),
@@ -549,6 +590,15 @@ fn capture(
             inner_calls: sum(&rows, true),
             filtered_calls,
             library,
+            cost: counters.cost()?.map(|now| {
+                let before = std::mem::replace(&mut cost_before, now);
+                Cost {
+                    probe_runs: now.runs.saturating_sub(before.runs),
+                    probe_ns: now.probe_ns.saturating_sub(before.probe_ns),
+                    process_ns: now.process_ns.saturating_sub(before.process_ns),
+                }
+            }),
+            keys,
         };
         calls = calls.saturating_add(interval.calls);
         library_calls = library_calls
@@ -556,6 +606,9 @@ fn capture(
         incomplete += u64::from(!interval.complete);
         time = end_time;
         start_ns = interval.end_ns;
+        if let Some(file) = &mut metrics_file {
+            file.add(&interval, &rows, &library_rows);
+        }
         if let Some(mut view) = output.human {
             if view.screen.is_some() {
                 // The window can have another size now.
@@ -604,10 +657,48 @@ fn capture(
                     ));
                 }
             }
+            if let Some(detail) = metrics_file.as_ref().and_then(MetricsFile::failed) {
+                return Err(LiveError::Internal(format!("not up to date: {detail}")));
+            }
             return Ok(outcome);
         }
         retire(counters, &mut ledger, &change)?;
     }
+}
+
+/// Keys with the same names and length share a row, the most used first.
+fn keys_in_use(keys: &[KeyInUse], reading: &CumulativeReading, setup: &Setup) -> Vec<Keys> {
+    let mut rows: BTreeMap<_, Keys> = BTreeMap::new();
+    for key in keys {
+        // Without names the table of names is full, which is a loss of its own.
+        let Some(identity) = reading.identities.get(&key.kh) else {
+            continue;
+        };
+        if key.key_bytes.is_none() && !has_key(identity.family, &identity.algorithm) {
+            continue;
+        }
+        let key_bytes = (key.key_bytes).and_then(|given| key_size(&identity.algorithm, given));
+        let names = (identity.family, &identity.algorithm, &identity.driver);
+        let row = rows.entry((names, key_bytes)).or_insert_with(|| Keys {
+            family: identity.family.to_owned(),
+            algorithm: identity.algorithm.clone(),
+            driver: identity.driver.clone(),
+            key_bytes,
+            ..Keys::default()
+        });
+        row.keys += 1;
+        row.keys_of_unknown_age += u64::from(key.set_ns.is_none());
+        let age = (key.set_ns).map(|set_ns| reading.read_end_ns.saturating_sub(set_ns));
+        row.oldest_ns = row.oldest_ns.max(age);
+        row.calls_max = row.calls_max.max(key.calls);
+        if identity.bytes_known && !hides_steps(setup, identity.family) {
+            row.bytes_max = row.bytes_max.max(Some(key.bytes));
+        }
+    }
+    let mut rows: Vec<_> = rows.into_values().collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.calls_max));
+    // The options allow no other filters.
+    keys_that_pass(rows, setup.filter).unwrap_or_default()
 }
 
 /// Makes room in the kernel's table. Only after the last calls of these rows
@@ -727,8 +818,14 @@ fn add(sum: &mut Calls, more: Calls) {
 /// Whether the number of bytes is known. The last step of a hash has none
 /// itself: they came with the steps before it, which this kernel may hide.
 fn shows_bytes(setup: &Setup, identity: &CallIdentity) -> bool {
-    let update = format!("crypto_{}_update", identity.family);
-    identity.operation != "final" || !setup.hooks_unavailable.contains(&update)
+    identity.operation != "final" || !hides_steps(setup, identity.family)
+}
+
+/// Whether bytes of hashes can come with steps that this kernel hides. Newer
+/// kernels have neither of these functions: there each step is a `finup`.
+fn hides_steps(setup: &Setup, family: &str) -> bool {
+    let hidden = |step| (setup.hooks_unavailable).contains(&format!("crypto_{family}_{step}"));
+    hidden("update") && !hidden("final")
 }
 
 /// Size of the key itself, from the length that a driver was given.

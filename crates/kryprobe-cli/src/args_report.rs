@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Options of `report`, `watch`, `run` and `diff`: one set for all of them.
+//! Options of `report`, `watch`, `run`, `diff` and `export`: one set for all.
 
-use crate::args::{Args, ArgsError, CaptureArgs, Command, FilterArgs, ReportFormat, usage};
+use crate::args::{
+    Args, ArgsError, CaptureArgs, Command, ExportFormat, FilterArgs, ReportFormat, usage,
+};
 use crate::args_sub::{
     KERNEL_CRYPTO_SOURCE, MAX_DURATION_SECS, check_workload_filters, check_workload_profile,
     output_paths_dependent, parse_group_by, parse_profile, same_output_file,
@@ -9,7 +11,7 @@ use crate::args_sub::{
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_report::intervals::{Filter, InvalidPattern, View};
 use kryprobe_report::workload::GroupBy;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Capture time of a report when nobody asked for one.
 const REPORT_SECONDS: u64 = 60;
@@ -39,6 +41,7 @@ struct Options {
     interval: Option<u64>,
     format: Option<Format>,
     out: Option<PathBuf>,
+    metrics_file: Option<PathBuf>,
     /// Name and value of `--filter-NAME`.
     filters: Vec<(&'static str, String)>,
     // Those of the older reports.
@@ -53,7 +56,8 @@ struct Options {
 
 /// Options with a value: other names for the same, and the first is the one
 /// in messages.
-const WITH_VALUE: [&[&str]; 10] = [
+const WITH_VALUE: [&[&str]; 11] = [
+    &["--metrics-file"],
     &["--duration"],
     &["--interval"],
     &["--format"],
@@ -65,7 +69,9 @@ const WITH_VALUE: [&[&str]; 10] = [
     &["--workload-metadata"],
     &["--compare-rng-reference"],
 ];
-const WITHOUT_VALUE: [&[&str]; 9] = [
+const WITHOUT_VALUE: [&[&str]; 11] = [
+    &["--cost"],
+    &["--keys"],
     &["--no-library"],
     &["--system"],
     &["--wide"],
@@ -77,7 +83,10 @@ const WITHOUT_VALUE: [&[&str]; 9] = [
     &["--require-ready"],
 ];
 /// Options that only make sense for a capture.
-const OF_CAPTURES: [&str; 14] = [
+const OF_CAPTURES: [&str; 17] = [
+    "--cost",
+    "--keys",
+    "--metrics-file",
     "--no-library",
     "--system",
     "--duration",
@@ -241,6 +250,18 @@ impl Options {
             }
             "--kcrypto-profile" => self.profile = parse_profile(value, command)?,
             "--group-by" => self.group_by = Some(parse_group_by(value, command)?),
+            "--metrics-file" if value.starts_with('-') => {
+                return Err(usage(format!(
+                    "{command}: {name} needs the name of a file, got '{value}'"
+                )));
+            }
+            "--metrics-file" if !value.ends_with(".prom") => {
+                return Err(usage(format!(
+                    "{command}: the name for {name} must end with .prom: node_exporter reads no \
+                     other files"
+                )));
+            }
+            "--metrics-file" => self.metrics_file = Some(PathBuf::from(value)),
             "--out" if value == "-" => {
                 return Err(usage(format!(
                     "{command}: without {name} the report goes to standard output"
@@ -330,6 +351,24 @@ impl Options {
                  saves them"
             )));
         }
+        if self.given.contains(&"--keys") && !self.filter(command)?.is_for_keys() {
+            return Err(usage(format!(
+                "{command}: --keys can be combined only with --filter-algorithm and --filter-driver: \
+                 nobody knows whose key it is"
+            )));
+        }
+        if self.metrics_file.is_some() && self.interval.is_none() {
+            return Err(usage(format!(
+                "{command}: --metrics-file needs --interval: it is written after each one"
+            )));
+        }
+        if let (Some(metrics), Some(out)) = (&self.metrics_file, &self.out)
+            && same_output_file(metrics, out)
+        {
+            return Err(usage(format!(
+                "{command}: --metrics-file and --out must be different files"
+            )));
+        }
         Ok(CaptureArgs {
             command,
             interval: self.interval,
@@ -339,6 +378,9 @@ impl Options {
             out: self.out.clone(),
             filter: self.filter(command)?,
             library: !self.given.contains(&"--no-library"),
+            metrics_file: self.metrics_file.clone(),
+            cost: self.given.contains(&"--cost"),
+            keys: self.given.contains(&"--keys"),
         })
     }
 
@@ -449,7 +491,7 @@ pub(crate) fn parse_run(args: &[String]) -> Result<Args, ArgsError> {
     let options = Options::read("run", args)?;
     let why = "is not possible: the capture lasts as long as the command";
     options.refuse("run", &["--duration", "--interval"], why)?;
-    options.refuse("run", &["--system"], "is for `report`")?;
+    options.refuse("run", &["--system", "--metrics-file"], "is for `report`")?;
     let format = options.format("run")?;
     if let Some(older) = options.of_older_report(format) {
         return Err(usage(format!("run: {older} is for `report`")));
@@ -507,6 +549,96 @@ pub(crate) fn parse_diff(args: &[String]) -> Result<Args, ArgsError> {
     }))
 }
 
+/// Writes a file in another format.
+pub(crate) fn parse_export(args: &[String]) -> Result<Args, ArgsError> {
+    // The formats have other names than those of reports.
+    let mut format = None;
+    let mut rest = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let value = match word.strip_prefix("--format") {
+            Some("") => words.next().map(String::as_str),
+            Some(value) => value.strip_prefix('='),
+            None => {
+                rest.push(word.clone());
+                continue;
+            }
+        };
+        format = Some(match value {
+            Some("cyclonedx") => ExportFormat::CycloneDx,
+            Some("otlp") => ExportFormat::Otlp,
+            _ => return Err(usage("export: want --format cyclonedx or --format otlp")),
+        });
+    }
+    let options = Options::read("export", &rest)?;
+    options.refuse(
+        "export",
+        &OF_CAPTURES,
+        "is not possible: `export` reads a file",
+    )?;
+    let for_reports = ["--exclude-selftest", "--wide", "--all", "--verbose"];
+    options.refuse("export", &for_reports, "is for `report`")?;
+    let Some(format) = format else {
+        return Err(usage("export: want --format cyclonedx or --format otlp"));
+    };
+    if options.words.len() != 1 {
+        return Err(usage(
+            "export: want one file of `report --json`, or - for standard input",
+        ));
+    }
+    Ok(options.with(Command::Export {
+        file: options.file(0),
+        format,
+        filter: options.filter("export")?,
+    }))
+}
+
+/// `service`: the options of a capture without an end.
+pub(crate) fn parse_service(args: &[String]) -> Result<Args, ArgsError> {
+    let mut options = Options::read("service", args)?;
+    if !options.words.is_empty() {
+        return Err(usage(format!(
+            "service: unexpected '{}'; it takes only options",
+            options.words[0]
+        )));
+    }
+    options.refuse(
+        "service",
+        &["--duration"],
+        "is not possible: a service records until it is stopped",
+    )?;
+    options.refuse(
+        "service",
+        &["--json", "--format", "--out", "--wide", "--all"],
+        &format!(
+            "is not possible: it writes {}",
+            crate::cmd_service::LOG_FILE
+        ),
+    )?;
+    if (options.metrics_file.as_ref()).is_some_and(|file| !file.is_absolute()) {
+        return Err(usage("service: --metrics-file needs a path from / on"));
+    }
+    if options.metrics_file.as_deref().and_then(Path::parent) == Some(Path::new("/")) {
+        return Err(usage(
+            "service: --metrics-file needs a folder: it is the only one that the service may change",
+        ));
+    }
+    let mut arguments = vec!["report".to_owned()];
+    if options.interval.is_none() {
+        arguments.extend(["--interval".to_owned(), "60s".to_owned()]);
+    }
+    let output = ["--json", "--out", crate::cmd_service::LOG_FILE];
+    arguments.extend(output.map(str::to_owned));
+    arguments.extend_from_slice(args);
+    // What the service cannot start with is refused here.
+    parse_report(&arguments[1..])?;
+    let metrics_file = options.metrics_file.take();
+    Ok(options.with(Command::Service {
+        arguments,
+        metrics_file,
+    }))
+}
+
 /// A report of 0.8 and before. `because` is the option that asks for it.
 fn older_report(
     options: &Options,
@@ -522,8 +654,10 @@ fn older_report(
     if options.view.wide || options.view.all {
         return not_both("--wide and --all");
     }
-    if options.given.contains(&"--no-library") {
-        return not_both("--no-library");
+    for name in ["--no-library", "--cost", "--keys"] {
+        if options.given.contains(&name) {
+            return not_both(name);
+        }
     }
     if options.duration > Some(MAX_DURATION_SECS) {
         return refuse(format!("with {because}, --duration can be at most 24h"));
@@ -682,7 +816,34 @@ mod tests {
             out: None,
             filter: Filter::default(),
             library: true,
+            metrics_file: None,
+            cost: false,
+            keys: false,
         }
+    }
+
+    #[test]
+    fn the_metrics_file_has_a_name_that_somebody_reads() {
+        let in_service = |file| refused(&["service", "--metrics-file", file]);
+        assert!(in_service("/var/lib/m/kryprobe.txt").contains("must end with .prom"));
+        // The unit makes the folder writable: not all of the computer.
+        assert!(in_service("/kryprobe.prom").contains("needs a folder"));
+        assert!(command(&["service", "--metrics-file", "/var/lib/m/k.prom"]).is_ok());
+    }
+
+    #[test]
+    fn keys_can_be_filtered_only_by_their_names() {
+        let names = ["--filter-algorithm", "gcm*", "--filter-driver", "*-aesni"];
+        assert!(capture(&[&["report", "--keys"], &names[..]].concat()).keys);
+        for (filter, value) in [
+            ("--filter-comm", "x"),
+            ("--filter-service", "x"),
+            ("--filter-result", "ok"),
+        ] {
+            let reason = refused(&["watch", "--keys", filter, value]);
+            assert!(reason.contains("whose key it is"), "{filter}: {reason}");
+        }
+        assert!(!capture(&["report"]).keys);
     }
 
     #[test]
@@ -898,6 +1059,7 @@ mod tests {
                         "--source" => "kernel-crypto",
                         "--kcrypto-profile" => "api-returns",
                         "--group-by" => "none",
+                        "--metrics-file" => "k.prom",
                         _ => "5",
                     },
                 ],

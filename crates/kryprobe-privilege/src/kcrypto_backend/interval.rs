@@ -20,6 +20,7 @@ use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row, read_running_tables
 use crate::library_calls::{self, LibraryHooks, SkippedRuns};
 use crate::mapops::{MapOpsError, map_delete, map_lookup_bytes, percpu_buffer_len};
 use crate::places::Places;
+use crate::probe_cost::{ProbeCost, of_programs};
 use kryprobe_abi::kcrypto_agg::{NO_USER, VWho, kh_of, try_fold_vwho_bytes};
 use kryprobe_abi::kcrypto_ctx::{
     KCTX_KEY_SIZE, KCtxKey, VCTX_SIZE, VCtx, try_fold_vctx, vctx_from_bytes,
@@ -375,6 +376,21 @@ impl KCryptoBackend {
             let unavailable = library.unavailable();
             (library.observed().len() as u64, unavailable)
         }))
+    }
+
+    /// What the probes of this session have cost so far. Their time is zero
+    /// without a [`Measuring`](crate::probe_cost::Measuring).
+    ///
+    /// # Errors
+    ///
+    /// No session is configured, or the kernel does not say it.
+    pub fn session_cost(&self, generation: PlanGeneration) -> Result<ProbeCost, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let sensor = &configured(&mut guard, generation)?.sensor;
+        let loaded = sensor.loaded.progs.iter().chain(&sensor.loaded.starts);
+        let library = sensor.library.iter().flat_map(LibraryHooks::programs);
+        of_programs(loaded.map(|(_, program)| program).chain(library))
+            .map_err(|err| protocol("kcrypto_cost", &err))
     }
 
     /// Read every counter of a running session once.

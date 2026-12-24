@@ -2236,6 +2236,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 /// Kernel license marker: this object is GPL-2.0-only BPF (kfunc
 /// calls require a GPL-compatible license).
+// The usual name has a hash of the build folder in it.
+#[unsafe(no_mangle)]
 #[unsafe(link_section = "license")]
 #[used]
 static LICENSE: [u8; 4] = *b"GPL\0";

@@ -6,9 +6,11 @@ use crate::live::LiveError;
 use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_privilege::call_origin::{CallOrigin, Origin};
 use kryprobe_privilege::kcrypto_backend::{
-    CallIdentity, Caller, CtxSnapshot, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
+    CallIdentity, Caller, CtxSnapshot, CumulativeReading, FinalReading, KeyInUse, LossTotals,
+    RetireCandidate,
 };
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
+use kryprobe_privilege::probe_cost::ProbeCost;
 use std::collections::{BTreeMap, HashMap};
 
 pub(super) const NANOS: u64 = 1_000_000_000;
@@ -115,6 +117,13 @@ pub(super) struct Script<'a> {
     pub(super) drivers: Vec<ProcCryptoEntry>,
     /// The kernel runs no probes at these times.
     pub(super) switched_off_ns: std::ops::Range<u64>,
+    /// Somebody asked for the own cost.
+    pub(super) measured: bool,
+    /// The keys in use, when somebody asked for them.
+    pub(super) keys: Option<Vec<KeyInUse>>,
+    pub(super) keys_without_place: u64,
+    /// Readings that were still to come when the keys were read.
+    pub(super) readings_after_keys: Vec<usize>,
 }
 
 impl<'a> Script<'a> {
@@ -130,6 +139,10 @@ impl<'a> Script<'a> {
             finished: false,
             drivers: Vec::new(),
             switched_off_ns: 0..0,
+            measured: false,
+            keys: None,
+            keys_without_place: 0,
+            readings_after_keys: Vec::new(),
         }
     }
 
@@ -188,6 +201,24 @@ impl Counters for Script<'_> {
             reading: self.next()?,
             quiescent: self.quiescent,
         })
+    }
+
+    fn cost(&mut self) -> Result<Option<ProbeCost>, LiveError> {
+        // Three runs a second.
+        let seconds = self.now.get() / NANOS;
+        Ok(self.measured.then_some(ProbeCost {
+            runs: seconds * 3,
+            probe_ns: seconds * 1_000,
+            process_ns: seconds * 100,
+        }))
+    }
+
+    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, u64)>, LiveError> {
+        self.readings_after_keys.push(self.readings.len());
+        Ok(self
+            .keys
+            .clone()
+            .map(|keys| (keys, self.keys_without_place)))
     }
 
     fn switched_off(&mut self) -> bool {

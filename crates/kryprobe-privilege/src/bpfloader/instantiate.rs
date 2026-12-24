@@ -254,6 +254,8 @@ pub fn load_kcrypto_as(
         err: take("KERR")?,
         keylen: take("KKEYLEN")?,
         key_at: take("KKEYAT")?,
+        keys: take("KTFMKEY")?,
+        key_use: take("KKEYUSE")?,
         drops: take("KDROPS")?,
         ctx: take("KCTX")?,
         ctx_drops: take("KCTX_DROPS")?,

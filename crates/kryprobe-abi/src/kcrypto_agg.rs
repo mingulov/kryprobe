@@ -370,8 +370,8 @@ pub struct KConfig {
     pub setkey_ok: u8,
     /// Nonzero iff [`KConfig::ahash_base_off`] resolved.
     pub ahash_base_ok: u8,
-    /// Reserved, zero.
-    pub _pad5: u8,
+    /// Nonzero: count the calls of each key in `KKEYUSE`.
+    pub follow_keys: u8,
     /// `crypto_ahash.base` (bytes), from the frontend to its transform.
     pub ahash_base_off: u32,
     /// `crypto_alg.cra_flags` (bytes). 0 = not known.
@@ -416,7 +416,7 @@ impl KConfig {
         "aead_len_ok",
         "setkey_ok",
         "ahash_base_ok",
-        "_pad5",
+        "follow_keys",
         "ahash_base_off",
         "alg_flags_off",
     ];
@@ -459,7 +459,7 @@ impl KConfig {
         out[100] = self.aead_len_ok;
         out[101] = self.setkey_ok;
         out[102] = self.ahash_base_ok;
-        out[103] = self._pad5;
+        out[103] = self.follow_keys;
         out[104..108].copy_from_slice(&self.ahash_base_off.to_le_bytes());
         out[108..112].copy_from_slice(&self.alg_flags_off.to_le_bytes());
         out
@@ -793,6 +793,74 @@ impl VKeyAt {
             *place = word.to_le_bytes();
         }
         bytes
+    }
+}
+
+/// `KTFMKEY` value: the key that a transform has now.
+///
+/// Twin: `VTfmKey` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct VTfmKey {
+    /// Address of its algorithm: a number to compare, never followed.
+    pub alg: u64,
+    /// Length of the key.
+    pub key_bytes: u32,
+    /// Reserved, zero.
+    pub _pad: u32,
+    /// When it was set (monotonic), 0 = before the capture.
+    pub set_ns: u64,
+}
+
+impl VTfmKey {
+    /// Reads the value of the map.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let words = bytes.as_chunks::<8>().0;
+        let [alg, length, set_ns] = *words else {
+            return None;
+        };
+        Some(Self {
+            alg: u64::from_le_bytes(alg),
+            key_bytes: u64::from_le_bytes(length) as u32,
+            _pad: 0,
+            set_ns: u64::from_le_bytes(set_ns),
+        })
+    }
+}
+
+/// `KKEYUSE` value of one CPU: what was done with the key of a transform.
+///
+/// Twin: `VKeyUse` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct VKeyUse {
+    /// Calls with this key.
+    pub calls: u64,
+    /// Their bytes.
+    pub bytes: u64,
+    /// Row hash of the last call, 0 = none on this CPU.
+    pub kh: u64,
+}
+
+impl VKeyUse {
+    /// Adds up the values of all CPUs.
+    #[must_use]
+    pub fn sum(bytes: &[u8]) -> Self {
+        let mut sum = Self::default();
+        for cpu in bytes.as_chunks::<24>().0 {
+            let mut words = cpu
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|word| u64::from_le_bytes(*word));
+            let mut next = || words.next().unwrap_or(0);
+            let (calls, data, kh) = (next(), next(), next());
+            sum.calls = sum.calls.saturating_add(calls);
+            sum.bytes = sum.bytes.saturating_add(data);
+            sum.kh = if kh == 0 { sum.kh } else { kh };
+        }
+        sum
     }
 }
 

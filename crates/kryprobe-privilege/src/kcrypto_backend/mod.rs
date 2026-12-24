@@ -22,9 +22,11 @@
 
 pub(crate) mod integrity;
 mod interval;
+mod keys;
 pub use interval::{
     CallIdentity, Caller, Callers, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
 };
+pub use keys::KeyInUse;
 pub(crate) mod object;
 pub(crate) mod observe;
 mod session;
@@ -1423,6 +1425,8 @@ mod tests {
                     err: fd(),
                     keylen: fd(),
                     key_at: fd(),
+                    keys: fd(),
+                    key_use: fd(),
                     drops: fd(),
                     ctx: fd(),
                     ctx_drops: fd(),

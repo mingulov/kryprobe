@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::super::{Driver, Library, LibraryTotals, Loss, Missed};
+use super::super::{Cost, Driver, Keys, Library, LibraryTotals, Loss, Missed};
 use super::*;
 
 const SESSION: &str = "6f1c2c1e-0f5e-4a53-9a0b-0a5a3f1f2d10";
 
-fn start(part: u64, next_seq: u64) -> IntervalRecord {
+pub(in super::super) fn start(part: u64, next_seq: u64) -> IntervalRecord {
     IntervalRecord::Start(Start {
         schema: INTERVALS_V2.to_owned(),
         session: SESSION.to_owned(),
@@ -94,6 +94,8 @@ fn interval(seq: u64, rows: u64, calls: u64, loss: Vec<Loss>) -> IntervalRecord 
         inner_calls: 0,
         filtered_calls: 0,
         library: None,
+        cost: None,
+        keys: None,
     })
 }
 
@@ -566,6 +568,8 @@ fn impossible_numbers_are_refused_and_do_not_overflow() {
                 inner_calls: 0,
                 filtered_calls: 0,
                 library: None,
+                cost: None,
+                keys: None,
             }),
         ],
     ] {
@@ -775,12 +779,23 @@ fn the_published_schema_names_the_same_fields() {
         reason: LossReason::SkippedProbes,
         count: None,
     };
+    let mut with_cost = interval(1, 0, 0, vec![loss.clone()]);
+    if let IntervalRecord::Interval(interval) = &mut with_cost {
+        interval.cost = Some(Cost::default());
+        interval.keys = Some(vec![Keys::default()]);
+    }
+    let cost = serde_json::to_value(Cost::default()).expect("cost");
+    let known = &schema["$defs"]["interval"]["properties"]["cost"]["properties"];
+    assert_eq!(keys(&cost), keys(known));
+    let known = &schema["$defs"]["interval"]["properties"]["keys"]["items"];
+    let row = serde_json::to_value(Keys::default()).expect("keys");
+    assert_eq!(keys(&row), keys(&known["properties"]));
     let records = [
         start(1, 1),
         calls(1, "curl", 1),
         IntervalRecord::LibraryCalls(library_row("curl", 1)),
         driver(1),
-        interval(1, 0, 0, vec![loss.clone()]),
+        with_cost,
         rotated(2, 2),
         end(1, 0, 0, None),
     ];
@@ -794,7 +809,9 @@ fn the_published_schema_names_the_same_fields() {
         let is_old = |key: &String| {
             let is_new = matches!(
                 (kind.as_str(), key.as_str()),
-                ("start" | "interval", "library") | ("end", "library_calls")
+                ("start" | "interval", "library")
+                    | ("interval", "cost" | "keys")
+                    | ("end", "library_calls")
             );
             !is_new
         };
@@ -817,6 +834,7 @@ fn the_published_schema_names_the_same_fields() {
         LossReason::HooksNotAttached,
         LossReason::ProbesStillRunning,
         LossReason::NotKnownToFilter,
+        LossReason::KeyTableFull,
     ];
     for reason in &reasons {
         let word = serde_json::json!(reason);

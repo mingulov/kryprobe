@@ -144,6 +144,22 @@ pub enum Command {
         /// Which rows.
         filter: Filter,
     },
+    /// Writes a saved file in the format of another program.
+    Export {
+        /// The file.
+        file: PathBuf,
+        /// Which format.
+        format: ExportFormat,
+        /// Which rows.
+        filter: Filter,
+    },
+    /// Prints a unit of systemd.
+    Service {
+        /// What the service gives to the program.
+        arguments: Vec<String>,
+        /// A file outside the folder of the service.
+        metrics_file: Option<PathBuf>,
+    },
     /// Offline comparison of validated saved returns with one historical count shape.
     RngReference {
         /// Original API-return session, never changed.
@@ -226,6 +242,21 @@ pub struct CaptureArgs {
     pub filter: Filter,
     /// Also calls to the crypto library.
     pub library: bool,
+    /// File with the totals so far, for `node_exporter`.
+    pub metrics_file: Option<PathBuf>,
+    /// Measure what observing costs.
+    pub cost: bool,
+    /// Follow the use of each key.
+    pub keys: bool,
+}
+
+/// A format of `export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    /// CycloneDX 1.6: which crypto was in use.
+    CycloneDx,
+    /// Metrics of OpenTelemetry, one line of JSON for each interval.
+    Otlp,
 }
 
 /// One `boot` leg with its parsed inputs.
@@ -321,7 +352,10 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
     };
     let mut args = args.to_vec();
     // One set of options for all of these.
-    if matches!(sub.as_str(), "report" | "watch" | "run" | "diff") {
+    if matches!(
+        sub.as_str(),
+        "report" | "watch" | "run" | "diff" | "export" | "service"
+    ) {
         if json {
             args.insert(0, "--json".to_owned());
         }
@@ -332,6 +366,8 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
             "report" => crate::args_report::parse_report(&args),
             "watch" => crate::args_report::parse_watch(&args),
             "run" => crate::args_report::parse_run(&args),
+            "export" => crate::args_report::parse_export(&args),
+            "service" => crate::args_report::parse_service(&args),
             _ => crate::args_report::parse_diff(&args),
         };
     }
