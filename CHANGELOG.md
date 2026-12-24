@@ -5,6 +5,38 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
+## 0.12.0 - not released
+
+A smaller project: about 100,000 lines less, most of them tools for measuring and demonstrations. What
+`report`, `watch` and `run` show is as before.
+
+### Can affect your scripts
+
+- **Policy files for `check` are JSON.** A YAML file is refused with a hint how to convert it. The rules
+  mean the same.
+- Removed commands: `selftest`, which tested only itself, and `backends`, whose one useful line is in `doctor`.
+- **`doctor --json` has fewer rows:** those of the second, unused sensor (`spine`) are gone.
+- `KRYPROBE_PIN_DIGESTS`, for people who build KryProbe, is gone. `KRYPROBE_PIN_OBJECTS` does the
+  same and names the files.
+- `--source` and the variable for it still accept their one value, `kernel-crypto`. Help and
+  manuals do not name them any more.
+- The packages contain only pages for users. The others are on the web, and the packages link to them.
+
+### New
+
+- **Manual page** `kryprobe(1)`, and **completion** of commands and options for bash, zsh and fish, in the DEB, RPM and tar
+  packages.
+- **Short pages** for [installation](docs/deployment.md), [problems](docs/runbook.md) and
+  [the meaning of the numbers](docs/kcrypto-evidence.md), and a list of
+  [everything KryProbe reads](docs/kcrypto-capture-allowlist.md).
+
+### For developers
+
+- The version is only in `Cargo.toml`. `scripts/release.sh X.Y.Z` makes a release: tag, build, comparison of two
+  builds, draft.
+- 14 packages of other people less. One scanner for known weaknesses and licences instead of two.
+- Checks in CI share one cache, and pull requests test three kernels instead of all.
+
 ## 0.11.0 - 2026-12-24
 
 Reports show for whom the kernel uses its crypto library, not only the crypto API.
