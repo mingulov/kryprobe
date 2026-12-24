@@ -8,41 +8,11 @@
 //! domain), never wall clock.
 
 use super::{
-    AttributionStatus, ContainerRef, MAX_KERNEL_IDENTITY_BYTES, MAX_METADATA_BYTES,
-    MAX_METADATA_ENTRIES, MAX_STRING_FIELD_BYTES, METHOD_METADATA_FILE, METHOD_METADATA_LABEL,
-    MetadataUnavailable, PodRef, ValidityInterval, WorkloadOrigin,
+    AttributionStatus, ContainerRef, MAX_KERNEL_IDENTITY_BYTES, MAX_METADATA_ENTRIES,
+    MAX_STRING_FIELD_BYTES, METHOD_METADATA_FILE, METHOD_METADATA_LABEL, MetadataUnavailable,
+    PodRef, ValidityInterval, WorkloadOrigin,
 };
 use serde::{Deserialize, Serialize};
-
-/// The frozen metadata-file schema bytes compiled into this crate.
-const EMBEDDED_METADATA_SCHEMA: &str =
-    include_str!("../../../../schemas/workload-metadata-v1.schema.json");
-
-/// Fixed freeze pin (FNV-1a 64 hex) over the metadata schema bytes: any
-/// schema edit must update this pin deliberately.
-pub const WORKLOAD_METADATA_SCHEMA_FNV1A: &str = "bf8a6a4cba2b04d4";
-
-/// FNV-1a 64 over bytes (drift detection, not security).
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-/// Hex hash of the compiled-in frozen metadata schema.
-#[must_use]
-pub fn metadata_schema_fnv1a_hex() -> String {
-    format!("{:016x}", fnv1a64(EMBEDDED_METADATA_SCHEMA.as_bytes()))
-}
-
-/// Whether on-disk metadata-schema bytes drifted from the freeze pin.
-#[must_use]
-pub fn metadata_schema_drifted(schema_disk_bytes: &[u8]) -> bool {
-    format!("{:016x}", fnv1a64(schema_disk_bytes)) != WORKLOAD_METADATA_SCHEMA_FNV1A
-}
 
 /// Execution-kernel identity carried by a metadata snapshot: either the
 /// kernel/boot scope tag the collector observed, or an explicit inability
@@ -100,13 +70,6 @@ impl SnapshotInterval {
             return Err(MetadataUnavailable::ParseFailed);
         }
         Ok(())
-    }
-
-    /// Whether two intervals overlap (either may be unbounded via `None`
-    /// on the caller side; missing validity always overlaps).
-    #[must_use]
-    pub fn overlaps(&self, other: &Self) -> bool {
-        self.start_ns <= other.end_ns && other.start_ns <= self.end_ns
     }
 }
 
@@ -262,20 +225,6 @@ impl MetadataSnapshot {
         }
         Ok(())
     }
-
-    /// Encoded byte length of this snapshot (JSON).
-    pub fn encoded_len(&self) -> Result<usize, MetadataUnavailable> {
-        super::snapshot::wire_len(self)
-    }
-
-    /// Full wire validation: parsed-value rules plus the byte budget.
-    pub fn validate_wire(&self) -> Result<(), MetadataUnavailable> {
-        self.validate()?;
-        if self.encoded_len()? > MAX_METADATA_BYTES {
-            return Err(MetadataUnavailable::BudgetExceeded);
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -315,15 +264,6 @@ mod tests {
     #[test]
     fn valid_snapshot_passes() {
         assert!(snapshot().validate().is_ok());
-    }
-
-    #[test]
-    fn metadata_schema_freeze_pin_is_fixed() {
-        assert_eq!(metadata_schema_fnv1a_hex(), WORKLOAD_METADATA_SCHEMA_FNV1A);
-        assert!(!metadata_schema_drifted(
-            EMBEDDED_METADATA_SCHEMA.as_bytes()
-        ));
-        assert!(metadata_schema_drifted(b"{tampered}"));
     }
 
     #[test]

@@ -1,25 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Evidence model: observations, catalog, coverage, integrity, relationships.
+//! Evidence model: observations, coverage, integrity.
 //!
 //! Follows CONTRACTS §5–§10. Nanosecond and counter fields serialize as
 //! JSON strings per the frozen schema, never as numbers.
 
-pub mod catalog;
 pub mod coverage;
 pub mod integrity;
 pub mod observation;
 pub mod payload_keys;
-pub mod relationship;
 
-pub use catalog::{ImplementationRecord, ImplementationResolution};
 pub use coverage::{CoverageDimension, CoverageSummary, DimensionCounter, DimensionCoverage};
 pub use integrity::{IntegritySummary, SharedLosses};
 pub use observation::{
     BackendPayload, CorrelationRef, IntegrityRef, NativeObservation, NativeResult, SafeTextId,
     payload_str_opt,
-};
-pub use relationship::{
-    RelationshipConfidence, RelationshipEvidence, RelationshipKind, RelationshipRecord,
 };
 
 use crate::ids::IdParseError;

@@ -49,7 +49,7 @@ pub use object::{
     locate_lifecycle_object_bytes, locate_lifecycle_object_identity, pins_enforced,
     profile_pins_enforced, resolve_kcrypto_object, resolve_lifecycle_object, sha256_hex,
 };
-pub use observe::{observation_for_ctx, observation_for_who};
+pub use observe::observation_for_who;
 pub use snapshot_ctx::{CtxSnapshot, snapshot_ctx, snapshot_ctx_rows};
 pub use snapshot_drops::{
     KDROP_DESTROY, KDROP_SITES, SnapshotError, fold_drop_lanes, snapshot_drops, snapshot_twin_drops,

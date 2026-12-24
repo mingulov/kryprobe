@@ -442,7 +442,6 @@ mod tests {
         for lifetime in [Some("lifetime-a"), Some(""), Some(big.as_str())] {
             let err = WorkloadSelector::container("docker://host-a", id, lifetime)
                 .expect_err("present lifetime refuses");
-            assert_eq!(err.exit_intent(), 2);
             assert!(
                 !err.to_string().contains("lifetime-a"),
                 "refusal withholds input bytes: {err}"
@@ -455,7 +454,6 @@ mod tests {
         let id = "70f16eb35cd4";
         let err = WorkloadSelector::container("docker://host-a", id, None)
             .expect_err("abbreviation refuses");
-        assert_eq!(err.exit_intent(), 2);
         assert!(
             !err.to_string().contains(id),
             "refusal withholds input bytes: {err}"

@@ -272,17 +272,6 @@ impl WorkloadIdentity {
     pub fn check_consistency(&self) -> bool {
         clusters_consistent(self.cluster.as_deref(), self.pod.as_ref())
     }
-
-    /// Selection-name equality (name + namespace): used to detect the
-    /// name-reuse case that MUST still split by UID.
-    #[must_use]
-    pub fn same_selection_name(&self, other: &Self) -> bool {
-        match (&self.pod, &other.pod) {
-            (Some(a), Some(b)) => a.name == b.name && a.namespace == b.namespace,
-            (None, None) => true,
-            _ => false,
-        }
-    }
 }
 
 /// The same cluster consistency rule applies on the metadata and output sides.
@@ -299,84 +288,6 @@ fn normalize_lifetime(lifetime: &Option<String>) -> Option<String> {
     match lifetime {
         Some(s) if !s.is_empty() => Some(s.clone()),
         _ => None,
-    }
-}
-
-/// Outcome of joining one hash bucket to workload identities: hashes
-/// are indexes, not proof. Zero or one distinct identity key SETS
-/// resolve; two or more disagreeing sets sharing a bucket are
-/// `Ambiguous` and their counts stay split, never merged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JoinQualification {
-    /// No candidate in the bucket.
-    None,
-    /// Candidates exist but none resolves to an identity key. The
-    /// candidates stay in their captured-context rows; this outcome
-    /// never promotes to `Unique`.
-    Unresolved,
-    /// Exactly one distinct identity key set (boxed: the struct is large
-    /// next to the unit/`Vec` variants). One candidate never collides
-    /// with itself, however many compatible facets it carries.
-    Unique(Box<WorkloadIdentity>),
-    /// Two or more disagreeing key sets share the bucket: ambiguous.
-    /// Keys are sorted for deterministic rendering.
-    Ambiguous(Vec<IdentityKey>),
-}
-
-/// Qualify one hash-bucket join over candidate identities. Compares full
-/// structured identity keys (never the hash alone, never a joined
-/// string): distinct key SETS with the same hash yield `Ambiguous` with
-/// every competing key retained. The associations within one candidate
-/// are compatible facets of a single workload (container + pod + node +
-/// ancestor describe one thing from several sides), so one candidate —
-/// however many facets it carries — never collides with itself; only
-/// candidates that DISAGREE yield `Ambiguous`. Candidates without keys
-/// do not resolve and can never yield `Unique` on their own; callers
-/// keep them in their captured-context (unknown-workload) rows rather
-/// than merging them into a resolved row.
-#[must_use]
-pub fn qualify_join(candidates: &[WorkloadIdentity]) -> JoinQualification {
-    if candidates.is_empty() {
-        return JoinQualification::None;
-    }
-    // Distinct non-empty per-candidate key sets (each sorted for stable
-    // comparison): compatible facets union, disagreeing sets collide.
-    let mut sets: Vec<Vec<IdentityKey>> = Vec::new();
-    for candidate in candidates {
-        let mut keys = candidate.identity_keys();
-        if keys.is_empty() {
-            continue;
-        }
-        keys.sort();
-        if !sets.contains(&keys) {
-            sets.push(keys);
-        }
-    }
-    match sets.len() {
-        0 => JoinQualification::Unresolved,
-        1 => JoinQualification::Unique(Box::new(
-            candidates
-                .iter()
-                .find(|c| {
-                    let mut keys = c.identity_keys();
-                    keys.sort();
-                    keys == sets[0]
-                })
-                .expect("key set came from these candidates")
-                .clone(),
-        )),
-        _ => {
-            let mut keys: Vec<IdentityKey> = Vec::new();
-            for set in &sets {
-                for key in set {
-                    if !keys.contains(key) {
-                        keys.push(key.clone());
-                    }
-                }
-            }
-            keys.sort();
-            JoinQualification::Ambiguous(keys)
-        }
     }
 }
 
@@ -413,28 +324,5 @@ mod tests {
         let empty = WorkloadIdentity::container("rt", "id", Some(""));
         let missing = WorkloadIdentity::container("rt", "id", None);
         assert_eq!(empty.identity_keys(), missing.identity_keys());
-    }
-
-    #[test]
-    fn synthetic_hash_collision_stays_ambiguous_and_split() {
-        // Two distinct pods (distinct UIDs) landing in one hash bucket:
-        // the join qualifies ambiguous and retains BOTH keys. Counts
-        // keyed by either UID never merge into one row.
-        let a = WorkloadIdentity::pod("cluster-a", "api-7c9d", "production", "uid-1111");
-        let b = WorkloadIdentity::pod("cluster-a", "api-7c9d", "production", "uid-2222");
-        match qualify_join(&[a.clone(), b.clone()]) {
-            JoinQualification::Ambiguous(keys) => {
-                assert_eq!(keys.len(), 2);
-                assert!(keys.contains(&a.identity_keys()[0]));
-                assert!(keys.contains(&b.identity_keys()[0]));
-            }
-            other => panic!("collision must qualify ambiguous, got {other:?}"),
-        }
-        assert!(matches!(qualify_join(&[a]), JoinQualification::Unique(_)));
-        assert!(matches!(qualify_join(&[]), JoinQualification::None));
-        assert!(matches!(
-            qualify_join(&[WorkloadIdentity::none()]),
-            JoinQualification::Unresolved
-        ));
     }
 }

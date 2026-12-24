@@ -15,19 +15,12 @@
 
 mod assemble;
 mod codec;
-mod lifecycle;
 mod model;
 mod render;
 
 pub use assemble::assemble;
-pub use codec::{WorkloadDecodeError, WorkloadWriteError, report_from_bytes, report_from_reader};
+pub use codec::{WorkloadDecodeError, report_from_bytes};
 pub(crate) use codec::{decode_evidence, decode_execution_kind, decode_identity};
-pub use lifecycle::{
-    LifecycleEvidenceError, LifecycleEvidenceKey, ProvenAssociation, ProvenLifecycleEvidence,
-    attach_lifecycle_evidence, attach_proven_lifecycle_evidence, lifecycle_evidence_by_key,
-    lifecycle_pairing_key, lifecycle_tfm_meta, lifecycle_tfm_meta_for_observation,
-    proven_lifecycle_evidence,
-};
 pub use model::{
     AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
     ReportInterval, ReportLedger, ReportRow, ReportRowInput, ReportScope, ReportSession,

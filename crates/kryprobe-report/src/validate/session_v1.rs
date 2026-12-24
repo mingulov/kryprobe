@@ -181,13 +181,7 @@ pub enum SessionFinding {
     },
 }
 
-impl SessionFinding {
-    /// True exactly for the missing-terminal-trailer finding.
-    #[must_use]
-    pub fn is_missing_receipt(&self) -> bool {
-        matches!(self, Self::MissingReceipt)
-    }
-}
+impl SessionFinding {}
 
 impl std::fmt::Display for SessionFinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

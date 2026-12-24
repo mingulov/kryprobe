@@ -294,13 +294,6 @@ fn payload_contract_consumers_read_only_emitted_keys() {
             "policy reads `{key}`, producer never emits it"
         );
     }
-    // Every key watch reads (top-level and nested) is emitted.
-    for key in kryprobe_report::live_render::WATCH_READ_KEYS {
-        assert!(
-            emitted.contains(key) || K::COUNT_KEYS.contains(key),
-            "watch reads `{key}`, producer never emits it"
-        );
-    }
     // No emitted key falls outside the vocabulary (a producer literal
     // bypassing the shared consts fails here).
     for key in &emitted {

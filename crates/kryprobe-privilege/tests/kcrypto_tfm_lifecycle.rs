@@ -2160,7 +2160,10 @@ fn host_alloc_capture_assigns_generations() {
     let registry = sensor.registry().expect("bring_up snapshots the registry");
     assert!(!registry.truncated, "live registry fits the bounds");
     let winner = registry
-        .winning_driver("cbc(aes)")
+        .entries
+        .iter()
+        .filter(|entry| entry.name == "cbc(aes)")
+        .max_by_key(|entry| entry.priority)
         .expect("cbc(aes) is registered");
     assert_eq!(
         winner.driver.as_deref(),

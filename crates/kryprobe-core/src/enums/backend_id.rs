@@ -4,7 +4,6 @@
 //! Wire spellings are exactly the `schemas/event-v0.schema.json` backend
 //! strings.
 
-use kryprobe_abi::{BACKEND_KCRYPTO, BACKEND_OPENSSL, BACKEND_P11};
 use serde::{Deserialize, Serialize};
 
 /// Backend producing an observation (CONTRACTS §2).
@@ -23,16 +22,6 @@ pub enum BackendId {
 const BACKEND_WIRE_STRS: [&str; 3] = ["p11", "openssl", "kcrypto"];
 
 impl BackendId {
-    /// BPF wire discriminator from [`kryprobe_abi`].
-    #[must_use]
-    pub const fn wire_id(self) -> u16 {
-        match self {
-            Self::P11 => BACKEND_P11,
-            Self::OpenSsl => BACKEND_OPENSSL,
-            Self::KCrypto => BACKEND_KCRYPTO,
-        }
-    }
-
     /// Wire spelling.
     #[must_use]
     pub const fn as_wire_str(self) -> &'static str {

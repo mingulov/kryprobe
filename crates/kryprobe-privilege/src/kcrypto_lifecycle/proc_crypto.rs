@@ -99,47 +99,6 @@ pub struct ProcCryptoSnapshot {
     pub truncated: bool,
 }
 
-impl ProcCryptoSnapshot {
-    /// Highest-priority entry named `name` (the kernel selects the
-    /// same winner a chase resolves — current context only, never
-    /// proof of what an earlier allocation used). Entries without
-    /// a parsable priority lose to any ranked entry; unranked ties
-    /// keep file order (first wins). Entries whose NAME clipped
-    /// never match (T07-R2-07: a 2,000-char name sharing a
-    /// 1,024-char prefix must not win a lookup for the genuine
-    /// 1,024-char name — no exact winner is provable from a
-    /// partial key, so lookup returns the best exact-keyed entry
-    /// or `None`).
-    #[must_use]
-    pub fn winning_driver(&self, name: &str) -> Option<&ProcCryptoEntry> {
-        let mut best: Option<&ProcCryptoEntry> = None;
-        for entry in &self.entries {
-            if entry.name_truncated {
-                continue;
-            }
-            if entry.name != name {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some(b) => match (b.priority, entry.priority) {
-                    // Unranked entries never displace (file order
-                    // wins unranked ties by keeping the first).
-                    (_, None) => false,
-                    // Any rank beats no rank.
-                    (None, Some(_)) => true,
-                    // Strictly greater wins; ties keep the first.
-                    (Some(p), Some(q)) => q > p,
-                },
-            };
-            if better {
-                best = Some(entry);
-            }
-        }
-        best
-    }
-}
-
 /// Cap one field value at [`MAX_FIELD_CHARS`] (char boundary —
 /// never splits UTF-8); reports whether it truncated.
 fn cap_value(value: &str) -> (String, bool) {

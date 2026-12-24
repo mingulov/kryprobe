@@ -18,15 +18,10 @@ use crate::bpfloader::{
 use crate::btf_resolve::{resolve_kfunc_ids, resolve_preempt_count};
 use crate::fd::OwnedFd;
 use crate::kcrypto_lifecycle::profile::{missing_required_points, required_gate_error};
-use crate::probe::bpf_sys::{
-    BPF_OBJ_PIN, BPF_TRACE_KPROBE_SESSION, bpf, fd_or_errno, last_errno, load_prog_fd,
-};
+use crate::probe::bpf_sys::{BPF_TRACE_KPROBE_SESSION, fd_or_errno, load_prog_fd};
 use crate::probe_kind::ProbeKind;
-use core::ffi::{c_long, c_void};
-use std::ffi::CString;
+use core::ffi::c_long;
 use std::os::fd::RawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 1 MiB verifier-log capture buffer.
@@ -798,19 +793,6 @@ fn load_start_program(
     })
 }
 
-/// Pin-name gate (R3 — `evidence/k0/P1-attach-matrix.txt`): bpffs
-/// refuses dotted names, so the loader rejects them typed, before any
-/// syscall. Empty names, `/`, and NUL fail here too (fail-closed path
-/// hygiene, same [`LoaderError::BadPinName`] variant).
-pub fn check_pin_name(name: &str) -> Result<(), LoaderError> {
-    if name.is_empty() || name.contains('.') || name.contains('/') || name.contains('\0') {
-        return Err(LoaderError::BadPinName {
-            name: name.to_owned(),
-        });
-    }
-    Ok(())
-}
-
 /// `BPF_OBJ_PIN` attr (20 bytes of UAPI payload, R2): `repr(C)` pads to
 /// 24, so the kernel length is explicit ([`PIN_ATTR_LEN`]).
 #[repr(C)]
@@ -821,46 +803,7 @@ struct PinAttr {
     path_fd: i32,
 }
 
-/// Bytes handed to the kernel for pin: exactly 20 (R2 — 16 → EPERM,
-/// 24 → EINVAL on the K0 host).
-const PIN_ATTR_LEN: u32 = 20;
-
 const _: () = assert!(size_of::<PinAttr>() == 24);
-
-/// Raw `BPF_OBJ_PIN`; returns 0 or -1 (see `last_errno`).
-///
-/// Crate-private: reached only via [`pin_fd`].
-pub(crate) fn obj_pin_raw(fd: RawFd, path: &CString) -> c_long {
-    // SAFETY: `attr` is a live stack struct; `path` outlives the syscall.
-    unsafe {
-        let mut attr = PinAttr {
-            pathname: path.as_ptr() as u64,
-            bpf_fd: fd as u32,
-            file_flags: 0,
-            path_fd: 0,
-        };
-        bpf(BPF_OBJ_PIN, (&raw mut attr).cast::<c_void>(), PIN_ATTR_LEN)
-    }
-}
-
-/// Pin `fd` at `dir/name` after the [`check_pin_name`] gate (R2/R3).
-/// The caller owns cleanup (unlink); pins are outside RAII by design.
-pub fn pin_fd(fd: &OwnedFd, dir: &Path, name: &str) -> Result<(), LoaderError> {
-    check_pin_name(name)?;
-    let full = dir.join(name);
-    let path = CString::new(full.as_os_str().as_bytes()).map_err(|_| LoaderError::Io {
-        stage: "obj_pin",
-        detail: "pin path is not NUL-safe".to_owned(),
-    })?;
-    let ret = obj_pin_raw(fd.as_raw_fd(), &path);
-    if ret < 0 {
-        return Err(LoaderError::Io {
-            stage: "obj_pin",
-            detail: format!("{}: errno {}", full.display(), last_errno()),
-        });
-    }
-    Ok(())
-}
 
 /// Verifier-log tail: bytes first (never panics on char boundaries).
 fn log_tail(log: &[u8]) -> String {
@@ -872,7 +815,7 @@ fn log_tail(log: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_CAP, check_pin_name, fsession_einval_hint, in_parallel, load_or_explain};
+    use super::{LOG_CAP, fsession_einval_hint, in_parallel, load_or_explain};
     use crate::bpfloader::LoaderError;
 
     #[test]
@@ -929,35 +872,6 @@ mod tests {
         assert!(hinted.starts_with("processed 0 insns"), "{hinted}");
         let plain = fsession_einval_hint(libc::EPERM, "log".to_owned());
         assert_eq!(plain, "log");
-    }
-
-    #[test]
-    fn pin_gate_rejects_dotted_names_typed() {
-        // R3: bpffs refuses dotted names (EPERM); the loader rejects
-        // them typed before any syscall (unprivileged).
-        for name in ["kcrypto.prog", "a.b.c", ".", "KCFG.0"] {
-            assert!(
-                matches!(check_pin_name(name), Err(LoaderError::BadPinName { .. })),
-                "{name} must be BadPinName"
-            );
-        }
-    }
-
-    #[test]
-    fn pin_gate_rejects_empty_slash_nul() {
-        for name in ["", "a/b", "a\0b", "/abs"] {
-            assert!(
-                matches!(check_pin_name(name), Err(LoaderError::BadPinName { .. })),
-                "{name:?} must be BadPinName"
-            );
-        }
-    }
-
-    #[test]
-    fn pin_gate_accepts_kcrypto_names() {
-        for name in ["KCFG", "KAGG", "KTOT", "KIDN", "KRING", "kcrypto-link-0"] {
-            assert!(check_pin_name(name).is_ok(), "{name} must pass");
-        }
     }
 }
 

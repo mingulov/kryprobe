@@ -49,7 +49,7 @@ use kryprobe_privilege::kcrypto_lifecycle::profile::{
     ConfigVerifyError, LCFG_VALUE_LEN, LIFECYCLE_MAPS, LifecycleProfile, SessionBusy,
     acquire_kcrypto_session, disarm_config_bytes, expected_points, lifecycle_config_bytes,
     manifest, max_programs, missing_required_points, parse_lifecycle_object, required_gate_error,
-    section_allowed, validate_lifecycle_config, validate_member, verify_lifecycle_config_bytes,
+    section_allowed, validate_lifecycle_config, verify_lifecycle_config_bytes,
 };
 
 #[test]
@@ -548,24 +548,6 @@ fn f1_lcfg_value_len_matches_manifest() {
         lifecycle_config_bytes(&test_offsets(), 16, true).len(),
         LCFG_VALUE_LEN
     );
-}
-
-#[test]
-fn h01_member_validator_bounds_widths_and_overflow() {
-    // (struct_size, offset, width): in-bounds scalars pass; zero width,
-    // non-power widths, overruns and offset+width overflow refuse.
-    assert!(validate_member(64, 0, 8).is_ok());
-    assert!(validate_member(64, 56, 8).is_ok());
-    assert!(validate_member(64, 0, 1).is_ok());
-    assert!(validate_member(64, 0, 2).is_ok());
-    assert!(validate_member(64, 0, 4).is_ok());
-    assert!(validate_member(64, 0, 0).is_err());
-    assert!(validate_member(64, 0, 3).is_err());
-    assert!(validate_member(64, 0, 16).is_err());
-    assert!(validate_member(64, 57, 8).is_err());
-    assert!(validate_member(64, 64, 1).is_err());
-    assert!(validate_member(64, u32::MAX, 8).is_err());
-    assert!(validate_member(u32::MAX, u32::MAX - 3, 8).is_err());
 }
 
 // ---------------------------------------------------------------------------

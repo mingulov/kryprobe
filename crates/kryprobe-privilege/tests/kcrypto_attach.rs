@@ -12,8 +12,7 @@
 
 use kryprobe_privilege::attach::attach_tracing;
 use kryprobe_privilege::bpfloader::{
-    KCRYPTO_MAPS, LoaderError, ParsedProg, PointStatus, check_pin_name, load_kcrypto,
-    parse_kcrypto_object, pin_fd,
+    KCRYPTO_MAPS, LoaderError, ParsedProg, PointStatus, load_kcrypto, parse_kcrypto_object,
 };
 use kryprobe_privilege::btf_resolve::{
     KCRYPTO_CORE_PROGRAMS, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
@@ -324,18 +323,6 @@ fn refuses_damaged_objects() {
         damaged[at] ^= 0xff;
         let _ = parse_kcrypto_object(&damaged);
     }
-}
-
-#[test]
-fn rejects_dotted_pin_name() {
-    // R3, before any syscall (runs unprivileged).
-    for name in ["kcrypto.prog", "KCFG.0"] {
-        assert!(
-            matches!(check_pin_name(name), Err(LoaderError::BadPinName { .. })),
-            "{name} must be BadPinName"
-        );
-    }
-    assert!(check_pin_name("KCFG").is_ok());
 }
 
 /// Live BTF available (unprivileged read)? Honest-skip gate for the
@@ -741,114 +728,4 @@ fn attach_all_points() {
     // Detach: RAII drop (links first, then progs/maps); assert clean.
     drop(links);
     drop(loaded);
-}
-
-/// Our bpffs pin dir (pid-suffixed: never collides, never shared).
-fn pin_dir() -> PathBuf {
-    PathBuf::from("/sys/fs/bpf").join(format!("k1t1probe-{}", std::process::id()))
-}
-
-/// Unlink guard: the pin file + dir vanish on all paths (RAII cleanup
-/// for the bpffs side, which pins escape by design).
-struct UnpinGuard {
-    file: PathBuf,
-    dir: PathBuf,
-}
-
-impl Drop for UnpinGuard {
-    fn drop(&mut self) {
-        std::fs::remove_file(&self.file).ok();
-        std::fs::remove_dir(&self.dir).ok();
-    }
-}
-
-#[test]
-#[ignore = "needs root: scripts/root-tests.py"]
-fn pin_roundtrip_proves_r2_and_cleanup() {
-    if !is_root() {
-        println!("SKIP: kcrypto pin roundtrip requires root (euid != 0)");
-        return;
-    }
-    if !btf_available() {
-        println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
-        return;
-    }
-    let bytes = kcrypto_bytes();
-    // Same bringup the production loader computes (tier-1 MJ-2).
-    // A refused bringup is correct product behavior — production
-    // refuses the session — so the roundtrip skips, never fails
-    // (tier-1 round-13 S-MAJOR-2, mirrors `attach_all_points`).
-    let bringup = match resolve_kcrypto_bringup() {
-        Ok(bringup) => bringup,
-        Err(err) => {
-            println!("SKIP: pin roundtrip needs a usable bringup, refused on this kernel: {err}");
-            return;
-        }
-    };
-    let entries = all_attach_ids(&bringup.core.ids, &bringup.route.ids);
-    // Zero-validated skip (tier-1 round-13 S-MAJOR-4, mirrors
-    // `attach_all_points` above): an empty entry list refuses in
-    // `load_kcrypto`, where production correctly refuses earlier
-    // with `NoPointAttached`.
-    if entries.is_empty() {
-        println!("SKIP: pin roundtrip needs ≥1 validated hook (none on this kernel)");
-        return;
-    }
-    let (loaded, _) = match load_kcrypto(&bytes, &entries) {
-        Ok(pair) => pair,
-        // Total staged refusal: production refuses with
-        // `NoPointAttached`, so the roundtrip skips (tier-1
-        // round-13 S-MAJOR-2); structural failures still fail.
-        // Map-creation denial skips the same way (tier-1
-        // round-14 U-MINOR-3: production `Load->Denied`).
-        Err(LoaderError::LoadFailed { stage, errno, log }) => {
-            println!(
-                "SKIP: pin roundtrip needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
-            );
-            return;
-        }
-        Err(LoaderError::MapFailed { stage, errno }) => {
-            println!(
-                "SKIP: pin roundtrip needs creatable maps (map creation denied: {stage} errno {errno})"
-            );
-            return;
-        }
-        Err(err) => panic!("load for pin roundtrip failed: {err}"),
-    };
-    // Dotted names reject typed even as root (no syscall attempted).
-    assert!(
-        matches!(
-            pin_fd(
-                &loaded.maps.config,
-                Path::new("/sys/fs/bpf"),
-                "kcrypto.prog"
-            ),
-            Err(LoaderError::BadPinName { .. })
-        ),
-        "dotted pin must be BadPinName"
-    );
-    let dir = pin_dir();
-    if let Err(err) = std::fs::create_dir(&dir) {
-        let errno = err.raw_os_error().unwrap_or(0);
-        if [libc::EPERM, libc::EACCES, libc::EROFS].contains(&errno) {
-            println!("SKIP: bpffs not writable (errno {errno})");
-            return;
-        }
-        panic!("cannot create pin dir {}: {err}", dir.display());
-    }
-    {
-        let _guard = UnpinGuard {
-            file: dir.join("KCFG"),
-            dir: dir.clone(),
-        };
-        // R2: the 20-byte pin attr lands the map; R3: the dot-free name.
-        pin_fd(&loaded.maps.config, &dir, "KCFG")
-            .unwrap_or_else(|err| panic!("pin KCFG failed: {err}"));
-        assert!(dir.join("KCFG").exists(), "pin file must exist after pin");
-    } // Guard drops: pin file + dir unlinked on all paths.
-    assert!(
-        !dir.exists(),
-        "pin dir must be gone after cleanup: {}",
-        dir.display()
-    );
 }

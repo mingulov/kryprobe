@@ -112,7 +112,6 @@ define_id!(ImplementationId, u64, "implementation");
 define_id!(ObservationId, u64, "observation");
 define_id!(CorrelationId, u64, "correlation");
 define_id!(PlanGeneration, u32, "plan_generation");
-define_id!(ProcessGeneration, u64, "process_generation");
 
 /// Session-scoped observation ID issuer.
 ///

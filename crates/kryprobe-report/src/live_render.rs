@@ -18,41 +18,6 @@ use kryprobe_core::evidence::{
 };
 use std::collections::BTreeMap;
 
-/// Every payload key watch reads, top-level and nested under `counts`
-/// (1B-H3: keep in sync with the readers below — the
-/// `payload_contract` test proves the producer emits all of these).
-pub const WATCH_READ_KEYS: &[&str] = &[
-    K::ROW,
-    K::FAMILY,
-    K::OP,
-    K::RESULT,
-    K::ALGORITHM,
-    K::DRIVER,
-    K::CONTEXT,
-    K::COUNTS,
-    K::CALLS,
-    K::OK,
-    K::QUEUED,
-    K::ERRORS,
-    K::BYTES,
-    K::KEY_HASH,
-    K::TGID,
-    K::COMM,
-    K::UID,
-    K::ORIGIN,
-    K::ID,
-    K::TERMINAL,
-    K::STATUS,
-    K::DURATION_NS,
-    K::FAMILY,
-    K::CRYPTLEN,
-    K::ASSOCLEN,
-    K::AUTHSIZE,
-    K::TFM_FLAGS,
-    K::TFM_FLAGS_STATE,
-    K::SETKEY_PRESENCE,
-];
-
 /// Exact table header (brief-exact column set).
 const HEADER: &str = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS";
 

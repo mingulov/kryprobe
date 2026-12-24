@@ -43,10 +43,9 @@ use kryprobe_privilege::workload_launch::{
 };
 use kryprobe_report::sanitize_cell;
 use kryprobe_report::workload::{
-    AssemblyInput, CoverageLevel, GroupBy, LifecycleEvidenceError, LifecycleEvidenceKey,
-    MetadataAvailability, NativeIdentity, ReportCoverage, ReportRowInput, ReportVersion,
-    WindowState, WorkloadBuildError, WorkloadReport, WorkloadSelector as ReportSelector,
-    WorkloadWindow, assemble, attach_proven_lifecycle_evidence, proven_lifecycle_evidence,
+    AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
+    ReportRowInput, ReportVersion, WindowState, WorkloadBuildError, WorkloadReport,
+    WorkloadSelector as ReportSelector, WorkloadWindow, assemble,
 };
 use kryprobe_report::{AttachCoverage, ReadinessReceipt};
 use std::collections::HashMap;
@@ -256,10 +255,6 @@ pub enum WorkloadError {
     Build(WorkloadBuildError),
     /// Scoped partition computation failed.
     Scope(String),
-    /// Proven lifecycle pairing refused (incoherent evidence, a
-    /// partial/mistyped carried tuple, or a duplicated claim).
-    /// Diagnostics are static: they name the rule, never input bytes.
-    LifecycleEvidence(LifecycleEvidenceError),
     /// Two KCTX rows share one `(kh, tgid)` and both reach into the
     /// `live_since` split or its read: the boundary calls cannot attribute to
     /// either row (cgroup migration or tgid reuse across the
@@ -288,7 +283,6 @@ impl std::fmt::Display for WorkloadError {
             Self::SessionMintFailed => write!(f, "cannot mint a workload session id"),
             Self::Build(err) => write!(f, "workload report refused: {err}"),
             Self::Scope(detail) => write!(f, "scoped partition failed: {detail}"),
-            Self::LifecycleEvidence(err) => write!(f, "proven lifecycle pairing refused: {err}"),
             Self::AmbiguousLiveBoundary { kh, tgid } => write!(
                 f,
                 "two context rows share row hash {kh} and tgid {tgid} across the live boundary"
@@ -684,18 +678,6 @@ fn status_is_attributed(status: AttributionStatus) -> bool {
     )
 }
 
-/// Fold joined rows plus resolutions into typed assembly input rows.
-/// Rows without a resolution stay explicitly unresolved in their own
-/// context rows — never promoted, never merged, never host rows.
-/// Without a length bundle every row carries the absent default
-/// (frozen v2/v3 bytes — never a guessed sum).
-pub fn input_rows(
-    rows: &[JoinedRow],
-    resolutions: &HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)>,
-) -> Vec<ReportRowInput> {
-    input_rows_joined(rows, resolutions, None)
-}
-
 /// Fold joined rows plus resolutions into typed assembly input rows
 /// with P2/P3 evidence: `Some` join derives per-row AEAD lengths
 /// and key length through [`LenJoin::evidence_for`] (the live v4
@@ -752,42 +734,6 @@ fn has_length_evidence(row: &ReportRowInput) -> bool {
             row.key_length,
             KeyLenState::Unknown(reason) if reason != KeyLenUnknownReason::RekeyMixed
         )
-}
-
-/// Attach PROVED lifecycle transform evidence onto assembly rows
-/// (round-3 I1 new caller): `lifecycle_obs` are decoded lifecycle
-/// observations; only observations whose capture record carried the
-/// full accounting tuple pair, by exact accounting-key equality
-/// (mechanism `capture_accounting_key` in the report layer).
-/// Observations without a carried tuple join nothing — their rows
-/// keep the explicit unknown defaults. Coverage rule (tier-2 V1, in
-/// the report layer): one observation proves exactly one call, so
-/// only single-call rows gain evidence; multi-call rows keep their
-/// explicit unknown defaults. Returns the accounting keys that
-/// gained evidence, in row order.
-pub fn attach_proven_tfm_evidence(
-    rows: &mut [ReportRowInput],
-    lifecycle_obs: &[NativeObservation],
-) -> Result<Vec<LifecycleEvidenceKey>, WorkloadError> {
-    let evidence =
-        proven_lifecycle_evidence(lifecycle_obs).map_err(WorkloadError::LifecycleEvidence)?;
-    Ok(attach_proven_lifecycle_evidence(rows, &evidence))
-}
-
-/// Fold joined rows plus resolutions into typed assembly rows with
-/// length evidence AND proved lifecycle evidence: the
-/// [`input_rows_joined`] fold, then [`attach_proven_tfm_evidence`].
-/// An empty `lifecycle_obs` slice is the honest no-capture shape
-/// (every row keeps its absent-default unknowns).
-pub fn input_rows_paired(
-    rows: &[JoinedRow],
-    resolutions: &HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)>,
-    join: Option<&LenJoin>,
-    lifecycle_obs: &[NativeObservation],
-) -> Result<Vec<ReportRowInput>, WorkloadError> {
-    let mut out = input_rows_joined(rows, resolutions, join);
-    attach_proven_tfm_evidence(&mut out, lifecycle_obs)?;
-    Ok(out)
 }
 
 /// Metadata coverage for one session: unavailable availability
@@ -1853,7 +1799,7 @@ mod tests {
         // Raw-ID capture (no helper): rows stay unresolved, the ledger
         // exports the gap with unknown 0, the exit names partial.
         let (capture, _) = capture_two_rows();
-        let rows = input_rows(&capture.rows, &HashMap::new());
+        let rows = input_rows_joined(&capture.rows, &HashMap::new(), None);
         assert_eq!(rows.len(), 2);
         for row in &rows {
             assert_eq!(row.identity, WorkloadIdentity::none());
@@ -1877,114 +1823,6 @@ mod tests {
         let text = report.render_text();
         assert!(text.contains("gap unreconciled"), "{text}");
         assert!(text.contains("unavailable (no_principal)"), "{text}");
-    }
-
-    fn paired_lifecycle_obs(pair: Option<(u64, u64, u32, u32, u64)>) -> NativeObservation {
-        use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
-        use kryprobe_core::evidence::{IntegrityRef, NativeResult};
-        use kryprobe_core::ids::ObservationId;
-        let (kh, cgroup, tgid, uid, start_ns) = match pair {
-            Some((kh, cgroup, tgid, uid, start_ns)) => (
-                serde_json::json!(kh),
-                serde_json::json!(cgroup),
-                serde_json::json!(tgid),
-                serde_json::json!(uid),
-                serde_json::json!(start_ns),
-            ),
-            None => (
-                serde_json::Value::Null,
-                serde_json::Value::Null,
-                serde_json::Value::Null,
-                serde_json::Value::Null,
-                serde_json::Value::Null,
-            ),
-        };
-        NativeObservation {
-            id: ObservationId::new(1),
-            backend: BackendId::KCrypto,
-            target: None,
-            object: None,
-            implementation: None,
-            phase: EvidencePhase::Completed,
-            call_kind: CallKind::Operation,
-            operation_class: OperationClass::Unknown,
-            native_name: None,
-            native_code: None,
-            native_result: NativeResult::KCrypto { status: 0 },
-            started_ns: None,
-            ended_ns: None,
-            correlation: None,
-            integrity: IntegrityRef::new(0),
-            backend_payload: serde_json::json!({
-                "row": "lifecycle",
-                "tfm_flags": 0,
-                "tfm_flags_state": "known_fips_false",
-                "setkey_presence": "successful",
-                "pair_kh": kh,
-                "pair_cgroup": cgroup,
-                "pair_tgid": tgid,
-                "pair_uid": uid,
-                "pair_start_ns": start_ns,
-            }),
-        }
-    }
-
-    #[test]
-    fn proven_pairing_attaches_only_carried_tuple_rows() {
-        let (capture, _) = capture_two_rows();
-        let plain = input_rows(&capture.rows, &HashMap::new());
-        let key0 = plain[0].context.accounting_key();
-        let paired = paired_lifecycle_obs(Some(key0));
-        let unprovable = paired_lifecycle_obs(None);
-        // Tier-2 V1: the capture rows hold 20 and 10 calls, so one
-        // observation proves neither row's population — both stay
-        // explicitly unknown and no key attaches.
-        let mut uncovered = input_rows(&capture.rows, &HashMap::new());
-        let attached = attach_proven_tfm_evidence(&mut uncovered, &[paired.clone(), unprovable])
-            .expect("proven pairing folds");
-        assert!(
-            attached.is_empty(),
-            "multi-call rows gain no evidence: {attached:?}"
-        );
-        for row in &uncovered {
-            assert_eq!(row.tfm_flags, TfmFlagsState::unknown_default());
-            assert_eq!(row.setkey_presence, SetkeyPresence::UnknownLifetime);
-        }
-        // Positive control: the same observation fully covers a
-        // single-call row, so measured zero arrives via the caller.
-        let mut single = capture.rows.clone();
-        single[0].calls = 1;
-        let out = input_rows_paired(
-            &single,
-            &HashMap::new(),
-            None,
-            std::slice::from_ref(&paired),
-        )
-        .expect("proven pairing folds");
-        assert_eq!(
-            out[0].tfm_flags,
-            TfmFlagsState::Known {
-                flags: 0,
-                fips_compliance: Some(false),
-            },
-            "measured zero arrives via the new caller"
-        );
-        assert_eq!(out[0].setkey_presence, SetkeyPresence::Successful);
-        assert_eq!(out[1].tfm_flags, TfmFlagsState::unknown_default());
-        assert_eq!(out[1].setkey_presence, SetkeyPresence::UnknownLifetime);
-
-        let mut bad = paired;
-        bad.backend_payload["pair_kh"] = serde_json::json!("sekrit-pairing-canary-91c2");
-        let err = input_rows_paired(&capture.rows, &HashMap::new(), None, &[bad])
-            .expect_err("mistyped pairing tuple refuses");
-        assert_eq!(
-            err,
-            WorkloadError::LifecycleEvidence(LifecycleEvidenceError::BadPairingKey)
-        );
-        assert!(
-            !format!("{err}").contains("sekrit-pairing-canary-91c2"),
-            "refusal leaves no input bytes: {err}"
-        );
     }
 
     fn asserted_response() -> SnapshotResponse {
@@ -2050,7 +1888,7 @@ mod tests {
         assert!(response.errors.is_empty());
         let resolutions = resolutions_from_response(&response);
         assert_eq!(resolutions.len(), 2);
-        let rows = input_rows(&capture.rows, &resolutions);
+        let rows = input_rows_joined(&capture.rows, &resolutions, None);
         // Cgroup 42 asserted; cgroup 43 explicitly unresolved.
         assert!(rows[0].identity.is_resolved());
         assert_eq!(rows[0].evidence.status, AttributionStatus::Asserted);
@@ -2216,7 +2054,7 @@ mod tests {
             0,
         )
         .expect("joins");
-        let rows = input_rows(&capture.rows, &HashMap::new());
+        let rows = input_rows_joined(&capture.rows, &HashMap::new(), None);
         let mut obs = agg_obs(1, "sk", "encrypt", "ok", "a", "d", "process", 1, 1, 1, 0, 0);
         obs.backend_payload["key_hash"] = serde_json::json!(7u64);
         let partition = scope_for_filter(&rows, &[obs], 5).expect("scopes");
@@ -2332,7 +2170,7 @@ mod tests {
             0,
         )
         .expect("joins");
-        let rows = input_rows(&capture.rows, &HashMap::new());
+        let rows = input_rows_joined(&capture.rows, &HashMap::new(), None);
         assert_eq!(
             scope_for_filter(&rows, &[], 5),
             Err(WorkloadError::ObservationMissing(7))
@@ -2409,7 +2247,7 @@ mod tests {
             0,
         )
         .expect("joins");
-        let rows = input_rows(&capture.rows, &HashMap::new());
+        let rows = input_rows_joined(&capture.rows, &HashMap::new(), None);
         let report = assemble_two_rows(&capture, rows);
         let bytes = report.to_json_bytes().expect("encodes");
         let text = String::from_utf8(bytes).expect("utf-8");
@@ -2639,7 +2477,7 @@ mod tests {
     #[test]
     fn receipts_force_complete_to_v4() {
         let (capture, _) = split_fixture();
-        let rows = input_rows(&capture.rows, &HashMap::new());
+        let rows = input_rows_joined(&capture.rows, &HashMap::new(), None);
         let sum: u64 = rows.iter().map(|row| row.calls).sum();
         let report = assemble_live(LiveAssembly {
             session_id: SESSION.to_string(),
@@ -3192,7 +3030,7 @@ mod tests {
             },
         )
         .expect("splits");
-        let rows = input_rows(&split.rows, &HashMap::new());
+        let rows = input_rows_joined(&split.rows, &HashMap::new(), None);
         // Unscoped partition over split rows: measured only.
         let sum: u64 = rows.iter().map(|row| row.calls).sum();
         assert_eq!(sum, 90);
@@ -3244,7 +3082,7 @@ mod tests {
                 ),
             ),
         );
-        let rows = input_rows(&capture.rows, &resolutions);
+        let rows = input_rows_joined(&capture.rows, &resolutions, None);
         (capture, rows)
     }
 
@@ -3395,7 +3233,10 @@ mod tests {
             ),
         ];
         let capture = crate::fixtures::workload_capture(rows.to_vec(), 30);
-        let report = assemble_two_rows(&capture, input_rows(&capture.rows, &resolutions));
+        let report = assemble_two_rows(
+            &capture,
+            input_rows_joined(&capture.rows, &resolutions, None),
+        );
         let text = report.render_text_with_names(&merged);
         let row_a = text
             .lines()
@@ -3561,11 +3402,14 @@ mod tests {
             names.bind_triple(1000 + i, 2000 + i as u32, 555);
         }
         let capture = crate::fixtures::workload_capture(rows, 65);
-        let report = assemble_two_rows(&capture, input_rows(&capture.rows, &resolutions));
+        let report = assemble_two_rows(
+            &capture,
+            input_rows_joined(&capture.rows, &resolutions, None),
+        );
         assert_eq!(report.rows.len(), 65);
         let finished = WorkloadFinish {
             report,
-            rows: input_rows(&capture.rows, &resolutions),
+            rows: input_rows_joined(&capture.rows, &resolutions, None),
             diagnostics: None,
             display_names: Some(names),
         };

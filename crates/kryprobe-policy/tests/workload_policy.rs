@@ -794,23 +794,6 @@ fn empty_or_oversize_runtime_refuses() {
 }
 
 #[test]
-fn unsupported_selector_kinds_refuse() {
-    // Pod, runtime, subtree, and name selectors refuse explicitly in
-    // M1 (M2+ work); no silent fallback to another scope.
-    for kind in [
-        "pod",
-        "pod-uid",
-        "runtime",
-        "subtree",
-        "name",
-        "cgroup-path",
-    ] {
-        let err = WorkloadSelector::unsupported_kind(kind);
-        assert_eq!(err.exit_intent(), 2, "kind {kind}");
-    }
-}
-
-#[test]
 fn container_selector_without_lifetime_matches_any_lifetime() {
     // Frozen by `matching-violation.json`: the lifetime-less
     // selector matches the lifetime-a row (matched=20) while the
@@ -849,7 +832,6 @@ fn container_selector_lifetime_refuses() {
     // change scope).
     let err = WorkloadSelector::container(RUNTIME, ID_A, Some("lifetime-a"))
         .expect_err("lifetime-bearing selector refuses");
-    assert_eq!(err.exit_intent(), 2);
     assert!(
         !err.to_string().contains("lifetime-a"),
         "refusal withholds input bytes: {err}"

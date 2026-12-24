@@ -964,19 +964,6 @@ impl LifecycleSensor {
         ))
     }
 
-    /// Current lifecycle state (M1 protocol position).
-    #[must_use]
-    pub fn sensor_state(&self) -> SensorState {
-        self.state
-    }
-
-    /// Pre-arm identity baseline (M2 receipts: kernel prog/map/link
-    /// ids; the H4 exclusion matches foreign links against these).
-    #[must_use]
-    pub fn baseline_identity(&self) -> &SensorIdentity {
-        &self.baseline
-    }
-
     /// Drain once: walk newly produced records (at most `budget`
     /// visits), ingest them, advance the consumer. Live walk (H1: no
     /// snapshot, no per-drain alloc) + [`SensorCore::ingest_records`];
@@ -1089,13 +1076,6 @@ impl LifecycleSensor {
                 },
             )
             .map_err(LedgerError::Misses)
-    }
-
-    /// Ring positions `(consumer, producer)` for stage receipts (M2:
-    /// arm/drains/disarm ring-position snapshots).
-    #[must_use]
-    pub fn ring_positions(&self) -> (u64, u64) {
-        (self.consumer, self.area.producer())
     }
 
     /// Wait for new ring activity while retaining the sensor's sole

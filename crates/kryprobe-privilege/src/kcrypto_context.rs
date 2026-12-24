@@ -1,35 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! P6 task-lifetime contexts: submitter, execution, completion.
+//! Who asked for a request, where it ran and where it completed, and the
+//! filters over that. Each of the three can be unknown, and then says so.
 //!
-//! Pure correlation logic over task identity plus best-effort userspace
-//! lifetime reads (`/proc` start markers). No BPF/ABI/wire surface here:
-//! the frozen BPF programs emit what they emit, and this module qualifies
-//! what userspace may claim about it.
-//!
-//! Rules (task record items 2–4, ADR session-envelope draft):
-//!
-//! - A task lifetime keys on pid + start marker. Same pid with a
-//!   different marker is a NEW lifetime ([`LifetimeVerdict::Reused`]);
-//!   a missing marker is explicit [`LifetimeVerdict::Unknown`], never a
-//!   guess. Mutable fields (comm/uid/cgroup) mark drift, never identity.
-//! - Submitter, execution, and completion contexts are captured
-//!   independently. Any may be unavailable; unavailability is explicit.
-//! - Worker PID or stack text alone never establishes original user
-//!   causality: a worker names an origin only through a proved handoff
-//!   edge. A softirq execution never inherits the interrupted task as
-//!   its origin.
-//! - Filters run AFTER identity/correlation ingestion, per request. An
-//!   admitted completion follows its request even when the landing task
-//!   fails the submitter filter. Unknown fields resolve through the
-//!   filter's explicit [`UnknownPolicy`]; filtered and unknown
-//!   populations tally separately.
-//!
-//! Privacy: contexts carry pids, start markers, comm/uid/cgroup scalars,
-//! and stack *markers* (missing/sampled/full — never raw IPs, never raw
-//! kernel pointers).
-
-use kryprobe_abi::kcrypto_agg::{KWhoKey, VWho};
-use std::fmt::Write as _;
+//! - A task is a PID and its start time: a reused PID is another task.
+//! - A PID of a worker or a stack never proves who asked for the work.
+//! - Filters run after requests are matched. The completion of an admitted
+//!   request belongs to it wherever it ran. Fields that are unknown follow
+//!   [`UnknownPolicy`] and are counted apart.
 
 /// One userspace task lifetime: a pid/tgid plus the `/proc` start-time
 /// marker that discriminates PID reuse.
@@ -42,36 +19,6 @@ pub struct TaskLifetime {
     /// `/proc/<pid>/stat` field-22 start time, clock ticks since boot.
     /// `None` means unobserved — an unqualified lifetime, never joined.
     pub start_marker: Option<u64>,
-}
-
-/// Join verdict between two [`TaskLifetime`] observations believed to
-/// share a pid key. Guides correlation joins only; cross-pid pairs are
-/// out of scope ([`LifetimeVerdict::Unknown`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LifetimeVerdict {
-    /// Same pid, same observed start marker: the same lifetime.
-    Same,
-    /// Same pid, different observed markers: PID reuse — a NEW
-    /// lifetime that must never join with the old one.
-    Reused,
-    /// Unqualified: either marker missing, or the pair is not
-    /// pid-keyed. Explicit unknown, never a guess either way.
-    Unknown,
-}
-
-impl TaskLifetime {
-    /// Correlates two observations of (allegedly) one pid.
-    #[must_use]
-    pub fn verdict_against(&self, other: &Self) -> LifetimeVerdict {
-        if self.pid != other.pid {
-            return LifetimeVerdict::Unknown;
-        }
-        match (self.start_marker, other.start_marker) {
-            (Some(a), Some(b)) if a == b => LifetimeVerdict::Same,
-            (Some(_), Some(_)) => LifetimeVerdict::Reused,
-            _ => LifetimeVerdict::Unknown,
-        }
-    }
 }
 
 /// Best-effort start-marker read for `pid`: `/proc/<pid>/stat` field 22
@@ -112,24 +59,6 @@ pub enum StackMarker {
     Full,
 }
 
-impl StackMarker {
-    /// Whether frames may be attached at all.
-    #[must_use]
-    pub fn has_frames(self) -> bool {
-        !matches!(self, Self::Missing)
-    }
-
-    /// Closed wire word for the marker.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Sampled => "sampled",
-            Self::Full => "full",
-        }
-    }
-}
-
 /// The task lifetime that issued the call, plus first-seen identity
 /// scalars. Every scalar is optional: unknown stays `None`, never
 /// zero-filled.
@@ -150,19 +79,6 @@ pub struct SubmitterContext {
     pub ppid: Option<u32>,
     /// Stack evidence marker.
     pub stack: StackMarker,
-}
-
-/// Mutable-field drift between two snapshots of one lifetime key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Drift {
-    /// The pid + marker key still joins ([`LifetimeVerdict::Same`]).
-    pub same_lifetime: bool,
-    /// `comm` moved (rename).
-    pub comm_changed: bool,
-    /// `uid` moved.
-    pub uid_changed: bool,
-    /// `cgroup` moved.
-    pub cgroup_changed: bool,
 }
 
 /// A decoded api-returns who row for filter-time identity rebuild:
@@ -192,44 +108,6 @@ pub struct DecodedWhoRow<'a> {
 }
 
 impl SubmitterContext {
-    /// Builds a submitter from an api-returns who row: the key's tgid
-    /// plus the value's last-writer tid/comm and first-seen
-    /// uid/cgroup/ppid/stack. `start_marker` is the userspace
-    /// [`read_start_marker`] read for the tid (`None` when the task is
-    /// already gone — the lifetime is unqualified then, never guessed).
-    ///
-    /// Shape notes (frozen BPF, honest mapping): `comm` truncates at the
-    /// first NUL (lossy — kernel bytes, never trusted as UTF-8);
-    /// `ppid` 0 means the chase failed (`None`); `stack` negative is
-    /// the raw helper errno ([`StackMarker::Missing`]) while a
-    /// non-negative id is first-seen-only ([`StackMarker::Sampled`] —
-    /// one stack sampled for the row's whole population, never
-    /// per-observation).
-    #[must_use]
-    pub fn from_who(key: &KWhoKey, val: &VWho, start_marker: Option<u64>) -> Self {
-        let comm_len = val
-            .comm
-            .iter()
-            .position(|b| *b == 0)
-            .unwrap_or(val.comm.len());
-        Self {
-            lifetime: TaskLifetime {
-                pid: val.tid,
-                tgid: key.tgid,
-                start_marker,
-            },
-            comm: Some(String::from_utf8_lossy(&val.comm[..comm_len]).into_owned()),
-            uid: Some(val.uid),
-            cgroup: Some(val.cgroup),
-            ppid: if val.ppid == 0 { None } else { Some(val.ppid) },
-            stack: if val.stack < 0 {
-                StackMarker::Missing
-            } else {
-                StackMarker::Sampled
-            },
-        }
-    }
-
     /// Builds a submitter from a DECODED who row (filter-time sibling
     /// of [`from_who`](Self::from_who)): the identical scalar mapping
     /// (ppid 0 unqualifies, negative stack is missing, non-negative
@@ -259,19 +137,6 @@ impl SubmitterContext {
             },
         }
     }
-
-    /// Compares two snapshots: the lifetime key decides the join,
-    /// mutable fields report drift. A reused or unqualified key sets
-    /// `same_lifetime: false` — drift flags alone never re-key.
-    #[must_use]
-    pub fn drift_against(&self, other: &Self) -> Drift {
-        Drift {
-            same_lifetime: self.lifetime.verdict_against(&other.lifetime) == LifetimeVerdict::Same,
-            comm_changed: self.comm != other.comm,
-            uid_changed: self.uid != other.uid,
-            cgroup_changed: self.cgroup != other.cgroup,
-        }
-    }
 }
 
 /// Where an op body (or terminal edge) ran.
@@ -297,16 +162,6 @@ pub enum ExecutionKind {
     Unknown,
 }
 
-/// What origin a context may claim. There are exactly two answers:
-/// proved, or explicitly unavailable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OriginClaim {
-    /// Proved originator lifetime.
-    Proved(TaskLifetime),
-    /// No proved origin (missing handoff, softirq, unobserved).
-    Unavailable,
-}
-
 /// Execution context: where the op body ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionContext {
@@ -330,39 +185,6 @@ impl ExecutionContext {
     pub fn unknown() -> Self {
         Self {
             kind: ExecutionKind::Unknown,
-        }
-    }
-
-    /// The origin this execution may claim. Only a process execution
-    /// names itself, and only a worker WITH a proved handoff names its
-    /// originator; softirq and unknown never name an origin. A claimed
-    /// lifetime WITHOUT a start marker is unqualified (P6-N7: a
-    /// missing lifetime marker stays unavailable, never proved —
-    /// the same qualification the lifetime join applies).
-    #[must_use]
-    pub fn origin(&self) -> OriginClaim {
-        match self.kind {
-            ExecutionKind::Process(lifetime) if lifetime.start_marker.is_some() => {
-                OriginClaim::Proved(lifetime)
-            }
-            ExecutionKind::Worker {
-                handoff: Some(origin),
-                ..
-            } if origin.start_marker.is_some() => OriginClaim::Proved(origin),
-            ExecutionKind::Process(_)
-            | ExecutionKind::Worker { .. }
-            | ExecutionKind::SoftIrq { .. }
-            | ExecutionKind::Unknown => OriginClaim::Unavailable,
-        }
-    }
-
-    /// The interrupted task, for softirq executions that observed one.
-    /// Context for display, never an origin claim.
-    #[must_use]
-    pub fn interrupted_task(&self) -> Option<TaskLifetime> {
-        match self.kind {
-            ExecutionKind::SoftIrq { interrupted } => interrupted,
-            _ => None,
         }
     }
 }
@@ -433,15 +255,6 @@ impl RequestContext {
             rule_version: rule_version.to_owned(),
             consumer_label: None,
         }
-    }
-
-    /// Relabels for a consumer view. The label is informational: the
-    /// original evidence/rule versions are preserved behind it, never
-    /// overwritten.
-    #[must_use]
-    pub fn with_consumer_label(mut self, label: &str) -> Self {
-        self.consumer_label = Some(label.to_owned());
-        self
     }
 }
 
@@ -554,181 +367,11 @@ impl FilterTally {
             FilterVerdict::Unknown => self.unknown = self.unknown.saturating_add(1),
         }
     }
-
-    /// Total evaluated requests (the three populations sum exactly —
-    /// saturating, so an overflowed tally reads huge, never wraps to a
-    /// clean-looking small number).
-    #[must_use]
-    pub fn total(&self) -> u64 {
-        self.admitted
-            .saturating_add(self.filtered_out)
-            .saturating_add(self.unknown)
-    }
-}
-
-/// One named aggregate population with explicit units, bucket bounds,
-/// and an exact sample count. Aggregates are independent of sampled
-/// details: [`Histogram::observe`] sees every observation, while
-/// [`Histogram::render_with_cap`] may sample the DETAIL rows — and
-/// announces the mode change when it does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Histogram {
-    /// Population name (e.g. `submit_bytes`, `terminal_latency_ns`).
-    name: String,
-    /// Unit word (e.g. `bytes`, `ns`).
-    unit: String,
-    /// Inclusive upper bounds, ascending (the last bucket is
-    /// `> bounds.last`, always present as the overflow bucket).
-    bounds: Vec<u64>,
-    /// Per-bucket counts (`bounds.len() + 1` entries).
-    counts: Vec<u64>,
-    /// Exact observations folded (the aggregate population size).
-    samples: u64,
-}
-
-impl Histogram {
-    /// New histogram over `bounds` (sorted, deduplicated; empty bounds
-    /// mean a single overflow bucket).
-    #[must_use]
-    pub fn new(name: &str, unit: &str, mut bounds: Vec<u64>) -> Self {
-        bounds.sort_unstable();
-        bounds.dedup();
-        let buckets = bounds.len() + 1;
-        Self {
-            name: name.to_owned(),
-            unit: unit.to_owned(),
-            bounds,
-            counts: vec![0; buckets],
-            samples: 0,
-        }
-    }
-
-    /// Folds one observation into its bucket (exact: every call counts).
-    pub fn observe(&mut self, value: u64) {
-        let bucket = self
-            .bounds
-            .iter()
-            .position(|b| value <= *b)
-            .unwrap_or(self.bounds.len());
-        if let Some(count) = self.counts.get_mut(bucket) {
-            *count = count.saturating_add(1);
-        }
-        self.samples = self.samples.saturating_add(1);
-    }
-
-    /// Exact folded population size.
-    #[must_use]
-    pub fn samples(&self) -> u64 {
-        self.samples
-    }
-
-    /// Renders the aggregate with at most `cap` detail rows. The
-    /// aggregate line always names the exact population (`samples=N`);
-    /// when `cap` samples the details, the render announces
-    /// `mode=sampled` (a mode change, never silent).
-    #[must_use]
-    pub fn render_with_cap(&self, cap: usize) -> String {
-        let mut out = String::new();
-        let _ = write!(
-            out,
-            "population={} unit={} samples={} bounds={:?} counts={:?}",
-            self.name, self.unit, self.samples, self.bounds, self.counts,
-        );
-        let details = (self.samples as usize).min(cap);
-        let _ = write!(out, " details={details}");
-        if (self.samples as usize) > cap {
-            out.push_str(" mode=sampled");
-        }
-        out
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn who_key() -> KWhoKey {
-        KWhoKey {
-            kh: 0xc2,
-            tgid: 100,
-            _pad: 0,
-        }
-    }
-
-    fn who_val() -> VWho {
-        let mut comm = [0u8; 16];
-        comm[..4].copy_from_slice(b"bash");
-        VWho {
-            comm,
-            tid: 101,
-            uid: 1000,
-            cgroup: 7,
-            ppid: 1,
-            pcomm: [0u8; 16],
-            stack: 3,
-            calls: 9,
-            first_ns: 10,
-            last_ns: 20,
-            identity_present: 0,
-            _rsv: 0,
-            leader_comm: [0; 16],
-            caller: 0,
-        }
-    }
-
-    #[test]
-    fn from_who_maps_identity_honestly() {
-        let sub = SubmitterContext::from_who(&who_key(), &who_val(), Some(50_000));
-        assert_eq!(
-            sub.lifetime,
-            TaskLifetime {
-                pid: 101,
-                tgid: 100,
-                start_marker: Some(50_000),
-            }
-        );
-        assert_eq!(sub.comm.as_deref(), Some("bash"));
-        assert_eq!(sub.uid, Some(1000));
-        assert_eq!(sub.cgroup, Some(7));
-        assert_eq!(sub.ppid, Some(1));
-        // First-seen stack id: sampled, never per-observation full.
-        assert_eq!(sub.stack, StackMarker::Sampled);
-    }
-
-    #[test]
-    fn from_who_marks_absent_stack_and_failed_parent() {
-        let mut val = who_val();
-        val.stack = -22;
-        val.ppid = 0;
-        let sub = SubmitterContext::from_who(&who_key(), &val, None);
-        assert_eq!(sub.stack, StackMarker::Missing);
-        assert_eq!(sub.ppid, None, "ppid 0 is chase failure, not init");
-        assert_eq!(sub.lifetime.start_marker, None, "unqualified lifetime");
-        assert_eq!(
-            sub.lifetime.verdict_against(&sub.lifetime),
-            LifetimeVerdict::Unknown,
-            "a markerless lifetime never joins, even with itself"
-        );
-    }
-
-    #[test]
-    fn from_decoded_who_matches_from_who_on_byte_safe_input() {
-        // P6r2-N2: on ASCII/short input the sibling equals `from_who`
-        // exactly (same lifetime, scalars, stack mapping) — the
-        // sibling only differs by never re-truncating decoded text.
-        let via_bytes = SubmitterContext::from_who(&who_key(), &who_val(), Some(50_000));
-        let row = DecodedWhoRow {
-            tid: 101,
-            tgid: 100,
-            comm: "bash",
-            uid: 1000,
-            cgroup: 7,
-            ppid: 1,
-            stack: 3,
-        };
-        let via_decoded = SubmitterContext::from_decoded_who(&row, Some(50_000));
-        assert_eq!(via_decoded, via_bytes, "sibling parity on ASCII");
-    }
 
     #[test]
     fn from_decoded_who_preserves_full_decoded_comm() {
@@ -765,7 +408,6 @@ mod tests {
         let req = RequestContext::lifecycle_unobserved("req:9", "evidence:v1", "rule:v1");
         assert_eq!(req.submitter, None);
         assert_eq!(req.execution, ExecutionContext::unknown());
-        assert_eq!(req.execution.origin(), OriginClaim::Unavailable);
         assert_eq!(req.completion, None);
         // Under an excluding filter the unobserved request lands in the
         // unknown population — counted, never admitted-by-default.
@@ -777,15 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn consumer_label_preserves_original_versions() {
-        let req = RequestContext::lifecycle_unobserved("req:9", "evidence:v1", "rule:v1")
-            .with_consumer_label("consumer:dashboard");
-        assert_eq!(req.consumer_label.as_deref(), Some("consumer:dashboard"));
-        assert_eq!(req.evidence_version, "evidence:v1");
-        assert_eq!(req.rule_version, "rule:v1");
-    }
-
-    #[test]
     fn process_completion_follows_its_request() {
         let lifetime = TaskLifetime {
             pid: 101,
@@ -794,7 +427,6 @@ mod tests {
         };
         let completion = CompletionContext::follows(ExecutionContext::process(lifetime));
         assert!(completion.follows_request);
-        assert_eq!(completion.landed.origin(), OriginClaim::Proved(lifetime));
     }
 
     fn filtered_request() -> RequestContext {
@@ -868,71 +500,5 @@ mod tests {
             ..include
         };
         assert_eq!(apply_filter(&req, &exclude), FilterVerdict::Unknown);
-    }
-
-    #[test]
-    fn markerless_process_origin_is_unavailable() {
-        // P6-N7 RED: a claimed process lifetime without a start
-        // marker proves nothing (task: missing lifetime marker
-        // stays unavailable).
-        let lifetime = TaskLifetime {
-            pid: 100,
-            tgid: 100,
-            start_marker: None,
-        };
-        assert_eq!(
-            ExecutionContext::process(lifetime).origin(),
-            OriginClaim::Unavailable
-        );
-    }
-
-    #[test]
-    fn markerless_handoff_origin_is_unavailable() {
-        // Same rule for worker handoffs: a markerless originator is
-        // unavailable, never proved.
-        let worker = TaskLifetime {
-            pid: 7,
-            tgid: 7,
-            start_marker: Some(11),
-        };
-        let origin = TaskLifetime {
-            pid: 100,
-            tgid: 100,
-            start_marker: None,
-        };
-        let exec = ExecutionContext {
-            kind: ExecutionKind::Worker {
-                worker,
-                handoff: Some(origin),
-            },
-        };
-        assert_eq!(exec.origin(), OriginClaim::Unavailable);
-    }
-
-    #[test]
-    fn marked_origins_stay_proved() {
-        // The qualification keeps every honestly-marked claim: a
-        // marked process proves itself, a marked handoff proves its
-        // originator.
-        let lifetime = TaskLifetime {
-            pid: 100,
-            tgid: 100,
-            start_marker: Some(50_000),
-        };
-        assert_eq!(
-            ExecutionContext::process(lifetime).origin(),
-            OriginClaim::Proved(lifetime)
-        );
-        let exec = ExecutionContext {
-            kind: ExecutionKind::Worker {
-                worker: TaskLifetime {
-                    pid: 7,
-                    tgid: 7,
-                    start_marker: Some(11),
-                },
-                handoff: Some(lifetime),
-            },
-        };
-        assert_eq!(exec.origin(), OriginClaim::Proved(lifetime));
     }
 }

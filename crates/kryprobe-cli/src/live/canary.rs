@@ -883,14 +883,6 @@ fn observed_route(sample: &CanarySample, tgid: u32, final_link: bool) -> Complet
     }
 }
 
-/// Pure §5 tally (spike contract, verbatim): counted set family=ahash,
-/// op=digest, alg exactly `sha256`; who scopes ingestion-side (own-tgid);
-/// ambient rows attribute foreign and cannot move the verdict count.
-#[must_use]
-pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
-    tally_for_route(sample, own_tgid, CompletionRoute::Digest)
-}
-
 fn tally_for_route(sample: &CanarySample, own_tgid: u32, route: CompletionRoute) -> CanaryTally {
     let mut tally = CanaryTally {
         route,
@@ -1898,7 +1890,7 @@ mod tests {
         let row = digest_view(own + foreign);
         let who = vec![who_row(row.kh, OWN, own), who_row(row.kh, FOREIGN, foreign)];
         let sample = sample_of(vec![row.clone()], Some(own + foreign), who.clone());
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         (vec![row], who, tally)
     }
 
@@ -2314,7 +2306,7 @@ mod tests {
             .map(|row| who_row(row.kh, OWN, row.calls))
             .collect();
         let sample = sample_of(rows.clone(), Some(total), who);
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.driven_rows, 1);
         assert_eq!(tally.own_digest, 32);
         assert_eq!(tally.driven_agg_calls, 32);
@@ -2349,7 +2341,7 @@ mod tests {
         // Reverse skew (totals < sum — torn non-atomic walks): no gap value
         // (tallied as evidence; terminal-confirmed, not verdict input).
         let sample = sample_of(rows.clone(), Some(31), who.clone());
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.ktot_gap, None);
         assert!(tally.totals_present);
     }
@@ -2386,7 +2378,7 @@ mod tests {
             who_row(destroy.kh, OWN, 2),
         ];
         let sample = sample_of(rows, Some(total), who);
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.own_digest, 32);
         assert!(tally.wrong_family.is_empty());
     }
@@ -2427,7 +2419,7 @@ mod tests {
             who_row(alloc.kh, OWN, 1),
         ];
         let sample = sample_of(rows, Some(total), who);
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.own_digest, 32);
         assert!(tally.wrong_family.is_empty());
     }
@@ -2440,7 +2432,7 @@ mod tests {
         let total: u64 = rows.iter().map(|row| row.calls).sum();
         let who = vec![who_row(digest.kh, OWN, 32), who_row(sk.kh, OWN, 4)];
         let sample = sample_of(rows, Some(total), who);
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.wrong_family, vec![(KFAM_SK, KOP_ENC, 4)]);
     }
 

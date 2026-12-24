@@ -137,30 +137,7 @@ fn duplicate_backend_id_is_err_not_panic() {
     );
     assert_eq!(err.to_string(), "duplicate backend: p11");
     // Refused registration must not displace the original.
-    assert_eq!(registry.discover_all().len(), 1);
     assert!(registry.get(BackendId::P11).is_some());
-}
-
-#[test]
-fn discover_all_returns_owned_backends_in_registration_order() {
-    let mut registry = BackendRegistry::new();
-    assert!(
-        registry
-            .register(Box::new(StubBackend { id: BackendId::P11 }))
-            .is_ok()
-    );
-    assert!(
-        registry
-            .register(Box::new(StubBackend {
-                id: BackendId::OpenSsl
-            }))
-            .is_ok()
-    );
-    let found = registry.discover_all();
-    assert_eq!(found.len(), 2);
-    let ids: Vec<BackendId> = found.iter().map(|backend| backend.id()).collect();
-    assert_eq!(ids, vec![BackendId::P11, BackendId::OpenSsl]);
-    assert!(registry.get(BackendId::KCrypto).is_none());
 }
 
 #[test]
@@ -204,7 +181,7 @@ fn rejected_duplicate_handle_is_freed_not_leaked() {
         dropped.load(Ordering::SeqCst),
         "rejected duplicate handle must be freed with the Err"
     );
-    assert_eq!(registry.discover_all().len(), 1);
+    assert!(registry.get(BackendId::KCrypto).is_some());
 }
 
 #[test]

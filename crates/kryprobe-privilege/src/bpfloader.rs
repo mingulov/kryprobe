@@ -12,12 +12,9 @@ pub(crate) mod mapcreate;
 pub mod parse;
 pub(crate) mod progload;
 
-pub use instantiate::{
-    CallbackLoad, check_pin_name, load_kcrypto, load_kcrypto_as, load_lifecycle, pin_fd,
-};
+pub use instantiate::{CallbackLoad, load_kcrypto, load_kcrypto_as, load_lifecycle};
 pub use parse::{
-    BpfInsn, MapReloc, ParsedKcrypto, insns_to_bytes, parse_kcrypto_object, valid_kcrypto_dims,
-    valid_kcrypto_section,
+    BpfInsn, MapReloc, ParsedKcrypto, insns_to_bytes, parse_kcrypto_object, valid_kcrypto_section,
 };
 
 use crate::fd::OwnedFd;
@@ -689,16 +686,6 @@ impl PointStatus {
         match self {
             Self::Loaded { name } | Self::Missing { name } | Self::Unsupported { name, .. } => name,
         }
-    }
-}
-
-/// 8-alignment precondition for record buffers (abi `split_header` rule).
-pub fn check_record_align(bytes: &[u8]) -> Result<(), LoaderError> {
-    let addr = bytes.as_ptr() as usize;
-    if addr.is_multiple_of(8) {
-        Ok(())
-    } else {
-        Err(LoaderError::MisalignedRecord { misalign: addr % 8 })
     }
 }
 

@@ -32,9 +32,7 @@ use kryprobe_abi::kcrypto_agg::{
     KOP_RESET, KRES_OK, VAgg, VKeyLen, fold_vagg, kagg_from_bytes, vagg_from_bytes,
 };
 use kryprobe_abi::kcrypto_ctx::VCTX_SIZE;
-use kryprobe_privilege::bpfloader::{
-    KCRYPTO_MAPS, LoaderError, PointStatus, parse_kcrypto_object, pin_fd,
-};
+use kryprobe_privilege::bpfloader::{KCRYPTO_MAPS, LoaderError, PointStatus, parse_kcrypto_object};
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, CoreFamily,
     KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, RouteResolution, core_symbol_for_program,
@@ -644,25 +642,6 @@ fn kcfg_read_size_matches_wire() {
     assert_eq!(dims.key_size, 4, "KCFG key is u32");
 }
 
-/// Our bpffs pin dir (pid-suffixed: never collides, never shared).
-fn pin_dir() -> PathBuf {
-    PathBuf::from("/sys/fs/bpf").join(format!("k1t3probe-{}", std::process::id()))
-}
-
-/// Unlink guard: the pin file + dir vanish on all paths (RAII cleanup
-/// for the bpffs side, which pins escape by design).
-struct UnpinGuard {
-    file: PathBuf,
-    dir: PathBuf,
-}
-
-impl Drop for UnpinGuard {
-    fn drop(&mut self) {
-        std::fs::remove_file(&self.file).ok();
-        std::fs::remove_dir(&self.dir).ok();
-    }
-}
-
 /// Kernel release prefixes whose route validation this tree has
 /// PROVEN clean (R3-m2 pin set). Extend a prefix only with fresh
 /// matrix evidence — a doctor route row showing zero incompatible
@@ -1176,43 +1155,6 @@ fn configured_entry_writes_kcfg_from_resolver() {
     }
     .expect("KCFG read");
     assert_eq!(got, want, "KCFG must equal the resolver's bytes");
-    // From the pinned map too (bpffs-writability skips only this step:
-    // the fd read-back above is the unconditional injection proof).
-    let dir = pin_dir();
-    if let Err(err) = std::fs::create_dir(&dir) {
-        let errno = err.raw_os_error().unwrap_or(0);
-        if [libc::EPERM, libc::EACCES, libc::EROFS].contains(&errno) {
-            println!("SKIP: bpffs not writable (errno {errno})");
-            return;
-        }
-        panic!("cannot create pin dir {}: {err}", dir.display());
-    }
-    {
-        let _guard = UnpinGuard {
-            file: dir.join("KCFG"),
-            dir: dir.clone(),
-        };
-        pin_fd(&sensor.loaded.maps.config, &dir, "KCFG")
-            .unwrap_or_else(|err| panic!("pin KCFG failed: {err}"));
-        assert!(dir.join("KCFG").exists(), "pin file must exist after pin");
-        // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (132B:
-        // same provenance as the fd read-back above).
-        let pinned = unsafe {
-            map_lookup_bytes(
-                &sensor.loaded.maps.config,
-                &0u32.to_le_bytes(),
-                std::mem::size_of::<KConfig>(),
-                "configured/kcfg-pinned",
-            )
-        }
-        .expect("KCFG pinned read");
-        assert_eq!(pinned, want, "pinned KCFG must equal the resolver's bytes");
-    }
-    assert!(
-        !dir.exists(),
-        "pin dir must be gone after cleanup: {}",
-        dir.display()
-    );
 }
 
 #[test]

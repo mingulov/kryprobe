@@ -38,7 +38,7 @@ use kryprobe_abi::kcrypto_agg::{
     KAGG_MAX_ENTRIES, KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCtl, KIDN_DROPS, KPROG_LIBRARY, KTOT_SLOTS,
     VAgg, fold_vagg, kagg_from_bytes, kctl_from_bytes, try_fold_vagg, vagg_from_bytes,
 };
-use kryprobe_abi::kcrypto_ctx::{KCTL_CTX_OVERFLOW, KCtxKey, VCtx, fold_vctx};
+use kryprobe_abi::kcrypto_ctx::KCTL_CTX_OVERFLOW;
 use kryprobe_abi::{ABI_VERSION, BACKEND_KCRYPTO, EVENT_OBSERVATION, RawEventHeader};
 use kryprobe_core::backend::RawEvent;
 use kryprobe_core::error::{BackendError, InputReason};
@@ -930,54 +930,6 @@ pub fn snapshot_rows(sensor: &ConfiguredKcrypto) -> Result<SnapshotRows, MapOpsE
         drops,
         monotonic_ns,
         lagmax_ns,
-    })
-}
-
-/// Fold one `KCTX` dump into per-key totals (ADR-0008 §(e)): each
-/// `(key, per-CPU lanes)` entry folds independently via [`fold_vctx`] —
-/// counts never merge across context keys. Order-preserving.
-#[must_use]
-pub fn fold_ctx_dump(dump: &[(KCtxKey, Vec<VCtx>)]) -> Vec<(KCtxKey, VCtx)> {
-    dump.iter()
-        .map(|(key, lanes)| (*key, fold_vctx(lanes)))
-        .collect()
-}
-
-/// Unknown-by-difference outcome over a consistent stop snapshot: the
-/// system total, the summed per-context contribution, the unknown
-/// magnitude, and the exact refused-insert count (`KCTX_DROPS`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CtxUnknownOutcome {
-    /// The system total operand (`KTOT.calls`).
-    pub system_total: u64,
-    /// The summed per-context operand (`ΣKCTX.calls`).
-    pub per_context_sum: u64,
-    /// The unknown magnitude (`system_total − per_context_sum`).
-    pub unknown: u64,
-    /// Exact refused-insert count (informational: refused calls are
-    /// already inside `unknown`, never double-counted).
-    pub refused: u64,
-}
-
-/// Resolve unknown-by-difference from a fenced terminal snapshot
-/// (ADR-0008 §(e)): checked subtraction via the Task 01 contract —
-/// contradiction surfaces, never saturates. Callers must only invoke
-/// this with a `Quiescent` receipt; unproven snapshots stay samples.
-pub fn ctx_unknown_from_totals(
-    system_total: u64,
-    per_context_sum: u64,
-    refused: u64,
-) -> Result<CtxUnknownOutcome, String> {
-    let diff = kryprobe_core::workload::UnknownByDifference::compute(
-        kryprobe_core::workload::SnapshotConsistency::Quiescent,
-        system_total,
-        per_context_sum,
-    )?;
-    Ok(CtxUnknownOutcome {
-        system_total: diff.system_total,
-        per_context_sum: diff.per_context_sum,
-        unknown: diff.unknown,
-        refused,
     })
 }
 

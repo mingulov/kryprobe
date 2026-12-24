@@ -113,17 +113,6 @@ pub fn valid_kcrypto_section(name: &str) -> bool {
     kcrypto_hook(name).is_some()
 }
 
-/// Dims gate for kcrypto objects: exactly [`KCRYPTO_MAPS`], no missing
-/// and no extra maps (K1 Task 1; the Task-2 contract).
-#[must_use]
-pub fn valid_kcrypto_dims(maps: &[ParsedMap]) -> bool {
-    maps.len() == KCRYPTO_MAPS.len()
-        && KCRYPTO_MAPS.iter().all(|(want_name, want_dims)| {
-            maps.iter()
-                .any(|got| got.name == *want_name && got.dims == *want_dims)
-        })
-}
-
 pub(crate) fn bad(reason: String) -> LoaderError {
     LoaderError::BadObject { reason }
 }
@@ -508,70 +497,6 @@ mod tests {
         assert!(!valid_kcrypto_section(".text"));
         // What runs at the start of a call.
         assert!(valid_kcrypto_section("fentry/crypto_shash_tfm_digest"));
-    }
-
-    #[test]
-    fn kcrypto_dims_pin_task2_contract() {
-        use super::valid_kcrypto_dims;
-        use crate::bpfloader::{KCRYPTO_MAPS, MapDims, ParsedMap};
-        let good: Vec<ParsedMap> = KCRYPTO_MAPS
-            .iter()
-            .map(|(name, dims)| ParsedMap {
-                name: (*name).to_owned(),
-                dims: *dims,
-            })
-            .collect();
-        // 5 K1 maps + 4 K5 attribution maps + KKEYLEN (v0.5.0 P2
-        // setkey-length map) + KDROPS (fix wave) +
-        // 5 ctx-v1 maps (KCTX, KCTX_DROPS, KCTLCLOSED, KCTLCOUNT,
-        // KCTXOVF; ADR-0009) + KATTRLOSS (F02 WHO-loss flag) +
-        // KQSKIP (tier-2 C5 queued-omission counter) + KCALL and KOUTER
-        // (calls that run now) + KFAILED (names that do not exist) + KZERO +
-        // KTFMKEY and KKEYAT (lengths of keys) + KQUEUED (requests that a
-        // driver can queue) + KLIB, KLIBWHO and KLIBFN (the crypto library).
-        assert_eq!(good.len(), 28);
-        assert!(valid_kcrypto_dims(&good));
-        for ctx in ["KCTX", "KCTX_DROPS", "KCTLCLOSED", "KCTLCOUNT", "KCTXOVF"] {
-            assert!(
-                good.iter().any(|m| m.name == ctx),
-                "ctx-v1 map {ctx} missing from KCRYPTO_MAPS"
-            );
-        }
-        assert!(
-            good.iter().any(|m| m.name == "KATTRLOSS"),
-            "F02 map KATTRLOSS missing from KCRYPTO_MAPS"
-        );
-        assert!(
-            good.iter().any(|m| m.name == "KQSKIP"),
-            "tier-2 C5 map KQSKIP missing from KCRYPTO_MAPS"
-        );
-        assert!(
-            good.iter().any(|m| m.name == "KKEYLEN"),
-            "v0.5.0 P2 map KKEYLEN missing from KCRYPTO_MAPS"
-        );
-        // Another object.
-        let other = vec![ParsedMap {
-            name: "CONFIG".to_owned(),
-            dims: MapDims {
-                map_type: 2,
-                key_size: 4,
-                value_size: 8,
-                max_entries: 2,
-            },
-        }];
-        assert!(!valid_kcrypto_dims(&other));
-        // Right names, wrong dims.
-        let mut wrong = good.clone();
-        wrong[0].dims.max_entries += 1;
-        assert!(!valid_kcrypto_dims(&wrong));
-        // Missing map / extra map.
-        assert!(!valid_kcrypto_dims(&good[..8]));
-        let mut extra = good.clone();
-        extra.push(ParsedMap {
-            name: "ZZZ".to_owned(),
-            dims: extra[0].dims,
-        });
-        assert!(!valid_kcrypto_dims(&extra));
     }
 
     #[test]

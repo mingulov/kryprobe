@@ -685,33 +685,3 @@ pub fn verify_lifecycle_config_bytes(
     }
     Ok(())
 }
-
-/// Member-offset validation refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FieldError {
-    /// Zero or non-scalar width (only 1/2/4/8 read).
-    BadWidth,
-    /// `offset + width` overflows u32.
-    Overflow,
-    /// Member runs past the struct size.
-    OutOfBounds,
-}
-
-/// Validate one BTF-resolved member read: scalar widths only (1/2/4/8;
-/// width 8 is the pointer-slot convention), checked `offset + width`
-/// against the base struct size. Pure over resolved values for tests.
-///
-/// H01 pins this before its users (task req 1/3): T06 reads no struct
-/// members (arg0 travels as an opaque key), so the first production
-/// caller arrives with the T07 identity-member reads — not dead code,
-/// a held gate.
-pub fn validate_member(struct_size: u32, offset: u32, width: u32) -> Result<(), FieldError> {
-    if !matches!(width, 1 | 2 | 4 | 8) {
-        return Err(FieldError::BadWidth);
-    }
-    let end = offset.checked_add(width).ok_or(FieldError::Overflow)?;
-    if end > struct_size {
-        return Err(FieldError::OutOfBounds);
-    }
-    Ok(())
-}

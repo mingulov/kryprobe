@@ -18,7 +18,7 @@ fn repeat_key(text: &str, key: &str, value: &str) -> String {
 #[test]
 fn event_stream_refuses_a_repeated_key() {
     let schema = include_bytes!("../../../schemas/event-v0.schema.json");
-    let stream = include_str!("goldens/writer_v0.jsonl");
+    let stream = include_str!("fixtures/event-v0.jsonl");
     assert!(validate_str(stream, schema).is_empty());
     // The other verdict is what a first-wins reader would report.
     let repeated = repeat_key(stream, "verdict", "\"OBSERVED\"");

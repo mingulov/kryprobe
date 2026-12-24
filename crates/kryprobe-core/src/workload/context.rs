@@ -43,45 +43,6 @@ impl ObservationBoundary {
             Self::Lifecycle => "lifecycle",
         }
     }
-
-    /// Parse a wire spelling; anything else refuses (`None`).
-    #[must_use]
-    pub fn from_wire_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "api_return" => Self::ApiReturn,
-            "lifecycle" => Self::Lifecycle,
-            _ => return None,
-        })
-    }
-}
-
-/// Which boundary/context properties were actually established for one
-/// captured context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContextQualification {
-    /// Capture happened in hook context (vs a later snapshot join).
-    pub hook_context: bool,
-    /// Observed boundary.
-    pub boundary: ObservationBoundary,
-    /// The cgroup id was read (vs `cgroup == 0` unreadable).
-    pub cgroup_observed: bool,
-    /// The process lifetime discriminator was read (vs `start_ns == 0`).
-    pub lifetime_observed: bool,
-}
-
-impl ContextQualification {
-    /// Qualification derived from one [`ContextIdentity`]: observed-ness
-    /// follows the zero-means-unreadable convention, never a guess.
-    #[must_use]
-    pub fn for_identity(id: &ContextIdentity) -> Self {
-        Self {
-            hook_context: true,
-            boundary: ObservationBoundary::ApiReturn,
-            cgroup_observed: id.cgroup != 0,
-            lifetime_observed: id.start_ns != 0,
-        }
-    }
 }
 
 /// Captured kernel/session context plus optional process lifetime.
@@ -133,47 +94,11 @@ impl ContextIdentity {
     pub fn accounting_key(&self) -> (u64, u64, u32, u32, u64) {
         (self.kh, self.cgroup, self.tgid, self.uid, self.start_ns)
     }
-
-    /// A container-ID-looking cgroup name is a *candidate* until checked:
-    /// returns the candidate token only when it has container-ID shape
-    /// (64 lowercase hex chars); otherwise `None`.
-    #[must_use]
-    pub fn qualified_container_candidate<'a>(&self, token: &'a str) -> Option<&'a str> {
-        if token.len() == 64
-            && token
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            Some(token)
-        } else {
-            None
-        }
-    }
-
-    /// Promoting a candidate without a check is forbidden: there is no
-    /// evidence path from a name pattern to a kernel ownership claim.
-    /// Always refuses; the resolver's checked promotion lives in Task 03.
-    pub fn promote_candidate_unchecked(&self) -> Result<(), &'static str> {
-        Err("container candidate promotion requires a checked join (Task 03)")
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn zero_fields_mark_unobserved_without_merging() {
-        let observed = ContextIdentity::new(7, 43812, 1000, 1000, 555, ExecutionKind::Proc);
-        let no_cgroup = ContextIdentity::new(7, 0, 1000, 1000, 555, ExecutionKind::Proc);
-        let no_lifetime = ContextIdentity::new(7, 43812, 1000, 1000, 0, ExecutionKind::Proc);
-        assert_ne!(observed.accounting_key(), no_cgroup.accounting_key());
-        assert_ne!(observed.accounting_key(), no_lifetime.accounting_key());
-        assert_ne!(no_cgroup.accounting_key(), no_lifetime.accounting_key());
-        assert!(ContextQualification::for_identity(&observed).cgroup_observed);
-        assert!(!ContextQualification::for_identity(&no_cgroup).cgroup_observed);
-        assert!(!ContextQualification::for_identity(&no_lifetime).lifetime_observed);
-    }
 
     #[test]
     fn observation_boundary_round_trips_from_owned_buffer() {

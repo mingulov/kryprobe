@@ -15,7 +15,6 @@
 //! only: grouping counts each row exactly once, so parent/child totals
 //! never add.
 
-use super::codec::WorkloadWriteError;
 use super::model::{
     GroupBy, ReportRow, ReportVersion, WindowState, WorkloadReport, WorkloadSelector,
 };
@@ -25,7 +24,6 @@ use kryprobe_core::workload::{
     Relationship, ScopeDecision, SnapshotConsistency, WorkloadIdentity, decide_workload_scope,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 
 /// Max detail rows rendered; the rest collapse into a trailer naming the
 /// displaced calls (the totals below always cover every row — the cap
@@ -548,19 +546,6 @@ impl WorkloadReport {
             text.push_str(&render_window_line(window));
         }
         text
-    }
-
-    /// Write [`render_text`](Self::render_text) to `writer`, then flush:
-    /// every I/O failure surfaces as an I/O error with its kind intact
-    /// (see [`WorkloadWriteError::Io`]). A returned `Err` means the
-    /// output is NOT a clean terminal result.
-    pub fn render_text_to(&self, mut writer: impl Write) -> Result<(), WorkloadWriteError> {
-        let text = self.render_text();
-        writer
-            .write_all(text.as_bytes())
-            .map_err(WorkloadWriteError::Io)?;
-        writer.flush().map_err(WorkloadWriteError::Io)?;
-        Ok(())
     }
 }
 

@@ -476,24 +476,6 @@ fn wire_field_names_are_frozen() {
     );
 }
 
-/// Chunk sequences are complete only with contiguous 0..total indexes.
-#[test]
-fn chunk_sequences_validate() {
-    assert!(kryprobe_core::workload::chunk_sequence_complete(1, &[0]));
-    assert!(kryprobe_core::workload::chunk_sequence_complete(
-        3,
-        &[2, 0, 1]
-    ));
-    assert!(!kryprobe_core::workload::chunk_sequence_complete(2, &[0]));
-    assert!(!kryprobe_core::workload::chunk_sequence_complete(
-        2,
-        &[0, 0, 1]
-    ));
-    assert!(!kryprobe_core::workload::chunk_sequence_complete(0, &[]));
-    let bad_chunk = ChunkInfo { index: 1, total: 1 };
-    assert!(bad_chunk.validate().is_err());
-}
-
 /// A response that cannot fit the 64 KiB budget truncates its tail into
 /// typed budget errors instead of merging or silently dropping.
 #[test]
@@ -1102,7 +1084,7 @@ fn lookup_guards_late_duplicate() {
             .map(|id| entry(id, valid))
             .collect(),
     );
-    snap.validate_wire().unwrap();
+    snap.validate().unwrap();
     let single = resolve(&req, &snap).unwrap();
     assert_eq!(
         single.associations[0].evidence.status,

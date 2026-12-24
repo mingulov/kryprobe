@@ -719,18 +719,6 @@ fn check_key_membership<'k>(
     Ok(())
 }
 
-/// Whether chunk `indices` form exactly one complete sequence for
-/// `total` chunks: every index in `0..total` present exactly once.
-#[must_use]
-pub fn chunk_sequence_complete(total: u32, indices: &[u32]) -> bool {
-    if total == 0 || indices.len() != total as usize {
-        return false;
-    }
-    let mut sorted = indices.to_vec();
-    sorted.sort_unstable();
-    sorted.iter().enumerate().all(|(i, v)| *v == i as u32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{MetadataEntry, SnapshotInterval};
@@ -795,16 +783,6 @@ mod tests {
     fn names_for(request: &SnapshotRequest, snapshot: &MetadataSnapshot) -> DisplayNames {
         let response = resolve(request, snapshot).expect("resolves");
         display_names_for(request, snapshot, &response).expect("derives")
-    }
-
-    #[test]
-    fn chunk_completeness_is_exact() {
-        assert!(chunk_sequence_complete(1, &[0]));
-        assert!(chunk_sequence_complete(2, &[1, 0]));
-        assert!(!chunk_sequence_complete(0, &[]));
-        assert!(!chunk_sequence_complete(2, &[0]));
-        assert!(!chunk_sequence_complete(2, &[0, 0, 1]));
-        assert!(!chunk_sequence_complete(2, &[0, 2]));
     }
 
     #[test]

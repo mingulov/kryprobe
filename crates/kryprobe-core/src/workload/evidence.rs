@@ -117,12 +117,6 @@ impl ValidityInterval {
     pub fn is_ordered(&self) -> bool {
         self.start_ns <= self.end_ns
     }
-
-    /// Whether two same-scope intervals overlap.
-    #[must_use]
-    pub fn overlaps(&self, other: &Self) -> bool {
-        self.start_ns <= other.end_ns && other.start_ns <= self.end_ns
-    }
 }
 
 /// Workload origin: where the workload side of an association came

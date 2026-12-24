@@ -190,14 +190,6 @@ pub fn effective_cap_names() -> Vec<String> {
     Vec::new()
 }
 
-/// Ruling-literal delegation predicate: effective `CAP_BPF` (the
-/// doctor `token_delegated` pass condition — file caps granted by
-/// `caps grant` always include it).
-#[must_use]
-pub fn caps_have_bpf(caps: &[String]) -> bool {
-    caps.iter().any(|cap| cap == "CAP_BPF")
-}
-
 /// Bring-up predicate: `CAP_BPF` or `CAP_SYS_ADMIN` (either loads BPF;
 /// the live pre-flight must not refuse a process that can load).
 #[must_use]
@@ -246,8 +238,6 @@ mod tests {
         let bpf = vec!["CAP_BPF".to_owned()];
         let admin = vec!["CAP_SYS_ADMIN".to_owned()];
         let none: Vec<String> = vec!["CAP_NET_RAW".to_owned()];
-        assert!(caps_have_bpf(&bpf));
-        assert!(!caps_have_bpf(&admin));
         assert!(caps_allow_bpf_bringup(&bpf));
         assert!(caps_allow_bpf_bringup(&admin));
         assert!(!caps_allow_bpf_bringup(&none));

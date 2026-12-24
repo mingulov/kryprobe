@@ -13,5 +13,4 @@ pub mod ids;
 pub mod kcrypto;
 pub mod plan;
 pub mod session;
-pub mod target;
 pub mod workload;

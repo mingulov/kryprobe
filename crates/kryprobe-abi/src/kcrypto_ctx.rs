@@ -180,71 +180,10 @@ pub const fn kctx_map_bytes(ncpus: u64) -> u64 {
     KCTX_MAX_ENTRIES as u64 * kctx_entry_bytes(ncpus)
 }
 
-/// Fold per-CPU `VCtx` lanes into one total (same contract as
-/// [`crate::kcrypto_agg::fold_vagg`]: saturating sums, min `first_ns`
-/// over stamped busy lanes, max `last_ns`, zero stamps when idle). The AEAD
-/// tail folds alongside: sums and unknown-tallies saturate, and the
-/// tag width rides the unique value every contributing lane agrees
-/// on (a lane contributes exactly when `authsize_known > 0` — its
-/// `value` word is meaningless otherwise); any mixed lane or any two
-/// distinct contributed values fold to mixed with a zeroed value.
-#[must_use]
-pub fn fold_vctx(lanes: &[VCtx]) -> VCtx {
-    let mut out = VCtx::default();
-    let mut first = u64::MAX;
-    let mut any = false;
-    let mut authsize: Option<u32> = None;
-    let mut mixed = false;
-    for lane in lanes {
-        out.calls = out.calls.saturating_add(lane.calls);
-        out.bytes = out.bytes.saturating_add(lane.bytes);
-        out.ok = out.ok.saturating_add(lane.ok);
-        out.errors = out.errors.saturating_add(lane.errors);
-        out.queued = out.queued.saturating_add(lane.queued);
-        out.assoclen_bytes = out.assoclen_bytes.saturating_add(lane.assoclen_bytes);
-        out.assoclen_unknown = out.assoclen_unknown.saturating_add(lane.assoclen_unknown);
-        out.cryptlen_bytes = out.cryptlen_bytes.saturating_add(lane.cryptlen_bytes);
-        out.cryptlen_unknown = out.cryptlen_unknown.saturating_add(lane.cryptlen_unknown);
-        out.authsize_known = out.authsize_known.saturating_add(lane.authsize_known);
-        out.authsize_unknown = out.authsize_unknown.saturating_add(lane.authsize_unknown);
-        out.last_ns = out.last_ns.max(lane.last_ns);
-        if lane.calls > 0 && lane.first_ns != 0 {
-            any = true;
-            first = first.min(lane.first_ns);
-        }
-        if lane.authsize_mixed != 0 {
-            mixed = true;
-        }
-        if lane.authsize_known > 0 {
-            match authsize {
-                None => authsize = Some(lane.authsize_value),
-                Some(held) if held == lane.authsize_value => {}
-                Some(_) => mixed = true,
-            }
-        }
-    }
-    out.first_ns = if any { first } else { 0 };
-    if mixed {
-        out.authsize_mixed = 1;
-        out.authsize_value = 0;
-    } else {
-        out.authsize_mixed = 0;
-        out.authsize_value = authsize.unwrap_or(0);
-    }
-    out
-}
-
-/// Checked [`fold_vctx`]: `None` when any counter lane-sum overflows
-/// or any input counter is already saturated (ADR-0008 §(e):
-/// saturation of any input counter refuses the receipt — never a
-/// silent wrap). BPF counters saturate at `u64::MAX`, so a MAX input
-/// word is saturated/corrupt by construction (N5); stamps are NOT
-/// counters (`u64::MAX` is the `first_ns` idle sentinel) and stay
-/// exempt, as do the authsize value/mixed words (a value and a flag,
-/// never sums — a MAX tag width or a nonzero flag folds through;
-/// mixed fails safe to unknown downstream). The receipt path
-/// (`snapshot_ctx`) uses this; tick-path grouping keeps the
-/// saturating fold (codebase precedent for non-receipt folds).
+/// Adds up the values of all CPUs: sums, the earliest and the latest stamp,
+/// and the tag size if all CPUs saw the same one (otherwise `mixed`, with the
+/// value zero). `None` if a counter is full on some CPU or in the sum: the
+/// BPF side stops at `u64::MAX`, so such a number is not a count any more.
 pub fn try_fold_vctx(lanes: &[VCtx]) -> Option<VCtx> {
     let mut out = VCtx::default();
     let mut first = u64::MAX;
@@ -369,6 +308,10 @@ pub fn vctx_from_bytes(bytes: &[u8]) -> Option<VCtx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fold(lanes: &[VCtx]) -> VCtx {
+        try_fold_vctx(lanes).expect("no counter is full")
+    }
     use crate::kcrypto_agg::kh_of;
 
     #[test]
@@ -463,14 +406,11 @@ mod tests {
     }
 
     #[test]
-    fn fold_sums_aead_lengths_saturating() {
-        // Sums and unknown-tallies fold exactly like the head
-        // counters (saturating); the authsize value rides the
-        // unique agreed value while every contributing lane
-        // agrees and none is mixed.
+    fn fold_sums_aead_lengths() {
+        // The tag size is known while all CPUs that saw one agree.
         let a = aead_lane((100, 0, 1120, 0, 16, 0, 4, 0));
         let b = aead_lane((50, 1, 560, 2, 16, 0, 3, 1));
-        let folded = fold_vctx(&[a, b, VCtx::default()]);
+        let folded = fold(&[a, b, VCtx::default()]);
         assert_eq!(folded.assoclen_bytes, 150);
         assert_eq!(folded.assoclen_unknown, 1);
         assert_eq!(folded.cryptlen_bytes, 1680);
@@ -479,10 +419,6 @@ mod tests {
         assert_eq!(folded.authsize_mixed, 0);
         assert_eq!(folded.authsize_known, 7);
         assert_eq!(folded.authsize_unknown, 1);
-        // Saturation, never wrap.
-        let full = aead_lane((u64::MAX, 0, 0, 0, 0, 0, 0, 0));
-        let one = aead_lane((1, 0, 0, 0, 0, 0, 0, 0));
-        assert_eq!(fold_vctx(&[full, one]).assoclen_bytes, u64::MAX);
     }
 
     #[test]
@@ -494,13 +430,13 @@ mod tests {
         // contribute no value.
         let a = aead_lane((0, 0, 0, 0, 16, 0, 4, 0));
         let b = aead_lane((0, 0, 0, 0, 32, 0, 2, 0));
-        let folded = fold_vctx(&[a, b]);
+        let folded = fold(&[a, b]);
         assert_eq!(folded.authsize_mixed, 1);
         assert_eq!(folded.authsize_value, 0);
         assert_eq!(folded.authsize_known, 6);
         // A mixed lane poisons even a lone value.
         let mixed = aead_lane((0, 0, 0, 0, 16, 1, 4, 0));
-        let folded = fold_vctx(&[mixed, VCtx::default()]);
+        let folded = fold(&[mixed, VCtx::default()]);
         assert_eq!(folded.authsize_mixed, 1);
         assert_eq!(folded.authsize_value, 0);
         // Non-contributing lanes (known == 0) hold no value: even a
@@ -509,32 +445,14 @@ mod tests {
             authsize_value: 99,
             ..VCtx::default()
         };
-        let folded = fold_vctx(&[a, idle]);
+        let folded = fold(&[a, idle]);
         assert_eq!(folded.authsize_mixed, 0);
         assert_eq!(folded.authsize_value, 16);
         // No lane contributed: value 0, unmixed, zero known.
-        let folded = fold_vctx(&[VCtx::default(), idle]);
+        let folded = fold(&[VCtx::default(), idle]);
         assert_eq!(folded.authsize_mixed, 0);
         assert_eq!(folded.authsize_value, 0);
         assert_eq!(folded.authsize_known, 0);
-    }
-
-    #[test]
-    fn try_fold_matches_saturating_fold_for_aead_tail() {
-        let a = aead_lane((100, 0, 1120, 0, 16, 0, 4, 0));
-        let b = aead_lane((50, 1, 560, 2, 16, 0, 3, 1));
-        let idle = VCtx::default();
-        assert_eq!(
-            try_fold_vctx(&[idle, a, b, idle]),
-            Some(fold_vctx(&[idle, a, b, idle]))
-        );
-        let a = aead_lane((0, 0, 0, 0, 16, 0, 4, 0));
-        let b = aead_lane((0, 0, 0, 0, 32, 0, 2, 0));
-        assert_eq!(
-            try_fold_vctx(&[a, b]),
-            Some(fold_vctx(&[a, b])),
-            "checked fold agrees on mixed authsize too"
-        );
     }
 
     #[test]
@@ -573,11 +491,11 @@ mod tests {
             ..VCtx::default()
         };
         let idle = VCtx::default();
-        let folded = fold_vctx(&[idle, busy, idle]);
+        let folded = fold(&[idle, busy, idle]);
         assert_eq!(folded.calls, 5);
         assert_eq!(folded.first_ns, 100);
         assert_eq!(folded.last_ns, 200);
-        assert_eq!(fold_vctx(&[idle, idle]).first_ns, 0);
+        assert_eq!(fold(&[idle, idle]).first_ns, 0);
     }
 
     #[test]
@@ -594,26 +512,9 @@ mod tests {
             calls: 1,
             ..VCtx::default()
         };
-        let folded = fold_vctx(&[settled, torn]);
+        let folded = fold(&[settled, torn]);
         assert_eq!((folded.calls, folded.first_ns), (5, 100));
-        assert_eq!(try_fold_vctx(&[settled, torn]), Some(folded));
-        assert_eq!(fold_vctx(&[torn]).first_ns, 0);
-    }
-
-    #[test]
-    fn try_fold_matches_saturating_fold_when_clean() {
-        let busy = VCtx {
-            calls: 5,
-            bytes: 7,
-            first_ns: 100,
-            last_ns: 200,
-            ..VCtx::default()
-        };
-        let idle = VCtx::default();
-        assert_eq!(
-            try_fold_vctx(&[idle, busy, idle]),
-            Some(fold_vctx(&[idle, busy, idle]))
-        );
+        assert_eq!(fold(&[torn]).first_ns, 0);
     }
 
     #[test]

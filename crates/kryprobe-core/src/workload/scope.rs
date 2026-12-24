@@ -96,22 +96,6 @@ impl ScopePartition {
     pub fn observed(&self) -> u64 {
         self.matched + self.nonmatched + self.unknown_match
     }
-
-    /// Decision for a resolvable observation.
-    #[must_use]
-    pub fn decision_for_known(&self, matches: bool) -> ScopeDecision {
-        if matches {
-            ScopeDecision::Match
-        } else {
-            ScopeDecision::NonMatch
-        }
-    }
-
-    /// Decision for an unresolvable observation: always `Unknown`.
-    #[must_use]
-    pub fn decision_for_unknown(&self) -> ScopeDecision {
-        ScopeDecision::Unknown
-    }
 }
 
 /// A workload selector: the M1 post-ingestion view kinds. Pod,
@@ -153,12 +137,6 @@ impl SelectorError {
         Self {
             message: message.to_string(),
         }
-    }
-
-    /// Exit intent for every selector refusal: invalid input (2).
-    #[must_use]
-    pub fn exit_intent(&self) -> i32 {
-        2
     }
 }
 
@@ -213,17 +191,6 @@ impl WorkloadSelector {
             runtime: runtime.to_string(),
             id: id.to_string(),
         })
-    }
-
-    /// Explicit refusal for selector kinds M1 does not support (pod,
-    /// runtime, subtree, name, path). The kind names the caller's
-    /// request; the message stays static and names the supported set.
-    #[must_use]
-    pub fn unsupported_kind(kind: &str) -> SelectorError {
-        let _ = kind;
-        SelectorError::new(
-            "unsupported selector kind (M1 supports cgroup-id and container-id only)",
-        )
     }
 }
 
@@ -411,24 +378,5 @@ mod tests {
             decide(&WorkloadIdentity::container("", "", None), &asserted),
             ScopeDecision::Unknown
         );
-    }
-
-    #[test]
-    fn selector_constructors_refuse_without_input_echo() {
-        assert_eq!(
-            WorkloadSelector::cgroup(0)
-                .expect_err("cgroup 0 refuses")
-                .exit_intent(),
-            2
-        );
-        let id = "70f16eb35cd4";
-        let err = WorkloadSelector::container("docker://host-a", id, None)
-            .expect_err("abbreviation refuses");
-        assert_eq!(err.exit_intent(), 2);
-        assert!(
-            !err.to_string().contains(id),
-            "refusal withholds input bytes: {err}"
-        );
-        assert_eq!(WorkloadSelector::unsupported_kind("pod").exit_intent(), 2);
     }
 }

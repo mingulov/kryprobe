@@ -118,7 +118,7 @@ fn edge_stream() -> String {
 
 #[test]
 fn streaming_render_matches_batch_on_goldens() {
-    let writer_golden = include_str!("goldens/writer_v0.jsonl");
+    let writer_golden = include_str!("fixtures/event-v0.jsonl");
     assert_eq!(
         render_streaming(writer_golden),
         render_summary(writer_golden)
@@ -177,7 +177,7 @@ fn gap_without_string_dimension_counts_malformed() {
 
 #[test]
 fn streaming_validate_matches_batch() {
-    let writer_golden = include_str!("goldens/writer_v0.jsonl");
+    let writer_golden = include_str!("fixtures/event-v0.jsonl");
     let fixture = std::fs::read_to_string(fixture_path()).expect("pack fixture");
     let tampered_schema = writer_golden.replacen("kryprobe.event/v0", "kryprobe.event/v9", 1);
     let tampered_key = writer_golden.replacen("\"payload\"", "\"dropped\"", 1);
@@ -201,7 +201,7 @@ fn streaming_validate_matches_batch() {
 
 #[test]
 fn streaming_validate_matches_batch_on_drift() {
-    let writer_golden = include_str!("goldens/writer_v0.jsonl");
+    let writer_golden = include_str!("fixtures/event-v0.jsonl");
     let edited = b"{\"edited\": true}";
     let streamed = validate_reader(BufReader::new(writer_golden.as_bytes()), edited);
     assert_eq!(streamed, validate_str(writer_golden, edited));
@@ -220,7 +220,7 @@ fn validate_file_matches_batch_on_corpus() {
     for (name, text) in [
         (
             "writer.jsonl",
-            include_str!("goldens/writer_v0.jsonl").to_owned(),
+            include_str!("fixtures/event-v0.jsonl").to_owned(),
         ),
         ("edge.jsonl", edge_stream()),
         ("empty.jsonl", String::new()),
@@ -241,7 +241,7 @@ fn validate_file_matches_batch_on_corpus() {
 /// with content findings — callers gate on findings first, as before.
 #[test]
 fn merged_pass_matches_two_pass_on_corpus() {
-    let writer_golden = include_str!("goldens/writer_v0.jsonl");
+    let writer_golden = include_str!("fixtures/event-v0.jsonl");
     let fixture = std::fs::read_to_string(fixture_path()).expect("pack fixture");
     let tampered_schema = writer_golden.replacen("kryprobe.event/v0", "kryprobe.event/v9", 1);
     let tampered_key = writer_golden.replacen("\"payload\"", "\"dropped\"", 1);
@@ -287,7 +287,7 @@ fn merged_file_matches_two_pass_on_corpus() {
     for (name, text) in [
         (
             "writer.jsonl",
-            include_str!("goldens/writer_v0.jsonl").to_owned(),
+            include_str!("fixtures/event-v0.jsonl").to_owned(),
         ),
         ("edge.jsonl", edge_stream()),
         ("empty.jsonl", String::new()),

@@ -47,12 +47,6 @@ impl BackendRegistry {
         Ok(())
     }
 
-    /// All registered backends, in registration order (borrowed views).
-    #[must_use]
-    pub fn discover_all(&self) -> Vec<&dyn Backend> {
-        self.backends.iter().map(AsRef::as_ref).collect()
-    }
-
     /// One backend by id, when registered.
     #[must_use]
     pub fn get(&self, id: BackendId) -> Option<&dyn Backend> {
