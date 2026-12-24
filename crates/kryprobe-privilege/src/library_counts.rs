@@ -147,6 +147,8 @@ struct Loaded {
     symbol: &'static str,
     kind: ProbeKind,
     origin: &'static str,
+    /// Used when the kernel refuses to attach this one.
+    spare: Option<Box<Loaded>>,
 }
 struct Attached {
     map: OwnedFd,
@@ -200,9 +202,35 @@ fn load(symbol: &'static str, id: u32, module: Option<&Module>, kind: ProbeKind)
         symbol,
         kind,
         origin: module.map_or("vmlinux", |m| m.name),
+        spare: None,
     })
 }
-fn attach(loaded: Loaded, epoch: Instant) -> Result<Attached> {
+/// Loads a counter of `kind`. On Linux 6.1 `kprobe.multi` does not find the
+/// functions of modules by name, so these get a counter of the other kind too.
+/// It is loaded here because all loading comes before the first attachment.
+fn load_with_spare(
+    symbol: &'static str,
+    id: u32,
+    module: Option<&Module>,
+    kind: ProbeKind,
+) -> Result<Loaded> {
+    let mut loaded = load(symbol, id, module, kind)?;
+    if module.is_some() && kind != ProbeKind::Trampoline {
+        let spare = load(symbol, id, module, ProbeKind::Trampoline);
+        loaded.spare = spare.ok().map(Box::new);
+    }
+    Ok(loaded)
+}
+fn attach(mut loaded: Loaded, epoch: Instant) -> Result<Attached> {
+    let spare = loaded.spare.take();
+    attach_one(loaded, epoch).or_else(|refusal| {
+        // The reason why the first kind was refused is the one to report.
+        spare.map_or(Err(refusal), |spare| {
+            attach_one(*spare, epoch).map_err(|_| refusal)
+        })
+    })
+}
+fn attach_one(loaded: Loaded, epoch: Instant) -> Result<Attached> {
     let generation = PlanGeneration::new(1);
     let range = CookieAllocator::new(generation)
         .allocate(1)
@@ -310,7 +338,7 @@ fn resolve_and_attach(
         .iter()
         .map(|target| {
             let (id, module) = locate(target, &base, modules)?;
-            load(target.symbol, id, module, kind)
+            load_with_spare(target.symbol, id, module, kind)
         })
         .collect();
     Ok(loaded
