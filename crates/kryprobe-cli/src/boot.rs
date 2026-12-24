@@ -1212,14 +1212,12 @@ pub fn production_capture(
     notify: &BootNotify,
 ) -> Result<(LiveOutcome, Option<crate::live::canary::CanaryReceipt>), LiveError> {
     let cfg = crate::live::LiveConfig {
-        source: crate::live::LIVE_SOURCE.to_owned(),
         duration_secs: Some(duration_secs),
         tick_ms: crate::live::DEFAULT_TICK_MS,
         json_audit: true,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
     };
-    debug_assert_eq!(cfg.source, crate::live::LIVE_SOURCE);
     let hook = |signal: GateSignal| {
         // A live capture has evidence to lose, and leaving the
         // initramfs stops this unit with SIGTERM. Armed before READY is

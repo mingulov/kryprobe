@@ -437,7 +437,6 @@ fn k5_live_no_mechanism_names_mint() {
     let _guard = k5_env_guard();
     let (prior, _scratch) = k5_preflight_env();
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(1),
         tick_ms: 1000,
         json_audit: false,

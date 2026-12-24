@@ -152,7 +152,6 @@ fn live_gate_fail_names_gate() {
     let mut registry = kryprobe_core::backend::BackendRegistry::new();
     kryprobe_privilege::kcrypto_backend::register_kcrypto(&mut registry).expect("register");
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(1),
         tick_ms: 1000,
         json_audit: false,
@@ -204,24 +203,6 @@ fn live_missing_backend_is_unusable() {
         err,
         kryprobe_cli::live::LiveError::Unusable("kcrypto backend not registered".to_owned())
     );
-}
-
-#[test]
-fn live_bad_source_rejected() {
-    let registry = fake_registry(1);
-    let (mut cfg, runtime) = open_session();
-    cfg.source = "openssl".to_owned();
-    let err = kryprobe_cli::live::run_live_capture_with_registry(&cfg, &runtime, &registry)
-        .expect_err("bad source must fail");
-    match err {
-        kryprobe_cli::live::LiveError::Unusable(reason) => {
-            assert!(
-                reason.contains("kernel-crypto"),
-                "names the live source, got: {reason}"
-            );
-        }
-        other => panic!("expected Unusable, got {other:?}"),
-    }
 }
 
 #[test]
@@ -299,7 +280,6 @@ fn open_session() -> (
 ) {
     (
         kryprobe_cli::live::LiveConfig {
-            source: "kernel-crypto".to_owned(),
             duration_secs: Some(1),
             tick_ms: 1000,
             json_audit: false,
@@ -991,7 +971,6 @@ fn live_capture_proves_session() {
     // must see session end to skip a refused session promptly
     // instead of joining a worker spinning on a dead count.)
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(8),
         tick_ms: 1000,
         json_audit: false,
@@ -1552,7 +1531,6 @@ fn live_capture_proves_session() {
 
     // A zero window is rejected before another capture is attached.
     let cfg0 = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(0),
         tick_ms: 1000,
         json_audit: false,
@@ -1992,7 +1970,6 @@ fn terminal_sample_replaces_running_rows_and_keeps_stop_only_tail() {
         cleanup_error: false,
     };
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
         json_audit: false,
@@ -2115,7 +2092,6 @@ fn refused_initial_transition_still_cleans_up_and_keeps_both_errors() {
         cleanup_error: true,
     };
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
         json_audit: false,
@@ -2222,7 +2198,6 @@ fn sigint_reset_causal_control() {
         let mut controller = attached_controller();
         let backend = kryprobe_privilege::kcrypto_backend::KCryptoBackend::new();
         let cfg = kryprobe_cli::live::LiveConfig {
-            source: "kernel-crypto".to_owned(),
             duration_secs: Some(60),
             tick_ms: 1,
             json_audit: false,
@@ -2297,7 +2272,6 @@ fn live_success_path_scripted_sensor_three_ticks() {
         table: kryprobe_privilege::kallsyms::SymTable::parse(""),
     };
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
         json_audit: false,
@@ -2536,7 +2510,6 @@ fn live_stop_mid_run_tears_down_cleanly() {
         table: kryprobe_privilege::kallsyms::SymTable::parse(""),
     };
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(3600),
         tick_ms: 1,
         json_audit: false,
@@ -2669,7 +2642,6 @@ impl kryprobe_cli::live::SessionSensor for WorkloadDriveSensor {
 
 fn workload_drive_config() -> kryprobe_cli::live::LiveConfig {
     kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
         json_audit: false,
@@ -2863,7 +2835,6 @@ fn live_sigint_ends_window_with_interrupted_outcome() {
         table: kryprobe_privilege::kallsyms::SymTable::parse(""),
     };
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: None,
         tick_ms: 1,
         json_audit: false,
@@ -2952,7 +2923,6 @@ fn live_progress_hook_sees_every_tick() {
         table: kryprobe_privilege::kallsyms::SymTable::parse(""),
     };
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
         json_audit: false,
@@ -3028,7 +2998,6 @@ fn live_observations_bounded_by_row_keys_not_ticks() {
         table: kryprobe_privilege::kallsyms::SymTable::parse(""),
     };
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
         json_audit: false,
@@ -3127,7 +3096,6 @@ fn live_corrupt_snapshot_row_fails_closed() {
         table: kryprobe_privilege::kallsyms::SymTable::parse(""),
     };
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
         json_audit: false,
@@ -3283,7 +3251,6 @@ fn live_backend_failure_runs_failed_partial_recovery() {
     };
     let backend = FailingBackend;
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
         json_audit: false,
@@ -3537,7 +3504,6 @@ fn lifecycle_test_ledger(
 
 fn lifecycle_live_config() -> kryprobe_cli::live::LiveConfig {
     kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: None,
         tick_ms: 1,
         json_audit: false,

@@ -12,8 +12,8 @@
 use crate::args::{FilterArgs, ReportFormat};
 use crate::args_sub::{output_paths_dependent, same_output_file};
 use crate::live::{
-    DEFAULT_TICK_MS, LIVE_SOURCE, LiveConfig, LiveError, LiveOutcome, emit_stdout_text,
-    run_live_capture, run_live_capture_with_canary,
+    DEFAULT_TICK_MS, LiveConfig, LiveError, LiveOutcome, emit_stdout_text, run_live_capture,
+    run_live_capture_with_canary,
 };
 use crate::request_filter::{
     EVIDENCE_VERSION, apply_request_filter, context_filter, push_filter_counters,
@@ -1307,18 +1307,7 @@ fn finish_report_workload(
     emit_captured_text(out, &text, code, stdout, stderr)
 }
 
-/// Finishes a live capture: human tables, the JSON doc, or the
-/// validated JSONL stream to `--out` (atomic) or stdout — the frozen
-/// event-v0 envelope for aggregate outcomes, the versioned
-/// lifecycle session envelope for lifecycle outcomes (the outcome
-/// selects the envelope, never the caller); 0 when the coverage
-/// contract held, 3 on gaps, 4/1 on [`LiveError`] via
-/// [`LiveError::exit_code`], 1 when a JSONL export refuses a
-/// non-wire-spellable row. An active CLI filter applies
-/// post-ingestion first (P6-N3): filtered-out rows hide from every
-/// format, tallies ride coverage + the FILTER line + the envelope.
-/// `workload` carries the M1 view when workload mode is on (typed
-/// report instead of the historical formats).
+#[cfg(test)]
 fn finish_report_live(
     result: Result<LiveOutcome, LiveError>,
     format: ReportFormat,
@@ -1333,9 +1322,18 @@ fn finish_report_live(
     )
 }
 
-/// Crate-shared live finish (v0.5.0 boot capture renders the same
-/// human/JSON/JSONL bytes to its boot directory — one renderer, not a
-/// forked copy).
+/// Finishes a live capture: human tables, the JSON doc, or the
+/// validated JSONL stream to `--out` (atomic) or stdout — the frozen
+/// event-v0 envelope for aggregate outcomes, the versioned
+/// lifecycle session envelope for lifecycle outcomes (the outcome
+/// selects the envelope, never the caller); 0 when the coverage
+/// contract held, 3 on gaps, 4/1 on [`LiveError`] via
+/// [`LiveError::exit_code`], 1 when a JSONL export refuses a
+/// non-wire-spellable row. An active CLI filter applies
+/// post-ingestion first (P6-N3): filtered-out rows hide from every
+/// format, tallies ride coverage + the FILTER line + the envelope.
+/// `workload` carries the M1 view when workload mode is on (typed
+/// report instead of the historical formats).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_report_live_with_privacy(
     result: Result<LiveOutcome, LiveError>,
@@ -1893,7 +1891,6 @@ fn finish_gated_capture(
 /// persists to `session_out` before rendering.
 #[allow(clippy::too_many_arguments)]
 pub fn run_report_live(
-    source: &str,
     duration: Option<u64>,
     format: ReportFormat,
     out: Option<&Path>,
@@ -1909,23 +1906,6 @@ pub fn run_report_live(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    // P6-N8: the source spelling refuses FIRST (hoisted ahead of the
-    // --out precheck and the capture — a live failure precedes any
-    // write attempt, and direct-handler probes keep their exact
-    // typed verdict).
-    if source != LIVE_SOURCE {
-        return finish_report_live(
-            Err(LiveError::Unusable(format!(
-                "unsupported live source '{source}': only '{LIVE_SOURCE}' is captured live"
-            ))),
-            format,
-            out,
-            filter,
-            None,
-            stdout,
-            stderr,
-        );
-    }
     // P2W defensive: the args layer guarantees the gate contract
     // for CLI callers (exit 2 there); an in-process caller
     // bypassing it refuses here instead (exit 1, the defect
@@ -2010,7 +1990,6 @@ pub fn run_report_live(
     // 4B-M5: SIGINT finalizes and renders the partial window (exit 3),
     // with a per-tick stderr progress line while the capture runs.
     let cfg = LiveConfig {
-        source: source.to_owned(),
         duration_secs: Some(report_window_secs(duration)),
         tick_ms: DEFAULT_TICK_MS,
         // 4B-M4: machine formats get the structured stderr audit
@@ -2680,39 +2659,6 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_lifecycle_runs_capture_and_exports_session() {
-        // T11/P6 contract flip (approved): jsonl + request-lifecycle
-        // runs the capture (no pre-capture refusal) and exports the
-        // versioned session envelope. The bogus source proves the
-        // capture runs (exit 4 naming the source, like human).
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = run_report_live(
-            "bogus-source",
-            Some(0),
-            ReportFormat::Jsonl,
-            None,
-            LifecycleProfile::RequestLifecycle,
-            false,
-            false,
-            false,
-            None,
-            &FilterArgs::default(),
-            kryprobe_report::workload::GroupBy::None,
-            None,
-            None,
-            &mut stdout,
-            &mut stderr,
-        );
-        assert_eq!(code, 4);
-        let detail = String::from_utf8(stderr).expect("stderr is UTF-8");
-        assert!(
-            detail.contains("bogus-source"),
-            "capture names the source: {detail}"
-        );
-    }
-
-    #[test]
     fn jsonl_lifecycle_session_validates_clean() {
         // The exported session stream validates clean under the
         // session validator: start, both observations, coverage,
@@ -3340,7 +3286,6 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "kernel-crypto",
             Some(60),
             ReportFormat::Jsonl,
             Some(&missing),
@@ -3540,16 +3485,13 @@ mod tests {
     }
 
     #[test]
-    fn hoisted_source_check_keeps_typed_verdict() {
-        // P6-N8: the hoisted source check keeps the exact typed
-        // verdict (good --out + bogus source -> exit 4, no write
-        // seam, no file) — failure precedes the write attempt.
-        let scratch = kryprobe_testkit::TempDir::named("k3-2-source").expect("scratch dir");
+    fn a_capture_that_fails_writes_no_file() {
+        // A window of no time is refused before anything is opened.
+        let scratch = kryprobe_testkit::TempDir::named("no-window").expect("scratch dir");
         let good = scratch.path().join("should-not-exist.jsonl");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "bogus-source",
             Some(0),
             ReportFormat::Jsonl,
             Some(&good),
@@ -3565,13 +3507,9 @@ mod tests {
             &mut stdout,
             &mut stderr,
         );
-        assert_eq!(code, 4);
-        assert!(stdout.is_empty());
         let detail = String::from_utf8(stderr).expect("utf-8");
-        assert_eq!(
-            detail,
-            "report: cannot capture: unsupported live source 'bogus-source': only 'kernel-crypto' is captured live\n"
-        );
+        assert_eq!((code, stdout.len()), (1, 0), "{detail}");
+        assert!(detail.contains("at least one second"), "{detail}");
         assert!(!good.exists());
     }
 
@@ -6161,7 +6099,6 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = run_report_live(
-                "kernel-crypto",
                 Some(1),
                 format,
                 out,
@@ -6189,7 +6126,6 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "kernel-crypto",
             Some(1),
             ReportFormat::Human,
             None,
@@ -6225,7 +6161,6 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "kernel-crypto",
             Some(1),
             ReportFormat::Human,
             None,
@@ -6585,7 +6520,6 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "kernel-crypto",
             Some(1),
             ReportFormat::Human,
             Some(view.as_path()),
@@ -6630,7 +6564,6 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = run_report_live(
-                "kernel-crypto",
                 Some(1),
                 ReportFormat::Human,
                 Some(out.as_path()),
@@ -6678,7 +6611,6 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = run_report_live(
-                "kernel-crypto",
                 Some(1),
                 ReportFormat::Human,
                 Some(out.as_path()),

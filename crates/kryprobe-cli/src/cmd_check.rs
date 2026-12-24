@@ -129,7 +129,6 @@ fn finish_check(
 /// `--filter-cgroup-id` selects a scope.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    source: &str,
     duration: Option<u64>,
     policy: &Path,
     profile: LifecycleProfile,
@@ -175,7 +174,6 @@ pub fn run(
         return code;
     }
     let cfg = LiveConfig {
-        source: source.to_owned(),
         duration_secs: Some(check_window_secs(duration)),
         tick_ms: DEFAULT_TICK_MS,
         json_audit: false,
@@ -1035,7 +1033,6 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run(
-            "kernel-crypto",
             Some(60),
             &policy_path,
             kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,

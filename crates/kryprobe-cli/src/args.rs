@@ -153,8 +153,6 @@ pub enum Command {
     /// `duration` is an optional window in seconds; `None` takes the
     /// 60s command default.
     ReportLive {
-        /// Accepted `--source` spelling (only `kernel-crypto` in v0.1).
-        source: String,
         /// Optional capture window in seconds.
         duration: Option<u64>,
         /// Render format.
@@ -189,8 +187,6 @@ pub enum Command {
     /// System-wide policy check (live kcrypto capture evaluated
     /// against the policy; exit 10 on confirmed violation).
     Check {
-        /// Accepted `--source` spelling (only `kernel-crypto` in v0.1).
-        source: String,
         /// Optional capture window in seconds.
         duration: Option<u64>,
         /// Policy file (required: v0.1 has no default policy).
@@ -723,7 +719,6 @@ mod tests {
         assert_eq!(
             parse(&argv(&["check", "--policy=p.json"])).unwrap().command,
             Command::Check {
-                source: "kernel-crypto".to_owned(),
                 duration: None,
                 policy: PathBuf::from("p.json"),
                 profile: LifecycleProfile::ApiReturns,
@@ -743,7 +738,6 @@ mod tests {
             .unwrap()
             .command,
             Command::Check {
-                source: "kernel-crypto".to_owned(),
                 duration: Some(60),
                 policy: PathBuf::from("p.json"),
                 profile: LifecycleProfile::ApiReturns,

@@ -5,7 +5,7 @@ use super::sink::{AppendFile, Sink, write_patiently};
 use super::{Clock, Counters, Failure, INTERVAL_ROWS_MAX, Outcome, READ_EVERY_NS, Setup, drive};
 use crate::args::CaptureArgs;
 use crate::cmd_report::{preflight_out_writable, write_report};
-use crate::live::{self, LIVE_SOURCE, LiveConfig, LiveError, RealSensor, SessionSensor};
+use crate::live::{self, LiveConfig, LiveError, RealSensor, SessionSensor};
 use crate::obstacles;
 use crate::runtime_facts::{FipsState, kernel_fips_state};
 use kryprobe_abi::kcrypto_ctx::KCtxKey;
@@ -255,7 +255,6 @@ fn configure(
     generation: PlanGeneration,
 ) -> Result<ContextCapacity, LiveError> {
     let cfg = LiveConfig {
-        source: LIVE_SOURCE.to_owned(),
         duration_secs: request.duration,
         tick_ms: live::DEFAULT_TICK_MS,
         json_audit: !kryprobe_privilege::host::is_brief(),

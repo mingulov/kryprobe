@@ -328,11 +328,10 @@ fn take_value<'a>(
     Ok((value, rest))
 }
 
-/// Only `kernel-crypto` exists in v0.1; anything else is invalid input
-/// (exit 2), never a silent default.
-fn parse_source(value: &str, what: &str) -> Result<String, ArgsError> {
+/// There is only one source. The option stays for scripts that name it.
+fn check_source(value: &str, what: &str) -> Result<(), ArgsError> {
     if value == KERNEL_CRYPTO_SOURCE {
-        Ok(value.to_owned())
+        Ok(())
     } else {
         Err(usage(format!(
             "{what}: unsupported --source '{value}' (only '{KERNEL_CRYPTO_SOURCE}')"
@@ -431,7 +430,6 @@ pub(crate) fn check_workload_filters(
 /// default policy). `--filter-cgroup-id` scopes the check to one
 /// exact cgroup view over the typed workload report.
 pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
-    let mut source = KERNEL_CRYPTO_SOURCE.to_owned();
     let mut duration = None;
     let mut policy = None;
     let mut profile = LifecycleProfile::default();
@@ -444,7 +442,7 @@ pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
             "--system" => rest = tail,
             "--source" => {
                 let (value, next) = take_value(tail, "--source", "check")?;
-                source = parse_source(value, "check")?;
+                check_source(value, "check")?;
                 rest = next;
             }
             "--duration" => {
@@ -491,7 +489,6 @@ pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
     }
     check_workload_profile("check", filter_cgroup_id.is_some(), profile)?;
     Ok(Command::Check {
-        source,
         duration,
         policy,
         profile,

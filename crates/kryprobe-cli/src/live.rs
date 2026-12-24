@@ -285,8 +285,6 @@ fn note_setup_without_ops(observations: &[NativeObservation]) {
 /// Configuration of a live capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveConfig {
-    /// Capture source; only [`LIVE_SOURCE`] is supported.
-    pub source: String,
     /// Window length; `None` runs until SIGINT, SIGTERM or closed stdin.
     /// The signals are caught (4B-M5): the session finalizes, renders the
     /// partial window, and exits 3. Closed stdin stops gracefully through a
@@ -311,11 +309,10 @@ pub struct LiveConfig {
 }
 
 impl Default for LiveConfig {
-    /// `kernel-crypto`, unbounded, 1000ms ticks,
+    /// Unbounded, 1000ms ticks,
     /// no audit trail, `api-returns` profile, no workload capture.
     fn default() -> Self {
         Self {
-            source: LIVE_SOURCE.to_owned(),
             duration_secs: None,
             tick_ms: DEFAULT_TICK_MS,
             json_audit: false,
@@ -3653,12 +3650,6 @@ fn run_lifecycle_session_inner(
     concrete: &LifecycleBackend,
     controller: &mut SessionController,
 ) -> Result<LiveOutcome, LiveError> {
-    if cfg.source != LIVE_SOURCE {
-        return Err(LiveError::Unusable(format!(
-            "unsupported live source '{}': only '{}' is captured live",
-            cfg.source, LIVE_SOURCE
-        )));
-    }
     // M1 workload views need the api-returns `KCTX` maps: the
     // argument layer refuses this combination (exit 2), so reaching
     // here is a programming error, never a user path.
@@ -4216,12 +4207,6 @@ fn run_live_session_inner(
     let stamp =
         || monotonic_ns().map_err(|err| LiveError::Internal(format!("readiness clock: {err}")));
     let mut readiness = canary::ReadinessProgress::start(exec_t0_ns, gated);
-    if cfg.source != LIVE_SOURCE {
-        return Err(LiveError::Unusable(format!(
-            "unsupported live source '{}': only '{}' is captured live",
-            cfg.source, LIVE_SOURCE
-        )));
-    }
     // M1 workload preflight: attest the fixed helper BEFORE capture
     // threads own authority fds (the boundary verifies here; the
     // post-capture serve re-verifies before consuming metadata).
@@ -4911,7 +4896,6 @@ mod tests {
 
     fn bare_config(duration_secs: Option<u64>) -> LiveConfig {
         LiveConfig {
-            source: LIVE_SOURCE.to_owned(),
             duration_secs,
             tick_ms: DEFAULT_TICK_MS,
             json_audit: false,

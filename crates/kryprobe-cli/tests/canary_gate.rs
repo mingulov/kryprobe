@@ -132,7 +132,6 @@ fn window_secs() -> u64 {
 
 fn live_config(secs: u64) -> kryprobe_cli::live::LiveConfig {
     kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(secs),
         tick_ms: 500,
         json_audit: false,

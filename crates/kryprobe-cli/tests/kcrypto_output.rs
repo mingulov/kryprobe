@@ -726,7 +726,6 @@ impl LifecycleSessionSensor for ScriptedOutputSensor<'_> {
 
 fn output_config() -> LiveConfig {
     LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: None,
         tick_ms: 1,
         json_audit: false,

@@ -109,7 +109,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         } => cmd_diff::run(&old, &new, view, &filter, stdout, stderr),
         Command::RngReference { file } => rng_reference::run(&file, stdout, stderr),
         Command::ReportLive {
-            source,
             duration,
             format,
             out,
@@ -123,7 +122,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             filter_cgroup_id,
             workload_metadata,
         } => cmd_report::run_report_live(
-            &source,
             duration,
             format,
             out.as_deref(),
@@ -140,14 +138,12 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             stderr,
         ),
         Command::Check {
-            source,
             duration,
             policy,
             profile,
             filter_cgroup_id,
             workload_metadata,
         } => cmd_check::run(
-            &source,
             duration,
             &policy,
             profile,
