@@ -482,6 +482,9 @@ pub fn render_interval(
         let names = unavailable.join(", ");
         let _ = writeln!(out, "  cannot be observed: {}", sanitize_cell(&names));
     }
+    if let Some(cost) = interval.cost {
+        out.push_str(&cost.line());
+    }
     let mut of_library = Totals::of_library(view);
     of_library.add(library_rows);
     if let Some(library) = &interval.library {

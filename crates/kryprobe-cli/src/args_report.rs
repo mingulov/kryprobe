@@ -69,7 +69,8 @@ const WITH_VALUE: [&[&str]; 11] = [
     &["--workload-metadata"],
     &["--compare-rng-reference"],
 ];
-const WITHOUT_VALUE: [&[&str]; 9] = [
+const WITHOUT_VALUE: [&[&str]; 10] = [
+    &["--cost"],
     &["--no-library"],
     &["--system"],
     &["--wide"],
@@ -81,7 +82,8 @@ const WITHOUT_VALUE: [&[&str]; 9] = [
     &["--require-ready"],
 ];
 /// Options that only make sense for a capture.
-const OF_CAPTURES: [&str; 15] = [
+const OF_CAPTURES: [&str; 16] = [
+    "--cost",
     "--metrics-file",
     "--no-library",
     "--system",
@@ -363,6 +365,7 @@ impl Options {
             filter: self.filter(command)?,
             library: !self.given.contains(&"--no-library"),
             metrics_file: self.metrics_file.clone(),
+            cost: self.given.contains(&"--cost"),
         })
     }
 
@@ -631,8 +634,10 @@ fn older_report(
     if options.view.wide || options.view.all {
         return not_both("--wide and --all");
     }
-    if options.given.contains(&"--no-library") {
-        return not_both("--no-library");
+    for name in ["--no-library", "--cost"] {
+        if options.given.contains(&name) {
+            return not_both(name);
+        }
     }
     if options.duration > Some(MAX_DURATION_SECS) {
         return refuse(format!("with {because}, --duration can be at most 24h"));
@@ -792,6 +797,7 @@ mod tests {
             filter: Filter::default(),
             library: true,
             metrics_file: None,
+            cost: false,
         }
     }
 

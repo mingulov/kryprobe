@@ -3,8 +3,8 @@
 
 use super::table::{LIBRARY_HEADING, Totals, aligned};
 use super::{
-    Calls, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord, LossReason,
-    Rotated, Start, View, loss_text,
+    Calls, Cost, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord,
+    LossReason, Rotated, Start, View, loss_text,
 };
 use crate::sanitize_cell;
 use crate::validate::MAX_VALIDATE_LINE_BYTES;
@@ -78,6 +78,8 @@ pub(super) struct Capture {
     /// Intervals of this part that damaged lines belong to.
     unreadable: Option<Unreadable>,
     pub(super) loss: BTreeMap<LossReason, Option<u64>>,
+    /// `None` when no interval has it.
+    cost: Option<Cost>,
     finish: Finish,
 }
 
@@ -434,6 +436,9 @@ impl Capture {
             }
             None => {}
         }
+        if let Some(cost) = self.cost {
+            out.push_str(&cost.line());
+        }
         if self.alone {
             let part = start.part;
             let _ = writeln!(out, "  part {part}; what came before is in another file");
@@ -635,6 +640,7 @@ impl Reader<'_> {
             own_calls: 0,
             library_calls: 0,
             own_library_calls: 0,
+            cost: None,
             alone,
             filtered_calls: 0,
             filtered_library_calls: 0,
@@ -713,6 +719,9 @@ impl Reader<'_> {
             (capture.filtered_library_calls).saturating_add(library.filtered_calls);
         (capture.library_unavailable).extend(library.functions_unavailable);
         capture.last_time.clone_from(&interval.end_time);
+        if let Some(cost) = interval.cost {
+            capture.cost.get_or_insert_default().add(cost);
+        }
         for loss in &interval.loss {
             capture
                 .loss

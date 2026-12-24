@@ -232,6 +232,10 @@ impl LibraryHooks {
         Ok(skipped)
     }
 
+    pub(crate) fn programs(&self) -> impl Iterator<Item = &OwnedFd> {
+        self.programs.iter().map(|(_, program)| program)
+    }
+
     fn uses_session(&self) -> bool {
         self.programs
             .first()

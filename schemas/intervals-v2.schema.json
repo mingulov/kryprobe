@@ -370,6 +370,16 @@
               "items": {"type": "string"}
             }
           }
+        },
+        "cost": {
+          "description": "Processor time that KryProbe itself used, only with `--cost`. The first interval has the time for the start, too. Since 0.13",
+          "type": "object",
+          "required": ["probe_runs", "probe_ns", "process_ns"],
+          "properties": {
+            "probe_runs": {"$ref": "#/$defs/count"},
+            "probe_ns": {"description": "Time in the probes, without entering and leaving them", "$ref": "#/$defs/count"},
+            "process_ns": {"description": "Time of the process that reads the counters", "$ref": "#/$defs/count"}
+          }
         }
       },
       "if": {"properties": {"complete": {"const": true}}},

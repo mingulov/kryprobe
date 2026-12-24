@@ -9,6 +9,7 @@ use kryprobe_privilege::kcrypto_backend::{
     CallIdentity, Caller, CtxSnapshot, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
 };
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
+use kryprobe_privilege::probe_cost::ProbeCost;
 use std::collections::{BTreeMap, HashMap};
 
 pub(super) const NANOS: u64 = 1_000_000_000;
@@ -115,6 +116,8 @@ pub(super) struct Script<'a> {
     pub(super) drivers: Vec<ProcCryptoEntry>,
     /// The kernel runs no probes at these times.
     pub(super) switched_off_ns: std::ops::Range<u64>,
+    /// Somebody asked for the own cost.
+    pub(super) measured: bool,
 }
 
 impl<'a> Script<'a> {
@@ -130,6 +133,7 @@ impl<'a> Script<'a> {
             finished: false,
             drivers: Vec::new(),
             switched_off_ns: 0..0,
+            measured: false,
         }
     }
 
@@ -188,6 +192,16 @@ impl Counters for Script<'_> {
             reading: self.next()?,
             quiescent: self.quiescent,
         })
+    }
+
+    fn cost(&mut self) -> Result<Option<ProbeCost>, LiveError> {
+        // Three runs a second.
+        let seconds = self.now.get() / NANOS;
+        Ok(self.measured.then_some(ProbeCost {
+            runs: seconds * 3,
+            probe_ns: seconds * 1_000,
+            process_ns: seconds * 100,
+        }))
     }
 
     fn switched_off(&mut self) -> bool {

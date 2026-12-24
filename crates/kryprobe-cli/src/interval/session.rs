@@ -22,6 +22,7 @@ use kryprobe_privilege::kcrypto_backend::{
 };
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::{ProcCryptoEntry, snapshot_proc_crypto};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
+use kryprobe_privilege::probe_cost::{Measuring, ProbeCost};
 use kryprobe_privilege::probe_kind::{self, ProbeKind};
 use kryprobe_report::intervals::{Filter, IntervalSummary, Loss, LossReason};
 use std::cell::Cell;
@@ -303,6 +304,11 @@ fn observe(
         unwritten: String::new(),
     };
     let generation = PlanGeneration::new(1);
+    let measuring = (request.cost.then(Measuring::begin).transpose()).map_err(|err| {
+        refused(LiveError::Unusable(format!(
+            "--cost is not possible: {err}"
+        )))
+    })?;
     let attached = sensor.open().map_err(refused)?;
     let (expected, coverage) = live::hook_coverage();
     let points = concrete.session_points(generation);
@@ -381,6 +387,7 @@ fn observe(
         // Only this kind can miss calls when tasks are paused.
         pausing_noted: setup.probes.as_deref() != Some(ProbeKind::Trampoline.name())
             || probe_kind::tasks_can_pause() != Some(false),
+        measuring,
         seen_off: &seen_off,
         off_noted: false,
     };
@@ -416,6 +423,8 @@ struct LiveCounters<'a, 'b> {
     /// Those that were asked for; `None`: the kernel does not list it.
     drivers: HashMap<String, Option<ProcCryptoEntry>>,
     pausing_noted: bool,
+    /// The kernel measures as long as this lives.
+    measuring: Option<Measuring>,
     seen_off: &'a Cell<bool>,
     off_noted: bool,
 }
@@ -458,6 +467,16 @@ impl Counters for LiveCounters<'_, '_> {
         self.backend
             .session_final_reading(self.generation, sample.snapshot.overflow_identities)
             .map_err(|err| live::backend_err("interval final reading", err))
+    }
+
+    fn cost(&mut self) -> Result<Option<ProbeCost>, LiveError> {
+        if self.measuring.is_none() {
+            return Ok(None);
+        }
+        self.backend
+            .session_cost(self.generation)
+            .map(Some)
+            .map_err(|err| live::backend_err("own cost", err))
     }
 
     fn switched_off(&mut self) -> bool {

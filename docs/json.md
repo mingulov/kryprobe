@@ -52,6 +52,9 @@ rules for a program that reads them:
   has and that KryProbe cannot observe. Their calls are missing, and no `loss` says so. An `interval`
   has the same field when a module with such functions was loaded in it. Without
   `library` (0.10, or `--no-library`) no call of the library was observed.
+- **`cost`** in `interval` is only there with `--cost`: runs of the probes and their time, and the
+  processor time of KryProbe's own process, all in nanoseconds. Entering and leaving a probe is not
+  in it.
 - **`"result": "queued"`** means that the kernel finishes the call later. KryProbe does not
   see its end.
 - **Collect `calls` until their `interval` arrives**, and compare their number with its

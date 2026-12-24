@@ -244,6 +244,8 @@ pub struct CaptureArgs {
     pub library: bool,
     /// File with the totals so far, for `node_exporter`.
     pub metrics_file: Option<PathBuf>,
+    /// Measure what observing costs.
+    pub cost: bool,
 }
 
 /// A format of `export`.

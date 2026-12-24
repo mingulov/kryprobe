@@ -82,6 +82,9 @@ privileges.
   --wide           more columns: program, user, service, driver
   --all            all rows, each process for itself, and calls inside calls
   --no-library     without the calls of the crypto library: starts faster
+  --cost           how much processor time KryProbe itself takes (needs root).
+                   Until the end the kernel measures all BPF programs, which
+                   makes each run of them a little slower
   -v, --verbose    details about the capture
 
 filters (of a capture or a FILE; the totals follow them):

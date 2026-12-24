@@ -29,6 +29,7 @@ pub mod mapops;
 pub mod nofollow;
 pub mod places;
 pub mod probe;
+pub mod probe_cost;
 pub mod probe_kind;
 pub mod workload_launch;
 

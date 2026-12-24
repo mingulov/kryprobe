@@ -36,6 +36,23 @@ fn setup(duration_seconds: Option<u64>) -> Setup<'static> {
     }
 }
 
+#[test]
+fn each_interval_has_its_own_part_of_the_cost() {
+    let now = Cell::new(0);
+    let readings = vec![reading(&[]), reading(&[caller(1, 5)]), reading(&[])];
+    let mut script = Script::new(&now, readings);
+    script.measured = true;
+    let (outcome, text) = play(&setup(Some(20)), &mut script, None);
+    outcome.expect("finished");
+    let runs: Vec<_> = (intervals(&text).iter())
+        .map(|interval| interval.cost.expect("measured").probe_runs)
+        .collect();
+    assert_eq!(runs, [30, 30]);
+    let shown = summary(&text).expect("valid").render();
+    let line = "  cost of KryProbe: 0.0 ms in 60 runs of its probes, 0.0 ms in its process\n";
+    assert!(shown.contains(line), "{shown}");
+}
+
 /// The numbers of the file are totals, and stay correct over intervals.
 #[test]
 fn the_metrics_file_adds_up_the_intervals() {

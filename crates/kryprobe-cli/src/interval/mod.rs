@@ -18,9 +18,10 @@ use kryprobe_privilege::kcrypto_backend::{
 };
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
 use kryprobe_privilege::places::{container_of, service_of};
+use kryprobe_privilege::probe_cost::ProbeCost;
 use kryprobe_report::intervals::{
-    Calls, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Library, LibraryTotals,
-    Loss, LossReason, Missed, Rotated, Start, View, render_interval,
+    Calls, Cost, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Library,
+    LibraryTotals, Loss, LossReason, Missed, Rotated, Start, View, render_interval,
 };
 use ledger::{Change, Ledger};
 use metrics_file::MetricsFile;
@@ -54,6 +55,10 @@ trait Counters {
     fn finish(&mut self) -> Result<FinalReading, LiveError>;
     /// Whether the kernel runs no probes now, although they are attached.
     fn switched_off(&mut self) -> bool;
+    /// What observing cost so far, when somebody asked for it.
+    fn cost(&mut self) -> Result<Option<ProbeCost>, LiveError> {
+        Ok(None)
+    }
 }
 
 /// Time and stop requests.
@@ -449,6 +454,7 @@ fn capture(
     let mut last_reading_ns = begin_ns;
     let mut collected = Collected::default();
     let (mut calls, mut library_calls) = (0u64, 0u64);
+    let mut cost_before = ProbeCost::default();
     let mut incomplete = 0;
     loop {
         // Boundaries stay on a fixed grid, however long a reading takes.
@@ -560,6 +566,14 @@ fn capture(
             inner_calls: sum(&rows, true),
             filtered_calls,
             library,
+            cost: counters.cost()?.map(|now| {
+                let before = std::mem::replace(&mut cost_before, now);
+                Cost {
+                    probe_runs: now.runs.saturating_sub(before.runs),
+                    probe_ns: now.probe_ns.saturating_sub(before.probe_ns),
+                    process_ns: now.process_ns.saturating_sub(before.process_ns),
+                }
+            }),
         };
         calls = calls.saturating_add(interval.calls);
         library_calls = library_calls

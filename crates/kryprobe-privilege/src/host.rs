@@ -325,12 +325,21 @@ pub fn is_brief() -> bool {
 /// here behind this plain call; the single unsafe site for both this
 /// and the snapshot walls.
 pub fn monotonic_ns() -> std::io::Result<u64> {
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+/// Processor time that this process has used, with all its threads.
+pub(crate) fn process_ns() -> std::io::Result<u64> {
+    clock_ns(libc::CLOCK_PROCESS_CPUTIME_ID)
+}
+
+fn clock_ns(clock: libc::clockid_t) -> std::io::Result<u64> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: valid out-pointer; `CLOCK_MONOTONIC` is always supported.
-    let ret = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    // SAFETY: valid out-pointer.
+    let ret = unsafe { libc::clock_gettime(clock, &mut ts) };
     if ret != 0 {
         return Err(std::io::Error::last_os_error());
     }

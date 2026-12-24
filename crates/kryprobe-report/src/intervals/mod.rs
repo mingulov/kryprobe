@@ -319,6 +319,40 @@ pub struct Interval {
     /// `complete` and `loss` are about both.
     #[serde(default)]
     pub library: Option<LibraryTotals>,
+    /// What observing cost in this interval, with `--cost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
+}
+
+/// Processor time that KryProbe itself used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cost {
+    /// Runs of its probes.
+    pub probe_runs: u64,
+    /// Time in its probes, without entering and leaving them.
+    pub probe_ns: u64,
+    /// Time of its process, which reads the counters. The first interval has
+    /// the time for the start, too.
+    pub process_ns: u64,
+}
+
+impl Cost {
+    pub(super) fn add(&mut self, more: Self) {
+        self.probe_runs = self.probe_runs.saturating_add(more.probe_runs);
+        self.probe_ns = self.probe_ns.saturating_add(more.probe_ns);
+        self.process_ns = self.process_ns.saturating_add(more.process_ns);
+    }
+
+    /// One line for people.
+    pub(super) fn line(self) -> String {
+        let ms = |ns: u64| format!("{}.{} ms", ns / 1_000_000, ns / 100_000 % 10);
+        format!(
+            "  cost of KryProbe: {} in {} runs of its probes, {} in its process\n",
+            ms(self.probe_ns),
+            self.probe_runs,
+            ms(self.process_ns)
+        )
+    }
 }
 
 /// Totals of the `library_calls` records of an interval.
