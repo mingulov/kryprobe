@@ -106,13 +106,17 @@ def intervals(binary, directory):
     end, rows = records[-1], [r for r in records if r["record"] == "calls"]
     intervals = [r for r in records if r["record"] == "interval"]
     # Linux before 5.12 does not say how many probe runs it skipped, so no
-    # interval can be complete there. Nothing else may be missing.
+    # interval can be complete there. An interrupt can call the library while a
+    # probe runs, and the kernel skips that call. Nothing else may be missing.
     unknown = tuple(map(int, os.uname().release.split(".")[:2])) < (5, 12)
     loss = [{"reason": "skipped_probes", "count": None}] if unknown else []
-    assert all(r["loss"] == loss for r in intervals), intervals
+    assert all([one for one in r["loss"] if one["reason"] != "skipped_library_probes"] == loss
+               for r in intervals), intervals
+    incomplete = sum(r["loss"] != [] for r in intervals)
+    assert incomplete == sum(not r["complete"] for r in intervals), intervals
     ended = (code, end["reason"], end["incomplete_intervals"], end["unexplained_calls"])
-    status = 3 if unknown else 0
-    assert ended == (status, "sigterm", len(intervals) if unknown else 0, 0), (ended, records[-2])
+    status = 3 if incomplete else 0
+    assert ended == (status, "sigterm", incomplete, 0), (ended, records[-2])
     for pid, calls in expected.items():
         # Before 6.15 one call also enters the inner `__cbc(aes)`.
         mine = [r for r in rows if (r["tgid"], r["algorithm"]) == (pid, "cbc(aes)")
@@ -152,8 +156,9 @@ def busy_cpus(binary, directory):
     result = {"probes": records[0].get("probes"), "expected": expected, "counted": counted,
               "lost": lost}
     if records[0].get("probes") == "kprobe.session":
-        assert set(seen.values()) == {calls} and lost == 0, result
-    # With fexit, a missed call is at least counted as such.
+        # Linux 7.0 skips 2 or 4 of them in a few of 100 captures, and says so.
+        assert lost <= 10, result
+    # A missed call is at least counted as such.
     assert counted <= expected <= counted + lost, result
     return result
 
