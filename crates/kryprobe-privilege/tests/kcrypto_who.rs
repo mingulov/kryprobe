@@ -56,9 +56,9 @@ fn k5_symbolize_fixture_file() {
     // Below the first entry: no floor, `None`.
     let out = symbolize(&[0xffffffff80ffffff], FIXTURE);
     assert_eq!(out[0].sym, None);
-    // Past the last entry: floor is the last symbol.
+    // Past the last entry: nothing tells where that function ends.
     let out = symbolize(&[0xffffffff81004099], FIXTURE);
-    assert_eq!(out[0].sym.as_deref(), Some("crypto_alloc_tfm_node"));
+    assert_eq!(out[0].sym, None);
 }
 
 /// An address between two symbols need not be code of the first one.
@@ -84,6 +84,26 @@ fn an_address_outside_known_code_has_no_name() {
     assert_eq!(name(0xffffffffc0009010), None, "behind the last module");
 }
 
+/// The kernel keeps the parts of a module in different places.
+#[test]
+fn a_gap_inside_a_module_has_no_name() {
+    let map = "ffffffff81001000 T hash_sendmsg\n\
+        ffffffff81090000 T _einittext\n\
+        ffffffffc0001000 t xfs_qm_init\t[xfs]\n\
+        ffffffffc0101000 t xfs_agf_verify\t[xfs]\n\
+        ffffffffc0102000 t a_init\t[a]\n\
+        ffffffffc0102000 t b_run\t[b]\n\
+        ffffffffc0103000 t b_stop\t[b]\n\
+        ffffffffc0104000 t b_end\t[b]\n";
+    let name = |ip| symbolize(&[ip], map).remove(0).sym;
+    assert_eq!(name(0xffffffffc0001010), None, "BPF code can be here");
+    assert_eq!(name(0xffffffffc0102010), None, "freed code, and new code");
+    assert_eq!(name(0xffffffffc0103010).as_deref(), Some("b_stop"));
+    assert_eq!(name(0xffffffffc0104010), None, "nothing follows");
+    // The kernel itself is in one piece, and knows large functions.
+    assert_eq!(name(0xffffffff81020000).as_deref(), Some("hash_sendmsg"));
+}
+
 #[test]
 fn k5_symbolize_ignores_hidden_and_unparseable() {
     // `kptr_restrict` hides addresses as zero: zero entries must not
@@ -92,8 +112,8 @@ fn k5_symbolize_ignores_hidden_and_unparseable() {
     let out = symbolize(&[0xffffffff81001500], hidden);
     assert_eq!(out[0].sym, None);
     // Mixed: the zero line is skipped, the real line still floors.
-    let mixed =
-        "0000000000000000 T hidden\nffffffff81001000 T hash_sendmsg\nnot-an-addr T bogus\nshort\n";
+    let mixed = "0000000000000000 T hidden\nffffffff81001000 T hash_sendmsg\n\
+        not-an-addr T bogus\nshort\nffffffff81002000 T _etext\n";
     let out = symbolize(&[0xffffffff81001500, 0x10], mixed);
     assert_eq!(out[0].sym.as_deref(), Some("hash_sendmsg"));
     assert_eq!(out[1].sym, None);

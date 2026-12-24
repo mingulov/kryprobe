@@ -1847,7 +1847,7 @@ impl kryprobe_cli::live::SessionSensor for ScriptedSensor {
         self.tables
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.finished.load(std::sync::atomic::Ordering::Relaxed) {
-            "0000000000001000 T fixture_entry\n".to_owned()
+            "0000000000001000 T fixture_entry\n0000000000002000 T _etext\n".to_owned()
         } else {
             "0000000000001000 T stale_entry\n".to_owned()
         }

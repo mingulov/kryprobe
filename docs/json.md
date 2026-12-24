@@ -26,7 +26,7 @@ innermost first. `sym` is null for a frame without a certain name: KryProbe's
 own probes (usually the first two frames), and addresses between known
 functions. The names are read at the end of the capture. So a function that the
 kernel freed before, such as the start code of a module, can have the name of
-newer code at the same address.
+newer code at the same address, or newer code the name of the freed function.
 
 Stored files (`report FILE`) are refused when a JSON object names one
 key twice: readers disagree on which value counts. KryProbe never

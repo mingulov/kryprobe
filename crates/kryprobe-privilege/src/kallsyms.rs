@@ -20,9 +20,9 @@
 //!
 //! The file has no sizes, so the nearest symbol can be far from the IP. A
 //! wrong name is worse than none. Hence a floor has a name only when it is
-//! code and the next symbol belongs to the same module. BPF code never has
-//! one: a detached trampoline has no symbol, and would get the name of
-//! another probe.
+//! code and the next symbol belongs to the same module and is near. BPF
+//! code never has one: a detached trampoline has no symbol, and would get
+//! the name of another probe.
 
 /// One symbolized frame: the raw IP plus its nearest-below symbol (or
 /// `None` when unresolvable — empty/unparseable map, hidden addresses,
@@ -44,6 +44,11 @@ pub struct SymTable<'a> {
     /// Start address, and the name if an IP from there on can have it.
     entries: Vec<(u64, Option<&'a str>)>,
 }
+
+/// A module function is smaller than this. The parts of a module lie in
+/// different places, and other code can be between them: some kernels list
+/// no BPF programs, and those of KryProbe need more than this.
+const MODULE_GAP: u64 = 64 * 1024;
 
 /// Lifetime count of [`SymTable::parse`] calls in this process.
 ///
@@ -84,12 +89,15 @@ impl<'a> SymTable<'a> {
             symbols.push((start, is_code.then_some(name), fields.next()));
         }
         symbols.sort_by_key(|symbol| symbol.0);
-        let module_after = |i: usize| symbols.get(i + 1).and_then(|next| next.2);
-        let entries = symbols
-            .iter()
-            .enumerate()
-            .map(|(i, &(start, name, module))| {
-                let known = module == module_after(i) && module != Some("[bpf]");
+        let entries = (0..symbols.len())
+            .map(|i| {
+                let (start, name, module) = symbols[i];
+                let reused = i > 0 && symbols[i - 1].0 == start && symbols[i - 1].2 != module;
+                let ends = symbols.get(i + 1).is_some_and(|next| {
+                    let near = module.is_none() || next.0 - start < MODULE_GAP;
+                    next.2 == module && near
+                });
+                let known = ends && !reused && module != Some("[bpf]");
                 (start, name.filter(|_| known))
             })
             .collect();
