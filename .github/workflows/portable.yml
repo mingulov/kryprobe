@@ -11,8 +11,6 @@ on:
       # The native packages ship these manual and license inputs.
       - "README.md"
       - "CHANGELOG.md"
-      - "ROADMAP.md"
-      - "SECURITY.md"
       - "docs/**"
       - "schemas/**"
       - "LICENSES/**"
@@ -31,10 +29,17 @@ on:
         description: Immutable id of the qualifying bundle in this run
         value: ${{ jobs.qualify.outputs.artifact_id }}
 permissions: {}
+# A new push to a pull request stops the run of the previous one. Each other
+# run has a group of its own.
+concurrency:
+  group: portable-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
 jobs:
   qualify:
     outputs:
       artifact_id: ${{ steps.assets.outputs.artifact-id }}
+      tag: ${{ steps.build.outputs.tag }}
+      manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -63,19 +68,15 @@ jobs:
           digest=$(sha256sum "$RUNNER_TEMP/artifacts/SHA256SUMS" | cut -d' ' -f1)
           python3 -B packaging/release/check-portable-bundle.py "v$version" "$RUNNER_TEMP/artifacts" "$digest"
           printf 'tag=v%s\nmanifest_sha256=%s\n' "$version" "$digest" >> "$GITHUB_OUTPUT"
-          # PR event head_sha identifies the proposal, not necessarily the checkout.
-          # The native package builder defaults SOURCE_DATE_EPOCH to that commit time.
+          # What somebody needs to build the same files. The logs of GitHub are
+          # deleted after 90 days, so scripts/release.sh puts it into the release.
           {
-            printf 'Checked-out commit: `%s`\n' "$(git rev-parse --verify HEAD)"
-            printf 'Checked-out tree: `%s`\n' "$(git rev-parse --verify 'HEAD^{tree}')"
-            printf 'Packaging SOURCE_DATE_EPOCH: `%s`\n' "${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
-            printf 'Build roots (checkout, Cargo home): `%s`, `%s`\n' "$(pwd -P)" "${CARGO_HOME:-$HOME/.cargo}"
-            printf 'Runner image: `%s` `%s`\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
-            printf 'Package tool: `%s`\n' "$(rpmbuild --version)"
-            printf 'Host compiler: `%s`\n' "$(rustc --version)"
-            printf 'BPF compiler: `%s`\n' "$(cd crates/bpf-kcrypto && rustc --version)"
-            echo "Complete bundle manifest SHA-256: \`$digest\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo "- commit $(git rev-parse --verify HEAD), SOURCE_DATE_EPOCH $(git log -1 --format=%ct)"
+            echo "- folders $(pwd -P) and ${CARGO_HOME:-$HOME/.cargo}"
+            echo "- image ${ImageOS:-unknown} ${ImageVersion:-unknown}, $(rpmbuild --version)"
+            echo "- $(rustc --version); for the BPF objects $(cd crates/bpf-kcrypto && rustc --version)"
+          } > "$RUNNER_TEMP/build-info.md"
+          { cat "$RUNNER_TEMP/build-info.md"; echo "- SHA-256 of SHA256SUMS: \`$digest\`"; } >> "$GITHUB_STEP_SUMMARY"
       - name: Check deterministic native package permissions and notice mtimes
         env:
           KRYPROBE_TEST_PORTABLE_STAGE: ${{ runner.temp }}/stage
@@ -104,3 +105,30 @@ jobs:
           name: kryprobe-x86_64-candidate
           path: ${{ runner.temp }}/artifacts/
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-info
+          path: ${{ runner.temp }}/build-info.md
+          if-no-files-found: error
+
+  # The way of the files into a release, tried by each pull request.
+  download:
+    needs: qualify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.qualify.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist
+      - name: Complete, and nothing else
+        env:
+          TAG: ${{ needs.qualify.outputs.tag }}
+          SUMS: ${{ needs.qualify.outputs.manifest_sha256 }}
+        run: python3 -B packaging/release/check-portable-bundle.py "$TAG" dist "$SUMS"

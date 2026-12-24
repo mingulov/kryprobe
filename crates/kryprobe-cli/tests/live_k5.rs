@@ -1852,7 +1852,7 @@ fn attribution_golden_python() {
     let guard = ChildGuard::new(
         TEST,
         Command::new(kryprobe())
-            .args(["report", "--system", "--duration", "20", "--format", "json"])
+            .args(["report", "--system", "--duration", "10", "--format", "json"])
             .env("KRYPROBE_BPF_DIR", &object)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2450,7 +2450,7 @@ fn stack_symbol_smoke() {
                 "report",
                 "--system",
                 "--duration",
-                "20",
+                "10",
                 "--format",
                 "json",
                 "--expose-stack-ips",

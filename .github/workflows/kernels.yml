@@ -20,8 +20,13 @@ on:
   workflow_dispatch:
     inputs:
       kernels:
-        description: "`listed`, or `newest` for only the newest one, also a release candidate"
+        description: "`listed`, `few`, or `newest` for only the newest one, also a release candidate"
         default: listed
+
+# An ordinary pull request gets the oldest, the newest and one between them. One
+# for a release gets all.
+env:
+  KERNELS: ${{ inputs.kernels || (startsWith(github.head_ref, 'release/') && 'listed' || 'few') }}
 
 permissions: {}
 
@@ -57,27 +62,32 @@ jobs:
       - name: exact counts, intervals and SIGTERM on each kernel
         # The check prints its summary, with the kernel, only if all passed.
         # Of long-term kernels, the server keeps only each fifth version for ever.
-        env:
-          KERNELS: ${{ inputs.kernels || 'listed' }}
+        # Two at a time: the computer has four processors.
         run: |
           case "$KERNELS" in
+            few) kernels="v5.10.275 v6.12.120 v7.4" ;;
             listed) kernels="v5.10.275 v5.15.225 v6.1.195 v6.6.165 v6.12.120 v6.18.70 v7.3.10 v7.4" ;;
             newest) kernels=$(scripts/newest-kernel.sh) ;;
             *) echo "unknown list of kernels: $KERNELS" >&2; exit 1 ;;
           esac
-          for kernel in $kernels; do
-            echo "::group::$kernel"
-            log="$RUNNER_TEMP/$kernel.log"
+          check() {
+            kernel=$1 log="$RUNNER_TEMP/$1.log"
             timeout 300 script -qec "vng --verbose --force-9p -r $kernel --user root --cpus 2 --memory 2048 -- \
               sh -c 'modprobe -a algif_skcipher algif_hash; python3 -B tests/intervals/live.py target/debug/kryprobe'" \
-              "$log" | grep -v 'downloading kernel' || true
-            echo "::endgroup::"
+              "$log" >/dev/null || true
             # v7.5-rc1 calls itself 7.5.0-070500rc1-generic.
             release=${kernel#v}
-            grep -F "\"kernel\": \"${release%-rc*}" "$log"
-          done
+            grep -F "\"kernel\": \"${release%-rc*}" "$log" && return
+            echo "::group::$kernel failed"
+            grep -v 'downloading kernel' "$log"
+            echo "::endgroup::"
+            exit 1
+          }
+          export -f check
+          # shellcheck disable=SC2086
+          printf '%s\n' $kernels | xargs -P 2 -I{} bash -c 'check {}'
       - name: crypto functions that nobody has looked at yet
-        if: inputs.kernels == 'newest'
+        if: env.KERNELS == 'newest'
         run: |
           kernel=$(scripts/newest-kernel.sh)
           log="$RUNNER_TEMP/surface.log"
@@ -85,7 +95,7 @@ jobs:
             env KRYPROBE_ALLOW_UNPINNED=1 python3 -B tests/intervals/surface.py target/debug/kryprobe" "$log" || true
           grep -E 'functions, 0 new, 0 hooks lost' "$log"
       - name: the same on the kernels of RHEL 9.0 and 9.2
-        if: inputs.kernels != 'newest'
+        if: env.KERNELS == 'listed'
         # They have no 9p, and virtme-ng cannot load compressed modules.
         run: |
           cat > "$RUNNER_TEMP/rpms" <<'END'

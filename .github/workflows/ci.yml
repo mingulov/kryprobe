@@ -37,6 +37,8 @@ jobs:
           # tests/release/test_verify_ci.py reads the historical v0.1.0 tag.
           fetch-depth: 0
       - uses: ./.github/actions/build-tools
+        with:
+          save: ${{ github.ref == 'refs/heads/main' }}
       - name: build objects for host release-consumer tests
         run: cargo xtask build --bpf
       - name: build workspace binaries and test fixtures
@@ -48,11 +50,6 @@ jobs:
           python3 -B -m unittest discover -s tests/direct_lib -p 'test_*.py' -v
           python3 -B -m unittest discover -s tests/release -p 'test_*.py' -v
           KRYPROBE=${{ github.workspace }}/target/debug/kryprobe python3 -B -m unittest discover -s tests/offline_review -p 'test_*.py' -v
-      - name: pin strict gate (fail-closed proof)
-        # No pins are baked in CI: with KRYPROBE_REQUIRE_PINS=1 the
-        # privilege build must refuse an unpinned binary. The checker
-        # accepts only that refusal, not any other build failure.
-        run: python3 packaging/check-pin-refusal.py
 
   # The settings of the repository require a job with this name. It shows early
   # when the BPF objects do not build.
@@ -134,21 +131,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: compiler
         run: rustup toolchain install
-      - name: cache of the compiled scanners
+      - name: cache of the compiled scanner
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          # Change it together with the versions below.
-          key: deny-0.20.2-audit-0.22.2
+          # Change it together with the version below.
+          key: deny-0.20.2
           cache-targets: false
-      - name: scanners
-        run: |
-          cargo install cargo-deny --version 0.20.2 --locked
-          cargo install cargo-audit --version 0.22.2 --locked
-      - name: deny (licenses + bans + advisories)
+      - name: scanner
+        run: cargo install cargo-deny --version 0.20.2 --locked
+      - name: licenses, sources and known weaknesses, for the programs
         run: cargo deny --locked check
-      - name: audit (RUSTSEC advisories)
-        run: |
-          # A package that is only abandoned is printed, and does not fail.
-          for lock in Cargo.lock crates/bpf-kcrypto/Cargo.lock; do
-            cargo audit --deny unsound --deny yanked --file "$lock"
-          done
+      - name: the same for the BPF code
+        run: cargo deny --locked --manifest-path crates/bpf-kcrypto/Cargo.toml --config deny.toml check

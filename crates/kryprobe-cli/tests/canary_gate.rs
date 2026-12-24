@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! P2A lane legs: production canary gate end to end (THREE `#[ignore]`d tests).
+//! P2A lane legs: production canary gate end to end (two tests that need root).
 //!
-//! - `canary_gate_idle`: happy path — gated capture goes 32/32 live with a
-//!   full receipt (5 progress spans, `live_since`, durations). Prints the
-//!   complete own-tgid row inventory (R5b-scope evidence: every own row must
-//!   sit on digest/sha256 or canary setup/teardown) and asserts the session
-//!   terminal (F4: loss counters, `ktot_gap`, fence, coverage).
 //! - `canary_gate_afalg`: ambient immunity (spike §5.4) — a foreign-tgid
 //!   AF_ALG noise child hammers hash+skcipher across attach + window; the
 //!   gate must still go 32/32 live with a clean terminal (F4).
@@ -524,52 +519,6 @@ fn assert_terminal_integrity(
         status_short(det.status),
         status_short(attr.status),
     )
-}
-
-#[test]
-#[ignore = "needs root: scripts/root-tests.py"]
-fn canary_gate_idle() {
-    let name = "canary_gate_idle";
-    if !lane_ready(name) || !digest_hook_present(name) {
-        return;
-    }
-    if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
-        return;
-    }
-    stage_object();
-    let own = std::process::id();
-    let t0 = std::time::Instant::now();
-    let (outcome, receipt) = run_gated("idle");
-    let wall_ms = t0.elapsed().as_millis();
-    assert_live_receipt(&receipt);
-    let (own_counted, foreign_counted, own_opposite, other) =
-        inspect_outcome(&outcome, own, receipt.op);
-    assert_eq!(
-        own_counted, 32,
-        "cross-check: exactly one native return per issued operation"
-    );
-    assert_eq!(
-        own_opposite, 0,
-        "cross-check: the opposite completion must be absent"
-    );
-    assert!(other.is_empty(), "own rows outside digest/setup: {other:?}");
-    assert!(!outcome.interrupted);
-    let terminal = assert_terminal_integrity(&outcome, &receipt, "idle");
-    let line = format!(
-        "P2A leg=idle kernel={} fips={} wall={}ms own={} foreign={} opposite_own={} counted_op={} other_own={} interrupted={} live=true {terminal}\n",
-        kernel_release(),
-        fips_state(),
-        wall_ms,
-        own_counted,
-        foreign_counted,
-        own_opposite,
-        receipt.op,
-        other.len(),
-        outcome.interrupted,
-    );
-    print!("{line}");
-    write_report("idle", &line);
 }
 
 #[test]

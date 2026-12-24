@@ -68,8 +68,8 @@
 //! Env: `P2W_OUT` (report dir, default
 //! `evidence/kcrypto-v050-p2w/runs` under the worktree — legs also
 //! persist their raw v1 bytes there), `P2W_SECS` (oracle-leg
-//! window, default 30), `P2W_ORACLE_ROUNDS` (default 20),
-//! `P2W_ORACLE_SLEEP_MS` (default 1000), `P2W_ORACLE_DIGESTS`
+//! window, default 9), `P2W_ORACLE_ROUNDS` (default 9),
+//! `P2W_ORACLE_SLEEP_MS` (default 700), `P2W_ORACLE_DIGESTS`
 //! (per round, default 5). Test-only child controls (never lane
 //! env): `P2W_ORACLE_STAMPS` (round-stamp file path — inside a
 //! fresh exclusive 0700 dir per run), `P2W_ORACLE_FAIL_AFTER_ROUND`
@@ -187,7 +187,7 @@ fn window_secs() -> u64 {
     std::env::var("P2W_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(14)
+        .unwrap_or(9)
 }
 
 fn oracle_rounds() -> u64 {
@@ -201,7 +201,7 @@ fn oracle_sleep_ms() -> u64 {
     std::env::var("P2W_ORACLE_SLEEP_MS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1000)
+        .unwrap_or(700)
 }
 
 fn oracle_digests() -> u64 {
@@ -817,8 +817,7 @@ fn create_stamps_dir(tag: &str) -> StampsDir {
 
 /// Window guard band δ (P2D fix3, tier-2 re-review finding 1):
 /// 100 ms in ns (≥100x margin over the microsecond-scale
-/// read→stamp gaps at both edges — see the `p2d_live.rs`
-/// justification, which this file inherits verbatim). Only rounds
+/// read→stamp gaps at both edges). Only rounds
 /// strictly inside `(live_since+δ, window_end-δ)` count; any round
 /// within δ of either edge fails INDETERMINATE (loud retry).
 const WINDOW_GUARD_NS: u64 = 100_000_000;

@@ -374,12 +374,10 @@ fn p2bc_oracle_and_flood() {
         return;
     }
     stage_object();
-    // Oracle timing: attach takes 2 s on this lane; the oracle sleeps
-    // 20 s and the window runs 35 s, so live < emit < terminal with
-    // wide margins. The leg VERIFIES the ordering (live_since < emit
-    // floor) rather than assuming.
-    const SLEEP_SECS: u64 = 20;
-    const WINDOW_SECS: u64 = 35;
+    // The oracle must begin after the start of the window and end before its
+    // end. Attaching takes about 2 s. The test checks the order below.
+    const SLEEP_SECS: u64 = 8;
+    const WINDOW_SECS: u64 = 16;
     const ORACLE_DIGESTS: u64 = 100;
     let until_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
