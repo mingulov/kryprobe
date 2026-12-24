@@ -17,7 +17,7 @@ use crate::call_origin::{Origin, Origins};
 use crate::fd::OwnedFd;
 use crate::kcrypto_fence::CloseOutcome;
 use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row, read_running_tables, take_overflows};
-use crate::library_calls::{self, LibraryHooks};
+use crate::library_calls::{self, LibraryHooks, SkippedRuns};
 use crate::mapops::{MapOpsError, map_delete, map_lookup_bytes, percpu_buffer_len};
 use crate::places::Places;
 use kryprobe_abi::kcrypto_agg::{NO_USER, VWho, kh_of, try_fold_vwho_bytes};
@@ -125,8 +125,11 @@ pub struct LossTotals {
     pub unreadable_calls: u64,
     /// Queued calls that were counted without a name.
     pub unnamed_queued: u64,
-    /// Probe runs that the kernel skipped (`None`: counter unreadable).
+    /// Probe runs that the kernel skipped at functions of the crypto API
+    /// (`None`: counter unreadable).
     pub skipped_runs: Option<u64>,
+    /// The same at functions of the crypto library.
+    pub skipped_library_runs: Option<u64>,
     /// Functions of the crypto library that got their hook only after their
     /// module was loaded.
     pub late_hooks: u64,
@@ -155,7 +158,7 @@ pub struct CumulativeReading {
     pub library_calls: u64,
     /// Loss counters.
     pub losses: LossTotals,
-    /// [`LossTotals::skipped_runs`] of each kernel function with some.
+    /// Skipped probe runs of each kernel function with some.
     pub skipped_at: BTreeMap<String, u64>,
 }
 
@@ -183,7 +186,7 @@ pub struct RetireCandidate {
 fn read_all(
     sensor: &ConfiguredKcrypto,
     read_start_ns: u64,
-    skipped: Option<BTreeMap<String, u64>>,
+    skipped: Option<Skipped>,
     identity_overflows: u64,
 ) -> Result<CumulativeReading, String> {
     let (mut callers, caller_table_full) =
@@ -243,13 +246,15 @@ fn read_all(
                 .iter()
                 .fold(0, |sum, n| sum.saturating_add(*n)),
             unnamed_queued,
-            skipped_runs: skipped.as_ref().map(|runs| {
-                runs.values()
-                    .fold(0u64, |sum, more| sum.saturating_add(*more))
-            }),
+            skipped_runs: skipped.as_ref().map(|runs| sum(&runs.api)),
+            skipped_library_runs: skipped.as_ref().map(|runs| sum(&runs.library)),
             late_hooks: sensor.library.as_ref().map_or(0, LibraryHooks::late),
         },
-        skipped_at: skipped.unwrap_or_default(),
+        skipped_at: skipped.map_or_else(BTreeMap::new, |mut runs| {
+            // A function belongs to one of the two only.
+            runs.api.append(&mut runs.library);
+            runs.api
+        }),
     })
 }
 
@@ -263,9 +268,20 @@ fn clock() -> Result<u64, BackendError> {
     crate::host::monotonic_ns().map_err(|err| protocol("kcrypto_reading_clock", &err.to_string()))
 }
 
-/// Skipped probe runs of each kernel function since the counting began, until
-/// now or until it ended. `None` when either reading failed.
-fn skipped_runs(state: &ConfiguredSession) -> Option<BTreeMap<String, u64>> {
+/// Skipped probe runs of each kernel function.
+struct Skipped {
+    api: SkippedRuns,
+    library: SkippedRuns,
+}
+
+fn sum(runs: &SkippedRuns) -> u64 {
+    runs.values()
+        .fold(0, |sum, more| u64::saturating_add(sum, *more))
+}
+
+/// Since the counting began, until now or until it ended. `None` when either
+/// reading failed.
+fn skipped_runs(state: &ConfiguredSession) -> Option<Skipped> {
     let baseline = state.miss_baseline.as_ref()?;
     let current = state.misses_at_end.clone().unwrap_or_else(|| {
         snapshot_agg_misses(
@@ -278,15 +294,16 @@ fn skipped_runs(state: &ConfiguredSession) -> Option<BTreeMap<String, u64>> {
     });
     match miss_terminal_from_join(join_agg_miss_deltas(baseline, &current.ok()?)) {
         MissTerminal::Available(deltas) => {
-            let mut skipped = match &state.sensor.library {
+            let library = match &state.sensor.library {
                 Some(library) => library.skipped_while_counting()?,
                 None => BTreeMap::new(),
             };
+            let mut api = BTreeMap::new();
             for delta in deltas.iter().filter(|delta| delta.miss_delta > 0) {
-                let runs: &mut u64 = skipped.entry(function_of(&delta.section)).or_default();
+                let runs: &mut u64 = api.entry(function_of(&delta.section)).or_default();
                 *runs = runs.saturating_add(delta.miss_delta);
             }
-            Some(skipped)
+            Some(Skipped { api, library })
         }
         MissTerminal::Unavailable { .. } => None,
     }

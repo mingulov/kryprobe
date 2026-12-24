@@ -126,6 +126,12 @@ The loss depends much on the load: another test with 0.8.0 lost up to 59 %. A re
 says `missing: skipped_probes` with a number. It is the number of probe
 runs that the kernel skipped, which can be more than the number of calls.
 
+**The crypto library** can miss a few calls on any kernel. When an interrupt calls the library
+while a probe runs on the same CPU, the kernel skips the inner probe. The random number generator
+does that about once a second. On CPUs that did nothing but crypto calls, that was one of about
+1,000,000 calls. The report then says `missing: skipped_library_probes (1)` and ends with exit
+code 3. The table of the crypto API is complete. `--no-library` leaves the library out.
+
 **What to do on 5.12 to 6.13 with the mode `full`:** start the kernel with the option
 `preempt=voluntary`. `doctor` says so when it applies.
 

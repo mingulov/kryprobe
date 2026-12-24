@@ -204,6 +204,15 @@ impl Ledger {
             },
         );
         lost(
+            LossReason::SkippedLibraryProbes,
+            match (old.skipped_library_runs, new.skipped_library_runs) {
+                (Some(old), Some(new)) => grown(old, new)?,
+                (None, Some(new)) => Some(new),
+                // Both numbers come from one reading: said above.
+                (_, None) => Some(0),
+            },
+        );
+        lost(
             LossReason::HooksNotAttached,
             grown(old.late_hooks, new.late_hooks)?,
         );
@@ -211,6 +220,7 @@ impl Ledger {
             // Keep the last known value, so that the next readable one
             // covers the time in between.
             skipped_runs: new.skipped_runs.or(old.skipped_runs),
+            skipped_library_runs: new.skipped_library_runs.or(old.skipped_library_runs),
             ..new
         };
         Ok(loss)
@@ -354,7 +364,7 @@ mod tests {
     #[test]
     fn each_loss_is_reported_in_the_interval_in_which_it_grew() {
         type Set = fn(&mut CumulativeReading);
-        let cases: [(LossReason, Set); 4] = [
+        let cases: [(LossReason, Set); 5] = [
             (LossReason::CallerTableFull, |r| {
                 r.losses.caller_table_full += 3
             }),
@@ -364,6 +374,9 @@ mod tests {
             }),
             (LossReason::SkippedProbes, |r| {
                 r.losses.skipped_runs = r.losses.skipped_runs.map(|n| n + 3);
+            }),
+            (LossReason::SkippedLibraryProbes, |r| {
+                r.losses.skipped_library_runs = r.losses.skipped_library_runs.map(|n| n + 3);
             }),
         ];
         for (reason, grow) in cases {
@@ -429,7 +442,9 @@ mod tests {
     fn unreadable_skip_counters_are_never_zero_loss() {
         let with = |skipped_runs| {
             let mut reading = reading(&[]);
+            // Both come from one reading. The first says it for both.
             reading.losses.skipped_runs = skipped_runs;
+            reading.losses.skipped_library_runs = skipped_runs.map(|_| 0);
             reading
         };
         let skipped = |count| {

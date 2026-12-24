@@ -88,6 +88,7 @@ pub(super) fn reading(callers: &[CtxSnapshot]) -> CumulativeReading {
         library_calls: calls(true),
         losses: LossTotals {
             skipped_runs: Some(0),
+            skipped_library_runs: Some(0),
             ..LossTotals::default()
         },
         skipped_at: BTreeMap::new(),

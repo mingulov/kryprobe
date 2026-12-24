@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 /// Runs that the kernel skipped, by function.
-type SkippedRuns = BTreeMap<String, u64>;
+pub(crate) type SkippedRuns = BTreeMap<String, u64>;
 
 /// What skipped runs are counted for when one program observes all functions.
 const ALL_FUNCTIONS: &str = "crypto library";

@@ -345,7 +345,7 @@
         "complete": {"type": "boolean"},
         "loss": {"type": "array", "items": {"$ref": "#/$defs/loss"}},
         "missed": {
-          "description": "Functions that the kernel skipped probes for: details of the loss `skipped_probes`",
+          "description": "Functions that the kernel skipped probes for: details of the losses `skipped_probes` and `skipped_library_probes`",
           "type": "array",
           "items": {
             "type": "object",
@@ -383,6 +383,7 @@
             "unnamed_queued",
             "unreadable_calls",
             "skipped_probes",
+            "skipped_library_probes",
             "hooks_not_attached",
             "probes_still_running",
             "not_known_to_filter"

@@ -144,8 +144,9 @@ def busy_cpus(binary, directory):
         if row["record"] == "calls" and row["tgid"] in seen and (
                 row["algorithm"], row["operation"]) == ("cbc(aes)", "encrypt"):
             seen[row["tgid"]] += row["calls"]
+    # An interrupt can call the library while a probe runs. The kernel skips that call.
     lost = sum(loss["count"] or 0 for row in records if row["record"] == "interval"
-               for loss in row["loss"])
+               for loss in row["loss"] if loss["reason"] != "skipped_library_probes")
     expected, counted = calls * len(loads), sum(seen.values())
     result = {"probes": records[0].get("probes"), "expected": expected, "counted": counted,
               "lost": lost}

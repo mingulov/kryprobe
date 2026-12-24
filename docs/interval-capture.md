@@ -51,6 +51,7 @@ Otherwise `loss` names what is missing and how much:
 | `unnamed_queued` | Queued calls whose algorithm could not be read safely |
 | `unreadable_calls` | Calls whose kernel data could not be read |
 | `skipped_probes` | Probe runs that the kernel skipped; `missed` names the functions. See [missed calls on busy CPUs](kcrypto-support.md#missed-calls-on-busy-cpus) |
+| `skipped_library_probes` | The same for functions of the crypto library only. The calls of the crypto API are complete |
 | `hooks_not_attached` | Hooks that could not be attached, or core hooks that this kernel lacks. Without a number: somebody has switched the function tracing of the kernel off (`kernel.ftrace_enabled=0`), and nothing is seen until it is on again |
 | `probes_still_running` | Calls that a probe was still counting at the last reading |
 | `not_known_to_filter` | Calls that a filter left out although it could not decide. For example, the service of a process that has ended before KryProbe looked is not known |

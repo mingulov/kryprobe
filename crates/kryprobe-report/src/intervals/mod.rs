@@ -294,8 +294,8 @@ pub struct Interval {
     pub complete: bool,
     /// What is missing.
     pub loss: Vec<Loss>,
-    /// Which functions the kernel skipped probes for, as a part of the loss
-    /// `skipped_probes`.
+    /// Which functions the kernel skipped probes for, as a part of the losses
+    /// `skipped_probes` and `skipped_library_probes`.
     #[serde(default)]
     pub missed: Vec<Missed>,
     /// Those of `calls` that are in rows with `inner`.
@@ -356,6 +356,9 @@ pub enum LossReason {
     UnreadableCalls,
     /// Probe runs that the kernel skipped.
     SkippedProbes,
+    /// The same at functions of the crypto library only: calls of the crypto
+    /// API are complete.
+    SkippedLibraryProbes,
     /// Hooks that are not attached, or core hooks that the kernel lacks. Also
     /// functions of a module that was loaded during the interval.
     HooksNotAttached,
@@ -378,6 +381,7 @@ impl LossReason {
             Self::UnnamedQueued => "unnamed_queued",
             Self::UnreadableCalls => "unreadable_calls",
             Self::SkippedProbes => "skipped_probes",
+            Self::SkippedLibraryProbes => "skipped_library_probes",
             Self::HooksNotAttached => "hooks_not_attached",
             Self::ProbesStillRunning => "probes_still_running",
             Self::NotKnownToFilter => "not_known_to_filter",
@@ -394,6 +398,7 @@ impl From<String> for LossReason {
             Self::UnnamedQueued,
             Self::UnreadableCalls,
             Self::SkippedProbes,
+            Self::SkippedLibraryProbes,
             Self::HooksNotAttached,
             Self::ProbesStillRunning,
             Self::NotKnownToFilter,

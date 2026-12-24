@@ -800,6 +800,7 @@ fn the_published_schema_names_the_same_fields() {
         LossReason::UnnamedQueued,
         LossReason::UnreadableCalls,
         LossReason::SkippedProbes,
+        LossReason::SkippedLibraryProbes,
         LossReason::HooksNotAttached,
         LossReason::ProbesStillRunning,
         LossReason::NotKnownToFilter,
