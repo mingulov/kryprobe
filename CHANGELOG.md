@@ -5,7 +5,7 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
-## 0.12.0 - not released
+## 0.12.0 - 2026-12-24
 
 A smaller project: about 100,000 lines less, most of them tools for measuring and demonstrations. What
 `report`, `watch` and `run` show is as before.
