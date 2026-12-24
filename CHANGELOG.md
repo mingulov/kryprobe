@@ -5,6 +5,31 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
+## 0.8.0 - unreleased
+
+### New
+
+- Callers have an origin: the caller tables of `report`, `watch` and
+  `--interval` have a column `ORIGIN`, and JSON a field `origin`. It tells
+  whether calls come from the kernel's random number generator, its self-tests,
+  a signature check, dm-crypt, IPsec, TLS or a program that uses `AF_ALG`.
+  `report` and `watch` also add up the calls by origin. See
+  [Where calls come from](docs/call-origin.md).
+
+### Can affect your scripts
+
+- The caller table of `report` and `watch` has one more column at its end, and
+  a line `ORIGIN of calls` after it. The tables of `--interval` have the new
+  column before `CALLS`.
+- The `calls` records of `--interval --format jsonl` have a new field `origin`.
+  The format is still `kryprobe.intervals/v1`, and files of 0.7 can be read.
+
+### Fixed
+
+- About 6 % of the callers in a boot of RHEL 10 had no call stack, because the
+  kernel had stored another one in the same place. Such a stack now gets a
+  second place.
+
 ## 0.7.0 - 2026-12-24
 
 ### New
@@ -22,7 +47,7 @@ version bump.
   Debian 11 and 12 and Ubuntu 22.04. These kernels refused most or all of its
   programs. Two limits: 6.0 is not usable, and on RHEL 8 only hashes are seen. One
   binary still serves all kernels: see
-  [Kernels tested](docs/kcrypto-support.md#kernels-tested-with-070).
+  [Kernels tested](docs/kcrypto-support.md#kernels-tested).
 - A capture starts about ten times faster: the programs are shorter, and the
   kernel checks them side by side, without a log that nobody read. In a virtual
   machine with two CPUs it took 2 seconds instead of 19 on Linux 7.4, and 3

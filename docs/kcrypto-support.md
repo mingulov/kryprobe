@@ -13,7 +13,7 @@ re-verifies the cited guest cells on 7.0.14 + 7.2.6 with controls
 (see the T11 handoff); until then the kernel column carries the
 accepted prior verdicts forward, marked as such.
 
-## Kernels tested with 0.7.0
+## Kernels tested
 
 One binary for all of them. It has no list of kernels: at each start it looks
 at the functions, types and program kinds that the running kernel has, and

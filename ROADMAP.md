@@ -4,14 +4,15 @@
 Open work. Order and dates are not fixed. What is done is in the
 [changelog](CHANGELOG.md).
 
-- **RNG attribution.** `report --compare-rng-reference` says how many copies of
-  a known pattern fit into a capture, including zero. Which calls *came from*
-  the kernel random number generator needs independent evidence; matching a
-  count is not enough.
+Nothing is planned at the moment. Ideas and problems are welcome as
+[issues](https://github.com/mingulov/kryprobe/issues).
+
+Done in 0.8:
+
+- **RNG attribution.** Each caller shows [where its calls come
+  from](docs/call-origin.md): the random number generator, a self-test, disk
+  encryption, a program and others.
   ([#10](https://github.com/mingulov/kryprobe/issues/10))
-- **Internal cleanup.** Remove duplicate decoding code. Workload identity and
-  attribution are done.
-  ([#11](https://github.com/mingulov/kryprobe/issues/11))
 
 Done in 0.7:
 
@@ -22,5 +23,5 @@ Done in 0.7:
   [`library-counts --all`](docs/decisions/ADR-0016.md).
   ([#31](https://github.com/mingulov/kryprobe/issues/31))
 
-Limits of the current release are in its [release notes](docs/releases/v0.7.0.md)
+Limits of the current release are in its [release notes](docs/releases/v0.8.0.md)
 and in [kernel support](docs/kcrypto-support.md).

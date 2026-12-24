@@ -4,7 +4,7 @@
 KryProbe shows which programs use the crypto API of the Linux kernel, with
 which algorithms and how often. This page goes from a download to a first
 result. `VERSION` stands for the release that you downloaded, for example
-`0.7.0`.
+`0.8.0`.
 
 Reading saved files needs no privileges and no special kernel. A live
 capture needs privileges and Linux 5.10 or newer (not 6.0) with BTF, for
