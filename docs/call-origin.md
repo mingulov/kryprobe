@@ -35,6 +35,10 @@ same thing for two reasons, for example SHA-512 for a signature and for random
 numbers, has one origin for both. The numbers of calls and bytes do not
 depend on it.
 
+The same call tells whether a row is `inner`: made inside another crypto call,
+such as `ctr(aes)` by `ccm(aes)`. A process that uses the same driver with the
+same key size also directly has one row for both.
+
 Work that the kernel hands to another thread before it calls the crypto API can
 be `other`, because the stack of that thread does not show who asked for it. An
 example is IPsec with an algorithm of the kernel module `cryptd`.

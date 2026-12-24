@@ -171,7 +171,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         MapDims {
             map_type: 5,
             key_size: 16,
-            value_size: 104,
+            value_size: 112,
             max_entries: 2048,
         },
     ),
@@ -393,7 +393,7 @@ impl ContextCapacity {
     #[must_use]
     pub fn bytes(self, cpus: u32) -> u64 {
         let entry = |key: u64, value: u64| key + value * u64::from(cpus);
-        u64::from(self.ctx) * entry(40, 112) + u64::from(self.who) * entry(16, 104)
+        u64::from(self.ctx) * entry(40, 112) + u64::from(self.who) * entry(16, 112)
     }
 
     /// Entry count to create map `name` with.
@@ -763,8 +763,8 @@ mod capacity_tests {
     fn capacity_steps_down_with_cpus_and_keeps_the_floor() {
         for (cpus, rows) in [
             (1, 16_384),
-            (37, 16_384),
-            (38, 8192),
+            (36, 16_384),
+            (37, 8192),
             (128, 4096),
             (256, 2048),
         ] {

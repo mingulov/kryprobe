@@ -76,6 +76,7 @@ const VWHO_WANT: &[&str] = &[
     "identity_present",
     "_rsv",
     "leader_comm",
+    "caller",
 ];
 const VPARAMS_WANT: &[&str] = &["blocksize", "ivsize", "min_keysize", "max_keysize"];
 const KCTXKEY_WANT: &[&str] = &[
@@ -387,6 +388,7 @@ fn field_lists_match_declarations() {
         identity_present,
         _rsv,
         leader_comm,
+        caller,
     } = VWho::default();
     let _ = (
         comm,
@@ -402,6 +404,7 @@ fn field_lists_match_declarations() {
         identity_present,
         _rsv,
         leader_comm,
+        caller,
     );
     let VParams {
         blocksize,

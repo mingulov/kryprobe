@@ -734,7 +734,12 @@ fn fsession_einval_hint(errno: i32, log: String) -> String {
 /// full verifier tail stays in the preserved [`LoaderError`]).
 fn short_detail(err: &LoaderError) -> String {
     match err {
-        LoaderError::LoadFailed { errno, .. } => {
+        LoaderError::LoadFailed { stage, errno, log } => {
+            // The last lines of the kernel's log have the reason.
+            let lines: Vec<_> = log.lines().rev().take(4).collect();
+            for line in lines.iter().rev() {
+                crate::detail!("kryprobe: note: {stage} refused: {line}");
+            }
             format!("prog load refused: errno {errno}")
         }
         other => other.to_string(),

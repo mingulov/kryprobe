@@ -165,6 +165,7 @@ fn length_place(offsets: &mut Offsets, driver: &str) -> Option<u32> {
         return length(match mode {
             "rfc4106-gcm" => "aes_rfc4106_key",
             "gcm" => "aes_gcm_key",
+            "ccm" => "aes_ccm_key",
             "xts" => "aes_xts_key",
             _ if plain.contains(&mode) => "aes_key",
             _ => return None,
@@ -286,11 +287,13 @@ mod tests {
             ("aes_xts_key", 0),
             ("aes_rfc4106_key", 0),
             ("aes_gcm_key", 0),
+            ("aes_ccm_key", 0),
         ]);
         for (kind, name, keys, salt) in [
             ("skcipher", "xts-aes-lib", 2, 0),
             ("skcipher", "cts-cbc-aes-lib", 1, 0),
             ("aead", "gcm-aes-lib", 1, 0),
+            ("aead", "ccm-aes-lib", 1, 0),
             ("aead", "rfc4106-gcm-aes-lib", 1, 4),
         ] {
             let at = place(&mut types, &[], &driver(kind, name)).unwrap();

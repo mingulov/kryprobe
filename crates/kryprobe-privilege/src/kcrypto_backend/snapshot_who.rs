@@ -330,7 +330,7 @@ pub fn snapshot_who_cached(
     maps: &ConfiguredKcrypto,
     cache: &mut WhoCache,
 ) -> Result<(Vec<WhoSnapshot>, u64), SnapshotError> {
-    let (_, value_len) = percpu_buffer_len(88)?;
+    let (_, value_len) = percpu_buffer_len(size_of::<VWho>())?;
     let mut out = Vec::new();
     let mut tick_err: HashMap<u64, (Option<i32>, Option<VParams>)> = HashMap::new();
     let mut key: Option<Vec<u8>> = None;
@@ -349,8 +349,8 @@ pub fn snapshot_who_cached(
             stage: "snapshot/who-key".to_owned(),
             errno: libc::EBADMSG,
         })?;
-        // SAFETY: KWHO is PerCpuHashMap<KWhoKey, VWho>; VWho is 88B
-        // per possible CPU; the map lookup allocates the full padded value.
+        // SAFETY: KWHO is PerCpuHashMap<KWhoKey, VWho>; `value_len` is its
+        // size for each possible CPU.
         let raw =
             unsafe { map_lookup_bytes(&maps.loaded.maps.who, &k, value_len, "snapshot/who-val") }?;
         if raw.len() != value_len {

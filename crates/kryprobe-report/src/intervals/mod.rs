@@ -174,8 +174,8 @@ pub struct Calls {
     /// Kernel function outside of the crypto API that made the first call.
     #[serde(default)]
     pub origin_function: Option<String>,
-    /// Whether these calls were made inside a call of another row: the kernel
-    /// works in layers. Not added to numbers of operations.
+    /// Whether the first of these calls was made inside a call of another row:
+    /// the kernel works in layers. Not added to numbers of operations.
     #[serde(default)]
     pub inner: Option<bool>,
     /// Name of the error, such as `EBADMSG`. With `result` `error` only.

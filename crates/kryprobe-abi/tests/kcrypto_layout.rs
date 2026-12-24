@@ -120,7 +120,7 @@ fn kctl_size_align_and_offsets_pinned() {
 #[test]
 fn k5_who_mirror_sizes() {
     assert_eq!(std::mem::size_of::<KWhoKey>(), 16);
-    assert_eq!(std::mem::size_of::<VWho>(), 104);
+    assert_eq!(std::mem::size_of::<VWho>(), 112);
     assert_eq!(std::mem::offset_of!(VWho, cgroup), 24);
     assert_eq!(std::mem::offset_of!(VWho, stack), 52);
     // Full hand-computed layout (brief verbatim field order + the F01

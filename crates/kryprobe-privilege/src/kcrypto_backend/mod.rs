@@ -997,6 +997,7 @@ mod tests {
             identity_present: if marked { KWHO_IDENTITY_PRESENT } else { 0 },
             _rsv: 0,
             leader_comm: [0; 16],
+            caller: 0,
         }
     }
 

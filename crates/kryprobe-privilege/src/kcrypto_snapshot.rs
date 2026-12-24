@@ -394,7 +394,7 @@ fn vagg_to_bytes(vagg: &VAgg) -> [u8; 120] {
 
 /// Full `KAGG` walk: key iteration + per-key percpu lookup + [`fold_vagg`].
 fn walk_kagg(sensor: &ConfiguredKcrypto) -> Result<Vec<RowBytes>, MapOpsError> {
-    let (ncpu, value_len) = percpu_buffer_len(120)?;
+    let (ncpu, value_len) = percpu_buffer_len(size_of::<VAgg>())?;
     let mut rows = Vec::new();
     // M8: one lane buffer per walk, cleared per row (not one alloc
     // per row per tick).
@@ -446,7 +446,7 @@ fn walk_kagg(sensor: &ConfiguredKcrypto) -> Result<Vec<RowBytes>, MapOpsError> {
 /// `KTOT` read + percpu fold over all per-program slots (`None` on
 /// slot-0 `ENOENT` only — any other errno fails the snapshot).
 pub(crate) fn read_ktot(sensor: &ConfiguredKcrypto) -> Result<Option<TotalsBytes>, MapOpsError> {
-    let (ncpu, value_len) = percpu_buffer_len(120)?;
+    let (ncpu, value_len) = percpu_buffer_len(size_of::<VAgg>())?;
     let mut lanes = Vec::with_capacity(ncpu * KTOT_SLOTS as usize);
     for prog in 0..KTOT_SLOTS {
         // SAFETY: KTOT is PerCpuArray<VAgg> with one slot per program
@@ -500,7 +500,7 @@ pub(crate) fn read_ktot(sensor: &ConfiguredKcrypto) -> Result<Option<TotalsBytes
 pub(crate) fn read_ktot_checked(
     sensor: &ConfiguredKcrypto,
 ) -> Result<Option<TotalsBytes>, MapOpsError> {
-    let (ncpu, value_len) = percpu_buffer_len(120)?;
+    let (ncpu, value_len) = percpu_buffer_len(size_of::<VAgg>())?;
     let mut lanes = Vec::with_capacity(ncpu * KTOT_SLOTS as usize);
     for prog in 0..KTOT_SLOTS {
         // SAFETY: KTOT is PerCpuArray<VAgg> with one slot per program

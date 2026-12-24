@@ -108,6 +108,10 @@ const FUNCTIONS: [(Function, &[&str]); 10] = [
         &[
             "af_alg_*",
             "alg_bind",
+            // Their names look like those of the crypto API.
+            "skcipher_bind",
+            "aead_bind",
+            "rng_bind",
             "alg_setkey",
             "alg_setsockopt",
             "hash_accept",
@@ -292,7 +296,7 @@ pub struct Origins {
     modules: Option<String>,
     /// The kernel keeps the stack of an ID. Only when two processors store the
     /// first stacks of an ID at the same moment, one of them gets the other's.
-    by_id: HashMap<i32, Option<Origin>>,
+    by_id: HashMap<(i32, u64), Option<Origin>>,
 }
 
 impl Origins {
@@ -320,13 +324,23 @@ impl Origins {
         (!name.is_empty()).then_some(name)
     }
 
-    fn of_stack(&self, ips: &[u64], hook: &str) -> Option<Origin> {
-        let names: Vec<_> = ips.iter().map(|ip| self.name(*ip)).collect();
+    fn of_stack(&self, ips: &[u64], hook: &str, caller: u64) -> Option<Origin> {
+        let mut names: Vec<_> = ips.iter().map(|ip| self.name(*ip)).collect();
+        // A stack that begins with the hooked function itself can lack the
+        // caller of that function, which can be the same function again.
+        let called = names.iter().position(Option::is_some);
+        if let Some(called) = called.filter(|first| names[*first] == Some(hook))
+            && !ips[called..].iter().take(2).any(|ip| *ip == caller)
+            && let Some(name) = self.name(caller)
+        {
+            names.insert(called + 1, Some(name));
+        }
         Origin::of_stack(&names, hook)
     }
 
     /// The origin of the stack with this ID, that of a call of the kernel
-    /// function `hook`; `None` when there is none.
+    /// function `hook`; `None` when there is none. `caller` is where that
+    /// function returns to, or 0.
     ///
     /// # Errors
     ///
@@ -334,10 +348,11 @@ impl Origins {
     pub fn of_id<E>(
         &mut self,
         id: i32,
+        caller: u64,
         hook: &str,
         read: impl FnOnce() -> Result<Vec<u64>, E>,
     ) -> Result<Option<Origin>, E> {
-        if let Some(origin) = self.by_id.get(&id) {
+        if let Some(origin) = self.by_id.get(&(id, caller)) {
             return Ok(origin.clone());
         }
         let ips = read()?;
@@ -346,8 +361,8 @@ impl Origins {
         }
         let modules = std::fs::read_to_string("/proc/modules").unwrap_or_default();
         self.update(&modules, read_kallsyms);
-        let origin = self.of_stack(&ips, hook);
-        self.by_id.insert(id, origin.clone());
+        let origin = self.of_stack(&ips, hook, caller);
+        self.by_id.insert((id, caller), origin.clone());
         Ok(origin)
     }
 
@@ -390,7 +405,7 @@ mod tests {
         let table = SymTable::parse(&text);
         let mut origins = Origins::default();
         origins.read_table(&table);
-        let origin = origins.of_stack(&ips, hook);
+        let origin = origins.of_stack(&ips, hook, 0);
         let frames = crate::kallsyms::symbolize_with(&ips, &table);
         let kind = origin.as_ref().map(|origin| origin.kind);
         assert_eq!(CallOrigin::of_frames(&frames), kind, "reports agree");
@@ -615,8 +630,11 @@ mod tests {
     fn without_any_name_the_origin_is_unknown() {
         assert_eq!(origin(&["?", "?"]), None);
         let mut origins = Origins::default();
-        assert_eq!(origins.of_id(3, "", || Ok::<_, ()>(vec![0x10])), Ok(None));
-        assert_eq!(origins.of_id(3, "", || Err(())), Ok(None), "read once");
+        assert_eq!(
+            origins.of_id(3, 0, "", || Ok::<_, ()>(vec![0x10])),
+            Ok(None)
+        );
+        assert_eq!(origins.of_id(3, 0, "", || Err(())), Ok(None), "read once");
     }
 
     #[test]
@@ -643,7 +661,7 @@ mod tests {
         origins.update("af_alg 32768 2 algif_hash, Live 0x4000\n", || {
             kernel.to_owned()
         });
-        let of = |origins: &Origins, ip| origins.of_stack(&[ip], "").map(|origin| origin.kind);
+        let of = |origins: &Origins, ip| origins.of_stack(&[ip], "", 0).map(|origin| origin.kind);
         assert_eq!(of(&origins, 0x1fff), Some(CallOrigin::SelfTest));
         assert_eq!(of(&origins, 0x2000), Some(CallOrigin::Other));
         assert_eq!(of(&origins, 0x4010), None);
@@ -657,17 +675,51 @@ mod tests {
         assert_eq!(of(&origins, 0x4010), Some(CallOrigin::AfAlg));
     }
 
+    /// Kernels that follow frame pointers leave out who called the hooked
+    /// function.
+    #[test]
+    fn a_missing_caller_is_put_into_its_place() {
+        let mut origins = Origins::default();
+        origins.read_table(&SymTable::parse(
+            "1000 t crypto_skcipher_encrypt\n2000 t crypto_ccm_encrypt\n\
+             3000 t _aead_recvmsg\n4000 t aead_recvmsg\n5000 t smb3_crypt\n6000 T _etext\n",
+        ));
+        let of = |stack: &[u64], caller| {
+            let origin = origins.of_stack(stack, "crypto_skcipher_encrypt", caller);
+            let origin = origin.expect("names");
+            (origin.function.expect("a function"), origin.inner)
+        };
+        let user = || "_aead_recvmsg".to_owned();
+        let without = [0x9000, 0x1005, 0x3010, 0x4010];
+        assert_eq!(of(&without, 0), (user(), false));
+        assert_eq!(of(&without, 0x2010), (user(), true));
+        assert_eq!(of(&without, 0x5010), ("smb3_crypt".to_owned(), false));
+        // This kernel has it.
+        let with = [0x9000, 0x1005, 0x2010, 0x3010, 0x4010];
+        assert_eq!(of(&with, 0x2010), (user(), true));
+        // The last call of `crypto_cts_encrypt` leaves no trace of it.
+        assert_eq!(of(&without, 0x1050), (user(), true));
+        // Something else is where the address was expected.
+        assert_eq!(of(&without, 0x1005), (user(), false));
+        assert_eq!(of(&without, 0xffff_0000), (user(), false));
+        // Without the hooked function itself, the stack begins with its caller.
+        assert_eq!(of(&with[2..], 0x5010), (user(), true));
+    }
+
     #[test]
     fn a_stack_is_read_only_once() {
         let mut origins = Origins::default();
-        assert_eq!(origins.of_id(-17, "", || Ok::<_, ()>(Vec::new())), Ok(None));
-        assert_eq!(origins.of_id(3, "", || Err(())), Err(()));
+        assert_eq!(
+            origins.of_id(-17, 0, "", || Ok::<_, ()>(Vec::new())),
+            Ok(None)
+        );
+        assert_eq!(origins.of_id(3, 0, "", || Err(())), Err(()));
         let tls = Origin {
             kind: CallOrigin::Tls,
             function: Some("tls_push_record".to_owned()),
             inner: false,
         };
-        origins.by_id.insert(3, Some(tls.clone()));
-        assert_eq!(origins.of_id(3, "", || Err(())), Ok(Some(tls)));
+        origins.by_id.insert((3, 0), Some(tls.clone()));
+        assert_eq!(origins.of_id(3, 0, "", || Err(())), Ok(Some(tls)));
     }
 }

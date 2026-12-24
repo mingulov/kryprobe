@@ -706,7 +706,7 @@ impl KWhoKey {
     pub const FIELDS: &[&str] = &["kh", "tgid", "_pad"];
 }
 
-/// `KWHO` value: caller identity + call tallies (88B).
+/// `KWHO` value: caller identity + call tallies (112B).
 ///
 /// First-seen fields (`comm` initial, `uid`, `cgroup`, `ppid`, `pcomm`,
 /// `stack`) are written once at insert; the hit path updates only
@@ -761,6 +761,9 @@ pub struct VWho {
     /// Name of the process: `comm` of its first thread (zeros when the
     /// chase failed).
     pub leader_comm: [u8; 16],
+    /// Where the hooked function returns to: an address in its caller, which
+    /// some kernels leave out of the stack. 0 when the stack has it.
+    pub caller: u64,
 }
 
 impl VWho {
@@ -780,6 +783,7 @@ impl VWho {
         "identity_present",
         "_rsv",
         "leader_comm",
+        "caller",
     ];
 }
 
@@ -1194,7 +1198,7 @@ pub fn try_fold_vwho(lanes: &[VWho]) -> Option<VWho> {
 /// Only the unique source and latest writer need the two full identity records.
 #[must_use]
 pub fn try_fold_vwho_bytes(bytes: &[u8]) -> Option<VWho> {
-    let (lanes, tail) = bytes.as_chunks::<104>();
+    let (lanes, tail) = bytes.as_chunks::<{ size_of::<VWho>() }>();
     if !tail.is_empty() {
         return None;
     }
@@ -1266,10 +1270,12 @@ impl WhoFold {
             ppid: source.ppid,
             pcomm: source.pcomm,
             stack: source.stack,
+            leader_comm: source.leader_comm,
+            caller: source.caller,
             comm: winner.comm,
             tid: winner.tid,
             identity_present: KWHO_IDENTITY_PRESENT,
-            ..VWho::default()
+            _rsv: 0,
         }
     }
 }
@@ -1384,10 +1390,10 @@ pub fn kwho_key_from_bytes(bytes: &[u8]) -> Option<KWhoKey> {
     })
 }
 
-/// Decode a `VWho` map value from exactly 104 bytes (`None` otherwise).
+/// Decode a `VWho` map value from exactly 112 bytes (`None` otherwise).
 #[must_use]
 pub fn vwho_from_bytes(bytes: &[u8]) -> Option<VWho> {
-    if bytes.len() != 104 {
+    if bytes.len() != size_of::<VWho>() {
         return None;
     }
     let mut comm = [0u8; 16];
@@ -1410,6 +1416,7 @@ pub fn vwho_from_bytes(bytes: &[u8]) -> Option<VWho> {
         identity_present: lane_u32(bytes, 80)?,
         _rsv: lane_u32(bytes, 84)?,
         leader_comm,
+        caller: lane_word(bytes, 104)?,
     })
 }
 
@@ -1634,6 +1641,7 @@ mod tests {
             identity_present: if marked { KWHO_IDENTITY_PRESENT } else { 0 },
             _rsv: 0,
             leader_comm: [0; 16],
+            caller: 0,
         }
     }
 
@@ -1822,7 +1830,7 @@ mod tests {
         assert!(kwho_key_from_bytes(&key_bytes[..15]).is_none());
         assert!(kwho_key_from_bytes(&[0u8; 17]).is_none());
 
-        let mut who_bytes = [0u8; 104];
+        let mut who_bytes = [0u8; size_of::<VWho>()];
         who_bytes[0..7].copy_from_slice(b"python3");
         who_bytes[16..20].copy_from_slice(&4243u32.to_le_bytes());
         who_bytes[20..24].copy_from_slice(&1000u32.to_le_bytes());

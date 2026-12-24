@@ -195,6 +195,7 @@ as observed identity.
 | `identity_present` | u32 | `1` on the inserting lane only, else `0` | provenance tag (kp2 §9: qualifies which lane carries observed identity) |
 | `_rsv` | u32 | zero | reserved, always 0 |
 | `leader_comm` | 16B | `comm` of the first thread of the process (iff `parent_ok` + `gl_ok`, else zeros) | comm metadata (kp2 §9) |
+| `caller` | 8B | return address of the hooked function: an address in the code of its caller, never in its data (fexit only, else 0) | kernel code address, as in the stacks |
 
 ## `KSTACK`: kernel stacks by id (K5)
 

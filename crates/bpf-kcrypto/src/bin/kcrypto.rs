@@ -368,7 +368,7 @@ pub struct KWhoKey {
     pub _pad: u32,
 }
 
-/// `KWHO` value: caller identity + call tallies (88B). First-seen
+/// `KWHO` value: caller identity + call tallies (112B). First-seen
 /// fields are insert-frozen; the hit path touches only `tid`/`comm`
 /// (last-writer), `calls`, `last_ns` — never `identity_present`
 /// (only the `BPF_NOEXIST` inserting lane carries the marker; the
@@ -389,6 +389,8 @@ pub struct VWho {
     pub _rsv: u32,
     /// The name of the process: that of its first thread.
     pub leader_comm: [u8; 16],
+    /// Where the call returns to, or 0.
+    pub caller: u64,
 }
 
 /// `KPARAMS` value: per-`kh` crypto parameters (16B).
@@ -501,7 +503,7 @@ const _: () = assert!(size_of::<KAgg>() == 260);
 const _: () = assert!(size_of::<VAgg>() == 120);
 const _: () = assert!(size_of::<KCtl>() == 48);
 const _: () = assert!(size_of::<KWhoKey>() == 16);
-const _: () = assert!(size_of::<VWho>() == 104);
+const _: () = assert!(size_of::<VWho>() == 112);
 const _: () = assert!(size_of::<VParams>() == 16);
 const _: () = assert!(size_of::<KCtxKey>() == 40);
 const _: () = assert!(size_of::<VCtx>() == 112);
@@ -733,6 +735,8 @@ fn current_comm(dst: *mut u8) {
 struct Call {
     /// The program's context. Only for the call stack.
     ctx: *mut c_void,
+    /// The address of the caller's address, or 0.
+    caller_at: u64,
     /// The object of the call, a pointer: nearly always the first argument.
     first: u64,
     /// The other argument that this hook needs, or 0.
@@ -779,11 +783,19 @@ fn context_word(ctx: *mut c_void, index: usize) -> u64 {
     unsafe { ctx.cast::<u64>().add(index).read_volatile() }
 }
 
+/// The kernel calls fexit programs from a function of its own, which keeps the
+/// result right below its frame. The frame begins with two words: the frame
+/// pointer of the caller, and where it returns to, in the hooked function.
+/// Then comes where that one returns to. A kernel that follows frame pointers
+/// leaves this caller out of its stacks. Userspace looks whether it is one.
+const CALLER_WORDS: usize = 3;
+
 /// An fexit program: arguments and result are the words of its context.
 #[inline(always)]
 fn fexit_call(ctx: *mut c_void, shape: &Shape) -> Call {
     Call {
         ctx,
+        caller_at: unsafe { ctx.cast::<u64>().add(shape.result + CALLER_WORDS) } as u64,
         first: context_word(ctx, shape.first),
         second: match shape.second {
             Some(position) => context_word(ctx, position),
@@ -851,6 +863,8 @@ fn session_end(ctx: *mut c_void, shape: &Shape) -> Call {
     let cookie = session_cookie(ctx);
     let mut call = Call {
         ctx,
+        // The call has ended: the stack begins with the caller.
+        caller_at: 0,
         first: 0,
         second: 0,
         ret: context_word(ctx, REG_RESULT),
@@ -1810,13 +1824,14 @@ unsafe fn who_upsert(
     base: *mut VWho,
     ctx: *mut c_void,
     wkey: &KWhoKey,
+    caller_at: u64,
     named: bool,
     tid: u32,
     comm: &[u8; 16],
     now: u64,
 ) {
     // SAFETY: every field written below before any read/insert
-    // (`scratch` contract: `VWho` @ 0 spans 104 bytes).
+    // (`scratch` contract: `VWho` @ 0 spans 112 bytes).
     unsafe {
         let mut dst = core::ptr::addr_of_mut!((*base).comm).cast::<u8>();
         let mut src = comm as *const [u8; 16] as *const u8;
@@ -1871,6 +1886,12 @@ unsafe fn who_upsert(
             stack = bpf_get_stackid(ctx, stack_map, BPF_F_FAST_STACK_CMP | 1);
         }
         core::ptr::addr_of_mut!((*base).stack).write(stack as i32);
+        let caller = if caller_at == 0 {
+            0
+        } else {
+            read_u64(caller_at)
+        };
+        core::ptr::addr_of_mut!((*base).caller).write(caller);
         // Zero tallies + stamps: the percpu insert lands this
         // value on the inserting lane only (the kernel zeroes the
         // rest), so idle lanes hold calls == 0 with zero stamps
@@ -1908,7 +1929,7 @@ unsafe fn who_upsert(
 ///
 /// # Safety
 ///
-/// `scratch` @ 0 must span 104 writable bytes; the who init value
+/// `scratch` @ 0 must span 112 writable bytes; the who init value
 /// there must be dead (copied into the map by the insert).
 #[inline(always)]
 unsafe fn record_params(prog: u32, scratch: *mut u8, kh: u64, alg: u64) {
@@ -1917,7 +1938,7 @@ unsafe fn record_params(prog: u32, scratch: *mut u8, kh: u64, alg: u64) {
         && row.params_ok != 0
         && KPARAMS.get_ptr(kh).is_none()
     {
-        // SAFETY: `scratch` @ 0 spans 104 bytes; the who init
+        // SAFETY: `scratch` @ 0 spans 112 bytes; the who init
         // value above is dead (copied into the map by the
         // insert).
         unsafe {
@@ -1964,21 +1985,22 @@ fn record_kerr(prog: u32, kh: u64, kerr: i32) {
 /// disturbing the already-recorded aggregate observation. Identity
 /// chases (parent, stack, params) run on miss only, never per event.
 ///
-/// `scratch` is the slot of `observe()`, carved as `VWho` @ 0 (104B miss init, then
+/// `scratch` is the slot of `observe()`, carved as `VWho` @ 0 (112B miss init, then
 /// `VParams` @ 0 — disjoint: the who insert copies the value into the
-/// map first), `KWhoKey` @ 104, `comm` @ 120 (136B used exactly). No
+/// map first), `KWhoKey` @ 112, `comm` @ 128 (144B used exactly). No
 /// separate allocas: the 512B frame fits no more slots (every
 /// `let`-bound pointer/temporary below is one the backend keeps —
 /// bind nothing cheaply recomputed).
 ///
 /// # Safety
 ///
-/// `scratch` must span 136 exclusive stack bytes, 8-aligned.
+/// `scratch` must span 144 exclusive stack bytes, 8-aligned.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn who_record(
     prog: u32,
     ctx: *mut c_void,
+    caller_at: u64,
     kh: u64,
     ctx_class: u8,
     now: u64,
@@ -1991,9 +2013,9 @@ fn who_record(
     let pid_tgid = if named { bpf_get_current_pid_tgid() } else { 0 };
     let tgid = (pid_tgid >> 32) as u32;
     let tid = pid_tgid as u32;
-    // SAFETY: `scratch` spans 136 bytes; the key/comm carves below are
-    // inside it (104..136), disjoint from the `VWho` head.
-    let wkey_ptr = unsafe { scratch.add(104) } as *mut KWhoKey;
+    // SAFETY: `scratch` spans 144 bytes; the key/comm carves below are
+    // inside it (112..144), disjoint from the `VWho` head.
+    let wkey_ptr = unsafe { scratch.add(112) } as *mut KWhoKey;
     unsafe {
         core::ptr::addr_of_mut!((*wkey_ptr).kh).write(kh);
         core::ptr::addr_of_mut!((*wkey_ptr).tgid).write(tgid);
@@ -2002,16 +2024,16 @@ fn who_record(
     // SAFETY: fully initialized above.
     let wkey: &KWhoKey = unsafe { &*wkey_ptr };
     if named {
-        current_comm(unsafe { scratch.add(120) });
+        current_comm(unsafe { scratch.add(128) });
     } else {
         // SAFETY: the comm carve, 16 bytes, 8-aligned.
         unsafe {
-            scratch.add(120).cast::<u64>().write_volatile(0);
             scratch.add(128).cast::<u64>().write_volatile(0);
+            scratch.add(136).cast::<u64>().write_volatile(0);
         }
     }
     // SAFETY: `current_comm` writes all 16 bytes.
-    let comm: &[u8; 16] = unsafe { &*(scratch.add(120) as *const [u8; 16]) };
+    let comm: &[u8; 16] = unsafe { &*(scratch.add(128) as *const [u8; 16]) };
     if let Some(found) = KWHO.get_ptr_mut(wkey) {
         unsafe {
             update_who_slot(found, tid, comm, now);
@@ -2024,9 +2046,9 @@ fn who_record(
         // SAFETY: `base` is the scratch head (a writable `VWho`);
         // `wkey`/`comm` carves are live across the call.
         unsafe {
-            who_upsert(prog, base, ctx, wkey, named, tid, comm, now);
+            who_upsert(prog, base, ctx, wkey, caller_at, named, tid, comm, now);
         }
-        // SAFETY: scratch @ 0 spans 88 bytes; the who init value is
+        // SAFETY: scratch @ 0 spans 112 bytes; the who init value is
         // dead (copied into the map by the insert above).
         unsafe {
             record_params(prog, scratch, kh, alg);
@@ -2088,7 +2110,7 @@ fn key_was_set(tfm: u64, alg: u64, key_bytes: u32, ret: i32) {
 /// the key is older than the capture, only its length is read from the memory
 /// of the driver, never the key.
 #[inline(always)]
-fn key_length(tfm: u64, alg: u64, kh: u64) -> u32 {
+fn key_length(fam: u8, tfm: u64, alg: u64, kh: u64) -> u32 {
     if tfm == 0 {
         return 0;
     }
@@ -2098,6 +2120,11 @@ fn key_length(tfm: u64, alg: u64, kh: u64) -> u32 {
         if of == alg {
             return length;
         }
+    }
+    // Only for ciphers. The kernel lets no fexit program calculate like this
+    // with a transform that is an argument of the hooked function.
+    if fam != KFAM_SK && fam != KFAM_AEAD {
+        return 0;
     }
     let Some(at) = KKEYAT.get_ptr(kh) else {
         return 0;
@@ -2292,6 +2319,7 @@ fn observe(
     alg: u64,
     ret: i32,
     ctx: *mut c_void,
+    caller_at: u64,
 ) -> i32 {
     // The only large thing on the stack: first the key with both names, 260
     // bytes, later the keys and values of the other tables.
@@ -2341,7 +2369,7 @@ fn observe(
             prog,
             kh,
             ctx_class,
-            key_length(tfm, alg, kh),
+            key_length(fam, tfm, alg, kh),
             errno,
             now,
             nbytes,
@@ -2374,6 +2402,7 @@ fn observe(
     who_record(
         prog,
         ctx,
+        caller_at,
         kh,
         ctx_class,
         now,
@@ -2529,6 +2558,7 @@ fn kcrypto_alloc_inner(call: Call) -> i32 {
         chase_tfm(tfm, cfg.tfm_alg),
         kerr,
         call.ctx,
+        call.caller_at,
     )
 }
 
@@ -2676,6 +2706,7 @@ fn request_ends(prog: u32, fam: u8, op: u8, call: Call, place: impl Fn(&Cfg) -> 
         alg,
         call.ret as i32,
         call.ctx,
+        call.caller_at,
     );
 }
 
@@ -2712,6 +2743,7 @@ fn transform_ends(prog: u32, fam: u8, op: u8, call: Call, tfm: impl Fn(&Cfg, u64
         alg,
         call.ret as i32,
         call.ctx,
+        call.caller_at,
     );
 }
 
@@ -3279,7 +3311,7 @@ fn aeadlen_observe(prog: u32, op: u8, call: Call) -> i32 {
     build_ctx_key(
         kh,
         ctx_class,
-        key_length(tfm, alg, kh),
+        key_length(KFAM_AEAD, tfm, alg, kh),
         kerr_for_res(res, ret as i32),
         key_slot,
     );

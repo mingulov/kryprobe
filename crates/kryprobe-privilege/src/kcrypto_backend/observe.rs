@@ -552,6 +552,7 @@ mod tests {
                 identity_present: 1,
                 _rsv: 0,
                 leader_comm: [0; 16],
+                caller: 0,
             },
             stack_ips: Vec::new(),
             first_errno: None,

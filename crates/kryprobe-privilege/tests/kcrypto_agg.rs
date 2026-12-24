@@ -1750,7 +1750,7 @@ fn aead_exactness_and_bad_tag_errors() {
 /// length (`map_lookup_bytes` takes none), so an undersized stride is
 /// a kernel heap overwrite (L-SEC-02). Pinned to the ABI `VWho` twin
 /// by `kwho_live_stride_matches_abi_twin`.
-const KWHO_LIVE_STRIDE: usize = 104;
+const KWHO_LIVE_STRIDE: usize = 112;
 
 #[test]
 fn kwho_live_stride_matches_abi_twin() {
@@ -1766,7 +1766,7 @@ fn kwho_live_stride_matches_abi_twin() {
         "live KWHO stride must equal the ABI VWho twin size"
     );
     assert_eq!(
-        KWHO_LIVE_STRIDE, 104,
+        KWHO_LIVE_STRIDE, 112,
         "ABI VWho is 88B (F01 provenance tail)"
     );
     assert_eq!(KWHO_LIVE_STRIDE % 8, 0, "percpu lanes stay 8-aligned");
