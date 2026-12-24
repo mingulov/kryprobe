@@ -42,7 +42,7 @@ def sha(path):
 # list by hand, because a checkout can have drafts beside them.
 OPERATOR_DOCS = (
     "README.md", "CHANGELOG.md", "docs/call-origin.md", "docs/commands.md",
-    "docs/deployment.md", "docs/interval-capture.md", "docs/json.md",
+    "docs/deployment.md", "docs/example.jsonl", "docs/interval-capture.md", "docs/json.md",
     "docs/kcrypto-boot-capture.md", "docs/kcrypto-boot-recipes.md",
     "docs/kcrypto-dracut-module.md", "docs/kcrypto-drbg-field-guide.md",
     "docs/kcrypto-evidence.md", "docs/kcrypto-quickstart.md",

@@ -48,18 +48,29 @@ If you change from the tarball to a package, remove the old installation
 first, with `sudo sh packaging/install.sh --uninstall`. Otherwise the shell still finds
 the old program in `/usr/local/bin`. More: [installation and rights](deployment.md).
 
-## 2. Look whether it can work
+## 2. Look at an example
+
+This needs no root and records nothing. The packages have a saved report of a computer with an
+encrypted disk, IPsec and WireGuard ([the file](example.jsonl)):
+
+```sh
+kryprobe report /usr/share/doc/kryprobe/docs/example.jsonl
+```
+
+Add `--filter-origin ipsec`, `--all` or `--wide` to see what they change.
+
+## 3. Look whether it can work
 
 ```sh
 sudo kryprobe doctor
 ```
 
-The last line must say `ready`. If not, it says what to do; see also the
+The last line must say `ready`. If not, it says what to do; see also
 [this page](runbook.md). A computer that starts with Secure Boot can have a locked-down
 kernel. KryProbe works in the lockdown mode `integrity`, which most distributions use, but
 not in `confidentiality`.
 
-## 3. See who uses what
+## 4. See who uses what
 
 ```sh
 sudo kryprobe report
@@ -105,7 +116,7 @@ s = socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET); s.bind(("hash", "sha256
 c, _ = s.accept(); c.send(b"test"); print(c.recv(32).hex())'
 ```
 
-## 4. Ask more exactly
+## 5. Ask more exactly
 
 ```sh
 sudo kryprobe run -- cryptsetup benchmark          # only this command and its children
@@ -116,7 +127,7 @@ sudo kryprobe report --cgroup /system.slice/sshd.service
 
 [All filters](commands.md#filters) also work for saved files.
 
-## 5. Save and compare
+## 6. Save and compare
 
 ```sh
 sudo kryprobe report --json -o before.jsonl
@@ -130,7 +141,7 @@ Reading files needs no privileges, and works on another computer. The format is
 [made for programs](json.md). With `--interval 60s` a capture goes on
 [for hours or days](interval-capture.md).
 
-## 6. Without root
+## 7. Without root
 
 ```sh
 sudo kryprobe caps grant
@@ -147,7 +158,7 @@ them the column `ORIGIN` is `unknown` for all calls, and inner calls such as `ct
 `gcm(aes)` cannot be told from others, so one operation can count several times. The table
 says so.
 
-## 7. Check a policy
+## 8. Check a policy
 
 ```json
 {"version": 1, "rules": [
