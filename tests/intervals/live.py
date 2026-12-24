@@ -7,6 +7,7 @@ two network namespaces that end with the test. Files are written to a private
 temporary directory, and nothing outside it changes.
 """
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -227,7 +228,9 @@ def send_ipsec_packets(times):
     """Sends packets over IPsec to another network namespace. Both ends are new
     and end with this process."""
     sender, receiver = "10.99.0.1", "10.99.0.2"
-    os.unshare(os.CLONE_NEWNET)
+    # Python has this since 3.12 only.
+    if ctypes.CDLL(None, use_errno=True).unshare(0x40000000) != 0:  # CLONE_NEWNET
+        raise OSError(ctypes.get_errno(), "cannot make a network namespace")
     peer = subprocess.Popen(["unshare", "--net", "sleep", "60"])
     try:
         wait_for("second network namespace", lambda: os.readlink(f"/proc/{peer.pid}/ns/net")

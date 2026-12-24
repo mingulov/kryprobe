@@ -27,13 +27,15 @@ uses those. `sudo kryprobe doctor` shows the result for your kernel. Tested with
 | 7.0.14, mainline build | 20 of 20 | works |
 | 6.18.58, mainline build | 20 of 20 | refused, needs 7.0 |
 | 6.12.114 and 6.10.14, mainline builds | 23 of 23 | refused, needs 7.0 |
+| 6.12.0-264, RHEL 10.3 in FIPS mode | 23 of 23 | refused, needs 7.0 |
 | 6.6.160, mainline build | 21 of 21 | refused, needs 7.0 |
 | 6.1.196, mainline build | 19 of 19 | refused, needs 7.0 |
 | 5.19.17, 5.15.223 and 5.13.19, mainline builds | 19 of 19 | refused, needs 7.0 |
+| 5.14.0-741, RHEL 9.9 in FIPS mode | 19 of 19 | refused, needs 7.0 |
 | 5.10.276, mainline build | 19 of 19, never `complete` | refused, needs 7.0 |
 | 6.0.19, mainline build | **not usable**, type data ambiguous | refused, needs 7.0 |
 
-These were tested with 0.8.0 only: RHEL 9.9 and 10.3 in FIPS mode, Debian 12 (6.1.0-59), Debian 11 (5.10.0-32), Ubuntu
+These were tested with 0.8.0 only: Debian 12 (6.1.0-59), Debian 11 (5.10.0-32), Ubuntu
 22.04 (5.15.0-217), and the kernels of RHEL 9.2 and 9.0 (5.14.0-284 and 5.14.0-70), all
 with all hooks, and the kernel of RHEL 8.10 (4.18.0-553), **hashes only**.
 
