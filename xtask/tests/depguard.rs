@@ -39,6 +39,7 @@ fn testkit_is_dev_only_everywhere() {
         "kryprobe-policy",
         "kryprobe-privilege",
         "kryprobe-report",
+        "kryprobe-workload-helper",
         "kryprobe-cli",
     ] {
         let manifest = root.join("crates").join(krate).join("Cargo.toml");

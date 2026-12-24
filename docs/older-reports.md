@@ -37,7 +37,8 @@ Waits until KryProbe has proven that it sees calls, and only then starts to meas
   or `readiness.scope` says so. Workload rows and the measured rows of the session leave them out.
 - Ctrl-C, SIGTERM, SIGHUP or a failed comparison at the end give exit code 3 and keep what was seen.
 - Since Linux 7.3 the test needs root (`/proc/sys/crypto/af_alg_restrict`). With file capabilities alone the
-  reason is `canary_alg_refused`, exit 4.
+  reason is `canary_alg_refused`, exit 4. When that value is 2, or the kernel has no
+  crypto socket, it fails for root too, with `canary_issuance_failed`. `report --interval` does not need the socket.
 - It works with `--format human`, `json` and `workload-json`, not with `jsonl` or `request-lifecycle`.
 - `readiness.counted_op` names the hook. Sessions with `digest` have the format session/v1 and workload v4,
   those with `final` session/v2 and workload v5.
