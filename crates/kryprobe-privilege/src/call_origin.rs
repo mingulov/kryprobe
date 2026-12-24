@@ -38,9 +38,9 @@ enum Function {
     Crypto,
     /// The part of the kernel that calls the `sendmsg` of any socket.
     Socket,
-    /// Enters the kernel for a device, a timer or an exception: what follows
-    /// was interrupted and has nothing to do with the call.
-    Interrupt,
+    /// What follows did not make the call: it was interrupted by a device, a
+    /// timer or an exception, or it gave a finished packet to a device.
+    End,
     /// Anything else.
     Other,
     /// Without a certain name, such as the probes of KryProbe.
@@ -109,7 +109,10 @@ const FUNCTIONS: [(Function, &[&str]); 10] = [
             "rng_recvmsg",
         ],
     ),
-    (Function::Crypto, &["crypto_*", "shash_*"]),
+    (
+        Function::Crypto,
+        &["crypto_*", "shash_*", "gcm_*", "hmac_*", "simd_*"],
+    ),
     (
         Function::Socket,
         &[
@@ -128,8 +131,11 @@ const FUNCTIONS: [(Function, &[&str]); 10] = [
         ],
     ),
     (
-        Function::Interrupt,
+        Function::End,
         &[
+            "dev_hard_start_xmit",
+            // Another name of `__do_softirq` before 6.6.
+            "__softirqentry_text_start",
             "__do_softirq",
             "handle_softirqs",
             "do_softirq",
@@ -189,7 +195,7 @@ impl CallOrigin {
         for function in stack {
             let found = match function {
                 Function::Nameless => continue,
-                Function::Interrupt => break,
+                Function::End => break,
                 Function::Of(Self::SelfTest) => return Some(Self::SelfTest),
                 Function::Of(found) => found,
                 // The function of the `AF_ALG` socket is missing. No other
@@ -217,7 +223,7 @@ pub struct Origins {
     modules: Option<String>,
     /// The kernel keeps the stack of an ID. Only when two processors store the
     /// first stacks of an ID at the same moment, one of them gets the other's.
-    by_id: HashMap<i32, CallOrigin>,
+    by_id: HashMap<i32, Option<CallOrigin>>,
 }
 
 impl Origins {
@@ -250,15 +256,16 @@ impl Origins {
         read: impl FnOnce() -> Result<Vec<u64>, E>,
     ) -> Result<Option<CallOrigin>, E> {
         if let Some(origin) = self.by_id.get(&id) {
-            return Ok(Some(*origin));
+            return Ok(*origin);
         }
         let ips = read()?;
-        if !ips.is_empty() {
-            let modules = std::fs::read_to_string("/proc/modules").unwrap_or_default();
-            self.update(&modules, read_kallsyms);
+        if ips.is_empty() {
+            return Ok(None);
         }
+        let modules = std::fs::read_to_string("/proc/modules").unwrap_or_default();
+        self.update(&modules, read_kallsyms);
         let origin = self.of_stack(&ips);
-        self.by_id.extend(origin.map(|origin| (id, origin)));
+        self.by_id.insert(id, origin);
         Ok(origin)
     }
 
@@ -417,11 +424,54 @@ mod tests {
         }
     }
 
+    /// RHEL 8 has no `asm_*`, and its `__do_softirq` has two names.
+    #[test]
+    fn the_softirq_of_older_kernels_is_recognized() {
+        let stack = [
+            "crypto_aead_decrypt",
+            "macsec_handle_frame",
+            "__softirqentry_text_start",
+            "irq_exit",
+            "apic_timer_interrupt",
+            "crypt_convert",
+        ];
+        assert_eq!(origin(&stack), Some(CallOrigin::Other));
+    }
+
+    #[test]
+    fn a_device_below_ipsec_or_tls_has_its_own_origin() {
+        for user in ["xfrm_output", "tls_push_record"] {
+            let stack = [
+                "crypto_aead_encrypt",
+                "macsec_start_xmit",
+                "dev_hard_start_xmit",
+                "ip_output",
+                user,
+            ];
+            assert_eq!(origin(&stack), Some(CallOrigin::Other), "{user}");
+        }
+    }
+
+    /// The generic GCM hashes with the API, and `aead_recvmsg` is missing.
+    #[test]
+    fn an_algorithm_that_uses_another_keeps_the_origin() {
+        let stack = [
+            "crypto_ahash_finup",
+            "gcm_hash",
+            "crypto_gcm_encrypt",
+            "crypto_aead_encrypt",
+            "?",
+            "sock_recvmsg",
+        ];
+        assert_eq!(origin(&stack), Some(CallOrigin::AfAlg));
+    }
+
     #[test]
     fn without_any_name_the_origin_is_unknown() {
         assert_eq!(origin(&["?", "?"]), None);
         let mut origins = Origins::default();
         assert_eq!(origins.of_id(3, || Ok::<_, ()>(vec![0x10])), Ok(None));
+        assert_eq!(origins.of_id(3, || Err(())), Ok(None), "read once");
     }
 
     #[test]
@@ -467,7 +517,7 @@ mod tests {
         let mut origins = Origins::default();
         assert_eq!(origins.of_id(-17, || Ok::<_, ()>(Vec::new())), Ok(None));
         assert_eq!(origins.of_id(3, || Err(())), Err(()));
-        origins.by_id.insert(3, CallOrigin::Tls);
+        origins.by_id.insert(3, Some(CallOrigin::Tls));
         let known = Ok(Some(CallOrigin::Tls));
         assert_eq!(origins.of_id(3, || Err(())), known);
     }

@@ -10,6 +10,10 @@ use crate::probe::ProbeOutcome;
 use crate::probe::bpf_prog::load_minimal_fsession;
 use crate::probe::{cap_names, yama_verdict};
 
+/// What a kernel without fsession programs means for the user.
+const ONLY_LIFECYCLE: &str = "Linux before 7.0 does not have this, and only the profile \
+                              request-lifecycle needs it";
+
 /// Gate: can this kernel run the lifecycle sensor (T06 W8)? Pass
 /// requires a minimal `TRACING` load with `expected_attach_type = 58`
 /// against our real attach target (ratification C: the kfunc filter
@@ -26,13 +30,13 @@ pub fn fsession_capable() -> ProbeOutcome {
     match resolve_kfunc_ids() {
         Ok(ids) if ids.len() != 2 => {
             return ProbeOutcome::failed(format!(
-                "session kfuncs incomplete ({} of 2 resolved; kernel 7.0+ required)",
+                "session kfuncs incomplete ({} of 2 resolved); {ONLY_LIFECYCLE}",
                 ids.len()
             ));
         }
         Err(err) => {
             return ProbeOutcome::failed(format!(
-                "session kfuncs absent ({err}; kcrypto lifecycle needs kernel 7.0+)"
+                "session kfuncs absent ({err}); {ONLY_LIFECYCLE}"
             ));
         }
         Ok(_) => {}
@@ -63,9 +67,7 @@ pub fn fsession_capable() -> ProbeOutcome {
 /// type: nothing is broken.
 fn refused_fsession(errno: i32) -> String {
     if errno == libc::EINVAL {
-        "the kernel refused an fsession program (errno 22), as Linux before 7.0 does; \
-         only the profile request-lifecycle needs it"
-            .to_owned()
+        format!("the kernel refused an fsession program (errno 22); {ONLY_LIFECYCLE}")
     } else {
         format!("attach type 58 refused (errno {errno}) despite session kfuncs")
     }
@@ -199,8 +201,8 @@ mod tests {
     #[test]
     fn a_missing_kernel_feature_is_explained() {
         let normal = refused_fsession(libc::EINVAL);
-        assert!(normal.contains("only the profile request-lifecycle needs it"));
+        assert!(normal.contains(ONLY_LIFECYCLE));
         assert!(refused_fsession(libc::ENOMEM).contains("errno 12"));
-        assert!(!refused_fsession(libc::ENOMEM).contains("only the profile"));
+        assert!(!refused_fsession(libc::ENOMEM).contains(ONLY_LIFECYCLE));
     }
 }
