@@ -23,9 +23,19 @@ version bump.
   column before `CALLS`.
 - The `calls` records of `--interval --format jsonl` have a new field `origin`.
   The format is still `kryprobe.intervals/v1`, and files of 0.7 can be read.
+  Later versions can have more origins, so accept words that you do not know.
 
 ### Fixed
 
+- `watch --system` works in a terminal. It ended by itself about one second
+  after the start, because it took "nothing typed" for the end of its input.
+- KryProbe no longer changes the mode of the terminal or pipe that it writes
+  to. After `kill -9`, other programs of the same shell could fail with
+  "Resource temporarily unavailable".
+- `report FILE` says when a file has a format of a newer version. It listed
+  missing fields, as for a damaged file.
+- `report FILE` no longer ends with an internal error when a damaged interval
+  file has a name of more than 65,535 characters.
 - Fewer callers without a call stack. The kernel had stored another stack in the
   same place, and now there is a second place. In a boot of RHEL 10.3, 24 of
   1,607 callers had no stack, after 99 of 1,707 with 0.7.0.

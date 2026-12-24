@@ -98,6 +98,31 @@ fn replay_names_a_finished_report_case() {
     }
 }
 
+/// A file of a newer version is not a damaged file.
+#[test]
+fn replay_names_a_format_it_does_not_know() {
+    let scratch = kryprobe_testkit::TempDir::named("newer-format").unwrap();
+    let file = scratch.path().join("newer.json");
+    for (schema, document) in [
+        (
+            "kryprobe.intervals/v2",
+            "{\"record\":\"start\",\"schema\":\"kryprobe.intervals/v2\"}\n{\"record\":\"end\"}\n",
+        ),
+        (
+            "kryprobe.workload-report.v9",
+            "{\n  \"schema\": \"kryprobe.workload-report.v9\"\n}\n",
+        ),
+    ] {
+        std::fs::write(&file, document).unwrap();
+        let output = run(&["report", file.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(2));
+        let text = stderr_of(&output);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains(&format!("has the format {schema}")), "{text}");
+        assert!(text.contains("newer version"), "{text}");
+    }
+}
+
 /// `degraded: caps` alone does not say what to do.
 #[test]
 fn degraded_doctor_names_the_next_step() {

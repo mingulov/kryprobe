@@ -477,6 +477,20 @@ fn text_output_cannot_be_forged_by_a_command_name() {
     assert!(!text.contains('\u{1b}'));
 }
 
+/// It ended the program: a table column has at most 65,535 characters.
+#[test]
+fn a_name_of_any_length_can_be_shown() {
+    let long = "x".repeat(70_000);
+    let summary = read(&[
+        start(1, 1),
+        calls(1, &long, 5),
+        interval(1, 1, 5, vec![]),
+        end(1, 0, 5, Some(0)),
+    ])
+    .expect("valid");
+    assert!(summary.render().contains(&long));
+}
+
 #[test]
 fn the_published_schema_names_the_same_fields() {
     let schema: serde_json::Value =
