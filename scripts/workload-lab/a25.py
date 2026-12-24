@@ -135,7 +135,7 @@ def check_noflag_available_unresolved(doc: dict) -> list:
 
 def stage_helperless_copy(src: Path, dst: Path) -> None:
     """Stage the helperless-leg CLI copy (F2): copyfile drops the
-    exec bit and `token mint` sets the xattr only (cmd_token.rs), so
+    exec bit and `caps grant` sets the xattr only (cmd_caps.rs), so
     chmod +x explicitly — without it the leg cannot exec the copy."""
     shutil.copyfile(src, dst)
     os.chmod(dst, 0o755)

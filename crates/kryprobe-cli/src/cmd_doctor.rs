@@ -96,14 +96,14 @@ fn next_step(missing: &str) -> Option<String> {
     let step = match missing {
         "symbols" => {
             "KryProbe cannot observe all of its main functions on this kernel, because they or \
-             their type data are missing or unclear; see 'probe kcrypto_core' above"
+             their type data are missing or unclear; `kryprobe doctor -v` names them"
         }
         "caps" => {
             "a live capture needs privileges: run it as root, or run \
              'sudo kryprobe caps grant' once. Saved files can be read without them"
         }
         "btf" => "this kernel has no readable type information (/sys/kernel/btf/vmlinux)",
-        "attach" => "the kernel refused the probes; see 'probe kcrypto_attach' above",
+        "attach" => "the kernel refused the probes; `kryprobe doctor -v` tells which",
         "object" => "a sensor file is missing or damaged: install KryProbe again",
         _ => return None,
     };

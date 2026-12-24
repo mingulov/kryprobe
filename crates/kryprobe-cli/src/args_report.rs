@@ -239,6 +239,17 @@ impl Options {
             }
             "--kcrypto-profile" => self.profile = parse_profile(value, command)?,
             "--group-by" => self.group_by = Some(parse_group_by(value, command)?),
+            "--out" if value == "-" => {
+                return Err(usage(format!(
+                    "{command}: without {name} the report goes to standard output"
+                )));
+            }
+            // Most likely another option, and the name is missing.
+            "--out" if value.starts_with('-') => {
+                return Err(usage(format!(
+                    "{command}: {name} needs the name of a file, got '{value}'; './{value}' is one"
+                )));
+            }
             "--out" => self.out = Some(PathBuf::from(value)),
             "--session-out" => self.session_out = Some(PathBuf::from(value)),
             "--workload-metadata" => self.workload_metadata = Some(PathBuf::from(value)),
@@ -263,6 +274,16 @@ impl Options {
     fn filter(&self, command: &str) -> Result<Filter, ArgsError> {
         let mut filter = Filter::default();
         for (name, value) in &self.filters {
+            let is_known = |word: &str| {
+                matches!(word, "ok" | "error" | "queued")
+                    || kryprobe_privilege::errors::is_name(word)
+            };
+            if *name == "result" && !value.contains('*') && !is_known(value) {
+                return Err(usage(format!(
+                    "{command}: --filter-result '{value}' is not ok, error, queued or an error such \
+                     as EBADMSG"
+                )));
+            }
             filter
                 .add(name, value)
                 .map_err(|InvalidPattern(why)| usage(format!("{command}: {why}")))?;
@@ -303,7 +324,8 @@ impl Options {
         }
         if tables && self.interval.is_some() && self.out.is_some() {
             return Err(usage(format!(
-                "{command}: with --interval, --out needs --json; '> FILE' saves tables"
+                "{command}: --out needs --json when there is one table after another; '> FILE' \
+                 saves them"
             )));
         }
         Ok(CaptureArgs {
@@ -415,9 +437,8 @@ pub(crate) fn parse_watch(args: &[String]) -> Result<Args, ArgsError> {
         options.duration = options.duration.or(Some(MAX_DURATION_SECS));
         return Ok(options.with(older_report(&options, "watch", format, older)?));
     }
-    let mut capture = options.capture("watch")?;
-    capture.interval = capture.interval.or(Some(WATCH_SECONDS));
-    Ok(options.with(Command::Capture(capture)))
+    options.interval = options.interval.or(Some(WATCH_SECONDS));
+    Ok(options.with(Command::Capture(options.capture("watch")?)))
 }
 
 /// A capture of one command.
@@ -465,7 +486,8 @@ pub(crate) fn parse_diff(args: &[String]) -> Result<Args, ArgsError> {
         &OF_CAPTURES,
         "is not possible: `diff` compares files",
     )?;
-    options.refuse("diff", &["--exclude-selftest"], "is for `report`")?;
+    let for_reports = ["--exclude-selftest", "--wide", "--verbose"];
+    options.refuse("diff", &for_reports, "is for `report`")?;
     if options.words.len() != 2 {
         return Err(usage("diff: want two files, the older one first"));
     }
@@ -905,6 +927,8 @@ mod tests {
             &["diff", "-", "-"],
             &["diff", "a", "b", "--duration", "5"],
             &["diff", "a", "b", "-o", "f"],
+            &["diff", "a", "b", "--wide"],
+            &["diff", "a", "b", "-v"],
         ] {
             refused(words);
         }
@@ -923,6 +947,11 @@ mod tests {
             &["report", "--interval", "86401"],
             &["report", "--interval", "0"],
             &["report", "--out", "--wide"],
+            &["report", "--out", "-v"],
+            &["report", "--out", "-"],
+            // A second start would find a file that it cannot continue.
+            &["watch", "--out", "f"],
+            &["report", "--filter-result", "EBADMESSAGE"],
             &["report", "--wide=yes"],
             &["report", "--source", "openssl"],
             &["report", "--format", "xml"],
@@ -933,6 +962,13 @@ mod tests {
             &["report", "-x"],
         ] {
             refused(words);
+        }
+    }
+
+    #[test]
+    fn a_result_has_a_known_name() {
+        for name in ["ok", "error", "queued", "EBADMSG", "errno 1000", "E*"] {
+            command(&["report", "f", "--filter-result", name]).expect(name);
         }
     }
 

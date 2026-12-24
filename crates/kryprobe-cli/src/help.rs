@@ -28,9 +28,9 @@ more:
   inspect --pid N          facts about one process
   backends, selftest       for work on KryProbe itself
 
-options of all commands:
+options:
   -h, --help      this text; `kryprobe <command> --help` for a command
-  -V, --version   the version
+  -V, --version   the version; without a command
   -v, --verbose   details about the capture itself
   --json          output for programs, where the command has one
 
@@ -162,8 +162,9 @@ examples:
   sudo kryprobe run -o crypto.txt -- ./my-tests --all
 
 exit codes: that of COMMAND, 128+N when signal N ended it, 126 or 127 when it
-  could not be started. When KryProbe cannot start: 1, 2 or 4, and COMMAND did
-  not run.
+  could not be started. When COMMAND ended with 0: 3 if the report is
+  incomplete, 1 if it could not be saved. When KryProbe cannot start: 1, 2
+  or 4, and COMMAND did not run.
 ";
 
 const DIFF: &str = "\
@@ -220,7 +221,7 @@ exit codes: 0 ready; 3 not everything works; 2 wrong usage; 1 internal error.
 const CAPS: &str = "\
 usage: kryprobe caps grant [--bin PATH] [--receipt PATH] [--force]
        kryprobe caps status [--bin PATH]
-       kryprobe caps revoke [--bin PATH]
+       kryprobe caps revoke [--bin PATH] [--force]
 
 grant: run once as root. The program file gets the capabilities CAP_BPF and
   CAP_PERFMON, so that captures need no root. Every user who may start the

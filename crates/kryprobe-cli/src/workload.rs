@@ -181,6 +181,7 @@ impl LenJoin {
             start_ns: row.context.start_ns,
             key_bytes: 0,
             errno: 0,
+            caller: 0,
         };
         let Some(tail) = self.tails.get(&key) else {
             return (
@@ -1702,6 +1703,7 @@ mod tests {
                 start_ns: 555,
                 key_bytes: 0,
                 errno: 0,
+                caller: 0,
             },
             val: VCtx {
                 calls,
@@ -2437,6 +2439,7 @@ mod tests {
                 start_ns: 555,
                 key_bytes: 0,
                 errno: 0,
+                caller: 0,
             },
             val: VCtx {
                 calls,
@@ -2907,6 +2910,7 @@ mod tests {
             start_ns: cbc.context.start_ns,
             key_bytes: 0,
             errno: 0,
+            caller: 0,
         };
         let join = |keylen| LenJoin {
             tails: HashMap::from([(

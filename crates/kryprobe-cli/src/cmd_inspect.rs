@@ -50,7 +50,10 @@ pub fn run(pid: u32, json: bool, stdout: &mut dyn Write, stderr: &mut dyn Write)
             1
         }
         Err(InspectError::Denied { stage }) => {
-            let _ = writeln!(stderr, "inspect: Denied{{{stage}}} (needs capability)");
+            let _ = writeln!(
+                stderr,
+                "inspect: not permitted to read '{stage}' of process {pid}; run it as root"
+            );
             4
         }
     }

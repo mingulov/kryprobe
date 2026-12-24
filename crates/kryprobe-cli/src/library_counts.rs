@@ -73,7 +73,6 @@ pub(crate) fn run(
 /// The document as a table: counted functions with entries, then those
 /// without, then what was not counted and why.
 fn render(document: &Value) -> String {
-    let word = |point: &Value, key: &str| point[key].as_str().unwrap_or("?").to_owned();
     let points = document["points"].as_array().map_or(&[][..], Vec::as_slice);
     let (counted, missing): (Vec<_>, Vec<_>) =
         points.iter().partition(|p| p["state"] == "observed");
@@ -115,11 +114,11 @@ fn render(document: &Value) -> String {
         .map(|p| ("no entry observed".to_owned(), p));
     let missing = missing.into_iter().map(|p| {
         let reason = match p["errno"].as_i64() {
-            Some(errno) => format!("not counted, {} (errno {errno})", word(p, "state")),
+            Some(errno) => format!("not counted, {} (errno {errno})", why(p)),
             None if p["state"] == "not_in_base_or_loaded_library_btf" => {
                 "not in this kernel or its loaded modules".to_owned()
             }
-            None => format!("not counted, {}", word(p, "state")),
+            None => format!("not counted, {}", why(p)),
         };
         (reason, p)
     });
@@ -140,6 +139,27 @@ fn render(document: &Value) -> String {
         "Rows overlap and can miss entries: do not add them or add them to API returns.\n",
     );
     text
+}
+
+fn word(point: &Value, key: &str) -> String {
+    point[key].as_str().unwrap_or("?").to_owned()
+}
+
+/// Why a function was not counted.
+fn why(point: &Value) -> String {
+    let words = match point["state"].as_str() {
+        Some("base_btf_discovery_refused" | "base_btf_unavailable" | "kernel_btf_read_refused") => {
+            "the type information of the kernel cannot be read"
+        }
+        Some("module_btf_discovery_refused") => "the type information of its module cannot be read",
+        Some("module_loaded_after_start") => "its module was loaded later",
+        Some("map_refused" | "program_refused" | "attach_refused") => {
+            "the kernel refused the probe"
+        }
+        Some("counter_read_refused") => "the counter could not be read",
+        _ => return word(point, "state"),
+    };
+    words.to_owned()
 }
 
 /// Whether the kernel refused the first step for lack of privileges. Looking
@@ -174,9 +194,9 @@ mod tests {
             "Kernel library functions entered, whole system, 5 s requested (interrupted)\n\
             \x20 sha1_final                                     12\n\
             no entry observed:\n  md5_final\n\
-            not counted, attach_refused (errno 22):\n  arc4_crypt\n\
+            not counted, the kernel refused the probe (errno 22):\n  arc4_crypt\n\
             not in this kernel or its loaded modules:\n  des_encrypt\n  des_decrypt\n\
-            not counted, module_loaded_after_start:\n  sha512\n\
+            not counted, its module was loaded later:\n  sha512\n\
             Rows overlap and can miss entries: do not add them or add them to API returns.\n"
         );
     }
@@ -202,7 +222,8 @@ mod tests {
             text.contains("\n  nothing was counted: permission denied, run it as root\n"),
             "{text}"
         );
-        assert!(text.contains("not counted, base_btf_discovery_refused (errno 1):"));
+        let line = "not counted, the type information of the kernel cannot be read (errno 1):";
+        assert!(text.contains(line), "{text}");
         assert!(needs_root(&user));
 
         // Other reasons are not solved by root.

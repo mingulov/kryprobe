@@ -129,6 +129,8 @@ pub enum Command {
     CapsRevoke {
         /// Binary to change (`None` selects the current exe).
         bin: Option<PathBuf>,
+        /// Whether it may be another program than this one.
+        force: bool,
     },
     /// A capture that ends with one report, or has one in each interval.
     Capture(CaptureArgs),
@@ -875,7 +877,14 @@ mod tests {
         );
         assert_eq!(
             command(&["caps", "revoke", "--bin", "k"]).expect("valid"),
-            Command::CapsRevoke { bin }
+            Command::CapsRevoke {
+                bin: bin.clone(),
+                force: false
+            }
+        );
+        assert_eq!(
+            command(&["caps", "revoke", "--force", "--bin", "k"]).expect("valid"),
+            Command::CapsRevoke { bin, force: true }
         );
         for bad in [
             &["caps"][..],
@@ -884,7 +893,7 @@ mod tests {
             &["caps", "grant", "extra"],
             &["caps", "grant", "--pin", "p"],
             &["caps", "status", "--receipt", "r"],
-            &["caps", "revoke", "--force"],
+            &["caps", "status", "--force"],
             &["--json", "caps", "status"],
         ] {
             assert!(matches!(command(bad), Err(ArgsError::Usage(_))), "{bad:?}");

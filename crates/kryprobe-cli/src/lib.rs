@@ -104,7 +104,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             force,
         } => cmd_caps::run_grant(bin.as_deref(), receipt.as_deref(), force, stdout, stderr),
         Command::CapsStatus { bin } => cmd_caps::run_status(bin.as_deref(), stdout),
-        Command::CapsRevoke { bin } => cmd_caps::run_revoke(bin.as_deref(), stderr),
+        Command::CapsRevoke { bin, force } => cmd_caps::run_revoke(bin.as_deref(), force, stderr),
         Command::Capture(args) => interval::run(&args, stdout, stderr),
         Command::Run { capture, argv } => cmd_run::run(&capture, &argv, stderr),
         Command::Report { file, view, filter } => {

@@ -521,7 +521,7 @@ fn k5_doctor_json_includes_token_delegated() {
 fn k5_token_status_reports_the_capabilities() {
     // The test binary carries none.
     let (code, stdout, _) = run_cli(&["kryprobe", "token", "status"]);
-    assert_eq!((code, stdout.as_str()), (3, "caps: none not-effective\n"));
+    assert_eq!((code, stdout.as_str()), (3, "caps: none\n"));
 }
 
 #[test]

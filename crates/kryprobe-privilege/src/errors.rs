@@ -55,6 +55,13 @@ pub fn name(returned: i32) -> String {
     known.map_or_else(|| format!("errno {error}"), |(_, name)| (*name).to_owned())
 }
 
+/// Whether [`name`] can give this name.
+#[must_use]
+pub fn is_name(word: &str) -> bool {
+    let number = || word.strip_prefix("errno ")?.parse::<u32>().ok();
+    NAMES.iter().any(|(_, known)| *known == word) || number().is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +73,15 @@ mod tests {
         assert_eq!(name(-524), "ENOTSUPP");
         assert_eq!(name(-1000), "errno 1000");
         assert_eq!(name(i32::MIN), "errno 2147483648");
+        for (word, known) in [
+            ("EBADMSG", true),
+            (&*name(-1000), true),
+            ("EBADMESSAGE", false),
+            ("ebadmsg", false),
+            ("errno x", false),
+        ] {
+            assert_eq!(is_name(word), known, "{word}");
+        }
         let mut numbers = NAMES.map(|(number, _)| number);
         numbers.sort_unstable();
         assert!(numbers.is_sorted_by(|a, b| a < b), "each only once");

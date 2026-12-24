@@ -383,7 +383,7 @@ fn doctor_json_shape_case() {
 fn token_status_case() {
     // The built binary carries no file capabilities.
     let output = run(&["token", "status"]);
-    assert_eq!(stdout_of(&output), "caps: none not-effective\n");
+    assert_eq!(stdout_of(&output), "caps: none\n");
     assert_eq!(output.status.code(), Some(3));
     // Missing target reports with a reason and inconclusive status.
     let output = run(&["token", "status", "--bin", "/nonexistent-k5-zzz"]);

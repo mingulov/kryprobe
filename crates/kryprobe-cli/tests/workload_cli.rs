@@ -1769,6 +1769,7 @@ fn interrupted_finish_joins_length_evidence_as_v4() {
         start_ns: 555,
         key_bytes: 0,
         errno: 0,
+        caller: 0,
     };
     // One AEAD row with a fully folded tail + a setkey record; one
     // skcipher row (lengths inapplicable, no setkey observed).

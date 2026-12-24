@@ -294,7 +294,7 @@ fn note_setup_without_ops(observations: &[NativeObservation]) {
     }
 }
 
-/// Live capture configuration .
+/// Configuration of a live capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveConfig {
     /// Capture source; only [`LIVE_SOURCE`] is supported.
@@ -7210,6 +7210,7 @@ mod tests {
                         start_ns: 555,
                         key_bytes: 0,
                         errno: 0,
+                        caller: 0,
                     },
                     val: VCtx {
                         calls: 5,

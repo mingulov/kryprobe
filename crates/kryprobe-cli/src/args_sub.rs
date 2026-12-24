@@ -584,7 +584,7 @@ pub(crate) fn parse_caps(command: &str, args: &[String]) -> Result<Command, Args
                 receipt = Some(PathBuf::from(value));
                 rest = next;
             }
-            "--force" if grants => {
+            "--force" if verb != "status" => {
                 force = true;
                 rest = tail;
             }
@@ -593,7 +593,7 @@ pub(crate) fn parse_caps(command: &str, args: &[String]) -> Result<Command, Args
     }
     Ok(match verb.as_str() {
         "status" => Command::CapsStatus { bin },
-        "revoke" => Command::CapsRevoke { bin },
+        "revoke" => Command::CapsRevoke { bin, force },
         _ => Command::CapsGrant {
             bin,
             receipt,
