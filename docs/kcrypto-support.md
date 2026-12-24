@@ -17,27 +17,25 @@ accepted prior verdicts forward, marked as such.
 
 One binary for all of them. It has no list of kernels: at each start it looks
 at the functions, types and program kinds that the running kernel has, and
-uses those. `sudo kryprobe doctor` shows the result for your kernel. All of these
-kernels were tested with 0.8.0:
+uses those. `sudo kryprobe doctor` shows the result for your kernel. Tested with
+0.9.0:
 
 | Kernel | Hooks of `report` and `watch` | `request-lifecycle` |
 |---|---|---|
-| 7.4.0 and 7.2.6, mainline builds | 19 of 19 | works |
-| 7.3.9, Fedora 45 | 19 of 19 | works |
-| 7.0.14, mainline build | 19 of 19 | works |
-| 6.18.58, mainline build | 19 of 19 | refused, needs 7.0 |
-| 6.12.114 and 6.10.14, mainline builds | 22 of 22 | refused, needs 7.0 |
-| 6.12.0-264, RHEL 10.3 in FIPS mode | 22 of 22 | refused, needs 7.0 |
-| 6.6.160, mainline build | 20 of 20 | refused, needs 7.0 |
-| 6.1.0-59, Debian 12 | 18 of 18 | refused, needs 7.0 |
-| 6.1.196, mainline build | 18 of 18 | refused, needs 7.0 |
-| 5.19.17, 5.15.223 and 5.13.19, mainline builds | 18 of 18 | refused, needs 7.0 |
-| 5.15.0-217, Ubuntu 22.04 | 18 of 18 | refused, needs 7.0 |
-| 5.14.0-741, RHEL 9.9 in FIPS mode | 18 of 18 | refused, needs 7.0 |
-| 5.14.0-284 and 5.14.0-70, kernels of RHEL 9.2 and 9.0 | 18 of 18 | refused, needs 7.0 |
-| 5.10.0-32, Debian 11, and 5.10.276, mainline build | 18 of 18, never `complete` | refused, needs 7.0 |
-| 4.18.0-553, kernel of RHEL 8.10 | **10, hashes only** | refused, needs 7.0 |
+| 7.4.0 and 7.2.6, mainline builds | 20 of 20 | works |
+| 7.3.9, Fedora 45 | 20 of 20 | works |
+| 7.0.14, mainline build | 20 of 20 | works |
+| 6.18.58, mainline build | 20 of 20 | refused, needs 7.0 |
+| 6.12.114 and 6.10.14, mainline builds | 23 of 23 | refused, needs 7.0 |
+| 6.6.160, mainline build | 21 of 21 | refused, needs 7.0 |
+| 6.1.196, mainline build | 19 of 19 | refused, needs 7.0 |
+| 5.19.17, 5.15.223 and 5.13.19, mainline builds | 19 of 19 | refused, needs 7.0 |
+| 5.10.276, mainline build | 19 of 19, never `complete` | refused, needs 7.0 |
 | 6.0.19, mainline build | **not usable**, type data ambiguous | refused, needs 7.0 |
+
+These were tested with 0.8.0 only: RHEL 9.9 and 10.3 in FIPS mode, Debian 12 (6.1.0-59), Debian 11 (5.10.0-32), Ubuntu
+22.04 (5.15.0-217), and the kernels of RHEL 9.2 and 9.0 (5.14.0-284 and 5.14.0-70), all
+with all hooks, and the kernel of RHEL 8.10 (4.18.0-553), **hashes only**.
 
 The number of hooks differs because kernels differ: 7.x has no separate
 function for some steps of a hash. In each case with all hooks a load of known
@@ -67,25 +65,43 @@ In the last two cases `doctor` says `degraded: symbols` and exits 3.
 
 ## Missed calls on busy CPUs
 
-The kernel does not run a probe on a CPU where a run of the same probe has not
-ended. A task that is stopped inside a probe blocks it for the other tasks on that
-CPU, and their calls are missed. A report then has a line `MISSED`, and an interval
-the loss `skipped_probes`.
+Up to Linux 7.4 the kernel does not run a probe on a CPU where a run of the same probe
+has not ended. When the kernel pauses a task inside a probe, the other tasks on that CPU
+are not seen until it goes on. This needs several busy tasks on one CPU and a
+preemption mode in which the kernel pauses tasks inside probes: `full` or `lazy`.
+Linux 7.0 and later have only these two on x86-64.
 
-This needs several busy tasks on one CPU, and it depends on the preemption mode of
-the kernel. Measured with 2 CPUs and 50,000 calls for each process:
+KryProbe chooses the kind of probe from what the running kernel can do, not from its
+version. `sudo kryprobe doctor` shows the choice (`probe_kind`), and the first record of
+`--interval --format jsonl` has it as `probes`:
 
-| Mode | 1 process per CPU | 2 | 3 |
-|---|---|---|---|
-| `voluntary`, 6.12.114 | 0 % missed | 0 % | 0 % |
-| `lazy`, 7.4 | 0 % | 23 % | 44 % |
-| `full`, 6.12.114 | 0 % | 41 % | 59 % |
+| Kernel can | Probes | Missed on busy CPUs |
+|---|---|---|
+| pause tasks in probes, and has `kprobe.session` with one run for each call (Linux 6.14 and newer) | `kprobe.session` | no |
+| pause tasks in probes, but has no such probes (`full` on 5.12 to 6.13) | `fexit` | yes, counted |
+| not pause tasks in probes (`none`, `voluntary`) | `fexit` | no |
 
-With `none` or `voluntary` the kernel never stops a task inside a probe.
-`sudo dmesg | grep 'Dynamic Preempt'` shows the mode after a boot. Up to Linux 6.18
-the boot option `preempt=voluntary` selects it. Linux 7.0 and later refuse it on
-x86-64 and have only `full` and `lazy`, so there the loss cannot be avoided yet
-([#43](https://github.com/mingulov/kryprobe/issues/43)).
+Measured with 2 CPUs. Missed calls, for the number of busy processes on each CPU:
+
+| Kernel and mode | KryProbe | 1 | 2 | 3 | 10 |
+|---|---|---|---|---|---|
+| 7.4, `lazy` | 0.8.0 | 0 % | 1.0 % | 2.1 % | 20.2 % |
+| 7.4, `lazy` | 0.9.0 | 0 | 0 | 0 | 0 |
+| 6.18.58, `full` | 0.8.0 | 0.8 % | 2.8 % | 3.0 % | 7.5 % |
+| 6.18.58, `full` | 0.9.0 | 0 | 0 | 0 | 0 |
+| 6.12.114, `full` | 0.9.0 | 0.3 % | 4.1 % | 4.8 % | 11.4 % |
+| 6.12.114, `voluntary` | 0.9.0 | 0 | 0 | 0 | 0 |
+
+The loss depends much on the load: another test with 0.8.0 lost up to 59 %. A report then
+has a line `MISSED`, and an interval the loss `skipped_probes`. It is the number of probe
+runs that the kernel skipped, which can be more than the number of calls.
+
+**What to do on 5.12 to 6.13 with the mode `full`:** start the kernel with the option
+`preempt=voluntary`. `doctor` says so when it applies.
+
+**Cost:** `fexit` takes about 0.07 µs for each call, `kprobe.session` about 0.2 µs (7.4, at
+2.8 GHz). While probes of the second kind are attached, the kernel also keeps 4 KB of
+memory for each thread of the system.
 
 ## Hook basis (verified)
 
