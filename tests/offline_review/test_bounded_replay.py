@@ -65,7 +65,12 @@ class BoundedReplay(unittest.TestCase):
             )
         self.assertEqual(p.returncode, expected, p.stderr)
         self.assertIn("workload-report v2", p.stdout)
-        self.assertIn("total: " + data["ledger"]["per_context_sum"] + " calls", p.stdout)
+        everything = data["ledger"]["per_context_sum"] + " calls"
+        shown = "total: " + everything
+        if data["selectors"]["kind"] != "none":
+            shown = "total: " + data["partition"]["matched"] + " calls"
+            self.assertIn("(whole system: " + everything, p.stdout)
+        self.assertIn(shown, p.stdout)
         for line in p.stdout.splitlines():
             self.assertFalse(re.match(r"^\+\d+ more$", line),
                              f"bare +N more trailer survives: {line!r}")
@@ -94,22 +99,15 @@ class BoundedReplay(unittest.TestCase):
         self.assertTrue(large != small,
                         "same text for 720 and 20 cgroup-0 calls at fixed totals")
 
-    def test_control_63_other_groups_plus_one_match(self):
-        text = self.replay(scoped_report(63), 0)
-        self.assertIn("matched=20 nonmatched=1890", text)
-        self.assertIn("ecb(des)", text)
-        self.assertNotIn("more rows omitted", text)
-        self.assertNotIn("more groups omitted", text)
-
-    def test_single_selected_operation_survives_first_overflow(self):
-        text = self.replay(scoped_report(64), 0)
-        self.assertIn("matched=20 nonmatched=1920", text)
-        self.assertTrue("ecb(des)" in text,
-                        "64 nonmatches displace the only selected operation")
-        self.assertIn(
-            "+1 more rows omitted (30 calls; matched=0 nonmatched=30 unknown_match=0)",
-            text.splitlines())
-        self.assertIn("+1 more groups omitted (30 calls)", text.splitlines())
+    def test_a_filter_shows_only_its_matches(self):
+        for others in (63, 64):
+            with self.subTest(others=others):
+                text = self.replay(scoped_report(others), 0)
+                self.assertIn(f"matched=20 nonmatched={30 * others}", text)
+                self.assertIn("ecb(des)", text)
+                self.assertNotIn("cgroup 42000", text)
+                self.assertNotIn("more rows omitted", text)
+                self.assertNotIn("more groups omitted", text)
 
 
 if __name__ == "__main__":
