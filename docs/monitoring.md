@@ -61,15 +61,15 @@ each interval, so that the textfile collector of `node_exporter` can read it at 
 kryprobe service --metrics-file /var/lib/prometheus/node-exporter/kryprobe.prom
 ```
 
-The folder must exist and be only for such files, and the name must end with `.prom`. It is the folder that `node_exporter` got with
-`--collector.textfile.directory`; the one here is that of Debian and Ubuntu.
+The folder must exist and be only for such files, and the name must end with `.prom`. It is the folder that
+`node_exporter` got with `--collector.textfile.directory`; the one here is that of Debian and Ubuntu.
 
 | Metric | Meaning |
 |---|---|
 | `kryprobe_calls_total`, `kryprobe_bytes_total` | calls and their bytes, by `api` (`crypto-api` or `library`), `algorithm`, `key_bits`, `operation`, `result`, `origin` and `service` |
 | `kryprobe_intervals_total`, `kryprobe_incomplete_intervals_total` | finished intervals, and those where something is missing |
 | `kryprobe_missing_total` | how much is missing at least, by `reason`. The words are those of [`loss`](interval-capture.md#what-the-numbers-mean) |
-| `kryprobe_unobservable_functions` | functions whose calls KryProbe cannot see on this kernel. `kryprobe report -v FILE` names them |
+| `kryprobe_unobservable_functions` | functions that KryProbe knows, and that this kernel does not have or does not show. Newer kernels always have some. `kryprobe report -v FILE` names them |
 | `kryprobe_last_interval_timestamp_seconds` | when the last interval ended, or the capture began |
 | `kryprobe_info` | version of KryProbe, the kernel, and its FIPS mode |
 
@@ -121,7 +121,7 @@ CycloneDX 1.6. It says only what KryProbe saw: a program that did not run is not
 in user space. `metadata.properties` has the limits:
 
 - `kryprobe:complete` is `false` when something is missing in the capture. The exit code is then 3.
-- `kryprobe:not-observed` names each function whose calls this kernel does not show to KryProbe.
+- `kryprobe:not-observed` names each function that this kernel does not have or does not show to KryProbe.
 - `kryprobe:captured-only` and `kryprobe:exported-only` are the filters of the capture and of the export.
 
 Read the file before you give it away: it has the name of the computer and the full paths of programs. Self-tests of the

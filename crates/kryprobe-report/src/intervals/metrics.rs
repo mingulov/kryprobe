@@ -160,7 +160,7 @@ impl Metrics {
         metric(
             "kryprobe_unobservable_functions",
             "gauge",
-            "Functions of the kernel's crypto whose calls KryProbe cannot see on this kernel.",
+            "Functions that KryProbe knows, and that this kernel does not have or does not show.",
             &one(self.unobservable.len() as u64),
         );
         metric(
