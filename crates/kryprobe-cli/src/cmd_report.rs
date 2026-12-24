@@ -579,6 +579,21 @@ fn run_report_file_undecided(
             stderr,
         );
     }
+    let first_line = buf
+        .split_inclusive(|byte| *byte == b'\n')
+        .find(|line| !is_blank_line(line))
+        .unwrap_or_default();
+    if let Some(schema) = unknown_format(first_line).or_else(|| unknown_format(&buf)) {
+        let _ = writeln!(
+            stderr,
+            "report: {} has the format {}, which KryProbe {} does not know. It may come from \
+             a newer version",
+            file.display(),
+            kryprobe_report::sanitize_cell(&schema),
+            env!("CARGO_PKG_VERSION"),
+        );
+        return 2;
+    }
     match kryprobe_report::strict_json::from_slice(&buf) {
         Ok(value) => match workload_schema_of(&value) {
             Some(SniffClass::WorkloadV1) => run_report_file_v1(&value, stdout, stderr),
@@ -603,6 +618,18 @@ fn run_report_file_undecided(
         },
         Err(_) => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
     }
+}
+
+/// The name of a KryProbe format that this version cannot read. Without this,
+/// a file of a newer version looks damaged.
+fn unknown_format(json: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let schema = value.get("schema")?.as_str()?;
+    let known = schema == kryprobe_report::EVENT_SCHEMA_V0
+        || workload_schema_of(&value).is_some()
+        || api_session_schema_of(&value).is_some()
+        || finished_output(&value).is_some();
+    (schema.starts_with("kryprobe") && !known).then(|| schema.to_owned())
 }
 
 /// KryProbe's own JSON documents that are results, not captures. Without

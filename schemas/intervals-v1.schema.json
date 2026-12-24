@@ -70,8 +70,8 @@
         "process_start_ns": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
         "last_ns": {"$ref": "#/$defs/count"},
         "origin": {
-          "description": "What made the first call of this process with this algorithm. Not in files of version 0.7.",
-          "enum": ["self-test", "random", "signature", "dm-crypt", "ipsec", "tls", "af_alg", "other", null]
+          "description": "What made the first call of this process with this algorithm: self-test, random, signature, dm-crypt, ipsec, tls, af_alg or other. null: unknown. Later versions can have more words. Not in files of version 0.7.",
+          "type": ["string", "null"]
         }
       }
     },

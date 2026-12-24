@@ -720,7 +720,9 @@ fn render_totals(totals: &Totals) -> String {
     let mut widths = [0usize; 9];
     for row in &table {
         for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
+            // The kernel's own limit for names. A longer one in a damaged file
+            // only moves the rest of its line.
+            *width = (*width).max(cell.chars().count()).min(128);
         }
     }
     let mut out = String::new();
