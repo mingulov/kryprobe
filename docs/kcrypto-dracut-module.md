@@ -107,6 +107,11 @@ journal line before `Starting systemd-cryptsetup@…`. The session says
 `interrupted` with stop reason `sigterm`. That is the normal end here: the
 handover stops the capture, and the evidence is complete up to that point.
 
+The journal can also have the line `Failed to start kryprobe-boot-persist.service:
+Unit kryprobe-boot-persist.service not found`, just before the change to the
+installed system. This is harmless: the unit exists only in the installed system,
+and `multi-user.target` starts it there.
+
 `SYNTHESIZED=1` means the capture left no session and the receipt was
 written for it. The
 [failure table](kcrypto-boot-capture.md#failure-semantics) lists the

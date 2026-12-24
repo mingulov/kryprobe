@@ -17,7 +17,8 @@ accepted prior verdicts forward, marked as such.
 
 One binary for all of them. It has no list of kernels: at each start it looks
 at the functions, types and program kinds that the running kernel has, and
-uses those. `sudo kryprobe doctor` shows the result for your kernel.
+uses those. `sudo kryprobe doctor` shows the result for your kernel. All of these
+kernels were tested with 0.8.0:
 
 | Kernel | Hooks of `report` and `watch` | `request-lifecycle` |
 |---|---|---|

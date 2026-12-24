@@ -5,7 +5,7 @@ A process that shows up in a report need not use cryptography on purpose. The
 kernel often works in its name: 60 reads of random numbers through `AF_ALG` caused
 217,826 calls by `python3` on Linux 6.18, nearly all SHA3-256. In a boot of
 RHEL 10.3 in FIPS mode, 69 % of the calls came from the random number generator
-and 27 % from the self-tests of the algorithms.
+and 30 % from the self-tests of the algorithms.
 
 So the caller tables of `report`, `watch` and `--interval` have a column
 `ORIGIN`, and JSON a field `origin`:
