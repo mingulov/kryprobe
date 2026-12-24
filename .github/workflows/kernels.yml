@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The oldest, four long-term and the newest supported kernel. ci.yml has only
 # the kernel of the runner, and an older one can refuse programs that it takes.
-# Not a required check: the kernels are downloaded from kernel.ubuntu.com.
+# Not a required check: the kernels are downloaded from kernel.ubuntu.com and,
+# for the first kernels of RHEL 9, from AlmaLinux.
 name: kernels
 
 on:
@@ -53,7 +54,8 @@ jobs:
       - name: virtual machines
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 busybox-static virtiofsd rpm2cpio cpio
           # Ubuntu's version 1.40 does not find the modules of v7.4.
           pipx install virtme-ng==1.42
           sudo chmod 666 /dev/kvm
@@ -68,4 +70,38 @@ jobs:
               "$log" | grep -v 'downloading kernel' || true
             echo "::endgroup::"
             grep -F "\"kernel\": \"${kernel#v}" "$log"
+          done
+      - name: the same on the kernels of RHEL 9.0 and 9.2
+        # They have no 9p, and virtme-ng cannot load compressed modules.
+        run: |
+          cat > "$RUNNER_TEMP/rpms" <<'END'
+          d54025b85466fd10f96238ce647b5f51575d7167e5cdb76c25e58378ceb2b39d 9.0 kernel-core-5.14.0-70.13.1.el9_0.x86_64
+          4f7f5035eabbe1cd9bdb7844d98c894c3f1cda737697f1a4a542bbfeaeaac4c7 9.0 kernel-modules-5.14.0-70.13.1.el9_0.x86_64
+          4560e75420f93896b9dc651ededd71ff9075ec33633694b96df61e9385181da3 9.2 kernel-core-5.14.0-284.11.1.el9_2.x86_64
+          70e9fc920c2dedeec5cd003c3aad5479559cf8c0967de2b65e72d4977006757a 9.2 kernel-modules-5.14.0-284.11.1.el9_2.x86_64
+          7f6e586089c3b6fefa36421b1615ca1a4cff0a3ae0e3092a488e6b6e74a3d5a1 9.2 kernel-modules-core-5.14.0-284.11.1.el9_2.x86_64
+          END
+          while read -r sha256 version name; do
+            root="$RUNNER_TEMP/el$version"
+            mkdir -p "$root"
+            curl -fsS --retry 3 -o "$RUNNER_TEMP/$name.rpm" \
+              "https://vault.almalinux.org/$version/BaseOS/x86_64/os/Packages/$name.rpm"
+            echo "$sha256  $RUNNER_TEMP/$name.rpm" | sha256sum -c -
+            (cd "$root" && rpm2cpio "$RUNNER_TEMP/$name.rpm" | cpio -idm --quiet)
+          done < "$RUNNER_TEMP/rpms"
+          for version in 9.0 9.2; do
+            root="$RUNNER_TEMP/el$version"
+            release="$(ls "$root/lib/modules")"
+            find "$root/lib/modules" -name '*.ko.xz' -exec xz -d {} +
+            depmod -b "$root" "$release"
+            mkdir -p "$root/boot"
+            cp "$root/lib/modules/$release/vmlinuz" "$root/boot/vmlinuz-$release"
+            echo "::group::$release"
+            log="$RUNNER_TEMP/$release.log"
+            timeout 300 script -qec "vng --verbose --disable-microvm -r $root/boot/vmlinuz-$release --user root \
+              --cpus 2 --memory 2048 -- sh -c \
+              'modprobe -a algif_skcipher algif_hash; python3 -B tests/intervals/live.py target/debug/kryprobe'" \
+              "$log" || true
+            echo "::endgroup::"
+            grep -F "\"kernel\": \"$release" "$log"
           done
