@@ -553,21 +553,6 @@ fn failed_upgrade_leaves_the_installed_version_untouched() {
 
 /// The installer explains that the helper is part of the stage.
 #[test]
-fn stage_help_names_the_helper() {
-    let out = Command::new("sh")
-        .arg(script_source())
-        .arg("--help")
-        .output()
-        .expect("help runs");
-    assert!(out.status.success(), "help exits 0");
-    let help = String::from_utf8(out.stdout).expect("utf-8 help");
-    assert!(
-        help.contains("helper") && help.contains("manifest v3"),
-        "stage helper and manifest wording:\n{help}"
-    );
-}
-
-#[test]
 fn stage_with_missing_or_tampered_helper_refuses_before_copy() {
     for missing in [true, false] {
         let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");

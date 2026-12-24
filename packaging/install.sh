@@ -1,50 +1,25 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Install kryprobe: binary + both BPF objects + helper + file-cap grant
-# + verify.
+# Install, replace or remove KryProbe.
 #
-# Usage: packaging/install.sh [--prefix PREFIX] [--destdir DIR] [--no-mint] [--stage DIR] [--uninstall]
-#   --prefix PREFIX  install root (default: /usr/local)
-#   --destdir DIR    staging root prepended to all paths (packaging)
-#   --no-mint        skip the root `caps grant` (verify skipped too)
-#   --stage DIR      install from a `build-release.sh` stage, verified
-#                    first and refused before copying when inconsistent:
-#                    byte-exact manifest v3 for the measured
-#                    file digests, checksum list covering exactly the
-#                    four payloads, exact stage file
-#                    set with no non-regular entry, staged binary
-#                    enforcing the staged objects' named pins,
-#                    installed files re-hashed after copy. Default
-#                    sources are the worktree target dirs (dev flow,
-#                    explicitly unverified — never a release). The
-#                    dev flow installs one complete profile pair
-#                    (release preferred, else debug) and refuses mixed
-#                    or partial pairs before touching the destination.
-#                    The matching workload helper is included in the
-#                    manifest, checksums, and installation.
-#                    Versions before 0.12.0 also installed two files
-#                    of a self-test; they are removed after the new
-#                    files are in place.
-#   --uninstall      remove only the files that the install receipt names
-#                    (install-receipt.v1, or .v2 of versions before
-#                    0.12.0); no source stage or build tree is needed.
+# --stage installs an archive of a release (a stage of build-release.sh). All its
+# files are checked before the first one is copied, and again afterwards:
+# the exact list of files, the manifest and its hashes, and that the program
+# accepts only these BPF files. Without --stage the files come from the target
+# folders of this checkout, unchecked, for development: both programs of one
+# profile, release or else debug, and the BPF files (`cargo xtask build` and
+# `cargo xtask build --bpf` make them).
 #
-# Tools: POSIX sh, coreutils (sha256sum, cmp, find, sort, head,
-# sed), grep — no jq/python. The manifest templates are owned by
-# build-release.sh; format drift fails closed.
+# With privileges, kryprobe loads BPF files only from the folder beside itself:
+#   PREFIX/bin/kryprobe
+#   PREFIX/bin/kryprobe-workload-helper      (never gets capabilities)
+#   PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o
+#   PREFIX/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
 #
-# Layout (the H-SEC-01 trusted path — the ONLY tier an elevated
-# kryprobe loads from):
-#   $PREFIX/bin/kryprobe
-#   $PREFIX/bin/kryprobe-workload-helper   (metadata reader, shipped
-#     without file caps: the launcher confines
-#     it itself, so caps would only add ambient authority)
-#   $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o
-#   $PREFIX/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
+# A receipt names what was installed, and --uninstall removes only that. Versions
+# before 0.12.0 installed two more files; an update removes them.
 #
-# Requires a prior `cargo xtask build` + `cargo xtask build --bpf`,
-# or a `packaging/build-release.sh --dest DIR` stage for --stage.
-# Re-run after every binary swap: any replacement strips the xattr.
+# Needs a POSIX shell, coreutils, cmp and grep.
 set -eu
 
 PREFIX=/usr/local
@@ -68,7 +43,18 @@ while [ $# -gt 0 ]; do
         --no-mint) MINT=0; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         -h|--help)
-            sed -n '2,47p' "$0"
+            cat <<'END'
+Usage: packaging/install.sh [options]
+
+Installs KryProbe, or replaces an older version. As root it also gives the
+program the capabilities for a capture without root, and tests them.
+
+  --stage DIR      take the files from the folder "stage" of a release archive
+  --prefix PREFIX  where to install (default: /usr/local)
+  --no-mint        do not give the program capabilities
+  --destdir DIR    put DIR before all paths, to make a package
+  --uninstall      remove what was installed (with the same --prefix)
+END
             exit 0
             ;;
         *) echo "install.sh: unknown argument '$1'" >&2; exit 2 ;;
@@ -185,10 +171,10 @@ check_receipt_file() {
     receipt_links=$(stat -c %h "$1") || fail "cannot stat receipt"
     [ "$receipt_links" -eq 1 ] || fail "multiply linked install receipt"
     if [ -z "$DESTDIR" ]; then
-        [ "$(id -u)" -eq 0 ] || fail "live uninstall requires root"
+        [ "$(id -u)" -eq 0 ] || fail "--uninstall needs root"
         [ "$(stat -c %u "$1")" -eq 0 ] || fail "live receipt is not root-owned"
-        command -v getcap >/dev/null 2>&1 || fail "live uninstall requires getcap"
-        command -v setcap >/dev/null 2>&1 || fail "live uninstall requires setcap"
+        command -v getcap >/dev/null 2>&1 || fail "getcap is missing: install libcap2-bin (Debian, Ubuntu) or libcap (Fedora, RHEL)"
+        command -v setcap >/dev/null 2>&1 || fail "setcap is missing: install libcap2-bin (Debian, Ubuntu) or libcap (Fedora, RHEL)"
     fi
 }
 
@@ -548,12 +534,13 @@ if [ -n "$DESTDIR" ]; then
     exit 0
 fi
 if [ "$MINT" -eq 0 ]; then
-    echo "install.sh: INCOMPLETE: BPF load unavailable (--no-mint; cap grant + verify skipped)" >&2
-    exit 3
+    echo "install.sh: installed without capabilities (--no-mint); only root can record:" >&2
+    echo "  sudo $BIN_DST report" >&2
+    exit 0
 fi
 if [ "$(id -u)" -ne 0 ]; then
-    echo "install.sh: INCOMPLETE: BPF load unavailable (not root)" >&2
-    echo "  Run the live install as root, or use --destdir to build a package." >&2
+    echo "install.sh: files copied, but the installation is not complete: not root" >&2
+    echo "  Run it as root, or with --no-mint to leave out the capabilities." >&2
     exit 3
 fi
 
@@ -597,3 +584,5 @@ for PROBE in kcrypto_object kcrypto_attach cap_state; do
     fi
 done
 echo "+ install verified"
+# The search path of sudo has no /usr/local/bin on RHEL and similar systems.
+echo "Start it with: sudo $BIN_DST report"

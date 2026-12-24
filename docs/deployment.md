@@ -58,7 +58,7 @@ sudo sh packaging/install.sh --uninstall               # with --prefix, if you u
 ```
 
 The installer checks each file against the checksums of the archive before it copies anything. As root it also runs
-`caps grant`, unless you give `--no-mint`; without both it ends with code 3, because a capture would not work yet.
+`caps grant`, unless you give `--no-mint`. An ordinary user can install into a `--prefix` of their own with `--no-mint`.
 
 It removes only files that it installed and that are unchanged. When it refuses, somebody changed a file: look at
 it before you delete it. To go back to a version before 0.12, uninstall first.

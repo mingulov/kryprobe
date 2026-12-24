@@ -372,22 +372,31 @@ fn installer_names_a_failed_token_status() {
 
 #[test]
 fn installer_skipped_verification_never_claims_capture_verified() {
-    for skip in ["no-mint", "non-root", "destdir"] {
+    // `--no-mint` was asked for, so it is a success. An ordinary user did not
+    // get what they asked for.
+    for (skip, code, says) in [
+        ("no-mint", 0, "installed without capabilities"),
+        ("non-root", 3, "not root"),
+        ("destdir", 0, "DESTDIR staging"),
+    ] {
         let out = install_doctor_fixture(b"doctor must not run\n", 7, Some(skip));
-        let want = if skip == "destdir" { 0 } else { 3 };
-        assert_eq!(
-            out.status.code(),
-            Some(want),
-            "{skip}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if skip != "destdir" {
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("INCOMPLETE: BPF load unavailable")
-            );
-        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{skip}: {stderr}");
+        assert!(stderr.contains(says), "{skip}: {stderr}");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("+ install verified"));
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("doctor diagnostic on stderr"));
+        assert!(!stderr.contains("doctor diagnostic on stderr"));
+    }
+}
+
+#[test]
+fn installer_help_is_short_and_names_each_option() {
+    let script = workspace_root().join("packaging/install.sh");
+    let out = run(Command::new("sh").arg(&script).arg("--help"));
+    let help = String::from_utf8(out.stdout).expect("utf-8");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(help.lines().count() <= 15, "{help}");
+    for option in ["--prefix", "--destdir", "--no-mint", "--stage", "--uninstall"] {
+        assert!(help.contains(&format!("\n  {option}")), "{option}: {help}");
     }
 }
 
