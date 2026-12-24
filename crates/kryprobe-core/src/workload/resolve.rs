@@ -319,8 +319,8 @@ pub struct DisplayNames {
     /// are triple-keyed while names arrive cgroup-keyed, and chunks serve
     /// independent snapshots — a name renders ONLY beside rows of its
     /// establishing triples, never beside a same-cgroup row another chunk
-    /// resolved differently. Never serialized (the transport line carries names
-    /// + omitted only; the launcher re-binds each record to its own response on
+    /// resolved differently. Never serialized (the transport line carries only
+    /// names and omitted; the launcher re-binds each record to its own response on
     /// receipt).
     established: BTreeMap<u64, BTreeSet<(u64, u32, u64)>>,
 }

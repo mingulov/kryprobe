@@ -959,7 +959,7 @@ impl LifecycleDecoder {
     /// FRESH invocations admit alongside (nested calls pair exactly — never
     /// gapped). The submit-lifetime binding (`tfm_id` + submit-pinned `epoch`)
     /// and the entry-side wire metadata ride the emitted edge; the submit's key
-    /// + timestamp cover it in the adapter relation from admission (early
+    /// and timestamp cover it in the adapter relation from admission (early
     /// callbacks must join) — or, past live capacity, retain refusal contention
     /// (a later callback naming that key gaps instead of joining the wrong
     /// token).

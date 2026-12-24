@@ -989,73 +989,16 @@ fn tally_for_route(sample: &CanarySample, own_tgid: u32, route: CompletionRoute)
 /// - `Pass`: every condition holds — declare live.
 /// - `Sticky`: cumulative evidence fails (never heals) — refuse now.
 ///
-/// Deliberately NOT consulted mid-session: `ktot_gap` and the §5(e)
-/// who/agg reconcile. Both derive from NON-ATOMIC map walks (KTOT vs KAGG,
-/// KWHO vs KAGG read by separate syscalls), so under ANY concurrent writer
-/// they can tear on any poll under load — the round-1 strict-judge
-/// experiment showed torn reads at `seen=32` under AF_ALG noise
-/// (uncommitted artifact; the committed afalg leg instead tallies the
-/// gap as evidence-only and passes 32/32). Exactness needs quiescence
-/// (no writers), which exists only post-detach — the spike's own read
-/// point. Requiring them mid-session would make the brief's own ambient
-/// acceptance (`AF_ALG-noise leg stays 32/32`) impassable, contradicting
-/// §5.4 (ambient rows verdict-immune). They stay evidence-only instead:
-/// terminal coverage reports `ktot_gap` as counters only — no verdict/status
-/// consumer reads them in P2A (see P2B-NOTES) — and P2B's session/v1 (full
-/// agg + who rows) must carry the terminal reconcile check.
+/// It does not look at `ktot_gap` or at the sums of the caller table, because
+/// they say nothing while the capture runs. The tables are read one after the
+/// other, so any call in between makes a difference that looks like a loss. Both
+/// are compared after the hooks are gone, and a loss makes the session fail
+/// there.
 ///
-/// Why no mid-session gap rule can close tier-2 C2, and why none is
-/// needed for counted data (P2A-fix2 — proof, premises cited, all
-/// verified at base `816d1a6` + this diff):
-///
-/// 1. 1. The silent `KAGG`-full + `KIDN`-full (C9) spill is observable
-///    mid-session ONLY via the `KTOT`-vs-sum gap, and a mid-session gap
-///    observation is tear-or-loss indistinguishable under concurrent writers
-///    (any op landing between the KAGG walk and the KTOT fold inflates it — the
-///    userspace order is walk-then-fold in `kcrypto_snapshot.rs:
-///    snapshot_rows_with_drain`, so tear only ever inflates, never hides: a
-///    zero gap proves clean, but a nonzero gap proves nothing). Hence every
-///    candidate gap rule breaks under ambient: refuse-on-nonzero false-refuses
-///    on tear (the afalg leg dies R6); live-only-on-zero starves for a clean
-///    poll under heavy ambient (the leg dies R3); quiescence-gating (`KTOT`
-///    stable across reads) never observes quiescence under continuous writers
-///    (same R3 death — and the afalg leg hammers foreign traffic across the
-///    whole capture by design). No sound mid-session gap rule exists that also
-///    decides live under ambient traffic; the fix2 report proposes the exact
-///    spike §5(d) amendment text instead (gap + reconcile evaluated at terminal
-///    quiescence, P2B failing the session closed).
-/// 2. Counted data needs no gap. Spills happen ONLY on absent-key
-///    insert (`crates/bpf-kcrypto/src/bin/kcrypto.rs: observe` —
-///    totals first, then update-or-insert, `overflow_path` only when
-///    the re-lookup finds no row), while `KAGG` occupancy is monotonic
-///    within a session: the map is a plain `PerCpuHashMap` (no LRU —
-///    `kcrypto.rs:449`), BPF never deletes or evicts (zero
-///    delete/evict matches in the BPF crate), userspace snapshot reads
-///    are lookup-only (`kcrypto_snapshot.rs` exposes no map delete),
-///    and maps are created fresh per load (`bpfloader/instantiate.rs:
-///    load_kcrypto` via `map_create_raw`; pinning is test-only).
-///    Therefore a spilled first canary op means the map was full means
-///    it stays full means every op spilled means no counted row exists
-///    means every own who row dangles unjoinable means the tally
-///    counts `own == 0` (this file: unjoinable who rows are skipped,
-///    never counted — pinned by `confirming_reread_catches_a_torn_…`
-///    and `persistent_unjoinable_who_never_counts`) means a safe
-///    R3/R1 refusal — never live. Contrapositively, a joined 32 with
-///    clean direct counters means every op's update landed: silent
-///    loss of COUNTED data cannot coexist with a live declaration.
-///    (`KWHO` insert loss is flagged directly — `who_drops` → R6 —
-///    never silent; pre-`KTOT` skips remove the row from who as well,
-///    so they surface as undercount, never false live.)
-/// 3. The residual is FOREIGN silent spills (more distinct identities
-///    than rows, filling both maps while ours stays intact): live is then emitted
-///    over a nonzero true gap, violating §5(d)-as-written. That is the
-///    amended evaluation point, not a shipped hole: the loss is
-///    terminally visible (sticky counters + gap) and fails the session
-///    closed in P2B — a failed session validates nothing no matter
-///    what `live_since` was emitted. No false-valid session, ever;
-///    and the afalg leg passes because tear only ever delays polls
-///    that were going to refuse-or-wait anyway — the live path takes
-///    no gap input at all.
+/// The canary cannot be declared live by mistake because of that. A call is lost
+/// without a counter only when the table is full. The sensor never removes a row,
+/// so the table then stays full and has no row for any call of the canary: the
+/// count is 0, not 32. Lost callers have a counter of their own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JudgeDecision {
     Pass,
