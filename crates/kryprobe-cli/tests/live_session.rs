@@ -2093,7 +2093,7 @@ fn terminal_sample_replaces_running_rows_and_keeps_stop_only_tail() {
             );
         }
     }
-    let policy = kryprobe_policy::parse_policy("version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: md5\n    decision: deny\n").unwrap();
+    let policy = kryprobe_policy::parse_policy(r#"{"version": 1, "rules": [{"id": "no-kernel-md5", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "md5"}, "decision": "deny"}]}"#).unwrap();
     assert!(matches!(
         kryprobe_policy::evaluate(&policy, &outcome.observations, &outcome.coverage),
         kryprobe_policy::PolicyVerdict::Inconclusive { .. }

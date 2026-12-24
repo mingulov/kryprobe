@@ -26,8 +26,7 @@ fn staged_versions(binary: &Path, cwd: &Path) -> serde_json::Value {
     let out = run(Command::new(binary)
         .args(["doctor", "--versions", "--json"])
         .current_dir(cwd)
-        .env_remove("KRYPROBE_BPF_DIR")
-        .env_remove("KRYPROBE_BPF_OBJ"));
+        .env_remove("KRYPROBE_BPF_DIR"));
     assert!(
         out.status.success(),
         "doctor --versions exits 0: {}",
@@ -164,8 +163,7 @@ fn s05_empty_required_pins_fail_the_build() {
         .args(["build", "--locked", "-p", "kryprobe-privilege"])
         .current_dir(&root)
         .env("KRYPROBE_REQUIRE_PINS", "1")
-        .env_remove("KRYPROBE_PIN_OBJECTS")
-        .env_remove("KRYPROBE_PIN_DIGESTS"));
+        .env_remove("KRYPROBE_PIN_OBJECTS"));
     assert!(
         !out.status.success(),
         "required-but-empty pins must fail the build"
@@ -200,8 +198,7 @@ fn incomplete_or_ambiguous_profile_pins_fail_the_build() {
             .args(["build", "--locked", "-p", "kryprobe-privilege"])
             .current_dir(&root)
             .env("KRYPROBE_REQUIRE_PINS", "1")
-            .env("KRYPROBE_PIN_OBJECTS", pins)
-            .env_remove("KRYPROBE_PIN_DIGESTS"));
+            .env("KRYPROBE_PIN_OBJECTS", pins));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "invalid pin map must fail");
         assert!(stderr.contains(reason), "expected {reason}: {stderr}");

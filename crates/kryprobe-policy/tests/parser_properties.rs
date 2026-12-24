@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bounded input property for the public YAML policy and rule parsers.
+//! Bounded input property for the public policy and rule parsers.
 
 use kryprobe_policy::{parse_policy, parse_rule};
 use proptest::prelude::*;
@@ -9,7 +9,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    fn arbitrary_yaml_never_panics_or_accepts_duplicate_rule_ids(text in any::<String>()) {
+    fn arbitrary_text_never_panics_or_accepts_duplicate_rule_ids(text in any::<String>()) {
         let _ = parse_rule(&text);
         if let Ok(policy) = parse_policy(&text) {
             prop_assert_eq!(policy.version, 1);

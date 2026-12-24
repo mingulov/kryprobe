@@ -242,7 +242,7 @@ exit codes: 0 done; 3 the capabilities cannot be read; 4 not possible for this
 const CHECK: &str = "\
 usage: kryprobe check --policy FILE [--duration T] [--filter-cgroup-id N]
 
-Records the whole system (default: 60s) and compares it with a policy: a YAML
+Records the whole system (default: 60s) and compares it with a policy: a JSON
 file that names forbidden algorithms, drivers or callers. The policy is read
 before the capture starts. See docs/policy.md.
 
@@ -257,12 +257,10 @@ before the capture starts. See docs/policy.md.
 The verdict goes to standard output, its details to standard error.
 
 example policy:
-  version: 1
-  rules:
-    - id: no-md5
-      source: kernel-crypto
-      match: {stage: returned, algorithm: md5}
-      decision: deny
+  {\"version\": 1, \"rules\": [
+    {\"id\": \"no-md5\", \"source\": \"kernel-crypto\",
+     \"match\": {\"stage\": \"returned\", \"algorithm\": \"md5\"}, \"decision\": \"deny\"}
+  ]}
 
 exit codes: 10 violation; 3 none seen, which does not prove that there was none,
   so it is never 0; 4 this computer or user cannot record; 2 wrong usage;

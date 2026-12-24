@@ -5733,7 +5733,7 @@ mod tests {
         let end: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
         assert_eq!(end["kind"], "session_end");
         assert_eq!(end["payload"]["verdict"], "PARTIAL");
-        let policy = kryprobe_policy::parse_policy("version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: md5\n    decision: deny\n").unwrap();
+        let policy = kryprobe_policy::parse_policy(r#"{"version": 1, "rules": [{"id": "no-kernel-md5", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "md5"}, "decision": "deny"}]}"#).unwrap();
         assert!(matches!(
             kryprobe_policy::evaluate(&policy, &[], &coverage),
             kryprobe_policy::PolicyVerdict::Inconclusive { .. }

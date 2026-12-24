@@ -306,33 +306,36 @@ fn report_help_states_its_exits() {
 fn policy_surface_rejects_loudly() {
     // Unknown policy versions refuse (exit 2 at the CLI), never parse.
     assert!(
-        kryprobe_policy::parse_policy("version: 2\nrules: []").is_err(),
+        kryprobe_policy::parse_policy(r#"{"version": 2, "rules": []}"#).is_err(),
         "version 2 must refuse"
     );
     // Unknown match keys refuse — a typo never becomes a wildcard.
     assert!(
         kryprobe_policy::parse_rule(
-            "id: x\nsource: kernel-crypto\nmatch: {bogus_key: 1}\ndecision: deny"
+            r#"{"id": "x", "source": "kernel-crypto", "match": {"bogus_key": 1}, "decision": "deny"}"#
         )
         .is_err(),
         "unknown match key must refuse"
     );
     // Unknown decisions refuse.
     assert!(
-        kryprobe_policy::parse_rule("id: x\nsource: kernel-crypto\nmatch: {}\ndecision: maybe")
-            .is_err(),
+        kryprobe_policy::parse_rule(
+            r#"{"id": "x", "source": "kernel-crypto", "match": {}, "decision": "maybe"}"#
+        )
+        .is_err(),
         "unknown decision must refuse"
     );
     // Control: the documented keys parse, including an empty match
     // (vacuous AND over the rule's source).
     let rule = kryprobe_policy::parse_rule(
-        "id: x\nsource: kernel-crypto\nmatch: {context: softirq, uid: 0}\ndecision: report",
+        r#"{"id": "x", "source": "kernel-crypto", "match": {"context": "softirq", "uid": 0}, "decision": "report"}"#,
     )
     .expect("documented keys parse");
     assert!(!rule.match_spec.is_empty());
-    let rule =
-        kryprobe_policy::parse_rule("id: y\nsource: kernel-crypto\nmatch: {}\ndecision: deny")
-            .expect("empty match parses");
+    let rule = kryprobe_policy::parse_rule(
+        r#"{"id": "y", "source": "kernel-crypto", "match": {}, "decision": "deny"}"#,
+    )
+    .expect("empty match parses");
     assert!(rule.match_spec.is_empty());
 }
 

@@ -115,14 +115,14 @@ fn row<'a>(
 
 fn deny_algorithm(algorithm: &str) -> Policy {
     parse_policy(&format!(
-        "version: 1\nrules:\n  - id: no-bad-alg\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: {algorithm}\n    decision: deny\n",
+        r#"{{"version": 1, "rules": [{{"id": "no-bad-alg", "source": "kernel-crypto", "match": {{"stage": "returned", "algorithm": "{algorithm}"}}, "decision": "deny"}}]}}"#,
     ))
     .expect("deny policy parses")
 }
 
 fn deny_result(result: &str) -> Policy {
     parse_policy(&format!(
-        "version: 1\nrules:\n  - id: no-bad-result\n    source: kernel-crypto\n    match:\n      stage: returned\n      result: {result}\n    decision: deny\n",
+        r#"{{"version": 1, "rules": [{{"id": "no-bad-result", "source": "kernel-crypto", "match": {{"stage": "returned", "result": "{result}"}}, "decision": "deny"}}]}}"#,
     ))
     .expect("deny policy parses")
 }
@@ -139,22 +139,22 @@ fn scoped_uncheckable_policy_is_inconclusive_even_with_complete_capture() {
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
     let mut failures = Vec::new();
     for (name, text) in [
-        ("empty", "version: 1\nrules: []\n"),
+        ("empty", r#"{"version": 1, "rules": []}"#),
         (
             "foreign",
-            "version: 1\nrules:\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "typo", "source": "kernl-crypto", "match": {"algorithm": "md5"}, "decision": "deny"}]}"#,
         ),
         (
             "module",
-            "version: 1\nrules:\n  - id: module\n    source: kernel-crypto\n    match: {module: aesni_intel, algorithm: md5}\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "module", "source": "kernel-crypto", "match": {"module": "aesni_intel", "algorithm": "md5"}, "decision": "deny"}]}"#,
         ),
         (
             "report",
-            "version: 1\nrules:\n  - id: report\n    source: kernel-crypto\n    match: {algorithm: md5}\n    decision: report\n",
+            r#"{"version": 1, "rules": [{"id": "report", "source": "kernel-crypto", "match": {"algorithm": "md5"}, "decision": "report"}]}"#,
         ),
         (
             "mixed",
-            "version: 1\nrules:\n  - id: valid\n    source: kernel-crypto\n    match: {algorithm: md5}\n    decision: deny\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "valid", "source": "kernel-crypto", "match": {"algorithm": "md5"}, "decision": "deny"}, {"id": "typo", "source": "kernl-crypto", "match": {"algorithm": "md5"}, "decision": "deny"}]}"#,
         ),
     ] {
         let policy = parse_policy(text).expect("policy parses");
@@ -532,7 +532,7 @@ fn unsatisfiable_selected_deny_is_inconclusive_over_empty_selection() {
     // `Inconclusive` — both for a truly empty capture and for the live
     // `--filter-cgroup-id` shape (rows exist, none match).
     let policy = parse_policy(
-        "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n      stage: selected\n      result: error\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "r", "source": "kernel-crypto", "match": {"stage": "selected", "result": "error"}, "decision": "deny"}]}"#,
     )
     .expect("deny policy parses");
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
@@ -584,9 +584,9 @@ fn degenerate_patterns_are_unevaluable_over_empty_selection() {
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
     let obs = agg_obs(1, "cbc(aes)", "cbc-aes-aesni", "ok");
     let rows = [row(20, 99999, WorkloadIdentity::none(), unresolved(), &obs)];
-    for matches in ["      driver: \"\"\n", "      driver_not: \"*\"\n"] {
+    for matches in [r#""driver": """#, r#""driver_not": "*""#] {
         let policy = parse_policy(&format!(
-            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n{matches}    decision: deny\n"
+            r#"{{"version": 1, "rules": [{{"id": "r", "source": "kernel-crypto", "match": {{{matches}}}, "decision": "deny"}}]}}"#
         ))
         .expect("deny policy parses");
         match evaluate_scoped(&policy, &selector, &rows, CaptureIntegrity::Complete)
@@ -618,14 +618,14 @@ fn unsatisfiable_rules_are_unevaluable_over_matched_selection() {
     assert_eq!(scoped.partition.matched(), 20);
     assert_eq!(scoped.partition.unknown_match(), 0);
     for matches in [
-        "      stage: selected\n      result: error\n",
-        "      driver: \"\"\n",
-        "      algorithm: \"\"\n",
-        "      driver_not: \"*\"\n",
-        "      driver_not: \"*?*\"\n",
+        r#""stage": "selected", "result": "error""#,
+        r#""driver": """#,
+        r#""algorithm": """#,
+        r#""driver_not": "*""#,
+        r#""driver_not": "*?*""#,
     ] {
         let policy = parse_policy(&format!(
-            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n{matches}    decision: deny\n"
+            r#"{{"version": 1, "rules": [{{"id": "r", "source": "kernel-crypto", "match": {{{matches}}}, "decision": "deny"}}]}}"#
         ))
         .expect("deny policy parses");
         match evaluate_scoped(&policy, &selector, &rows, CaptureIntegrity::Complete)
@@ -646,9 +646,9 @@ fn unsatisfiable_rules_are_unevaluable_over_matched_selection() {
     // `driver_not` is vacuous and `?` is not universal, so both
     // stay evaluable — over matched specified rows they fire
     // (decided Violation), never `Inconclusive`.
-    for matches in ["      driver_not: \"\"\n", "      driver_not: \"?\"\n"] {
+    for matches in [r#""driver_not": """#, r#""driver_not": "?""#] {
         let policy = parse_policy(&format!(
-            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n{matches}    decision: deny\n"
+            r#"{{"version": 1, "rules": [{{"id": "r", "source": "kernel-crypto", "match": {{{matches}}}, "decision": "deny"}}]}}"#
         ))
         .expect("deny policy parses");
         match evaluate_scoped(&policy, &selector, &rows, CaptureIntegrity::Complete)
@@ -976,7 +976,7 @@ fn scoped_uid_rule_ignores_nonmatched_rows() {
         row(20, 43813, WorkloadIdentity::none(), unresolved(), &root_obs),
     ];
     let policy = parse_policy(
-        "version: 1\nrules:\n  - id: no-root-crypto\n    source: kernel-crypto\n    match:\n      stage: returned\n      uid: 0\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-root-crypto", "source": "kernel-crypto", "match": {"stage": "returned", "uid": 0}, "decision": "deny"}]}"#,
     )
     .expect("uid policy parses");
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
@@ -1008,7 +1008,7 @@ fn scoped_comm_glob_keeps_d5_meaning() {
         ),
     ];
     let policy = parse_policy(
-        "version: 1\nrules:\n  - id: no-py-crypto\n    source: kernel-crypto\n    match:\n      stage: returned\n      comm: 'py*'\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-py-crypto", "source": "kernel-crypto", "match": {"stage": "returned", "comm": "py*"}, "decision": "deny"}]}"#,
     )
     .expect("comm policy parses");
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
@@ -1030,7 +1030,7 @@ fn unevaluable_rule_within_scope_is_inconclusive() {
     let obs = agg_obs(1, "cbc(aes)", "cbc-aes-aesni", "ok");
     let rows = [row(20, 43812, WorkloadIdentity::none(), unresolved(), &obs)];
     let policy = parse_policy(
-        "version: 1\nrules:\n  - id: needs-uid\n    source: kernel-crypto\n    match:\n      stage: returned\n      uid: 1000\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "needs-uid", "source": "kernel-crypto", "match": {"stage": "returned", "uid": 1000}, "decision": "deny"}]}"#,
     )
     .expect("uid policy parses");
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
@@ -1054,7 +1054,7 @@ fn report_rules_never_violate_in_scope() {
     let obs = agg_obs(1, "ecb(des)", "des_generic", "ok");
     let rows = [row(20, 43812, WorkloadIdentity::none(), unresolved(), &obs)];
     let policy = parse_policy(
-        "version: 1\nrules:\n  - id: watch-des\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: ecb(des)\n    decision: report\n",
+        r#"{"version": 1, "rules": [{"id": "watch-des", "source": "kernel-crypto", "match": {"stage": "returned", "algorithm": "ecb(des)"}, "decision": "report"}]}"#,
     )
     .expect("report policy parses");
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Policy shapes: YAML `version: 1` + `rules` (kp2 §10), parsed with
+//! Policy shapes: JSON with `version` 1 and `rules`, parsed with
 //! unknown-key rejection — unknown keys or versions are errors (exit 2
 //! at the CLI), never silently ignored.
 
 use serde::Deserialize;
 
-/// Exact YAML shape: `version: 1`, `rules: [{id, source, match, decision}]`.
+/// Exact JSON shape: `version` 1, `rules` with `id`, `source`, `match`, `decision`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -93,7 +93,7 @@ pub struct MatchSpec {
     /// Process comm glob (K5: D5 `*`/`?`; matches who-row `comm`).
     #[serde(default)]
     pub comm: Option<String>,
-    /// Exact uid match (K5: a YAML u32; anything else is a policy
+    /// Exact uid match (a u32; anything else is a policy
     /// parse error, exit 2 at the CLI).
     #[serde(default)]
     pub uid: Option<u32>,
@@ -120,7 +120,7 @@ impl MatchSpec {
     }
 }
 
-/// Policy rejection: malformed YAML, unknown keys, or a version
+/// Policy rejection: malformed JSON, unknown keys, or a version
 /// other than 1 (the CLI exits 2 with this message).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyError {
@@ -141,11 +141,7 @@ impl std::fmt::Display for PolicyError {
 
 impl std::error::Error for PolicyError {}
 
-/// Parses one rule YAML doc (K5 Task 5 surface for single-rule
-/// checks; full policy docs use [`parse_policy`]). Same rejections:
-/// malformed YAML or unknown keys fail.
-/// Maximum policy/rule text accepted (M-SEC-02): unbounded YAML text
-/// is a local memory-exhaustion vector — reject, never parse.
+/// The longest text of a policy or rule. Longer texts are not parsed.
 const MAX_POLICY_BYTES: usize = 64 * 1024;
 
 /// Rejects oversize text before parsing (M-SEC-02).
@@ -159,11 +155,21 @@ fn check_len(text: &str, what: &str) -> Result<(), PolicyError> {
     Ok(())
 }
 
-/// Parses one rule fragment: exact shape, unknown keys rejected.
+fn parse_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T, PolicyError> {
+    serde_json::from_str(text).map_err(|err| {
+        let hint = if text.trim_start().starts_with('{') {
+            ""
+        } else {
+            "\nSince KryProbe 0.12 policies are JSON, not YAML. docs/policy.md says how to convert a file."
+        };
+        PolicyError::new(format!("invalid {what}: {err}{hint}"))
+    })
+}
+
+/// Parses one rule: exact shape, unknown keys rejected.
 pub fn parse_rule(text: &str) -> Result<Rule, PolicyError> {
     check_len(text, "rule")?;
-    let rule: Rule = serde_saphyr::from_str(text)
-        .map_err(|err| PolicyError::new(format!("invalid rule: {err}")))?;
+    let rule: Rule = parse_json(text, "rule")?;
     validate_rule_id(&rule)?;
     Ok(rule)
 }
@@ -177,7 +183,7 @@ fn validate_rule_id(rule: &Rule) -> Result<(), PolicyError> {
     Ok(())
 }
 
-/// Parses policy YAML: exact shape, unknown keys rejected, only
+/// Parses the JSON of a policy: exact shape, unknown keys rejected, only
 /// `version: 1` accepted.
 ///
 /// # Example
@@ -194,7 +200,7 @@ fn validate_rule_id(rule: &Rule) -> Result<(), PolicyError> {
 /// use kryprobe_policy::{PolicyVerdict, evaluate_for_source, parse_policy};
 ///
 /// let policy = parse_policy(
-///     "version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n",
+///     r#"{"version": 1, "rules": [{"id": "no-kernel-md5", "source": "kernel-crypto", "match": {"stage": "returned", "algorithm": "md5"}, "decision": "deny"}]}"#,
 /// )
 /// .expect("example parses");
 /// assert_eq!(policy.rules.len(), 1);
@@ -222,8 +228,7 @@ fn validate_rule_id(rule: &Rule) -> Result<(), PolicyError> {
 /// ```
 pub fn parse_policy(text: &str) -> Result<Policy, PolicyError> {
     check_len(text, "policy")?;
-    let policy: Policy = serde_saphyr::from_str(text)
-        .map_err(|err| PolicyError::new(format!("invalid policy: {err}")))?;
+    let policy: Policy = parse_json(text, "policy")?;
     if policy.version != 1 {
         return Err(PolicyError::new(format!(
             "unsupported policy version: {} (only 1)",
@@ -277,17 +282,25 @@ mod tests {
     #[test]
     fn parse_rule_pins_single_rule_shape() {
         let rule = parse_rule(
-            "id: x\nsource: kernel-crypto\nmatch: {uid: 1000, comm: 'py*'}\ndecision: deny\n",
+            r#"{"id": "x", "source": "kernel-crypto", "match": {"uid": 1000, "comm": "py*"}, "decision": "deny"}"#,
         )
         .expect("rule parses");
         assert_eq!(rule.match_spec.uid, Some(1000));
         assert_eq!(rule.match_spec.comm.as_deref(), Some("py*"));
-        assert!(parse_rule("id: x\nmatch: {bogus: 1}\n").is_err());
+        assert!(parse_rule(r#"{"id": "x", "match": {"bogus": 1}}"#).is_err());
+    }
+
+    #[test]
+    fn a_yaml_file_is_told_from_broken_json() {
+        let yaml = parse_policy("version: 1\nrules: []\n").expect_err("YAML");
+        assert!(yaml.to_string().contains("not YAML"), "{yaml}");
+        let json = parse_policy("{\"version\": 1, \"rules\": [}").expect_err("broken");
+        assert!(!json.to_string().contains("YAML"), "{json}");
     }
 
     #[test]
     fn version_error_names_version() {
-        let err = parse_policy("version: 2\nrules: []\n").expect_err("version 2 rejected");
+        let err = parse_policy(r#"{"version": 2, "rules": []}"#).expect_err("version 2 rejected");
         assert!(err.to_string().contains('2'), "{err}");
     }
 }

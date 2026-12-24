@@ -6,7 +6,6 @@
 
 mod bpf;
 mod child;
-mod manifest;
 mod root;
 mod seam;
 
@@ -29,7 +28,7 @@ commands:
   verify generated
                schema-freeze + fixture-validation report tests
   verify supply
-               cargo-deny + audit of both locks (exit 4 when scanners absent)
+               cargo-deny for the programs and the BPF code (exit 4 without it)
 ";
 
 fn main() {
@@ -75,9 +74,6 @@ fn check() -> i32 {
         return code;
     }
     if seam::check_seam() != 0 {
-        return 1;
-    }
-    if manifest::check_manifests() != 0 {
         return 1;
     }
     let steps: &[&[&str]] = &[
@@ -141,47 +137,32 @@ fn check_shared() -> i32 {
     0
 }
 
-/// Supply-chain lane (4B-H3): `cargo deny` (licenses + bans +
-/// advisories per `deny.toml`) then `cargo audit` for the host and
-/// the excluded BPF lockfile (RUSTSEC per `audit.toml`). Both need
-/// their scanners installed and (for fresh advisories) network —
-/// absent scanners exit 4 with the install line, never a silent pass.
-/// CI runs this on every push/PR plus a nightly schedule.
+/// `cargo deny` for the programs and for the BPF code, which has a lock file
+/// of its own. Needs the network for the list of known weaknesses.
 fn verify_supply() -> i32 {
-    for tool in ["cargo-deny", "cargo-audit"] {
-        let probe = Command::new(tool).arg("--version").output();
-        if probe.is_err() {
-            eprintln!("xtask verify supply: `{tool}` not installed (supply scan unavailable)");
-            eprintln!("install it with: cargo install {tool} --locked");
-            return 4;
-        }
+    if Command::new("cargo-deny")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("xtask verify supply: `cargo-deny` not installed (supply scan unavailable)");
+        eprintln!("install it with: cargo install cargo-deny --locked");
+        return 4;
     }
-    // A13: deny reads its config from the cwd and the audit lock paths
-    // are root-relative, so every child runs from the workspace root
-    // (`deny.toml` is root-unique) no matter where xtask starts.
+    // The paths are those of the workspace, wherever xtask starts.
     let Some(root) = root::climb_to("deny.toml") else {
         eprintln!("xtask verify supply: cannot find workspace root (no deny.toml above here)");
         return 1;
     };
-    let deny = run_child_in(&root, "cargo", &["deny", "--locked", "check"]);
-    if deny != 0 {
-        return deny;
-    }
-    for (lock, offline) in [
-        ("Cargo.lock", false),
-        ("crates/bpf-kcrypto/Cargo.lock", true),
-    ] {
-        let mut args = vec!["audit", "--deny", "warnings"];
-        if offline {
-            args.push("--no-fetch");
-        }
-        args.extend(["--file", lock]);
-        let code = run_child_in(&root, "cargo", &args);
-        if code != 0 {
-            return code;
-        }
-    }
-    0
+    ["Cargo.toml", "crates/bpf-kcrypto/Cargo.toml"]
+        .iter()
+        .map(|manifest| {
+            let mut args = vec!["deny", "--locked", "--manifest-path", manifest];
+            args.extend(["--config", "deny.toml", "check"]);
+            run_child_in(&root, "cargo", &args)
+        })
+        .find(|code| *code != 0)
+        .unwrap_or(0)
 }
 
 /// Fail fast when the active `rustc` is not the pinned toolchain.

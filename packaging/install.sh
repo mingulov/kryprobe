@@ -387,7 +387,7 @@ if [ -n "$STAGE" ]; then
     }
     # The staged binary itself must enforce the staged object's pin:
     # same predicate build-release.sh verifies after staging.
-    STAGE_VERSIONS=$(cd / && env -u KRYPROBE_BPF_DIR -u KRYPROBE_BPF_OBJ \
+    STAGE_VERSIONS=$(cd / && env -u KRYPROBE_BPF_DIR \
         "$BIN_SRC" doctor --versions --json) || {
         echo "install.sh: staged binary doctor failed" >&2
         exit 1

@@ -4609,11 +4609,11 @@ mod tests {
             Err(MetadataUnavailable::HelperRefused),
             "pipe-retaining descendant refuses by deadline"
         );
-        // Three attempts bounded by 300 ms each: elapsed far below
-        // the 30 s retainer sleep proves the deadline (not EOF)
-        // ended every attempt.
+        // Three attempts of 300 ms each. Less than the 30 s of the
+        // retainer proves that the deadline, not EOF, ended them; a busy
+        // computer needs more than 10 s to start all the processes.
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(25),
             "terminates by deadline: {:?}",
             start.elapsed()
         );

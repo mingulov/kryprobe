@@ -5,8 +5,7 @@ use kryprobe_core::error::{BackendError, UnsupportedReason};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-// Baked by build.rs from KRYPROBE_PIN_OBJECTS (release) or the legacy
-// flat KRYPROBE_PIN_DIGESTS. Both empty in dev builds.
+// Baked by build.rs from KRYPROBE_PIN_OBJECTS. Empty in dev builds.
 include!(concat!(env!("OUT_DIR"), "/pinned_digests.rs"));
 
 /// kcrypto object file name (tier-1 dir join + tier-2 bundled path).
@@ -137,11 +136,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// `doctor --versions`).
 #[must_use]
 pub fn pins_enforced() -> bool {
-    !PINNED_DIGESTS.is_empty() || !PINNED_OBJECTS.is_empty()
+    !PINNED_OBJECTS.is_empty()
 }
 
-/// Both shipped profiles have a name-bound digest. A legacy flat
-/// allowlist does not protect against swapping two trusted profiles.
+/// Both shipped profiles have a digest bound to their name.
 #[must_use]
 pub fn profile_pins_enforced() -> bool {
     [OBJECT_FILE_NAME, LIFECYCLE_OBJECT_FILE_NAME]
@@ -165,34 +163,15 @@ fn dev_unpinned_opt_in(debug_build: bool, value: Option<&str>) -> bool {
     debug_build && value == Some("1")
 }
 
-/// Pin check (H-SEC-01): empty pins (dev build) skip verification;
-/// otherwise the object sha256 must be pinned. Pure over inputs for
-/// unit tests; production passes [`PINNED_DIGESTS`].
-pub(crate) fn verify_object_pinned(bytes: &[u8], pins: &[&str]) -> Result<(), String> {
-    if pins.is_empty() {
-        return Ok(());
-    }
-    let digest = sha256_hex(bytes);
-    if pins.iter().any(|pin| *pin == digest) {
-        Ok(())
-    } else {
-        Err(format!(
-            "untrusted object (sha256 {digest} not in pinned release digests)"
-        ))
-    }
-}
-
-/// When named pins exist, a trusted digest is valid only for its
-/// declared object. Never fall back to the legacy allowlist on a
-/// missing name or mismatched digest.
-fn verify_object_for_profile(
+/// Without pins (dev build) every object is accepted. Otherwise a digest is
+/// valid only for the object that it was pinned for.
+pub(crate) fn verify_object_pinned(
     name: &str,
     bytes: &[u8],
     objects: &[(&str, &str)],
-    legacy: &[&str],
 ) -> Result<(), String> {
     if objects.is_empty() {
-        return verify_object_pinned(bytes, legacy);
+        return Ok(());
     }
     let Some((_, expected)) = objects.iter().find(|(pinned, _)| *pinned == name) else {
         return Err(format!("untrusted object (no release pin for {name})"));
@@ -211,16 +190,15 @@ fn verify_object_with_policy(
     name: &str,
     bytes: &[u8],
     objects: &[(&str, &str)],
-    legacy: &[&str],
     elevated: bool,
     allow_unpinned: bool,
 ) -> Result<(), String> {
-    if elevated && objects.is_empty() && legacy.is_empty() && !allow_unpinned {
+    if elevated && objects.is_empty() && !allow_unpinned {
         return Err(String::from(
             "unpinned BPF object refused while elevated; debug builds may opt in with KRYPROBE_ALLOW_UNPINNED=1",
         ));
     }
-    verify_object_for_profile(name, bytes, objects, legacy)
+    verify_object_pinned(name, bytes, objects)
 }
 
 /// Check the same profile policy at the loader boundary.
@@ -229,7 +207,6 @@ pub(crate) fn verify_runtime_object(name: &str, bytes: &[u8]) -> Result<(), Stri
         name,
         bytes,
         PINNED_OBJECTS,
-        PINNED_DIGESTS,
         crate::elevate::process_is_elevated(),
         dev_unpinned_opt_in(
             cfg!(debug_assertions),
@@ -277,14 +254,9 @@ pub(crate) fn locate_object_bytes_for(
                 continue;
             }
         };
-        if let Err(detail) = verify_object_with_policy(
-            file_name,
-            &bytes,
-            PINNED_OBJECTS,
-            PINNED_DIGESTS,
-            elevated,
-            allow_unpinned,
-        ) {
+        if let Err(detail) =
+            verify_object_with_policy(file_name, &bytes, PINNED_OBJECTS, elevated, allow_unpinned)
+        {
             misses.push(LocateMiss {
                 candidate,
                 error: detail,
@@ -432,13 +404,13 @@ mod tests {
     fn privileged_unpinned_objects_require_explicit_dev_opt_out() {
         let name = OBJECT_FILE_NAME;
         let bytes = b"object";
-        assert!(verify_object_with_policy(name, bytes, &[], &[], true, false).is_err());
-        assert!(verify_object_with_policy(name, bytes, &[], &[], true, true).is_ok());
-        assert!(verify_object_with_policy(name, bytes, &[], &[], false, false).is_ok());
+        assert!(verify_object_with_policy(name, bytes, &[], true, false).is_err());
+        assert!(verify_object_with_policy(name, bytes, &[], true, true).is_ok());
+        assert!(verify_object_with_policy(name, bytes, &[], false, false).is_ok());
         let digest = sha256_hex(bytes);
         let pinned = [(name, digest.as_str())];
-        assert!(verify_object_with_policy(name, bytes, &pinned, &[], true, false).is_ok());
-        assert!(verify_object_with_policy(name, b"changed", &pinned, &[], true, true).is_err());
+        assert!(verify_object_with_policy(name, bytes, &pinned, true, false).is_ok());
+        assert!(verify_object_with_policy(name, b"changed", &pinned, true, true).is_err());
     }
 
     #[test]

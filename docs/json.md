@@ -119,8 +119,7 @@ profile object;
 `pins_enforced` is false exactly when the build baked an empty pin
 set (dev build: the pin check is skipped with a stderr warning);
 `profile_pins_enforced` is true exactly when both shipped profiles
-carry a name-bound digest (a flat allowlist alone cannot stop two
-trusted profiles being swapped). Best-effort diagnostic stability:
+carry a name-bound digest. Best-effort diagnostic stability:
 readers must tolerate new keys.
 
 ### `inspect --pid N --json`

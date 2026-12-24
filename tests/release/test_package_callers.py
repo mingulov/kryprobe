@@ -43,21 +43,25 @@ class PackageCaller(unittest.TestCase):
             shutil.copyfile(SOURCE / "packaging" / file, self.root / "packaging" / file)
         self.env = {"PATH": os.environ["PATH"], "FIXTURE_ROOT": str(self.root)}
 
-    def test_portable_selects_musl_only_for_host_build(self):
+    def test_the_script_alone_chooses_where_the_host_build_goes(self):
         wrapper = self.caller / "record-cargo"
         recorder = WRAPPER.replace('mkdir target/kryprobe-bpf',
-            'printf "%s\\n" "$@" >"$FIXTURE_ROOT/bpf.args"\n        mkdir target/kryprobe-bpf')
+            'printf "%s\\n" "$@" >"$FIXTURE_ROOT/bpf.args"\n        mkdir -p target/kryprobe-bpf')
         recorder = recorder.replace('echo "reached host build"',
             'printf "%s\\n" "$@" >"$FIXTURE_ROOT/host.args"')
         wrapper.write_text(recorder)
         wrapper.chmod(0o700)
-        proc = subprocess.run(["sh", self.root / "packaging/build-release.sh",
-                               "--portable", "--cargo", wrapper, "--dest", "stage"],
-                              cwd=self.caller, env=self.env, capture_output=True, timeout=10)
-        self.assertEqual(proc.returncode, 42, proc.stderr)
-        self.assertNotIn("--target", (self.root / "bpf.args").read_text().splitlines())
-        host = (self.root / "host.args").read_text().splitlines()
-        self.assertEqual(host[host.index("--target") + 1], "x86_64-unknown-linux-musl")
+        self.env |= {"CARGO_TARGET_DIR": "elsewhere", "CARGO_BUILD_TARGET": "x86_64-pc-windows-gnu"}
+        for option, target in (["--portable"], "musl"), ([], "gnu"):
+            with self.subTest(target=target):
+                proc = subprocess.run(["sh", self.root / "packaging/build-release.sh", *option,
+                                       "--cargo", wrapper, "--dest", "stage"],
+                                      cwd=self.caller, env=self.env, capture_output=True, timeout=10)
+                self.assertEqual(proc.returncode, 42, proc.stderr)
+                self.assertNotIn("--target", (self.root / "bpf.args").read_text().splitlines())
+                host = (self.root / "host.args").read_text().splitlines()
+                self.assertEqual(host[host.index("--target") + 1], f"x86_64-unknown-linux-{target}")
+                self.assertEqual(host[host.index("--target-dir") + 1], str(self.root / "target"))
 
     def wrapper(self, relative, via_env=False):
         cargo = self.caller / "test cargo"

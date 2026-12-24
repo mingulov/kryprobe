@@ -11,13 +11,10 @@
 #   --portable     build both x86-64 host programs for musl, verify static ELFs;
 #                  the host must have rustup target x86_64-unknown-linux-musl and readelf
 #
-# Honors an explicit CARGO_TARGET_DIR for the host build and stages
-# the executable paths that build reports (--message-format=json) —
-# never guessed layout paths, so native-target and config-selected
-# layouts stage the requested binaries. The BPF phase always uses the
-# default target. Concurrent runs in one worktree serialize on a
-# target-dir lock. Tools: POSIX sh, cargo, coreutils (sha256sum,
-# mktemp), grep, flock, jq — no python.
+# The programs are built in `target` of this checkout. Neither a variable nor a
+# configuration file of cargo can change that. Concurrent runs in one worktree
+# serialize on a lock there. Tools: POSIX sh, cargo, coreutils (sha256sum,
+# mktemp), grep, flock.
 #
 # Two-phase order -- never rebuild objects after pinning without
 # rebuilding the host binary (the pin would name bytes that no
@@ -26,11 +23,9 @@
 #   2. digest kcrypto.bpf.o and kcrypto-lifecycle.bpf.o (the two
 #      hash-pinned objects)
 #   3. KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_OBJECTS=<name=digest,...>
-#        cargo build --locked --release --message-format=json \
+#        cargo build --locked --release --target ... --target-dir target \
 #          -p kryprobe-cli -p kryprobe-workload-helper
-#   4. resolve exactly one executable per binary from that one
-#      invocation (refuse when missing or ambiguous), then stage
-#      binary + helper + both pinned objects atomically, manifest v3
+#   4. stage binary + helper + both pinned objects atomically, manifest v3
 #      + sha256sums
 #   5. verify staged doctor --versions: profile pins + both identities
 #
@@ -69,7 +64,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            sed -n '2,45p' "$0"
+            sed -n '2,40p' "$0"
             exit 0
             ;;
         *) echo "build-release.sh: unknown argument '$1'" >&2; exit 2 ;;
@@ -130,10 +125,6 @@ if ! command -v flock >/dev/null 2>&1; then
     echo "build-release.sh: flock not found" >&2
     exit 1
 fi
-if ! command -v jq >/dev/null 2>&1; then
-    echo "build-release.sh: jq not found" >&2
-    exit 1
-fi
 if [ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ]; then
     echo "build-release.sh: refusing non-empty dest: $DEST" >&2
     exit 1
@@ -149,12 +140,6 @@ exec 9>"$ROOT/target/.build-release.lock"
 flock 9 || { echo "build-release.sh: cannot lock $ROOT/target" >&2; exit 1; }
 OBJ_SRC="$ROOT/target/kryprobe-bpf/kcrypto.bpf.o"
 LIFECYCLE_SRC="$ROOT/target/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
-# BIN_SRC/HELPER_SRC resolve from the phase-2 cargo JSON stream
-# (after `cd "$ROOT"`): the host build honors an explicit
-# CARGO_TARGET_DIR, `--target`, and `[build] target` config, and the
-# staged executables are the ones that build reports — never assumed
-# layout paths (F05). The BPF phase above always uses the default
-# target (unset CARGO_TARGET_DIR), so OBJ_SRC stays fixed.
 
 echo "+ phase 1: BPF objects"
 ( unset CARGO_TARGET_DIR; cd "$ROOT" && "$CARGO_BIN" xtask build --bpf )
@@ -184,50 +169,19 @@ echo "+ lifecycle digest: $LIFECYCLE_DIGEST"
 
 echo "+ phase 2: pinned release binary"
 cd "$ROOT"
-# Invocation-true discovery: stage the executable paths this one
-# cargo invocation reports — never guessed target-layout paths, so a
-# native `--target` or `[build] target` config stages the requested
-# pair instead of a stale default-target pair. Cargo's human progress
-# stays on stderr; the JSON stream is captured for parsing and
-# replayed to stdout when the build fails.
-MSGS=$(mktemp "${TMPDIR:-/tmp}/kryprobe-build-msgs.XXXXXXXXXX")
-BUILD_CODE=0
 # Keep the BPF-producing xtask native; only the host payloads target musl.
-set --
+TRIPLE=x86_64-unknown-linux-gnu
 EMBED_DIR=''
 if [ "$PORTABLE" = 1 ]; then
-    set -- --target x86_64-unknown-linux-musl
+    TRIPLE=x86_64-unknown-linux-musl
     EMBED_DIR="$ROOT/target/kryprobe-bpf"
 fi
-KRYPROBE_EMBED_BPF_DIR="$EMBED_DIR" KRYPROBE_REQUIRE_PINS=1 KRYPROBE_PIN_DIGESTS='' \
+KRYPROBE_EMBED_BPF_DIR="$EMBED_DIR" KRYPROBE_REQUIRE_PINS=1 \
     KRYPROBE_PIN_OBJECTS="kcrypto.bpf.o=$DIGEST,kcrypto-lifecycle.bpf.o=$LIFECYCLE_DIGEST" \
-    "$CARGO_BIN" build --locked --release --message-format=json "$@" \
-        -p kryprobe-cli -p kryprobe-workload-helper >"$MSGS" || BUILD_CODE=$?
-if [ "$BUILD_CODE" -ne 0 ]; then
-    echo "build-release.sh: phase-2 cargo build failed (exit $BUILD_CODE)" >&2
-    cat "$MSGS"
-    rm -f "$MSGS"
-    exit "$BUILD_CODE"
-fi
-# Exactly one executable compiler-artifact per binary from this one
-# invocation; missing or ambiguous refuses loudly before staging.
-# Identical paths deduped (unique); only distinct paths count as ambiguous.
-artifact_of() {
-    jq -s -r --arg name "$1" \
-        '[.[] | select(.reason == "compiler-artifact" and .target.name == $name and (.executable // "") != "") | .executable] | unique | if length == 0 then error("missing executable artifact for \($name)") elif length > 1 then error("ambiguous executable artifacts for \($name): \(join(", "))") else .[0] end' \
-        "$MSGS"
-}
-BIN_SRC=$(artifact_of kryprobe) || {
-    echo "build-release.sh: refusing to stage kryprobe: no single reported artifact" >&2
-    rm -f "$MSGS"
-    exit 1
-}
-HELPER_SRC=$(artifact_of kryprobe-workload-helper) || {
-    echo "build-release.sh: refusing to stage kryprobe-workload-helper: no single reported artifact" >&2
-    rm -f "$MSGS"
-    exit 1
-}
-rm -f "$MSGS"
+    "$CARGO_BIN" build --locked --release --target "$TRIPLE" --target-dir "$ROOT/target" \
+        -p kryprobe-cli -p kryprobe-workload-helper
+BIN_SRC="$ROOT/target/$TRIPLE/release/kryprobe"
+HELPER_SRC="$ROOT/target/$TRIPLE/release/kryprobe-workload-helper"
 echo "+ staged-from build: $BIN_SRC"
 echo "+ staged-from build: $HELPER_SRC"
 
@@ -276,7 +230,7 @@ EOF
 chmod 0644 "$STAGE_TMP/manifest.json" "$STAGE_TMP/sha256sums.txt"
 
 echo "+ verifying staged doctor --versions"
-VERSIONS=$(cd / && env -u KRYPROBE_BPF_DIR -u KRYPROBE_BPF_OBJ \
+VERSIONS=$(cd / && env -u KRYPROBE_BPF_DIR \
     "$STAGE_TMP/bin/kryprobe" doctor --versions --json) \
     || { echo "build-release.sh: staged doctor --versions failed" >&2; exit 1; }
 echo "$VERSIONS" | grep -q -F '"pins_enforced":true' \

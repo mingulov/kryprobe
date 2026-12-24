@@ -65,7 +65,7 @@ pub use snapshot_who::{WhoCache, WhoJoins, WhoSnapshot, snapshot_who, snapshot_w
 // 1A-M10: unit-test-only helpers (the tests mod stayed whole in
 // this file; production reaches them through the phases above).
 #[cfg(test)]
-pub(crate) use object::{PINNED_DIGESTS, PINNED_OBJECTS, pin_skip_warning, verify_object_pinned};
+pub(crate) use object::{PINNED_OBJECTS, pin_skip_warning, verify_object_pinned};
 #[cfg(test)]
 pub(crate) use observe::{name_from_words, symbol_for, unpack_head};
 pub(crate) use observe::{observation_for_agg, observation_for_ident, observation_for_totals};
@@ -1113,12 +1113,18 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         // Empty pins (dev build): verification skipped.
-        assert!(verify_object_pinned(b"anything", &[]).is_ok());
+        assert!(verify_object_pinned("a.o", b"anything", &[]).is_ok());
         // Pinned digest matches.
         let digest = sha256_hex(b"release-object");
-        assert!(verify_object_pinned(b"release-object", &[digest.as_str()]).is_ok());
+        assert!(
+            verify_object_pinned("a.o", b"release-object", &[("a.o", digest.as_str())]).is_ok()
+        );
+        // The digest of another object, and an object without a pin.
+        for pins in [[("b.o", digest.as_str())], [("a.o", "")]] {
+            assert!(verify_object_pinned("a.o", b"release-object", &pins).is_err());
+        }
         // Mismatch fails loud with the failure named.
-        let err = verify_object_pinned(b"tampered-object", &[digest.as_str()])
+        let err = verify_object_pinned("a.o", b"tampered-object", &[("a.o", digest.as_str())])
             .expect_err("tampered bytes must not verify");
         assert!(err.contains("untrusted object"), "names the failure: {err}");
     }
@@ -1128,7 +1134,7 @@ mod tests {
         // Empty pin set: the skip is named (fail-open made visible).
         let warn = pin_skip_warning(true).expect("empty pins must warn");
         assert!(
-            warn.contains("PINNED_DIGESTS") || warn.contains("pin"),
+            warn.contains("pin"),
             "warning names the skipped control: {warn}"
         );
         // Pinned builds stay silent.
@@ -1137,10 +1143,7 @@ mod tests {
 
     #[test]
     fn pins_enforced_tracks_baked_pins() {
-        assert_eq!(
-            pins_enforced(),
-            !PINNED_DIGESTS.is_empty() || !PINNED_OBJECTS.is_empty()
-        );
+        assert_eq!(pins_enforced(), !PINNED_OBJECTS.is_empty());
     }
 
     #[test]

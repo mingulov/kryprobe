@@ -262,7 +262,7 @@ impl DrainThread {
         }
         // CLOEXEC clone (T16 B11): a plain `dup` would clear the flag
         // and leak this fd through any later exec (cf. `EPOLL_CLOEXEC`
-        // below and the discipline in `token::spawn`).
+        // below).
         let owned = map_fd
             .try_clone_cloexec()
             .map_err(|err| DrainError::MmapFailed {

@@ -8,7 +8,6 @@
 /Cargo.lock @mingulov
 /rust-toolchain.toml @mingulov
 /deny.toml @mingulov
-/audit.toml @mingulov
 
 # Orchestration + lanes.
 /xtask/ @mingulov

@@ -19,13 +19,13 @@ use kryprobe_core::ids::ObservationId;
 fn k5_policy_uid_key() {
     assert!(
         kryprobe_policy::parse_rule(
-            "id: x\nsource: kernel-crypto\nmatch: {uid: 1000}\ndecision: deny"
+            r#"{"id": "x", "source": "kernel-crypto", "match": {"uid": 1000}, "decision": "deny"}"#
         )
         .is_ok()
     );
     assert!(
         kryprobe_policy::parse_rule(
-            "id: x\nsource: kernel-crypto\nmatch: {uid: root}\ndecision: deny"
+            r#"{"id": "x", "source": "kernel-crypto", "match": {"uid": "root"}, "decision": "deny"}"#
         )
         .is_err()
     );
@@ -91,7 +91,7 @@ fn complete_coverage() -> CoverageSummary {
 #[test]
 fn k5_policy_comm_glob_matches_who_rows() {
     let policy = kryprobe_policy::parse_policy(
-        "version: 1\nrules:\n  - id: no-python\n    source: kernel-crypto\n    match: {comm: 'py*'}\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-python", "source": "kernel-crypto", "match": {"comm": "py*"}, "decision": "deny"}]}"#,
     )
     .expect("comm glob parses");
     let obs = vec![
@@ -110,7 +110,7 @@ fn k5_policy_comm_glob_matches_who_rows() {
 #[test]
 fn k5_policy_uid_exact_matches_who_rows() {
     let policy = kryprobe_policy::parse_policy(
-        "version: 1\nrules:\n  - id: no-root\n    source: kernel-crypto\n    match: {uid: 0}\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-root", "source": "kernel-crypto", "match": {"uid": 0}, "decision": "deny"}]}"#,
     )
     .expect("uid rule parses");
     let obs = vec![
@@ -127,7 +127,7 @@ fn k5_policy_uid_exact_matches_who_rows() {
     // A uid that matches nothing on complete coverage is CLEAN (the key
     // constrains; it does not poison).
     let policy = kryprobe_policy::parse_policy(
-        "version: 1\nrules:\n  - id: no-nobody\n    source: kernel-crypto\n    match: {uid: 65534}\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-nobody", "source": "kernel-crypto", "match": {"uid": 65534}, "decision": "deny"}]}"#,
     )
     .expect("uid rule parses");
     assert_eq!(

@@ -30,7 +30,7 @@ fn stderr_of(output: &Output) -> String {
 fn version_exact_case() {
     let output = run(&["--version"]);
     assert!(output.status.success());
-    let want = "kryprobe 0.11.0\n";
+    let want = concat!("kryprobe ", env!("CARGO_PKG_VERSION"), "\n");
     assert_eq!(stdout_of(&output), want);
 }
 
@@ -1327,20 +1327,20 @@ fn check_scratch(name: &str) -> kryprobe_testkit::TempDir {
 }
 
 fn write_policy(dir: &std::path::Path, text: &str) -> PathBuf {
-    let file = dir.join("policy.yaml");
+    let file = dir.join("policy.json");
     std::fs::write(&file, text).expect("write policy");
     file
 }
 
 /// Valid policy whose deny rule matches nothing observable.
 fn clean_policy_text() -> &'static str {
-    "version: 1\nrules:\n  - id: no-such-alg\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: no-such-alg-zzz\n    decision: deny\n"
+    r#"{"version": 1, "rules": [{"id": "no-such-alg", "source": "kernel-crypto", "match": {"stage": "returned", "algorithm": "no-such-alg-zzz"}, "decision": "deny"}]}"#
 }
 
-/// Valid YAML the live preflight refuses: `executed` needs proved
+/// A valid policy that the live preflight refuses: `executed` needs proved
 /// completion and live capture observes none (D4.5).
 fn executed_policy_text() -> &'static str {
-    "version: 1\nrules:\n  - id: no-such-alg\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: no-such-alg-zzz\n    decision: deny\n"
+    r#"{"version": 1, "rules": [{"id": "no-such-alg", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "no-such-alg-zzz"}, "decision": "deny"}]}"#
 }
 
 #[test]
@@ -1391,11 +1391,11 @@ fn check_bad_policy_exit2_case() {
     let dir = scratch.path();
     for (text, what) in [
         (
-            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n      algorithm: md5\n      bogus: x\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "r", "source": "kernel-crypto", "match": {"algorithm": "md5", "bogus": "x"}, "decision": "deny"}]}"#,
             "unknown match key",
         ),
-        ("version: 2\nrules: []\n", "unknown version"),
-        ("version: [1\n", "malformed yaml"),
+        (r#"{"version": 2, "rules": []}"#, "unknown version"),
+        (r#"{"version": [1"#, "malformed JSON"),
     ] {
         let policy = write_policy(dir, text);
         let output = run(&[
@@ -1423,7 +1423,7 @@ fn check_bad_policy_exit2_case() {
         "check",
         "--system",
         "--policy",
-        dir.join("no-such-policy.yaml").to_str().unwrap(),
+        dir.join("no-such-policy.json").to_str().unwrap(),
     ]);
     assert_eq!(
         output.status.code(),
@@ -1615,7 +1615,7 @@ fn check_live_violation_exit10_case() {
     let policy = write_policy(
         dir,
         &format!(
-            "version: 1\nrules:\n  - id: {rule}\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: \"*{alg}*\"\n    decision: deny\n",
+            r#"{{"version": 1, "rules": [{{"id": "{rule}", "source": "kernel-crypto", "match": {{"stage": "returned", "algorithm": "*{alg}*"}}, "decision": "deny"}}]}}"#,
             rule = trigger.rule_id,
             alg = trigger.alg,
         ),

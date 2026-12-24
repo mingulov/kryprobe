@@ -65,7 +65,7 @@ fn workload_usage_refusals_exit_before_capture() {
                 "check",
                 "--system",
                 "--policy",
-                "p.yaml",
+                "p.json",
                 "--group-by",
                 "cgroup",
             ],
@@ -85,7 +85,7 @@ fn workload_usage_refusals_exit_before_capture() {
                 "check",
                 "--system",
                 "--policy",
-                "p.yaml",
+                "p.json",
                 "--cgroup-id",
                 "5",
             ],
@@ -1274,7 +1274,7 @@ fn scoped_violation_evidence_uses_row_population() {
         kryprobe_cli::workload::observations_for_rows(&rows, &[template]).expect("projects");
     assert_eq!(projected.len(), 2);
     let policy = kryprobe_policy::parse_policy(
-        "version: 1\nrules:\n  - id: no-uid-cbc\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: cbc(aes)\n      uid: 1234\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-uid-cbc", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "cbc(aes)", "uid": 1234}, "decision": "deny"}]}"#,
     )
     .expect("deny parses");
     let selector = kryprobe_policy::workload::WorkloadSelector::cgroup(42).expect("selector");

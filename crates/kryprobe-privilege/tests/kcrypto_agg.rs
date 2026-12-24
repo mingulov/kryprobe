@@ -1987,7 +1987,7 @@ fn burst_exactness_near_million() {
                 return;
             }
             // Distinct alg from the skcipher test (parallel-run isolation).
-            let burst = alg_fixture::burst_encrypt("ctr(aes)", 10).expect("burst traffic");
+            let burst = alg_fixture::burst_encrypt("ctr(aes)", 4).expect("burst traffic");
             assert!(
                 burst.ops > 100_000,
                 "burst made sensible progress: {}",

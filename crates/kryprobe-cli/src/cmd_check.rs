@@ -368,21 +368,21 @@ mod tests {
     // never exercise the evaluator on it.
     fn deny_md5_executed() -> Policy {
         parse_policy(
-            "version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: md5\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "no-kernel-md5", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "md5"}, "decision": "deny"}]}"#,
         )
         .expect("deny-md5 parses")
     }
 
     fn deny_md5_returned() -> Policy {
         parse_policy(
-            "version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "no-kernel-md5", "source": "kernel-crypto", "match": {"stage": "returned", "algorithm": "md5"}, "decision": "deny"}]}"#,
         )
         .expect("deny-md5 parses")
     }
 
     fn clean_policy() -> Policy {
         parse_policy(
-            "version: 1\nrules:\n  - id: no-such-alg\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: no-such-alg-zzz\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "no-such-alg", "source": "kernel-crypto", "match": {"stage": "returned", "algorithm": "no-such-alg-zzz"}, "decision": "deny"}]}"#,
         )
         .expect("clean policy parses")
     }
@@ -432,7 +432,7 @@ mod tests {
         // memory-exhaustion vector — over 64 KiB refuses with a size
         // error, never parses.
         let scratch = kryprobe_testkit::TempDir::named("k4-oversize").expect("scratch dir");
-        let file = scratch.path().join("huge.yaml");
+        let file = scratch.path().join("huge.json");
         std::fs::write(&file, "x".repeat(64 * 1024 + 1)).expect("write input");
         let err = read_policy_capped(&file).expect_err("oversize refused");
         assert!(err.contains("too large"), "size error, got: {err}");
@@ -455,7 +455,7 @@ mod tests {
         assert!(err.contains("no-kernel-md5"), "rule named: {err}");
         assert!(err.contains("executed"), "stage named: {err}");
         let ok = parse_policy(
-            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n  - id: f\n    source: openssl\n    match:\n      stage: executed\n    decision: deny\n  - id: rep\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: md5\n    decision: report\n",
+            r#"{"version": 1, "rules": [{"id": "r", "source": "kernel-crypto", "match": {"stage": "returned", "algorithm": "md5"}, "decision": "deny"}, {"id": "f", "source": "openssl", "match": {"stage": "executed"}, "decision": "deny"}, {"id": "rep", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "md5"}, "decision": "report"}]}"#,
         )
         .expect("supported policy parses");
         assert!(preflight_live_policy(&ok).is_ok());
@@ -575,11 +575,11 @@ mod tests {
         let mut failures = Vec::new();
         for (policy_text, missing) in [
             (
-                "version: 1\nrules:\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+                r#"{"version": 1, "rules": [{"id": "typo", "source": "kernl-crypto", "match": {"algorithm": "md5"}, "decision": "deny"}]}"#,
                 "policy-scope",
             ),
             (
-                "version: 1\nrules:\n  - id: uid\n    source: kernel-crypto\n    match: {uid: 1000}\n    decision: deny\n",
+                r#"{"version": 1, "rules": [{"id": "uid", "source": "kernel-crypto", "match": {"uid": 1000}, "decision": "deny"}]}"#,
                 "evidence-shape",
             ),
         ] {
@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn check_finish_preserves_coverage_and_policy_reasons_together() {
         let policy = parse_policy(
-            "version: 1\nrules:\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "typo", "source": "kernl-crypto", "match": {"algorithm": "md5"}, "decision": "deny"}]}"#,
         )
         .unwrap();
         let mut outcome = md5_outcome();
@@ -790,7 +790,7 @@ mod tests {
             MetadataUnavailable::NoPrincipal,
         ));
         let policy = parse_policy(
-            "version: 1\nrules:\n  - id: no-uid-cbc\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: cbc(aes)\n      uid: 1234\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "no-uid-cbc", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "cbc(aes)", "uid": 1234}, "decision": "deny"}]}"#,
         )
         .expect("deny parses");
         let mut stdout = Vec::new();
@@ -1028,8 +1028,8 @@ mod tests {
         assert_eq!(code, 1);
 
         let scratch = kryprobe_testkit::TempDir::named("check-meta-scope").expect("scratch");
-        let policy_path = scratch.path().join("p.yaml");
-        std::fs::write(&policy_path, "version: 1\nrules: []\n").expect("policy");
+        let policy_path = scratch.path().join("p.json");
+        std::fs::write(&policy_path, r#"{"version": 1, "rules": []}"#).expect("policy");
         let meta_path = scratch.path().join("m.json");
         std::fs::write(&meta_path, "{}").expect("metadata");
         let mut stdout = Vec::new();

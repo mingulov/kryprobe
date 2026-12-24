@@ -52,8 +52,7 @@ fn installed_versions(binary: &Path, cwd: &Path) -> serde_json::Value {
     let out = run(Command::new(binary)
         .args(["doctor", "--versions", "--json"])
         .current_dir(cwd)
-        .env_remove("KRYPROBE_BPF_DIR")
-        .env_remove("KRYPROBE_BPF_OBJ"));
+        .env_remove("KRYPROBE_BPF_DIR"));
     assert!(
         out.status.success(),
         "doctor --versions exits 0: {}",
@@ -578,7 +577,6 @@ fn installer_refuses_unpinned_binary() {
     let out = run(Command::new(env!("CARGO"))
         .args(["build", "--locked", "-p", "kryprobe-cli"])
         .current_dir(&root)
-        .env_remove("KRYPROBE_PIN_DIGESTS")
         .env_remove("KRYPROBE_PIN_OBJECTS")
         .env_remove("KRYPROBE_REQUIRE_PINS"));
     assert!(
@@ -692,118 +690,6 @@ fn installer_refuses_manifest_digest_mismatch() {
         "refusal comes from manifest validation: {stderr}"
     );
     assert_destination_unchanged(&destdir, &markers);
-}
-
-/// A `--cargo` wrapper applying a host-only strip setting to real
-/// `build` invocations (differentiates same-source builds without
-/// touching source); `xtask` invocations pass through untouched.
-fn write_strip_wrapper(path: &Path) {
-    std::fs::write(
-        path,
-        format!(
-            "#!/bin/sh\nset -eu\nif [ \"$1\" = build ]; then\n    export CARGO_PROFILE_RELEASE_STRIP=symbols\nfi\nexec {} \"$@\"\n",
-            env!("CARGO")
-        ),
-    )
-    .expect("wrapper");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-}
-
-/// A custom `CARGO_TARGET_DIR` build stages the executable from that
-/// build — not a distinguishable prior binary sitting in the default
-/// target. The strip setting differentiates the two real builds
-/// without touching source; the default target is left alone. The
-/// directory is new, so this is also the build from scratch.
-#[test]
-fn build_release_stages_actual_target_dir_build() {
-    let scratch = kryprobe_testkit::TempDir::named("target-dir-stage").expect("scratch");
-    let root = workspace_root();
-    let script = root.join("packaging/build-release.sh");
-    let default_bin = ambient_target_dir(&root).join("release/kryprobe");
-
-    // Prior distinguishable binary in the default target.
-    let (_prior_stage, _prior_pin) = build_pinned_stage(scratch.path(), "prior-pkg");
-    let prior_hash = sha256_file(&default_bin);
-
-    // Same source, isolated target dir, host-only strip setting.
-    let wrapper = scratch.path().join("cargo-stripped.sh");
-    write_strip_wrapper(&wrapper);
-    let isolated = scratch.path().join("isolated-target");
-    assert!(!isolated.exists(), "target dir starts cold");
-    let stage = scratch.path().join("pkg");
-    let out = run(Command::new("sh")
-        .arg(&script)
-        .args(["--dest"])
-        .arg(&stage)
-        .args(["--cargo"])
-        .arg(&wrapper)
-        .env("CARGO_TARGET_DIR", &isolated));
-    assert!(
-        out.status.success(),
-        "isolated-target build stages: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let new_hash = sha256_file(&isolated.join("release/kryprobe"));
-    let staged_hash = sha256_file(&stage.join("bin/kryprobe"));
-    assert_ne!(
-        new_hash, prior_hash,
-        "strip setting distinguishes the new build"
-    );
-    assert_eq!(
-        staged_hash, new_hash,
-        "stage contains the actual new build, not the prior binary"
-    );
-    assert_eq!(
-        sha256_file(&default_bin),
-        prior_hash,
-        "default target left alone"
-    );
-}
-
-/// A relative `CARGO_TARGET_DIR` resolves against the workspace root
-/// (Cargo's own rule at its invocation directory): the stage carries
-/// that build's executable, not the default-target binary.
-#[test]
-fn build_release_stages_relative_target_dir_build() {
-    let scratch = kryprobe_testkit::TempDir::named("target-dir-relative").expect("scratch");
-    let root = workspace_root();
-    let script = root.join("packaging/build-release.sh");
-    let default_bin = ambient_target_dir(&root).join("release/kryprobe");
-
-    // Prior distinguishable binary in the default target.
-    let (_prior_stage, _prior_pin) = build_pinned_stage(scratch.path(), "prior-pkg");
-    let prior_hash = sha256_file(&default_bin);
-
-    // Same source, process-unique relative target dir, strip setting.
-    let rel = format!("target-isolated-rel-{}", std::process::id());
-    assert!(!Path::new(&rel).is_absolute(), "test premise: relative dir");
-    let _ = std::fs::remove_dir_all(root.join(&rel));
-    let wrapper = scratch.path().join("cargo-stripped.sh");
-    write_strip_wrapper(&wrapper);
-    let stage = scratch.path().join("pkg");
-    let out = run(Command::new("sh")
-        .arg(&script)
-        .args(["--dest"])
-        .arg(&stage)
-        .args(["--cargo"])
-        .arg(&wrapper)
-        .env("CARGO_TARGET_DIR", &rel));
-    assert!(
-        out.status.success(),
-        "relative-target build stages: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let new_hash = sha256_file(&root.join(&rel).join("release/kryprobe"));
-    let staged_hash = sha256_file(&stage.join("bin/kryprobe"));
-    assert_ne!(
-        new_hash, prior_hash,
-        "strip setting distinguishes the new build"
-    );
-    assert_eq!(
-        staged_hash, new_hash,
-        "stage contains the relative-target build"
-    );
-    std::fs::remove_dir_all(root.join(&rel)).expect("cleanup");
 }
 
 /// `--dest` accepts relative and absolute directories: both stage a

@@ -2761,6 +2761,7 @@ mod tests {
                 None,
             )
             .expect("fixture exports")
+            .replace(crate::request_filter::EVIDENCE_VERSION, "kryprobe/0.0.0")
             .as_bytes(),
         );
     }

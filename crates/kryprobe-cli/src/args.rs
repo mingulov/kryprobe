@@ -556,7 +556,7 @@ mod tests {
     #[test]
     fn json_is_refused_where_there_is_none() {
         for words in [
-            &["--json", "check", "--policy", "p.yaml"][..],
+            &["--json", "check", "--policy", "p.json"][..],
             &["--json", "report", "s.jsonl"],
             &["--json", "diff", "a", "b"],
         ] {
@@ -721,11 +721,11 @@ mod tests {
     #[test]
     fn check_needs_a_policy() {
         assert_eq!(
-            parse(&argv(&["check", "--policy=p.yaml"])).unwrap().command,
+            parse(&argv(&["check", "--policy=p.json"])).unwrap().command,
             Command::Check {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
-                policy: PathBuf::from("p.yaml"),
+                policy: PathBuf::from("p.json"),
                 profile: LifecycleProfile::ApiReturns,
                 filter_cgroup_id: None,
                 workload_metadata: None,
@@ -738,14 +738,14 @@ mod tests {
                 "--duration",
                 "1m",
                 "--policy",
-                "p.yaml",
+                "p.json",
             ]))
             .unwrap()
             .command,
             Command::Check {
                 source: "kernel-crypto".to_owned(),
                 duration: Some(60),
-                policy: PathBuf::from("p.yaml"),
+                policy: PathBuf::from("p.json"),
                 profile: LifecycleProfile::ApiReturns,
                 filter_cgroup_id: None,
                 workload_metadata: None,
@@ -755,10 +755,10 @@ mod tests {
             vec!["check"],
             vec!["check", "--system"],
             vec!["check", "--system", "--policy"],
-            vec!["check", "--system", "--policy", "p.yaml", "--duration", "0"],
-            vec!["check", "--policy", "p.yaml", "--duration", "86401"],
+            vec!["check", "--system", "--policy", "p.json", "--duration", "0"],
+            vec!["check", "--policy", "p.json", "--duration", "86401"],
             vec![
-                "check", "--system", "--policy", "p.yaml", "--format", "json",
+                "check", "--system", "--policy", "p.json", "--format", "json",
             ],
         ] {
             assert!(
