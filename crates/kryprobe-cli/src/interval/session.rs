@@ -319,9 +319,6 @@ fn observe(
     }
     let signals = host::install_sigint_flag().and_then(|()| host::install_sigterm_flag());
     signals.map_err(|err| refused(LiveError::Internal(format!("signal handlers: {err}"))))?;
-    if subject.is_none() {
-        kryprobe_privilege::note!("{}", started(request));
-    }
     if !host::in_initial_pid_namespace() && request.filter.describe().contains_key("pid") {
         kryprobe_privilege::note!(
             "{}: --filter-pid is the process ID on the host, not the one in this container",
@@ -379,6 +376,7 @@ fn observe(
     };
     let mut clock = SystemClock {
         seen_off: &seen_off,
+        message: subject.is_none().then(|| started(request)),
         subject,
     };
     drive(&setup, &mut counters, &mut clock, sink, request.tables)
@@ -475,6 +473,8 @@ const NOBODY_READS: &str = "closed";
 /// function tracing off.
 struct SystemClock<'a, 's> {
     seen_off: &'a Cell<bool>,
+    /// Tells the user that the capture has begun.
+    message: Option<String>,
     subject: Option<&'s mut dyn Subject>,
 }
 
@@ -523,5 +523,11 @@ impl Clock for SystemClock<'_, '_> {
 
     fn utc(&self) -> String {
         crate::token::utc_now_string()
+    }
+
+    fn begun(&mut self) {
+        if let Some(message) = self.message.take() {
+            kryprobe_privilege::note!("{message}");
+        }
     }
 }

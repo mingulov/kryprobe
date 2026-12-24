@@ -61,6 +61,8 @@ trait Clock {
     fn now(&self) -> Result<u64, LiveError>;
     /// Wall clock time (UTC).
     fn utc(&self) -> String;
+    /// Called once when the first interval begins: calls count from now on.
+    fn begun(&mut self) {}
 }
 
 /// What is fixed for the whole capture.
@@ -412,6 +414,7 @@ fn capture(
     if human.is_none() {
         output.begin(&time).map_err(LiveError::Internal)?;
     }
+    clock.begun();
     let interval_ns = match setup.interval_seconds {
         Some(seconds) => seconds.saturating_mul(NANOS),
         None => u64::MAX,

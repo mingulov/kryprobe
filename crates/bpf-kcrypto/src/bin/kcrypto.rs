@@ -729,7 +729,7 @@ fn current_comm(dst: *mut u8) {
 struct Call {
     /// The program's context. Only for the call stack.
     ctx: *mut c_void,
-    /// Where the call returns to, or 0.
+    /// Where the call returns to, or 0 when unknown or of no use.
     caller: u64,
     /// The object of the call, a pointer: nearly always the first argument.
     first: u64,
@@ -745,6 +745,8 @@ struct Shape {
     first: usize,
     second: Option<usize>,
     result: usize,
+    /// The hook counts calls in rows, which name the caller.
+    has_rows: bool,
 }
 
 const fn shape(second: Option<usize>, result: usize) -> Shape {
@@ -752,6 +754,7 @@ const fn shape(second: Option<usize>, result: usize) -> Shape {
         first: 0,
         second,
         result,
+        has_rows: true,
     }
 }
 
@@ -760,12 +763,13 @@ const fn first_of(arguments: usize) -> Shape {
     shape(None, arguments)
 }
 
-/// Only the second argument, of a function without a result.
+/// Only the second argument, of a function without a result and without rows.
 const fn only_second() -> Shape {
     Shape {
         first: 1,
         second: None,
         result: 1,
+        has_rows: false,
     }
 }
 
@@ -787,9 +791,14 @@ const CALLER_WORDS: usize = 3;
 /// An fexit program: arguments and result are the words of its context.
 #[inline(always)]
 fn fexit_call(ctx: *mut c_void, shape: &Shape) -> Call {
+    let caller = if shape.has_rows {
+        read_u64(unsafe { ctx.cast::<u64>().add(shape.result + CALLER_WORDS) } as u64)
+    } else {
+        0
+    };
     Call {
         ctx,
-        caller: read_u64(unsafe { ctx.cast::<u64>().add(shape.result + CALLER_WORDS) } as u64),
+        caller,
         first: context_word(ctx, shape.first),
         second: match shape.second {
             Some(position) => context_word(ctx, position),

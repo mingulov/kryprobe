@@ -167,6 +167,8 @@ pub(super) struct FakeClock<'a> {
     pub(super) now: &'a std::cell::Cell<u64>,
     /// When the stop signal arrives.
     pub(super) signal_at_ns: Option<u64>,
+    /// When the first interval began.
+    pub(super) begun_at_ns: Option<u64>,
 }
 
 impl Clock for FakeClock<'_> {
@@ -187,5 +189,9 @@ impl Clock for FakeClock<'_> {
 
     fn utc(&self) -> String {
         crate::token::format_unix_utc(self.now.get() / NANOS)
+    }
+
+    fn begun(&mut self) {
+        self.begun_at_ns = Some(self.now.get());
     }
 }

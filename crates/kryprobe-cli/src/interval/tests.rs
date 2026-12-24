@@ -64,6 +64,7 @@ fn play(
     let mut clock = FakeClock {
         now: script.now,
         signal_at_ns,
+        begun_at_ns: None,
     };
     let outcome = drive(setup, script, &mut clock, Sink::Stdout(&mut out), None);
     (outcome, String::from_utf8(out).expect("text"))
@@ -110,6 +111,23 @@ fn intervals_follow_each_other_without_gaps_and_add_up() {
     assert_eq!(start.calls_before_start, 100);
     let summary = summary(&text).expect("a valid stream");
     assert!(summary.is_complete());
+}
+
+/// Who starts work after this message wants to see all of it.
+#[test]
+fn a_capture_says_that_it_runs_only_when_calls_count() {
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&[])]);
+    script.read_time_ns = NANOS;
+    let mut clock = FakeClock {
+        now: &now,
+        signal_at_ns: None,
+        begun_at_ns: None,
+    };
+    let mut out = Vec::new();
+    let sink = Sink::Stdout(&mut out);
+    drive(&setup(Some(10)), &mut script, &mut clock, sink, None).expect("finished");
+    assert_eq!(clock.begun_at_ns, Some(NANOS), "after the first reading");
 }
 
 #[test]
@@ -405,6 +423,7 @@ fn drive_rotating(path: &Path, rotate: fn(&Path)) -> Result<Outcome, Failure> {
         clock: FakeClock {
             now: &now,
             signal_at_ns: None,
+            begun_at_ns: None,
         },
         path,
         rotate,
@@ -486,6 +505,7 @@ fn records_wait_for_a_file_that_can_be_written() {
             clock: FakeClock {
                 now: &now,
                 signal_at_ns: None,
+                begun_at_ns: None,
             },
             change: &mut || {
                 waits += 1;
@@ -530,6 +550,7 @@ fn processes_that_end_inside_an_interval_make_room_and_keep_their_calls() {
     let mut clock = FakeClock {
         now: &now,
         signal_at_ns: None,
+        begun_at_ns: None,
     };
     let gone = |tgid| tgid == 1;
     let mut text = Vec::new();
@@ -604,6 +625,7 @@ fn an_interval_with_too_many_callers_ends_early() {
     let mut clock = FakeClock {
         now: &now,
         signal_at_ns: None,
+        begun_at_ns: None,
     };
     let mut text = Vec::new();
     let setup = Setup {
@@ -681,6 +703,7 @@ fn a_failed_write_ends_the_capture_and_names_what_is_safe() {
     let mut clock = FakeClock {
         now: &now,
         signal_at_ns: None,
+        begun_at_ns: None,
     };
     let mut pipe = ClosedPipe(3);
     let failure = drive(
@@ -703,6 +726,7 @@ fn text_output_holds_the_same_calls() {
     let mut clock = FakeClock {
         now: &now,
         signal_at_ns: None,
+        begun_at_ns: None,
     };
     drive(
         &setup(Some(10)),
