@@ -341,14 +341,7 @@ impl Collected {
             row.calls = row.calls.saturating_add(moved.calls);
             row.bytes = row.bytes.saturating_add(moved.bytes);
             row.last_ns = row.last_ns.max(moved.last_ns);
-            // The names are those of the last call, the origin that of the first.
-            let known = &mut row.caller;
-            known.command = caller.command.or(known.command.take());
-            known.process = caller.process.or(known.process.take());
-            known.program = known.program.take().or(caller.program);
-            known.cgroup_path = known.cgroup_path.take().or(caller.cgroup_path);
-            known.origin = known.origin.take().or(caller.origin);
-            known.tag_bytes = caller.tag_bytes;
+            update(&mut row.caller, caller);
         }
         for (function, runs) in &change.missed {
             let sum = self.missed.entry(function.clone()).or_default();
@@ -376,6 +369,19 @@ impl Collected {
             None => self.loss.push(loss.clone()),
         }
     }
+}
+
+/// The names are those of the last call. What cannot be found out any more
+/// stays as it was.
+fn update(known: &mut Caller, latest: Caller) {
+    let same_program = latest.process.is_none() || latest.process == known.process;
+    let program = known.program.take().filter(|_| same_program);
+    known.program = latest.program.or(program);
+    known.command = latest.command.or(known.command.take());
+    known.process = latest.process.or(known.process.take());
+    known.cgroup_path = known.cgroup_path.take().or(latest.cgroup_path);
+    known.origin = known.origin.take().or(latest.origin);
+    known.tag_bytes = latest.tag_bytes;
 }
 
 fn capture(

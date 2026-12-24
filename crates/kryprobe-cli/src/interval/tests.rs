@@ -562,6 +562,31 @@ fn processes_that_end_inside_an_interval_make_room_and_keep_their_calls() {
     assert_eq!(numbered_calls(&text), [(1, 7), (2, 7)]);
 }
 
+#[test]
+fn a_process_that_starts_another_program_has_its_name_and_its_path() {
+    let of = |process: Option<&str>, program: Option<&str>| Caller {
+        process: process.map(str::to_owned),
+        program: program.map(str::to_owned),
+        ..Caller::default()
+    };
+    let bash = || of(Some("bash"), Some("/usr/bin/bash"));
+    for (latest, expected) in [
+        (
+            of(Some("backup"), Some("/opt/backup")),
+            of(Some("backup"), Some("/opt/backup")),
+        ),
+        // It ended before its path was read: no path is better than a wrong one.
+        (of(Some("backup"), None), of(Some("backup"), None)),
+        // The same program, which has ended.
+        (of(Some("bash"), None), bash()),
+        (of(None, None), bash()),
+    ] {
+        let mut known = bash();
+        update(&mut known, latest);
+        assert_eq!(known, expected);
+    }
+}
+
 /// The callers of an interval are kept in memory.
 #[test]
 fn an_interval_with_too_many_callers_ends_early() {
