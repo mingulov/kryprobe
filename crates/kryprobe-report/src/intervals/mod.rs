@@ -396,7 +396,8 @@ pub struct End {
     pub schema: String,
     /// Capture this belongs to.
     pub session: String,
-    /// Why it ended: `duration`, `sigint`, `sigterm` or `sighup`.
+    /// Why it ended: `duration`, `sigint`, `sigterm`, `sighup`, `command` (the
+    /// command of `run` ended) or `closed` (nobody reads the output any more).
     pub reason: String,
     /// Wall clock time (UTC).
     pub time: String,

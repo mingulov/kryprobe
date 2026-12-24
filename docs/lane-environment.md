@@ -14,7 +14,7 @@ evidence.
   (fsession attach). (The product itself probes capabilities and sets
   no release floor; this is the lane-host spec, not a support claim.)
 - Privilege: root, or `cap_bpf,cap_perfmon+ep` on the kryprobe
-  binary (`token mint` + `token status` to verify).
+  binary (`caps grant` + `caps status` to verify).
 - Exclusive: no concurrent BPF activity (the BPF lane lock
   serializes; ambient map/program churn fails leak comparisons
   honestly rather than silently).

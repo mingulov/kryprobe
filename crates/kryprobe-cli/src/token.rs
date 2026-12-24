@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The capabilities of the program file, for `caps grant` and `token status`:
+//! The capabilities of the program file, for `caps grant` and `caps status`:
 //! their bytes in the file, the receipt, and the time in it.
 
 /// Capability numbers granted by `caps grant` (linux/capability.h).

@@ -155,7 +155,7 @@
           "type": ["string", "null"]
         },
         "inner": {
-          "description": "`true`: these calls were made inside a call of another row; do not add them to numbers of operations",
+          "description": "`true`: the first of these calls was made inside a call of another row; do not add them to numbers of operations",
           "type": ["boolean", "null"]
         },
         "error": {
@@ -327,7 +327,7 @@
         "record": {"const": "end"},
         "schema": {"$ref": "#/$defs/schema"},
         "session": {"$ref": "#/$defs/session"},
-        "reason": {"type": "string", "examples": ["duration", "sigint", "sigterm", "sighup"]},
+        "reason": {"type": "string", "examples": ["duration", "sigint", "sigterm", "sighup", "command", "closed"]},
         "time": {"$ref": "#/$defs/time"},
         "intervals": {"$ref": "#/$defs/count"},
         "incomplete_intervals": {"$ref": "#/$defs/count"},

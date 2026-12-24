@@ -24,11 +24,11 @@ SOL_ALG, SET_KEY, SET_IV, SET_OP = 279, 1, 2, 3
 BYTES = 64
 
 
-def encrypt(times, pause):
+def encrypt(times, pause, key=16):
     """Exactly `times` calls of crypto_skcipher_encrypt, 64 bytes each."""
     with socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET, 0) as tfm:
         tfm.bind(("skcipher", "cbc(aes)"))
-        tfm.setsockopt(SOL_ALG, SET_KEY, bytes(16))
+        tfm.setsockopt(SOL_ALG, SET_KEY, bytes(key))
         control = [(SOL_ALG, SET_OP, struct.pack("=I", 1)),
                    (SOL_ALG, SET_IV, struct.pack("=I", 16) + bytes(16))]
         with tfm.accept()[0] as op:
@@ -74,8 +74,8 @@ def captured(binary, directory, seconds, work):
     path = directory / "capture.jsonl"
     with open(directory / "stderr", "wb") as log:
         process = subprocess.Popen(
-            [binary, "report", "--system", "--interval", str(seconds), "--format", "jsonl",
-             "--out", path], stdin=subprocess.DEVNULL, stderr=log)
+            [binary, "report", "--interval", str(seconds), "--json", "--out", path],
+            stdin=subprocess.DEVNULL, stderr=log)
         try:
             wait_for("start record", lambda: process.poll() is not None
                      or (path.exists() and path.stat().st_size > 0))
@@ -119,6 +119,8 @@ def intervals(binary, directory):
         got = (sum(r["calls"] for r in mine), sum(r["bytes"] for r in mine))
         assert got == (calls, calls * BYTES), (pid, got, mine)
         assert {r["origin"] for r in mine} == {"af_alg"}, mine
+        facts = {(r["key_bytes"], r["error"]) for r in mine}
+        assert facts == {(16, None)}, mine
     assert len({r["seq"] for r in rows if r["tgid"] in expected}) > 1, "one interval only"
     replay = subprocess.run([binary, "report", path], capture_output=True, text=True)
     assert replay.returncode == status, (replay.returncode, replay.stderr)
@@ -325,24 +327,75 @@ def a_terminal_does_not_end_the_capture(binary, _directory):
         except OSError:
             pass  # The program closed the terminal.
 
-    process = subprocess.Popen([binary, "watch", "--system"],
+    process = subprocess.Popen([binary, "watch", "--interval", "1"],
                                stdin=terminal, stdout=terminal, stderr=terminal)
     os.close(terminal)
     reader = threading.Thread(target=read)
     reader.start()
     try:
         wait_for("capture", lambda: process.poll() is not None
-                 or b"kryprobe: attached" in b"".join(written))
+                 or b"Ctrl-C ends it" in b"".join(written))
         time.sleep(3)
         assert process.poll() is None, b"".join(written).decode(errors="replace")
         process.send_signal(signal.SIGINT)
+        # Linux before 5.12 does not say how many calls are missing.
         assert process.wait(timeout=60) in (0, 3), process.returncode
     finally:
         if process.poll() is None:
             process.kill()
         reader.join()
         os.close(main)
-    assert b"stop_reason=sigint" in b"".join(written), b"".join(written).decode(errors="replace")
+    text = b"".join(written).decode(errors="replace")
+    assert text.count(" calls") >= 3, text  # A table for each second.
+
+
+def a_terminal_gets_a_table(binary, _directory):
+    """`library-counts` writes JSON for programs and a table for people."""
+    main, terminal = pty.openpty()
+    command = [binary, "library-counts", "--duration", "1"]
+    process = subprocess.Popen(command, stdin=terminal, stdout=terminal, stderr=subprocess.DEVNULL)
+    os.close(terminal)
+    shown = b""
+    try:
+        while data := os.read(main, 65536):
+            shown += data
+    except OSError:
+        pass  # The program closed the terminal.
+    os.close(main)
+    assert process.wait(timeout=60) in (0, 3, 4), process.returncode
+    assert shown.startswith(b"Kernel library functions"), shown
+    piped = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True)
+    assert json.loads(piped.stdout)["points"], piped
+
+
+def one_command_and_what_differs(binary, directory):
+    """`run` shows the command and its children and nobody else, and `diff`
+    shows a changed key size."""
+    script = Path(__file__).resolve()
+    other = load(1_000_000, 0.001)
+    files = []
+    try:
+        for size in (16, 32):
+            path = directory / f"run-{size}.jsonl"
+            files.append(path)
+            done = subprocess.run(
+                [binary, "run", "--json", "--out", path, "--", "sh", "-c",
+                 'python3 -B "$0" --encrypt "$1" && exit 7', script, str(size)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            assert done.returncode == 7, (done.returncode, done.stderr)
+            rows = [row for row in map(json.loads, path.read_text().splitlines())
+                    if row["record"] == "calls" and not row["inner"]]
+            facts = [(r["process"] or r["comm"], r["algorithm"], r["key_bytes"], r["origin"], r["calls"])
+                     for r in rows if r["operation"] == "encrypt"]
+            assert facts == [("python3", "cbc(aes)", size, "af_alg", 50)], facts
+            assert all(row["tgid"] != other for row in rows), rows
+    finally:
+        os.kill(other, signal.SIGKILL)
+        os.waitpid(other, 0)
+    done = subprocess.run([binary, "diff", *files], capture_output=True, text=True)
+    cells = [line.split()[:4] for line in done.stdout.splitlines() if " encrypt " in line]
+    sizes = [(row[1], row[-1]) for row in cells]
+    assert sizes == [("cbc(aes)", "128"), ("cbc(aes)", "256")], done.stdout
 
 
 def the_window_is_what_was_asked(binary, directory):
@@ -392,6 +445,8 @@ def main(binary):
                             ("softirq", received_packets_belong_to_nobody),
                             ("sigterm", sigterm_keeps_the_report),
                             ("terminal", a_terminal_does_not_end_the_capture),
+                            ("table", a_terminal_gets_a_table),
+                            ("run", one_command_and_what_differs),
                             ("window", the_window_is_what_was_asked)]:
             directory = Path(scratch) / name
             directory.mkdir()
@@ -401,5 +456,10 @@ def main(binary):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
-    main(str(parser.parse_args().binary.resolve(strict=True)))
+    parser.add_argument("binary", type=Path, nargs="?")
+    parser.add_argument("--encrypt", type=int, metavar="KEY_BYTES", help="only make 50 calls")
+    arguments = parser.parse_args()
+    if arguments.encrypt:
+        encrypt(50, 0, arguments.encrypt)
+    else:
+        main(str(arguments.binary.resolve(strict=True)))

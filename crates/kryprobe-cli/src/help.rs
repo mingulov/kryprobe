@@ -195,7 +195,7 @@ another, so never add the rows.
                  Curve25519, BLAKE2s, MD5, SHA-1, SHA-2, HMAC, ARC4, DES, AES
                  key setup); without it only the two ChaCha20-Poly1305
                  scatterlist functions
-  --format F     json (default) or human
+  --format F     json or human (default: human in a terminal, else json)
 
 It needs root; `kryprobe caps grant` is not enough. A function that was not
 counted is named with the reason.

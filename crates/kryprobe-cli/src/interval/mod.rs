@@ -672,6 +672,8 @@ fn key_size(algorithm: &str, given: u32) -> Option<u32> {
         .iter()
         .find_map(|template| algorithm.strip_prefix(template))
         .unwrap_or(algorithm);
+    // Drivers that only other drivers can use.
+    let algorithm = algorithm.strip_prefix("__").unwrap_or(algorithm);
     // Several keys in one piece, with a header; the calls inside have them.
     if algorithm.starts_with("authenc") {
         return None;

@@ -2,12 +2,12 @@
 # Operations runbook (4B-M3)
 
 Triage on any exit-4/outage page. The tools are `doctor` and
-`token status` (unprivileged). Both return exit 3 when their
+`caps status` (unprivileged). Both return exit 3 when their
 result is degraded or unavailable. Start every page with:
 
 ```sh
 kryprobe doctor --json   # verdict.status + verdict.missing drive this page
-kryprobe token status    # file caps + token-pin usability
+kryprobe caps status     # capabilities of the program file
 kryprobe doctor --versions  # what is actually deployed (binary + objects + pins)
 ```
 
@@ -22,7 +22,7 @@ before reading the rest.
   provides them (`doctor` human rows name the missing point);
   a kernel upgrade moved or renamed them → escalate (new kernel
   needs a lane re-run before it is trusted).
-- `caps`: the process has no BPF capability. `token status` says
+- `caps`: the process has no BPF capability. `caps status` says
   whether the binary lost its file caps (see cap-loss recovery
   below).
 - `btf`: `/sys/kernel/btf/vmlinux` is missing or unreadable.
@@ -45,12 +45,12 @@ before reading the rest.
 
 Any binary swap (upgrade, recompile, `cp`) silently strips the
 `security.capability` xattr. Symptom: `caps` in
-`verdict.missing` right after a deploy, with `token status`
+`verdict.missing` right after a deploy, with `caps status`
 showing no effective caps.
 
 ```sh
-sudo kryprobe token mint --bin $PREFIX/bin/kryprobe   # re-grant cap_bpf,cap_perfmon+ep
-kryprobe token status                                  # confirm effective caps
+sudo kryprobe caps grant --bin $PREFIX/bin/kryprobe   # cap_bpf,cap_perfmon+ep
+kryprobe caps status                                  # confirm effective caps
 kryprobe doctor                                        # verdict back to ready
 ```
 

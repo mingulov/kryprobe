@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Policy guide
 
-`kryprobe check --system --policy FILE` evaluates one capture
+`kryprobe check --policy FILE` evaluates one capture
 against an explicit-rules YAML policy (`version: 1` + `rules`;
 unknown keys rejected — exit 2 at the CLI, never silently
 ignored). There is no default policy: `check` requires `--policy`.

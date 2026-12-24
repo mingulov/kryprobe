@@ -40,7 +40,7 @@ pub mod verdict;
 pub mod workload;
 
 use args::{ArgsError, Command, USAGE};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::atomic::AtomicBool;
 
 /// Set when nobody reads standard output any more, as after `| head`: a capture
@@ -88,7 +88,10 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             duration,
             set,
             text,
-        } => library_counts::run(set, duration, text, stdout, stderr),
+        } => {
+            let text = text.unwrap_or_else(|| std::io::stdout().is_terminal());
+            library_counts::run(set, duration, text, stdout, stderr)
+        }
         Command::Backends { json } => cmd_backends::run(json, stdout, stderr),
         Command::Inspect { pid, json } => cmd_inspect::run(pid, json, stdout, stderr),
         Command::SelftestSynthetic { out } => selftest_synth::run(out.as_deref(), stdout, stderr),

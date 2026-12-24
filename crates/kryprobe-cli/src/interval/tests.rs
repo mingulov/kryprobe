@@ -843,6 +843,7 @@ fn the_size_of_a_key_is_without_the_nonce_behind_it() {
         ("xts(aes)", 64, Some(64)),
         ("rfc4106(gcm(aes))", 20, Some(16)),
         ("seqiv(rfc4106(gcm(aes)))", 36, Some(32)),
+        ("__rfc4106(gcm(aes))", 20, Some(16)),
         ("rfc4309(ccm(aes))", 19, Some(16)),
         ("rfc7539esp(chacha20,poly1305)", 36, Some(32)),
         // A header, a key for the hash and one for the cipher.

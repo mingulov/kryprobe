@@ -844,3 +844,27 @@ fn process_ids_of_a_container_are_those_of_the_host() {
     let text = read(&records).expect("stream").render();
     assert!(text.contains(note), "{text}");
 }
+
+/// The example is what programs are written after.
+#[test]
+fn the_example_in_the_documents_is_a_whole_capture() {
+    let page = include_str!("../../../../docs/json.md");
+    let example = page.split("```json\n").nth(1).expect("example");
+    let example = example.split("```").next().expect("end of the example");
+    let summary = read_bytes(example.as_bytes()).expect("stream");
+    assert!(summary.is_complete());
+    let fields = |record: &str| {
+        let value: serde_json::Value = serde_json::from_str(record).expect("record");
+        let names = value.as_object().expect("object").keys().cloned();
+        names.collect::<BTreeSet<_>>()
+    };
+    for line in example.lines() {
+        let record: IntervalRecord = serde_json::from_str(line).expect("record");
+        let written = serde_json::to_string(&record).expect("record");
+        assert_eq!(
+            fields(line),
+            fields(&written),
+            "all fields are in the example"
+        );
+    }
+}

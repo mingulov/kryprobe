@@ -74,8 +74,8 @@ pub enum Command {
         duration: CountSeconds,
         /// Which compiled-in functions to count.
         set: LibrarySet,
-        /// Print a table instead of the JSON document.
-        text: bool,
+        /// A table or the JSON document. `None`: a table in a terminal.
+        text: Option<bool>,
     },
     /// Probe matrix + backend rows.
     Doctor {
@@ -485,7 +485,7 @@ fn parse_library_counts(args: &[String], json: bool) -> Result<Command, ArgsErro
         } else {
             LibrarySet::Scatterlist
         },
-        text: text.unwrap_or(false),
+        text: text.or(json.then_some(false)),
     })
 }
 
@@ -620,7 +620,7 @@ mod tests {
         for (words, expected) in [
             (
                 &["library-counts", "--system", "--duration", "9"][..],
-                counts(9, false, false),
+                counts(9, false, None),
             ),
             (
                 &[
@@ -630,15 +630,15 @@ mod tests {
                     "--format",
                     "human",
                 ],
-                counts(300, true, true),
+                counts(300, true, Some(true)),
             ),
             (
                 &["library-counts", "--duration", "9s", "--format", "text"],
-                counts(9, false, true),
+                counts(9, false, Some(true)),
             ),
             (
                 &["--json", "library-counts", "--duration", "9"],
-                counts(9, false, false),
+                counts(9, false, Some(false)),
             ),
         ] {
             assert_eq!(of(words).expect("valid"), expected, "{words:?}");

@@ -4,8 +4,6 @@
 Open work. Order and dates are not fixed. What is done is in the
 [changelog](CHANGELOG.md).
 
-- **0.10: one good report.** The same table and the same JSON for `report`, `watch` and
-  `--interval`, with key sizes, errors by name, program paths and service names.
 - **0.11: the crypto library of the kernel.** More and more kernel code uses it
   instead of the crypto API. `library-counts` counts those calls; they should have
   callers and origins too.
@@ -15,6 +13,11 @@ Open work. Order and dates are not fixed. What is done is in the
 
 Other ideas and problems are welcome as
 [issues](https://github.com/mingulov/kryprobe/issues).
+
+Done in 0.10:
+
+- **One good report.** The same rows for tables and [JSON](docs/json.md), with key sizes, errors by
+  name, programs and services. `run` shows one command, and `diff` compares two files.
 
 Done in 0.9:
 
@@ -43,5 +46,5 @@ Done in 0.7:
   [`library-counts --all`](docs/decisions/ADR-0016.md).
   ([#31](https://github.com/mingulov/kryprobe/issues/31))
 
-Limits of the current release are in its [release notes](docs/releases/v0.9.0.md)
+Limits of the current release are in its [release notes](docs/releases/v0.10.0.md)
 and in [kernel support](docs/kcrypto-support.md).

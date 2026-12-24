@@ -52,7 +52,7 @@ code — the split is deliberate and will not converge:
   the live drivers — sensor reads (tick loop for aggregates,
   sustained drain for lifecycle) → decode → finalize once,
   coverage from session measurements. Used by
-  `watch`/`report`/`check --system`.
+  `watch`/`report`/`check`.
 
 The live path bypasses `BackendDriver`: session lifecycle there is
 governed by `SessionController` hops plus the sensor seam, not by

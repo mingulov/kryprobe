@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Entirely offline: the real session writer must produce replayable archives."""
+"""Entirely offline: saved sessions of any size and key order can be shown."""
 import json
 import os
 from pathlib import Path
@@ -45,25 +45,28 @@ def cli(data, path="/dev/stdin"):
 
 
 class CanonicalLargeSessions(unittest.TestCase):
-    def test_writer_roundtrip(self):
+    def test_a_large_session_is_shown_in_any_key_order(self):
         for final, partial in ((False, False), (True, True)):
             with self.subTest(final=final, partial=partial):
                 doc = large_session(final, partial)
-                # Explicit schema first isolates writer from subsequent routing.
                 declared = compact({"schema": doc["schema"], **doc})
+                self.assertGreater(len(declared), LINE_CAP)
                 expected = 3 if partial else 0
-                written = cli(declared)
-                self.assertEqual(written.returncode, expected, written.stderr)
-                self.assertEqual(written.stderr, b"")
-                self.assertGreater(len(written.stdout), LINE_CAP)
-                self.assertEqual(json.loads(written.stdout), doc)
+                shown = cli(declared)
+                self.assertEqual(shown.returncode, expected, shown.stderr)
+                self.assertEqual(shown.stderr, b"")
+                # The first row is from before the measurement.
+                for row in doc["rows"][1:]:
+                    self.assertIn(b" %d " % row["tgid"], shown.stdout)
+                # The writer sorts the keys, so the schema is not the first one.
+                saved = compact(dict(sorted(doc.items())))
                 with tempfile.TemporaryDirectory() as directory:
                     path = Path(directory, "session.json")
-                    path.write_bytes(written.stdout)
-                    for replayed in (cli(b"", path), cli(written.stdout)):
-                        self.assertEqual(replayed.returncode, expected, replayed.stderr)
-                        self.assertEqual(replayed.stderr, b"")
-                        self.assertEqual(replayed.stdout, written.stdout)
+                    path.write_bytes(saved)
+                    for again in (cli(b"", path), cli(saved)):
+                        self.assertEqual(again.returncode, expected, again.stderr)
+                        self.assertEqual(again.stderr, b"")
+                        self.assertEqual(again.stdout, shown.stdout)
 
     def test_canonical_preamble_cannot_raise_session_limit(self):
         doc = json.loads(FIXTURE.read_bytes())

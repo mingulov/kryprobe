@@ -105,7 +105,7 @@ class StreamReplay(unittest.TestCase):
         self.assertNotIn(b"exceeds 1048576", p.stderr)
 
     def test_overlong_first_line_refuses_line_too_large(self):
-        p = replay(b"y" * (1_048_576 + 100))
+        p = replay(b'{"y":"' + b"y" * (1_048_576 + 100))
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertFalse(p.stdout)
         self.assertIn(b"line too large", p.stderr)
@@ -210,16 +210,13 @@ class StreamReplay(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "truncated.jsonl"
             path.write_bytes("".join(lines).encode())
-            read_end, write_end = os.pipe()
-            os.close(read_end)  # no readers: every stdout write fails EPIPE
-            try:
+            # A closed pipe is no error, a full disk is one.
+            with open("/dev/full", "wb") as full:
                 p = subprocess.run(
                     [os.environ["KRYPROBE"], "report", path],
-                    stdout=write_end, stderr=subprocess.PIPE,
+                    stdout=full, stderr=subprocess.PIPE,
                     timeout=10, check=False,
                 )
-            finally:
-                os.close(write_end)
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn(b"cannot write stdout", p.stderr)
         self.assertNotIn(b"stored receipt reports truncation", p.stderr)
