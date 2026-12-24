@@ -265,85 +265,49 @@ pub fn errno_is_absent_xattr(errno: i32) -> bool {
 /// `SA_RESTART`.
 const INTERRUPT_POLL_MS: i32 = 50;
 
-/// An fd writer that never blocks past one poll slice without
-/// consulting the SIGINT witness (P7-N1: a fresh SIGINT during a
-/// blocked terminal emit aborts promptly with the torn-stream
-/// status instead of hanging in `write_all` under `SA_RESTART` —
-/// task item 3 "responsive stop", item 2 stop/reap ≤ 10 s).
+/// Most bytes for one write. A pipe that polls writable takes this many
+/// without blocking.
+const WRITE_LEN: usize = 4096;
+
+/// Writes to an open file and still notices Ctrl-C while nobody reads: it waits
+/// until the file can take data, in slices of [`INTERRUPT_POLL_MS`]. When a
+/// signal arrived during a wait, `write` returns
+/// [`ErrorKind::Interrupted`](std::io::ErrorKind::Interrupted). A signal alone
+/// never fails a write that is possible.
 ///
-/// Construction records the fd's file-status flags and sets
-/// `O_NONBLOCK`; `Drop` restores the recorded flags. Each `write`
-/// attempts the fd directly (fast path — no flag consult, so a
-/// stale witness never fails a writable sink); only a stalled sink
-/// (`EAGAIN`, zero progress, `EINTR`) enters the poll loop, where
-/// every wake re-checks [`SIGINT_SEEN`] and reports a fresh arrival
-/// as [`ErrorKind::Interrupted`](std::io::ErrorKind::Interrupted) —
-/// the emit seam maps witness-set `Interrupted` to the torn-stream
-/// abort and retries anything else. Bytes accepted on success are
-/// identical to a blocking write (no v0 byte change).
+/// It does not set `O_NONBLOCK`. Other programs use the same open file, and in
+/// a terminal it is also our standard input.
 ///
-/// The fd must stay open for `self`'s lifetime; flag changes are
-/// process-visible, so this is single-writer emit-window use (the
-/// CLI's terminal stdout emission — its only stdout writer).
-/// `flush` is a no-op (unbuffered — every accepted byte reached the
-/// fd).
+/// The file must stay open for `self`'s lifetime. `flush` does nothing:
+/// nothing is buffered.
 #[derive(Debug)]
 pub struct InterruptibleWriter {
     fd: std::os::fd::RawFd,
-    saved_flags: libc::c_int,
 }
 
 impl InterruptibleWriter {
-    /// Wraps `fd` for interruptible emission (sets `O_NONBLOCK`,
-    /// restored on drop). Fails closed when the fd's flags cannot
-    /// be read or set.
-    pub fn new(fd: std::os::fd::RawFd) -> std::io::Result<Self> {
-        // SAFETY: `fcntl` with valid args reports failure via its
-        // return; the fd is caller-owned and open.
-        let saved = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if saved < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: same fd; `O_NONBLOCK` or-in never clears bits.
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, saved | libc::O_NONBLOCK) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self {
-            fd,
-            saved_flags: saved,
-        })
+    /// Wraps an open `fd`.
+    #[must_use]
+    pub fn new(fd: std::os::fd::RawFd) -> Self {
+        Self { fd }
     }
 
     /// Wraps process stdout (fd 1) — the CLI's terminal emit sink.
-    pub fn stdout() -> std::io::Result<Self> {
+    #[must_use]
+    pub fn stdout() -> Self {
         Self::new(libc::STDOUT_FILENO)
     }
 
-    /// Restores the fd's saved file-status flags (P7-N7: `main`
-    /// calls this explicitly before `process::exit`, which skips
-    /// `Drop` — otherwise the installed `O_NONBLOCK` leaks to the
-    /// caller's open-file description). Idempotent (a second
-    /// restore rewrites the same flags) and best-effort, like the
-    /// `Drop` below which delegates here.
-    pub fn restore(&self) {
-        // SAFETY: same fd as construction; best-effort restore (a
-        // drop cannot fail — the emit window owns the fd anyway).
-        let _ = unsafe { libc::fcntl(self.fd, libc::F_SETFL, self.saved_flags) };
-    }
-
-    /// One stalled-sink wait: polls the fd writable for a single
-    /// slice, then reports whether a fresh SIGINT arrived during it.
-    fn poll_slice(&self) -> bool {
+    /// Waits one slice. True when a write will not block, or will fail.
+    fn ready(&self) -> bool {
         let mut pfd = libc::pollfd {
             fd: self.fd,
             events: libc::POLLOUT,
             revents: 0,
         };
-        // SAFETY: one valid `pollfd`; the timeout bounds the wait
-        // even under `SA_RESTART` (a restarted poll still wakes per
-        // slice — every wake re-checks the witness below).
-        let _ = unsafe { libc::poll(&mut pfd, 1, INTERRUPT_POLL_MS) };
-        SIGINT_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+        // SAFETY: one valid `pollfd`. The timeout bounds the wait also under
+        // `SA_RESTART`.
+        unsafe { libc::poll(&mut pfd, 1, INTERRUPT_POLL_MS) > 0 }
     }
 }
 
@@ -352,64 +316,38 @@ impl std::io::Write for InterruptibleWriter {
         if buf.is_empty() {
             return Ok(0);
         }
+        let len = buf.len().min(WRITE_LEN);
         loop {
-            // SAFETY: the fd is open (caller contract); `buf` is a
-            // valid read of `len` bytes; the return is trusted only
-            // for progress/errno classification.
-            let wrote =
-                unsafe { libc::write(self.fd, buf.as_ptr().cast::<libc::c_void>(), buf.len()) };
-            if wrote > 0 {
-                return Ok(wrote as usize);
-            }
-            if wrote == 0 {
-                // No progress without an error: wait a slice (a
-                // fresh SIGINT aborts here) and retry — a stalled
-                // sink reads exactly like a blocking write, except
-                // it stays interruptible.
-                if self.poll_slice() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "stdout emit interrupted by SIGINT",
-                    ));
+            if self.ready() {
+                // SAFETY: the fd is open (caller contract); `buf` is a valid
+                // read of `len` bytes.
+                let wrote =
+                    unsafe { libc::write(self.fd, buf.as_ptr().cast::<libc::c_void>(), len) };
+                if wrote > 0 {
+                    return Ok(wrote as usize);
                 }
-                continue;
-            }
-            let errno = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-                if self.poll_slice() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "stdout emit interrupted by SIGINT",
-                    ));
+                let err = std::io::Error::last_os_error();
+                // Nothing written is like a full pipe: wait and try again.
+                if wrote < 0
+                    && !matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    )
+                {
+                    return Err(err);
                 }
-                continue;
             }
-            if errno == libc::EINTR {
-                // A signal cut the write short: only a SET witness
-                // aborts (a foreign signal retries — the emit seam
-                // re-checks the witness before mapping).
-                if SIGINT_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "stdout emit interrupted by SIGINT",
-                    ));
-                }
-                continue;
+            if SIGINT_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stdout emit interrupted by SIGINT",
+                ));
             }
-            return Err(std::io::Error::from_raw_os_error(errno));
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-
-impl Drop for InterruptibleWriter {
-    fn drop(&mut self) {
-        self.restore();
     }
 }
 
@@ -742,18 +680,17 @@ mod tests {
             break;
         }
         assert_eq!(filled, 65_536, "pipe capacity pre-filled");
+        // Blocking again, as standard output is: the writer has to notice the
+        // full pipe before it writes.
+        // SAFETY: valid fd; the flags were read above.
+        let restored = unsafe { libc::fcntl(write_fd, libc::F_SETFL, saved) };
+        assert_eq!(restored, 0, "the pipe blocks again");
         // Emitter thread: 256 KiB through the interruptible writer
         // (manual loop — `write_all` would retry `Interrupted`,
         // exactly what the emit seam must not do).
         let (tx, rx) = std::sync::mpsc::channel();
         let emitter = std::thread::spawn(move || {
-            let mut writer = match super::InterruptibleWriter::new(write_fd) {
-                Ok(writer) => writer,
-                Err(err) => {
-                    let _ = tx.send(Err(format!("wrap: {err}")));
-                    return;
-                }
-            };
+            let mut writer = super::InterruptibleWriter::new(write_fd);
             let payload = vec![0xCDu8; 262_144];
             let mut off = 0usize;
             let outcome = loop {
@@ -843,49 +780,22 @@ mod tests {
         assert_eq!(drained, 65_536, "exactly the pre-fill drains");
     }
 
-    /// P7-N7: explicit `restore` returns the fd's flags to the
-    /// pre-construction value (the `process::exit` path cannot
-    /// rely on `Drop`); restore-then-drop is harmless
-    /// (idempotent — the same flags rewritten).
+    /// Other programs, and our own standard input in a terminal, use the same
+    /// open file. Its flags must stay as they are, also while we write.
     #[test]
-    fn restore_returns_saved_flags_before_drop() {
-        // SAFETY: `pipe2` with a valid out-pointer; fds closed below.
-        let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
-            0,
-            "pipe creates"
-        );
-        let (read_fd, write_fd) = (fds[0], fds[1]);
+    fn the_writer_leaves_the_open_file_as_it_is() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        let (_reader, pipe) = std::io::pipe().expect("pipe creates");
         // SAFETY: valid fd; `F_GETFL` reports failure via its return.
-        let saved = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
-        assert!(saved >= 0, "flags read");
-        assert_eq!(
-            saved & libc::O_NONBLOCK,
-            0,
-            "pipe starts blocking (precondition)"
-        );
-        let writer = super::InterruptibleWriter::new(write_fd).expect("wraps");
-        // SAFETY: same fd as construction.
-        let installed = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
-        assert_ne!(
-            installed & libc::O_NONBLOCK,
-            0,
-            "construction installs O_NONBLOCK"
-        );
-        writer.restore();
-        // SAFETY: same fd as construction.
-        let restored = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
-        assert_eq!(restored, saved, "explicit restore returns saved flags");
-        drop(writer);
-        // SAFETY: same fd as construction.
-        let after_drop = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
-        assert_eq!(after_drop, saved, "restore-then-drop keeps the saved flags");
-        // SAFETY: both ends owned here.
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
+        let flags = || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+        let before = flags();
+        assert!(before >= 0, "flags read");
+        assert_eq!(before & libc::O_NONBLOCK, 0, "a pipe starts blocking");
+        let mut writer = super::InterruptibleWriter::new(pipe.as_raw_fd());
+        assert_eq!(flags(), before, "after construction");
+        writer.write_all(b"text").expect("writes");
+        assert_eq!(flags(), before, "after a write");
     }
 
     #[test]

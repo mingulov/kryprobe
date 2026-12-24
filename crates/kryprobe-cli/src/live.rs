@@ -1143,7 +1143,7 @@ const EMIT_CHUNK_BYTES: usize = 8 * 1024;
 /// waits one poll slice and retries, so a stalled sink stays
 /// interruptible rather than spinning. Production stdout is the
 /// privilege [`InterruptibleWriter`](kryprobe_privilege::host::InterruptibleWriter)
-/// (fd-level nonblocking + poll slices), so a fresh SIGINT aborts a
+/// (it waits in poll slices), so a fresh SIGINT aborts a
 /// stalled emit within ~50 ms.
 pub fn emit_stdout_text(
     stdout: &mut dyn Write,
@@ -1994,7 +1994,8 @@ fn lifecycle_coverage(
 }
 
 /// Spawn the closed-stdin watcher: EOF (or a stdin error, read as closed)
-/// sets the stop flag. Input bytes are not a stop signal. Generic over
+/// sets the stop flag. Input bytes are not a stop signal, and neither is
+/// "nothing typed yet". Generic over
 /// the reader so tests feed a cursor; production passes `stdin()`. The
 /// handle is detached (never joined — a blocked stdin read has no
 /// timeout; process exit reaps it).
@@ -2016,7 +2017,17 @@ fn spawn_stdin_watcher<R: std::io::Read + Send + 'static>(
                         stop.store(true, Ordering::Relaxed);
                         break;
                     }
-                    Ok(_) => continue,
+                    Ok(_) => {}
+                    // Somebody made the terminal non-blocking, and nothing was
+                    // typed.
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(STOP_POLL_MS));
+                    }
                     Err(_) => {
                         stop.store(true, Ordering::Relaxed);
                         break;
@@ -6939,6 +6950,46 @@ mod tests {
             .expect("spawns");
         handle.join().expect("watcher joins");
         assert!(input_stop.load(Ordering::Relaxed), "EOF-after-input stops");
+    }
+
+    /// In a terminal that somebody made non-blocking, a read without input
+    /// fails. That is not the end of standard input.
+    #[test]
+    fn stdin_watcher_goes_on_when_nothing_was_typed() {
+        struct Quiet {
+            asked: u32,
+            quiet_reads_done: std::sync::mpsc::Sender<()>,
+            end: std::sync::mpsc::Receiver<()>,
+        }
+        impl std::io::Read for Quiet {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.asked += 1;
+                match self.asked {
+                    1 => Err(std::io::ErrorKind::WouldBlock.into()),
+                    2 => Err(std::io::ErrorKind::Interrupted.into()),
+                    _ => {
+                        let _ = self.quiet_reads_done.send(());
+                        let _ = self.end.recv();
+                        Ok(0)
+                    }
+                }
+            }
+        }
+        let (quiet_reads_done, seen) = std::sync::mpsc::channel();
+        let (finish, end) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = Quiet {
+            asked: 0,
+            quiet_reads_done,
+            end,
+        };
+        let handle = spawn_stdin_watcher(reader, Arc::clone(&stop)).expect("spawns");
+        seen.recv_timeout(Duration::from_secs(10))
+            .expect("the watcher reads again");
+        assert!(!stop.load(Ordering::Relaxed), "nothing typed is no stop");
+        finish.send(()).expect("reader waits");
+        handle.join().expect("watcher joins");
+        assert!(stop.load(Ordering::Relaxed), "the end is a stop");
     }
 
     fn clean_reconcile() -> TerminalReconcile {

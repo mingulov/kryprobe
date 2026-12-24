@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import pty
 import signal
 import socket
 import struct
@@ -129,6 +130,39 @@ def sigterm_keeps_the_report(binary, directory):
         code, document["verdict"], window)
 
 
+def a_terminal_does_not_end_the_capture(binary, _directory):
+    """In a terminal, standard input and output are the same open file. `watch`
+    took "nothing typed" for the end of its input and stopped after a second."""
+    main, terminal = pty.openpty()
+    written = []
+
+    def read():
+        try:
+            while data := os.read(main, 65536):
+                written.append(data)
+        except OSError:
+            pass  # The program closed the terminal.
+
+    process = subprocess.Popen([binary, "watch", "--system"],
+                               stdin=terminal, stdout=terminal, stderr=terminal)
+    os.close(terminal)
+    reader = threading.Thread(target=read)
+    reader.start()
+    try:
+        wait_for("capture", lambda: process.poll() is not None
+                 or b"kryprobe: attached" in b"".join(written))
+        time.sleep(3)
+        assert process.poll() is None, b"".join(written).decode(errors="replace")
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=60) in (0, 3), process.returncode
+    finally:
+        if process.poll() is None:
+            process.kill()
+        reader.join()
+        os.close(main)
+    assert b"stop_reason=sigint" in b"".join(written), b"".join(written).decode(errors="replace")
+
+
 def the_window_is_what_was_asked(binary, directory):
     """Hooks take seconds to attach; that time is announced, and it is not
     part of the capture."""
@@ -171,6 +205,7 @@ def main(binary):
     summary = {"kernel": os.uname().release}
     with tempfile.TemporaryDirectory(prefix="kryprobe-intervals-") as scratch:
         for name, check in [("intervals", intervals), ("sigterm", sigterm_keeps_the_report),
+                            ("terminal", a_terminal_does_not_end_the_capture),
                             ("window", the_window_is_what_was_asked)]:
             directory = Path(scratch) / name
             directory.mkdir()

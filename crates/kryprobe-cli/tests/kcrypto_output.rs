@@ -38,9 +38,8 @@ fn reset_sigint() -> std::sync::MutexGuard<'static, ()> {
     guard
 }
 
-/// Reads one fd's `flags:` word from fdinfo (P7-N7 pin helper —
-/// a plain file read, no C-library call, so the privilege seam
-/// stays clean).
+/// Reads one fd's `flags:` word from fdinfo (a plain file read, no C-library
+/// call, so the privilege seam stays clean).
 fn fd_flags(fd: std::os::fd::RawFd) -> std::io::Result<String> {
     // `thread-self`: the calling thread's table (same RR11 F1 reason as
     // `process_root_mnt_id` — `/proc/self` resolves via the leader).
@@ -381,10 +380,7 @@ fn output_spurious_interrupted_retries() {
 /// in the privilege suite; here the witness is stored directly for
 /// determinism under the suite guard, re-raised until the abort
 /// lands so a late emitter start cannot miss it.)
-/// P7-N7 — the same run also pins the abort-path flag restore: the
-/// emitter performs `main`'s explicit `restore()` after the torn
-/// abort (the `process::exit` path cannot rely on `Drop`), and the
-/// pipe's flags read back the pre-wrap value (no leaked O_NONBLOCK).
+/// The flags of the pipe stay as they were: other programs use it too.
 #[test]
 fn output_production_writer_aborts_stalled_pipe() {
     use std::io::Read as _;
@@ -412,19 +408,13 @@ fn output_production_writer_aborts_stalled_pipe() {
     });
     let (tx, rx) = std::sync::mpsc::channel();
     let emitter = std::thread::spawn(move || {
-        let mut fd_writer = kryprobe_privilege::host::InterruptibleWriter::new(writer.as_raw_fd())
-            .expect("fd wraps");
+        let mut fd_writer = kryprobe_privilege::host::InterruptibleWriter::new(writer.as_raw_fd());
         let text = "z".repeat(1024 * 1024);
         let mut stderr = Vec::new();
         let code = emit_stdout_text(&mut fd_writer, &mut stderr, "report", &text, 0);
-        // P7-N7: exactly `main`'s tail — explicit restore before the
-        // (here simulated) `process::exit`, then read the flags back
-        // while the fd is still open.
-        fd_writer.restore();
-        let restored = fd_flags(writer.as_raw_fd()).expect("post-restore flags read");
-        drop(fd_writer);
+        let after = fd_flags(writer.as_raw_fd()).expect("flags read");
         drop(writer);
-        let _ = tx.send((code, stderr, restored));
+        let _ = tx.send((code, stderr, after));
     });
     // Let the emitter reach its stall (1 MiB >> 64 KiB buffer —
     // the stall is structural, not timing), then raise the witness
@@ -445,15 +435,12 @@ fn output_production_writer_aborts_stalled_pipe() {
     };
     let latency = armed.elapsed();
     SIGINT_SEEN.store(false, Ordering::Relaxed);
-    let (code, stderr, restored) = outcome;
+    let (code, stderr, after) = outcome;
     emitter.join().expect("emitter reaped");
     let _ = sink_tx.send(());
     let sipped = sink.join().expect("sink reaped");
     assert_eq!(sipped, 4096, "sink stalled after its sip");
-    assert_eq!(
-        restored, saved,
-        "P7-N7: explicit restore returns pre-wrap flags after torn abort"
-    );
+    assert_eq!(after, saved, "the open file is as it was");
     assert!(
         latency < budget,
         "abort within the stop budget: {latency:?}"
