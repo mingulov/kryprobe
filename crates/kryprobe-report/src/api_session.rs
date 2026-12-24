@@ -27,11 +27,15 @@
 //! session file and no such check; its v4 report carries no receipt.
 //! Ledger and coverage stay partial in every live report.
 
+use crate::intervals::aligned;
+use crate::sanitize_cell;
 use crate::validate::api_return_session_v1::{
     ApiReturnRow, ApiReturnSession, ApiSessionTerminal, ReadinessReceipt, RowPhase,
 };
+use crate::workload::{OP_WORDS, RESULT_WORDS, code_word};
 use kryprobe_core::workload::{ExecutionKind, SnapshotConsistency};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 /// One terminal `(kh, tgid)` row: native identity plus the terminal
 /// cumulative calls and the who identity. Built by the live ingestor
@@ -225,6 +229,71 @@ pub fn assemble_api_session(
         .to_json_bytes()
         .map_err(ApiSessionBuildError::Refused)?;
     Ok(session)
+}
+
+impl ApiReturnSession {
+    /// The calls of the measurement as a table, busiest first.
+    #[must_use]
+    pub fn render_text(&self) -> String {
+        let mut calls: BTreeMap<_, u64> = BTreeMap::new();
+        for row in self.measured_rows() {
+            let driver = row.driver.as_deref().unwrap_or("-");
+            let key = (
+                row.tgid,
+                row.uid,
+                &row.algorithm,
+                driver,
+                row.op,
+                row.result,
+            );
+            let sum = calls.entry(key).or_default();
+            *sum = sum.saturating_add(row.calls);
+        }
+        let mut calls: Vec<_> = calls.into_iter().collect();
+        calls.sort_by_key(|(_, calls)| std::cmp::Reverse(*calls));
+        let heading = [
+            "PID",
+            "UID",
+            "ALGORITHM",
+            "DRIVER",
+            "OPERATION",
+            "RESULT",
+            "CALLS",
+        ];
+        let mut table = vec![heading.map(str::to_owned).to_vec()];
+        table.extend(calls.into_iter().map(|(key, calls)| {
+            let (pid, uid, algorithm, driver, operation, result) = key;
+            vec![
+                pid.to_string(),
+                uid.to_string(),
+                sanitize_cell(algorithm),
+                sanitize_cell(driver),
+                code_word(&OP_WORDS, operation),
+                code_word(&RESULT_WORDS, result),
+                calls.to_string(),
+            ]
+        }));
+        let seconds = self.interval_end_ns.saturating_sub(self.interval_start_ns) / 1_000_000_000;
+        let mut out = format!(
+            "{seconds} s, kernel {}\n  {} calls, {}",
+            sanitize_cell(&self.kernel_identity),
+            self.measured_calls(),
+            self.terminal.state.wire_name(),
+        );
+        if let Some(reason) = &self.terminal.stop_reason {
+            let _ = write!(out, ": {}", sanitize_cell(reason));
+        }
+        let before = (self.pre_live_rows()).fold(0u64, |sum, row| sum.saturating_add(row.calls));
+        if before > 0 {
+            let _ = write!(
+                out,
+                "\n  before the measurement, not in the table: {before} calls"
+            );
+        }
+        out.push_str("\n\n");
+        out.push_str(&aligned(&table, 1));
+        out
+    }
 }
 
 #[cfg(test)]

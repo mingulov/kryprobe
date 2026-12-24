@@ -18,6 +18,7 @@ mod table;
 pub use diff::{Comparison, Side};
 pub use filter::{Filter, InvalidPattern};
 pub use reader::{IntervalSummary, InvalidStream};
+pub(crate) use table::aligned;
 pub use table::{View, render_interval};
 
 use serde::{Deserialize, Serialize};

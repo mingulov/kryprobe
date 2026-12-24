@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reads captures back, checks them and adds them up.
 
-use super::table::Totals;
+use super::table::{Totals, aligned};
 use super::{
-    Calls, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord, LossReason, Rotated,
-    Start, View, loss_text,
+    Calls, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord, LossReason,
+    Rotated, Start, View, loss_text,
 };
 use crate::sanitize_cell;
 use crate::validate::MAX_VALIDATE_LINE_BYTES;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{BufRead, Read as _};
 
@@ -45,6 +45,10 @@ pub struct IntervalSummary {
     /// Calls that do not pass `filter`.
     filtered_calls: u64,
     view: View,
+    /// Facts about drivers, by name.
+    drivers: BTreeMap<String, Driver>,
+    /// Drivers of the rows in `totals`.
+    drivers_shown: BTreeSet<String>,
 }
 
 /// One `start` record and what follows it.
@@ -180,7 +184,46 @@ impl IntervalSummary {
                 self.filtered_calls
             );
         }
+        if self.view.verbose {
+            self.render_drivers(&mut out);
+        }
         out
+    }
+
+    fn render_drivers(&self, out: &mut String) {
+        let name = |name: &String| self.drivers.get(name);
+        let drivers: Vec<_> = self.drivers_shown.iter().filter_map(name).collect();
+        if drivers.is_empty() {
+            return;
+        }
+        // Only Red Hat's kernels say it.
+        let fips_known = drivers.iter().any(|driver| driver.fips.is_some());
+        let cell = |value: &Option<String>, unknown: &str| {
+            sanitize_cell(value.as_deref().unwrap_or(unknown))
+        };
+        let mut heading = vec!["DRIVER", "ALGORITHM", "MODULE", "SELF-TEST"];
+        heading.extend(fips_known.then_some("FIPS MODE"));
+        heading.push("PRIORITY");
+        let mut table = vec![heading.into_iter().map(str::to_owned).collect::<Vec<_>>()];
+        for driver in drivers {
+            let mut row = vec![
+                sanitize_cell(&driver.driver),
+                sanitize_cell(&driver.algorithm),
+                cell(&driver.module, "-"),
+                cell(&driver.selftest, "?"),
+            ];
+            if fips_known {
+                row.push(match driver.fips {
+                    Some(true) => "allowed".to_owned(),
+                    Some(false) => "not allowed".to_owned(),
+                    None => "?".to_owned(),
+                });
+            }
+            row.push((driver.priority).map_or("?".to_owned(), |number| number.to_string()));
+            table.push(row);
+        }
+        out.push('\n');
+        out.push_str(&aligned(&table, 1));
     }
 }
 
@@ -316,6 +359,9 @@ impl Capture {
                 ),
             };
         }
+        if !start.removes_ended_processes {
+            out.push_str("  captured in a container: process IDs are those of the host\n");
+        }
         if view.verbose && !start.hooks_unavailable.is_empty() {
             let _ = writeln!(
                 out,
@@ -381,6 +427,7 @@ impl Reader {
             IntervalRecord::End(end) => self.end(end),
             IntervalRecord::Driver(driver) => {
                 self.open(&driver.schema, &driver.session)?;
+                (self.summary.drivers).insert(driver.driver.clone(), driver);
                 Ok(())
             }
             IntervalRecord::Unknown => Ok(()),
@@ -564,6 +611,14 @@ impl Reader {
         });
         self.summary.filtered_calls = self.summary.filtered_calls.saturating_add(filtered);
         self.summary.totals.add(&rows);
+        if self.summary.view.verbose {
+            let drivers = rows.iter().filter_map(|row| row.driver.as_ref());
+            for driver in drivers {
+                if !self.summary.drivers_shown.contains(driver) {
+                    self.summary.drivers_shown.insert(driver.clone());
+                }
+            }
+        }
         self.next_seq = next_seq;
         Ok(())
     }

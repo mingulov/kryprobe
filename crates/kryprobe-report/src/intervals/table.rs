@@ -309,7 +309,7 @@ fn key_bits(row: &Calls) -> String {
 }
 
 /// Lines with columns; the last `numbers` are numbers, whose ends line up.
-pub(super) fn aligned(table: &[Vec<String>], numbers: usize) -> String {
+pub(crate) fn aligned(table: &[Vec<String>], numbers: usize) -> String {
     let columns = table.iter().map(Vec::len).max().unwrap_or(0);
     let mut widths = vec![0usize; columns];
     for row in table {

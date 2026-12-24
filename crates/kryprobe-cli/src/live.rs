@@ -1051,7 +1051,7 @@ pub enum LiveError {
     /// `LiveOutcome`). P2B matches this variant for the receipt.
     CanaryRefused {
         /// The spike R-vocabulary reason. The error path may append a
-        /// `; known drain statistics: …` or `; cleanup also failed: …`
+        /// `; events read: …` or `; cleanup also failed: …`
         /// suffix (like every variant) — `receipt.failure_reason`
         /// stays pristine R-vocabulary.
         reason: String,
@@ -1077,9 +1077,9 @@ pub enum LiveError {
 impl std::fmt::Display for LiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unusable(reason) => write!(f, "live session unusable: {reason}"),
-            Self::CanaryRefused { reason, .. } => write!(f, "live session unusable: {reason}"),
-            Self::Internal(reason) => write!(f, "live session internal error: {reason}"),
+            Self::Unusable(reason) => write!(f, "cannot capture: {reason}"),
+            Self::CanaryRefused { reason, .. } => write!(f, "cannot capture: {reason}"),
+            Self::Internal(reason) => write!(f, "internal error: {reason}"),
         }
     }
 }
@@ -1243,7 +1243,7 @@ pub(crate) fn gate_check(
         Ok(())
     } else {
         Err(LiveError::Unusable(format!(
-            "{stage} capability gate unsatisfied for kcrypto: missing {}",
+            "{stage}: this computer or user has not all that a capture needs: {}",
             missing.join(", ")
         )))
     }
@@ -1274,13 +1274,21 @@ pub(crate) fn plan_capture(
     Ok(plan)
 }
 
+fn missing_sensor(err: &dyn std::fmt::Display) -> LiveError {
+    LiveError::Unusable(format!(
+        "a sensor file is missing or damaged: install KryProbe again ({err})"
+    ))
+}
+
 /// The BPF object of the profile, when this process may load it.
 pub(crate) fn load_inputs(cfg: &LiveConfig) -> Result<Vec<u8>, LiveError> {
     let (object_path, object_bytes) = match cfg.profile {
-        LifecycleProfile::ApiReturns => kryprobe_privilege::resolve_kcrypto_object()
-            .map_err(|err| LiveError::Unusable(format!("kcrypto object: {err}"))),
-        LifecycleProfile::RequestLifecycle => kryprobe_privilege::resolve_lifecycle_object()
-            .map_err(|err| LiveError::Unusable(format!("lifecycle object: {err}"))),
+        LifecycleProfile::ApiReturns => {
+            kryprobe_privilege::resolve_kcrypto_object().map_err(|err| missing_sensor(&err))
+        }
+        LifecycleProfile::RequestLifecycle => {
+            kryprobe_privilege::resolve_lifecycle_object().map_err(|err| missing_sensor(&err))
+        }
     }?;
     // 4B-M4: the object load is a privileged operation — in JSON mode
     // it leaves one structured stderr line (path + sha256). The hash
@@ -1343,7 +1351,7 @@ pub(crate) fn report_attach(
     }
     for darken in &coverage.darkened {
         kryprobe_privilege::note!(
-            "kryprobe: note: {} family darkened by layout (hooks validated, not attached): {}",
+            "kryprobe: note: not observed, because the data structures of this kernel differ: {} ({})",
             darken.family.display(),
             darken.reason
         );
@@ -2506,19 +2514,15 @@ fn finish_capture(
         Err(primary) => match sensor.cleanup() {
             Ok(None) => Err(primary),
             Ok(Some(stats)) => Err(match primary {
-                LiveError::Internal(message) => {
-                    LiveError::Internal(format!("{message}; known drain statistics: {stats:?}"))
-                }
-                LiveError::Unusable(message) => {
-                    LiveError::Unusable(format!("{message}; known drain statistics: {stats:?}"))
-                }
+                LiveError::Internal(message) => LiveError::Internal(format!("{message}; {stats}")),
+                LiveError::Unusable(message) => LiveError::Unusable(format!("{message}; {stats}")),
                 LiveError::CanaryRefused {
                     reason,
                     receipt,
                     cleanup_error,
                     api_session,
                 } => LiveError::CanaryRefused {
-                    reason: format!("{reason}; known drain statistics: {stats:?}"),
+                    reason: format!("{reason}; {stats}"),
                     receipt,
                     cleanup_error,
                     api_session,
@@ -4584,7 +4588,7 @@ fn run_live_session_inner(
                         Ok(session) => Some(Box::new(session)),
                         Err(assembly_err) => {
                             kryprobe_privilege::note!(
-                                "kryprobe: note: refused-session retention failed ({assembly_err}); receipt rides the error"
+                                "kryprobe: note: the details of the failed start could not be kept: {assembly_err}"
                             );
                             None
                         }
@@ -4698,7 +4702,7 @@ fn run_live_session_inner(
                         }
                         Err(err) => {
                             kryprobe_privilege::note!(
-                                "kryprobe: note: length evidence unavailable ({err}); workload report omits P2/P3 fields"
+                                "kryprobe: note: the report has no sizes of keys and tags: {err}"
                             );
                         }
                     }
@@ -5496,7 +5500,7 @@ mod tests {
         assert_eq!(err.exit_code(), 4);
         assert_eq!(
             err.to_string(),
-            "live session unusable: canary_undercount:seen=31,expected=32"
+            "cannot capture: canary_undercount:seen=31,expected=32"
         );
         match err {
             LiveError::CanaryRefused {
@@ -6150,7 +6154,7 @@ mod tests {
         assert!(sensor.0);
         let detail = error.to_string();
         assert!(
-            detail.contains("SIGINT installation failed") && detail.contains("queue_drops: 3"),
+            detail.contains("SIGINT installation failed") && detail.contains("lost: 3"),
             "{detail}"
         );
     }

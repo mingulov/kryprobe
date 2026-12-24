@@ -1501,8 +1501,18 @@ pub fn precheck_metadata_file(
         && meta
             .as_ref()
             .is_ok_and(|m| m.len() <= MAX_METADATA_BYTES as u64);
-    if usable {
+    // The program that reads the file never runs as root.
+    let root = kryprobe_privilege::workload_launch::current_principal()
+        .is_ok_and(|user| user.uid == 0 || user.euid == 0);
+    if usable && !root {
         Ok(())
+    } else if usable {
+        let _ = writeln!(
+            stderr,
+            "{tool}: --workload-metadata is not read for root: run `sudo kryprobe caps grant` \
+             once, and then this command without sudo"
+        );
+        Err(2)
     } else {
         let _ = writeln!(
             stderr,

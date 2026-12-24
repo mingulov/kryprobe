@@ -52,7 +52,7 @@ fn fixture_path(name: &str) -> PathBuf {
 }
 
 /// Replay one vector fixture through the public `report` entry
-/// point and decode it: exit 0, canonical byte echo, schema
+/// point and decode it: exit 0, a table, schema
 /// decode, byte-stable re-encode, and real `kh` identity hashes
 /// recomputed against the in-tree function for every row.
 fn replay(name: &str) -> ApiReturnSession {
@@ -73,7 +73,8 @@ fn replay(name: &str) -> ApiReturnSession {
         String::from_utf8_lossy(&stderr)
     );
     assert!(stderr.is_empty(), "{name}: replay stderr");
-    assert_eq!(stdout, bytes, "{name}: replay echoes canonical bytes");
+    let table = String::from_utf8(stdout).expect("text");
+    assert!(table.contains("  PID "), "{name}: {table}");
     let session = ApiReturnSession::from_bytes(&bytes).expect("fixture decodes");
     let mut re_encoded = session.to_json_bytes().expect("re-encodes");
     re_encoded.push(b'\n');

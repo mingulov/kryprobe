@@ -306,6 +306,12 @@ fn observe(
     if subject.is_none() {
         kryprobe_privilege::note!("{}", started(request));
     }
+    if !host::in_initial_pid_namespace() && request.filter.describe().contains_key("pid") {
+        kryprobe_privilege::note!(
+            "{}: --filter-pid is the process ID on the host, not the one in this container",
+            request.command
+        );
+    }
 
     let not_attached = expected.saturating_sub(attached) as u64;
     let fact = |path: &str| {

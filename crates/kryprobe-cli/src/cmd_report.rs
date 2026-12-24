@@ -480,11 +480,8 @@ fn api_session_schema_of(value: &serde_json::Value) -> Option<&'static str> {
     }
 }
 
-/// Replays stored session/v1 bytes: validates, then emits the
-/// canonical stored JSON (replay preserves rows and receipts —
-/// byte replay, not a human render, which P2D owns). Exit 0 on a
-/// complete terminal, 3 on interrupted/failed evidence (mirrors
-/// the workload gaps convention), 2 when the bytes are invalid.
+/// Shows a file of `--session-out` as a table. Exit 0 when it is complete, 3
+/// when the capture was interrupted or failed, 2 when the file is invalid.
 fn run_report_file_api_session(
     bytes: &[u8],
     tag: &str,
@@ -498,20 +495,11 @@ fn run_report_file_api_session(
             return 2;
         }
     };
-    let canonical = match session.to_json_bytes() {
-        Ok(canonical) => canonical,
-        Err(detail) => {
-            let _ = writeln!(stderr, "report: api-return-session-{tag} invalid: {detail}");
-            return 2;
-        }
-    };
-    let mut text = String::from_utf8(canonical).unwrap_or_default();
-    text.push('\n');
     let code = match session.terminal.state {
         ApiTerminalState::Complete => 0,
         ApiTerminalState::Interrupted | ApiTerminalState::Failed => 3,
     };
-    emit_stdout_text(stdout, stderr, "report", &text, code)
+    emit_stdout_text(stdout, stderr, "report", &session.render_text(), code)
 }
 
 /// Whether one live outcome validates as `complete` (P2D finding-1
@@ -1384,7 +1372,7 @@ pub(crate) fn finish_report_live_with_privacy(
     if exclude_selftest && outcome.api_session.is_none() {
         let _ = writeln!(
             stderr,
-            "report: --exclude-selftest needs the readiness gate (--require-ready --session-out FILE)"
+            "report: --exclude-selftest needs --require-ready --session-out FILE"
         );
         return 1;
     }
@@ -1826,7 +1814,7 @@ fn finish_gated_capture(
                     // session means no scope/readiness words).
                     let _ = writeln!(
                         stderr,
-                        "report: gate stopped before decision; no session persisted to {}",
+                        "report: stopped before the own test calls were counted; {} was not written",
                         session_path.display()
                     );
                 }
@@ -1853,7 +1841,7 @@ fn finish_gated_capture(
                 receipt.live_since_ns.is_none(),
                 "a decided refusal withholds live_since"
             );
-            let _ = writeln!(stderr, "report: live session unusable: {reason}");
+            let _ = writeln!(stderr, "report: cannot capture: {reason}");
             if reason.starts_with("canary_alg_refused") {
                 let _ = writeln!(
                     stderr,
@@ -1872,7 +1860,7 @@ fn finish_gated_capture(
                 None => {
                     let _ = writeln!(
                         stderr,
-                        "report: refused-session retention unavailable; no session persisted to {}",
+                        "report: {} was not written: there were no calls to save",
                         session_path.display()
                     );
                 }
@@ -3602,7 +3590,7 @@ mod tests {
         let detail = String::from_utf8(stderr).expect("utf-8");
         assert_eq!(
             detail,
-            "report: live session unusable: unsupported live source 'bogus-source': only 'kernel-crypto' is captured live\n"
+            "report: cannot capture: unsupported live source 'bogus-source': only 'kernel-crypto' is captured live\n"
         );
         assert!(!good.exists());
     }
@@ -4166,9 +4154,8 @@ mod tests {
         session.to_json_bytes().expect("encodes")
     }
 
-    /// P2B: stored session/v1 bytes replay through the report route —
-    /// canonical JSON on stdout, exit by the stored terminal (0
-    /// complete, 3 interrupted/failed evidence, 2 invalid).
+    /// The exit code says how the saved session ended: 0 complete, 3
+    /// interrupted or failed, 2 invalid.
     #[test]
     fn report_file_replays_session_v1() {
         let scratch = kryprobe_testkit::TempDir::named("p2b-file-v1").expect("scratch");
@@ -4177,9 +4164,14 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(show(&path, &mut stdout, &mut stderr), 0);
-        let mut expected = String::from_utf8(complete).expect("utf-8");
-        expected.push('\n');
-        assert_eq!(String::from_utf8(stdout).expect("utf-8"), expected);
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert_eq!(
+            text,
+            "0 s, kernel 6.12.0-test\n  8 calls, complete\n  \
+             before the measurement, not in the table: 32 calls\n\n  \
+             PID   UID   ALGORITHM  DRIVER  OPERATION  RESULT  CALLS\n  \
+             4242  1000  sha256     -       digest     ok          8\n"
+        );
         assert!(stderr.is_empty());
 
         let interrupted = session_fixture(
@@ -4767,7 +4759,7 @@ mod tests {
             assert!(
                 String::from_utf8(stderr)
                     .expect("utf-8")
-                    .contains("--exclude-selftest needs the readiness gate"),
+                    .contains("--exclude-selftest needs --require-ready"),
                 "loud gate refusal: {format:?}"
             );
             assert!(stdout.is_empty(), "nothing rendered: {format:?}");
@@ -4933,7 +4925,7 @@ mod tests {
         assert!(stdout.is_empty(), "refusals omit the normal report");
         let errors = String::from_utf8(stderr).expect("utf-8");
         assert!(
-            errors.contains(&format!("report: live session unusable: {reason}")),
+            errors.contains(&format!("report: cannot capture: {reason}")),
             "typed reason: {errors}"
         );
         assert!(
@@ -4989,7 +4981,7 @@ mod tests {
         assert!(stdout.is_empty());
         let errors = String::from_utf8(stderr).expect("utf-8");
         assert!(
-            errors.contains("refused-session retention unavailable"),
+            errors.contains("there were no calls to save"),
             "retention note: {errors}"
         );
         assert!(
@@ -5230,10 +5222,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(!session_path.exists(), "no session without a decision");
         let errors = String::from_utf8(stderr).expect("utf-8");
-        assert!(
-            errors.contains("gate stopped before decision"),
-            "stopped note: {errors}"
-        );
+        assert!(errors.contains("was not written"), "stopped note: {errors}");
         let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
         assert!(
             doc.get("readiness").is_none(),
@@ -5434,7 +5423,7 @@ mod tests {
         assert!(stdout.is_empty(), "unusable captures render nothing");
         let errors = String::from_utf8(stderr).expect("utf-8");
         assert!(
-            errors.contains("report: live session unusable: workload ctx rows:"),
+            errors.contains("report: cannot capture: workload ctx rows:"),
             "typed unusable reason: {errors}"
         );
         assert!(

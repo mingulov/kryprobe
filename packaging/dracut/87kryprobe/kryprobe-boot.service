@@ -2,13 +2,11 @@
 # Initramfs copy of packaging/systemd/kryprobe-boot.service. A test allows
 # three differences: this header, WantedBy=initrd.target, and a window long
 # enough for someone to type the passphrase. Leaving the initramfs ends it.
-# KryProbe opt-in boot capture (v0.5.0): a gated 32-row ahash
-# canary capture runs before cryptsetup; Type=notify releases boot
-# ordering at live_since or a terminal readiness failure. No
-# Condition*= gates: every failure path leaves an explicit receipt
-# (fail-loud, never silent skip).
+# Records the kernel crypto of the boot, from before the encrypted disks
+# are opened. The boot waits until KryProbe has counted its own test
+# calls, or has failed. The reason of a failure is saved, too.
 [Unit]
-Description=KryProbe boot capture (opt-in)
+Description=Record the kernel crypto of the boot with KryProbe
 DefaultDependencies=no
 # Every systemd-cryptsetup@ instance starts after
 # cryptsetup-pre.target. That target is passive, so this unit has

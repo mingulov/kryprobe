@@ -423,7 +423,7 @@ pub fn emit_not_live(receipt: &CanaryReceipt) {
 /// decided, so no `failure_reason` vocabulary applies).
 pub fn emit_stopped() {
     kryprobe_privilege::note!(
-        "kryprobe: readiness: session stopped before the canary decided (no live declaration)"
+        "kryprobe: stopped before the own test calls were counted; the measurement did not begin"
     );
 }
 

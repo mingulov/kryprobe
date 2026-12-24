@@ -236,7 +236,7 @@ pub fn run(json: bool, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let live = match live_kcrypto_gates() {
         Ok(live) => live,
         Err(err) => {
-            let _ = writeln!(stderr, "backends: kcrypto gates failed: {err}");
+            let _ = writeln!(stderr, "backends: {err}");
             return 1;
         }
     };

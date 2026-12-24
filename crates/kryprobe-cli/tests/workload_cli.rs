@@ -69,7 +69,7 @@ fn workload_usage_refusals_exit_before_capture() {
                 "--group-by",
                 "cgroup",
             ],
-            "not supported",
+            "is for `report`",
         ),
         (
             vec!["kryprobe", "watch", "--system", "--filter-cgroup-id", "0"],

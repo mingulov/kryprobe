@@ -369,4 +369,58 @@ mod tests {
             );
         }
     }
+
+    /// Messages are for people who do not know the source code.
+    #[test]
+    fn texts_have_no_words_of_the_developers() {
+        fn sources(folder: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(folder).expect("folder") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    sources(&path, files);
+                } else if path.extension().is_some_and(|name| name == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        sources(&folder, &mut files);
+        assert!(files.len() > 20, "{files:?}");
+        let mut found = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("source");
+            let program = text.split("#[cfg(test)]\nmod tests").next();
+            let lines = program.into_iter().flat_map(str::lines).enumerate();
+            for (number, line) in lines {
+                let line = line.trim_start();
+                let text = match (line.find('"'), line.rfind('"')) {
+                    _ if line.starts_with("//") => continue,
+                    (Some(first), Some(last)) if first < last => &line[first..last],
+                    _ if line.ends_with('\\') => line,
+                    _ => continue,
+                };
+                for word in [
+                    " v0.1",
+                    " v0.5",
+                    " M1",
+                    " M2",
+                    "P2/P3",
+                    "thin spine",
+                    "thin-spine",
+                    "rundir",
+                    "darkened by",
+                    "capability gate",
+                    " gated ",
+                    " leg ",
+                    "statistics: {",
+                ] {
+                    if text.contains(word) {
+                        found.push(format!("{}:{}: {line}", file.display(), number + 1));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+    }
 }

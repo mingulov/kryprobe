@@ -152,7 +152,7 @@ fn kcrypto_core_row() -> ProbeRow {
                     .iter()
                     .map(|d| d.family.display())
                     .collect();
-                gaps.push(format!("darkened families: {}", families.join(", ")));
+                gaps.push(format!("other data structures: {}", families.join(", ")));
             }
             if gaps.is_empty() {
                 detail.push_str(" (all core hooks validated)");
@@ -210,7 +210,7 @@ fn kcrypto_route_row() -> ProbeRow {
                     .iter()
                     .map(|d| d.family.display())
                     .collect();
-                gaps.push(format!("darkened families: {}", families.join(", ")));
+                gaps.push(format!("other data structures: {}", families.join(", ")));
             }
             if gaps.is_empty() {
                 detail.push_str(" (all route hooks resolvable)");

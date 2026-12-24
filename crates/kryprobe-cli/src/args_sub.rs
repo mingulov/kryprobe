@@ -531,10 +531,7 @@ pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
                 rest = next;
             }
             "--group-by" => {
-                return Err(usage(
-                    "check: --group-by is not supported (grouping is a report rendering axis)"
-                        .to_string(),
-                ));
+                return Err(usage("check: --group-by is for `report`".to_string()));
             }
             other => return Err(usage(format!("check: unexpected '{other}'"))),
         }
@@ -671,7 +668,9 @@ fn default_boot_unit_prefix(
 /// at most once.
 pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
     let Some((verb, rest)) = args.split_first() else {
-        return Err(usage("boot: missing leg (capture|finalize|persist|units)"));
+        return Err(usage(
+            "boot: which part? capture, finalize, persist or units",
+        ));
     };
     match verb.as_str() {
         "capture" => {
@@ -821,7 +820,7 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
             })
         }
         other => Err(usage(format!(
-            "boot: unknown leg '{other}' (capture|finalize|persist|units)"
+            "boot: there is no '{other}', only capture, finalize, persist and units"
         ))),
     }
 }

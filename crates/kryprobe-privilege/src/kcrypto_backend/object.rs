@@ -296,8 +296,8 @@ pub(crate) fn locate_object_bytes_for(
     }
     if elevated {
         misses.push(LocateMiss {
-            candidate: PathBuf::from("(refused: env/CWD tiers disabled when elevated)"),
-            error: "refused".to_owned(),
+            candidate: PathBuf::from("other places"),
+            error: "not used by a privileged program".to_owned(),
         });
     }
     Err(ObjectLocateError {

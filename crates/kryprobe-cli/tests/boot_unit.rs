@@ -283,9 +283,9 @@ fn capture_without_capabilities_refuses_closed_with_handoff() {
     let failure = std::fs::read_to_string(rundir.join("failure.txt")).expect("read");
     assert!(failure.contains("EXIT=4"), "{failure}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unusable"), "{stderr}");
+    assert!(stderr.contains("cannot capture"), "{stderr}");
     assert!(
-        stderr.contains("notify skipped") || stderr.contains("notified READY"),
+        stderr.contains("systemd is not informed") || stderr.contains("systemd is informed"),
         "ordering released exactly once: {stderr}"
     );
 }

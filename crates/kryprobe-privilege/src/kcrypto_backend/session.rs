@@ -352,10 +352,7 @@ impl KCryptoBackend {
                 Ok((sample, integrity))
             })();
             sample.map_err(|err: BackendError| {
-                protocol(
-                    "kcrypto_terminal_sample",
-                    &format!("{err}; known drain statistics: {stats:?}"),
-                )
+                protocol("kcrypto_terminal_sample", &format!("{err}; {stats}"))
             })
         })();
         match result {

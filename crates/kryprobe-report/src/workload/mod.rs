@@ -37,3 +37,4 @@ pub use model::{
 pub use render::{
     GroupKey, WORKLOAD_RENDER_MAX_GROUPS, WORKLOAD_RENDER_MAX_ROWS, render_window_line,
 };
+pub(crate) use render::{OP_WORDS, RESULT_WORDS, code_word};

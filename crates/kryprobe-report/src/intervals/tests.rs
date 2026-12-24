@@ -799,3 +799,48 @@ fn calls_inside_calls_are_not_in_the_heading() {
     let summary = read(&records).expect("valid");
     assert!(summary.render().contains("  9 calls, nothing is missing"));
 }
+
+#[test]
+fn verbose_shows_the_drivers_of_the_table() {
+    let mut other = row("curl", 1);
+    other.driver = Some("sha256-avx2".to_owned());
+    let mut stream = whole_with(&[row("curl", 5), other]);
+    let mut facts = driver(1);
+    if let IntervalRecord::Driver(facts) = &mut facts {
+        facts.fips = Some(true);
+    }
+    let mut unused = driver(1);
+    if let IntervalRecord::Driver(unused) = &mut unused {
+        unused.driver = "ghash-generic".to_owned();
+    }
+    let first_line = stream.find('\n').expect("start record") + 1;
+    stream.insert_str(first_line, &text(&[facts, unused]));
+    let shown = |view, filter| {
+        (IntervalSummary::read(stream.as_bytes(), view, filter).expect("stream")).render()
+    };
+    let verbose = View {
+        verbose: true,
+        ..View::default()
+    };
+    let all = shown(verbose, Filter::default());
+    let line = "  cbc-aes-aesni  cbc(aes)   aesni_intel  passed     allowed         400\n";
+    assert!(all.contains(line), "{all}");
+    assert!(!all.contains("ghash-generic"), "{all}");
+    assert!(!shown(View::default(), Filter::default()).contains("aesni_intel"));
+    let mut filter = Filter::default();
+    filter.add("driver", "sha256-avx2").expect("filter");
+    let filtered = shown(verbose, filter);
+    assert!(!filtered.contains("aesni_intel"), "{filtered}");
+}
+
+#[test]
+fn process_ids_of_a_container_are_those_of_the_host() {
+    let note = "process IDs are those of the host";
+    let mut records = whole();
+    assert!(!read(&records).expect("stream").render().contains(note));
+    if let IntervalRecord::Start(start) = &mut records[0] {
+        start.removes_ended_processes = false;
+    }
+    let text = read(&records).expect("stream").render();
+    assert!(text.contains(note), "{text}");
+}
