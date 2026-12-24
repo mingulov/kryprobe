@@ -449,12 +449,12 @@ fn dump_all_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
     // tails, AEAD traffic its live sums).
     let mut key: Option<Vec<u8>> = None;
     loop {
-        // SAFETY: KCTX key is KCtxKey, exactly 32B.
+        // SAFETY: KCTX key is KCtxKey, KCTX_KEY_SIZE bytes.
         let next = unsafe {
             map_get_next_key(
                 &sensor.loaded.maps.ctx,
                 key.as_deref(),
-                32,
+                kryprobe_abi::kcrypto_ctx::KCTX_KEY_SIZE,
                 "canary/kctx-keys",
             )
         }

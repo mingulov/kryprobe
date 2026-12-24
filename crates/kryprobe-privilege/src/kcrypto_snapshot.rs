@@ -50,7 +50,9 @@ use std::time::Duration;
 use crate::btf_resolve::ConfiguredKcrypto;
 use crate::drain::{DrainError, DrainEvent, DrainThread};
 use crate::fd::OwnedFd;
-use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
+use crate::mapops::{
+    MapOpsError, map_get_next_key, map_key_len, map_lookup_bytes, percpu_buffer_len,
+};
 
 /// Snapshot row wire version (D7).
 pub const SNAPSHOT_VERSION: u8 = 0x01;
@@ -1034,14 +1036,15 @@ const OCCUPANCY_WALK_CAP: u64 = 65_536;
 
 /// Count resident keys of one map fd by `get_next_key` iteration.
 /// `None` on any walk failure (honest, never a silent zero).
-fn count_map_entries(fd: &OwnedFd, key_size: usize, stage: &str) -> Option<u64> {
+fn count_map_entries(fd: &OwnedFd, stage: &str) -> Option<u64> {
+    let key_size = map_key_len(fd, stage).ok()?;
     let mut count = 0u64;
     let mut key: Option<Vec<u8>> = None;
     loop {
         if count >= OCCUPANCY_WALK_CAP {
             return None;
         }
-        // SAFETY: `key_size` is the map's exact key width (loader dims).
+        // SAFETY: `key_size` comes from the kernel.
         let next = unsafe { map_get_next_key(fd, key.as_deref(), key_size, stage) }.ok()?;
         let Some(k) = next else { break };
         key = Some(k);
@@ -1104,17 +1107,17 @@ pub fn ctx_unknown_from_totals(
 pub fn snapshot_occupancy(sensor: &ConfiguredKcrypto) -> AggOccupancy {
     let maps = &sensor.loaded.maps;
     AggOccupancy {
-        kagg: count_map_entries(&maps.agg, 260, "snapshot/occ-kagg"),
+        kagg: count_map_entries(&maps.agg, "snapshot/occ-kagg"),
         ktot: Some(u64::from(KTOT_SLOTS)),
-        kidn: count_map_entries(&maps.ident, 8, "snapshot/occ-kidn"),
+        kidn: count_map_entries(&maps.ident, "snapshot/occ-kidn"),
         kring_pending: None,
-        kwho: count_map_entries(&maps.who, 16, "snapshot/occ-kwho"),
-        kstack: count_map_entries(&maps.stack, 4, "snapshot/occ-kstack"),
-        kerr: count_map_entries(&maps.err, 8, "snapshot/occ-kerr"),
-        kparams: count_map_entries(&maps.params, 8, "snapshot/occ-kparams"),
-        kkeylen: count_map_entries(&maps.keylen, 8, "snapshot/occ-kkeylen"),
+        kwho: count_map_entries(&maps.who, "snapshot/occ-kwho"),
+        kstack: count_map_entries(&maps.stack, "snapshot/occ-kstack"),
+        kerr: count_map_entries(&maps.err, "snapshot/occ-kerr"),
+        kparams: count_map_entries(&maps.params, "snapshot/occ-kparams"),
+        kkeylen: count_map_entries(&maps.keylen, "snapshot/occ-kkeylen"),
         kdrops_slots: Some(u64::from(KDROPS_SLOTS)),
-        kctx: count_map_entries(&maps.ctx, 32, "snapshot/occ-kctx"),
+        kctx: count_map_entries(&maps.ctx, "snapshot/occ-kctx"),
     }
 }
 

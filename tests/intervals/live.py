@@ -412,12 +412,14 @@ def the_window_is_what_was_asked(binary, directory):
                 text=True) as process:
             limit = threading.Timer(120, process.kill)
             limit.start()
+            said = []
             for line in process.stderr:
+                said.append(line)
                 for word in ("attaching", "attached"):
                     if f"kryprobe: {word}" in line:
                         seen.setdefault(word, time.monotonic())
             limit.cancel()
-        assert process.returncode in (0, 3), process.returncode
+        assert process.returncode in (0, 3), (process.returncode, said[-3:])
     finally:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
