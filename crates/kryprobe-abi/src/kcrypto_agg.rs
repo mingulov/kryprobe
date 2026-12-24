@@ -208,7 +208,7 @@ pub const KCTL_HEALTH: u8 = 5;
 pub const KIDN_DROPS: u64 = u64::MAX;
 
 /// Rows of the tables with one row for each algorithm, driver, operation,
-/// result and context (`KAGG`, `KIDN`, `KERR`, `KPARAMS`, `KCTXOVF`) or for
+/// result and context (`KAGG`, `KIDN`, `KERR`, `KCTXOVF`) or for
 /// some of these (`KKEYLEN`). A RHEL 10 boot in FIPS mode, with the
 /// kernel's self-tests, needs 464.
 pub const KAGG_MAX_ENTRIES: u32 = 1024;
@@ -280,17 +280,10 @@ pub const KWHO_IDENTITY_PRESENT: u32 = 1;
 // Structs (twinned in kcrypto.rs; sizes pinned by kcrypto_layout.rs)
 // ---------------------------------------------------------------------------
 
-/// `KCFG` value: the 10 loader-resolved offsets, kthread flag
-/// and akcipher base link (44B, K1); the 7 K5 attribution offsets
-/// with `parent_ok`/`params_ok` flags and pad (76B); the ctx-v1
-/// lifetime offset with `start_ok` and pad (84B); the ctx-v1
-/// group-leader offset with `gl_ok` and pad (92B); the R4-M1
-/// name-scan bounds and the `crypto_type.tfmsize` member offset
-/// (104B); the v0.5.0 P2/P3 AEAD-length + frontend-base offsets with
-/// their resolution gates and pad (124B total).
+/// `KCFG` value: what the loader found out about the running kernel. Offsets
+/// are in bytes; a flag next to them says whether they are known.
 ///
-/// Append-only: the K1/K5/ctx-v1 field offsets are unchanged. Twin:
-/// `KConfig` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+/// Twin: `KConfig` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(C)]
 pub struct KConfig {
@@ -326,23 +319,11 @@ pub struct KConfig {
     pub task_tgid: u32,
     /// `task_struct.comm` (bytes; K5 parent chase).
     pub task_comm: u32,
-    /// `crypto_alg.cra_blocksize` (bytes; K5 crypto params).
-    pub cra_blocksize: u32,
-    /// Per-family ivsize member offset (bytes; K5 crypto params — the
-    /// union member exists only for some families, hence fail-soft).
-    pub cra_ivsize: u32,
-    /// Per-family min-keysize member offset (bytes; K5 crypto params).
-    pub cra_min_keysize: u32,
-    /// Per-family max-keysize member offset (bytes; K5 crypto params).
-    pub cra_max_keysize: u32,
     /// Nonzero iff the parent offsets resolved (BPF gates the parent
     /// chase on this; userspace omits parent keys when false).
     pub parent_ok: u8,
-    /// Nonzero iff the params offsets resolved (BPF gates the params
-    /// chase on this; userspace omits params keys when false).
-    pub params_ok: u8,
     /// Reserved, zero.
-    pub _pad2: [u8; 2],
+    pub _pad2: [u8; 3],
     /// `task_struct.start_time` (bytes; ctx-v1 lifetime discriminator —
     /// read from the group leader, see below).
     pub task_start_off: u32,
@@ -367,12 +348,6 @@ pub struct KConfig {
     /// `crypto_alg.cra_driver_name` array extent in bytes, clamped
     /// to 128 (same R5-M1 read bound for the driver copy).
     pub alg_drv_len: u32,
-    /// `crypto_type.tfmsize` member offset (bytes; D3 alloc-chase
-    /// fix — `crypto_alloc_tfm_node` returns the frontend-tfm
-    /// start, and the `crypto_tfm` sits `tfmsize` bytes past it,
-    /// so the alloc chase reads the frontend's `tfmsize` at this
-    /// offset before the tfm→alg step).
-    pub type_tfmsize_off: u32,
     /// `aead_request.assoclen` (bytes; v0.5.0 P3 — the AEAD
     /// associated-data length read at encrypt/decrypt fexit).
     pub aead_assoclen_off: u32,
@@ -428,12 +403,7 @@ impl KConfig {
         "task_real_parent",
         "task_tgid",
         "task_comm",
-        "cra_blocksize",
-        "cra_ivsize",
-        "cra_min_keysize",
-        "cra_max_keysize",
         "parent_ok",
-        "params_ok",
         "_pad2",
         "task_start_off",
         "start_ok",
@@ -443,7 +413,6 @@ impl KConfig {
         "_pad4",
         "alg_name_len",
         "alg_drv_len",
-        "type_tfmsize_off",
         "aead_assoclen_off",
         "aead_authsize_off",
         "aead_base_off",
@@ -457,12 +426,12 @@ impl KConfig {
     ];
 
     /// `KCFG` value size in bytes (the [`KConfig::to_bytes`] wire).
-    pub const WIRE_SIZE: usize = 132;
+    pub const WIRE_SIZE: usize = 112;
 
     /// Little-endian wire bytes for the `KCFG` map update (x86-64 target).
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 132] {
-        let mut out = [0u8; 132];
+    pub fn to_bytes(&self) -> [u8; 112] {
+        let mut out = [0u8; 112];
         out[0..4].copy_from_slice(&self.sk_req_base.to_le_bytes());
         out[4..8].copy_from_slice(&self.async_tfm.to_le_bytes());
         out[8..12].copy_from_slice(&self.tfm_alg.to_le_bytes());
@@ -477,32 +446,26 @@ impl KConfig {
         out[44..48].copy_from_slice(&self.task_real_parent.to_le_bytes());
         out[48..52].copy_from_slice(&self.task_tgid.to_le_bytes());
         out[52..56].copy_from_slice(&self.task_comm.to_le_bytes());
-        out[56..60].copy_from_slice(&self.cra_blocksize.to_le_bytes());
-        out[60..64].copy_from_slice(&self.cra_ivsize.to_le_bytes());
-        out[64..68].copy_from_slice(&self.cra_min_keysize.to_le_bytes());
-        out[68..72].copy_from_slice(&self.cra_max_keysize.to_le_bytes());
-        out[72] = self.parent_ok;
-        out[73] = self.params_ok;
-        out[74..76].copy_from_slice(&self._pad2);
-        out[76..80].copy_from_slice(&self.task_start_off.to_le_bytes());
-        out[80] = self.start_ok;
-        out[81..84].copy_from_slice(&self._pad3);
-        out[84..88].copy_from_slice(&self.task_group_leader_off.to_le_bytes());
-        out[88] = self.gl_ok;
-        out[89..92].copy_from_slice(&self._pad4);
-        out[92..96].copy_from_slice(&self.alg_name_len.to_le_bytes());
-        out[96..100].copy_from_slice(&self.alg_drv_len.to_le_bytes());
-        out[100..104].copy_from_slice(&self.type_tfmsize_off.to_le_bytes());
-        out[104..108].copy_from_slice(&self.aead_assoclen_off.to_le_bytes());
-        out[108..112].copy_from_slice(&self.aead_authsize_off.to_le_bytes());
-        out[112..116].copy_from_slice(&self.aead_base_off.to_le_bytes());
-        out[116..120].copy_from_slice(&self.sk_base_off.to_le_bytes());
-        out[120] = self.aead_len_ok;
-        out[121] = self.setkey_ok;
-        out[122] = self.ahash_base_ok;
-        out[123] = self._pad5;
-        out[124..128].copy_from_slice(&self.ahash_base_off.to_le_bytes());
-        out[128..132].copy_from_slice(&self.alg_flags_off.to_le_bytes());
+        out[56] = self.parent_ok;
+        out[57..60].copy_from_slice(&self._pad2);
+        out[60..64].copy_from_slice(&self.task_start_off.to_le_bytes());
+        out[64] = self.start_ok;
+        out[65..68].copy_from_slice(&self._pad3);
+        out[68..72].copy_from_slice(&self.task_group_leader_off.to_le_bytes());
+        out[72] = self.gl_ok;
+        out[73..76].copy_from_slice(&self._pad4);
+        out[76..80].copy_from_slice(&self.alg_name_len.to_le_bytes());
+        out[80..84].copy_from_slice(&self.alg_drv_len.to_le_bytes());
+        out[84..88].copy_from_slice(&self.aead_assoclen_off.to_le_bytes());
+        out[88..92].copy_from_slice(&self.aead_authsize_off.to_le_bytes());
+        out[92..96].copy_from_slice(&self.aead_base_off.to_le_bytes());
+        out[96..100].copy_from_slice(&self.sk_base_off.to_le_bytes());
+        out[100] = self.aead_len_ok;
+        out[101] = self.setkey_ok;
+        out[102] = self.ahash_base_ok;
+        out[103] = self._pad5;
+        out[104..108].copy_from_slice(&self.ahash_base_off.to_le_bytes());
+        out[108..112].copy_from_slice(&self.alg_flags_off.to_le_bytes());
         out
     }
 }
@@ -516,7 +479,11 @@ pub fn kconfig_flags_from_bytes(bytes: &[u8]) -> Option<(bool, bool)> {
     if bytes.len() != KConfig::WIRE_SIZE {
         return None;
     }
-    Some((bytes[120] != 0, bytes[121] != 0))
+    let at = |field| bytes[field] != 0;
+    Some((
+        at(core::mem::offset_of!(KConfig, aead_len_ok)),
+        at(core::mem::offset_of!(KConfig, setkey_ok)),
+    ))
 }
 
 /// `KAGG` key: attribution head + algorithm identity (260B, packed).
@@ -833,34 +800,6 @@ impl VKeyAt {
     }
 }
 
-/// `KPARAMS` value: per-`kh` crypto parameters (16B).
-///
-/// Keyed by [`kh_of`] (insert-if-absent): the parameters describe the
-/// `crypto_alg`, which is fixed per (alg, drv) identity. A missing row
-/// means "unknown" (params chase skipped or `alg == 0`, e.g. a failed
-/// alloc); userspace omits the params keys then, and whenever
-/// `params_ok` is false — never zero-filled in output.
-///
-/// Twin: `VParams` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(C)]
-pub struct VParams {
-    /// `cra_blocksize`.
-    pub blocksize: u32,
-    /// Per-family ivsize member (0-legit: e.g. ECB has no IV).
-    pub ivsize: u32,
-    /// Per-family min-keysize member.
-    pub min_keysize: u32,
-    /// Per-family max-keysize member.
-    pub max_keysize: u32,
-}
-
-impl VParams {
-    /// Manually-maintained field list (allowlist tripwire, declaration
-    /// order — see [`KConfig::FIELDS`]).
-    pub const FIELDS: &[&str] = &["blocksize", "ivsize", "min_keysize", "max_keysize"];
-}
-
 /// `KKEYLEN` value: per-identity setkey-length state (32B, v0.5.0 P2).
 ///
 /// Keyed by [`setkey_ident_hash`] (identity-scoped: family + names,
@@ -1052,7 +991,7 @@ pub fn setkey_ident_words(name: &str) -> [u64; 16] {
     words
 }
 
-/// Row hash: `KWHO`/`KERR`/`KPARAMS` key (`kh`).
+/// Row hash: `KWHO`/`KERR` key (`kh`).
 ///
 /// FNV-1a over, in order: `fam`, `op`, `res`, `ctx`, the 128 `alg`
 /// bytes, the 128 `drv` bytes (words in little-endian byte order).
@@ -1447,20 +1386,6 @@ pub fn vkeylen_from_bytes(bytes: &[u8]) -> Option<VKeyLen> {
         last_len: lane_u32(bytes, 20)?,
         mixed: lane_u32(bytes, 24)?,
         last_status: lane_i32(bytes, 28)?,
-    })
-}
-
-/// Decode a `VParams` map value from exactly 16 bytes (`None` otherwise).
-#[must_use]
-pub fn vparams_from_bytes(bytes: &[u8]) -> Option<VParams> {
-    if bytes.len() != 16 {
-        return None;
-    }
-    Some(VParams {
-        blocksize: lane_u32(bytes, 0)?,
-        ivsize: lane_u32(bytes, 4)?,
-        min_keysize: lane_u32(bytes, 8)?,
-        max_keysize: lane_u32(bytes, 12)?,
     })
 }
 
@@ -1918,48 +1843,22 @@ mod tests {
         assert!(vwho_from_bytes(&[0u8; 105]).is_none());
         // The pre-F01 80B shape no longer decodes (layout pin moved).
         assert!(vwho_from_bytes(&[0u8; 80]).is_none());
-
-        let mut params_bytes = [0u8; 16];
-        params_bytes[0..4].copy_from_slice(&16u32.to_le_bytes());
-        params_bytes[4..8].copy_from_slice(&16u32.to_le_bytes());
-        params_bytes[8..12].copy_from_slice(&16u32.to_le_bytes());
-        params_bytes[12..16].copy_from_slice(&32u32.to_le_bytes());
-        let params = vparams_from_bytes(&params_bytes).expect("16B decodes");
-        assert_eq!(params.blocksize, 16);
-        assert_eq!(params.ivsize, 16);
-        assert_eq!(params.min_keysize, 16);
-        assert_eq!(params.max_keysize, 32);
-        assert!(vparams_from_bytes(&params_bytes[..15]).is_none());
     }
 
     #[test]
-    fn kconfig_wire_is_124_with_p2p3_tail() {
-        // K1 head bytes unchanged (append-only extension); the K5 tail
-        // carries the new offsets + flags, the ctx-v1 tail carries
-        // the start-time offset + flag (ADR-0008 wire §wire), the F5
-        // tail carries the group-leader offset + flag, the R4-M1
-        // tail carries the name-scan bounds, the D3 tail word
-        // carries the `crypto_type.tfmsize` member offset, and the
-        // v0.5.0 P2/P3 tail carries the AEAD length + frontend-base
-        // offsets with their resolution gates.
+    fn kconfig_wire_has_each_field_in_its_place() {
         let cfg = KConfig {
             sk_req_base: 32,
             task_real_parent: 1232,
             task_tgid: 1240,
             task_comm: 1808,
-            cra_blocksize: 64,
-            cra_ivsize: 0,
-            cra_min_keysize: 72,
-            cra_max_keysize: 76,
             parent_ok: 1,
-            params_ok: 0,
             task_start_off: 1664,
             start_ok: 1,
             task_group_leader_off: 1392,
             gl_ok: 1,
             alg_name_len: 128,
             alg_drv_len: 64,
-            type_tfmsize_off: 68,
             aead_assoclen_off: 40,
             aead_authsize_off: 0,
             aead_base_off: 8,
@@ -1975,36 +1874,27 @@ mod tests {
             u32::from_le_bytes([wire[44], wire[45], wire[46], wire[47]]),
             1232
         );
+        assert_eq!(wire[56], 1);
+        assert_eq!(&wire[57..60], &[0, 0, 0]);
         assert_eq!(
-            u32::from_le_bytes([wire[68], wire[69], wire[70], wire[71]]),
-            76
-        );
-        assert_eq!(wire[72], 1);
-        assert_eq!(wire[73], 0);
-        assert_eq!(&wire[74..76], &[0, 0]);
-        assert_eq!(
-            u32::from_le_bytes([wire[76], wire[77], wire[78], wire[79]]),
+            u32::from_le_bytes([wire[60], wire[61], wire[62], wire[63]]),
             1664
         );
-        assert_eq!(wire[80], 1);
-        assert_eq!(&wire[81..84], &[0, 0, 0]);
+        assert_eq!(wire[64], 1);
+        assert_eq!(&wire[65..68], &[0, 0, 0]);
         assert_eq!(
-            u32::from_le_bytes([wire[84], wire[85], wire[86], wire[87]]),
+            u32::from_le_bytes([wire[68], wire[69], wire[70], wire[71]]),
             1392
         );
-        assert_eq!(wire[88], 1);
-        assert_eq!(&wire[89..92], &[0, 0, 0]);
+        assert_eq!(wire[72], 1);
+        assert_eq!(&wire[73..76], &[0, 0, 0]);
         assert_eq!(
-            u32::from_le_bytes([wire[92], wire[93], wire[94], wire[95]]),
+            u32::from_le_bytes([wire[76], wire[77], wire[78], wire[79]]),
             128
         );
         assert_eq!(
-            u32::from_le_bytes([wire[96], wire[97], wire[98], wire[99]]),
+            u32::from_le_bytes([wire[80], wire[81], wire[82], wire[83]]),
             64
-        );
-        assert_eq!(
-            u32::from_le_bytes([wire[100], wire[101], wire[102], wire[103]]),
-            68
         );
         // v0.5.0 P2/P3 tail: the AEAD length + frontend-base offsets
         // with their resolution gates (a zero `aead_authsize_off` is
@@ -2012,24 +1902,24 @@ mod tests {
         // gates, not the words, carry resolution; same discipline as
         // `start_ok`/`gl_ok`).
         assert_eq!(
-            u32::from_le_bytes([wire[104], wire[105], wire[106], wire[107]]),
+            u32::from_le_bytes([wire[84], wire[85], wire[86], wire[87]]),
             40
         );
         assert_eq!(
-            u32::from_le_bytes([wire[108], wire[109], wire[110], wire[111]]),
+            u32::from_le_bytes([wire[88], wire[89], wire[90], wire[91]]),
             0
         );
         assert_eq!(
-            u32::from_le_bytes([wire[112], wire[113], wire[114], wire[115]]),
+            u32::from_le_bytes([wire[92], wire[93], wire[94], wire[95]]),
             8
         );
         assert_eq!(
-            u32::from_le_bytes([wire[116], wire[117], wire[118], wire[119]]),
+            u32::from_le_bytes([wire[96], wire[97], wire[98], wire[99]]),
             24
         );
-        assert_eq!(wire[120], 1);
-        assert_eq!(wire[121], 1);
-        assert_eq!(&wire[122..124], &[0, 0]);
+        assert_eq!(wire[100], 1);
+        assert_eq!(wire[101], 1);
+        assert_eq!(&wire[102..104], &[0, 0]);
     }
 
     #[test]
@@ -2056,8 +1946,11 @@ mod tests {
         );
         // Any other length refuses (a truncated read is corrupt,
         // never a silent false).
-        assert_eq!(kconfig_flags_from_bytes(&wire[..123]), None);
-        assert_eq!(kconfig_flags_from_bytes(&[0u8; 125]), None);
+        assert_eq!(
+            kconfig_flags_from_bytes(&wire[..KConfig::WIRE_SIZE - 1]),
+            None
+        );
+        assert_eq!(kconfig_flags_from_bytes(&[0; KConfig::WIRE_SIZE + 1]), None);
     }
 
     #[test]

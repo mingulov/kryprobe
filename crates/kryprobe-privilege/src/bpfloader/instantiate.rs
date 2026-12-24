@@ -252,7 +252,6 @@ pub fn load_kcrypto_as(
         who: take("KWHO")?,
         stack: take("KSTACK")?,
         err: take("KERR")?,
-        params: take("KPARAMS")?,
         keylen: take("KKEYLEN")?,
         key_at: take("KKEYAT")?,
         drops: take("KDROPS")?,

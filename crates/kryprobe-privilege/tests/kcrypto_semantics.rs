@@ -157,7 +157,6 @@ fn representative_status_is_not_exact_errno() {
         val: Default::default(),
         stack_ips: Vec::new(),
         first_errno: Some(-libc::ENOKEY),
-        params: None,
     };
     let who_obs = kryprobe_privilege::kcrypto_backend::observation_for_who(
         &who,

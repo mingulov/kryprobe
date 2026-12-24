@@ -49,7 +49,6 @@ installs anything. The things are:
 | `nogroup` | the group of this name; Fedora has none |
 | `keyutils-working-pkey` | `keyctl` and `openssl`, and a kernel in which all four RSA operations of `keyctl` work |
 | `keyutils-and-ENOSYS-pkey-decrypt` | the same tools, and a kernel that has no decryption with RSA keys |
-| `unproven-params-host` | a kernel whose type data does not tell the key sizes |
 | `afalg-hash-sha256`, `afalg-rng-std`, `afalg-aead-gcm` | sockets of the type `AF_ALG` for `sha256`, `stdrng` and `gcm(aes)` |
 | `validated-digest-hook` | a kernel in which `crypto_ahash_digest` can be observed |
 | `owner-pcspkr-module` | a signed `pcspkr.ko` in `KRYPROBE_PCSPKR_KO`, which must not be loaded yet |

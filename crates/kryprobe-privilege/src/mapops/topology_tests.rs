@@ -83,7 +83,6 @@ pub(crate) fn sensor() -> crate::btf_resolve::ConfiguredKcrypto {
                 who: bad_fd(),
                 stack: bad_fd(),
                 err: bad_fd(),
-                params: bad_fd(),
                 keylen: bad_fd(),
                 key_at: bad_fd(),
                 drops: bad_fd(),

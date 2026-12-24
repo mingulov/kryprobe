@@ -368,9 +368,9 @@ fn drain_ring_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
 fn dump_all_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
     let ncpu = possible_cpus().expect("trusted possible CPU topology") as usize;
     let mut out = Vec::new();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (132B:
-    // BPF `size_of::<KConfig>() == 132` static assert + loader
-    // `KCRYPTO_MAPS` KCFG `value_size` 132 + host `to_bytes` `[u8; 132]`;
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (112B:
+    // BPF `size_of::<KConfig>() == 112` static assert + loader
+    // `KCRYPTO_MAPS` KCFG `value_size` 132 + host `to_bytes` `[u8; 112]`;
     // pinned by `kcfg_read_size_matches_wire`).
     out.extend_from_slice(
         &unsafe {
@@ -558,11 +558,7 @@ fn kconfig_bytes_match_live_resolver() {
         );
     }
     let bytes = kconfig_from_offsets(off, k5, akcipher_base).to_bytes();
-    assert_eq!(
-        bytes.len(),
-        132,
-        "KCFG wire is 132B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words + two offsets for key lengths and queued requests)"
-    );
+    assert_eq!(bytes.len(), 112, "KCFG wire is 112B");
     let word =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     assert_eq!(word(0), off.sk_req_base, "word 0: sk_req_base");
@@ -581,50 +577,36 @@ fn kconfig_bytes_match_live_resolver() {
     assert_eq!(word(36), off.shash_base, "word 9: shash_base");
     assert_eq!(word(40), akcipher_base, "word 10: akcipher_base");
     // K5 tail (K5 Task 3): offsets verbatim + flags as 0/1 + zero pad.
-    assert_eq!(word(44), k5.task_real_parent, "word 11: task_real_parent");
-    assert_eq!(word(48), k5.task_tgid, "word 12: task_tgid");
-    assert_eq!(word(52), k5.task_comm, "word 13: task_comm");
-    assert_eq!(word(56), k5.cra_blocksize, "word 14: cra_blocksize");
-    assert_eq!(word(60), k5.cra_ivsize, "word 15: cra_ivsize");
-    assert_eq!(word(64), k5.cra_min_keysize, "word 16: cra_min_keysize");
-    assert_eq!(word(68), k5.cra_max_keysize, "word 17: cra_max_keysize");
-    assert_eq!(bytes[72], u8::from(k5.parent_ok), "parent_ok flag");
-    assert_eq!(bytes[73], u8::from(k5.params_ok), "params_ok flag");
-    assert_eq!(&bytes[74..76], &[0, 0], "K5 tail zero pad");
+    assert_eq!(word(44), k5.task_real_parent, "task_real_parent");
+    assert_eq!(word(48), k5.task_tgid, "task_tgid");
+    assert_eq!(word(52), k5.task_comm, "task_comm");
+    assert_eq!(bytes[56], u8::from(k5.parent_ok), "parent_ok flag");
+    assert_eq!(&bytes[57..60], &[0, 0, 0], "K5 tail zero pad");
     // ctx-v1 tail: start-time offset verbatim + flag as 0/1 + zero pad.
-    assert_eq!(word(76), k5.task_start_off, "word 19: task_start_off");
-    assert_eq!(bytes[80], u8::from(k5.start_ok), "start_ok flag");
-    assert_eq!(&bytes[81..84], &[0, 0, 0], "ctx tail zero pad");
+    assert_eq!(word(60), k5.task_start_off, "task_start_off");
+    assert_eq!(bytes[64], u8::from(k5.start_ok), "start_ok flag");
+    assert_eq!(&bytes[65..68], &[0, 0, 0], "ctx tail zero pad");
     // F5 tail: group-leader offset verbatim + flag as 0/1 + zero pad.
-    assert_eq!(
-        word(84),
-        k5.task_group_leader_off,
-        "word 21: task_group_leader_off"
-    );
-    assert_eq!(bytes[88], u8::from(k5.gl_ok), "gl_ok flag");
-    assert_eq!(&bytes[89..92], &[0, 0, 0], "F5 tail zero pad");
+    assert_eq!(word(68), k5.task_group_leader_off, "task_group_leader_off");
+    assert_eq!(bytes[72], u8::from(k5.gl_ok), "gl_ok flag");
+    assert_eq!(&bytes[73..76], &[0, 0, 0], "F5 tail zero pad");
     // R4-M1 tail: name-scan bounds verbatim (loader-clamped to the
     // frozen 128B `KAGG` lanes).
-    assert_eq!(word(92), off.alg_name_len.min(128), "word 23: alg_name_len");
-    assert_eq!(word(96), off.alg_drv_len.min(128), "word 24: alg_drv_len");
-    assert_eq!(word(100), k5.type_tfmsize_off, "word 25: type_tfmsize_off");
+    assert_eq!(word(76), off.alg_name_len.min(128), "alg_name_len");
+    assert_eq!(word(80), off.alg_drv_len.min(128), "alg_drv_len");
 }
 
 /// F-B2 regression pin: the KCFG test reads size their kernel
-/// buffer from `size_of::<KConfig>()`, which must equal the 132B wire
-/// (BPF `size_of::<KConfig>() == 132` static assert + host `to_bytes`
-/// `[u8; 132]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
+/// buffer from `size_of::<KConfig>()`, which must equal the 112B wire
+/// (BPF `size_of::<KConfig>() == 112` static assert + host `to_bytes`
+/// `[u8; 112]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
 /// kernel instantiates. Any drift between the type and the manifest
 /// fails here, unprivileged, before a short buffer can reach the
 /// kernel (the stale literal 76 was an L-SEC-02 heap overwrite that
 /// SIGABRTed both privileged bodies on fedora lane 1).
 #[test]
 fn kcfg_read_size_matches_wire() {
-    assert_eq!(
-        std::mem::size_of::<KConfig>(),
-        132,
-        "KCFG wire is 132B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words + two offsets for key lengths and queued requests)"
-    );
+    assert_eq!(std::mem::size_of::<KConfig>(), 112, "KCFG wire is 112B");
     assert_eq!(
         KConfig::default().to_bytes().len(),
         std::mem::size_of::<KConfig>(),
@@ -1142,9 +1124,9 @@ fn configured_entry_writes_kcfg_from_resolver() {
         akcipher_base_for_canary(&coverage.route),
     )
     .to_bytes();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (132B:
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (112B:
     // BPF static assert + loader `KCRYPTO_MAPS` `value_size` 132 + host
-    // `to_bytes` `[u8; 132]`; pinned by `kcfg_read_size_matches_wire`).
+    // `to_bytes` `[u8; 112]`; pinned by `kcfg_read_size_matches_wire`).
     let got = unsafe {
         map_lookup_bytes(
             &sensor.loaded.maps.config,

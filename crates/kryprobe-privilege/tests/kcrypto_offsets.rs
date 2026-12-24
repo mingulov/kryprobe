@@ -43,10 +43,4 @@ fn k5_offsets_fail_soft_invariant() {
         assert_eq!(off.task_tgid, 0, "parent off => zero tgid");
         assert_eq!(off.task_comm, 0, "parent off => zero comm");
     }
-    if !off.params_ok {
-        assert_eq!(off.cra_blocksize, 0, "params off => zero blocksize");
-        assert_eq!(off.cra_ivsize, 0, "params off => zero ivsize");
-        assert_eq!(off.cra_min_keysize, 0, "params off => zero min_keysize");
-        assert_eq!(off.cra_max_keysize, 0, "params off => zero max_keysize");
-    }
 }

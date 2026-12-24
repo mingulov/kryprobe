@@ -9,7 +9,7 @@
 //! expectation, and the doc fails the build. The friction is deliberate
 //! (brief Step 2): the field set, the doc, and the canary move as one.
 
-use kryprobe_abi::kcrypto_agg::{KAgg, KConfig, KCtl, KWhoKey, VAgg, VKeyLen, VParams, VWho};
+use kryprobe_abi::kcrypto_agg::{KAgg, KConfig, KCtl, KWhoKey, VAgg, VKeyLen, VWho};
 use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_abi::kcrypto_lifecycle::{LConfig, LEdge, LTfm};
 use std::path::PathBuf;
@@ -29,12 +29,7 @@ const KCONFIG_WANT: &[&str] = &[
     "task_real_parent",
     "task_tgid",
     "task_comm",
-    "cra_blocksize",
-    "cra_ivsize",
-    "cra_min_keysize",
-    "cra_max_keysize",
     "parent_ok",
-    "params_ok",
     "_pad2",
     "task_start_off",
     "start_ok",
@@ -44,7 +39,6 @@ const KCONFIG_WANT: &[&str] = &[
     "_pad4",
     "alg_name_len",
     "alg_drv_len",
-    "type_tfmsize_off",
     "aead_assoclen_off",
     "aead_authsize_off",
     "aead_base_off",
@@ -78,7 +72,6 @@ const VWHO_WANT: &[&str] = &[
     "leader_comm",
     "caller",
 ];
-const VPARAMS_WANT: &[&str] = &["blocksize", "ivsize", "min_keysize", "max_keysize"];
 const KCTXKEY_WANT: &[&str] = &[
     "kh",
     "cgroup",
@@ -203,7 +196,6 @@ fn allowlist_field_set_matches_docs() {
     assert_eq!(KCtl::FIELDS, KCTL_WANT, "KCtl fields drifted");
     assert_eq!(KWhoKey::FIELDS, KWHOKEY_WANT, "KWhoKey fields drifted");
     assert_eq!(VWho::FIELDS, VWHO_WANT, "VWho fields drifted");
-    assert_eq!(VParams::FIELDS, VPARAMS_WANT, "VParams fields drifted");
     assert_eq!(VKeyLen::FIELDS, VKEYLEN_WANT, "VKeyLen fields drifted");
     assert_eq!(KCtxKey::FIELDS, KCTXKEY_WANT, "KCtxKey fields drifted");
     assert_eq!(VCtx::FIELDS, VCTX_WANT, "VCtx fields drifted");
@@ -220,7 +212,6 @@ fn allowlist_field_set_matches_docs() {
         ("KCtl", KCtl::FIELDS),
         ("KWhoKey", KWhoKey::FIELDS),
         ("VWho", VWho::FIELDS),
-        ("VParams", VParams::FIELDS),
         ("VKeyLen", VKeyLen::FIELDS),
         ("KCtxKey", KCtxKey::FIELDS),
         ("VCtx", VCtx::FIELDS),
@@ -267,12 +258,7 @@ fn field_lists_match_declarations() {
         task_real_parent,
         task_tgid,
         task_comm,
-        cra_blocksize,
-        cra_ivsize,
-        cra_min_keysize,
-        cra_max_keysize,
         parent_ok,
-        params_ok,
         _pad2,
         task_start_off,
         start_ok,
@@ -282,7 +268,6 @@ fn field_lists_match_declarations() {
         _pad4,
         alg_name_len,
         alg_drv_len,
-        type_tfmsize_off,
         aead_assoclen_off,
         aead_authsize_off,
         aead_base_off,
@@ -309,12 +294,7 @@ fn field_lists_match_declarations() {
         task_real_parent,
         task_tgid,
         task_comm,
-        cra_blocksize,
-        cra_ivsize,
-        cra_min_keysize,
-        cra_max_keysize,
         parent_ok,
-        params_ok,
         _pad2,
         task_start_off,
         start_ok,
@@ -324,7 +304,6 @@ fn field_lists_match_declarations() {
         _pad4,
         alg_name_len,
         alg_drv_len,
-        type_tfmsize_off,
         aead_assoclen_off,
         aead_authsize_off,
         aead_base_off,
@@ -407,13 +386,6 @@ fn field_lists_match_declarations() {
         leader_comm,
         caller,
     );
-    let VParams {
-        blocksize,
-        ivsize,
-        min_keysize,
-        max_keysize,
-    } = VParams::default();
-    let _ = (blocksize, ivsize, min_keysize, max_keysize);
     let LEdge {
         magic,
         version,

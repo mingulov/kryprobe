@@ -39,30 +39,13 @@ pub struct MapDims {
 }
 
 /// Frozen kcrypto maps, in creation order. Asserted against the object.
-///
-/// The exact Task-2 contract (`KConfig` 124B per C2 + the K4-fix3
-/// `shash_base` word + the D3 `akcipher_base` word + the
-/// `type_tfmsize_off` word + the K5 attribution tail + the ctx-v1
-/// lifetime pair + the R4-M1 scan-bounds pair + the v0.5.0 P2/P3
-/// AEAD-length/frontend-base tail, `KAgg` 260B, `VAgg` 120B —
-/// `planning/kryprobe-phaseK1-sensor-plan.md` Task 2) plus the four K5
-/// attribution maps (`KWHO`/`KSTACK`/`KERR`/`KPARAMS` —
-/// `planning/kryprobe-phaseK5-attribution-token-design.md` §2.1) plus
-/// the v0.5.0 P2 `KKEYLEN` setkey-length map plus
-/// the fix-wave `KDROPS` pre-`KTOT` site counters (G-C1) plus the five
-/// ctx-v1 maps (`KCTX`/`KCTX_DROPS`/`KCTLCLOSED`/`KCTXOVF`/`KCTLCOUNT`
-/// — ADR-0008/ADR-0009, `VCtx` 112B with the v0.5.0 P3 AEAD tail)
-/// plus the F02 `KATTRLOSS` WHO-loss flag
-/// (BPF2: loss indication independent of `KIDN` capacity) plus the
-/// tier-2 C5 `KQSKIP` queued-omission counter;
-/// names dot-free per R3 (`evidence/k0/P1-attach-matrix.txt`).
 pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
     (
         "KCFG",
         MapDims {
             map_type: 2,
             key_size: 4,
-            value_size: 132,
+            value_size: 112,
             max_entries: 1,
         },
     ),
@@ -126,15 +109,6 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             map_type: 1,
             key_size: 8,
             value_size: 4,
-            max_entries: KAGG_MAX_ENTRIES,
-        },
-    ),
-    (
-        "KPARAMS",
-        MapDims {
-            map_type: 1,
-            key_size: 8,
-            value_size: 16,
             max_entries: KAGG_MAX_ENTRIES,
         },
     ),
@@ -538,8 +512,6 @@ pub struct KcryptoMaps {
     pub stack: OwnedFd,
     /// `KERR` (first errno per row hash).
     pub err: OwnedFd,
-    /// `KPARAMS` (crypto params per row hash).
-    pub params: OwnedFd,
     /// `KKEYLEN` (v0.5.0 P2 setkey-length state per identity hash).
     pub keylen: OwnedFd,
     /// `KKEYAT` (where a driver keeps the length of a key, per row hash).

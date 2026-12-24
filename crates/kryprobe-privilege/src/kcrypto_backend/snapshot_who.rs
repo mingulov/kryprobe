@@ -5,8 +5,7 @@ use super::SnapshotError;
 use crate::btf_resolve::ConfiguredKcrypto;
 use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
 use kryprobe_abi::kcrypto_agg::{
-    KATTRLOSS_SLOTS, KQSKIP_SLOTS, KWhoKey, VParams, VWho, kattrloss_fold, kqskip_fold,
-    try_fold_vwho_bytes, vparams_from_bytes,
+    KATTRLOSS_SLOTS, KQSKIP_SLOTS, KWhoKey, VWho, kattrloss_fold, kqskip_fold, try_fold_vwho_bytes,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTX_KEY_SIZE, kctx_key_from_bytes};
 use std::collections::HashMap;
@@ -17,7 +16,7 @@ use std::collections::hash_map::Entry;
 // ---------------------------------------------------------------------------
 
 /// One snapshotted caller-identity row: the folded `KWHO` value plus its
-/// joins (`KSTACK` frames, first errno, crypto params). Task 4 decodes
+/// joins (`KSTACK` frames, first errno). Task 4 decodes
 /// these into `row="who"` observations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhoSnapshot {
@@ -34,9 +33,6 @@ pub struct WhoSnapshot {
     /// Keyed by crypto identity alone: the failure may originate from a
     /// different TGID sharing this `kh` (audit X3, documented trade-off).
     pub first_errno: Option<i32>,
-    /// Crypto params for `key.kh` (`None` when `KPARAMS` has no row —
-    /// params chase skipped or `alg == 0`).
-    pub params: Option<VParams>,
 }
 
 /// Fold per-CPU `VWho` lanes into one qualified total (the checked
@@ -147,8 +143,8 @@ pub(crate) fn read_kqskip(maps: &ConfiguredKcrypto) -> Result<u64, SnapshotError
     Ok(kqskip_fold(&values))
 }
 
-/// Joined attribution for one who row: the three map joins
-/// (`KSTACK`/`KERR`/`KPARAMS`) factored out so quiescent rows reuse
+/// Joined attribution for one who row: the two map joins
+/// (`KSTACK`/`KERR`) factored out so quiescent rows reuse
 /// them from [`WhoCache`] instead of re-reading the maps (H4).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WhoJoins {
@@ -156,13 +152,11 @@ pub struct WhoJoins {
     pub stack_ips: Vec<u64>,
     /// First nonzero return for the row hash.
     pub first_errno: Option<i32>,
-    /// Crypto params for the row hash.
-    pub params: Option<VParams>,
 }
 
 /// Cross-tick who-join cache (H4): one entry per live `(kh, tgid)`
 /// key, each pinned to the `(last_ns, stack)` it was joined at. A
-/// hit reuses the joins (skips 3 map reads); any advance rejoins. The
+/// hit reuses the joins (skips both map reads); any advance rejoins. The
 /// entry count is bounded by the live `KWHO` key set (≤16,384
 /// entries); dead keys linger until the session ends (bounded, small:
 /// ~100B per entry worst case).
@@ -171,7 +165,7 @@ pub struct WhoJoins {
 /// time) AND the stack id to be unchanged. Any new who-event for the
 /// key advances `last_ns` (folded max), so a hit implies an unchanged
 /// `KWHO` entry (tgid-recycle safe: recycled tgids with new activity
-/// advance the stamp). `KERR`/`KPARAMS` are different: they key on
+/// advance the stamp). `KERR` are different: they key on
 /// `kh` alone, so another process can insert the row after this one
 /// went quiet. Both insert once and never change a row, so a present
 /// join stays valid while an absent one must be looked up again.
@@ -205,27 +199,26 @@ impl WhoCache {
 
     /// Joins for the row `(kh, tgid)` stamped `(last_ns, stack)`,
     /// reading the maps only for what the cache cannot answer: an
-    /// unchanged row keeps its stack, but a `KERR`/`KPARAMS` row that
+    /// unchanged row keeps its stack, but a `KERR` row that
     /// was absent is looked up again (see the struct docs).
     fn joins_for<E>(
         &mut self,
         (kh, tgid): (u64, u32),
         (last_ns, stack): (u64, i32),
         join_stack: impl FnOnce() -> Result<Vec<u64>, E>,
-        join_err_params: impl FnOnce() -> Result<(Option<i32>, Option<VParams>), E>,
+        join_err: impl FnOnce() -> Result<Option<i32>, E>,
     ) -> Result<WhoJoins, E> {
         let stack_ips = match self.lookup(kh, tgid, last_ns, stack) {
-            Some(joins) if joins.first_errno.is_some() && joins.params.is_some() => {
+            Some(joins) if joins.first_errno.is_some() => {
                 return Ok(joins);
             }
             Some(joins) => joins.stack_ips,
             None => join_stack()?,
         };
-        let (first_errno, params) = join_err_params()?;
+        let first_errno = join_err()?;
         let joins = WhoJoins {
             stack_ips,
             first_errno,
-            params,
         };
         self.store(kh, tgid, last_ns, stack, joins.clone());
         Ok(joins)
@@ -239,12 +232,12 @@ impl WhoCache {
 }
 
 /// Snapshot the K5 attribution maps of a configured sensor: full `KWHO`
-/// walk (key iteration + percpu fold) with per-row `KSTACK`/`KERR`/
-/// `KPARAMS` joins, plus the `KATTRLOSS` insert-loss flag. Map order.
+/// walk (key iteration + percpu fold) with per-row `KSTACK`/`KERR`
+/// joins, plus the `KATTRLOSS` insert-loss flag. Map order.
 ///
 /// Join-miss discipline (fail-soft, never fatal): a negative `stack`
 /// (raw helper errno — no `KSTACK` row) or an absent `KSTACK` row yields
-/// empty `stack_ips`; an absent `KERR`/`KPARAMS` row yields `None`.
+/// empty `stack_ips`; an absent `KERR` row yields `None`.
 /// `KSTACK` join for one stack id: kernel stack IPs, truncated at
 /// the first zero; empty when the id is negative or the row is
 /// absent. Other map errors fail loud.
@@ -268,13 +261,9 @@ pub(super) fn join_stack(maps: &ConfiguredKcrypto, stack: i32) -> Result<Vec<u64
     }
 }
 
-/// `KERR` + `KPARAMS` joins for one row hash: first errno + crypto
-/// params (`None` each when the row is absent). Other map errors, or
-/// a present-but-undecodable value, fail loud.
-fn join_err_params(
-    maps: &ConfiguredKcrypto,
-    kh: u64,
-) -> Result<(Option<i32>, Option<VParams>), MapOpsError> {
+/// `KERR` join for one row hash: the first errno, `None` when the row is
+/// absent. Other map errors, or a present-but-undecodable value, fail loud.
+fn join_err(maps: &ConfiguredKcrypto, kh: u64) -> Result<Option<i32>, MapOpsError> {
     // SAFETY: KERR is HashMap<u64, i32>; value_len 4 is exact.
     let first_errno = match unsafe {
         map_lookup_bytes(
@@ -294,26 +283,7 @@ fn join_err_params(
         Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => None,
         Err(err) => return Err(err),
     };
-    // SAFETY: KPARAMS is HashMap<u64, VParams>; VParams is 16B
-    // (vparams_from_bytes).
-    let params = match unsafe {
-        map_lookup_bytes(
-            &maps.loaded.maps.params,
-            &kh.to_le_bytes(),
-            16,
-            "snapshot/who-params",
-        )
-    } {
-        Ok(raw) => Some(
-            vparams_from_bytes(&raw).ok_or_else(|| MapOpsError::LookupFailed {
-                stage: "snapshot/who-params".to_owned(),
-                errno: libc::EBADMSG,
-            })?,
-        ),
-        Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => None,
-        Err(err) => return Err(err),
-    };
-    Ok((first_errno, params))
+    Ok(first_errno)
 }
 
 /// Structural failures (unverified topology, walk errors, undecodable lanes)
@@ -326,7 +296,7 @@ pub fn snapshot_who(maps: &ConfiguredKcrypto) -> Result<(Vec<WhoSnapshot>, u64),
 /// [`snapshot_who`] with a caller-held join cache (H4): quiescent
 /// rows skip every join already answered; the rest join through the
 /// within-tick `kh` dedup (same crypto identity across tgids looks
-/// up `KERR`/`KPARAMS` once per tick, not once per row). Fold the raw per-CPU
+/// up `KERR` once per tick, not once per row). Fold the raw per-CPU
 /// slice directly without materializing a second array of caller identities.
 pub fn snapshot_who_cached(
     maps: &ConfiguredKcrypto,
@@ -392,19 +362,18 @@ pub fn snapshot_who_cached(
         key = Some(k);
     }
     let mut out = Vec::with_capacity(callers.len());
-    let mut tick_err: HashMap<u64, (Option<i32>, Option<VParams>)> = HashMap::new();
+    let mut tick_err: HashMap<u64, Option<i32>> = HashMap::new();
     for (who_key, val) in callers {
         let joins = cache.joins_for(
             (who_key.kh, who_key.tgid),
             (val.last_ns, val.stack),
             || join_stack(maps, val.stack),
-            // `KERR`/`KPARAMS` key on `kh` alone: rows sharing one
-            // crypto identity across tgids share these joins within
-            // the tick.
+            // `KERR` keys on `kh` alone: rows with one crypto identity
+            // share this join within the tick.
             || match tick_err.get(&who_key.kh) {
                 Some(cached) => Ok(*cached),
                 None => {
-                    let joined = join_err_params(maps, who_key.kh)?;
+                    let joined = join_err(maps, who_key.kh)?;
                     tick_err.insert(who_key.kh, joined);
                     Ok(joined)
                 }
@@ -415,7 +384,6 @@ pub fn snapshot_who_cached(
             val,
             stack_ips: joins.stack_ips,
             first_errno: joins.first_errno,
-            params: joins.params,
         });
     }
     let drops = read_kwho_drops(maps)?;
@@ -428,24 +396,23 @@ mod tests {
 
     #[test]
     fn quiet_row_picks_up_joins_inserted_after_it_went_quiet() {
-        // `KERR`/`KPARAMS` key on the crypto identity alone: another
-        // process using the same algorithm can record the first errno
-        // (or the params) long after this caller's last event, so an
-        // absent join must never be served from the cache.
+        // `KERR` keys on the crypto identity alone: another process using
+        // the same algorithm can record the first errno long after this
+        // caller's last event, so an absent join must never be served from
+        // the cache.
         let (key, stamp) = ((7, 42), (100, 3));
-        let params = VParams::default();
         let mut cache = WhoCache::new();
         let first = cache
-            .joins_for::<()>(key, stamp, || Ok(vec![0xfff0]), || Ok((None, None)))
+            .joins_for::<()>(key, stamp, || Ok(vec![0xfff0]), || Ok(None))
             .unwrap();
-        assert_eq!((first.first_errno, first.params), (None, None));
+        assert_eq!(first.first_errno, None);
 
         let no_stack = || -> Result<Vec<u64>, ()> { panic!("a quiet row keeps its stack") };
         let later = cache
-            .joins_for(key, stamp, no_stack, || Ok((Some(-22), Some(params))))
+            .joins_for(key, stamp, no_stack, || Ok(Some(-22)))
             .unwrap();
         assert_eq!(later.stack_ips, vec![0xfff0]);
-        assert_eq!((later.first_errno, later.params), (Some(-22), Some(params)));
+        assert_eq!(later.first_errno, Some(-22));
 
         // Both maps insert once and never change a row, so a complete
         // join needs no further read.

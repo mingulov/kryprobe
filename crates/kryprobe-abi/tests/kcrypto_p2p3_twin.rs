@@ -62,8 +62,8 @@ fn bpf_kconfig_carries_p2p3_tail_in_order() {
         at += found + field.len();
     }
     assert!(
-        src.contains("const _: () = assert!(size_of::<KConfig>() == 132);"),
-        "BPF twin must pin KConfig at 132B"
+        src.contains("const _: () = assert!(size_of::<KConfig>() == 112);"),
+        "BPF twin must pin KConfig at 112B"
     );
 }
 

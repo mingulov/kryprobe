@@ -93,7 +93,7 @@ use crate::mapops::MapOpsError;
 use kryprobe_abi::kcrypto_agg::{
     KCTX_PROC, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK,
     KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT,
-    KOP_RESET, KOP_UPDATE, KRES_OK, VParams, VWho,
+    KOP_RESET, KOP_UPDATE, KRES_OK, VWho,
 };
 use kryprobe_core::backend::{
     Backend, BackendCapabilities, BackendPlan, BackendRegistry, BackendSummary, ConfigureContext,
@@ -1339,7 +1339,6 @@ mod tests {
         let joins = WhoJoins {
             stack_ips: vec![0xfff0, 0xfff1],
             first_errno: Some(-2),
-            params: Some(VParams::default()),
         };
         assert_eq!(cache.lookup(7, 42, 100, 3), None, "cold miss");
         cache.store(7, 42, 100, 3, joins.clone());
@@ -1423,7 +1422,6 @@ mod tests {
                     who: fd(),
                     stack: fd(),
                     err: fd(),
-                    params: fd(),
                     keylen: fd(),
                     key_at: fd(),
                     drops: fd(),

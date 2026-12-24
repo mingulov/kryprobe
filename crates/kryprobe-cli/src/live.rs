@@ -6509,7 +6509,6 @@ mod tests {
             val: Default::default(),
             stack_ips: Vec::new(),
             first_errno: None,
-            params: None,
         };
         let obs = || observation_for_who(&who, issuer.issue().expect("id"), &table);
         let (a1, b1, a2) = (obs(), obs(), obs());

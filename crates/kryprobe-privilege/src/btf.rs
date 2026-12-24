@@ -583,8 +583,7 @@ impl<'a> Btf<'a> {
         }
         self.prove_char_leaf(self.chase_wrappers(ptr.size_or_type)?, name)?;
         // Return: any pointer (the row classifies `ERR_PTR` by
-        // address range — a `struct crypto_tfm *` return rows
-        // fine; only the `+tfmsize` chase needs `void *`).
+        // address range).
         let ret = proto.size_or_type;
         if ret == 0 {
             return Err(bad_proto("return is VOID, not a pointer".to_owned()));
@@ -592,60 +591,6 @@ impl<'a> Btf<'a> {
         let rec = self.rec(self.chase_wrappers(ret)?)?;
         if rec.kind != KIND_PTR {
             return Err(bad_proto("return is not a pointer".to_owned()));
-        }
-        Ok(id)
-    }
-
-    /// FUNC id of `crypto_alloc_tfm_node` proven to be the exact
-    /// allocation shape `void *(const char *, const struct
-    /// crypto_type *, u32, u32, int)` (params provenance for the
-    /// D3 `frontend->tfmsize` chase): the row shape above, PLUS
-    /// arg1 a pointer at STRUCT `crypto_type` bound to the SAME
-    /// first definition the `tfmsize` offset resolves from
-    /// (R2-M1: a rival same-named STRUCT refuses), and a `void *`
-    /// return (BTF void is id 0 — a `struct crypto_tfm *` return
-    /// would hand the chase an already-adjusted address). Args
-    /// 2-4 (`type`, `mask`, `node`) are unread by the BPF and
-    /// unpinned beyond the arity gate. A drifted shape fails the
-    /// params group (fail-soft: rows flow, params omitted), never
-    /// the bring-up.
-    pub(crate) fn alloc_tfm_node_proto_id(&self) -> Result<u32, BtfError> {
-        let name = "crypto_alloc_tfm_node";
-        let bad_proto = |reason: String| BtfError::BadPrototype {
-            name: name.to_owned(),
-            reason,
-        };
-        // Row shape first (identical reasons — the enrichment
-        // proof implies the row proof).
-        let id = self.alloc_row_proto_id()?;
-        let target = self.rec(id)?.size_or_type;
-        let proto = self.rec(target)?;
-        // arg1: frontend pointer at THE `crypto_type` (the same
-        // first definition `member_u32_in` binds `tfmsize`
-        // from — id equality is the R2-M1 rival check).
-        let ctype_entry = self.find_struct("crypto_type")?;
-        let arg1 = read_u32(self.bytes, proto.aux_at + 12, "proto arg1 type")?;
-        let frontend = self.rec(self.chase_wrappers(arg1)?)?;
-        if frontend.kind != KIND_PTR {
-            return Err(bad_proto("arg1 is not a pointer".to_owned()));
-        }
-        let frontend_id = self.chase_wrappers(frontend.size_or_type)?;
-        if frontend_id != ctype_entry {
-            return Err(bad_proto(
-                "arg1 does not point at STRUCT crypto_type".to_owned(),
-            ));
-        }
-        // Return: the `void *` mem base (tier-2 C2: a bare
-        // pointer check would accept a `struct crypto_tfm *`
-        // return — an already-adjusted address the `+tfmsize`
-        // chase would corrupt. BTF void is always id 0, so the
-        // kernel-exact shape is one comparison). The row proof
-        // above already established POINTER; only the pointee is
-        // new here.
-        let ret = proto.size_or_type;
-        let rec = self.rec(self.chase_wrappers(ret)?)?;
-        if rec.size_or_type != 0 {
-            return Err(bad_proto("return is not a void pointer".to_owned()));
         }
         Ok(id)
     }
@@ -3798,19 +3743,17 @@ mod tests {
         );
     }
 
-    /// `crypto_alloc_tfm_node` fixture with shape knobs for the
-    /// params-provenance validator
-    /// ([`Btf::alloc_tfm_node_proto_id`]): `arg0_ptr` false makes
-    /// arg0 a bare INT (non-pointer); `arg1` selects the
-    /// frontend shape (0 = PTR at the bound `crypto_type`
-    /// entry, 1 = bare INT, 2 = PTR at STRUCT `crypto_tfm`,
-    /// 3 = PTR at a rival second `crypto_type` STRUCT);
-    /// `ret` selects the return (0 = `void *`, 1 = VOID,
-    /// 2 = INT, 3 = PTR at STRUCT `crypto_type` — the
-    /// already-adjusted drift twin);
-    /// `nargs` is the prototype arity (5 accepts; anything
-    /// else refuses at the arity gate).
-    fn alloc_tfm_node_image_shaped(arg0_ptr: bool, arg1: u32, ret: u32, nargs: u32) -> Vec<u8> {
+    /// `crypto_alloc_tfm_node` with other shapes for
+    /// [`Btf::alloc_row_proto_id`]: `arg0_ptr` false makes arg0 a bare INT;
+    /// `arg1_ptr` false the same for the frontend; `ret` selects the return
+    /// (0 = `void *`, 1 = VOID, 2 = INT, 3 = PTR at STRUCT `crypto_type`);
+    /// `nargs` is the number of arguments (only 5 is right).
+    fn alloc_tfm_node_image_shaped(
+        arg0_ptr: bool,
+        arg1_ptr: bool,
+        ret: u32,
+        nargs: u32,
+    ) -> Vec<u8> {
         let mut img = Img::new();
         let anon = img.anon();
         let ctype_name = img.str("crypto_type");
@@ -3826,19 +3769,10 @@ mod tests {
         } else {
             u8_id
         };
-        let frontend = match arg1 {
-            1 => u8_id,
-            2 => {
-                let tfm_name = img.str("crypto_tfm");
-                let tfm_entry = img.rec(tfm_name, KIND_STRUCT, 0, 64, &[]);
-                img.rec(anon, KIND_PTR, 0, tfm_entry, &[])
-            }
-            3 => {
-                let rival_name = img.str("crypto_type");
-                let rival_entry = img.rec(rival_name, KIND_STRUCT, 0, 64, &[]);
-                img.rec(anon, KIND_PTR, 0, rival_entry, &[])
-            }
-            _ => img.rec(anon, KIND_PTR, 0, ctype_entry, &[]),
+        let frontend = if arg1_ptr {
+            img.rec(anon, KIND_PTR, 0, ctype_entry, &[])
+        } else {
+            u8_id
         };
         let mut args = vec![
             (0, name),
@@ -3867,145 +3801,31 @@ mod tests {
     }
 
     #[test]
-    fn alloc_tfm_node_exact_shape_accepts() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        btf.alloc_tfm_node_proto_id()
-            .expect("exact alloc shape validates");
-    }
-
-    #[test]
-    fn alloc_tfm_node_wrong_arity_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 4);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        let err = btf
-            .alloc_tfm_node_proto_id()
-            .expect_err("4-arg alloc prototype must refuse");
-        assert!(
-            matches!(err, BtfError::BadPrototype { ref reason, .. }
-                if reason.contains("want exactly 5")),
-            "arity-specific refusal: {err:?}"
-        );
-    }
-
-    #[test]
-    fn alloc_tfm_node_nonpointer_name_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(false, 0, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_nonpointer_frontend_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 1, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_wrong_frontend_struct_refuses() {
-        // arg1 at STRUCT `crypto_tfm` (not `crypto_type`): the
-        // `tfmsize` read would land in the wrong object.
-        let bytes = alloc_tfm_node_image_shaped(true, 2, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_rival_frontend_refuses() {
-        // R2-M1: arg1 at the SECOND same-named STRUCT while the
-        // bound entry is the first — refuses by id inequality.
-        let bytes = alloc_tfm_node_image_shaped(true, 3, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_void_return_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 1, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_nonpointer_return_refuses() {
-        // The mem base must arrive as a pointer: an INT return
-        // would add `tfmsize` to a scalar.
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 2, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_struct_return_refuses() {
-        // Tier-2 C2: the return must be `void *` — a STRUCT
-        // pointee (e.g. an already-adjusted `crypto_tfm *`) would
-        // hand the `+tfmsize` chase a wrong base.
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 3, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        let err = btf
-            .alloc_tfm_node_proto_id()
-            .expect_err("struct return must refuse");
-        assert!(
-            matches!(err, BtfError::BadPrototype { ref reason, .. }
-                if reason.contains("not a void pointer")),
-            "pointee-specific refusal: {err:?}"
-        );
-    }
-
-    #[test]
     fn alloc_row_exact_shape_accepts() {
-        // Tier-2 C3 BLOCKER: the row proof accepts the exact
-        // shape (it implies nothing about arg1/`void *` — those
-        // stay in the enrichment proof).
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 5);
+        let bytes = alloc_tfm_node_image_shaped(true, true, 0, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         btf.alloc_row_proto_id().expect("exact row shape validates");
     }
 
     #[test]
     fn alloc_row_struct_return_accepts() {
-        // Row/enrichment separation: a STRUCT-pointee return
-        // rows fine (`ERR_PTR` is an address-range check) — the
-        // row proof accepts what the enrichment proof refuses
-        // (see `alloc_tfm_node_struct_return_refuses`).
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 3, 5);
+        // `ERR_PTR` is an address-range check: any pointer will do.
+        let bytes = alloc_tfm_node_image_shaped(true, true, 3, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         btf.alloc_row_proto_id().expect("any pointer return rows");
     }
 
     #[test]
     fn alloc_row_ignores_frontend() {
-        // arg1 is unread by the row (name copy + return
-        // classification only): a non-pointer arg1 still rows —
-        // the enrichment proof refuses it (see
-        // `alloc_tfm_node_nonpointer_frontend_refuses`).
-        let bytes = alloc_tfm_node_image_shaped(true, 1, 0, 5);
+        // The sensor does not read arg1, so its type does not matter.
+        let bytes = alloc_tfm_node_image_shaped(true, false, 0, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         btf.alloc_row_proto_id().expect("arg1 unpinned for the row");
     }
 
     #[test]
     fn alloc_row_void_return_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 1, 5);
+        let bytes = alloc_tfm_node_image_shaped(true, true, 1, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
             .alloc_row_proto_id()
@@ -4019,7 +3839,7 @@ mod tests {
 
     #[test]
     fn alloc_row_nonpointer_return_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 2, 5);
+        let bytes = alloc_tfm_node_image_shaped(true, true, 2, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
             .alloc_row_proto_id()
@@ -4033,7 +3853,7 @@ mod tests {
 
     #[test]
     fn alloc_row_nonpointer_name_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(false, 0, 0, 5);
+        let bytes = alloc_tfm_node_image_shaped(false, true, 0, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         assert!(matches!(
             btf.alloc_row_proto_id(),
@@ -4043,7 +3863,7 @@ mod tests {
 
     #[test]
     fn alloc_row_wrong_arity_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 4);
+        let bytes = alloc_tfm_node_image_shaped(true, true, 0, 4);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
             .alloc_row_proto_id()

@@ -5895,7 +5895,6 @@ mod tests {
             },
             stack_ips: Vec::new(),
             first_errno: None,
-            params: None,
         };
         let snapshot = kryprobe_privilege::kcrypto_snapshot::SnapshotRows {
             rows: vec![

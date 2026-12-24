@@ -135,7 +135,6 @@ fn payload_contract_producer_emits_pinned_shapes() {
         val: Default::default(),
         stack_ips: Vec::new(),
         first_errno: None,
-        params: None,
     };
     let bare_obs = kryprobe_privilege::kcrypto_backend::observation_for_who(
         &bare,
@@ -156,7 +155,6 @@ fn payload_contract_producer_emits_pinned_shapes() {
         val: full_val,
         stack_ips: vec![0xffffffff81001500],
         first_errno: Some(-5),
-        params: Some(kryprobe_abi::kcrypto_agg::VParams::default()),
     };
     let full_obs = kryprobe_privilege::kcrypto_backend::observation_for_who(
         &full,

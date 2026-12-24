@@ -351,14 +351,11 @@ fn render_first_errno(first_errno: Option<i32>) -> Option<i32> {
 /// (`ppid`/`pcomm`), `stack` (`{id, frames: [{ip, sym|null}]}`,
 /// symbolized through a shared [`SymTable`](crate::kallsyms::SymTable)),
 /// `origin` (what made the first call, `null` without a stack), tallies
-/// (`calls`/`first_ns`/`last_ns`), crypto params
-/// (`blocksize`/`ivsize`/`min_keysize`/`max_keysize`), `first_errno`.
+/// (`calls`/`first_ns`/`last_ns`), `first_errno`.
 ///
 /// Omit-when-unresolved (never zero-filled in output): parent keys drop
 /// when `ppid` is 0 with an all-zero `pcomm` (the BPF writes
-/// both-or-neither, gated on `parent_ok`); params keys drop when `params`
-/// is `None` (the BPF inserts `KPARAMS` iff `params_ok`, so an absent row
-/// is unresolved); `first_errno` follows [`render_first_errno`]. A call in a
+/// both-or-neither, gated on `parent_ok`); `first_errno` follows [`render_first_errno`]. A call in a
 /// softirq has no caller: `uid` is `null`, `tgid` and `cgroup` are 0 and
 /// `comm` is empty. The
 /// `stack` block is never gated (a negative `id` is the raw helper errno
@@ -394,12 +391,6 @@ pub fn observation_for_who(
     if parent_resolved {
         payload["ppid"] = json!(who.val.ppid);
         payload["pcomm"] = json!(comm_str(&who.val.pcomm));
-    }
-    if let Some(params) = &who.params {
-        payload["blocksize"] = json!(params.blocksize);
-        payload["ivsize"] = json!(params.ivsize);
-        payload["min_keysize"] = json!(params.min_keysize);
-        payload["max_keysize"] = json!(params.max_keysize);
     }
     if let Some(errno) = render_first_errno(who.first_errno) {
         payload["first_errno"] = json!(errno);
@@ -457,7 +448,6 @@ mod tests {
             },
             stack_ips: Vec::new(),
             first_errno: None,
-            params: None,
         };
         let table = SymTable::default();
         let obs = observation_for_who(&who, ObservationId::new(5), &table);

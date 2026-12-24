@@ -94,14 +94,6 @@ pub const ORIGIN: &str = "origin";
 pub const PPID: &str = "ppid";
 /// Parent command name (who, resolved only).
 pub const PCOMM: &str = "pcomm";
-/// Crypto block size (who, params resolved only).
-pub const BLOCKSIZE: &str = "blocksize";
-/// Crypto IV size (who, params resolved only).
-pub const IVSIZE: &str = "ivsize";
-/// Minimum key size (who, params resolved only).
-pub const MIN_KEYSIZE: &str = "min_keysize";
-/// Maximum key size (who, params resolved only).
-pub const MAX_KEYSIZE: &str = "max_keysize";
 /// First non-queued errno (who, rendered only).
 pub const FIRST_ERRNO: &str = "first_errno";
 /// Capture profile on every row: which capture produced it.
@@ -242,15 +234,7 @@ pub const WHO_KEYS: &[&str] = &[
 ];
 
 /// Who rows: emitted only when resolved.
-pub const WHO_OPTIONAL_KEYS: &[&str] = &[
-    PPID,
-    PCOMM,
-    BLOCKSIZE,
-    IVSIZE,
-    MIN_KEYSIZE,
-    MAX_KEYSIZE,
-    FIRST_ERRNO,
-];
+pub const WHO_OPTIONAL_KEYS: &[&str] = &[PPID, PCOMM, FIRST_ERRNO];
 
 /// Lifecycle rows: always emitted, nothing optional (T06; P6r2/N9
 /// adds the family + qualified length words — null when unknown;
@@ -342,10 +326,6 @@ pub const VOCAB: &[&str] = &[
     SYM,
     PPID,
     PCOMM,
-    BLOCKSIZE,
-    IVSIZE,
-    MIN_KEYSIZE,
-    MAX_KEYSIZE,
     FIRST_ERRNO,
     CAPTURE_PROFILE,
     COUNT_UNIT,

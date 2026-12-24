@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! KryProbe BPF kcrypto sensor (K1 Task 2): 9 fexit programs + aggregate
 //! maps + control ring + K5 caller-attribution maps (`KWHO`/`KSTACK`/
-//! `KERR`/`KPARAMS`).
+//! `KERR`).
 //!
 //! Each program observes one kernel crypto call at function EXIT: it
 //! reads the return value (validated fexit trampoline slot), chases the request/tfm
@@ -232,16 +232,8 @@ const MAX_ERRNO: u64 = 4095;
 // Twinned structs (mirror: kryprobe-abi/src/kcrypto_agg.rs)
 // ---------------------------------------------------------------------------
 
-/// `KCFG` value: the K1 offsets, kthread flag, and the
-/// akcipher base link (44B head, offsets unchanged), the 8 K5
-/// attribution offsets with
-/// `parent_ok`/`params_ok` and pad (76B), the ctx-v1 lifetime offset
-/// with `start_ok` and pad (84B), the ctx-v1 group-leader offset
-/// with `gl_ok` and pad (92B), the R4-M1 name-scan bounds, the
-/// `crypto_type.tfmsize` member offset (104B), and the v0.5.0 P2/P3
-/// AEAD-length + frontend-base offsets with their resolution gates
-/// (124B), and two offsets for key lengths and queued requests (132B total).
-/// Append-only: every earlier offset is unchanged.
+/// `KCFG` value: what the loader found out about the running kernel. Offsets
+/// are in bytes; a flag next to them says whether they are known.
 #[repr(C)]
 pub struct KConfig {
     pub sk_req_base: u32,
@@ -258,13 +250,9 @@ pub struct KConfig {
     pub task_real_parent: u32,
     pub task_tgid: u32,
     pub task_comm: u32,
-    pub cra_blocksize: u32,
-    pub cra_ivsize: u32,
-    pub cra_min_keysize: u32,
-    pub cra_max_keysize: u32,
     pub parent_ok: u8,
-    pub params_ok: u8,
-    pub _pad2: [u8; 2],
+    /// Reserved, zero.
+    pub _pad2: [u8; 3],
     /// `task_struct.start_time` (bytes; ctx-v1 lifetime discriminator —
     /// read from the group leader, see below).
     pub task_start_off: u32,
@@ -289,11 +277,6 @@ pub struct KConfig {
     /// `crypto_alg.cra_driver_name` extent (bytes, loader-clamped
     /// to 128): the R5-M1 read bound for the driver copy.
     pub alg_drv_len: u32,
-    /// `crypto_type.tfmsize` member offset (bytes; the alloc chase
-    /// reads the frontend's `tfmsize` here — the returned pointer
-    /// is the frontend-tfm start, `tfmsize` bytes before the
-    /// `crypto_tfm`).
-    pub type_tfmsize_off: u32,
     /// `aead_request.assoclen` (bytes; v0.5.0 P3).
     pub aead_assoclen_off: u32,
     /// `crypto_aead.authsize`, frontend-relative (bytes; v0.5.0 P3).
@@ -385,15 +368,6 @@ pub struct VWho {
     pub leader_comm: [u8; 16],
     /// Where the call returns to, or 0.
     pub caller: u64,
-}
-
-/// `KPARAMS` value: per-`kh` crypto parameters (16B).
-#[repr(C)]
-pub struct VParams {
-    pub blocksize: u32,
-    pub ivsize: u32,
-    pub min_keysize: u32,
-    pub max_keysize: u32,
 }
 
 /// Key of `KCTX` and `KWHO`: accounting identity (48B, `repr(C)`, align 8).
@@ -541,20 +515,18 @@ const RETURNS_ERROR: u8 = 1;
 /// True, or false when it failed.
 const RETURNS_BOOL: u8 = 2;
 
-const _: () = assert!(size_of::<KConfig>() == 132);
+const _: () = assert!(size_of::<KConfig>() == 112);
 const _: () = assert!(size_of::<LibraryFunction>() == 24);
 const _: () = assert!(size_of::<KAgg>() == 260);
 const _: () = assert!(size_of::<VAgg>() == 120);
 const _: () = assert!(size_of::<KCtl>() == 48);
 const _: () = assert!(size_of::<VWho>() == 112);
-const _: () = assert!(size_of::<VParams>() == 16);
 const _: () = assert!(size_of::<KCtxKey>() == 48);
 const _: () = assert!(size_of::<VCtx>() == 112);
 const _: () = assert!(size_of::<VKeyLen>() == 32);
 const _: () = assert!(size_of::<VTfmKey>() == 16);
 const _: () = assert!(size_of::<VKeyAt>() == 32);
 const _: () = assert!(size_of::<VQueued>() == 24);
-
 #[map]
 static KCFG: Array<KConfig> = Array::with_max_entries(1, 0);
 /// Twin: `KAGG_MAX_ENTRIES` in `kryprobe-abi/src/kcrypto_agg.rs`.
@@ -582,8 +554,6 @@ static KLIBFN: Array<LibraryFunction> = Array::with_max_entries(192, 0);
 static KSTACK: StackTrace = StackTrace::with_max_entries(1024, 0);
 #[map]
 static KERR: HashMap<u64, i32> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
-#[map]
-static KPARAMS: HashMap<u64, VParams> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 // v0.5.0 P2: per-identity setkey-length state, written by the setkey
 // fexit legs only. Per-CPU: two CPUs setting different lengths at once
 // must not overwrite each other; the host folds the lanes (insert-zero + in-place update; a full map counts
@@ -683,9 +653,7 @@ fn read_u32(addr: u64) -> u32 {
 
 /// Probe-read one `u32`, distinguishing faults (`None`) from a
 /// legitimately-read zero (`Some(0)`) — for reads where 0 is a
-/// meaningful value, not a skip sentinel (tier-2 C2: the alloc
-/// `tfmsize` read, where `ret + 0` is a valid chase base only when
-/// actually read).
+/// meaningful value, not a skip sentinel: the lengths of a request.
 #[inline(always)]
 fn try_read_u32(addr: u64) -> Option<u32> {
     // SAFETY: probe-read faults safely into Err.
@@ -1535,7 +1503,7 @@ fn drop_inc(prog: u32, site: u32) {
     }
 }
 
-/// Attribution-loss flag: `KWHO`/`KERR`/`KPARAMS` insert failed
+/// Attribution-loss flag: `KWHO`/`KERR` insert failed
 /// while the key stayed absent. (Queued chase-skips ride the
 /// separate `KQSKIP` counter — tier-2 C5: an omission attempts
 /// no insertion, so sharing this flag would misreport it.)
@@ -2039,45 +2007,6 @@ unsafe fn who_upsert<T: Tables>(
     }
 }
 
-/// Per-kh crypto params, insert-if-absent (1A-M8): static per alg;
-/// no row when `alg == 0` (e.g. a failed alloc — userspace omits
-/// the keys then, never zero-fills). Reuses the scratch head: the
-/// who value is already copied into the map above.
-///
-/// # Safety
-///
-/// `scratch` @ 0 must span 112 writable bytes; the who init value
-/// there must be dead (copied into the map by the insert).
-#[inline(always)]
-unsafe fn record_params(prog: u32, scratch: *mut u8, kh: u64, alg: u64) {
-    if alg != 0
-        && let Some(row) = KCFG.get(0)
-        && row.params_ok != 0
-        && KPARAMS.get_ptr(kh).is_none()
-    {
-        // SAFETY: `scratch` @ 0 spans 112 bytes; the who init
-        // value above is dead (copied into the map by the
-        // insert).
-        unsafe {
-            let pslot = scratch as *mut VParams;
-            core::ptr::addr_of_mut!((*pslot).blocksize)
-                .write(read_u32(alg.wrapping_add(row.cra_blocksize as u64)));
-            core::ptr::addr_of_mut!((*pslot).ivsize)
-                .write(read_u32(alg.wrapping_add(row.cra_ivsize as u64)));
-            core::ptr::addr_of_mut!((*pslot).min_keysize)
-                .write(read_u32(alg.wrapping_add(row.cra_min_keysize as u64)));
-            core::ptr::addr_of_mut!((*pslot).max_keysize)
-                .write(read_u32(alg.wrapping_add(row.cra_max_keysize as u64)));
-            // SAFETY: fully initialized above.
-            let params_ref: &VParams = &*pslot;
-            let _ = KPARAMS.insert(kh, params_ref, BPF_NOEXIST);
-        }
-        if KPARAMS.get_ptr(kh).is_none() {
-            who_drops_inc(prog);
-        }
-    }
-}
-
 /// First error per kh, insert-if-absent only (1A-M8): callers pass
 /// the raw return only on ERR verdicts (the `observe` gate — a
 /// positive or queued return is not an errno), so every retained
@@ -2117,13 +2046,7 @@ const COMM_AT: usize = KEY_AT + size_of::<KCtxKey>();
 /// [`KEY_AT`].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn who_record<T: Tables>(
-    prog: u32,
-    ctx: *mut c_void,
-    ctx_class: u8,
-    now: u64,
-    scratch: *mut u8,
-) -> bool {
+fn who_record<T: Tables>(prog: u32, ctx: *mut c_void, ctx_class: u8, now: u64, scratch: *mut u8) {
     let named = ctx_class != KCTX_SOFTIRQ;
     // SAFETY: helper with no pointer arguments.
     let pid_tgid = if named { bpf_get_current_pid_tgid() } else { 0 };
@@ -2147,18 +2070,14 @@ fn who_record<T: Tables>(
             update_who_slot(found, pid_tgid, comm, now);
         }
     } else {
-        // Miss: populate the identity + insert (`who_upsert`), then
-        // the per-alg params row; the who value is already copied
-        // into the map when the scratch head is reused.
+        // Miss: populate the identity + insert (`who_upsert`).
         let base = scratch as *mut VWho;
         // SAFETY: `base` is the scratch head (a writable `VWho`);
         // the `key`/`comm` carves are live across the call.
         unsafe {
             who_upsert::<T>(prog, base, ctx, key, named, pid_tgid, comm, now);
         }
-        return true;
     }
-    false
 }
 
 /// Record one QUEUED observation on a raw leg with the identity
@@ -2505,11 +2424,7 @@ fn observe(
     // SAFETY: `slot` spans 264 stack bytes, aligned to 8, with the key of the
     // caller.
     let scratch = slot.as_mut_ptr().cast::<u8>();
-    if who_record::<OfApi>(prog, ctx, ctx_class, now, scratch) {
-        // SAFETY: the caller's name is in the map now, so its 112 bytes are
-        // free again.
-        unsafe { record_params(prog, scratch, kh, alg) };
-    }
+    who_record::<OfApi>(prog, ctx, ctx_class, now, scratch);
     record_kerr(prog, kh, errno);
     0
 }
@@ -2536,7 +2451,6 @@ struct Cfg {
     akcipher_base: u32,
     alg_name_len: u32,
     alg_drv_len: u32,
-    type_tfmsize_off: u32,
 }
 
 /// Load the `KCFG` row into stack scalars (`None` = skipped observation;
@@ -2563,7 +2477,6 @@ fn load_cfg() -> Option<Cfg> {
                 akcipher_base: cfg.akcipher_base,
                 alg_name_len: cfg.alg_name_len,
                 alg_drv_len: cfg.alg_drv_len,
-                type_tfmsize_off: cfg.type_tfmsize_off,
             })
         }
         None => None,
@@ -2601,50 +2514,11 @@ fn kcrypto_alloc_inner(call: Call) -> i32 {
     let ret = call.ret;
     let res = classify_alloc_ptr(ret);
     // First-errno input: the decoded negative errno of an `ERR_PTR`
-    // (else 0 = no record); the params chase runs on the returned tfm
-    // (else 0 = no row).
+    // (else 0 = no record).
     let kerr = if res == KRES_ERR {
         (ret as i64) as i32
     } else {
         0
-    };
-    // `crypto_alloc_tfm_node` returns the frontend-tfm start (`mem`
-    // in `crypto_create_tfm_node`), NOT the `crypto_tfm`: the tfm
-    // sits `frontend->tfmsize` bytes past it (live-proven: destroy
-    // receives `(mem, tfm)` 8 apart on skcipher, and the old
-    // `chase_tfm(ret)` read 0x0 there).
-    // Trust basis: the row identity never depends on this chase
-    // (the alloc row keys on the requested arg0 name, `drv_src ==
-    // 0`); the chase feeds ONLY the miss-only params row. The
-    // chase is pre-gated on `params_ok` (tier-2 C2 BLOCKER): when
-    // the alloc-shape proof fails, NO read runs through arg1 or
-    // `ret + tfmsize` at all (previously the chase ran and only
-    // its consumer was gated). `params_ok` conjoins the proven
-    // `crypto_alloc_tfm_node` shape (arg1 at THE `crypto_type`,
-    // `void *` mem-base return) with the params members and the
-    // exact-unsigned `tfmsize` layout. Drift fails soft
-    // (unproven -> no chase, params omitted, the alloc row still
-    // emitted). The 4-kernel live sensor rows (5.14/6.12/7.3/7.4,
-    // exact alg attribution) are requested-name evidence, NOT
-    // chase proof (tier-2 C3: labels key on arg0) — the chase is
-    // proven by the constructor layout plus the resolver checks
-    // above, and its omission by the KPARAMS contract.
-    // The flag comes from a second `KCFG` lookup (the K5-tail
-    // pattern `who_record` already uses): the per-event `Cfg`
-    // stays 56B and no other leg pays for the alloc gate.
-    let params_ok = KCFG.get(0).map(|row| row.params_ok != 0).unwrap_or(false);
-    let tfm = if res == KRES_ERR || !params_ok {
-        0
-    } else {
-        let frontend: u64 = call.second;
-        // Checked read (tier-2 C2 BLOCKER): a faulted `tfmsize`
-        // read skips enrichment (`alg` 0 — `record_params` needs a
-        // nonzero alg) instead of degrading to a `ret + 0` chase —
-        // 0 is a valid chase base only when actually read.
-        match try_read_u32(frontend.wrapping_add(cfg.type_tfmsize_off as u64)) {
-            Some(t) => ret.wrapping_add(t as u64),
-            None => 0,
-        }
     };
     observe(
         KPROG_ALLOC,
@@ -2656,7 +2530,7 @@ fn kcrypto_alloc_inner(call: Call) -> i32 {
         0,
         &cfg,
         0,
-        chase_tfm(tfm, cfg.tfm_alg),
+        0,
         kerr,
         call.ctx,
         call.caller,

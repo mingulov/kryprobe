@@ -36,8 +36,8 @@ use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, KCRYPTO_TWIN_SECTIONS,
     PF_KTHREAD, RouteResolution, core_symbol_for_program, is_aeadlen_twin, resolve_akcipher_base,
     resolve_core_btf_ids, resolve_core_func_presence, resolve_kcrypto_bringup,
-    resolve_kcrypto_offsets, resolve_member_offset, resolve_route_btf_ids,
-    resolve_route_func_presence, route_symbol_for_program,
+    resolve_member_offset, resolve_route_btf_ids, resolve_route_func_presence,
+    route_symbol_for_program,
 };
 use kryprobe_privilege::kcrypto_fence::{CloseOutcome, close_kernel_fence};
 use kryprobe_privilege::mapops::{
@@ -336,10 +336,7 @@ impl Sensor {
         );
         assert_eq!(loaded.progs.len(), loaded_entries);
         let off = &bringup.off;
-        // Production-shaped K5 tail (tier-2 C2): the BPF alloc chase
-        // is pre-gated on `params_ok`, so the lane must resolve the
-        // real K5 group — a zeroed tail would disarm the chase under
-        // test and the alloc proofs would attest an unproven path.
+        // The same optional offsets as in the program itself.
         let k5 = &bringup.k5;
         let cfg = KConfig {
             sk_req_base: off.sk_req_base,
@@ -359,18 +356,11 @@ impl Sensor {
             // suite must not fail on the layout absence/drift
             // production handles.
             akcipher_base: akcipher_base_for_lane(&bringup.route),
-            // Chase-layout leg (tier-2 C2): rides K5 fail-soft.
-            type_tfmsize_off: k5.type_tfmsize_off,
             task_real_parent: k5.task_real_parent,
             task_tgid: k5.task_tgid,
             task_comm: k5.task_comm,
-            cra_blocksize: k5.cra_blocksize,
-            cra_ivsize: k5.cra_ivsize,
-            cra_min_keysize: k5.cra_min_keysize,
-            cra_max_keysize: k5.cra_max_keysize,
             parent_ok: u8::from(k5.parent_ok),
-            params_ok: u8::from(k5.params_ok),
-            _pad2: [0, 0],
+            _pad2: [0; 3],
             task_start_off: k5.task_start_off,
             start_ok: u8::from(k5.start_ok),
             _pad3: [0, 0, 0],
@@ -2118,13 +2108,8 @@ fn kcfg_roundtrip_matches_resolver() {
         task_real_parent: k5.task_real_parent,
         task_tgid: k5.task_tgid,
         task_comm: k5.task_comm,
-        cra_blocksize: k5.cra_blocksize,
-        cra_ivsize: k5.cra_ivsize,
-        cra_min_keysize: k5.cra_min_keysize,
-        cra_max_keysize: k5.cra_max_keysize,
         parent_ok: u8::from(k5.parent_ok),
-        params_ok: u8::from(k5.params_ok),
-        _pad2: [0, 0],
+        _pad2: [0; 3],
         task_start_off: k5.task_start_off,
         start_ok: u8::from(k5.start_ok),
         _pad3: [0, 0, 0],
@@ -2135,8 +2120,6 @@ fn kcfg_roundtrip_matches_resolver() {
         // zero would zero every name in the BPF scan).
         alg_name_len: off.alg_name_len.min(128),
         alg_drv_len: off.alg_drv_len.min(128),
-        // Chase-layout leg (tier-2 C2): rides K5 fail-soft.
-        type_tfmsize_off: k5.type_tfmsize_off,
         aead_assoclen_off: k5.aead_assoclen_off,
         aead_authsize_off: k5.aead_authsize_off,
         aead_base_off: k5.aead_base_off,
@@ -2149,11 +2132,7 @@ fn kcfg_roundtrip_matches_resolver() {
         alg_flags_off: 0,
     };
     let want = cfg.to_bytes();
-    assert_eq!(
-        want.len(),
-        132,
-        "KCFG wire is 132B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words + two offsets for key lengths and queued requests)"
-    );
+    assert_eq!(want.len(), 112, "KCFG wire is 112B");
     map_update_bytes(
         &loaded.maps.config,
         &0u32.to_le_bytes(),
@@ -2163,11 +2142,11 @@ fn kcfg_roundtrip_matches_resolver() {
     .expect("KCFG write");
     // SAFETY: the buffer is exactly `KConfig::WIRE_SIZE` — the
     // `KCFG` map value size (loader `KCRYPTO_MAPS` `value_size`
-    // 132 + BPF `size_of::<KConfig>() == 132` static assert),
+    // 112 + BPF `size_of::<KConfig>() == 112` static assert),
     // pinned to `cfg.to_bytes().len()` by the assert above.
     // Symbolic, never a literal: a wire growth must not stale
     // this read into a short-buffer heap overwrite (L-SEC-02;
-    // the stale 104B literal here SIGABRT'd under the 132B wire).
+    // the stale 104B literal here SIGABRT'd under a longer wire).
     let got = unsafe {
         map_lookup_bytes(
             &loaded.maps.config,
@@ -2869,87 +2848,4 @@ fn queued_lengths_and_kerr_stay_honest() {
         assert!(*errno < 0, "KERR[{kh}] holds non-error {errno}");
     }
     println!("KERR entries scanned: {} (all negative)", kerr.len());
-}
-
-/// Dump every `KPARAMS` key (kh). `KPARAMS` is a plain
-/// `HashMap<u64, VParams>` (not percpu): 8B key, 16B value (values
-/// unread here — presence is the assertion).
-fn dump_kparams(sensor: &Sensor) -> Vec<u64> {
-    let mut out = Vec::new();
-    let mut key: Option<Vec<u8>> = None;
-    loop {
-        // SAFETY: KPARAMS keys are 8 bytes (u64 kh).
-        let next = unsafe {
-            map_get_next_key(
-                &sensor.loaded.maps.params,
-                key.as_deref(),
-                8,
-                "unproven-params/kparams-key",
-            )
-        }
-        .expect("kparams keys");
-        let Some(k) = next else { break };
-        out.push(u64::from_le_bytes(k[..8].try_into().expect("8B kh")));
-        key = Some(k);
-    }
-    out
-}
-
-#[test]
-#[ignore = "needs root: scripts/root-tests.py"]
-fn unproven_params_yield_rows_without_params() {
-    let _guard = suite_guard();
-    if !lane_ready("unproven_params_yield_rows_without_params") {
-        return;
-    }
-    // Fail-soft leg only (tier-2 C2 BLOCKER): on a params-bearing
-    // host the alloc chase is proven and this contract is vacuous.
-    let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
-    if k5.params_ok {
-        // Host-prereq variance (params-bearing kernel): this contract
-        // covers the fail-soft path only — env-gate.
-        println!(
-            "unproven-params oracle: host proves params; this contract covers the fail-soft path only"
-        );
-        kryprobe_testkit::skip_needs(
-            "unproven_params_yield_rows_without_params",
-            "unproven-params-host",
-        );
-        return;
-    }
-    if !require_core_hooks(
-        "unproven_params_yield_rows_without_params",
-        &["crypto_alloc_tfm_node"],
-    ) {
-        return;
-    }
-    let Some(mut sensor) = Sensor::attach("unproven_params_yield_rows_without_params") else {
-        return;
-    };
-    if !sensor.require_loaded(
-        "unproven_params_yield_rows_without_params",
-        &["kcrypto_alloc"],
-    ) {
-        return;
-    }
-    let counts = alg_fixture::skcipher_roundtrip("cbc(aes)", 5).expect("skcipher traffic");
-    assert_eq!((counts.enc, counts.dec), (5, 5));
-    sensor.detach_and_fence();
-    let rows = dump_kagg(&sensor);
-    // Rows flow: the alloc leg emits its requested-name row.
-    // (`>= 1`: shared-VM background binds only add rows.)
-    let alloc = sum_rows(&rows, KFAM_ANY, KOP_ALLOC, KRES_OK, "cbc(aes)");
-    assert!(
-        alloc.calls >= 1,
-        "alloc rows flow while params are unproven: {alloc:?}"
-    );
-    // ...but KPARAMS stays empty: the chase is pre-gated on
-    // `params_ok`, so no chase ran and no params recorded.
-    // (Contamination-proof: with `params_ok == 0` in this sensor's
-    // KCFG, no event from any source can insert.)
-    let params = dump_kparams(&sensor);
-    assert!(
-        params.is_empty(),
-        "KPARAMS must stay empty without proven params: {params:?}"
-    );
 }
