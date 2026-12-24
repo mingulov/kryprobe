@@ -107,6 +107,9 @@ low-level loader status for both is program-`Missing`):
 - `crypto_ahash_final`, `crypto_ahash_finup`, `crypto_ahash_init`,
   `crypto_ahash_update`
 - `crypto_shash_update`, `crypto_shash_final`
+- `crypto_shash_tfm_digest` (one digest of one buffer, used for example by
+  fscrypt, fs-verity, NVMe authentication and ESSIV; up to 6.1 it calls
+  `crypto_shash_digest`, which then does not count a second time)
 - `crypto_akcipher_sync_encrypt`, `crypto_akcipher_sync_decrypt`
 - `crypto_rng_reset` (v0.5.0 Issue 5; the v0.5.0 P2
   `crypto_*_setkey` pair rides the same table)
@@ -684,8 +687,9 @@ profiles above.
   only `report --system --format json --expose-stack-ips` presents
   numeric IPs. Internal maps and historical sealed files can retain
   them.
-- Softirq attribution: no stable in-BPF detector (api-returns `ctx`
-  never writes `SOFTIRQ`; softirq execution never names a user origin).
+- Softirq attribution on realtime kernels (`PREEMPT_RT`): they count softirqs in
+  another place, so such calls are charged to the task that ran them. On all other
+  kernels a softirq has a row of its own without a process.
 - Per-request caller identity under request-lifecycle (BPF frozen
   without task fields — contexts stay explicit-unknown).
 - Hash request lifecycles (no hooks, no plans in this scope).

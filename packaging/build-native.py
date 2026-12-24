@@ -52,6 +52,7 @@ OPERATOR_DOCS = (
     "docs/releases/v0.1.0.md", "docs/releases/v0.2.0.md", "docs/releases/v0.3.0.md",
     "docs/releases/v0.4.0.md", "docs/releases/v0.5.0.md", "docs/releases/v0.5.1.md",
     "docs/releases/v0.6.0.md", "docs/releases/v0.7.0.md", "docs/releases/v0.8.0.md",
+    "docs/releases/v0.9.0.md",
     "packaging/release/README.md",
     "schemas/intervals-v1.schema.json", "schemas/library-entry-counts-v1.schema.json",
     "schemas/library-entry-counts-v2.schema.json", "schemas/rng-reference-v1.schema.json",

@@ -1,3 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# The same in crates/bpf-kcrypto and crates/bpf-spine.
 [toolchain]
 channel = "nightly-2026-09-16"
+profile = "minimal"
+components = ["clippy", "rust-src", "rustfmt"]

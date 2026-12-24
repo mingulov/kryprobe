@@ -14,7 +14,7 @@ serde_json = "1"
 [dev-dependencies]
 kryprobe-report.workspace = true
 kryprobe-testkit.workspace = true
-proptest = "1.11.0"
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

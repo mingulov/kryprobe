@@ -174,7 +174,8 @@ python3 -B packaging/release/make-notices-v020.py \
 Review `notices/README.md`, the copied license files, and the vendor
 inventory. The Aya MIT text shipped with the release tooling has SHA-256
 `71f5b27660dcd9b566402a9fb724b04453d6da50a46c5e165c32147b2405a5cb`;
-its four source commits are checked by `make-notices-v020.py`. The
+`make-notices-v020.py` uses it for the Aya packages, which declare this
+license but ship no file with it. The
 corresponding r-efi notice comes from each vendored crate's `AUTHORS`.
 
 Note: `make-notices-v020.py` is version-agnostic code with a versioned

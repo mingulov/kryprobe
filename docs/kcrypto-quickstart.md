@@ -4,7 +4,7 @@
 KryProbe shows which programs use the crypto API of the Linux kernel, with
 which algorithms and how often. This page goes from a download to a first
 result. `VERSION` stands for the release that you downloaded, for example
-`0.8.0`.
+`0.9.0`.
 
 Reading saved files needs no privileges and no special kernel. A live
 capture needs privileges and Linux 5.10 or newer (not 6.0) with BTF, for
@@ -72,12 +72,17 @@ Then **every** user who may start the program can capture without `sudo`. An
 update replaces the file and removes the capabilities, so repeat the command
 after each update. The tarball installer runs it for you.
 
+A capture with `sudo` shows more: only root can read the names of kernel functions,
+so without it the column `ORIGIN` below is `unknown` for all calls.
+
 ```sh
 sudo kryprobe doctor
 ```
 
 The last line must be `verdict: ready`. If it is not, the `next:` line says
-what to do. See also the [runbook](runbook.md).
+what to do. See also the [runbook](runbook.md). A computer that starts with Secure
+Boot can have a locked-down kernel. KryProbe works in the lockdown mode `integrity`,
+which most distributions use, but not in `confidentiality`.
 
 ## 4. See who uses what
 
@@ -143,7 +148,7 @@ more than usual.
 | `FENCE quiescent` | No probe was running when the counters were read |
 | `KH TGID COMM UID CALLS OP ALGORITHM ORIGIN` | Callers: process ID, thread name, user ID, what they called, and [where the calls come from](call-origin.md). `KH` identifies the row of the first table |
 | `ORIGIN of calls` | The calls of all callers by origin |
-| `MISSED` | The kernel skipped probe runs, so the counts are too low. It happens when several busy tasks share a CPU, on kernels with [certain preemption modes](kcrypto-support.md#missed-calls-on-busy-cpus) |
+| `MISSED` | The counts or the rows are too low, and why. When the kernel skipped probe runs, see [Missed calls on busy CPUs](kcrypto-support.md#missed-calls-on-busy-cpus) |
 | `WINDOW` | Requested and actual time. It begins when all hooks are attached |
 
 Lines on stderr that start with `kryprobe:` are progress and diagnostics.
@@ -176,8 +181,9 @@ sudo kryprobe report --system --duration 30 --filter-cgroup-id 4021
 
 The rows name the cgroup by its number, which is the inode number of its
 directory (`stat -c %i /sys/fs/cgroup/system.slice`). Take the number for
-`--filter-cgroup-id` from a report. A saved report can be read later on another
-host, also when the containers are gone.
+`--filter-cgroup-id` from a report. The table then has only the calls of that
+cgroup, and its last line compares them with the whole system. A saved report can be
+read later on another host, also when the containers are gone.
 
 KryProbe does not guess container names. They come from a file that you pass
 with `--workload-metadata`; the [field guide](../schemas/workload-metadata-v1.md)

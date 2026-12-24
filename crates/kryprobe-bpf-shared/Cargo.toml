@@ -7,14 +7,14 @@ name = "kryprobe-bpf-shared"
 # manifest gate). `rust-version` is explicit: this crate builds on
 # the host toolchain (tests) AND under the pinned nightly (as a
 # BPF dependency) — the MSRV is the workspace's.
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 # Intentional GPL-2.0-only (not the host GPL-3.0-or-later): this
 # crate's code inlines into the kernel-loadable BPF objects, which
 # need GPL-2.0 license compatibility (tier-2 C3 license MAJOR —
 # owner-approved relocation home, option A).
 license = "GPL-2.0-only"
-rust-version = "1.98"
+rust-version = "1.100"
 
 [workspace]
 

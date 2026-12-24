@@ -13,7 +13,7 @@ The first form prints a table for each interval. The second appends JSON
 lines to a file, which can be read while the capture runs.
 
 - `--duration N` ends the capture after N seconds, at most 86400 (one day).
-  Without it, the capture runs until Ctrl-C or SIGTERM. These close the
+  Without it, the capture runs until Ctrl-C, SIGTERM or the end of the terminal. These close the
   running interval early and write it. A signal while the hooks are still
   being attached ends the program at once; nothing was measured then.
 - Closing standard input does not stop it, so it can run as a service.
@@ -52,17 +52,23 @@ after it, so the first interval can hold a few that are older than its
 `comm` is `null` when the name is not certain: process IDs are used again, and
 the kernel table keeps only the name of the last user.
 
+Work that the kernel does in a softirq, such as the decryption of received IPsec
+packets, belongs to no process. All such calls with one algorithm share a row with
+`context` `softirq`, `tgid` 0, `uid` 4294967295 and `comm` `null`. In tables the
+command is `(softirq)`. Before version 0.9 they were charged to the process that
+happened to run at that moment. On a realtime kernel (`PREEMPT_RT`) they still are.
+
 An interval says `"complete": true` when KryProbe knows of nothing that is
 missing. Otherwise `loss` names what is missing and how much:
 
 | Reason | Meaning |
 |---|---|
 | `caller_table_full` | Calls of further callers, because the table had no free row |
-| `algorithm_table_full` | More than 1023 kinds of calls; new kinds have no row |
+| `algorithm_table_full` | More than 1023 kinds of calls; new kinds have no row. Names that could not be allocated do not fill the table: after 128 of them, new ones share the row `(other names)` |
 | `unnamed_queued` | Queued calls whose algorithm could not be read safely |
 | `unreadable_calls` | Calls whose kernel data could not be read |
 | `skipped_probes` | Probe runs that the kernel skipped |
-| `hooks_not_attached` | Hooks that could not be attached, or core hooks that this kernel lacks, as RHEL 8 does for ciphers |
+| `hooks_not_attached` | Hooks that could not be attached, or core hooks that this kernel lacks, as RHEL 8 does for ciphers. Without a number: somebody has switched the function tracing of the kernel off (`kernel.ftrace_enabled=0`), and nothing is seen until it is on again |
 | `probes_still_running` | Calls that a probe was still counting at the last reading |
 
 `complete` covers the hooks in the `start` record. `hooks_unavailable` there also
@@ -70,10 +76,14 @@ names optional hooks, which differ between kernels: a complete interval can lack
 some of them. Calls that no hook can see stay invisible, see
 [Kernel support](kcrypto-support.md).
 
-Rows of ended processes are removed from the kernel table, so many
-short-lived processes do not fill it. This needs the initial PID namespace.
-In a container with its own, `removes_ended_processes` is `false`, and the
-table can fill during a long capture.
+KryProbe reads the kernel tables at least every 5 seconds, also in a longer
+interval, and removes the rows of ended processes. So the table must have room only for
+the callers of about 10 seconds: with the usual 16,384 rows and two kinds of calls
+for each process, 800 new processes in a second. An interval that has 200,000
+rows ends early, because they are kept in memory until its end.
+
+Removing needs the initial PID namespace. In a container with its own,
+`removes_ended_processes` is `false`, and the table can fill during a long capture.
 
 ## Exit codes
 
@@ -87,6 +97,13 @@ table can fill during a long capture.
 
 After an error, all intervals that were already written stay valid.
 
+A file that cannot be written does not end the capture. When the disk is full or the
+folder has gone, KryProbe says it once on standard error, keeps the records in
+memory and tries again after each interval. Nothing is missing in the file afterwards.
+After 64 MiB, or when the capture ends before that, it prints the records on standard
+output and exits with 1. When the folder of the file gets a new name, the capture goes
+on in the old file.
+
 ## Reading the file
 
 The format is `kryprobe.intervals/v1`
@@ -94,7 +111,10 @@ The format is `kryprobe.intervals/v1`
 
 1. `start`: versions, boot ID, hooks and the size of the caller table.
    `calls_before_start` is the number of calls in the short time between
-   attaching the last hook and the first interval.
+   attaching the last hook and the first interval. `probes` is the
+   [kind of probe](kcrypto-support.md#missed-calls-on-busy-cpus), and
+   `origins_known` is `false` when every `origin` is `null` because the
+   [names of kernel functions](call-origin.md#how-sure-is-it) are hidden.
 2. For each interval, its `calls` rows and then one `interval` record.
 3. `end`: totals, and `unexplained_calls` from the final check.
 
@@ -105,7 +125,8 @@ rows of an interval can be equal in the fields that you use: add them up.
 A program that reads the file while it grows must collect `calls` rows until
 their `interval` record arrives. Rows that are followed by a new `start`, or
 by nothing, belong to an interval that was never finished. A line that was
-cut off by a crash is followed by a new `start`.
+cut off by a crash is followed by a new `start`. `report FILE` skips damaged lines,
+names the intervals that they belong to, and exits with 3.
 
 `start_ns`, `end_ns`, `last_ns` and `process_start_ns` count since boot and
 are only comparable within one `boot_id`. They do not advance during suspend.
@@ -132,6 +153,7 @@ ExecStart=/usr/bin/kryprobe report --system --interval 60 --format jsonl --out /
 LogsDirectory=kryprobe
 SuccessExitStatus=3
 Restart=on-failure
+RestartSec=30
 
 [Install]
 WantedBy=multi-user.target

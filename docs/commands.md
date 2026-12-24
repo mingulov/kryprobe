@@ -218,7 +218,7 @@ explains it.
   stderr, exits 4, withholds `live_since`, and omits the normal
   report; retained refusal evidence persists when available, and
   retention/cleanup failure surfaces on stderr with exit 4
-  preserved. SIGINT or SIGTERM at gate time (R4) or post-live, and
+  preserved. SIGINT, SIGTERM or SIGHUP at gate time (R4) or post-live, and
   terminal reconcile failure stay partial at exit 3 with their
   window evidence. Count scopes: gated human/JSON aggregates
   (aggregate rows, TOTAL, JSON observations) are all-session
@@ -253,7 +253,10 @@ explains it.
   one aggregate group. Selection is unaffected — container views
   still match across lifetimes.
   `--filter-cgroup-id ID` narrows to one exact cgroup (0 refuses —
-  the unreadable marker is never selectable).
+  the unreadable marker is never selectable). The table and its total leave
+  out the other cgroups; the last line also has the total of the whole
+  system. Rows with the cgroup 0 stay, because they can belong to any cgroup.
+  A saved `workload-json` file keeps all rows and the filter.
   For the metadata binding key, use [the exact capture scope,
   not a bare kernel release](../schemas/workload-metadata-v1.md).
   `--workload-metadata FILE` binds operator metadata after capture
@@ -295,10 +298,17 @@ explains it.
   exit into exit 1 with a `kryprobe: stdout write failed (…)` stderr
   note. This covers human tables and JSON/machine output alike —
   truncated evidence never exits 0. Nonzero commands keep their own
-  code (still nonzero, still honest).
+  code (still nonzero, still honest). After a stop signal, output that nobody
+  reads for 5 seconds is given up. Messages on stderr never block: when nobody
+  reads them, they are left out.
+- `--out` is checked before the capture starts. It must not be a symbolic link, a
+  device or a pipe, or the file of a running `--interval` capture. When the file still cannot be
+  written at the end, for example because the disk is full, the report goes to
+  standard output and the exit code is 1.
 
-- Live sessions, SIGINT and SIGTERM (4B-M5): Ctrl-C or `kill` never kills
-  a running capture. The session finalizes, renders the partial window it
+- Live sessions, SIGINT, SIGTERM and SIGHUP (4B-M5): Ctrl-C, `kill` or a closed
+  terminal never kills a running capture; with `nohup` it even goes on when the
+  terminal closes. The session finalizes, renders the partial window it
   captured, and exits 3 (`check` still exits 10 when the verdict
   fired on the cut-short window). While the probes are still being loaded
   there is no capture yet, and the signal ends the command without a report. The stderr interruption notice

@@ -380,15 +380,16 @@ inside the kp2 §9 "PID/TGID/comm/cgroup metadata" allowance — the
 v0.1 sensor deliberately captured a subset).
 
 The v0.1 sensor captures NO PID, TGID, comm, or cgroup id — only the
-`ctx` classifier (`PROC` / `KTHREAD` / `UNKNOWN`) derived from the
-current task's flags word. That is a deliberate privacy-hardened
+`ctx` classifier (`PROC` / `KTHREAD` / `SOFTIRQ` / `UNKNOWN`) derived from the
+current task's flags word and the CPU's `preempt_count`. That is a deliberate privacy-hardened
 subset of the kp2 §9 "PID/TGID/comm/cgroup metadata" allowance:
 enough for kp2 §8 attribution coverage (process vs kernel-thread
 split), nothing that identifies a task. (The brief's "context/cgroup
 id" parenthetical is aspirational: no cgroup id exists in any v0.1
-struct.) `SOFTIRQ` is never written (no stable in-BPF detector;
-executions in softirq misattribute to `PROC`/`KTHREAD` — known
-limitation, zero-pinned by the privileged suite).
+struct.) Since 0.9.0 a call in a softirq is `SOFTIRQ`, and its row names no
+process, user or cgroup: the interrupted task did not ask for the work. A
+realtime kernel (`PREEMPT_RT`) counts softirqs in another place; there such
+calls are charged to the task that ran them.
 
 Pointers are never stored either: the current-task pointer feeds only
 a null check, and request/tfm pointers feed only the offset chase —

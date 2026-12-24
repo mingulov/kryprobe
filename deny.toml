@@ -40,8 +40,8 @@ wildcards = "deny"
 [advisories]
 # cargo-deny 0.20 schema: `vulnerability`/`notice` levels were removed
 # (both always emit errors now — strictly stronger than the old
-# deny/warn); `unmaintained` selects the failing scope (`all` keeps the
-# old deny-everywhere intent).
-unmaintained = "all"
+# deny/warn). An abandoned package fails only when the project uses it itself:
+# nobody here can replace the packages of other packages.
+unmaintained = "workspace"
 yanked = "deny"
 ignore = []
