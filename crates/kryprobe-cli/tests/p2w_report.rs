@@ -3407,8 +3407,8 @@ fn p2w_ungated_control() {
     );
     assert_eq!(
         code_human == 0,
-        human.contains("COMPLETE\n"),
-        "P2W ungated: exit {code_human} matches the trailer"
+        human.contains("calls, nothing is missing"),
+        "P2W ungated: exit {code_human} matches the text: {human}"
     );
     assert!(
         !human.contains("all-session") && !human.contains("readiness:"),

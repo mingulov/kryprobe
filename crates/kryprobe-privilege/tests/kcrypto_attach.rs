@@ -632,7 +632,7 @@ fn attach_all_points() {
             return;
         }
     };
-    // ONE load of the true 22-prog object with the validated core +
+    // ONE load of the true object with the validated core +
     // route ids; every program binds its own section suffix,
     // unvalidated sections skip as Missing.
     let entries = all_attach_ids(&bringup.core.ids, &bringup.route.ids);
@@ -667,14 +667,14 @@ fn attach_all_points() {
     };
     // Pin, literal on purpose (never computed from the symbol
     // tables, so object drift fails loud): `load_kcrypto` emits
-    // one status per hook, and the true 23-hook
-    // object is the 9 core + 12 route symbol programs plus the
+    // one status per hook, and the true 25-hook
+    // object is the 9 core + 14 route symbol programs plus the
     // 2 v0.5.0 P3 AEAD lengths twins (`kcrypto_aeadenc_len` /
     // `kcrypto_aeaddec_len`, own
     // `fexit/crypto_aead_{encrypt,decrypt}_len` sections). The
     // twins share their mains' BTF ids and have no
-    // symbol-table row (`KCRYPTO_TWIN_SECTIONS`): 23 = 9+12+2.
-    assert_eq!(statuses.len(), 23);
+    // symbol-table row (`KCRYPTO_TWIN_SECTIONS`): 25 = 9+14+2.
+    assert_eq!(statuses.len(), 25);
     // Refused points degrade like production (tier-1 round-13
     // S-MAJOR-2): `Unsupported` records loudly for the survivor
     // audit below instead of failing the matrix; a supplied entry
