@@ -130,7 +130,7 @@ together:
    `caps status` + `doctor` verify). With `--destdir` staging, run
    the mint + verify steps against the live paths after the files
    land.
-3. Confirm `doctor` shows `probe kcrypto_object: pass:
+3. Confirm `doctor -v` shows `probe kcrypto_object: pass:
    $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o` and `caps status`
    reports effective caps.
 4. **Re-mint after every binary swap.** No exceptions; step 2 is the

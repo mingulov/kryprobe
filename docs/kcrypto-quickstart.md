@@ -142,8 +142,10 @@ user who may start it can record the whole system. An update replaces the file a
 removes the capabilities, so repeat the command after each update. The installer of the
 tarball runs it for you. `sudo kryprobe caps revoke` takes them away.
 
-A capture as root shows more: only root can read the names of kernel functions, so without
-it the column `ORIGIN` is `unknown` for all calls.
+A capture as root shows more: only root can read the names of kernel functions. Without
+them the column `ORIGIN` is `unknown` for all calls, and inner calls such as `ctr(aes)` for
+`gcm(aes)` cannot be told from others, so one operation can count several times. The table
+says so.
 
 ## 7. Check a policy
 

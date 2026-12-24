@@ -19,7 +19,7 @@ before reading the rest.
 
 - `symbols`: the kcrypto trace points are absent from the running
   kernel (kallsyms/BTF lookup failed). Confirm the kernel still
-  provides them (`doctor` human rows name the missing point);
+  provides them (`doctor -v` names the missing point);
   a kernel upgrade moved or renamed them → escalate (new kernel
   needs a lane re-run before it is trusted).
 - `caps`: the process has no BPF capability. `caps status` says
@@ -30,7 +30,7 @@ before reading the rest.
   `CONFIG_DEBUG_INFO_BTF`, BTF readable by the kryprobe user).
   No operator workaround — fix the host, then re-run `doctor`.
 - `attach`: the object loaded but zero points attached. Read the
-  `attach` row detail: `loaded+attach-failed:<detail>` names the
+  `attach` row of `doctor -v`: `loaded+attach-failed:<detail>` names the
   failing point (permissions, or a kernel that refuses the probes). When
   KryProbe knows the reason, the line `next:` says it: a kernel in lockdown mode
   `confidentiality`, function tracing that is switched off

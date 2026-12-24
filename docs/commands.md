@@ -16,7 +16,7 @@ kryprobe library-counts --duration T [--all] [--format json|human]
 kryprobe doctor [--json] [--versions]
 kryprobe caps grant [--bin PATH] [--receipt PATH] [--force]
 kryprobe caps status [--bin PATH]
-kryprobe caps revoke [--bin PATH]
+kryprobe caps revoke [--bin PATH] [--force]
 kryprobe check --policy FILE [--duration T] [--filter-cgroup-id N] [--workload-metadata FILE] [--kcrypto-profile P]
 kryprobe boot capture [--duration T] [--run-root DIR] [--store-root DIR] [--boot-id ID]
 kryprobe boot finalize [--run-root DIR] [--store-root DIR] [--boot-id ID]
@@ -44,7 +44,8 @@ nothing.
 | 5 | `boot capture` only: this boot was already recorded |
 | 10 | `check` only: policy violation |
 
-`run` ends with the exit code of the command that it started.
+`run` ends with the exit code of the command that it started. When that is 0 and the
+report is incomplete or could not be saved, it ends with 3 or 1.
 
 ## Record
 
@@ -57,9 +58,10 @@ nothing.
   Under `sudo` the command runs as the user who called `sudo`. The report goes
   to standard error or to `--out`, so the output of the command stays as it is.
   When processes of the command still run at the end, KryProbe leaves them
-  alone and says so.
+  alone and says so. When a capture fails, the command still runs to its end.
 - **`library-counts`** counts calls of the kernel's crypto library, which
-  WireGuard and others use without the crypto API. It cannot tell who called.
+  WireGuard and others use without the crypto API. It cannot tell who called. It prints a
+  table in a terminal and JSON otherwise; `--format` chooses.
   See [the meaning of its numbers](decisions/ADR-0016.md).
 
 Ctrl-C, `kill` and a closed terminal end a capture, and the report for the time
@@ -97,6 +99,11 @@ saved files.
 filters must all match. Calls in a softirq belong to no process, so no filter for
 processes, users or cgroups matches them.
 
+Sometimes KryProbe does not know whether a call matches: a process ended before its
+service or cgroup could be looked up, or a file of an older version has no name of the
+error. Such calls are left out, the report counts them as `not_known_to_filter`, and the
+exit code is 3. `--filter-origin` needs root.
+
 ## Read saved files
 
 - **`report FILE`** shows a file, `-` is standard input. It needs no privileges.
@@ -107,7 +114,7 @@ processes, users or cgroups matches them.
   with an algorithm, driver, key size, operation, result and origin; numbers of
   calls and process IDs do not matter. Exit 0, also when there are differences.
   Files of 0.7 to 0.9 have fewer facts, so with one of them only those are
-  compared.
+  compared. The same is true for the origin when one capture ran without root.
 
 ## Prepare
 
@@ -118,7 +125,8 @@ processes, users or cgroups matches them.
   `CAP_PERFMON`, so that `report`, `watch` and `check` need no root. Every user who may
   start the program can then record the whole system. The file and all directories
   above it must belong to root and be writable only for root. Repeat it after each
-  update. `caps status` shows the capabilities, `caps revoke` takes them away.
+  update. `caps status` shows the capabilities, `caps revoke` takes them away. For
+  another program than this one, `grant` and `revoke` need `--force`.
   Until 0.9 these commands were `token mint` and `token status`, which still work.
   See [deployment](deployment.md).
 

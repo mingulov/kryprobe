@@ -171,8 +171,8 @@ shows one report at the end.
   Replayed workload reports exit on the stored evidence
   (0 asserted-complete, 3 on stored gaps or raw IDs — with no
   helper and no host queries, so replay-after-exit renders
-  workloads that are long gone); v1 bytes render the legacy
-  workload view. Replay describes stored coverage: a stored
+  workloads that are long gone). `kryprobe.workload-report.v1` needs
+  KryProbe 0.9 or before. Replay describes stored coverage: a stored
   interrupted window (v3) renders a `window: interrupted
   (partial window)` line and exits 3, while the original command's
   exit/stderr carried the stop reason.

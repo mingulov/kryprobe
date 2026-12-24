@@ -159,12 +159,14 @@ renamed, and the observed task is the context the return ran in,
 not proof of ultimate origin. Identity fields are snapshots for
 attribution display; lifetime questions are out of scope.
 
+In the [older reports](older-reports.md),
 `--filter-pid`/`--filter-uid`/`--filter-comm` are WHO display
 filters over these rows (TGID, exact uid, exact decoded comm).
 They hide or show WHO rows after capture ingestion; aggregate
 rows and `TOTAL(api-returns)` stay system-wide, so a filtered
 and an unfiltered capture of the same fixture render identical
-aggregate totals.
+aggregate totals. In the reports since 0.10, filters apply to all
+totals.
 
 The sharpest attribution trap in this profile is kernel
 randomness traffic: giant sha3-256 bursts attribute to

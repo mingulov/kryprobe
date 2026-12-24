@@ -63,7 +63,11 @@ RHEL 9. The limits:
 - **6.0.19** has several definitions of the same structures in its type data,
   and KryProbe does not guess which one is right.
 
-In the last two cases `doctor` says `degraded: symbols` and exits 3.
+In the last two cases `doctor` says `not ready: symbols` and exits 3.
+
+These numbers are functions. `report -v` and the first record of the JSON output count
+probes, which can be two more: the functions for AEAD ciphers have a second probe for the
+lengths.
 
 ## Missed calls on busy CPUs
 
@@ -74,8 +78,8 @@ preemption mode in which the kernel pauses tasks inside probes: `full` or `lazy`
 Linux 7.0 and later have only these two on x86-64.
 
 KryProbe chooses the kind of probe from what the running kernel can do, not from its
-version. `sudo kryprobe doctor` shows the choice (`probe_kind`), and the first record of
-`--interval --format jsonl` has it as `probes`:
+version. `sudo kryprobe doctor -v` shows the choice (`probe_kind`), and the first record of
+the JSON output has it as `probes`:
 
 | Kernel can | Probes | Missed on busy CPUs |
 |---|---|---|
@@ -95,7 +99,7 @@ Measured with 2 CPUs. Missed calls, for the number of busy processes on each CPU
 | 6.12.114, `voluntary` | 0.9.0 | 0 | 0 | 0 | 0 |
 
 The loss depends much on the load: another test with 0.8.0 lost up to 59 %. A report then
-has a line `MISSED`, and an interval the loss `skipped_probes`. It is the number of probe
+says `missing: skipped_probes` with a number. It is the number of probe
 runs that the kernel skipped, which can be more than the number of calls.
 
 **What to do on 5.12 to 6.13 with the mode `full`:** start the kernel with the option

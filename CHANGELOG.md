@@ -30,22 +30,30 @@ names of programs and services.
 - A closed pipe, as in `| head`, is no error any more.
 - `report session.json`, for the file of `--session-out`, shows a table. The file itself is JSON.
 - `--workload-metadata` is refused for root, which never read it.
+- `watch` does not end any more when its standard input is closed.
+- `library-counts` prints a table when its output is a terminal. In a pipe or a file it is JSON as before.
+- `kryprobe.workload-report.v1`, the workload report of the first versions, needs KryProbe 0.9 to be read.
 - Removed, because they never worked: the commands `plan`, `observe` and `selftest token-smoke`, the
   option `--token` and the variable `KRYPROBE_TOKEN`.
 
 ### New
 
 - **Key sizes** for each caller, also for keys that were set before the capture, for example of
-  encrypted disks and IPsec. On the kernels that were tested, only `cts` on Linux 5.10 is unknown.
+  encrypted disks and IPsec. For such an older key the size is unknown for hashes (`hmac`), up to Linux 6.18
+  also for `ccm` and `rfc7539`, and on Linux 5.10 for all ciphers except `chacha20`.
 - **Errors by name**, such as `EBADMSG`, for each caller.
-- **Names:** the process and its program, the service, the container and the cgroup path.
+- **Names:** the process and its program, the service, the container and the cgroup path. They are those of the
+  last call, so a process that started another program has the new name.
 - **`run -- COMMAND`** shows what one command and its child processes do.
 - **`diff OLD NEW`** shows what is new or gone, for example after an update of the kernel.
 - **Filters** by algorithm, driver, origin, result, cgroup, service and container, with `*`, for captures
   and for saved files.
 - **Each operation counts once.** The kernel works in layers: `gcm(aes)` calls `ctr(aes)`. The inner calls are
-  marked and left out of the table; `--all` shows them.
+  marked and left out of the table; `--all` shows them. This needs root: after `caps grant` alone, KryProbe
+  cannot tell them apart and says for how many calls that is so.
 - The origin `other` names the kernel function that called.
+- **The origin belongs to the place that called**, not to the first call of a process with an algorithm.
+  A process that uses SHA-512 for signatures and for random numbers has two rows.
 - Requests that the kernel finishes later (`cryptd`) have an algorithm and a driver. They had only a number.
 - Facts about each driver in JSON and with `-v`: module, priority, self-test and, on Red Hat's kernels,
   whether FIPS mode allows it.
@@ -61,7 +69,7 @@ names of programs and services.
 - `fips` says `unsupported` on a kernel without a FIPS mode, instead of `unreadable`.
 - In a container with its own process IDs, the report says that its numbers are those of the host.
 - Messages and unit files are in plain words.
-- The BPF programs used 504 of the 512 bytes of stack that the kernel allows. Now it is 416, and the build
+- The BPF programs used 504 of the 512 bytes of stack that the kernel allows. Now it is 408, and the build
   checks it.
 
 ## 0.9.0 - 2026-12-24

@@ -13,7 +13,7 @@ The first form prints a table for each interval. The second appends
 [JSON lines](json.md) to a file, which can be read while the capture runs.
 `kryprobe report FILE` checks the file and adds up its finished intervals.
 
-- `--duration` ends the capture, after one day at most. Without it, Ctrl-C, `kill`
+- `--duration` ends the capture, after 365 days at most. Without it, Ctrl-C, `kill`
   or the end of the terminal do. They close the running interval early and write it.
 - Closing standard input does not stop it, so it can run as a service.
 - A file that cannot be written does not end the capture. When the disk is full or the
@@ -53,6 +53,7 @@ Otherwise `loss` names what is missing and how much:
 | `skipped_probes` | Probe runs that the kernel skipped; `missed` names the functions. See [missed calls on busy CPUs](kcrypto-support.md#missed-calls-on-busy-cpus) |
 | `hooks_not_attached` | Hooks that could not be attached, or core hooks that this kernel lacks. Without a number: somebody has switched the function tracing of the kernel off (`kernel.ftrace_enabled=0`), and nothing is seen until it is on again |
 | `probes_still_running` | Calls that a probe was still counting at the last reading |
+| `not_known_to_filter` | Calls that a filter left out although it could not decide. For example, the service of a process that has ended before KryProbe looked is not known |
 
 `complete` covers the hooks in the `start` record. `hooks_unavailable` there also names
 functions that this kernel does not have. Calls that no hook can see stay invisible:
