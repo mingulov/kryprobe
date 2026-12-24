@@ -15,7 +15,9 @@ A smaller project: about 100,000 lines less, most of them tools for measuring an
 - **Policy files for `check` are JSON.** A YAML file is refused with a hint how to convert it. The rules
   mean the same.
 - Removed commands: `selftest`, which tested only itself, and `backends`, whose one useful line is in `doctor`.
-- **`doctor --json` has fewer rows:** those of the second, unused sensor (`spine`) are gone.
+- **`doctor --json` has fewer rows:** those of the second, unused sensor are gone. These are `synthetic`
+  in `backends`, the checks `prog_load_minimal`, `attach_cookies` and `uprobe_multi_link_self`, and `spine`
+  with `--versions`.
 - `KRYPROBE_PIN_DIGESTS`, for people who build KryProbe, is gone. `KRYPROBE_PIN_OBJECTS` does the
   same and names the files.
 - `--source` and the variable for it still accept their one value, `kernel-crypto`. Help and

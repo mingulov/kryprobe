@@ -61,7 +61,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
                 return 0;
             }
             None => {
-                let _ = writeln!(stderr, "unknown command '{command}'\n{USAGE}");
+                let _ = writeln!(stderr, "{}\n{USAGE}", args::unknown_command(&command));
                 return 2;
             }
         },

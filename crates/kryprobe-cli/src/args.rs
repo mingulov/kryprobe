@@ -357,11 +357,6 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
         "library-counts" => parse_library_counts(&args, json)?,
         "doctor" => parse_doctor(&args, json, verbose)?,
         "inspect" => crate::args_sub::parse_inspect(&args, json)?,
-        "backends" | "selftest" => {
-            return Err(usage(format!(
-                "{sub}: removed in 0.12.0; `kryprobe doctor` checks this computer"
-            )));
-        }
         "check" => {
             reject_json("check", json)?;
             crate::args_sub::parse_check(&args)?
@@ -374,9 +369,19 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
             reject_json("boot", json)?;
             crate::args_sub::parse_boot(&args)?
         }
-        other => return Err(usage(format!("unknown command '{other}'"))),
+        other => return Err(usage(unknown_command(other))),
     };
     Ok(Args { command, verbose })
+}
+
+/// What to say about a command that does not exist, or no longer.
+pub(crate) fn unknown_command(name: &str) -> String {
+    match name {
+        "backends" | "selftest" => {
+            format!("{name}: removed in 0.12.0; `kryprobe doctor` checks this computer")
+        }
+        _ => format!("unknown command '{name}'"),
+    }
 }
 
 /// Refuses `--json` for a command that has no such output.
