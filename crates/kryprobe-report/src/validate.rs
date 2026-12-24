@@ -12,7 +12,6 @@ pub mod api_return_session_v1;
 mod kinds;
 mod lifecycle_v1;
 mod session_v1;
-pub mod workload_v1;
 pub mod workload_v2;
 pub mod workload_v3;
 pub mod workload_v4;

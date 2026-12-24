@@ -671,6 +671,8 @@ mod tests {
             last_ns: 20,
             identity_present: 0,
             _rsv: 0,
+            leader_comm: [0; 16],
+            caller: 0,
         }
     }
 

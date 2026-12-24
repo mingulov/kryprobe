@@ -54,7 +54,7 @@ pub fn bpf_syscall() -> ProbeOutcome {
 
 /// Creates a real one-entry ARRAY map; the fd closes via RAII.
 pub fn map_create() -> ProbeOutcome {
-    match fd_or_errno(map_create_raw(BPF_MAP_TYPE_ARRAY, 4, 8, 1, None)) {
+    match fd_or_errno(map_create_raw(BPF_MAP_TYPE_ARRAY, 4, 8, 1)) {
         Ok(_fd) => ProbeOutcome::pass("ARRAY map created"),
         Err(errno) => denied_or_skipped("map_create", errno),
     }
@@ -62,7 +62,7 @@ pub fn map_create() -> ProbeOutcome {
 
 /// Creates a real RINGBUF map; the fd closes via RAII.
 pub fn ringbuf_create() -> ProbeOutcome {
-    match fd_or_errno(map_create_raw(BPF_MAP_TYPE_RINGBUF, 0, 0, 4096, None)) {
+    match fd_or_errno(map_create_raw(BPF_MAP_TYPE_RINGBUF, 0, 0, 4096)) {
         Ok(_fd) => ProbeOutcome::pass("RINGBUF map created"),
         Err(errno) => denied_or_skipped("ringbuf_create", errno),
     }

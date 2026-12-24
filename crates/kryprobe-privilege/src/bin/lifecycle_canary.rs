@@ -133,11 +133,10 @@ fn main() {
         eprintln!("canary error: cannot read object {object}: {err}");
         std::process::exit(2);
     });
-    let (mut sensor, points) =
-        LifecycleSensor::bring_up(&object_bytes, None).unwrap_or_else(|err| {
-            eprintln!("canary error: bring-up failed: {err}");
-            std::process::exit(2);
-        });
+    let (mut sensor, points) = LifecycleSensor::bring_up(&object_bytes).unwrap_or_else(|err| {
+        eprintln!("canary error: bring-up failed: {err}");
+        std::process::exit(2);
+    });
     put(&mut out, "links", points.len().to_string());
     // P4: required session links all attached (all-or-nothing) +
     // callback points RECORDED; the scenario class decides which

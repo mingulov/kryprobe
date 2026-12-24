@@ -637,7 +637,7 @@ fn install_accepts_mode_stripped_object_and_unit_dests() {
 /// (before the shared description comment) and `WantedBy` may differ.
 #[test]
 fn initramfs_unit_matches_packaged_unit() {
-    const BODY_START: &str = "# KryProbe opt-in boot capture";
+    const BODY_START: &str = "# Records the kernel crypto of the boot";
     let body = |text: &str| {
         let start = text.find(BODY_START).expect("shared unit body");
         assert!(

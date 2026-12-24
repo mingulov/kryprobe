@@ -132,7 +132,6 @@ pub fn run(
     source: &str,
     duration: Option<u64>,
     policy: &Path,
-    token: Option<&Path>,
     profile: LifecycleProfile,
     filter_cgroup_id: Option<u64>,
     workload_metadata: Option<&Path>,
@@ -179,7 +178,6 @@ pub fn run(
         source: source.to_owned(),
         duration_secs: Some(check_window_secs(duration)),
         tick_ms: DEFAULT_TICK_MS,
-        token: token.map(Path::to_owned),
         json_audit: false,
         profile,
         workload: filter_cgroup_id.is_some(),
@@ -363,7 +361,7 @@ fn render_scoped_verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_watch::fixtures::*;
+    use crate::fixtures::*;
 
     // Preflight-only fixture (tier-1 MINOR): `stage: executed` is
     // refused by `run()` before capture — finish_check tests must
@@ -1040,7 +1038,6 @@ mod tests {
             "kernel-crypto",
             Some(60),
             &policy_path,
-            None,
             kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
             None,
             Some(&meta_path),

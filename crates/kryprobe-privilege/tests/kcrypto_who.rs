@@ -197,6 +197,8 @@ fn who_snapshot(parent_ok: bool, params_ok: bool) -> WhoSnapshot {
             last_ns: 222,
             identity_present: KWHO_IDENTITY_PRESENT,
             _rsv: 0,
+            leader_comm: [0; 16],
+            caller: 0,
         },
         stack_ips: vec![0xffffffff81001500],
         first_errno: None,
@@ -567,6 +569,8 @@ fn who_init(
         last_ns: 0,
         identity_present: KWHO_IDENTITY_PRESENT,
         _rsv: 0,
+        leader_comm: [0; 16],
+        caller: 0,
     }
 }
 

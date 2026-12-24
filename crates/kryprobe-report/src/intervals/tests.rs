@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use super::super::{Driver, Loss, Missed};
 use super::*;
 
 const SESSION: &str = "6f1c2c1e-0f5e-4a53-9a0b-0a5a3f1f2d10";
 
 fn start(part: u64, next_seq: u64) -> IntervalRecord {
     IntervalRecord::Start(Start {
-        schema: INTERVALS_V1.to_owned(),
+        schema: INTERVALS_V2.to_owned(),
         session: SESSION.to_owned(),
         part,
         next_seq,
@@ -14,7 +15,7 @@ fn start(part: u64, next_seq: u64) -> IntervalRecord {
         boot_id: "b".to_owned(),
         time: "2026-12-23T10:00:00Z".to_owned(),
         monotonic_ns: 1_000,
-        interval_seconds: 60,
+        interval_seconds: Some(60),
         duration_seconds: None,
         hooks_expected: 20,
         hooks_attached: 20,
@@ -24,14 +25,26 @@ fn start(part: u64, next_seq: u64) -> IntervalRecord {
         calls_before_start: 3,
         probes: Some("kprobe.session".to_owned()),
         origins_known: Some(true),
+        softirqs_known: Some(true),
+        host: Some("web1".to_owned()),
+        arch: Some("x86_64".to_owned()),
+        fips: Some("disabled".to_owned()),
+        filters: None,
     })
 }
 
 fn calls(seq: u64, comm: &str, calls: u64) -> IntervalRecord {
     IntervalRecord::Calls(Calls {
-        schema: INTERVALS_V1.to_owned(),
-        session: SESSION.to_owned(),
         seq,
+        ..row(comm, calls)
+    })
+}
+
+pub(in crate::intervals) fn row(comm: &str, calls: u64) -> Calls {
+    Calls {
+        schema: INTERVALS_V2.to_owned(),
+        session: SESSION.to_owned(),
+        seq: 1,
         family: "skcipher".to_owned(),
         algorithm: "cbc(aes)".to_owned(),
         driver: Some("cbc-aes-aesni".to_owned()),
@@ -39,7 +52,7 @@ fn calls(seq: u64, comm: &str, calls: u64) -> IntervalRecord {
         result: "ok".to_owned(),
         context: "process".to_owned(),
         calls,
-        bytes: calls.saturating_mul(16),
+        bytes: Some(calls.saturating_mul(16)),
         tgid: 42,
         comm: Some(comm.to_owned()),
         uid: 0,
@@ -47,12 +60,23 @@ fn calls(seq: u64, comm: &str, calls: u64) -> IntervalRecord {
         process_start_ns: Some(99),
         last_ns: 5,
         origin: Some("af_alg".to_owned()),
-    })
+        origin_function: None,
+        inner: Some(false),
+        error: None,
+        key_bytes: None,
+        iv_bytes: None,
+        tag_bytes: None,
+        process: None,
+        program: None,
+        cgroup_path: None,
+        service: None,
+        container: None,
+    }
 }
 
 fn interval(seq: u64, rows: u64, calls: u64, loss: Vec<Loss>) -> IntervalRecord {
     IntervalRecord::Interval(Interval {
-        schema: INTERVALS_V1.to_owned(),
+        schema: INTERVALS_V2.to_owned(),
         session: SESSION.to_owned(),
         seq,
         start_time: format!("2026-12-23T10:0{}:00Z", seq - 1),
@@ -64,12 +88,15 @@ fn interval(seq: u64, rows: u64, calls: u64, loss: Vec<Loss>) -> IntervalRecord 
         calls,
         complete: loss.is_empty(),
         loss,
+        missed: Vec::new(),
+        inner_calls: 0,
+        filtered_calls: 0,
     })
 }
 
 fn rotated(next_part: u64, next_seq: u64) -> IntervalRecord {
     IntervalRecord::Rotated(Rotated {
-        schema: INTERVALS_V1.to_owned(),
+        schema: INTERVALS_V2.to_owned(),
         session: SESSION.to_owned(),
         next_part,
         next_seq,
@@ -79,7 +106,7 @@ fn rotated(next_part: u64, next_seq: u64) -> IntervalRecord {
 
 fn end(intervals: u64, incomplete: u64, calls: u64, unexplained: Option<i64>) -> IntervalRecord {
     IntervalRecord::End(End {
-        schema: INTERVALS_V1.to_owned(),
+        schema: INTERVALS_V2.to_owned(),
         session: SESSION.to_owned(),
         reason: "sigterm".to_owned(),
         time: "2026-12-23T10:05:00Z".to_owned(),
@@ -90,6 +117,21 @@ fn end(intervals: u64, incomplete: u64, calls: u64, unexplained: Option<i64>) ->
     })
 }
 
+fn driver(seq: u64) -> IntervalRecord {
+    IntervalRecord::Driver(Driver {
+        schema: INTERVALS_V2.to_owned(),
+        session: SESSION.to_owned(),
+        seq,
+        driver: "cbc-aes-aesni".to_owned(),
+        algorithm: "cbc(aes)".to_owned(),
+        module: Some("aesni_intel".to_owned()),
+        priority: Some(400),
+        selftest: Some("passed".to_owned()),
+        fips: None,
+        internal: false,
+    })
+}
+
 fn text(records: &[IntervalRecord]) -> String {
     records
         .iter()
@@ -97,8 +139,26 @@ fn text(records: &[IntervalRecord]) -> String {
         .collect()
 }
 
+/// A finished capture with these rows.
+pub(in crate::intervals) fn whole_with(rows: &[Calls]) -> String {
+    let calls = rows.iter().map(|row| row.calls).sum();
+    let inner = rows.iter().filter(|row| !row.is_outer());
+    let mut sealed = interval(1, rows.len() as u64, calls, vec![]);
+    if let IntervalRecord::Interval(sealed) = &mut sealed {
+        sealed.inner_calls = inner.map(|row| row.calls).sum();
+    }
+    let mut records = vec![start(1, 1)];
+    records.extend(rows.iter().cloned().map(IntervalRecord::Calls));
+    records.extend([sealed, end(1, 0, calls, Some(0))]);
+    text(&records)
+}
+
 fn read(records: &[IntervalRecord]) -> Result<IntervalSummary, InvalidStream> {
-    IntervalSummary::read(text(records).as_bytes())
+    read_bytes(text(records).as_bytes())
+}
+
+fn read_bytes(bytes: &[u8]) -> Result<IntervalSummary, InvalidStream> {
+    IntervalSummary::read(bytes, View::default(), Filter::default())
 }
 
 fn whole() -> Vec<IntervalRecord> {
@@ -137,7 +197,7 @@ fn a_killed_capture_keeps_its_finished_intervals_only() {
     records.truncate(6);
     let mut stream = text(&records);
     stream.push_str("{\"record\":\"calls\",\"schema\":\"kryprobe.int");
-    let summary = IntervalSummary::read(stream.as_bytes()).expect("valid");
+    let summary = read_bytes(stream.as_bytes()).expect("valid");
     assert!(!summary.is_complete());
     let text = summary.render();
     assert!(text.contains("2 intervals"), "{text}");
@@ -156,7 +216,7 @@ fn a_new_capture_may_follow_a_killed_one_in_the_same_file() {
     let mut second = text(&whole());
     second = second.replace(SESSION, "another");
     stream.push_str(&second);
-    let summary = IntervalSummary::read(stream.as_bytes()).expect("valid");
+    let summary = read_bytes(stream.as_bytes()).expect("valid");
     assert!(!summary.is_complete(), "the first one has no end");
     assert_eq!(summary.captures.len(), 2);
     assert_eq!(summary.captures[0].calls, 0);
@@ -170,12 +230,12 @@ fn text_that_comes_again_counts_once() {
     let once = text(&whole());
     for length in 0..=once.len() {
         let stream = format!("{}!\n{once}", &once[..length]);
-        let summary = IntervalSummary::read(stream.as_bytes())
+        let summary = read_bytes(stream.as_bytes())
             .unwrap_or_else(|err| panic!("again after {length} bytes: {err}"));
         assert_eq!(summary.captures.len(), 1, "{length}");
         let capture = &summary.captures[0];
         assert_eq!((capture.intervals, capture.calls), (3, 11), "{length}");
-        assert!(!summary.render().contains("missing"), "{length}");
+        assert!(!summary.render().contains("missing:"), "{length}");
     }
 }
 
@@ -202,7 +262,7 @@ fn a_file_cut_at_any_byte_is_readable_and_never_complete() {
         [0, 7, 7, 11][whole_lines]
     };
     for length in 1..first.len() {
-        let alone = IntervalSummary::read(&first[..length]);
+        let alone = read_bytes(&first[..length]);
         // The last byte is only the line break.
         let finished = length == first.len() - 1;
         match alone {
@@ -213,7 +273,7 @@ fn a_file_cut_at_any_byte_is_readable_and_never_complete() {
             // Not even the first record is whole.
             Err(err) => assert_eq!(err.detail, "no start record", "{length}"),
         }
-        let both = IntervalSummary::read(&cut_and_continued(first, length)[..])
+        let both = read_bytes(&cut_and_continued(first, length)[..])
             .unwrap_or_else(|err| panic!("cut after {length} bytes: {err}"));
         assert_eq!(both.is_complete(), finished, "{length}");
         let calls: u64 = both.captures.iter().map(|capture| capture.calls).sum();
@@ -229,11 +289,11 @@ fn a_disk_that_stays_full_can_cut_off_several_captures() {
         text(&whole()[..4]),
         text(&whole()).replace(SESSION, "b")
     );
-    let summary = IntervalSummary::read(stream.as_bytes()).expect("valid");
+    let summary = read_bytes(stream.as_bytes()).expect("valid");
     assert_eq!(summary.captures.len(), 2);
     // Also a capture that never got further than its first line is a gap.
     let stream = format!("{}{cut}", text(&whole()));
-    let summary = IntervalSummary::read(stream.as_bytes()).expect("valid");
+    let summary = read_bytes(stream.as_bytes()).expect("valid");
     assert!(!summary.is_complete());
     assert!(
         summary.render().contains("cut-off or damaged lines"),
@@ -249,7 +309,14 @@ fn a_damaged_line_costs_only_its_own_interval() {
     let stream = text(&records);
     let lines: Vec<&str> = stream.lines().collect();
     let too_long = format!("{{\"record\":\"{}\"}}", "x".repeat(2 << 20));
-    for damage in ["\0\0\0\0", "{\"record\":\"cal", "}garbage{", &too_long] {
+    for damage in [
+        "\0\0\0\0",
+        "{\"record\":\"cal",
+        "}garbage{",
+        "\"bytes\":3200,\"tgid\":42}",
+        "3200}",
+        &too_long,
+    ] {
         // Several lines next to each other can be damaged as well.
         for (first, count) in (0..lines.len()).flat_map(|line| [(line, 1), (line, 2), (line, 4)]) {
             let damaged = first..(first + count).min(lines.len());
@@ -264,8 +331,9 @@ fn a_damaged_line_costs_only_its_own_interval() {
             }
             // Another capture follows.
             stream.push_str(&text(&whole()).replace(SESSION, "another"));
-            let summary = IntervalSummary::read(stream.as_bytes()).expect("readable");
+            let summary = read_bytes(stream.as_bytes()).expect("readable");
             assert!(!summary.is_complete());
+            assert!(!summary.render().contains("nothing is missing"));
             assert_eq!(summary.damaged_lines, damaged.len() as u64);
 
             let seq_of = |record: &IntervalRecord| match record {
@@ -303,9 +371,7 @@ fn damaged_intervals_are_named() {
                 &line
             });
         }
-        IntervalSummary::read(stream.as_bytes())
-            .expect("readable")
-            .render()
+        read_bytes(stream.as_bytes()).expect("readable").render()
     };
     let last_interval = records
         .iter()
@@ -342,8 +408,15 @@ fn rotated_files_are_each_complete() {
         interval(2, 1, 1, vec![]),
         end(2, 0, 6, Some(0)),
     ];
-    assert!(read(&first).expect("first").is_complete());
-    assert!(read(&second).expect("second").is_complete());
+    let [first, second] = [read(&first), read(&second)].map(|part| part.expect("a part"));
+    assert!(first.is_complete() && second.is_complete());
+    let text = first.render();
+    assert!(text.contains("nothing is missing in this part\n"), "{text}");
+    assert!(text.contains("continues in the next file"), "{text}");
+    let text = second.render();
+    assert!(text.contains("nothing is missing in this part\n"), "{text}");
+    let earlier = "part 2; what came before is in another file";
+    assert!(text.contains(earlier), "{text}");
 }
 
 #[test]
@@ -362,13 +435,16 @@ fn joined_files_are_added_up_only_when_nothing_is_repeated() {
 
     let all = read(&[first.clone(), second.clone(), third.clone()].concat()).expect("in order");
     assert!(all.is_complete());
-    assert_eq!(all.totals.values().map(|total| total.0).sum::<u64>(), 15);
+    assert_eq!(all.totals.calls, 15);
 
     // One file is missing: its calls are, too.
     let gap = read(&[first.clone(), third.clone()].concat()).expect("valid");
     assert!(!gap.is_complete());
     let text = gap.render();
-    assert!(text.contains("missing: intervals 2 to 2"), "{text}");
+    assert!(
+        text.contains("missing: interval 2, before this part"),
+        "{text}"
+    );
 
     for (name, files) in [
         ("the same file twice", [&first, &first]),
@@ -388,10 +464,10 @@ fn softirq_calls_have_a_caller_of_their_own() {
     };
     row.context = "softirq".to_owned();
     row.comm = None;
-    let mut totals = Totals::new();
-    add_rows(&mut totals, &[row]);
-    let text = render_totals(&totals);
-    assert!(text.contains("(softirq)  skcipher"), "{text}");
+    let mut totals = Totals::new(View::default());
+    totals.add(&[row]);
+    let text = totals.render();
+    assert!(text.contains("(softirq)  -    cbc(aes)"), "{text}");
 }
 
 #[test]
@@ -409,13 +485,16 @@ fn impossible_numbers_are_refused_and_do_not_overflow() {
                 start_ns: 0,
                 end_ns: 1,
                 read_ns: 0,
-                schema: INTERVALS_V1.to_owned(),
+                schema: INTERVALS_V2.to_owned(),
                 session: SESSION.to_owned(),
                 seq: u64::MAX,
                 rows: 0,
                 calls: 0,
                 complete: true,
                 loss: vec![],
+                missed: vec![],
+                inner_calls: 0,
+                filtered_calls: 0,
             }),
         ],
     ] {
@@ -525,26 +604,22 @@ fn contradictions_are_refused() {
         "\"loss\":[]",
         "\"loss\":[{\"reason\":\"skipped_probes\",\"count\":1}]",
     );
-    assert!(IntervalSummary::read(complete_with_loss.as_bytes()).is_err());
-    let other_schema = text(&whole()).replacen("intervals/v1", "intervals/v2", 1);
-    assert!(IntervalSummary::read(other_schema.as_bytes()).is_err());
-    assert!(IntervalSummary::read(&b""[..]).is_err());
+    assert!(read_bytes(complete_with_loss.as_bytes()).is_err());
+    let other_schema = text(&whole()).replacen("intervals/v2", "intervals/v1", 1);
+    assert!(read_bytes(other_schema.as_bytes()).is_err());
+    assert!(read_bytes(&b""[..]).is_err());
 }
 
 #[test]
 fn a_file_of_version_0_7_has_no_origin() {
-    let new = text(&whole());
+    let new = include_str!("../../tests/fixtures/intervals-v1.jsonl").to_owned();
     let old = new.replace(",\"origin\":\"af_alg\"", "");
     assert_ne!(old, new);
-    let table = |text: &str| {
-        IntervalSummary::read(text.as_bytes())
-            .expect("valid")
-            .render()
-    };
+    let table = |text: &str| read_bytes(text.as_bytes()).expect("valid").render();
     assert!(table(&new).contains(" af_alg "), "{}", table(&new));
     assert_eq!(
         table(&old).matches(" unknown ").count(),
-        2,
+        5,
         "{}",
         table(&old)
     );
@@ -555,7 +630,7 @@ fn fields_of_a_later_version_are_ignored() {
     let old = text(&whole());
     let new = old.replace("{\"record\"", "{\"later\":{\"x\":[1]},\"record\"");
     assert_ne!(old, new);
-    let new = IntervalSummary::read(new.as_bytes()).expect("valid");
+    let new = read_bytes(new.as_bytes()).expect("valid");
     assert_eq!(new.render(), read(&whole()).expect("valid").render());
     // A field that is missing, or another kind of record, is no such case.
     for (from, to) in [
@@ -564,12 +639,24 @@ fn fields_of_a_later_version_are_ignored() {
     ] {
         let text = old.replacen(from, to, 1);
         assert_ne!(old, text);
-        assert!(IntervalSummary::read(text.as_bytes()).is_err(), "{from}");
+        assert!(read_bytes(text.as_bytes()).is_err(), "{from}");
     }
 }
 
 #[test]
 fn text_output_cannot_be_forged_by_a_command_name() {
+    let loss = Loss {
+        reason: LossReason::Other("\u{1b}[31m".to_owned()),
+        count: None,
+    };
+    let records = [
+        start(1, 1),
+        calls(1, "curl", 5),
+        interval(1, 1, 5, vec![loss]),
+    ];
+    let text = read(&records).expect("valid").render();
+    assert!(text.contains("missing: ") && !text.contains('\u{1b}'));
+
     let rows = [match calls(1, "a\nroot\u{1b}[2J", 1) {
         IntervalRecord::Calls(row) => row,
         _ => unreachable!(),
@@ -577,7 +664,7 @@ fn text_output_cannot_be_forged_by_a_command_name() {
     let IntervalRecord::Interval(interval) = interval(1, 1, 1, vec![]) else {
         unreachable!()
     };
-    let text = render_interval(&interval, &rows);
+    let text = super::super::render_interval(&interval, &rows, View::default());
     assert_eq!(text.lines().count(), 3, "{text}");
     assert!(!text.contains('\u{1b}'));
 }
@@ -599,7 +686,7 @@ fn a_name_of_any_length_can_be_shown() {
 #[test]
 fn the_published_schema_names_the_same_fields() {
     let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../../schemas/intervals-v1.schema.json"))
+        serde_json::from_str(include_str!("../../../../schemas/intervals-v2.schema.json"))
             .expect("schema");
     let keys = |value: &serde_json::Value| {
         let mut keys: Vec<String> = match value {
@@ -620,6 +707,7 @@ fn the_published_schema_names_the_same_fields() {
     let records = [
         start(1, 1),
         calls(1, "curl", 1),
+        driver(1),
         interval(1, 0, 0, vec![loss.clone()]),
         rotated(2, 2),
         end(1, 0, 0, None),
@@ -630,10 +718,7 @@ fn the_published_schema_names_the_same_fields() {
         let kind = value["record"].as_str().expect("kind").to_owned();
         let definition = &schema["$defs"][&kind];
         assert_eq!(keys(&value), keys(&definition["properties"]), "{kind}");
-        // Added after version 0.7.
-        let mut always = keys(&value);
-        always.retain(|key| !["origin", "origins_known", "probes"].contains(&key.as_str()));
-        assert_eq!(always, keys(&definition["required"]), "{kind}");
+        assert_eq!(keys(&value), keys(&definition["required"]), "{kind}");
         kinds.push(serde_json::json!({"$ref": format!("#/$defs/{kind}")}));
     }
     assert_eq!(schema["oneOf"], serde_json::Value::Array(kinds));
@@ -648,15 +733,186 @@ fn the_published_schema_names_the_same_fields() {
         LossReason::SkippedProbes,
         LossReason::HooksNotAttached,
         LossReason::ProbesStillRunning,
+        LossReason::NotKnownToFilter,
     ];
+    for reason in &reasons {
+        let word = serde_json::json!(reason);
+        assert_eq!(word, reason.as_str());
+        assert_eq!(&LossReason::from(reason.as_str().to_owned()), reason);
+    }
     assert_eq!(
-        definition["properties"]["reason"]["enum"],
-        serde_json::to_value(reasons).expect("reasons")
+        definition["properties"]["reason"]["examples"],
+        serde_json::json!(reasons)
     );
-    for reason in reasons {
+}
+
+/// Written by 0.8.0 on Linux 6.1.
+#[test]
+fn a_file_of_version_1_stays_readable() {
+    let old = include_str!("../../tests/fixtures/intervals-v1.jsonl");
+    let summary = read_bytes(old.as_bytes()).expect("valid");
+    assert!(summary.is_complete());
+    let text = summary.render();
+    assert!(text.contains("  53 calls, nothing is missing"), "{text}");
+    assert!(text.contains("essivkeys  272  sha256"), "{text}");
+}
+
+/// The program is updated, and its service goes on with the same file.
+#[test]
+fn a_capture_of_version_2_may_follow_one_of_version_1() {
+    let mut both = include_bytes!("../../tests/fixtures/intervals-v1.jsonl").to_vec();
+    both.extend(text(&whole()).bytes());
+    let summary = read_bytes(&both).expect("valid");
+    assert_eq!(summary.captures.len(), 2);
+    assert_eq!(summary.totals.calls, 53 + 11);
+}
+
+#[test]
+fn records_and_words_of_a_later_version_are_skipped_and_counted() {
+    let mut records = whole();
+    records.insert(2, driver(1));
+    let old = text(&records);
+    let (first, rest) = old.split_once('\n').expect("lines");
+    let later = "{\"record\":\"later\",\"schema\":\"kryprobe.intervals/v2\",\"x\":1}";
+    let new = format!("{first}\n{later}\n{rest}");
+    let summary = read_bytes(new.as_bytes()).expect("valid");
+    assert!(!summary.is_complete());
+    assert!(summary.render().contains("does not know, not shown: 1"));
+
+    let word = r#"{"reason":"later_reason","count":3}"#;
+    let loss: Loss = serde_json::from_str(word).expect("a word of its own");
+    assert_eq!(loss.reason, LossReason::Other("later_reason".to_owned()));
+    assert_eq!(serde_json::to_string(&loss).expect("loss"), word);
+}
+
+#[test]
+fn a_filter_that_cannot_decide_makes_the_summary_incomplete() {
+    let mut known = row("curl", 5);
+    known.cgroup_path = Some("/system.slice/web.service".to_owned());
+    known.service = Some("web.service".to_owned());
+    let stream = whole_with(&[known, row("job", 3)]);
+    let mut filter = Filter::default();
+    assert_eq!(filter.add("service", "web.service"), Ok(true));
+    let summary = IntervalSummary::read(stream.as_bytes(), View::default(), filter).expect("valid");
+    assert!(!summary.is_complete());
+    let text = summary.render();
+    assert!(text.contains("\n  5 calls\n"), "{text}");
+    assert!(text.contains("missing: not_known_to_filter (3)"), "{text}");
+    assert!(!text.contains("other calls"), "{text}");
+}
+
+#[test]
+fn a_filter_limits_the_rows_and_says_what_it_leaves_out() {
+    let mut filter = Filter::default();
+    assert_eq!(filter.add("comm", "curl"), Ok(true));
+    let summary = IntervalSummary::read(text(&whole()).as_bytes(), View::default(), filter);
+    let text = summary.expect("valid").render();
+    assert!(text.contains("curl") && !text.contains("sshd"), "{text}");
+    assert!(text.contains("  2 other calls do not match the filter"));
+    assert!(text.contains("\n  9 calls, nothing is missing"), "{text}");
+}
+
+#[test]
+fn what_was_filtered_during_the_capture_is_named() {
+    let mut records = whole();
+    let IntervalRecord::Start(start) = &mut records[0] else {
+        unreachable!()
+    };
+    start.filters = Some(BTreeMap::from([(
+        "comm".to_owned(),
+        vec!["curl".to_owned(), "sshd".to_owned()],
+    )]));
+    let IntervalRecord::Interval(interval) = &mut records[3] else {
+        unreachable!()
+    };
+    interval.filtered_calls = 9;
+    interval.missed = vec![Missed {
+        function: "crypto_shash_digest".to_owned(),
+        count: 1,
+    }];
+    let text = read(&records).expect("valid").render();
+    assert!(
+        text.contains("captured only: comm curl or sshd; 9 other calls were left out"),
+        "{text}"
+    );
+}
+
+#[test]
+fn calls_inside_calls_are_not_in_the_heading() {
+    let mut records = whole();
+    let IntervalRecord::Calls(row) = &mut records[2] else {
+        unreachable!()
+    };
+    row.inner = Some(true);
+    let summary = read(&records).expect("valid");
+    assert!(summary.render().contains("  9 calls, nothing is missing"));
+}
+
+#[test]
+fn verbose_shows_the_drivers_of_the_table() {
+    let mut other = row("curl", 1);
+    other.driver = Some("sha256-avx2".to_owned());
+    let mut stream = whole_with(&[row("curl", 5), other]);
+    let mut facts = driver(1);
+    if let IntervalRecord::Driver(facts) = &mut facts {
+        facts.fips = Some(true);
+    }
+    let mut unused = driver(1);
+    if let IntervalRecord::Driver(unused) = &mut unused {
+        unused.driver = "ghash-generic".to_owned();
+    }
+    let first_line = stream.find('\n').expect("start record") + 1;
+    stream.insert_str(first_line, &text(&[facts, unused]));
+    let shown = |view, filter| {
+        (IntervalSummary::read(stream.as_bytes(), view, filter).expect("stream")).render()
+    };
+    let verbose = View {
+        verbose: true,
+        ..View::default()
+    };
+    let all = shown(verbose, Filter::default());
+    let line = "  cbc-aes-aesni  cbc(aes)   aesni_intel  passed     allowed         400\n";
+    assert!(all.contains(line), "{all}");
+    assert!(!all.contains("ghash-generic"), "{all}");
+    assert!(!shown(View::default(), Filter::default()).contains("aesni_intel"));
+    let mut filter = Filter::default();
+    filter.add("driver", "sha256-avx2").expect("filter");
+    let filtered = shown(verbose, filter);
+    assert!(!filtered.contains("aesni_intel"), "{filtered}");
+}
+
+#[test]
+fn process_ids_of_a_container_are_those_of_the_host() {
+    let note = "process IDs are those of the host";
+    let mut records = whole();
+    assert!(!read(&records).expect("stream").render().contains(note));
+    if let IntervalRecord::Start(start) = &mut records[0] {
+        start.removes_ended_processes = false;
+    }
+    let text = read(&records).expect("stream").render();
+    assert!(text.contains(note), "{text}");
+}
+
+/// The example is what programs are written after.
+#[test]
+fn the_example_in_the_documents_is_a_whole_capture() {
+    let page = include_str!("../../../../docs/json.md");
+    let example = page.split("```json\n").nth(1).expect("example");
+    let example = example.split("```").next().expect("end of the example");
+    let summary = read_bytes(example.as_bytes()).expect("stream");
+    assert!(summary.is_complete());
+    let fields = |record: &str| {
+        let value: serde_json::Value = serde_json::from_str(record).expect("record");
+        let names = value.as_object().expect("object").keys().cloned();
+        names.collect::<BTreeSet<_>>()
+    };
+    for line in example.lines() {
+        let record: IntervalRecord = serde_json::from_str(line).expect("record");
+        let written = serde_json::to_string(&record).expect("record");
         assert_eq!(
-            serde_json::to_value(reason).expect("reason"),
-            reason.as_str()
+            fields(line),
+            fields(&written),
+            "all fields are in the example"
         );
     }
 }

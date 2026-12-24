@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: a verified release tar must be rejected before execution."""
 
-import hashlib
-import importlib.util
 import io
-import json
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -13,18 +9,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "packaging/release/release.py"
-sys.path.insert(0, str(SCRIPT.parent))
+sys.path.insert(0, str(ROOT / "packaging/release"))
 from archive_guard import ArchiveError, regular_files
 
-SPEC = importlib.util.spec_from_file_location("release_under_test", SCRIPT)
-RELEASE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(RELEASE)
 TOP = "kryprobe-stage-linux-x86_64"
-
-
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def add_file(tar, name, data, mode=0o644):
@@ -34,41 +22,7 @@ def add_file(tar, name, data, mode=0o644):
     tar.addfile(member, io.BytesIO(data))
 
 
-def root_identity():
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
-                                   text=True, timeout=60).strip()
-    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT,
-                                   text=True, timeout=60).strip()
-    return head, tree
-
-
 class ArchiveInputs(unittest.TestCase):
-    def test_staging_archive_symlink_refused(self):
-        with tempfile.TemporaryDirectory(prefix="release-archive-") as scratch:
-            root = Path(scratch)
-            staging = root / "staging"
-            staging.mkdir()
-            outside = root / "outside.tar.gz"
-            outside.write_bytes(b"not a tar")
-            (staging / RELEASE.binary_stage("0.4.0")).symlink_to(outside)
-            (staging / RELEASE.binary_stage("0.4.0").replace(
-                "linux-x86_64", "source")).write_bytes(b"not a tar")
-            head, tree = root_identity()
-            pins = {"$schema": "kryprobe/release-pins-2", "release": "0.4.0",
-                    "source_commit": head, "source_tree": tree,
-                    "payload": {rel: "a" * 64
-                                for rel in RELEASE.PAYLOAD_ORDER},
-                    "vendor_tree_sha256": "b" * 64, "vendor_tree_files": 2}
-            pin_file = root / "release-pins-0.4.0.json"
-            pin_file.write_text(json.dumps(pins))
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPT), "--verify-only",
-                 "--tag", "v0.4.0", "--src", str(ROOT),
-                 "--staging", str(staging), "--pins", str(pin_file)],
-                capture_output=True, text=True, timeout=60)
-            self.assertEqual(proc.returncode, 1)
-            self.assertIn("REFUSED", proc.stderr)
-
     def test_regular_archive_positive_control(self):
         with tempfile.TemporaryDirectory(prefix="release-archive-") as scratch:
             path = Path(scratch) / "stage.tar.gz"

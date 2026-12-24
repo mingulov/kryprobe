@@ -69,15 +69,15 @@ fn workload_usage_refusals_exit_before_capture() {
                 "--group-by",
                 "cgroup",
             ],
-            "not supported",
+            "is for `report`",
         ),
         (
             vec!["kryprobe", "watch", "--system", "--filter-cgroup-id", "0"],
-            "refuses 0",
+            "is not a cgroup ID",
         ),
         (
             vec!["kryprobe", "report", "--system", "--filter-pod", "web"],
-            "until M2",
+            "there is --filter- with",
         ),
         (
             vec![
@@ -1767,6 +1767,9 @@ fn interrupted_finish_joins_length_evidence_as_v4() {
         tgid,
         uid: 1000,
         start_ns: 555,
+        key_bytes: 0,
+        errno: 0,
+        caller: 0,
     };
     // One AEAD row with a fully folded tail + a setkey record; one
     // skcipher row (lengths inapplicable, no setkey observed).

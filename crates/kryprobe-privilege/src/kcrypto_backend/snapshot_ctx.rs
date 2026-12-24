@@ -12,8 +12,11 @@ use super::SnapshotError;
 use crate::btf_resolve::ConfiguredKcrypto;
 use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
 use kryprobe_abi::kcrypto_ctx::{
-    KCTX_DROPS_SLOTS, KCtxKey, VCTX_SIZE, VCtx, kctx_key_from_bytes, try_fold_vctx, vctx_from_bytes,
+    KCTX_DROPS_SLOTS, KCTX_KEY_SIZE, KCtxKey, VCTX_SIZE, VCtx, kctx_key_from_bytes, try_fold_vctx,
+    vctx_from_bytes,
 };
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 /// One snapshotted context row: the folded `KCTX` value for its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,21 +28,59 @@ pub struct CtxSnapshot {
     pub val: VCtx,
 }
 
+/// [`snapshot_ctx_rows`], with one row per caller and algorithm: key lengths,
+/// errors and calling places make no rows of their own. For the reports that
+/// had none.
+pub fn snapshot_ctx(maps: &ConfiguredKcrypto) -> Result<(Vec<CtxSnapshot>, u64), SnapshotError> {
+    let (rows, drops) = snapshot_ctx_rows(maps)?;
+    Ok((merge(rows)?, drops))
+}
+
+fn merge(rows: Vec<CtxSnapshot>) -> Result<Vec<CtxSnapshot>, MapOpsError> {
+    let mut merged: Vec<CtxSnapshot> = Vec::with_capacity(rows.len());
+    let mut places = HashMap::new();
+    for mut row in rows {
+        row.key = KCtxKey {
+            key_bytes: 0,
+            errno: 0,
+            caller: 0,
+            ..row.key
+        };
+        match places.entry(row.key) {
+            Entry::Vacant(place) => {
+                place.insert(merged.len());
+                merged.push(row);
+            }
+            Entry::Occupied(place) => {
+                let sum = &mut merged[*place.get()].val;
+                *sum =
+                    try_fold_vctx(&[*sum, row.val]).ok_or_else(|| MapOpsError::LookupFailed {
+                        stage: "snapshot/ctx-merge-overflow".to_owned(),
+                        errno: libc::EOVERFLOW,
+                    })?;
+            }
+        }
+    }
+    Ok(merged)
+}
+
 /// Walk `KCTX` and fold every row, plus the exact `KCTX_DROPS` count.
 /// Structural failures (unverified topology, walk errors, undecodable
 /// lanes) fail the whole snapshot as [`SnapshotError::Map`].
-pub fn snapshot_ctx(maps: &ConfiguredKcrypto) -> Result<(Vec<CtxSnapshot>, u64), SnapshotError> {
+pub fn snapshot_ctx_rows(
+    maps: &ConfiguredKcrypto,
+) -> Result<(Vec<CtxSnapshot>, u64), SnapshotError> {
     let (ncpu, value_len) = percpu_buffer_len(VCTX_SIZE)?;
     let mut out = Vec::new();
     let mut lanes: Vec<VCtx> = Vec::with_capacity(ncpu);
     let mut key: Option<Vec<u8>> = None;
     loop {
-        // SAFETY: KCTX key is KCtxKey, exactly 32B (bpf-kcrypto map def).
+        // SAFETY: KCTX key is KCtxKey, KCTX_KEY_SIZE bytes (bpf-kcrypto map def).
         let next = unsafe {
             map_get_next_key(
                 &maps.loaded.maps.ctx,
                 key.as_deref(),
-                32,
+                KCTX_KEY_SIZE,
                 "snapshot/ctx-iter",
             )
         }?;

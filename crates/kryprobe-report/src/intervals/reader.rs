@@ -1,257 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Interval captures, `kryprobe.intervals/v1` (ADR-0017).
-//!
-//! A stream is a sequence of JSON lines: `start`, then for each interval its
-//! `calls` rows followed by one `interval` record, then `end`. The `interval`
-//! record seals the rows before it. Rows without a seal belong to an interval
-//! that was never finished and do not count.
+//! Reads captures back, checks them and adds them up.
 
-use crate::live_render::SOFTIRQ_CALLER;
+use super::table::{Totals, aligned};
+use super::{
+    Calls, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord, LossReason,
+    Rotated, Start, View, loss_text,
+};
 use crate::sanitize_cell;
 use crate::validate::MAX_VALIDATE_LINE_BYTES;
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{BufRead, Read as _};
-
-/// Schema name on every line.
-pub const INTERVALS_V1: &str = "kryprobe.intervals/v1";
-
-/// Whether the first line of a file belongs to an interval capture. That line
-/// can be cut off: a crash or a full disk during the very first write.
-#[must_use]
-pub fn starts_stream(first_line: &[u8]) -> bool {
-    // A line break inside a string is another error than its end.
-    match serde_json::from_slice::<serde_json::Value>(first_line.trim_ascii_end()) {
-        Ok(record) => record["schema"] == INTERVALS_V1,
-        Err(err) => err.is_eof() && first_line.starts_with(b"{\"record\":\"start\""),
-    }
-}
-
-/// One line of the stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "record", rename_all = "lowercase")]
-pub enum IntervalRecord {
-    /// A capture, or its continuation in a new file, begins.
-    Start(Start),
-    /// Calls of one caller with one algorithm in one interval.
-    Calls(Calls),
-    /// An interval is finished; seals the `calls` records before it.
-    Interval(Interval),
-    /// The capture continues in a new file.
-    Rotated(Rotated),
-    /// The capture is finished.
-    End(End),
-}
-
-/// `start`: what is measured, and how.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Start {
-    /// [`INTERVALS_V1`].
-    pub schema: String,
-    /// Identifies the capture across files.
-    pub session: String,
-    /// 1 for a new capture, one more in each file that continues it.
-    pub part: u64,
-    /// Number of the next interval.
-    pub next_seq: u64,
-    /// KryProbe version.
-    pub version: String,
-    /// Kernel release.
-    pub kernel: String,
-    /// Boot ID; monotonic times are only comparable within one boot.
-    pub boot_id: String,
-    /// Wall clock time (UTC).
-    pub time: String,
-    /// Monotonic time at which the first interval begins, after the first
-    /// reading. That interval can include calls made during the reading.
-    pub monotonic_ns: u64,
-    /// Requested interval length.
-    pub interval_seconds: u64,
-    /// Requested capture length, `null` when it runs until it is stopped.
-    pub duration_seconds: Option<u64>,
-    /// Hooks that this kernel offers to KryProbe.
-    pub hooks_expected: u64,
-    /// Hooks that are attached.
-    pub hooks_attached: u64,
-    /// Kernel functions that KryProbe knows but cannot observe here.
-    pub hooks_unavailable: Vec<String>,
-    /// Most caller rows the kernel table can hold.
-    pub caller_rows_max: u64,
-    /// Whether rows of ended processes are removed to make room.
-    pub removes_ended_processes: bool,
-    /// Calls counted before the first interval: after the last hook was
-    /// attached, until the counters were read for the first time.
-    pub calls_before_start: u64,
-    /// Kind of probe on the hooks: `fexit` or `kprobe.session`. `null` when
-    /// unknown, absent in files before 0.9.
-    #[serde(default)]
-    pub probes: Option<String>,
-    /// Whether KryProbe can find out where calls come from. `false`: every
-    /// `origin` is `null`, because the names of kernel functions are hidden
-    /// from this user. `null` in files before 0.9.
-    #[serde(default)]
-    pub origins_known: Option<bool>,
-}
-
-/// `calls`: one caller, one algorithm, one kind of call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Calls {
-    /// [`INTERVALS_V1`].
-    pub schema: String,
-    /// Capture this belongs to.
-    pub session: String,
-    /// Interval number, from 1.
-    pub seq: u64,
-    /// Algorithm family.
-    pub family: String,
-    /// Algorithm name as the kernel gives it.
-    pub algorithm: String,
-    /// Driver; `null` when none was chosen yet (allocation).
-    pub driver: Option<String>,
-    /// Operation.
-    pub operation: String,
-    /// Result class.
-    pub result: String,
-    /// Execution context.
-    pub context: String,
-    /// Calls in this interval.
-    pub calls: u64,
-    /// Bytes in this interval.
-    pub bytes: u64,
-    /// Process ID.
-    pub tgid: u32,
-    /// Command name, `null` when unknown.
-    pub comm: Option<String>,
-    /// User ID.
-    pub uid: u32,
-    /// Cgroup ID, `null` when unreadable.
-    pub cgroup_id: Option<u64>,
-    /// Start of the process since boot, `null` when unreadable. Together
-    /// with `tgid` it identifies a process.
-    pub process_start_ns: Option<u64>,
-    /// Monotonic time of the last call.
-    pub last_ns: u64,
-    /// What made the first call of this process with this algorithm:
-    /// `self-test`, `random`, `signature`, `dm-crypt`, `ipsec`, `tls`,
-    /// `af_alg` or `other`. `null` when unknown, absent in files of 0.7.
-    #[serde(default)]
-    pub origin: Option<String>,
-}
-
-/// `interval`: totals of a finished interval.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Interval {
-    /// [`INTERVALS_V1`].
-    pub schema: String,
-    /// Capture this belongs to.
-    pub session: String,
-    /// Interval number, from 1, without gaps.
-    pub seq: u64,
-    /// Wall clock time (UTC) at the beginning.
-    pub start_time: String,
-    /// Wall clock time (UTC) at the end.
-    pub end_time: String,
-    /// Monotonic time at the beginning.
-    pub start_ns: u64,
-    /// Monotonic time at the end. The next interval begins here.
-    pub end_ns: u64,
-    /// How long reading the counters took. A call in this time after
-    /// `end_ns` can be in this interval or in the next one. For the last
-    /// interval it includes detaching the hooks, and there is no next one.
-    pub read_ns: u64,
-    /// `calls` records before this one.
-    pub rows: u64,
-    /// Sum of their calls.
-    pub calls: u64,
-    /// `true` when nothing is known to be missing (`loss` is empty).
-    pub complete: bool,
-    /// What is missing.
-    pub loss: Vec<Loss>,
-}
-
-/// Something an interval does not show.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Loss {
-    /// What happened.
-    pub reason: LossReason,
-    /// How often, `null` when it cannot be counted.
-    pub count: Option<u64>,
-}
-
-/// Why calls are missing from an interval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LossReason {
-    /// Calls without a row because the caller table was full.
-    CallerTableFull,
-    /// The algorithm table is full: calls of new algorithms have no row.
-    AlgorithmTableFull,
-    /// Queued calls whose algorithm could not be read safely.
-    UnnamedQueued,
-    /// Calls that could not be counted because kernel data was unreadable.
-    UnreadableCalls,
-    /// Probe runs that the kernel skipped.
-    SkippedProbes,
-    /// Hooks that are not attached, or core hooks that the kernel lacks.
-    HooksNotAttached,
-    /// A probe was still counting when the counters were read last.
-    ProbesStillRunning,
-}
-
-impl LossReason {
-    /// The word used in the stream.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CallerTableFull => "caller_table_full",
-            Self::AlgorithmTableFull => "algorithm_table_full",
-            Self::UnnamedQueued => "unnamed_queued",
-            Self::UnreadableCalls => "unreadable_calls",
-            Self::SkippedProbes => "skipped_probes",
-            Self::HooksNotAttached => "hooks_not_attached",
-            Self::ProbesStillRunning => "probes_still_running",
-        }
-    }
-}
-
-/// `rotated`: the last line of a file whose name now points elsewhere.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Rotated {
-    /// [`INTERVALS_V1`].
-    pub schema: String,
-    /// Capture this belongs to.
-    pub session: String,
-    /// `part` of the `start` record in the new file.
-    pub next_part: u64,
-    /// First interval in the new file.
-    pub next_seq: u64,
-    /// Wall clock time (UTC).
-    pub time: String,
-}
-
-/// `end`: totals of the whole capture, over all files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct End {
-    /// [`INTERVALS_V1`].
-    pub schema: String,
-    /// Capture this belongs to.
-    pub session: String,
-    /// Why it ended: `duration`, `sigint`, `sigterm` or `sighup`.
-    pub reason: String,
-    /// Wall clock time (UTC).
-    pub time: String,
-    /// Number of intervals.
-    pub intervals: u64,
-    /// Intervals that are not complete.
-    pub incomplete_intervals: u64,
-    /// Calls in all intervals.
-    pub calls: u64,
-    /// Calls that the kernel counted and that are neither in an interval
-    /// nor in a counted loss. `null` when the final counters could still
-    /// move.
-    pub unexplained_calls: Option<i64>,
-}
 
 /// Why a stream is not a valid interval capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,22 +33,39 @@ impl std::error::Error for InvalidStream {}
 /// What a stream holds, summed over all finished intervals.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IntervalSummary {
-    captures: Vec<Capture>,
+    pub(super) captures: Vec<Capture>,
     /// Lines that are cut off or damaged.
     damaged_lines: u64,
     /// Records after a damaged `start` record.
     lines_without_start: u64,
-    totals: Totals,
+    /// Record types of a newer KryProbe.
+    unknown_records: u64,
+    pub(super) totals: Totals,
+    filter: Filter,
+    /// Calls that do not pass `filter`.
+    filtered_calls: u64,
+    view: View,
+    /// Facts about drivers, by name.
+    drivers: BTreeMap<String, Driver>,
+    /// Drivers of the rows in `totals`.
+    drivers_shown: BTreeSet<String>,
 }
 
 /// One `start` record and what follows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Capture {
-    start: Start,
+pub(super) struct Capture {
+    pub(super) start: Start,
     intervals: u64,
     incomplete: u64,
+    /// Calls of all rows.
     calls: u64,
-    last_time: String,
+    /// Those that pass the filter and were not made inside other calls.
+    own_calls: u64,
+    /// The part before this one is not in the stream.
+    alone: bool,
+    /// Calls that the filters of the capture left out.
+    filtered_calls: u64,
+    pub(super) last_time: String,
     /// First and last interval between the part before this one and this one.
     skipped: Option<(u64, u64)>,
     /// Intervals of this part that damaged lines belong to.
@@ -314,48 +90,8 @@ enum Finish {
     Ended(End),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct RowKey {
-    comm: Option<String>,
-    family: String,
-    algorithm: String,
-    driver: Option<String>,
-    operation: String,
-    result: String,
-    origin: Option<String>,
-}
-
-/// Calls and bytes by command and algorithm.
-type Totals = BTreeMap<RowKey, (u64, u64)>;
-
-fn add_rows(totals: &mut Totals, rows: &[Calls]) {
-    for row in rows {
-        let total = totals.entry(RowKey::of(row)).or_default();
-        total.0 = total.0.saturating_add(row.calls);
-        total.1 = total.1.saturating_add(row.bytes);
-    }
-}
-
-impl RowKey {
-    fn of(row: &Calls) -> Self {
-        Self {
-            comm: if row.context == "softirq" {
-                Some(SOFTIRQ_CALLER.to_owned())
-            } else {
-                row.comm.clone()
-            },
-            family: row.family.clone(),
-            algorithm: row.algorithm.clone(),
-            driver: row.driver.clone(),
-            operation: row.operation.clone(),
-            result: row.result.clone(),
-            origin: row.origin.clone(),
-        }
-    }
-}
-
 impl IntervalSummary {
-    /// Reads and checks a stream.
+    /// Reads and checks a stream, and adds up the rows that pass `filter`.
     ///
     /// An unfinished interval, a last line that was cut off and a missing
     /// `end` are what a killed capture leaves behind. A crash of the computer
@@ -364,8 +100,21 @@ impl IntervalSummary {
     /// # Errors
     ///
     /// The first line that contradicts the format or the lines before it.
-    pub fn read(mut reader: impl BufRead) -> Result<Self, InvalidStream> {
+    pub fn read(reader: impl BufRead, view: View, filter: Filter) -> Result<Self, InvalidStream> {
+        Self::read_into(Totals::new(view), reader, view, filter)
+    }
+
+    /// Like `read`, with another table.
+    pub(super) fn read_into(
+        totals: Totals,
+        mut reader: impl BufRead,
+        view: View,
+        filter: Filter,
+    ) -> Result<Self, InvalidStream> {
         let mut state = Reader::default();
+        state.summary.totals = totals;
+        state.summary.view = view;
+        state.summary.filter = filter;
         let mut line_number = 0;
         let mut line = Vec::new();
         loop {
@@ -396,25 +145,17 @@ impl IntervalSummary {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.damaged_lines == 0
-            && self.captures.iter().all(|capture| {
-                capture.incomplete == 0
-                    && capture.skipped.is_none()
-                    && match &capture.finish {
-                        Finish::Open => false,
-                        Finish::Rotated => true,
-                        Finish::Ended(end) => {
-                            end.incomplete_intervals == 0 && end.unexplained_calls == Some(0)
-                        }
-                    }
-            })
+            && self.unknown_records == 0
+            && self.captures.iter().all(Capture::is_whole)
     }
 
     /// The summary as text.
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = String::new();
+        let clean = self.damaged_lines == 0 && self.unknown_records == 0;
         for capture in &self.captures {
-            capture.render(&mut out);
+            capture.render(self.view, clean, &mut out);
         }
         if self.damaged_lines > 0 {
             let _ = writeln!(
@@ -430,9 +171,62 @@ impl IntervalSummary {
                 self.lines_without_start
             );
         }
+        if self.unknown_records > 0 {
+            let _ = writeln!(
+                out,
+                "records that this version of KryProbe does not know, not shown: {}",
+                self.unknown_records
+            );
+        }
         out.push('\n');
-        out.push_str(&render_totals(&self.totals));
+        out.push_str(&self.totals.render());
+        if self.filtered_calls > 0 {
+            let _ = writeln!(
+                out,
+                "  {} other calls do not match the filter",
+                self.filtered_calls
+            );
+        }
+        if self.view.verbose {
+            self.render_drivers(&mut out);
+        }
         out
+    }
+
+    fn render_drivers(&self, out: &mut String) {
+        let name = |name: &String| self.drivers.get(name);
+        let drivers: Vec<_> = self.drivers_shown.iter().filter_map(name).collect();
+        if drivers.is_empty() {
+            return;
+        }
+        // Only Red Hat's kernels say it.
+        let fips_known = drivers.iter().any(|driver| driver.fips.is_some());
+        let cell = |value: &Option<String>, unknown: &str| {
+            sanitize_cell(value.as_deref().unwrap_or(unknown))
+        };
+        let mut heading = vec!["DRIVER", "ALGORITHM", "MODULE", "SELF-TEST"];
+        heading.extend(fips_known.then_some("FIPS MODE"));
+        heading.push("PRIORITY");
+        let mut table = vec![heading.into_iter().map(str::to_owned).collect::<Vec<_>>()];
+        for driver in drivers {
+            let mut row = vec![
+                sanitize_cell(&driver.driver),
+                sanitize_cell(&driver.algorithm),
+                cell(&driver.module, "-"),
+                cell(&driver.selftest, "?"),
+            ];
+            if fips_known {
+                row.push(match driver.fips {
+                    Some(true) => "allowed".to_owned(),
+                    Some(false) => "not allowed".to_owned(),
+                    None => "?".to_owned(),
+                });
+            }
+            row.push((driver.priority).map_or("?".to_owned(), |number| number.to_string()));
+            table.push(row);
+        }
+        out.push('\n');
+        out.push_str(&aligned(&table, 1));
     }
 }
 
@@ -451,6 +245,40 @@ fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<b
 }
 
 impl Capture {
+    /// Whether the capture was finished and nothing is known to be missing.
+    fn is_whole(&self) -> bool {
+        self.incomplete == 0
+            && self.loss.is_empty()
+            && self.skipped.is_none()
+            && self.unreadable.is_none()
+            && match &self.finish {
+                Finish::Open => false,
+                Finish::Rotated => true,
+                Finish::Ended(end) => {
+                    end.incomplete_intervals == 0 && end.unexplained_calls == Some(0)
+                }
+            }
+    }
+
+    /// What the capture was limited to.
+    pub(super) fn filters(&self) -> Option<String> {
+        let filters = self.start.filters.as_ref()?.iter();
+        let filters = filters.map(|(name, values)| format!("{name} {}", values.join(" or ")));
+        Some(sanitize_cell(&filters.collect::<Vec<_>>().join(", ")))
+    }
+
+    /// What the words "nothing is missing" are true for.
+    fn extent(&self) -> &'static str {
+        match &self.finish {
+            _ if self.alone => " in this part",
+            Finish::Rotated => " in this part",
+            Finish::Ended(end) if end.reason != "duration" && end.reason != "command" => {
+                " until it was stopped"
+            }
+            Finish::Ended(_) | Finish::Open => "",
+        }
+    }
+
     /// The number of the interval after those in this part.
     fn next_seq(&self) -> u64 {
         let unreadable = self.unreadable.map_or(0, |some| some.count);
@@ -469,41 +297,91 @@ impl Capture {
         });
     }
 
-    fn render(&self, out: &mut String) {
+    /// `clean`: all lines of the stream could be read.
+    fn render(&self, view: View, clean: bool, out: &mut String) {
         let start = &self.start;
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "capture {} part {}: {} intervals of {} s, {} .. {}",
-            sanitize_cell(&start.session),
-            start.part,
-            self.intervals,
-            start.interval_seconds,
+            "{} .. {}",
             sanitize_cell(&start.time),
             sanitize_cell(&self.last_time),
         );
-        let probes = start.probes.as_deref().map(sanitize_cell);
-        let _ = writeln!(
-            out,
-            "  kryprobe {} on kernel {}, hooks {}/{}{}",
-            sanitize_cell(&start.version),
-            sanitize_cell(&start.kernel),
-            start.hooks_attached,
-            start.hooks_expected,
-            probes.map_or(String::new(), |kind| format!(" ({kind})"))
-        );
-        let _ = writeln!(
-            out,
-            "  calls: {}; incomplete intervals: {}",
-            self.calls, self.incomplete
-        );
-        for (reason, count) in &self.loss {
-            let _ = writeln!(out, "  missing: {}", loss_text(*reason, *count));
+        if let Some(seconds) = start.interval_seconds {
+            let plural = if self.intervals == 1 { "" } else { "s" };
+            let _ = write!(out, ", {} interval{plural} of {seconds} s", self.intervals);
         }
-        if let Some((first, last)) = self.skipped {
+        out.push('\n');
+        let part = |word: &str, value: &Option<String>| match value {
+            Some(value) => format!("{word}{}", sanitize_cell(value)),
+            None => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "  KryProbe {}{}, kernel {}{}{}",
+            sanitize_cell(&start.version),
+            part(" on ", &start.host),
+            sanitize_cell(&start.kernel),
+            part(" ", &start.arch),
+            part(", FIPS mode ", &start.fips),
+        );
+        if let Some(filters) = self.filters() {
             let _ = writeln!(
                 out,
-                "  missing: intervals {first} to {last}, before this part"
+                "  captured only: {filters}; {} other calls were left out",
+                self.filtered_calls
             );
+        }
+        let hooks_missing = start.hooks_attached < start.hooks_expected;
+        if view.verbose || hooks_missing {
+            let _ = writeln!(
+                out,
+                "  probes {} of {}{}",
+                start.hooks_attached,
+                start.hooks_expected,
+                match &start.probes {
+                    Some(kind) => format!(" ({})", sanitize_cell(kind)),
+                    None => String::new(),
+                }
+            );
+        }
+        if view.verbose {
+            let _ = writeln!(
+                out,
+                "  capture {} part {}",
+                sanitize_cell(&start.session),
+                start.part
+            );
+        }
+        let calls = self.own_calls;
+        let _ = match self.incomplete {
+            0 if clean && self.is_whole() => {
+                writeln!(out, "  {calls} calls, nothing is missing{}", self.extent())
+            }
+            0 => writeln!(out, "  {calls} calls"),
+            some => writeln!(
+                out,
+                "  {calls} calls; incomplete intervals: {some} of {}",
+                self.intervals
+            ),
+        };
+        for (reason, count) in &self.loss {
+            let _ = writeln!(out, "  missing: {}", loss_text(reason, *count));
+        }
+        match self.skipped {
+            Some((first, last)) if first == last => {
+                let _ = writeln!(out, "  missing: interval {first}, before this part");
+            }
+            Some((first, last)) => {
+                let _ = writeln!(
+                    out,
+                    "  missing: intervals {first} to {last}, before this part"
+                );
+            }
+            None => {}
+        }
+        if self.alone {
+            let part = start.part;
+            let _ = writeln!(out, "  part {part}; what came before is in another file");
         }
         if let Some(Unreadable { count, first, last }) = self.unreadable {
             let _ = match count {
@@ -514,7 +392,10 @@ impl Capture {
                 ),
             };
         }
-        if !start.hooks_unavailable.is_empty() {
+        if !start.removes_ended_processes {
+            out.push_str("  captured in a container: process IDs are those of the host\n");
+        }
+        if view.verbose && !start.hooks_unavailable.is_empty() {
             let _ = writeln!(
                 out,
                 "  not observable on this kernel: {}",
@@ -525,7 +406,9 @@ impl Capture {
             Finish::Open => out.push_str("  no end record: still running, or stopped by force\n"),
             Finish::Rotated => out.push_str("  continues in the next file\n"),
             Finish::Ended(end) => {
-                let _ = writeln!(out, "  ended: {}", sanitize_cell(&end.reason));
+                if view.verbose || end.reason != "duration" {
+                    let _ = writeln!(out, "  ended: {}", sanitize_cell(&end.reason));
+                }
                 match end.unexplained_calls {
                     Some(0) => {}
                     Some(calls) => {
@@ -535,15 +418,6 @@ impl Capture {
                 }
             }
         }
-    }
-}
-
-/// `reason` or `reason (count)`.
-#[must_use]
-pub fn loss_text(reason: LossReason, count: Option<u64>) -> String {
-    match count {
-        Some(count) => format!("{} ({count})", reason.as_str()),
-        None => format!("{} (not countable)", reason.as_str()),
     }
 }
 
@@ -563,13 +437,18 @@ impl Reader {
     fn push(&mut self, line: &[u8]) -> Result<(), String> {
         let record: IntervalRecord = match serde_json::from_slice(line) {
             Ok(record) => record,
-            Err(err) if err.is_eof() || err.is_syntax() => {
+            // The end of a record can begin with a value of its own.
+            Err(err) if err.is_eof() || err.is_syntax() || !line.trim_ascii().starts_with(b"{") => {
                 self.damaged = true;
                 self.summary.damaged_lines += 1;
                 return Ok(());
             }
             Err(err) => return Err(err.to_string()),
         };
+        if record == IntervalRecord::Unknown {
+            self.summary.unknown_records += 1;
+            return Ok(());
+        }
         if self.damaged && !self.has_start(&record) {
             self.summary.lines_without_start += 1;
             return Ok(());
@@ -580,13 +459,20 @@ impl Reader {
             IntervalRecord::Interval(interval) => self.interval(&interval),
             IntervalRecord::Rotated(rotated) => self.rotated(&rotated),
             IntervalRecord::End(end) => self.end(end),
+            IntervalRecord::Driver(driver) => {
+                self.open(&driver.schema, &driver.session)?;
+                (self.summary.drivers).insert(driver.driver.clone(), driver);
+                Ok(())
+            }
+            IntervalRecord::Unknown => Ok(()),
         }
     }
 
     /// Whether the `start` record of this record was readable.
     fn has_start(&self, record: &IntervalRecord) -> bool {
         let session = match record {
-            IntervalRecord::Start(_) => return true,
+            IntervalRecord::Start(_) | IntervalRecord::Unknown => return true,
+            IntervalRecord::Driver(driver) => &driver.session,
             IntervalRecord::Calls(row) => &row.session,
             IntervalRecord::Interval(interval) => &interval.session,
             IntervalRecord::Rotated(rotated) => &rotated.session,
@@ -621,6 +507,12 @@ impl Reader {
         if capture.start.session != session {
             return Err(format!("record of another capture ({session})"));
         }
+        if capture.start.schema != schema {
+            return Err(format!(
+                "schema {schema:?} after {:?}",
+                capture.start.schema
+            ));
+        }
         Ok(capture)
     }
 
@@ -631,6 +523,7 @@ impl Reader {
         }
         // Joined files of one capture: nothing may be added up twice.
         let mut skipped = None;
+        let alone = start.part > 1 && !self.parts.contains_key(&start.session);
         if let Some(part) = self.parts.get(&start.session) {
             let earlier = &self.summary.captures[*part];
             if self.damaged && earlier.start == start {
@@ -657,6 +550,9 @@ impl Reader {
             intervals: 0,
             incomplete: 0,
             calls: 0,
+            own_calls: 0,
+            alone,
+            filtered_calls: 0,
             skipped,
             unreadable: None,
             loss: BTreeMap::new(),
@@ -722,11 +618,12 @@ impl Reader {
         capture.intervals += 1;
         capture.incomplete += u64::from(!interval.complete);
         capture.calls = capture.calls.saturating_add(interval.calls);
+        capture.filtered_calls = (capture.filtered_calls).saturating_add(interval.filtered_calls);
         capture.last_time.clone_from(&interval.end_time);
         for loss in &interval.loss {
             capture
                 .loss
-                .entry(loss.reason)
+                .entry(loss.reason.clone())
                 .and_modify(|sum| {
                     *sum = sum.zip(loss.count).map(|(sum, count)| match loss.reason {
                         // The same hooks in each interval.
@@ -736,7 +633,28 @@ impl Reader {
                 })
                 .or_insert(loss.count);
         }
-        add_rows(&mut self.summary.totals, &rows);
+        let (filtered, unknown) = self.summary.filter.apply(&mut rows);
+        // `open` lends the whole reader.
+        if let Some(capture) = self.summary.captures.last_mut() {
+            let own = rows.iter().filter(|row| row.is_outer());
+            let own = own.fold(0, |sum: u64, row| sum.saturating_add(row.calls));
+            capture.own_calls = capture.own_calls.saturating_add(own);
+            if unknown > 0 {
+                let loss = capture.loss.entry(LossReason::NotKnownToFilter);
+                let count = loss.or_insert(Some(0));
+                *count = count.map(|sum| sum.saturating_add(unknown));
+            }
+        }
+        self.summary.filtered_calls = self.summary.filtered_calls.saturating_add(filtered);
+        self.summary.totals.add(&rows);
+        if self.summary.view.verbose {
+            let drivers = rows.iter().filter_map(|row| row.driver.as_ref());
+            for driver in drivers {
+                if !self.summary.drivers_shown.contains(driver) {
+                    self.summary.drivers_shown.insert(driver.clone());
+                }
+            }
+        }
         self.next_seq = next_seq;
         Ok(())
     }
@@ -780,93 +698,13 @@ impl Reader {
 }
 
 fn check_schema(schema: &str) -> Result<(), String> {
-    if schema == INTERVALS_V1 {
+    if [INTERVALS_V1, INTERVALS_V2].contains(&schema) {
         Ok(())
     } else {
-        Err(format!("schema {schema:?}, not {INTERVALS_V1:?}"))
+        Err(format!("schema {schema:?}, not {INTERVALS_V2:?}"))
     }
-}
-
-/// One interval as text: a heading and its rows, busiest first.
-#[must_use]
-pub fn render_interval(interval: &Interval, rows: &[Calls]) -> String {
-    let mut out = format!(
-        "{} .. {}  {} calls{}\n",
-        interval.start_time,
-        interval.end_time,
-        interval.calls,
-        if interval.complete {
-            ""
-        } else {
-            ", incomplete"
-        }
-    );
-    for loss in &interval.loss {
-        let _ = writeln!(out, "  missing: {}", loss_text(loss.reason, loss.count));
-    }
-    let mut totals = Totals::new();
-    add_rows(&mut totals, rows);
-    out.push_str(&render_totals(&totals));
-    out
-}
-
-/// A table with the most frequent calls first.
-fn render_totals(totals: &Totals) -> String {
-    const HEAD: [&str; 9] = [
-        "COMMAND",
-        "FAMILY",
-        "ALGORITHM",
-        "DRIVER",
-        "OPERATION",
-        "RESULT",
-        "ORIGIN",
-        "CALLS",
-        "BYTES",
-    ];
-    let mut table: Vec<[String; 9]> = vec![HEAD.map(str::to_owned)];
-    let mut rows: Vec<_> = totals.iter().collect();
-    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
-    for (key, (calls, bytes)) in rows {
-        table.push([
-            sanitize_cell(key.comm.as_deref().unwrap_or("?")),
-            sanitize_cell(&key.family),
-            sanitize_cell(&key.algorithm),
-            sanitize_cell(key.driver.as_deref().unwrap_or("-")),
-            sanitize_cell(&key.operation),
-            sanitize_cell(&key.result),
-            sanitize_cell(key.origin.as_deref().unwrap_or("unknown")),
-            calls.to_string(),
-            bytes.to_string(),
-        ]);
-    }
-    if table.len() == 1 {
-        return "  no calls\n".to_owned();
-    }
-    let mut widths = [0usize; 9];
-    for row in &table {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            // The kernel's own limit for names. A longer one in a damaged file
-            // only moves the rest of its line.
-            *width = (*width).max(cell.chars().count()).min(128);
-        }
-    }
-    let mut out = String::new();
-    for row in &table {
-        let mut line = String::from("  ");
-        for (column, (cell, width)) in row.iter().zip(widths).enumerate() {
-            // Numbers are easier to compare when their ends line up.
-            if column >= 7 {
-                let _ = write!(line, "{cell:>width$}  ");
-            } else {
-                let _ = write!(line, "{cell:<width$}  ");
-            }
-        }
-        out.push_str(line.trim_end());
-        out.push('\n');
-    }
-    out
 }
 
 #[cfg(test)]
-#[path = "intervals_tests.rs"]
-mod tests;
+#[path = "tests.rs"]
+pub(super) mod tests;

@@ -729,7 +729,6 @@ fn output_config() -> LiveConfig {
         source: "kernel-crypto".to_owned(),
         duration_secs: None,
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: LifecycleProfile::RequestLifecycle,
         workload: false,

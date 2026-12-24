@@ -88,7 +88,6 @@ use kryprobe_report::{
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -295,7 +294,7 @@ fn note_setup_without_ops(observations: &[NativeObservation]) {
     }
 }
 
-/// Live capture configuration (brief-exact shape + the K5 token path).
+/// Configuration of a live capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveConfig {
     /// Capture source; only [`LIVE_SOURCE`] is supported.
@@ -308,9 +307,6 @@ pub struct LiveConfig {
     pub duration_secs: Option<u64>,
     /// Tick cadence in milliseconds.
     pub tick_ms: u64,
-    /// Explicit token pin path. This choice is authoritative, but
-    /// pinned-token capture is currently unqualified and fails closed.
-    pub token: Option<PathBuf>,
     /// JSON-mode audit trail (4B-M4): one structured stderr line per
     /// privileged operation (object load, attach). Human mode stays
     /// silent (stderr is human-only/unstable there).
@@ -327,14 +323,13 @@ pub struct LiveConfig {
 }
 
 impl Default for LiveConfig {
-    /// `kernel-crypto`, unbounded, 1000ms ticks, no explicit token,
+    /// `kernel-crypto`, unbounded, 1000ms ticks,
     /// no audit trail, `api-returns` profile, no workload capture.
     fn default() -> Self {
         Self {
             source: LIVE_SOURCE.to_owned(),
             duration_secs: None,
             tick_ms: DEFAULT_TICK_MS,
-            token: None,
             json_audit: false,
             profile: LifecycleProfile::default(),
             workload: false,
@@ -1056,7 +1051,7 @@ pub enum LiveError {
     /// `LiveOutcome`). P2B matches this variant for the receipt.
     CanaryRefused {
         /// The spike R-vocabulary reason. The error path may append a
-        /// `; known drain statistics: …` or `; cleanup also failed: …`
+        /// `; events read: …` or `; cleanup also failed: …`
         /// suffix (like every variant) — `receipt.failure_reason`
         /// stays pristine R-vocabulary.
         reason: String,
@@ -1082,9 +1077,9 @@ pub enum LiveError {
 impl std::fmt::Display for LiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unusable(reason) => write!(f, "live session unusable: {reason}"),
-            Self::CanaryRefused { reason, .. } => write!(f, "live session unusable: {reason}"),
-            Self::Internal(reason) => write!(f, "live session internal error: {reason}"),
+            Self::Unusable(reason) => write!(f, "cannot capture: {reason}"),
+            Self::CanaryRefused { reason, .. } => write!(f, "cannot capture: {reason}"),
+            Self::Internal(reason) => write!(f, "internal error: {reason}"),
         }
     }
 }
@@ -1248,7 +1243,7 @@ pub(crate) fn gate_check(
         Ok(())
     } else {
         Err(LiveError::Unusable(format!(
-            "{stage} capability gate unsatisfied for kcrypto: missing {}",
+            "{stage}: this computer or user has not all that a capture needs: {}",
             missing.join(", ")
         )))
     }
@@ -1279,13 +1274,21 @@ pub(crate) fn plan_capture(
     Ok(plan)
 }
 
-/// The BPF object of the profile and the authority to load it.
-pub(crate) fn load_inputs(cfg: &LiveConfig) -> Result<(Vec<u8>, Option<std::fs::File>), LiveError> {
+fn missing_sensor(err: &dyn std::fmt::Display) -> LiveError {
+    LiveError::Unusable(format!(
+        "a sensor file is missing or damaged: install KryProbe again ({err})"
+    ))
+}
+
+/// The BPF object of the profile, when this process may load it.
+pub(crate) fn load_inputs(cfg: &LiveConfig) -> Result<Vec<u8>, LiveError> {
     let (object_path, object_bytes) = match cfg.profile {
-        LifecycleProfile::ApiReturns => kryprobe_privilege::resolve_kcrypto_object()
-            .map_err(|err| LiveError::Unusable(format!("kcrypto object: {err}"))),
-        LifecycleProfile::RequestLifecycle => kryprobe_privilege::resolve_lifecycle_object()
-            .map_err(|err| LiveError::Unusable(format!("lifecycle object: {err}"))),
+        LifecycleProfile::ApiReturns => {
+            kryprobe_privilege::resolve_kcrypto_object().map_err(|err| missing_sensor(&err))
+        }
+        LifecycleProfile::RequestLifecycle => {
+            kryprobe_privilege::resolve_lifecycle_object().map_err(|err| missing_sensor(&err))
+        }
     }?;
     // 4B-M4: the object load is a privileged operation — in JSON mode
     // it leaves one structured stderr line (path + sha256). The hash
@@ -1297,14 +1300,8 @@ pub(crate) fn load_inputs(cfg: &LiveConfig) -> Result<(Vec<u8>, Option<std::fs::
     if let Some(obstacle) = obstacles::find() {
         return Err(LiveError::Unusable(obstacle));
     }
-    // Resolve authority after the object, before `configure` loads
-    // anything. An explicit unqualified token never falls back to caps;
-    // without one, a usable file-capability grant may supply authority.
-    let token = capture_token_authority(
-        cfg.token.as_deref(),
-        crate::runtime_facts::process_has_bpf_caps(),
-    )?;
-    Ok((object_bytes, token))
+    may_load(crate::runtime_facts::process_has_bpf_caps())?;
+    Ok(object_bytes)
 }
 
 /// Writes the attach audit line and one note for each hook that is not
@@ -1316,6 +1313,9 @@ pub(crate) fn report_attach(
     expected_points: usize,
     coverage: &HookCoverage,
 ) {
+    if kryprobe_privilege::host::is_brief() {
+        return;
+    }
     let audit = match points {
         Ok(points) => audit_attach_line_hooks(
             attached_points,
@@ -1351,7 +1351,7 @@ pub(crate) fn report_attach(
     }
     for darken in &coverage.darkened {
         kryprobe_privilege::note!(
-            "kryprobe: note: {} family darkened by layout (hooks validated, not attached): {}",
+            "kryprobe: note: not observed, because the data structures of this kernel differ: {} ({})",
             darken.family.display(),
             darken.reason
         );
@@ -1382,11 +1382,15 @@ pub(crate) fn unavailable_hooks(coverage: &HookCoverage) -> Vec<String> {
     names
 }
 
-fn capture_token_authority(
-    explicit: Option<&std::path::Path>,
-    has_caps: bool,
-) -> Result<Option<std::fs::File>, LiveError> {
-    crate::token::resolve_token_authority(explicit, has_caps).map_err(LiveError::Unusable)
+/// A capture needs the capabilities for BPF.
+fn may_load(has_caps: bool) -> Result<(), LiveError> {
+    if has_caps {
+        return Ok(());
+    }
+    Err(LiveError::Unusable(
+        "no BPF capability: run 'kryprobe caps grant' once as root, or run this command as root"
+            .to_owned(),
+    ))
 }
 
 /// Backend errors to live errors (1B-M2): every world condition —
@@ -2510,19 +2514,15 @@ fn finish_capture(
         Err(primary) => match sensor.cleanup() {
             Ok(None) => Err(primary),
             Ok(Some(stats)) => Err(match primary {
-                LiveError::Internal(message) => {
-                    LiveError::Internal(format!("{message}; known drain statistics: {stats:?}"))
-                }
-                LiveError::Unusable(message) => {
-                    LiveError::Unusable(format!("{message}; known drain statistics: {stats:?}"))
-                }
+                LiveError::Internal(message) => LiveError::Internal(format!("{message}; {stats}")),
+                LiveError::Unusable(message) => LiveError::Unusable(format!("{message}; {stats}")),
                 LiveError::CanaryRefused {
                     reason,
                     receipt,
                     cleanup_error,
                     api_session,
                 } => LiveError::CanaryRefused {
-                    reason: format!("{reason}; known drain statistics: {stats:?}"),
+                    reason: format!("{reason}; {stats}"),
                     receipt,
                     cleanup_error,
                     api_session,
@@ -3757,7 +3757,7 @@ pub fn run_live_capture_with_registry(
 /// Loading and attaching takes seconds on some hosts, and nothing else is
 /// printed until it is done: silence reads as a program that hangs.
 pub(crate) fn note_attaching() {
-    kryprobe_privilege::note!("kryprobe: attaching to the kernel, this can take several seconds");
+    kryprobe_privilege::detail!("kryprobe: attaching to the kernel, this can take several seconds");
 }
 
 /// Makes Ctrl-C and, with `sigterm`, a plain `kill`, `timeout` or
@@ -3840,8 +3840,8 @@ fn run_lifecycle_session_inner(
     // object (`kcrypto-lifecycle.bpf.o`), never the aggregate one —
     // the profile selects the object exactly as it selects the
     // decoder.
-    let (object_bytes, token) = load_inputs(cfg)?;
-    concrete.stage_session_inputs(object_bytes, token);
+    let object_bytes = load_inputs(cfg)?;
+    concrete.stage_session_inputs(object_bytes);
     // Discovering -> Attaching: the plan is validated and inputs are
     // staged; `configure` loads and attaches the single sensor.
     hop(controller, SessionState::Attaching, "session attach")?;
@@ -4413,9 +4413,9 @@ fn run_live_session_inner(
     if gated {
         readiness.enter(canary::STAGE_LOADING, stamp()?);
     }
-    let (object_bytes, token) = load_inputs(cfg)?;
+    let object_bytes = load_inputs(cfg)?;
     if let Some(concrete) = concrete {
-        concrete.stage_session_inputs(object_bytes, token);
+        concrete.stage_session_inputs(object_bytes);
         concrete.stage_context_capacity(context_capacity(
             cfg.workload,
             kryprobe_privilege::mapops::possible_cpus().ok(),
@@ -4588,7 +4588,7 @@ fn run_live_session_inner(
                         Ok(session) => Some(Box::new(session)),
                         Err(assembly_err) => {
                             kryprobe_privilege::note!(
-                                "kryprobe: note: refused-session retention failed ({assembly_err}); receipt rides the error"
+                                "kryprobe: note: the details of the failed start could not be kept: {assembly_err}"
                             );
                             None
                         }
@@ -4702,7 +4702,7 @@ fn run_live_session_inner(
                         }
                         Err(err) => {
                             kryprobe_privilege::note!(
-                                "kryprobe: note: length evidence unavailable ({err}); workload report omits P2/P3 fields"
+                                "kryprobe: note: the report has no sizes of keys and tags: {err}"
                             );
                         }
                     }
@@ -5008,7 +5008,7 @@ mod tests {
         // refactor — spans join verbatim, the total never reads
         // below the render span, absent spans read null with the
         // total equal to the render span.
-        use crate::cmd_watch::fixtures::{healthy_coverage, outcome_with};
+        use crate::fixtures::{healthy_coverage, outcome_with};
         let mut outcome = outcome_with(Vec::new(), healthy_coverage(0));
         outcome.stop = Some(SessionStop {
             finish_us: 3000,
@@ -5289,7 +5289,6 @@ mod tests {
             source: LIVE_SOURCE.to_owned(),
             duration_secs,
             tick_ms: DEFAULT_TICK_MS,
-            token: None,
             json_audit: false,
             profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::default(),
             workload: false,
@@ -5501,7 +5500,7 @@ mod tests {
         assert_eq!(err.exit_code(), 4);
         assert_eq!(
             err.to_string(),
-            "live session unusable: canary_undercount:seen=31,expected=32"
+            "cannot capture: canary_undercount:seen=31,expected=32"
         );
         match err {
             LiveError::CanaryRefused {
@@ -5614,19 +5613,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_explicit_token_refuses_even_with_process_capabilities() {
-        let path = std::path::Path::new("/nonexistent-kryprobe-explicit-token");
-        let err = capture_token_authority(Some(path), true).expect_err("must not use caps");
-        match err {
-            LiveError::Unusable(reason) => {
-                assert!(
-                    reason.contains("/nonexistent-kryprobe-explicit-token"),
-                    "{reason}"
-                );
-                assert!(!reason.contains("no BPF capability"), "{reason}");
-            }
-            other => panic!("expected explicit-token refusal, got {other:?}"),
-        }
+    fn a_capture_without_the_capabilities_says_how_to_get_them() {
+        assert!(may_load(true).is_ok());
+        let err = may_load(false).expect_err("needs capabilities");
+        assert_eq!(err.exit_code(), 4);
+        assert!(err.to_string().contains("kryprobe caps grant"), "{err}");
     }
 
     /// Minimal gate receipt for the signal-mapping table.
@@ -6163,7 +6154,7 @@ mod tests {
         assert!(sensor.0);
         let detail = error.to_string();
         assert!(
-            detail.contains("SIGINT installation failed") && detail.contains("queue_drops: 3"),
+            detail.contains("SIGINT installation failed") && detail.contains("lost: 3"),
             "{detail}"
         );
     }
@@ -7217,6 +7208,9 @@ mod tests {
                         tgid: 100,
                         uid: 1000,
                         start_ns: 555,
+                        key_bytes: 0,
+                        errno: 0,
+                        caller: 0,
                     },
                     val: VCtx {
                         calls: 5,

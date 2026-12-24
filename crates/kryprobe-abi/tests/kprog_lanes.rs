@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! M1 Task 06: per-program lane pins (ADR-0013).
 //!
-//! The 23 fexit programs own disjoint lanes in the formerly shared
+//! The 25 fexit programs own disjoint lanes in the formerly shared
 //! per-CPU slots (`KTOT`, `KCTLCOUNT`, `KDROPS`, `KCTX_DROPS`,
 //! `KATTRLOSS`, `KQSKIP`), which restores exactness without BPF atomic RMW: the
 //! trampoline guard serializes each program against itself per CPU,
@@ -15,9 +15,9 @@ use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_SLOTS, KDROPS_SITES_PER_PROG, KDROPS_SLOTS, KPROG_AEADDEC, KPROG_AEADDEC_LEN,
     KPROG_AEADENC, KPROG_AEADENC_LEN, KPROG_AHASH, KPROG_AHASHFINAL, KPROG_AHASHFINUP,
     KPROG_AHASHINIT, KPROG_AHASHUPDATE, KPROG_AKCIPHERDEC, KPROG_AKCIPHERENC, KPROG_ALLOC,
-    KPROG_DESTROY, KPROG_FINUP, KPROG_RNGRESET, KPROG_SETKEY_AEAD, KPROG_SETKEY_SK, KPROG_SHASH,
-    KPROG_SHASHFINAL, KPROG_SHASHUPDATE, KPROG_SKDEC, KPROG_SKENC, KPROG_TFMDIGEST, KQSKIP_SLOTS,
-    KTOT_SLOTS, N_KPROGS,
+    KPROG_DESTROY, KPROG_FINUP, KPROG_RNGRESET, KPROG_SETKEY_AEAD, KPROG_SETKEY_AHASH,
+    KPROG_SETKEY_SHASH, KPROG_SETKEY_SK, KPROG_SHASH, KPROG_SHASHFINAL, KPROG_SHASHUPDATE,
+    KPROG_SKDEC, KPROG_SKENC, KPROG_TFMDIGEST, KQSKIP_SLOTS, KTOT_SLOTS, N_KPROGS,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS};
 
@@ -47,7 +47,9 @@ fn program_ordinals_pinned_in_declaration_order() {
     // v0.5.0 Issue 5: the RNG reset fexit owns the next lane.
     assert_eq!(KPROG_RNGRESET, 21);
     assert_eq!(KPROG_TFMDIGEST, 22);
-    assert_eq!(N_KPROGS, 23);
+    assert_eq!(KPROG_SETKEY_SHASH, 23);
+    assert_eq!(KPROG_SETKEY_AHASH, 24);
+    assert_eq!(N_KPROGS, 25);
 }
 
 #[test]
@@ -59,7 +61,7 @@ fn per_program_slot_counts_pinned() {
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
     assert_eq!(KDROPS_SITES_PER_PROG, 8);
     assert_eq!(KDROPS_SLOTS, N_KPROGS * KDROPS_SITES_PER_PROG);
-    assert_eq!(KDROPS_SLOTS, 184);
+    assert_eq!(KDROPS_SLOTS, 200);
 }
 
 /// BPF twin backstop: the sensor source must declare the same
@@ -92,7 +94,9 @@ fn bpf_twin_matches_abi_consts() {
         ("KPROG_AEADDEC_LEN", 20),
         ("KPROG_RNGRESET", 21),
         ("KPROG_TFMDIGEST", 22),
-        ("N_KPROGS", 23),
+        ("KPROG_SETKEY_SHASH", 23),
+        ("KPROG_SETKEY_AHASH", 24),
+        ("N_KPROGS", 25),
     ] {
         let decl = format!("const {name}: u32 = {val};");
         assert!(src.contains(&decl), "BPF twin missing `{decl}`");
@@ -146,7 +150,12 @@ fn hooks_of(src: &str, symbol: &str) -> usize {
 #[test]
 fn bpf_twin_carries_setkey_programs_and_keylen_map() {
     let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
-    for hook in ["crypto_skcipher_setkey", "crypto_aead_setkey"] {
+    for hook in [
+        "crypto_skcipher_setkey",
+        "crypto_aead_setkey",
+        "crypto_shash_setkey",
+        "crypto_ahash_setkey",
+    ] {
         assert_eq!(hooks_of(src, hook), 1, "one hook for {hook}");
     }
     assert!(

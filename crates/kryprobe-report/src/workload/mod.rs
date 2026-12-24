@@ -9,15 +9,12 @@
 //!   bounded, deterministically ordered, with unknown attribution kept as
 //!   explicit unknown rows/groups (never host rows) and parent/child
 //!   totals never added.
-//! - [`render_legacy_v1`] is the minimal frozen-v1 behavior: stored
-//!   partition plus limitations, or refusal.
 //!
 //! Every direction routes through the frozen Stage 2A contract (core
-//! workload types, the v2/v1 validators) — never around it.
+//! workload types, the v2 validator) — never around it.
 
 mod assemble;
 mod codec;
-mod legacy;
 mod lifecycle;
 mod model;
 mod render;
@@ -25,7 +22,6 @@ mod render;
 pub use assemble::assemble;
 pub use codec::{WorkloadDecodeError, WorkloadWriteError, report_from_bytes, report_from_reader};
 pub(crate) use codec::{decode_evidence, decode_execution_kind, decode_identity};
-pub use legacy::{LegacyV1Error, render_legacy_v1};
 pub use lifecycle::{
     LifecycleEvidenceError, LifecycleEvidenceKey, ProvenAssociation, ProvenLifecycleEvidence,
     attach_lifecycle_evidence, attach_proven_lifecycle_evidence, lifecycle_evidence_by_key,
@@ -41,3 +37,4 @@ pub use model::{
 pub use render::{
     GroupKey, WORKLOAD_RENDER_MAX_GROUPS, WORKLOAD_RENDER_MAX_ROWS, render_window_line,
 };
+pub(crate) use render::{OP_WORDS, RESULT_WORDS, code_word};

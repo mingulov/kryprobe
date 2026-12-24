@@ -10,7 +10,6 @@ from pathlib import Path
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 CI = WORKFLOWS / "ci.yml"
-PACKAGE = WORKFLOWS / "package.yml"
 PORTABLE = WORKFLOWS / "portable.yml"
 KERNELS = WORKFLOWS / "kernels.yml"
 WATCH = WORKFLOWS / "watch.yml"
@@ -20,7 +19,7 @@ TOOLS = WORKFLOWS.parent / "actions/build-tools/action.yml"
 class CiPins(unittest.TestCase):
     def test_every_action_uses_a_full_commit(self):
         uses = re.findall(r"(?m)^\s*(?:-\s+)?uses:\s*(\S+)",
-                          CI.read_text() + PACKAGE.read_text() + PORTABLE.read_text()
+                          CI.read_text() + PORTABLE.read_text()
                           + KERNELS.read_text() + WATCH.read_text() + TOOLS.read_text())
         uses = [item for item in uses if item != "./.github/actions/build-tools"]
         self.assertTrue(uses, "CI must contain action steps")
@@ -31,7 +30,7 @@ class CiPins(unittest.TestCase):
                 self.assertRegex(item, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
 
     def test_workflow_defaults_to_no_token_permissions(self):
-        for workflow in (CI, PACKAGE, PORTABLE, KERNELS, WATCH):
+        for workflow in (CI, PORTABLE, KERNELS, WATCH):
             with self.subTest(workflow=workflow.name):
                 self.assertRegex(workflow.read_text(), r"(?m)^permissions: \{\}$")
 
@@ -98,11 +97,6 @@ class CiPins(unittest.TestCase):
         linker = (WORKFLOWS.parents[1] / "xtask/src/bpf/mod.rs").read_text()
         pattern = re.search(r"sed -n 's/(\^.*)\\\((\.\*)\\\)(.*)/\\1/p'", TOOLS.read_text())
         self.assertRegex(linker, "(?m)" + pattern[1] + r"\d+\.\d+\.\d+" + pattern[3])
-
-    def test_package_build_job_cannot_write(self):
-        build, publish = PACKAGE.read_text().split("\n  publish:\n")
-        self.assertNotIn(": write", build)
-        self.assertNotIn("actions/checkout", publish)
 
 
 if __name__ == "__main__":

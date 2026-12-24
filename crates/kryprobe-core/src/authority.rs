@@ -6,7 +6,7 @@
 //! passes through one of these interfaces. Each facet is structural: the
 //! trait declares the real entry methods. Core sits below privilege in the
 //! dependency order, so privilege-owned values (loaded maps/programs,
-//! links, token handles, snapshots, error types) stay associated types
+//! links, snapshots, error types) stay associated types
 //! the privilege crate concretes.
 
 use crate::attach::{GenerationGuard, LinkGroup};
@@ -16,16 +16,12 @@ use std::path::Path;
 /// BPF load authority (SECURITY §3.1).
 ///
 /// May create only approved map types and load only compiled-in approved
-/// BPF programs with reviewed program/attach types. A BPF token may
-/// participate in load delegation; it authorizes categories of BPF
-/// operations, never target/PID confinement.
+/// BPF programs with reviewed program/attach types.
 pub trait BpfLoadAuthority {
     /// Fully loaded programs + maps, owned by the privilege crate.
     type Loaded;
     /// Loader failure: stage + errno detail, never a panic.
     type LoadError;
-    /// Verified BPF token handle for delegated (tokenized) loads.
-    type Token;
 
     /// Approved programs (SECURITY §3.1): loads of any other id refuse.
     #[must_use]
@@ -36,15 +32,6 @@ pub trait BpfLoadAuthority {
     /// Load one approved program from object `bytes`: allowlist check
     /// first (fail-closed), then parse + map create + program load.
     fn load_program(&self, id: ProgramId, bytes: &[u8]) -> Result<Self::Loaded, Self::LoadError>;
-
-    /// [`load_program`](Self::load_program) delegated through `token`
-    /// instead of ambient privilege.
-    fn load_program_with_token(
-        &self,
-        id: ProgramId,
-        bytes: &[u8],
-        token: &Self::Token,
-    ) -> Result<Self::Loaded, Self::LoadError>;
 }
 
 /// Attach authority (SECURITY §3.2).
@@ -60,11 +47,7 @@ pub trait BpfLoadAuthority {
 /// operation itself — enumeration is world-readable `/proc`+cgroupfs
 /// reads, admission goes through [`TargetInspectionAuthority::inspect`],
 /// and links flow through the unchanged Pid path here — so folding it
-/// in would widen this shared contract for zero boundary gain. Future
-/// brokers reuse the same in-crate helper over their three facets rather
-/// than reimplementing policy; broker mode meanwhile refuses Tree/Cgroup
-/// plans wholesale (`TokenBrokerStub::attach_plan`, R-030), never a
-/// silent subset.
+/// in would widen this shared contract for zero boundary gain.
 pub trait AttachAuthority {
     /// RAII link: dropping the link detaches it.
     type Link;

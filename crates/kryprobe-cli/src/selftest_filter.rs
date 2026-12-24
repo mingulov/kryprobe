@@ -202,7 +202,7 @@ pub fn exclude_selftest_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_watch::fixtures::{agg_obs, who_obs};
+    use crate::fixtures::{agg_obs, who_obs};
     use kryprobe_core::workload::ExecutionKind;
     use kryprobe_report::{ApiReturnRow, ApiSessionTerminal, ApiTerminalState, AttachCoverage};
 

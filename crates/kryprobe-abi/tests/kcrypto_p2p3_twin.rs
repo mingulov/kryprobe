@@ -51,7 +51,10 @@ fn bpf_kconfig_carries_p2p3_tail_in_order() {
         "pub sk_base_off: u32,",
         "pub aead_len_ok: u8,",
         "pub setkey_ok: u8,",
-        "pub _pad5: [u8; 2],",
+        "pub ahash_base_ok: u8,",
+        "pub _pad5: u8,",
+        "pub ahash_base_off: u32,",
+        "pub alg_flags_off: u32,",
     ] {
         let found = body[at..]
             .find(field)
@@ -59,8 +62,8 @@ fn bpf_kconfig_carries_p2p3_tail_in_order() {
         at += found + field.len();
     }
     assert!(
-        src.contains("const _: () = assert!(size_of::<KConfig>() == 124);"),
-        "BPF twin must pin KConfig at 124B"
+        src.contains("const _: () = assert!(size_of::<KConfig>() == 132);"),
+        "BPF twin must pin KConfig at 132B"
     );
 }
 
@@ -132,6 +135,8 @@ fn hooks_with_data_buffers_read_only_the_object_and_the_length() {
     for symbol in [
         "crypto_skcipher_setkey",
         "crypto_aead_setkey",
+        "crypto_shash_setkey",
+        "crypto_ahash_setkey",
         "crypto_rng_reset",
         "crypto_akcipher_sync_encrypt",
         "crypto_akcipher_sync_decrypt",
@@ -144,7 +149,8 @@ fn hooks_with_data_buffers_read_only_the_object_and_the_length() {
         assert!(hook.contains("shape(Some(2), "), "{symbol}: {hook}");
     }
     // Nothing else in the sensor reads the arguments, except the programs at
-    // the start of a call: the first one.
+    // the start of a call: the first one. The end of a call reads the result and
+    // the address that it returns to.
     let reads = src.matches("context_word(ctx, ").count()
         - src.matches("$start(context_word(ctx, 0))").count()
         - src
@@ -152,7 +158,7 @@ fn hooks_with_data_buffers_read_only_the_object_and_the_length() {
             .count();
     let form = ["fn fexit_call(", "fn session_start(", "fn session_end("]
         .map(|name| fn_body(src, name).matches("context_word(ctx, ").count());
-    assert_eq!(form, [3, 2, 1]);
+    assert_eq!(form, [3, 2, 2]);
     assert_eq!(reads, form.iter().sum::<usize>());
 }
 

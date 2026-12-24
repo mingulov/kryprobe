@@ -3,7 +3,7 @@
 
 use kryprobe_testkit::assert_golden;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 #[path = "support/api_return.rs"]
 mod api_return;
@@ -37,7 +37,7 @@ fn golden_path(name: &str) -> PathBuf {
 fn version_exact_case() {
     let output = run(&["--version"]);
     assert!(output.status.success());
-    let want = "kryprobe 0.9.0\n";
+    let want = "kryprobe 0.10.0\n";
     assert_eq!(stdout_of(&output), want);
 }
 
@@ -65,12 +65,12 @@ fn usage_error_shows_only_the_command_in_question() {
     assert_eq!(output.status.code(), Some(2));
     let text = stderr_of(&output);
     assert!(text.starts_with("report: --out needs a value\n"), "{text}");
-    assert!(text.contains("usage: kryprobe report FILE"), "{text}");
+    assert!(text.contains("\n       kryprobe report FILE"), "{text}");
     assert!(text.contains("kryprobe report --help"), "{text}");
-    assert!(!text.contains("commands:"), "{text}");
+    assert!(!text.contains("library-counts"), "{text}");
     // Without a known command, the list of commands is the answer.
     for args in [&[][..], &["frobnicate"][..]] {
-        assert!(stderr_of(&run(args)).contains("commands:"), "{args:?}");
+        assert!(stderr_of(&run(args)).contains("library-counts"), "{args:?}");
     }
 }
 
@@ -105,8 +105,8 @@ fn replay_names_a_format_it_does_not_know() {
     let file = scratch.path().join("newer.json");
     for (schema, document) in [
         (
-            "kryprobe.intervals/v2",
-            "{\"record\":\"start\",\"schema\":\"kryprobe.intervals/v2\"}\n{\"record\":\"end\"}\n",
+            "kryprobe.intervals/v3",
+            "{\"record\":\"start\",\"schema\":\"kryprobe.intervals/v3\"}\n{\"record\":\"end\"}\n",
         ),
         (
             "kryprobe.workload-report.v9",
@@ -126,13 +126,21 @@ fn replay_names_a_format_it_does_not_know() {
 /// `degraded: caps` alone does not say what to do.
 #[test]
 fn degraded_doctor_names_the_next_step() {
-    let output = run(&["doctor"]);
-    let stdout = stdout_of(&output);
-    let last = stdout.lines().last().expect("doctor prints");
-    if output.status.code() == Some(0) {
-        assert_eq!(last, "verdict: ready");
-    } else {
-        assert!(last.starts_with("next: "), "{stdout}");
+    for (args, verdict) in [
+        (&["doctor"][..], "ready: "),
+        (&["doctor", "-v"], "verdict: ready"),
+    ] {
+        let output = run(args);
+        let stdout = stdout_of(&output);
+        let wanted = if output.status.code() == Some(0) {
+            verdict
+        } else {
+            "next: "
+        };
+        assert!(
+            stdout.lines().any(|line| line.starts_with(wanted)),
+            "{stdout}"
+        );
     }
 }
 
@@ -246,7 +254,7 @@ fn btf_gate_predicate_case() {
 
 #[test]
 fn doctor_human_markers_case() {
-    let output = run(&["doctor"]);
+    let output = run(&["doctor", "--verbose"]);
     let stdout = stdout_of(&output);
     for name in PROBE_NAMES {
         assert!(
@@ -373,27 +381,10 @@ fn doctor_json_shape_case() {
 
 #[test]
 fn token_status_case() {
-    // K5: read-only and unprivileged; the built binary carries no
-    // file caps, and the pin line determines the exit on this host.
+    // The built binary carries no file capabilities.
     let output = run(&["token", "status"]);
-    let stdout = stdout_of(&output);
-    assert!(
-        stdout.contains("caps: none not-effective"),
-        "caps line: {stdout:?}"
-    );
-    let pin_usable = match stdout.lines().find(|line| line.starts_with("pin: ")) {
-        Some(line) if line.starts_with("pin: present token-verified") => true,
-        Some(line)
-            if line.starts_with("pin: present unreadable")
-                || line.starts_with("pin: present unverified")
-                || line.starts_with("pin: absent unreadable")
-                || line.starts_with("pin: unknown") =>
-        {
-            false
-        }
-        other => panic!("unexpected pin line {other:?}: {stdout:?}"),
-    };
-    assert_eq!(output.status.code(), Some(if pin_usable { 0 } else { 3 }));
+    assert_eq!(stdout_of(&output), "caps: none\n");
+    assert_eq!(output.status.code(), Some(3));
     // Missing target reports with a reason and inconclusive status.
     let output = run(&["token", "status", "--bin", "/nonexistent-k5-zzz"]);
     assert_eq!(output.status.code(), Some(3));
@@ -402,39 +393,6 @@ fn token_status_case() {
     let output = run(&["token"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr_of(&output).contains("usage:"));
-}
-
-#[test]
-fn token_diagnostics_name_the_environment_candidate() {
-    let scratch = kryprobe_testkit::TempDir::named("token-env-diagnostics").unwrap();
-    let pin = scratch.path().join("not-a-token");
-    std::fs::write(&pin, b"not a token").unwrap();
-    let status = Command::new(kryprobe())
-        .args(["token", "status"])
-        .env("KRYPROBE_TOKEN", &pin)
-        .output()
-        .unwrap();
-    let status_text = stdout_of(&status);
-    assert!(
-        status_text.contains(&pin.display().to_string()),
-        "{status_text}"
-    );
-    let doctor = Command::new(kryprobe())
-        .args(["doctor", "--json"])
-        .env("KRYPROBE_TOKEN", &pin)
-        .output()
-        .unwrap();
-    let doc: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
-    let row = doc["probes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["name"] == "token_delegated")
-        .unwrap();
-    assert!(
-        row.to_string().contains(&pin.display().to_string()),
-        "{row}"
-    );
 }
 
 #[test]
@@ -536,21 +494,6 @@ fn report_invalid_case() {
     assert!(!stderr_of(&output).is_empty());
     let output = run(&["report", dir.join("missing.jsonl").to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(2));
-    let output = run(&["report"]);
-    assert_eq!(output.status.code(), Some(2));
-}
-
-#[test]
-fn stub_commands_case() {
-    for sub in ["plan", "observe", "run"] {
-        let output = run(&[sub, "--anything", "goes"]);
-        assert_eq!(output.status.code(), Some(4), "sub {sub}");
-        assert!(
-            stderr_of(&output).contains("unsupported-in-thin-spine"),
-            "sub {sub}: {}",
-            stderr_of(&output)
-        );
-    }
 }
 
 #[test]
@@ -634,7 +577,8 @@ fn parser_globals_case() {
         args.command,
         CliCommand::Doctor {
             json: true,
-            versions: false
+            versions: false,
+            verbose: false
         }
     ));
     let args = parsed(&["kryprobe", "doctor", "--json"]).expect("command json");
@@ -642,7 +586,8 @@ fn parser_globals_case() {
         args.command,
         CliCommand::Doctor {
             json: true,
-            versions: false
+            versions: false,
+            verbose: false
         }
     ));
     let args = parsed(&["kryprobe", "doctor"]).expect("plain doctor");
@@ -650,7 +595,8 @@ fn parser_globals_case() {
         args.command,
         CliCommand::Doctor {
             json: false,
-            versions: false
+            versions: false,
+            verbose: false
         }
     ));
 }
@@ -710,8 +656,7 @@ fn parser_selftest_case() {
             out: Some(_)
         }
     ));
-    let args = parsed(&["kryprobe", "selftest", "token-smoke"]).expect("token");
-    assert!(matches!(args.command, CliCommand::SelftestToken));
+    assert!(parsed(&["kryprobe", "selftest", "token-smoke"]).is_err());
     assert!(parsed(&["kryprobe", "selftest"]).is_err());
     assert!(parsed(&["kryprobe", "selftest", "bogus"]).is_err());
     assert!(parsed(&["kryprobe", "selftest", "bpf", "--calls", "0"]).is_err());
@@ -1347,33 +1292,49 @@ fn lane_ready(name: &str) -> bool {
     true
 }
 
-/// Positive-control traffic, gated on the session sensor fully
-/// attached (9 links, single sensor — one session
-/// per K4 graded gates) — deterministic, no sleep-guessing.
-fn spawn_traffic() -> std::thread::JoinHandle<()> {
-    std::thread::spawn(|| {
-        let start = std::time::Instant::now();
-        loop {
-            if kryprobe_testkit::links::Hooked::now().is_some_and(|hooked| hooked.count() >= 9) {
-                break;
-            }
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(60),
-                "sensors attach within 60s (links: {:?})",
-                kryprobe_testkit::links::Hooked::now()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let sk =
-            kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher");
-        assert_eq!((sk.enc, sk.dec), (20, 20), "skcipher positive control");
-        let single = kryprobe_testkit::alg_fixture::hash_digest("sha512", 8).expect("hash");
-        assert_eq!((single.digests, single.digest_len), (8, 64), "hash control");
-        let aead = kryprobe_testkit::alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead");
-        assert_eq!((aead.enc, aead.dec), (10, 10), "aead control");
-        kryprobe_testkit::alg_fixture::aead_decrypt_bad_tag("gcm(aes)")
-            .expect("bad-tag decrypt must EBADMSG");
-    })
+/// Runs a capture and makes `traffic` while it counts. The program itself
+/// says when that begins.
+fn capture_with(args: &[&str], traffic: impl FnOnce()) -> Output {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = Command::new(kryprobe())
+        .args(args)
+        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kryprobe");
+    let mut stdout = child.stdout.take().expect("piped");
+    let stdout = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).expect("read stdout");
+        bytes
+    });
+    let mut messages = BufReader::new(child.stderr.take().expect("piped"));
+    let mut stderr = String::new();
+    let counts = |line: &str| line.contains(": capturing") || line.contains(": attached;");
+    while !stderr.lines().last().is_some_and(counts) {
+        let read = messages.read_line(&mut stderr).expect("read stderr");
+        assert!(read > 0, "the capture began: {stderr}");
+    }
+    traffic();
+    messages.read_to_string(&mut stderr).expect("read stderr");
+    Output {
+        status: child.wait().expect("wait for kryprobe"),
+        stdout: stdout.join().expect("stdout reader"),
+        stderr: stderr.into_bytes(),
+    }
+}
+
+/// Traffic of a known size.
+fn traffic() {
+    use kryprobe_testkit::alg_fixture;
+    let sk = alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher");
+    assert_eq!((sk.enc, sk.dec), (20, 20), "skcipher positive control");
+    let single = alg_fixture::hash_digest("sha512", 8).expect("hash");
+    assert_eq!((single.digests, single.digest_len), (8, 64), "hash control");
+    let aead = alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead");
+    assert_eq!((aead.enc, aead.dec), (10, 10), "aead control");
+    alg_fixture::aead_decrypt_bad_tag("gcm(aes)").expect("bad-tag decrypt must EBADMSG");
 }
 
 #[test]
@@ -1389,30 +1350,19 @@ fn watch_live_proves_traffic_case() {
         );
         return;
     }
-    let traffic = spawn_traffic();
-    let output = Command::new(kryprobe())
-        .args(["watch", "--system", "--duration", "2"])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe watch");
-    traffic.join().expect("traffic joins");
-    assert_eq!(
-        output.status.code(),
-        Some(3),
-        "the partial watch exits 3; stderr: {}",
-        stderr_of(&output)
-    );
+    let output = capture_with(&["watch", "--system", "--duration", "2"], traffic);
     let stdout = stdout_of(&output);
-    for marker in ["cbc(aes)", "gcm(aes)", "sha512", "TOTAL"] {
+    for marker in ["cbc(aes)", "gcm(aes)", "sha512", "COMMAND"] {
         assert!(stdout.contains(marker), "missing {marker}: {stdout}");
     }
-    // Human output proves traffic and trailer rendering. The separate JSON
-    // report test checks measured loss counters that watch does not display.
-    let trailers: Vec<_> = stdout
-        .lines()
-        .filter(|line| line.starts_with("PARTIAL:") || *line == "COMPLETE")
-        .collect();
-    assert_eq!(trailers, ["PARTIAL: capture-integrity,completion"]);
+    // The exit code says the same as the text.
+    let incomplete = stdout.contains("  missing: ");
+    assert_eq!(
+        output.status.code(),
+        Some(if incomplete { 3 } else { 0 }),
+        "stdout: {stdout}, stderr: {}",
+        stderr_of(&output)
+    );
 }
 
 #[test]
@@ -1428,13 +1378,10 @@ fn report_live_proves_json_case() {
         );
         return;
     }
-    let traffic = spawn_traffic();
-    let output = Command::new(kryprobe())
-        .args(["report", "--system", "--duration", "2", "--format", "json"])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe report");
-    traffic.join().expect("traffic joins");
+    let output = capture_with(
+        &["report", "--system", "--duration", "2", "--format", "json"],
+        traffic,
+    );
     assert_eq!(
         output.status.code(),
         Some(3),
@@ -1477,9 +1424,8 @@ fn report_live_proves_json_case() {
     let scratch = scratch("report-out");
     let dir = scratch.path();
     let file = dir.join("report.json");
-    let traffic = spawn_traffic();
-    let output = Command::new(kryprobe())
-        .args([
+    let output = capture_with(
+        &[
             "report",
             "--system",
             "--duration",
@@ -1488,11 +1434,9 @@ fn report_live_proves_json_case() {
             "json",
             "--out",
             file.to_str().expect("utf-8 tmp"),
-        ])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe report --out");
-    traffic.join().expect("traffic joins");
+        ],
+        traffic,
+    );
     assert_eq!(
         output.status.code(),
         Some(3),
@@ -1710,7 +1654,6 @@ fn check_bad_args_exit2_case() {
     let cases: Vec<Vec<&str>> = vec![
         vec!["check"],
         vec!["check", "--system"],
-        vec!["check", "--policy", &policy_arg],
         vec![
             "check",
             "--system",
@@ -1782,39 +1725,6 @@ fn select_violation_trigger(md5_binds: bool, sha256_binds: bool) -> ViolationTri
     }
 }
 
-/// Hash positive-control traffic, gated on the session sensor fully
-/// attached (the `spawn_traffic` 9-true-link idiom). The algorithm is
-/// the [`select_violation_trigger`] pick; failure messages name it
-/// (md5 renders byte-identical to the historical messages).
-fn spawn_hash_traffic(
-    algorithm: &'static str,
-    ops: u64,
-    digest_len: usize,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let start = std::time::Instant::now();
-        loop {
-            if kryprobe_testkit::links::Hooked::now().is_some_and(|hooked| hooked.count() >= 9) {
-                break;
-            }
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(60),
-                "sensors attach within 60s (links: {:?})",
-                kryprobe_testkit::links::Hooked::now()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let control = format!("{algorithm} control");
-        let got =
-            kryprobe_testkit::alg_fixture::hash_digest(algorithm, ops).expect(control.as_str());
-        assert_eq!(
-            (got.digests, got.digest_len),
-            (ops, digest_len),
-            "{control}"
-        );
-    })
-}
-
 #[test]
 #[ignore = "BPF lane: run under sudo with the lane lock + lease"]
 fn check_live_violation_exit10_case() {
@@ -1849,20 +1759,23 @@ fn check_live_violation_exit10_case() {
             alg = trigger.alg,
         ),
     );
-    let traffic = spawn_hash_traffic(trigger.alg, trigger.ops, trigger.digest_len);
-    let output = Command::new(kryprobe())
-        .args([
+    let traffic = || {
+        let got = kryprobe_testkit::alg_fixture::hash_digest(trigger.alg, trigger.ops);
+        let got = got.unwrap_or_else(|err| panic!("{} control: {err}", trigger.alg));
+        let wanted = (trigger.ops, trigger.digest_len);
+        assert_eq!((got.digests, got.digest_len), wanted, "{}", trigger.alg);
+    };
+    let output = capture_with(
+        &[
             "check",
             "--system",
             "--duration",
             "2",
             "--policy",
             policy.to_str().expect("utf-8 tmp"),
-        ])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe check");
-    traffic.join().expect("traffic joins");
+        ],
+        traffic,
+    );
     assert_eq!(
         output.status.code(),
         Some(10),
@@ -1930,20 +1843,17 @@ fn check_live_clean_exit3_inconclusive_case() {
     let scratch = check_scratch("live-0");
     let dir = scratch.path();
     let policy = write_policy(dir, clean_policy_text());
-    let traffic = spawn_traffic();
-    let output = Command::new(kryprobe())
-        .args([
+    let output = capture_with(
+        &[
             "check",
             "--system",
             "--duration",
             "2",
             "--policy",
             policy.to_str().expect("utf-8 tmp"),
-        ])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe check");
-    traffic.join().expect("traffic joins");
+        ],
+        traffic,
+    );
     assert_eq!(
         output.status.code(),
         Some(3),
@@ -1958,15 +1868,12 @@ fn check_live_clean_exit3_inconclusive_case() {
 }
 
 #[test]
-fn parser_report_stub_case() {
+fn parser_report_case() {
     let args = parsed(&["kryprobe", "report", "f.jsonl"]).expect("report");
     assert!(matches!(args.command, CliCommand::Report { .. }));
-    assert!(parsed(&["kryprobe", "report"]).is_err());
+    let args = parsed(&["kryprobe", "report"]).expect("a capture");
+    assert!(matches!(args.command, CliCommand::Capture(_)));
     assert!(parsed(&["kryprobe", "report", "a", "b"]).is_err());
-    for sub in ["plan", "observe", "run"] {
-        let args = parsed(&["kryprobe", sub, "--anything"]).expect("stub");
-        assert!(matches!(args.command, CliCommand::Stub { .. }));
-    }
     assert!(parsed(&["kryprobe"]).is_err());
     assert!(parsed(&["kryprobe", "--bogus"]).is_err());
     assert!(parsed(&["kryprobe", "frobnicate"]).is_err());

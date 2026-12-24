@@ -49,6 +49,20 @@ pub struct DrainStats {
     pub busy: bool,
 }
 
+impl std::fmt::Display for DrainStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "events read: {}, lost: {}, bytes not read: {}",
+            self.records, self.queue_drops, self.backlog_bytes
+        )?;
+        if self.busy {
+            f.write_str(", the last event was not finished")?;
+        }
+        Ok(())
+    }
+}
+
 /// Checked worker failure with its known statistics. A panic leaves them
 /// unknown (`None`), never a fabricated zero-loss receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,11 +75,10 @@ pub struct DrainFailure {
 
 impl std::fmt::Display for DrainFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}; partial drain statistics: {:?}",
-            self.error, self.stats
-        )
+        match &self.stats {
+            Some(stats) => write!(f, "{}; {stats}", self.error),
+            None => write!(f, "{}; events read: unknown", self.error),
+        }
     }
 }
 

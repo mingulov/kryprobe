@@ -23,9 +23,6 @@ use std::time::{Duration, Instant};
 #[path = "support/api_return.rs"]
 mod api_return;
 
-#[path = "support/poll_outage.rs"]
-mod poll_outage;
-
 /// Traffic generator (hash-only mode default; proven lane fixture).
 fn generator_path() -> PathBuf {
     std::env::var_os("KRYPROBE_TEST_TRAFFIC_GENERATOR")
@@ -317,10 +314,8 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 /// (tier-1 round-21 U-MINOR-4; the oracle test asserts clean
 /// before spawning the oracle and passes a snapshot base to the
 /// guarded spawn — tier-1 round-24 U-M8); the gate takes the
-/// base by value (tier-1 round-22 U4). `json_mode` selects the
-/// exit-3 authorizer: JSON children prove refusal via the stderr
-/// attach audit, text children via fired rows + the PARTIAL
-/// trailer (codex tier-2 T2b finding 2). Returns the guard on success (still owning the
+/// base by value (tier-1 round-22 U4). The child must write
+/// JSON: it proves a refusal with the attach audit on stderr. Returns the guard on success (still owning the
 /// child), `None` on an honest skip (child dropped with it).
 ///
 /// Why observed ids, not validation counts (tier-1 round-14
@@ -352,52 +347,17 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 /// missing/malformed audit. The JSON path is purely
 /// outcome-authorized: the audit is per-hook ground truth, so a
 /// blind gate over a genuinely-refused session skips honestly.
-/// Text children (no audit channel) authorize by CONJUNCTION: a
-/// needed leg with fired rows panics (fired ⟹ attached ⟹ the gate
-/// missed it — poll-independent proof); otherwise the skip needs
-/// BOTH a PARTIAL trailer naming `attach` (the session admits
-/// attach shortfall) AND window coverage (no ≥5s blind stretch in
-/// the gate's outage tracker). Neither conjunct alone suffices:
-/// coverage proves window visibility, never attach truth (T2b
-/// killed polls-alone), while outcomes-alone cannot distinguish
-/// "needed refused" from "needed attached but the gate was blind
-/// and an UNRELATED leg refused" (codex tier-2 T3 finding 1 — a
-/// quiet COVERED window proves the links were absent; fixed
-/// counts and freshness bounds cannot substitute — T4 finding 1).
-/// COMPLETE — or PARTIAL without `attach`, or no trailer, or a
-/// blind window — panics (vmlinux BTF is immutable so gate/session
-/// validation cannot drift apart).
 fn gate_needed_links(
     test: &'static str,
     mut guard: ChildGuard,
-    spawned_at: Instant,
     needs: &[&'static str],
     any: bool,
     base: HashMap<u32, usize>,
-    json_mode: bool,
 ) -> Option<ChildGuard> {
     // Generous ceiling: verifier + BTF resolve + links run ~9s on a
     // quiet host but past 60s under heavy load (observed at loadavg
     // ~20); the child-liveness check keeps a real failure fast.
     const GATE_SECS: u64 = 180;
-    // Window-coverage proof for the text authorizer (codex tier-2
-    // T3 finding 1, mechanism T4 finding 1): the text exit-3 skip
-    // conjoins session evidence with this outage tracker, ruling
-    // out harness blindness (a blind gate over attached needs + an
-    // unrelated refusal would otherwise skip). Coverage, not
-    // magnitude or recency: any fixed success count and any
-    // freshness bound are satisfiable by polls entirely outside
-    // the capture window (pre-attach successes, post-detach empty
-    // poll — the child stays alive after detach). The JSON path
-    // ignores this — the audit is ground truth there. Seeded from
-    // the caller's pre-spawn instant (codex tier-2 T6 finding 1,
-    // placement refined by T7 finding 1): the seed must predate
-    // gate entry, or a harness pause between spawn and entry hides
-    // the whole capture behind a short measured gap — so the first
-    // record measures spawn-to-record, and a first poll landing
-    // past detach latches instead of releasing fail-closed into
-    // covered.
-    let mut outage = poll_outage::PollOutage::new(spawned_at);
     // Needed BTF ids from live coverage (same id space the session
     // attaches with). A needed symbol unvalidated here never
     // observes — the require gates normally exclude this, but
@@ -447,12 +407,6 @@ fn gate_needed_links(
     let mut last_log = Instant::now() - Duration::from_secs(10);
     loop {
         if let Some(status) = guard.child().try_wait().expect("try_wait") {
-            // Coverage cutoff frozen at completion detection
-            // (codex tier-2 T6 finding 2): the exit-3 authorizer
-            // below evaluates the tracker at THIS instant, not
-            // after draining output — a scheduling pause during
-            // result handling must not flip a covered window.
-            let completed_at = Instant::now();
             let output = guard.release().wait_with_output().expect("child output");
             if output.status.code() == Some(4) {
                 println!(
@@ -467,24 +421,11 @@ fn gate_needed_links(
                 // synchronous at startup, so the session refused
                 // the untripped legs — the traffic phase never ran,
                 // so the test skips (tier-1 round-14 U-MAJOR-1).
-                // The skip is authorized by the session's own
-                // retained outcomes (codex tier-2 T2b finding 2),
-                // with the text path additionally conjoining the
-                // window-coverage floor (T3 finding 1, mechanism
-                // T4 finding 1 — outcomes alone cannot rule out
-                // blindness there): both authorizers below panic on
-                // any shape where the
-                // session demonstrably attached a leg the gate
-                // never saw (harness miss) or where the outcome
-                // signal itself is lost (fail loud, never assume
-                // refusal). Both return only on an honest skip.
+                // The session's own audit must say so: it panics when a
+                // leg was attached that the gate never saw.
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                if json_mode {
-                    authorize_gate_skip_json(test, &need_ids, &seen, &stderr, any);
-                } else {
-                    authorize_gate_skip_text(test, &need_ids, &stdout, outage.blind(completed_at));
-                }
+                authorize_gate_skip_json(test, &need_ids, &seen, &stderr, any);
                 println!(
                     "{test}: SKIP — needed legs refused (completed-partial exit 3, outcome-authorized)\nstdout: {stdout}\nstderr: {stderr}"
                 );
@@ -497,7 +438,6 @@ fn gate_needed_links(
             );
         }
         if let Some(ids) = link_target_ids_or_none() {
-            outage.note_success(Instant::now());
             let counts = count_ids(&ids);
             let fresh = |id: u32| counts.get(&id).copied().unwrap_or(0);
             let based = |id: u32| base.get(&id).copied().unwrap_or(0);
@@ -525,8 +465,6 @@ fn gate_needed_links(
                 );
                 last_log = Instant::now();
             }
-        } else {
-            outage.note_failure(Instant::now());
         }
         assert!(
             start.elapsed() < Duration::from_secs(GATE_SECS),
@@ -740,115 +678,6 @@ fn authorize_gate_skip_json(
     }
 }
 
-/// Text exit-3 authorizer (codex tier-2 T2b finding 2): text mode
-/// has no audit channel, so authorization is one-sided. A needed
-/// leg with fired rows panics (rows ⟹ the probe fired ⟹ the link
-/// existed ⟹ the gate missed it — poll-independent proof, checked
-/// first); otherwise the skip needs BOTH a PARTIAL trailer naming
-/// `attach` (the session itself admits attach shortfall: attached
-/// < expected or a darkened family) AND window coverage
-/// (`window_blind == false` from the gate's outage tracker).
-/// Coverage rules out harness blindness (codex tier-2 T3 finding 1,
-/// mechanism T4 finding 1): a blind gate over attached needs plus
-/// an UNRELATED refusal yields exactly the dry + PARTIAL:attach
-/// shape, so outcomes alone cannot authorize it — but a quiet
-/// window with no ≥5s blind stretch proves the links were absent
-/// (links persist; any mid-window success with live links would
-/// have seen them). Fixed counts and freshness bounds cannot
-/// substitute: both are satisfiable by polls entirely outside the
-/// capture window. COMPLETE — or PARTIAL without `attach`, or no
-/// trailer, or a blind window — panics (vmlinux BTF is immutable,
-/// so the gate's validation cannot drift from the session's).
-/// Returns only on an honest skip. Residual one-sidedness
-/// (documented): an attached-but-dry needed leg with no ambient
-/// rows skips instead of asserting — invisible in text mode by
-/// construction.
-fn authorize_gate_skip_text(
-    test: &'static str,
-    need_ids: &[(&'static str, u32)],
-    stdout: &str,
-    window_blind: bool,
-) {
-    for (symbol, _) in need_ids {
-        assert!(
-            !gate_text_fired(stdout, symbol),
-            "{test}: needed {symbol} fired rows but the gate never saw its link — harness miss, not a refusal: {stdout:?}"
-        );
-    }
-    assert!(
-        !window_blind,
-        "{test}: text exit-3 skip needs window coverage — bpftool was blind for ≥5s of the gate window (or never answered): harness blindness, and PARTIAL:attach may name unrelated legs, not a refusal"
-    );
-    match gate_text_attach_weak(stdout) {
-        Some(true) => {
-            println!("{test}: PARTIAL trailer names attach — session admits attach shortfall");
-        }
-        Some(false) => {
-            panic!(
-                "{test}: attach-complete session (no PARTIAL:attach) with untripped needs — the gate missed live links, not a refusal: {stdout:?}"
-            );
-        }
-        None => {
-            panic!(
-                "{test}: no COMPLETE/PARTIAL trailer in text output — outcome signal lost, not a skip: {stdout:?}"
-            );
-        }
-    }
-}
-
-/// True when the human-table stdout carries a fired agg row from
-/// the needed symbol's probe. Hook-injective by BPF construction
-/// (each `observe()` call site records a unique (family, op)
-/// pair — `crates/bpf-kcrypto/src/bin/kcrypto.rs`): the alloc
-/// probe records `op == "alloc"` (family `any`), the ahash-digest
-/// probe `(ahash, digest)`. Op precision matters: the ahash-final
-/// route probe records `(ahash, final)` — a family-only match
-/// would false-panic on el9-style final-routed traffic when the
-/// digest leg genuinely refused. Only rows with calls > 0 count
-/// (a rendered zero row is dryness, not firing). The WHO section
-/// cannot false-positive (key-hash hex / numeric TGID never match
-/// the family/op cells), so the whole stdout scans. Panics on an
-/// unmapped symbol: a need without a fired rule would silently
-/// skip, so new text-mode needs fail loud here — resolved BEFORE
-/// the line scan (tier-1 round-33), so the panic fires even on a
-/// dry stdout instead of hiding behind the calls>0 short-circuit.
-fn gate_text_fired(stdout: &str, symbol: &str) -> bool {
-    let (family, op) = match symbol {
-        "crypto_alloc_tfm_node" => (None, "alloc"),
-        "crypto_ahash_digest" => (Some("ahash"), "digest"),
-        _ => panic!("gate_text_fired: no fired rule for needed symbol {symbol}"),
-    };
-    stdout.lines().any(|line| {
-        let cells: Vec<&str> = line.split_whitespace().collect();
-        if cells.len() < 5 {
-            return false;
-        }
-        let calls: u64 = cells[4].parse().unwrap_or(0);
-        calls > 0 && family.is_none_or(|want| cells[0] == want) && cells[1] == op
-    })
-}
-
-/// The text trailer's attach verdict: `Some(true)` when a PARTIAL
-/// line names `attach`, `Some(false)` on COMPLETE or PARTIAL
-/// without `attach`, `None` when no trailer renders at all.
-/// (Attach state is session-constant — fixed at bring-up — so ANY
-/// naming line decides; per-tick trailers cannot disagree.)
-fn gate_text_attach_weak(stdout: &str) -> Option<bool> {
-    let mut saw_trailer = false;
-    let mut attach_weak = false;
-    for line in stdout.lines() {
-        if line == "COMPLETE" {
-            saw_trailer = true;
-        } else if let Some(dims) = line.strip_prefix("PARTIAL:") {
-            saw_trailer = true;
-            if dims.split(',').any(|dim| dim.trim() == "attach") {
-                attach_weak = true;
-            }
-        }
-    }
-    saw_trailer.then_some(attach_weak)
-}
-
 #[cfg(test)]
 mod gate_outcome_tests {
     use super::*;
@@ -982,74 +811,6 @@ mod gate_outcome_tests {
         assert_eq!(
             gate_audit_fate(&words(&["garbage-without-equals"]), "crypto_ahash_digest"),
             GateAuditFate::Unconfigured
-        );
-    }
-
-    #[test]
-    fn text_fired_matches_hook_injective_rows() {
-        let stdout = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n\
-             ahash digest sha256 generic 50 44800 50 0 0\n\
-             any alloc - - 1 0 1 0 0\n\
-             TOTAL(api-returns) - - - 51 44800 51 0 0\n\
-             COMPLETE\n";
-        assert!(gate_text_fired(stdout, "crypto_ahash_digest"));
-        assert!(gate_text_fired(stdout, "crypto_alloc_tfm_node"));
-    }
-
-    #[test]
-    fn text_fired_ignores_sibling_op_rows() {
-        // el9-style: final-routed traffic when the digest leg
-        // refused — (ahash, final) must NOT read as digest-fired.
-        let stdout = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n\
-             ahash final sha256 generic 50 0 50 0 0\n\
-             shash digest sha256 generic 50 44800 50 0 0\n\
-             TOTAL(api-returns) - - - 100 44800 100 0 0\n\
-             PARTIAL: attach\n";
-        assert!(!gate_text_fired(stdout, "crypto_ahash_digest"));
-        assert!(!gate_text_fired(stdout, "crypto_alloc_tfm_node"));
-    }
-
-    #[test]
-    fn text_fired_ignores_zero_and_who_rows() {
-        // Rendered zero rows are dryness, not firing; WHO rows
-        // (hex key-hash, numeric TGID) cannot match family/op —
-        // even a comm literally named `alloc`.
-        let stdout = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n\
-             ahash digest sha256 generic 0 0 0 0 0\n\
-             TOTAL(api-returns) - - - 0 0 0 0 0\n\
-             KH TGID COMM UID CALLS OP ALGORITHM ORIGIN\n\
-             00000000000000c1 4242 alloc 1000 7 digest sha256 other\n\
-             PARTIAL: attach\n";
-        assert!(!gate_text_fired(stdout, "crypto_ahash_digest"));
-        assert!(!gate_text_fired(stdout, "crypto_alloc_tfm_node"));
-    }
-
-    #[test]
-    #[should_panic(expected = "no fired rule")]
-    fn text_fired_panics_on_unmapped_even_when_dry() {
-        // Tier-1 round-33: the cell resolves before the line scan,
-        // so an unmapped need panics on a dry stdout instead of
-        // returning false behind the calls>0 short-circuit.
-        gate_text_fired(
-            "TOTAL(api-returns) - - - 0 0 0 0 0\nPARTIAL: attach\n",
-            "crypto_shash_digest",
-        );
-    }
-
-    #[test]
-    fn text_trailer_reads_attach_dim() {
-        assert_eq!(gate_text_attach_weak("COMPLETE\n"), Some(false));
-        assert_eq!(
-            gate_text_attach_weak("PARTIAL: attach,capture-integrity\n"),
-            Some(true)
-        );
-        assert_eq!(
-            gate_text_attach_weak("PARTIAL: capture-integrity\n"),
-            Some(false)
-        );
-        assert_eq!(
-            gate_text_attach_weak("TOTAL(api-returns) - - - 0 0 0 0 0\n"),
-            None
         );
     }
 
@@ -1199,108 +960,6 @@ mod gate_outcome_tests {
             &seen,
             "{\"audit\": \"attach\", \"attached\": 9, \"expected\": 9, \"hooks\": [\"kcrypto_ahash=loaded+remapped\"]}\n",
             false,
-        );
-    }
-
-    const DRY_PARTIAL_STDOUT: &str = concat!(
-        "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS\n",
-        "TOTAL(api-returns) - - - 0 0 0 0 0\n",
-        "PARTIAL: attach\n",
-    );
-
-    #[test]
-    fn text_authorizer_skips_on_dry_partial_attach() {
-        authorize_gate_skip_text(
-            "t",
-            &[("crypto_alloc_tfm_node", 101), ("crypto_ahash_digest", 102)],
-            DRY_PARTIAL_STDOUT,
-            false,
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "fired rows")]
-    fn text_authorizer_panics_on_fired_need() {
-        // Fired rows are poll-independent proof: a blind window does
-        // not change the verdict or the message (fired check first).
-        let stdout = DRY_PARTIAL_STDOUT.replace(
-            "TOTAL(api-returns)",
-            "ahash digest sha256 generic 3 2688 3 0 0\nTOTAL(api-returns)",
-        );
-        authorize_gate_skip_text("t", &[("crypto_ahash_digest", 102)], &stdout, true);
-    }
-
-    #[test]
-    #[should_panic(expected = "attach-complete session")]
-    fn text_authorizer_panics_on_complete() {
-        authorize_gate_skip_text(
-            "t",
-            &[("crypto_ahash_digest", 102)],
-            "TOTAL(api-returns) - - - 0 0 0 0 0\nCOMPLETE\n",
-            false,
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "attach-complete session")]
-    fn text_authorizer_panics_on_partial_without_attach() {
-        authorize_gate_skip_text(
-            "t",
-            &[("crypto_ahash_digest", 102)],
-            "TOTAL(api-returns) - - - 0 0 0 0 0\nPARTIAL: capture-integrity\n",
-            false,
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "no COMPLETE/PARTIAL trailer")]
-    fn text_authorizer_panics_without_trailer() {
-        authorize_gate_skip_text(
-            "t",
-            &[("crypto_ahash_digest", 102)],
-            "TOTAL(api-returns) - - - 0 0 0 0 0\n",
-            false,
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "harness blindness")]
-    fn text_authorizer_panics_on_blind_partial_attach() {
-        // Tier-2 T3 finding 1 regression case (mechanism T4 finding
-        // 1): dry + PARTIAL:attach on a blind window is exactly the
-        // blind-gate / unrelated-refusal shape — the trailer may
-        // name legs this test never needed, so the skip is
-        // unauthorized. The timing shapes feeding the flag (T4-1's
-        // pre-attach + sliver successes with a blind middle) are
-        // pinned on the tracker itself (poll_outage tests).
-        authorize_gate_skip_text(
-            "t",
-            &[("crypto_alloc_tfm_node", 101), ("crypto_ahash_digest", 102)],
-            DRY_PARTIAL_STDOUT,
-            true,
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "harness blindness")]
-    fn text_authorizer_panics_on_t4_shape_wired_through_tracker() {
-        // Tier-2 T4 finding 1 end-to-end shape: successes before
-        // attach and one sliver after detach, blind during capture
-        // — the latched outage must refuse the skip (no fixed
-        // count or freshness bound sees this shape).
-        let t0 = Instant::now();
-        let mut outage = poll_outage::PollOutage::new(t0);
-        outage.note_success(t0);
-        outage.note_success(t0);
-        outage.note_success(t0);
-        outage.note_failure(t0);
-        outage.note_failure(t0 + Duration::from_secs(16));
-        outage.note_success(t0 + Duration::from_secs(16));
-        authorize_gate_skip_text(
-            "t",
-            &[("crypto_alloc_tfm_node", 101), ("crypto_ahash_digest", 102)],
-            DRY_PARTIAL_STDOUT,
-            outage.blind(t0 + Duration::from_secs(20)),
         );
     }
 
@@ -1510,15 +1169,6 @@ fn hash_traffic(test: &str) -> u32 {
     tgid
 }
 
-/// `TOTAL` calls cell from `watch`/`report` human tables
-/// (`TOTAL(api-returns) - - - CALLS BYTES OK QUEUED ERRORS`).
-fn parse_total_calls(stdout: &str) -> Option<u64> {
-    stdout
-        .lines()
-        .find(|line| line.starts_with("TOTAL("))
-        .and_then(|line| line.split_whitespace().nth(4)?.parse().ok())
-}
-
 /// Drain a piped stream into a shared line buffer (reader thread).
 fn drain_lines<R: Read + Send + 'static>(
     reader: R,
@@ -1595,14 +1245,13 @@ fn print_env_gate_skip(test: &str, prereq: &str) {
 
 /// Spawn `args` on `binary` as `nobody` (root-only path): options
 /// first, then the program — `setpriv` passes our explicit env through
-/// (the dir-or-file `bpf_dir` tier + no token, hermetic either way).
+/// (the dir-or-file `bpf_dir` tier, hermetic either way).
 fn spawn_as_nobody(binary: &std::path::Path, args: &[&str], bpf_dir: &std::path::Path) -> Child {
     let mut cmd = Command::new("setpriv");
     cmd.args(["--reuid", "nobody", "--regid", "nogroup", "--clear-groups"]);
     cmd.arg(binary);
     cmd.args(args);
     cmd.env("KRYPROBE_BPF_DIR", bpf_dir);
-    cmd.env_remove("KRYPROBE_TOKEN");
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1619,7 +1268,7 @@ fn chmod_755(path: &std::path::Path) {
 
 // ---------------------------------------------------------------------------
 // Test 1: setcap roundtrip — mint (root, temp copy) → setpriv nobody
-// `watch --system --duration` + traffic → exit 0 + TOTAL>0.
+// `report --json` + traffic → its digests, and the matching exit code.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1630,7 +1279,6 @@ fn setcap_roundtrip_unpriv() {
     if !lane_ready(TEST) {
         return;
     }
-    // TOTAL>0 needs a firing driven leg (tier-1 round-11 U2).
     if !require_hash_traffic_hooks(TEST) {
         return;
     }
@@ -1729,111 +1377,61 @@ fn setcap_roundtrip_unpriv() {
     );
     println!("{TEST}: status: {}", status.trim_end().replace('\n', " | "));
 
-    // Unprivileged consume: setpriv nobody `watch --system --duration`.
-    // The attach gate runs against the nobody-owned sensor (bpftool
-    // reads system-wide as root); traffic only after attach + settle.
-    // Start-clean BEFORE spawn (tier-1 round-21 U-MINOR-4,
-    // citation corrected round-23 U6): the gate takes the
-    // pre-verified base by value and never re-asserts — a
-    // post-spawn assert would red on the child's own links (or a
-    // transient bpftool None).
+    // Unprivileged consume, in a lane that starts clean.
     assert_eq!(
         link_count_or_none(),
         Some(0),
         "{TEST}: lane must start clean (no kryprobe-owned links)"
     );
-    // Outage-tracker seed (codex tier-2 T7 finding 1): captured
-    // immediately before spawn and passed into the gate — the seed
-    // must predate gate entry, or a harness pause between spawn and
-    // entry hides the whole capture behind a short measured gap.
-    let spawned_at = Instant::now();
-    let guard = ChildGuard::new(
+    // An ordinary user makes an ordinary report. It starts to count when it
+    // says so.
+    let mut guard = ChildGuard::new(
         TEST,
-        spawn_as_nobody(
-            &copy,
-            &["watch", "--system", "--duration", "20"],
-            &object_dir,
-        ),
+        spawn_as_nobody(&copy, &["report", "--duration", "5", "--json"], &object_dir),
     );
-    // Needed-leg trip (tier-1 round-14 U-MAJOR-1, narrowed round-15
-    // R15-MAJOR-2): the gate trips on the first observed link of
-    // {alloc, ahash} and skips when both refuse — but attach ≠
-    // fire (tier-1 round-22 U1): on update→final-routing kernels
-    // (el9) an attached ahash leg stays dry, so TOTAL>0 holds only
-    // when some observed leg fires (quiet-lane: the gated legs
-    // or their routed completion — tier-1 round-24 U-M3). The
-    // PARTIAL+0 shape passes below (honest dry session);
-    // COMPLETE is unreachable for this spawn (the three trailer
-    // dims never complete — tier-1 round-24 U-M2), so the
-    // else-branch below is a defensive render-shape assert and
-    // its COMPLETE+0 arm would stay red as row loss.
-    // shash is excluded: it fires 0x for this burst on
-    // native-ahash kernels, so a shash-only trip contributes no
-    // signal (tier-1 round-23 U7: post-U1 it would pass via the
-    // PARTIAL+0 dry note — red would need COMPLETE+0, which is
-    // unreachable for this spawn regardless of BTF shape). The
-    // exclusion is conservative (proven firing legs only), not
-    // protective.
-    let Some(mut guard) = gate_needed_links(
-        TEST,
-        guard,
-        spawned_at,
-        &["crypto_alloc_tfm_node", "crypto_ahash_digest"],
-        true,
-        HashMap::new(),
-        false,
-    ) else {
-        return;
+    let (messages, reader) = drain_lines(guard.child().stderr.take().expect("stderr"));
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let said = |text: &str| {
+        let messages = messages.lock().expect("messages");
+        messages.iter().any(|line| line.contains(text))
     };
-    // Nobody attestation (fix wave, G-M1): prove the watch leg runs as
+    while !said("capturing for 5 s") {
+        assert!(Instant::now() < deadline, "{TEST}: no capture began");
+        if let Some(status) = guard.child().try_wait().expect("try_wait") {
+            panic!("{TEST}: ended with {status}: {messages:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Nobody attestation (fix wave, G-M1): prove the capture runs as
     // nobody — `/proc/<child>/status` read pre-wait (the child must
     // still be alive).
     attest_nobody(TEST, guard.child());
     let _ = hash_traffic(TEST);
-    let output = guard.release().wait_with_output().expect("watch output");
-    let stdout = String::from_utf8(output.stdout).expect("watch stdout utf-8");
-    let stderr = String::from_utf8(output.stderr).expect("watch stderr utf-8");
-    println!("{TEST}: watch stdout:\n{stdout}\n{TEST}: watch stderr:\n{stderr}");
-    let expected = if stdout.lines().any(|line| line.starts_with("PARTIAL:")) {
-        3
-    } else {
-        assert!(stdout.lines().any(|line| line == "COMPLETE"));
+    let output = guard.release().wait_with_output().expect("output");
+    reader.join().expect("messages end");
+    let stdout = String::from_utf8(output.stdout).expect("stdout utf-8");
+    println!("{TEST}: stdout:\n{stdout}\n{TEST}: messages: {messages:?}");
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect();
+    let end = records.last().expect("records");
+    assert_eq!(end["record"], "end");
+    let expected = if end["incomplete_intervals"] == 0 {
         0
+    } else {
+        3
     };
-    assert_eq!(
-        output.status.code(),
-        Some(expected),
-        "watch exit follows coverage"
-    );
-    let total = parse_total_calls(&stdout).expect("TOTAL line parses");
-    // Exit-shape key (tier-1 round-22 U1): a PARTIAL session that
-    // observed zero calls is honestly dry (attached-but-dry gated
-    // legs — el9 update→final routing with final refused — plus
-    // an unavailable alloc), so TOTAL==0 is the honest
-    // observation and passes with this note (no skip token: a
-    // degraded pass is a lane PASS). COMPLETE is unreachable for
-    // this spawn (U-M2), so the dry condition degenerates to
-    // TOTAL==0; the COMPLETE+0 arm stays as a fail-closed guard
-    // (row loss — or the init-only-observable Franken-shape, the
-    // same known-loud limitation test-3 records). RECORDED WINDOW
-    // (tier-1 round-23 U5): this test reads only the `watch`
-    // human table, so it has no loss visibility — PARTIAL is
-    // also forced by measured loss, and a defect eating ALL
-    // calls via kernel_misses or pre-KTOT predrop fails would
-    // pass here with the dry note instead of redding. Test-1
-    // never had loss pins (pre-existing); lane detection
-    // survives via the test-2/3 loss halves plus the
-    // `kcrypto_agg` exactness suites. A JSON-report + loss-half
-    // rework would change this test's nature (it is the
-    // unprivileged `watch`-path test) and is disproportionate
-    // for a 100%-eating-defect window.
-    if expected == 3 && total == 0 {
-        println!(
-            "{TEST}: DEGRADED-DRY NOTE — PARTIAL session observed zero calls (dry gated legs + dry remainder): TOTAL==0 is the honest observation, pass by design"
-        );
-        return;
-    }
-    assert!(total > 0, "TOTAL calls > 0, got {total}");
+    assert_eq!(output.status.code(), Some(expected), "exit code follows");
+    let hashes: u64 = (records.iter())
+        .filter(|record| {
+            // Some kernels route a digest through `final`.
+            record["record"] == "calls"
+                && (record["operation"] == "digest" || record["operation"] == "final")
+        })
+        .map(|record| record["calls"].as_u64().expect("a number"))
+        .sum();
+    assert!(hashes >= 50, "digests of the generator: {hashes}");
 
     remove_and_check(dir.path(), TEST);
 }
@@ -2264,15 +1862,11 @@ fn attribution_golden_python() {
     let base = snapshot_link_ids(TEST);
 
     // Bounded capture (JSON carries the who rows via live decode).
-    // Outage-tracker seed (codex tier-2 T7 finding 1): pre-spawn
-    // instant, passed into the gate (see the setcap site above).
-    let spawned_at = Instant::now();
     let guard = ChildGuard::new(
         TEST,
         Command::new(kryprobe())
             .args(["report", "--system", "--duration", "20", "--format", "json"])
             .env("KRYPROBE_BPF_DIR", &object)
-            .env_remove("KRYPROBE_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2288,7 +1882,6 @@ fn attribution_golden_python() {
     let Some(guard) = gate_needed_links(
         TEST,
         guard,
-        spawned_at,
         &[
             "crypto_alloc_tfm_node",
             "crypto_ahash_digest",
@@ -2296,7 +1889,6 @@ fn attribution_golden_python() {
         ],
         false,
         base,
-        true,
     ) else {
         // Oracle-alive check (tier-1 round-20 U-MINOR-5,
         // mechanism corrected round-22 U6): a dead oracle leaves a
@@ -2864,9 +2456,6 @@ fn stack_symbol_smoke() {
         Some(0),
         "{TEST}: lane must start clean (no kryprobe-owned links)"
     );
-    // Outage-tracker seed (codex tier-2 T7 finding 1): pre-spawn
-    // instant, passed into the gate (see the setcap site above).
-    let spawned_at = Instant::now();
     let guard = ChildGuard::new(
         TEST,
         Command::new(kryprobe())
@@ -2880,7 +2469,6 @@ fn stack_symbol_smoke() {
                 "--expose-stack-ips",
             ])
             .env("KRYPROBE_BPF_DIR", &object)
-            .env_remove("KRYPROBE_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2923,15 +2511,9 @@ fn stack_symbol_smoke() {
     // first, and K<O trips test-2's equality). (The
     // alloc-refused remainder is covered by the degraded-attach
     // fall-through below.)
-    let Some(guard) = gate_needed_links(
-        TEST,
-        guard,
-        spawned_at,
-        &["crypto_ahash_digest"],
-        false,
-        HashMap::new(),
-        true,
-    ) else {
+    let Some(guard) =
+        gate_needed_links(TEST, guard, &["crypto_ahash_digest"], false, HashMap::new())
+    else {
         return;
     };
     let _ = hash_traffic(TEST);
@@ -3043,14 +2625,14 @@ fn stack_symbol_smoke() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: explicit missing token is authoritative even without caps:
-// exit 4 names that path, never a fallback. Refuses pre-load (never
-// attaches): runs as `nobody` under root or directly unprivileged.
+// Test 4: without capabilities the capture is refused before anything is
+// loaded, with exit 4 and the remedy. Runs as `nobody` under root or directly
+// unprivileged.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn explicit_missing_token_honest() {
-    const TEST: &str = "explicit_missing_token_honest";
+fn capture_without_capabilities_names_the_remedy() {
+    const TEST: &str = "capture_without_capabilities_names_the_remedy";
     let object = kcrypto_object_path();
     if !object.is_file() {
         println!("SKIP: {TEST} requires the prebuilt BPF object");
@@ -3068,15 +2650,8 @@ fn explicit_missing_token_honest() {
     );
 
     // Real object in env (so the refusal is at the authority stage, not
-    // the artifact stage), while the selected token path is absent.
-    let args = [
-        "watch",
-        "--system",
-        "--duration",
-        "3",
-        "--token",
-        "/nonexistent",
-    ];
+    // the artifact stage).
+    let args = ["watch", "--system", "--duration", "3"];
     let output = if is_root() {
         if !setpriv_nobody_ready() {
             println!("SKIP: {TEST} requires setpriv + the nobody user");
@@ -3089,7 +2664,6 @@ fn explicit_missing_token_honest() {
         Command::new(&copy)
             .args(args)
             .env("KRYPROBE_BPF_DIR", &object)
-            .env_remove("KRYPROBE_TOKEN")
             .output()
             .expect("run unpriv watch")
     };
@@ -3099,10 +2673,10 @@ fn explicit_missing_token_honest() {
         "{TEST}: exit={:?} stdout={stdout:?} stderr={stderr:?}",
         output.status.code()
     );
-    assert_eq!(output.status.code(), Some(4), "unusable token exits 4");
+    assert_eq!(output.status.code(), Some(4), "no capability exits 4");
     assert!(
-        stderr.contains("--token /nonexistent unusable"),
-        "stderr names the selected token"
+        stderr.contains("kryprobe caps grant"),
+        "stderr names the remedy"
     );
 
     remove_and_check(dir.path(), TEST);

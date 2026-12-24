@@ -272,4 +272,4 @@ Each flag beats its env override beats the default:
 
 Boot ids validate as UUID-shaped (`[0-9a-fA-F-]`, ≤128 bytes) at the
 parse layer for flags and at the leg for env. `boot capture` also
-takes `--duration` (1–86400, default 30) and `--token`.
+takes `--duration` (1–86400, default 30).

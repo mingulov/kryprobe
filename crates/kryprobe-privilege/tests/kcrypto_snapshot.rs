@@ -536,7 +536,7 @@ fn bringup_or_skip(
     needed: &[&str],
     require_all: bool,
 ) -> Option<ConfiguredKcrypto> {
-    let sensor = match load_kcrypto_configured(bytes, None) {
+    let sensor = match load_kcrypto_configured(bytes) {
         Ok(sensor) => sensor,
         Err(ConfiguredError::NoPointAttached { points }) => {
             println!(
@@ -1399,7 +1399,7 @@ fn assert_snapshot_fold_matches_raw_maps(sensor: &ConfiguredKcrypto, rows: &[Sna
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 23,
+        KTOT_SLOTS, 25,
         "KTOT per-program slot count drifted; update the oracle fold"
     );
 }

@@ -35,7 +35,7 @@ above:
 It reads one snapshot request on stdin, writes one response on
 stdout, and never parses metadata as root nor guesses from
 environment variables (ADR-0008 §(h)). Its associations feed the
-workload-report-v1 views rendered from `core::workload`'s pure
+workload-report views rendered from `core::workload`'s pure
 model (ADR-0008 §§(g),(i)).
 
 ## The two session paths (split blessed: ADR-0007)
@@ -52,7 +52,7 @@ code — the split is deliberate and will not converge:
   the live drivers — sensor reads (tick loop for aggregates,
   sustained drain for lifecycle) → decode → finalize once,
   coverage from session measurements. Used by
-  `watch`/`report`/`check --system`.
+  `watch`/`report`/`check`.
 
 The live path bypasses `BackendDriver`: session lifecycle there is
 governed by `SessionController` hops plus the sensor seam, not by

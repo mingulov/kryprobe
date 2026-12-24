@@ -19,10 +19,12 @@ pub mod btf_resolve;
 pub mod call_origin;
 pub mod canary;
 pub mod capture_gate;
+pub mod command;
 pub mod decoy;
 pub mod drain;
 pub mod elevate;
 pub mod elfread;
+pub mod errors;
 pub mod fanout;
 pub mod fd;
 pub mod filecaps;
@@ -40,12 +42,11 @@ pub mod mapops;
 pub mod nofollow;
 pub mod op_coverage;
 pub mod perf_fields;
+pub mod places;
 pub mod probe;
 pub mod probe_kind;
-pub mod refused;
 pub mod spike_timestamps;
 pub mod spike_verdicts;
-pub mod token;
 pub mod workload_launch;
 
 pub use inspect::{InspectError, TargetSnapshot};
@@ -58,6 +59,6 @@ pub use kcrypto_backend::{
 pub use kryprobe_core::ProgramId;
 pub use local::LocalPrivilegedAuthority;
 pub use probe::{ProbeMatrix, ProbeOutcome, run_probe_matrix};
-pub use refused::TokenBrokerStub;
 
+mod key_place;
 pub mod library_counts;

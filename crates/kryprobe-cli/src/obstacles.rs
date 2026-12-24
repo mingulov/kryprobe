@@ -40,7 +40,7 @@ pub(crate) fn find() -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Whether `token mint` would make a program that this container cannot start:
+/// Whether `caps grant` would make a program that this container cannot start:
 /// the kernel refuses a file with capabilities that no process here can have.
 pub(crate) fn of_mint() -> Option<&'static str> {
     let status = read_to_string("/proc/self/status").unwrap_or_default();
@@ -64,7 +64,7 @@ fn missing_capabilities(status: &str, root: bool) -> Option<&'static str> {
     match (effective(CAP_BPF), effective(CAP_PERFMON)) {
         (true, true) => None,
         (true, false) => Some("CAP_PERFMON is missing; a capture needs CAP_BPF and CAP_PERFMON"),
-        // An ordinary user gets the advice to use root or `token mint`.
+        // An ordinary user gets the advice to use root or `caps grant`.
         (false, _) if root => Some(
             beyond_reach(status)
                 .unwrap_or("this process gave up CAP_BPF; a capture needs CAP_BPF and CAP_PERFMON"),
@@ -130,7 +130,7 @@ pub(crate) fn check_attached(points: &[ConfiguredPoint]) -> Result<(), LiveError
         let why = if host::euid_is_root() {
             "/proc/sys/kernel/kptr_restrict is 2"
         } else {
-            "'kryprobe token mint' does not allow it; run KryProbe as root"
+            "'kryprobe caps grant' does not allow it; run KryProbe as root"
         };
         kryprobe_privilege::note!(
             "kryprobe: note: the origin of all calls is unknown, because the kernel hides the \

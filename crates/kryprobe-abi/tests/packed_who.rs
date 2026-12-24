@@ -4,8 +4,8 @@
 use kryprobe_abi::kcrypto_agg::{
     KWHO_IDENTITY_PRESENT, VWho, try_fold_vwho_bytes, vwho_from_bytes,
 };
-fn lane(i: u8, calls: u64, first: u64, last: u64, mark: u32) -> [u8; 88] {
-    let mut b = [i; 88];
+fn lane(i: u8, calls: u64, first: u64, last: u64, mark: u32) -> [u8; 112] {
+    let mut b = [i; 112];
     b[56..64].copy_from_slice(&calls.to_le_bytes());
     b[64..72].copy_from_slice(&first.to_le_bytes());
     b[72..80].copy_from_slice(&last.to_le_bytes());
@@ -15,7 +15,7 @@ fn lane(i: u8, calls: u64, first: u64, last: u64, mark: u32) -> [u8; 88] {
 // Independent order-statistic definition: unique marked lane; earliest lane at
 // maximal last stamp; checked sum; minimum first stamp among nonzero counts.
 fn reference(bytes: &[u8]) -> Option<VWho> {
-    let (chunks, tail) = bytes.as_chunks::<88>();
+    let (chunks, tail) = bytes.as_chunks::<112>();
     if !tail.is_empty() {
         return None;
     }
@@ -50,8 +50,10 @@ fn reference(bytes: &[u8]) -> Option<VWho> {
         ppid: source.ppid,
         pcomm: source.pcomm,
         stack: source.stack,
+        leader_comm: winner.leader_comm,
+        caller: source.caller,
         identity_present: KWHO_IDENTITY_PRESENT,
-        ..VWho::default()
+        _rsv: 0,
     })
 }
 #[test]
@@ -70,7 +72,7 @@ fn all_prefixes_reject_truncation_and_preserve_provenance() {
 fn independent_oracle_covers_ties_idle_malformed_markers_and_saturation() {
     let counts = [0, 1, u64::MAX - 1, u64::MAX];
     let markers = [0, KWHO_IDENTITY_PRESENT, 29];
-    let mut bytes = Vec::with_capacity(176);
+    let mut bytes = Vec::with_capacity(224);
     for i in counts {
         for j in counts {
             for x in markers {
@@ -94,7 +96,7 @@ fn independent_oracle_covers_ties_idle_malformed_markers_and_saturation() {
 }
 #[test]
 fn realistic_high_cpu_counts_use_only_the_observed_identity_and_latest_writer() {
-    let mut bytes = Vec::with_capacity(2048 * 88);
+    let mut bytes = Vec::with_capacity(2048 * 112);
     for n in [1, 8, 128, 2048] {
         bytes.clear();
         for i in 0..n {

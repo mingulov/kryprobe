@@ -51,7 +51,10 @@ const KCONFIG_WANT: &[&str] = &[
     "sk_base_off",
     "aead_len_ok",
     "setkey_ok",
+    "ahash_base_ok",
     "_pad5",
+    "ahash_base_off",
+    "alg_flags_off",
 ];
 const KAGG_WANT: &[&str] = &["fam", "op", "res", "ctx", "alg", "drv"];
 const VAGG_WANT: &[&str] = &[
@@ -72,9 +75,20 @@ const VWHO_WANT: &[&str] = &[
     "last_ns",
     "identity_present",
     "_rsv",
+    "leader_comm",
+    "caller",
 ];
 const VPARAMS_WANT: &[&str] = &["blocksize", "ivsize", "min_keysize", "max_keysize"];
-const KCTXKEY_WANT: &[&str] = &["kh", "cgroup", "tgid", "uid", "start_ns"];
+const KCTXKEY_WANT: &[&str] = &[
+    "kh",
+    "cgroup",
+    "tgid",
+    "uid",
+    "start_ns",
+    "key_bytes",
+    "errno",
+    "caller",
+];
 const VCTX_WANT: &[&str] = &[
     "calls",
     "bytes",
@@ -275,7 +289,10 @@ fn field_lists_match_declarations() {
         sk_base_off,
         aead_len_ok,
         setkey_ok,
+        ahash_base_ok,
         _pad5,
+        ahash_base_off,
+        alg_flags_off,
     } = KConfig::default();
     let _ = (
         sk_req_base,
@@ -314,7 +331,10 @@ fn field_lists_match_declarations() {
         sk_base_off,
         aead_len_ok,
         setkey_ok,
+        ahash_base_ok,
         _pad5,
+        ahash_base_off,
+        alg_flags_off,
     );
     let KAgg {
         fam,
@@ -368,6 +388,8 @@ fn field_lists_match_declarations() {
         last_ns,
         identity_present,
         _rsv,
+        leader_comm,
+        caller,
     } = VWho::default();
     let _ = (
         comm,
@@ -382,6 +404,8 @@ fn field_lists_match_declarations() {
         last_ns,
         identity_present,
         _rsv,
+        leader_comm,
+        caller,
     );
     let VParams {
         blocksize,

@@ -23,15 +23,16 @@ use crate::workload::{
     WorkloadFinishOpts, finish_workload_report, precheck_metadata_file, render_workload_text,
     workload_exit_code,
 };
+use kryprobe_privilege::command::Place;
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::kcrypto_lifecycle::sensor::EnrichmentStatus;
+use kryprobe_report::intervals::{Filter, IntervalSummary, View};
 use kryprobe_report::workload::{
-    GroupBy, WindowState, WorkloadWindow, render_legacy_v1, render_window_line, report_from_bytes,
+    GroupBy, WindowState, WorkloadWindow, render_window_line, report_from_bytes,
 };
 use kryprobe_report::{
     ApiReturnSession, ApiTerminalState, KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1,
     KCRYPTO_LIFECYCLE_V2, ReportError, SessionWriteError, SessionWriter, lifecycle_payload,
-    write_str_atomic,
 };
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
@@ -62,8 +63,6 @@ enum SniffClass {
     Lifecycle,
     /// `kryprobe.event/v0`: legacy streaming reader.
     EventV0,
-    /// `kryprobe.workload-report.v1`: declared workload doc.
-    WorkloadV1,
     /// `kryprobe.workload-report.v2`: declared workload doc.
     WorkloadV2,
     /// `kryprobe.workload-report.v3`: declared workload doc.
@@ -72,7 +71,7 @@ enum SniffClass {
     WorkloadV4,
     /// Native final-route readiness workload.
     WorkloadV5,
-    /// `kryprobe.intervals/v1`: interval capture.
+    /// `kryprobe.intervals/v1` or `v2`.
     Intervals,
     /// `kryprobe.api-return-session/v1`: declared session doc.
     ApiSession(&'static str),
@@ -82,10 +81,9 @@ enum SniffClass {
     Other,
 }
 
-/// Short version tag for workload diagnostics (`v1`/`v2`/`v3`/`v4`).
+/// Short version tag for workload diagnostics (`v2`/`v3`/`v4`/`v5`).
 fn workload_version_tag(class: SniffClass) -> &'static str {
     match class {
-        SniffClass::WorkloadV1 => "v1",
         SniffClass::WorkloadV2 => "v2",
         SniffClass::WorkloadV3 => "v3",
         SniffClass::WorkloadV4 => "v4",
@@ -94,9 +92,7 @@ fn workload_version_tag(class: SniffClass) -> &'static str {
     }
 }
 
-/// Per-version workload-document budget (v1 shares the v2 budget —
-/// it has no codec const of its own; the old whole-file peek used
-/// the same bound for every version).
+/// Per-version workload-document budget.
 fn workload_doc_budget(class: SniffClass) -> usize {
     match class {
         SniffClass::WorkloadV3 => kryprobe_core::workload::MAX_REPORT_V3_BYTES,
@@ -121,9 +117,6 @@ fn undecided_doc_budget() -> usize {
 /// declares; the doc decides).
 fn workload_schema_of(value: &serde_json::Value) -> Option<SniffClass> {
     match value.get("schema").and_then(serde_json::Value::as_str) {
-        Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
-            Some(SniffClass::WorkloadV1)
-        }
         Some(schema) if schema == kryprobe_report::validate::workload_v2::SCHEMA_ID => {
             Some(SniffClass::WorkloadV2)
         }
@@ -153,9 +146,6 @@ fn classify_first_line(line: &[u8]) -> SniffClass {
             | kryprobe_report::KCRYPTO_LIFECYCLE_SESSION_V2,
         ) => SniffClass::Lifecycle,
         Some(schema) if schema == kryprobe_report::EVENT_SCHEMA_V0 => SniffClass::EventV0,
-        Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
-            SniffClass::WorkloadV1
-        }
         Some(schema) if schema == kryprobe_report::validate::workload_v2::SCHEMA_ID => {
             SniffClass::WorkloadV2
         }
@@ -236,11 +226,9 @@ fn buffer_report_prefix(
     Ok((buf, over_budget))
 }
 
-/// Fail-closed unreadable listing (exit 2, empty stdout): the exact
-/// historical shape, used for open/sniff/buffer I/O failures alike.
+/// A file that cannot be opened or read (exit 2, empty stdout).
 fn unreadable_report(file: &Path, detail: impl std::fmt::Display, stderr: &mut dyn Write) -> i32 {
-    let _ = writeln!(stderr, "report: 1 finding(s) in {}:", file.display());
-    let _ = writeln!(stderr, "  unreadable stream: {detail}");
+    let _ = writeln!(stderr, "report: cannot read {}: {detail}", file.display());
     2
 }
 
@@ -250,7 +238,7 @@ fn unreadable_report(file: &Path, detail: impl std::fmt::Display, stderr: &mut d
 /// reader (the consumed prefix replays via `Chain`) — never
 /// reopened, so pipes (`/dev/stdin`) replay exactly like files and
 /// the peek-then-reread TOCTOU window is closed by construction.
-/// There is no `-` stdin spelling; `/dev/stdin` is the pipe path.
+/// `-` arrives here as `/dev/stdin`.
 ///
 /// Ordered sniff on the first non-blank line: (1) lifecycle-session
 /// → lifecycle replay over the chain (total size irrelevant);
@@ -265,7 +253,13 @@ fn unreadable_report(file: &Path, detail: impl std::fmt::Display, stderr: &mut d
 /// (render + 0/3 on the stored evidence — complete is 0, named gaps
 /// are 3), v1 docs render their stored partition plus limitations
 /// (3) or refuse (2).
-pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+pub fn run(
+    file: &Path,
+    view: View,
+    filter: &Filter,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     let handle = match std::fs::File::open(file) {
         Ok(handle) => handle,
         Err(err) => return unreadable_report(file, err, stderr),
@@ -275,6 +269,26 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         Ok(sniffed) => sniffed,
         Err(detail) => return unreadable_report(file, detail, stderr),
     };
+    if let Some(program) = unpacker(&prefix) {
+        let detail = format!("it is compressed; try `{program} FILE | kryprobe report -`");
+        return unreadable_report(file, detail, stderr);
+    }
+    if class == SniffClass::Other && !could_be_a_session(&prefix) {
+        let _ = writeln!(
+            stderr,
+            "report: {} is not a file of KryProbe",
+            file.display()
+        );
+        return 2;
+    }
+    if class != SniffClass::Intervals && (view.wide || view.all || !filter.is_empty()) {
+        let _ = writeln!(
+            stderr,
+            "report: --wide, --all and filters are for files of `kryprobe report --json`; {} is none",
+            file.display()
+        );
+        return 2;
+    }
     match class {
         SniffClass::Lifecycle => run_report_file_lifecycle(
             std::io::Cursor::new(prefix).chain(reader),
@@ -288,8 +302,7 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
             stdout,
             stderr,
         ),
-        SniffClass::WorkloadV1
-        | SniffClass::WorkloadV2
+        SniffClass::WorkloadV2
         | SniffClass::WorkloadV3
         | SniffClass::WorkloadV4
         | SniffClass::WorkloadV5 => {
@@ -301,6 +314,8 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         SniffClass::Intervals => run_report_file_intervals(
             std::io::Cursor::new(prefix).chain(reader),
             file,
+            view,
+            filter,
             stdout,
             stderr,
         ),
@@ -308,19 +323,38 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     }
 }
 
+/// All files of KryProbe consist of JSON objects.
+fn could_be_a_session(start: &[u8]) -> bool {
+    let start = start.trim_ascii_start();
+    start.is_empty() || start[0] == b'{'
+}
+
+/// The program that shows a file of this compressed kind.
+pub(crate) fn unpacker(start: &[u8]) -> Option<&'static str> {
+    let kinds: [(&[u8], _); 4] = [
+        (&[0x1f, 0x8b], "zcat"),
+        (&[0x28, 0xb5, 0x2f, 0xfd], "zstdcat"),
+        (&[0xfd, b'7', b'z', b'X', b'Z'], "xzcat"),
+        (b"BZh", "bzcat"),
+    ];
+    let kind = kinds.iter().find(|(magic, _)| start.starts_with(magic));
+    kind.map(|(_, program)| *program)
+}
+
 /// Checks an interval capture and adds up its finished intervals. Exit 3
 /// when something is known to be missing or the capture has no end.
 fn run_report_file_intervals(
     reader: impl BufRead,
     file: &Path,
+    view: View,
+    filter: &Filter,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    let summary = match kryprobe_report::intervals::IntervalSummary::read(reader) {
+    let summary = match IntervalSummary::read(reader, view, filter.clone()) {
         Ok(summary) => summary,
         Err(invalid) => {
-            let _ = writeln!(stderr, "report: 1 finding(s) in {}:", file.display());
-            let _ = writeln!(stderr, "  {invalid}");
+            let _ = writeln!(stderr, "report: {} is damaged: {invalid}", file.display());
             return 2;
         }
     };
@@ -357,16 +391,11 @@ fn run_report_file_declared_workload(
     if over_budget {
         let detail = kryprobe_report::WorkloadDecodeError::TooLarge;
         let tag = workload_version_tag(class);
-        if class == SniffClass::WorkloadV1 {
-            let _ = writeln!(stderr, "report: workload-report-v1 refused: {detail}");
-        } else {
-            let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
-        }
+        let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
         return 2;
     }
     match kryprobe_report::strict_json::from_slice(&buf) {
         Ok(value) => match workload_schema_of(&value) {
-            Some(SniffClass::WorkloadV1) => run_report_file_v1(&value, stdout, stderr),
             Some(found) => {
                 run_report_file_workload(&buf, workload_version_tag(found), stdout, stderr)
             }
@@ -387,12 +416,8 @@ fn run_report_file_declared_workload(
 /// workload decoder's input-free diagnostic. Never Legacy.
 fn declared_workload_malformed(class: SniffClass, stderr: &mut dyn Write) -> i32 {
     let detail = kryprobe_report::WorkloadDecodeError::Malformed;
-    if class == SniffClass::WorkloadV1 {
-        let _ = writeln!(stderr, "report: workload-report-v1 refused: {detail}");
-    } else {
-        let tag = workload_version_tag(class);
-        let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
-    }
+    let tag = workload_version_tag(class);
+    let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
     2
 }
 
@@ -456,11 +481,8 @@ fn api_session_schema_of(value: &serde_json::Value) -> Option<&'static str> {
     }
 }
 
-/// Replays stored session/v1 bytes: validates, then emits the
-/// canonical stored JSON (replay preserves rows and receipts —
-/// byte replay, not a human render, which P2D owns). Exit 0 on a
-/// complete terminal, 3 on interrupted/failed evidence (mirrors
-/// the workload gaps convention), 2 when the bytes are invalid.
+/// Shows a file of `--session-out` as a table. Exit 0 when it is complete, 3
+/// when the capture was interrupted or failed, 2 when the file is invalid.
 fn run_report_file_api_session(
     bytes: &[u8],
     tag: &str,
@@ -474,20 +496,11 @@ fn run_report_file_api_session(
             return 2;
         }
     };
-    let canonical = match session.to_json_bytes() {
-        Ok(canonical) => canonical,
-        Err(detail) => {
-            let _ = writeln!(stderr, "report: api-return-session-{tag} invalid: {detail}");
-            return 2;
-        }
-    };
-    let mut text = String::from_utf8(canonical).unwrap_or_default();
-    text.push('\n');
     let code = match session.terminal.state {
         ApiTerminalState::Complete => 0,
         ApiTerminalState::Interrupted | ApiTerminalState::Failed => 3,
     };
-    emit_stdout_text(stdout, stderr, "report", &text, code)
+    emit_stdout_text(stdout, stderr, "report", &session.render_text(), code)
 }
 
 /// Whether one live outcome validates as `complete` (P2D finding-1
@@ -584,19 +597,22 @@ fn run_report_file_undecided(
         .find(|line| !is_blank_line(line))
         .unwrap_or_default();
     if let Some(schema) = unknown_format(first_line).or_else(|| unknown_format(&buf)) {
+        let why = if schema == "kryprobe.workload-report.v1" {
+            "which only KryProbe 0.9 and before can read".to_owned()
+        } else {
+            let own = env!("CARGO_PKG_VERSION");
+            format!("which KryProbe {own} does not know. It may come from a newer version")
+        };
         let _ = writeln!(
             stderr,
-            "report: {} has the format {}, which KryProbe {} does not know. It may come from \
-             a newer version",
+            "report: {} has the format {}, {why}",
             file.display(),
             kryprobe_report::sanitize_cell(&schema),
-            env!("CARGO_PKG_VERSION"),
         );
         return 2;
     }
     match kryprobe_report::strict_json::from_slice(&buf) {
         Ok(value) => match workload_schema_of(&value) {
-            Some(SniffClass::WorkloadV1) => run_report_file_v1(&value, stdout, stderr),
             Some(found) => {
                 run_report_file_workload(&buf, workload_version_tag(found), stdout, stderr)
             }
@@ -731,22 +747,6 @@ fn run_report_file_workload(
         &text,
         workload_exit_code(&report, interrupted),
     )
-}
-
-/// Renders a stored v1 doc: limitations always ride along (3), and
-/// scoped v1 docs refuse (2 — the v1 evidence cannot answer a scope).
-fn run_report_file_v1(
-    value: &serde_json::Value,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> i32 {
-    match render_legacy_v1(value) {
-        Ok(text) => emit_stdout_text(stdout, stderr, "report", &text, 3),
-        Err(err) => {
-            let _ = writeln!(stderr, "report: workload-report-v1 refused: {err}");
-            2
-        }
-    }
 }
 
 /// Replays a lifecycle session over the single-open chain:
@@ -944,7 +944,7 @@ fn render_report_json_with_privacy(
         None => buf.extend_from_slice(b"null"),
         Some(state) => {
             buf.extend_from_slice(b"\"");
-            buf.extend_from_slice(state.as_str().as_bytes());
+            buf.extend_from_slice(state.word_of_older_reports().as_bytes());
             buf.extend_from_slice(b"\"");
         }
     }
@@ -1377,7 +1377,7 @@ pub(crate) fn finish_report_live_with_privacy(
     if exclude_selftest && outcome.api_session.is_none() {
         let _ = writeln!(
             stderr,
-            "report: --exclude-selftest needs the readiness gate (--require-ready --session-out FILE)"
+            "report: --exclude-selftest needs --require-ready --session-out FILE"
         );
         return 1;
     }
@@ -1611,6 +1611,23 @@ fn write_live_report(
     code
 }
 
+/// Writes a report to a file, which belongs to the user who called `sudo`.
+pub(crate) fn write_report(path: &Path, text: &str) -> Result<(), String> {
+    match place_of_user(path)? {
+        Some(place) => kryprobe_report::write_str_atomic_for(place.path(), text, place.owner()),
+        None => kryprobe_report::write_str_atomic(path, text),
+    }
+    .map_err(|err| format!("{err:#}"))
+}
+
+/// The place of a file for the user who called `sudo`, who could change its
+/// folder meanwhile.
+fn place_of_user(path: &Path) -> Result<Option<Place>, String> {
+    (kryprobe_privilege::command::sudo_user())
+        .map(|_| Place::at(path).map_err(|err| err.to_string()))
+        .transpose()
+}
+
 /// Writes the result of a capture to its file, or to standard output. When the
 /// file cannot be written, the result still goes to standard output: nobody
 /// can repeat the capture. Returns the exit code.
@@ -1624,7 +1641,7 @@ fn emit_captured_text(
     let Some(path) = out else {
         return emit_stdout_text(stdout, stderr, "report", text, code);
     };
-    match write_str_atomic(path, text) {
+    match write_report(path, text) {
         Ok(()) => {
             let _ = writeln!(stderr, "wrote {}", path.display());
             code
@@ -1632,7 +1649,7 @@ fn emit_captured_text(
         Err(err) => {
             let _ = writeln!(
                 stderr,
-                "report: cannot write {}: {err:#}; the report follows on standard output",
+                "report: cannot write {}: {err}; the report follows on standard output",
                 path.display()
             );
             emit_stdout_text(stdout, stderr, "report", text, 1);
@@ -1717,9 +1734,11 @@ pub(crate) fn preflight_out_writable(out: &Path) -> Option<String> {
             }
         }
     }
-    kryprobe_report::check_atomic_write(out)
-        .err()
-        .map(|err| format!("cannot write {}: {err:#}", out.display()))
+    let checked = place_of_user(out).and_then(|place| {
+        kryprobe_report::check_atomic_write(place.as_ref().map_or(out, Place::path))
+            .map_err(|err| format!("{err:#}"))
+    });
+    (checked.err()).map(|err| format!("cannot write {}: {err}", out.display()))
 }
 
 /// Persists one raw session/v1 to `--session-out` (canonical
@@ -1758,7 +1777,7 @@ pub(crate) fn persist_gated_session(
             return false;
         }
     };
-    match write_str_atomic(path, &text) {
+    match write_report(path, &text) {
         Ok(()) => {
             let _ = writeln!(stderr, "wrote session {}", path.display());
             true
@@ -1766,7 +1785,7 @@ pub(crate) fn persist_gated_session(
         Err(err) => {
             let _ = writeln!(
                 stderr,
-                "report: cannot write session {}: {err:#}",
+                "report: cannot write session {}: {err}",
                 path.display()
             );
             false
@@ -1813,7 +1832,7 @@ fn finish_gated_capture(
                     // session means no scope/readiness words).
                     let _ = writeln!(
                         stderr,
-                        "report: gate stopped before decision; no session persisted to {}",
+                        "report: stopped before the own test calls were counted; {} was not written",
                         session_path.display()
                     );
                 }
@@ -1840,7 +1859,7 @@ fn finish_gated_capture(
                 receipt.live_since_ns.is_none(),
                 "a decided refusal withholds live_since"
             );
-            let _ = writeln!(stderr, "report: live session unusable: {reason}");
+            let _ = writeln!(stderr, "report: cannot capture: {reason}");
             if reason.starts_with("canary_alg_refused") {
                 let _ = writeln!(
                     stderr,
@@ -1859,7 +1878,7 @@ fn finish_gated_capture(
                 None => {
                     let _ = writeln!(
                         stderr,
-                        "report: refused-session retention unavailable; no session persisted to {}",
+                        "report: {} was not written: there were no calls to save",
                         session_path.display()
                     );
                 }
@@ -1885,7 +1904,6 @@ pub fn run_report_live(
     duration: Option<u64>,
     format: ReportFormat,
     out: Option<&Path>,
-    token: Option<&Path>,
     profile: LifecycleProfile,
     expose_stack_ips: bool,
     exclude_selftest: bool,
@@ -2002,7 +2020,6 @@ pub fn run_report_live(
         source: source.to_owned(),
         duration_secs: Some(report_window_secs(duration)),
         tick_ms: DEFAULT_TICK_MS,
-        token: token.map(Path::to_owned),
         // 4B-M4: machine formats get the structured stderr audit
         // trail (object load + attach); human mode stays silent.
         json_audit: !matches!(format, ReportFormat::Human),
@@ -2054,6 +2071,12 @@ pub fn run_report_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kryprobe_report::write_str_atomic;
+
+    /// Without options.
+    fn show(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+        run(file, View::default(), &Filter::default(), stdout, stderr)
+    }
 
     #[test]
     fn empty_jsonl_report_is_invalid_input() {
@@ -2063,7 +2086,7 @@ mod tests {
             std::fs::write(&file, content).expect("write empty report");
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = run(&file, &mut stdout, &mut stderr);
+            let code = show(&file, &mut stdout, &mut stderr);
             assert_eq!(code, 2, "{name} is invalid input");
             assert!(stdout.is_empty(), "invalid input must not render a report");
             assert!(String::from_utf8(stderr).unwrap().contains("empty"));
@@ -2098,7 +2121,7 @@ mod tests {
         for (text, expected) in cases {
             std::fs::write(&file, &text).expect("write");
             let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-            assert_eq!(run(&file, &mut stdout, &mut stderr), expected, "{text}");
+            assert_eq!(show(&file, &mut stdout, &mut stderr), expected, "{text}");
             assert_eq!(stdout.is_empty(), expected == 2);
             assert_eq!(stderr.is_empty(), expected != 2);
         }
@@ -2114,9 +2137,10 @@ mod tests {
                 SniffClass::Lifecycle,
             ),
             ("{\"schema\":\"kryprobe.event/v0\"}\n", SniffClass::EventV0),
+            // No release wrote version 1.
             (
                 "{\"schema\":\"kryprobe.workload-report.v1\"}",
-                SniffClass::WorkloadV1,
+                SniffClass::Other,
             ),
             (
                 "{\"schema\":\"kryprobe.workload-report.v2\"}\r\n",
@@ -2227,21 +2251,47 @@ mod tests {
     }
 
     #[test]
-    fn missing_report_file_keeps_unreadable_shape() {
+    fn a_missing_file_is_named_with_the_reason() {
         let scratch = kryprobe_testkit::TempDir::named("missing-report").expect("temp dir");
         let file = scratch.path().join("absent.jsonl");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = run(&file, &mut stdout, &mut stderr);
+        let code = show(&file, &mut stdout, &mut stderr);
         assert_eq!(code, 2);
         assert!(stdout.is_empty(), "unreadable input renders nothing");
         let stderr = String::from_utf8(stderr).expect("stderr is UTF-8");
-        assert!(
-            stderr.contains("1 finding(s)") && stderr.contains("unreadable stream:"),
-            "historical shape: {stderr}"
-        );
+        assert!(stderr.contains("absent.jsonl: No such file"), "{stderr}");
     }
-    use crate::cmd_watch::fixtures::*;
+
+    #[test]
+    fn files_of_other_kinds_get_a_useful_message() {
+        let scratch = kryprobe_testkit::TempDir::named("other-files").expect("temp dir");
+        let file = scratch.path().join("file");
+        let see = |content: &[u8], view, filter: &Filter| {
+            std::fs::write(&file, content).expect("write");
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            assert_eq!(run(&file, view, filter, &mut stdout, &mut stderr), 2);
+            assert!(stdout.is_empty());
+            String::from_utf8(stderr).expect("UTF-8")
+        };
+        let plain = Filter::default();
+        let text = see(b"\x1f\x8b\x08\x00rest", View::default(), &plain);
+        assert!(text.contains("zcat FILE | kryprobe report -"), "{text}");
+        let text = see(b"hello\n", View::default(), &plain);
+        assert!(text.contains("is not a file of KryProbe"), "{text}");
+        let session = include_bytes!("../tests/goldens/lifecycle_session.jsonl");
+        let mut filter = Filter::default();
+        filter.add("uid", "0").expect("a filter");
+        let wide = View {
+            wide: true,
+            ..View::default()
+        };
+        for (view, filter) in [(wide, &plain), (View::default(), &filter)] {
+            let text = see(session, view, filter);
+            assert!(text.contains("are for files of"), "{text}");
+        }
+    }
+    use crate::fixtures::*;
     use kryprobe_testkit::assert_golden;
     use std::path::PathBuf;
 
@@ -2648,7 +2698,6 @@ mod tests {
             "bogus-source",
             Some(0),
             ReportFormat::Jsonl,
-            None,
             None,
             LifecycleProfile::RequestLifecycle,
             false,
@@ -3136,7 +3185,7 @@ mod tests {
         let mut replay_stdout = Vec::new();
         let mut replay_stderr = Vec::new();
         assert_eq!(
-            run(&path, &mut replay_stdout, &mut replay_stderr),
+            show(&path, &mut replay_stdout, &mut replay_stderr),
             0,
             "{}",
             String::from_utf8_lossy(&replay_stderr)
@@ -3306,7 +3355,6 @@ mod tests {
             Some(60),
             ReportFormat::Jsonl,
             Some(&missing),
-            None,
             LifecycleProfile::RequestLifecycle,
             false,
             false,
@@ -3543,7 +3591,6 @@ mod tests {
             Some(0),
             ReportFormat::Jsonl,
             Some(&good),
-            None,
             LifecycleProfile::RequestLifecycle,
             false,
             false,
@@ -3561,7 +3608,7 @@ mod tests {
         let detail = String::from_utf8(stderr).expect("utf-8");
         assert_eq!(
             detail,
-            "report: live session unusable: unsupported live source 'bogus-source': only 'kernel-crypto' is captured live\n"
+            "report: cannot capture: unsupported live source 'bogus-source': only 'kernel-crypto' is captured live\n"
         );
         assert!(!good.exists());
     }
@@ -3798,7 +3845,7 @@ mod tests {
         let path = write_file(scratch.path(), "interrupted.json", &bytes);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 3);
         let text = String::from_utf8(stdout).expect("utf-8");
         assert!(
             text.contains("window: interrupted (partial window)"),
@@ -3963,7 +4010,7 @@ mod tests {
         let path = write_file(scratch.path(), "stored.json", &bytes);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = run(&path, &mut stdout, &mut stderr);
+        let code = show(&path, &mut stdout, &mut stderr);
         assert_eq!(code, 3);
         assert_eq!(String::from_utf8(stdout).expect("utf-8"), live_text);
     }
@@ -4023,65 +4070,11 @@ mod tests {
         let path = write_file(scratch.path(), "complete.json", &bytes);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 0);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 0);
         assert!(
             String::from_utf8(stdout)
                 .expect("utf-8")
                 .contains("workload-report v2 session")
-        );
-    }
-
-    #[test]
-    fn report_file_v1_renders_limitations_or_refuses() {
-        // Legacy v1 docs render their stored partition plus four
-        // limitations (3); scoped v1 docs refuse (2).
-        let scratch = kryprobe_testkit::TempDir::named("k3-file-v1").expect("scratch");
-        let unscoped = serde_json::json!({
-            "schema": kryprobe_report::validate::workload_v1::SCHEMA_ID,
-            "session": {"session_id": "0123456789abcdef0123456789abcdef", "kernel_identity": "7.0.14"},
-            "interval": {"start_ns": "100", "end_ns": "200", "consistency": "quiescent"},
-            "profile": "api-returns",
-            "boundary": "api_return",
-            "contexts": [],
-            "partition": {"matched": "10", "nonmatched": "0", "unknown_match": "0"},
-            "selectors": {},
-            "coverage": {"capture": "complete", "attribution": "complete", "metadata": "unavailable", "correlation": "complete"},
-        });
-        let path = write_file(
-            scratch.path(),
-            "legacy.json",
-            serde_json::to_string(&unscoped).expect("json").as_bytes(),
-        );
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
-        let text = String::from_utf8(stdout).expect("utf-8");
-        assert!(text.contains("workload-report v1 (legacy)"), "{text}");
-        assert!(text.contains("limitations"), "{text}");
-
-        // A repeated key has no single meaning, also in this old format.
-        let twice = serde_json::to_string(&unscoped).expect("json").replacen(
-            "\"matched\":\"10\"",
-            "\"matched\":\"10\",\"matched\":\"0\"",
-            1,
-        );
-        let path = write_file(scratch.path(), "twice.json", twice.as_bytes());
-        assert_eq!(run(&path, &mut Vec::new(), &mut Vec::new()), 2);
-
-        let mut scoped = unscoped.clone();
-        scoped["selectors"] = serde_json::json!({"kind": "cgroup-id"});
-        let path = write_file(
-            scratch.path(),
-            "scoped.json",
-            serde_json::to_string(&scoped).expect("json").as_bytes(),
-        );
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
-        assert!(
-            String::from_utf8(stderr)
-                .expect("utf-8")
-                .contains("workload-report-v1 refused")
         );
     }
 
@@ -4101,7 +4094,7 @@ mod tests {
         );
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 2);
         assert!(stdout.is_empty());
         assert!(
             String::from_utf8(stderr)
@@ -4113,7 +4106,7 @@ mod tests {
         let path = write_file(scratch.path(), "other.json", b"{\"hello\": 1}");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = run(&path, &mut stdout, &mut stderr);
+        let code = show(&path, &mut stdout, &mut stderr);
         assert_eq!(code, 2);
         assert!(
             !String::from_utf8(stderr)
@@ -4179,9 +4172,8 @@ mod tests {
         session.to_json_bytes().expect("encodes")
     }
 
-    /// P2B: stored session/v1 bytes replay through the report route —
-    /// canonical JSON on stdout, exit by the stored terminal (0
-    /// complete, 3 interrupted/failed evidence, 2 invalid).
+    /// The exit code says how the saved session ended: 0 complete, 3
+    /// interrupted or failed, 2 invalid.
     #[test]
     fn report_file_replays_session_v1() {
         let scratch = kryprobe_testkit::TempDir::named("p2b-file-v1").expect("scratch");
@@ -4189,10 +4181,16 @@ mod tests {
         let path = write_file(scratch.path(), "session.json", &complete);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 0);
-        let mut expected = String::from_utf8(complete).expect("utf-8");
-        expected.push('\n');
-        assert_eq!(String::from_utf8(stdout).expect("utf-8"), expected);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 0);
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert_eq!(
+            text,
+            "0 s, kernel 6.12.0-test\n  8 calls, complete\n  \
+             calls inside other calls count too, such as ctr(aes) for gcm(aes)\n  \
+             before the measurement, not in the table: 32 calls\n\n  \
+             PID   UID   ALGORITHM  DRIVER  OPERATION  RESULT  CALLS\n  \
+             4242  1000  sha256     -       digest     ok          8\n"
+        );
         assert!(stderr.is_empty());
 
         let interrupted = session_fixture(
@@ -4202,7 +4200,7 @@ mod tests {
         let path = write_file(scratch.path(), "cut.json", &interrupted);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 3);
 
         let failed = session_fixture(
             kryprobe_report::ApiTerminalState::Failed,
@@ -4211,7 +4209,7 @@ mod tests {
         let path = write_file(scratch.path(), "failed.json", &failed);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 3);
 
         let text = String::from_utf8(session_fixture(
             kryprobe_report::ApiTerminalState::Complete,
@@ -4222,7 +4220,7 @@ mod tests {
         let path = write_file(scratch.path(), "broken.json", broken.as_bytes());
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 2);
         assert!(stdout.is_empty());
     }
 
@@ -4246,7 +4244,7 @@ mod tests {
         let path = write_file(scratch.path(), "nolive-complete.json", &hostile);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 2);
         assert!(stdout.is_empty());
         // Pending fence: the live `complete` over an unproven
         // interval refuses the same way.
@@ -4256,7 +4254,7 @@ mod tests {
         let path = write_file(scratch.path(), "fenced-complete.json", &hostile);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 2);
         assert!(stdout.is_empty());
     }
 
@@ -4280,7 +4278,7 @@ mod tests {
         let path = write_file(scratch.path(), "stored.json", &bytes);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = run(&path, &mut stdout, &mut stderr);
+        let code = show(&path, &mut stdout, &mut stderr);
         assert_eq!(code, 3);
         let text = String::from_utf8(stdout).expect("utf-8");
         assert!(
@@ -4333,7 +4331,7 @@ mod tests {
         let path = write_file(scratch.path(), "r4.json", &bytes);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 3);
         let text = String::from_utf8(stdout).expect("utf-8");
         assert!(
             text.contains("WINDOW state=interrupted"),
@@ -4348,7 +4346,7 @@ mod tests {
         let path = write_file(scratch.path(), "nolive-complete.json", &hostile_bytes);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
+        assert_eq!(show(&path, &mut stdout, &mut stderr), 2);
         assert!(stdout.is_empty());
     }
 
@@ -4780,7 +4778,7 @@ mod tests {
             assert!(
                 String::from_utf8(stderr)
                     .expect("utf-8")
-                    .contains("--exclude-selftest needs the readiness gate"),
+                    .contains("--exclude-selftest needs --require-ready"),
                 "loud gate refusal: {format:?}"
             );
             assert!(stdout.is_empty(), "nothing rendered: {format:?}");
@@ -4946,7 +4944,7 @@ mod tests {
         assert!(stdout.is_empty(), "refusals omit the normal report");
         let errors = String::from_utf8(stderr).expect("utf-8");
         assert!(
-            errors.contains(&format!("report: live session unusable: {reason}")),
+            errors.contains(&format!("report: cannot capture: {reason}")),
             "typed reason: {errors}"
         );
         assert!(
@@ -5002,7 +5000,7 @@ mod tests {
         assert!(stdout.is_empty());
         let errors = String::from_utf8(stderr).expect("utf-8");
         assert!(
-            errors.contains("refused-session retention unavailable"),
+            errors.contains("there were no calls to save"),
             "retention note: {errors}"
         );
         assert!(
@@ -5243,10 +5241,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(!session_path.exists(), "no session without a decision");
         let errors = String::from_utf8(stderr).expect("utf-8");
-        assert!(
-            errors.contains("gate stopped before decision"),
-            "stopped note: {errors}"
-        );
+        assert!(errors.contains("was not written"), "stopped note: {errors}");
         let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("parses");
         assert!(
             doc.get("readiness").is_none(),
@@ -5447,7 +5442,7 @@ mod tests {
         assert!(stdout.is_empty(), "unusable captures render nothing");
         let errors = String::from_utf8(stderr).expect("utf-8");
         assert!(
-            errors.contains("report: live session unusable: workload ctx rows:"),
+            errors.contains("report: cannot capture: workload ctx rows:"),
             "typed unusable reason: {errors}"
         );
         assert!(
@@ -6208,7 +6203,6 @@ mod tests {
                 Some(1),
                 format,
                 out,
-                None,
                 profile,
                 false,
                 false,
@@ -6236,7 +6230,6 @@ mod tests {
             "kernel-crypto",
             Some(1),
             ReportFormat::Human,
-            None,
             None,
             LifecycleProfile::ApiReturns,
             false,
@@ -6273,7 +6266,6 @@ mod tests {
             "kernel-crypto",
             Some(1),
             ReportFormat::Human,
-            None,
             None,
             LifecycleProfile::ApiReturns,
             false,
@@ -6635,7 +6627,6 @@ mod tests {
             Some(1),
             ReportFormat::Human,
             Some(view.as_path()),
-            None,
             LifecycleProfile::ApiReturns,
             false,
             false,
@@ -6681,7 +6672,6 @@ mod tests {
                 Some(1),
                 ReportFormat::Human,
                 Some(out.as_path()),
-                None,
                 LifecycleProfile::ApiReturns,
                 false,
                 false,
@@ -6730,7 +6720,6 @@ mod tests {
                 Some(1),
                 ReportFormat::Human,
                 Some(out.as_path()),
-                None,
                 LifecycleProfile::ApiReturns,
                 false,
                 false,

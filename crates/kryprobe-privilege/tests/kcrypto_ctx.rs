@@ -226,6 +226,9 @@ fn percpu_fold_preserves_context() {
         tgid: 1000,
         uid: 1000,
         start_ns: 555,
+        key_bytes: 0,
+        errno: 0,
+        caller: 0,
     };
     let key_b = KCtxKey {
         kh,
@@ -233,6 +236,9 @@ fn percpu_fold_preserves_context() {
         tgid: 1000,
         uid: 1000,
         start_ns: 555,
+        key_bytes: 0,
+        errno: 0,
+        caller: 0,
     };
     let lane = |calls: u64, first: u64, last: u64| VCtx {
         calls,
@@ -276,6 +282,9 @@ fn context_unknown_does_not_become_host() {
         tgid: 1000,
         uid: 1000,
         start_ns: 555,
+        key_bytes: 0,
+        errno: 0,
+        caller: 0,
     };
     let unknown_lifetime = KCtxKey {
         kh,
@@ -283,6 +292,9 @@ fn context_unknown_does_not_become_host() {
         tgid: 1000,
         uid: 1000,
         start_ns: 0,
+        key_bytes: 0,
+        errno: 0,
+        caller: 0,
     };
     let known = KCtxKey {
         kh,
@@ -290,6 +302,9 @@ fn context_unknown_does_not_become_host() {
         tgid: 1000,
         uid: 1000,
         start_ns: 555,
+        key_bytes: 0,
+        errno: 0,
+        caller: 0,
     };
     let folded = VCtx {
         calls: 5,
@@ -390,6 +405,9 @@ fn ambiguous_kh_splits_by_full_context() {
             tgid: 1000,
             uid: 1000,
             start_ns: 555,
+            key_bytes: 0,
+            errno: 0,
+            caller: 0,
         },
         KCtxKey {
             kh,
@@ -397,6 +415,9 @@ fn ambiguous_kh_splits_by_full_context() {
             tgid: 2000,
             uid: 1000,
             start_ns: 777,
+            key_bytes: 0,
+            errno: 0,
+            caller: 0,
         },
         KCtxKey {
             kh,
@@ -404,6 +425,9 @@ fn ambiguous_kh_splits_by_full_context() {
             tgid: 1000,
             uid: 2000,
             start_ns: 555,
+            key_bytes: 0,
+            errno: 0,
+            caller: 0,
         },
     ];
     let lane = |calls: u64| VCtx {
@@ -440,6 +464,9 @@ fn lifetime_reuse_splits_rows_without_rewrite() {
         tgid: 1000,
         uid: 1000,
         start_ns: 555,
+        key_bytes: 0,
+        errno: 0,
+        caller: 0,
     };
     let new = KCtxKey {
         kh,
@@ -447,6 +474,9 @@ fn lifetime_reuse_splits_rows_without_rewrite() {
         tgid: 1000,
         uid: 1000,
         start_ns: 999,
+        key_bytes: 0,
+        errno: 0,
+        caller: 0,
     };
     let lane = |calls: u64, first: u64, last: u64| VCtx {
         calls,
@@ -522,7 +552,7 @@ const CTX_NEEDED: [&str; 3] = [
 /// `Internal`), `SessionBusy`, and structural `Load` variants (a
 /// corrupt repo object is our defect) still panic.
 fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
-    let sensor = match load_kcrypto_configured(bytes, None) {
+    let sensor = match load_kcrypto_configured(bytes) {
         Ok(sensor) => sensor,
         Err(ConfiguredError::NoPointAttached { points }) => {
             println!(

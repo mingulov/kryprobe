@@ -6,7 +6,7 @@
 //! pad per C2 plus the K5 attribution tail, from live BTF).
 //! `configured_entry_writes_kcfg_from_
 //! resolver` is the privileged half: `load_kcrypto_configured` writes
-//! the 124B KCFG row the live resolver dictates, attaches each
+//! the 132B KCFG row the live resolver dictates, attaches each
 //! validated hook (missing/incompatible/darkened hooks skip as
 //! `Missing`), and the row reads back byte-identical
 //! (from the map fd, then again after a real bpffs pin).
@@ -198,7 +198,7 @@ fn assert_validated_point_shape(point: &ConfiguredPoint, symbol: &str) {
 /// `SessionBusy`, and structural `Load` variants (a corrupt repo
 /// object is our defect) still panic.
 fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
-    match load_kcrypto_configured(bytes, None) {
+    match load_kcrypto_configured(bytes) {
         Ok(sensor) => Some(sensor),
         Err(ConfiguredError::NoPointAttached { points }) => {
             println!(
@@ -372,9 +372,9 @@ fn drain_ring_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
 fn dump_all_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
     let ncpu = possible_cpus().expect("trusted possible CPU topology") as usize;
     let mut out = Vec::new();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (124B:
-    // BPF `size_of::<KConfig>() == 124` static assert + loader
-    // `KCRYPTO_MAPS` KCFG `value_size` 124 + host `to_bytes` `[u8; 124]`;
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (132B:
+    // BPF `size_of::<KConfig>() == 132` static assert + loader
+    // `KCRYPTO_MAPS` KCFG `value_size` 132 + host `to_bytes` `[u8; 132]`;
     // pinned by `kcfg_read_size_matches_wire`).
     out.extend_from_slice(
         &unsafe {
@@ -449,12 +449,12 @@ fn dump_all_bytes(sensor: &ConfiguredKcrypto) -> Vec<u8> {
     // tails, AEAD traffic its live sums).
     let mut key: Option<Vec<u8>> = None;
     loop {
-        // SAFETY: KCTX key is KCtxKey, exactly 32B.
+        // SAFETY: KCTX key is KCtxKey, KCTX_KEY_SIZE bytes.
         let next = unsafe {
             map_get_next_key(
                 &sensor.loaded.maps.ctx,
                 key.as_deref(),
-                32,
+                kryprobe_abi::kcrypto_ctx::KCTX_KEY_SIZE,
                 "canary/kctx-keys",
             )
         }
@@ -564,8 +564,8 @@ fn kconfig_bytes_match_live_resolver() {
     let bytes = kconfig_from_offsets(off, k5, akcipher_base).to_bytes();
     assert_eq!(
         bytes.len(),
-        124,
-        "KCFG wire is 124B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words)"
+        132,
+        "KCFG wire is 132B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words + two offsets for key lengths and queued requests)"
     );
     let word =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
@@ -615,9 +615,9 @@ fn kconfig_bytes_match_live_resolver() {
 }
 
 /// F-B2 regression pin: the KCFG test reads size their kernel
-/// buffer from `size_of::<KConfig>()`, which must equal the 124B wire
-/// (BPF `size_of::<KConfig>() == 124` static assert + host `to_bytes`
-/// `[u8; 124]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
+/// buffer from `size_of::<KConfig>()`, which must equal the 132B wire
+/// (BPF `size_of::<KConfig>() == 132` static assert + host `to_bytes`
+/// `[u8; 132]`) AND the loader `KCRYPTO_MAPS` KCFG `value_size` the
 /// kernel instantiates. Any drift between the type and the manifest
 /// fails here, unprivileged, before a short buffer can reach the
 /// kernel (the stale literal 76 was an L-SEC-02 heap overwrite that
@@ -626,8 +626,8 @@ fn kconfig_bytes_match_live_resolver() {
 fn kcfg_read_size_matches_wire() {
     assert_eq!(
         std::mem::size_of::<KConfig>(),
-        124,
-        "KCFG wire is 124B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words)"
+        132,
+        "KCFG wire is 132B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 tail + F5 tail + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words + two offsets for key lengths and queued requests)"
     );
     assert_eq!(
         KConfig::default().to_bytes().len(),
@@ -1007,7 +1007,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
         return;
     };
     let points = &sensor.points;
-    // M1: the 22-prog object carries 9 core mains + 11 route
+    // M1: the object carries 9 core mains + 14 route
     // points plus the 2 v0.5.0 P3 AEAD lengths twins
     // (`kcrypto_aeadenc_len` / `kcrypto_aeaddec_len`, own
     // `fexit/crypto_aead_{encrypt,decrypt}_len` sections), each
@@ -1020,11 +1020,11 @@ fn configured_entry_writes_kcfg_from_resolver() {
     // tables): configured points ride the staged per-program
     // statuses, and the twins share their mains' BTF ids with
     // no symbol-table row (`KCRYPTO_TWIN_SECTIONS`), so
-    // 23 = 9 + 12 + 2 — the symbol tables alone sum to 21.
+    // 25 = 9 + 14 + 2 — the symbol tables alone sum to 23.
     assert_eq!(
         points.len(),
-        23,
-        "the matrix is 9 core + 12 route + 2 AEAD twins = 23 programs"
+        25,
+        "the matrix is 9 core + 14 route + 2 AEAD twins = 25 programs"
     );
     // R2-m3: exact identity sets BEFORE outcome checks — duplicates
     // rejected first (a duplicate must never substitute for an
@@ -1209,9 +1209,9 @@ fn configured_entry_writes_kcfg_from_resolver() {
         akcipher_base_for_canary(&coverage.route),
     )
     .to_bytes();
-    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (124B:
-    // BPF static assert + loader `KCRYPTO_MAPS` `value_size` 124 + host
-    // `to_bytes` `[u8; 124]`; pinned by `kcfg_read_size_matches_wire`).
+    // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (132B:
+    // BPF static assert + loader `KCRYPTO_MAPS` `value_size` 132 + host
+    // `to_bytes` `[u8; 132]`; pinned by `kcfg_read_size_matches_wire`).
     let got = unsafe {
         map_lookup_bytes(
             &sensor.loaded.maps.config,
@@ -1241,7 +1241,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
         pin_fd(&sensor.loaded.maps.config, &dir, "KCFG")
             .unwrap_or_else(|err| panic!("pin KCFG failed: {err}"));
         assert!(dir.join("KCFG").exists(), "pin file must exist after pin");
-        // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (124B:
+        // SAFETY: KCFG wire is exactly `size_of::<KConfig>()` (132B:
         // same provenance as the fd read-back above).
         let pinned = unsafe {
             map_lookup_bytes(

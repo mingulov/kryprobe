@@ -7,13 +7,14 @@ use kryprobe_privilege::kcrypto_backend::{
     CumulativeReading, FinalReading, LossTotals, RetireCandidate,
 };
 use kryprobe_report::intervals::{Loss, LossReason};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// The state after the last reading.
 #[derive(Debug)]
 pub(super) struct Ledger {
     rows: HashMap<KCtxKey, Row>,
     losses: LossTotals,
+    skipped_at: BTreeMap<String, u64>,
     /// Calls in rows that were removed from the kernel table.
     retired_calls: u64,
 }
@@ -35,6 +36,8 @@ pub(super) struct Change {
     pub(super) calls: u64,
     /// What is missing.
     pub(super) loss: Vec<Loss>,
+    /// Skipped probe runs of each kernel function.
+    pub(super) missed: BTreeMap<String, u64>,
     /// Rows that can be removed from the kernel table.
     pub(super) retire: Vec<RetireCandidate>,
 }
@@ -65,6 +68,7 @@ impl Ledger {
                 })
                 .collect(),
             losses: reading.losses,
+            skipped_at: reading.skipped_at.clone(),
             retired_calls: 0,
         }
     }
@@ -122,6 +126,13 @@ impl Ledger {
             state.process_gone = gone;
         }
         change.loss = self.losses_until(reading)?;
+        for (function, runs) in &reading.skipped_at {
+            let before = self.skipped_at.insert(function.clone(), *runs);
+            let more = runs.saturating_sub(before.unwrap_or(0));
+            if more > 0 {
+                change.missed.insert(function.clone(), more);
+            }
+        }
         Ok(change)
     }
 
@@ -381,6 +392,29 @@ mod tests {
             ledger.advance(&refused, None).expect("same").loss,
             uncounted
         );
+    }
+
+    #[test]
+    fn skipped_runs_are_told_for_each_function() {
+        let with = |runs: &[(&str, u64)]| {
+            let mut reading = reading(&[]);
+            let runs = runs.iter().map(|(name, runs)| ((*name).to_owned(), *runs));
+            reading.skipped_at = runs.collect();
+            // The sum is `None` when the kernel does not tell at this moment.
+            let sum = reading.skipped_at.values().sum();
+            reading.losses.skipped_runs = (!reading.skipped_at.is_empty()).then_some(sum);
+            reading
+        };
+        let mut ledger = Ledger::begin(&with(&[("a", 5)]));
+        let mut step = |runs: &[(&str, u64)]| {
+            let change = ledger.advance(&with(runs), None).expect("grows");
+            change.missed.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(step(&[("a", 5)]), []);
+        let expected = [("a".to_owned(), 2), ("b".to_owned(), 1)];
+        assert_eq!(step(&[("a", 7), ("b", 1)]), expected);
+        assert_eq!(step(&[]), [], "not readable at this moment");
+        assert_eq!(step(&[("a", 8), ("b", 1)]), [("a".to_owned(), 1)]);
     }
 
     #[test]

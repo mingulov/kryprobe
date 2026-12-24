@@ -4,13 +4,16 @@
 use super::{Clock, Counters};
 use crate::live::LiveError;
 use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
-use kryprobe_privilege::call_origin::CallOrigin;
+use kryprobe_privilege::call_origin::{CallOrigin, Origin};
 use kryprobe_privilege::kcrypto_backend::{
     CallIdentity, Caller, CtxSnapshot, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
 };
-use std::collections::HashMap;
+use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
+use std::collections::{BTreeMap, HashMap};
 
 pub(super) const NANOS: u64 = 1_000_000_000;
+/// Calls that return to this address are made by the crypto API itself.
+pub(super) const INSIDE_THE_API: u64 = 0xc0de;
 
 /// A caller row of process `tgid` with 16 bytes for each call.
 pub(super) fn caller(tgid: u32, calls: u64) -> CtxSnapshot {
@@ -21,6 +24,9 @@ pub(super) fn caller(tgid: u32, calls: u64) -> CtxSnapshot {
             tgid,
             uid: 1000,
             start_ns: 100 + u64::from(tgid),
+            key_bytes: 0,
+            errno: 0,
+            caller: 0,
         },
         val: VCtx {
             calls,
@@ -55,6 +61,7 @@ pub(super) fn reading(callers: &[CtxSnapshot]) -> CumulativeReading {
             skipped_runs: Some(0),
             ..LossTotals::default()
         },
+        skipped_at: BTreeMap::new(),
     }
 }
 
@@ -71,6 +78,8 @@ pub(super) struct Script<'a> {
     pub(super) detach_time_ns: u64,
     pub(super) retired: Vec<KCtxKey>,
     pub(super) finished: bool,
+    /// What `/proc/crypto` lists.
+    pub(super) drivers: Vec<ProcCryptoEntry>,
     /// The kernel runs no probes at these times.
     pub(super) switched_off_ns: std::ops::Range<u64>,
 }
@@ -86,6 +95,7 @@ impl<'a> Script<'a> {
             detach_time_ns: 0,
             retired: Vec::new(),
             finished: false,
+            drivers: Vec::new(),
             switched_off_ns: 0..0,
         }
     }
@@ -108,15 +118,28 @@ impl Counters for Script<'_> {
         self.next()
     }
 
-    fn callers(&mut self, keys: &[KCtxKey]) -> Result<Vec<Caller>, LiveError> {
-        let caller = |key: &KCtxKey| match self.nameless.contains(key) {
+    fn callers(&mut self, rows: &[(KCtxKey, &CallIdentity)]) -> Result<Vec<Caller>, LiveError> {
+        let caller = |(key, _): &(KCtxKey, &CallIdentity)| match self.nameless.contains(key) {
             true => Caller::default(),
             false => Caller {
                 command: Some(format!("cmd{}", key.tgid)),
-                origin: Some(CallOrigin::Random),
+                origin: Some(Origin {
+                    kind: CallOrigin::Random,
+                    function: Some("_get_random_bytes".to_owned()),
+                    inner: key.caller == INSIDE_THE_API,
+                }),
+                cgroup_path: Some(format!("/system.slice/job{}.service", key.tgid)),
+                ..Caller::default()
             },
         };
-        Ok(keys.iter().map(caller).collect())
+        Ok(rows.iter().map(caller).collect())
+    }
+
+    fn driver(&mut self, name: &str) -> Option<ProcCryptoEntry> {
+        self.drivers
+            .iter()
+            .find(|entry| entry.driver.as_deref() == Some(name))
+            .cloned()
     }
 
     fn retire(&mut self, rows: &[RetireCandidate]) -> Result<Vec<KCtxKey>, LiveError> {
@@ -144,6 +167,8 @@ pub(super) struct FakeClock<'a> {
     pub(super) now: &'a std::cell::Cell<u64>,
     /// When the stop signal arrives.
     pub(super) signal_at_ns: Option<u64>,
+    /// When the first interval began.
+    pub(super) begun_at_ns: Option<u64>,
 }
 
 impl Clock for FakeClock<'_> {
@@ -164,5 +189,9 @@ impl Clock for FakeClock<'_> {
 
     fn utc(&self) -> String {
         crate::token::format_unix_utc(self.now.get() / NANOS)
+    }
+
+    fn begun(&mut self) {
+        self.begun_at_ns = Some(self.now.get());
     }
 }

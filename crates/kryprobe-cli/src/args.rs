@@ -3,51 +3,10 @@
 
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::library_counts::{CountSeconds, LibrarySet};
+use kryprobe_report::intervals::{Filter, View};
 use std::path::PathBuf;
 
-/// Full usage text (also the `--help` output).
-pub const USAGE: &str = "\
-usage: kryprobe [--json] <command> [args]
-
-commands:
-  doctor [--json] [--versions]   probe matrix + backend rows (--versions: artifact versions)
-  backends [--json]            backend registry + states
-  inspect --pid N [--json]     snapshot one process
-  selftest synthetic [--out F] deterministic scripted session
-  selftest bpf [--calls N] [--out F]
-                               BPF pipeline against spine_fixture
-  selftest token-smoke         root token roundtrip (needs root)
-  token mint [--bin PATH] [--receipt PATH] [--force]
-                               root one-shot file-cap grant + receipt (setcap)
-  token status [--bin PATH]     file caps + token-pin usability (never privileged)
-  watch --system [--source S] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
-                               continuous system-wide observe (live kcrypto)
-  report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out F] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
-                               bounded system-wide capture + render (live kcrypto)
-  report --system --interval N [--duration N] [--format human|jsonl] [--out F] [--token PATH]
-                               long capture that reports every N seconds
-  library-counts --system --duration N [--all] [--format json|text]
-                               separate count-only kernel-library entries (1..300s)
-  report FILE                  validate + render a JSONL stream or workload report
-  report --compare-rng-reference FILE
-                               compare saved counts with one historical field reference
-  check --system --policy F [--duration N] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
-                               system-wide policy check (exit 10 on violation)
-  boot capture|finalize|persist|units [...]
-                               opt-in boot capture legs (see `boot --help`)
-  plan|observe|run ...         unsupported in thin spine (exit 4)
-
-globals:
-  --help                       print this usage (exit 0)
-  --version                    print version (exit 0)
-  --json                       JSON output (commands that support it)
-
-exit codes: 0 clean/ok; 1 internal failure; 2 usage/invalid input;
-  3 inconclusive/PARTIAL; 4 environment-unusable; 5 same-boot retry
-  refusal (boot capture); 10 policy violation.
-
-`<command> --help` prints per-command help with examples (exit 0).
-";
+pub use crate::help::{USAGE, of_command as subcommand_help};
 
 /// Early exits plus usage errors (exit 2; reason + [`USAGE`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +74,8 @@ pub enum Command {
         duration: CountSeconds,
         /// Which compiled-in functions to count.
         set: LibrarySet,
-        /// Print a table instead of the JSON document.
-        text: bool,
+        /// A table or the JSON document. `None`: a table in a terminal.
+        text: Option<bool>,
     },
     /// Probe matrix + backend rows.
     Doctor {
@@ -124,6 +83,8 @@ pub enum Command {
         json: bool,
         /// Artifact versions (binary + BPF objects) instead of probes.
         versions: bool,
+        /// Every probe instead of the summary.
+        verbose: bool,
     },
     /// Backend registry + states.
     Backends {
@@ -149,12 +110,8 @@ pub enum Command {
         /// Output file, or stdout when `None`.
         out: Option<PathBuf>,
     },
-    /// Root token roundtrip.
-    SelftestToken,
-    /// Root one-shot file-cap grant (`token mint`): `--bin` target
-    /// (default: current exe), `--receipt` copy, `--force` overwrite
-    /// plus foreign-binary override.
-    TokenMint {
+    /// Gives the program file the capabilities for captures.
+    CapsGrant {
         /// Binary to grant caps on (`None` selects the current exe).
         bin: Option<PathBuf>,
         /// Receipt copy destination (`None` prints stdout only).
@@ -163,43 +120,53 @@ pub enum Command {
         /// is not the running kryprobe binary.
         force: bool,
     },
-    /// File caps + token-pin usability (`token status`, unprivileged).
-    TokenStatus {
+    /// The capabilities of the program file.
+    CapsStatus {
         /// Binary to inspect (`None` selects the current exe).
         bin: Option<PathBuf>,
     },
-    /// Continuous system-wide observe (`--system` select-all; live
-    /// kcrypto capture). `duration` is an optional window in seconds;
-    /// `None` observes until interrupted.
-    Watch {
-        /// Accepted `--source` spelling (only `kernel-crypto` in v0.1).
-        source: String,
-        /// Optional capture window in seconds.
-        duration: Option<u64>,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
-        /// Capture profile (`api-returns` default, `request-lifecycle`).
-        profile: LifecycleProfile,
-        /// Post-ingestion submitter filter (all-`None` disables).
-        filter: FilterArgs,
-        /// Workload row grouping (`None` keeps the historical tables).
-        group_by: kryprobe_report::workload::GroupBy,
-        /// Exact cgroup-id view (`None` shows the whole population).
-        filter_cgroup_id: Option<u64>,
-        /// Optional workload metadata file feeding the helper.
-        workload_metadata: Option<PathBuf>,
+    /// Takes the capabilities away from the program file.
+    CapsRevoke {
+        /// Binary to change (`None` selects the current exe).
+        bin: Option<PathBuf>,
+        /// Whether it may be another program than this one.
+        force: bool,
     },
-    /// Validate + render a stream.
+    /// A capture that ends with one report, or has one in each interval.
+    Capture(CaptureArgs),
+    /// A capture of one command and its children.
+    Run {
+        /// How to report it.
+        capture: CaptureArgs,
+        /// The command and its arguments.
+        argv: Vec<String>,
+    },
+    /// Shows a saved file.
     Report {
-        /// Stream file to validate and render.
+        /// The file.
         file: PathBuf,
+        /// How much of it.
+        view: View,
+        /// Which rows.
+        filter: Filter,
+    },
+    /// Compares two saved files.
+    Diff {
+        /// The older one.
+        old: PathBuf,
+        /// The newer one.
+        new: PathBuf,
+        /// How much to show.
+        view: View,
+        /// Which rows.
+        filter: Filter,
     },
     /// Offline comparison of validated saved returns with one historical count shape.
     RngReference {
         /// Original API-return session, never changed.
         file: PathBuf,
     },
-    /// Bounded system-wide capture + render (live kcrypto capture).
+    /// A report of 0.8 and before (live kcrypto capture).
     /// `duration` is an optional window in seconds; `None` takes the
     /// 60s command default.
     ReportLive {
@@ -211,8 +178,6 @@ pub enum Command {
         format: ReportFormat,
         /// Output file, or stdout when `None`.
         out: Option<PathBuf>,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
         /// Capture profile (`api-returns` default, `request-lifecycle`).
         profile: LifecycleProfile,
         /// Explicitly expose sampled kernel stack IPs in live api-returns JSON.
@@ -238,19 +203,6 @@ pub enum Command {
         /// Optional workload metadata file feeding the helper.
         workload_metadata: Option<PathBuf>,
     },
-    /// Live capture that reports every `interval` seconds (ADR-0017).
-    ReportIntervals {
-        /// Length of one interval in seconds.
-        interval: u64,
-        /// Capture window in seconds; `None` runs until it is stopped.
-        duration: Option<u64>,
-        /// JSON lines instead of text.
-        jsonl: bool,
-        /// File to append to (JSON lines only), or stdout when `None`.
-        out: Option<PathBuf>,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
-    },
     /// System-wide policy check (live kcrypto capture evaluated
     /// against the policy; exit 10 on confirmed violation).
     Check {
@@ -260,8 +212,6 @@ pub enum Command {
         duration: Option<u64>,
         /// Policy file (required: v0.1 has no default policy).
         policy: PathBuf,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
         /// Capture profile (`api-returns` default, `request-lifecycle`).
         profile: LifecycleProfile,
         /// Exact cgroup-id scope (`None` checks the whole population).
@@ -271,16 +221,30 @@ pub enum Command {
         /// metadata).
         workload_metadata: Option<PathBuf>,
     },
-    /// Thin-spine stub (`plan`/`observe`/`run`).
-    Stub {
-        /// Stub subcommand name (echoed in the refusal).
-        name: String,
-    },
     /// Opt-in boot capture legs (v0.5.0).
     Boot {
         /// Which boot leg to run.
         action: BootAction,
     },
+}
+
+/// What a capture records and how it is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureArgs {
+    /// Name of the command, for messages.
+    pub command: &'static str,
+    /// Length of one interval in seconds; `None`: one report at the end.
+    pub interval: Option<u64>,
+    /// Capture time in seconds; `None` runs until it is stopped.
+    pub duration: Option<u64>,
+    /// Nobody asked for this duration.
+    pub default_duration: bool,
+    /// Tables; `None`: JSON lines.
+    pub tables: Option<View>,
+    /// Output file, or stdout when `None`.
+    pub out: Option<PathBuf>,
+    /// Which rows.
+    pub filter: Filter,
 }
 
 /// One `boot` leg with its parsed inputs.
@@ -290,8 +254,6 @@ pub enum BootAction {
     Capture {
         /// Capture window in seconds (`None` takes the boot default).
         duration: Option<u64>,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
         /// `--run-root` override.
         run_root: Option<PathBuf>,
         /// `--store-root` override.
@@ -331,82 +293,112 @@ pub enum BootAction {
 pub struct Args {
     /// Command to dispatch.
     pub command: Command,
+    /// Details about the work of KryProbe itself.
+    pub verbose: bool,
 }
 
 pub(crate) fn usage(reason: impl Into<String>) -> ArgsError {
     ArgsError::Usage(reason.into())
 }
 
+/// `--name=value` as two words.
+fn split_values(args: &[String]) -> Vec<String> {
+    args.iter()
+        .flat_map(|arg| match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => {
+                vec![name.to_owned(), value.to_owned()]
+            }
+            _ => vec![arg.clone()],
+        })
+        .collect()
+}
+
+/// Removes `-v` and `--verbose`; whether there was one.
+fn take_verbose(args: &mut Vec<String>) -> bool {
+    let before = args.len();
+    args.retain(|arg| arg != "-v" && arg != "--verbose");
+    args.len() < before
+}
+
 /// Parses argv (including argv[0]); `--help`/`--version` are early exits.
 pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
     let mut rest = argv.get(1..).unwrap_or(&[]);
     let mut json = false;
+    let mut verbose = false;
     while let Some((flag, tail)) = rest.split_first() {
         match flag.as_str() {
             "--help" | "-h" => return Err(ArgsError::Help),
-            "--version" => return Err(ArgsError::Version),
-            "--json" => {
-                json = true;
-                rest = tail;
-            }
+            "--version" | "-V" => return Err(ArgsError::Version),
+            "--json" => json = true,
+            "--verbose" | "-v" => verbose = true,
             _ => break,
         }
+        rest = tail;
     }
     let Some((sub, args)) = rest.split_first() else {
-        return Err(usage("missing subcommand"));
+        return Err(usage("missing command"));
     };
-    // P6 discovery path: `<command> --help` wins anywhere in the tail
-    // (early exit, no capture, exit 0) — uniformly, one site, so no
-    // subcommand grammar can strand it as "unexpected".
+    let mut args = args.to_vec();
+    // One set of options for all of these.
+    if matches!(sub.as_str(), "report" | "watch" | "run" | "diff") {
+        if json {
+            args.insert(0, "--json".to_owned());
+        }
+        if verbose {
+            args.insert(0, "--verbose".to_owned());
+        }
+        return match sub.as_str() {
+            "report" => crate::args_report::parse_report(&args),
+            "watch" => crate::args_report::parse_watch(&args),
+            "run" => crate::args_report::parse_run(&args),
+            _ => crate::args_report::parse_diff(&args),
+        };
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         return Err(ArgsError::SubHelp {
             command: sub.clone(),
         });
     }
-    // Global `--json` is threaded through only where a command speaks
-    // it; anywhere else it is a usage error (exit 2), never silently
-    // discarded.
+    let mut args = split_values(&args);
+    verbose |= take_verbose(&mut args);
+    // `--json` before the command is refused where a command has none.
     let command = match sub.as_str() {
-        "library-counts" => parse_library_counts(args, json)?,
-        "doctor" => parse_doctor(args, json)?,
-        "backends" => parse_simple(args, json, "backends", |json| Command::Backends { json })?,
-        "inspect" => crate::args_sub::parse_inspect(args, json)?,
+        "help" => {
+            return Err(match args.as_slice() {
+                [] => ArgsError::Help,
+                [command] => ArgsError::SubHelp {
+                    command: command.clone(),
+                },
+                _ => usage("help: want only one command"),
+            });
+        }
+        "version" if args.is_empty() => return Err(ArgsError::Version),
+        "library-counts" => parse_library_counts(&args, json)?,
+        "doctor" => parse_doctor(&args, json, verbose)?,
+        "backends" => parse_simple(&args, json, "backends", |json| Command::Backends { json })?,
+        "inspect" => crate::args_sub::parse_inspect(&args, json)?,
         "selftest" => {
             reject_json("selftest", json)?;
-            crate::args_sub::parse_selftest(args)?
-        }
-        "report" => {
-            reject_json("report", json)?;
-            crate::args_sub::parse_report(args)?
-        }
-        "watch" => {
-            reject_json("watch", json)?;
-            crate::args_sub::parse_watch(args)?
+            crate::args_sub::parse_selftest(&args)?
         }
         "check" => {
             reject_json("check", json)?;
-            crate::args_sub::parse_check(args)?
+            crate::args_sub::parse_check(&args)?
         }
-        "token" => {
-            reject_json("token", json)?;
-            crate::args_sub::parse_token(args)?
+        "caps" | "token" => {
+            reject_json(sub, json)?;
+            crate::args_sub::parse_caps(sub, &args)?
         }
         "boot" => {
             reject_json("boot", json)?;
-            crate::args_sub::parse_boot(args)?
+            crate::args_sub::parse_boot(&args)?
         }
-        "plan" | "observe" | "run" => {
-            reject_json(sub, json)?;
-            Command::Stub { name: sub.clone() }
-        }
-        other => return Err(usage(format!("unknown subcommand '{other}'"))),
+        other => return Err(usage(format!("unknown command '{other}'"))),
     };
-    Ok(Args { command })
+    Ok(Args { command, verbose })
 }
 
-/// `doctor`/`backends`: bare or `--json`, nothing else.
-/// Reject global `--json` for subcommands that do not speak it
-/// (1A-L6: one guard helper, not seven inline copies).
+/// Refuses `--json` for a command that has no such output.
 fn reject_json(sub: &str, json: bool) -> Result<(), ArgsError> {
     if json {
         return Err(usage(format!("{sub}: --json is not supported")));
@@ -416,7 +408,7 @@ fn reject_json(sub: &str, json: bool) -> Result<(), ArgsError> {
 
 /// `doctor`: bare, `--json`, `--versions` (each at most once,
 /// any order); anything else is a usage error.
-fn parse_doctor(args: &[String], json: bool) -> Result<Command, ArgsError> {
+fn parse_doctor(args: &[String], json: bool, verbose: bool) -> Result<Command, ArgsError> {
     let mut json = json;
     let mut versions = false;
     for arg in args {
@@ -428,7 +420,11 @@ fn parse_doctor(args: &[String], json: bool) -> Result<Command, ArgsError> {
             return Err(usage(format!("doctor: unexpected '{arg}'")));
         }
     }
-    Ok(Command::Doctor { json, versions })
+    Ok(Command::Doctor {
+        json,
+        versions,
+        verbose,
+    })
 }
 
 fn parse_simple(
@@ -450,52 +446,48 @@ fn parse_simple(
 
 fn parse_library_counts(args: &[String], json: bool) -> Result<Command, ArgsError> {
     let usage = |text: &str| usage(format!("library-counts: {text}"));
-    let mut system = false;
     let mut all = false;
+    let mut json = json;
     let mut duration = None;
     let mut text = None;
     let mut words = args.iter();
     while let Some(word) = words.next() {
         match word.as_str() {
-            "--system" if !system => system = true,
-            "--all" if !all => all = true,
+            // There is nothing else than the whole system.
+            "--system" => {}
+            "--all" => all = true,
+            "--json" => json = true,
             "--duration" if duration.is_none() => {
                 duration = Some(
                     words
                         .next()
-                        .and_then(|s| s.parse::<u16>().ok())
+                        .and_then(|text| crate::args_report::seconds(text))
+                        .and_then(|seconds| u16::try_from(seconds).ok())
                         .and_then(CountSeconds::new)
-                        .ok_or_else(|| usage("duration must be 1..=300 seconds"))?,
+                        .ok_or_else(|| usage("--duration must be from 1s to 5m"))?,
                 );
             }
             "--format" if text.is_none() => {
                 text = Some(match words.next().map(String::as_str) {
                     Some("json") => false,
-                    Some("text") => true,
-                    _ => return Err(usage("format must be json or text")),
+                    Some("human" | "text") => true,
+                    _ => return Err(usage("--format must be json or human")),
                 });
             }
-            _ => {
-                return Err(usage(
-                    "expected --system --duration N [--all] [--format json|text]",
-                ));
-            }
+            other => return Err(usage(&format!("unexpected '{other}'"))),
         }
     }
-    if !system {
-        return Err(usage("explicit --system required"));
-    }
     if json && text == Some(true) {
-        return Err(usage("--json and --format text contradict each other"));
+        return Err(usage("--json and --format human contradict each other"));
     }
     Ok(Command::LibraryCounts {
-        duration: duration.ok_or_else(|| usage("explicit --duration required"))?,
+        duration: duration.ok_or_else(|| usage("--duration is required"))?,
         set: if all {
             LibrarySet::All
         } else {
             LibrarySet::Scatterlist
         },
-        text: text.unwrap_or(false),
+        text: text.or(json.then_some(false)),
     })
 }
 
@@ -503,7 +495,7 @@ fn parse_library_counts(args: &[String], json: bool) -> Result<Command, ArgsErro
 /// list of commands when `argv` names none.
 #[must_use]
 pub fn usage_after_error(argv: &[String]) -> String {
-    let command = argv.iter().skip(1).find(|word| *word != "--json");
+    let command = argv.iter().skip(1).find(|word| !word.starts_with('-'));
     let Some((command, help)) =
         command.and_then(|word| subcommand_help(word).map(|help| (word, help)))
     else {
@@ -512,365 +504,6 @@ pub fn usage_after_error(argv: &[String]) -> String {
     let synopsis = help.split("\n\n").next().unwrap_or(help);
     format!("{synopsis}\n`kryprobe {command} --help` explains the options.")
 }
-
-/// Per-command help (`<command> --help`, exit 0). `None` for unknown
-/// names (the caller then reports unknown-subcommand, exit 2).
-#[must_use]
-pub fn subcommand_help(command: &str) -> Option<&'static str> {
-    match command {
-        "library-counts" => Some(
-            "usage: kryprobe library-counts --system --duration N [--all] [--format json|text]
-
-Count observed entries to kernel crypto library functions, which callers such
-as WireGuard use without the Crypto API. The entries are not API returns,
-packets or callers, and rows overlap: never add them.
-
-  --system       count for the whole system (required)
-  --duration N   1..300 seconds (required)
-  --all          count every function KryProbe knows (ChaCha20-Poly1305,
-                 Curve25519, BLAKE2s, MD5, SHA-1, SHA-2, HMAC, ARC4, DES, AES
-                 key setup); without it only the two ChaCha20-Poly1305
-                 scatterlist functions
-  --format F     json (default) or text
-
-It needs root; the capabilities of `token mint` are not enough. A function is
-named with the reason when it was not counted. Exit 3 when something could not
-be counted, 4 when nothing could.
-",
-        ),
-        "doctor" => Some(DOCTOR_HELP),
-        "backends" => Some(BACKENDS_HELP),
-        "inspect" => Some(INSPECT_HELP),
-        "selftest" => Some(SELFTEST_HELP),
-        "token" => Some(TOKEN_HELP),
-        "watch" => Some(WATCH_HELP),
-        "report" => Some(REPORT_HELP),
-        "check" => Some(CHECK_HELP),
-        "boot" => Some(BOOT_HELP),
-        "plan" | "observe" | "run" => Some(STUB_HELP),
-        _ => None,
-    }
-}
-
-const DOCTOR_HELP: &str = "\
-usage: kryprobe doctor [--json] [--versions]
-
-Probe matrix + backend rows (--versions: artifact versions instead).
-
-exits: 0 ready (or versions shown); 1 internal failure; 2 usage/invalid input;
-  3 degraded.
-";
-
-const BACKENDS_HELP: &str = "\
-usage: kryprobe backends [--json]
-
-Backend registry + states.
-
-exits: 0 ok; 1 internal failure; 2 usage/invalid input.
-";
-
-const INSPECT_HELP: &str = "\
-usage: kryprobe inspect --pid N [--json]
-
-Snapshot one process (--pid exactly once).
-
-exits: 0 ok; 1 internal failure or no such process; 2 usage/invalid
-  input; 4 denied (another user's process needs privilege).
-";
-
-const SELFTEST_HELP: &str = "\
-usage: kryprobe selftest synthetic [--out F]
-       kryprobe selftest bpf [--calls N] [--out F]
-       kryprobe selftest token-smoke      (needs root)
-
-Deterministic scripted session (synthetic), BPF pipeline against
-spine_fixture (bpf, default 200 calls), or root token roundtrip.
-
-exits: 0 ok; 1 internal failure; 2 usage/invalid input;
-  3 partial (bpf lane); 4 unavailable (bpf and token-smoke lanes).
-";
-
-const TOKEN_HELP: &str = "\
-usage: kryprobe token mint [--bin PATH] [--receipt PATH] [--force]
-       kryprobe token status [--bin PATH]
-
-mint: run once as root. It gives the program file the capabilities CAP_BPF
-  and CAP_PERFMON, so that live captures need no root. Every user who may
-  start the program can then capture. The file and its directories must belong
-  to root. Repeat it after each update: a new file has no capabilities.
-status: show those capabilities. Needs no privileges.
-
-  --bin PATH      the program file (default: this one)
-  --receipt PATH  write the receipt there instead of stdout
-  --force         allow another program than this one, or replace a receipt
-
-exits: 0 ok; 1 internal failure; 2 usage/invalid input;
-  3 status unavailable; 4 environment-unusable.
-";
-
-const WATCH_HELP: &str = "\
-usage: kryprobe watch --system [--source kernel-crypto] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
-
-Observe the whole system until stopped (Ctrl-C, SIGTERM or end of standard
-input), then print the tables once. For results while a capture runs, use
-'kryprobe report --system --interval N'.
-
-flags:
-  --system               observe the whole system (required)
-  --source S             only 'kernel-crypto'
-  --duration N           stop after N seconds (1..=86400; default: until stopped)
-  --token PATH           BPF token pin (does not work on current kernels; omit it)
-  --kcrypto-profile P    api-returns (default) | request-lifecycle
-  --filter-pid N         show only callers with process ID N
-  --filter-uid N         show only callers with user ID N
-  --filter-comm S        show only callers with thread name S (at most 15 bytes)
-  --group-by G           calls for each cgroup or container; none is the default
-  --filter-cgroup-id ID  report on one cgroup
-  --workload-metadata F  file that maps cgroups to container or service names
-
-filters (--filter-pid, --filter-uid, --filter-comm): they choose which caller
-  rows are shown; the capture itself is not filtered. The algorithm rows and
-  TOTAL always count the whole system. A caller that cannot be checked stays
-  visible and counts as unknown on the FILTER line.
-
-workloads (--group-by, --filter-cgroup-id): each row has the cgroup, process
-  and start time of the caller at the time of the call (observed execution,
-  not proof of who asked for the work). Selectors are views: they never
-  change what is captured. The report rates four things separately: capture,
-  attribution, metadata and correlation.
-
-profiles (--kcrypto-profile):
-  api-returns        counts calls of the kernel crypto API with their callers
-                     (default; needs BTF and ring buffers, no fixed version)
-  request-lifecycle  follows single requests from start to end, without
-                     callers (needs kernel 7.0 or newer)
-
-privileges: a live capture needs CAP_BPF and CAP_PERFMON. Run it as root, or
-  run 'sudo kryprobe token mint' once: then every user who may start this
-  program can capture. Repeat it after each update of the program.
-  'kryprobe doctor' tells whether this host can capture.
-
-output: tables go to stdout. Progress and diagnostics go to stderr and may
-  change at any time; do not use them in scripts.
-
-examples:
-  kryprobe watch --system --duration 30
-  kryprobe watch --system --duration 30 --kcrypto-profile request-lifecycle
-  kryprobe watch --system --duration 30 --group-by cgroup
-  kryprobe watch --system --duration 30 --group-by container --workload-metadata meta.json
-  kryprobe watch --system --kcrypto-profile other
-      # exit 2: unsupported profile
-
-exits: 0 complete coverage; 1 internal failure; 2 usage/invalid input;
-  3 PARTIAL: something was not covered, or the capture was interrupted. The
-  tables are valid. This is the normal result of a live capture; 4
-  environment-unusable (privileges, kernel or a missing file).
-";
-
-const REPORT_HELP: &str = "\
-usage: kryprobe report FILE
-       kryprobe report --compare-rng-reference FILE
-       kryprobe report --system --interval N [--duration N] [--format human|jsonl] [--out F] [--token PATH]
-       kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out FILE] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
-
-With --system: capture the whole system for some time (default 60 s), then
-report. With FILE: check a saved file and show it; this needs no privileges.
-
-FILE is the output of --session-out, --format jsonl, --format workload-json
-or --interval with --format jsonl. The output of --format json is a final
-document and cannot be read back.
-
---interval N reports every N seconds (1..=86400) and runs until --duration is
-over or it is stopped (Ctrl-C, SIGTERM). Each call is in exactly one interval,
-and each interval says whether something is missing. JSON lines are appended to
---out; renaming the file (log rotation) starts a new one.
-
---compare-rng-reference compares the counts of a --session-out file with one
-known pattern of the kernel random number generator. It does not prove where
-calls came from. Exit 3 when the session is incomplete.
-
-flags (live capture):
-  --system               observe the whole system (required)
-  --duration N           capture time in seconds (1..=86400), without the time
-                         that attaching takes
-  --format F             human (default) | json | jsonl | workload-json
-  --out F                output file (default: stdout)
-  --source S             only 'kernel-crypto'
-  --token PATH           BPF token pin (does not work on current kernels; omit it)
-  --kcrypto-profile P    api-returns (default) | request-lifecycle
-  --expose-stack-ips     include kernel addresses of call stacks (sensitive;
-                         with --format json only)
-  --require-ready        count 32 test digests first and print 'live' when they
-                         were all seen (needs --session-out)
-  --session-out F        save the raw session, before any filter
-  --exclude-selftest     hide those test digests (needs --require-ready)
-  --filter-pid N         show only callers with process ID N
-  --filter-uid N         show only callers with user ID N
-  --filter-comm S        show only callers with thread name S (at most 15 bytes)
-  --group-by G           calls for each cgroup or container; none is the default
-  --filter-cgroup-id ID  report on one cgroup
-  --workload-metadata F  file that maps cgroups to container or service names
-
-filters (--filter-pid, --filter-uid, --filter-comm): they choose which caller
-  rows are shown; the capture itself is not filtered. The algorithm rows and
-  TOTAL always count the whole system. A caller that cannot be checked stays
-  visible and counts as unknown on the FILTER line.
-
-readiness (--require-ready --session-out FILE): start your workload after the
-  line 'kryprobe: live canary=32/32' on stderr. When the test digests are not
-  all seen, the command gives the reason and exits 4 without a report. Human
-  and JSON totals include the test digests; the session file separates them.
-  Since Linux 7.3 the test digests need root, file capabilities are not enough.
-  Not with --format jsonl or the request-lifecycle profile.
-
-workloads (--group-by, --filter-cgroup-id, --format workload-json): each row
-  has the cgroup, process and start time of the caller at the time of the
-  call (observed execution, not proof of who asked for the work).
-  Selectors are views: they never change what is captured. The report rates
-  four things separately: capture, attribution, metadata and correlation.
-  Not with --format json|jsonl or the request-lifecycle profile.
-
-profiles (--kcrypto-profile):
-  api-returns        counts calls of the kernel crypto API with their callers
-                     (default; needs BTF and ring buffers, no fixed version)
-  request-lifecycle  follows single requests from start to end, without
-                     callers (needs kernel 7.0 or newer)
-
-privileges: a live capture needs CAP_BPF and CAP_PERFMON. Run it as root, or
-  run 'sudo kryprobe token mint' once: then every user who may start this
-  program can capture. Repeat it after each update of the program.
-  'kryprobe doctor' tells whether this host can capture.
-
-output: the report goes to stdout or --out. Progress and diagnostics go to
-  stderr and may change at any time; do not use them in scripts.
-
-examples:
-  kryprobe report --system --duration 10
-  kryprobe report --system --interval 60 --format jsonl --out crypto.jsonl
-  kryprobe report crypto.jsonl
-  kryprobe report --system --duration 10 --format workload-json --out workload.json
-  kryprobe report --system --duration 10 --group-by cgroup --filter-cgroup-id 123
-  kryprobe report --system --duration 30 --require-ready --session-out session.json
-  kryprobe report --system --kcrypto-profile other
-      # exit 2: unsupported profile
-
-exits: 0 verdict clean/complete; 1 internal failure; 2 usage/invalid input;
-  3 PARTIAL: something was not covered, or the capture was interrupted; the
-  report names it. This is the normal result of a live capture without
-  --interval; 4 environment-unusable (privileges, kernel or a missing file).
-";
-
-const CHECK_HELP: &str = "\
-usage: kryprobe check --system --policy F [--duration N] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata FILE]
-
-Capture the whole system for some time (default 60 s) and compare it with a
-policy: a YAML file that names forbidden algorithms, drivers or callers. See
-docs/policy.md. The policy is checked before the capture starts.
-
-flags:
-  --system               observe the whole system (required)
-  --policy F             policy file (required)
-  --duration N           capture time in seconds (1..=86400)
-  --source S             only 'kernel-crypto'
-  --token PATH           BPF token pin (does not work on current kernels; omit it)
-  --kcrypto-profile P    api-returns (default) | request-lifecycle
-  --filter-cgroup-id ID  check the calls of one cgroup
-  --workload-metadata F  file that maps cgroups to container or service names
-                         (with --filter-cgroup-id)
-
-one cgroup (--filter-cgroup-id): the cgroup is the one of the caller at the
-  time of the call (observed execution, not proof of who asked for the work).
-  Selectors are views: they never change what is captured. The report rates
-  four things separately: capture, attribution, metadata and correlation.
-  Not with the request-lifecycle profile.
-
-profiles (--kcrypto-profile):
-  api-returns        counts calls of the kernel crypto API with their callers
-                     (default; needs BTF and ring buffers, no fixed version)
-  request-lifecycle  follows single requests from start to end, without
-                     callers (needs kernel 7.0 or newer)
-
-privileges: a live capture needs CAP_BPF and CAP_PERFMON. Run it as root, or
-  run 'sudo kryprobe token mint' once: then every user who may start this
-  program can capture. Repeat it after each update of the program.
-  'kryprobe doctor' tells whether this host can capture.
-
-output: the verdict goes to stdout, its details to stderr.
-
-example policy.yaml:
-  version: 1
-  rules:
-    - id: no-md5
-      source: kernel-crypto
-      match: {stage: returned, algorithm: md5}
-      decision: deny
-
-examples:
-  kryprobe check --system --policy policy.yaml --duration 30
-  kryprobe check --system --policy policy.yaml --filter-cgroup-id 123 --duration 30
-  kryprobe check --system --policy policy.yaml --kcrypto-profile other
-      # exit 2: unsupported profile
-
-exits: 10 policy violation; 3 inconclusive (none seen, but a live check
-  cannot prove there was none, so it never returns 0); 1 internal
-  failure; 2 usage/invalid input; 4 environment-unusable.
-";
-
-const STUB_HELP: &str = "\
-plan, observe and run are unsupported (exit 4). Use watch, report or check.
-";
-
-const BOOT_HELP: &str = "\
-usage: kryprobe boot capture [--duration N] [--token PATH] [--run-root DIR] [--store-root DIR] [--boot-id ID]
-       kryprobe boot finalize [--run-root DIR] [--store-root DIR] [--boot-id ID]
-       kryprobe boot persist [--run-root DIR] [--store-root DIR] [--boot-id ID]
-       kryprobe boot units [--prefix P] [--out-dir DIR]
-
-Opt-in boot capture legs (v0.5.0): the gated 32-row ahash canary
-capture runs before cryptsetup under Type=notify, then persists its
-evidence after writable local storage is available.
-
-legs:
-  capture    gated capture into /run/kryprobe/boot/<boot-id>/ (session
-             + human/JSON/JSONL renders + timing); notifies READY at
-             live_since or a terminal readiness failure, then keeps
-             capturing the window (boot never waits for it)
-  finalize   unit failure handler (ExecStopPost): persists the systemd
-             service result, synthesizes the boot failure receipt when
-             the capture left none; always exits 0 (boot continues)
-  persist    copies the rundir into /var/lib/kryprobe/boot/<boot-id>/
-             and writes SHA256SUMS over the stored bytes
-  units      prints both unit files (or writes them with --out-dir);
-             the checked-in files are goldens of this output
-
-flags:
-  --duration N       capture window in seconds (1..=86400; default 30)
-  --token PATH       explicit token pin (unqualified; fails closed)
-  --run-root DIR     active root (default /run/kryprobe/boot)
-  --store-root DIR   persistent root (default /var/lib/kryprobe/boot)
-  --boot-id ID       boot id (default: /proc/sys/kernel/random/boot_id)
-  --prefix P         absolute install prefix for unit paths: the installed
-                     native package uses /usr/lib/kryprobe; a default tar
-                     install uses /usr/local. Specify for mixed/custom layouts.
-  --out-dir DIR      write both unit files here (must exist)
-
-Each flag beats its KRYPROBE_BOOT_RUN_ROOT / KRYPROBE_BOOT_STORE_ROOT
-/ KRYPROBE_BOOT_ID env override. Every failure path leaves an
-explicit receipt — there are no silent skips (see
-docs/kcrypto-boot-capture.md).
-
-examples:
-  kryprobe boot capture --duration 30
-  kryprobe boot finalize
-  kryprobe boot persist
-  kryprobe boot units --prefix /usr/local --out-dir /etc/systemd/system
-
-exits: 0 ok (finalize always); 1 internal failure or unwritable
-  evidence (capture) / persistence failure (persist); 2
-  usage/invalid input; 3 partial/interrupted (capture); 4 decided
-  refusal or unusable lane (capture); 5 same-boot retry refusal
-  (capture — the rundir holds a prior invocation; clear it first).
-";
 
 #[cfg(test)]
 mod tests {
@@ -885,18 +518,149 @@ mod tests {
 
     #[test]
     fn early_exits_win() {
-        assert_eq!(parse(&argv(&["--help"])), Err(ArgsError::Help));
-        assert_eq!(parse(&argv(&["--help", "doctor"])), Err(ArgsError::Help));
-        assert_eq!(parse(&argv(&["--version"])), Err(ArgsError::Version));
+        for (words, exit) in [
+            (&["--help"][..], ArgsError::Help),
+            (&["--help", "doctor"], ArgsError::Help),
+            (&["help"], ArgsError::Help),
+            (&["--version"], ArgsError::Version),
+            (&["-V"], ArgsError::Version),
+            (&["version"], ArgsError::Version),
+        ] {
+            assert_eq!(parse(&argv(words)), Err(exit), "{words:?}");
+        }
     }
 
     #[test]
-    fn missing_and_unknown_subcommands() {
-        assert!(matches!(parse(&argv(&[])), Err(ArgsError::Usage(_))));
-        assert!(matches!(
-            parse(&argv(&["frobnicate"])),
-            Err(ArgsError::Usage(_))
-        ));
+    fn missing_and_unknown_commands() {
+        for words in [
+            &[][..],
+            &["frobnicate"],
+            &["version", "x"],
+            &["help", "a", "b"],
+        ] {
+            let result = parse(&argv(words));
+            assert!(matches!(result, Err(ArgsError::Usage(_))), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn help_wins_anywhere() {
+        for (words, command) in [
+            (&["watch", "--help"][..], "watch"),
+            (&["watch", "--duration", "5", "-h"], "watch"),
+            (&["run", "-o", "f", "--help"], "run"),
+            (&["check", "--policy", "p", "--help"], "check"),
+            (&["help", "caps"], "caps"),
+            (&["frobnicate", "--help"], "frobnicate"),
+        ] {
+            let command = command.to_owned();
+            assert_eq!(
+                parse(&argv(words)),
+                Err(ArgsError::SubHelp { command }),
+                "{words:?}"
+            );
+        }
+        assert_eq!(subcommand_help("frobnicate"), None);
+    }
+
+    #[test]
+    fn verbose_is_for_every_command() {
+        for (words, verbose) in [
+            (&["doctor"][..], false),
+            (&["-v", "doctor"], true),
+            (&["doctor", "--verbose"], true),
+            (&["caps", "status", "-v"], true),
+            (&["report"], false),
+            (&["--verbose", "report"], true),
+            (&["report", "-v"], true),
+            (&["report", "--format", "json", "-v"], true),
+            (&["run", "-v", "ls"], true),
+            (&["run", "ls", "-v"], false),
+        ] {
+            assert_eq!(
+                parse(&argv(words)).expect("valid").verbose,
+                verbose,
+                "{words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_is_refused_where_there_is_none() {
+        for words in [
+            &["--json", "selftest", "synthetic"][..],
+            &["--json", "check", "--policy", "p.yaml"],
+            &["--json", "report", "s.jsonl"],
+            &["--json", "diff", "a", "b"],
+        ] {
+            let err = parse(&argv(words)).expect_err("must not be silent");
+            assert!(
+                matches!(&err, ArgsError::Usage(reason) if reason.contains("--json")),
+                "{words:?} {err:?}"
+            );
+        }
+        assert_eq!(
+            parse(&argv(&["--json", "inspect", "--pid=1"]))
+                .unwrap()
+                .command,
+            Command::Inspect { pid: 1, json: true }
+        );
+    }
+
+    #[test]
+    fn library_counts_has_a_required_duration() {
+        let of = |words: &[&str]| parse(&argv(words)).map(|args| args.command);
+        let counts = |seconds, all, text| Command::LibraryCounts {
+            duration: CountSeconds::new(seconds).expect("in range"),
+            set: if all {
+                LibrarySet::All
+            } else {
+                LibrarySet::Scatterlist
+            },
+            text,
+        };
+        for (words, expected) in [
+            (
+                &["library-counts", "--system", "--duration", "9"][..],
+                counts(9, false, None),
+            ),
+            (
+                &[
+                    "library-counts",
+                    "--all",
+                    "--duration=5m",
+                    "--format",
+                    "human",
+                ],
+                counts(300, true, Some(true)),
+            ),
+            (
+                &["library-counts", "--duration", "9s", "--format", "text"],
+                counts(9, false, Some(true)),
+            ),
+            (
+                &["--json", "library-counts", "--duration", "9"],
+                counts(9, false, Some(false)),
+            ),
+        ] {
+            assert_eq!(of(words).expect("valid"), expected, "{words:?}");
+        }
+        for bad in [
+            &["library-counts"][..],
+            &["library-counts", "--duration", "0"],
+            &["library-counts", "--duration", "6m"],
+            &["library-counts", "--duration", "9", "x"],
+            &[
+                "library-counts",
+                "--duration",
+                "9",
+                "--json",
+                "--format",
+                "human",
+            ],
+        ] {
+            assert!(matches!(of(bad), Err(ArgsError::Usage(_))), "{bad:?}");
+        }
     }
 
     #[test]
@@ -905,14 +669,16 @@ mod tests {
             parse(&argv(&["doctor"])).unwrap().command,
             Command::Doctor {
                 json: false,
-                versions: false
+                versions: false,
+                verbose: false,
             }
         );
         assert_eq!(
             parse(&argv(&["--json", "doctor"])).unwrap().command,
             Command::Doctor {
                 json: true,
-                versions: false
+                versions: false,
+                verbose: false,
             }
         );
         assert_eq!(
@@ -931,7 +697,8 @@ mod tests {
             parse(&argv(&["doctor", "--versions"])).unwrap().command,
             Command::Doctor {
                 json: false,
-                versions: true
+                versions: true,
+                verbose: false,
             }
         );
         assert_eq!(
@@ -940,7 +707,8 @@ mod tests {
                 .command,
             Command::Doctor {
                 json: true,
-                versions: true
+                versions: true,
+                verbose: false,
             }
         );
     }
@@ -988,547 +756,16 @@ mod tests {
                 out: None
             }
         );
-        assert_eq!(
-            parse(&argv(&["selftest", "token-smoke"])).unwrap().command,
-            Command::SelftestToken
-        );
-        assert!(matches!(
-            parse(&argv(&["selftest", "token-smoke", "extra"])),
-            Err(ArgsError::Usage(_))
-        ));
     }
 
     #[test]
-    fn report_wants_exactly_one_file() {
-        assert!(matches!(
-            parse(&argv(&["report", "s.jsonl"])).unwrap().command,
-            Command::Report { .. }
-        ));
-        for bad in [vec!["report"], vec!["report", "a", "b"]] {
-            assert!(
-                matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
-                "args {bad:?} must be a usage error"
-            );
-        }
-    }
-
-    #[test]
-    fn watch_needs_system_scope() {
-        // `--system` select-all is the only v0.1 scope: bare `watch`
-        // and flag soup without it are usage errors.
+    fn check_needs_a_policy() {
         assert_eq!(
-            parse(&argv(&["watch", "--system"])).unwrap().command,
-            Command::Watch {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&["watch", "--system", "--duration", "60"]))
-                .unwrap()
-                .command,
-            Command::Watch {
-                source: "kernel-crypto".to_owned(),
-                duration: Some(60),
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&["watch", "--source", "kernel-crypto", "--system"]))
-                .unwrap()
-                .command,
-            Command::Watch {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        for bad in [
-            vec!["watch"],
-            vec!["watch", "--duration", "60"],
-            vec!["watch", "--system", "--duration"],
-            vec!["watch", "--system", "--duration", "0"],
-            vec!["watch", "--system", "--duration", "nope"],
-            vec!["watch", "--system", "--source", "openssl"],
-            vec!["watch", "--system", "extra"],
-        ] {
-            assert!(
-                matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
-                "args {bad:?} must be a usage error"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_duration_enforces_cli_bounds_for_all_live_commands() {
-        for command in ["watch", "report", "check"] {
-            for duration in ["0", "86401", "18446744073709551615"] {
-                let mut args = vec![command, "--system", "--duration", duration];
-                if command == "check" {
-                    args.extend(["--policy", "policy.yaml"]);
-                }
-                assert!(
-                    matches!(parse(&argv(&args)), Err(ArgsError::Usage(_))),
-                    "{command} must reject duration {duration} as invalid input"
-                );
-            }
-
-            for (duration, expected) in [("1", 1), ("86400", 86400)] {
-                let mut args = vec![command, "--system", "--duration", duration];
-                if command == "check" {
-                    args.extend(["--policy", "policy.yaml"]);
-                }
-                let parsed = parse(&argv(&args)).expect("boundary duration must be valid");
-                let parsed_duration = match parsed.command {
-                    Command::Watch { duration, .. }
-                    | Command::ReportLive { duration, .. }
-                    | Command::Check { duration, .. } => duration,
-                    other => panic!("unexpected parsed command: {other:?}"),
-                };
-                assert_eq!(parsed_duration, Some(expected), "{command}");
-            }
-        }
-    }
-
-    #[test]
-    fn interval_report_takes_its_own_options_only() {
-        let base = ["report", "--system", "--interval", "60"];
-        let with = |extra: &[&str]| {
-            let args: Vec<_> = base.iter().chain(extra).copied().collect();
-            parse(&argv(&args)).map(|parsed| parsed.command)
-        };
-        assert_eq!(
-            with(&[
-                "--format",
-                "jsonl",
-                "--out",
-                "f",
-                "--duration",
-                "300",
-                "--token",
-                "t"
-            ])
-            .expect("valid"),
-            Command::ReportIntervals {
-                interval: 60,
-                duration: Some(300),
-                jsonl: true,
-                out: Some(PathBuf::from("f")),
-                token: Some(PathBuf::from("t")),
-            }
-        );
-        assert!(matches!(
-            with(&[]).expect("valid"),
-            Command::ReportIntervals {
-                duration: None,
-                jsonl: false,
-                out: None,
-                ..
-            }
-        ));
-        for refused in [
-            &["--out", "f"][..],
-            &["--format", "json"],
-            &["--format", "workload-json"],
-            &["--group-by", "cgroup"],
-            &["--filter-cgroup-id", "7"],
-            &["--workload-metadata", "f"],
-            &["--filter-pid", "1"],
-            &["--filter-comm", "curl"],
-            &["--expose-stack-ips"],
-            &["--exclude-selftest"],
-            &["--require-ready"],
-            &["--session-out", "f"],
-            &["--kcrypto-profile", "request-lifecycle"],
-            &["--interval", "5"],
-        ] {
-            assert!(
-                matches!(with(refused), Err(ArgsError::Usage(_))),
-                "{refused:?}"
-            );
-        }
-        for seconds in ["0", "86401", "-1", "1.5", "", "60s"] {
-            let args = ["report", "--system", "--interval", seconds];
-            assert!(parse(&argv(&args)).is_err(), "{seconds:?}");
-        }
-        assert!(parse(&argv(&["report", "--interval", "60"])).is_err());
-    }
-
-    #[test]
-    fn stack_ip_opt_in_is_accepted_only_for_live_report() {
-        let parsed = parse(&argv(&[
-            "report",
-            "--system",
-            "--format",
-            "json",
-            "--expose-stack-ips",
-        ]))
-        .expect("live JSON report opt-in parses");
-        assert!(matches!(
-            parsed.command,
-            Command::ReportLive {
-                expose_stack_ips: true,
-                ..
-            }
-        ));
-        assert!(parse(&argv(&["report", "--system", "--expose-stack-ips"])).is_err());
-        assert!(
-            parse(&argv(&[
-                "report",
-                "--system",
-                "--format",
-                "jsonl",
-                "--expose-stack-ips"
-            ]))
-            .is_err()
-        );
-        assert!(
-            parse(&argv(&[
-                "report",
-                "--system",
-                "--format",
-                "workload-json",
-                "--expose-stack-ips"
-            ]))
-            .is_err()
-        );
-        assert!(
-            parse(&argv(&[
-                "report",
-                "--system",
-                "--format",
-                "json",
-                "--kcrypto-profile",
-                "request-lifecycle",
-                "--expose-stack-ips"
-            ]))
-            .is_err()
-        );
-        assert!(parse(&argv(&["watch", "--system", "--expose-stack-ips"])).is_err());
-        assert!(parse(&argv(&["report", "stored.jsonl", "--expose-stack-ips"])).is_err());
-        assert!(
-            parse(&argv(&[
-                "check",
-                "--system",
-                "--policy",
-                "p.yaml",
-                "--expose-stack-ips"
-            ]))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn report_exclude_selftest_grammar() {
-        // P2D: the flag parses on the historical live views (human +
-        // json), and its help line names the scope. P2W: it
-        // additionally requires the gate — without a gated session
-        // nothing is proven, so the bare pairing refuses loudly.
-        for format in ["human", "json"] {
-            let parsed = parse(&argv(&[
-                "report",
-                "--system",
-                "--format",
-                format,
-                "--require-ready",
-                "--session-out",
-                "raw.json",
-                "--exclude-selftest",
-            ]))
-            .expect("flag parses with the gate");
-            assert!(matches!(
-                parsed.command,
-                Command::ReportLive {
-                    exclude_selftest: true,
-                    require_ready: true,
-                    ..
-                }
-            ));
-            assert!(
-                parse(&argv(&[
-                    "report",
-                    "--system",
-                    "--format",
-                    format,
-                    "--exclude-selftest"
-                ]))
-                .is_err(),
-                "{format} without the gate refuses"
-            );
-        }
-        assert!(
-            subcommand_help("report")
-                .expect("report help")
-                .contains("--exclude-selftest")
-        );
-        // jsonl is a raw evidence export: filtering would destroy
-        // evidence, so the pairing refuses loudly (with or without
-        // the gate — the gate itself refuses jsonl too).
-        for gate in [vec![], vec!["--require-ready", "--session-out", "raw.json"]] {
-            let mut words = vec![
-                "report",
-                "--system",
-                "--format",
-                "jsonl",
-                "--exclude-selftest",
-            ];
-            words.extend(gate);
-            assert!(parse(&argv(&words)).is_err(), "{words:?} refuses");
-        }
-        // Workload mode splits pre-live canary rows by construction:
-        // the flag refuses there too rather than no-op silently.
-        for extra in [
-            vec!["--group-by", "cgroup"],
-            vec!["--filter-cgroup-id", "42"],
-            vec!["--format", "workload-json"],
-        ] {
-            let mut words = vec![
-                "report",
-                "--system",
-                "--require-ready",
-                "--session-out",
-                "raw.json",
-                "--exclude-selftest",
-            ];
-            words.extend(extra);
-            assert!(parse(&argv(&words)).is_err(), "{words:?} refuses");
-        }
-        // Other commands do not take the flag.
-        assert!(parse(&argv(&["watch", "--system", "--exclude-selftest"])).is_err());
-        assert!(parse(&argv(&["report", "stored.jsonl", "--exclude-selftest"])).is_err());
-    }
-
-    #[test]
-    fn report_require_ready_grammar() {
-        // P2W: the gate is the `--require-ready --session-out FILE`
-        // pair on the api-returns human/json/workload views; the
-        // help names both flags.
-        for words in [
-            vec![
-                "report",
-                "--system",
-                "--require-ready",
-                "--session-out",
-                "raw.json",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--format",
-                "json",
-                "--require-ready",
-                "--session-out",
-                "raw.json",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--format",
-                "workload-json",
-                "--require-ready",
-                "--session-out",
-                "raw.json",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--group-by",
-                "cgroup",
-                "--require-ready",
-                "--session-out",
-                "raw.json",
-            ],
-        ] {
-            let parsed = parse(&argv(&words)).expect("gate pairing parses");
-            assert!(matches!(
-                parsed.command,
-                Command::ReportLive {
-                    require_ready: true,
-                    session_out: Some(_),
-                    ..
-                }
-            ));
-        }
-        let help = subcommand_help("report").expect("report help");
-        assert!(help.contains("--require-ready"), "help names the gate");
-        assert!(
-            help.contains("--session-out"),
-            "help names the evidence file"
-        );
-        // Neither half of the pair means anything alone; the gate
-        // refuses the request-lifecycle profile and legacy jsonl
-        // (exit 2, never a silent ungated run); the raw session and
-        // the rendered report are separate files.
-        for words in [
-            vec!["report", "--system", "--require-ready"],
-            vec!["report", "--system", "--session-out", "raw.json"],
-            vec!["report", "--system", "--session-out"],
-            vec![
-                "report",
-                "--system",
-                "--session-out",
-                "a.json",
-                "--session-out",
-                "b.json",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--require-ready",
-                "--session-out",
-                "raw.json",
-                "--kcrypto-profile",
-                "request-lifecycle",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--require-ready",
-                "--session-out",
-                "raw.json",
-                "--format",
-                "jsonl",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--require-ready",
-                "--session-out",
-                "same.json",
-                "--out",
-                "same.json",
-            ],
-        ] {
-            assert!(
-                matches!(parse(&argv(&words)), Err(ArgsError::Usage(_))),
-                "{words:?} refuses"
-            );
-        }
-        // Other commands do not take the pair.
-        assert!(parse(&argv(&["watch", "--system", "--require-ready"])).is_err());
-        assert!(parse(&argv(&["report", "stored.jsonl", "--require-ready"])).is_err());
-    }
-
-    #[test]
-    fn report_live_needs_system_scope() {
-        // `report FILE` still renders a file; any `--flag` selects the
-        // live grammar, which requires `--system`.
-        assert!(matches!(
-            parse(&argv(&["report", "s.jsonl"])).unwrap().command,
-            Command::Report { .. }
-        ));
-        assert_eq!(
-            parse(&argv(&["report", "--system"])).unwrap().command,
-            Command::ReportLive {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                format: ReportFormat::Human,
-                out: None,
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                expose_stack_ips: false,
-                exclude_selftest: false,
-                require_ready: false,
-                session_out: None,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&[
-                "report",
-                "--system",
-                "--duration",
-                "60",
-                "--format",
-                "json",
-                "--out",
-                "o.json",
-            ]))
-            .unwrap()
-            .command,
-            Command::ReportLive {
-                source: "kernel-crypto".to_owned(),
-                duration: Some(60),
-                format: ReportFormat::Json,
-                out: Some(PathBuf::from("o.json")),
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                expose_stack_ips: false,
-                exclude_selftest: false,
-                require_ready: false,
-                session_out: None,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&["report", "--system", "--format", "jsonl"]))
-                .unwrap()
-                .command,
-            Command::ReportLive {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                format: ReportFormat::Jsonl,
-                out: None,
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                expose_stack_ips: false,
-                exclude_selftest: false,
-                require_ready: false,
-                session_out: None,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        for bad in [
-            vec!["report", "--duration", "60"],
-            vec!["report", "--system", "--format", "yaml"],
-            vec!["report", "--system", "--format"],
-            vec!["report", "--system", "--out"],
-            vec!["report", "--system", "--duration", "0"],
-            vec!["report", "s.jsonl", "--system"],
-        ] {
-            assert!(
-                matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
-                "args {bad:?} must be a usage error"
-            );
-        }
-    }
-
-    #[test]
-    fn check_needs_system_scope_and_policy() {
-        assert_eq!(
-            parse(&argv(&["check", "--system", "--policy", "p.yaml"]))
-                .unwrap()
-                .command,
+            parse(&argv(&["check", "--policy=p.yaml"])).unwrap().command,
             Command::Check {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
                 policy: PathBuf::from("p.yaml"),
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter_cgroup_id: None,
                 workload_metadata: None,
@@ -1539,7 +776,7 @@ mod tests {
                 "check",
                 "--system",
                 "--duration",
-                "60",
+                "1m",
                 "--policy",
                 "p.yaml",
             ]))
@@ -1549,7 +786,6 @@ mod tests {
                 source: "kernel-crypto".to_owned(),
                 duration: Some(60),
                 policy: PathBuf::from("p.yaml"),
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter_cgroup_id: None,
                 workload_metadata: None,
@@ -1558,9 +794,9 @@ mod tests {
         for bad in [
             vec!["check"],
             vec!["check", "--system"],
-            vec!["check", "--policy", "p.yaml"],
             vec!["check", "--system", "--policy"],
             vec!["check", "--system", "--policy", "p.yaml", "--duration", "0"],
+            vec!["check", "--policy", "p.yaml", "--duration", "86401"],
             vec![
                 "check", "--system", "--policy", "p.yaml", "--format", "json",
             ],
@@ -1573,369 +809,10 @@ mod tests {
     }
 
     #[test]
-    fn workload_selectors_deferred_on_system_commands() {
-        // kp2 §3: workload scope and report filters need attribution
-        // semantics first — v0.1 names the deferral, never a bare parse.
-        // M1 adds the real `--filter-cgroup-id` view; the old
-        // scope-ish spellings now hint it (below), while pid/tree/unit
-        // /comm stay deferred.
-        for cmd in ["watch", "check"] {
-            for flag in ["--pid", "--tree", "--unit", "--comm"] {
-                let words: Vec<&str> = if cmd == "check" {
-                    vec![cmd, "--system", "--policy", "p.yaml", flag, "x"]
-                } else {
-                    vec![cmd, "--system", flag, "x"]
-                };
-                let err = parse(&argv(&words)).expect_err("deferred selector must not parse");
-                assert!(
-                    matches!(&err, ArgsError::Usage(reason) if reason.contains("deferred")),
-                    "{words:?} gave {err:?}"
-                );
-            }
-        }
-        let words = vec!["report", "--system", "--pid", "x"];
-        let err = parse(&argv(&words)).expect_err("deferred selector must not parse");
-        assert!(
-            matches!(&err, ArgsError::Usage(reason) if reason.contains("deferred")),
-            "{words:?} gave {err:?}"
-        );
-    }
-
-    #[test]
-    fn superseded_cgroup_spellings_hint_the_view_flag() {
-        // M1: `--cgroup`/`--cgroup-id` are not views — the error names
-        // the supported spelling, never a bare "unexpected".
-        for words in [
-            vec!["watch", "--system", "--cgroup", "x"],
-            vec!["watch", "--system", "--cgroup-id", "x"],
-            vec!["report", "--system", "--cgroup-id", "x"],
-            vec!["report", "--system", "--cgroup", "x"],
-            vec!["check", "--system", "--policy", "p.yaml", "--cgroup", "x"],
-            vec![
-                "check",
-                "--system",
-                "--policy",
-                "p.yaml",
-                "--cgroup-id",
-                "x",
-            ],
-        ] {
-            let err = parse(&argv(&words)).expect_err("hinted spelling must not parse");
-            assert!(
-                matches!(&err, ArgsError::Usage(reason) if reason.contains("--filter-cgroup-id")),
-                "args {words:?} gave {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn pod_runtime_container_selectors_refuse() {
-        // Pod/runtime selectors refuse until M2; the container
-        // selector is not an M1 view (container grouping is).
-        for cmd in ["watch", "report", "check"] {
-            for (flag, needle) in [
-                ("--filter-pod", "until M2"),
-                ("--filter-runtime", "until M2"),
-                ("--filter-container", "not supported in M1"),
-            ] {
-                let mut words = vec![cmd, "--system"];
-                if cmd == "check" {
-                    words.extend(["--policy", "p.yaml"]);
-                }
-                words.extend([flag, "x"]);
-                let err = parse(&argv(&words)).expect_err("selector must not parse");
-                assert!(
-                    matches!(&err, ArgsError::Usage(reason) if reason.contains(needle)),
-                    "args {words:?} gave {err:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn workload_view_flags_parse() {
-        use kryprobe_report::workload::GroupBy;
-        assert_eq!(
-            parse(&argv(&[
-                "watch",
-                "--system",
-                "--group-by",
-                "container",
-                "--filter-cgroup-id",
-                "42",
-                "--workload-metadata",
-                "m.json",
-            ]))
-            .unwrap()
-            .command,
-            Command::Watch {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                filter: FilterArgs::default(),
-                group_by: GroupBy::Container,
-                filter_cgroup_id: Some(42),
-                workload_metadata: Some(PathBuf::from("m.json")),
-            }
-        );
-        assert_eq!(
-            parse(&argv(&[
-                "report",
-                "--system",
-                "--format",
-                "workload-json",
-                "--group-by",
-                "cgroup",
-            ]))
-            .unwrap()
-            .command,
-            Command::ReportLive {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                format: ReportFormat::WorkloadJson,
-                out: None,
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                expose_stack_ips: false,
-                exclude_selftest: false,
-                require_ready: false,
-                session_out: None,
-                filter: FilterArgs::default(),
-                group_by: GroupBy::Cgroup,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&[
-                "check",
-                "--system",
-                "--policy",
-                "p.yaml",
-                "--filter-cgroup-id",
-                "7",
-                "--workload-metadata",
-                "m.json",
-            ]))
-            .unwrap()
-            .command,
-            Command::Check {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                policy: PathBuf::from("p.yaml"),
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                filter_cgroup_id: Some(7),
-                workload_metadata: Some(PathBuf::from("m.json")),
-            }
-        );
-        // `--group-by none` is explicit historical rendering.
-        assert!(matches!(
-            parse(&argv(&["watch", "--system", "--group-by", "none"]))
-                .unwrap()
-                .command,
-            Command::Watch {
-                group_by: GroupBy::None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn workload_unsupported_combinations_refuse() {
-        // Every unsupported combination is a usage error (exit 2)
-        // naming the rule — never a silent downgrade.
-        for words in [
-            // Workload views need the api-returns KCTX maps.
-            vec![
-                "watch",
-                "--system",
-                "--kcrypto-profile",
-                "request-lifecycle",
-                "--group-by",
-                "cgroup",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--kcrypto-profile",
-                "request-lifecycle",
-                "--format",
-                "workload-json",
-            ],
-            vec![
-                "check",
-                "--system",
-                "--policy",
-                "p.yaml",
-                "--kcrypto-profile",
-                "request-lifecycle",
-                "--filter-cgroup-id",
-                "5",
-            ],
-            // Brief-exact JSON/JSONL carry no workload rows.
-            vec![
-                "report",
-                "--system",
-                "--format",
-                "json",
-                "--group-by",
-                "cgroup",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--format",
-                "jsonl",
-                "--filter-cgroup-id",
-                "5",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--format",
-                "json",
-                "--workload-metadata",
-                "m.json",
-            ],
-            // Submitter filters need request rows.
-            vec![
-                "watch",
-                "--system",
-                "--filter-pid",
-                "1",
-                "--group-by",
-                "cgroup",
-            ],
-            vec![
-                "report",
-                "--system",
-                "--filter-comm",
-                "x",
-                "--format",
-                "workload-json",
-            ],
-            // Grouping is a report rendering axis, not a check scope.
-            vec![
-                "check",
-                "--system",
-                "--policy",
-                "p.yaml",
-                "--group-by",
-                "cgroup",
-            ],
-            // System-wide checks take no metadata.
-            vec![
-                "check",
-                "--system",
-                "--policy",
-                "p.yaml",
-                "--workload-metadata",
-                "m.json",
-            ],
-            // The unreadable marker is never selectable.
-            vec!["watch", "--system", "--filter-cgroup-id", "0"],
-            vec!["report", "--system", "--filter-cgroup-id", "0"],
-            vec![
-                "check",
-                "--system",
-                "--policy",
-                "p.yaml",
-                "--filter-cgroup-id",
-                "0",
-            ],
-            // Malformed view values.
-            vec!["watch", "--system", "--group-by", "pod"],
-            vec!["watch", "--system", "--group-by"],
-            vec!["report", "--system", "--filter-cgroup-id", "nope"],
-            vec!["report", "--system", "--filter-cgroup-id"],
-            vec!["watch", "--system", "--workload-metadata"],
-        ] {
-            assert!(
-                matches!(parse(&argv(&words)), Err(ArgsError::Usage(_))),
-                "args {words:?} must be a usage error"
-            );
-        }
-    }
-
-    #[test]
-    fn help_describes_workload_contract() {
-        // Per-command help teaches the M1 contract: selectors as
-        // views, context as observed execution, four coverage dims.
-        for command in ["watch", "report", "check"] {
-            let help = subcommand_help(command).expect("help text");
-            for needle in [
-                "Selectors are",
-                "views",
-                "observed execution",
-                "capture",
-                "attribution",
-                "metadata",
-                "correlation",
-            ] {
-                assert!(
-                    help.contains(needle),
-                    "{command} help misses {needle:?}:\n{help}"
-                );
-            }
-        }
-        for needle in ["--group-by", "--filter-cgroup-id", "--workload-metadata"] {
-            assert!(USAGE.contains(needle), "usage misses {needle:?}:\n{USAGE}");
-        }
-    }
-
-    #[test]
-    fn usage_documents_system_scope() {
-        // `--help` output is the contract surface for the new scope.
-        for needle in [
-            "watch --system",
-            "report --system",
-            "check --system --policy",
-            "--source",
-            "--duration",
-            "--token",
-        ] {
-            assert!(USAGE.contains(needle), "usage misses {needle:?}:\n{USAGE}");
-        }
-    }
-
-    #[test]
-    fn global_json_rejected_where_unsupported() {
-        for words in [
-            vec!["--json", "selftest", "synthetic"],
-            vec!["--json", "selftest", "bpf"],
-            vec!["--json", "selftest", "token-smoke"],
-            vec!["--json", "report", "s.jsonl"],
-            vec!["--json", "report", "--system"],
-            vec!["--json", "watch", "--system"],
-            vec!["--json", "check", "--system", "--policy", "p.yaml"],
-            vec!["--json", "plan"],
-            vec!["--json", "observe"],
-            vec!["--json", "run"],
-        ] {
-            let err = parse(&argv(&words)).expect_err("global --json must not be silent");
-            assert!(
-                matches!(&err, ArgsError::Usage(reason) if reason.contains("--json")),
-                "args {words:?} gave {err:?}"
-            );
-        }
-        // Supported commands still merge the global flag.
-        assert_eq!(
-            parse(&argv(&["--json", "inspect", "--pid", "1"]))
-                .unwrap()
-                .command,
-            Command::Inspect { pid: 1, json: true }
-        );
-    }
-
-    #[test]
     fn import_command_retired() {
         // ADR-0004: the `import` command is retired (kernel-only scope).
-        // Any `import` argv is an unknown subcommand (usage error, exit 2),
-        // and USAGE no longer advertises it. Historical `import_shell`
-        // records still validate structurally (`report FILE`); see the
-        // report-crate compatibility test, not the parser.
+        // Any `import` argv is an unknown command (usage error, exit 2),
+        // and USAGE no longer advertises it.
         for words in [
             vec!["import"],
             vec!["import", "r.json"],
@@ -1944,7 +821,7 @@ mod tests {
         ] {
             let err = parse(&argv(&words)).expect_err("import must not parse");
             assert!(
-                matches!(&err, ArgsError::Usage(reason) if reason.contains("unknown subcommand")),
+                matches!(&err, ArgsError::Usage(reason) if reason.contains("unknown command")),
                 "args {words:?} gave {err:?}"
             );
         }
@@ -1955,457 +832,71 @@ mod tests {
     }
 
     #[test]
-    fn stubs_accept_anything() {
-        for sub in ["plan", "observe", "run"] {
+    fn commands_and_options_that_never_worked_are_unknown() {
+        for words in [
+            vec!["plan"],
+            vec!["observe"],
+            vec!["selftest", "token-smoke"],
+            vec!["watch", "--system", "--token", "t"],
+            vec!["report", "--system", "--token", "t"],
+            vec!["boot", "capture", "--token", "t"],
+        ] {
+            assert!(parse(&argv(&words)).is_err(), "{words:?}");
+        }
+        for word in ["--token", "token-smoke", "kryprobe plan", "observe"] {
+            assert!(!USAGE.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn caps_and_its_old_name() {
+        let command = |words: &[&str]| parse(&argv(words)).map(|args| args.command);
+        for (words, bin, receipt, force) in [
+            (&["caps", "grant"][..], None, None, false),
+            (&["token", "mint"], None, None, false),
+            (
+                &["caps", "grant", "--bin", "k", "--receipt=r", "--force"],
+                Some("k"),
+                Some("r"),
+                true,
+            ),
+        ] {
             assert_eq!(
-                parse(&argv(&[sub, "--anything", "goes"])).unwrap().command,
-                Command::Stub {
-                    name: sub.to_owned()
+                command(words).expect("valid"),
+                Command::CapsGrant {
+                    bin: bin.map(PathBuf::from),
+                    receipt: receipt.map(PathBuf::from),
+                    force,
                 }
             );
         }
-    }
-
-    #[test]
-    fn k5_token_grammars() {
-        // Bare verbs with all-defaults.
+        let bin = Some(PathBuf::from("k"));
         assert_eq!(
-            parse(&argv(&["token", "mint"])).unwrap().command,
-            Command::TokenMint {
-                bin: None,
-                receipt: None,
-                force: false,
+            command(&["token", "status", "--bin", "k"]).expect("valid"),
+            Command::CapsStatus { bin: bin.clone() }
+        );
+        assert_eq!(
+            command(&["caps", "revoke", "--bin", "k"]).expect("valid"),
+            Command::CapsRevoke {
+                bin: bin.clone(),
+                force: false
             }
         );
         assert_eq!(
-            parse(&argv(&["token", "status"])).unwrap().command,
-            Command::TokenStatus { bin: None }
-        );
-        // Full mint spelling.
-        assert_eq!(
-            parse(&argv(&[
-                "token",
-                "mint",
-                "--bin",
-                "k",
-                "--receipt",
-                "r.json",
-                "--force",
-            ]))
-            .unwrap()
-            .command,
-            Command::TokenMint {
-                bin: Some(PathBuf::from("k")),
-                receipt: Some(PathBuf::from("r.json")),
-                force: true,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&["token", "status", "--bin", "k"]))
-                .unwrap()
-                .command,
-            Command::TokenStatus {
-                bin: Some(PathBuf::from("k")),
-            }
+            command(&["caps", "revoke", "--force", "--bin", "k"]).expect("valid"),
+            Command::CapsRevoke { bin, force: true }
         );
         for bad in [
-            vec!["token"],
-            vec!["token", "frobnicate"],
-            vec!["token", "mint", "--bin"],
-            vec!["token", "mint", "--receipt"],
-            vec!["token", "mint", "extra"],
-            vec!["token", "mint", "--pin", "p"],
-            vec!["token", "status", "--receipt", "r"],
-            vec!["token", "status", "extra"],
-            vec!["--json", "token", "mint"],
-            vec!["--json", "token", "status"],
+            &["caps"][..],
+            &["caps", "frobnicate"],
+            &["caps", "grant", "--bin"],
+            &["caps", "grant", "extra"],
+            &["caps", "grant", "--pin", "p"],
+            &["caps", "status", "--receipt", "r"],
+            &["caps", "status", "--force"],
+            &["--json", "caps", "status"],
         ] {
-            assert!(
-                matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
-                "args {bad:?} must be a usage error"
-            );
-        }
-        assert!(
-            USAGE.contains("token mint") && USAGE.contains("token status"),
-            "usage lists token mint|status:\n{USAGE}"
-        );
-    }
-
-    #[test]
-    fn f8a_live_commands_accept_kcrypto_profile() {
-        // Round-1 (sol-M5/astra-M8): live entry points select the
-        // capture profile by name; unset keeps api-returns, garbage
-        // is a usage error (never a silent default).
-        use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
-        assert_eq!(
-            parse(&argv(&[
-                "watch",
-                "--system",
-                "--kcrypto-profile",
-                "request-lifecycle",
-            ]))
-            .unwrap()
-            .command,
-            Command::Watch {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                token: None,
-                profile: LifecycleProfile::RequestLifecycle,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&["watch", "--system"])).unwrap().command,
-            Command::Watch {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                token: None,
-                profile: LifecycleProfile::ApiReturns,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&[
-                "report",
-                "--system",
-                "--kcrypto-profile",
-                "request-lifecycle",
-            ]))
-            .unwrap()
-            .command,
-            Command::ReportLive {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                format: ReportFormat::Human,
-                out: None,
-                token: None,
-                profile: LifecycleProfile::RequestLifecycle,
-                expose_stack_ips: false,
-                exclude_selftest: false,
-                require_ready: false,
-                session_out: None,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&[
-                "check",
-                "--system",
-                "--policy",
-                "p.yaml",
-                "--kcrypto-profile",
-                "request-lifecycle",
-            ]))
-            .unwrap()
-            .command,
-            Command::Check {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                policy: PathBuf::from("p.yaml"),
-                token: None,
-                profile: LifecycleProfile::RequestLifecycle,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        for bad in [
-            vec!["watch", "--system", "--kcrypto-profile", "lifecycle"],
-            vec!["watch", "--system", "--kcrypto-profile"],
-            vec!["report", "--system", "--kcrypto-profile", "bogus"],
-            vec![
-                "check",
-                "--system",
-                "--policy",
-                "p.yaml",
-                "--kcrypto-profile",
-                "bogus",
-            ],
-        ] {
-            assert!(
-                matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
-                "{bad:?} must be a usage error"
-            );
-        }
-    }
-
-    #[test]
-    fn k5_live_commands_accept_token_path() {
-        assert_eq!(
-            parse(&argv(&["watch", "--system", "--token", "t"]))
-                .unwrap()
-                .command,
-            Command::Watch {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                token: Some(PathBuf::from("t")),
-                profile: LifecycleProfile::ApiReturns,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&["report", "--system", "--token", "t"]))
-                .unwrap()
-                .command,
-            Command::ReportLive {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                format: ReportFormat::Human,
-                out: None,
-                token: Some(PathBuf::from("t")),
-                profile: LifecycleProfile::ApiReturns,
-                expose_stack_ips: false,
-                exclude_selftest: false,
-                require_ready: false,
-                session_out: None,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&[
-                "check", "--system", "--policy", "p.yaml", "--token", "t",
-            ]))
-            .unwrap()
-            .command,
-            Command::Check {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                policy: PathBuf::from("p.yaml"),
-                token: Some(PathBuf::from("t")),
-                profile: LifecycleProfile::ApiReturns,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        for bad in [
-            vec!["watch", "--system", "--token"],
-            vec!["report", "--system", "--token"],
-            vec!["check", "--system", "--policy", "p.yaml", "--token"],
-            vec!["report", "s.jsonl", "--token", "t"],
-        ] {
-            assert!(
-                matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
-                "args {bad:?} must be a usage error"
-            );
-        }
-    }
-
-    #[test]
-    fn subcommand_help_wins_anywhere_in_tail() {
-        // P6 discovery path: `--help` after any flags is an early
-        // exit naming the subcommand — never "unexpected".
-        for tail in [
-            vec!["watch", "--help"],
-            vec!["watch", "--system", "--help"],
-            vec!["report", "--help"],
-            vec!["check", "--system", "--policy", "p", "--help"],
-            vec!["doctor", "--help"],
-        ] {
-            assert!(
-                matches!(parse(&argv(&tail)), Err(ArgsError::SubHelp { .. })),
-                "args {tail:?} must request subcommand help"
-            );
-        }
-        assert_eq!(
-            parse(&argv(&["watch", "--help"])),
-            Err(ArgsError::SubHelp {
-                command: "watch".to_owned()
-            })
-        );
-        // Unknown subcommands still report unknown (the help
-        // request carries the name; dispatch rejects it, exit 2).
-        assert_eq!(
-            parse(&argv(&["frobnicate", "--help"])),
-            Err(ArgsError::SubHelp {
-                command: "frobnicate".to_owned()
-            })
-        );
-        assert_eq!(subcommand_help("frobnicate"), None);
-    }
-
-    #[test]
-    fn every_subcommand_has_help() {
-        for sub in [
-            "doctor", "backends", "inspect", "selftest", "token", "watch", "report", "check",
-            "plan", "observe", "run",
-        ] {
-            assert!(
-                subcommand_help(sub)
-                    .is_some_and(|text| text.contains("usage:") || text.contains("unsupported")),
-                "{sub} has help text"
-            );
-        }
-    }
-
-    #[test]
-    fn live_capture_helps_name_profile_floor() {
-        // The three live-capture helps pin the same contract: both
-        // profiles, the 7.0+ lifecycle floor, and their own exits.
-        for sub in ["watch", "report", "check"] {
-            let text = subcommand_help(sub).expect("help exists");
-            assert!(text.contains("api-returns"), "{sub} names api-returns");
-            assert!(
-                text.contains("request-lifecycle"),
-                "{sub} names request-lifecycle"
-            );
-            assert!(text.contains("7.0"), "{sub} names the kernel floor");
-            assert!(text.contains("unsupported profile"), "{sub} shows one");
-        }
-        let watch = subcommand_help("watch").expect("watch help");
-        assert!(
-            watch.contains("0 complete coverage") && watch.contains("3 PARTIAL"),
-            "watch exits name the coverage result: {watch}"
-        );
-    }
-
-    #[test]
-    fn kcrypto_profile_parses_per_subcommand() {
-        use LifecycleProfile::{ApiReturns, RequestLifecycle};
-        // Default is api-returns everywhere.
-        for tail in [
-            vec!["watch", "--system"],
-            vec!["report", "--system"],
-            vec!["check", "--system", "--policy", "p"],
-        ] {
-            let command = parse(&argv(&tail)).unwrap().command;
-            let profile = match command {
-                Command::Watch { profile, .. }
-                | Command::ReportLive { profile, .. }
-                | Command::Check { profile, .. } => profile,
-                other => panic!("unexpected {other:?}"),
-            };
-            assert_eq!(profile, ApiReturns, "default for {tail:?}");
-        }
-        // Explicit request-lifecycle selects per subcommand.
-        assert!(matches!(
-            parse(&argv(&[
-                "watch",
-                "--system",
-                "--kcrypto-profile",
-                "request-lifecycle"
-            ]))
-            .unwrap()
-            .command,
-            Command::Watch {
-                profile: RequestLifecycle,
-                ..
-            }
-        ));
-        // Unsupported profiles are usage errors naming the supported set.
-        for tail in [
-            vec!["watch", "--system", "--kcrypto-profile", "frobnicate"],
-            vec!["report", "--system", "--kcrypto-profile", "frobnicate"],
-            vec![
-                "check",
-                "--system",
-                "--policy",
-                "p",
-                "--kcrypto-profile",
-                "frobnicate",
-            ],
-        ] {
-            match parse(&argv(&tail)) {
-                Err(ArgsError::Usage(reason)) => assert!(
-                    reason.contains("api-returns|request-lifecycle"),
-                    "names supported profiles: {reason}"
-                ),
-                other => panic!("args {tail:?} must be a usage error, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn watch_accepts_request_filter_flags() {
-        // P6-N3 RED: post-ingestion per-request submitter filters
-        // (pid/uid/comm) on the watch path.
-        assert!(matches!(
-            parse(&argv(&["watch", "--system", "--filter-pid", "123"]))
-                .unwrap()
-                .command,
-            Command::Watch {
-                filter: FilterArgs {
-                    pid: Some(123),
-                    uid: None,
-                    comm: None,
-                },
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse(&argv(&[
-                "watch",
-                "--system",
-                "--filter-uid",
-                "1000",
-                "--filter-comm",
-                "bash"
-            ]))
-            .unwrap()
-            .command,
-            Command::Watch {
-                filter: FilterArgs {
-                    pid: None,
-                    uid: Some(1000),
-                    comm: Some(_),
-                },
-                ..
-            }
-        ));
-        for bad in [
-            vec!["watch", "--system", "--filter-pid", "nope"],
-            vec!["watch", "--system", "--filter-uid", "-1"],
-            vec!["watch", "--system", "--filter-pid"],
-        ] {
-            assert!(
-                matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
-                "args {bad:?} must be a usage error"
-            );
-        }
-    }
-
-    #[test]
-    fn report_live_accepts_request_filter_flags() {
-        // P6-N3 RED: the same filter surface on report --system.
-        assert!(matches!(
-            parse(&argv(&["report", "--system", "--filter-comm", "crypt"]))
-                .unwrap()
-                .command,
-            Command::ReportLive {
-                filter: FilterArgs {
-                    pid: None,
-                    uid: None,
-                    comm: Some(_),
-                },
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse(&argv(&["report", "--system", "--filter-uid", "x"])),
-            Err(ArgsError::Usage(_))
-        ));
-    }
-
-    #[test]
-    fn watch_and_report_help_name_filter_flags() {
-        // P6-N3 RED: the discovery path documents the filter surface.
-        for help in [WATCH_HELP, REPORT_HELP] {
-            for flag in ["--filter-pid", "--filter-uid", "--filter-comm"] {
-                assert!(help.contains(flag), "help names {flag}");
-            }
+            assert!(matches!(command(bad), Err(ArgsError::Usage(_))), "{bad:?}");
         }
     }
 }

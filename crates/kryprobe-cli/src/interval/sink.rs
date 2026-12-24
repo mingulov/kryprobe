@@ -2,6 +2,7 @@
 //! Where interval records go: standard output or a file that is only ever
 //! appended to.
 
+use kryprobe_privilege::command::Place;
 use kryprobe_privilege::host::STALL_LIMIT;
 use kryprobe_privilege::nofollow;
 use kryprobe_report::intervals::starts_stream;
@@ -110,6 +111,8 @@ pub(super) fn write_patiently(
 /// An open output file, locked against a second capture.
 pub(super) struct AppendFile {
     path: PathBuf,
+    /// The same file in the folder that it was opened in.
+    place: Place,
     file: File,
     /// Length after the last write. Only somebody else makes it shorter.
     len: u64,
@@ -123,7 +126,7 @@ pub(super) struct AppendFile {
 impl Drop for AppendFile {
     fn drop(&mut self) {
         if self.created && self.len == 0 && matches!(self.destination(), Ok(Destination::Same)) {
-            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(self.place.path());
         }
     }
 }
@@ -133,9 +136,11 @@ impl AppendFile {
     /// records. A last line that was cut off gets its line break.
     pub(super) fn open(path: &Path) -> Result<Self, String> {
         let failed = |err: std::io::Error| format!("cannot write {}: {err}", path.display());
-        let created = std::fs::symlink_metadata(path)
+        let place = Place::at(path).map_err(failed)?;
+        let created = std::fs::symlink_metadata(place.path())
             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-        let file = nofollow::open_append_nofollow(path).map_err(|err| {
+        let owner = place.owner().filter(|_| created);
+        let file = nofollow::open_append_nofollow(place.path()).map_err(|err| {
             if nofollow::is_symlink_refusal(&err) {
                 return format!("cannot write {}: it is a symbolic link", path.display());
             }
@@ -147,7 +152,15 @@ impl AppendFile {
             }
             std::fs::TryLockError::Error(err) => failed(err),
         })?;
-        let len = file.metadata().map_err(failed)?.len();
+        let file_now = file.metadata().map_err(failed)?;
+        let len = file_now.len();
+        // Only the file that was made here, not one that took its place.
+        if let Some((user, group)) = owner
+            && len == 0
+            && file_now.nlink() == 1
+        {
+            std::os::unix::fs::fchown(&file, Some(user), Some(group)).map_err(failed)?;
+        }
         if len > 0 && !holds_intervals(&file).map_err(failed)? {
             return Err(format!(
                 "cannot write {}: it holds something else than interval records",
@@ -156,6 +169,7 @@ impl AppendFile {
         }
         let mut opened = Self {
             path: path.to_owned(),
+            place,
             file,
             len,
             cut: false,

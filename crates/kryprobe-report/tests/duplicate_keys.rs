@@ -3,9 +3,7 @@
 //! keep the first value, the last, or both. KryProbe never writes one, so
 //! no stored format may be accepted with one.
 
-use kryprobe_report::validate::{
-    api_return_session_v1, validate_lifecycle_session, workload_v1, workload_v2,
-};
+use kryprobe_report::validate::{api_return_session_v1, validate_lifecycle_session, workload_v2};
 use kryprobe_report::{report_from_bytes, validate_str};
 
 /// `text` with `"key":value,` inserted before the key's last occurrence.
@@ -48,11 +46,6 @@ fn workload_reports_refuse_a_repeated_key() {
     let repeated = repeat_key(v2, "calls", "\"0\"");
     assert!(report_from_bytes(repeated.as_bytes()).is_err());
     assert!(workload_v2::validate_bytes(repeated.as_bytes()).is_err());
-
-    let v1 = include_str!("../../../tests/fixtures/workload_report_v1_sample.json");
-    assert!(workload_v1::validate_bytes(v1.as_bytes()).is_ok());
-    let repeated = repeat_key(v1, "calls", "\"0\"");
-    assert!(workload_v1::validate_bytes(repeated.as_bytes()).is_err());
 }
 
 #[test]

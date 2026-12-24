@@ -75,6 +75,9 @@ mod tests {
             tgid: 1000,
             uid: 1000,
             start_ns,
+            key_bytes: 0,
+            errno: 0,
+            caller: 0,
         }
     }
 

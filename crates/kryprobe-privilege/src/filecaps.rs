@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! File-capability xattr I/O behind the privilege seam (K5 Task 5).
 //!
-//! The CLI's `token mint|status` verbs need `security.capability`
+//! The CLI's `caps` commands need `security.capability`
 //! reads/writes, but ADR-0002 Rule B forbids `libc::setxattr`/
 //! `getxattr` call sites outside this crate — so the two syscalls live
 //! here and the CLI calls these wrappers. Errors are raw errnos (the

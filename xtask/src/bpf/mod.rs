@@ -369,21 +369,19 @@ pub(crate) fn test_bpf() -> i32 {
     if code != 0 {
         return code;
     }
-    for bin in ["spine_fixture", "token_worker"] {
-        let code = run_child(
-            "cargo",
-            &[
-                "build",
-                "--locked",
-                "-p",
-                "kryprobe-privilege",
-                "--bin",
-                bin,
-            ],
-        );
-        if code != 0 {
-            return code;
-        }
+    let code = run_child(
+        "cargo",
+        &[
+            "build",
+            "--locked",
+            "-p",
+            "kryprobe-privilege",
+            "--bin",
+            "spine_fixture",
+        ],
+    );
+    if code != 0 {
+        return code;
     }
     let code = run_child(
         "cargo",
@@ -413,11 +411,10 @@ pub(crate) fn test_bpf() -> i32 {
 /// BPF lane suites. Keep the `("pkg", "suite"),` line shape: the
 /// `lane_guard` integration test enrolls suites by parsing these
 /// lines textually.
-fn bpf_lane_suites() -> [(&'static str, &'static str); 12] {
+fn bpf_lane_suites() -> [(&'static str, &'static str); 11] {
     [
         ("kryprobe-privilege", "bpf_pipeline"),
         ("kryprobe-privilege", "decoy_pid"),
-        ("kryprobe-privilege", "token_plumbing"),
         ("kryprobe-privilege", "kcrypto_attach"),
         ("kryprobe-privilege", "kcrypto_agg"),
         ("kryprobe-privilege", "kcrypto_canary"),

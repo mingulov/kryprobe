@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 #[allow(clippy::too_many_arguments)]
 pub fn run_capture(
     duration: Option<u64>,
-    token: Option<&Path>,
     run_root: Option<&Path>,
     store_root: Option<&Path>,
     boot_id: Option<&str>,
@@ -69,10 +68,9 @@ pub fn run_capture(
         notify_socket: crate::boot::BootNotify::socket_from_env(),
         induction_stall_ms,
     };
-    let token_owned = token.map(Path::to_owned);
     run_boot_capture_with(
         &cfg,
-        |notify| production_capture(cfg.duration_secs, token_owned.clone(), notify),
+        |notify| production_capture(cfg.duration_secs, notify),
         stderr,
     )
 }

@@ -188,15 +188,6 @@ pub(crate) fn attach_group(
 /// load-time `attach_btf_id`), 64-byte attr (R1 —
 /// `evidence/k0/P1-attach-matrix.txt`). No cookie: kcrypto attribution
 /// is in-BPF.
-///
-/// Deliberately token-free: UAPI provides NO token field for
-/// `BPF_LINK_CREATE` (verified against the installed `linux/bpf.h`: the
-/// struct ends at the attach union), and K5 Task 1 proved the kernel
-/// demands no `link_create` delegation
-/// (`DELEGATE_CMDS=map_create:prog_load`). A token-loaded program
-/// remembers its token, and the kernel authorizes the fexit link
-/// against it — so this constructor takes no token, and the `Some` and
-/// `None` loader paths emit byte-identical link attrs by construction.
 /// [`attach_fexit`] calls this verbatim; the unit test pins the shape.
 pub(crate) fn fexit_link_attr(prog_fd: RawFd) -> LinkTracing {
     LinkTracing {
@@ -216,8 +207,7 @@ pub(crate) fn fexit_link_attr(prog_fd: RawFd) -> LinkTracing {
 /// caller-supplied attach type (`FSESSION` for lifecycle session
 /// programs; `FENTRY`/`FEXIT` retained for the frozen api-returns
 /// path). Any other attach type refuses instead of emitting a
-/// malformed attr. Token-free like the fexit twin (UAPI has no
-/// token field for link create).
+/// malformed attr.
 pub(crate) fn tracing_link_attr(
     prog_fd: RawFd,
     attach_type: u32,

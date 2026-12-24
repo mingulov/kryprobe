@@ -179,6 +179,9 @@ impl LenJoin {
             tgid: row.context.tgid,
             uid: row.context.uid,
             start_ns: row.context.start_ns,
+            key_bytes: 0,
+            errno: 0,
+            caller: 0,
         };
         let Some(tail) = self.tails.get(&key) else {
             return (
@@ -1499,8 +1502,18 @@ pub fn precheck_metadata_file(
         && meta
             .as_ref()
             .is_ok_and(|m| m.len() <= MAX_METADATA_BYTES as u64);
-    if usable {
+    // The program that reads the file never runs as root.
+    let root = kryprobe_privilege::workload_launch::current_principal()
+        .is_ok_and(|user| user.uid == 0 || user.euid == 0);
+    if usable && !root {
         Ok(())
+    } else if usable {
+        let _ = writeln!(
+            stderr,
+            "{tool}: --workload-metadata is not read for root: run `sudo kryprobe caps grant` \
+             once, and then this command without sudo"
+        );
+        Err(2)
     } else {
         let _ = writeln!(
             stderr,
@@ -1655,7 +1668,7 @@ pub fn render_names_section(report: &WorkloadReport, names: Option<&DisplayNames
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_watch::fixtures::agg_obs;
+    use crate::fixtures::agg_obs;
     use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
     use kryprobe_core::workload::METHOD_METADATA_FILE;
     use kryprobe_core::workload::{
@@ -1688,6 +1701,9 @@ mod tests {
                 tgid,
                 uid: 1000,
                 start_ns: 555,
+                key_bytes: 0,
+                errno: 0,
+                caller: 0,
             },
             val: VCtx {
                 calls,
@@ -2421,6 +2437,9 @@ mod tests {
                 tgid,
                 uid: 1000,
                 start_ns: 555,
+                key_bytes: 0,
+                errno: 0,
+                caller: 0,
             },
             val: VCtx {
                 calls,
@@ -2673,7 +2692,7 @@ mod tests {
     /// measured-only rows — the exact finish wiring legs assert.
     #[test]
     fn gated_finish_emits_v4_with_window_and_readiness() {
-        use crate::cmd_watch::fixtures::workload_outcome;
+        use crate::fixtures::workload_outcome;
         use crate::live::{LiveBoundary, canary};
         use kryprobe_report::api_session::{
             ApiSessionAssembly, SessionTerminalRow, assemble_api_session,
@@ -2871,7 +2890,7 @@ mod tests {
     /// about lengths, and stays v2 when it observed nothing.
     #[test]
     fn completed_capture_keeps_observed_lengths() {
-        use crate::cmd_watch::fixtures::workload_outcome;
+        use crate::fixtures::workload_outcome;
         use kryprobe_abi::kcrypto_agg::VKeyLen;
         let opts = WorkloadFinishOpts {
             group_by: GroupBy::Cgroup,
@@ -2889,6 +2908,9 @@ mod tests {
             tgid: cbc.context.tgid,
             uid: cbc.context.uid,
             start_ns: cbc.context.start_ns,
+            key_bytes: 0,
+            errno: 0,
+            caller: 0,
         };
         let join = |keylen| LenJoin {
             tails: HashMap::from([(
@@ -2976,7 +2998,7 @@ mod tests {
     /// the bound session id, and exit 3 survive.
     #[test]
     fn interrupted_gated_finish_maps_r4_stop_reason_to_v4() {
-        use crate::cmd_watch::fixtures::workload_outcome;
+        use crate::fixtures::workload_outcome;
         use crate::live::canary;
         use kryprobe_report::api_session::{ApiSessionAssembly, assemble_api_session};
         let mut outcome = workload_outcome();
@@ -3246,7 +3268,7 @@ mod tests {
             diagnostics: None,
             display_names: Some(p2e_names()),
         };
-        let outcome = crate::cmd_watch::fixtures::workload_outcome();
+        let outcome = crate::fixtures::workload_outcome();
         let text = render_workload_text(&outcome, &finished);
         // The asserted row names; the unresolved row keeps numeric
         // identity; the marker line closes the completion.
@@ -3357,22 +3379,22 @@ mod tests {
         }
         let merged = merged.expect("chunk A names survive the fold");
         let rows = [
-            crate::cmd_watch::fixtures::workload_row(
+            crate::fixtures::workload_row(
                 7,
                 CGROUP,
                 100,
                 20,
-                crate::cmd_watch::fixtures::workload_native("cbc(aes)", Some("aesni")),
+                crate::fixtures::workload_native("cbc(aes)", Some("aesni")),
             ),
-            crate::cmd_watch::fixtures::workload_row(
+            crate::fixtures::workload_row(
                 9,
                 CGROUP,
                 200,
                 10,
-                crate::cmd_watch::fixtures::workload_native("md5", Some("md5-generic")),
+                crate::fixtures::workload_native("md5", Some("md5-generic")),
             ),
         ];
-        let capture = crate::cmd_watch::fixtures::workload_capture(rows.to_vec(), 30);
+        let capture = crate::fixtures::workload_capture(rows.to_vec(), 30);
         let report = assemble_two_rows(&capture, input_rows(&capture.rows, &resolutions));
         let text = report.render_text_with_names(&merged);
         let row_a = text
@@ -3526,19 +3548,19 @@ mod tests {
                 ),
             );
             entries.insert(cgroup, format!("web-{i}"));
-            rows.push(crate::cmd_watch::fixtures::workload_row(
+            rows.push(crate::fixtures::workload_row(
                 100 + i,
                 cgroup,
                 tgid,
                 1,
-                crate::cmd_watch::fixtures::workload_native("cbc(aes)", Some("aesni")),
+                crate::fixtures::workload_native("cbc(aes)", Some("aesni")),
             ));
         }
         let mut names = DisplayNames::from_entries(entries, 0).expect("valid names");
         for i in 0..65u64 {
             names.bind_triple(1000 + i, 2000 + i as u32, 555);
         }
-        let capture = crate::cmd_watch::fixtures::workload_capture(rows, 65);
+        let capture = crate::fixtures::workload_capture(rows, 65);
         let report = assemble_two_rows(&capture, input_rows(&capture.rows, &resolutions));
         assert_eq!(report.rows.len(), 65);
         let finished = WorkloadFinish {
@@ -3547,7 +3569,7 @@ mod tests {
             diagnostics: None,
             display_names: Some(names),
         };
-        let outcome = crate::cmd_watch::fixtures::workload_outcome();
+        let outcome = crate::fixtures::workload_outcome();
         let text = render_workload_text(&outcome, &finished);
         assert!(
             text.contains("+1 more rows omitted"),
@@ -3663,11 +3685,10 @@ mod tests {
         // Resolver failure is data: an unavailable helper (refused —
         // never launched here) finishes fine with no names, numeric
         // rows, and the evidence-driven exit (3: the raw-ID gaps).
-        let mut outcome = crate::cmd_watch::fixtures::workload_outcome();
-        outcome.workload_preflight =
-            Some(crate::cmd_watch::fixtures::workload_preflight_unavailable(
-                MetadataUnavailable::HelperRefused,
-            ));
+        let mut outcome = crate::fixtures::workload_outcome();
+        outcome.workload_preflight = Some(crate::fixtures::workload_preflight_unavailable(
+            MetadataUnavailable::HelperRefused,
+        ));
         let opts = WorkloadFinishOpts {
             group_by: GroupBy::Cgroup,
             filter_cgroup_id: None,
@@ -3701,7 +3722,7 @@ mod tests {
             "helper",
             serde_json::json!({"refuse": "helper_refused", "count": "count.log"}),
         );
-        let mut outcome = crate::cmd_watch::fixtures::workload_outcome();
+        let mut outcome = crate::fixtures::workload_outcome();
         outcome.workload_preflight = Some(launchable_preflight(&helper));
         let opts = WorkloadFinishOpts {
             group_by: GroupBy::Cgroup,
@@ -3773,7 +3794,7 @@ mod tests {
                 "count": "count.log",
             }),
         );
-        let mut outcome = crate::cmd_watch::fixtures::workload_outcome();
+        let mut outcome = crate::fixtures::workload_outcome();
         outcome.workload_preflight = Some(launchable_preflight(&helper));
         let opts = WorkloadFinishOpts {
             group_by: GroupBy::Cgroup,
@@ -3828,16 +3849,16 @@ mod tests {
         let scratch = kryprobe_testkit::TempDir::named("cli-launch-discard").expect("scratch");
         let mut rows = Vec::new();
         for i in 0..100u64 {
-            rows.push(crate::cmd_watch::fixtures::workload_row(
+            rows.push(crate::fixtures::workload_row(
                 1000 + i,
                 5000 + i,
                 3000 + i as u32,
                 1,
-                crate::cmd_watch::fixtures::workload_native("cbc(aes)", Some("aesni")),
+                crate::fixtures::workload_native("cbc(aes)", Some("aesni")),
             ));
         }
-        let mut outcome = crate::cmd_watch::fixtures::workload_outcome();
-        outcome.workload_capture = Some(crate::cmd_watch::fixtures::workload_capture(rows, 100));
+        let mut outcome = crate::fixtures::workload_outcome();
+        outcome.workload_capture = Some(crate::fixtures::workload_capture(rows, 100));
         // The split exactly as the finish computes it (same fns, same
         // inputs — session ids are fixed-length, so the shape
         // matches): chunk 1's keys feed the canned answer.

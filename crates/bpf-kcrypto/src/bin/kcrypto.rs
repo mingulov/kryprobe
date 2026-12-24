@@ -198,7 +198,9 @@ const KPROG_AEADENC_LEN: u32 = 19;
 const KPROG_AEADDEC_LEN: u32 = 20;
 const KPROG_RNGRESET: u32 = 21;
 const KPROG_TFMDIGEST: u32 = 22;
-const N_KPROGS: u32 = 23;
+const KPROG_SETKEY_SHASH: u32 = 23;
+const KPROG_SETKEY_AHASH: u32 = 24;
+const N_KPROGS: u32 = 25;
 
 /// `BPF_NOEXIST` (`enum bpf_map_update_elem_flags`, UAPI `linux/bpf.h`).
 const BPF_NOEXIST: u64 = 1;
@@ -236,7 +238,8 @@ const MAX_ERRNO: u64 = 4095;
 /// with `gl_ok` and pad (92B), the R4-M1 name-scan bounds, the
 /// `crypto_type.tfmsize` member offset (104B), and the v0.5.0 P2/P3
 /// AEAD-length + frontend-base offsets with their resolution gates
-/// (124B total). Append-only: every earlier offset is unchanged.
+/// (124B), and two offsets for key lengths and queued requests (132B total).
+/// Append-only: every earlier offset is unchanged.
 #[repr(C)]
 pub struct KConfig {
     pub sk_req_base: u32,
@@ -304,8 +307,14 @@ pub struct KConfig {
     pub aead_len_ok: u8,
     /// Nonzero iff both frontend-base words resolved.
     pub setkey_ok: u8,
+    /// Nonzero iff `ahash_base_off` resolved.
+    pub ahash_base_ok: u8,
     /// Reserved, zero.
-    pub _pad5: [u8; 2],
+    pub _pad5: u8,
+    /// `crypto_ahash.base` (bytes).
+    pub ahash_base_off: u32,
+    /// `crypto_alg.cra_flags` (bytes), 0 = not known.
+    pub alg_flags_off: u32,
 }
 
 /// `KAGG` key: attribution head + 128B alg + 128B drv, 260B packed.
@@ -351,15 +360,7 @@ pub struct KCtl {
     pub val3: u64,
 }
 
-/// `KWHO` key: row hash + thread-group id (16B).
-#[repr(C)]
-pub struct KWhoKey {
-    pub kh: u64,
-    pub tgid: u32,
-    pub _pad: u32,
-}
-
-/// `KWHO` value: caller identity + call tallies (88B). First-seen
+/// `KWHO` value: caller identity + call tallies (112B). First-seen
 /// fields are insert-frozen; the hit path touches only `tid`/`comm`
 /// (last-writer), `calls`, `last_ns` — never `identity_present`
 /// (only the `BPF_NOEXIST` inserting lane carries the marker; the
@@ -378,6 +379,10 @@ pub struct VWho {
     pub last_ns: u64,
     pub identity_present: u32,
     pub _rsv: u32,
+    /// The name of the process: that of its first thread.
+    pub leader_comm: [u8; 16],
+    /// Where the call returns to, or 0.
+    pub caller: u64,
 }
 
 /// `KPARAMS` value: per-`kh` crypto parameters (16B).
@@ -389,7 +394,7 @@ pub struct VParams {
     pub max_keysize: u32,
 }
 
-/// `KCTX` key: accounting identity (32B, `repr(C)`, align 8).
+/// Key of `KCTX` and `KWHO`: accounting identity (48B, `repr(C)`, align 8).
 /// Twin: `KCtxKey` in `crates/kryprobe-abi/src/kcrypto_ctx.rs`.
 #[repr(C)]
 pub struct KCtxKey {
@@ -398,6 +403,54 @@ pub struct KCtxKey {
     pub tgid: u32,
     pub uid: u32,
     pub start_ns: u64,
+    /// Length of the key in use, or 0: none, or not known.
+    pub key_bytes: u32,
+    /// The error that the call returned, negative, or 0.
+    pub errno: i32,
+    /// Where the call returns to, or 0. One process can use an algorithm at one
+    /// place itself, and at another one as a part of a different algorithm.
+    pub caller: u64,
+}
+
+/// `KTFMKEY` value: the key that a transform has now. The algorithm guards
+/// against a new transform at the address of an old one.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VTfmKey {
+    pub alg: u64,
+    pub key_bytes: u32,
+    pub _pad: u32,
+}
+
+/// `KKEYAT` value: the way from a transform to the length of its key, which is
+/// in the memory of the driver. Userspace knows the structures.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VKeyAt {
+    /// Follow these pointers, one after the other: a driver can pass the work
+    /// to another transform. `NO_STEP` = there is none.
+    pub steps: [u32; 3],
+    /// From there to the memory of the driver.
+    pub memory: u32,
+    /// The driver uses that memory from the next multiple of this.
+    pub align: u32,
+    /// The length, from there.
+    pub length: u32,
+    /// The driver keeps so many keys of this length.
+    pub keys: u32,
+    /// The caller gives so many bytes more to the driver, for its nonces.
+    pub salt: u32,
+}
+const NO_STEP: u32 = u32::MAX;
+
+/// `KQUEUED` value: what the start of a request knows about it. After its end
+/// the request can be gone, if a driver has it in its queue.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VQueued {
+    pub tfm: u64,
+    pub alg: u64,
+    pub nbytes: u64,
 }
 
 /// Context counters (112B): `KCTX` value. Same fold semantics as
@@ -440,16 +493,18 @@ pub struct VKeyLen {
 
 // SAME numbers as the ABI mirrors + loader KCRYPTO_MAPS (duplication
 // deliberate + cited: a dims drift must fail here AND at load).
-const _: () = assert!(size_of::<KConfig>() == 124);
+const _: () = assert!(size_of::<KConfig>() == 132);
 const _: () = assert!(size_of::<KAgg>() == 260);
 const _: () = assert!(size_of::<VAgg>() == 120);
 const _: () = assert!(size_of::<KCtl>() == 48);
-const _: () = assert!(size_of::<KWhoKey>() == 16);
-const _: () = assert!(size_of::<VWho>() == 88);
+const _: () = assert!(size_of::<VWho>() == 112);
 const _: () = assert!(size_of::<VParams>() == 16);
-const _: () = assert!(size_of::<KCtxKey>() == 32);
+const _: () = assert!(size_of::<KCtxKey>() == 48);
 const _: () = assert!(size_of::<VCtx>() == 112);
 const _: () = assert!(size_of::<VKeyLen>() == 32);
+const _: () = assert!(size_of::<VTfmKey>() == 16);
+const _: () = assert!(size_of::<VKeyAt>() == 32);
+const _: () = assert!(size_of::<VQueued>() == 24);
 
 #[map]
 static KCFG: Array<KConfig> = Array::with_max_entries(1, 0);
@@ -464,7 +519,7 @@ static KIDN: HashMap<u64, u8> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 #[map]
 static KRING: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 #[map]
-static KWHO: PerCpuHashMap<KWhoKey, VWho> = PerCpuHashMap::with_max_entries(2048, 0);
+static KWHO: PerCpuHashMap<KCtxKey, VWho> = PerCpuHashMap::with_max_entries(2048, 0);
 #[map]
 static KSTACK: StackTrace = StackTrace::with_max_entries(1024, 0);
 #[map]
@@ -484,6 +539,16 @@ static KCALL: HashMap<u64, [u64; 2]> = HashMap::with_max_entries(16_384, 0);
 /// The transform of a `crypto_shash_tfm_digest` call that runs now, by task.
 #[map]
 static KOUTER: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
+/// The key of each transform whose key was set since the start.
+#[map]
+static KTFMKEY: HashMap<u64, VTfmKey> = HashMap::with_max_entries(16_384, 0);
+/// Where to find the length of a key that was set before, by row. Userspace
+/// fills it.
+#[map]
+static KKEYAT: HashMap<u64, VKeyAt> = HashMap::with_max_entries(4096, 0);
+/// Requests to drivers with a queue, from start to end, by task and request.
+#[map]
+static KQUEUED: HashMap<[u64; 2], VQueued> = HashMap::with_max_entries(4096, 0);
 /// The number of names that could not be allocated and have a row of their own.
 #[map]
 static KFAILED: Array<u64> = Array::with_max_entries(1, 0);
@@ -664,7 +729,9 @@ fn current_comm(dst: *mut u8) {
 struct Call {
     /// The program's context. Only for the call stack.
     ctx: *mut c_void,
-    /// The first argument, a pointer.
+    /// Where the call returns to, or 0 when unknown or of no use.
+    caller: u64,
+    /// The object of the call, a pointer: nearly always the first argument.
     first: u64,
     /// The other argument that this hook needs, or 0.
     second: u64,
@@ -675,17 +742,35 @@ struct Call {
 /// Which arguments a hook needs, by position, and where an fexit program finds
 /// the result: after the arguments.
 struct Shape {
+    first: usize,
     second: Option<usize>,
     result: usize,
+    /// The hook counts calls in rows, which name the caller.
+    has_rows: bool,
 }
 
 const fn shape(second: Option<usize>, result: usize) -> Shape {
-    Shape { second, result }
+    Shape {
+        first: 0,
+        second,
+        result,
+        has_rows: true,
+    }
 }
 
 /// Only the request, the descriptor or the transform.
 const fn first_of(arguments: usize) -> Shape {
     shape(None, arguments)
+}
+
+/// Only the second argument, of a function without a result and without rows.
+const fn only_second() -> Shape {
+    Shape {
+        first: 1,
+        second: None,
+        result: 1,
+        has_rows: false,
+    }
 }
 
 /// Reads word `index` of the program's context.
@@ -696,12 +781,25 @@ fn context_word(ctx: *mut c_void, index: usize) -> u64 {
     unsafe { ctx.cast::<u64>().add(index).read_volatile() }
 }
 
+/// The kernel calls fexit programs from a function of its own, which keeps the
+/// result right below its frame. The frame begins with two words: the frame
+/// pointer of the caller, and where it returns to, in the hooked function.
+/// Then comes where that one returns to. A kernel that follows frame pointers
+/// leaves this caller out of its stacks.
+const CALLER_WORDS: usize = 3;
+
 /// An fexit program: arguments and result are the words of its context.
 #[inline(always)]
 fn fexit_call(ctx: *mut c_void, shape: &Shape) -> Call {
+    let caller = if shape.has_rows {
+        read_u64(unsafe { ctx.cast::<u64>().add(shape.result + CALLER_WORDS) } as u64)
+    } else {
+        0
+    };
     Call {
         ctx,
-        first: context_word(ctx, 0),
+        caller,
+        first: context_word(ctx, shape.first),
         second: match shape.second {
             Some(position) => context_word(ctx, position),
             None => 0,
@@ -739,9 +837,11 @@ fn session_cookie(ctx: *mut c_void) -> *mut u64 {
 }
 
 /// `struct pt_regs` of x86-64 in words: the registers of the first, second and
-/// third argument, and of the result.
+/// third argument, and of the result. At the end of a call the last one is where
+/// it returns to.
 const REG_ARGUMENTS: [usize; 3] = [14, 13, 12];
 const REG_RESULT: usize = 10;
+const REG_INSTRUCTION: usize = 16;
 
 /// A `kprobe.session` program at the start of a call: the registers change
 /// until its end, so it keeps the arguments. One fits into the cookie. Two go
@@ -750,7 +850,7 @@ const REG_RESULT: usize = 10;
 #[inline(always)]
 fn session_start(ctx: *mut c_void, shape: &Shape) {
     let cookie = session_cookie(ctx);
-    let first = context_word(ctx, REG_ARGUMENTS[0]);
+    let first = context_word(ctx, REG_ARGUMENTS[shape.first]);
     match shape.second {
         // SAFETY: the kernel gives every run of the program this word.
         None => unsafe { cookie.write(first) },
@@ -768,6 +868,7 @@ fn session_end(ctx: *mut c_void, shape: &Shape) -> Call {
     let cookie = session_cookie(ctx);
     let mut call = Call {
         ctx,
+        caller: context_word(ctx, REG_INSTRUCTION),
         first: 0,
         second: 0,
         ret: context_word(ctx, REG_RESULT),
@@ -925,22 +1026,6 @@ fn classify_ctx(task_flags: u32, pf_kthread: u32) -> u8 {
     }
 }
 
-/// Chase `req -> base -> tfm -> __crt_alg` for request-shaped args.
-/// `base_off` is `sk_req_base` for skcipher; AEAD/ahash pass literal 0
-/// for `base` (first member — host-BTF-verified: `aead_request.base` @ 0
-/// and `ahash_request.base` @ 0 on `/sys/kernel/btf/vmlinux`; C3: the
-/// loader asserts 0-ness from live BTF at resolve time and the suite
-/// re-verifies). Returns 0 when the chain breaks (skip).
-#[inline(always)]
-fn chase_req(req: u64, base_off: u32, async_tfm: u32, tfm_alg: u32) -> u64 {
-    let base = req.wrapping_add(base_off as u64);
-    let tfm = read_u64(base.wrapping_add(async_tfm as u64));
-    if tfm == 0 {
-        return 0;
-    }
-    read_u64(tfm.wrapping_add(tfm_alg as u64))
-}
-
 /// Chase a live `tfm -> __crt_alg` (the shash sites add the KCFG `shash_base` to the
 /// `shash_desc.tfm` pointer first — `crypto_shash.base` is @ 0 on 7.0
 /// but @ 8 on 6.12, so the shash pointer is NOT the `crypto_tfm`
@@ -957,9 +1042,9 @@ fn chase_tfm(tfm: u64, tfm_alg: u32) -> u64 {
 
 /// Chase `req -> base -> tfm` (the `crypto_tfm` base pointer) for
 /// request-shaped args (v0.5.0 P3: the AEAD legs need the base
-/// itself — for the base→frontend authsize denormalization — not
-/// just the `__crt_alg` [`chase_req`] returns). Same link, same
-/// first-member `base` @ 0 contract as [`chase_req`]. 0 = skip.
+/// itself — for the base→frontend authsize denormalization). The loader
+/// checks that `base` is the first member of `aead_request` and
+/// `ahash_request`. 0 = skip.
 #[inline(always)]
 fn chase_req_tfm(req: u64, async_tfm: u32) -> u64 {
     read_u64(req.wrapping_add(async_tfm as u64))
@@ -1496,7 +1581,7 @@ fn ctx_overflow_path(prog: u32, kh: u64, head: u64, lens: u64, now: u64) {
     }
 }
 
-/// Build the 32B `KCtxKey` for row hash `kh` (event-time cgroup,
+/// Build the `KCtxKey` for row hash `kh` (event-time cgroup,
 /// tgid, uid, kernel lifetime discriminator — zeros when unreadable,
 /// each its own bucket). Single definition shared by [`ctx_record`]
 /// (phase 1) and the AEAD phase-2 tail update (v0.5.0 P3 —
@@ -1512,9 +1597,21 @@ fn ctx_overflow_path(prog: u32, kh: u64, head: u64, lens: u64, now: u64) {
 ///
 /// # Safety
 ///
-/// `key_slot` must span 32 exclusive, 8-aligned stack bytes.
+/// `key_slot` must span 48 exclusive, 8-aligned stack bytes.
 #[inline(always)]
-fn build_ctx_key(kh: u64, ctx_class: u8, key_slot: *mut KCtxKey) {
+fn build_ctx_key(
+    kh: u64,
+    ctx_class: u8,
+    key_bytes: u32,
+    errno: i32,
+    caller: u64,
+    key_slot: *mut KCtxKey,
+) {
+    unsafe {
+        core::ptr::addr_of_mut!((*key_slot).caller).write(caller);
+        core::ptr::addr_of_mut!((*key_slot).key_bytes).write(key_bytes);
+        core::ptr::addr_of_mut!((*key_slot).errno).write(errno);
+    }
     if ctx_class == KCTX_SOFTIRQ {
         unsafe {
             core::ptr::addr_of_mut!((*key_slot).kh).write(kh);
@@ -1560,7 +1657,7 @@ fn build_ctx_key(kh: u64, ctx_class: u8, key_slot: *mut KCtxKey) {
 ///
 /// # Safety
 ///
-/// `key_slot` must be the start of 32 stack bytes, aligned to 8, that nobody
+/// `key_slot` must be the start of 48 stack bytes, aligned to 8, that nobody
 /// uses any more.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -1568,6 +1665,9 @@ unsafe fn ctx_record(
     prog: u32,
     kh: u64,
     ctx_class: u8,
+    key_bytes: u32,
+    errno: i32,
+    caller: u64,
     now: u64,
     nbytes: u64,
     res: u8,
@@ -1575,7 +1675,7 @@ unsafe fn ctx_record(
     lens: u64,
     key_slot: *mut KCtxKey,
 ) {
-    build_ctx_key(kh, ctx_class, key_slot);
+    build_ctx_key(kh, ctx_class, key_bytes, errno, caller, key_slot);
     // SAFETY: fully initialized above.
     match ctx_row(unsafe { &*key_slot }) {
         Some(row) => unsafe { update_ctx_slot(row, nbytes, now, res) },
@@ -1626,11 +1726,27 @@ unsafe fn update_aead_tail(slot: *mut VCtx, lens: &AeadLens) {
     }
 }
 
+/// Copies the name of a task, in words: the compiler makes a call of a copy of
+/// bytes.
+///
+/// # Safety
+///
+/// `to` must be writable and aligned to 8.
+#[inline(always)]
+unsafe fn copy_name(name: &[u64; 2], to: *mut [u8; 16]) {
+    let to = to.cast::<u64>();
+    // SAFETY: 16 bytes.
+    unsafe {
+        to.write(name[0]);
+        to.add(1).write(name[1]);
+    }
+}
+
 /// In-place per-CPU who-lane update (current CPU's copy, exclusive):
 /// first-touch stamps `first_ns` when the lane was fresh (`calls == 0`
 /// — the insert value carries `calls == 0`, and the kernel zeroes
-/// non-inserting lanes); `tid`/`comm` refresh last-writer; identity
-/// fields are insert-frozen. MUST NOT touch `identity_present` (or
+/// non-inserting lanes); `tid` and both names refresh last-writer (a
+/// process can start another program); identity fields are insert-frozen. MUST NOT touch `identity_present` (or
 /// any identity field): a secondary lane — including a losing
 /// `BPF_NOEXIST` racer's lane — stays unmarked even after count
 /// updates, so the fold keeps sourcing identity from the unique
@@ -1640,7 +1756,7 @@ unsafe fn update_aead_tail(slot: *mut VCtx, lens: &AeadLens) {
 ///
 /// `slot` must be a live per-CPU map value pointer for this CPU.
 #[inline(always)]
-unsafe fn update_who_slot(slot: *mut VWho, tid: u32, comm: &[u8; 16], now: u64) {
+unsafe fn update_who_slot(slot: *mut VWho, pid_tgid: u64, comm: &[u64; 2], now: u64) {
     unsafe {
         let calls = core::ptr::addr_of_mut!((*slot).calls);
         let was = *calls;
@@ -1649,15 +1765,13 @@ unsafe fn update_who_slot(slot: *mut VWho, tid: u32, comm: &[u8; 16], now: u64) 
             core::ptr::addr_of_mut!((*slot).first_ns).write(now);
         }
         core::ptr::addr_of_mut!((*slot).last_ns).write(now);
-        core::ptr::addr_of_mut!((*slot).tid).write(tid);
-        let mut dst = core::ptr::addr_of_mut!((*slot).comm).cast::<u8>();
-        let mut src = comm as *const [u8; 16] as *const u8;
-        let mut i = 0u32;
-        while i < 16 {
-            dst.write(*src);
-            dst = dst.add(1);
-            src = src.add(1);
-            i += 1;
+        core::ptr::addr_of_mut!((*slot).tid).write(pid_tgid as u32);
+        copy_name(comm, core::ptr::addr_of_mut!((*slot).comm));
+        let process = core::ptr::addr_of_mut!((*slot).leader_comm);
+        if pid_tgid as u32 == (pid_tgid >> 32) as u32 {
+            copy_name(comm, process);
+        } else {
+            chase_leader(process);
         }
     }
 }
@@ -1695,6 +1809,26 @@ unsafe fn chase_parent(base: *mut VWho) {
     }
 }
 
+/// The name of the process, that of its first thread: this one is another.
+///
+/// # Safety
+///
+/// `name` must be 16 writable bytes.
+#[inline(always)]
+unsafe fn chase_leader(name: *mut [u8; 16]) {
+    if let Some(row) = KCFG.get(0)
+        && row.parent_ok != 0
+        && row.gl_ok != 0
+    {
+        // SAFETY: helper with no pointer arguments.
+        let task = unsafe { bpf_get_current_task() };
+        let leader = read_u64(task.wrapping_add(row.task_group_leader_off as u64));
+        if task != 0 && leader != 0 {
+            let _ = read_comm(leader.wrapping_add(row.task_comm as u64), name.cast::<u8>());
+        }
+    }
+}
+
 /// Who-miss upsert (1A-M8): populate the identity value at `base`
 /// (comm/tid/uid/cgroup, parent chase, stack id, zero tallies, the
 /// `identity_present` marker) and insert with `calls == 0` (the
@@ -1707,7 +1841,7 @@ unsafe fn chase_parent(base: *mut VWho) {
 ///
 /// # Safety
 ///
-/// `base` must span a writable `VWho` (the scratch head); `wkey` and
+/// `base` must span a writable `VWho` (the scratch head); `key` and
 /// `comm` must be live across the call.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -1715,25 +1849,17 @@ unsafe fn who_upsert(
     prog: u32,
     base: *mut VWho,
     ctx: *mut c_void,
-    wkey: &KWhoKey,
+    key: &KCtxKey,
     named: bool,
-    tid: u32,
-    comm: &[u8; 16],
+    pid_tgid: u64,
+    comm: &[u64; 2],
     now: u64,
 ) {
     // SAFETY: every field written below before any read/insert
-    // (`scratch` contract: `VWho` @ 0 spans 88 bytes).
+    // (`scratch` contract: `VWho` @ 0 spans 112 bytes).
     unsafe {
-        let mut dst = core::ptr::addr_of_mut!((*base).comm).cast::<u8>();
-        let mut src = comm as *const [u8; 16] as *const u8;
-        let mut i = 0u32;
-        while i < 16 {
-            dst.write(*src);
-            dst = dst.add(1);
-            src = src.add(1);
-            i += 1;
-        }
-        core::ptr::addr_of_mut!((*base).tid).write(tid);
+        copy_name(comm, core::ptr::addr_of_mut!((*base).comm));
+        core::ptr::addr_of_mut!((*base).tid).write(pid_tgid as u32);
         // SAFETY: helpers with no pointer arguments (results used
         // inline: no temporary survives to the frame).
         if named {
@@ -1754,6 +1880,9 @@ unsafe fn who_upsert(
             j += 1;
         }
         core::ptr::addr_of_mut!((*base).ppid).write_volatile(0);
+        let leader = core::ptr::addr_of_mut!((*base).leader_comm).cast::<u64>();
+        leader.write_volatile(0);
+        leader.add(1).write_volatile(0);
         if named {
             chase_parent(base);
         }
@@ -1773,6 +1902,7 @@ unsafe fn who_upsert(
             stack = bpf_get_stackid(ctx, stack_map, BPF_F_FAST_STACK_CMP | 1);
         }
         core::ptr::addr_of_mut!((*base).stack).write(stack as i32);
+        core::ptr::addr_of_mut!((*base).caller).write(key.caller);
         // Zero tallies + stamps: the percpu insert lands this
         // value on the inserting lane only (the kernel zeroes the
         // rest), so idle lanes hold calls == 0 with zero stamps
@@ -1792,10 +1922,10 @@ unsafe fn who_upsert(
     }
     // SAFETY: fully initialized above.
     let who_ref: &VWho = unsafe { &*base };
-    let _ = KWHO.insert(wkey, who_ref, BPF_NOEXIST);
-    match KWHO.get_ptr_mut(wkey) {
+    let _ = KWHO.insert(key, who_ref, BPF_NOEXIST);
+    match KWHO.get_ptr_mut(key) {
         Some(filled) => unsafe {
-            update_who_slot(filled, tid, comm, now);
+            update_who_slot(filled, pid_tgid, comm, now);
         },
         None => {
             who_drops_inc(prog);
@@ -1810,7 +1940,7 @@ unsafe fn who_upsert(
 ///
 /// # Safety
 ///
-/// `scratch` @ 0 must span 88 writable bytes; the who init value
+/// `scratch` @ 0 must span 112 writable bytes; the who init value
 /// there must be dead (copied into the map by the insert).
 #[inline(always)]
 unsafe fn record_params(prog: u32, scratch: *mut u8, kh: u64, alg: u64) {
@@ -1819,7 +1949,7 @@ unsafe fn record_params(prog: u32, scratch: *mut u8, kh: u64, alg: u64) {
         && row.params_ok != 0
         && KPARAMS.get_ptr(kh).is_none()
     {
-        // SAFETY: `scratch` @ 0 spans 88 bytes; the who init
+        // SAFETY: `scratch` @ 0 spans 112 bytes; the who init
         // value above is dead (copied into the map by the
         // insert).
         unsafe {
@@ -1856,26 +1986,30 @@ fn record_kerr(prog: u32, kh: u64, kerr: i32) {
     }
 }
 
-/// Record one caller-attribution observation (row hash `kh`,
-/// precomputed): per-(`kh`, `tgid`) first-seen identity insert or hit
-/// update, plus the per-`kh` first-errno (`KERR`) + crypto-params
-/// (`KPARAMS`) rows.
+/// Places in the slot of `observe()` behind a `VWho`.
+const KEY_AT: usize = size_of::<VWho>();
+const COMM_AT: usize = KEY_AT + size_of::<KCtxKey>();
+
+/// Record who made one call: first-seen identity insert or hit update in
+/// `KWHO`, under the key of the row in `KCTX` that counted it, plus the
+/// per-`kh` first-errno (`KERR`) + crypto-params (`KPARAMS`) rows.
 ///
 /// Runs AFTER the agg update + first-seen gate: a who-path failure
 /// (map-full insert loss) counts `who_drops` and returns, never
 /// disturbing the already-recorded aggregate observation. Identity
 /// chases (parent, stack, params) run on miss only, never per event.
 ///
-/// `scratch` is the slot of `observe()`, carved as `VWho` @ 0 (88B miss init, then
+/// `scratch` is the slot of `observe()`, carved as `VWho` @ 0 (112B miss init, then
 /// `VParams` @ 0 — disjoint: the who insert copies the value into the
-/// map first), `KWhoKey` @ 88, `comm` @ 104 (120B used exactly). No
+/// map first), the key @ [`KEY_AT`], `comm` @ [`COMM_AT`]. No
 /// separate allocas: the 512B frame fits no more slots (every
 /// `let`-bound pointer/temporary below is one the backend keeps —
 /// bind nothing cheaply recomputed).
 ///
 /// # Safety
 ///
-/// `scratch` must span 120 exclusive stack bytes, 8-aligned.
+/// `scratch` must span 176 exclusive stack bytes, 8-aligned, with a key at
+/// [`KEY_AT`].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn who_record(
@@ -1891,32 +2025,24 @@ fn who_record(
     let named = ctx_class != KCTX_SOFTIRQ;
     // SAFETY: helper with no pointer arguments.
     let pid_tgid = if named { bpf_get_current_pid_tgid() } else { 0 };
-    let tgid = (pid_tgid >> 32) as u32;
-    let tid = pid_tgid as u32;
-    // SAFETY: `scratch` spans 120 bytes; the key/comm carves below are
-    // inside it (88..120), disjoint from the `VWho` head.
-    let wkey_ptr = unsafe { scratch.add(88) } as *mut KWhoKey;
-    unsafe {
-        core::ptr::addr_of_mut!((*wkey_ptr).kh).write(kh);
-        core::ptr::addr_of_mut!((*wkey_ptr).tgid).write(tgid);
-        core::ptr::addr_of_mut!((*wkey_ptr)._pad).write_volatile(0);
-    }
-    // SAFETY: fully initialized above.
-    let wkey: &KWhoKey = unsafe { &*wkey_ptr };
+    // SAFETY: `ctx_record` filled it.
+    let key: &KCtxKey = unsafe { &*scratch.add(KEY_AT).cast::<KCtxKey>() };
+    // SAFETY: 16 bytes behind the key, aligned to 8.
+    let comm = unsafe { scratch.add(COMM_AT) }.cast::<[u64; 2]>();
     if named {
-        current_comm(unsafe { scratch.add(104) });
+        current_comm(comm.cast::<u8>());
     } else {
-        // SAFETY: the comm carve, 16 bytes, 8-aligned.
+        // SAFETY: as above.
         unsafe {
-            scratch.add(104).cast::<u64>().write_volatile(0);
-            scratch.add(112).cast::<u64>().write_volatile(0);
+            comm.cast::<u64>().write_volatile(0);
+            comm.cast::<u64>().add(1).write_volatile(0);
         }
     }
     // SAFETY: `current_comm` writes all 16 bytes.
-    let comm: &[u8; 16] = unsafe { &*(scratch.add(104) as *const [u8; 16]) };
-    if let Some(found) = KWHO.get_ptr_mut(wkey) {
+    let comm = unsafe { &*comm };
+    if let Some(found) = KWHO.get_ptr_mut(key) {
         unsafe {
-            update_who_slot(found, tid, comm, now);
+            update_who_slot(found, pid_tgid, comm, now);
         }
     } else {
         // Miss: populate the identity + insert (`who_upsert`), then
@@ -1924,11 +2050,11 @@ fn who_record(
         // into the map when the scratch head is reused.
         let base = scratch as *mut VWho;
         // SAFETY: `base` is the scratch head (a writable `VWho`);
-        // `wkey`/`comm` carves are live across the call.
+        // the `key`/`comm` carves are live across the call.
         unsafe {
-            who_upsert(prog, base, ctx, wkey, named, tid, comm, now);
+            who_upsert(prog, base, ctx, key, named, pid_tgid, comm, now);
         }
-        // SAFETY: scratch @ 0 spans 88 bytes; the who init value is
+        // SAFETY: scratch @ 0 spans 112 bytes; the who init value is
         // dead (copied into the map by the insert above).
         unsafe {
             record_params(prog, scratch, kh, alg);
@@ -1967,6 +2093,69 @@ fn observe_queued_unattributed(prog: u32, nbytes: u64) -> i32 {
     }
     qskip_inc(prog);
     0
+}
+
+/// Keeps the length of the key that a transform got, for the rows of its calls.
+/// After a failed `setkey` the kernel refuses to use the transform.
+#[inline(always)]
+fn key_was_set(tfm: u64, alg: u64, key_bytes: u32, ret: i32) {
+    if ret == 0 {
+        let key = VTfmKey {
+            alg,
+            key_bytes,
+            _pad: 0,
+        };
+        // Without a free place the length stays unknown.
+        let _ = KTFMKEY.insert(tfm, key, 0);
+    } else {
+        let _ = KTFMKEY.remove(tfm);
+    }
+}
+
+/// The length of the key that `tfm` uses, 0 if it has none or nobody knows. If
+/// the key is older than the capture, only its length is read from the memory
+/// of the driver, never the key.
+#[inline(always)]
+fn key_length(fam: u8, tfm: u64, alg: u64, kh: u64) -> u32 {
+    if tfm == 0 {
+        return 0;
+    }
+    if let Some(key) = KTFMKEY.get_ptr(tfm) {
+        // SAFETY: a live element of a map.
+        let (of, length) = unsafe { ((*key).alg, (*key).key_bytes) };
+        if of == alg {
+            return length;
+        }
+    }
+    // Only for ciphers. The kernel lets no fexit program calculate like this
+    // with a transform that is an argument of the hooked function.
+    if fam != KFAM_SK && fam != KFAM_AEAD {
+        return 0;
+    }
+    let Some(at) = KKEYAT.get_ptr(kh) else {
+        return 0;
+    };
+    // SAFETY: a live element of a map; nobody changes it.
+    let at = unsafe { &*at };
+    let mut place = tfm;
+    for step in at.steps {
+        if step != NO_STEP {
+            place = read_u64(place.wrapping_add(step as u64));
+            if place == 0 {
+                return 0;
+            }
+        }
+    }
+    let mask = (at.align as u64).wrapping_sub(1);
+    let memory = place.wrapping_add(at.memory as u64).wrapping_add(mask) & !mask;
+    let length = read_u32(memory.wrapping_add(at.length as u64));
+    if !matches!(length, 16 | 24 | 32) {
+        // No AES key: the memory does not look as expected.
+        return 0;
+    }
+    let length = length.wrapping_mul(at.keys).wrapping_add(at.salt);
+    key_was_set(tfm, alg, length, 0);
+    length
 }
 
 /// Fill the 260B `KAgg` key bytes at `base` (volatile-zeroed,
@@ -2132,9 +2321,11 @@ fn observe(
     cra_src: u64,
     drv_src: u64,
     cfg: &Cfg,
+    tfm: u64,
     alg: u64,
-    kerr: i32,
+    ret: i32,
     ctx: *mut c_void,
+    caller: u64,
 ) -> i32 {
     // The only large thing on the stack: first the key with both names, 260
     // bytes, later the keys and values of the other tables.
@@ -2175,6 +2366,7 @@ fn observe(
     };
     // SAFETY: a live value of this CPU.
     unsafe { update_slot(row, nbytes, now, res) };
+    let errno = kerr_for_res(res, ret);
     // The names are in the map now. From here on `slot` is room for other keys
     // and values: the borrow of `key_ref` has ended.
     // SAFETY: 264 stack bytes, aligned to 8.
@@ -2183,12 +2375,15 @@ fn observe(
             prog,
             kh,
             ctx_class,
+            key_length(fam, tfm, alg, kh),
+            errno,
+            caller,
             now,
             nbytes,
             res,
             head,
             lens,
-            slot.as_mut_ptr().cast::<KCtxKey>(),
+            slot.as_mut_ptr().cast::<u8>().add(KEY_AT).cast::<KCtxKey>(),
         );
     }
     // First-seen gate: exactly one `IDENT` per identity (the `is_ok`
@@ -2209,12 +2404,8 @@ fn observe(
     }
     // Caller attribution, after the agg update + first-seen gate (never
     // disturbs them: who-path loss counts `who_drops` only).
-    // KERR holds first ERRORS only (tier-2 MAJOR#4 — the shared
-    // `kerr_for_res`: only ERR returns reach `record_kerr`, on
-    // every leg).
-    let kerr = kerr_for_res(res, kerr);
-    // SAFETY: `slot` spans 264 stack bytes, aligned to 8, and the key of the
-    // caller in it is copied.
+    // SAFETY: `slot` spans 264 stack bytes, aligned to 8, with the key of the
+    // caller.
     who_record(
         prog,
         ctx,
@@ -2222,7 +2413,7 @@ fn observe(
         ctx_class,
         now,
         alg,
-        kerr,
+        errno,
         slot.as_mut_ptr().cast::<u8>(),
     );
     0
@@ -2285,7 +2476,7 @@ fn load_cfg() -> Option<Cfg> {
 }
 
 // ---------------------------------------------------------------------------
-// Programs (23 fexit points: 9 core + 12 route + 2 aeadlen twins;
+// Programs (25 fexit points: 9 core + 14 route + 2 aeadlen twins;
 // section suffix = attach entry; each twin carries its own
 // `_len`-suffixed section (same-named sections merge at link time),
 // matched to its main leg's validated symbol by the loader)
@@ -2347,7 +2538,7 @@ fn kcrypto_alloc_inner(call: Call) -> i32 {
     // pattern `who_record` already uses): the per-event `Cfg`
     // stays 56B and no other leg pays for the alloc gate.
     let params_ok = KCFG.get(0).map(|row| row.params_ok != 0).unwrap_or(false);
-    let alg = if res == KRES_ERR || !params_ok {
+    let tfm = if res == KRES_ERR || !params_ok {
         0
     } else {
         let frontend: u64 = call.second;
@@ -2356,7 +2547,7 @@ fn kcrypto_alloc_inner(call: Call) -> i32 {
         // nonzero alg) instead of degrading to a `ret + 0` chase —
         // 0 is a valid chase base only when actually read.
         match try_read_u32(frontend.wrapping_add(cfg.type_tfmsize_off as u64)) {
-            Some(t) => chase_tfm(ret.wrapping_add(t as u64), cfg.tfm_alg),
+            Some(t) => ret.wrapping_add(t as u64),
             None => 0,
         }
     };
@@ -2369,316 +2560,306 @@ fn kcrypto_alloc_inner(call: Call) -> i32 {
         name,
         0,
         &cfg,
-        alg,
+        0,
+        chase_tfm(tfm, cfg.tfm_alg),
         kerr,
         call.ctx,
+        call.caller,
     )
 }
 
+/// Where a request keeps its transform and the length of its data.
+struct Request {
+    /// `crypto_async_request` in the request.
+    base: u32,
+    /// The length, if the operation takes data.
+    length: Option<u32>,
+}
+
+#[inline(always)]
+fn skcipher(cfg: &Cfg) -> Request {
+    Request {
+        base: cfg.sk_req_base,
+        // The loader checks that it is the first member.
+        length: Some(0),
+    }
+}
+
+#[inline(always)]
+fn aead(cfg: &Cfg) -> Request {
+    Request {
+        base: 0,
+        length: Some(cfg.aead_cryptlen_off),
+    }
+}
+
+#[inline(always)]
+fn ahash(cfg: &Cfg) -> Request {
+    Request {
+        base: 0,
+        length: Some(cfg.ahash_nbytes_off),
+    }
+}
+
+/// `nbytes` of the request belongs to an earlier or a later call.
+#[inline(always)]
+fn ahash_without_data(_cfg: &Cfg) -> Request {
+    Request {
+        base: 0,
+        length: None,
+    }
+}
+
+impl Request {
+    #[inline(always)]
+    fn length_of(&self, req: u64) -> u64 {
+        match self.length {
+            Some(offset) => read_u32(req.wrapping_add(offset as u64)) as u64,
+            None => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn tfm_of(&self, req: u64, cfg: &Cfg) -> u64 {
+        chase_req_tfm(req.wrapping_add(self.base as u64), cfg.async_tfm)
+    }
+}
+
+/// `CRYPTO_ALG_ASYNC` (`linux/crypto.h`): the driver can queue a request.
+const CRYPTO_ALG_ASYNC: u32 = 0x80;
+
+/// Whether the driver of `alg` can queue a request.
+#[inline(always)]
+fn can_queue(alg: u64) -> bool {
+    match KCFG.get(0) {
+        Some(row) if row.alg_flags_off != 0 => {
+            read_u32(alg.wrapping_add(row.alg_flags_off as u64)) & CRYPTO_ALG_ASYNC != 0
+        }
+        _ => false,
+    }
+}
+
+/// Runs when a request starts. When its function returns, a driver with a queue
+/// may already have completed it, and its owner may have freed it. So whatever
+/// is needed of it is read now.
+#[inline(always)]
+fn request_starts(req: u64, place: impl Fn(&Cfg) -> Request) {
+    let Some(cfg) = load_cfg() else {
+        return;
+    };
+    let place = place(&cfg);
+    let tfm = place.tfm_of(req, &cfg);
+    let alg = chase_tfm(tfm, cfg.tfm_alg);
+    if alg == 0 || !can_queue(alg) {
+        return;
+    }
+    let queued = VQueued {
+        tfm,
+        alg,
+        nbytes: place.length_of(req),
+    };
+    // Without a free place a queued request counts without its name.
+    let _ = KQUEUED.insert([running(), req], queued, 0);
+}
+
+/// Counts a call that got a request, in the row of `fam` and `op`.
+#[inline(always)]
+fn request_ends(prog: u32, fam: u8, op: u8, call: Call, place: impl Fn(&Cfg) -> Request) {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(prog, KDROPS_CFG);
+        return;
+    };
+    let req = call.first;
+    if req == 0 {
+        drop_inc(prog, KDROPS_ARGNULL);
+        return;
+    }
+    let res = classify_ret(call.ret as i32);
+    let place = place(&cfg);
+    let started = [running(), req];
+    // Nothing reads a queued request here: see `request_starts`.
+    let mut nbytes = nbytes_for_res(res, || place.length_of(req));
+    let mut tfm = chase_for_res(res, || place.tfm_of(req, &cfg));
+    let mut alg = chase_tfm(tfm, cfg.tfm_alg);
+    if res == KRES_QUEUED {
+        let Some(queued) = KQUEUED.get_ptr(started) else {
+            observe_queued_unattributed(prog, nbytes);
+            return;
+        };
+        // SAFETY: a live element; only this task writes it.
+        unsafe {
+            tfm = (*queued).tfm;
+            alg = (*queued).alg;
+            nbytes = (*queued).nbytes;
+        }
+        let _ = KQUEUED.remove(started);
+    } else if alg == 0 {
+        drop_inc(prog, KDROPS_CHASE);
+        return;
+    } else if can_queue(alg) {
+        let _ = KQUEUED.remove(started);
+    }
+    observe(
+        prog,
+        fam,
+        op,
+        res,
+        nbytes,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        tfm,
+        alg,
+        call.ret as i32,
+        call.ctx,
+        call.caller,
+    );
+}
+
+/// Counts a call that always ends its work before it returns. `tfm` finds the
+/// `crypto_tfm`, or 0.
+#[inline(always)]
+fn transform_ends(prog: u32, fam: u8, op: u8, call: Call, tfm: impl Fn(&Cfg, u64) -> u64) {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(prog, KDROPS_CFG);
+        return;
+    };
+    if call.first == 0 {
+        drop_inc(prog, KDROPS_ARGNULL);
+        return;
+    }
+    let tfm = tfm(&cfg, call.first);
+    let alg = chase_tfm(tfm, cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(prog, KDROPS_CHASE);
+        return;
+    }
+    observe(
+        prog,
+        fam,
+        op,
+        classify_sync_ret(call.ret as i32),
+        // The length is an `unsigned int`: the upper half of the register can
+        // hold anything. Without a length this is 0.
+        call.second & 0xffff_ffff,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        tfm,
+        alg,
+        call.ret as i32,
+        call.ctx,
+        call.caller,
+    );
+}
+
+/// `crypto_shash` to its `crypto_tfm`. The distance differs between kernels.
+#[inline(always)]
+fn of_shash(cfg: &Cfg, shash: u64) -> u64 {
+    shash.wrapping_add(cfg.shash_base as u64)
+}
+
+/// `shash_desc` to the `crypto_tfm`: the loader checks that `tfm` is its first
+/// member.
+#[inline(always)]
+fn of_shash_desc(cfg: &Cfg, desc: u64) -> u64 {
+    match read_u64(desc) {
+        0 => 0,
+        shash => of_shash(cfg, shash),
+    }
+}
+
+/// `crypto_akcipher` to its `crypto_tfm`.
+#[inline(always)]
+fn of_akcipher(cfg: &Cfg, tfm: u64) -> u64 {
+    tfm.wrapping_add(cfg.akcipher_base as u64)
+}
+
+/// `crypto_rng` is its `crypto_tfm`: the loader checks it.
+#[inline(always)]
+fn of_rng(_cfg: &Cfg, tfm: u64) -> u64 {
+    tfm
+}
+
 hook!(
-    /// `crypto_destroy_tfm(mem, tfm)` exit cannot establish a live transform.
-    /// A final release already freed it; even a successful probe read could
-    /// return recycled storage. Zeroing before free does not preserve zeroes
-    /// after free (6.12 reproduced a nonzero chase followed by a name fault).
-    /// Retain the attached boundary and its explicit skip count, without
-    /// reading either argument or target memory. C1 remains fexit-only; C7
-    /// supplies no destroy identity or return-value observation.
+    /// `crypto_destroy_tfm(mem, tfm)`: the transform is gone, so nothing of it
+    /// may be read, and there is no row. Its address, only a number here,
+    /// removes the length of its key.
     "crypto_destroy_tfm",
     kcrypto_destroy,
     KPROG_DESTROY,
-    first_of(0),
+    only_second(),
     kcrypto_destroy_inner
 );
 
 #[inline(always)]
-fn kcrypto_destroy_inner(_call: Call) -> i32 {
-    if load_cfg().is_none() {
-        drop_inc(KPROG_DESTROY, KDROPS_CFG);
-        return 0;
-    }
-    // Separately keyed expected exclusion, not a measured operation loss.
-    drop_inc(KPROG_DESTROY, KDROPS_DESTROY);
-    0
+fn kcrypto_destroy_inner(call: Call) {
+    let _ = KTFMKEY.remove(call.first);
+    // Counted on its own: this is no lost operation.
+    let site = match load_cfg() {
+        Some(_) => KDROPS_DESTROY,
+        None => KDROPS_CFG,
+    };
+    drop_inc(KPROG_DESTROY, site);
 }
 
 hook!(
-    /// `crypto_skcipher_encrypt(req)` exit: `cryptlen` @ 0 bytes (first member
-    /// — host-BTF-verified: `skcipher_request.cryptlen` @ 0 on
-    /// `/sys/kernel/btf/vmlinux`; C3: the loader asserts 0-ness from live BTF
-    /// at resolve time and the suite re-verifies).
+    /// `crypto_skcipher_encrypt(req)`
     "crypto_skcipher_encrypt",
     kcrypto_skenc,
     KPROG_SKENC,
     first_of(1),
-    kcrypto_skenc_inner
+    |call| request_ends(KPROG_SKENC, KFAM_SK, KOP_ENC, call, skcipher),
+    |req| request_starts(req, skcipher),
+    || ()
 );
 
-#[inline(always)]
-fn kcrypto_skenc_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_SKENC, KDROPS_CFG);
-        return 0;
-    };
-    let req: u64 = call.first;
-    if req == 0 {
-        drop_inc(KPROG_SKENC, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    // Classify FIRST (tier-2 C5 MAJOR): these are raw APIs
-    // returning the provider status directly (`crypto/skcipher.c`,
-    // 7.4 tree) — on QUEUED the request lifetime at fexit is
-    // unproven (completion can even free the request storage),
-    // so BOTH the length read and the chase are gated behind
-    // the shared lazy pins and the queued observation counts
-    // unattributed with zero bytes.
-    let res = classify_ret(ret as i32);
-    let nbytes = nbytes_for_res(res, || read_u32(req) as u64);
-    let alg = chase_for_res(res, || {
-        chase_req(req, cfg.sk_req_base, cfg.async_tfm, cfg.tfm_alg)
-    });
-    if alg == 0 {
-        if res == KRES_QUEUED {
-            return observe_queued_unattributed(KPROG_SKENC, nbytes);
-        }
-        drop_inc(KPROG_SKENC, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_SKENC,
-        KFAM_SK,
-        KOP_ENC,
-        res,
-        nbytes,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_skcipher_decrypt(req)` exit: `cryptlen` @ 0 bytes (first member).
+    /// `crypto_skcipher_decrypt(req)`
     "crypto_skcipher_decrypt",
     kcrypto_skdec,
     KPROG_SKDEC,
     first_of(1),
-    kcrypto_skdec_inner
+    |call| request_ends(KPROG_SKDEC, KFAM_SK, KOP_DEC, call, skcipher),
+    |req| request_starts(req, skcipher),
+    || ()
 );
 
-#[inline(always)]
-fn kcrypto_skdec_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_SKDEC, KDROPS_CFG);
-        return 0;
-    };
-    let req: u64 = call.first;
-    if req == 0 {
-        drop_inc(KPROG_SKDEC, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    // Classify FIRST (tier-2 C5 MAJOR — same raw-API
-    // argument as the encrypt leg): length and chase both run
-    // only off-QUEUED via the shared lazy pins.
-    let res = classify_ret(ret as i32);
-    let nbytes = nbytes_for_res(res, || read_u32(req) as u64);
-    let alg = chase_for_res(res, || {
-        chase_req(req, cfg.sk_req_base, cfg.async_tfm, cfg.tfm_alg)
-    });
-    if alg == 0 {
-        if res == KRES_QUEUED {
-            return observe_queued_unattributed(KPROG_SKDEC, nbytes);
-        }
-        drop_inc(KPROG_SKDEC, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_SKDEC,
-        KFAM_SK,
-        KOP_DEC,
-        res,
-        nbytes,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_aead_encrypt(req)` exit: `base` @ 0 (first member); bytes from
-    /// the KCFG `aead_cryptlen_off` (C2 — all families fill bytes).
+    /// `crypto_aead_encrypt(req)`
     "crypto_aead_encrypt",
     kcrypto_aeadenc,
     KPROG_AEADENC,
     first_of(1),
-    kcrypto_aeadenc_inner
+    |call| request_ends(KPROG_AEADENC, KFAM_AEAD, KOP_ENC, call, aead),
+    |req| request_starts(req, aead),
+    || ()
 );
 
-#[inline(always)]
-fn kcrypto_aeadenc_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_AEADENC, KDROPS_CFG);
-        return 0;
-    };
-    let req: u64 = call.first;
-    if req == 0 {
-        drop_inc(KPROG_AEADENC, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    // Classify FIRST (tier-2 C5 MAJOR): raw API returning
-    // the provider status directly (`crypto/aead.c`, 7.4 tree)
-    // — an AEAD completion can free the allocation containing
-    // the request, so length and chase both run only
-    // off-QUEUED via the shared lazy pins.
-    let res = classify_ret(ret as i32);
-    let nbytes = nbytes_for_res(res, || {
-        read_u32(req.wrapping_add(cfg.aead_cryptlen_off as u64)) as u64
-    });
-    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
-    if alg == 0 {
-        if res == KRES_QUEUED {
-            return observe_queued_unattributed(KPROG_AEADENC, nbytes);
-        }
-        drop_inc(KPROG_AEADENC, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_AEADENC,
-        KFAM_AEAD,
-        KOP_ENC,
-        res,
-        nbytes,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_aead_decrypt(req)` exit: `base` @ 0 (first member); bytes from
-    /// the KCFG `aead_cryptlen_off` (C2).
+    /// `crypto_aead_decrypt(req)`
     "crypto_aead_decrypt",
     kcrypto_aeaddec,
     KPROG_AEADDEC,
     first_of(1),
-    kcrypto_aeaddec_inner
+    |call| request_ends(KPROG_AEADDEC, KFAM_AEAD, KOP_DEC, call, aead),
+    |req| request_starts(req, aead),
+    || ()
 );
 
-#[inline(always)]
-fn kcrypto_aeaddec_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_AEADDEC, KDROPS_CFG);
-        return 0;
-    };
-    let req: u64 = call.first;
-    if req == 0 {
-        drop_inc(KPROG_AEADDEC, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    // Classify FIRST (tier-2 C5 MAJOR — same raw-API
-    // argument as the encrypt leg): length and chase both run
-    // only off-QUEUED via the shared lazy pins.
-    let res = classify_ret(ret as i32);
-    let nbytes = nbytes_for_res(res, || {
-        read_u32(req.wrapping_add(cfg.aead_cryptlen_off as u64)) as u64
-    });
-    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
-    if alg == 0 {
-        if res == KRES_QUEUED {
-            return observe_queued_unattributed(KPROG_AEADDEC, nbytes);
-        }
-        drop_inc(KPROG_AEADDEC, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_AEADDEC,
-        KFAM_AEAD,
-        KOP_DEC,
-        res,
-        nbytes,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_ahash_digest(req)` exit: `base` @ 0 (first member); bytes from
-    /// the KCFG `ahash_nbytes_off` (C2).
+    /// `crypto_ahash_digest(req)`
     "crypto_ahash_digest",
     kcrypto_ahash,
     KPROG_AHASH,
     first_of(1),
-    kcrypto_ahash_inner
+    |call| request_ends(KPROG_AHASH, KFAM_AHASH, KOP_DIGEST, call, ahash),
+    |req| request_starts(req, ahash),
+    || ()
 );
 
-#[inline(always)]
-fn kcrypto_ahash_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_AHASH, KDROPS_CFG);
-        return 0;
-    };
-    let req: u64 = call.first;
-    if req == 0 {
-        drop_inc(KPROG_AHASH, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    let res = classify_ret(ret as i32);
-    // Queued length is unavailable (tier-2 C5 MAJOR): a digest
-    // completion can free the request storage, and a probe read
-    // can succeed on reused storage and charge an unrelated
-    // value — so the length runs through the shared lazy
-    // `nbytes_for_res` like update/finup (QUEUED charges 0
-    // without reading). (The wrapper never adjusts `nbytes`,
-    // but that only matters when the storage is the request's.)
-    let nbytes = nbytes_for_res(res, || {
-        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
-    });
-    // Queued identity is unavailable (tier-2 C4 MAJOR): the
-    // shared `chase_for_res` pin skips the chase on QUEUED.
-    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
-    if alg == 0 {
-        if res == KRES_QUEUED {
-            return observe_queued_unattributed(KPROG_AHASH, nbytes);
-        }
-        drop_inc(KPROG_AHASH, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_AHASH,
-        KFAM_AHASH,
-        KOP_DIGEST,
-        res,
-        nbytes,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_shash_digest(desc, data, len, out)` exit: `tfm` @ 0 in the desc
-    /// (first member — C3); the `crypto_shash`→`crypto_tfm` step adds the
-    /// KCFG `shash_base` (loader-resolved: @0 on 7.0, @8 on 6.12);
-    /// `len` = `arg2`.
+    /// `crypto_shash_digest(desc, data, len, out)`
     "crypto_shash_digest",
     kcrypto_shash,
     KPROG_SHASH,
@@ -2687,47 +2868,11 @@ hook!(
 );
 
 #[inline(always)]
-fn kcrypto_shash_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_SHASH, KDROPS_CFG);
-        return 0;
-    };
-    let desc: u64 = call.first;
-    if desc == 0 {
-        drop_inc(KPROG_SHASH, KDROPS_ARGNULL);
-        return 0;
+fn kcrypto_shash_inner(call: Call) {
+    if part_of_tfm_digest(read_u64(call.first)) {
+        return;
     }
-    let ret = call.ret;
-    // Low 32 bits are the `unsigned int` len whatever the caller
-    // extension did (R2-M2: the full 64-bit slot would let upper
-    // register bits pollute byte totals).
-    let len: u64 = call.second & 0xffff_ffff;
-    let shash = read_u64(desc);
-    if shash == 0 {
-        drop_inc(KPROG_SHASH, KDROPS_CHASE);
-        return 0;
-    }
-    if part_of_tfm_digest(shash) {
-        return 0;
-    }
-    let alg = chase_tfm(shash.wrapping_add(cfg.shash_base as u64), cfg.tfm_alg);
-    if alg == 0 {
-        drop_inc(KPROG_SHASH, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_SHASH,
-        KFAM_SHASH,
-        KOP_DIGEST,
-        classify_sync_ret(ret as i32),
-        len,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
+    transform_ends(KPROG_SHASH, KFAM_SHASH, KOP_DIGEST, call, of_shash_desc);
 }
 
 /// The task that runs now, and apart from it the softirq that interrupted it.
@@ -2775,557 +2920,127 @@ hook!(
     kcrypto_tfmdigest,
     KPROG_TFMDIGEST,
     shape(Some(2), 4),
-    kcrypto_tfmdigest_inner,
+    |call| transform_ends(KPROG_TFMDIGEST, KFAM_SHASH, KOP_DIGEST, call, of_shash),
     tfm_digest_starts,
     tfm_digest_ends
 );
 
-#[inline(always)]
-fn kcrypto_tfmdigest_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_TFMDIGEST, KDROPS_CFG);
-        return 0;
-    };
-    let shash: u64 = call.first;
-    if shash == 0 {
-        drop_inc(KPROG_TFMDIGEST, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    let len: u64 = call.second & 0xffff_ffff;
-    let alg = chase_tfm(shash.wrapping_add(cfg.shash_base as u64), cfg.tfm_alg);
-    if alg == 0 {
-        drop_inc(KPROG_TFMDIGEST, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_TFMDIGEST,
-        KFAM_SHASH,
-        KOP_DIGEST,
-        classify_sync_ret(ret as i32),
-        len,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_shash_finup(desc, data, len, out)` exit: same chase as digest.
+    /// `crypto_shash_finup(desc, data, len, out)`
     "crypto_shash_finup",
     kcrypto_finup,
     KPROG_FINUP,
     shape(Some(2), 4),
-    kcrypto_finup_inner
+    |call| transform_ends(KPROG_FINUP, KFAM_SHASH, KOP_FINUP, call, of_shash_desc)
 );
 
-#[inline(always)]
-fn kcrypto_finup_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_FINUP, KDROPS_CFG);
-        return 0;
-    };
-    let desc: u64 = call.first;
-    if desc == 0 {
-        drop_inc(KPROG_FINUP, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
-    let len: u64 = call.second & 0xffff_ffff;
-    let shash = read_u64(desc);
-    if shash == 0 {
-        drop_inc(KPROG_FINUP, KDROPS_CHASE);
-        return 0;
-    }
-    let alg = chase_tfm(shash.wrapping_add(cfg.shash_base as u64), cfg.tfm_alg);
-    if alg == 0 {
-        drop_inc(KPROG_FINUP, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_FINUP,
-        KFAM_SHASH,
-        KOP_FINUP,
-        classify_sync_ret(ret as i32),
-        len,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_ahash_final(req)` exit: same chase as digest, but zero
-    /// bytes — finalization consumes prior state and ignores
-    /// `req->nbytes` (whatever it retains belongs to the last update,
-    /// whose leg carries the bytes; charging it here would double-count
-    /// once the update hook lands).
+    /// `crypto_ahash_final(req)`: its data was counted by the updates
     "crypto_ahash_final",
     kcrypto_ahashfinal,
     KPROG_AHASHFINAL,
     first_of(1),
-    kcrypto_ahashfinal_inner
-);
-
-#[inline(always)]
-fn kcrypto_ahashfinal_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_AHASHFINAL, KDROPS_CFG);
-        return 0;
-    };
-    let req: u64 = call.first;
-    if req == 0 {
-        drop_inc(KPROG_AHASHFINAL, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    let res = classify_ret(ret as i32);
-    // Queued identity is unavailable (tier-2 C4 MAJOR — the
-    // shared `chase_for_res` pin; final is a finup passthrough
-    // with documented queued returns).
-    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
-    if alg == 0 {
-        if res == KRES_QUEUED {
-            return observe_queued_unattributed(KPROG_AHASHFINAL, 0);
-        }
-        drop_inc(KPROG_AHASHFINAL, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
+    |call| request_ends(
         KPROG_AHASHFINAL,
         KFAM_AHASH,
         KOP_FINAL,
-        res,
-        0,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
+        call,
+        ahash_without_data
+    ),
+    |req| request_starts(req, ahash_without_data),
+    || ()
+);
 
 hook!(
-    /// `crypto_ahash_finup(req)` exit: same chase as digest.
+    /// `crypto_ahash_finup(req)`
     "crypto_ahash_finup",
     kcrypto_ahashfinup,
     KPROG_AHASHFINUP,
     first_of(1),
-    kcrypto_ahashfinup_inner
+    |call| request_ends(KPROG_AHASHFINUP, KFAM_AHASH, KOP_FINUP, call, ahash),
+    |req| request_starts(req, ahash),
+    || ()
 );
 
-#[inline(always)]
-fn kcrypto_ahashfinup_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_AHASHFINUP, KDROPS_CFG);
-        return 0;
-    };
-    let req: u64 = call.first;
-    if req == 0 {
-        drop_inc(KPROG_AHASHFINUP, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    let res = classify_ret(ret as i32);
-    // Queued input length is unavailable (tier-2 MAJOR#3 — same
-    // shared `nbytes_for_res` as the update leg):
-    // `crypto_ahash_finup` returns WITHOUT the `ahash_finup_finish`
-    // restore (`-= blen`) on the queued path
-    // (`crypto/ahash.c`, 7.4 tree). The length reader is lazy
-    // (tier-2 C3 — see the update leg): no probe read runs on
-    // the queued path.
-    let nbytes = nbytes_for_res(res, || {
-        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
-    });
-    // Queued identity is unavailable (tier-2 C4 MAJOR): the
-    // shared `chase_for_res` pin skips the chase on QUEUED, the
-    // same unproven-lifetime argument as the lazy length above.
-    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
-    if alg == 0 {
-        if res == KRES_QUEUED {
-            return observe_queued_unattributed(KPROG_AHASHFINUP, nbytes);
-        }
-        drop_inc(KPROG_AHASHFINUP, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_AHASHFINUP,
-        KFAM_AHASH,
-        KOP_FINUP,
-        res,
-        nbytes,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_ahash_init(req)` exit: per-request setup; no byte count
-    /// exists at init, so `nbytes` is 0 (never guessed).
+    /// `crypto_ahash_init(req)`
     "crypto_ahash_init",
     kcrypto_ahashinit,
     KPROG_AHASHINIT,
     first_of(1),
-    kcrypto_ahashinit_inner
-);
-
-#[inline(always)]
-fn kcrypto_ahashinit_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_AHASHINIT, KDROPS_CFG);
-        return 0;
-    };
-    let req: u64 = call.first;
-    if req == 0 {
-        drop_inc(KPROG_AHASHINIT, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    let res = classify_ret(ret as i32);
-    // Queued identity is unavailable (tier-2 C4 MAJOR — the
-    // shared `chase_for_res` pin; init returns the alg verdict
-    // directly like the other raw ahash legs).
-    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
-    if alg == 0 {
-        if res == KRES_QUEUED {
-            return observe_queued_unattributed(KPROG_AHASHINIT, 0);
-        }
-        drop_inc(KPROG_AHASHINIT, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
+    |call| request_ends(
         KPROG_AHASHINIT,
         KFAM_AHASH,
         KOP_INIT,
-        res,
-        0,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
+        call,
+        ahash_without_data
+    ),
+    |req| request_starts(req, ahash_without_data),
+    || ()
+);
 
 hook!(
-    /// `crypto_shash_update(desc, data, len)` exit: same chase as digest;
-    /// `len` = `arg2`.
+    /// `crypto_shash_update(desc, data, len)`
     "crypto_shash_update",
     kcrypto_shashupdate,
     KPROG_SHASHUPDATE,
     shape(Some(2), 3),
-    kcrypto_shashupdate_inner
-);
-
-#[inline(always)]
-fn kcrypto_shashupdate_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_SHASHUPDATE, KDROPS_CFG);
-        return 0;
-    };
-    let desc: u64 = call.first;
-    if desc == 0 {
-        drop_inc(KPROG_SHASHUPDATE, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
-    let len: u64 = call.second & 0xffff_ffff;
-    let shash = read_u64(desc);
-    if shash == 0 {
-        drop_inc(KPROG_SHASHUPDATE, KDROPS_CHASE);
-        return 0;
-    }
-    let alg = chase_tfm(shash.wrapping_add(cfg.shash_base as u64), cfg.tfm_alg);
-    if alg == 0 {
-        drop_inc(KPROG_SHASHUPDATE, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
+    |call| transform_ends(
         KPROG_SHASHUPDATE,
         KFAM_SHASH,
         KOP_UPDATE,
-        classify_sync_ret(ret as i32),
-        len,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
+        call,
+        of_shash_desc
     )
-}
+);
 
 hook!(
-    /// `crypto_shash_final(desc, out)` exit: same chase as digest; no
-    /// length argument exists, so `nbytes` is 0 (never guessed).
+    /// `crypto_shash_final(desc, out)`
     "crypto_shash_final",
     kcrypto_shashfinal,
     KPROG_SHASHFINAL,
     first_of(2),
-    kcrypto_shashfinal_inner
+    |call| transform_ends(KPROG_SHASHFINAL, KFAM_SHASH, KOP_FINAL, call, of_shash_desc)
 );
 
-#[inline(always)]
-fn kcrypto_shashfinal_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_SHASHFINAL, KDROPS_CFG);
-        return 0;
-    };
-    let desc: u64 = call.first;
-    if desc == 0 {
-        drop_inc(KPROG_SHASHFINAL, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    let shash = read_u64(desc);
-    if shash == 0 {
-        drop_inc(KPROG_SHASHFINAL, KDROPS_CHASE);
-        return 0;
-    }
-    let alg = chase_tfm(shash.wrapping_add(cfg.shash_base as u64), cfg.tfm_alg);
-    if alg == 0 {
-        drop_inc(KPROG_SHASHFINAL, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_SHASHFINAL,
-        KFAM_SHASH,
-        KOP_FINAL,
-        classify_sync_ret(ret as i32),
-        0,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_ahash_update(req)` exit: same chase as finup; `nbytes`
-    /// from the request (the update length lives in `req->nbytes`).
+    /// `crypto_ahash_update(req)`
     "crypto_ahash_update",
     kcrypto_ahashupdate,
     KPROG_AHASHUPDATE,
     first_of(1),
-    kcrypto_ahashupdate_inner
+    |call| request_ends(KPROG_AHASHUPDATE, KFAM_AHASH, KOP_UPDATE, call, ahash),
+    |req| request_starts(req, ahash),
+    || ()
 );
 
-#[inline(always)]
-fn kcrypto_ahashupdate_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_AHASHUPDATE, KDROPS_CFG);
-        return 0;
-    };
-    let req: u64 = call.first;
-    if req == 0 {
-        drop_inc(KPROG_AHASHUPDATE, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    let res = classify_ret(ret as i32);
-    // Queued input length is unavailable (tier-2 MAJOR#3): on the
-    // `-EINPROGRESS`/`-EBUSY` path `crypto_ahash_update` returns
-    // WITHOUT the `ahash_update_finish` restore, so `req->nbytes`
-    // holds the buffered-adjusted value (`+= blen`, `-= nonzero`
-    // pre-dispatch), not the caller's input length
-    // (`crypto/ahash.c`, 7.4 tree). The shared `nbytes_for_res`
-    // charges 0 on QUEUED WITHOUT running the probe read (lazy
-    // reader — tier-2 C3: the request lifetime at fexit is
-    // unproven on the queued path, so the read must not run
-    // there at all, however probe-safe it looks). (The digest
-    // leg runs the same lazy pin — tier-2 C5: reused storage
-    // can charge an unrelated value; final/init charge 0
-    // unconditionally.)
-    let nbytes = nbytes_for_res(res, || {
-        read_u32(req.wrapping_add(cfg.ahash_nbytes_off as u64)) as u64
-    });
-    // Queued identity is unavailable (tier-2 C4 MAJOR): the
-    // shared `chase_for_res` pin skips the chase on QUEUED, the
-    // same unproven-lifetime argument as the lazy length above.
-    let alg = chase_for_res(res, || chase_req(req, 0, cfg.async_tfm, cfg.tfm_alg));
-    if alg == 0 {
-        if res == KRES_QUEUED {
-            return observe_queued_unattributed(KPROG_AHASHUPDATE, nbytes);
-        }
-        drop_inc(KPROG_AHASHUPDATE, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_AHASHUPDATE,
-        KFAM_AHASH,
-        KOP_UPDATE,
-        res,
-        nbytes,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_akcipher_sync_encrypt(tfm, src, slen, dst, dlen)` exit:
-    /// `nbytes` is the `slen` input word (low 32 bits, R2-M2 — same
-    /// u32-arg rule as the shash update leg); the alg chase adds the
-    /// KCFG `akcipher_base` first (`crypto_akcipher.base` is @ 8 on
-    /// 7.3 — `reqsize` + alignment pad lead — NOT a first member;
-    /// loader-resolved like `shash_base`).
+    /// `crypto_akcipher_sync_encrypt(tfm, src, slen, dst, dlen)`
     "crypto_akcipher_sync_encrypt",
     kcrypto_akcipherenc,
     KPROG_AKCIPHERENC,
     shape(Some(2), 5),
-    kcrypto_akcipherenc_inner
+    |call| transform_ends(KPROG_AKCIPHERENC, KFAM_AKCIPHER, KOP_ENC, call, of_akcipher)
 );
 
-#[inline(always)]
-fn kcrypto_akcipherenc_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_AKCIPHERENC, KDROPS_CFG);
-        return 0;
-    };
-    let tfm: u64 = call.first;
-    if tfm == 0 {
-        drop_inc(KPROG_AKCIPHERENC, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    // Low 32 bits are the `unsigned int` slen (R2-M2).
-    let slen: u64 = call.second & 0xffff_ffff;
-    let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
-    if alg == 0 {
-        drop_inc(KPROG_AKCIPHERENC, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_AKCIPHERENC,
-        KFAM_AKCIPHER,
-        KOP_ENC,
-        classify_sync_ret(ret as i32),
-        slen,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_akcipher_sync_decrypt(tfm, src, slen, dst, dlen)` exit:
-    /// same shape as the encrypt twin (`nbytes` = `slen`).
+    /// `crypto_akcipher_sync_decrypt(tfm, src, slen, dst, dlen)`
     "crypto_akcipher_sync_decrypt",
     kcrypto_akcipherdec,
     KPROG_AKCIPHERDEC,
     shape(Some(2), 5),
-    kcrypto_akcipherdec_inner
+    |call| transform_ends(KPROG_AKCIPHERDEC, KFAM_AKCIPHER, KOP_DEC, call, of_akcipher)
 );
 
-#[inline(always)]
-fn kcrypto_akcipherdec_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_AKCIPHERDEC, KDROPS_CFG);
-        return 0;
-    };
-    let tfm: u64 = call.first;
-    if tfm == 0 {
-        drop_inc(KPROG_AKCIPHERDEC, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    // Low 32 bits are the `unsigned int` slen (R2-M2).
-    let slen: u64 = call.second & 0xffff_ffff;
-    let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
-    if alg == 0 {
-        drop_inc(KPROG_AKCIPHERDEC, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_AKCIPHERDEC,
-        KFAM_AKCIPHER,
-        KOP_DEC,
-        classify_sync_ret(ret as i32),
-        slen,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
-
 hook!(
-    /// `crypto_rng_reset(tfm, seed, slen)` exit (v0.5.0 Issue 5):
-    /// `nbytes` is the `slen` input word (low 32 bits, R2-M2 — same
-    /// u32-arg rule as the akcipher legs); the alg chase reads the
-    /// `tfm` argument as a `crypto_tfm` with NO added offset — the
-    /// loader's route gate admits this hook only on a proven
-    /// `crypto_rng.base` first-member link (@0 on 6.12 and 7.3, where
-    /// `crypto_rng` is a bare single-member frontend). The seed
-    /// buffer (arg1) is never read: only arg0 (identity) and arg2
-    /// (scalar length) enter the observation.
+    /// `crypto_rng_reset(tfm, seed, slen)`: the seed is never read, only its
+    /// length.
     "crypto_rng_reset",
     kcrypto_rngreset,
     KPROG_RNGRESET,
     shape(Some(2), 3),
-    kcrypto_rngreset_inner
+    |call| transform_ends(KPROG_RNGRESET, KFAM_RNG, KOP_RESET, call, of_rng)
 );
-
-#[inline(always)]
-fn kcrypto_rngreset_inner(call: Call) -> i32 {
-    let Some(cfg) = load_cfg() else {
-        drop_inc(KPROG_RNGRESET, KDROPS_CFG);
-        return 0;
-    };
-    let tfm: u64 = call.first;
-    if tfm == 0 {
-        drop_inc(KPROG_RNGRESET, KDROPS_ARGNULL);
-        return 0;
-    }
-    let ret = call.ret;
-    // Low 32 bits are the `unsigned int` slen (R2-M2).
-    let slen: u64 = call.second & 0xffff_ffff;
-    // First-member link, proven by the route gate (a nonzero or
-    // unproven `crypto_rng.base` darkens this hook, so the direct
-    // chase below cannot misread a moved frontend).
-    let alg = chase_tfm(tfm, cfg.tfm_alg);
-    if alg == 0 {
-        drop_inc(KPROG_RNGRESET, KDROPS_CHASE);
-        return 0;
-    }
-    observe(
-        KPROG_RNGRESET,
-        KFAM_RNG,
-        KOP_RESET,
-        classify_sync_ret(ret as i32),
-        slen,
-        alg.wrapping_add(cfg.alg_name as u64),
-        alg.wrapping_add(cfg.alg_drv as u64),
-        &cfg,
-        alg,
-        ret as i32,
-        call.ctx,
-    )
-}
 
 /// Shared setkey observation (v0.5.0 P2): chase the frontend to
 /// its `crypto_alg` (`frontend + base_off -> tfm -> __crt_alg`),
@@ -3354,6 +3069,7 @@ fn setkey_observe(
         drop_inc(prog, KDROPS_CHASE);
         return 0;
     }
+    key_was_set(tfm, alg, keylen, ret);
     let mut lanes = MaybeUninit::<[u64; 32]>::uninit();
     let lane = lanes.as_mut_ptr().cast::<u8>();
     let mut p = lane;
@@ -3472,6 +3188,55 @@ fn kcrypto_setkey_aead_inner(call: Call) -> i32 {
     )
 }
 
+/// Keeps the key length of a keyed hash, for the rows of its calls. It has no
+/// entry in `KKEYLEN`: the reports made from that table name ciphers only.
+#[inline(always)]
+fn hash_key_was_set(prog: u32, call: Call, tfm: impl Fn(&Cfg, u64) -> u64) {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(prog, KDROPS_CFG);
+        return;
+    };
+    if call.first == 0 {
+        drop_inc(prog, KDROPS_ARGNULL);
+        return;
+    }
+    let tfm = tfm(&cfg, call.first);
+    let alg = chase_tfm(tfm, cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(prog, KDROPS_CHASE);
+        return;
+    }
+    key_was_set(tfm, alg, call.second as u32, call.ret as i32);
+}
+
+/// `crypto_ahash` to its `crypto_tfm`, 0 if the distance is not known.
+#[inline(always)]
+fn of_ahash(_cfg: &Cfg, tfm: u64) -> u64 {
+    match KCFG.get(0) {
+        Some(row) if row.ahash_base_ok != 0 => tfm.wrapping_add(row.ahash_base_off as u64),
+        _ => 0,
+    }
+}
+
+hook!(
+    /// `crypto_shash_setkey(tfm, key, keylen)`: never reads the key, only its
+    /// length.
+    "crypto_shash_setkey",
+    kcrypto_setkey_shash,
+    KPROG_SETKEY_SHASH,
+    shape(Some(2), 3),
+    |call| hash_key_was_set(KPROG_SETKEY_SHASH, call, of_shash)
+);
+
+hook!(
+    /// `crypto_ahash_setkey(tfm, key, keylen)`: as above.
+    "crypto_ahash_setkey",
+    kcrypto_setkey_ahash,
+    KPROG_SETKEY_AHASH,
+    shape(Some(2), 3),
+    |call| hash_key_was_set(KPROG_SETKEY_AHASH, call, of_ahash)
+);
+
 /// Shared AEAD lengths-twin observation (v0.5.0 P3): recompute
 /// the row hash in this frame (the main leg's `kh` cannot cross
 /// programs — separate 512B frames), read the lengths, and fold them
@@ -3549,7 +3314,14 @@ fn aeadlen_observe(prog: u32, op: u8, call: Call) -> i32 {
     read_aead_lens(&mut lens, req, tfm, cfg.aead_cryptlen_off);
     // The names are hashed, so their place is free for the key of the caller.
     let key_slot = base.cast::<KCtxKey>();
-    build_ctx_key(kh, ctx_class, key_slot);
+    build_ctx_key(
+        kh,
+        ctx_class,
+        key_length(KFAM_AEAD, tfm, alg, kh),
+        kerr_for_res(res, ret as i32),
+        call.caller,
+        key_slot,
+    );
     // SAFETY: fully initialized above. A new row has no calls yet: the main
     // program counts them, whichever of the two comes first. It also counts
     // the drop when the table is full.

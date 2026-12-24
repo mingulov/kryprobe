@@ -17,7 +17,7 @@ use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, GroupKey, MetadataAvailability, NativeIdentity,
     ReportCoverage, ReportRowInput, ReportVersion, WindowState, WorkloadBuildError,
     WorkloadDecodeError, WorkloadSelector, WorkloadWindow, WorkloadWriteError, assemble,
-    render_legacy_v1, report_from_bytes, report_from_reader,
+    report_from_bytes, report_from_reader,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -821,44 +821,6 @@ fn output_partial_then_failing_propagates() {
         .write_json_to(PartialThenFail { remaining: 10 })
         .expect_err("mid-stream failure fails");
     assert_io_kind(err, std::io::ErrorKind::BrokenPipe);
-}
-
-/// Legacy v1 renders its stored partition with explicit limitations; any
-/// scope re-evaluation refuses. Minimal behavior only.
-#[test]
-fn legacy_v1_renders_limitations_or_refuses() {
-    let v1 = serde_json::json!({
-        "schema": "kryprobe.workload-report.v1",
-        "session": {"session_id": SESSION, "kernel_identity": "7.0.14"},
-        "interval": {"start_ns": "100", "end_ns": "200", "consistency": "quiescent"},
-        "profile": "api-returns",
-        "boundary": "api_return",
-        "contexts": [
-            {"kh": "7", "cgroup_id": "43812", "tgid": 1000, "uid": 1000, "start_ns": "555", "execution_kind": "proc", "calls": "50",
-             "workload": null, "attribution": null}
-        ],
-        "partition": {"matched": "50", "nonmatched": "0", "unknown_match": "0"},
-        "selectors": {},
-        "coverage": {"capture": "complete", "attribution": "complete", "metadata": "unavailable", "correlation": "complete"}
-    });
-    let text = render_legacy_v1(&v1).expect("stored v1 partition renders");
-    assert!(text.contains("50"), "stored partition renders: {text}");
-    assert!(text.contains("no native operation identity"), "{text}");
-    assert!(text.contains("no authoritative ledger operands"), "{text}");
-    assert!(
-        text.contains("cannot bind re-evaluated selectors"),
-        "{text}"
-    );
-    assert!(text.contains("untyped"), "{text}");
-    // Non-empty selectors refuse: v1 cannot evaluate scopes.
-    let mut scoped = v1.clone();
-    scoped["selectors"] = serde_json::json!({"kind": "cgroup-id"});
-    assert!(render_legacy_v1(&scoped).is_err());
-    // Invalid v1 refuses.
-    let mut bad = v1.clone();
-    bad["partition"]["matched"] = serde_json::json!("18446744073709551615");
-    bad["partition"]["nonmatched"] = serde_json::json!("1");
-    assert!(render_legacy_v1(&bad).is_err());
 }
 
 /// An empty observation assembles, encodes valid v2, replays, and

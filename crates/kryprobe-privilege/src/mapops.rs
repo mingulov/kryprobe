@@ -4,7 +4,7 @@
 use crate::fd::OwnedFd;
 #[cfg(not(test))]
 use crate::probe::bpf_sys::bpf;
-use crate::probe::bpf_sys::last_errno;
+use crate::probe::bpf_sys::{BPF_OBJ_GET_INFO_BY_FD, ObjInfoAttr, last_errno};
 use core::ffi::c_void;
 #[cfg(test)]
 use topology_tests::bpf;
@@ -90,6 +90,10 @@ impl std::error::Error for MapOpsError {}
 
 /// Update one u64 element (`BPF_ANY`).
 pub fn map_update(map: &OwnedFd, key: u32, value: u64, stage: &str) -> Result<(), MapOpsError> {
+    Sizes::check_word(map, size_of::<u64>()).map_err(|errno| MapOpsError::UpdateFailed {
+        stage: stage.to_owned(),
+        errno,
+    })?;
     let key = key as u64;
     let mut value = value;
     let mut attr = ElemAttr {
@@ -117,6 +121,88 @@ pub fn map_update(map: &OwnedFd, key: u32, value: u64, stage: &str) -> Result<()
     }
 }
 
+/// Bytes that the kernel copies for one element of a map.
+struct Sizes {
+    key: usize,
+    /// For a map with a value per CPU, those of all possible CPUs.
+    value: usize,
+}
+
+impl Sizes {
+    /// The kernel uses its own sizes, whatever the length of a buffer is: a
+    /// buffer that is too short means that it writes over other memory. So every
+    /// call asks first.
+    fn of(map: &OwnedFd) -> Result<Self, i32> {
+        /// `BPF_MAP_TYPE_PERCPU_…` and `BPF_MAP_TYPE_LRU_PERCPU_HASH`.
+        const PER_CPU: [u32; 4] = [5, 6, 10, 21];
+        // `struct bpf_map_info` begins with the type, ID, key and value size.
+        let mut info = [0u32; 4];
+        let mut attr = ObjInfoAttr {
+            bpf_fd: map.as_raw_fd() as u32,
+            info_len: size_of_val(&info) as u32,
+            info: info.as_mut_ptr() as u64,
+        };
+        // SAFETY: attr and `info` outlive the syscall, which writes at most
+        // `info_len` bytes.
+        let ret = unsafe {
+            bpf(
+                BPF_OBJ_GET_INFO_BY_FD,
+                (&raw mut attr).cast::<c_void>(),
+                size_of::<ObjInfoAttr>() as u32,
+            )
+        };
+        if ret != 0 {
+            // This command has a name of its own for a closed file.
+            return Err(match last_errno() {
+                libc::EBADFD => libc::EBADF,
+                errno => errno,
+            });
+        }
+        let [kind, _, key, value] = info;
+        let value = match PER_CPU.contains(&kind) {
+            true => {
+                percpu_buffer_len(value as usize)
+                    .map_err(|_| libc::EINVAL)?
+                    .1
+            }
+            false => value as usize,
+        };
+        let key = key as usize;
+        Ok(Self { key, value })
+    }
+
+    /// Refuses buffers of another length with `EMSGSIZE`.
+    fn check(map: &OwnedFd, key: usize, value: Option<usize>) -> Result<(), i32> {
+        let sizes = Self::of(map)?;
+        if key != sizes.key || value.is_some_and(|value| value != sizes.value) {
+            return Err(libc::EMSGSIZE);
+        }
+        Ok(())
+    }
+
+    /// The same for a key of up to 8 bytes in a `u64`.
+    fn check_word(map: &OwnedFd, value: usize) -> Result<(), i32> {
+        let sizes = Self::of(map)?;
+        if sizes.key > size_of::<u64>() || value != sizes.value {
+            return Err(libc::EMSGSIZE);
+        }
+        Ok(())
+    }
+}
+
+/// Length of the keys of a map.
+pub(crate) fn map_key_len(map: &OwnedFd, stage: &str) -> Result<usize, MapOpsError> {
+    let sizes = Sizes::of(map).map_err(|errno| lookup_failed(stage, errno))?;
+    Ok(sizes.key)
+}
+
+fn lookup_failed(stage: &str, errno: i32) -> MapOpsError {
+    MapOpsError::LookupFailed {
+        stage: stage.to_owned(),
+        errno,
+    }
+}
+
 /// Look up one u64 element.
 ///
 /// The destination is exactly 8 bytes: callers must only use this for
@@ -124,6 +210,7 @@ pub fn map_update(map: &OwnedFd, key: u32, value: u64, stage: &str) -> Result<()
 /// with the map's exact value size — the kernel writes the full value
 /// size and a short buffer is a stack overwrite).
 pub fn map_lookup(map: &OwnedFd, key: u32, stage: &str) -> Result<u64, MapOpsError> {
+    Sizes::check_word(map, size_of::<u64>()).map_err(|errno| lookup_failed(stage, errno))?;
     let key = key as u64;
     let mut value = 0u64;
     let mut attr = ElemAttr {
@@ -293,6 +380,10 @@ pub fn map_update_bytes(
     value: &[u8],
     stage: &str,
 ) -> Result<(), MapOpsError> {
+    Sizes::check(map, key.len(), Some(value.len())).map_err(|errno| MapOpsError::UpdateFailed {
+        stage: stage.to_owned(),
+        errno,
+    })?;
     let mut attr = ElemAttr {
         map_fd: map.as_raw_fd() as u32,
         _pad: 0,
@@ -320,6 +411,10 @@ pub fn map_update_bytes(
 
 /// Delete one element. `Ok(false)` when the key is not in the map.
 pub(crate) fn map_delete(map: &OwnedFd, key: &[u8], stage: &str) -> Result<bool, MapOpsError> {
+    Sizes::check(map, key.len(), None).map_err(|errno| MapOpsError::UpdateFailed {
+        stage: stage.to_owned(),
+        errno,
+    })?;
     let mut attr = ElemAttr {
         map_fd: map.as_raw_fd() as u32,
         _pad: 0,
@@ -352,7 +447,8 @@ pub(crate) fn map_delete(map: &OwnedFd, key: &[u8], stage: &str) -> Result<bool,
 ///
 /// # Safety
 ///
-/// The caller must pass the map's exact value size (percpu maps:
+/// The size is checked against that of the map: a wrong one is refused with
+/// `EMSGSIZE`. The caller must pass the map's exact value size (percpu maps:
 /// `round_up(value_size, 8) * possible_cpus()?` — the kernel writes all
 /// possible lanes, including offline CPUs). A topology refusal must
 /// propagate before lookup. An undersized buffer is a kernel heap overwrite (L-SEC-02);
@@ -364,6 +460,7 @@ pub unsafe fn map_lookup_bytes(
     value_len: usize,
     stage: &str,
 ) -> Result<Vec<u8>, MapOpsError> {
+    Sizes::check(map, key.len(), Some(value_len)).map_err(|errno| lookup_failed(stage, errno))?;
     let mut value = vec![0u8; value_len.max(1)];
     value.truncate(value_len);
     // `truncate` to the requested length keeps capacity; an empty
@@ -404,13 +501,21 @@ pub unsafe fn map_lookup_bytes(
 /// # Safety
 ///
 /// `key_len` must be the map's exact key size (same L-SEC-02 rationale
-/// as [`map_lookup_bytes`]: the kernel writes `key_len` bytes).
+/// as [`map_lookup_bytes`]: the kernel writes that many bytes). It is checked
+/// there too.
 pub unsafe fn map_get_next_key(
     map: &OwnedFd,
     key: Option<&[u8]>,
     key_len: usize,
     stage: &str,
 ) -> Result<Option<Vec<u8>>, MapOpsError> {
+    let same = key.is_none_or(|key| key.len() == key_len);
+    match Sizes::check(map, key_len, None) {
+        Ok(()) if same => {}
+        Ok(()) => return Err(lookup_failed(stage, libc::EMSGSIZE)),
+        Err(libc::ENOENT) => return Ok(None),
+        Err(errno) => return Err(lookup_failed(stage, errno)),
+    }
     let mut next = vec![0u8; key_len.max(1)];
     next.truncate(key_len);
     let mut attr = NextKeyAttr {
@@ -448,7 +553,8 @@ pub unsafe fn map_get_next_key(
 /// Buffer is sized by [`possible_cpus`], not [`online_cpus`]: the kernel
 /// writes possible-CPUs worth of lanes on percpu lookup.
 pub fn map_lookup_percpu_sum(map: &OwnedFd, key: u32, stage: &str) -> Result<u64, MapOpsError> {
-    let (ncpu, _) = percpu_buffer_len(size_of::<u64>())?;
+    let (ncpu, value_len) = percpu_buffer_len(size_of::<u64>())?;
+    Sizes::check_word(map, value_len).map_err(|errno| lookup_failed(stage, errno))?;
     let key = key as u64;
     let mut values = vec![0u64; ncpu];
     let mut attr = ElemAttr {

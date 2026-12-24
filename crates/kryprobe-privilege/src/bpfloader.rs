@@ -126,7 +126,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         MapDims {
             map_type: 2,
             key_size: 4,
-            value_size: 124,
+            value_size: 132,
             max_entries: 1,
         },
     ),
@@ -170,8 +170,8 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         "KWHO",
         MapDims {
             map_type: 5,
-            key_size: 16,
-            value_size: 88,
+            key_size: 48,
+            value_size: 112,
             max_entries: 2048,
         },
     ),
@@ -230,6 +230,33 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         },
     ),
     (
+        "KTFMKEY",
+        MapDims {
+            map_type: 1,
+            key_size: 8,
+            value_size: 16,
+            max_entries: 16_384,
+        },
+    ),
+    (
+        "KKEYAT",
+        MapDims {
+            map_type: 1,
+            key_size: 8,
+            value_size: 32,
+            max_entries: 4096,
+        },
+    ),
+    (
+        "KQUEUED",
+        MapDims {
+            map_type: 1,
+            key_size: 16,
+            value_size: 24,
+            max_entries: 4096,
+        },
+    ),
+    (
         "KFAILED",
         MapDims {
             map_type: 2,
@@ -260,7 +287,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         "KCTX",
         MapDims {
             map_type: 5,
-            key_size: 32,
+            key_size: 48,
             value_size: 112,
             max_entries: 1024,
         },
@@ -366,7 +393,7 @@ impl ContextCapacity {
     #[must_use]
     pub fn bytes(self, cpus: u32) -> u64 {
         let entry = |key: u64, value: u64| key + value * u64::from(cpus);
-        u64::from(self.ctx) * entry(32, 112) + u64::from(self.who) * entry(16, 88)
+        (u64::from(self.ctx) + u64::from(self.who)) * entry(48, 112)
     }
 
     /// Entry count to create map `name` with.
@@ -566,6 +593,8 @@ pub struct KcryptoMaps {
     pub params: OwnedFd,
     /// `KKEYLEN` (v0.5.0 P2 setkey-length state per identity hash).
     pub keylen: OwnedFd,
+    /// `KKEYAT` (where a driver keeps the length of a key, per row hash).
+    pub key_at: OwnedFd,
     /// `KDROPS` (pre-`KTOT` skip sites, 8 per-CPU u64 counters per
     /// program — ADR-0013).
     pub drops: OwnedFd,
@@ -608,6 +637,8 @@ pub struct LoadedKcrypto {
     pub starts: Vec<(String, OwnedFd)>,
     /// The form in which all programs were loaded.
     pub kind: ProbeKind,
+    /// They can tell a softirq from the process that it interrupts.
+    pub softirqs_known: bool,
 }
 
 /// Loaded lifecycle maps, by T06 profile name.
@@ -732,8 +763,8 @@ mod capacity_tests {
     fn capacity_steps_down_with_cpus_and_keeps_the_floor() {
         for (cpus, rows) in [
             (1, 16_384),
-            (40, 16_384),
-            (41, 8192),
+            (36, 16_384),
+            (37, 8192),
             (128, 4096),
             (256, 2048),
         ] {

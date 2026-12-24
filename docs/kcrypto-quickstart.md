@@ -4,7 +4,7 @@
 KryProbe shows which programs use the crypto API of the Linux kernel, with
 which algorithms and how often. This page goes from a download to a first
 result. `VERSION` stands for the release that you downloaded, for example
-`0.9.0`.
+`0.10.0`.
 
 Reading saved files needs no privileges and no special kernel. A live
 capture needs privileges and Linux 5.10 or newer (not 6.0) with BTF, for
@@ -48,77 +48,56 @@ If you change from the tarball to a package, remove the old installation
 first. Otherwise `/usr/local/bin/kryprobe` stays first in the search path; see
 [the packaging guide](../packaging/release/README.md#migrating-a-default-tar-installation-to-a-native-package).
 
-## 2. Try it without privileges
-
-```sh
-kryprobe selftest synthetic --out demo.jsonl
-kryprobe report demo.jsonl
-```
-
-This writes and reads a scripted session of 18 records. It has no end record,
-so the summary says `verdict: missing`. Nothing on your host was observed.
-
-## 3. Give it privileges
-
-A live capture needs the capabilities `CAP_BPF` and `CAP_PERFMON`. Either run
-it with `sudo`, as below, or grant them once to the program file:
-
-```sh
-sudo kryprobe token mint
-kryprobe token status
-```
-
-Then **every** user who may start the program can capture without `sudo`. An
-update replaces the file and removes the capabilities, so repeat the command
-after each update. The tarball installer runs it for you.
-
-A capture with `sudo` shows more: only root can read the names of kernel functions,
-so without it the column `ORIGIN` below is `unknown` for all calls.
+## 2. Look whether it can work
 
 ```sh
 sudo kryprobe doctor
 ```
 
-The last line must be `verdict: ready`. If it is not, the `next:` line says
-what to do. See also the [runbook](runbook.md). A computer that starts with Secure
-Boot can have a locked-down kernel. KryProbe works in the lockdown mode `integrity`,
-which most distributions use, but not in `confidentiality`.
+The last line must say `ready`. If not, it says what to do; see also the
+[runbook](runbook.md). A computer that starts with Secure Boot can have a locked-down
+kernel. KryProbe works in the lockdown mode `integrity`, which most distributions use, but
+not in `confidentiality`.
 
-## 4. See who uses what
+## 3. See who uses what
 
 ```sh
-sudo kryprobe report --system --interval 10 --duration 60
+sudo kryprobe report
 ```
 
-Attaching to the kernel takes a few seconds, more on a small host. Then a
-table appears every 10 seconds:
+Attaching to the kernel takes a few seconds, more on a small computer. After a minute, or
+after Ctrl-C, a table appears:
 
 ```text
-2026-12-23T18:24:13Z .. 2026-12-23T18:24:18Z  681 calls
-  COMMAND  FAMILY    ALGORITHM  DRIVER         OPERATION  RESULT  ORIGIN  CALLS  BYTES
-  python3  ahash     sha256     sha256-lib     digest     ok      af_alg    227  14528
-  python3  shash     sha256     sha256-lib     digest     ok      af_alg    227  14528
-  python3  skcipher  cbc(aes)   cbc-aes-aesni  encrypt    ok      af_alg    227  14528
+2026-12-24T11:13:44Z .. 2026-12-24T11:14:44Z
+  KryProbe 0.10.0 on web1, kernel 6.12.0-264.el10.x86_64 x86_64, FIPS mode enabled
+  51 calls, nothing is missing
+
+  COMMAND  PID   ALGORITHM  KEY  OPERATION  RESULT  ORIGIN  CALLS  BYTES
+  python3  4242  cbc(aes)   128  encrypt    ok      af_alg     50   3200
+  python3  4242  cbc(aes)   -    alloc      ok      af_alg      1      0
 ```
 
-- `ALGORITHM` is the kernel's name for the algorithm, `DRIVER` the
-  implementation that was used.
-- `FAMILY` is the part of the kernel API: `skcipher` ciphers, `aead`
-  authenticated ciphers, `ahash` and `shash` hashes, `akcipher` public keys,
-  `rng` random numbers.
-- One request can give two rows, because the kernel uses one part of the API
-  through another. Above, 227 digests were requested, not 454. Do not add rows.
-- `ORIGIN` tells what made the calls: `af_alg` is a program that uses the kernel
-  API, `random` the kernel's random number generator, `dm-crypt` disk
-  encryption. See [Where calls come from](call-origin.md).
-- `RESULT` `queued` means that the kernel finishes the call later. KryProbe
-  did not see the end of it.
-- Work for the disk or the network often runs in a kernel thread such as
-  `kworker`, not in the program that asked for it.
+- `ALGORITHM` is the kernel's name for it.
+- `KEY` is the size of the key in bits. `xts` uses two keys, so 512 means AES-256. `?` means
+  that KryProbe does not know it: the key was set before the capture and this kernel does
+  not tell, or there are several keys, as in `authenc`. `-` means that there is no key.
+- `RESULT` is `ok`, the name of an error such as `EBADMSG` (the data was changed or the key is
+  wrong), or `queued`: the kernel finishes the call later, and KryProbe did not see its end.
+- `ORIGIN` tells what made the calls: `af_alg` is a program that uses the kernel API,
+  `dm-crypt` disk encryption, `random` the kernel's random number generator. See
+  [where calls come from](call-origin.md).
+- Work for the disk or the network often runs in a kernel thread such as `kworker`, or in
+  a `(softirq)`, not in the program that asked for it.
+- The kernel works in layers: `gcm(aes)` uses `ctr(aes)`. The table shows the outer
+  calls, so that each operation counts once. `--all` shows the others too.
+
+`--wide` adds the user, the service or container, the program path and the driver. `-v`
+adds facts about the capture and about the drivers, such as the kernel module.
 
 No rows? The API was not used in that time, or only in ways that KryProbe
-[cannot see](#what-kryprobe-cannot-see). To produce a row, run
-`sudo modprobe algif_hash` and then:
+[cannot see](#what-kryprobe-cannot-see). To produce a row, run `sudo modprobe algif_hash`
+and then, during a capture:
 
 ```sh
 sudo python3 -c 'import socket
@@ -126,82 +105,47 @@ s = socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET); s.bind(("hash", "sha256
 c, _ = s.accept(); c.send(b"test"); print(c.recv(32).hex())'
 ```
 
-To run for days and write JSON lines to a file, see
-[Capture for hours or days](interval-capture.md).
-
-## 5. Take one detailed report
+## 4. Ask more exactly
 
 ```sh
-sudo kryprobe report --system --duration 30
-sudo kryprobe report --system --duration 30 --format json --out report.json
+sudo kryprobe run -- cryptsetup benchmark          # only this command and its children
+sudo kryprobe watch --filter-comm curl             # a new table every 5 seconds
+sudo kryprobe report --filter-origin dm-crypt --duration 5m
+sudo kryprobe report --cgroup /system.slice/sshd.service
 ```
 
-**These commands normally exit with 3 and say `PARTIAL`.** That is not an
-error. The API-return view cannot show that every call was delivered or
-finished, and says so with `capture-integrity,completion`. More names than
-these two, `interrupted`, or a line `MISSED` mean that this capture missed
-more than usual.
+[All filters](commands.md#filters) also work for saved files.
 
-| Line | Meaning |
-|---|---|
-| `TOTAL(api-returns)` | Calls of all algorithms together |
-| `FENCE quiescent` | No probe was running when the counters were read |
-| `KH TGID COMM UID CALLS OP ALGORITHM ORIGIN` | Callers: process ID, thread name, user ID, what they called, and [where the calls come from](call-origin.md). `KH` identifies the row of the first table |
-| `ORIGIN of calls` | The calls of all callers by origin |
-| `MISSED` | The counts or the rows are too low, and why. When the kernel skipped probe runs, see [Missed calls on busy CPUs](kcrypto-support.md#missed-calls-on-busy-cpus) |
-| `WINDOW` | Requested and actual time. It begins when all hooks are attached |
-
-Lines on stderr that start with `kryprobe:` are progress and diagnostics.
-[JSON output](json.md) describes the fields of the other formats.
-
-To compare a known workload with its counts, let KryProbe prove first that it
-is counting. It issues 32 test digests of its own:
+## 5. Save and compare
 
 ```sh
-sudo kryprobe report --system --duration 30 --require-ready --session-out session.json
+sudo kryprobe report --json -o before.jsonl
+# ... update the kernel, change a setting ...
+sudo kryprobe report --json -o after.jsonl
+kryprobe diff before.jsonl after.jsonl
+kryprobe report after.jsonl --filter-result error
 ```
 
-Start the workload after the line `kryprobe: live canary=32/32`, not after a
-fixed delay. If the digests are not all seen, the command gives the reason and
-exits 4. `report session.json` checks the saved session and prints it as JSON.
+Reading files needs no privileges, and works on another computer. The format is
+[made for programs](json.md). With `--interval 60s` a capture goes on
+[for hours or days](interval-capture.md).
 
-Since Linux 7.3 the test digests need root, because the kernel keeps SHA-256
-through AF_ALG for privileged processes (`/proc/sys/crypto/af_alg_restrict`).
-The capabilities of step 3 are not enough there: the command says
-`canary_alg_refused`.
-
-## 6. Calls for each cgroup or container
+## 6. Without root
 
 ```sh
-sudo kryprobe report --system --duration 30 --group-by cgroup
-sudo kryprobe report --system --duration 30 --group-by cgroup --format workload-json --out workload.json
-kryprobe report workload.json
-sudo kryprobe report --system --duration 30 --filter-cgroup-id 4021
+sudo kryprobe caps grant
+kryprobe report
 ```
 
-The rows name the cgroup by its number, which is the inode number of its
-directory (`stat -c %i /sys/fs/cgroup/system.slice`). Take the number for
-`--filter-cgroup-id` from a report. The table then has only the calls of that
-cgroup, and its last line compares them with the whole system. A saved report can be
-read later on another host, also when the containers are gone.
+This gives the program file the capabilities `CAP_BPF` and `CAP_PERFMON`. Then **every**
+user who may start it can record the whole system. An update replaces the file and
+removes the capabilities, so repeat the command after each update. The installer of the
+tarball runs it for you. `sudo kryprobe caps revoke` takes them away.
 
-KryProbe does not guess container names. They come from a file that you pass
-with `--workload-metadata`; the [field guide](../schemas/workload-metadata-v1.md)
-has its format. If names are missing, the report says why:
-
-- `metadata: unavailable (no_principal)`: the capture ran as root. The file is
-  read only for an ordinary user, so use the capabilities of step 3 and no
-  `sudo`.
-- `metadata: unavailable (helper_refused)`: the program
-  `kryprobe-workload-helper` is missing or was refused. It is part of the
-  packages and the tarball.
-- All rows `unresolved`, and `metadata=partial`: the file is for another host
-  or another boot. `kernel_identity.known` must be the output of
-  `printf '%s/%s\n' "$(cat /proc/sys/kernel/osrelease)" "$(cat /proc/sys/kernel/random/boot_id)"`
-  on the capture host. It changes with every boot.
-- `stale`: the entry is not valid for the whole time of the capture. The row
-  shows the container ID with this mark, and its calls are not counted for that
-  container.
+A capture as root shows more: only root can read the names of kernel functions. Without
+them the column `ORIGIN` is `unknown` for all calls, and inner calls such as `ctr(aes)` for
+`gcm(aes)` cannot be told from others, so one operation can count several times. The table
+says so.
 
 ## 7. Check a policy
 
@@ -215,33 +159,31 @@ rules:
 ```
 
 ```sh
-sudo kryprobe check --system --policy policy.yaml --duration 30
+sudo kryprobe check --policy policy.yaml --duration 30s
 ```
 
-Exit 10 means that a forbidden call was seen. Exit 3 means that none was seen;
-KryProbe cannot prove that there was none, so a live check never exits 0.
-See the [policy guide](policy.md).
+Exit 10 means that a forbidden call was seen. Exit 3 means that none was seen; KryProbe
+cannot prove that there was none, so this command never exits 0. See the
+[policy guide](policy.md).
 
 ## What KryProbe cannot see
 
 - **Calls before it was attached.**
-- **Kernel code that uses the crypto library directly**, without the crypto
-  API. WireGuard is the best-known example.
-  `sudo kryprobe library-counts --system --duration 10 --all --format text`
-  counts such calls, without callers. It needs root; the capabilities of step 3
-  are not enough. See
-  [its rules](decisions/ADR-0016.md), and do not add these counts to a report.
-- **Crypto in hardware**, for example IPsec offloaded to a network card.
+- **Kernel code that uses the crypto library directly**, without the crypto API. WireGuard is
+  the best-known example, and newer kernels do this in more and more places.
+  `sudo kryprobe library-counts --duration 10s --all` counts such calls, without
+  callers. It needs root. See [its rules](decisions/ADR-0016.md), and do not add these counts to a
+  report.
+- **Crypto in hardware**, for example IPsec in a network card.
 - **Crypto in programs** (OpenSSL and others) that never enters the kernel.
-- **Functions that this kernel does not offer to probes.** The report and
-  `doctor` name them.
+- **Functions that this kernel does not offer to probes.** `doctor` names them.
+- **Requests that the kernel refuses before the crypto API.** Since Linux 7.3 it has a list of
+  algorithms that ordinary users can have through `AF_ALG` (`/proc/sys/crypto/af_alg_restrict`).
 
-Observation costs time: the kernel does extra work for each call. The
-[measurements](kcrypto-support.md#p9-measured-performance-and-first-release-limits-t14)
-of v0.1.0 show 18 to 26 percent less throughput for 4 KiB requests and 3 to 11
-percent less for 1 MiB requests.
+Observation costs time, because the kernel does extra work for each call: see
+[the measurements](kcrypto-support.md#p9-measured-performance-and-first-release-limits-t14).
 
 Next: [all commands](commands.md), [kernel support](kcrypto-support.md),
 [what the numbers prove](kcrypto-evidence.md), [deployment](deployment.md),
-[boot capture](kcrypto-boot-capture.md),
-[random-number bursts](kcrypto-drbg-field-guide.md).
+[boot capture](kcrypto-boot-capture.md), [random-number bursts](kcrypto-drbg-field-guide.md),
+[older reports](older-reports.md).

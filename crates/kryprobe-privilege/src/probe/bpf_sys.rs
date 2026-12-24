@@ -50,8 +50,6 @@ pub const BPF_TRACE_FSESSION: u32 = 58;
 pub const BPF_TRACE_KPROBE_MULTI: u32 = 42;
 /// `BPF_TRACE_KPROBE_SESSION` attach type id (Linux 6.10).
 pub const BPF_TRACE_KPROBE_SESSION: u32 = 56;
-/// Required in map/prog flags when a token fd rides the attr.
-pub const BPF_F_TOKEN_FD: u32 = 1 << 16;
 /// `BPF_OBJ_GET_INFO_BY_FD` command id (M2 sensor identity).
 pub const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
 /// `BPF_LINK_GET_NEXT_ID` command id (H4 foreign-link enumeration).

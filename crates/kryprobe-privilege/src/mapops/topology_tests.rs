@@ -10,6 +10,8 @@ thread_local! {
     static TOPOLOGY: Cell<Option<Topology>> = const { Cell::new(None) };
     static BPF_CALLS: Cell<usize> = const { Cell::new(0) };
     static FORCED_ERRNO: Cell<Option<i32>> = const { Cell::new(None) };
+    /// Type, ID, key and value size that the kernel says a map has.
+    static MAP_INFO: Cell<Option<[u32; 4]>> = const { Cell::new(None) };
 }
 
 pub(super) fn topology() -> Option<Topology> {
@@ -23,6 +25,17 @@ pub(super) unsafe fn bpf(cmd: u32, attr: *mut c_void, size: u32) -> core::ffi::c
         // SAFETY: errno is thread-local; this only injects a failure.
         unsafe { *libc::__errno_location() = errno };
         return -1;
+    }
+    if let Some(info) = MAP_INFO.get()
+        && cmd == BPF_OBJ_GET_INFO_BY_FD
+    {
+        // SAFETY: the caller passes this structure, with room for four words.
+        unsafe {
+            let attr = &*attr.cast::<ObjInfoAttr>();
+            assert_eq!(attr.info_len as usize, size_of_val(&info));
+            (attr.info as *mut [u32; 4]).write(info);
+        }
+        return 0;
     }
     unsafe { crate::probe::bpf_sys::bpf(cmd, attr, size) }
 }
@@ -72,6 +85,7 @@ pub(crate) fn sensor() -> crate::btf_resolve::ConfiguredKcrypto {
                 err: bad_fd(),
                 params: bad_fd(),
                 keylen: bad_fd(),
+                key_at: bad_fd(),
                 drops: bad_fd(),
                 ctx: bad_fd(),
                 ctx_drops: bad_fd(),
@@ -85,6 +99,7 @@ pub(crate) fn sensor() -> crate::btf_resolve::ConfiguredKcrypto {
             symbols: Vec::new(),
             starts: Vec::new(),
             kind: crate::probe_kind::ProbeKind::Trampoline,
+            softirqs_known: true,
         },
         links: Vec::new(),
         start_links: Vec::new(),
@@ -126,6 +141,75 @@ pub(crate) fn assert_refused<T: std::fmt::Debug>(
         calls, 0,
         "untrusted topology must refuse before any BPF call"
     );
+}
+
+/// The kernel does not know the length of a buffer. With a stale size it wrote
+/// 48 bytes into one of 16.
+#[test]
+fn a_buffer_of_another_size_is_refused_before_the_kernel_uses_it() {
+    const HASH: u32 = 1;
+    const PERCPU_HASH: u32 = 5;
+    let errno = |result: Result<(), MapOpsError>| match result {
+        Err(MapOpsError::LookupFailed { errno, .. } | MapOpsError::UpdateFailed { errno, .. }) => {
+            errno
+        }
+        other => panic!("{other:?}"),
+    };
+    let next = |key: Option<&[u8]>, len| {
+        // SAFETY: there is no map; only the check can pass.
+        errno(unsafe { map_get_next_key(&bad_fd(), key, len, "t") }.map(drop))
+    };
+    let lookup = |key: &[u8], len| {
+        // SAFETY: as above.
+        errno(unsafe { map_lookup_bytes(&bad_fd(), key, len, "t") }.map(drop))
+    };
+    let update = |key: &[u8], value: &[u8]| errno(map_update_bytes(&bad_fd(), key, value, "t"));
+    let delete = |key: &[u8]| errno(map_delete(&bad_fd(), key, "t").map(drop));
+    // The right sizes reach the map, which is none here.
+    let (reaches, refused) = (libc::EBADF, libc::EMSGSIZE);
+    let ((), _) = with_topology(Some("0-3"), || {
+        MAP_INFO.set(Some([PERCPU_HASH, 7, 48, 12]));
+        assert_eq!(map_key_len(&bad_fd(), "t"), Ok(48));
+        assert_eq!(
+            (next(None, 48), next(Some(&[0; 48]), 48)),
+            (reaches, reaches)
+        );
+        assert_eq!((next(None, 16), next(None, 49)), (refused, refused));
+        assert_eq!(
+            next(Some(&[0; 16]), 48),
+            refused,
+            "the kernel reads this one"
+        );
+        // 12 bytes take 16 for each of four CPUs.
+        assert_eq!(lookup(&[0; 48], 64), reaches);
+        assert_eq!(
+            (lookup(&[0; 48], 12), lookup(&[0; 48], 48)),
+            (refused, refused)
+        );
+        assert_eq!(lookup(&[0; 32], 64), refused);
+        assert_eq!(update(&[0; 48], &[0; 64]), reaches);
+        assert_eq!(
+            (update(&[0; 48], &[0; 12]), update(&[0; 8], &[0; 64])),
+            (refused, refused)
+        );
+        assert_eq!((delete(&[0; 48]), delete(&[0; 40])), (reaches, refused));
+        MAP_INFO.set(Some([PERCPU_HASH, 7, 4, 8]));
+        assert_eq!(
+            errno(map_lookup_percpu_sum(&bad_fd(), 0, "t").map(drop)),
+            reaches
+        );
+        assert_eq!(errno(map_lookup(&bad_fd(), 0, "t").map(drop)), refused);
+        MAP_INFO.set(Some([HASH, 7, 4, 8]));
+        assert_eq!(
+            errno(map_lookup_percpu_sum(&bad_fd(), 0, "t").map(drop)),
+            refused
+        );
+        assert_eq!(errno(map_lookup(&bad_fd(), 0, "t").map(drop)), reaches);
+        assert_eq!(errno(map_update(&bad_fd(), 0, 1, "t")), reaches);
+        MAP_INFO.set(Some([HASH, 7, 16, 8]));
+        assert_eq!(errno(map_update(&bad_fd(), 0, 1, "t")), refused);
+        MAP_INFO.set(None);
+    });
 }
 
 #[test]

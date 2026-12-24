@@ -420,22 +420,19 @@ fn missing_terminal_trailer_cannot_be_clean() {
 
 #[test]
 fn subcommand_help_succeeds_and_names_profile_floor() {
-    for sub in ["watch", "report"] {
-        let (code, stdout, _) = run(&[sub, "--help"]);
-        assert_eq!(code, 0, "{sub} --help must succeed, not usage-error");
-        assert!(
-            stdout.contains("api-returns") && stdout.contains("request-lifecycle"),
-            "{sub} --help names both profiles: {stdout}"
-        );
-        assert!(
-            stdout.contains("7.0"),
-            "{sub} --help names the kernel floor: {stdout}"
-        );
-    }
+    let (code, stdout, _) = run(&["report", "--help"]);
+    assert_eq!(code, 0, "report --help must succeed, not usage-error");
+    assert!(
+        stdout.contains("request-lifecycle") && stdout.contains("7.0"),
+        "report --help names the profile and its kernel floor: {stdout}"
+    );
     // `--help` after flags still wins (early exit, no capture).
     let (code, stdout, _) = run(&["watch", "--system", "--help"]);
     assert_eq!(code, 0);
-    assert!(stdout.contains("api-returns"), "flag-order help: {stdout}");
+    assert!(
+        stdout.starts_with("usage: kryprobe watch"),
+        "flag-order help: {stdout}"
+    );
     // Control: the global parser still rejects real usage errors.
     assert!(matches!(
         parse(&argv(&["watch", "--bogus"])),
@@ -445,33 +442,31 @@ fn subcommand_help_succeeds_and_names_profile_floor() {
 
 #[test]
 fn check_help_names_own_exits() {
-    // `check` documents its own exit family: 0 clean, 3
-    // inconclusive, 10 violation — distinct from watch/report.
+    // `check` documents its own exit family: 3 inconclusive, 10
+    // violation — distinct from watch/report.
     let (code, stdout, _) = run(&["check", "--help"]);
     assert_eq!(code, 0, "check --help must succeed");
-    assert!(stdout.contains("10 policy violation"), "exit 10: {stdout}");
-    assert!(stdout.contains("3 inconclusive"), "exit 3: {stdout}");
+    assert!(stdout.contains("10 violation"), "exit 10: {stdout}");
+    assert!(stdout.contains("3 none seen"), "exit 3: {stdout}");
     assert!(stdout.contains("--policy"), "policy flag: {stdout}");
     // Unknown subcommand help stays a usage error (exit 2), never a
     // silent empty page.
     let (code, _, stderr) = run(&["frobnicate", "--help"]);
     assert_eq!(code, 2);
-    assert!(stderr.contains("unknown subcommand"), "names it: {stderr}");
+    assert!(stderr.contains("unknown command"), "names it: {stderr}");
 }
 
 #[test]
-fn watch_exit_follows_coverage() {
-    // The coverage trailer and exit code agree on complete vs partial.
-    let (_, stdout, _) = run(&["watch", "--help"]);
-    assert!(
-        stdout.contains("0 complete coverage") && stdout.contains("3 PARTIAL"),
-        "watch help states the contract: {stdout}"
-    );
-    // Report owns its own exits: 0 verdict clean/complete, 3 gaps.
+fn report_help_states_its_exits() {
     let (_, stdout, _) = run(&["report", "--help"]);
     assert!(
-        stdout.contains("0 verdict clean/complete") && stdout.contains("3 PARTIAL"),
+        stdout.contains("0 complete") && stdout.contains("3 something is missing"),
         "report help states its exits: {stdout}"
+    );
+    let (_, stdout, _) = run(&["watch", "--help"]);
+    assert!(
+        stdout.contains("exit codes: as `kryprobe report`"),
+        "{stdout}"
     );
 }
 
@@ -511,15 +506,17 @@ fn policy_surface_rejects_loudly() {
 
 #[test]
 fn filter_surface_is_discoverable_and_typed() {
-    // P6-N3: watch/report help name the three filter flags, and
-    // mistyped filter values are usage errors (exit 2 at parse —
-    // no capture runs, deterministic on every host).
-    for sub in ["watch", "report"] {
-        let (code, stdout, _) = run(&[sub, "--help"]);
-        assert_eq!(code, 0, "{sub} --help must succeed");
-        for flag in ["--filter-pid", "--filter-uid", "--filter-comm"] {
-            assert!(stdout.contains(flag), "{sub} --help names {flag}: {stdout}");
-        }
+    // P6-N3: the help names every filter, and mistyped filter values are
+    // usage errors (exit 2 at parse — no capture runs, deterministic on
+    // every host).
+    let (code, stdout, _) = run(&["report", "--help"]);
+    assert_eq!(code, 0, "report --help must succeed");
+    for name in kryprobe_report::intervals::Filter::names() {
+        let flag = format!("--filter-{name}");
+        assert!(
+            stdout.contains(&flag),
+            "report --help names {flag}: {stdout}"
+        );
     }
     for argv in [
         vec!["watch", "--system", "--filter-pid", "nope"],
@@ -529,7 +526,7 @@ fn filter_surface_is_discoverable_and_typed() {
         let (code, _, stderr) = run(&argv);
         assert_eq!(code, 2, "args {argv:?} must be a usage error");
         assert!(
-            stderr.contains("invalid --filter-") || stderr.contains("needs a value"),
+            stderr.contains(": --filter-") && stderr.contains(argv[3]),
             "typed filter refusal: {stderr}"
         );
     }

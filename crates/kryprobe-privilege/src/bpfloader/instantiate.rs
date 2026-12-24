@@ -43,17 +43,6 @@ const LOG_TAIL: usize = 2048;
 /// Crate-private: the only external entries are the load facet
 /// (`BpfLoadAuthority::load_program*` on `LocalPrivilegedAuthority`).
 pub(crate) fn instantiate(parsed: &ParsedSpine) -> Result<LoadedSpine, LoaderError> {
-    instantiate_with_token(parsed, None)
-}
-
-/// [`instantiate`] with an optional BPF token fd instead of privilege.
-/// `None` builds the short attrs; `Some` the token-extended attrs.
-///
-/// Crate-private: fronted by `BpfLoadAuthority::load_program_with_token`.
-pub(crate) fn instantiate_with_token(
-    parsed: &ParsedSpine,
-    token: Option<RawFd>,
-) -> Result<LoadedSpine, LoaderError> {
     let mut fds: Vec<(String, OwnedFd)> = Vec::with_capacity(parsed.maps.len());
     for map in &parsed.maps {
         let ret = map_create_raw(
@@ -61,7 +50,6 @@ pub(crate) fn instantiate_with_token(
             map.dims.key_size,
             map.dims.value_size,
             map.dims.max_entries,
-            token,
         );
         let fd = fd_or_errno(ret).map_err(|errno| LoaderError::MapFailed {
             stage: map.name.clone(),
@@ -111,7 +99,7 @@ pub(crate) fn instantiate_with_token(
     }
     let mut progs = Vec::with_capacity(2);
     for (prog, insns) in parsed.programs.iter().zip(streams.iter()) {
-        progs.push(load_program(&prog.name, insns, token)?);
+        progs.push(load_program(&prog.name, insns)?);
     }
     let mut take = |name: &str| -> Result<OwnedFd, LoaderError> {
         let pos =
@@ -147,10 +135,7 @@ pub(crate) fn instantiate_with_token(
 ///
 /// `attach_ids` maps kernel symbol names (the section suffix after
 /// `fexit/`, as returned by `btf_resolve::resolve_core_btf_ids` (validated ids)) to vmlinux
-/// BTF ids. `token_fd` is an optional borrowed BPF token fd (`None`
-/// loads with privilege, like the spine path; `Some` threads the token
-/// to map create + prog load — link create carries no token field and
-/// authorizes via the token-loaded program).
+/// BTF ids.
 ///
 /// Per-point outcomes (attach independence): a program without a
 /// supplied id is [`PointStatus::Missing`], a refused load is
@@ -163,17 +148,15 @@ pub(crate) fn instantiate_with_token(
 /// Shape-authenticated entry (no `ProgramId` allowlist): the `fexit/`
 /// sections + frozen [`KCRYPTO_MAPS`](crate::bpfloader::KCRYPTO_MAPS)
 /// dims fully determine the loaded behavior, so there is no trusted-id
-/// claim to spoof; the syscalls still need privilege or a token.
+/// claim to spoof; the syscalls still need privilege.
 pub fn load_kcrypto(
     bytes: &[u8],
     attach_ids: &[(String, u32)],
-    token_fd: Option<RawFd>,
 ) -> Result<(LoadedKcrypto, Vec<PointStatus>), LoaderError> {
     load_kcrypto_as(
         ProbeKind::Trampoline,
         bytes,
         attach_ids,
-        token_fd,
         ContextCapacity::OBJECT,
     )
 }
@@ -201,13 +184,11 @@ pub fn load_kcrypto_as(
     kind: ProbeKind,
     bytes: &[u8],
     attach_ids: &[(String, u32)],
-    token_fd: Option<RawFd>,
     capacity: ContextCapacity,
 ) -> Result<(LoadedKcrypto, Vec<PointStatus>), LoaderError> {
     crate::kcrypto_backend::object::verify_runtime_object(
         crate::kcrypto_backend::object::OBJECT_FILE_NAME,
         bytes,
-        token_fd.is_some(),
     )
     .map_err(|reason| LoaderError::BadObject { reason })?;
     let parsed = parse_kcrypto_object(bytes)?;
@@ -226,7 +207,6 @@ pub fn load_kcrypto_as(
                 map.dims.key_size,
                 map.dims.value_size,
                 entries,
-                token_fd,
             ))
         })
         .map_err(|errno| LoaderError::MapFailed {
@@ -281,7 +261,7 @@ pub fn load_kcrypto_as(
     }
     let preempt_count = resolve_preempt_count().unwrap_or(None);
     if preempt_count.is_none() {
-        crate::note!(
+        crate::detail!(
             "kryprobe: note: this kernel does not show which work it does in a softirq, for \
              example for received packets; such calls are listed under the process that was \
              interrupted"
@@ -304,10 +284,10 @@ pub fn load_kcrypto_as(
         Some(if kind == ProbeKind::Session {
             load_session_program(hook.name, insns).map(|fd| (fd, None))
         } else {
-            load_fexit_program(hook.name, insns, *id, token_fd).and_then(|fd| {
+            load_fexit_program(hook.name, insns, *id).and_then(|fd| {
                 let start = hook
                     .start
-                    .map(|index| load_start_program(hook.name, &streams[index], *id, token_fd))
+                    .map(|index| load_start_program(hook.name, &streams[index], *id))
                     .transpose()?;
                 Ok((fd, start))
             })
@@ -370,6 +350,7 @@ pub fn load_kcrypto_as(
                 err: take("KERR")?,
                 params: take("KPARAMS")?,
                 keylen: take("KKEYLEN")?,
+                key_at: take("KKEYAT")?,
                 drops: take("KDROPS")?,
                 ctx: take("KCTX")?,
                 ctx_drops: take("KCTX_DROPS")?,
@@ -383,6 +364,7 @@ pub fn load_kcrypto_as(
             symbols,
             starts,
             kind,
+            softirqs_known: preempt_count.is_some(),
         },
         statuses,
     ))
@@ -440,12 +422,10 @@ pub fn load_lifecycle(
     bytes: &[u8],
     attach_ids: &[(String, u32)],
     callbacks: &[CallbackLoad],
-    token_fd: Option<RawFd>,
 ) -> Result<(LoadedLifecycle, Vec<PointStatus>), LoaderError> {
     crate::kcrypto_backend::object::verify_runtime_object(
         crate::kcrypto_backend::object::LIFECYCLE_OBJECT_FILE_NAME,
         bytes,
-        token_fd.is_some(),
     )
     .map_err(|reason| LoaderError::BadObject { reason })?;
     let parsed = parse_lifecycle_object(bytes)?;
@@ -456,7 +436,6 @@ pub fn load_lifecycle(
             map.dims.key_size,
             map.dims.value_size,
             map.dims.max_entries,
-            token_fd,
         );
         let fd = fd_or_errno(ret).map_err(|errno| LoaderError::MapFailed {
             stage: map.name.clone(),
@@ -538,20 +517,12 @@ pub fn load_lifecycle(
             else {
                 return None;
             };
-            return Some(load_fentry_program(
-                &prog.name, insns, *func_id, *obj_fd, token_fd,
-            ));
+            return Some(load_fentry_program(&prog.name, insns, *func_id, *obj_fd));
         }
         let symbol = prog.section.strip_prefix("fsession/").unwrap_or_default();
         let (_, id) = attach_ids.iter().find(|(name, _)| name == symbol)?;
         let attach_type = attach_type_for_section(&prog.section)?;
-        Some(load_tracing_program(
-            &prog.name,
-            insns,
-            *id,
-            attach_type,
-            token_fd,
-        ))
+        Some(load_tracing_program(&prog.name, insns, *id, attach_type))
     });
     for (prog, attempt) in parsed.programs.iter().zip(attempts) {
         let name = prog.section.clone();
@@ -689,7 +660,6 @@ fn load_fentry_program(
     insns: &[BpfInsn],
     attach_btf_id: u32,
     attach_btf_obj_fd: RawFd,
-    token_fd: Option<RawFd>,
 ) -> Result<OwnedFd, LoaderError> {
     if insns.is_empty() {
         return Err(LoaderError::BadObject {
@@ -705,7 +675,6 @@ fn load_fentry_program(
             attach_btf_id,
             attach_btf_obj_fd,
             log,
-            token_fd,
         )
     })
 }
@@ -720,7 +689,6 @@ fn load_tracing_program(
     insns: &[BpfInsn],
     attach_btf_id: u32,
     attach_type: u32,
-    token_fd: Option<RawFd>,
 ) -> Result<OwnedFd, LoaderError> {
     if insns.is_empty() {
         return Err(LoaderError::BadObject {
@@ -734,14 +702,7 @@ fn load_tracing_program(
     }
     let bytes = insns_to_bytes(insns);
     load_or_explain(name, |log| {
-        prog_load_fsession_raw(
-            name,
-            &bytes,
-            insns.len() as u32,
-            attach_btf_id,
-            log,
-            token_fd,
-        )
+        prog_load_fsession_raw(name, &bytes, insns.len() as u32, attach_btf_id, log)
     })
     .map_err(|err| match err {
         LoaderError::LoadFailed { stage, errno, log } => LoaderError::LoadFailed {
@@ -773,7 +734,12 @@ fn fsession_einval_hint(errno: i32, log: String) -> String {
 /// full verifier tail stays in the preserved [`LoaderError`]).
 fn short_detail(err: &LoaderError) -> String {
     match err {
-        LoaderError::LoadFailed { errno, .. } => {
+        LoaderError::LoadFailed { stage, errno, log } => {
+            // The last lines of the kernel's log have the reason.
+            let lines: Vec<_> = log.lines().rev().take(4).collect();
+            for line in lines.iter().rev() {
+                crate::detail!("kryprobe: note: {stage} refused: {line}");
+            }
             format!("prog load refused: errno {errno}")
         }
         other => other.to_string(),
@@ -839,7 +805,6 @@ fn load_fexit_program(
     name: &str,
     insns: &[BpfInsn],
     attach_btf_id: u32,
-    token_fd: Option<RawFd>,
 ) -> Result<OwnedFd, LoaderError> {
     if insns.is_empty() {
         return Err(LoaderError::BadObject {
@@ -848,14 +813,7 @@ fn load_fexit_program(
     }
     let bytes = insns_to_bytes(insns);
     load_or_explain(name, |log| {
-        prog_load_fexit_raw(
-            name,
-            &bytes,
-            insns.len() as u32,
-            attach_btf_id,
-            log,
-            token_fd,
-        )
+        prog_load_fexit_raw(name, &bytes, insns.len() as u32, attach_btf_id, log)
     })
 }
 
@@ -864,19 +822,10 @@ fn load_start_program(
     name: &str,
     insns: &[BpfInsn],
     attach_btf_id: u32,
-    token_fd: Option<RawFd>,
 ) -> Result<OwnedFd, LoaderError> {
     let bytes = insns_to_bytes(insns);
     load_or_explain(name, |log| {
-        prog_load_fentry_raw(
-            name,
-            &bytes,
-            insns.len() as u32,
-            attach_btf_id,
-            0,
-            log,
-            token_fd,
-        )
+        prog_load_fentry_raw(name, &bytes, insns.len() as u32, attach_btf_id, 0, log)
     })
 }
 
@@ -944,11 +893,7 @@ pub fn pin_fd(fd: &OwnedFd, dir: &Path, name: &str) -> Result<(), LoaderError> {
     Ok(())
 }
 
-fn load_program(
-    name: &str,
-    insns: &[BpfInsn],
-    token: Option<RawFd>,
-) -> Result<OwnedFd, LoaderError> {
+fn load_program(name: &str, insns: &[BpfInsn]) -> Result<OwnedFd, LoaderError> {
     if insns.is_empty() {
         return Err(LoaderError::BadObject {
             reason: format!("program '{name}' has no insns"),
@@ -956,7 +901,7 @@ fn load_program(
     }
     let bytes = insns_to_bytes(insns);
     let mut log = vec![0u8; LOG_CAP];
-    let loaded = load_prog_fd(|| prog_load_raw(name, &bytes, insns.len() as u32, &mut log, token));
+    let loaded = load_prog_fd(|| prog_load_raw(name, &bytes, insns.len() as u32, &mut log));
     match loaded {
         Ok(fd) => Ok(fd),
         Err(errno) => Err(LoaderError::LoadFailed {
@@ -977,10 +922,7 @@ fn log_tail(log: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        LOG_CAP, check_pin_name, fsession_einval_hint, in_parallel, load_kcrypto, load_lifecycle,
-        load_or_explain,
-    };
+    use super::{LOG_CAP, check_pin_name, fsession_einval_hint, in_parallel, load_or_explain};
     use crate::bpfloader::LoaderError;
 
     #[test]
@@ -1026,44 +968,6 @@ mod tests {
                 if stage == "bad" && log == "because"),
             "{refused:?}"
         );
-    }
-
-    #[test]
-    fn delegated_profile_loads_check_pins_before_parsing_or_syscalls() {
-        const CHILD: &str = "KRYPROBE_TEST_PROFILE_PIN_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "bpfloader::instantiate::tests::delegated_profile_loads_check_pins_before_parsing_or_syscalls",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env_remove("KRYPROBE_ALLOW_UNPINNED")
-                .output()
-                .unwrap();
-            assert!(
-                child.status.success(),
-                "stdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&child.stdout),
-                String::from_utf8_lossy(&child.stderr)
-            );
-            return;
-        }
-        for err in [
-            load_kcrypto(b"not an ELF", &[], Some(-1)).err().unwrap(),
-            load_lifecycle(b"not an ELF", &[], &[], Some(-1))
-                .err()
-                .unwrap(),
-        ] {
-            match err {
-                LoaderError::BadObject { reason } => assert!(
-                    reason.contains("unpinned") || reason.contains("untrusted object"),
-                    "pin policy must refuse before parsing: {reason}"
-                ),
-                other => panic!("pin policy must refuse first: {other:?}"),
-            }
-        }
     }
 
     #[test]

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Release-gate regression tests: exact-SHA CI verifier with the required
-lane set resolved from the release tag's own ci.yml, trusted-checkout
-wiring of the general release workflow, and the any-tag scope.
+"""Tests of the release gate: all jobs that the ci.yml of the tag names must
+have passed on exactly this commit.
 
 Stdlib only. Run from the product worktree root::
 
@@ -11,7 +10,6 @@ Stdlib only. Run from the product worktree root::
 
 import importlib.util
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 
@@ -174,179 +172,6 @@ class RequiredSetFromTagTreeTest(unittest.TestCase):
         self.assertEqual(
             VERIFY_CI.validate_required_jobs(
                 SHA, run_doc(), green(four), four), [])
-
-
-def require_green_section(release_yml):
-    start = release_yml.index("  require-green:")
-    end = release_yml.index("\n  publish:")
-    return release_yml[start:end]
-
-
-def publish_section(release_yml):
-    return release_yml[release_yml.index("\n  publish:"):]
-
-
-def job_permissions(section):
-    import re
-    perms = re.search(r"    permissions:\n((?:      .*\n)+)", section)
-    assert perms is not None, "no permissions block in job section"
-    return sorted(line.strip() for line in
-                  perms.group(1).strip().splitlines())
-
-
-class ReleaseWorkflowWiringTest(unittest.TestCase):
-    """Static release.yml wiring: trusted checkout + verifier + attest."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.text = (ROOT / ".github" / "workflows" / "release.yml").read_text()
-        cls.require_green = require_green_section(cls.text)
-        cls.publish = publish_section(cls.text)
-
-    def test_no_legacy_three_success_gate(self):
-        self.assertNotIn("success,success,success", self.text)
-
-    def test_top_level_permissions_empty(self):
-        import re
-        self.assertIsNotNone(
-            re.search(r"^permissions: \{\}\s*$", self.text, re.M))
-
-    def test_require_green_least_privilege(self):
-        self.assertEqual(job_permissions(self.require_green),
-                         ["actions: read", "contents: read"])
-
-    def test_attest_permissions_only_on_publish(self):
-        import re
-        self.assertEqual(job_permissions(self.publish),
-                         ["attestations: write", "contents: write",
-                          "id-token: write"])
-        self.assertNotIn("id-token", self.require_green)
-        self.assertNotIn("attestations", self.require_green)
-        top = self.text[:self.text.index("jobs:")]
-        self.assertNotIn("id-token", top)
-        self.assertNotIn("attestations", top)
-        self.assertNotRegex(self.text, r"permissions:\s*write-all")
-
-    def test_pinned_checkout_precedes_verifier(self):
-        import re
-        checkout = None
-        for match in re.finditer(
-                r"uses: actions/checkout@([0-9a-f]{40})", self.require_green):
-            checkout = match.start()
-        self.assertIsNotNone(checkout, "no pinned checkout in require-green")
-        invoke = self.require_green.index("verify-release-ci.py")
-        self.assertLess(checkout, invoke)
-        self.assertIn("pins_sha", self.require_green)
-
-    def test_verifier_uses_tag_tree_ci_yml(self):
-        self.assertIn("--ci-yml", self.require_green)
-        self.assertIn("tagci/.github/workflows/ci.yml", self.require_green)
-        self.assertIn("sparse-checkout: .github/workflows/ci.yml",
-                      self.require_green)
-
-    def test_verifier_bound_to_tag_peel(self):
-        self.assertIn("steps.resolve.outputs.peel", self.require_green)
-        invoke_line = next(
-            line for line in self.require_green.splitlines()
-            if "verify-release-ci.py" in line)
-        window = self.require_green[
-            max(0, self.require_green.index(invoke_line) - 800):
-            self.require_green.index(invoke_line) + len(invoke_line)]
-        self.assertIn("steps.resolve.outputs.peel", window)
-
-    def test_publish_consumes_same_pins_sha(self):
-        self.assertIn("needs.require-green.outputs.pins_sha", self.publish)
-        self.assertIn("merge-base --is-ancestor", self.publish)
-        self.assertIn("diff --name-only", self.publish)
-
-    def test_no_version_refusal(self):
-        # No per-version gating language: the workflow serves any tag,
-        # and release.py refuses unknown tags via pins, not versions.
-        self.assertNotIn("only v0.1.0", self.text)
-        self.assertNotIn("only v0.2.0", self.text)
-        self.assertNotIn("already published", self.text)
-        self.assertNotIn("v0.1.0", self.text)
-        self.assertIn(r"^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$", self.text)
-
-    def test_checkouts_do_not_persist_credentials(self):
-        import re
-        checkouts = [match.start() for match in
-                     re.finditer(r"uses: actions/checkout@", self.text)]
-        self.assertEqual(len(checkouts), 4)
-        for start in checkouts:
-            window = self.text[start:start + 400]
-            self.assertIn("persist-credentials: false", window)
-
-    def test_pins_filename_derivation(self):
-        # One dotted derivation for every tag; no per-version arms.
-        self.assertIn('PINS_FILE="packaging/release-pins-$VER.json"',
-                      self.publish)
-        self.assertNotIn("case \"$VER\" in", self.publish)
-        self.assertNotIn("release-pins.json\"", self.publish)
-        self.assertNotIn("release-pins-v020.json", self.publish)
-
-    def test_no_unexpected_inputs_tag_injection(self):
-        self.assertIn("RELEASE_TAG: ${{ inputs.tag }}", self.text)
-        self.assertNotIn('TAG="${{ inputs.tag }}"', self.text)
-
-    def test_no_auto_delete_of_stray_assets(self):
-        self.assertIn("never auto-deletes", self.publish)
-        self.assertNotIn("gh release delete", self.publish)
-        self.assertIn("asset-allowlist.txt", self.publish)
-
-    def test_attest_step_pinned_with_subject_path(self):
-        import re
-        uses = re.findall(
-            r"uses: actions/attest-build-provenance@([0-9a-f]{40})",
-            self.publish)
-        self.assertEqual(len(uses), 1, "attest action must be pinned by SHA")
-        self.assertIn("subject-path:", self.publish)
-        self.assertIn("dist/", self.publish)
-
-    def test_attestation_runs_before_publish(self):
-        attest = self.publish.index("attest-build-provenance")
-        publish = self.publish.index("- name: publish")
-        readback = self.publish.index("- name: download back and verify")
-        self.assertLess(readback, attest)
-        self.assertLess(attest, publish)
-
-
-class TagScopeTest(unittest.TestCase):
-    """Any vX.Y.Z tag passes the tag gate; malformed tags refuse silently."""
-
-    RELEASE = ROOT / "packaging" / "release" / "release.py"
-
-    def run_release(self, tag):
-        return subprocess.run(
-            [sys.executable, str(self.RELEASE), "--tag", tag,
-             "--src", "/nonexistent-src", "--staging", "/nonexistent-staging",
-             "--pins", "/nonexistent-pins.json", "--verify-only"],
-            capture_output=True, text=True, timeout=60)
-
-    def test_any_version_tag_passes_tag_gate(self):
-        for tag in ("v0.4.0", "v9.9.9"):
-            with self.subTest(tag=tag):
-                proc = self.run_release(tag)
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertNotIn("tag is not a vX.Y.Z release tag",
-                                 proc.stderr + proc.stdout)
-
-    def test_malformed_tag_refused_early(self):
-        proc = self.run_release("release-9.9.9")
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("tag is not a vX.Y.Z release tag", proc.stderr)
-
-    def test_refusal_never_echoes_input(self):
-        for tag in ("release-9.9.9", "v1.2.3.4", "v9.9.x"):
-            with self.subTest(tag=tag):
-                proc = self.run_release(tag)
-                self.assertNotIn(tag, proc.stderr)
-                self.assertNotIn(tag, proc.stdout)
-
-    def test_wrong_pins_basename_refused(self):
-        proc = self.run_release("v0.4.0")
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("release-pins-0.4.0.json", proc.stderr)
 
 
 if __name__ == "__main__":

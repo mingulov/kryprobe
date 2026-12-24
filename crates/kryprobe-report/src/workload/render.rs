@@ -694,15 +694,15 @@ fn render_key_length(state: &KeyLenState) -> String {
 const FAMILY_WORDS: [&str; 7] = [
     "any", "skcipher", "aead", "ahash", "shash", "akcipher", "rng",
 ];
-const OP_WORDS: [&str; 12] = [
+pub(crate) const OP_WORDS: [&str; 12] = [
     "0", "alloc", "destroy", "encrypt", "decrypt", "digest", "finup", "update", "final", "init",
     "setkey", "reset",
 ];
-const RESULT_WORDS: [&str; 4] = ["ok", "error", "queued", "unobserved"];
+pub(crate) const RESULT_WORDS: [&str; 4] = ["ok", "error", "queued", "unobserved"];
 const CONTEXT_WORDS: [&str; 4] = ["process", "kthread", "softirq", "unknown"];
 
 /// The name of a code; a code without a name stays a number.
-fn code_word(words: &[&str], code: u8) -> String {
+pub(crate) fn code_word(words: &[&str], code: u8) -> String {
     words
         .get(usize::from(code))
         .map_or_else(|| code.to_string(), |word| (*word).to_owned())

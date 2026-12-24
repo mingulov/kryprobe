@@ -75,7 +75,10 @@ the BPF cannot chase request→tfm→algorithm.
 | `sk_base_off` | u32 | BTF `crypto_skcipher.base` (v0.5.0 P2) | kernel layout metadata (base→frontend denormalization) |
 | `aead_len_ok` | u8 | nonzero iff the three P3 words resolved (v0.5.0 P3) | resolution flag, not an observation |
 | `setkey_ok` | u8 | nonzero iff both frontend-base words resolved (v0.5.0 P2) | resolution flag, not an observation |
-| `_pad5` | 2B | zero | reserved, always 0 |
+| `ahash_base_ok` | u8 | nonzero iff `ahash_base_off` resolved | resolution flag, not an observation |
+| `_pad5` | 1B | zero | reserved, always 0 |
+| `ahash_base_off` | u32 | BTF `crypto_ahash.base` | kernel layout metadata |
+| `alg_flags_off` | u32 | BTF `crypto_alg.cra_flags` (0 = not known) | kernel layout metadata |
 
 ## `KAGG` key: attribution head + identity (260B `KAgg`)
 
@@ -153,11 +156,11 @@ joins by hash; the ring carries no names by construction.
 | `val2` | u64 | first-seen `ktime` ns | timestamps (kp2 §9) |
 | `val3` | u64 | zero | reserved, always 0 |
 
-## `KWHO` key: row hash + thread group (16B `KWhoKey`, K5)
+## `KWHO` rows in the older reports (`KWhoKey`, K5)
 
-Per-CPU hash, one row per (`kh`, `tgid`). The object declares 2048
-entries. The loader creates `KWHO` and `KCTX` with up to 16,384 each
-([ADR-0014](decisions/ADR-0014.md)).
+`KWHO` is a per-CPU hash with the key of [`KCTX`](#kctx-key-accounting-identity-48b-kctxkey-ctx-v1).
+The object declares 2048 entries. The loader creates `KWHO` and `KCTX` with up to
+16,384 each ([ADR-0014](decisions/ADR-0014.md)). The older reports add its rows up by:
 
 | Field | Bytes | Source | WHY (kp2 §9) |
 |---|---|---|---|
@@ -165,10 +168,10 @@ entries. The loader creates `KWHO` and `KCTX` with up to 16,384 each
 | `tgid` | u32 | `bpf_get_current_pid_tgid` high 32 | PID/TGID metadata (kp2 §9; raw identity is owner-approved for K5, superseding the v0.1 no-raw-IDs hardening below) |
 | `_pad` | u32 | zero | padding, always 0 |
 
-## `KWHO` value: caller identity + tallies (88B `VWho`, K5)
+## `KWHO` value: caller identity + tallies (104B `VWho`, K5)
 
 First-seen fields are written once at insert; the hit path updates
-only `calls`, `last_ns`, `tid`, `comm` (last-writer). The kernel
+only `calls`, `last_ns`, `tid`, `comm`, `leader_comm` (last-writer). The kernel
 initializes only the inserting CPU lane from the insert value and
 zeroes every other lane, so `identity_present` marks exactly the
 lane whose `BPF_NOEXIST` insert created the key (other lanes stay
@@ -191,6 +194,8 @@ as observed identity.
 | `last_ns` | u64 | last seen-edge `ktime` per lane | timestamps (kp2 §9) |
 | `identity_present` | u32 | `1` on the inserting lane only, else `0` | provenance tag (kp2 §9: qualifies which lane carries observed identity) |
 | `_rsv` | u32 | zero | reserved, always 0 |
+| `leader_comm` | 16B | `comm` of the first thread of the process (last-writer; iff `parent_ok` + `gl_ok`, else zeros) | comm metadata (kp2 §9) |
+| `caller` | 8B | return address of the hooked function: an address in the code of its caller, never in its data (fexit only, else 0) | kernel code address, as in the stacks |
 
 ## `KSTACK`: kernel stacks by id (K5)
 
@@ -251,7 +256,28 @@ key material can land here by construction. A missing row means
 | `mixed` | u32 | nonzero iff two distinct successful lengths were observed | coverage flag (kp2 §8: rekeyed lengths render unknown, never a guess) |
 | `last_status` | i32 | native errno of one failed setkey: the last on its CPU, with no order between CPUs | return/error class (kp2 §9) |
 
-## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 22 program slots)
+## `KTFMKEY`: length of the key that a transform has (16B `VTfmKey`)
+
+Hash `u64 → VTfmKey`, 16,384 entries: address of the transform → address of its
+algorithm and the length of the key (u32). The four setkey hooks (skcipher,
+AEAD, shash and ahash) write it from the length argument, never from the key.
+A failed setkey and the end of the transform remove the entry. The addresses are
+keys only and never leave the kernel and KryProbe.
+
+## `KKEYAT`: where a driver keeps the length of a key (32B `VKeyAt`)
+
+Hash `u64 → VKeyAt`, 4,096 entries, written by userspace before the capture, from
+type data of the kernel: distances only. For a key that was set before the
+capture the sensor reads one u32 there, the length, and drops it unless it is
+16, 24 or 32. It never reads the key next to it.
+
+## `KQUEUED`: requests to drivers with a queue (24B `VQueued`)
+
+Hash of task and request address → address of the transform, address of the
+algorithm, and number of bytes; 4,096 entries. Written when a request to an
+asynchronous driver starts, removed when the call returns.
+
+## `KATTRLOSS`: WHO-loss flag (F02; per-CPU `u64` x 25 program slots)
 
 `KWHO`/`KERR`/`KPARAMS`/`KKEYLEN` insert-failure flag: each failure bumps the
 failing program's slot on the current CPU, each increment saturating
@@ -265,7 +291,7 @@ insertion loss), and it is a flag, never an exact lost-call count —
 unreadable map refuses measurement (never healthy-zero).
 (Insert failures only — queued chase-skips ride `KQSKIP` below.)
 
-## `KQSKIP`: queued-omission counter (tier-2 C5; exact per-CPU `u64` x 22 program slots)
+## `KQSKIP`: queued-omission counter (tier-2 C5; exact per-CPU `u64` x 25 program slots)
 
 Deliberate-omission counter: each time a gated raw leg skips its
 length/chase/name reads on a queued return, it bumps its own
@@ -278,10 +304,11 @@ the `KATTRLOSS` insert-failure flag (an omission attempts no
 insertion, so sharing that flag would misreport it). A missing
 or unreadable map refuses measurement (never healthy-zero).
 
-## `KCTX` key: accounting identity (32B `KCtxKey`, ctx-v1)
+## `KCTX` key: accounting identity (48B `KCtxKey`, ctx-v1)
 
 Per-context accounting key: the `kh` row hash plus the event-time
-caller context (cgroup id, tgid, uid, task start-time discriminator).
+caller context (cgroup id, tgid, uid, task start-time discriminator,
+the calling function of the kernel).
 Zeros mean unreadable (own explicit bucket, never merged).
 
 | Field | Bytes | Source | WHY (kp2 §9) |
@@ -291,6 +318,9 @@ Zeros mean unreadable (own explicit bucket, never merged).
 | `tgid` | u32 | event-time thread-group id | PID/TGID metadata (kp2 §9) |
 | `uid` | u32 | event-time uid (low 32) | uid metadata (kp2 §9) |
 | `start_ns` | u64 | `task_struct.group_leader->start_time` via BTF offsets, iff `start_ok` + `gl_ok` (0 = unreadable) | process-lifetime discriminator (kp2 §9) |
+| `key_bytes` | u32 | length of the key in use, from `KTFMKEY` or `KKEYAT` (0 = none, or not known) | scalar byte count (kp2 §9; a length, never key bytes) |
+| `errno` | i32 | the return value of a call that failed, else 0 | return/error class (kp2 §9) |
+| `caller` | u64 | return address of the hooked function (0 = not readable) | kernel code address, as in the stacks: tells the users of the crypto API in one process apart |
 
 ## `KCTX` value: context counters (112B `VCtx`, ctx-v1)
 

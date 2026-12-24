@@ -155,7 +155,6 @@ fn live_gate_fail_names_gate() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(1),
         tick_ms: 1000,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -321,7 +320,6 @@ fn open_session() -> (
             source: "kernel-crypto".to_owned(),
             duration_secs: Some(1),
             tick_ms: 1000,
-            token: None,
             json_audit: false,
             profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
             workload: false,
@@ -1022,7 +1020,6 @@ fn live_capture_proves_session() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(8),
         tick_ms: 1000,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -1584,7 +1581,6 @@ fn live_capture_proves_session() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(0),
         tick_ms: 1000,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -2026,7 +2022,6 @@ fn terminal_sample_replaces_running_rows_and_keeps_stop_only_tail() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -2150,7 +2145,6 @@ fn refused_initial_transition_still_cleans_up_and_keeps_both_errors() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -2258,7 +2252,6 @@ fn sigint_reset_causal_control() {
             source: "kernel-crypto".to_owned(),
             duration_secs: Some(60),
             tick_ms: 1,
-            token: None,
             json_audit: false,
             profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
             workload: false,
@@ -2334,7 +2327,6 @@ fn live_success_path_scripted_sensor_three_ticks() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -2574,7 +2566,6 @@ fn live_stop_mid_run_tears_down_cleanly() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(3600),
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -2708,7 +2699,6 @@ fn workload_drive_config() -> kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: true,
@@ -2903,7 +2893,6 @@ fn live_sigint_ends_window_with_interrupted_outcome() {
         source: "kernel-crypto".to_owned(),
         duration_secs: None,
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -2993,7 +2982,6 @@ fn live_progress_hook_sees_every_tick() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -3070,7 +3058,6 @@ fn live_observations_bounded_by_row_keys_not_ticks() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -3170,7 +3157,6 @@ fn live_corrupt_snapshot_row_fails_closed() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -3328,7 +3314,6 @@ fn live_backend_failure_runs_failed_partial_recovery() {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(60),
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -3583,7 +3568,6 @@ fn lifecycle_live_config() -> kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
         duration_secs: None,
         tick_ms: 1,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::RequestLifecycle,
         workload: false,
@@ -4994,10 +4978,7 @@ fn report_live_unwritable_out_reaches_live_handler() {
     // (parsed into the handler in every leg — P6-N8 closes the
     // ApiReturns gap the direct legs had).
     //
-    // N8 lead rejected (verified in run_live_capture): a nonexistent
-    // --token is NOT deterministic — token resolution precedes BPF
-    // but falls back to process capabilities, so a capable host
-    // would proceed to a real capture. The --out precheck is a pure
+    // The --out precheck is a pure
     // filesystem precondition: deterministic on every host.
     //
     // Old-vs-new assertion mapping (MSG-01a flip, MSG-03): exit 1
@@ -5079,20 +5060,10 @@ fn report_live_unwritable_out_reaches_live_handler() {
                 Some(missing.clone()),
                 "argv --out reaches the command: {out:?}"
             );
-            let parsed = ["kryprobe", "report", "--system"]
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            let default = match kryprobe_cli::args::parse(&parsed)
-                .expect("default argv parses")
-                .command
-            {
-                kryprobe_cli::args::Command::ReportLive { profile, .. } => profile,
-                other => panic!("expected ReportLive, got {other:?}"),
-            };
-            assert_ne!(
-                *profile, default,
-                "request-lifecycle argv must not parse to the default profile"
+            assert_eq!(
+                *profile,
+                kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::RequestLifecycle,
+                "argv profile reaches the command"
             );
         }
         other => panic!("expected ReportLive, got {other:?}"),
@@ -5150,7 +5121,6 @@ fn report_live_unwritable_out_reaches_live_handler() {
         Some(0),
         kryprobe_cli::args::ReportFormat::Jsonl,
         Some(&good),
-        None,
         profile,
         false,
         false,
@@ -5190,7 +5160,6 @@ fn report_live_unwritable_out_reaches_live_handler() {
         Some(0),
         kryprobe_cli::args::ReportFormat::Jsonl,
         Some(&bad),
-        None,
         profile,
         false,
         false,

@@ -488,6 +488,8 @@ mod tests {
             cgroup: 45,
             ppid: 1,
             pcomm: [0u8; 16],
+            leader_comm: [0u8; 16],
+            caller: 0,
             stack: -1,
             calls: 7,
             first_ns: 1,

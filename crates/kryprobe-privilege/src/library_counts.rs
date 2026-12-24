@@ -170,8 +170,8 @@ fn stamp(t: Instant) -> u64 {
     u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 fn load(symbol: &'static str, id: u32, module: Option<&Module>, kind: ProbeKind) -> Result<Loaded> {
-    let map = fd_or_errno(map_create_raw(6, 4, 16, 1, None))
-        .map_err(|e| Refusal::os("map_refused", e))?;
+    let map =
+        fd_or_errno(map_create_raw(6, 4, 16, 1)).map_err(|e| Refusal::os("map_refused", e))?;
     let insns = counter::recipe(map.as_raw_fd());
     let bytes = insns_to_bytes(&insns);
     let mut log = vec![0u8; 65536];
@@ -185,7 +185,6 @@ fn load(symbol: &'static str, id: u32, module: Option<&Module>, kind: ProbeKind)
             id,
             module.map_or(0, |m| m.fd.as_raw_fd()),
             &mut log,
-            None,
         ),
         ProbeKind::Session | ProbeKind::Entry => prog_load_kprobe_raw(
             "kp_libentry",

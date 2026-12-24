@@ -11,8 +11,8 @@ use kryprobe_abi::kcrypto_agg::{
     KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KConfig, KCtl,
     KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
     KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_RESET, KOP_SETKEY,
-    KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, KWHO_IDENTITY_PRESENT, KWhoKey,
-    N_KPROGS, VAgg, VKeyLen, VParams, VWho, fold_vkeylen, kattrloss_fold,
+    KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, KWHO_IDENTITY_PRESENT, N_KPROGS,
+    VAgg, VKeyLen, VParams, VWho, fold_vkeylen, kattrloss_fold,
 };
 
 #[test]
@@ -25,9 +25,10 @@ fn kconfig_size_align_and_offsets_pinned() {
     // 3 pad bytes (84B) + ctx-v1 u32 group-leader offset + flag byte +
     // 3 pad bytes = 92B + 2 x u32 R4-M1 scan bounds + the D3
     // `type_tfmsize_off` word (alloc-chase fix) = 104B + the v0.5.0
-    // P2/P3 tail (4 AEAD/frontend words + 2 gate bytes + 2 pad) = 124B.
+    // P2/P3 tail (4 AEAD/frontend words + 3 gate bytes + 1 pad) = 124B
+    // + the words for key lengths and queued requests = 132B.
     // Append-only: every K1/K5/ctx-v1 offset below is unchanged.
-    assert_eq!(std::mem::size_of::<KConfig>(), 124);
+    assert_eq!(std::mem::size_of::<KConfig>(), 132);
     assert_eq!(std::mem::align_of::<KConfig>(), 4);
     assert_eq!(std::mem::offset_of!(KConfig, sk_req_base), 0);
     assert_eq!(std::mem::offset_of!(KConfig, async_tfm), 4);
@@ -65,7 +66,10 @@ fn kconfig_size_align_and_offsets_pinned() {
     assert_eq!(std::mem::offset_of!(KConfig, sk_base_off), 116);
     assert_eq!(std::mem::offset_of!(KConfig, aead_len_ok), 120);
     assert_eq!(std::mem::offset_of!(KConfig, setkey_ok), 121);
-    assert_eq!(std::mem::offset_of!(KConfig, _pad5), 122);
+    assert_eq!(std::mem::offset_of!(KConfig, ahash_base_ok), 122);
+    assert_eq!(std::mem::offset_of!(KConfig, _pad5), 123);
+    assert_eq!(std::mem::offset_of!(KConfig, ahash_base_off), 124);
+    assert_eq!(std::mem::offset_of!(KConfig, alg_flags_off), 128);
 }
 
 #[test]
@@ -115,8 +119,7 @@ fn kctl_size_align_and_offsets_pinned() {
 
 #[test]
 fn k5_who_mirror_sizes() {
-    assert_eq!(std::mem::size_of::<KWhoKey>(), 16);
-    assert_eq!(std::mem::size_of::<VWho>(), 88);
+    assert_eq!(std::mem::size_of::<VWho>(), 112);
     assert_eq!(std::mem::offset_of!(VWho, cgroup), 24);
     assert_eq!(std::mem::offset_of!(VWho, stack), 52);
     // Full hand-computed layout (brief verbatim field order + the F01
@@ -124,11 +127,7 @@ fn k5_who_mirror_sizes() {
     // ppid @32, pcomm[16] @36, stack @52, calls @56, first_ns @64,
     // last_ns @72, identity_present @80, _rsv @84. Append-only: every
     // pre-F01 offset above is unchanged.
-    assert_eq!(std::mem::align_of::<KWhoKey>(), 8);
     assert_eq!(std::mem::align_of::<VWho>(), 8);
-    assert_eq!(std::mem::offset_of!(KWhoKey, kh), 0);
-    assert_eq!(std::mem::offset_of!(KWhoKey, tgid), 8);
-    assert_eq!(std::mem::offset_of!(KWhoKey, _pad), 12);
     assert_eq!(std::mem::offset_of!(VWho, comm), 0);
     assert_eq!(std::mem::offset_of!(VWho, tid), 16);
     assert_eq!(std::mem::offset_of!(VWho, uid), 20);
@@ -176,11 +175,11 @@ fn kattrloss_flag_pins() {
     // lost-call count. The fold units below pin the cap contract the
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
-    assert_eq!(KATTRLOSS_SLOTS, 23);
+    assert_eq!(KATTRLOSS_SLOTS, 25);
     // Tier-2 C5 twin: the separate omission counter sizes
     // identically (one slot per program ordinal).
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
-    assert_eq!(KQSKIP_SLOTS, 23);
+    assert_eq!(KQSKIP_SLOTS, 25);
     assert_eq!(KATTRLOSS_CAP, 255);
     assert_eq!(kattrloss_fold(&[]), 0);
     assert_eq!(kattrloss_fold(&[0, 0, 0]), 0);

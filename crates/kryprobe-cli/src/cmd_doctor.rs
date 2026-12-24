@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `doctor`: the 23-row probe matrix plus backend rows plus the kcrypto
-//! coverage profile + ready/degraded verdict.
+//! `doctor`: a short answer, or with `--verbose` and `--json` the 23-row probe
+//! matrix plus backend rows plus the kcrypto coverage profile +
+//! ready/degraded verdict.
 //!
 //! The 8 K2.3/K5/review/D4 rows extend [`run_probe_matrix`]'s 15 in fixed
 //! order (appended after, never reordered) as a library consumer:
@@ -9,12 +10,11 @@
 //! the resolved artifact,
 //! attach via a real [`load_kcrypto_configured`] load+attach+RAII drop,
 //! lockdown via a file parse, fips via the `fips_enabled` read,
-//! `token_delegated` via selected-pin diagnostics + CapEff. Lockdown,
+//! `token_delegated` via CapEff. Lockdown,
 //! fips, and `token_delegated` are informational and never block the
 //! verdict.
 
 use crate::cmd_backends::{backend_rows, human_row};
-use crate::token::{DEFAULT_TOKEN_PIN, PinState, probe_selected_pin};
 use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredPoint, HookCoverage, KCRYPTO_ROUTE_PROGRAMS,
@@ -96,14 +96,14 @@ fn next_step(missing: &str) -> Option<String> {
     let step = match missing {
         "symbols" => {
             "KryProbe cannot observe all of its main functions on this kernel, because they or \
-             their type data are missing or unclear; see 'probe kcrypto_core' above"
+             their type data are missing or unclear; `kryprobe doctor -v` names them"
         }
         "caps" => {
             "a live capture needs privileges: run it as root, or run \
-             'sudo kryprobe token mint' once. Saved files can be read without them"
+             'sudo kryprobe caps grant' once. Saved files can be read without them"
         }
         "btf" => "this kernel has no readable type information (/sys/kernel/btf/vmlinux)",
-        "attach" => "the kernel refused the probes; see 'probe kcrypto_attach' above",
+        "attach" => "the kernel refused the probes; `kryprobe doctor -v` tells which",
         "object" => "a sensor file is missing or damaged: install KryProbe again",
         _ => return None,
     };
@@ -115,60 +115,15 @@ fn is_privileged(caps: &[String]) -> bool {
     crate::runtime_facts::caps_allow_bpf_bringup(caps)
 }
 
-/// K5 delegation probe over its inputs (pin state + effective caps):
-/// `pass` when a qualified pin or an effective BPF capability is
-/// present; an unverified pin is a semantic failure rather than a
-/// fabricated kernel errno. Never feeds the coverage verdict.
+/// Whether this process has the capabilities that `caps grant` gives to the
+/// program file. The name of the row is older than its meaning: up to 0.9 it
+/// also looked for a BPF token. Never feeds the coverage verdict.
 #[must_use]
-pub fn token_delegated_outcome(pin: &PinState, caps: &[String]) -> ProbeOutcome {
-    token_delegated_outcome_at(pin, caps, std::path::Path::new(DEFAULT_TOKEN_PIN))
-}
-
-fn token_delegated_outcome_at(
-    pin: &PinState,
-    caps: &[String],
-    path: &std::path::Path,
-) -> ProbeOutcome {
-    if matches!(pin, PinState::Usable) {
-        return ProbeOutcome::pass(format!(
-            "token pin {} verified; load unproven",
-            path.display()
-        ));
-    }
+pub fn token_delegated_outcome(caps: &[String]) -> ProbeOutcome {
     if crate::runtime_facts::caps_allow_bpf_bringup(caps) {
-        return ProbeOutcome::pass(format!(
-            "effective BPF capability; token candidate {} is not qualified",
-            path.display()
-        ));
-    }
-    match pin {
-        // 1B-M7: the REAL retrieval errno rides the pin state — the
-        // fabricated EIO is gone.
-        PinState::PresentUnusable { reason, errno } => ProbeOutcome::denied(
-            format!("token pin {} unusable: {reason}", path.display()),
-            *errno,
-        ),
-        PinState::PresentUnverified { reason } => {
-            ProbeOutcome::failed(format!("token pin {} unverified: {reason}", path.display()))
-        }
-        PinState::Unknown { reason } => ProbeOutcome::skipped(format!(
-            "cannot see whether a token is pinned at {}: {reason}",
-            path.display()
-        )),
-        PinState::Usable | PinState::Absent => ProbeOutcome::skipped(format!(
-            "no token pin at {}; no effective BPF capability",
-            path.display()
-        )),
-    }
-}
-
-/// `token_delegated` row over one pin path (the hermetic seam: tests
-/// feed fixture paths; production passes the default pin).
-#[cfg(test)]
-fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeRow {
-    ProbeRow {
-        name: "token_delegated",
-        outcome: token_delegated_outcome_at(&crate::token::probe_pin(pin_path), caps, pin_path),
+        ProbeOutcome::pass("effective BPF capability")
+    } else {
+        ProbeOutcome::skipped("no effective BPF capability")
     }
 }
 
@@ -197,7 +152,7 @@ fn kcrypto_core_row() -> ProbeRow {
                     .iter()
                     .map(|d| d.family.display())
                     .collect();
-                gaps.push(format!("darkened families: {}", families.join(", ")));
+                gaps.push(format!("other data structures: {}", families.join(", ")));
             }
             if gaps.is_empty() {
                 detail.push_str(" (all core hooks validated)");
@@ -255,7 +210,7 @@ fn kcrypto_route_row() -> ProbeRow {
                     .iter()
                     .map(|d| d.family.display())
                     .collect();
-                gaps.push(format!("darkened families: {}", families.join(", ")));
+                gaps.push(format!("other data structures: {}", families.join(", ")));
             }
             if gaps.is_empty() {
                 detail.push_str(" (all route hooks resolvable)");
@@ -626,6 +581,8 @@ struct AttachProbe {
     proven: bool,
     /// The kind of probe that was attached.
     kind: Option<ProbeKind>,
+    /// Number of functions with a probe.
+    attached: usize,
 }
 
 /// Real load + attach + RAII drop when privileged; skips otherwise.
@@ -647,6 +604,7 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
             object_ok: false,
             proven: false,
             kind: None,
+            attached: 0,
         };
     }
     let bytes = match kcrypto_object_bytes() {
@@ -660,13 +618,20 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
                 object_ok: false,
                 proven: false,
                 kind: None,
+                attached: 0,
             };
         }
     };
     let mut kind = None;
-    let outcome = match load_kcrypto_configured(&bytes, None) {
+    let mut attached = 0;
+    let outcome = match load_kcrypto_configured(&bytes) {
         Ok(sensor) => {
             kind = Some(sensor.loaded.kind);
+            let points = sensor.points.iter();
+            attached = points
+                .filter(|point| matches!(point.attach, Some(AttachOutcome::Attached)))
+                .filter(|point| !is_aeadlen_twin(&point.name))
+                .count();
             // D4.2: pass iff every point attached or was never
             // attempted (`Missing` load — unvalidated here, named
             // in the detail); a load refusal or attach failure is
@@ -707,6 +672,7 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
         object_ok: true,
         proven,
         kind,
+        attached,
     }
 }
 
@@ -768,6 +734,7 @@ fn fips_row() -> ProbeRow {
     let outcome = match kernel_fips_state() {
         FipsState::Enabled => ProbeOutcome::pass("enabled".to_owned()),
         FipsState::Disabled => ProbeOutcome::pass("disabled".to_owned()),
+        FipsState::Unsupported => ProbeOutcome::skipped("this kernel has no FIPS mode".to_owned()),
         FipsState::Unreadable => {
             ProbeOutcome::skipped("fips_enabled file unreadable or unparseable".to_owned())
         }
@@ -812,14 +779,108 @@ fn coverage_verdict(
     (status, missing)
 }
 
+/// What the short form shows.
+struct Brief<'a> {
+    kernel: &'a str,
+    root: bool,
+    privileged: bool,
+    attach: &'a AttachProbe,
+    /// Functions that can be observed on this kernel, and the names of those
+    /// that cannot.
+    functions: Result<(usize, Vec<String>), String>,
+    fips: &'a str,
+    lockdown: &'a str,
+    missing: &'a [&'static str],
+}
+
+/// The answer to "does it work here?" in a few lines.
+fn brief(facts: &Brief) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut line = |name: &str, text: &str| {
+        let _ = writeln!(out, "{name:<12}{text}");
+    };
+    line("KryProbe", env!("CARGO_PKG_VERSION"));
+    line("kernel", facts.kernel);
+    line(
+        "privileges",
+        match (facts.privileged, facts.root) {
+            (true, true) => "root",
+            (true, false) => {
+                "capabilities, so without origins; `run`, `library-counts` and --require-ready need root"
+            }
+            (false, _) => "none",
+        },
+    );
+    match &facts.functions {
+        Ok((usable, hidden)) => {
+            let kind = facts.attach.kind.map_or("", ProbeKind::name);
+            line(
+                "probes",
+                &match (&facts.attach.row.outcome, facts.attach.attached) {
+                    (ProbeOutcome::Skipped { .. }, _) => {
+                        format!("not tried; {usable} functions can be observed")
+                    }
+                    (_, attached) => format!("{attached} of {usable} attached {kind}")
+                        .trim_end()
+                        .to_owned(),
+                },
+            );
+            line(
+                "not visible",
+                &if hidden.is_empty() {
+                    "nothing".to_owned()
+                } else {
+                    format!("{} (not in this kernel, or changed)", hidden.join(", "))
+                },
+            );
+        }
+        Err(err) => line("probes", &format!("no type information: {err}")),
+    }
+    line(
+        "security",
+        &format!("FIPS mode {}, lockdown {}", facts.fips, facts.lockdown),
+    );
+    if facts.missing.is_empty() {
+        out.push_str("\nready: `kryprobe report` works here\n");
+        return out;
+    }
+    let _ = writeln!(out, "\nnot ready: {}", facts.missing.join(", "));
+    if let Some(step) = facts.missing.first().and_then(|first| next_step(first)) {
+        let _ = writeln!(out, "next: {step}");
+    }
+    out.push_str("`kryprobe doctor -v` shows every check\n");
+    out
+}
+
+/// Functions that can be observed here, and the names of the others.
+fn functions() -> Result<(usize, Vec<String>), String> {
+    let coverage = resolve_hook_coverage().map_err(|err| err.to_string())?;
+    let changed = (coverage.core.incompatible.iter().map(|drift| &drift.symbol)).chain(
+        coverage
+            .route
+            .incompatible
+            .iter()
+            .map(|drift| &drift.symbol),
+    );
+    let absent = coverage.core.missing.iter().chain(&coverage.route.missing);
+    let mut hidden: Vec<String> = absent.chain(changed).map(ToString::to_string).collect();
+    let families = coverage.darkened.iter();
+    hidden.extend(families.map(|family| format!("all of {}", family.family.display())));
+    Ok((coverage.core.ids.len() + coverage.route.ids.len(), hidden))
+}
+
 /// Runs `doctor`: exit 0 when ready and 3 when the verdict is degraded.
-pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
+pub fn run(json: bool, versions: bool, verbose: bool, stdout: &mut dyn Write) -> i32 {
     if versions {
         return run_versions(json, stdout);
     }
-    let mut matrix = run_probe_matrix();
     let caps = crate::runtime_facts::effective_cap_names();
     let privileged = is_privileged(&caps);
+    if !json && !verbose {
+        return run_brief(&caps, privileged, stdout);
+    }
+    let mut matrix = run_probe_matrix();
     let symbols_row = kcrypto_symbols_row();
     let symbols_ok = matches!(symbols_row.outcome, ProbeOutcome::Pass { .. });
     let attach = kcrypto_attach_probe(&caps);
@@ -837,10 +898,9 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
     matrix.rows.push(probe_kind_row(attach.kind));
     matrix.rows.push(lockdown);
     matrix.rows.push(fips_row());
-    let (pin_path, pin_state) = probe_selected_pin();
     matrix.rows.push(ProbeRow {
         name: "token_delegated",
-        outcome: token_delegated_outcome_at(&pin_state, &caps, &pin_path),
+        outcome: token_delegated_outcome(&caps),
     });
     let (status, missing) = coverage_verdict(
         symbols_ok,
@@ -898,6 +958,36 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
     if status == "ready" { 0 } else { 3 }
 }
 
+fn run_brief(caps: &[String], privileged: bool, stdout: &mut dyn Write) -> i32 {
+    // Notes of the loader repeat in detail what the table says.
+    kryprobe_privilege::host::be_brief();
+    let attach = kcrypto_attach_probe(caps);
+    let functions = functions();
+    let symbols_ok = matches!(kcrypto_symbols_row().outcome, ProbeOutcome::Pass { .. });
+    let (_, missing) = coverage_verdict(
+        symbols_ok,
+        functions.is_ok(),
+        privileged,
+        attach.object_ok,
+        attach.proven,
+    );
+    let lockdown = std::fs::read_to_string("/sys/kernel/security/lockdown");
+    let text = brief(&Brief {
+        kernel: &crate::runtime_facts::os_release(),
+        root: kryprobe_privilege::host::euid_is_root(),
+        privileged,
+        attach: &attach,
+        functions,
+        fips: crate::runtime_facts::kernel_fips_state().as_str(),
+        lockdown: (lockdown.as_deref().ok())
+            .and_then(parse_lockdown_mode)
+            .unwrap_or("unknown"),
+        missing: &missing,
+    });
+    let _ = stdout.write_all(text.as_bytes());
+    if missing.is_empty() { 0 } else { 3 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,7 +997,7 @@ mod tests {
     #[test]
     fn degraded_doctor_exit_matches_the_rendered_verdict() {
         let mut stdout = Vec::new();
-        let code = run(true, false, &mut stdout);
+        let code = run(true, false, false, &mut stdout);
         let json: serde_json::Value = serde_json::from_slice(&stdout).expect("doctor json");
         let status = json["verdict"]["status"].as_str().expect("verdict status");
         let expected = match status {
@@ -916,6 +1006,56 @@ mod tests {
             other => panic!("unknown doctor verdict {other}"),
         };
         assert_eq!(code, expected, "doctor's exit must reflect {status}");
+    }
+
+    #[test]
+    fn the_short_form_answers_first_what_is_wrong() {
+        let attach = |outcome, attached| AttachProbe {
+            row: ProbeRow {
+                name: "kcrypto_attach",
+                outcome,
+            },
+            object_ok: true,
+            proven: attached > 0,
+            kind: (attached > 0).then_some(ProbeKind::Session),
+            attached,
+        };
+        let done = attach(ProbeOutcome::pass("9/9"), 20);
+        let mut facts = Brief {
+            kernel: "7.4.0-generic",
+            root: true,
+            privileged: true,
+            attach: &done,
+            functions: Ok((20, vec!["crypto_ahash_final".to_owned()])),
+            fips: "disabled",
+            lockdown: "none",
+            missing: &[],
+        };
+        let text = brief(&facts);
+        assert!(
+            text.contains("probes      20 of 20 attached kprobe.session\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("not visible crypto_ahash_final (not in"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("ready: `kryprobe report` works here\n"),
+            "{text}"
+        );
+        assert!(text.lines().all(|line| line.len() <= 100), "{text}");
+
+        let skipped = attach(ProbeOutcome::skipped("needs CAP_BPF"), 0);
+        (facts.privileged, facts.root, facts.attach) = (false, false, &skipped);
+        facts.missing = &["caps"];
+        let text = brief(&facts);
+        assert!(text.contains("privileges  none\n"), "{text}");
+        assert!(
+            text.contains("not tried; 20 functions can be observed"),
+            "{text}"
+        );
+        assert!(text.contains("\nnot ready: caps\nnext: "), "{text}");
     }
 
     #[test]
@@ -1463,46 +1603,12 @@ mod tests {
     }
 
     #[test]
-    fn token_delegated_row_probes_fixture_pin() {
-        // Hermetic over fixture paths (no default-pin touch): a missing
-        // path skips, a regular file denies (never a BPF object — the
-        // kernel refuses retrieval on every host, with or without bpf()).
-        let pin_scratch = kryprobe_testkit::TempDir::named("k5-pin").expect("scratch dir");
-        let dir = pin_scratch.path();
-        let missing = dir.join("absent");
-        let row = token_delegated_row_at(&missing, &[]);
-        assert_eq!(row.name, "token_delegated");
-        assert!(
-            matches!(row.outcome, ProbeOutcome::Skipped { .. }),
-            "absent pin skips: {}",
-            human_outcome(&row.outcome)
-        );
-        let file = dir.join("regular");
-        std::fs::write(&file, b"not a token").expect("write fixture");
-        let row = token_delegated_row_at(&file, &[]);
-        assert!(
-            matches!(row.outcome, ProbeOutcome::Denied { .. }),
-            "regular file denies: {}",
-            human_outcome(&row.outcome)
-        );
-        // The place cannot be looked at, as `/sys/fs/bpf` for an ordinary
-        // user: nothing was tested, so nothing failed.
-        let row = token_delegated_row_at(&file.join("token"), &[]);
-        assert!(
-            matches!(row.outcome, ProbeOutcome::Skipped { .. }),
-            "uninspectable place skips: {}",
-            human_outcome(&row.outcome)
-        );
-        // Caps rescue either shape (the pass arm is pin-independent).
-        let caps = vec!["CAP_BPF".to_owned()];
-        for path in [&missing, &file] {
-            let row = token_delegated_row_at(path, &caps);
-            assert!(
-                matches!(row.outcome, ProbeOutcome::Pass { .. }),
-                "caps pass over {}: {}",
-                path.display(),
-                human_outcome(&row.outcome)
-            );
-        }
+    fn the_capability_row_passes_with_the_capability_only() {
+        let row = |caps: &[&str]| {
+            let caps: Vec<String> = caps.iter().map(|cap| (*cap).to_owned()).collect();
+            token_delegated_outcome(&caps)
+        };
+        assert!(matches!(row(&["CAP_BPF"]), ProbeOutcome::Pass { .. }));
+        assert!(matches!(row(&[]), ProbeOutcome::Skipped { .. }));
     }
 }

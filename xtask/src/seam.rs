@@ -6,7 +6,7 @@
 //! Two rules, both fail-closed:
 //!
 //! Rule A — raw entry: `libc::syscall(` call sites exist only in the
-//! allowlisted files (the bpf() wrapper, pidfd_open, the token mount flow).
+//! allowlisted files (the bpf() wrapper, pidfd_open).
 //! A new raw entry point anywhere else fails the gate.
 //!
 //! Rule B — containment: outside `crates/kryprobe-privilege/`, the only
@@ -29,14 +29,6 @@ use std::path::{Path, PathBuf};
 const SYS_ALLOW: &[&str] = &[
     "crates/kryprobe-privilege/src/probe/bpf_sys.rs",
     "crates/kryprobe-privilege/src/inspect.rs",
-    "crates/kryprobe-privilege/src/token/mint.rs",
-    // Tier-2 J1 (R-AC1 oracle): the independently-implemented raw
-    // mint — the second spelling of the allowlisted token mount
-    // flow. Raw `fsopen`/`fsconfig`/`fsmount`/`bpf` sites are
-    // unavoidable here (sharing the `mint.rs` helpers would defeat
-    // the independence the finding requires); same privilege
-    // boundary, same broker move.
-    "crates/kryprobe-privilege/src/token/oracle.rs",
     // M1 Stage 3 (worker E2): the confined helper child clears its
     // own capabilities with raw SYS_capset (libc 0.2 has no capset
     // binding) plus no-new-privs — the launch boundary that moves
@@ -44,6 +36,18 @@ const SYS_ALLOW: &[&str] = &[
     // call site, self-creds only (downward, no privilege needed),
     // proven zero by the launch fixtures' /proc attestation.
     "crates/kryprobe-privilege/src/workload_launch.rs",
+];
+
+/// Files with one raw system call, allowed in exactly this spelling.
+const EXACT_ALLOW: &[(&str, &str)] = &[
+    (
+        "crates/kryprobe-privilege/src/fd.rs",
+        "libc::syscall(libc::SYS_close_range, first, last, 0u32)",
+    ),
+    (
+        "crates/kryprobe-privilege/src/command.rs",
+        "libc::syscall(libc::SYS_keyctl, operation, keyring, other)",
+    ),
 ];
 
 /// `libc::name(` calls allowed outside `crates/kryprobe-privilege/`.
@@ -321,13 +325,10 @@ fn violations_in_source(rel: &str, text: &str) -> Vec<Violation> {
     // this exact zero-flags invocation, not the containing module. Other
     // raw syscalls even on the same line are still inspected. The spelling
     // is deliberately fail-closed on change, as befits the broker seam.
-    let clean = if rel == "crates/kryprobe-privilege/src/fd.rs" {
-        clean.replace(
-            "libc::syscall(libc::SYS_close_range, first, last, 0u32)",
-            "",
-        )
-    } else {
-        clean
+    // The same is true for keyctl(2) in the child of `kryprobe run`.
+    let clean = match EXACT_ALLOW.iter().find(|(file, _)| *file == rel) {
+        Some((_, call)) => clean.replace(call, ""),
+        None => clean,
     };
     for (index, line) in clean.lines().enumerate() {
         let calls = libc_calls(line);
@@ -450,6 +451,16 @@ mod tests {
             violations_in_source("crates/kryprobe-privilege/src/not_fd.rs", allowed).len(),
             1
         );
+    }
+
+    #[test]
+    fn an_exact_call_is_allowed_only_in_its_own_file() {
+        for (file, call) in EXACT_ALLOW {
+            assert!(violations_in_source(file, call).is_empty(), "{file}");
+            for (other, _) in EXACT_ALLOW.iter().filter(|(other, _)| other != file) {
+                assert_eq!(violations_in_source(other, call).len(), 1, "{other}");
+            }
+        }
     }
 
     #[test]

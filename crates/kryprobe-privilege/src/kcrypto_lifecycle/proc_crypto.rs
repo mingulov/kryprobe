@@ -65,6 +65,17 @@ pub struct ProcCryptoEntry {
     /// Flag word (`flags`), where supplied (absent on kernels that
     /// do not emit it — see the host inventory).
     pub flags: Option<String>,
+    /// Only other drivers can use it (`internal`).
+    pub internal: bool,
+    /// Result of its self-test (`selftest`), where supplied.
+    pub selftest: Option<String>,
+    /// Allowed in FIPS mode (`fips`). Only Red Hat's kernels say this.
+    pub fips: Option<bool>,
+    /// Size of the initialization vector (`ivsize`), where supplied.
+    pub iv_bytes: Option<u32>,
+    /// Size of the key, if the algorithm has only one (`min keysize` and
+    /// `max keysize`).
+    pub key_bytes: Option<u32>,
     /// Some value in this block breached [`MAX_FIELD_CHARS`] and
     /// truncated (partial inventory — recorded, never silent).
     pub truncated: bool,
@@ -162,14 +173,24 @@ fn parse_block(lines: &[&str]) -> Option<ProcCryptoEntry> {
             capped
         })
     };
-    let priority = fields.get("priority").and_then(|v| v.parse::<u32>().ok());
+    let number = |key: &str| fields.get(key).and_then(|v| v.parse::<u32>().ok());
+    let smallest_key = number("min keysize").filter(|size| *size > 0);
     Some(ProcCryptoEntry {
         name,
         driver: take("driver"),
         entry_type: take("type"),
-        priority,
+        priority: number("priority"),
         module: take("module"),
         flags: take("flags"),
+        internal: fields.get("internal") == Some(&"yes"),
+        selftest: take("selftest"),
+        fips: match fields.get("fips") {
+            Some(&"yes") => Some(true),
+            Some(&"no") => Some(false),
+            _ => None,
+        },
+        iv_bytes: number("ivsize"),
+        key_bytes: smallest_key.filter(|size| number("max keysize") == Some(*size)),
         truncated,
         name_truncated: name_cut,
     })

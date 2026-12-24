@@ -165,7 +165,8 @@ class PortableNativeArtifacts(unittest.TestCase):
                 native.populate(Path(work), Path(work), root, "test")
             doc = root / "usr/share/doc/kryprobe"
             seeds = [doc / p for p in ("README.md", "SECURITY.md", "docs/commands.md", "docs/kcrypto-support.md",
-                "docs/kcrypto-quickstart.md", "docs/interval-capture.md",
+                "docs/kcrypto-quickstart.md", "docs/interval-capture.md", "docs/json.md",
+                "docs/older-reports.md", "schemas/intervals-v2.schema.json",
                 "docs/decisions/ADR-0016.md", "schemas/intervals-v1.schema.json",
                 "schemas/library-entry-counts-v1.schema.json",
                 "schemas/library-entry-counts-v2.schema.json")]

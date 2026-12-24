@@ -1536,23 +1536,23 @@ fn p2w_session_binding_pins() {
 /// Tier-2 P2W finding 4' pins (scripted — no lane needed): the
 /// pristine display/v1 pair binds exactly — bare AND with the
 /// documented drain-statistics suffix (the real lane shape: the
-/// live refusal line carries `; known drain statistics: …` while
+/// live refusal line carries `; events read: …` while
 /// the v1 stays pristine) — while the re-review's `n=`-only
 /// mutant (stderr `n=6`, v1 `n=5`, in both bare and suffixed
 /// clothing) FAILS the leg's exact binding — and PASSES the old
 /// prefix-only assertions (the hole the fix closes: `contains` on
 /// stderr plus `starts_with` on the v1 never compare the two
 /// surfaces). An unknown suffix, and a missing or doubled
-/// `report: live session unusable: ` line, fail loud. Pure —
+/// `report: cannot capture: ` line, fail loud. Pure —
 /// unprivileged `cargo test`.
 #[test]
 fn p2w_refusal_reason_binding_pins() {
     use std::panic::AssertUnwindSafe;
     let pristine = "canary_wrong_family:family=skcipher,op=encrypt,n=5";
-    let drain = "; known drain statistics: DrainStats { records: 6, queue_drops: 0, backlog_bytes: 0, busy: false }";
+    let drain = "; events read: 6, lost: 0, bytes not read: 0";
     let stderr = |reason: &str| {
         format!(
-            "kryprobe: readiness state=canary sample=1/4\nreport: live session unusable: {reason}\nwrote session /tmp/p2w-pin/raw.json\n"
+            "kryprobe: readiness state=canary sample=1/4\nreport: cannot capture: {reason}\nwrote session /tmp/p2w-pin/raw.json\n"
         )
     };
     let fails_binding = |stderr_text: &str| {
@@ -1608,10 +1608,10 @@ fn p2w_refusal_reason_binding_pins() {
 /// Tier-2 P2W finding 4'' pins (scripted — no lane needed): the
 /// display suffix must match the COMPLETE production rendering
 /// with NOTHING trailing — the fix2 `starts_with` check passes
-/// the re-review's tail-smuggle mutant (a valid `DrainStats { … }`
+/// the re-review's tail-smuggle mutant (a valid `DrainStats` text
 /// followed by `; canary_wrong_family:…n=6`, a contradictory
-/// second reason). The drain suffix ends at the Debug struct's
-/// closing brace; the cleanup suffix matches the `finish_capture`
+/// second reason). The drain suffix ends after its
+/// last number; the cleanup suffix matches the `finish_capture`
 /// grammar fully (`cleanup also failed: ` + the `LiveError`
 /// display + the `live cleanup: ` backend detail, whose parenthesized
 /// detail legitimately contains `; ` inside — only trailing text
@@ -1622,16 +1622,15 @@ fn p2w_refusal_reason_binding_pins() {
 fn p2w_refusal_suffix_exactness_pins() {
     use std::panic::AssertUnwindSafe;
     let pristine = "canary_wrong_family:family=skcipher,op=encrypt,n=5";
-    let drain = "; known drain statistics: DrainStats { records: 6, queue_drops: 0, backlog_bytes: 0, busy: false }";
+    let drain = "; events read: 6, lost: 0, bytes not read: 0";
     // Production-shaped cleanup suffixes (`finish_capture`: the
     // `LiveError` display renders `live session …: live cleanup: …`;
     // the parenthesized backend detail legitimately holds `; ` inside).
-    let cleanup_detailed = "; cleanup also failed: live session internal error: live cleanup: defect: internal: kcrypto_cleanup_drain (drain worker panicked; partial drain statistics: None; forwarded tail events: 0)";
-    let cleanup_bare =
-        "; cleanup also failed: live session unusable: live cleanup: exhausted: targets";
+    let cleanup_detailed = "; cleanup also failed: internal error: live cleanup: defect: internal: kcrypto_cleanup_drain (drain worker panicked; events read: unknown; forwarded tail events: 0)";
+    let cleanup_bare = "; cleanup also failed: cannot capture: live cleanup: exhausted: targets";
     let stderr = |reason: &str| {
         format!(
-            "kryprobe: readiness state=canary sample=1/4\nreport: live session unusable: {reason}\nwrote session /tmp/p2w-pin/raw.json\n"
+            "kryprobe: readiness state=canary sample=1/4\nreport: cannot capture: {reason}\nwrote session /tmp/p2w-pin/raw.json\n"
         )
     };
     let fails_binding = |stderr_text: &str| {
@@ -1683,33 +1682,33 @@ fn p2w_refusal_suffix_exactness_pins() {
     );
     // Balanced parens INSIDE the detail are legitimate production
     // shape — a worker epoll failure mid-session keeps partial
-    // statistics, rendered as `Some(DrainStats { … })` inside the
+    // statistics, rendered inside the
     // cleanup detail — and still bind.
     let nested_parens = format!(
-        "{pristine}; cleanup also failed: live session internal error: live cleanup: defect: internal: kcrypto_cleanup_drain (epoll setup failed at poll: errno 22; partial drain statistics: Some(DrainStats {{ records: 6, queue_drops: 0, backlog_bytes: 0, busy: false }}); forwarded tail events: 3)"
+        "{pristine}; cleanup also failed: internal error: live cleanup: defect: internal: kcrypto_cleanup_drain (epoll setup failed at poll: errno 22; events read: 6, lost: 0, bytes not read: 0; forwarded tail events: 3)"
     );
     assert_refusal_reason_bound(&stderr(&nested_parens), pristine, "pin");
     // Truncated, overlong, and malformed suffixes fail loud.
     for bad_suffix in [
         // Truncated drain renderings.
-        "; known drain statistics: DrainStats { records: 6, queue_drops: 0, backlog_bytes: 0, busy: false",
-        "; known drain statistics: DrainStats { records: 6, queue_drops: 0 }",
-        "; known drain statistics: ",
-        "; known drain statistics:",
-        // Overlong drain renderings (nothing may trail the brace).
-        "; known drain statistics: DrainStats { records: 6, queue_drops: 0, backlog_bytes: 0, busy: false } ",
-        "; known drain statistics: DrainStats { records: 6, queue_drops: 0, backlog_bytes: 0, busy: false }; n=6",
+        "; events read: 6, lost: 0, bytes not read: ",
+        "; events read: 6, lost: 0",
+        "; events read: ",
+        "; events read:",
+        // Overlong drain renderings (nothing may trail the number).
+        "; events read: 6, lost: 0, bytes not read: 0 ",
+        "; events read: 6, lost: 0, bytes not read: 0; n=6",
         // Malformed drain values.
-        "; known drain statistics: DrainStats { records: 6, queue_drops: 0, backlog_bytes: 0, busy: maybe }",
-        "; known drain statistics: DrainStats { records: -1, queue_drops: 0, backlog_bytes: 0, busy: false }",
-        "; known drain statistics: DrainStats { records: 6, queue_drops: 0, backlog_bytes: 0, busy: false, extra: 1 }",
+        "; events read: 6, lost: 0, bytes not read: 0, maybe",
+        "; events read: -1, lost: 0, bytes not read: 0",
+        "; events read: 6, lost: 0, bytes not read: 0, extra: 1",
         // Truncated / malformed cleanup renderings.
         "; cleanup also failed: ",
         "; cleanup also failed:",
         "; cleanup also failed: bogus",
-        "; cleanup also failed: live session unusable: ",
+        "; cleanup also failed: cannot capture: ",
         // Overlong cleanup (trailing past the grammar).
-        "; cleanup also failed: live session unusable: live cleanup: exhausted: targets ",
+        "; cleanup also failed: cannot capture: live cleanup: exhausted: targets ",
         // Unknown suffix vocabulary.
         "; n=6",
         "; canary_wrong_family:family=skcipher,op=encrypt,n=6",
@@ -2252,78 +2251,41 @@ fn assert_session_bound_to_run(
 }
 
 /// Extracts the FULL displayed refusal reason from the current
-/// `report: live session unusable: ` stderr line (tier-2 P2W
+/// `report: cannot capture: ` stderr line (tier-2 P2W
 /// finding 4'): exactly one such line, and its remainder is the
 /// reason the operator saw. Prefix checks alone pass an `n=`-only
 /// mismatch between the display and the retained evidence, so the
 /// leg compares this remainder EXACTLY against the v1
 /// `failure_reason` (the tgid/path bind above still applies).
 fn refusal_displayed_reason(stderr_text: &str) -> Result<String, String> {
-    const PREFIX: &str = "report: live session unusable: ";
+    const PREFIX: &str = "report: cannot capture: ";
     let hits: Vec<&str> = stderr_text
         .lines()
         .filter(|line| line.starts_with(PREFIX))
         .collect();
     match hits.as_slice() {
         [line] => Ok(line[PREFIX.len()..].to_owned()),
-        [] => Err("no `report: live session unusable: ` line".to_owned()),
+        [] => Err("no `report: cannot capture: ` line".to_owned()),
         _ => Err(format!("{} unusable lines (want exactly one)", hits.len())),
     }
 }
 
-/// Whether `suffix` is the COMPLETE production drain rendering
-/// (tier-2 P2W finding 4''): `known drain statistics: ` plus the
-/// `DrainStats` Debug struct with NOTHING trailing — the struct
-/// ends at its closing brace. Production renders `{stats:?}` in
-/// `finish_capture`, so field order, spelling, and spacing are
-/// fixed; values are decimal `u64` (no padding, no overflow) and
-/// `bool`. A `starts_with` check passes a smuggled second reason
-/// after a valid struct — this grammar does not.
+/// Whether `suffix` is exactly the text of a `DrainStats`, with nothing after it:
+/// a second reason behind it must not pass.
 fn suffix_is_exact_drain_stats(suffix: &str) -> bool {
-    let Some(rest) = suffix.strip_prefix("known drain statistics: ") else {
-        return false;
-    };
-    let Some(body) = rest
-        .strip_prefix("DrainStats { ")
-        .and_then(|rest| rest.strip_suffix(" }"))
-    else {
-        return false;
-    };
-    // Exact field grammar: `records: N, queue_drops: N,
-    // backlog_bytes: N, busy: B` — four fields, this order.
-    let mut fields = body.split(", ");
-    let u64_field = |field: Option<&str>, name: &str| -> bool {
-        let Some(value) = field
-            .and_then(|field| field.strip_prefix(name))
-            .and_then(|value| value.strip_prefix(": "))
-        else {
-            return false;
-        };
-        !value.is_empty()
-            && !(value.len() > 1 && value.starts_with('0'))
-            && value.bytes().all(|byte| byte.is_ascii_digit())
-            && value.parse::<u64>().is_ok()
-    };
-    if !u64_field(fields.next(), "records") {
-        return false;
-    }
-    if !u64_field(fields.next(), "queue_drops") {
-        return false;
-    }
-    if !u64_field(fields.next(), "backlog_bytes") {
-        return false;
-    }
-    match fields.next() {
-        Some("busy: true") | Some("busy: false") => {}
-        _ => return false,
-    }
-    fields.next().is_none()
+    let suffix = (suffix.strip_suffix(", the last event was not finished")).unwrap_or(suffix);
+    let fields: Vec<&str> = suffix.split(", ").collect();
+    let names = ["events read: ", "lost: ", "bytes not read: "];
+    fields.len() == names.len()
+        && std::iter::zip(fields, names).all(|(field, name)| {
+            let number = field.strip_prefix(name).unwrap_or_default();
+            number.parse::<u64>().is_ok_and(|n| n.to_string() == number)
+        })
 }
 
 /// Whether `suffix` is the COMPLETE production cleanup rendering
 /// (tier-2 P2W finding 4''): `cleanup also failed: ` plus the
-/// `LiveError` display (`live session unusable: …` or `live
-/// session internal error: …`) plus the production teardown
+/// `LiveError` display (`cannot capture: …` or `internal error: …`) plus the production teardown
 /// detail (`live cleanup: ` plus the typed `BackendError`
 /// rendering `<label>: <reason>[ (<Detail>)]`), with NOTHING
 /// trailing. The parenthesized detail is free-form — it
@@ -2334,9 +2296,9 @@ fn suffix_is_exact_cleanup(suffix: &str) -> bool {
     let Some(rest) = suffix.strip_prefix("cleanup also failed: ") else {
         return false;
     };
-    let rest = if let Some(rest) = rest.strip_prefix("live session unusable: ") {
+    let rest = if let Some(rest) = rest.strip_prefix("cannot capture: ") {
         rest
-    } else if let Some(rest) = rest.strip_prefix("live session internal error: ") {
+    } else if let Some(rest) = rest.strip_prefix("internal error: ") {
         rest
     } else {
         return false;
@@ -2407,7 +2369,7 @@ fn suffix_is_exact_cleanup(suffix: &str) -> bool {
 /// (tier-2 P2W finding 4', hardened by 4''): the FULL stderr
 /// reason must equal the FULL v1 `failure_reason` — modulo the
 /// ONE documented display-only suffix. Production appends
-/// `; known drain statistics: …` (or `; cleanup also failed: …`)
+/// `; events read: …` (or `; cleanup also failed: …`)
 /// to the DISPLAYED reason at teardown (`finish_capture` — the
 /// live lane carries drain stats, so the real refusal line HAS
 /// the suffix) while the retained v1 reason stays pristine
@@ -3445,8 +3407,8 @@ fn p2w_ungated_control() {
     );
     assert_eq!(
         code_human == 0,
-        human.contains("COMPLETE\n"),
-        "P2W ungated: exit {code_human} matches the trailer"
+        human.contains("calls, nothing is missing"),
+        "P2W ungated: exit {code_human} matches the text: {human}"
     );
     assert!(
         !human.contains("all-session") && !human.contains("readiness:"),
@@ -3480,7 +3442,7 @@ fn p2w_ungated_control() {
                 "--format",
                 "jsonl",
             ],
-            "--require-ready needs --format human",
+            "--require-ready cannot be combined with --format jsonl",
         ),
     ] {
         let binary = BinaryChild::spawn(&argv);

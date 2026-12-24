@@ -168,8 +168,12 @@ pub const KPROG_AEADDEC_LEN: u32 = 20;
 pub const KPROG_RNGRESET: u32 = 21;
 /// `crypto_shash_tfm_digest` exit (route hook).
 pub const KPROG_TFMDIGEST: u32 = 22;
+/// `crypto_shash_setkey` exit (route hook): the length of the key only.
+pub const KPROG_SETKEY_SHASH: u32 = 23;
+/// `crypto_ahash_setkey` exit (route hook): the length of the key only.
+pub const KPROG_SETKEY_AHASH: u32 = 24;
 /// Program count: sizes every per-program lane map.
-pub const N_KPROGS: u32 = 23;
+pub const N_KPROGS: u32 = 25;
 
 /// `KTOT` slots: one [`VAgg`] lane per program (was 1 shared slot —
 /// cross-program interleavings on one CPU lost increments).
@@ -391,8 +395,14 @@ pub struct KConfig {
     /// setkey identity chase on this; userspace renders key length
     /// unknown with `layout_unresolved` when false).
     pub setkey_ok: u8,
+    /// Nonzero iff [`KConfig::ahash_base_off`] resolved.
+    pub ahash_base_ok: u8,
     /// Reserved, zero.
-    pub _pad5: [u8; 2],
+    pub _pad5: u8,
+    /// `crypto_ahash.base` (bytes), from the frontend to its transform.
+    pub ahash_base_off: u32,
+    /// `crypto_alg.cra_flags` (bytes). 0 = not known.
+    pub alg_flags_off: u32,
 }
 
 impl KConfig {
@@ -438,16 +448,19 @@ impl KConfig {
         "sk_base_off",
         "aead_len_ok",
         "setkey_ok",
+        "ahash_base_ok",
         "_pad5",
+        "ahash_base_off",
+        "alg_flags_off",
     ];
 
     /// `KCFG` value size in bytes (the [`KConfig::to_bytes`] wire).
-    pub const WIRE_SIZE: usize = 124;
+    pub const WIRE_SIZE: usize = 132;
 
     /// Little-endian wire bytes for the `KCFG` map update (x86-64 target).
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 124] {
-        let mut out = [0u8; 124];
+    pub fn to_bytes(&self) -> [u8; 132] {
+        let mut out = [0u8; 132];
         out[0..4].copy_from_slice(&self.sk_req_base.to_le_bytes());
         out[4..8].copy_from_slice(&self.async_tfm.to_le_bytes());
         out[8..12].copy_from_slice(&self.tfm_alg.to_le_bytes());
@@ -484,7 +497,10 @@ impl KConfig {
         out[116..120].copy_from_slice(&self.sk_base_off.to_le_bytes());
         out[120] = self.aead_len_ok;
         out[121] = self.setkey_ok;
-        out[122..124].copy_from_slice(&self._pad5);
+        out[122] = self.ahash_base_ok;
+        out[123] = self._pad5;
+        out[124..128].copy_from_slice(&self.ahash_base_off.to_le_bytes());
+        out[128..132].copy_from_slice(&self.alg_flags_off.to_le_bytes());
         out
     }
 }
@@ -665,14 +681,11 @@ impl KCtl {
 // K5 attribution (twinned in kcrypto.rs; sizes pinned by kcrypto_layout.rs)
 // ---------------------------------------------------------------------------
 
-/// `KWHO` key: row hash + thread-group id (16B).
+/// A caller in the older reports: one thread group and one algorithm row.
 ///
-/// `kh` is [`kh_of`] over the full `KAgg` key (fam/op/res/ctx +
-/// alg/drv words); `tgid` scopes the caller identity to one thread
-/// group (per-tgid rows, not per-tid — `tid` rides the value as a
-/// last-writer hint).
-///
-/// Twin: `KWhoKey` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+/// Not a map key: `KWHO` has the key of `KCTX`, and userspace adds up the rows
+/// of one caller. `kh` is [`kh_of`] over the full `KAgg` key; `tid` rides the
+/// value as a last-writer hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(C)]
 pub struct KWhoKey {
@@ -690,11 +703,11 @@ impl KWhoKey {
     pub const FIELDS: &[&str] = &["kh", "tgid", "_pad"];
 }
 
-/// `KWHO` value: caller identity + call tallies (88B).
+/// `KWHO` value: caller identity + call tallies (112B).
 ///
-/// First-seen fields (`comm` initial, `uid`, `cgroup`, `ppid`, `pcomm`,
-/// `stack`) are written once at insert; the hit path updates only
-/// `calls`, `last_ns`, and the last-writer `tid`/`comm`. Per-CPU lanes
+/// First-seen fields (`uid`, `cgroup`, `ppid`, `pcomm`, `stack`, `caller`)
+/// are written once at insert; the hit path updates only `calls`, `last_ns`,
+/// and the last-writer `tid`, `comm` and `leader_comm`. Per-CPU lanes
 /// (like [`VAgg`]): the kernel initializes ONLY the inserting CPU's
 /// lane from the insert value and zeroes every other lane (Linux 6.12
 /// `pcpu_init_value` — an insert is NOT a broadcast), so secondary
@@ -742,6 +755,12 @@ pub struct VWho {
     pub identity_present: u32,
     /// Reserved, zero.
     pub _rsv: u32,
+    /// Name of the process: `comm` of its first thread (zeros when the
+    /// chase failed).
+    pub leader_comm: [u8; 16],
+    /// Where the hooked function returns to: an address in its caller, which
+    /// some kernels leave out of the stack. 0 when the stack has it.
+    pub caller: u64,
 }
 
 impl VWho {
@@ -760,7 +779,56 @@ impl VWho {
         "last_ns",
         "identity_present",
         "_rsv",
+        "leader_comm",
+        "caller",
     ];
+}
+
+/// `KKEYAT` value: the way from a transform to the length of its key, for
+/// keys that were set before the sensor ran.
+///
+/// Twin: `VKeyAt` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct VKeyAt {
+    /// Pointers to follow, by their distance (bytes); [`Self::NO_STEP`] =
+    /// there is none.
+    pub steps: [u32; 3],
+    /// From there to the memory of the driver (bytes).
+    pub memory: u32,
+    /// The driver uses that memory from the next multiple of this.
+    pub align: u32,
+    /// The length, from there (bytes).
+    pub length: u32,
+    /// The driver keeps so many keys of this length.
+    pub keys: u32,
+    /// The caller gives so many bytes more to the driver, for its nonces.
+    pub salt: u32,
+}
+
+impl VKeyAt {
+    /// No pointer to follow.
+    pub const NO_STEP: u32 = u32::MAX;
+
+    /// The value as the map holds it.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let words = [
+            self.steps[0],
+            self.steps[1],
+            self.steps[2],
+            self.memory,
+            self.align,
+            self.length,
+            self.keys,
+            self.salt,
+        ];
+        let mut bytes = [0; 32];
+        for (place, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *place = word.to_le_bytes();
+        }
+        bytes
+    }
 }
 
 /// `KPARAMS` value: per-`kh` crypto parameters (16B).
@@ -1100,7 +1168,7 @@ pub fn try_fold_vagg(lanes: &[VAgg]) -> Option<VAgg> {
 /// Insertion-frozen identity (`uid`, `cgroup`, `ppid`, `pcomm`,
 /// `stack`) comes from the UNIQUE lane carrying
 /// [`KWHO_IDENTITY_PRESENT`] (per-key insertion-time meaning);
-/// `tid`/`comm` fold separately from the latest-writer lane
+/// `tid` and both names fold separately from the latest-writer lane
 /// (greatest `last_ns`, first on ties); `calls` sums checked (the
 /// [`try_fold_vagg`] N5 contract: a saturated input word or an
 /// overflowing sum refuses); `first_ns` is the minimum over stamped
@@ -1127,7 +1195,7 @@ pub fn try_fold_vwho(lanes: &[VWho]) -> Option<VWho> {
 /// Only the unique source and latest writer need the two full identity records.
 #[must_use]
 pub fn try_fold_vwho_bytes(bytes: &[u8]) -> Option<VWho> {
-    let (lanes, tail) = bytes.as_chunks::<88>();
+    let (lanes, tail) = bytes.as_chunks::<{ size_of::<VWho>() }>();
     if !tail.is_empty() {
         return None;
     }
@@ -1146,6 +1214,33 @@ pub fn try_fold_vwho_bytes(bytes: &[u8]) -> Option<VWho> {
         vwho_from_bytes(lanes.get(plan.winner)?)?
     };
     Some(plan.finish(&source, &winner))
+}
+
+impl VWho {
+    /// The calls of two rows of one caller together: what was seen first comes
+    /// from the older row, the names from the newer one. `None` when the
+    /// number of calls does not fit.
+    #[must_use]
+    pub fn with(self, other: Self) -> Option<Self> {
+        let first = if other.first_ns < self.first_ns {
+            other
+        } else {
+            self
+        };
+        let last = if other.last_ns > self.last_ns {
+            other
+        } else {
+            self
+        };
+        Some(Self {
+            calls: self.calls.checked_add(other.calls)?,
+            last_ns: last.last_ns,
+            comm: last.comm,
+            leader_comm: last.leader_comm,
+            tid: last.tid,
+            ..first
+        })
+    }
 }
 
 struct WhoFold {
@@ -1199,10 +1294,13 @@ impl WhoFold {
             ppid: source.ppid,
             pcomm: source.pcomm,
             stack: source.stack,
+            caller: source.caller,
             comm: winner.comm,
+            // A process can start another program.
+            leader_comm: winner.leader_comm,
             tid: winner.tid,
             identity_present: KWHO_IDENTITY_PRESENT,
-            ..VWho::default()
+            _rsv: 0,
         }
     }
 }
@@ -1304,29 +1402,18 @@ fn lane_i32(bytes: &[u8], at: usize) -> Option<i32> {
         .map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]]))
 }
 
-/// Decode a `KWhoKey` map key from exactly 16 bytes (`None` otherwise).
-#[must_use]
-pub fn kwho_key_from_bytes(bytes: &[u8]) -> Option<KWhoKey> {
-    if bytes.len() != 16 {
-        return None;
-    }
-    Some(KWhoKey {
-        kh: lane_word(bytes, 0)?,
-        tgid: lane_u32(bytes, 8)?,
-        _pad: lane_u32(bytes, 12)?,
-    })
-}
-
-/// Decode a `VWho` map value from exactly 88 bytes (`None` otherwise).
+/// Decode a `VWho` map value from exactly 112 bytes (`None` otherwise).
 #[must_use]
 pub fn vwho_from_bytes(bytes: &[u8]) -> Option<VWho> {
-    if bytes.len() != 88 {
+    if bytes.len() != size_of::<VWho>() {
         return None;
     }
     let mut comm = [0u8; 16];
     comm.copy_from_slice(bytes.get(0..16)?);
     let mut pcomm = [0u8; 16];
     pcomm.copy_from_slice(bytes.get(36..52)?);
+    let mut leader_comm = [0u8; 16];
+    leader_comm.copy_from_slice(bytes.get(88..104)?);
     Some(VWho {
         comm,
         tid: lane_u32(bytes, 16)?,
@@ -1340,6 +1427,8 @@ pub fn vwho_from_bytes(bytes: &[u8]) -> Option<VWho> {
         last_ns: lane_word(bytes, 72)?,
         identity_present: lane_u32(bytes, 80)?,
         _rsv: lane_u32(bytes, 84)?,
+        leader_comm,
+        caller: lane_word(bytes, 104)?,
     })
 }
 
@@ -1563,6 +1652,8 @@ mod tests {
             last_ns: tally.2,
             identity_present: if marked { KWHO_IDENTITY_PRESENT } else { 0 },
             _rsv: 0,
+            leader_comm: [0; 16],
+            caller: 0,
         }
     }
 
@@ -1741,17 +1832,59 @@ mod tests {
     }
 
     #[test]
-    fn who_codecs_roundtrip_and_reject_short() {
-        let mut key_bytes = [0u8; 16];
-        key_bytes[0..8].copy_from_slice(&0x8e83_4f55_dbe2_59a5u64.to_le_bytes());
-        key_bytes[8..12].copy_from_slice(&4242u32.to_le_bytes());
-        let key = kwho_key_from_bytes(&key_bytes).expect("16B decodes");
-        assert_eq!(key.kh, 0x8e83_4f55_dbe2_59a5);
-        assert_eq!(key.tgid, 4242);
-        assert!(kwho_key_from_bytes(&key_bytes[..15]).is_none());
-        assert!(kwho_key_from_bytes(&[0u8; 17]).is_none());
+    fn names_are_those_of_the_last_call() {
+        let name = |text: &str| {
+            let mut name = [0u8; 16];
+            name[..text.len()].copy_from_slice(text.as_bytes());
+            name
+        };
+        let older = VWho {
+            comm: name("bash"),
+            leader_comm: name("bash"),
+            tid: 7,
+            uid: 1000,
+            stack: 3,
+            caller: 11,
+            calls: 1,
+            first_ns: 10,
+            last_ns: 10,
+            identity_present: KWHO_IDENTITY_PRESENT,
+            ..VWho::default()
+        };
+        // The process started another program, and ran on another CPU.
+        let newer = VWho {
+            comm: name("worker"),
+            leader_comm: name("python3"),
+            tid: 8,
+            calls: 40,
+            first_ns: 20,
+            last_ns: 60,
+            ..VWho::default()
+        };
+        let sum = try_fold_vwho(&[newer, older]).expect("one insertion");
+        assert_eq!((sum.calls, sum.first_ns, sum.last_ns), (41, 10, 60));
+        assert_eq!((sum.uid, sum.stack, sum.caller), (1000, 3, 11));
+        assert_eq!((sum.tid, sum.comm), (8, name("worker")));
+        assert_eq!(sum.leader_comm, name("python3"));
+        // Two rows of one caller, in either order.
+        let other = VWho {
+            uid: 33,
+            stack: 4,
+            identity_present: KWHO_IDENTITY_PRESENT,
+            ..newer
+        };
+        assert_eq!(older.with(other), Some(sum));
+        assert_eq!(other.with(older), Some(sum));
+        let full = VWho {
+            calls: u64::MAX,
+            ..older
+        };
+        assert_eq!(full.with(other), None);
+    }
 
-        let mut who_bytes = [0u8; 88];
+    #[test]
+    fn who_codecs_roundtrip_and_reject_short() {
+        let mut who_bytes = [0u8; size_of::<VWho>()];
         who_bytes[0..7].copy_from_slice(b"python3");
         who_bytes[16..20].copy_from_slice(&4243u32.to_le_bytes());
         who_bytes[20..24].copy_from_slice(&1000u32.to_le_bytes());
@@ -1764,7 +1897,8 @@ mod tests {
         who_bytes[72..80].copy_from_slice(&222u64.to_le_bytes());
         who_bytes[80..84].copy_from_slice(&KWHO_IDENTITY_PRESENT.to_le_bytes());
         who_bytes[84..88].copy_from_slice(&0u32.to_le_bytes());
-        let who = vwho_from_bytes(&who_bytes).expect("88B decodes");
+        who_bytes[88..95].copy_from_slice(b"python3");
+        let who = vwho_from_bytes(&who_bytes).expect("104B decodes");
         assert_eq!(&who.comm[..7], b"python3");
         assert_eq!(who.tid, 4243);
         assert_eq!(who.uid, 1000);
@@ -1777,8 +1911,9 @@ mod tests {
         assert_eq!(who.last_ns, 222);
         assert_eq!(who.identity_present, KWHO_IDENTITY_PRESENT);
         assert_eq!(who._rsv, 0);
-        assert!(vwho_from_bytes(&who_bytes[..87]).is_none());
-        assert!(vwho_from_bytes(&[0u8; 89]).is_none());
+        assert_eq!(&who.leader_comm[..8], b"python3\0");
+        assert!(vwho_from_bytes(&who_bytes[..103]).is_none());
+        assert!(vwho_from_bytes(&[0u8; 105]).is_none());
         // The pre-F01 80B shape no longer decodes (layout pin moved).
         assert!(vwho_from_bytes(&[0u8; 80]).is_none());
 
@@ -1832,7 +1967,7 @@ mod tests {
             ..KConfig::default()
         };
         let wire = cfg.to_bytes();
-        assert_eq!(wire.len(), 124);
+        assert_eq!(wire.len(), KConfig::WIRE_SIZE);
         assert_eq!(u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]), 32);
         assert_eq!(
             u32::from_le_bytes([wire[44], wire[45], wire[46], wire[47]]),

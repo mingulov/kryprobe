@@ -38,7 +38,7 @@ test "${standalone%% *}" = "${installed%% *}"
 # Do not silently skip a missing page: print its name before failing.
 qualify_manual() {
     for page in README.md SECURITY.md docs/commands.md docs/kcrypto-support.md \
-        docs/kcrypto-quickstart.md docs/interval-capture.md docs/releases/v0.9.0.md \
+        docs/kcrypto-quickstart.md docs/interval-capture.md docs/releases/v0.10.0.md \
         docs/decisions/ADR-0016.md schemas/intervals-v1.schema.json \
         schemas/library-entry-counts-v1.schema.json \
         schemas/library-entry-counts-v2.schema.json; do
@@ -61,7 +61,7 @@ case "$1" in
 esac
 kryprobe --version
 # Offline command contract only, not a live-kernel qualification.
-kryprobe library-counts --help | grep -Fq -- '--system'
+kryprobe library-counts --help | grep -Fq -- '--duration T'
 kryprobe doctor --versions --json >/tmp/kryprobe-doctor.json
 grep -Fq '"profile_pins_enforced":true' /tmp/kryprobe-doctor.json
 kryprobe selftest synthetic --out /tmp/kryprobe-test.json >/tmp/kryprobe-synthetic.log

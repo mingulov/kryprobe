@@ -283,7 +283,7 @@ impl Sensor {
             }
         }
         let want = entries.len();
-        let (loaded, statuses) = match load_kcrypto(&bytes, &entries, None) {
+        let (loaded, statuses) = match load_kcrypto(&bytes, &entries) {
             Ok(pair) => pair,
             // Total staged refusal: production refuses with
             // `NoPointAttached`, so the test skips (tier-1
@@ -313,8 +313,8 @@ impl Sensor {
         // `fexit/crypto_aead_{encrypt,decrypt}_len` sections).
         // The twins share their mains' BTF ids and have no
         // symbol-table row (`KCRYPTO_TWIN_SECTIONS`):
-        // 23 = 9 + 12 + 2.
-        assert_eq!(statuses.len(), 23);
+        // 25 = 9 + 14 + 2.
+        assert_eq!(statuses.len(), 25);
         // Refused points degrade like production (tier-1 MAJOR): an
         // entry is never silently Missing (entries were supplied),
         // and refused programs record loudly for the per-test load
@@ -414,7 +414,10 @@ impl Sensor {
             sk_base_off: k5.sk_base_off,
             aead_len_ok: u8::from(k5.aead_len_ok),
             setkey_ok: u8::from(k5.setkey_ok),
-            _pad5: [0, 0],
+            ahash_base_ok: 0,
+            _pad5: 0,
+            ahash_base_off: 0,
+            alg_flags_off: 0,
         };
         map_update_bytes(
             &loaded.maps.config,
@@ -773,7 +776,7 @@ fn core_buckets_partition_live_btf() {
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 23,
+        KTOT_SLOTS, 25,
         "KTOT per-program slot count drifted; update dump_ktot"
     );
 }
@@ -1747,7 +1750,7 @@ fn aead_exactness_and_bad_tag_errors() {
 /// length (`map_lookup_bytes` takes none), so an undersized stride is
 /// a kernel heap overwrite (L-SEC-02). Pinned to the ABI `VWho` twin
 /// by `kwho_live_stride_matches_abi_twin`.
-const KWHO_LIVE_STRIDE: usize = 88;
+const KWHO_LIVE_STRIDE: usize = 112;
 
 #[test]
 fn kwho_live_stride_matches_abi_twin() {
@@ -1763,7 +1766,7 @@ fn kwho_live_stride_matches_abi_twin() {
         "live KWHO stride must equal the ABI VWho twin size"
     );
     assert_eq!(
-        KWHO_LIVE_STRIDE, 88,
+        KWHO_LIVE_STRIDE, 112,
         "ABI VWho is 88B (F01 provenance tail)"
     );
     assert_eq!(KWHO_LIVE_STRIDE % 8, 0, "percpu lanes stay 8-aligned");
@@ -1932,7 +1935,8 @@ fn hash_points_observed() {
         ((r.fam == KFAM_SHASH && r.op == KOP_FINUP) || (r.fam == KFAM_AHASH && r.op == KOP_FINAL))
             && r.alg == "sha256"
     }) {
-        use kryprobe_abi::kcrypto_agg::{kh_of, kwho_key_from_bytes, vwho_from_bytes};
+        use kryprobe_abi::kcrypto_agg::{kh_of, vwho_from_bytes};
+        use kryprobe_abi::kcrypto_ctx::{KCTX_KEY_SIZE, kctx_key_from_bytes};
         let hash = kh_of(
             row.fam,
             row.op,
@@ -1944,15 +1948,20 @@ fn hash_points_observed() {
         let mut key = None;
         let mut owned_calls = 0;
         loop {
-            // SAFETY: KWHO keys are 16 bytes, values KWHO_LIVE_STRIDE bytes per
+            // SAFETY: KWHO has the keys of KCTX, values KWHO_LIVE_STRIDE bytes per
             // possible CPU (pinned to the ABI VWho twin by
             // kwho_live_stride_matches_abi_twin).
             let next = unsafe {
-                map_get_next_key(&sensor.loaded.maps.who, key.as_deref(), 16, "hash/who-key")
+                map_get_next_key(
+                    &sensor.loaded.maps.who,
+                    key.as_deref(),
+                    KCTX_KEY_SIZE,
+                    "hash/who-key",
+                )
             }
             .expect("caller keys");
             let Some(k) = next else { break };
-            let identity = kwho_key_from_bytes(&k).expect("caller key layout");
+            let identity = kctx_key_from_bytes(&k).expect("caller key layout");
             if identity.kh == hash {
                 let raw = unsafe {
                     map_lookup_bytes(
@@ -2112,7 +2121,7 @@ fn kcfg_roundtrip_matches_resolver() {
     // S-MAJOR-2); structural failures still fail. Map-creation
     // denial skips the same way (tier-1 round-14 U-MINOR-3:
     // production `Load->Denied`).
-    let (loaded, _) = match load_kcrypto(&bytes, &entries, None) {
+    let (loaded, _) = match load_kcrypto(&bytes, &entries) {
         Ok(pair) => pair,
         Err(LoaderError::LoadFailed { stage, errno, log }) => {
             println!(
@@ -2175,13 +2184,16 @@ fn kcfg_roundtrip_matches_resolver() {
         sk_base_off: k5.sk_base_off,
         aead_len_ok: u8::from(k5.aead_len_ok),
         setkey_ok: u8::from(k5.setkey_ok),
-        _pad5: [0, 0],
+        ahash_base_ok: 0,
+        _pad5: 0,
+        ahash_base_off: 0,
+        alg_flags_off: 0,
     };
     let want = cfg.to_bytes();
     assert_eq!(
         want.len(),
-        124,
-        "KCFG wire is 124B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words)"
+        132,
+        "KCFG wire is 132B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words + two offsets for key lengths and queued requests)"
     );
     map_update_bytes(
         &loaded.maps.config,
@@ -2192,11 +2204,11 @@ fn kcfg_roundtrip_matches_resolver() {
     .expect("KCFG write");
     // SAFETY: the buffer is exactly `KConfig::WIRE_SIZE` — the
     // `KCFG` map value size (loader `KCRYPTO_MAPS` `value_size`
-    // 124 + BPF `size_of::<KConfig>() == 124` static assert),
+    // 132 + BPF `size_of::<KConfig>() == 132` static assert),
     // pinned to `cfg.to_bytes().len()` by the assert above.
     // Symbolic, never a literal: a wire growth must not stale
     // this read into a short-buffer heap overwrite (L-SEC-02;
-    // the stale 104B literal here SIGABRT'd under the 124B wire).
+    // the stale 104B literal here SIGABRT'd under the 132B wire).
     let got = unsafe {
         map_lookup_bytes(
             &loaded.maps.config,

@@ -1,22 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `token mint|status`: the K5 mint-once delegation surface (dispatch).
+//! `caps grant`, `caps status` and `caps revoke`.
 //!
-//! Branch ruling (Task 1 proved init-ns token mint/consume is
-//! kernel-refused): `token mint` implements the spec §3.3 `setcap`
-//! fallback — a root one-shot writes a `security.capability` xattr
-//! granting `cap_bpf,cap_perfmon+ep` on the kryprobe binary, and later
-//! `watch`/`report`/`check` run unprivileged against the file
-//! capabilities (the kernel's designed path for exactly this goal).
-//! Token-pin diagnostics remain available, but this transport is not
-//! qualified for live kcrypto capture. The smoke test's token FD is a
-//! separate user-namespace experiment.
-//!
-//! Thin dispatch (1B-M8): the mechanism lives in [`crate::token`],
-//! runtime facts in [`crate::runtime_facts`].
+//! `grant` runs once as root and gives the program file the capabilities
+//! CAP_BPF and CAP_PERFMON. Then `watch`, `report` and `check` need no root.
 
 use crate::token::{
-    CAP_BPF, CAP_PERFMON, PinState, decode_capability_xattr, encode_capability_xattr,
-    mint_pending_json, mint_receipt_json, os_error_text, probe_selected_pin, utc_now_string,
+    CAP_BPF, CAP_PERFMON, decode_capability_xattr, encode_capability_xattr, mint_pending_json,
+    mint_receipt_json, os_error_text, utc_now_string,
 };
 use kryprobe_privilege::host as priv_host;
 use std::io::Write;
@@ -50,7 +40,7 @@ fn check_mint_identity(target: &Path, current: Option<&Path>, force: bool) -> Re
     match current {
         Some(current) if current == target => Ok(()),
         _ => Err(format!(
-            "refusing to grant caps to {} (not the running kryprobe binary; pass --force to override)",
+            "refusing to change the caps of {} (not the running kryprobe binary; pass --force to override)",
             target.display()
         )),
     }
@@ -147,12 +137,12 @@ fn mint_transaction_with(
     Ok(())
 }
 
-/// Runs `token mint`: root one-shot file-cap grant + receipt.
+/// Runs `caps grant`: root one-shot file-cap grant + receipt.
 /// Exit 0 prints the receipt JSON to stdout (one object, nothing
 /// else); hints ride stderr. Refusals: exit 4 without root, exit 2 on
 /// a bad `--bin` path, a foreign-binary target without `--force`, or
 /// receipt-overwrite without `--force`.
-pub fn run_mint(
+pub fn run_grant(
     bin: Option<&Path>,
     receipt: Option<&Path>,
     force: bool,
@@ -173,19 +163,19 @@ pub fn run_mint(
         };
         let _ = writeln!(
             stderr,
-            "token mint: needs root (euid != 0); run once as root to grant \
+            "caps grant: needs root (euid != 0); run once as root to grant \
              cap_bpf,cap_perfmon on {what}"
         );
         return 4;
     }
     if let Some(obstacle) = crate::obstacles::of_mint() {
-        let _ = writeln!(stderr, "token mint: {obstacle}");
+        let _ = writeln!(stderr, "caps grant: {obstacle}");
         return 4;
     }
     let target = match target {
         Ok(target) => target,
         Err(reason) => {
-            let _ = writeln!(stderr, "token mint: {reason}");
+            let _ = writeln!(stderr, "caps grant: {reason}");
             return 2;
         }
     };
@@ -193,7 +183,7 @@ pub fn run_mint(
         .ok()
         .and_then(|exe| std::fs::canonicalize(exe).ok());
     if let Err(reason) = check_mint_identity(&target, current.as_deref(), force) {
-        let _ = writeln!(stderr, "token mint: {reason}");
+        let _ = writeln!(stderr, "caps grant: {reason}");
         return 2;
     }
     let opened = match kryprobe_privilege::filecaps::open_mint_target(&target) {
@@ -209,7 +199,7 @@ pub fn run_mint(
             };
             let _ = writeln!(
                 stderr,
-                "token mint: cannot use target {}: {err}",
+                "caps grant: cannot use target {}: {err}",
                 target.display()
             );
             return code;
@@ -223,7 +213,7 @@ pub fn run_mint(
         if self_identity != Some(opened.identity()) {
             let _ = writeln!(
                 stderr,
-                "token mint: target changed or is not the running binary; pass --force only for an intended target"
+                "caps grant: target changed or is not the running binary; pass --force only for an intended target"
             );
             return 2;
         }
@@ -238,12 +228,12 @@ pub fn run_mint(
             ) {
                 let _ = writeln!(
                     stderr,
-                    "token mint: another mint is active; retry when it finishes"
+                    "caps grant: another mint is active; retry when it finishes"
                 );
             } else {
                 let _ = writeln!(
                     stderr,
-                    "token mint: cannot acquire private mint lock: {err}"
+                    "caps grant: cannot acquire private mint lock: {err}"
                 );
             }
             return 1;
@@ -255,14 +245,14 @@ pub fn run_mint(
             let lock_identity = match _mint_lock.metadata() {
                 Ok(metadata) => (metadata.dev(), metadata.ino()),
                 Err(err) => {
-                    let _ = writeln!(stderr, "token mint: cannot inspect mint lock: {err}");
+                    let _ = writeln!(stderr, "caps grant: cannot inspect mint lock: {err}");
                     return 1;
                 }
             };
             match checked_receipt_path(path, opened.identity(), lock_identity, force) {
                 Ok(path) => Some(path),
                 Err(reason) => {
-                    let _ = writeln!(stderr, "token mint: {reason}");
+                    let _ = writeln!(stderr, "caps grant: {reason}");
                     return 2;
                 }
             }
@@ -275,7 +265,7 @@ pub fn run_mint(
             Err(errno) => {
                 let _ = writeln!(
                     stderr,
-                    "token mint: cannot read existing caps on {}: {}",
+                    "caps grant: cannot read existing caps on {}: {}",
                     target.display(),
                     os_error_text(errno)
                 );
@@ -310,7 +300,7 @@ pub fn run_mint(
         Err(MintTransactionError::ReceiptPrepare(detail)) => {
             let _ = writeln!(
                 stderr,
-                "token mint: cannot prepare receipt: {detail}; no grant attempted"
+                "caps grant: cannot prepare receipt: {detail}; no grant attempted"
             );
             return 1;
         }
@@ -318,7 +308,7 @@ pub fn run_mint(
             if receipt.is_some() {
                 let _ = writeln!(
                     stderr,
-                    "token mint: receipt remains pending; verify the target state"
+                    "caps grant: receipt remains pending; verify the target state"
                 );
             }
             return write_caps_exit(&target, errno, stderr);
@@ -332,26 +322,26 @@ pub fn run_mint(
                 (Ok(()), Ok(())) => {
                     let _ = writeln!(
                         stderr,
-                        "token mint: cannot commit receipt: {detail}; previous caps restored, receipt remains pending"
+                        "caps grant: cannot commit receipt: {detail}; previous caps restored, receipt remains pending"
                     );
                 }
                 (Ok(()), Err(errno)) => {
                     let _ = writeln!(
                         stderr,
-                        "token mint: cannot commit receipt: {detail}; capability rollback failed ({}); inspect target",
+                        "caps grant: cannot commit receipt: {detail}; capability rollback failed ({}); inspect target",
                         os_error_text(errno)
                     );
                 }
                 (Err(err), Ok(())) => {
                     let _ = writeln!(
                         stderr,
-                        "token mint: cannot commit receipt: {detail}; previous caps restored, but cannot restore pending receipt: {err}; receipt may show success, inspect it"
+                        "caps grant: cannot commit receipt: {detail}; previous caps restored, but cannot restore pending receipt: {err}; receipt may show success, inspect it"
                     );
                 }
                 (Err(err), Err(errno)) => {
                     let _ = writeln!(
                         stderr,
-                        "token mint: cannot commit receipt: {detail}; cannot restore pending receipt: {err}; capability rollback failed ({}); inspect target and receipt",
+                        "caps grant: cannot commit receipt: {detail}; cannot restore pending receipt: {err}; capability rollback failed ({}); inspect target and receipt",
                         os_error_text(errno)
                     );
                 }
@@ -365,16 +355,73 @@ pub fn run_mint(
     {
         let _ = writeln!(
             stderr,
-            "token mint: caps were granted but receipt stdout failed: {err}; inspect target"
+            "caps grant: caps were granted but receipt stdout failed: {err}; inspect target"
         );
         return 1;
     }
     let _ = writeln!(
         stderr,
-        "token mint: granted cap_bpf,cap_perfmon+ep on {} (mechanism=setcap)",
+        "caps grant: granted cap_bpf,cap_perfmon+ep on {} (mechanism=setcap)",
         target.display()
     );
     0
+}
+
+/// Runs `caps revoke`: the program file has no capabilities afterwards. Those of
+/// another program are only taken away with `force`: `ping` needs its own.
+pub fn run_revoke(bin: Option<&Path>, force: bool, stderr: &mut dyn Write) -> i32 {
+    use kryprobe_privilege::filecaps::{MintTargetError, acquire_mint_lock, open_mint_target};
+    let mut end = |code, text: String| {
+        let _ = writeln!(stderr, "caps revoke: {text}");
+        code
+    };
+    let target = match mint_target(bin) {
+        Ok(target) => target,
+        Err(reason) => return end(2, reason),
+    };
+    let shown = target.display();
+    if !priv_host::euid_is_root() {
+        return end(4, format!("needs root, to change {shown}"));
+    }
+    let current = std::env::current_exe().and_then(std::fs::canonicalize);
+    if let Err(reason) = check_mint_identity(&target, current.ok().as_deref(), force) {
+        return end(2, reason);
+    }
+    let code_of = |err: &MintTargetError| match err {
+        MintTargetError::Unsafe(_) => 2,
+        MintTargetError::Io(io) => match io.raw_os_error() {
+            Some(errno) if priv_host::errno_is_missing(errno) => 2,
+            Some(errno) if priv_host::errno_is_refused(errno) => 4,
+            _ => 1,
+        },
+    };
+    let opened = match open_mint_target(&target) {
+        Ok(opened) => opened,
+        Err(err) => return end(code_of(&err), format!("cannot use {shown}: {err}")),
+    };
+    let _lock = match acquire_mint_lock() {
+        Ok(lock) => lock,
+        Err(err) => return end(1, format!("another `caps` command may be active: {err}")),
+    };
+    match opened.previous_caps() {
+        Ok(None) => return end(0, format!("{shown} has no capabilities")),
+        Ok(Some(_)) => {}
+        Err(errno) => return end(1, format!("cannot read {shown}: {}", os_error_text(errno))),
+    }
+    match opened.restore_caps(None) {
+        Ok(()) => end(0, format!("{shown} has no capabilities any more")),
+        Err(errno) => {
+            let code = if priv_host::errno_is_refused(errno) {
+                4
+            } else {
+                1
+            };
+            end(
+                code,
+                format!("cannot change {shown}: {}", os_error_text(errno)),
+            )
+        }
+    }
 }
 
 fn write_caps_exit(target: &Path, errno: i32, stderr: &mut dyn Write) -> i32 {
@@ -383,7 +430,7 @@ fn write_caps_exit(target: &Path, errno: i32, stderr: &mut dyn Write) -> i32 {
     if priv_host::errno_is_missing(errno) {
         let _ = writeln!(
             stderr,
-            "token mint: no such binary {} ({})",
+            "caps grant: no such binary {} ({})",
             target.display(),
             os_error_text(errno)
         );
@@ -392,7 +439,7 @@ fn write_caps_exit(target: &Path, errno: i32, stderr: &mut dyn Write) -> i32 {
     if priv_host::errno_is_refused(errno) {
         let _ = writeln!(
             stderr,
-            "token mint: setxattr security.capability on {} refused ({})",
+            "caps grant: setxattr security.capability on {} refused ({})",
             target.display(),
             os_error_text(errno)
         );
@@ -400,7 +447,7 @@ fn write_caps_exit(target: &Path, errno: i32, stderr: &mut dyn Write) -> i32 {
     }
     let _ = writeln!(
         stderr,
-        "token mint: setxattr security.capability on {} failed ({})",
+        "caps grant: setxattr security.capability on {} failed ({})",
         target.display(),
         os_error_text(errno)
     );
@@ -421,7 +468,7 @@ fn caps_line(target: &Path) -> (String, bool) {
     let bytes = match read_caps(target) {
         Ok(bytes) => bytes,
         Err(errno) if priv_host::errno_is_absent_xattr(errno) => {
-            return (String::from("caps: none not-effective"), false);
+            return (String::from("caps: none"), false);
         }
         Err(errno) => {
             return (
@@ -469,46 +516,15 @@ fn caps_from_xattr(bytes: &[u8]) -> (String, bool) {
     }
 }
 
-/// Runs `token status`: file caps + selected-pin diagnostics. Exit 3 when
-/// neither reported mechanism is available or the target is unreadable.
+/// Runs `caps status`. Exit 3 when the program file has not the capabilities
+/// that a capture needs, or cannot be read.
 pub fn run_status(bin: Option<&Path>, stdout: &mut dyn Write) -> i32 {
-    let (path, state) = probe_selected_pin();
-    run_status_with_state(bin, &path, state, stdout)
-}
-
-#[cfg(test)]
-fn run_status_with_pin(bin: Option<&Path>, pin_path: &Path, stdout: &mut dyn Write) -> i32 {
-    run_status_with_state(bin, pin_path, crate::token::probe_pin(pin_path), stdout)
-}
-
-fn run_status_with_state(
-    bin: Option<&Path>,
-    pin_path: &Path,
-    pin_state: PinState,
-    stdout: &mut dyn Write,
-) -> i32 {
-    let (caps, caps_usable, target_valid) = match mint_target(bin) {
-        Ok(target) => {
-            let (line, usable) = caps_line(&target);
-            (line, usable, true)
-        }
-        Err(reason) => (format!("caps: unreadable ({reason})"), false, false),
+    let (caps, usable) = match mint_target(bin) {
+        Ok(target) => caps_line(&target),
+        Err(reason) => (format!("caps: unreadable ({reason})"), false),
     };
     let _ = writeln!(stdout, "{caps}");
-    let pin_usable = matches!(&pin_state, PinState::Usable);
-    let pin = match pin_state {
-        PinState::Usable => "present token-verified; load unproven".to_owned(),
-        PinState::PresentUnusable { reason, .. } => format!("present unreadable ({reason})"),
-        PinState::PresentUnverified { reason } => format!("present unverified ({reason})"),
-        PinState::Unknown { reason } => format!("unknown ({reason})"),
-        PinState::Absent => "absent unreadable".to_owned(),
-    };
-    let _ = writeln!(stdout, "pin: {pin} path={}", pin_path.display());
-    if target_valid && (caps_usable || pin_usable) {
-        0
-    } else {
-        3
-    }
+    if usable { 0 } else { 3 }
 }
 
 #[cfg(test)]
@@ -664,19 +680,6 @@ mod tests {
         let mut stdout = Vec::new();
         assert_eq!(run_status(Some(&missing), &mut stdout), 3);
         assert!(String::from_utf8(stdout).unwrap().contains("unreadable"));
-    }
-
-    #[test]
-    fn missing_binary_does_not_hide_a_present_unusable_pin() {
-        let scratch = scratch_dir("missing-bin-present-pin");
-        let pin = scratch.path().join("not-a-bpf-object");
-        std::fs::write(&pin, b"not a BPF object").unwrap();
-        let missing = scratch.path().join("missing-binary");
-        let mut stdout = Vec::new();
-        assert_eq!(run_status_with_pin(Some(&missing), &pin, &mut stdout), 3);
-        let text = String::from_utf8(stdout).unwrap();
-        assert!(text.contains("caps: unreadable"), "{text}");
-        assert!(text.contains("pin: present unreadable"), "{text}");
     }
 
     #[test]

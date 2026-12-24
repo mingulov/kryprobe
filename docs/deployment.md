@@ -2,7 +2,7 @@
 # Deployment / privilege operations
 
 The install story end to end: layout, privilege model, the trusted
-BPF object path, the `token mint` → verify loop, and kernel
+BPF object path, the `caps grant` → verify loop, and kernel
 requirements. (`docs/commands.md` is the command reference; this is
 the runbook.)
 
@@ -111,16 +111,11 @@ pinning demonstrates live kernel attachment.
 
 ## Privilege model
 
-- Steady state is **unprivileged + file caps**: `token mint` (root
+- Steady state is **unprivileged + file caps**: `caps grant` (root
   one-shot) grants `cap_bpf,cap_perfmon+ep` on the installed binary.
   Day-to-day `watch`/`report`/`check` run as a normal user.
 - Root runs are supported but unnecessary past install; env-capsule
   hygiene still applies (see below).
-- Token-pin capture is not qualified: upstream Linux's BPF object-pin
-  lookup does not retrieve token FDs. `--token` fails closed, even when
-  file capabilities are available. `token status` and `doctor` report
-  the selected pin candidate for diagnosis, without claiming it works.
-  The user-namespace `selftest token-smoke` is separate from live capture.
 
 ## Deploy / upgrade runbook
 
@@ -131,12 +126,12 @@ together:
 
 1. `cargo xtask build` + `cargo xtask build --bpf` (pinned
    toolchain; host + BPF pins in `docs/dependencies/pins.md`).
-2. `sudo packaging/install.sh` (install → `token mint` →
-   `token status` + `doctor` verify). With `--destdir` staging, run
+2. `sudo packaging/install.sh` (install → `caps grant` →
+   `caps status` + `doctor` verify). With `--destdir` staging, run
    the mint + verify steps against the live paths after the files
    land.
-3. Confirm `doctor` shows `probe kcrypto_object: pass:
-   $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o` and `token status`
+3. Confirm `doctor -v` shows `probe kcrypto_object: pass:
+   $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o` and `caps status`
    reports effective caps.
 4. **Re-mint after every binary swap.** No exceptions; step 2 is the
    whole upgrade procedure between installs with the same receipt version.
@@ -160,7 +155,7 @@ directories, running processes and BPF pins alone. The receipt remains
 if a removal fails, allowing a checked retry. If there is no receipt
 but payload files remain, uninstall refuses and requires investigation.
 
-`token mint` resolves `--bin`, checks the opened regular file and its
+`caps grant` resolves `--bin`, checks the opened regular file and its
 directory chain are root-owned and not group- or world-writable, and
 grants caps through that same open file descriptor. Granting to anything
 but the running binary needs `--force`; this does not bypass safety
@@ -169,7 +164,7 @@ private root-owned advisory lock there; retry after the other mint finishes.
 Other tools and separate `/run` mounts do not participate in this lock.
 A `--receipt` path must have a secure root-owned directory chain and cannot
 alias the binary or mint lock. A pending receipt means the grant was not
-confirmed: run `token status` on the target before treating it as complete.
+confirmed: run `caps status` on the target before treating it as complete.
 Receipt and xattr writes cannot be crash-atomic. If a final receipt write
 fails, KryProbe attempts to restore a pending receipt and the old xattr,
 and reports either failure. A failed pending rewrite can leave a success
@@ -280,10 +275,6 @@ via `kryprobe boot units`.
 ## Elevated-mode hygiene
 
 - Never run elevated with a poisoned environment: `KRYPROBE_BPF_DIR`,
-  `KRYPROBE_BPF_OBJ`, `KRYPROBE_FIXTURE`, and `KRYPROBE_TOKEN_WORKER`
-  are dev-only overrides and are ignored when elevated, but prefer a
-  clean env and a neutral CWD for root runs anyway. `KRYPROBE_TOKEN`
-  selects a diagnostic pin candidate; it does not establish a supported
-  token transport.
-- `selftest token-smoke` is a root-only serial lane (no concurrent
-  BPF activity on the host); see `docs/commands.md`.
+  `KRYPROBE_BPF_OBJ` and `KRYPROBE_FIXTURE` are dev-only overrides and are
+  ignored when elevated, but prefer a clean env and a neutral CWD for root
+  runs anyway.

@@ -3,8 +3,11 @@
 
 use super::sink::{AppendFile, Sink, write_patiently};
 use super::{Clock, Counters, Failure, INTERVAL_ROWS_MAX, Outcome, READ_EVERY_NS, Setup, drive};
+use crate::args::CaptureArgs;
+use crate::cmd_report::{preflight_out_writable, write_report};
 use crate::live::{self, LIVE_SOURCE, LiveConfig, LiveError, RealSensor, SessionSensor};
 use crate::obstacles;
+use crate::runtime_facts::{FipsState, kernel_fips_state};
 use kryprobe_abi::kcrypto_ctx::KCtxKey;
 use kryprobe_core::backend::{BackendRegistry, ConfigureContext};
 use kryprobe_core::budget::BudgetManager;
@@ -13,17 +16,18 @@ use kryprobe_core::ids::{PlanGeneration, SessionId};
 use kryprobe_core::plan::PlanBudget;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::AttachGaps;
-use kryprobe_privilege::call_origin::Origins;
 use kryprobe_privilege::host::{self, STALL_LIMIT};
 use kryprobe_privilege::kallsyms;
 use kryprobe_privilege::kcrypto_backend::{
-    Caller, CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend, RetireCandidate,
-    register_kcrypto_profile,
+    CallIdentity, Caller, Callers, CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend,
+    RetireCandidate, register_kcrypto_profile,
 };
+use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::{ProcCryptoEntry, snapshot_proc_crypto};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::probe_kind::{self, ProbeKind};
-use kryprobe_report::intervals::{Loss, LossReason};
+use kryprobe_report::intervals::{Filter, IntervalSummary, Loss, LossReason};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -42,33 +46,114 @@ pub(super) fn hook_loss(not_attached: u64, gaps: AttachGaps) -> Option<Loss> {
 
 /// How often a stop signal is looked for.
 const STOP_POLL: Duration = Duration::from_millis(100);
+/// How often the end of a command is looked for: somebody waits for it.
+const SUBJECT_POLL: Duration = Duration::from_millis(10);
 
-/// The command line of an interval capture.
-pub(crate) struct Request<'a> {
-    pub(crate) interval_seconds: u64,
-    pub(crate) duration_seconds: Option<u64>,
-    /// Text for people instead of JSON lines.
-    pub(crate) human: bool,
-    pub(crate) out: Option<&'a Path>,
-    pub(crate) token: Option<&'a Path>,
+/// A capture that somebody else ends: the command of `run`.
+pub(crate) trait Subject {
+    /// Called often once the probes are attached. Why the capture ends now, or
+    /// `None` to go on.
+    fn ends(&mut self) -> Option<&'static str>;
 }
 
-/// Runs the command; returns its exit code.
-pub(crate) fn run(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    // The file is opened first: a capture that cannot be saved must not start.
-    let sink = match request.out.map(AppendFile::open).transpose() {
-        Ok(Some(file)) => Sink::File(file),
-        Ok(None) => Sink::Stdout(&mut *stdout),
-        Err(detail) => {
-            let _ = writeln!(stderr, "report: {detail}");
+/// Runs a capture; returns the exit code.
+pub(crate) fn run(args: &CaptureArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    run_with(args, None, stdout, stderr)
+}
+
+pub(crate) fn run_with(
+    args: &CaptureArgs,
+    subject: Option<&mut dyn Subject>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let command = args.command;
+    if args.interval.is_some() || (args.tables.is_none() && args.out.is_none()) {
+        return capture(args, subject, stdout, stderr);
+    }
+    // One report, shown or saved as a whole.
+    if let Some(detail) = args.out.as_deref().and_then(preflight_out_writable) {
+        let _ = writeln!(stderr, "{command}: {detail}");
+        return 1;
+    }
+    let records = CaptureArgs {
+        tables: None,
+        out: None,
+        ..args.clone()
+    };
+    let mut lines = Vec::new();
+    let code = capture(&records, subject, &mut lines, stderr);
+    if !matches!(code, 0 | 3) {
+        return code;
+    }
+    let text = match args.tables {
+        // The same text as for a saved file, made in the same way.
+        Some(view) => IntervalSummary::read(&lines[..], view, Filter::default())
+            .map(|summary| summary.render())
+            .map_err(|err| err.to_string()),
+        None => String::from_utf8(lines).map_err(|err| err.to_string()),
+    };
+    let text = match text {
+        Ok(text) => text,
+        Err(err) => {
+            let _ = writeln!(stderr, "{command}: own records: {err}");
             return 1;
         }
     };
-    match start(request, sink) {
+    if let Some(out) = &args.out {
+        match write_report(out, &text) {
+            Ok(()) => {
+                let _ = writeln!(stderr, "{command}: wrote {}", out.display());
+                return code;
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "{command}: cannot write {}: {err}; the report follows on standard {}",
+                    out.display(),
+                    other_place(command)
+                );
+            }
+        }
+    }
+    if let Err(err) = write_patiently(stdout, text.as_bytes(), STALL_LIMIT) {
+        let _ = writeln!(stderr, "{command}: cannot write standard output: {err}");
+        return 1;
+    }
+    if args.out.is_some() { 1 } else { code }
+}
+
+fn capture(
+    request: &CaptureArgs,
+    subject: Option<&mut dyn Subject>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let command = request.command;
+    if request.filter.describe().contains_key("origin") && kallsyms::names_are_hidden() {
+        let _ = writeln!(
+            stderr,
+            "{command}: --filter-origin needs the addresses of kernel functions, which this user \
+             cannot see; run it as root"
+        );
+        return 4;
+    }
+    // The file is opened first: a capture that cannot be saved must not start.
+    let sink = match request.out.as_deref().map(AppendFile::open).transpose() {
+        Ok(Some(file)) => Sink::File(file),
+        Ok(None) => Sink::Stdout(&mut *stdout),
+        Err(detail) => {
+            let _ = writeln!(stderr, "{command}: {detail}");
+            return 1;
+        }
+    };
+    match start(request, subject, sink) {
         Ok(outcome) => {
-            let early = request.duration_seconds.is_some() && outcome.reason != "duration";
+            let early = request.duration.is_some()
+                && !request.default_duration
+                && !matches!(outcome.reason, "duration" | NOBODY_READS);
             for note in notes(&outcome, early) {
-                let _ = writeln!(stderr, "report: {note}");
+                let _ = writeln!(stderr, "{command}: {note}");
             }
             if early || outcome.incomplete > 0 || outcome.unexplained_calls != Some(0) {
                 3
@@ -82,24 +167,31 @@ pub(crate) fn run(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Wr
                 LiveError::Unusable(detail) => (detail.clone(), 4),
                 other => (other.to_string(), 4),
             };
-            let _ = writeln!(stderr, "report: {detail}");
+            let _ = writeln!(stderr, "{command}: {detail}");
             if !failure.unwritten.is_empty() && request.out.is_some() {
                 let _ = writeln!(
                     stderr,
-                    "report: the records that are missing in the file follow on standard output"
+                    "{command}: the records that are missing in the file follow on standard {}",
+                    other_place(command)
                 );
                 let _ = write_patiently(stdout, failure.unwritten.as_bytes(), STALL_LIMIT);
             }
             if failure.finished_intervals > 0 {
                 let _ = writeln!(
                     stderr,
-                    "report: the capture ended early; intervals 1 to {} are finished",
+                    "{command}: the capture ended early; intervals 1 to {} are finished",
                     failure.finished_intervals
                 );
             }
             code
         }
     }
+}
+
+/// Where a report goes that cannot be saved. The standard output of `run`
+/// belongs to the command.
+fn other_place(command: &str) -> &'static str {
+    if command == "run" { "error" } else { "output" }
 }
 
 /// What the exit code alone does not say.
@@ -125,7 +217,11 @@ fn notes(outcome: &Outcome, early: bool) -> Vec<String> {
     notes
 }
 
-fn start(request: &Request, sink: Sink) -> Result<Outcome, Failure> {
+fn start(
+    request: &CaptureArgs,
+    subject: Option<&mut dyn Subject>,
+    sink: Sink,
+) -> Result<Outcome, Failure> {
     let refused = |error| Failure {
         error,
         finished_intervals: 0,
@@ -143,7 +239,7 @@ fn start(request: &Request, sink: Sink) -> Result<Outcome, Failure> {
     let generation = PlanGeneration::new(1);
     let capacity = configure(request, &registry, concrete, generation).map_err(refused)?;
     let mut sensor = RealSensor::new(concrete, generation);
-    let result = observe(request, concrete, &mut sensor, capacity, sink);
+    let result = observe(request, subject, concrete, &mut sensor, capacity, sink);
     result.map_err(|mut failure| {
         if let Err(cleanup) = sensor.cleanup() {
             failure.error =
@@ -155,17 +251,16 @@ fn start(request: &Request, sink: Sink) -> Result<Outcome, Failure> {
 
 /// Loads and attaches the probes.
 fn configure(
-    request: &Request,
+    request: &CaptureArgs,
     registry: &BackendRegistry,
     concrete: &KCryptoBackend,
     generation: PlanGeneration,
 ) -> Result<ContextCapacity, LiveError> {
     let cfg = LiveConfig {
         source: LIVE_SOURCE.to_owned(),
-        duration_secs: request.duration_seconds,
+        duration_secs: request.duration,
         tick_ms: live::DEFAULT_TICK_MS,
-        token: request.token.map(Path::to_owned),
-        json_audit: !request.human,
+        json_audit: !kryprobe_privilege::host::is_brief(),
         profile: LifecycleProfile::ApiReturns,
         workload: false,
     };
@@ -176,9 +271,9 @@ fn configure(
     let runtime = crate::runtime_facts::live_runtime();
     live::gate_check("session", &backend.capabilities().required, &runtime)?;
     let plan = live::plan_capture(backend, session, &runtime)?;
-    let (object, token) = live::load_inputs(&cfg)?;
+    let object = live::load_inputs(&cfg)?;
     let capacity = live::context_capacity(false, kryprobe_privilege::mapops::possible_cpus().ok());
-    concrete.stage_session_inputs(object, token);
+    concrete.stage_session_inputs(object);
     concrete.stage_context_capacity(capacity);
     let mut budget = BudgetManager::new(PlanBudget::open());
     live::note_attaching();
@@ -196,7 +291,8 @@ fn configure(
 }
 
 fn observe(
-    request: &Request,
+    request: &CaptureArgs,
+    subject: Option<&mut dyn Subject>,
     concrete: &KCryptoBackend,
     sensor: &mut RealSensor,
     capacity: ContextCapacity,
@@ -212,7 +308,7 @@ fn observe(
     let (expected, coverage) = live::hook_coverage();
     let points = concrete.session_points(generation);
     live::report_attach(
-        !request.human,
+        request.tables.is_none(),
         points.as_deref(),
         attached,
         expected,
@@ -223,6 +319,12 @@ fn observe(
     }
     let signals = host::install_sigint_flag().and_then(|()| host::install_sigterm_flag());
     signals.map_err(|err| refused(LiveError::Internal(format!("signal handlers: {err}"))))?;
+    if !host::in_initial_pid_namespace() && request.filter.describe().contains_key("pid") {
+        kryprobe_privilege::note!(
+            "{}: --filter-pid is the process ID on the host, not the one in this container",
+            request.command
+        );
+    }
 
     let not_attached = expected.saturating_sub(attached) as u64;
     let fact = |path: &str| {
@@ -234,8 +336,14 @@ fn observe(
         session: fact("/proc/sys/kernel/random/uuid")?,
         kernel: fact("/proc/sys/kernel/osrelease")?,
         boot_id: fact("/proc/sys/kernel/random/boot_id")?,
-        interval_seconds: request.interval_seconds,
-        duration_seconds: request.duration_seconds,
+        host: fact("/proc/sys/kernel/hostname").ok(),
+        // `null` means "not known".
+        fips: Some(kernel_fips_state())
+            .filter(|state| *state != FipsState::Unreadable)
+            .map(|state| state.as_str().to_owned()),
+        filter: &request.filter,
+        interval_seconds: request.interval,
+        duration_seconds: request.duration,
         hooks_expected: expected as u64,
         hooks_attached: attached as u64,
         hooks_unavailable: live::unavailable_hooks(&coverage),
@@ -244,6 +352,7 @@ fn observe(
             .ok()
             .map(|kind| kind.name().to_owned()),
         origins_known: !kallsyms::names_are_hidden(),
+        softirqs_known: concrete.session_softirqs_known(generation).unwrap_or(false),
         hook_loss: hook_loss(not_attached, coverage.gaps()),
         caller_rows_max: u64::from(capacity.ctx),
         read_every_ns: READ_EVERY_NS,
@@ -257,7 +366,8 @@ fn observe(
         sensor,
         generation,
         barrier: 0,
-        origins: Origins::default(),
+        callers: Callers::of_system(),
+        drivers: HashMap::new(),
         // Only this kind can miss calls when tasks are paused.
         pausing_noted: setup.probes.as_deref() != Some(ProbeKind::Trampoline.name())
             || probe_kind::tasks_can_pause() != Some(false),
@@ -266,8 +376,25 @@ fn observe(
     };
     let mut clock = SystemClock {
         seen_off: &seen_off,
+        message: subject.is_none().then(|| started(request)),
+        subject,
     };
-    drive(&setup, &mut counters, &mut clock, sink, request.human)
+    drive(&setup, &mut counters, &mut clock, sink, request.tables)
+}
+
+/// The one line that every capture begins with.
+fn started(request: &CaptureArgs) -> String {
+    let command = request.command;
+    match (request.duration, request.interval) {
+        (Some(seconds), Some(interval)) if seconds < interval => format!(
+            "{command}: capturing for {seconds} s, less than one interval: there is one report at \
+             the end"
+        ),
+        (Some(seconds), _) => {
+            format!("{command}: capturing for {seconds} s, Ctrl-C ends it earlier")
+        }
+        (None, _) => format!("{command}: capturing, Ctrl-C ends it"),
+    }
 }
 
 struct LiveCounters<'a, 'b> {
@@ -275,7 +402,9 @@ struct LiveCounters<'a, 'b> {
     sensor: &'a mut RealSensor<'b>,
     generation: PlanGeneration,
     barrier: u64,
-    origins: Origins,
+    callers: Callers,
+    /// Those that were asked for; `None`: the kernel does not list it.
+    drivers: HashMap<String, Option<ProcCryptoEntry>>,
     pausing_noted: bool,
     seen_off: &'a Cell<bool>,
     off_noted: bool,
@@ -289,10 +418,23 @@ impl Counters for LiveCounters<'_, '_> {
             .map_err(|err| live::backend_err("interval reading", err))
     }
 
-    fn callers(&mut self, keys: &[KCtxKey]) -> Result<Vec<Caller>, LiveError> {
+    fn callers(&mut self, rows: &[(KCtxKey, &CallIdentity)]) -> Result<Vec<Caller>, LiveError> {
         self.backend
-            .session_callers(self.generation, keys, &mut self.origins)
+            .session_callers(self.generation, rows, &mut self.callers)
             .map_err(|err| live::backend_err("interval callers", err))
+    }
+
+    fn driver(&mut self, name: &str) -> Option<ProcCryptoEntry> {
+        if !self.drivers.contains_key(name)
+            && let Ok(listed) = snapshot_proc_crypto(Path::new("/proc/crypto"))
+        {
+            for entry in listed.entries {
+                if let Some(driver) = entry.driver.clone() {
+                    self.drivers.insert(driver, Some(entry));
+                }
+            }
+        }
+        self.drivers.entry(name.to_owned()).or_default().clone()
     }
 
     fn retire(&mut self, rows: &[RetireCandidate]) -> Result<Vec<KCtxKey>, LiveError> {
@@ -324,17 +466,38 @@ impl Counters for LiveCounters<'_, '_> {
     }
 }
 
+/// The reason when standard output was closed, as `| head` does.
+const NOBODY_READS: &str = "closed";
+
 /// Between two readings, the clock looks whether somebody has switched the
 /// function tracing off.
-struct SystemClock<'a> {
+struct SystemClock<'a, 's> {
     seen_off: &'a Cell<bool>,
+    /// Tells the user that the capture has begun.
+    message: Option<String>,
+    subject: Option<&'s mut dyn Subject>,
 }
 
-impl Clock for SystemClock<'_> {
+impl SystemClock<'_, '_> {
+    /// Why the capture ends now.
+    fn stop(&mut self) -> Option<&'static str> {
+        if let Some(subject) = &mut self.subject {
+            return subject.ends();
+        }
+        if host::SIGINT_SEEN.load(Ordering::Relaxed) {
+            return Some(host::stop_signal_reason());
+        }
+        crate::READER_IS_GONE
+            .load(Ordering::Relaxed)
+            .then_some(NOBODY_READS)
+    }
+}
+
+impl Clock for SystemClock<'_, '_> {
     fn wait_until(&mut self, deadline_ns: u64) -> Result<Option<&'static str>, LiveError> {
         loop {
-            if host::SIGINT_SEEN.load(Ordering::Relaxed) {
-                return Ok(Some(host::stop_signal_reason()));
+            if let Some(reason) = self.stop() {
+                return Ok(Some(reason));
             }
             let Some(left) = deadline_ns
                 .checked_sub(self.now()?)
@@ -345,7 +508,12 @@ impl Clock for SystemClock<'_> {
             if obstacles::tracing_is_off() {
                 self.seen_off.set(true);
             }
-            std::thread::sleep(Duration::from_nanos(left).min(STOP_POLL));
+            let step = if self.subject.is_some() {
+                SUBJECT_POLL
+            } else {
+                STOP_POLL
+            };
+            std::thread::sleep(Duration::from_nanos(left).min(step));
         }
     }
 
@@ -355,5 +523,11 @@ impl Clock for SystemClock<'_> {
 
     fn utc(&self) -> String {
         crate::token::utc_now_string()
+    }
+
+    fn begun(&mut self) {
+        if let Some(message) = self.message.take() {
+            kryprobe_privilege::note!("{message}");
+        }
     }
 }

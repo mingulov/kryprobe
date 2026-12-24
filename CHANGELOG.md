@@ -5,6 +5,73 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
+## 0.10.0 - 2026-12-24
+
+One good report: the same rows for people and for programs, with key sizes, errors and the
+names of programs and services.
+
+### Can affect your scripts
+
+- **`report` and `watch` have a new table**, and `report` ends with exit code 0 when nothing
+  is missing. Until now it ended with 3 in most cases. The [older reports](docs/older-reports.md) with
+  `--format json`, `--group-by`, `--require-ready` and some other options are as before.
+- **JSON lines have the format `kryprobe.intervals/v2`**, also those of `report --format jsonl`,
+  which wrote `kryprobe.event/v0` before. Version 1 can still be read. A long capture
+  goes on in its old file with new lines, which 0.9 cannot read.
+- **Rows differ in more facts:** user, key size and error. So one row of 0.9 can be several.
+- **`watch` shows a table every 5 seconds** until Ctrl-C. It showed one table at the end.
+- **Filters apply to all totals.** `--filter-pid`, `--filter-uid` and `--filter-comm` left the first
+  table as it was. The table says how many other calls there were.
+- **`caps grant`, `caps status` and `caps revoke`** are the new names of `token mint` and `token status`,
+  which still work. `caps status` prints one line.
+- **`doctor` prints a few lines.** `doctor -v` has the long list, and `doctor --json` is as before.
+- Files written with `sudo` belong to the user who called it, when that user could have
+  made them there.
+- A closed pipe, as in `| head`, is no error any more.
+- `report session.json`, for the file of `--session-out`, shows a table. The file itself is JSON.
+- `--workload-metadata` is refused for root, which never read it.
+- `watch` does not end any more when its standard input is closed.
+- `library-counts` prints a table when its output is a terminal. In a pipe or a file it is JSON as before.
+- `kryprobe.workload-report.v1`, the workload report of the first versions, needs KryProbe 0.9 to be read.
+- Removed, because they never worked: the commands `plan`, `observe` and `selftest token-smoke`, the
+  option `--token` and the variable `KRYPROBE_TOKEN`.
+
+### New
+
+- **Key sizes** for each caller, also for keys that were set before the capture, for example of
+  encrypted disks and IPsec. For such an older key the size is unknown for hashes (`hmac`), up to Linux 6.18
+  also for `ccm` and `rfc7539`, and on Linux 5.10 for all ciphers except `chacha20`.
+- **Errors by name**, such as `EBADMSG`, for each caller.
+- **Names:** the process and its program, the service, the container and the cgroup path. They are those of the
+  last call, so a process that started another program has the new name.
+- **`run -- COMMAND`** shows what one command and its child processes do.
+- **`diff OLD NEW`** shows what is new or gone, for example after an update of the kernel.
+- **Filters** by algorithm, driver, origin, result, cgroup, service and container, with `*`, for captures
+  and for saved files.
+- **Each operation counts once.** The kernel works in layers: `gcm(aes)` calls `ctr(aes)`. The inner calls are
+  marked and left out of the table; `--all` shows them. This needs root: after `caps grant` alone, KryProbe
+  cannot tell them apart and says for how many calls that is so.
+- The origin `other` names the kernel function that called.
+- **The origin belongs to the place that called**, not to the first call of a process with an algorithm.
+  A process that uses SHA-512 for signatures and for random numbers has two rows.
+- Requests that the kernel finishes later (`cryptd`) have an algorithm and a driver. They had only a number.
+- Facts about each driver in JSON and with `-v`: module, priority, self-test and, on Red Hat's kernels,
+  whether FIPS mode allows it.
+- Names of computer, kernel and FIPS mode at the beginning of each report.
+- Usual short forms: `-o`, `-v`, `-V`, `--json`, `--pid`, `--cgroup`, `--option=value`, times such as `5m`, `help`,
+  and `report -` for standard input. `--system` is no longer needed.
+- `--interval` captures can be filtered.
+
+### Fixed
+
+- Error numbers could come from another process.
+- One process that ran for two users had one row.
+- `fips` says `unsupported` on a kernel without a FIPS mode, instead of `unreadable`.
+- In a container with its own process IDs, the report says that its numbers are those of the host.
+- Messages and unit files are in plain words.
+- The BPF programs used 504 of the 512 bytes of stack that the kernel allows. Now it is 408, and the build
+  checks it.
+
 ## 0.9.0 - 2026-12-24
 
 Counts and names are right in cases where they were not, and a long capture

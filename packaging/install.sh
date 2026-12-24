@@ -6,7 +6,7 @@
 # Usage: packaging/install.sh [--prefix PREFIX] [--destdir DIR] [--no-mint] [--stage DIR] [--uninstall]
 #   --prefix PREFIX  install root (default: /usr/local)
 #   --destdir DIR    staging root prepended to all paths (packaging)
-#   --no-mint        skip the root `token mint` cap grant (verify skipped too)
+#   --no-mint        skip the root `caps grant` (verify skipped too)
 #   --stage DIR      install from a `build-release.sh` stage, verified
 #                    first and refused before copying when inconsistent:
 #                    byte-exact manifest v3 (historical four payloads)
@@ -558,7 +558,7 @@ trap 'exit 1' 1 2 15
 copy_payload "$BIN_SRC" "$BIN_DST" 0755 "$BIN_DIGEST"
 copy_payload "$OBJ_SRC" "$OBJ_DST" 0644 "$OBJ_DIGEST"
 copy_payload "$LIFECYCLE_SRC" "$LIFECYCLE_DST" 0644 "$LIFECYCLE_DIGEST"
-# The helper ships WITHOUT file caps and is never `token mint`ed:
+# The helper ships WITHOUT file caps and never gets any:
 # the launcher drops every capability in the child itself, so caps
 # here would only add ambient authority the helper must not have.
 copy_payload "$HELPER_SRC" "$HELPER_DST" 0755 "$HELPER_DIGEST"
@@ -622,14 +622,14 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 3
 fi
 
-"$BIN_DST" token mint --bin "$BIN_DST" \
-    || { echo "install.sh: token mint failed" >&2; exit 1; }
+"$BIN_DST" caps grant --bin "$BIN_DST" \
+    || { echo "install.sh: caps grant failed" >&2; exit 1; }
 echo "+ file caps granted; verifying"
-TOKEN_STATUS=0
-"$BIN_DST" token status --bin "$BIN_DST" || TOKEN_STATUS=$?
-if [ "$TOKEN_STATUS" -ne 0 ]; then
-    echo "install.sh: token status verify failed (exit $TOKEN_STATUS)" >&2
-    exit "$TOKEN_STATUS"
+CAPS_STATUS=0
+"$BIN_DST" caps status --bin "$BIN_DST" || CAPS_STATUS=$?
+if [ "$CAPS_STATUS" -ne 0 ]; then
+    echo "install.sh: caps status verify failed (exit $CAPS_STATUS)" >&2
+    exit "$CAPS_STATUS"
 fi
 # Preserve doctor's process status, then require exactly one passing row per mandatory
 # aggregate predicate. Unselected probes (including lifecycle support) are
@@ -639,7 +639,7 @@ DOCTOR_OUTPUT=$(mktemp "${TMPDIR:-/tmp}/kryprobe-doctor.XXXXXXXXXX")
 trap 'rm -f -- "$DOCTOR_OUTPUT"' 0
 trap 'exit 1' 1 2 15
 DOCTOR_STATUS=0
-"$BIN_DST" doctor > "$DOCTOR_OUTPUT" || DOCTOR_STATUS=$?
+"$BIN_DST" doctor -v > "$DOCTOR_OUTPUT" || DOCTOR_STATUS=$?
 cat "$DOCTOR_OUTPUT"
 if [ "$DOCTOR_STATUS" -ne 0 ]; then
     echo "install.sh: doctor verify failed (exit $DOCTOR_STATUS)" >&2

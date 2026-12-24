@@ -102,15 +102,15 @@ pub fn open_append_nofollow(path: &Path) -> std::io::Result<File> {
         .open(path)?;
     let meta = file.metadata()?;
     let problem = if !meta.is_file() {
-        "is not a regular file"
+        "not a regular file"
     } else if meta.nlink() != 1 {
-        "has other hard links"
+        "it has other hard links"
     } else {
         return Ok(file);
     };
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        format!("{} {problem}; refusing to append", path.display()),
+        problem,
     ))
 }
 

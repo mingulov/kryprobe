@@ -598,7 +598,26 @@ pub(crate) fn test_reset_tmp_counter(value: u64) {
 /// directory-sync failure reports uncertain durability rather than a
 /// lost write.
 pub fn write_str_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
-    commit_text(path, text, false)
+    commit_text(path, text, Kind::Private(None))
+}
+
+/// Like [`write_str_atomic`], for a file that belongs to this user and group
+/// from its first byte on.
+pub fn write_str_atomic_for(
+    path: &Path,
+    text: &str,
+    owner: Option<(u32, u32)>,
+) -> anyhow::Result<()> {
+    commit_text(path, text, Kind::Private(owner))
+}
+
+/// Who may read a finished file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Its owner: this user, or this process when `None`.
+    Private(Option<(u32, u32)>),
+    /// Everybody.
+    Unit,
 }
 
 /// Install one of the two generated, public systemd unit texts, not a
@@ -612,7 +631,7 @@ pub fn write_generated_unit_atomic(path: &Path, text: &str) -> anyhow::Result<()
         ),
         "not a generated KryProbe service unit"
     );
-    commit_text(path, text, true)
+    commit_text(path, text, Kind::Unit)
 }
 
 /// Creates the temporary file for a write to `name` in `parent`.
@@ -679,7 +698,7 @@ pub fn check_atomic_write(path: &Path) -> anyhow::Result<()> {
     Ok(std::fs::remove_file(tmp)?)
 }
 
-fn commit_text(path: &Path, text: &str, public_unit: bool) -> anyhow::Result<()> {
+fn commit_text(path: &Path, text: &str, kind: Kind) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -692,12 +711,17 @@ fn commit_text(path: &Path, text: &str, public_unit: bool) -> anyhow::Result<()>
     };
     let (tmp, mut file) = create_temporary(parent, name, mode)?;
     let outcome: anyhow::Result<()> = (|| {
+        if let Kind::Private(Some((user, group))) = kind {
+            // Through the file that was just made, never through a path.
+            std::os::unix::fs::fchown(&file, Some(user), Some(group))
+                .with_context(|| format!("change the owner of {}", tmp.display()))?;
+        }
         file.write_all(text.as_bytes())
             .with_context(|| format!("write temp {}", tmp.display()))?;
         // Only these generated service files are public. Change the finished
         // temp inode via its held fd, never through a destination path. A
         // symlink at the old destination is replaced by rename, not followed.
-        if public_unit {
+        if kind == Kind::Unit {
             file.set_permissions(std::fs::Permissions::from_mode(0o644))
                 .with_context(|| format!("set generated unit mode on {}", tmp.display()))?;
         }

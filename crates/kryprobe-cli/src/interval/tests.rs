@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::sink::{AppendFile, Sink};
-use super::testing::{FakeClock, NANOS, Script, caller, reading};
+use super::testing::{FakeClock, INSIDE_THE_API, NANOS, Script, caller, reading};
 use super::*;
 use kryprobe_privilege::btf_resolve::AttachGaps;
-use kryprobe_report::intervals::IntervalSummary;
+use kryprobe_report::intervals::{IntervalSummary, InvalidStream};
 use std::cell::Cell;
 use std::io::Write;
 use std::path::Path;
@@ -15,19 +15,27 @@ fn setup(duration_seconds: Option<u64>) -> Setup<'static> {
         session: "s".to_owned(),
         kernel: "6.12.0".to_owned(),
         boot_id: "b".to_owned(),
-        interval_seconds: 10,
+        host: Some("web1".to_owned()),
+        fips: Some("disabled".to_owned()),
+        filter: Box::leak(Box::default()),
+        interval_seconds: Some(10),
         duration_seconds,
         hooks_expected: 20,
         hooks_attached: 20,
         hooks_unavailable: Vec::new(),
         probes: Some("fexit".to_owned()),
         origins_known: true,
+        softirqs_known: true,
         hook_loss: None,
         caller_rows_max: 16_384,
         read_every_ns: u64::MAX,
         rows_max: usize::MAX,
         process_gone: None,
     }
+}
+
+fn summary(text: &str) -> Result<IntervalSummary, InvalidStream> {
+    IntervalSummary::read(text.as_bytes(), View::default(), Filter::default())
 }
 
 fn records(text: &str) -> Vec<IntervalRecord> {
@@ -56,8 +64,9 @@ fn play(
     let mut clock = FakeClock {
         now: script.now,
         signal_at_ns,
+        begun_at_ns: None,
     };
-    let outcome = drive(setup, script, &mut clock, Sink::Stdout(&mut out), false);
+    let outcome = drive(setup, script, &mut clock, Sink::Stdout(&mut out), None);
     (outcome, String::from_utf8(out).expect("text"))
 }
 
@@ -100,8 +109,25 @@ fn intervals_follow_each_other_without_gaps_and_add_up() {
         panic!("no start record");
     };
     assert_eq!(start.calls_before_start, 100);
-    let summary = IntervalSummary::read(text.as_bytes()).expect("a valid stream");
+    let summary = summary(&text).expect("a valid stream");
     assert!(summary.is_complete());
+}
+
+/// Who starts work after this message wants to see all of it.
+#[test]
+fn a_capture_says_that_it_runs_only_when_calls_count() {
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&[])]);
+    script.read_time_ns = NANOS;
+    let mut clock = FakeClock {
+        now: &now,
+        signal_at_ns: None,
+        begun_at_ns: None,
+    };
+    let mut out = Vec::new();
+    let sink = Sink::Stdout(&mut out);
+    drive(&setup(Some(10)), &mut script, &mut clock, sink, None).expect("finished");
+    assert_eq!(clock.begun_at_ns, Some(NANOS), "after the first reading");
 }
 
 #[test]
@@ -138,11 +164,7 @@ fn a_slow_reading_does_not_shift_the_grid() {
     // boundaries at 23, 33, 43 and 53 are each served as soon as the
     // reading before them is done.
     assert_eq!(ends, [23, 36, 49, 62]);
-    assert!(
-        IntervalSummary::read(text.as_bytes())
-            .expect("valid")
-            .is_complete()
-    );
+    assert!(summary(&text).expect("valid").is_complete());
 }
 
 #[test]
@@ -262,12 +284,11 @@ fn ended_processes_make_room_only_after_their_last_calls_are_written() {
 }
 
 #[test]
-fn names_are_only_given_when_they_belong_to_the_process() {
+fn a_row_without_a_name_gets_none_from_another_row() {
     let now = Cell::new(0);
     let older = caller(1, 3);
     let mut newer = caller(1, 1);
     newer.key.start_ns += 50;
-    // The same process after it changed its user.
     let mut as_root = newer.clone();
     as_root.key.uid = 0;
     let mut unreadable = caller(404, 1);
@@ -293,9 +314,36 @@ fn names_are_only_given_when_they_belong_to_the_process() {
         .map(|row| (row.calls, row.comm.as_deref(), row.origin.as_deref()))
         .collect();
     let cmd1 = (1, Some("cmd1"), Some("random"));
-    assert_eq!(names, [(3, None, None), cmd1, cmd1, (1, None, None)]);
+    let nobody = (1, None, None);
+    assert_eq!(names, [(3, None, None), nobody, cmd1, nobody]);
     assert_eq!(rows[3].cgroup_id, None);
     assert_eq!(rows[3].process_start_ns, None);
+}
+
+/// One process uses `ctr(aes)` itself, and `ccm(aes)`, which uses `ctr(aes)`.
+#[test]
+fn each_place_that_calls_tells_whether_its_calls_are_inner_ones() {
+    let now = Cell::new(0);
+    let at = |place, calls| {
+        let mut row = caller(1, calls);
+        row.key.caller = place;
+        row
+    };
+    let rows = [at(1, 5), at(INSIDE_THE_API, 3), at(2, 2)];
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&rows)]);
+    let (outcome, text) = play(&setup(Some(10)), &mut script, None);
+    outcome.expect("finished");
+    let rows = calls_records(&text);
+    let facts: Vec<_> = (rows.iter())
+        .map(|row| (row.calls, row.bytes, row.last_ns, row.inner))
+        .collect();
+    let direct = (7, Some(7 * 16), 5, Some(false));
+    assert_eq!(facts, [direct, (3, Some(3 * 16), 3, Some(true))]);
+    let interval = &intervals(&text)[0];
+    assert_eq!(
+        (interval.rows, interval.calls, interval.inner_calls),
+        (2, 10, 3)
+    );
 }
 
 #[test]
@@ -307,7 +355,7 @@ fn a_row_without_an_algorithm_stops_the_capture() {
     let (outcome, text) = play(&setup(None), &mut script, None);
     let failure = outcome.expect_err("refused");
     assert_eq!(failure.finished_intervals, 1);
-    let summary = IntervalSummary::read(text.as_bytes()).expect("still readable");
+    let summary = summary(&text).expect("still readable");
     assert!(!summary.is_complete());
 }
 
@@ -375,13 +423,14 @@ fn drive_rotating(path: &Path, rotate: fn(&Path)) -> Result<Outcome, Failure> {
         clock: FakeClock {
             now: &now,
             signal_at_ns: None,
+            begun_at_ns: None,
         },
         path,
         rotate,
         waits: 0,
     };
     let sink = Sink::File(AppendFile::open(path).expect("open"));
-    drive(&setup(Some(30)), &mut script, &mut clock, sink, false)
+    drive(&setup(Some(30)), &mut script, &mut clock, sink, None)
 }
 
 fn numbered_calls(text: &str) -> Vec<(u64, u64)> {
@@ -404,7 +453,7 @@ fn a_rotated_file_and_its_successor_are_both_whole() {
     assert_eq!(numbered_calls(&old), [(1, 1)]);
     assert_eq!(numbered_calls(&new), [(2, 2), (3, 4)]);
     for text in [old, new] {
-        let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
+        let summary = summary(&text).expect("valid");
         assert!(summary.is_complete());
     }
 }
@@ -434,7 +483,7 @@ fn a_file_without_a_successor_goes_on_and_does_not_claim_one() {
     ] {
         let old = std::fs::read_to_string(old).expect("old file");
         assert_eq!(numbered_calls(&old), [(1, 1), (2, 2), (3, 4)]);
-        let summary = IntervalSummary::read(old.as_bytes()).expect("valid");
+        let summary = summary(&old).expect("valid");
         assert!(summary.is_complete(), "{old}");
     }
 }
@@ -456,6 +505,7 @@ fn records_wait_for_a_file_that_can_be_written() {
             clock: FakeClock {
                 now: &now,
                 signal_at_ns: None,
+                begun_at_ns: None,
             },
             change: &mut || {
                 waits += 1;
@@ -467,7 +517,7 @@ fn records_wait_for_a_file_that_can_be_written() {
             },
         };
         let sink = Sink::File(AppendFile::open(&path).expect("open"));
-        let result = drive(&setup(Some(40)), &mut script, &mut clock, sink, false);
+        let result = drive(&setup(Some(40)), &mut script, &mut clock, sink, None);
         let text = if returns {
             result.expect("finished");
             let text = std::fs::read_to_string(&path).expect("new file");
@@ -477,7 +527,7 @@ fn records_wait_for_a_file_that_can_be_written() {
             result.expect_err("no file").unwritten
         };
         assert_eq!(numbered_calls(&text), [(2, 2), (3, 4), (4, 8)]);
-        let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
+        let summary = summary(&text).expect("valid");
         assert!(summary.is_complete(), "{text}");
     }
 }
@@ -500,6 +550,7 @@ fn processes_that_end_inside_an_interval_make_room_and_keep_their_calls() {
     let mut clock = FakeClock {
         now: &now,
         signal_at_ns: None,
+        begun_at_ns: None,
     };
     let gone = |tgid| tgid == 1;
     let mut text = Vec::new();
@@ -513,7 +564,7 @@ fn processes_that_end_inside_an_interval_make_room_and_keep_their_calls() {
         &mut script,
         &mut clock,
         Sink::Stdout(&mut text),
-        false,
+        None,
     )
     .expect("finished");
     assert_eq!(script.retired, [caller(1, 1).key]);
@@ -521,7 +572,7 @@ fn processes_that_end_inside_an_interval_make_room_and_keep_their_calls() {
     let calls: Vec<_> = records(&text)
         .into_iter()
         .filter_map(|record| match record {
-            IntervalRecord::Calls(row) => Some((row.seq, row.tgid, row.calls, row.bytes)),
+            IntervalRecord::Calls(row) => Some((row.seq, row.tgid, row.calls, row.bytes?)),
             _ => None,
         })
         .collect();
@@ -530,6 +581,31 @@ fn processes_that_end_inside_an_interval_make_room_and_keep_their_calls() {
         [(1, 1, 1, 16), (1, 2, 6, 96), (2, 2, 3, 48), (2, 3, 4, 64)]
     );
     assert_eq!(numbered_calls(&text), [(1, 7), (2, 7)]);
+}
+
+#[test]
+fn a_process_that_starts_another_program_has_its_name_and_its_path() {
+    let of = |process: Option<&str>, program: Option<&str>| Caller {
+        process: process.map(str::to_owned),
+        program: program.map(str::to_owned),
+        ..Caller::default()
+    };
+    let bash = || of(Some("bash"), Some("/usr/bin/bash"));
+    for (latest, expected) in [
+        (
+            of(Some("backup"), Some("/opt/backup")),
+            of(Some("backup"), Some("/opt/backup")),
+        ),
+        // It ended before its path was read: no path is better than a wrong one.
+        (of(Some("backup"), None), of(Some("backup"), None)),
+        // The same program, which has ended.
+        (of(Some("bash"), None), bash()),
+        (of(None, None), bash()),
+    ] {
+        let mut known = bash();
+        update(&mut known, latest);
+        assert_eq!(known, expected);
+    }
 }
 
 /// The callers of an interval are kept in memory.
@@ -549,6 +625,7 @@ fn an_interval_with_too_many_callers_ends_early() {
     let mut clock = FakeClock {
         now: &now,
         signal_at_ns: None,
+        begun_at_ns: None,
     };
     let mut text = Vec::new();
     let setup = Setup {
@@ -561,7 +638,7 @@ fn an_interval_with_too_many_callers_ends_early() {
         &mut script,
         &mut clock,
         Sink::Stdout(&mut text),
-        false,
+        None,
     )
     .expect("finished");
     let text = String::from_utf8(text).expect("text");
@@ -583,7 +660,7 @@ fn an_emptied_file_gets_one_new_start() {
     let text = std::fs::read_to_string(&path).expect("file");
     assert_eq!(text.matches("\"record\":\"start\"").count(), 1, "{text}");
     assert_eq!(numbered_calls(&text), [(2, 2), (3, 4)]);
-    let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
+    let summary = summary(&text).expect("valid");
     assert!(summary.is_complete());
 }
 
@@ -597,9 +674,9 @@ fn a_file_cut_inside_a_line_stays_readable() {
     })
     .expect("finished");
     let text = std::fs::read_to_string(&path).expect("file");
-    let summary = IntervalSummary::read(text.as_bytes()).expect("valid");
+    let summary = summary(&text).expect("valid");
     assert!(!summary.is_complete(), "interval 1 is gone");
-    assert!(summary.render().contains("part 2: 2 intervals"), "{text}");
+    assert!(summary.render().contains(", 2 intervals of 10 s"), "{text}");
 }
 
 /// Accepts a number of writes, then fails like a closed pipe.
@@ -626,6 +703,7 @@ fn a_failed_write_ends_the_capture_and_names_what_is_safe() {
     let mut clock = FakeClock {
         now: &now,
         signal_at_ns: None,
+        begun_at_ns: None,
     };
     let mut pipe = ClosedPipe(3);
     let failure = drive(
@@ -633,7 +711,7 @@ fn a_failed_write_ends_the_capture_and_names_what_is_safe() {
         &mut script,
         &mut clock,
         Sink::Stdout(&mut pipe),
-        false,
+        None,
     )
     .expect_err("the pipe is closed");
     assert_eq!(failure.finished_intervals, 2);
@@ -648,16 +726,256 @@ fn text_output_holds_the_same_calls() {
     let mut clock = FakeClock {
         now: &now,
         signal_at_ns: None,
+        begun_at_ns: None,
     };
     drive(
         &setup(Some(10)),
         &mut script,
         &mut clock,
         Sink::Stdout(&mut out),
-        true,
+        Some(View::default()),
     )
     .expect("finished");
     let text = String::from_utf8(out).expect("text");
     assert!(text.starts_with("1970-01-01T00:00:00Z .. 1970-01-01T00:00:10Z  5 calls\n"));
-    assert!(text.contains("cbc-aes-aesni"), "{text}");
+    assert!(text.contains("cbc(aes)"), "{text}");
+}
+
+fn calls_records(text: &str) -> Vec<Calls> {
+    let rows = records(text).into_iter().filter_map(|record| match record {
+        IntervalRecord::Calls(row) => Some(row),
+        _ => None,
+    });
+    rows.collect()
+}
+
+fn entry(driver: &str, internal: bool) -> ProcCryptoEntry {
+    ProcCryptoEntry {
+        name: "cbc(aes)".to_owned(),
+        driver: Some(driver.to_owned()),
+        module: Some("aesni_intel".to_owned()),
+        priority: Some(400),
+        selftest: Some("passed".to_owned()),
+        internal,
+        iv_bytes: Some(16),
+        key_bytes: None,
+        fips: None,
+        entry_type: Some("skcipher".to_owned()),
+        flags: None,
+        truncated: false,
+        name_truncated: false,
+    }
+}
+
+#[test]
+fn rows_tell_keys_errors_and_places() {
+    let now = Cell::new(0);
+    let mut small = caller(1, 3);
+    small.key.key_bytes = 16;
+    let mut failed = caller(1, 1);
+    failed.key.key_bytes = 32;
+    failed.key.errno = 74;
+    // `setkey` failed, or was never called.
+    let mut no_key = failed.clone();
+    no_key.key.errno = 126;
+    let rows = vec![reading(&[]), reading(&[small, failed, no_key])];
+    let mut script = Script::new(&now, rows);
+    script.drivers = vec![entry("cbc-aes-aesni", false)];
+    let (outcome, text) = play(&setup(Some(10)), &mut script, None);
+    outcome.expect("finished");
+    let rows = calls_records(&text);
+    let facts: Vec<_> = rows
+        .iter()
+        .map(|row| (row.calls, row.key_bytes, row.error.as_deref(), row.iv_bytes))
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            (3, Some(16), None, Some(16)),
+            (1, Some(32), Some("EBADMSG"), Some(16)),
+            (1, None, Some("ENOKEY"), Some(16))
+        ]
+    );
+    let row = &rows[0];
+    assert_eq!(row.inner, Some(false));
+    assert_eq!(row.origin_function.as_deref(), Some("_get_random_bytes"));
+    assert_eq!(
+        row.cgroup_path.as_deref(),
+        Some("/system.slice/job1.service")
+    );
+    assert_eq!(row.service.as_deref(), Some("job1.service"));
+    assert_eq!(row.container, None);
+}
+
+#[test]
+fn each_file_has_the_facts_about_its_drivers_once() {
+    let now = Cell::new(0);
+    let readings = [0, 1, 2].map(|calls| reading(&[caller(1, calls)]));
+    let mut script = Script::new(&now, readings.to_vec());
+    script.drivers = vec![entry("cbc-aes-aesni", false), entry("other", false)];
+    let (outcome, text) = play(&setup(Some(20)), &mut script, None);
+    outcome.expect("finished");
+    let drivers = |text: &str| -> Vec<Driver> {
+        let all = records(text).into_iter().filter_map(|record| match record {
+            IntervalRecord::Driver(driver) => Some(driver),
+            _ => None,
+        });
+        all.collect()
+    };
+    let known = drivers(&text);
+    assert_eq!(known.len(), 1, "{text}");
+    assert_eq!(known[0].driver, "cbc-aes-aesni");
+    assert_eq!(known[0].module.as_deref(), Some("aesni_intel"));
+    assert_eq!((known[0].priority, known[0].internal), (Some(400), false));
+    assert_eq!(known[0].seq, 1);
+}
+
+/// Work goes through layers: `cryptd(__cbc-aes)` calls `__cbc-aes`.
+#[test]
+fn calls_inside_other_calls_are_marked_and_not_operations() {
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&[caller(1, 5)])]);
+    script.drivers = vec![entry("cbc-aes-aesni", true)];
+    let (outcome, text) = play(&setup(Some(10)), &mut script, None);
+    outcome.expect("finished");
+    assert_eq!(calls_records(&text)[0].inner, Some(true));
+    let interval = &intervals(&text)[0];
+    assert_eq!((interval.calls, interval.inner_calls), (5, 5));
+}
+
+#[test]
+fn calls_that_a_filter_cannot_sort_are_a_loss() {
+    let now = Cell::new(0);
+    let mut filter = Filter::default();
+    assert_eq!(filter.add("service", "job1.service"), Ok(true));
+    let rows = [caller(1, 5), caller(2, 3), caller(3, 1)];
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&rows)]);
+    // It was gone before its service could be looked up.
+    script.nameless = vec![rows[1].key];
+    let filtered = Setup {
+        filter: &filter,
+        ..setup(Some(10))
+    };
+    let (outcome, text) = play(&filtered, &mut script, None);
+    assert_eq!(outcome.expect("finished").incomplete, 1);
+    let interval = &intervals(&text)[0];
+    assert_eq!((interval.calls, interval.filtered_calls), (5, 1));
+    let loss = Loss {
+        reason: LossReason::NotKnownToFilter,
+        count: Some(3),
+    };
+    assert_eq!((interval.complete, &interval.loss), (false, &vec![loss]));
+}
+
+#[test]
+fn a_filter_says_how_many_calls_it_leaves_out() {
+    let now = Cell::new(0);
+    let mut filter = Filter::default();
+    assert_eq!(filter.add("pid", "2"), Ok(true));
+    let rows = [caller(1, 5), caller(2, 3)];
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&rows)]);
+    let filtered = Setup {
+        filter: &filter,
+        ..setup(Some(10))
+    };
+    let (outcome, text) = play(&filtered, &mut script, None);
+    assert_eq!(outcome.expect("finished").unexplained_calls, Some(0));
+    let interval = &intervals(&text)[0];
+    assert_eq!((interval.calls, interval.filtered_calls), (3, 5));
+    assert_eq!((interval.rows, interval.complete), (1, true));
+    assert!(summary(&text).expect("valid").is_complete());
+}
+
+#[test]
+fn an_ordinary_report_is_one_interval() {
+    let now = Cell::new(0);
+    let readings = [0, 1, 4].map(|calls| reading(&[caller(1, calls)]));
+    let mut script = Script::new(&now, readings.to_vec());
+    let one = Setup {
+        interval_seconds: None,
+        read_every_ns: 5 * NANOS,
+        ..setup(Some(10))
+    };
+    let (outcome, text) = play(&one, &mut script, None);
+    assert_eq!(outcome.expect("finished").intervals, 1);
+    assert_eq!(numbered_calls(&text), [(1, 4)]);
+    assert!(text.contains("\"interval_seconds\":null"), "{text}");
+    assert!(summary(&text).expect("valid").is_complete());
+
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&[])]);
+    let until_stopped = Setup {
+        interval_seconds: None,
+        ..setup(None)
+    };
+    let (outcome, _) = play(&until_stopped, &mut script, Some(1000 * NANOS));
+    let outcome = outcome.expect("finished");
+    assert_eq!((outcome.reason, outcome.intervals), ("sigterm", 1));
+}
+
+#[test]
+fn skipped_probe_runs_have_the_name_of_their_function() {
+    let now = Cell::new(0);
+    let with = |runs: u64| {
+        let mut reading = reading(&[]);
+        reading.losses.skipped_runs = Some(runs);
+        reading.skipped_at = [("crypto_shash_digest".to_owned(), runs)].into();
+        reading
+    };
+    // Two readings in one interval.
+    let mut script = Script::new(&now, vec![with(1), with(3), with(4)]);
+    let often = Setup {
+        read_every_ns: 5 * NANOS,
+        ..setup(Some(10))
+    };
+    let (outcome, text) = play(&often, &mut script, None);
+    assert_eq!(outcome.expect("finished").incomplete, 1);
+    let missed = &intervals(&text)[0].missed;
+    let missed: Vec<_> = (missed.iter())
+        .map(|one| (one.function.as_str(), one.count))
+        .collect();
+    assert_eq!(missed, [("crypto_shash_digest", 3)]);
+}
+
+#[test]
+fn the_size_of_a_key_is_without_the_nonce_behind_it() {
+    for (algorithm, given, size) in [
+        ("cbc(aes)", 32, Some(32)),
+        ("cbc(aes)", 0, None),
+        // Two keys, as everybody writes it.
+        ("xts(aes)", 64, Some(64)),
+        ("rfc4106(gcm(aes))", 20, Some(16)),
+        ("seqiv(rfc4106(gcm(aes)))", 36, Some(32)),
+        ("__rfc4106(gcm(aes))", 20, Some(16)),
+        ("rfc4309(ccm(aes))", 19, Some(16)),
+        ("rfc7539esp(chacha20,poly1305)", 36, Some(32)),
+        // A header, a key for the hash and one for the cipher.
+        ("authenc(hmac(sha256),cbc(aes))", 72, None),
+        ("echainiv(authenc(hmac(sha256),cbc(aes)))", 72, None),
+        ("essiv(authenc(hmac(sha256),cbc(aes)),sha256)", 56, None),
+        ("krb5enc(cmac(camellia),cts(cbc(camellia)))", 48, None),
+        ("rfc4106(gcm(aes))", 3, None),
+    ] {
+        assert_eq!(key_size(algorithm, given), size, "{algorithm} {given}");
+    }
+}
+
+/// Some kernels hide a function from every probe.
+#[test]
+fn a_hash_without_its_update_function_has_unknown_bytes() {
+    let setup = Setup {
+        hooks_unavailable: vec!["crypto_shash_update".to_owned()],
+        ..setup(None)
+    };
+    let identity = |family, operation| CallIdentity {
+        family,
+        operation,
+        result: "ok",
+        context: "process",
+        algorithm: "sha256".to_owned(),
+        driver: None,
+    };
+    assert!(!shows_bytes(&setup, &identity("shash", "final")));
+    assert!(shows_bytes(&setup, &identity("shash", "digest")));
+    assert!(shows_bytes(&setup, &identity("ahash", "final")));
 }

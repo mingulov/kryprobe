@@ -55,6 +55,26 @@ fn wellformed_blocks_parse_named_fields() {
 }
 
 #[test]
+fn sizes_and_marks_of_a_driver() {
+    let text = "name : __cbc(aes)\ndriver : __cbc-aes-aesni\nselftest : passed\ninternal : yes\nfips : no\nivsize : 16\nmin keysize : 16\nmax keysize : 32\n\nname : chacha20\ndriver : chacha20-lib\ninternal : no\nfips : yes\nmin keysize : 32\nmax keysize : 32\n\nname : ecb(cipher_null)\ndriver : ecb-cipher_null\nivsize : 0\nmin keysize : 0\nmax keysize : 0\n";
+    let path = registry_file("sizes", text);
+    let snap = snapshot_proc_crypto(&path).expect("parses");
+    let _ = std::fs::remove_file(&path);
+    let [aes, chacha, null] = &snap.entries[..] else {
+        panic!("three drivers");
+    };
+    assert_eq!((aes.internal, aes.fips), (true, Some(false)));
+    assert_eq!(aes.selftest.as_deref(), Some("passed"));
+    // Two key sizes are possible.
+    assert_eq!((aes.iv_bytes, aes.key_bytes), (Some(16), None));
+    assert_eq!((chacha.internal, chacha.fips), (false, Some(true)));
+    assert_eq!((chacha.iv_bytes, chacha.key_bytes), (None, Some(32)));
+    // No key at all.
+    assert_eq!((null.iv_bytes, null.key_bytes), (Some(0), None));
+    assert_eq!((null.fips, null.selftest.as_deref()), (None, None));
+}
+
+#[test]
 fn missing_fields_yield_none_not_fabrication() {
     let path = registry_file("sparse", "name : loner\n\nname : partial\ndriver : d\n\n");
     let snap = snapshot_proc_crypto(&path).expect("sparse registry must parse");
