@@ -4,7 +4,11 @@
 Open work. Order and dates are not fixed. What is done is in the
 [changelog](CHANGELOG.md).
 
-Nothing is planned at the moment. Ideas and problems are welcome as
+- **Missed calls on busy CPUs.** On Linux 7.x the counts are too low when several
+  busy tasks share a CPU. Reports say so, but a different kind of probe is needed
+  to avoid it. ([#43](https://github.com/mingulov/kryprobe/issues/43))
+
+Other ideas and problems are welcome as
 [issues](https://github.com/mingulov/kryprobe/issues).
 
 Done in 0.8:

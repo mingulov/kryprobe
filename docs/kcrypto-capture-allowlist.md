@@ -364,6 +364,22 @@ on the call rate alone. On 7.3.9 with 2 CPUs, 200,000 64-byte
 `cbc(aes)` encryptions at full speed lost none with one process per CPU,
 26 % with two and 40 % with three; 600,000 from six unpinned processes
 lost 31 % to 48 %.
+
+It also depends on the preemption mode of the kernel. Measured with 2 CPUs and
+50,000 calls for each process:
+
+| Mode | 1 process per CPU | 2 | 3 |
+|---|---|---|---|
+| `voluntary`, 6.12.114 | 0 % missed | 0 % | 0 % |
+| `lazy`, 7.4 | 0 % | 23 % | 44 % |
+| `full`, 6.12.114 | 0 % | 41 % | 59 % |
+
+With `none` or `voluntary` the kernel never stops a task inside a probe.
+`sudo dmesg | grep 'Dynamic Preempt'` shows the mode after a boot. Up to Linux 6.18
+the boot option `preempt=voluntary` selects it. Linux 7.0 and later refuse it on
+x86-64 and have only `full` and `lazy`, so there the loss cannot be avoided yet
+([#43](https://github.com/mingulov/kryprobe/issues/43)).
+
 Earlier versions of this page gave 0.2 % as the ceiling and called the
 loss uncountable. Neither holds.
 
