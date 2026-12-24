@@ -13,7 +13,7 @@ edition = "2024"
 # need GPL-2.0 license compatibility (tier-2 C3 license MAJOR —
 # owner-approved relocation home, option A).
 license = "GPL-2.0-only"
-rust-version = "1.100"
+rust-version = "1.101"
 
 [workspace]
 

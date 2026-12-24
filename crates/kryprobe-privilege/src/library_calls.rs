@@ -23,6 +23,7 @@ use crate::kallsyms::read_kallsyms;
 use crate::kcrypto_backend::{MissError, link_misses, program_misses};
 use crate::library_counts::{loaded_module, module_btf};
 use crate::mapops::map_update_bytes;
+use crate::module_loads::ModuleLoads;
 use crate::probe::bpf_sys::BPF_TRACE_FEXIT;
 use crate::probe_kind::read_facts;
 use functions::{FUNCTIONS, Function};
@@ -67,6 +68,8 @@ pub(crate) struct LibraryHooks {
     observed: BTreeSet<u16>,
     /// Modules with functions of the list that were not loaded so far.
     not_loaded: BTreeSet<&'static str>,
+    /// Says which of them came and are gone again.
+    loads: Option<ModuleLoads>,
     /// Functions of modules that came after the begin of the capture: with a
     /// late hook, or with none.
     late: u64,
@@ -88,6 +91,15 @@ impl LibraryHooks {
                 Err(err) => crate::detail!("crypto library: {err}: using fexit"),
             }
         }
+        // Before the look at the modules that are there.
+        hooks.loads = (ModuleLoads::begin())
+            .inspect_err(|err| {
+                crate::detail!(
+                    "crypto library: a module that is loaded and removed again within seconds is \
+                     not noticed: {err}"
+                );
+            })
+            .ok();
         let modules: BTreeSet<_> = FUNCTIONS
             .iter()
             .flat_map(|function| function.modules.iter().copied())
@@ -125,11 +137,16 @@ impl LibraryHooks {
             .retain(|name, _| kallsyms.is_empty() || has_code(name, &code, &observed));
     }
 
-    /// The modules of the list that were loaded since the last look.
+    /// The modules of the list that were loaded since the last look. Those that
+    /// are gone again had calls that nobody saw.
     fn new_modules(&mut self) -> BTreeSet<&'static str> {
+        let loaded = self.loads.as_mut().map(ModuleLoads::names);
         let (new, absent) = (std::mem::take(&mut self.not_loaded).into_iter())
             .partition(|name| loaded_module(name));
         self.not_loaded = absent;
+        if let Some(loaded) = loaded {
+            self.late += functions_gone(&self.not_loaded, loaded.ok().as_ref());
+        }
         new
     }
 
@@ -434,9 +451,32 @@ fn has_code(name: &str, code: &BTreeSet<&str>, observed: &BTreeSet<&'static str>
     code.contains(name) || (copies && !parts.iter().all(|part| observed.contains(part.as_str())))
 }
 
+/// How many functions of the list the modules had that were loaded and are not
+/// there now. `None`: nobody knows which were loaded, so all of them count.
+fn functions_gone(absent: &BTreeSet<&str>, loaded: Option<&BTreeSet<String>>) -> u64 {
+    let gone = |name: &&str| absent.contains(name) && loaded.is_none_or(|all| all.contains(*name));
+    let functions = FUNCTIONS
+        .iter()
+        .filter(|function| function.modules.iter().any(|name| gone(name)));
+    functions.count() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_module_that_came_and_went_is_a_loss() {
+        let absent = BTreeSet::from(["libcurve25519", "libchacha20poly1305"]);
+        let loaded = |name: &str| BTreeSet::from([name.to_owned()]);
+        let one = functions_gone(&absent, Some(&loaded("libcurve25519")));
+        assert!(one > 0);
+        // One that is there now gets its hooks, and others are not of interest.
+        assert_eq!(functions_gone(&absent, Some(&loaded("libsha256"))), 0);
+        assert_eq!(functions_gone(&absent, Some(&loaded("nf_tables"))), 0);
+        assert_eq!(functions_gone(&absent, Some(&BTreeSet::new())), 0);
+        assert!(functions_gone(&absent, None) > one, "names were lost");
+    }
 
     #[test]
     fn an_inline_function_is_seen_by_its_parts() {

@@ -2,7 +2,7 @@
 # The only place that names the version of the compiler. `rustup toolchain install`
 # installs all of this.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
 targets = ["x86_64-unknown-linux-musl"]
