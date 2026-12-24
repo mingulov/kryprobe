@@ -93,7 +93,7 @@ of it do not fail the checks.
 
 **When own code changed,** also do this by hand before step 3 and write the result into the release notes:
 
-- `tests/intervals/live.py --busy PROGRAM` on each kernel in [kernel support](kcrypto-support.md#kernels-tested),
+- `tests/intervals/live.py PROGRAM` on each kernel in [kernel support](kcrypto-support.md#kernels-tested),
   for example with `virtme-ng`;
 - the same on RHEL 9 and 10 in FIPS mode, with the RPM of the pull request;
 - the new version reads files of the last one, and the last one reads new files or refuses them clearly;
