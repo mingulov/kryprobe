@@ -12,9 +12,10 @@ use kryprobe_core::ids::{PlanGeneration, SessionId};
 use kryprobe_core::plan::PlanBudget;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::AttachGaps;
+use kryprobe_privilege::call_origin::Origins;
 use kryprobe_privilege::host;
 use kryprobe_privilege::kcrypto_backend::{
-    CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend, RetireCandidate,
+    Caller, CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend, RetireCandidate,
     register_kcrypto_profile,
 };
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
@@ -231,6 +232,7 @@ fn observe(
         sensor,
         generation,
         barrier: 0,
+        origins: Origins::default(),
     };
     drive(&setup, &mut counters, &mut SystemClock, sink, request.human)
 }
@@ -240,6 +242,7 @@ struct LiveCounters<'a, 'b> {
     sensor: &'a mut RealSensor<'b>,
     generation: PlanGeneration,
     barrier: u64,
+    origins: Origins,
 }
 
 impl Counters for LiveCounters<'_, '_> {
@@ -250,10 +253,10 @@ impl Counters for LiveCounters<'_, '_> {
             .map_err(|err| live::backend_err("interval reading", err))
     }
 
-    fn commands(&mut self, callers: &[KCtxKey]) -> Result<Vec<Option<String>>, LiveError> {
+    fn callers(&mut self, keys: &[KCtxKey]) -> Result<Vec<Caller>, LiveError> {
         self.backend
-            .session_commands(self.generation, callers)
-            .map_err(|err| live::backend_err("interval commands", err))
+            .session_callers(self.generation, keys, &mut self.origins)
+            .map_err(|err| live::backend_err("interval callers", err))
     }
 
     fn retire(&mut self, rows: &[RetireCandidate]) -> Result<Vec<KCtxKey>, LiveError> {

@@ -6,12 +6,13 @@
 //! It never resets a counter.
 
 use super::session::{ConfiguredSession, SessionPhase, configured, protocol};
-use super::snapshot_who::read_kqskip;
+use super::snapshot_who::{join_stack, read_kqskip};
 use super::{
     CtxSnapshot, KCryptoBackend, KDROP_DESTROY, MissTerminal, join_agg_miss_deltas,
     miss_terminal_from_join, observe, snapshot_agg_misses, snapshot_ctx, snapshot_drops,
 };
 use crate::btf_resolve::ConfiguredKcrypto;
+use crate::call_origin::{CallOrigin, Origins};
 use crate::kcrypto_fence::CloseOutcome;
 use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row, read_running_tables, take_overflows};
 use crate::mapops::{MapOpsError, map_delete, map_lookup_bytes, percpu_buffer_len};
@@ -20,6 +21,15 @@ use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCTX_SIZE, VCtx, try_fold_vctx, vctx_fr
 use kryprobe_core::error::BackendError;
 use kryprobe_core::ids::PlanGeneration;
 use std::collections::HashMap;
+
+/// Who made the calls of a row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Caller {
+    /// Command name; `None` when unknown.
+    pub command: Option<String>,
+    /// What made the first call; `None` when unknown.
+    pub origin: Option<CallOrigin>,
+}
 
 /// What one counted row is about: the words behind a row hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,25 +243,27 @@ impl KCryptoBackend {
         Ok(FinalReading { reading, quiescent })
     }
 
-    /// Command names of callers, in the order asked. `None` when `KWHO`
-    /// has no name for the caller, or that of another process: its key has
-    /// the process ID only, and the ID can be in use again.
+    /// Names and origins of callers, in the order asked. The name is `None`
+    /// when `KWHO` has none for the caller, or that of another process: its
+    /// key has the process ID only, and the ID can be in use again. The same
+    /// is true for the origin.
     ///
     /// # Errors
     ///
     /// The map cannot be read.
-    pub fn session_commands(
+    pub fn session_callers(
         &self,
         generation: PlanGeneration,
         callers: &[KCtxKey],
-    ) -> Result<Vec<Option<String>>, BackendError> {
+        origins: &mut Origins,
+    ) -> Result<Vec<Caller>, BackendError> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let state = configured(&mut guard, generation)?;
         callers
             .iter()
             .map(|key| {
-                command_of(&state.sensor, key)
-                    .map_err(|err| protocol("kcrypto_command", &err.to_string()))
+                caller_of(&state.sensor, key, origins)
+                    .map_err(|err| protocol("kcrypto_caller", &err.to_string()))
             })
             .collect()
     }
@@ -307,7 +319,11 @@ fn who_key_bytes(kh: u64, tgid: u32) -> [u8; 16] {
     bytes
 }
 
-fn command_of(sensor: &ConfiguredKcrypto, key: &KCtxKey) -> Result<Option<String>, MapOpsError> {
+fn caller_of(
+    sensor: &ConfiguredKcrypto,
+    key: &KCtxKey,
+    origins: &mut Origins,
+) -> Result<Caller, MapOpsError> {
     let (_, value_len) = percpu_buffer_len(88)?;
     // SAFETY: KWHO is PerCpuHashMap<KWhoKey, VWho> with a 16-byte key and
     // an 88-byte value per possible CPU; `value_len` covers all of them.
@@ -316,22 +332,33 @@ fn command_of(sensor: &ConfiguredKcrypto, key: &KCtxKey) -> Result<Option<String
             &sensor.loaded.maps.who,
             &who_key_bytes(key.kh, key.tgid),
             value_len,
-            "interval/command",
+            "interval/caller",
         )
     } {
         Ok(raw) => raw,
-        Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => return Ok(None),
+        Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => {
+            return Ok(Caller::default());
+        }
         Err(err) => return Err(err),
     };
     // A row that is just being inserted has no identity yet.
     let Some(who) = try_fold_vwho_bytes(&raw) else {
-        return Ok(None);
+        return Ok(Caller::default());
     };
     // Read after the name: a call is counted before its name is stored.
-    let row = caller_row(sensor, key, "interval/command-owner")?;
-    Ok(row
-        .filter(|row| name_is_of(key, row.last_ns, who.last_ns))
-        .map(|_| command_text(&who.comm)))
+    let Some(row) = caller_row(sensor, key, "interval/caller-owner")? else {
+        return Ok(Caller::default());
+    };
+    let is_of_caller = |at_ns| name_is_of(key, row.last_ns, at_ns);
+    let origin = if is_of_caller(who.first_ns) {
+        origins.of_stack(who.stack, || join_stack(sensor, who.stack))?
+    } else {
+        None
+    };
+    Ok(Caller {
+        command: is_of_caller(who.last_ns).then(|| command_text(&who.comm)),
+        origin,
+    })
 }
 
 /// Whether the caller made the call that stored a name at `named_ns`. Both

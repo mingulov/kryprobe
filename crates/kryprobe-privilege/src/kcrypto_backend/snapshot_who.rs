@@ -246,7 +246,7 @@ impl WhoCache {
 /// `KSTACK` join for one stack id: kernel stack IPs, truncated at
 /// the first zero; empty when the id is negative or the row is
 /// absent. Other map errors fail loud.
-fn join_stack(maps: &ConfiguredKcrypto, stack: i32) -> Result<Vec<u64>, SnapshotError> {
+pub(super) fn join_stack(maps: &ConfiguredKcrypto, stack: i32) -> Result<Vec<u64>, MapOpsError> {
     if stack < 0 {
         return Ok(Vec::new());
     }
@@ -262,7 +262,7 @@ fn join_stack(maps: &ConfiguredKcrypto, stack: i32) -> Result<Vec<u64>, Snapshot
     } {
         Ok(raw) => Ok(stack_ips_from_bytes(&raw)),
         Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => Ok(Vec::new()),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(err),
     }
 }
 
@@ -272,7 +272,7 @@ fn join_stack(maps: &ConfiguredKcrypto, stack: i32) -> Result<Vec<u64>, Snapshot
 fn join_err_params(
     maps: &ConfiguredKcrypto,
     kh: u64,
-) -> Result<(Option<i32>, Option<VParams>), SnapshotError> {
+) -> Result<(Option<i32>, Option<VParams>), MapOpsError> {
     // SAFETY: KERR is HashMap<u64, i32>; value_len 4 is exact.
     let first_errno = match unsafe {
         map_lookup_bytes(
@@ -290,7 +290,7 @@ fn join_err_params(
             Some(i32::from_le_bytes(word))
         }
         Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => None,
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err),
     };
     // SAFETY: KPARAMS is HashMap<u64, VParams>; VParams is 16B
     // (vparams_from_bytes).
@@ -309,7 +309,7 @@ fn join_err_params(
             })?,
         ),
         Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => None,
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err),
     };
     Ok((first_errno, params))
 }

@@ -44,6 +44,7 @@ fn calls(seq: u64, comm: &str, calls: u64) -> IntervalRecord {
         cgroup_id: Some(7),
         process_start_ns: Some(99),
         last_ns: 5,
+        origin: Some("af_alg".to_owned()),
     })
 }
 
@@ -426,6 +427,20 @@ fn contradictions_are_refused() {
 }
 
 #[test]
+fn a_file_of_version_0_7_has_no_origin() {
+    let new = text(&whole());
+    let old = new.replace(",\"origin\":\"af_alg\"", "");
+    assert_ne!(old, new);
+    let table = |text: &str| {
+        IntervalSummary::read(text.as_bytes())
+            .expect("valid")
+            .render()
+    };
+    assert!(table(&new).contains(" af_alg "), "{}", table(&new));
+    assert_eq!(table(&old).matches(" ? ").count(), 2, "{}", table(&old));
+}
+
+#[test]
 fn fields_of_a_later_version_are_ignored() {
     let old = text(&whole());
     let new = old.replace("{\"record\"", "{\"later\":{\"x\":[1]},\"record\"");
@@ -490,8 +505,11 @@ fn the_published_schema_names_the_same_fields() {
         let value = serde_json::to_value(record).expect("record");
         let kind = value["record"].as_str().expect("kind").to_owned();
         let definition = &schema["$defs"][&kind];
-        assert_eq!(keys(&value), keys(&definition["required"]), "{kind}");
         assert_eq!(keys(&value), keys(&definition["properties"]), "{kind}");
+        // Version 0.7 wrote no origin.
+        let mut always = keys(&value);
+        always.retain(|key| key != "origin");
+        assert_eq!(always, keys(&definition["required"]), "{kind}");
         kinds.push(serde_json::json!({"$ref": format!("#/$defs/{kind}")}));
     }
     assert_eq!(schema["oneOf"], serde_json::Value::Array(kinds));

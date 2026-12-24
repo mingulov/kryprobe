@@ -122,6 +122,11 @@ pub struct Calls {
     pub process_start_ns: Option<u64>,
     /// Monotonic time of the last call.
     pub last_ns: u64,
+    /// What made the first call of this process with this algorithm:
+    /// `random`, `self-test`, `af_alg` or `other`. `null` when unknown, and
+    /// absent in files of version 0.7.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// `interval`: totals of a finished interval.
@@ -294,6 +299,7 @@ struct RowKey {
     driver: Option<String>,
     operation: String,
     result: String,
+    origin: Option<String>,
 }
 
 /// Calls and bytes by command and algorithm.
@@ -316,6 +322,7 @@ impl RowKey {
             driver: row.driver.clone(),
             operation: row.operation.clone(),
             result: row.result.clone(),
+            origin: row.origin.clone(),
         }
     }
 }
@@ -680,17 +687,18 @@ pub fn render_interval(interval: &Interval, rows: &[Calls]) -> String {
 
 /// A table with the most frequent calls first.
 fn render_totals(totals: &Totals) -> String {
-    const HEAD: [&str; 8] = [
+    const HEAD: [&str; 9] = [
         "COMMAND",
         "FAMILY",
         "ALGORITHM",
         "DRIVER",
         "OPERATION",
         "RESULT",
+        "ORIGIN",
         "CALLS",
         "BYTES",
     ];
-    let mut table: Vec<[String; 8]> = vec![HEAD.map(str::to_owned)];
+    let mut table: Vec<[String; 9]> = vec![HEAD.map(str::to_owned)];
     let mut rows: Vec<_> = totals.iter().collect();
     rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
     for (key, (calls, bytes)) in rows {
@@ -701,6 +709,7 @@ fn render_totals(totals: &Totals) -> String {
             sanitize_cell(key.driver.as_deref().unwrap_or("-")),
             sanitize_cell(&key.operation),
             sanitize_cell(&key.result),
+            sanitize_cell(key.origin.as_deref().unwrap_or("?")),
             calls.to_string(),
             bytes.to_string(),
         ]);
@@ -708,7 +717,7 @@ fn render_totals(totals: &Totals) -> String {
     if table.len() == 1 {
         return "  no calls\n".to_owned();
     }
-    let mut widths = [0usize; 8];
+    let mut widths = [0usize; 9];
     for row in &table {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());
@@ -719,7 +728,7 @@ fn render_totals(totals: &Totals) -> String {
         let mut line = String::from("  ");
         for (column, (cell, width)) in row.iter().zip(widths).enumerate() {
             // Numbers are easier to compare when their ends line up.
-            if column >= 6 {
+            if column >= 7 {
                 let _ = write!(line, "{cell:>width$}  ");
             } else {
                 let _ = write!(line, "{cell:<width$}  ");

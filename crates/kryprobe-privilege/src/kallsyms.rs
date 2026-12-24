@@ -104,6 +104,14 @@ impl<'a> SymTable<'a> {
         Self { entries }
     }
 
+    /// Every function with a certain name: where it begins, where the next
+    /// symbol begins, and its name.
+    pub fn functions(&self) -> impl Iterator<Item = (u64, u64, &str)> {
+        self.entries
+            .windows(2)
+            .filter_map(|pair| Some((pair[0].0, pair[1].0, pair[0].1?)))
+    }
+
     /// Nearest-below floor for `ip`: the symbol with the greatest start
     /// address `<= ip`, or `None` when no floor exists below the IP, or
     /// when the IP need not be code of that symbol (see module docs).

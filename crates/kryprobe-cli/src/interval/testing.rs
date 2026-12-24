@@ -4,8 +4,9 @@
 use super::{Clock, Counters};
 use crate::live::LiveError;
 use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
+use kryprobe_privilege::call_origin::CallOrigin;
 use kryprobe_privilege::kcrypto_backend::{
-    CallIdentity, CtxSnapshot, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
+    CallIdentity, Caller, CtxSnapshot, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
 };
 use std::collections::HashMap;
 
@@ -104,11 +105,15 @@ impl Counters for Script<'_> {
         self.next()
     }
 
-    fn commands(&mut self, callers: &[KCtxKey]) -> Result<Vec<Option<String>>, LiveError> {
-        Ok(callers
-            .iter()
-            .map(|key| (!self.nameless.contains(key)).then(|| format!("cmd{}", key.tgid)))
-            .collect())
+    fn callers(&mut self, keys: &[KCtxKey]) -> Result<Vec<Caller>, LiveError> {
+        let caller = |key: &KCtxKey| match self.nameless.contains(key) {
+            true => Caller::default(),
+            false => Caller {
+                command: Some(format!("cmd{}", key.tgid)),
+                origin: Some(CallOrigin::Random),
+            },
+        };
+        Ok(keys.iter().map(caller).collect())
     }
 
     fn retire(&mut self, rows: &[RetireCandidate]) -> Result<Vec<KCtxKey>, LiveError> {
