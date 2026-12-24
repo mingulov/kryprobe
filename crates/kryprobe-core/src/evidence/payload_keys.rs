@@ -88,6 +88,8 @@ pub const FRAMES: &str = "frames";
 pub const IP: &str = "ip";
 /// Frame symbol (`null` when unresolvable).
 pub const SYM: &str = "sym";
+/// What made the first call (who; `null` without a stack).
+pub const ORIGIN: &str = "origin";
 /// Parent pid (who, resolved only).
 pub const PPID: &str = "ppid";
 /// Parent command name (who, resolved only).
@@ -232,6 +234,7 @@ pub const WHO_KEYS: &[&str] = &[
     UID,
     CGROUP,
     STACK,
+    ORIGIN,
     CALLS,
     FIRST_NS,
     LAST_NS,
@@ -332,6 +335,7 @@ pub const VOCAB: &[&str] = &[
     UID,
     CGROUP,
     STACK,
+    ORIGIN,
     ID,
     FRAMES,
     IP,

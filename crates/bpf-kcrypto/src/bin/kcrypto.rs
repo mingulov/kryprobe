@@ -202,6 +202,9 @@ const BPF_NOEXIST: u64 = 1;
 /// fresh id per call.
 const BPF_F_FAST_STACK_CMP: u64 = 512;
 
+/// `EEXIST`: `bpf_get_stackid` found another stack at the same place.
+const EEXIST: i64 = 17;
+
 /// FNV-1a 64 offset basis / prime (twinned hash inputs + order).
 const FNV_BASIS: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
@@ -1570,11 +1573,13 @@ unsafe fn who_upsert(
         // no regs from it).
         let stack_map = &KSTACK as *const StackTrace as *mut _;
         // SAFETY: (fexit ctx, stack-trace map, kernel-stack flags).
-        core::ptr::addr_of_mut!((*base).stack).write(bpf_get_stackid(
-            ctx.as_ptr(),
-            stack_map,
-            BPF_F_FAST_STACK_CMP,
-        ) as i32);
+        let mut stack = bpf_get_stackid(ctx.as_ptr(), stack_map, BPF_F_FAST_STACK_CMP);
+        if stack == -EEXIST {
+            // Another stack has this place in the table. Without its
+            // first frame, which is this program, it gets another one.
+            stack = bpf_get_stackid(ctx.as_ptr(), stack_map, BPF_F_FAST_STACK_CMP | 1);
+        }
+        core::ptr::addr_of_mut!((*base).stack).write(stack as i32);
         // Zero tallies + stamps: the percpu insert lands this
         // value on the inserting lane only (the kernel zeroes the
         // rest), so idle lanes hold calls == 0 with zero stamps

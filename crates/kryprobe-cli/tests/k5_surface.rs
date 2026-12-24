@@ -194,19 +194,38 @@ fn k5_who_block_sorts_calls_desc_latest_wins() {
         "row": "agg", "key_hash": 0xaaaa, "op": "encrypt", "algorithm": "cbc(aes)",
     });
     rows.push(call);
+    rows[1].backend_payload["origin"] = serde_json::json!("self-test");
     let text = kryprobe_report::live_render::render_who_block(&rows);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "KH TGID COMM UID CALLS OP ALGORITHM");
+    assert_eq!(lines[0], "KH TGID COMM UID CALLS OP ALGORITHM ORIGIN");
     assert_eq!(lines.len(), 3, "header + 2 rows, no trailer:\n{text}");
     assert!(
-        lines[1].contains(" 100 ") && lines[1].ends_with(" 7 encrypt cbc(aes)"),
+        lines[1].contains(" 100 ") && lines[1].ends_with(" 7 encrypt cbc(aes) unknown"),
         "{text:?}"
     );
     assert!(lines[1].contains("new"), "{text:?}");
     assert!(
-        lines[2].contains("small") && lines[2].ends_with(" 3 unknown unknown"),
+        lines[2].contains("small") && lines[2].ends_with(" 3 unknown unknown self-test"),
         "{text:?}"
     );
+}
+
+/// The rows are cut at 32, but the origins are of all calls.
+#[test]
+fn the_origins_of_all_calls_are_added_up() {
+    let mut rows = who_fixture(40);
+    let line = kryprobe_report::live_render::render_origins(&rows);
+    assert_eq!(line, "", "nothing is known");
+    for (row, origin) in rows.iter_mut().zip(["random", "other", "random"]) {
+        row.backend_payload["origin"] = serde_json::json!(origin);
+    }
+    let line = kryprobe_report::live_render::render_origins(&rows);
+    assert_eq!(line, "ORIGIN of calls: random 4, other 2, unknown 814\n");
+    // A later reading of the same row replaces the earlier one.
+    rows.push(who_obs(41, "proc1", 1001, 1001, 0x1001, 100));
+    rows[40].backend_payload["origin"] = serde_json::json!("random");
+    let line = kryprobe_report::live_render::render_origins(&rows);
+    assert_eq!(line, "ORIGIN of calls: random 103, other 2, unknown 814\n");
 }
 
 // ---------------------------------------------------------------------------

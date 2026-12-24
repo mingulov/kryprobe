@@ -39,6 +39,7 @@ pub const WATCH_READ_KEYS: &[&str] = &[
     K::TGID,
     K::COMM,
     K::UID,
+    K::ORIGIN,
     K::ID,
     K::TERMINAL,
     K::STATUS,
@@ -56,7 +57,7 @@ pub const WATCH_READ_KEYS: &[&str] = &[
 const HEADER: &str = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS";
 
 /// WHO block column header.
-pub const WHO_HEADER: &str = "KH TGID COMM UID CALLS OP ALGORITHM";
+pub const WHO_HEADER: &str = "KH TGID COMM UID CALLS OP ALGORITHM ORIGIN";
 
 /// Max WHO rows rendered; the rest collapse into the `+N more` trailer.
 pub const WHO_MAX_ROWS: usize = 32;
@@ -281,6 +282,7 @@ struct WhoProj<'a> {
     comm: &'a str,
     uid: Option<u64>,
     calls: u64,
+    origin: &'a str,
 }
 
 /// Projects one who observation (same defaults as the direct
@@ -294,7 +296,36 @@ fn project_who(obs: &NativeObservation) -> WhoProj<'_> {
         comm: raw(payload, K::COMM),
         uid: payload.get(K::UID).and_then(serde_json::Value::as_u64),
         calls: who_calls(obs),
+        origin: raw(payload, K::ORIGIN),
     }
+}
+
+/// `ORIGIN of calls: random 90, other 7, unknown 3`. Empty when no origin is
+/// known. Counts all callers, also those that the table does not show.
+#[must_use]
+pub fn render_origins(obs: &[NativeObservation]) -> String {
+    let callers: BTreeMap<_, _> = obs
+        .iter()
+        .filter(|ob| raw(&ob.backend_payload, K::ROW) == "who")
+        .map(|ob| (who_key(ob), project_who(ob)))
+        .collect();
+    let mut origins: BTreeMap<&str, u64> = BTreeMap::new();
+    for caller in callers.values() {
+        let calls = origins.entry(caller.origin).or_default();
+        *calls = calls.saturating_add(caller.calls);
+    }
+    let unknown = origins.remove("");
+    if origins.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<_> = origins.into_iter().collect();
+    parts.sort_by_key(|(_, calls)| std::cmp::Reverse(*calls));
+    parts.extend(unknown.map(|calls| ("", calls)));
+    let parts: Vec<_> = parts
+        .iter()
+        .map(|(origin, calls)| format!("{} {calls}", show(origin)))
+        .collect();
+    format!("ORIGIN of calls: {}\n", parts.join(", "))
 }
 
 /// Renders the K5 attribution block over `obs`: only `row="who"`
@@ -302,7 +333,8 @@ fn project_who(obs: &NativeObservation) -> WhoProj<'_> {
 /// per-tick snapshots, the agg-table idiom); rows sort by calls desc
 /// (ties by (kh, tgid) asc, deterministic); the top 32 render as
 /// [`WHO_HEADER`] says (`KH` is 16-digit lowercase hex; operation and
-/// algorithm come from the call row with the same `KH`) and the
+/// algorithm come from the call row with the same `KH`, and the origin is
+/// that of the first call) and the
 /// rest collapse into a `+N more` trailer. Empty renders `WHO: none`.
 #[must_use]
 pub fn render_who_block(obs: &[NativeObservation]) -> String {
@@ -341,7 +373,7 @@ pub fn render_who_block(obs: &[NativeObservation]) -> String {
             .get(&row.kh)
             .map_or(("", ""), |key| (key.op, key.algorithm));
         text.push_str(&format!(
-            "{kh:016x} {tgid} {comm} {uid} {calls} {op} {algorithm}\n",
+            "{kh:016x} {tgid} {comm} {uid} {calls} {op} {algorithm} {origin}\n",
             kh = row.kh,
             tgid = row
                 .tgid
@@ -355,6 +387,7 @@ pub fn render_who_block(obs: &[NativeObservation]) -> String {
             calls = row.calls,
             op = show(op),
             algorithm = show(algorithm),
+            origin = show(row.origin),
         ));
     }
     if rows.len() > WHO_MAX_ROWS {
@@ -823,6 +856,7 @@ pub fn render_watch_tables_filtered_trailer_extra(
         text.push_str(&format!("FENCE {fence}\n"));
     }
     text.push_str(&render_who_block(observations));
+    text.push_str(&render_origins(observations));
     text.push_str(&render_lifecycle_block(observations));
     text.push_str(&render_lifecycle_histograms(observations));
     if let Some(counts) = filter {
