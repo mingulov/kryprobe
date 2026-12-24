@@ -61,16 +61,15 @@ pub const EVENT_SCHEMA_V0: &str = "kryprobe.event/v0";
 /// for what each version marker versions and the reader-tolerance rules).
 pub const CONTRACT_VERSION_V0: &str = "v0-proposed";
 
-/// kcrypto lifecycle payload version for the standalone payload-v1
-/// `schema` field (no v0 envelope carriage; see ADR-0005).
-/// The six-key contract released at v0.4.0 (tier-2 U2: the v0.5.0
-/// submit-pinned evidence words ride payload-v2, never v1).
-/// Draft: bytes freeze only after review (see T05).
+/// kcrypto lifecycle payload version for the standalone payload-v1 `schema`
+/// field (no v0 envelope carriage; see ADR-0005). The six-key contract released
+/// at v0.4.0 (the v0.5.0 submit-pinned evidence words ride payload-v2, never
+/// v1). Draft: bytes freeze only after review (see T05).
 pub const KCRYPTO_LIFECYCLE_V1: &str = "kryprobe.kcrypto.lifecycle/v1";
 
-/// Enriched kcrypto lifecycle payload version (tier-2 U2): the v1
-/// six keys plus the optional submit-pinned transform-evidence
-/// words (`tfm_flags`, `tfm_flags_state`, `setkey_presence`).
+/// Enriched kcrypto lifecycle payload version: the v1 six keys plus the
+/// optional submit-pinned transform-evidence words (`tfm_flags`,
+/// `tfm_flags_state`, `setkey_presence`).
 pub const KCRYPTO_LIFECYCLE_V2: &str = "kryprobe.kcrypto.lifecycle/v2";
 
 /// kcrypto lifecycle session-envelope version (T11/P6 ADR: the distinct
@@ -80,7 +79,7 @@ pub const KCRYPTO_LIFECYCLE_V2: &str = "kryprobe.kcrypto.lifecycle/v2";
 /// Draft: bytes freeze only after review (no compiled-in pin yet).
 pub const KCRYPTO_LIFECYCLE_SESSION_V1: &str = "kryprobe.kcrypto.lifecycle-session/v1";
 
-/// Envelope v2 (tier-2 U2): same record shapes, pinning payload-v2.
+/// Envelope v2: same record shapes, pinning payload-v2.
 pub const KCRYPTO_LIFECYCLE_SESSION_V2: &str = "kryprobe.kcrypto.lifecycle-session/v2";
 
 /// Raw API-return session stream version (v0.5.0 Task G1): rows

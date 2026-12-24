@@ -46,23 +46,21 @@
 //! and no arg re-read). Each half emits one 112-byte v1 [`LTfm`]
 //! record at the destroy site carrying the attempt token.
 //!
-//! Invocation identity (round-8 W8): the kernel owns pairing. The
-//! per-call session cookie (`bpf_session_cookie`, zeroed by the
-//! kernel before the entry run) carries the invocation id: the entry
-//! run issues one id from its CPU's `LCTR` lane FOR ITS OWN PROGRAM
-//! (`(seq << 18) | (lane << 14) | (cpu << 1)`, bit 0 reserved +
-//! always clear — distinct across CPUs AND site programs without
-//! atomics) and stores it into the cookie; the exit run of the SAME
-//! call reads the SAME cookie back. There are no slots, no
-//! quarantine, no thread checks: a skipped entry leaves the cookie
-//! zero, so the exit emits TAINTED with invocation 0 instead of
-//! joining another call; nested same-key calls pair exactly by
-//! distinct cookies. Userspace joins a return ONLY to the outstanding
-//! invocation with the SAME id, so transport loss can strand an id
-//! but never misjoin one. The alloc and destroy programs mint
-//! attempt tokens from their own `LCTR` lanes with the same layout
-//! (the 4-bit lane field keeps every program's ids disjoint — the
-//! token namespace can never alias an invocation id).
+//! Invocation identity: the kernel owns pairing. The per-call session cookie
+//! (`bpf_session_cookie`, zeroed by the kernel before the entry run) carries
+//! the invocation id: the entry run issues one id from its CPU's `LCTR` lane
+//! FOR ITS OWN PROGRAM (`(seq << 18) | (lane << 14) | (cpu << 1)`, bit 0
+//! reserved + always clear — distinct across CPUs AND site programs without
+//! atomics) and stores it into the cookie; the exit run of the SAME call reads
+//! the SAME cookie back. There are no slots, no quarantine, no thread checks: a
+//! skipped entry leaves the cookie zero, so the exit emits TAINTED with
+//! invocation 0 instead of joining another call; nested same-key calls pair
+//! exactly by distinct cookies. Userspace joins a return ONLY to the
+//! outstanding invocation with the SAME id, so transport loss can strand an id
+//! but never misjoin one. The alloc and destroy programs mint attempt tokens
+//! from their own `LCTR` lanes with the same layout (the 4-bit lane field keeps
+//! every program's ids disjoint — the token namespace can never alias an
+//! invocation id).
 //!
 //! Cookie discipline: the pointer is re-fetched in every run via the
 //! kfunc and never stored (the slot belongs to this call's kernel

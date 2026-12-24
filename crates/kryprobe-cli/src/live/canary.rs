@@ -55,18 +55,18 @@
 //! ```
 //!
 //! `live_since` semantics: `monotonic_ns()` read at the poll that first
-//! observes the 32nd own-tgid successful native completion with the full §5 judge passing
-//! (tick-batched evaluation, spike §5.5). A first-seen 32 never declares
-//! alone: one immediate confirming re-read must pass too (torn-join guard),
-//! and `live_since` stays the first-seen stamp. Both the first-seen stamp
-//! and the confirming read must precede the 30 s deadline (P2A-fix2 C1):
-//! a confirm landing at/after it refuses R3, and the terminal sample
-//! never declares live (a post-deadline 32 is R3, never live). Canary
-//! rows precede it (`pre_live`: retained in session/v1, excluded from
-//! measured totals — P2B). Refusals carry `live_since_ns=None` and exit 4
-//! via [`LiveError::CanaryRefused`](super::LiveError) (which threads the
-//! receipt to P2B/P2C); interruption (R4) keeps exit 3 through the
-//! existing interrupted outcome.
+//! observes the 32nd own-tgid successful native completion with the full §5
+//! judge passing (tick-batched evaluation). A first-seen 32 never declares
+//! alone: one immediate confirming re-read must pass too (torn-join guard), and
+//! `live_since` stays the first-seen stamp. Both the first-seen stamp and the
+//! confirming read must precede the 30 s deadline (P2A-fix2 C1): a confirm
+//! landing at/after it refuses R3, and the terminal sample never declares live
+//! (a post-deadline 32 is R3, never live). Canary rows precede it (`pre_live`:
+//! retained in session/v1, excluded from measured totals — P2B). Refusals carry
+//! `live_since_ns=None` and exit 4 via
+//! [`LiveError::CanaryRefused`](super::LiveError) (which threads the receipt to
+//! P2B/P2C); interruption (R4) keeps exit 3 through the existing interrupted
+//! outcome.
 //!
 //! Counted-set loss-freedom without the gap (P2A-fix2 C2 — the silent
 //! `KAGG`-full + `KIDN`-full (C9) spill is observable mid-session ONLY
@@ -140,14 +140,14 @@ use kryprobe_privilege::kcrypto_snapshot::{ParsedRow, parse_snapshot_row};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Post-issuance canary completion budget (spike §3: separate from attach).
+/// Post-issuance canary completion budget (separate from attach).
 pub const CANARY_WAIT_SECS: u64 = 30;
 
-/// Attach-wait budget (spike §3: 3x max observed 35 s). Recorded, not
-/// tripped: production attach is synchronous `configure` + `open` (no poll
-/// point — a watchdog thread could not cancel it and would leak links), so
-/// an excess lands as a stderr note, never a refusal. Phase 3's
-/// `TimeoutStartSec` bounds the whole unit.
+/// Attach-wait budget (3x max observed 35 s). Recorded, not tripped: production
+/// attach is synchronous `configure` + `open` (no poll point — a watchdog
+/// thread could not cancel it and would leak links), so an excess lands as a
+/// stderr note, never a refusal. Phase 3's `TimeoutStartSec` bounds the whole
+/// unit.
 pub const ATTACH_WAIT_SECS: u64 = 120;
 
 /// Canary poll cadence (the session stop-poll slice — prompt R4/stop exit).
@@ -1008,24 +1008,22 @@ fn tally_for_route(sample: &CanarySample, own_tgid: u32, route: CompletionRoute)
 /// needed for counted data (P2A-fix2 — proof, premises cited, all
 /// verified at base `816d1a6` + this diff):
 ///
-/// 1. The silent `KAGG`-full + `KIDN`-full (C9) spill is observable
+/// 1. 1. The silent `KAGG`-full + `KIDN`-full (C9) spill is observable
 ///    mid-session ONLY via the `KTOT`-vs-sum gap, and a mid-session gap
-///    observation is tear-or-loss indistinguishable under concurrent
-///    writers (any op landing between the KAGG walk and the KTOT fold
-///    inflates it — the userspace order is walk-then-fold in
-///    `kcrypto_snapshot.rs: snapshot_rows_with_drain`, so tear only
-///    ever inflates, never hides: a zero gap proves clean, but a
-///    nonzero gap proves nothing). Hence every candidate gap rule
-///    breaks under ambient: refuse-on-nonzero false-refuses on tear
-///    (the afalg leg dies R6); live-only-on-zero starves for a clean
-///    poll under heavy ambient (the leg dies R3); quiescence-gating
-///    (`KTOT` stable across reads) never observes quiescence under
-///    continuous writers (same R3 death — and the afalg leg hammers
-///    foreign traffic across the whole capture by design). No sound
-///    mid-session gap rule exists that also decides live under ambient
-///    traffic (spike §5.4); the fix2 report proposes the exact spike
-///    §5(d) amendment text instead (gap + reconcile evaluated at
-///    terminal quiescence, P2B failing the session closed).
+///    observation is tear-or-loss indistinguishable under concurrent writers
+///    (any op landing between the KAGG walk and the KTOT fold inflates it — the
+///    userspace order is walk-then-fold in `kcrypto_snapshot.rs:
+///    snapshot_rows_with_drain`, so tear only ever inflates, never hides: a
+///    zero gap proves clean, but a nonzero gap proves nothing). Hence every
+///    candidate gap rule breaks under ambient: refuse-on-nonzero false-refuses
+///    on tear (the afalg leg dies R6); live-only-on-zero starves for a clean
+///    poll under heavy ambient (the leg dies R3); quiescence-gating (`KTOT`
+///    stable across reads) never observes quiescence under continuous writers
+///    (same R3 death — and the afalg leg hammers foreign traffic across the
+///    whole capture by design). No sound mid-session gap rule exists that also
+///    decides live under ambient traffic; the fix2 report proposes the exact
+///    spike §5(d) amendment text instead (gap + reconcile evaluated at terminal
+///    quiescence, P2B failing the session closed).
 /// 2. Counted data needs no gap. Spills happen ONLY on absent-key
 ///    insert (`crates/bpf-kcrypto/src/bin/kcrypto.rs: observe` —
 ///    totals first, then update-or-insert, `overflow_path` only when
@@ -1369,9 +1367,9 @@ enum TallyVerdict {
     TotalsMissing,
 }
 
-/// Pure verdict over one tally (spike §4: R2/R5a/R5b are cumulative — never
-/// heal — so they fire the poll they appear; at own==32 the full judge is
-/// total — pass or sticky-refuse, never retry).
+/// Pure verdict over one tally (R2/R5a/R5b are cumulative — never heal — so
+/// they fire the poll they appear; at own==32 the full judge is total — pass or
+/// sticky-refuse, never retry).
 fn verdict_on_tally(tally: &CanaryTally) -> TallyVerdict {
     if tally.counted() > CANARY_OPS {
         return TallyVerdict::Refuse(format!(

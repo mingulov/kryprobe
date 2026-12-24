@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Lifecycle-backed workload-report-v4 suite (v0.5.0 Phase 1 round 2,
-//! tier-2 finding T2): the submit-pinned `TfmMeta` carried by a decoded
-//! lifecycle observation reaches versioned v4 output — stored bytes,
-//! replay, and human render — with the lifecycle boundary declared in
-//! the v4 schema/validator/codec. Measured zero stays known, a
-//! successful setkey stays successful, and an unbound row renders
-//! unknown with a named reason (never fabricated). Aggregate rows
+//! Lifecycle-backed workload-report-v4 suite (v0.5.0 Phase 1 round 2): the
+//! submit-pinned `TfmMeta` carried by a decoded lifecycle observation reaches
+//! versioned v4 output — stored bytes, replay, and human render — with the
+//! lifecycle boundary declared in the v4 schema/validator/codec. Measured zero
+//! stays known, a successful setkey stays successful, and an unbound row
+//! renders unknown with a named reason (never fabricated). Aggregate rows
 //! without a proven transform association stay explicitly unknown.
 
 use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState};
@@ -104,8 +103,8 @@ fn lifecycle_boundary_refuses_under_frozen_versions() {
     .expect("v4 lifecycle assembles");
     let mut value = report.to_json_value();
     value["boundary"] = serde_json::json!("banana");
-    // M1 (round-3): exactly one finding — the string-only check must
-    // not fall through to the v3 subset and double-report.
+    // M1: exactly one finding — the string-only check must not fall through to
+    // the v3 subset and double-report.
     assert_eq!(
         workload_v4::validate_workload_v4(&value).len(),
         1,
@@ -146,12 +145,11 @@ fn v3_bytes_with_lifecycle_boundary_refuse_on_replay() {
 
 #[test]
 fn aggregate_rows_without_lifecycle_evidence_stay_explicitly_unknown() {
-    // No attach: the aggregate row keeps its absent-default unknown
-    // (named missing-lifetime reason) — distinguishable from the
-    // lifecycle unbound reason and from measured zero.
-    // Tier-2 U1: the api-return boundary pairs with the
-    // api-returns profile (the helper's request-lifecycle default
-    // would now refuse as incoherent).
+    // No attach: the aggregate row keeps its absent-default unknown (named
+    // missing-lifetime reason) — distinguishable from the lifecycle unbound
+    // reason and from measured zero. The api-return boundary pairs with the
+    // api-returns profile (the helper's request-lifecycle default would now
+    // refuse as incoherent).
     let mut aggregate_input = input(
         vec![scaffold_row(7, 43812, 1000)],
         ReportVersion::V4,
@@ -181,8 +179,8 @@ fn rng_reset_row() -> ReportRowInput {
 
 #[test]
 fn rng_reset_replays_under_api_return() {
-    // Tier-2 U1 named coverage: RNG reset is honest api-return
-    // evidence and replays clean under its own boundary/profile.
+    // Named coverage: RNG reset is honest api-return evidence and replays clean
+    // under its own boundary/profile.
     let mut api_input = input(
         vec![rng_reset_row()],
         ReportVersion::V4,
@@ -277,8 +275,8 @@ fn rng_reset_relabeled_as_lifecycle_refuses_everywhere() {
 
 #[test]
 fn profile_boundary_coherence_refuses_at_assembly() {
-    // Tier-2 U1: mismatched pairs and lifecycle rows carrying
-    // API-return-only operations refuse typed at assembly.
+    // Mismatched pairs and lifecycle rows carrying API-return-only operations
+    // refuse typed at assembly.
     let cases: Vec<(String, ObservationBoundary, Vec<ReportRowInput>)> = vec![
         // api-returns profile under the lifecycle boundary.
         (

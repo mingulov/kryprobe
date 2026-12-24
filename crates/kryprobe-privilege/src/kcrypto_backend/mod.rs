@@ -346,12 +346,11 @@ pub(crate) fn btf_unsupported(err: &BtfError) -> BackendError {
     ))
 }
 
-/// One configured point as `name=load-word` for error detail.
-/// A skipped (`Missing`) point maps back to its symbol through
-/// the coverage (tier-1 MJ-1, mirroring the doctor/audit
-/// vocabulary): a drifted hook reads
-/// `program=incompatible:reason`, never the `program=missing`
-/// mislabel. Without a coverage the word stays plain.
+/// One configured point as `name=load-word` for error detail. A skipped
+/// (`Missing`) point maps back to its symbol through the coverage (mirroring
+/// the doctor/audit vocabulary): a drifted hook reads
+/// `program=incompatible:reason`, never the `program=missing` mislabel. Without
+/// a coverage the word stays plain.
 fn point_word(point: &ConfiguredPoint, coverage: Option<&HookCoverage>) -> String {
     let load = match &point.load {
         PointStatus::Loaded { .. } => match &point.attach {
@@ -405,9 +404,9 @@ pub(crate) fn configured_error_to_backend(err: ConfiguredError) -> BackendError 
             BackendError::Denied(DeniedReason::with_detail("kcrypto_attach_setup", &detail))
         }
         ConfiguredError::NoPointAttached { points } => {
-            // Fail-soft coverage for the drift mapping above (tier-1
-            // MJ-1): a failed BTF re-read on this error path keeps
-            // the words plain rather than refusing the diagnosis.
+            // Fail-soft coverage for the drift mapping above: a failed BTF
+            // re-read on this error path keeps the words plain rather than
+            // refusing the diagnosis.
             let coverage = resolve_hook_coverage().ok();
             let detail = points_summary(&points, coverage.as_ref());
             // Vacuous `all` on an empty vec yields Unsupported: no point
@@ -1287,9 +1286,9 @@ mod tests {
 
     #[test]
     fn kdrop_site_names_pin_eight() {
-        // Fix wave (G-C1): the KDROPS site order is a BPF/userspace
-        // contract — index order pins exactly (destroy is separately
-        // keyed: it always skips via C7, never a loss signal).
+        // The KDROPS site order is a BPF/userspace contract — index order pins
+        // exactly (destroy is separately keyed: it always skips via C7, never a
+        // loss signal).
         assert_eq!(
             KDROP_SITES,
             [
@@ -1777,14 +1776,13 @@ mod tests {
                 return;
             }
         };
-        // Total-refusal skips (tier-1 round-14 U-MINOR-3, same
-        // production-refusal class as U-MAJOR-2): production
-        // refuses the session on `NoPointAttached`, total
-        // per-point load refusal (`Load(LoadFailed)`), map-creation
-        // denial (`Load(MapFailed)`), and bringup failure
-        // (`Resolve`) — so the hammer skips, never fails.
-        // `Configure` (production `Internal`), `SessionBusy`, and
-        // structural `Load` variants still fail loudly below.
+        // Total-refusal skips (same production-refusal class as U-MAJOR-2):
+        // production refuses the session on `NoPointAttached`, total per-point
+        // load refusal (`Load(LoadFailed)`), map-creation denial
+        // (`Load(MapFailed)`), and bringup failure (`Resolve`) — so the hammer
+        // skips, never fails. `Configure` (production `Internal`),
+        // `SessionBusy`, and structural `Load` variants still fail loudly
+        // below.
         let sensor = match crate::btf_resolve::load_kcrypto_configured(&object) {
             Ok(sensor) => sensor,
             Err(crate::btf_resolve::ConfiguredError::NoPointAttached { points }) => {

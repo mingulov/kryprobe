@@ -164,10 +164,9 @@ impl Resolver {
                 assoc.evidence = AttributionEvidence::unresolved(Relationship::HookContext);
             }
         }
-        // Defense in depth (R2 D01): the frozen entry point already
-        // honors an explicit file `stale` status, so this downgrade is
-        // a post-merge no-op — kept so a stale file can never surface
-        // as asserted through this path.
+        // Defense in depth: the frozen entry point already honors an explicit
+        // file `stale` status, so this downgrade is a post-merge no-op — kept
+        // so a stale file can never surface as asserted through this path.
         honor_explicit_stale(&mut response, effective);
         self.upgrade_unresolved(&mut response, &host_kernel, clock, start_ns, now_ns);
         truncate_to_budget(&mut response)?;
@@ -707,10 +706,10 @@ mod tests {
 
     #[test]
     fn explicit_file_stale_is_honored_despite_overlap() {
-        // R2 D01: the frozen entry point honors an explicit file `stale`
-        // status whatever the validity (overlap, absence, or coverage);
-        // the helper downgrade converges with that ruling and is now a
-        // no-op on this path (kept as defense in depth).
+        // The frozen entry point honors an explicit file `stale` status
+        // whatever the validity (overlap, absence, or coverage); the helper
+        // downgrade converges with that ruling and is now a no-op on this path
+        // (kept as defense in depth).
         let fixture = TFixture::create("file-stale");
         let live = fixture.cgroup_dir("live");
         for validity in [None, Some(ValidityInterval::monotonic(1500, 2500))] {

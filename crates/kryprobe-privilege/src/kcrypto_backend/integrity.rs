@@ -63,9 +63,9 @@ pub(crate) fn integrity_for_counts(
     Ok(IntegritySummary {
         ring_reservation_failures: u64::from(drops),
         state_insert_failures: who_drops,
-        // Tier-2 C5: queued omissions ride their own counter —
-        // an omission attempts no insertion, so folding it into
-        // `state_insert_failures` would misreport it.
+        // Queued omissions ride their own counter — an omission attempts no
+        // insertion, so folding it into `state_insert_failures` would misreport
+        // it.
         queued_attribution_omissions: queued_omissions,
         // Queue refusal belongs to the shared transport feed.
         user_queue_drops: 0,

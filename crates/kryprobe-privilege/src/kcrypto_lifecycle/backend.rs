@@ -372,10 +372,9 @@ struct LifecycleEnvelope {
     tfm_flags: Option<u32>,
     tfm_flags_state: Option<String>,
     setkey_presence: Option<String>,
-    /// Capture-carried accounting tuple (round-3 I1 proven
-    /// pairing): `Some` exactly when all five `pair_*` words ride
-    /// the envelope as numbers; `None` when capture proved no
-    /// tuple (all absent/null — pre-pairing envelopes included).
+    /// Capture-carried accounting tuple: `Some` exactly when all five `pair_*`
+    /// words ride the envelope as numbers; `None` when capture proved no tuple
+    /// (all absent/null — pre-pairing envelopes included).
     pairing: Option<(u64, u64, u32, u32, u64)>,
 }
 
@@ -573,11 +572,10 @@ fn parse_lifecycle_envelope(payload: &[u8]) -> Result<LifecycleEnvelope, Backend
             "tfm_flags/tfm_flags_state/setkey_presence incoherent".to_owned(),
         ));
     }
-    // Pairing tuple (round-3 I1): optional like the tfm words
-    // (absent/null on pre-pairing envelopes), but all-or-nothing —
-    // a partial tuple is a half-proved association and refuses;
-    // the report layer never completes it by guessing. Zero
-    // components are data (unreadable-context populations).
+    // Pairing tuple: optional like the tfm words (absent/null on pre-pairing
+    // envelopes), but all-or-nothing — a partial tuple is a half-proved
+    // association and refuses; the report layer never completes it by guessing.
+    // Zero components are data (unreadable-context populations).
     let pair_word = |key: &str| -> Result<Option<u64>, BackendError> {
         match obj.get(key) {
             None | Some(serde_json::Value::Null) => Ok(None),
@@ -716,12 +714,11 @@ pub fn lifecycle_event(record: &RequestRecord) -> (RawEventHeader, Vec<u8>) {
     lifecycle_event_paired(record, None)
 }
 
-/// [`lifecycle_event`] with a capture-proved accounting tuple
-/// (round-3 I1): `Some` writes all five `pair_*` words (the
-/// observation's proven row association, exact accounting-key
-/// equality downstream); `None` writes the all-null unclaimed
-/// shape. Production capture fills this only when the submit edge
-/// carried the tuple — absent stays absent, never guessed.
+/// [`lifecycle_event`] with a capture-proved accounting tuple: `Some` writes
+/// all five `pair_*` words (the observation's proven row association, exact
+/// accounting-key equality downstream); `None` writes the all-null unclaimed
+/// shape. Production capture fills this only when the submit edge carried the
+/// tuple — absent stays absent, never guessed.
 #[must_use]
 pub fn lifecycle_event_paired(
     record: &RequestRecord,
@@ -1203,10 +1200,9 @@ mod tests {
 
     #[test]
     fn w2_every_kernel_loss_class_lands_somewhere() {
-        // Round-2 (sol-M5/astra-M6): each LLOSS class maps to exactly
-        // one integrity field — reserve→ring, disabled/badkey/noslot→
-        // state inserts (evidence that failed to enter backend
-        // state), fret→unmatched returns (return observed, value
+        // Each LLOSS class maps to exactly one integrity field — reserve→ring,
+        // disabled/badkey/noslot→ state inserts (evidence that failed to enter
+        // backend state), fret→unmatched returns (return observed, value
         // unreadable). Nothing silent, nothing double-counted.
         let integrity = integrity_for_lifecycle(&ledger_with([7, 1, 2, 3, 4], [0; 2]), 0);
         assert_eq!(integrity.ring_reservation_failures, 7);
@@ -1261,9 +1257,9 @@ mod tests {
 
     #[test]
     fn w9_prog_miss_deltas_land_in_state_inserts() {
-        // Round-9 (sol/astra-Major 1): per-program recursion-miss
-        // session deltas attest in state inserts (the kernel skipped
-        // whole runs — refused-to-record); zero deltas add nothing.
+        // Per-program recursion-miss session deltas attest in state inserts
+        // (the kernel skipped whole runs — refused-to-record); zero deltas add
+        // nothing.
         use crate::kcrypto_lifecycle::view::ProgMissDelta;
         let mut ledger = ledger_with([0; 5], [0; 2]);
         ledger.prog_misses = vec![
@@ -1352,8 +1348,8 @@ mod tests {
 
     #[test]
     fn w3_output_omissions_land_in_budget_omissions() {
-        // Round-3 (sol/astra-M3): driver-reported cap drops surface
-        // as `budget_omissions` — counted, never silently omitted.
+        // Driver-reported cap drops surface as `budget_omissions` — counted,
+        // never silently omitted.
         let integrity = integrity_for_lifecycle(&ledger_with([0; 5], [0; 2]), 41);
         assert_eq!(integrity.budget_omissions, 41);
         let backend = LifecycleBackend::new();

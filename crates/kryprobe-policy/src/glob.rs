@@ -7,16 +7,14 @@
 //! byte, never part of a multi-byte sequence unsafely (a literal
 //! multi-byte char still matches itself byte for byte).
 
-/// Returns true when `pattern` matches every non-empty text
-/// (tier-1 round-11: the decidable universal-`driver_not` half of
-/// [`crate::eval::rule_unsatisfiable`]): no literal bytes, at
-/// least one `*`, and at most one `?`. Each `?` consumes exactly
-/// one byte while `*` spans any run, so such a pattern matches a
-/// string iff the string is at least as long as the `?` count —
-/// with ≤1 `?` that is every non-empty string. Sufficient and
-/// exact for the literal-free shape; patterns with literals are
-/// never universal (the literal must occur), so this returns
-/// false for them.
+/// Returns true when `pattern` matches every non-empty text (the decidable
+/// universal-`driver_not` half of [`crate::eval::rule_unsatisfiable`]): no
+/// literal bytes, at least one `*`, and at most one `?`. Each `?` consumes
+/// exactly one byte while `*` spans any run, so such a pattern matches a string
+/// iff the string is at least as long as the `?` count — with ≤1 `?` that is
+/// every non-empty string. Sufficient and exact for the literal-free shape;
+/// patterns with literals are never universal (the literal must occur), so this
+/// returns false for them.
 #[must_use]
 pub fn matches_all_nonempty(pattern: &str) -> bool {
     let mut stars = 0u32;
@@ -110,8 +108,8 @@ mod tests {
 
     #[test]
     fn universal_over_nonempty() {
-        // Tier-1 round-11: no literals + ≥1 star + ≤1 `?` spans
-        // every non-empty string; anything else misses some.
+        // No literals + ≥1 star + ≤1 `?` spans every non-empty string; anything
+        // else misses some.
         for universal in ["*", "**", "*?*", "?*", "*?", "***?***"] {
             assert!(
                 super::matches_all_nonempty(universal),

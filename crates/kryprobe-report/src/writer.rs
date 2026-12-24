@@ -210,8 +210,8 @@ pub enum SessionWriteError {
     AlreadyStarted,
     /// A record was emitted after the receipt (the receipt is last).
     Finished,
-    /// `session_start` was offered a payload schema other than the
-    /// supported payload-v1/payload-v2 pins (tier-2 U2).
+    /// `session_start` was offered a payload schema other than the supported
+    /// payload-v1/payload-v2 pins.
     UnsupportedPayloadSchema,
     /// An observation's `record` fails payload validation or
     /// contradicts the stream's pinned payload schema (nested
@@ -420,10 +420,9 @@ impl SessionWriter {
         if self.started {
             return Err(SessionWriteError::AlreadyStarted);
         }
-        // Tier-2 U2: the payload pin versions the envelope —
-        // payload-v1 rides envelope v1 (the released pairing),
-        // payload-v2 rides envelope v2. Anything else refuses
-        // before the stream opens.
+        // The payload pin versions the envelope — payload-v1 rides envelope v1
+        // (the released pairing), payload-v2 rides envelope v2. Anything else
+        // refuses before the stream opens.
         let (envelope_schema, pin) = match payload_schema {
             KCRYPTO_LIFECYCLE_V1 => (KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1),
             KCRYPTO_LIFECYCLE_V2 => (KCRYPTO_LIFECYCLE_SESSION_V2, KCRYPTO_LIFECYCLE_V2),

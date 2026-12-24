@@ -57,17 +57,15 @@ fn read_policy_capped(policy: &Path) -> Result<String, String> {
         .map_err(|err| format!("check: cannot read policy {}: {err}", policy.display()))
 }
 
-/// Live-policy preflight (D4.5, MUST 5): reject kernel-crypto deny
-/// rules the live capture can never evaluate, BEFORE attachment.
-/// `executed` needs proved completion and no live row can satisfy
-/// it (the api-returns profile observes returns, never completion)
-/// — on the scoped lane (no coverage dimensions) permitting it
-/// would certify unprovable absence as `Clean`; on the system-wide
-/// lane the same rule would read exit-3 `Inconclusive`, and the
-/// refusal keeps the sharper exit-2 usage error. `report` rules
-/// skip the gate (tier-1 MN-3): they never affect a verdict.
-/// Runs after parse, before any capture — bad policy stays a usage
-/// error (exit 2) on every lane.
+/// Live-policy preflight (D4.5, MUST 5): reject kernel-crypto deny rules the
+/// live capture can never evaluate, BEFORE attachment. `executed` needs proved
+/// completion and no live row can satisfy it (the api-returns profile observes
+/// returns, never completion) — on the scoped lane (no coverage dimensions)
+/// permitting it would certify unprovable absence as `Clean`; on the
+/// system-wide lane the same rule would read exit-3 `Inconclusive`, and the
+/// refusal keeps the sharper exit-2 usage error. `report` rules skip the gate:
+/// they never affect a verdict. Runs after parse, before any capture — bad
+/// policy stays a usage error (exit 2) on every lane.
 fn preflight_live_policy(policy: &Policy) -> Result<(), String> {
     for rule in &policy.rules {
         if rule.source == "kernel-crypto"
@@ -361,9 +359,8 @@ mod tests {
     use super::*;
     use crate::fixtures::*;
 
-    // Preflight-only fixture (tier-1 MINOR): `stage: executed` is
-    // refused by `run()` before capture — finish_check tests must
-    // never exercise the evaluator on it.
+    // Preflight-only fixture: `stage: executed` is refused by `run()` before
+    // capture — finish_check tests must never exercise the evaluator on it.
     fn deny_md5_executed() -> Policy {
         parse_policy(
             r#"{"version": 1, "rules": [{"id": "no-kernel-md5", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "md5"}, "decision": "deny"}]}"#,
@@ -385,9 +382,9 @@ mod tests {
         .expect("clean policy parses")
     }
 
-    // Returned-phase scoped fixture (tier-1 MINOR): the shared
-    // `workload_outcome` rows are Completed-phase; the evaluator
-    // fixtures below agree with the supported `returned` stage.
+    // Returned-phase scoped fixture: the shared `workload_outcome` rows are
+    // Completed-phase; the evaluator fixtures below agree with the supported
+    // `returned` stage.
     fn workload_outcome_returned() -> LiveOutcome {
         let mut outcome = workload_outcome();
         for obs in &mut outcome.observations {
@@ -397,8 +394,8 @@ mod tests {
     }
 
     fn md5_outcome() -> LiveOutcome {
-        // Returned-phase rows (tier-1 MINOR): the evaluator fixtures
-        // agree with the supported `returned` stage above.
+        // Returned-phase rows: the evaluator fixtures agree with the supported
+        // `returned` stage above.
         let mut sk = agg_obs(
             1, "skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process", 3, 300, 3, 0, 0,
         );
@@ -444,11 +441,10 @@ mod tests {
 
     #[test]
     fn live_preflight_rejects_executed_before_attachment() {
-        // D4.5 (MUST 5): kernel-crypto `executed` refuses (names the
-        // rule); other stages and foreign sources pass preflight
-        // (foreign sources stay post-capture inconclusive, D4).
-        // `report` rules skip the gate (tier-1 MN-3): dropping the
-        // `Decision::Deny` conjunct must fail this test.
+        // D4.5 (MUST 5): kernel-crypto `executed` refuses (names the rule);
+        // other stages and foreign sources pass preflight (foreign sources stay
+        // post-capture inconclusive, D4). `report` rules skip the gate:
+        // dropping the `Decision::Deny` conjunct must fail this test.
         let err = preflight_live_policy(&deny_md5_executed()).expect_err("executed refuses");
         assert!(err.contains("no-kernel-md5"), "rule named: {err}");
         assert!(err.contains("executed"), "stage named: {err}");
@@ -507,7 +503,7 @@ mod tests {
         let stdout = String::from_utf8(stdout).expect("utf-8");
         assert_eq!(stdout, "VIOLATION rule=no-kernel-md5 observations=1\n");
         let stderr = String::from_utf8(stderr).expect("utf-8");
-        // kp2 §13 row 12: the detail names algorithm/driver/context/evidence.
+        // Row 12: the detail names algorithm/driver/context/evidence.
         for marker in [
             "algorithm='md5'",
             "driver='md5-generic'",

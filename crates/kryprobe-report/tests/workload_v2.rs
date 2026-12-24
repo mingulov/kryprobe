@@ -140,9 +140,8 @@ fn matching_violation_binds_selector_to_forbidden_row() {
 
 #[test]
 fn fixtures_use_native_context_codes_and_ordered_starts() {
-    // Round-2: native context codes are proc=0, kthread=1 (softirq=2 is
-    // reserved, never emitted); process starts never exceed the capture
-    // end.
+    // Native context codes are proc=0, kthread=1 (softirq=2 is reserved, never
+    // emitted); process starts never exceed the capture end.
     for name in [
         "complete-raw-ids.json",
         "asserted-metadata.json",
@@ -195,9 +194,9 @@ fn fixtures_use_native_context_codes_and_ordered_starts() {
 
 #[test]
 fn asserted_fixture_bindings_cover_capture() {
-    // Round-3: every Asserted/Verified fixture binding must cover the
-    // counted capture interval it claims. Pins the asserted-metadata +
-    // matching-violation window repair.
+    // Every Asserted/Verified fixture binding must cover the counted capture
+    // interval it claims. Pins the asserted-metadata + matching-violation
+    // window repair.
     for name in ["asserted-metadata.json", "matching-violation.json"] {
         let v = load_fixture(name);
         let start: u64 = v["interval"]["start_ns"]

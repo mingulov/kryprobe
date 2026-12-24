@@ -16,9 +16,8 @@ use std::path::{Path, PathBuf};
 const CAP_SYS_ADMIN: u32 = 21;
 
 /// Mint target: `--bin` or the current exe (`/proc/self/exe` via
-/// [`std::env::current_exe`]), always canonicalized (L-SEC-03):
-/// symlinks resolve to the real binary (never the link), and
-/// nonexistent paths are invalid input.
+/// [`std::env::current_exe`]), always canonicalized: symlinks resolve to the
+/// real binary (never the link), and nonexistent paths are invalid input.
 fn mint_target(bin: Option<&Path>) -> Result<PathBuf, String> {
     match bin {
         Some(path) => std::fs::canonicalize(path)
@@ -30,9 +29,9 @@ fn mint_target(bin: Option<&Path>) -> Result<PathBuf, String> {
     }
 }
 
-/// Mint identity gate (L-SEC-03): granting file caps to anything but
-/// the running kryprobe binary needs explicit `--force`. Pure over
-/// canonical paths for unit tests; unresolvable self fails closed.
+/// Mint identity gate: granting file caps to anything but the running kryprobe
+/// binary needs explicit `--force`. Pure over canonical paths for unit tests;
+/// unresolvable self fails closed.
 fn check_mint_identity(target: &Path, current: Option<&Path>, force: bool) -> Result<(), String> {
     if force {
         return Ok(());

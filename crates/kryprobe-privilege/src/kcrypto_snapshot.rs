@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! kcrypto snapshot rows: map walk + row codec + ring drain (K2 Task 1).
+//! kcrypto snapshot rows: map walk + row codec + ring drain.
 //!
 //! Data foundation for Task 2's backend: [`snapshot_rows`] walks the K1
 //! sensor maps (`KAGG` full walk + percpu [`fold_vagg`], `KTOT`,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K5 Task 3: kcrypto attribution offset resolution (live BTF, unprivileged).
+//! Kcrypto attribution offset resolution (live BTF, unprivileged).
 //!
 //! `resolve_kcrypto_offsets` reads `/sys/kernel/btf/vmlinux` (world-readable;
 //! no caps) and resolves the 7 K5 attribution offsets the BPF parent/params

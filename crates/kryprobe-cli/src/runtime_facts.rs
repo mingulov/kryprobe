@@ -278,9 +278,9 @@ mod tests {
 
     #[test]
     fn fips_read_matches_proc_contents() {
-        // Live read against independently read file contents (tier-1:
-        // the old matches-all-three-variants assert could not fail).
-        // `fips_enabled` is a boot-time constant, so no TOCTOU.
+        // Live read against independently read file contents (the old
+        // matches-all-three-variants assert could not fail). `fips_enabled` is
+        // a boot-time constant, so no TOCTOU.
         let expected = match std::fs::read_to_string("/proc/sys/crypto/fips_enabled") {
             Ok(text) => match text.trim() {
                 "1" => FipsState::Enabled,

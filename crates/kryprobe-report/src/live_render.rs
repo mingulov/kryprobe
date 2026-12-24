@@ -165,8 +165,8 @@ fn row_key(obs: &NativeObservation) -> RowKey<'_> {
     }
 }
 
-/// kp2 §8 trailer order over the canonical dimensions (1B-M3):
-/// merged pairs stay adjacent so the shared token emits once.
+/// Trailer order over the canonical dimensions (1B-M3): merged pairs stay
+/// adjacent so the shared token emits once.
 const KP2_ORDER: [kryprobe_core::evidence::CoverageDimension; 8] = {
     use kryprobe_core::evidence::CoverageDimension as D;
     [
@@ -181,14 +181,13 @@ const KP2_ORDER: [kryprobe_core::evidence::CoverageDimension; 8] = {
     ]
 };
 
-/// kp2 §8 trailer dimensions in kp2 order: `attach` (attachment,
-/// object_discovery), `operation` (target_population — the observed op
-/// surface), `capture-integrity` (aggregate_counts, detailed_events),
-/// `completion` (completion — the closed window attests temporal
-/// coverage, so `temporal` is never emitted alone), `attribution`
-/// (attribution), `correlation` (passthrough — no kp2 §8 counterpart).
-/// Empty ⟺ every dimension complete (interval end with the contract held
-/// is COMPLETE, never PARTIAL).
+/// Trailer dimensions in kp2 order: `attach` (attachment, object_discovery),
+/// `operation` (target_population — the observed op surface),
+/// `capture-integrity` (aggregate_counts, detailed_events), `completion`
+/// (completion — the closed window attests temporal coverage, so `temporal` is
+/// never emitted alone), `attribution` (attribution), `correlation`
+/// (passthrough — no kp2 §8 counterpart). Empty ⟺ every dimension complete
+/// (interval end with the contract held is COMPLETE, never PARTIAL).
 #[must_use]
 pub fn trailer_dims(coverage: &CoverageSummary) -> Vec<&'static str> {
     let weak = |status: CoverageStatus| status != CoverageStatus::CompleteForDeclaredBoundary;
@@ -686,24 +685,22 @@ pub fn render_lifecycle_histograms(obs: &[NativeObservation]) -> String {
     text
 }
 
-/// Renders observations + coverage: header + one row per
-/// (family, op, algorithm, driver) + `TOTAL(api-returns)` + the WHO
-/// attribution block + the lifecycle block (request-lifecycle rows
-/// only; empty when the session captured none) + the lifecycle
-/// histogram block (latency + size distributions over every row;
-/// empty when the session captured none) + the `COMPLETE` /
-/// `PARTIAL: <dims>` trailer. Latest wins per full row key
-/// (cumulative snapshots), then classes/contexts sum; idents never
-/// render as rows; `TOTAL(api-returns)` comes from the latest totals
-/// carrier (column sums when totals are absent — the coverage
-/// trailer separately attests the gap). A lifecycle render skips
-/// the agg section entirely (no header, no `TOTAL(api-returns)` —
-/// the LIFECYCLE block is the totals carrier there); idle
-/// api-returns keeps its zero table. The caller passes the session
-/// profile (`is_lifecycle`) — row presence cannot identify it (a
-/// zero-row lifecycle session has no rows to infer from — codex T1
-/// MAJOR). No filter line (unfiltered sessions keep their exact
-/// bytes — use [`render_watch_tables_filtered`] for filtered views).
+/// Renders observations + coverage: header + one row per (family, op,
+/// algorithm, driver) + `TOTAL(api-returns)` + the WHO attribution block + the
+/// lifecycle block (request-lifecycle rows only; empty when the session
+/// captured none) + the lifecycle histogram block (latency + size distributions
+/// over every row; empty when the session captured none) + the `COMPLETE` /
+/// `PARTIAL: <dims>` trailer. Latest wins per full row key (cumulative
+/// snapshots), then classes/contexts sum; idents never render as rows;
+/// `TOTAL(api-returns)` comes from the latest totals carrier (column sums when
+/// totals are absent — the coverage trailer separately attests the gap). A
+/// lifecycle render skips the agg section entirely (no header, no
+/// `TOTAL(api-returns)` — the LIFECYCLE block is the totals carrier there);
+/// idle api-returns keeps its zero table. The caller passes the session profile
+/// (`is_lifecycle`) — row presence cannot identify it (a zero-row lifecycle
+/// session has no rows to infer from). No filter line (unfiltered sessions keep
+/// their exact bytes — use [`render_watch_tables_filtered`] for filtered
+/// views).
 #[must_use]
 pub fn render_watch_tables(
     observations: &[NativeObservation],
@@ -744,14 +741,12 @@ pub fn render_watch_tables_filtered(
     )
 }
 
-/// Filtered watch tables with caller-supplied extra trailer tokens
-/// (P2D fix1, tier-2 finding 2): `extra_trailer` joins
-/// non-coverage verdict inputs into the human trailer — the live
-/// report passes `interrupted` and/or `session` so a SIGINT-cut
-/// window or a failed session/v1 terminal never prints COMPLETE.
-/// [`trailer_dims`] stays the kp2-coverage-only vocabulary the JSON
-/// `missing` array shares; these tokens ride the human trailer
-/// only. Empty renders byte-identically to
+/// Filtered watch tables with caller-supplied extra trailer tokens:
+/// `extra_trailer` joins non-coverage verdict inputs into the human trailer —
+/// the live report passes `interrupted` and/or `session` so a SIGINT-cut window
+/// or a failed session/v1 terminal never prints COMPLETE. [`trailer_dims`]
+/// stays the kp2-coverage-only vocabulary the JSON `missing` array shares;
+/// these tokens ride the human trailer only. Empty renders byte-identically to
 /// [`render_watch_tables_filtered`].
 #[must_use]
 pub fn render_watch_tables_filtered_trailer_extra(
@@ -789,13 +784,12 @@ pub fn render_watch_tables_filtered_trailer_extra(
         .or_default()
         .add(acc);
     }
-    // The session profile (codex T1 MAJOR, replacing the Tier-1
-    // MAJOR row inference): a lifecycle render carries no agg
-    // evidence, so the agg section (header + TOTAL(api-returns))
-    // is skipped — the LIFECYCLE block below is the totals carrier
-    // there. Row presence cannot drive this: a zero-row lifecycle
-    // session would otherwise print an api-returns total. Idle
-    // api-returns (no observations at all) keeps its zero table.
+    // The session profile (replacing the Tier-1 MAJOR row inference): a
+    // lifecycle render carries no agg evidence, so the agg section (header +
+    // TOTAL(api-returns)) is skipped — the LIFECYCLE block below is the totals
+    // carrier there. Row presence cannot drive this: a zero-row lifecycle
+    // session would otherwise print an api-returns total. Idle api-returns (no
+    // observations at all) keeps its zero table.
     let mut text = String::new();
     if !is_lifecycle {
         text.push_str(HEADER);

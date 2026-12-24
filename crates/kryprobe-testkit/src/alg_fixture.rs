@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Committed AF_ALG traffic fixture (K1 Task 2): exact-count crypto ops.
+//! Committed AF_ALG traffic fixture: exact-count crypto ops.
 //!
 //! Rust port of the K0 spike `.artifacts/k0/alg_fixture.c` (same socket
 //! choreography, same key/IV/plaintext bytes, same ground-truth counts)
@@ -296,14 +296,14 @@ pub struct BurstCounts {
     pub secs: u64,
 }
 
-/// Canary key (K1 Task 3): 16B AES key carrying the `KPROBE-CANARY`
-/// marker, so the privileged `canary_kcrypto` suite can byte-scan every
-/// map + ring dump for leaked key bytes (kp2 §9 never-list tripwire).
+/// Canary key: 16B AES key carrying the `KPROBE-CANARY` marker, so the
+/// privileged `canary_kcrypto` suite can byte-scan every map + ring dump for
+/// leaked key bytes.
 pub const CANARY_KEY: &[u8; 16] = b"KPROBE-CANARY-K!";
-/// Canary IV (K1 Task 3): same tripwire for the IV bytes (the brief
-/// mandates key + plaintext; the IV rides the same marker free).
+/// Canary IV: same tripwire for the IV bytes (the brief mandates key +
+/// plaintext; the IV rides the same marker free).
 pub const CANARY_IV: &[u8; 16] = b"KPROBE-CANARY-IV";
-/// Canary plaintext (K1 Task 3): 32B input carrying the marker.
+/// Canary plaintext: 32B input carrying the marker.
 pub const CANARY_PT: &[u8; 32] = b"KPROBE-CANARY-PT-BUFFER-01234567";
 /// Canary AEAD tag (R2-04): 16B tag carrying the marker — a
 /// decrypt leg fed this tag must fail `EBADMSG` (proving the
@@ -376,9 +376,8 @@ pub fn skcipher_decrypt_once_with(
     Ok(out)
 }
 
-/// Canary `skcipher` roundtrip (K1 Task 3): same choreography as
-/// [`skcipher_roundtrip`], but key, IV, and plaintext are the
-/// `KPROBE-CANARY-*` markers above.
+/// Canary `skcipher` roundtrip: same choreography as [`skcipher_roundtrip`],
+/// but key, IV, and plaintext are the `KPROBE-CANARY-*` markers above.
 pub fn skcipher_canary_roundtrip(alg: &str, ops: u64) -> Result<CipherCounts, FixtureError> {
     skcipher_roundtrip_with(alg, ops, CANARY_KEY, CANARY_IV, CANARY_PT)
 }

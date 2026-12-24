@@ -2761,17 +2761,15 @@ fn lc_keymat(test: &str, prereq: &str) -> Option<LcKeymat> {
     Some(km)
 }
 
-/// Recognized prerequisite-absence exit codes for the H2LC
-/// keyctl sign script (tier-1 R2-I1, malfunction-as-skip class —
-/// mirror of the canary `h2_keyctl_prereq_reason`). The sign leg
-/// stages exactly two typed sentinels (`|| exit 14` padd,
-/// `|| exit 17` sign), and docs/development.md
-/// (`keyutils-working-pkey`) env-skips exactly these host shapes. No
-/// other code is recognized here: 15/16/18 belong to the canary
-/// scripts' encrypt/decrypt/verify stages, never to this leg, so
-/// they stay loud. Returns the lane log reason for a recognized
-/// code, `None` for anything else (sh errors, keyctl usage
-/// failures — all breakage, never a skip).
+/// Recognized prerequisite-absence exit codes for the H2LC keyctl sign script
+/// (malfunction-as-skip class — mirror of the canary
+/// `h2_keyctl_prereq_reason`). The sign leg stages exactly two typed sentinels
+/// (`|| exit 14` padd, `|| exit 17` sign), and docs/development.md
+/// (`keyutils-working-pkey`) env-skips exactly these host shapes. No other code
+/// is recognized here: 15/16/18 belong to the canary scripts'
+/// encrypt/decrypt/verify stages, never to this leg, so they stay loud. Returns
+/// the lane log reason for a recognized code, `None` for anything else (sh
+/// errors, keyctl usage failures — all breakage, never a skip).
 fn h2lc_keyctl_prereq_reason(code: i32) -> Option<&'static str> {
     match code {
         14 => Some("padd failed (needs pkcs8_key_parser / session keyring)"),
@@ -2780,12 +2778,11 @@ fn h2lc_keyctl_prereq_reason(code: i32) -> Option<&'static str> {
     }
 }
 
-/// Classified H2LC keyctl session outcome (R2-I1, mirrors
-/// `H2KeyctlOutcome`): success passes through, `PrereqAbsent`
-/// carries the env-gate reason, and `UnexpectedFailure` carries the
-/// raw status text for the loud lane-FAIL line — a crash/signal/
-/// unrecognized exit is NEVER a skip (`scripts/root-tests.py` refuses
-/// every other skip text).
+/// Classified H2LC keyctl session outcome (mirrors `H2KeyctlOutcome`): success
+/// passes through, `PrereqAbsent` carries the env-gate reason, and
+/// `UnexpectedFailure` carries the raw status text for the loud lane-FAIL line
+/// — a crash/signal/ unrecognized exit is NEVER a skip (`scripts/root-tests.py`
+/// refuses every other skip text).
 enum H2lcKeyctlOutcome {
     Success,
     PrereqAbsent(&'static str),
@@ -2834,9 +2831,9 @@ fn h2lc_raw_carries_bytes_trips_on_exact_needles() {
 
 #[test]
 fn h2lc_keyctl_outcome_recognized_absent_is_skip_shaped() {
-    // R2-I1 no-over-fix control: the sign leg's own stage
-    // sentinels (14 padd, 17 sign) still classify prereq-absent
-    // (the marker path), through REAL child statuses.
+    // No-over-fix control: the sign leg's own stage sentinels (14 padd, 17
+    // sign) still classify prereq-absent (the marker path), through REAL child
+    // statuses.
     for code in [14, 17] {
         let out = std::process::Command::new("sh")
             .args(["-c", &format!("exit {code}")])
@@ -2856,12 +2853,11 @@ fn h2lc_keyctl_outcome_recognized_absent_is_skip_shaped() {
 
 #[test]
 fn h2lc_keyctl_outcome_crash_and_stray_nonzero_stay_loud() {
-    // Tier-1 R2-I1 replay: a crashing oracle child (SIGSEGV, the
-    // simulated crash) and a nonzero outside the recognized set must
-    // NEVER classify prereq-absent — both stay loud (lane FAIL,
-    // never skip). 15/16/18 are stray HERE (canary-only stages —
-    // this leg stages no encrypt/decrypt/verify), so they stay loud
-    // too.
+    // Replay: a crashing oracle child (SIGSEGV, the simulated crash) and a
+    // nonzero outside the recognized set must NEVER classify prereq-absent —
+    // both stay loud (lane FAIL, never skip). 15/16/18 are stray HERE
+    // (canary-only stages — this leg stages no encrypt/decrypt/verify), so they
+    // stay loud too.
     let segv = std::process::Command::new("sh")
         .args(["-c", "kill -11 $$"])
         .output()
@@ -3030,11 +3026,10 @@ fn lifecycle_canary_extended_markers() {
                 return;
             }
         };
-        // R2-I1: the exit classifies (canary I-2 mirror) — a
-        // RECOGNIZED prerequisite absence (the 14/17 stage
-        // sentinels) prints the exact env-gate marker, while a
-        // crash, signal death, or unrecognized nonzero prints the
-        // loud `SKIP:` lane-FAIL line (fail, never skip).
+        // The exit classifies (canary I-2 mirror) — a RECOGNIZED prerequisite
+        // absence (the 14/17 stage sentinels) prints the exact env-gate marker,
+        // while a crash, signal death, or unrecognized nonzero prints the loud
+        // `SKIP:` lane-FAIL line (fail, never skip).
         println!(
             "keyctl session rc={} stdout={:?} stderr={:?}",
             out.status,

@@ -81,14 +81,13 @@ impl std::fmt::Display for SessionBusy {
 
 impl std::error::Error for SessionBusy {}
 
-/// Process-wide live profile + holder count (round-1 sol-M5/astra-M8:
-/// no CROSS-PROFILE capture — the two profiles never capture together
-/// in one process). `ApiReturns` holders share (aggregate concurrency
-/// is unchanged by design — each session brings up its own sensor and
-/// observes the same machine-wide calls through its own ledger), but
-/// `RequestLifecycle` is single-owner (H5: a second lifecycle sensor
-/// would double-capture through retired trampolines). The count
-/// releases the process when the last holder of a profile drops.
+/// Process-wide live profile + holder count (no CROSS-PROFILE capture — the two
+/// profiles never capture together in one process). `ApiReturns` holders share
+/// (aggregate concurrency is unchanged by design — each session brings up its
+/// own sensor and observes the same machine-wide calls through its own ledger),
+/// but `RequestLifecycle` is single-owner (H5: a second lifecycle sensor would
+/// double-capture through retired trampolines). The count releases the process
+/// when the last holder of a profile drops.
 static LIVE_PROFILE: std::sync::Mutex<(Option<LifecycleProfile>, usize)> =
     std::sync::Mutex::new((None, 0));
 
@@ -493,10 +492,9 @@ pub fn missing_required_points(statuses: &[(&str, &PointStatus)]) -> Vec<String>
     out
 }
 
-/// Build the required-edge gate refusal: when a missing section failed
-/// to LOAD, its typed error (errno + verifier tail) surfaces with the
-/// section bound into the stage — never flattened into a shape
-/// refusal (round-1 sol-m10/astra-m10). Shape-only misses (no load
+/// Build the required-edge gate refusal: when a missing section failed to LOAD,
+/// its typed error (errno + verifier tail) surfaces with the section bound into
+/// the stage — never flattened into a shape refusal. Shape-only misses (no load
 /// attempted) stay [`LoaderError::BadObject`].
 #[must_use]
 pub fn required_gate_error(
@@ -628,9 +626,9 @@ pub fn validate_lifecycle_config(magic: u32, version: u32, flags: u32) -> Result
     Ok(())
 }
 
-/// LCFG value width: the read-back buffer must hold exactly this many
-/// bytes (the manifest `LCFG.value_size`; a short buffer is a kernel
-/// overwrite of the stack tail — round-1 sol-M1/astra-M1).
+/// LCFG value width: the read-back buffer must hold exactly this many bytes
+/// (the manifest `LCFG.value_size`; a short buffer is a kernel overwrite of the
+/// stack tail).
 pub const LCFG_VALUE_LEN: usize = 112;
 
 /// Full read-back refusal: length plus every config word.

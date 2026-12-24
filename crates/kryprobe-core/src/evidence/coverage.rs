@@ -112,7 +112,7 @@ impl CoverageDimension {
         }
     }
 
-    /// kp2 §8 trailer token (merged pairs share one token:
+    /// Trailer token (merged pairs share one token:
     /// `attachment`+`object_discovery` → `attach`,
     /// `aggregate_counts`+`detailed_events` → `capture-integrity`).
     #[must_use]

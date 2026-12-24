@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K5 Task 5: CLI surface integration tests (WHO block, policy keys,
-//! token verb, doctor probe). Hermetic and unprivileged unless noted;
-//! the root-only mint check refuses an unsafe temporary target. The
-//! positive capability roundtrip is in the privileged live lane.
+//! CLI surface integration tests (WHO block, policy keys, token verb, doctor
+//! probe). Hermetic and unprivileged unless noted; the root-only mint check
+//! refuses an unsafe temporary target. The positive capability roundtrip is in
+//! the privileged live lane.
 
 use kryprobe_core::enums::{BackendId, CallKind, CoverageStatus, EvidencePhase, OperationClass};
 use kryprobe_core::evidence::{

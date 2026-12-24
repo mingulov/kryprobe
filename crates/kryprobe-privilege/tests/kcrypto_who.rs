@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K5 Task 4: who-row decode + stack symbolizer + latency surfacing.
+//! Who-row decode + stack symbolizer + latency surfacing.
 //!
 //! Unprivileged: the symbolizer is pure over fixture text, who decode is
 //! pure over a hand-built [`WhoSnapshot`](kryprobe_privilege::kcrypto_backend::WhoSnapshot),
@@ -334,8 +334,7 @@ fn k5_who_row_omit_key_set_when_unresolved() {
 
 #[test]
 fn k5_who_row_first_errno_rule() {
-    // Tier-2 MAJOR#4 (retires Task 2 review M-1): the BPF gates KERR
-    // on ERR verdicts, so EVERY negative renders — including
+    // The BPF gates KERR on ERR verdicts, so EVERY negative renders — including
     // -EINPROGRESS (-115) and -EBUSY (-16), which now reach KERR
     // only as terminal sync-leg errors, never as queued returns.
     for (input, expected) in [
@@ -802,11 +801,10 @@ impl SimAttrLoss {
 }
 
 /// Caller-attribution verdict mirror (`kryprobe-cli/src/live.rs`
-/// `session_coverage` in its `queued_omissions == 0` domain:
-/// `Partial` iff `who_drops > 0`, else
-/// `CompleteForDeclaredBoundary`. The product also goes
-/// `Partial` on nonzero queued omissions (tier-2 C6); every
-/// call site here folds who-only sims, so the mirror agrees.
+/// `session_coverage` in its `queued_omissions == 0` domain: `Partial` iff
+/// `who_drops > 0`, else `CompleteForDeclaredBoundary`. The product also goes
+/// `Partial` on nonzero queued omissions; every call site here folds who-only
+/// sims, so the mirror agrees.
 fn attribution_is_partial(who_drops: u64) -> bool {
     who_drops > 0
 }

@@ -49,7 +49,7 @@ pub(crate) fn build_bpf() -> i32 {
         return 1;
     }
     for component in ["rustfmt", "clippy"] {
-        // BP-M1: the lint gates need these components on the pinned nightly.
+        // The lint gates need these components on the pinned nightly.
         let probe = if component == "rustfmt" {
             "fmt"
         } else {
@@ -124,14 +124,14 @@ fn check_stack(object: &std::path::Path) -> Result<(), String> {
     ))
 }
 
-/// Lint budget (BP-M1): fmt is instant; clippy cold-compiles under
-/// nightly — 600s bounds a pathological hang, loudly (no retry: a
-/// lint failure is a verdict, not a flake).
+/// Lint budget: fmt is instant; clippy cold-compiles under nightly — 600s
+/// bounds a pathological hang, loudly (no retry: a lint failure is a verdict,
+/// not a flake).
 const LINT_TIMEOUT_SECS: u64 = 600;
 
-/// fmt and clippy under the pinned nightly (BP-M1). No `--all-targets`:
-/// the crate is bin-only `no_std` (test targets cannot build there —
-/// `can't find crate for test`).
+/// fmt and clippy under the pinned nightly. No `--all-targets`: the crate is
+/// bin-only `no_std` (test targets cannot build there — `can't find crate for
+/// test`).
 fn lint_bpf(root: &std::path::Path, channel: &str) -> i32 {
     let workdir = root.join(CRATE);
     let target_dir = workdir.join("target");
@@ -170,7 +170,7 @@ fn build_one(root: &std::path::Path, channel: &str, bin: &str, out: &str) -> i32
     // never redirect compilation while we read an older per-crate object.
     let target_dir = workdir.join("target");
     let target_dir = target_dir.to_string_lossy();
-    // BP-M2: the committed lockfiles are authoritative, like every host lane.
+    // The committed lockfiles are authoritative, like every host lane.
     let argv: &[&str] = &[
         "run",
         channel,

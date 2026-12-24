@@ -157,15 +157,13 @@ pub(crate) fn audit_point_word(point: &ConfiguredPoint, coverage: &HookCoverage)
     crate::cmd_doctor::point_word(point)
 }
 
-/// Attach-audit hook words (D4.2): the retained per-point
-/// outcomes ([`audit_point_word`] each) followed by the
-/// unvalidated symbols with no retained point
-/// (`symbol=missing` / `symbol=incompatible:reason`, kernel
-/// symbol names, core list order then route list order). A
-/// symbol already named by a point word (tier-1 round-9
-/// MINOR: the point word carries the same fate — a skipped
-/// point reads `program=missing`, a drifted one
-/// `program=incompatible:reason`) is not listed twice.
+/// Attach-audit hook words (D4.2): the retained per-point outcomes
+/// ([`audit_point_word`] each) followed by the unvalidated symbols with no
+/// retained point (`symbol=missing` / `symbol=incompatible:reason`, kernel
+/// symbol names, core list order then route list order). A symbol already named
+/// by a point word (the point word carries the same fate — a skipped point
+/// reads `program=missing`, a drifted one `program=incompatible:reason`) is not
+/// listed twice.
 fn audit_hook_words(points: &[ConfiguredPoint], coverage: &HookCoverage) -> Vec<String> {
     use kryprobe_privilege::btf_resolve::{core_symbol_for_program, route_symbol_for_program};
     let mut words: Vec<String> = points
@@ -816,14 +814,12 @@ pub struct LifecycleTotals {
 }
 
 impl LifecycleTotals {
-    /// Copies terminal totals out of the session ledger plus the
-    /// driver's own close stats. `kernel_loss` takes session DELTAS
-    /// (post minus pre-arm baseline), never absolutes. Every loss
-    /// counter the coverage path counts rides along (P6-N5):
-    /// program-miss deltas, all transform loss fields, the
-    /// transport residual, and the close-backlog byte measurement
-    /// (P6r2-N1: its own honestly-labeled stage) — the envelope's
-    /// global loss evidence.
+    /// Copies terminal totals out of the session ledger plus the driver's own
+    /// close stats. `kernel_loss` takes session DELTAS (post minus pre-arm
+    /// baseline), never absolutes. Every loss counter the coverage path counts
+    /// rides along (P6-N5): program-miss deltas, all transform loss fields, the
+    /// transport residual, and the close-backlog byte measurement (its own
+    /// honestly-labeled stage) — the envelope's global loss evidence.
     #[must_use]
     pub fn from_ledger(
         ledger: &LifecycleLedger,
@@ -832,13 +828,12 @@ impl LifecycleTotals {
         unknown_terminals: u64,
         backlog_bytes: u64,
     ) -> Self {
-        // The transport residual, exactly as the coverage path
-        // computes it (accepted minus consumed, reserve, and noslot —
-        // the accounting equation broke) — UNEXPLAINED under ANY
-        // backlog (P6r2-N1: bytes can never exonerate edge counts).
-        // The backlog measurement rides alongside as its own
-        // honestly-labeled bytes stage, never folded into the
-        // residual and never zeroing it.
+        // The transport residual, exactly as the coverage path computes it
+        // (accepted minus consumed, reserve, and noslot — the accounting
+        // equation broke) — UNEXPLAINED under ANY backlog (bytes can never
+        // exonerate edge counts). The backlog measurement rides alongside as
+        // its own honestly-labeled bytes stage, never folded into the residual
+        // and never zeroing it.
         let agg_sum: u64 = ledger
             .agg_accepted
             .iter()
@@ -1557,12 +1552,11 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
             .counters
             .push(counter("uncovered:aggregate_snapshot_not_quiescent", 1));
     }
-    // Tier-2 C6: EITHER attribution-loss signal weakens the
-    // dimension — insert failures (`who_drops`) or deliberate
-    // queued omissions (`queued_omissions`). Checking only
-    // `who_drops` claimed complete attribution while omissions
-    // went uncovered (the report gap emission keys off this
-    // status, so `Partial` surfaces the gap).
+    // EITHER attribution-loss signal weakens the dimension — insert failures
+    // (`who_drops`) or deliberate queued omissions (`queued_omissions`).
+    // Checking only `who_drops` claimed complete attribution while omissions
+    // went uncovered (the report gap emission keys off this status, so
+    // `Partial` surfaces the gap).
     let mut attribution = dim(if m.who_drops > 0 || m.queued_omissions > 0 {
         CoverageStatus::Partial
     } else {
@@ -1765,10 +1759,9 @@ fn lifecycle_coverage(
         .saturating_sub(hits_sum)
         .saturating_sub(ledger.kernel_loss[0])
         .saturating_sub(ledger.kernel_loss[4]);
-    // A clean transport needs BOTH a zero residual and an empty
-    // close ring (P6r2-N1: backlog bytes never explain edge counts —
-    // the two ride as separate honest counters below, and either
-    // nonzero flips `Partial`).
+    // A clean transport needs BOTH a zero residual and an empty close ring
+    // (backlog bytes never explain edge counts — the two ride as separate
+    // honest counters below, and either nonzero flips `Partial`).
     let transport_clean = ring_drops == 0
         && ledger.retained_dropped == 0
         && close.backlog_bytes == 0
@@ -2689,12 +2682,11 @@ pub(crate) enum WorkloadJoinOutcome {
     AttributionUnavailable(String),
 }
 
-/// Whether a refused `KCTX` walk is fence-shaped (tier-2 P2W
-/// M10): the backend refuses through a pending/unproven fence with
-/// exactly these two static reasons. Every other walk failure (a
-/// structural map-read failure, an unconfigured sensor, …) is NOT
-/// fence-shaped — it keeps the pre-fix1 `Unusable` (exit 4) path,
-/// never the exit-3 attribution path.
+/// Whether a refused `KCTX` walk is fence-shaped: the backend refuses through a
+/// pending/unproven fence with exactly these two static reasons. Every other
+/// walk failure (a structural map-read failure, an unconfigured sensor, …) is
+/// NOT fence-shaped — it keeps the pre-fix1 `Unusable` (exit 4) path, never the
+/// exit-3 attribution path.
 fn is_fence_shaped_ctx_refusal(err: &BackendError) -> bool {
     matches!(
         err,
@@ -2921,9 +2913,8 @@ fn drive_session_inner(
     let mut coverage = session_coverage(&SessionMeasurements {
         attached_points,
         expected_points,
-        // Taken at the start and passed down (tier-1 MN-2): a new BTF
-        // read at the end could fail soft to no gaps, and so upgrade
-        // the attachment to Complete.
+        // Taken at the start and passed down: a new BTF read at the end could
+        // fail soft to no gaps, and so upgrade the attachment to Complete.
         gaps,
         totals_present: terminal.snapshot.totals.is_some(),
         ktot_gap: gap,
@@ -3054,10 +3045,9 @@ const LIFECYCLE_DRAIN_ROUNDS_PER_TICK: u32 = 8;
 /// O(flood).
 const LIFECYCLE_OBSERVATION_CAP: usize = 100_000;
 
-/// Window stop reason recorded when the observation cap ends the
-/// lifecycle loop early (P2D fix1, tier-2 finding 3): teardown-only
-/// omissions (records dropped by the stop-phase drains after the
-/// loop already broke) never wear this label.
+/// Window stop reason recorded when the observation cap ends the lifecycle loop
+/// early: teardown-only omissions (records dropped by the stop-phase drains
+/// after the loop already broke) never wear this label.
 const LIFECYCLE_CAP_STOP_REASON: &str = "observation_cap";
 
 /// Stop-phase in-flight drain budget (P7-N5 phase 2): at most 8
@@ -3285,10 +3275,9 @@ fn drive_lifecycle_session_inner(
             sensor.wait_for_activity(max_wait, !window_quiet)?;
         }
     }
-    // P2D fix1 (tier-2 finding 3): the observation cap ends the
-    // loop above (via `stopped`) — record that HERE, before the
-    // teardown drains below can add their own omissions (those are
-    // teardown-only and must not wear the cap label).
+    // The observation cap ends the loop above (via `stopped`) — record that
+    // HERE, before the teardown drains below can add their own omissions (those
+    // are teardown-only and must not wear the cap label).
     let cap_stopped = omitted.get() > 0;
     // Observing -> Quiescing: the loop stopped taking new work.
     hop(controller, SessionState::Quiescing, "lifecycle quiesce")?;
@@ -4456,14 +4445,12 @@ fn run_live_session_inner(
             canary::CompletionRoute::for_receipt(canary_receipt.as_ref())?,
         )?;
         outcome.workload_preflight = workload_preflight;
-        // M1 workload join: the post-finish `KCTX` walk (same frozen
-        // maps) meets the terminal
-        // natives. A refused walk on a decided gated session fails
-        // the attribution while the session survives (tier-2 P2W
-        // finding 2); any other unreadable walk is unusable capture
-        // (no rows, no report — zero rows would fabricate); an
-        // inconsistent join is internal. Bounded and separate from
-        // BPF drain/stop (the drain stopped inside the session
+        // M1 workload join: the post-finish `KCTX` walk (same frozen maps)
+        // meets the terminal natives. A refused walk on a decided gated session
+        // fails the attribution while the session survives; any other
+        // unreadable walk is unusable capture (no rows, no report — zero rows
+        // would fabricate); an inconsistent join is internal. Bounded and
+        // separate from BPF drain/stop (the drain stopped inside the session
         // above).
         if cfg.workload {
             // M1 terminal miss account (finding C4): consumed BEFORE
@@ -4482,17 +4469,15 @@ fn run_live_session_inner(
                 reconcile.kernel_misses = measured_misses(&misses);
             }
             outcome.workload_misses = Some(misses);
-            // Tier-2 P2W finding 2 (narrowed by M10): the walk
-            // result joins through the shared helper — a
-            // FENCE-SHAPED refused walk on a DECIDED gated
-            // session (the gate reached the measurement tail, so
-            // a v1 will persist below) fails the attribution
-            // while the session survives; the gated finish exits
-            // 3 with a diagnostic. The error stays TYPED into
-            // the join (the fence kind is decided there, before
-            // any string rendering); the fence restriction
-            // stands: never read through a pending/unproven
-            // fence — fail the attribution, not the session.
+            // P2W finding 2 (narrowed by M10): the walk result joins through
+            // the shared helper — a FENCE-SHAPED refused walk on a DECIDED
+            // gated session (the gate reached the measurement tail, so a v1
+            // will persist below) fails the attribution while the session
+            // survives; the gated finish exits 3 with a diagnostic. The error
+            // stays TYPED into the join (the fence kind is decided there,
+            // before any string rendering); the fence restriction stands: never
+            // read through a pending/unproven fence — fail the attribution, not
+            // the session.
             let walk = concrete.session_ctx_rows(generation);
             let retain_session = gated && canary_receipt.is_some();
             match join_workload_capture(outcome.workload_terminal.as_ref(), walk, retain_session)? {
@@ -4738,9 +4723,9 @@ mod tests {
             attach,
             serde_json::json!({"audit": "attach", "attached": 9, "expected": 9})
         );
-        // Tier-1 MINOR: the failure fallback carries its reason —
-        // distinguishable from the lifecycle shape (no `hooks` key
-        // by design) and from the hook-words line.
+        // The failure fallback carries its reason — distinguishable from the
+        // lifecycle shape (no `hooks` key by design) and from the hook-words
+        // line.
         let unavailable: serde_json::Value =
             serde_json::from_str(&audit_attach_line_unavailable(9, 9, "generation mismatch"))
                 .expect("unavailable line parses");
@@ -4811,12 +4796,11 @@ mod tests {
 
     #[test]
     fn audit_words_map_drifted_points_via_coverage() {
-        // Tier-1 MINOR: a skipped point whose symbol drifted reads
-        // `program=incompatible:reason` (mapped back through the
-        // coverage, mirroring the doctor detail) — never the
-        // `program=missing` mislabel. Tier-1 round-9 MINOR: the
-        // symbol word is then redundant, so the audit lists the
-        // hook once (point word only).
+        // A skipped point whose symbol drifted reads
+        // `program=incompatible:reason` (mapped back through the coverage,
+        // mirroring the doctor detail) — never the `program=missing` mislabel.
+        // The symbol word is then redundant, so the audit lists the hook once
+        // (point word only).
         let words = audit_hook_words(
             &[ConfiguredPoint {
                 name: "kcrypto_aeaddec".to_owned(),
@@ -5513,10 +5497,9 @@ mod tests {
 
     #[test]
     fn coverage_either_attribution_loss_marks_partial() {
-        // Tier-2 C6: insert failures AND queued omissions each
-        // weaken attribution to `Partial` with their magnitude
-        // kept (either alone suffices; both zero stays
-        // `CompleteForDeclaredBoundary` per the healthy test).
+        // Insert failures AND queued omissions each weaken attribution to
+        // `Partial` with their magnitude kept (either alone suffices; both zero
+        // stays `CompleteForDeclaredBoundary` per the healthy test).
         for (who_drops, queued_omissions) in [(1, 0), (0, 3), (2, 4)] {
             let mut m = measurements();
             m.who_drops = who_drops;
@@ -5959,13 +5942,12 @@ mod tests {
 
     #[test]
     fn from_ledger_backlog_never_exonerates_residual() {
-        // P6r2-N1 (coordinator-authorized pin update): backlog bytes
-        // can never exonerate edge counts (128 bytes cannot explain
-        // 73 112-byte edges, and framing is unobservable from
-        // userspace) — the residual rides UNEXPLAINED under ANY
-        // backlog, and the backlog measurement rides alongside as
-        // its own honestly-labeled stage (both count toward the
-        // clean rule, keeping `loss_total() == 0` honest).
+        // Backlog bytes can never exonerate edge counts (128 bytes cannot
+        // explain 73 112-byte edges, and framing is unobservable from
+        // userspace) — the residual rides UNEXPLAINED under ANY backlog, and
+        // the backlog measurement rides alongside as its own honestly-labeled
+        // stage (both count toward the clean rule, keeping `loss_total() == 0`
+        // honest).
         let mut ledger = lifecycle_ledger_clean();
         ledger.agg_accepted[0] = ledger.agg_accepted[0].saturating_add(9);
         let totals = LifecycleTotals::from_ledger(&ledger, [0; 5], 0, 0, 128);
@@ -5990,8 +5972,8 @@ mod tests {
 
     #[test]
     fn from_ledger_backlog_zero_branch_carries_residual_only() {
-        // P6r2-N1: the empty-ring branch — the residual rides alone
-        // and no backlog stage appears (zero stages stay absent).
+        // The empty-ring branch — the residual rides alone and no backlog stage
+        // appears (zero stages stay absent).
         let mut ledger = lifecycle_ledger_clean();
         ledger.agg_accepted[0] = ledger.agg_accepted[0].saturating_add(9);
         let totals = LifecycleTotals::from_ledger(&ledger, [0; 5], 0, 0, 0);
@@ -6010,10 +5992,10 @@ mod tests {
 
     #[test]
     fn from_ledger_lone_backlog_voids_clean() {
-        // P6r2-N1: backlog WITHOUT residual is still counted loss
-        // evidence (unmeasured-at-close bytes) — a lone nonzero
-        // backlog voids `loss_total() == 0`, matching the coverage
-        // flip (either nonzero flips `Partial`).
+        // Backlog WITHOUT residual is still counted loss evidence
+        // (unmeasured-at-close bytes) — a lone nonzero backlog voids
+        // `loss_total() == 0`, matching the coverage flip (either nonzero flips
+        // `Partial`).
         let ledger = lifecycle_ledger_clean();
         let totals = LifecycleTotals::from_ledger(&ledger, [0; 5], 0, 0, 128);
         assert_eq!(totals.transport_residual, 0);
@@ -6472,9 +6454,9 @@ mod tests {
 
     #[test]
     fn lifecycle_coverage_unjoined_returns_flip_correlation() {
-        // Round-3 minor: a lone tainted return (`unknown_invoc_returns`)
-        // or refused submit (`submit_refused`) is a failed join, so
-        // correlation must read `Partial` — never Complete.
+        // Minor: a lone tainted return (`unknown_invoc_returns`) or refused
+        // submit (`submit_refused`) is a failed join, so correlation must read
+        // `Partial` — never Complete.
         let interval = ValidityInterval {
             start_ns: 100,
             end_ns: Some(200),
@@ -6536,9 +6518,8 @@ mod tests {
 
     #[test]
     fn coverage_predrop_counters_ride_aggregate_counts() {
-        // Fix wave (G-C1): all 8 KDROPS sites surface as counters on
-        // aggregate_counts (always present — a missing counter would be
-        // silent), in KDROP_SITES order.
+        // All 8 KDROPS sites surface as counters on aggregate_counts (always
+        // present — a missing counter would be silent), in KDROP_SITES order.
         let mut m = measurements();
         m.drops = [1, 0, 0, 7, 0, 3, 0, 0];
         let counters = session_coverage(&m).aggregate_counts.counters;
@@ -6780,14 +6761,13 @@ mod tests {
         }
     }
 
-    /// Tier-2 P2W finding 2 (narrowed by M10): the post-finish
-    /// join fails the ATTRIBUTION (not the session) on a decided
-    /// gated session whose `KCTX` walk refused FENCE-SHAPED
-    /// (pending or unfenced — both tokens); a NON-fence walk
-    /// error (a structural map-read failure) on a decided session
-    /// keeps the pre-fix1 `Unusable` (exit 4) path, as do
-    /// ungated/stopped walks; missing terminal and inconsistent
-    /// join stay `Internal` (exit 1).
+    /// P2W finding 2 (narrowed by M10): the post-finish join fails the
+    /// ATTRIBUTION (not the session) on a decided gated session whose `KCTX`
+    /// walk refused FENCE-SHAPED (pending or unfenced — both tokens); a
+    /// NON-fence walk error (a structural map-read failure) on a decided
+    /// session keeps the pre-fix1 `Unusable` (exit 4) path, as do
+    /// ungated/stopped walks; missing terminal and inconsistent join stay
+    /// `Internal` (exit 1).
     #[test]
     fn workload_join_fails_attribution_not_session_when_decided() {
         use crate::workload::ParsedNative;

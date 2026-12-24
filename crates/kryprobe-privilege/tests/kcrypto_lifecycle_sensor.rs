@@ -191,10 +191,9 @@ fn finish_drains_pending_truthless() {
 
 #[test]
 fn f7_completed_retention_is_bounded_and_counted() {
-    // Round-1 (astra-M7) + design C12: every output queue has a
-    // configured bound. Past the ledger cap, completions stop being
-    // retained and count retained_dropped (explicit loss, never
-    // silent growth).
+    // Round-1 + design C12: every output queue has a configured bound. Past the
+    // ledger cap, completions stop being retained and count retained_dropped
+    // (explicit loss, never silent growth).
     let mut core = SensorCore::new(16, 16, 2, 8, 8, true);
     for i in 0..3u64 {
         let key = 0x1000 + i;
@@ -283,9 +282,9 @@ fn w8_ledger_carries_session_context() {
 
 #[test]
 fn w9_ledger_joins_prog_miss_deltas_from_absolutes() {
-    // Round-9 H2: the terminal ledger joins pre-arm and current
-    // per-program miss absolutes by section (the one join site) and
-    // carries the final absolutes for the canary's GO-baselines.
+    // The terminal ledger joins pre-arm and current per-program miss absolutes
+    // by section (the one join site) and carries the final absolutes for the
+    // canary's GO-baselines.
     use kryprobe_privilege::kcrypto_lifecycle::view::ProgMisses;
     let core = SensorCore::new(16, 16, 16, 8, 8, true);
     let base = vec![
@@ -340,8 +339,8 @@ fn w9_ledger_joins_prog_miss_deltas_from_absolutes() {
 
 #[test]
 fn w10_ledger_refuses_untrustworthy_miss_join() {
-    // Round-10 astra-Major: a backwards miss join refuses the
-    // terminal ledger (no ledger, no clean verdict — never zero).
+    // Astra-Major: a backwards miss join refuses the terminal ledger (no
+    // ledger, no clean verdict — never zero).
     use kryprobe_privilege::kcrypto_lifecycle::view::ProgMisses;
     let core = SensorCore::new(16, 16, 16, 8, 8, true);
     let base = vec![ProgMisses {
@@ -505,11 +504,10 @@ fn ingest_zero_word_op_voids_exact_reuse() {
 
 #[test]
 fn w7_fold_loss_lanes_sums_per_class_saturating() {
-    // Round-7: one `LLOSS` lane per program per class (an interrupt
-    // can run a different program on the same CPU mid-bump, so
-    // per-CPU alone lost updates). The fold sums the twenty-two
-    // hook lanes class-major, saturating — a saturated lane must
-    // not wrap the ledger.
+    // One `LLOSS` lane per program per class (an interrupt can run a different
+    // program on the same CPU mid-bump, so per-CPU alone lost updates). The
+    // fold sums the twenty-two hook lanes class-major, saturating — a saturated
+    // lane must not wrap the ledger.
     let mut lanes = [0u64; 110];
     lanes[0] = 1;
     lanes[1] = 2;
@@ -829,13 +827,12 @@ fn shared_release_retained_then_final_at_ingest() {
 
 #[test]
 fn invalid_authsize_records_failure_without_epoch_at_ingest() {
-    // T07-R2-04 sensor-facing invalid-authsize case (the round-2
-    // coverage note): an oversize setauthsize (errno -EINVAL)
-    // through the PRODUCTION ingest path. The observer must join
-    // the config onto the live generation (scalars recorded,
-    // failure classified) WITHOUT bumping the epoch — a rejected
-    // length changes nothing — while exact reuse stands (a
-    // classified failure is truth, not boundary uncertainty).
+    // T07-R2-04 sensor-facing invalid-authsize case: an oversize setauthsize
+    // (errno -EINVAL) through the PRODUCTION ingest path. The observer must
+    // join the config onto the live generation (scalars recorded, failure
+    // classified) WITHOUT bumping the epoch — a rejected length changes nothing
+    // — while exact reuse stands (a classified failure is truth, not boundary
+    // uncertainty).
     let frontend = 0xFFFF_8880_0000_1000u64;
     let stream = vec![
         tfm_record(

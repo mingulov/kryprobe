@@ -525,10 +525,10 @@ fn parser_inspect_case() {
     assert!(parsed(&["kryprobe", "inspect", "--pid", "1", "--bogus"]).is_err());
 }
 
-// ---------------------------------------------------------------------------
-// K3 Task 2: watch + live report renders (hand-fed outcomes, no privilege)
-// + binary behavior (unpriv exit-4 honesty, parse errors) + privileged
-// live proof (ignored, needs root).
+// -
+// Watch + live report renders (hand-fed outcomes, no privilege) + binary
+// behavior (unpriv exit-4 honesty, parse errors) + privileged live proof
+// (ignored, needs root).
 // ---------------------------------------------------------------------------
 
 use kryprobe_core::backend::BackendSummary;
@@ -1001,8 +1001,8 @@ fn who_display_filter_keeps_aggregate_totals_identical() {
         "identical TOTAL under filter"
     );
     assert_eq!(total_of(&plain), "TOTAL(api-returns) - - - 10 1000 10 0 0");
-    // Tier-1 MINOR: the comment promises identical aggregate ROWS
-    // too — pin the data line, not just the TOTAL.
+    // The comment promises identical aggregate ROWS too — pin the data line,
+    // not just the TOTAL.
     let data_line = "skcipher encrypt cbc(aes) aesni 10 1000 10 0 0";
     assert!(
         plain.contains(data_line) && filtered.contains(data_line),
@@ -1471,11 +1471,10 @@ fn check_executed_stage_exit2_case() {
 
 #[test]
 fn check_scoped_executed_stage_exit2_case() {
-    // Tier-1 MN-11: the refusal above fires on the scoped lane too,
-    // where the load-bearing behavior lives (the scoped evaluator
-    // has no coverage dimensions, so an `executed` deny would
-    // otherwise certify unprovable absence as Clean). Same
-    // unusable-lane setup — the preflight runs before any capture.
+    // The refusal above fires on the scoped lane too, where the load-bearing
+    // behavior lives (the scoped evaluator has no coverage dimensions, so an
+    // `executed` deny would otherwise certify unprovable absence as Clean).
+    // Same unusable-lane setup — the preflight runs before any capture.
     let scratch = check_scratch("check-exec-scoped");
     let dir = scratch.path();
     let policy = write_policy(dir, executed_policy_text());
@@ -1593,13 +1592,12 @@ fn check_live_violation_exit10_case() {
     if !lane_ready("check_live_violation_exit10_case") {
         return;
     }
-    // L4 F1 round 2 (tier-2 I2): bindability decides — no
-    // `/proc/crypto` listing gate (it bypassed the selector: md5
-    // absent from the listing skipped before sha256 was even tried,
-    // and before the panic arm). md5 when bindable (policy and
-    // traffic render exactly as before), else the FIPS-bindable
-    // sha256 alternate; neither bindable fails loud inside the
-    // selector (never a silent zero-coverage pass).
+    // L4 F1 round 2: bindability decides — no `/proc/crypto` listing gate (it
+    // bypassed the selector: md5 absent from the listing skipped before sha256
+    // was even tried, and before the panic arm). md5 when bindable (policy and
+    // traffic render exactly as before), else the FIPS-bindable sha256
+    // alternate; neither bindable fails loud inside the selector (never a
+    // silent zero-coverage pass).
     let trigger = select_violation_trigger(
         kryprobe_testkit::alg_fixture::hash_alg_available("md5"),
         kryprobe_testkit::alg_fixture::hash_alg_available("sha256"),
@@ -1647,7 +1645,7 @@ fn check_live_violation_exit10_case() {
     let stdout = stdout_of(&output);
     assert!(stdout.contains("VIOLATION"), "stdout: {stdout}");
     assert!(stdout.contains(trigger.rule_id), "stdout: {stdout}");
-    // kp2 §13 row 12: the detail names algorithm/driver/context/evidence.
+    // Row 12: the detail names algorithm/driver/context/evidence.
     let stderr = stderr_of(&output);
     for marker in ["algorithm=", "driver=", "context=", "evidence="] {
         assert!(stderr.contains(marker), "missing {marker}: {stderr}");

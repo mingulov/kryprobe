@@ -292,34 +292,28 @@ pub const LAGG_AEADDEC_RET: u32 = 21;
 /// name (the twin refuses one — the submit's admission owns the
 /// provenance).
 ///
-/// [`LEdge::invoc`] is the return-carried invocation identity
-/// (round-4 W4, race-hardened round-6 W6, lane-split round-7 W7,
-/// cookie-carried round-8 W8, 3-bit lanes T07.2, 4-bit lanes P5):
-/// every submit takes `(per-program per-CPU sequence << 18) |
-/// (lane << 14) | (cpu << 1)` from its own program's BPF `LCTR`
-/// lane (bit 0 reserved + always
-/// clear; 0 is never issued, it means "no invocation"); the entry
-/// run stores it in the kernel-zeroed per-call session cookie and
-/// the exit run of the SAME call reads the SAME cookie back. The
-/// decoder joins a return ONLY to an outstanding id with the SAME
-/// invocation — a lost return + lost submit can no longer alias one
-/// call's return onto another call's id, whatever the transport
-/// drops. Pairing soundness no longer depends on lossless delivery.
-/// The decoder additionally refuses malformed clean ids (0, or
-/// reserved-bit-set — `DecodeDrop::BadInvoc`); honest BPF never
-/// emits them.
+/// [`LEdge::invoc`] is the return-carried invocation identity (race-hardened
+/// round-6 W6, lane-split round-7 W7, cookie-carried round-8 W8, 3-bit lanes
+/// T07.2, 4-bit lanes P5): every submit takes `(per-program per-CPU sequence <<
+/// 18) | (lane << 14) | (cpu << 1)` from its own program's BPF `LCTR` lane (bit
+/// 0 reserved + always clear; 0 is never issued, it means "no invocation"); the
+/// entry run stores it in the kernel-zeroed per-call session cookie and the
+/// exit run of the SAME call reads the SAME cookie back. The decoder joins a
+/// return ONLY to an outstanding id with the SAME invocation — a lost return +
+/// lost submit can no longer alias one call's return onto another call's id,
+/// whatever the transport drops. Pairing soundness no longer depends on
+/// lossless delivery. The decoder additionally refuses malformed clean ids (0,
+/// or reserved-bit-set — `DecodeDrop::BadInvoc`); honest BPF never emits them.
 ///
 /// [`LEdge::invoc`] bit 0: reserved (W8 mints cookie ids with it
 /// clear — a pure validity check, not a state tag).
 pub const LEDGE_INVOC_POISON: u64 = 1;
 ///
-/// `Debug` is manual: [`LEdge::key`] and [`LEdge::tfm`] are raw
-/// kernel pointers and render as `<redacted>` (round-1
-/// sol-m9/astra-m9 — Debug output is a log surface and must keep
-/// the module's no-render promise).
-/// `invoc` is a counter, not an address, and renders plainly;
-/// `drv` renders (driver names are public inventory, not secrets);
-/// the metadata scalars render (lengths/flags/enums, never contents).
+/// `Debug` is manual: [`LEdge::key`] and [`LEdge::tfm`] are raw kernel pointers
+/// and render as `<redacted>` (Debug output is a log surface and must keep the
+/// module's no-render promise). `invoc` is a counter, not an address, and
+/// renders plainly; `drv` renders (driver names are public inventory, not
+/// secrets); the metadata scalars render (lengths/flags/enums, never contents).
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LEdge {

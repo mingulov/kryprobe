@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! kcrypto aggregate wire layouts (K1 Task 2): userspace mirrors of the
-//! BPF-side structs.
+//! kcrypto aggregate wire layouts: userspace mirrors of the BPF-side structs.
 //!
 //! Twin: `crates/bpf-kcrypto/src/bin/kcrypto.rs` (the BPF sensor owns the
 //! originals; this module mirrors field order, sizes, enum values, and
@@ -76,13 +75,12 @@ pub const KRES_QUEUED: u8 = 2;
 /// (there is no return value to classify).
 pub const KRES_UNOBSERVED: u8 = 3;
 
-// NOTE (tier-2 C3 license MAJOR): the shared verdict decisions
-// (`classify_sync_ret`, `nbytes_for_res`, `kerr_for_res`) lived
-// here until the C3 round — they now live in the GPL-2.0-only
-// `kryprobe-bpf-shared` crate (owner-approved option A), because
-// the GPL-2.0-only BPF objects inline them and v2-only/v3 are
-// incompatible. This module keeps the canonical `KRES_*` host
-// defs (twinned there, value-pinned there).
+// NOTE: the shared verdict decisions (`classify_sync_ret`, `nbytes_for_res`,
+// `kerr_for_res`) lived here until the C3 round — they now live in the
+// GPL-2.0-only `kryprobe-bpf-shared` crate (owner-approved option A), because
+// the GPL-2.0-only BPF objects inline them and v2-only/v3 are incompatible.
+// This module keeps the canonical `KRES_*` host defs (twinned there,
+// value-pinned there).
 
 /// Context `KAgg.ctx`: process context (no `PF_KTHREAD` on current).
 pub const KCTX_PROC: u8 = 0;
@@ -246,13 +244,11 @@ pub fn kattrloss_fold(values: &[u64]) -> u64 {
     total
 }
 
-/// `KQSKIP` slots: one per fexit program ordinal (tier-2 C5 —
-/// the queued-omission counter lives in its own
-/// `PerCpuArray<u64>` instead of sharing the `KATTRLOSS`
-/// insert-failure flag, so deliberate omissions and failed
-/// insertions stay distinguishable end to end).
-/// Disjoint per-program lanes (ADR-0013, same argument as
-/// [`KATTRLOSS_SLOTS`]).
+/// `KQSKIP` slots: one per fexit program ordinal (the queued-omission counter
+/// lives in its own `PerCpuArray<u64>` instead of sharing the `KATTRLOSS`
+/// insert-failure flag, so deliberate omissions and failed insertions stay
+/// distinguishable end to end). Disjoint per-program lanes (ADR-0013, same
+/// argument as [`KATTRLOSS_SLOTS`]).
 pub const KQSKIP_SLOTS: u32 = N_KPROGS;
 
 /// Fold `KQSKIP` lane values (CPU x program slots, plain
@@ -342,8 +338,8 @@ pub struct KConfig {
     pub gl_ok: u8,
     /// Reserved, zero.
     pub _pad4: [u8; 3],
-    /// `crypto_alg.cra_name` array extent in bytes, clamped to 128
-    /// (R5-M1: the BPF stops its alg probe read at this length).
+    /// `crypto_alg.cra_name` array extent in bytes, clamped to 128 (the BPF
+    /// stops its alg probe read at this length).
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` array extent in bytes, clamped
     /// to 128 (same R5-M1 read bound for the driver copy).
@@ -383,11 +379,11 @@ pub struct KConfig {
 }
 
 impl KConfig {
-    /// Manually-maintained field list (K1 Task 3 allowlist tripwire):
-    /// declaration order, pins `docs/kcrypto-capture-allowlist.md`
-    /// via `allowlist_field_set_matches_docs` (adding a field without
-    /// updating this list + the test + the doc fails the build —
-    /// deliberate friction, brief Step 2).
+    /// Manually-maintained field list: declaration order, pins
+    /// `docs/kcrypto-capture-allowlist.md` via
+    /// `allowlist_field_set_matches_docs` (adding a field without updating this
+    /// list + the test + the doc fails the build — deliberate friction, brief
+    /// Step 2).
     pub const FIELDS: &[&str] = &[
         "sk_req_base",
         "async_tfm",
@@ -526,10 +522,10 @@ impl Clone for KAgg {
 impl Copy for KAgg {}
 
 impl KAgg {
-    /// Manually-maintained field list (K1 Task 3 allowlist tripwire):
-    /// declaration order, pins `docs/kcrypto-capture-allowlist.md`
-    /// via `allowlist_field_set_matches_docs` (deliberate friction —
-    /// see [`KConfig::FIELDS`]).
+    /// Manually-maintained field list: declaration order, pins
+    /// `docs/kcrypto-capture-allowlist.md` via
+    /// `allowlist_field_set_matches_docs` (deliberate friction — see
+    /// [`KConfig::FIELDS`]).
     pub const FIELDS: &[&str] = &["fam", "op", "res", "ctx", "alg", "drv"];
 
     /// Sound unaligned field reads (packed: no direct borrows).
@@ -599,10 +595,10 @@ pub struct VAgg {
 }
 
 impl VAgg {
-    /// Manually-maintained field list (K1 Task 3 allowlist tripwire):
-    /// declaration order, pins `docs/kcrypto-capture-allowlist.md`
-    /// via `allowlist_field_set_matches_docs` (deliberate friction —
-    /// see [`KConfig::FIELDS`]).
+    /// Manually-maintained field list: declaration order, pins
+    /// `docs/kcrypto-capture-allowlist.md` via
+    /// `allowlist_field_set_matches_docs` (deliberate friction — see
+    /// [`KConfig::FIELDS`]).
     pub const FIELDS: &[&str] = &[
         "calls", "bytes", "ok", "errors", "queued", "first_ns", "last_ns", "lat",
     ];
@@ -610,13 +606,13 @@ impl VAgg {
 
 /// Ring control event (48B): references, never full identity.
 ///
-/// `key_hash` joins [`kcrypto_ident_hash`] over the `KAGG` row's `(fam,
-/// op, alg, drv)`; `val0` packs the attribution head (see
-/// [`kctl_pack_head`]) for filtering without a map join; `val1` packs the
-/// NUL-scanned name lengths (see [`kctl_pack_lens`]); `val2` carries the
-/// first-seen `now` (C5); `val3` is reserved zero. First-seen creates the
-/// `KAGG` row (full identity lives in the map); the ring carries the hash
-/// after. The ring is name-free by construction (kp2 §9 privacy).
+/// `key_hash` joins [`kcrypto_ident_hash`] over the `KAGG` row's `(fam, op,
+/// alg, drv)`; `val0` packs the attribution head (see [`kctl_pack_head`]) for
+/// filtering without a map join; `val1` packs the NUL-scanned name lengths (see
+/// [`kctl_pack_lens`]); `val2` carries the first-seen `now` (C5); `val3` is
+/// reserved zero. First-seen creates the `KAGG` row (full identity lives in the
+/// map); the ring carries the hash after. The ring is name-free by
+/// construction.
 ///
 /// Twin: `KCtl` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -639,10 +635,10 @@ pub struct KCtl {
 }
 
 impl KCtl {
-    /// Manually-maintained field list (K1 Task 3 allowlist tripwire):
-    /// declaration order, pins `docs/kcrypto-capture-allowlist.md`
-    /// via `allowlist_field_set_matches_docs` (deliberate friction —
-    /// see [`KConfig::FIELDS`]).
+    /// Manually-maintained field list: declaration order, pins
+    /// `docs/kcrypto-capture-allowlist.md` via
+    /// `allowlist_field_set_matches_docs` (deliberate friction — see
+    /// [`KConfig::FIELDS`]).
     pub const FIELDS: &[&str] = &["kind", "_p", "key_hash", "val0", "val1", "val2", "val3"];
 }
 
@@ -901,11 +897,10 @@ const FNV_BASIS: u64 = 14695981039346656037;
 /// FNV-1a 64 prime.
 const FNV_PRIME: u64 = 1099511628211;
 
-/// Zero the bytes at/after the first NUL in one 128B name (fix wave,
-/// G-I1): the userspace twins hash canonical streams, byte-identical
-/// to the BPF length-aware twins on every input (BPF mixes `byte &
-/// keep` per index with `keep = 0` past the NUL; this zeroes the same
-/// bytes, then the plain hash runs over the same stream).
+/// Zero the bytes at/after the first NUL in one 128B name: the userspace twins
+/// hash canonical streams, byte-identical to the BPF length-aware twins on
+/// every input (BPF mixes `byte & keep` per index with `keep = 0` past the NUL;
+/// this zeroes the same bytes, then the plain hash runs over the same stream).
 fn canon_words(words: &[u64; 16]) -> [u64; 16] {
     let mut bytes = [0u8; 128];
     for (w, word) in words.iter().enumerate() {
@@ -936,9 +931,9 @@ fn canon_words(words: &[u64; 16]) -> [u64; 16] {
 /// so first-seen fires once per `(fam, op, alg, drv)` (brief's `KIDN`
 /// contract; C5's "over KAgg key" names these identity fields).
 ///
-/// Names hash canonical (fix wave, G-I1): bytes past the first NUL mix
-/// as zero, so heap padding never splits an identity. Zero-padded
-/// inputs hash exactly as before (goldens hold).
+/// Names hash canonical: bytes past the first NUL mix as zero, so heap padding
+/// never splits an identity. Zero-padded inputs hash exactly as before (goldens
+/// hold).
 #[must_use]
 pub fn kcrypto_ident_hash(fam: u8, op: u8, alg: &[u64; 16], drv: &[u64; 16]) -> u64 {
     let mut hash = FNV_BASIS;
@@ -1004,9 +999,9 @@ pub fn setkey_ident_words(name: &str) -> [u64; 16] {
 /// is packed — same twin-shape adaptation as
 /// [`kcrypto_ident_hash`]/`ident_hash`).
 ///
-/// Names hash canonical (fix wave, G-I1): bytes past the first NUL mix
-/// as zero, so heap padding never splits an identity. Zero-padded
-/// inputs hash exactly as before (goldens hold).
+/// Names hash canonical: bytes past the first NUL mix as zero, so heap padding
+/// never splits an identity. Zero-padded inputs hash exactly as before (goldens
+/// hold).
 #[must_use]
 pub fn kh_of(fam: u8, op: u8, res: u8, ctx: u8, alg: &[u64; 16], drv: &[u64; 16]) -> u64 {
     let mut hash = FNV_BASIS;
@@ -1395,9 +1390,8 @@ mod tests {
 
     #[test]
     fn kqskip_fold_sums_exactly_and_saturates_only_at_max() {
-        // Tier-2 C5: the conservation oracle reconciles
-        // `KTOT == ΣKAGG + KQSKIP` against this fold, so it
-        // must be exact (no 255 cap, unlike `kattrloss_fold`).
+        // The conservation oracle reconciles `KTOT == ΣKAGG + KQSKIP` against
+        // this fold, so it must be exact (no 255 cap, unlike `kattrloss_fold`).
         assert_eq!(kqskip_fold(&[]), 0);
         assert_eq!(kqskip_fold(&[0, 0, 0]), 0);
         assert_eq!(kqskip_fold(&[1, 2, 300]), 303);
@@ -1708,8 +1702,8 @@ mod tests {
 
     #[test]
     fn twins_ignore_post_nul_padding() {
-        // Fix wave (G-I1): heap garbage past the NUL must not move the
-        // hashes — padded and garbage-suffixed names hash identically.
+        // Heap garbage past the NUL must not move the hashes — padded and
+        // garbage-suffixed names hash identically.
         let mut clean = [0u64; 16];
         clean[0] = u64::from_le_bytes(*b"sha256\0\0");
         let mut dirty = clean;
@@ -1962,9 +1956,8 @@ mod tests {
         assert_eq!(kctl_unpack_lens(kctl_pack_lens(0, 128)), (0, 128));
     }
 
-    // NOTE (tier-2 C3 license MAJOR): the verdict truth-table
-    // tests moved with their functions to `kryprobe-bpf-shared`
-    // (owner-approved option A) — see that crate.
+    // NOTE: the verdict truth-table tests moved with their functions to
+    // `kryprobe-bpf-shared` (owner-approved option A) — see that crate.
 
     #[test]
     fn vkeylen_codec_roundtrips_and_rejects_short() {

@@ -18,12 +18,11 @@ pub(crate) fn audit_attach_line(attached: usize, expected: usize) -> String {
     serde_json::json!({"audit": "attach", "attached": attached, "expected": expected}).to_string()
 }
 
-/// Attach audit with hook words unavailable (tier-1 MINOR): the
-/// counts line plus a `hooks_unavailable` reason — an api-returns
-/// session whose point read failed stays distinguishable from the
-/// lifecycle shape, which omits `hooks` by design. Gaining a key
-/// is contract-legal (audit shapes may gain keys). Pure over
-/// inputs for tests.
+/// Attach audit with hook words unavailable: the counts line plus a
+/// `hooks_unavailable` reason — an api-returns session whose point read failed
+/// stays distinguishable from the lifecycle shape, which omits `hooks` by
+/// design. Gaining a key is contract-legal (audit shapes may gain keys). Pure
+/// over inputs for tests.
 pub(crate) fn audit_attach_line_unavailable(
     attached: usize,
     expected: usize,

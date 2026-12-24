@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K1 Task 2: kcrypto sensor proof — parse shape, BTF resolution
-//! (unprivileged), and the privileged 9-point attach matrix.
+//! Kcrypto sensor proof — parse shape, BTF resolution (unprivileged), and the
+//! privileged 9-point attach matrix.
 //!
 //! Pure tests (parse, pin gate, resolver) run everywhere, including
 //! `cargo xtask check`. The two `#[ignore]`d lane tests need root +
@@ -333,10 +333,9 @@ fn btf_available() -> bool {
 
 #[test]
 fn core_symbols_partition_live_btf() {
-    // Tier-1 MJ-2: per-hook admission — core absence is ordinary
-    // per-kernel variation, so this pins the partition (every
-    // symbol in exactly one bucket, cross-checked against raw
-    // FUNC presence), never a 9/9 presence count.
+    // Per-hook admission — core absence is ordinary per-kernel variation, so
+    // this pins the partition (every symbol in exactly one bucket,
+    // cross-checked against raw FUNC presence), never a 9/9 presence count.
     if !btf_available() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
@@ -387,11 +386,10 @@ fn resolve_offsets_are_structural() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
     }
-    // Same bringup the production loader computes (tier-1: the
-    // test oracle must not be a second legacy resolution chain).
-    // A refused bringup (shared-layout refusal) is correct product
-    // behavior — production refuses the session — so the structural
-    // check skips, never fails (tier-1 round-14 U-MINOR-2).
+    // Same bringup the production loader computes (the test oracle must not be
+    // a second legacy resolution chain). A refused bringup (shared-layout
+    // refusal) is correct product behavior — production refuses the session —
+    // so the structural check skips, never fails.
     let bringup = match resolve_kcrypto_bringup() {
         Ok(bringup) => bringup,
         Err(err) => {
@@ -455,8 +453,8 @@ fn resolve_lifecycle_offsets_are_structural() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
     }
-    // SKIP on unproven layout (tier-1 MJ-2): the production
-    // lifecycle load refuses here too (`ConfiguredError::Resolve`).
+    // SKIP on unproven layout: the production lifecycle load refuses here too
+    // (`ConfiguredError::Resolve`).
     let off = match resolve_lifecycle_offsets() {
         Ok(off) => off,
         Err(err) => {
@@ -478,15 +476,13 @@ fn resolve_lifecycle_offsets_are_structural() {
     ] {
         assert!(value < 4096, "{name}={value} out of range");
     }
-    // Cross-consumer agreement: the lifecycle request link resolves
-    // the same members the aggregate identity chain uses. The
-    // aggregate side reads the production bringup (tier-1 MJ-2),
-    // and the check needs a non-darkened kernel — a darkened
-    // family's bringup words are zeroed by design, so agreement
-    // with the fully-resolved lifecycle set cannot hold there.
-    // A refused bringup is correct product behavior — production
-    // refuses the session — so the cross-check skips, never fails
-    // (tier-1 round-14 U-MINOR-2, mirrors the offsets skip above).
+    // Cross-consumer agreement: the lifecycle request link resolves the same
+    // members the aggregate identity chain uses. The aggregate side reads the
+    // production bringup, and the check needs a non-darkened kernel — a
+    // darkened family's bringup words are zeroed by design, so agreement with
+    // the fully-resolved lifecycle set cannot hold there. A refused bringup is
+    // correct product behavior — production refuses the session — so the
+    // cross-check skips, never fails (mirrors the offsets skip above).
     let bringup = match resolve_kcrypto_bringup() {
         Ok(bringup) => bringup,
         Err(err) => {
@@ -519,11 +515,10 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// All 9 attach ids, keyed by section suffix (the honest `load_kcrypto`
-/// shape: every program binds its own symbol's BTF id).
-/// Validated-hook entries for the attach/pin lanes (tier-1 MJ-2):
-/// unvalidated core symbols skip like unvalidated route symbols —
-/// production attaches validated hooks only, never the full nine.
+/// All 9 attach ids, keyed by section suffix (the honest `load_kcrypto` shape:
+/// every program binds its own symbol's BTF id). Validated-hook entries for the
+/// attach/pin lanes: unvalidated core symbols skip like unvalidated route
+/// symbols — production attaches validated hooks only, never the full nine.
 fn all_attach_ids(
     ids: &std::collections::HashMap<String, u32>,
     route_ids: &std::collections::HashMap<String, u32>,
@@ -574,11 +569,9 @@ fn attach_all_points() {
         return;
     }
     let bytes = kcrypto_bytes();
-    // Same bringup the production loader computes (tier-1 MJ-2).
-    // A refused bringup (BTF I/O/parse or shared-layout failure)
-    // is correct product behavior — production refuses the
-    // session — so the matrix skips, never fails (tier-1
-    // round-13 S-MAJOR-2).
+    // Same bringup the production loader computes. A refused bringup (BTF
+    // I/O/parse or shared-layout failure) is correct product behavior —
+    // production refuses the session — so the matrix skips, never fails.
     let bringup = match resolve_kcrypto_bringup() {
         Ok(bringup) => bringup,
         Err(err) => {
@@ -597,13 +590,11 @@ fn attach_all_points() {
     }
     let (loaded, statuses) = match load_kcrypto(&bytes, &entries) {
         Ok(pair) => pair,
-        // Tier-1 round-13 S-MAJOR-2: a total staged refusal (the
-        // loader preserves the first per-point `LoadFailed` when
-        // nothing loads) is correct product behavior — production
-        // refuses with `NoPointAttached` — so the matrix skips,
-        // never fails. Structural failures (bad object, fixups)
-        // still fail loudly below. Map-creation denial skips the
-        // same way (tier-1 round-14 U-MINOR-3: production
+        // A total staged refusal (the loader preserves the first per-point
+        // `LoadFailed` when nothing loads) is correct product behavior —
+        // production refuses with `NoPointAttached` — so the matrix skips,
+        // never fails. Structural failures (bad object, fixups) still fail
+        // loudly below. Map-creation denial skips the same way (production
         // `Load->Denied`).
         Err(LoaderError::LoadFailed { stage, errno, log }) => {
             println!(
@@ -629,25 +620,21 @@ fn attach_all_points() {
     // twins share their mains' BTF ids and have no
     // symbol-table row (`KCRYPTO_TWIN_SECTIONS`): 25 = 9+14+2.
     assert_eq!(statuses.len(), 25);
-    // Refused points degrade like production (tier-1 round-13
-    // S-MAJOR-2): `Unsupported` records loudly for the survivor
-    // audit below instead of failing the matrix; a supplied entry
+    // Refused points degrade like production: `Unsupported` records loudly for
+    // the survivor audit below instead of failing the matrix; a supplied entry
     // skipped `Missing` is still a loader bug.
     let mut unsupported = Vec::new();
     let mut loaded_entries = 0usize;
     for status in &statuses {
         match status {
             PointStatus::Loaded { .. } => loaded_entries += 1,
-            // Tier-1 round-14 U-MINOR-1: `Missing` carries the
-            // program name while `entries` carry kernel symbols —
-            // compare through the prog→symbol map (comparing a
-            // symbol to a program name never fires). Twins are
-            // the exception: they key off their own `_len`
-            // section (no symbol-table row) and these helpers
-            // supply symbols only, so a Missing twin is expected
-            // even when its main's symbol entry is present — for
-            // a twin, "supplied" means a `_len` section entry
-            // (never the main symbol).
+            // `Missing` carries the program name while `entries` carry kernel
+            // symbols — compare through the prog→symbol map (comparing a symbol
+            // to a program name never fires). Twins are the exception: they key
+            // off their own `_len` section (no symbol-table row) and these
+            // helpers supply symbols only, so a Missing twin is expected even
+            // when its main's symbol entry is present — for a twin, "supplied"
+            // means a `_len` section entry (never the main symbol).
             PointStatus::Missing { name } => {
                 let supplied = if is_aeadlen_twin(name) {
                     let main = core_symbol_for_program(name);
@@ -676,11 +663,10 @@ fn attach_all_points() {
         "every entry loaded or refused, none silently missing"
     );
     assert_eq!(loaded.progs.len(), loaded_entries);
-    // Attach everything loaded, in load order (deterministic, not HashMap order).
-    // Per-link tolerance (tier-1 round-13 S-MAJOR-2, mirrors
-    // `Sensor::attach`): production's staged bring-up keeps the
-    // rest attached on a per-link refusal, so the matrix records
-    // loudly and audits the survivors below.
+    // Attach everything loaded, in load order (deterministic, not HashMap
+    // order). Per-link tolerance (mirrors `Sensor::attach`): production's
+    // staged bring-up keeps the rest attached on a per-link refusal, so the
+    // matrix records loudly and audits the survivors below.
     let mut links = Vec::new();
     let mut unattached = Vec::new();
     for (name, prog) in &loaded.progs {

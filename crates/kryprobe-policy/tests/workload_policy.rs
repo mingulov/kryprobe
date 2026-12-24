@@ -527,10 +527,10 @@ fn empty_selection_is_clean_not_inconclusive() {
 
 #[test]
 fn unsatisfiable_selected_deny_is_inconclusive_over_empty_selection() {
-    // Tier-1 round-10 MAJOR: unsatisfiability is pattern-level, so an
-    // empty selection (no `Match` rows) with complete integrity reads
-    // `Inconclusive` — both for a truly empty capture and for the live
-    // `--filter-cgroup-id` shape (rows exist, none match).
+    // Unsatisfiability is pattern-level, so an empty selection (no `Match`
+    // rows) with complete integrity reads `Inconclusive` — both for a truly
+    // empty capture and for the live `--filter-cgroup-id` shape (rows exist,
+    // none match).
     let policy = parse_policy(
         r#"{"version": 1, "rules": [{"id": "r", "source": "kernel-crypto", "match": {"stage": "selected", "result": "error"}, "decision": "deny"}]}"#,
     )
@@ -578,9 +578,8 @@ fn unsatisfiable_selected_deny_is_inconclusive_over_empty_selection() {
 
 #[test]
 fn degenerate_patterns_are_unevaluable_over_empty_selection() {
-    // Tier-1 round-11 MAJOR (U1): the scoped arm shares the
-    // unsatisfiable predicate — empty patterns and universal
-    // `driver_not` read `Inconclusive` over an empty selection.
+    // The scoped arm shares the unsatisfiable predicate — empty patterns and
+    // universal `driver_not` read `Inconclusive` over an empty selection.
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
     let obs = agg_obs(1, "cbc(aes)", "cbc-aes-aesni", "ok");
     let rows = [row(20, 99999, WorkloadIdentity::none(), unresolved(), &obs)];
@@ -607,10 +606,9 @@ fn degenerate_patterns_are_unevaluable_over_empty_selection() {
 
 #[test]
 fn unsatisfiable_rules_are_unevaluable_over_matched_selection() {
-    // Tier-1 round-12 U-MINOR-2: the unscoped twins pin every
-    // unsatisfiability class on non-empty inputs; the scoped side
-    // does the same over a MATCHED selection (one matched row, no
-    // unknown weight, complete integrity).
+    // The unscoped twins pin every unsatisfiability class on non-empty inputs;
+    // the scoped side does the same over a MATCHED selection (one matched row,
+    // no unknown weight, complete integrity).
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
     let obs = agg_obs(1, "cbc(aes)", "cbc-aes-aesni", "ok");
     let rows = [row(20, 43812, WorkloadIdentity::none(), unresolved(), &obs)];

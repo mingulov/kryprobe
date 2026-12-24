@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! KryProbe BPF kcrypto sensor (K1 Task 2): 9 fexit programs + aggregate
-//! maps + control ring + K5 caller-attribution maps (`KWHO`/`KSTACK`/
-//! `KERR`).
+//! KryProbe BPF kcrypto sensor: 9 fexit programs + aggregate maps + control
+//! ring + K5 caller-attribution maps (`KWHO`/`KSTACK`/ `KERR`).
 //!
 //! Each program observes one kernel crypto call at function EXIT: it
 //! reads the return value (validated fexit trampoline slot), chases the request/tfm
@@ -23,13 +22,11 @@
 //! - Identity chase failures (null/exotic inputs) skip the observation
 //!   entirely (including `KTOT`): `KTOT` counts attributed observations,
 //!   so it equals the `KAGG` sum whenever `KAGG` does not overflow.
-//! - A queued verdict on a raw leg (ahash five + skcipher/AEAD
-//!   four — tier-2 C4, extended tier-2 C5: the request lifetime
-//!   is unproven on the queued path) skips length, chase, and
-//!   name reads alike: the return count lands in `KTOT` only
-//!   (zero bytes), counted separately in `KQSKIP`, so `KTOT`
-//!   exceeds the `KAGG` sum by exactly the queued-omission
-//!   count (`KTOT == ΣKAGG + KQSKIP`).
+//! - A queued verdict on a raw leg (ahash five + skcipher/AEAD four, extended
+//!   tier-2 C5: the request lifetime is unproven on the queued path) skips
+//!   length, chase, and name reads alike: the return count lands in `KTOT` only
+//!   (zero bytes), counted separately in `KQSKIP`, so `KTOT` exceeds the `KAGG`
+//!   sum by exactly the queued-omission count (`KTOT == ΣKAGG + KQSKIP`).
 //!
 //! Privacy: the sensor reads pointers (for chasing), `cra_name`,
 //! `cra_driver_name`, the requested alloc name, length words, the shash
@@ -148,12 +145,11 @@ const KIDN_DROPS: u64 = u64::MAX;
 /// Twin: `KWHO_IDENTITY_PRESENT` in `kryprobe-abi/src/kcrypto_agg.rs`.
 const KWHO_IDENTITY_PRESENT: u32 = 1;
 
-/// `KDROPS` sites: pre-`KTOT` skip accounting (fix wave, G-C1). Every
-/// `return 0` before the `KTOT` update bumps one site (exact per-CPU
-/// `u64` — no saturation; per-program lanes, ADR-0013, so no races).
-/// Userspace folds lanes × programs and surfaces per-site coverage
-/// counters. Order is a BPF/userspace contract (`KDROP_SITES` pins
-/// the 8 sites; slot = program × 8 + site).
+/// `KDROPS` sites: pre-`KTOT` skip accounting. Every `return 0` before the
+/// `KTOT` update bumps one site (exact per-CPU `u64` — no saturation;
+/// per-program lanes, ADR-0013, so no races). Userspace folds lanes × programs
+/// and surfaces per-site coverage counters. Order is a BPF/userspace contract
+/// (`KDROP_SITES` pins the 8 sites; slot = program × 8 + site).
 const KDROPS_CFG: u32 = 0;
 // Site 1 remains reserved in the published drop ABI. Direct typed fexit
 // context loads have no fallible helper call; an invalid prototype is never attached.
@@ -604,13 +600,12 @@ static KCTXOVF: HashMap<u64, u8> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0
 // map; host folds lanes × slots saturating at 255).
 #[map]
 static KATTRLOSS: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS, 0);
-// Tier-2 C5: dedicated queued-omission counter, one slot per
-// program ordinal — deliberately NOT folded into `KATTRLOSS`
-// (an omission attempts no insertion, so sharing the
-// insert-failure flag would misreport it). EXACT per-CPU u64
-// (plain saturating add — saturates only at u64::MAX), so the
-// host reconciles `KTOT == ΣKAGG + KQSKIP` exactly; the
-// conservation oracle and the integrity summary read it.
+// Dedicated queued-omission counter, one slot per program ordinal —
+// deliberately NOT folded into `KATTRLOSS` (an omission attempts no insertion,
+// so sharing the insert-failure flag would misreport it). EXACT per-CPU u64
+// (plain saturating add — saturates only at u64::MAX), so the host reconciles
+// `KTOT == ΣKAGG + KQSKIP` exactly; the conservation oracle and the integrity
+// summary read it.
 #[map]
 static KQSKIP: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS, 0);
 
@@ -660,12 +655,11 @@ fn try_read_u32(addr: u64) -> Option<u32> {
     unsafe { bpf_probe_read_kernel(addr as *const u32) }.ok()
 }
 
-/// Probe-read a name into `dst` (a 128B stack range), copying at
-/// most `bound` bytes (R5-M1: the copy window never crosses the
-/// resolved field extent — bytes past the bound stay unread, not
-/// merely zeroed after the fact; the caller pre-zeroed the lane so
-/// the uncopied tail stays zero-padded). `bound` clamps to the 128B
-/// lane. `false` = unreadable source, fail-closed by the caller.
+/// Probe-read a name into `dst` (a 128B stack range), copying at most `bound`
+/// bytes (the copy window never crosses the resolved field extent — bytes past
+/// the bound stay unread, not merely zeroed after the fact; the caller
+/// pre-zeroed the lane so the uncopied tail stays zero-padded). `bound` clamps
+/// to the 128B lane. `false` = unreadable source, fail-closed by the caller.
 #[inline(always)]
 fn read_name(src: u64, dst: *mut u8, bound: u32) -> bool {
     if src == 0 {
@@ -681,13 +675,12 @@ fn read_name(src: u64, dst: *mut u8, bound: u32) -> bool {
     unsafe { bpf_probe_read_kernel_buf(src as *const u8, slice) }.is_ok()
 }
 
-/// Probe-read a NUL-terminated caller string (the alloc requested
-/// name) into `dst` (a 128B stack range), stopping at the first NUL
-/// (R6-M1: a fixed-width raw read would over-read past a short
-/// string's terminator; the `_str` helper copies only the string
-/// itself; the caller pre-zeroed the lane so the tail past the copy
-/// stays zero-padded). `false` = unreadable source, fail-closed by
-/// the caller.
+/// Probe-read a NUL-terminated caller string (the alloc requested name) into
+/// `dst` (a 128B stack range), stopping at the first NUL (a fixed-width raw
+/// read would over-read past a short string's terminator; the `_str` helper
+/// copies only the string itself; the caller pre-zeroed the lane so the tail
+/// past the copy stays zero-padded). `false` = unreadable source, fail-closed
+/// by the caller.
 #[inline(always)]
 fn read_cstr(src: u64, dst: *mut u8) -> bool {
     if src == 0 {
@@ -1338,12 +1331,11 @@ fn ctx_row<T: Tables>(key: &KCtxKey) -> Option<*mut VCtx> {
 /// same inputs, same byte order as the ABI mirror). `res`/`ctx` are
 /// excluded so one gate covers all rows of an identity.
 ///
-/// Hashes the canonical key (fix wave, G-I1): the rewrite lands
-/// BEFORE the hashes, so post-NUL bytes are zero here and the plain
-/// full-width hash equals the ABI twins' canonical stream on every
-/// input. (Rewrite-before-hash is safe only because the scan above
-/// yields one range state — with 129 exact-len paths it forks through
-/// these loops and blows the 1M budget, observed E2BIG.)
+/// Hashes the canonical key: the rewrite lands BEFORE the hashes, so post-NUL
+/// bytes are zero here and the plain full-width hash equals the ABI twins'
+/// canonical stream on every input. (Rewrite-before-hash is safe only because
+/// the scan above yields one range state — with 129 exact-len paths it forks
+/// through these loops and blows the 1M budget, observed E2BIG.)
 #[inline(always)]
 fn ident_hash(key: &KAgg) -> u64 {
     let raw = (key as *const KAgg).cast::<u8>();
@@ -1503,19 +1495,16 @@ fn drop_inc(prog: u32, site: u32) {
     }
 }
 
-/// Attribution-loss flag: `KWHO`/`KERR` insert failed
-/// while the key stayed absent. (Queued chase-skips ride the
-/// separate `KQSKIP` counter — tier-2 C5: an omission attempts
-/// no insertion, so sharing this flag would misreport it.)
-/// Bumps this CPU's lane of the `prog`
-/// slot in the dedicated `KATTRLOSS` array, each increment saturating
-/// at 255 (F02/BPF2: a lazily inserted `KIDN` marker went blind
-/// exactly when the identity gate filled, so loss rides its own
-/// fixed-capacity map — never silent, distinct from ring drops, and
-/// never an exact lost-call count). A missing slot
-/// (live-impossible on a `PerCpuArray`) is ignored, same as
-/// [`drop_inc`]: the observation is already lost, and a counter for
-/// the counter would recurse.
+/// Attribution-loss flag: `KWHO`/`KERR` insert failed while the key stayed
+/// absent. (Queued chase-skips ride the separate `KQSKIP` counter: an omission
+/// attempts no insertion, so sharing this flag would misreport it.) Bumps this
+/// CPU's lane of the `prog` slot in the dedicated `KATTRLOSS` array, each
+/// increment saturating at 255 (F02/BPF2: a lazily inserted `KIDN` marker went
+/// blind exactly when the identity gate filled, so loss rides its own
+/// fixed-capacity map — never silent, distinct from ring drops, and never an
+/// exact lost-call count). A missing slot (live-impossible on a `PerCpuArray`)
+/// is ignored, same as [`drop_inc`]: the observation is already lost, and a
+/// counter for the counter would recurse.
 #[inline(always)]
 fn who_drops_inc(prog: u32) {
     if let Some(slot) = KATTRLOSS.get_ptr_mut(prog) {
@@ -1529,13 +1518,12 @@ fn who_drops_inc(prog: u32) {
     }
 }
 
-/// Queued-omission count (tier-2 C5): a gated raw leg skipped
-/// its length/chase/name reads on QUEUED. Bumps this CPU's lane
-/// of the `prog` slot in the dedicated `KQSKIP` array — EXACT
-/// (plain saturating `u64`, saturates only at `u64::MAX`), so
-/// the host reconciles `KTOT == ΣKAGG + KQSKIP` exactly. A
-/// missing slot (live-impossible on a `PerCpuArray`) is
-/// ignored, same as [`drop_inc`].
+/// Queued-omission count: a gated raw leg skipped its length/chase/name reads
+/// on QUEUED. Bumps this CPU's lane of the `prog` slot in the dedicated
+/// `KQSKIP` array — EXACT (plain saturating `u64`, saturates only at
+/// `u64::MAX`), so the host reconciles `KTOT == ΣKAGG + KQSKIP` exactly. A
+/// missing slot (live-impossible on a `PerCpuArray`) is ignored, same as
+/// [`drop_inc`].
 #[inline(always)]
 fn qskip_inc(prog: u32) {
     if let Some(slot) = KQSKIP.get_ptr_mut(prog) {
@@ -2080,25 +2068,20 @@ fn who_record<T: Tables>(prog: u32, ctx: *mut c_void, ctx_class: u8, now: u64, s
     }
 }
 
-/// Record one QUEUED observation on a raw leg with the identity
-/// chase skipped (tier-2 C4 MAJOR, extended tier-2 C5): on the
-/// queued path the crypto engine can run completion
-/// independently of the submitter reaching fexit
-/// (`crypto/crypto_engine.c`, 7.4 tree) — a completion can even
-/// free the request storage — so the request lifetime at fexit
-/// is unproven: no chase, no length read, and no name read may
-/// run. The return count is preserved in this program's `KTOT`
-/// slot (calls + queued, zero bytes); the omission is counted
-/// separately in `KQSKIP` ([`qskip_inc`] — tier-2 C5, never
-/// folded into the `KATTRLOSS` insert-failure flag). No `KAGG`
-/// row (there is no identity to key it by), no
-/// `KWHO`/`KERR`/ring event. Excluded: the
-/// `crypto_akcipher_sync_*` legs (those wrappers wait in
-/// `crypto_wait_req` — `crypto/akcipher.c` — and the BPF reads
-/// the caller's transform plus scalar arguments, so QUEUED is
-/// impossible there; a terminal `-EBUSY` counts ERR under the
-/// by-sign classifier — tier-2 C5 ruling) and the shash legs
-/// (fully synchronous — QUEUED unreachable).
+/// Record one QUEUED observation on a raw leg with the identity chase skipped:
+/// on the queued path the crypto engine can run completion independently of the
+/// submitter reaching fexit (`crypto/crypto_engine.c`, 7.4 tree) — a completion
+/// can even free the request storage — so the request lifetime at fexit is
+/// unproven: no chase, no length read, and no name read may run. The return
+/// count is preserved in this program's `KTOT` slot (calls + queued, zero
+/// bytes); the omission is counted separately in `KQSKIP` ([`qskip_inc`], never
+/// folded into the `KATTRLOSS` insert-failure flag). No `KAGG` row (there is no
+/// identity to key it by), no `KWHO`/`KERR`/ring event. Excluded: the
+/// `crypto_akcipher_sync_*` legs (those wrappers wait in `crypto_wait_req` —
+/// `crypto/akcipher.c` — and the BPF reads the caller's transform plus scalar
+/// arguments, so QUEUED is impossible there; a terminal `-EBUSY` counts ERR
+/// under the by-sign classifier — tier-2 C5 ruling) and the shash legs (fully
+/// synchronous — QUEUED unreachable).
 #[inline(always)]
 fn observe_queued_unattributed(prog: u32, nbytes: u64) -> i32 {
     // SAFETY: helper with no pointer arguments.
@@ -2242,10 +2225,9 @@ fn fill_row_key(
         *base.add(2) = res;
         *base.add(3) = ctx_class;
     }
-    // G-I1: scan and rewrite BEFORE the hashes. The alloc path's drv bytes
-    // are pre-zeroed, so its length is 0 without a wasted scan. Runs before
-    // any `key_ref` borrow of the slot (no shared borrow live across
-    // the mutation).
+    // Scan and rewrite BEFORE the hashes. The alloc path's drv bytes are
+    // pre-zeroed, so its length is 0 without a wasted scan. Runs before any
+    // `key_ref` borrow of the slot (no shared borrow live across the mutation).
     let alg_len = canon_len(unsafe { base.add(4) });
     let drv_len = if drv_src != 0 {
         canon_len(unsafe { base.add(132) })
@@ -2315,14 +2297,13 @@ fn forget_name(base: *mut u8) -> u32 {
 /// Observable instead via the `KTOT`-vs-sum gap (K2 publishes as
 /// `attribution_overflow`) + the `KIDN` dump showing full; totals preserved.
 ///
-/// `cra_src` = 128B name source (`cra_name`, or the requested alloc
-/// name); `drv_src` = `cra_driver_name` source, or 0 on the alloc path
-/// (driver unknown yet — the pre-zeroed bytes stay). `drv_src == 0`
-/// is the alloc-path signal: the requested name is a caller C
-/// string, not a `cra_name` read, so it is copied with the
-/// NUL-stopping helper over the full 128B lane (R6-M1; R5-m1 kept
-/// the full lane but still raw-copied it) while `cra_name` reads
-/// stop at the resolved extent (R5-M1).
+/// `cra_src` = 128B name source (`cra_name`, or the requested alloc name);
+/// `drv_src` = `cra_driver_name` source, or 0 on the alloc path (driver unknown
+/// yet — the pre-zeroed bytes stay). `drv_src == 0` is the alloc-path signal:
+/// the requested name is a caller C string, not a `cra_name` read, so it is
+/// copied with the NUL-stopping helper over the full 128B lane (R5-m1 kept the
+/// full lane but still raw-copied it) while `cra_name` reads stop at the
+/// resolved extent.
 ///
 /// Returns 0 (fexit programs return an ignored status; the row
 /// hash stays internal — the AEAD `_len` twins recompute it in

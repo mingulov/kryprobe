@@ -208,38 +208,31 @@ fn is_root_with_btf() -> bool {
     (unsafe { libc::geteuid() == 0 }) && std::path::Path::new("/sys/kernel/btf/vmlinux").exists()
 }
 
-/// Zero-validated skip + per-hook require gate (tier-1 round-12
-/// U-MAJOR-2, mirrors the `kcrypto_agg`/canary shape): every ctx
-/// exactness test drives skcipher traffic and asserts enc/dec (+
-/// alloc) rows, so all three legs must be validated (post
-/// layout-darken strip). The any-kind ≥1 check rides along so a
-/// zero-validated kernel — where bring-up refusal is correct
-/// product behavior — skips instead of going red in
-/// [`bringup_or_skip`].
-/// Hooks every ctx exactness test strictly needs: skcipher
-/// enc/dec rows + alloc rows. Shared by the validation gate
-/// ([`require_ctx_hooks`]) and the staged-refusal bring-up
-/// ([`bringup_or_skip`]) so the two can never pin different lists
-/// (tier-1 round-13 S-MAJOR-2).
+/// Zero-validated skip + per-hook require gate (mirrors the
+/// `kcrypto_agg`/canary shape): every ctx exactness test drives skcipher
+/// traffic and asserts enc/dec (+ alloc) rows, so all three legs must be
+/// validated (post layout-darken strip). The any-kind ≥1 check rides along so a
+/// zero-validated kernel — where bring-up refusal is correct product behavior —
+/// skips instead of going red in [`bringup_or_skip`]. Hooks every ctx exactness
+/// test strictly needs: skcipher enc/dec rows + alloc rows. Shared by the
+/// validation gate ([`require_ctx_hooks`]) and the staged-refusal bring-up
+/// ([`bringup_or_skip`]) so the two can never pin different lists.
 const CTX_NEEDED: [&str; 3] = [
     "crypto_skcipher_encrypt",
     "crypto_skcipher_decrypt",
     "crypto_alloc_tfm_node",
 ];
 
-/// Staged-refusal bring-up (tier-1 round-13 S-MAJOR-2):
-/// [`require_ctx_hooks`] proves validation, not observation — a
-/// validated hook may still refuse at load (verifier/capability)
-/// or at attach. A total staged refusal skips (production refuses
-/// the session): `NoPointAttached`, total per-point load refusal
-/// (wrapped as `Load(LoadFailed)`, never `NoPointAttached`),
-/// map-creation denial (`Load(MapFailed)`), and bringup failure
-/// (`Resolve`) — tier-1 round-14 U-MAJOR-2. A partial refusal
-/// skips when any [`CTX_NEEDED`] hook didn't attach. Every
-/// refusal prints (`LOAD-SKIP`/`SKIP`) so a degraded run audits
-/// instead of passing silently. `Configure` (production
-/// `Internal`), `SessionBusy`, and structural `Load` variants (a
-/// corrupt repo object is our defect) still panic.
+/// Staged-refusal bring-up: [`require_ctx_hooks`] proves validation, not
+/// observation — a validated hook may still refuse at load
+/// (verifier/capability) or at attach. A total staged refusal skips (production
+/// refuses the session): `NoPointAttached`, total per-point load refusal
+/// (wrapped as `Load(LoadFailed)`, never `NoPointAttached`), map-creation
+/// denial (`Load(MapFailed)`), and bringup failure (`Resolve`). A partial
+/// refusal skips when any [`CTX_NEEDED`] hook didn't attach. Every refusal
+/// prints (`LOAD-SKIP`/`SKIP`) so a degraded run audits instead of passing
+/// silently. `Configure` (production `Internal`), `SessionBusy`, and structural
+/// `Load` variants (a corrupt repo object is our defect) still panic.
 fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
     let sensor = match load_kcrypto_configured(bytes) {
         Ok(sensor) => sensor,
@@ -419,8 +412,8 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcom
             )
         })?
     };
-    // Staged refusal skips (tier-1 round-13 S-MAJOR-2): the
-    // helper prints the reason; `None` propagates the skip.
+    // Staged refusal skips: the helper prints the reason; `None` propagates the
+    // skip.
     let Some(sensor) = bringup_or_skip("same_process_cgroup_migration_splits_counts", &object)
     else {
         return Ok(None);

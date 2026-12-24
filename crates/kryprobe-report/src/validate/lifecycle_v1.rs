@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! kcrypto lifecycle payload validators (v1 six-key + v2 enriched).
 //!
-//! Payload-v1 (`schemas/kcrypto-lifecycle-v1.schema.json`) is the
-//! six-key contract released at v0.4.0. Payload-v2
-//! (`schemas/kcrypto-lifecycle-v2.schema.json`, tier-2 U2) adds the
-//! three optional submit-pinned transform-evidence words. Enforces
-//! required keys, wire shapes, the version const, and
-//! terminal/status/duration consistency on a single standalone
-//! report-JSON value. Unknown versions fail closed. Schema bytes
-//! freeze only after review (no compiled-in pin yet). Not carried
-//! in the v0 event envelope (no `backend_payload` there); envelope
-//! carriage awaits an envelope ADR.
+//! Payload-v1 (`schemas/kcrypto-lifecycle-v1.schema.json`) is the six-key
+//! contract released at v0.4.0. Payload-v2
+//! (`schemas/kcrypto-lifecycle-v2.schema.json`) adds the three optional
+//! submit-pinned transform-evidence words. Enforces required keys, wire shapes,
+//! the version const, and terminal/status/duration consistency on a single
+//! standalone report-JSON value. Unknown versions fail closed. Schema bytes
+//! freeze only after review (no compiled-in pin yet). Not carried in the v0
+//! event envelope (no `backend_payload` there); envelope carriage awaits an
+//! envelope ADR.
 
 use crate::checker::{is_digit_string, is_prefixed_id};
 use crate::{KCRYPTO_LIFECYCLE_V1, KCRYPTO_LIFECYCLE_V2};
@@ -417,16 +416,14 @@ fn check_combination(obj: &serde_json::Map<String, Value>, out: &mut Vec<Lifecyc
     }
 }
 
-/// Projects one live lifecycle observation to its standalone
-/// payload object (`None` for non-lifecycle rows). The live
-/// backend payload is a pinned dispatch envelope (`LIFECYCLE_KEYS`:
-/// row/profile/evidence/coverage keys the renderers and policy read);
-/// the report artifact carries exactly the six required schema keys
-/// under payload-v1 — or, when the backend projected any
-/// submit-pinned evidence word (null included), the enriched
-/// payload-v2 (tier-2 U2) — validated here, fail-closed, so a
-/// drifting producer breaks the report (exit 1) rather than
-/// emitting a schema-violating document.
+/// Projects one live lifecycle observation to its standalone payload object
+/// (`None` for non-lifecycle rows). The live backend payload is a pinned
+/// dispatch envelope (`LIFECYCLE_KEYS`: row/profile/evidence/coverage keys the
+/// renderers and policy read); the report artifact carries exactly the six
+/// required schema keys under payload-v1 — or, when the backend projected any
+/// submit-pinned evidence word (null included), the enriched payload-v2 —
+/// validated here, fail-closed, so a drifting producer breaks the report (exit
+/// 1) rather than emitting a schema-violating document.
 ///
 /// Shape map: `id` passes through (the `lc:{n}` spelling already
 /// matches the prefixed-id pattern); numeric `tfm_id` becomes
@@ -462,10 +459,9 @@ pub fn lifecycle_payload(
                 .ok_or_else(|| "defect: lifecycle `tfm_id` is not a u64".to_owned())?,
             _ => return Err("defect: lifecycle `tfm_id` is not u64|null".to_owned()),
         };
-        // Tier-2 U2 version choice: any projected evidence word
-        // (null included) rides the enriched v2; a backend payload
-        // without the words (pre-P1 rows) keeps the released
-        // six-key v1 contract byte-for-byte.
+        // Version choice: any projected evidence word (null included) rides the
+        // enriched v2; a backend payload without the words (pre-P1 rows) keeps
+        // the released six-key v1 contract byte-for-byte.
         let enriched = [K::TFM_FLAGS, K::TFM_FLAGS_STATE, K::SETKEY_PRESENCE]
             .iter()
             .any(|key| payload.get(*key).is_some());
@@ -581,9 +577,9 @@ mod tests {
                 .and_then(|s| s.get("const")),
             Some(&serde_json::json!("kryprobe.kcrypto.lifecycle/v1")),
         );
-        // Tier-2 U2: the v1 contract is exactly the six released
-        // keys — the submit-pinned evidence words are NOT declared
-        // here (they ride payload-v2; see the v2 schema test).
+        // The v1 contract is exactly the six released keys — the submit-pinned
+        // evidence words are NOT declared here (they ride payload-v2; see the
+        // v2 schema test).
         let properties = schema
             .get("properties")
             .and_then(Value::as_object)
@@ -649,9 +645,9 @@ mod tests {
 
     #[test]
     fn schema_v2_file_matches_validator() {
-        // Tier-2 U2: the enriched contract lives in its own schema
-        // file — v2 const, the six required keys, and the three
-        // optional evidence words declared but never required.
+        // The enriched contract lives in its own schema file — v2 const, the
+        // six required keys, and the three optional evidence words declared but
+        // never required.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../schemas/kcrypto-lifecycle-v2.schema.json");
         let text = std::fs::read_to_string(&path).expect("v2 schema file readable");
@@ -1024,10 +1020,9 @@ mod tests {
 
     #[test]
     fn pins_u64_duration_boundary() {
-        // Canonical zero, u64::MAX - 1 and u64::MAX are the boundary
-        // accepts; u64::MAX + 1 (the round-1 counterexample) and a
-        // 20-digit overflow are rejected — exactly like the schema
-        // pattern.
+        // Canonical zero, u64::MAX - 1 and u64::MAX are the boundary accepts;
+        // u64::MAX + 1 and a 20-digit overflow are rejected — exactly like the
+        // schema pattern.
         for text in ["0", "18446744073709551614", &u64::MAX.to_string()] {
             let mut payload = base();
             payload
@@ -1066,9 +1061,8 @@ mod tests {
             validate_lifecycle_payload(&bound).is_empty(),
             "bound validates via dispatch"
         );
-        // Tier-2 U2: the same enriched payload under the v1 const
-        // is the released-format violation — the strict v1
-        // validator refuses all three evidence keys.
+        // The same enriched payload under the v1 const is the released-format
+        // violation — the strict v1 validator refuses all three evidence keys.
         let mut as_v1 = bound.clone();
         as_v1
             .as_object_mut()

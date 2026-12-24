@@ -503,9 +503,9 @@ impl SessionValidator {
             });
             return;
         };
-        // Header layer: version, kind, session, seq. Tier-2 U2:
-        // one constant envelope version per stream — v1 (pinning
-        // payload-v1) or v2 (pinning payload-v2); mixing refuses.
+        // Header layer: version, kind, session, seq. One constant envelope
+        // version per stream — v1 (pinning payload-v1) or v2 (pinning
+        // payload-v2); mixing refuses.
         match obj.get("schema") {
             Some(Value::String(found))
                 if found == KCRYPTO_LIFECYCLE_SESSION_V1
@@ -611,12 +611,10 @@ impl SessionValidator {
                     out.push(SessionFinding::DuplicateStart { line: no });
                     return;
                 }
-                // The envelope validates observations against its
-                // pinned payload version and nothing else: a start
-                // record declaring any other payload schema
-                // contradicts the envelope's own check (tier-2 U2:
-                // envelope v1 pins payload-v1, envelope v2 pins
-                // payload-v2).
+                // The envelope validates observations against its pinned
+                // payload version and nothing else: a start record declaring
+                // any other payload schema contradicts the envelope's own check
+                // (envelope v1 pins payload-v1, envelope v2 pins payload-v2).
                 let (want, want_str) = if self.envelope_schema == Some(KCRYPTO_LIFECYCLE_SESSION_V2)
                 {
                     (KCRYPTO_LIFECYCLE_V2, "kryprobe.kcrypto.lifecycle/v2")
@@ -654,10 +652,9 @@ impl SessionValidator {
             "observation" => {
                 let record = &obj["record"];
                 let nested = validate_lifecycle_payload(record);
-                // The record's declared version must be the
-                // stream's pin (tier-2 U2 homogeneity): a v2 record
-                // in a v1-pinned stream (or vice versa) refuses
-                // even when individually well-shaped.
+                // The record's declared version must be the stream's pin: a v2
+                // record in a v1-pinned stream (or vice versa) refuses even
+                // when individually well-shaped.
                 let mismatch = self
                     .pinned_payload
                     .is_some_and(|pin| record.get("schema").and_then(Value::as_str) != Some(pin));
@@ -1482,7 +1479,7 @@ mod tests {
         assert_eq!(clean_stream(), clean_stream());
     }
 
-    /// Enriched payload-v2 twin of `observation_record()` (tier-2 U2).
+    /// Enriched payload-v2 twin of `observation_record()`.
     fn observation_record_v2() -> Value {
         let mut record = observation_record();
         let obj = record.as_object_mut().expect("object");
@@ -1495,8 +1492,8 @@ mod tests {
 
     #[test]
     fn envelope_v2_stream_validates_and_v1_stream_stays_clean() {
-        // Dual replay coverage (tier-2 U2): the released v1 pairing
-        // and the enriched v2 pairing both validate clean.
+        // Dual replay coverage: the released v1 pairing and the enriched v2
+        // pairing both validate clean.
         assert!(
             validate_lifecycle_session(&clean_stream()).is_empty(),
             "v1 envelope + v1 record stays clean"
@@ -1609,8 +1606,8 @@ mod tests {
             !validate_lifecycle_session(&lied_record).is_empty(),
             "v1 record in a v2 stream refuses"
         );
-        // An enriched record under the v1 const inside a v1 stream
-        // refuses (the released six-key contract, tier-2 U2).
+        // An enriched record under the v1 const inside a v1 stream refuses (the
+        // released six-key contract).
         let enriched_v1 = clean_stream().replacen(
             "\"duration_ns\":\"120\"",
             "\"duration_ns\":\"120\",\"tfm_flags\":0,\"tfm_flags_state\":\"known\",\"setkey_presence\":\"successful\"",

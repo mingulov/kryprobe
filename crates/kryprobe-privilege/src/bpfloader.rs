@@ -624,12 +624,12 @@ pub struct LoadedLifecycle {
     pub progs: Vec<(String, OwnedFd)>,
 }
 
-/// Per-point load outcome (K1 Task 1; the plan's Self-Review pre-authorizes
-/// this return extension: `load_kcrypto` takes attach ids and returns
-/// per-point outcomes). A missing point degrades its op, never fails the
-/// load: the load succeeds iff at least one program loads. Attach-level
-/// attached/unsupported/missing arrives with the attach wiring (Task 3/K2),
-/// which maps `Loaded` forward; `Missing`/`Unsupported` already degrade.
+/// Per-point load outcome (the plan's Self-Review pre-authorizes this return
+/// extension: `load_kcrypto` takes attach ids and returns per-point outcomes).
+/// A missing point degrades its op, never fails the load: the load succeeds iff
+/// at least one program loads. Attach-level attached/unsupported/missing
+/// arrives with the attach wiring (Task 3/K2), which maps `Loaded` forward;
+/// `Missing`/`Unsupported` already degrade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointStatus {
     /// Program loaded with its `attach_btf_id`, ready to attach.

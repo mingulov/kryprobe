@@ -455,11 +455,10 @@ pub struct AssemblyInput {
     /// v2 = no window + absent-default evidence rows; v3 = window
     /// + absent-default rows; v4 = window + explicit evidence).
     pub version: ReportVersion,
-    /// Observed boundary the rows were captured at
-    /// (coherence-checked at assembly: frozen v2/v3 require
-    /// `ApiReturn`; v4 pairs `ApiReturn` with the `api-returns`
-    /// profile and `Lifecycle` with `request-lifecycle`, and
-    /// lifecycle rows carry skcipher/AEAD requests only — tier-2 U1).
+    /// Observed boundary the rows were captured at (coherence-checked at
+    /// assembly: frozen v2/v3 require `ApiReturn`; v4 pairs `ApiReturn` with
+    /// the `api-returns` profile and `Lifecycle` with `request-lifecycle`, and
+    /// lifecycle rows carry skcipher/AEAD requests only).
     pub boundary: ObservationBoundary,
 }
 

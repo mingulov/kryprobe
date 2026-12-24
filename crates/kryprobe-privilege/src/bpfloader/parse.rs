@@ -77,8 +77,8 @@ pub struct MapReloc {
     pub map: String,
 }
 
-/// Fully parsed kcrypto object: dims, insn streams (calls resolved),
-/// fixup plan (K1 Task 1; K0 G1 — `evidence/k0/VERDICT.md`).
+/// Fully parsed kcrypto object: dims, insn streams (calls resolved), fixup plan
+/// (K0 G1 — `evidence/k0/VERDICT.md`).
 #[derive(Debug, Clone)]
 pub struct ParsedKcrypto {
     /// Parsed maps.
@@ -477,8 +477,7 @@ pub const fn pseudo_map_fd() -> u8 {
 
 #[cfg(test)]
 mod tests {
-    // K1 Task 1 Step 1 (RED): kcrypto allowlist/dims validators as pure
-    // functions.
+    // Step 1 (RED): kcrypto allowlist/dims validators as pure functions.
 
     #[test]
     fn kcrypto_section_allowlist_is_fexit_prefix() {

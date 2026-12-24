@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K1 Task 2: frozen kcrypto aggregate-layout pins (userspace side).
+//! Frozen kcrypto aggregate-layout pins (userspace side).
 //!
 //! Every number below is computed BY HAND from the Task-2 brief (struct
 //! field lists), not copied from compiler output: a mismatch means the
@@ -148,8 +148,8 @@ fn kattrloss_flag_pins() {
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
     assert_eq!(KATTRLOSS_SLOTS, 26);
-    // Tier-2 C5 twin: the separate omission counter sizes
-    // identically (one slot per program ordinal).
+    // Twin: the separate omission counter sizes identically (one slot per
+    // program ordinal).
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
     assert_eq!(KQSKIP_SLOTS, 26);
     assert_eq!(KATTRLOSS_CAP, 255);

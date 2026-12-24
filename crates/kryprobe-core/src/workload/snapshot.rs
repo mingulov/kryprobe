@@ -793,7 +793,6 @@ mod tests {
     fn population_mismatch_refuses() {
         // Operands tag their own populations: differing coverage never
         // differences, and no silent caller assertion substitutes.
-        // (Round-2 D06 oracle.)
         assert_eq!(
             compute_qualified(
                 SnapshotConsistency::Quiescent,
@@ -817,10 +816,9 @@ mod tests {
 
     #[test]
     fn unproven_qualified_difference_refuses_decode() {
-        // A stored "qualification" without a fence receipt never decodes,
-        // and a stored magnitude that contradicts its operands refuses —
-        // the same recomputation discipline as UnknownByDifference.
-        // (Round-2 D06 oracle.)
+        // A stored "qualification" without a fence receipt never decodes, and a
+        // stored magnitude that contradicts its operands refuses — the same
+        // recomputation discipline as UnknownByDifference.
         let unproven = r#"{"difference":{"system_total":100,"per_context_sum":60,"unknown":40},"population":"global","consistency":"unproven"}"#;
         assert!(
             serde_json::from_str::<QualifiedDifference>(unproven).is_err(),

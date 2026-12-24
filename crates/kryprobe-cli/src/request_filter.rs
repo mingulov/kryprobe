@@ -87,15 +87,14 @@ fn u64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
 }
 
 /// Rebuilds the submitter from a decoded who payload through
-/// [`SubmitterContext::from_decoded_who`] (the JSON carries every
-/// scalar the ABI row had, so the rebuilt context equals the
-/// decode-time one for the same marker — and the comm is the row's
-/// FULL decoded display string, never re-encoded through a byte
-/// array: filter identity IS rendered identity, P6r2-N2). Returns
-/// `None` when a required scalar is missing or misshaped: the
-/// submitter is unavailable then, never guessed. Display-only words
-/// (`pcomm`, `calls`, `first_ns`, `last_ns`, unparseable `stack.id`)
-/// degrade without voiding the row — they never gate a filter.
+/// [`SubmitterContext::from_decoded_who`] (the JSON carries every scalar the
+/// ABI row had, so the rebuilt context equals the decode-time one for the same
+/// marker — and the comm is the row's FULL decoded display string, never
+/// re-encoded through a byte array: filter identity IS rendered identity).
+/// Returns `None` when a required scalar is missing or misshaped: the submitter
+/// is unavailable then, never guessed. Display-only words (`pcomm`, `calls`,
+/// `first_ns`, `last_ns`, unparseable `stack.id`) degrade without voiding the
+/// row — they never gate a filter.
 fn submitter_from_who_payload(
     payload: &serde_json::Value,
     marker: Option<u64>,
@@ -503,11 +502,10 @@ mod tests {
 
     #[test]
     fn pcomm_content_never_gates_admission() {
-        // P6r2-N2 same-class variant: `pcomm` shared the old byte
-        // re-truncation — with the roundtrip gone it is never even
-        // read (display-only, not filter identity). A 15x0xff-decoded
-        // pcomm changes nothing: the ASCII comm admits, and verdicts
-        // match the pcomm-less row exactly.
+        // Same-class variant: `pcomm` shared the old byte re-truncation — with
+        // the roundtrip gone it is never even read (display-only, not filter
+        // identity). A 15x0xff-decoded pcomm changes nothing: the ASCII comm
+        // admits, and verdicts match the pcomm-less row exactly.
         let weird_pcomm = "\u{fffd}".repeat(15);
         let mut obs = who_obs(101, 100, "bash", 1000);
         obs.backend_payload

@@ -1270,8 +1270,8 @@ fn unobserved_delivery_and_completion_are_inconclusive_never_clean() {
 
 #[test]
 fn violation_stands_when_other_dims_partial() {
-    // kp2 §8: a real observation is a finding even when other
-    // coverage is partial — findings stand.
+    // A real observation is a finding even when other coverage is partial —
+    // findings stand.
     let observations = vec![agg_obs(
         1,
         EvidencePhase::Completed,
@@ -1427,11 +1427,10 @@ fn failed_alloc_does_not_satisfy_selected() {
 
 #[test]
 fn selected_rule_with_unmatchable_result_is_inconclusive() {
-    // Tier-1 round-9 MINOR: `Selected` matching requires
-    // `result == "ok"`, so a selection rule whose `result`
-    // pattern cannot match `"ok"` is unsatisfiable by
-    // construction — a failed-alloc-only capture reads
-    // `Inconclusive` (unevaluable), never `Clean`.
+    // `Selected` matching requires `result == "ok"`, so a selection rule whose
+    // `result` pattern cannot match `"ok"` is unsatisfiable by construction — a
+    // failed-alloc-only capture reads `Inconclusive` (unevaluable), never
+    // `Clean`.
     let failed = agg_obs(
         1,
         EvidencePhase::Selected,
@@ -1464,11 +1463,10 @@ fn selected_rule_with_unmatchable_result_is_inconclusive() {
         PolicyVerdict::Clean,
         "spanning result pattern stays evaluable"
     );
-    // Empty-capture twin (tier-1 round-10 MAJOR): unsatisfiability
-    // is pattern-level, so an empty capture with a declared source
-    // and complete coverage still reads `Inconclusive` — the
-    // per-observation gate has nothing to bite on, but the deny
-    // could never fire on any row.
+    // Empty-capture twin: unsatisfiability is pattern-level, so an empty
+    // capture with a declared source and complete coverage still reads
+    // `Inconclusive` — the per-observation gate has nothing to bite on, but the
+    // deny could never fire on any row.
     let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
@@ -1494,10 +1492,9 @@ fn selected_rule_with_unmatchable_result_is_inconclusive() {
 
 #[test]
 fn degenerate_patterns_are_unevaluable_never_clean() {
-    // Tier-1 round-11 MAJOR (U1): two more never-fire classes join
-    // the shared unsatisfiable predicate — an empty pattern on a
-    // specifiedness-gated key (specifiedness needs non-empty, glob
-    // `""` matches only `""`) and a universal `driver_not`
+    // Two more never-fire classes join the shared unsatisfiable predicate — an
+    // empty pattern on a specifiedness-gated key (specifiedness needs
+    // non-empty, glob `""` matches only `""`) and a universal `driver_not`
     // (negated match over a required non-empty driver). Both read
     // `Inconclusive` over non-empty and empty captures alike.
     let row = agg_obs(
@@ -1585,10 +1582,9 @@ fn operation_deny_vs_totals_carrier_is_inconclusive() {
 
 #[test]
 fn operation_deny_vs_ident_marker_is_inconclusive() {
-    // Tier-1 MAJOR (MUST 5): ident markers CARRY operation spellings
-    // (family/op/result/context) but are first-seen markers, not
-    // operation evidence — an unstaged operation denial over a
-    // marker-only capture is unevaluable (never a violation on
+    // Ident markers CARRY operation spellings (family/op/result/context) but
+    // are first-seen markers, not operation evidence — an unstaged operation
+    // denial over a marker-only capture is unevaluable (never a violation on
     // marker-only evidence, never a clean miss).
     match eval_deny(
         r#""operation": "encrypt""#,
@@ -1606,10 +1602,9 @@ fn operation_deny_vs_ident_marker_is_inconclusive() {
 
 #[test]
 fn selection_deny_over_row_without_result_is_inconclusive() {
-    // Tier-1 MINOR: `Selected` matching reads `result`, so a stage-only
-    // selection rule over an agg row without the key is unevaluable
-    // (never Clean). Producer rows always carry it (pinned `AGG_KEYS`);
-    // only producer skew reaches this arm.
+    // `Selected` matching reads `result`, so a stage-only selection rule over
+    // an agg row without the key is unevaluable (never Clean). Producer rows
+    // always carry it (pinned `AGG_KEYS`); only producer skew reaches this arm.
     let mut row = agg_obs(
         1,
         EvidencePhase::Selected,
@@ -1637,9 +1632,9 @@ fn selection_deny_over_row_without_result_is_inconclusive() {
 
 #[test]
 fn operation_deny_vs_lifecycle_row_is_inconclusive() {
-    // Tier-1 MN-10: lifecycle rows CARRY `family` but were never D3
-    // policy evidence — an unstaged op rule over a lifecycle-only
-    // capture is unevaluable (Inconclusive, never Violation).
+    // Lifecycle rows CARRY `family` but were never D3 policy evidence — an
+    // unstaged op rule over a lifecycle-only capture is unevaluable
+    // (Inconclusive, never Violation).
     match eval_deny(
         r#""family": "skcipher""#,
         std::slice::from_ref(&lifecycle_obs(1)),

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K2 Task 1: kcrypto snapshot rows + codec + ring drain.
+//! Kcrypto snapshot rows + codec + ring drain.
 //!
 //! Unprivileged codec tests (constructors, `parse_snapshot_row`,
 //! `raw_event_for_*` + `split_header` roundtrip, `shared_losses` ctor)
@@ -424,21 +424,19 @@ fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
 }
 
-/// Any-kind validated count (tier-1 round-12 U-MAJOR-2): the
-/// coarse lane gate matches bring-up/`detect`/canary (≥1 validated
-/// hook of either kind) — per-test `require_*` gates enforce the
-/// hooks each test's strict assertions need.
+/// Any-kind validated count: the coarse lane gate matches
+/// bring-up/`detect`/canary (≥1 validated hook of either kind) — per-test
+/// `require_*` gates enforce the hooks each test's strict assertions need.
 fn validated_any_links() -> usize {
     kryprobe_privilege::btf_resolve::resolve_hook_coverage()
         .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
         .unwrap_or(0)
 }
 
-/// Per-hook require gate (tier-1 round-12 U-MAJOR-2, mirrors the
-/// `kcrypto_agg` helper): the caller strictly asserts rows from
-/// every listed core hook, so each must be validated (post
-/// layout-darken strip). Prints the bucket diagnosis and returns
-/// false when any hook is missing, drifted, or darkened.
+/// Per-hook require gate (mirrors the `kcrypto_agg` helper): the caller
+/// strictly asserts rows from every listed core hook, so each must be validated
+/// (post layout-darken strip). Prints the bucket diagnosis and returns false
+/// when any hook is missing, drifted, or darkened.
 fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
@@ -515,20 +513,17 @@ fn lane_ready(name: &str) -> bool {
     true
 }
 
-/// Staged-refusal bring-up (tier-1 round-13 S-MAJOR-2): the
-/// `require_*` gates prove validation, not observation — a
-/// validated hook may still refuse at load (verifier/capability)
-/// or at attach. A total staged refusal skips (production refuses
-/// the session): `NoPointAttached`, total per-point load refusal
-/// (wrapped as `Load(LoadFailed)`, never `NoPointAttached`),
-/// map-creation denial (`Load(MapFailed)`), and bringup failure
-/// (`Resolve`) — tier-1 round-14 U-MAJOR-2. A partial refusal
-/// skips when the test's needed hooks didn't attach (`require_all`)
-/// or when none of the candidates attached. Every refusal prints
-/// (`LOAD-SKIP`/`SKIP`) so a degraded run audits instead of passing
-/// silently. `Configure` (production `Internal`), `SessionBusy`,
-/// and structural `Load` variants (a corrupt repo object is our
-/// defect) still panic.
+/// Staged-refusal bring-up: the `require_*` gates prove validation, not
+/// observation — a validated hook may still refuse at load
+/// (verifier/capability) or at attach. A total staged refusal skips (production
+/// refuses the session): `NoPointAttached`, total per-point load refusal
+/// (wrapped as `Load(LoadFailed)`, never `NoPointAttached`), map-creation
+/// denial (`Load(MapFailed)`), and bringup failure (`Resolve`). A partial
+/// refusal skips when the test's needed hooks didn't attach (`require_all`) or
+/// when none of the candidates attached. Every refusal prints
+/// (`LOAD-SKIP`/`SKIP`) so a degraded run audits instead of passing silently.
+/// `Configure` (production `Internal`), `SessionBusy`, and structural `Load`
+/// variants (a corrupt repo object is our defect) still panic.
 fn bringup_or_skip(
     test: &str,
     bytes: &[u8],
@@ -816,10 +811,9 @@ fn compat_ring_matches_canary_twin() {
     if !lane_ready("compat_ring_matches_canary_twin") {
         return;
     }
-    // Ring IDENTs need a firing leg (tier-1 round-12 U-MAJOR-2,
-    // widened round-13 S-MINOR-5): any-of skcipher enc/dec keeps
-    // the R12 shape, and alloc joins so alloc-only kernels run
-    // instead of skipping (alloc IDENTs flow — canary proves it).
+    // Ring IDENTs need a firing leg: any-of skcipher enc/dec keeps the R12
+    // shape, and alloc joins so alloc-only kernels run instead of skipping
+    // (alloc IDENTs flow — canary proves it).
     if !require_any_core_hook(
         "compat_ring_matches_canary_twin",
         &[
@@ -904,10 +898,9 @@ fn session_drain_serves_many_windows_with_one_spawn() {
     if !lane_ready("session_drain_serves_many_windows_with_one_spawn") {
         return;
     }
-    // Window idents need a firing leg (tier-1 round-12 U-MAJOR-2,
-    // widened round-13 S-MINOR-5): any-of skcipher enc/dec keeps
-    // the R12 shape, and alloc joins so alloc-only kernels run
-    // instead of skipping (alloc IDENTs flow — canary proves it).
+    // Window idents need a firing leg: any-of skcipher enc/dec keeps the R12
+    // shape, and alloc joins so alloc-only kernels run instead of skipping
+    // (alloc IDENTs flow — canary proves it).
     if !require_any_core_hook(
         "session_drain_serves_many_windows_with_one_spawn",
         &[
@@ -960,8 +953,7 @@ fn snapshot_byte_exactness_against_fixture() {
     if !lane_ready("snapshot_byte_exactness_against_fixture") {
         return;
     }
-    // Exactness cells need the alloc row and all four op families
-    // (tier-1 round-12 U-MAJOR-2).
+    // Exactness cells need the alloc row and all four op families.
     if !require_core_hooks(
         "snapshot_byte_exactness_against_fixture",
         &[
@@ -1413,8 +1405,7 @@ fn captured_row_matches_canonical_layout() {
     if !lane_ready("captured_row_matches_canonical_layout") {
         return;
     }
-    // The layout asserts key to the enc row (tier-1 round-12
-    // U-MAJOR-2).
+    // The layout asserts key to the enc row.
     if !require_core_hooks(
         "captured_row_matches_canonical_layout",
         &["crypto_skcipher_encrypt"],
@@ -1474,10 +1465,9 @@ fn drain_start_stop_cycle_leaks_nothing() {
     if !lane_ready("drain_start_stop_cycle_leaks_nothing") {
         return;
     }
-    // Cycle idents need a firing leg (tier-1 round-12 U-MAJOR-2,
-    // widened round-13 S-MINOR-5): any-of skcipher enc/dec keeps
-    // the R12 shape, and alloc joins so alloc-only kernels run
-    // instead of skipping (alloc IDENTs flow — canary proves it).
+    // Cycle idents need a firing leg: any-of skcipher enc/dec keeps the R12
+    // shape, and alloc joins so alloc-only kernels run instead of skipping
+    // (alloc IDENTs flow — canary proves it).
     if !require_any_core_hook(
         "drain_start_stop_cycle_leaks_nothing",
         &[

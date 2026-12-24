@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K1 Task 3: capture-allowlist drift tripwire.
+//! Capture-allowlist drift tripwire.
 //!
 //! The BPF mirrors are not serde, so each ABI mirror struct carries a
 //! MANUALLY maintained `FIELDS` list (`kryprobe_abi::kcrypto_agg`).

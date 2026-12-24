@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn observation_boundary_round_trips_from_owned_buffer() {
         // The owned D12 boundary decodes from a non-static buffer and
-        // round-trips wire-identically. (Round-2 D12 oracle.)
+        // round-trips wire-identically.
         let boundary = ObservationBoundary::ApiReturn;
         let bytes = serde_json::to_vec(&boundary).expect("serializes");
         assert_eq!(bytes, b"\"api_return\"");

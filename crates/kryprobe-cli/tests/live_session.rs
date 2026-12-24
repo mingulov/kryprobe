@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K3 Task 1: live capture session + consolidated locator tests.
+//! Live capture session + consolidated locator tests.
 //!
 //! Locator legs pin the D2 3-tier order (`KRYPROBE_BPF_DIR` file-or-dir →
 //! exe-dir bundled → CWD dev object) with exact per-candidate fs errors.
@@ -40,7 +40,7 @@ fn remove_bpf_dir() {
     unsafe { std::env::remove_var("KRYPROBE_BPF_DIR") };
 }
 
-/// Tier-2 candidate for this test binary (the exe-dir probe).
+/// Candidate for this test binary (the exe-dir probe).
 fn exe_tier_candidate() -> PathBuf {
     let exe = std::env::current_exe().expect("current exe");
     exe.parent()
@@ -386,24 +386,22 @@ fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
 }
 
-/// Any-kind validated count (tier-1 round-11 U2): the coarse lane
-/// gate matches bring-up/`detect`/canary (≥1 validated hook of
-/// either kind) — per-test [`require_core_hooks`] gates enforce
-/// the hooks each test's strict assertions actually need.
+/// Any-kind validated count: the coarse lane gate matches
+/// bring-up/`detect`/canary (≥1 validated hook of either kind) — per-test
+/// [`require_core_hooks`] gates enforce the hooks each test's strict assertions
+/// actually need.
 fn validated_any_links() -> usize {
     kryprobe_privilege::btf_resolve::resolve_hook_coverage()
         .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
         .unwrap_or(0)
 }
 
-/// Per-hook require gate (tier-1 round-11 U2, mirrors the
-/// `kcrypto_agg` helper): the live proof strictly asserts rows
-/// from every listed core hook, so each must be validated (post
-/// layout-darken strip — a darkened family's hooks sit in
-/// `incompatible` and gate to SKIP here). Prints the bucket
-/// diagnosis and returns false when any hook is missing, drifted,
-/// or darkened: the suite must not fail on the layout
-/// absence/drift production handles.
+/// Per-hook require gate (mirrors the `kcrypto_agg` helper): the live proof
+/// strictly asserts rows from every listed core hook, so each must be validated
+/// (post layout-darken strip — a darkened family's hooks sit in `incompatible`
+/// and gate to SKIP here). Prints the bucket diagnosis and returns false when
+/// any hook is missing, drifted, or darkened: the suite must not fail on the
+/// layout absence/drift production handles.
 fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
@@ -607,16 +605,14 @@ fn live_proof_probe_cells(symbol: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// True when the outcome carries a fired agg row from the needed
-/// symbol's probe (calls > 0 over any result/algorithm — error
-/// rows still prove the probe fired, hence the link existed).
-/// Queued completions never yield agg rows: on the gated raw legs
-/// the chase is skipped on QUEUED and they divert to totals-only,
-/// while the shash legs are fully synchronous (QUEUED unreachable
-/// — see the `observe_queued_unattributed` doc in kcrypto.rs). A
-/// queued-only leg would read dry here — the documented
-/// attached-but-dry one-sidedness, not a missed firing (tier-1
-/// round-33; qualified round-34).
+/// True when the outcome carries a fired agg row from the needed symbol's probe
+/// (calls > 0 over any result/algorithm — error rows still prove the probe
+/// fired, hence the link existed). Queued completions never yield agg rows: on
+/// the gated raw legs the chase is skipped on QUEUED and they divert to
+/// totals-only, while the shash legs are fully synchronous (QUEUED unreachable
+/// — see the `observe_queued_unattributed` doc in kcrypto.rs). A queued-only
+/// leg would read dry here — the documented attached-but-dry one-sidedness, not
+/// a missed firing.
 fn live_proof_fired(
     observations: &[kryprobe_core::evidence::NativeObservation],
     symbol: &str,
@@ -638,28 +634,23 @@ fn live_proof_fired(
     })
 }
 
-/// In-process completed-outcome authorizer (codex tier-2 T2b
-/// finding 2): the outcome carries the session's own evidence. A
-/// needed leg with fired rows the gate never saw panics (rows ⟹
-/// the link existed ⟹ a harness miss — poll-independent proof,
-/// checked first); otherwise the skip needs BOTH a weak Attachment
-/// dimension (the session admits attach shortfall: attached <
-/// expected or a darkened family) AND window coverage
-/// (`window_blind == false` from the gate's outage tracker).
-/// Coverage rules out harness blindness (codex tier-2 T3 finding 1,
-/// mechanism T4 finding 1): a blind gate over attached needs plus
-/// an UNRELATED refusal yields exactly the dry + weak-Attachment
-/// shape — but a quiet window with no ≥5s blind stretch proves
-/// the links were absent (links persist; any mid-window success
-/// with live links would have seen them). Fixed counts and
-/// freshness bounds cannot substitute: both are satisfiable by
-/// polls entirely outside the capture window. A complete
-/// dimension — or a blind window — panics (vmlinux BTF is
-/// immutable, so the gate's validation cannot drift from the
-/// session's). Returns only on an honest skip. Residual
-/// one-sidedness (documented, same as the text authorizer): an
-/// attached-but-dry needed leg with no ambient rows skips instead
-/// of asserting.
+/// In-process completed-outcome authorizer: the outcome carries the session's
+/// own evidence. A needed leg with fired rows the gate never saw panics (rows ⟹
+/// the link existed ⟹ a harness miss — poll-independent proof, checked first);
+/// otherwise the skip needs BOTH a weak Attachment dimension (the session
+/// admits attach shortfall: attached < expected or a darkened family) AND
+/// window coverage (`window_blind == false` from the gate's outage tracker).
+/// Coverage rules out harness blindness (mechanism T4 finding 1): a blind gate
+/// over attached needs plus an UNRELATED refusal yields exactly the dry +
+/// weak-Attachment shape — but a quiet window with no ≥5s blind stretch proves
+/// the links were absent (links persist; any mid-window success with live links
+/// would have seen them). Fixed counts and freshness bounds cannot substitute:
+/// both are satisfiable by polls entirely outside the capture window. A
+/// complete dimension — or a blind window — panics (vmlinux BTF is immutable,
+/// so the gate's validation cannot drift from the session's). Returns only on
+/// an honest skip. Residual one-sidedness (documented, same as the text
+/// authorizer): an attached-but-dry needed leg with no ambient rows skips
+/// instead of asserting.
 fn authorize_live_proof_skip(
     outcome: &kryprobe_cli::live::LiveOutcome,
     need_ids: &[(&str, u32)],
@@ -678,15 +669,13 @@ fn authorize_live_proof_skip(
             );
         }
     }
-    // Window-coverage floor (codex tier-2 T3 finding 1, mechanism
-    // T4 finding 1): the weak-dim skip below additionally needs a
-    // covered window — a blind gate over attached needs plus an
-    // UNRELATED refusal yields exactly the dry + weak-Attachment
-    // shape, so the dimension alone cannot authorize it. The flag
-    // comes from the gate's outage tracker: fixed counts and
-    // freshness bounds are satisfiable by polls entirely outside
-    // the capture window (pre-attach successes, a post-detach
-    // sliver — the child stays alive after detach). Fired rows
+    // Window-coverage floor (mechanism T4 finding 1): the weak-dim skip below
+    // additionally needs a covered window — a blind gate over attached needs
+    // plus an UNRELATED refusal yields exactly the dry + weak-Attachment shape,
+    // so the dimension alone cannot authorize it. The flag comes from the
+    // gate's outage tracker: fixed counts and freshness bounds are satisfiable
+    // by polls entirely outside the capture window (pre-attach successes, a
+    // post-detach sliver — the child stays alive after detach). Fired rows
     // above stay poll-independent proof (checked first).
     assert!(
         !window_blind,
@@ -712,18 +701,16 @@ fn authorize_live_proof_skip(
 mod live_proof_outcome_tests {
     use super::*;
 
-    // NOTE (codex tier-2 T2b finding 2; polarity pins tier-1
-    // round-33): `authorize_live_proof_skip`'s dimension polarity
-    // is pinned via `dry_outcome` below (dry+Partial skips,
-    // dry+Complete panics). The fired-join's row paths
-    // (`row`/`family`/`op`/`counts.calls` over
+    // NOTE: `authorize_live_proof_skip`'s dimension polarity is pinned via
+    // `dry_outcome` below (dry+Partial skips, dry+Complete panics). The
+    // fired-join's row paths (`row`/`family`/`op`/`counts.calls` over
     // `NativeObservation.backend_payload`) are shared verbatim with
-    // `breakdown()`/`sum_obs()`, which the proof test's own
-    // post-trip asserts exercise over real observations on every
-    // lane run, and the branch structure mirrors the text
-    // authorizer, which `live_k5.rs::gate_outcome_tests` pins
-    // exhaustively (a scripted `drive_session` cannot feed the
-    // fired branch — `SuccessBackend` who-ifies every decode).
+    // `breakdown()`/`sum_obs()`, which the proof test's own post-trip asserts
+    // exercise over real observations on every lane run, and the branch
+    // structure mirrors the text authorizer, which
+    // `live_k5.rs::gate_outcome_tests` pins exhaustively (a scripted
+    // `drive_session` cannot feed the fired branch — `SuccessBackend` who-ifies
+    // every decode).
     /// Minimal completed outcome: dry (no observations),
     /// caller-chosen attachment status, everything else inert.
     fn dry_outcome(
@@ -785,14 +772,13 @@ mod live_proof_outcome_tests {
     #[test]
     #[should_panic(expected = "harness blindness")]
     fn authorizer_panics_on_blind_weak_attach() {
-        // Tier-2 T3 finding 1 regression case (mechanism T4 finding
-        // 1): dry + weak Attachment on a blind window is exactly
-        // the blind-gate / unrelated-refusal shape — the weak dim
-        // may name legs this test never needed, so the skip is
-        // unauthorized. The timing shapes feeding the flag (T4-1's
-        // pre-attach + sliver successes with a blind middle) are
-        // pinned on the tracker itself (poll_outage tests, compiled
-        // into this target via the support include above).
+        // Regression case (mechanism T4 finding 1): dry + weak Attachment on a
+        // blind window is exactly the blind-gate / unrelated-refusal shape —
+        // the weak dim may name legs this test never needed, so the skip is
+        // unauthorized. The timing shapes feeding the flag (T4-1's pre-attach +
+        // sliver successes with a blind middle) are pinned on the tracker
+        // itself (poll_outage tests, compiled into this target via the support
+        // include above).
         let outcome = dry_outcome(kryprobe_core::enums::CoverageStatus::Partial);
         let seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
         authorize_live_proof_skip(&outcome, &[("crypto_ahash_digest", 2)], &seen, true);
@@ -801,9 +787,8 @@ mod live_proof_outcome_tests {
     #[test]
     #[should_panic(expected = "harness blindness")]
     fn authorizer_panics_on_t4_shape_wired_through_tracker() {
-        // Tier-2 T4 finding 1 end-to-end shape: successes before
-        // attach and one sliver after detach (this loop polls
-        // before checking session end), blind during capture —
+        // End-to-end shape: successes before attach and one sliver after detach
+        // (this loop polls before checking session end), blind during capture —
         // the latched outage must refuse the skip.
         let t0 = std::time::Instant::now();
         let mut outage = poll_outage::PollOutage::new(t0);
@@ -871,13 +856,11 @@ fn live_capture_proves_session() {
         );
         return;
     }
-    // Per-hook traffic gate (tier-1 round-11 U2): the strict
-    // asserts below need rows from all four op families (skcipher
-    // enc+dec, aead enc+dec+bad-tag, ahash digest-or-final shape
-    // (G1 — the digest hook attaches on both shapes; only the
-    // firing leg differs), shash digest+finup) — a degraded kernel
-    // the product captures on
-    // must skip here, not go red.
+    // Per-hook traffic gate: the strict asserts below need rows from all four
+    // op families (skcipher enc+dec, aead enc+dec+bad-tag, ahash
+    // digest-or-final shape (G1 — the digest hook attaches on both shapes; only
+    // the firing leg differs), shash digest+finup) — a degraded kernel the
+    // product captures on must skip here, not go red.
     if !require_core_hooks(
         "live_capture_proves_session",
         &[
@@ -915,23 +898,20 @@ fn live_capture_proves_session() {
     // clones/finalizes the retained operation after readiness.
     let prepared = kryprobe_testkit::alg_fixture::PreparedHashFinups::new("sha512")
         .expect("prepare hash prefix before attachment");
-    // Start-clean (tier-1 round-13 S-MINOR-6, mirrors live_k5's
-    // `gate_needed_links`): R11's lowered threshold trips
-    // instantly on a dirty degraded lane with zero session links,
-    // firing traffic before attach — a dirty lane fails loudly
-    // here instead.
+    // Start-clean (mirrors live_k5's `gate_needed_links`): R11's lowered
+    // threshold trips instantly on a dirty degraded lane with zero session
+    // links, firing traffic before attach — a dirty lane fails loudly here
+    // instead.
     assert_eq!(
         link_count_or_none(),
         Some(0),
         "live_capture_proves_session: lane must start clean (no kryprobe-owned links)"
     );
-    // Needed-leg ids (tier-1 round-14 U-MAJOR-1): the strict
-    // asserts below need rows from these 7 hooks, so the gate trips
-    // when their `target_btf_id`s are OBSERVED — validation counts
-    // can't see per-point refusal (a refused needed leg spun the
-    // old count gate into a timeout panic, or tripped it via
-    // unrelated links and failed row asserts, where production
-    // captures degraded).
+    // Needed-leg ids: the strict asserts below need rows from these 7 hooks, so
+    // the gate trips when their `target_btf_id`s are OBSERVED — validation
+    // counts can't see per-point refusal (a refused needed leg spun the old
+    // count gate into a timeout panic, or tripped it via unrelated links and
+    // failed row asserts, where production captures degraded).
     const NEEDED: [&str; 7] = [
         "crypto_skcipher_encrypt",
         "crypto_skcipher_decrypt",
@@ -978,29 +958,25 @@ fn live_capture_proves_session() {
         workload: false,
     };
     let runtime = lane_runtime();
-    // Window-coverage proof for the exit authorizer (codex
-    // tier-2 T3 finding 1, mechanism T4 finding 1): the weak-dim
-    // skip conjoins session evidence with this outage tracker,
-    // ruling out harness blindness (a blind gate over attached
-    // needs + an unrelated refusal would otherwise skip).
-    // Coverage, not magnitude or recency: pre-attach successes and
-    // a post-detach sliver poll satisfy any fixed count or
-    // freshness bound while missing the whole capture window — the
-    // child stays alive after detach, and this loop polls before
-    // checking session end. Seeded here, immediately before
-    // spawning the worker and after all pre-launch setup (codex
-    // tier-2 T6 finding 1, placement refined by T7 finding 2):
-    // pre-spawn setup time is not window time (nothing can attach
-    // before the session exists), so measuring it could only latch
-    // a slow setup into false blindness — while post-spawn time
-    // must be measured, since the worker runs concurrently.
+    // Window-coverage proof for the exit authorizer (mechanism T4 finding 1):
+    // the weak-dim skip conjoins session evidence with this outage tracker,
+    // ruling out harness blindness (a blind gate over attached needs + an
+    // unrelated refusal would otherwise skip). Coverage, not magnitude or
+    // recency: pre-attach successes and a post-detach sliver poll satisfy any
+    // fixed count or freshness bound while missing the whole capture window —
+    // the child stays alive after detach, and this loop polls before checking
+    // session end. Seeded here, immediately before spawning the worker and
+    // after all pre-launch setup (placement refined by T7 finding 2): pre-spawn
+    // setup time is not window time (nothing can attach before the session
+    // exists), so measuring it could only latch a slow setup into false
+    // blindness — while post-spawn time must be measured, since the worker runs
+    // concurrently.
     let mut outage = poll_outage::PollOutage::new(std::time::Instant::now());
     let session = std::thread::spawn(move || kryprobe_cli::live::run_live_capture(&cfg, &runtime));
     let start = std::time::Instant::now();
-    // Needed ids ever observed (codex tier-2 T2b finding 2): the
-    // exit authorizer joins these sticky sightings against the
-    // outcome's own rows — fired-but-unseen is a harness miss.
-    // (`missing` below is the per-poll trip variable, not this.)
+    // Needed ids ever observed: the exit authorizer joins these sticky
+    // sightings against the outcome's own rows — fired-but-unseen is a harness
+    // miss. (`missing` below is the per-poll trip variable, not this.)
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut last_log = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let gate_wait = loop {
@@ -1031,27 +1007,22 @@ fn live_capture_proves_session() {
             outage.note_failure(std::time::Instant::now());
         }
         if session.is_finished() {
-            // Coverage cutoff frozen at completion detection
-            // (codex tier-2 T6 finding 2): the exit authorizer
-            // below evaluates the tracker at THIS instant, not
-            // after joining the worker — a scheduling pause during
-            // result handling must not flip a covered window.
+            // Coverage cutoff frozen at completion detection: the exit
+            // authorizer below evaluates the tracker at THIS instant, not after
+            // joining the worker — a scheduling pause during result handling
+            // must not flip a covered window.
             let completed_at = std::time::Instant::now();
-            // Session ended without a trip: attach is synchronous
-            // at startup, so a completed session refused the
-            // untripped legs — traffic never fired, so the proof
-            // skips. Total refusal (`Unusable`) skips the same way
-            // (the error itself is the outcome evidence); only
-            // `Internal` (a kryprobe defect) fails loudly. A
-            // completed outcome authorizes its own skip via its
-            // rows + Attachment dimension (codex tier-2 T2b
-            // finding 2) CONJOINED with the window-coverage floor
-            // (codex tier-2 T3 finding 1, mechanism T4 finding 1):
-            // coverage proves window visibility, never attach
-            // truth — but outcomes alone cannot distinguish
-            // needed-refused from attached-but-blind plus an
-            // unrelated refusal, so the outage latch rules out
-            // blindness.
+            // Session ended without a trip: attach is synchronous at startup,
+            // so a completed session refused the untripped legs — traffic never
+            // fired, so the proof skips. Total refusal (`Unusable`) skips the
+            // same way (the error itself is the outcome evidence); only
+            // `Internal` (a kryprobe defect) fails loudly. A completed outcome
+            // authorizes its own skip via its rows + Attachment dimension
+            // CONJOINED with the window-coverage floor (mechanism T4 finding
+            // 1): coverage proves window visibility, never attach truth — but
+            // outcomes alone cannot distinguish needed-refused from
+            // attached-but-blind plus an unrelated refusal, so the outage latch
+            // rules out blindness.
             match session
                 .join()
                 .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
@@ -1093,15 +1064,13 @@ fn live_capture_proves_session() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
     println!("live proof: attach gate passed after {gate_wait:?}");
-    // Traffic inline after the trip (session live, needed legs
-    // observing): the positive controls the asserts pin below.
-    // Wrapped in `catch_unwind` (tier-1 round-15 R15-M4): a
-    // fixture `.expect()` failure must not detach the session
-    // thread — its sensor would stay live until the window ends
-    // and trip the next lane test's start-clean assert. The join
-    // below reaps the session FIRST; only then does a traffic
-    // panic resume (it still fails the test — a traffic panic is a
-    // fixture failure, never a skip).
+    // Traffic inline after the trip (session live, needed legs observing): the
+    // positive controls the asserts pin below. Wrapped in `catch_unwind`: a
+    // fixture `.expect()` failure must not detach the session thread — its
+    // sensor would stay live until the window ends and trip the next lane
+    // test's start-clean assert. The join below reaps the session FIRST; only
+    // then does a traffic panic resume (it still fails the test — a traffic
+    // panic is a fixture failure, never a skip).
     let traffic_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let sk =
             kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher");
@@ -1121,12 +1090,11 @@ fn live_capture_proves_session() {
     let joined = session
         .join()
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-    // Defect-first attribution (tier-1 round-20 U-MINOR-8,
-    // three cases spelled out round-22 U7): `Internal` panics
-    // here (a kryprobe defect reports, not a concurrent fixture
-    // panic); a traffic-only failure fails at the resume below;
-    // `Unusable` skips in the match only with ok traffic (with a
-    // traffic panic the resume fails first).
+    // Defect-first attribution (three cases spelled out round-22 U7):
+    // `Internal` panics here (a kryprobe defect reports, not a concurrent
+    // fixture panic); a traffic-only failure fails at the resume below;
+    // `Unusable` skips in the match only with ok traffic (with a traffic panic
+    // the resume fails first).
     if let Err(err) = &joined
         && matches!(err, kryprobe_cli::live::LiveError::Internal(_))
     {
@@ -1267,11 +1235,10 @@ fn live_capture_proves_session() {
             "driven finups present (ambient may add); breakdown: {}",
             breakdown(&outcome.observations)
         );
-        // Round-3 scope (tier-2 re-review): NO result filter here — scope
-        // by TGID first via `who` rows below, then assert `result == "ok"`
-        // on every driven row before counting. The round-2 ok filter hid
-        // separately keyed error/queued rows for our tgid from the
-        // zero-errors scrutiny round 1 had.
+        // Scope: NO result filter here — scope by TGID first via `who` rows
+        // below, then assert `result == "ok"` on every driven row before
+        // counting. The round-2 ok filter hid separately keyed error/queued
+        // rows for our tgid from the zero-errors scrutiny round 1 had.
         let all_finups: Vec<_> = outcome
             .observations
             .iter()
@@ -1307,11 +1274,11 @@ fn live_capture_proves_session() {
             "live_capture_proves_session: {} driven finup rows (own tgid)",
             finups.len()
         );
-        // Assert-then-count (round 3, tier-2 re-review): every driven row
-        // for our tgid is ok — restores round 1's zero-errors scrutiny
-        // for the fixture TGID before the byte floor and the exact
-        // who.calls count below. A separately keyed error/queued row for
-        // our tgid fails here, never slips past the count.
+        // Assert-then-count (round 3): every driven row for our tgid is ok —
+        // restores round 1's zero-errors scrutiny for the fixture TGID before
+        // the byte floor and the exact who.calls count below. A separately
+        // keyed error/queued row for our tgid fails here, never slips past the
+        // count.
         for row in &finups {
             assert_eq!(
                 row.backend_payload["result"], "ok",
@@ -1332,14 +1299,13 @@ fn live_capture_proves_session() {
                 >= 4 * 16,
             "driven final-arg bytes present (ambient may add)"
         );
-        // Driven attribution (L4 F2 round 2, tier-2 I1): our tgid's
-        // `who.calls` summed across the driven successful finup rows is
-        // EXACTLY the fixture's 4 finups (`prepared.finish(4)` above;
-        // shash is sync so no kworker leg can lose one). Same-key
-        // ambient finups merge into these rows but attribute to foreign
-        // tgids — they can no longer stand in for a missing driven
-        // finup (the `.any()` hole: 3 driven + 1 ambient satisfied both
-        // floors). Who-filter, NOT ctx join (tier-1 decision stands).
+        // Driven attribution (L4 F2 round 2): our tgid's `who.calls` summed
+        // across the driven successful finup rows is EXACTLY the fixture's 4
+        // finups (`prepared.finish(4)` above; shash is sync so no kworker leg
+        // can lose one). Same-key ambient finups merge into these rows but
+        // attribute to foreign tgids — they can no longer stand in for a
+        // missing driven finup (the `.any()` hole: 3 driven + 1 ambient
+        // satisfied both floors). Who-filter, NOT ctx join.
         let mut own_finup_calls: u64 = 0;
         for row in finups {
             // Ok-keyed rows (pinned by the round-3 assert above; res is in
@@ -3703,9 +3669,8 @@ fn live_lifecycle_scripted_session_drives_green() {
 #[test]
 fn live_lifecycle_observation_cap_truncates_deterministically() {
     let _suite = suite_guard();
-    // Round-2 (sol-M2/astra-M4, C12): past 100K decoded records the
-    // session stops early with exactly the cap kept, an explicit
-    // truncation counter, and `Partial` completion — bounded
+    // Past 100K decoded records the session stops early with exactly the cap
+    // kept, an explicit truncation counter, and `Partial` completion — bounded
     // memory, valid kept evidence, loud stop.
     use kryprobe_core::kcrypto::Terminal;
     let mut controller = attached_controller();
@@ -3761,9 +3726,8 @@ fn live_lifecycle_observation_cap_truncates_deterministically() {
         "truncation counter present: {:?}",
         outcome.coverage.completion.counters
     );
-    // Round-3 (sol/astra-M3): the dropped record is COUNTED in
-    // session integrity (`budget_omissions`), never silently
-    // omitted — memory bounded AND output loss accounted.
+    // The dropped record is COUNTED in session integrity (`budget_omissions`),
+    // never silently omitted — memory bounded AND output loss accounted.
     assert_eq!(
         outcome.integrity.budget_omissions, 1,
         "one cap drop attested: {:?}",
@@ -3774,9 +3738,9 @@ fn live_lifecycle_observation_cap_truncates_deterministically() {
 #[test]
 fn live_lifecycle_close_backlog_flips_transport() {
     let _suite = suite_guard();
-    // Round-2 (sol-M2/astra-M3): a nonzero quiet-verdict backlog
-    // reaches coverage and flips `detailed_events` — teardown
-    // backlog is reported evidence, never vanishing state.
+    // A nonzero quiet-verdict backlog reaches coverage and flips
+    // `detailed_events` — teardown backlog is reported evidence, never
+    // vanishing state.
     let mut controller = attached_controller();
     let stop = std::sync::atomic::AtomicBool::new(false);
     let mut sensor = ScriptedLifecycleSensor {
@@ -3832,13 +3796,11 @@ fn live_lifecycle_close_backlog_flips_transport() {
 #[test]
 fn live_lifecycle_backlog_never_hides_transport_residual() {
     let _suite = suite_guard();
-    // P6r2-N1 (reviewer's exact driver scenario): 73 accepted,
-    // 0 consumed, no kernel losses, quiet-close backlog 128 bytes —
-    // driven through the REAL `drive_lifecycle_session` + the
-    // production session exporter. The residual rides UNEXPLAINED
-    // in BOTH backlog branches (0 control + 128), and the backlog
-    // measurement exports visibly with honest labeling (never a
-    // silent `loss: {}`).
+    // 73 accepted, 0 consumed, no kernel losses, quiet-close backlog 128 bytes
+    // — driven through the REAL `drive_lifecycle_session` + the production
+    // session exporter. The residual rides UNEXPLAINED in BOTH backlog branches
+    // (0 control + 128), and the backlog measurement exports visibly with
+    // honest labeling (never a silent `loss: {}`).
     use std::sync::atomic::{AtomicBool, AtomicU64};
     for backlog in [0u64, 128u64] {
         let mut controller = attached_controller();
@@ -4647,8 +4609,8 @@ fn observation_cap_counts_omissions() {
         outcome.terminal_state,
         kryprobe_core::session::SessionState::Finalized
     );
-    // P2D fix1 (tier-2 finding 3): the cap-triggered loop break
-    // records a window reason (no bare `complete` + `none`).
+    // The cap-triggered loop break records a window reason (no bare `complete`
+    // + `none`).
     assert_eq!(
         outcome
             .capture_window
@@ -4664,12 +4626,10 @@ fn observation_cap_counts_omissions() {
 #[test]
 fn observation_cap_teardown_only_omissions_keep_no_window_reason() {
     let _suite = suite_guard();
-    // P2D fix1 (tier-2 finding 3, second half): omissions the
-    // stop-phase drains add AFTER the loop already broke (here the
-    // loop fills exactly to the cap and stops on the stop flag —
-    // the cap never triggers the break) are still counted in
-    // integrity, but the window keeps no stop reason — teardown
-    // loss must not wear the cap label.
+    // Omissions the stop-phase drains add AFTER the loop already broke (here
+    // the loop fills exactly to the cap and stops on the stop flag — the cap
+    // never triggers the break) are still counted in integrity, but the window
+    // keeps no stop reason — teardown loss must not wear the cap label.
     use kryprobe_core::kcrypto::Terminal;
     kryprobe_privilege::host::SIGINT_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
     let mut controller = attached_controller();
@@ -4874,9 +4834,9 @@ fn report_live_unwritable_out_reaches_live_handler() {
     // "no cannot write" kept on live failure; "not selftest" kept.
     // No property dropped: the run()-level leg pins live dispatch +
     // failure-before-write + verdict + profile. The argv→handler
-    // --out path is exercised only for the pre-write failure leg
-    // (missing parent dir); successful --out delivery is not pinned
-    // here (one-time S1 guest proof, no regression guard — P2-R3-N3).
+    // -out path is exercised only for the pre-write failure leg (missing
+    // parent dir); successful --out delivery is not pinned here (one-time S1
+    // guest proof, no regression guard — P2).
     let dir = scratch("report-live-out");
     let good = dir.path().join("report.jsonl");
     let argv: Vec<String> = [
@@ -4983,11 +4943,10 @@ fn stdout_write_failure_cannot_be_clean() {
     // Positive control first: piped stdout exits 0, proving the
     // command itself is clean in this environment.
     //
-    // P2r2/R2(b): this test fails at WRITE time, so it cannot see a
-    // flush-only failure (Astra's flush-removal mutation stayed
-    // green). Flush-only sensitivity lives in the main.rs unit test
-    // `flush_only_failure_is_not_clean`, which drives the factored
-    // main tail with an injected writer.
+    // This test fails at WRITE time, so it cannot see a flush-only failure
+    // (Astra's flush-removal mutation stayed green). Flush-only sensitivity
+    // lives in the main.rs unit test `flush_only_failure_is_not_clean`, which
+    // drives the factored main tail with an injected writer.
     let bin = env!("CARGO_BIN_EXE_kryprobe");
     let saved = concat!(
         env!("CARGO_MANIFEST_DIR"),

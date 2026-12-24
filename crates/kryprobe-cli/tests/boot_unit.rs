@@ -217,8 +217,8 @@ fn boot_arg_validation() {
         // An apostrophe quotes correctly but PID 1 rejects the unit
         // at load — usage, not an unloadable file.
         vec!["boot", "units", "--prefix", "/opt/o'brien"],
-        // Fix 7'': `"` (proven bad-setting live) and `\`
-        // (verify-fatal) share the apostrophe fate — usage too.
+        // `"` (proven bad-setting live) and `\` (verify-fatal) share the
+        // apostrophe fate — usage too.
         vec!["boot", "units", "--prefix", "/opt/a\"b"],
         vec!["boot", "units", "--prefix", "/opt/a\\b"],
         vec!["boot", "units", "--prefix", "/a", "--prefix", "/b"],

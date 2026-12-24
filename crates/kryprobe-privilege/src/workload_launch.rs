@@ -113,14 +113,12 @@ const ATTEST_STDOUT_CAP: usize = 4096;
 /// an undrained pipe stalls a chatty child exactly like stdout).
 const STDERR_DRAIN_CAP: usize = 65536;
 
-// Tier-1 P2E finding 3 (launcher half): the drain must hold the
-// helper's names record (capped at `MAX_DISPLAY_NAMES_LINE_BYTES`
-// = 32768 in the helper crate, pinned there) twice over, with
-// headroom left for attestation + counters. The literal is
-// intentional: the two crates share no dependency edge, so each
-// side pins its own constant and this build-time check pins the
-// relation — change either constant and compilation forces the
-// audit.
+// P2E finding 3 (launcher half): the drain must hold the helper's names record
+// (capped at `MAX_DISPLAY_NAMES_LINE_BYTES` = 32768 in the helper crate, pinned
+// there) twice over, with headroom left for attestation + counters. The literal
+// is intentional: the two crates share no dependency edge, so each side pins
+// its own constant and this build-time check pins the relation — change either
+// constant and compilation forces the audit.
 const _: () = assert!(
     STDERR_DRAIN_CAP >= 2 * 32768,
     "drain cap must cover two max names records"
@@ -679,15 +677,15 @@ pub fn check_helper_attestation(
     Ok(())
 }
 
-/// Parse one stderr `{"error":"<name>"}` line into the frozen
-/// vocabulary. Unknown names are protocol violations ([`MetadataUnavailable::HelperRefused`]).
-/// The envelope is strict: ONLY exactly `{"error":"<name>"}` (one
-/// top-level key) is a typed refusal. An optional record (names or
-/// diagnostics shape) that also carries an `error` key is malformed
-/// OPTIONAL data — it degrades its own side-channel to unavailable,
-/// never the whole serve (tier-2 P2E finding 3). Duplicate keys
-/// refuse too: decoding collapses them last-wins, so the length
-/// check alone cannot see them (tier-2 P2E fix2 finding 2').
+/// Parse one stderr `{"error":"<name>"}` line into the frozen vocabulary.
+/// Unknown names are protocol violations
+/// ([`MetadataUnavailable::HelperRefused`]). The envelope is strict: ONLY
+/// exactly `{"error":"<name>"}` (one top-level key) is a typed refusal. An
+/// optional record (names or diagnostics shape) that also carries an `error`
+/// key is malformed OPTIONAL data — it degrades its own side-channel to
+/// unavailable, never the whole serve. Duplicate keys refuse too: decoding
+/// collapses them last-wins, so the length check alone cannot see them (tier-2
+/// P2E fix2 finding 2').
 pub fn parse_error_line(line: &str) -> Result<MetadataUnavailable, MetadataUnavailable> {
     if json_has_duplicate_keys(line) {
         return Err(MetadataUnavailable::HelperRefused);
@@ -944,13 +942,11 @@ pub struct ServedSnapshot {
 pub fn parse_helper_diagnostics(stderr_text: &str) -> Option<HelperDiagnostics> {
     let mut record: Option<&str> = None;
     for line in stderr_text.lines() {
-        // Envelope candidacy (tier-2 P2E finding 2): a JSON line is
-        // a candidate only for its own top-level kind — a valid
-        // names record whose display name contains the marker is
-        // not a second counters emission. Truncation (P2 wave-e)
-        // still voids: a non-decoding line carrying the marker
-        // counts. Escaped envelopes (P2 wave-f) still count via
-        // the decoded key.
+        // Envelope candidacy: a JSON line is a candidate only for its own
+        // top-level kind — a valid names record whose display name contains the
+        // marker is not a second counters emission. Truncation (P2 wave-e)
+        // still voids: a non-decoding line carrying the marker counts. Escaped
+        // envelopes (P2 wave-f) still count via the decoded key.
         let is_candidate = match serde_json::from_str::<serde_json::Value>(line) {
             Ok(value) => value.get("helper_counters").is_some(),
             Err(_) => line.contains("helper_counters"),
@@ -2307,14 +2303,12 @@ fn serve_once(
         .find_map(|line| parse_attestation_line(line).ok());
     match attested {
         Some(attestation) => match check_helper_attestation(&attestation, principal) {
-            // The typed diagnostics and display names ride the
-            // verified answer: a missing or malformed record marks
-            // that side-channel unavailable (`None`) without touching
-            // the response. Names additionally bind to the usable
-            // associations of THIS response (tier-2 P2E finding 1):
-            // a name without a usable association here is
-            // ineligible, and a record left with no eligible name
-            // (and nothing withheld) reads unavailable.
+            // The typed diagnostics and display names ride the verified answer:
+            // a missing or malformed record marks that side-channel unavailable
+            // (`None`) without touching the response. Names additionally bind
+            // to the usable associations of THIS response: a name without a
+            // usable association here is ineligible, and a record left with no
+            // eligible name (and nothing withheld) reads unavailable.
             Ok(()) => {
                 let mut display_names = parse_display_names(&stderr_text);
                 if let Some(names) = display_names.as_mut() {
@@ -2360,10 +2354,9 @@ mod tests {
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
     const SCOPE: &str = "test-release/test-boot-id";
 
-    // Tier-1 P2E finding 3 (launcher half): enforced at compile
-    // time next to `STDERR_DRAIN_CAP` at file scope (clippy denies
-    // const assertions inside test fns, and a build-time check is
-    // stronger than a test here).
+    // P2E finding 3 (launcher half): enforced at compile time next to
+    // `STDERR_DRAIN_CAP` at file scope (clippy denies const assertions inside
+    // test fns, and a build-time check is stronger than a test here).
 
     fn principal_fixture() -> Principal {
         Principal {
@@ -2496,12 +2489,11 @@ mod tests {
 
     #[test]
     fn attestation_requires_exact_envelope() {
-        // Tier-2 P2E fix2 finding 1': an optional record carrying a
-        // VALID `attestation` member is malformed OPTIONAL data,
-        // never a mandatory attestation — only exactly
-        // `{"attestation":{...}}` (one top-level key, no duplicate
-        // keys) attests. (Pre-fix every member-bearing line below
-        // parsed, substituting for a missing dedicated record.)
+        // P2E fix2 finding 1': an optional record carrying a VALID
+        // `attestation` member is malformed OPTIONAL data, never a mandatory
+        // attestation — only exactly `{"attestation":{...}}` (one top-level
+        // key, no duplicate keys) attests. (Pre-fix every member-bearing line
+        // below parsed, substituting for a missing dedicated record.)
         let principal = principal_fixture();
         let inner = r#"{"uid":1000,"euid":1000,"gid":1000,"egid":1000,"caps":{"eff":"0","prm":"0","inh":"0","amb":"0"},"no_new_privs":true,"fds":[0,1,2]}"#;
         // The member itself is genuinely valid: the dedicated
@@ -2553,9 +2545,9 @@ mod tests {
 
     #[test]
     fn error_line_requires_exact_envelope() {
-        // Tier-2 P2E finding 3 (isolation): an optional record
-        // carrying an `error` key alongside its own shape is
-        // malformed OPTIONAL data, not a typed refusal.
+        // P2E finding 3 (isolation): an optional record carrying an `error` key
+        // alongside its own shape is malformed OPTIONAL data, not a typed
+        // refusal.
         for line in [
             r#"{"display_names":{"42":"web-0"},"omitted":0,"error":"helper_refused"}"#,
             r#"{"error":"helper_refused","omitted":0}"#,
@@ -2576,10 +2568,10 @@ mod tests {
 
     #[test]
     fn error_line_rejects_duplicate_keys() {
-        // Tier-2 P2E fix2 finding 2': decoding collapses duplicate
-        // keys last-wins before the length check, so a
-        // duplicate-`error` line must refuse, never become the last
-        // value's typed refusal. (Pre-fix the last value won.)
+        // P2E fix2 finding 2': decoding collapses duplicate keys last-wins
+        // before the length check, so a duplicate-`error` line must refuse,
+        // never become the last value's typed refusal. (Pre-fix the last value
+        // won.)
         for line in [
             r#"{"error":"no_principal","error":"helper_refused"}"#,
             r#"{"error":"helper_refused","error":"helper_refused"}"#,
@@ -2756,11 +2748,10 @@ mod tests {
 
     #[test]
     fn diagnostics_names_record_with_marker_value_keeps_diagnostics() {
-        // Tier-2 P2E finding 2: candidacy is by envelope — a valid
-        // names record whose display name contains the counters
-        // marker is not a second counters emission, in either order.
-        // (Pre-fix the names line counted textually, voiding the
-        // real counters and, via the CLI fold, the whole finish.)
+        // P2E finding 2: candidacy is by envelope — a valid names record whose
+        // display name contains the counters marker is not a second counters
+        // emission, in either order. (Pre-fix the names line counted textually,
+        // voiding the real counters and, via the CLI fold, the whole finish.)
         let valid = diagnostics_line(&full_counters_value());
         let names = names_line(r#""42":"web helper_counters v2""#, 0);
         for stderr in [format!("{valid}\n{names}\n"), format!("{names}\n{valid}\n")] {
@@ -2986,11 +2977,10 @@ mod tests {
 
     #[test]
     fn names_receipt_cap_marks_over_cap_unavailable() {
-        // Tier-2 P2E finding 3 (receipt cap): the receiver enforces
-        // the 32 KiB names cap on receipt — an over-cap line that is
-        // otherwise well-formed degrades to absent names, never a
-        // refusal. (Pre-fix the receiver accepted any line within
-        // the aggregate drain.)
+        // P2E finding 3 (receipt cap): the receiver enforces the 32 KiB names
+        // cap on receipt — an over-cap line that is otherwise well-formed
+        // degrades to absent names, never a refusal. (Pre-fix the receiver
+        // accepted any line within the aggregate drain.)
         let mut lens = vec![100usize; MAX_SNAPSHOT_ASSOCIATIONS];
         let under = names_line_many(&lens);
         assert!(
@@ -3872,9 +3862,9 @@ mod tests {
 
     #[test]
     fn serve_with_names_surfaces_typed_names() {
-        // Tier-2 P2E finding 1: names surface only with a usable
-        // association in the served response — the canned answer
-        // here asserts cgroup 42, so the record binds to it.
+        // P2E finding 1: names surface only with a usable association in the
+        // served response — the canned answer here asserts cgroup 42, so the
+        // record binds to it.
         let scratch = kryprobe_testkit::TempDir::named("launch-serve-names").expect("scratch");
         let request = usable_request();
         let canned = usable_canned_response_bytes(&request);
@@ -3907,11 +3897,10 @@ mod tests {
 
     #[test]
     fn serve_names_without_usable_association_yields_no_names() {
-        // Tier-2 P2E finding 1 (launcher half): a name without a
-        // usable association in the served response is ineligible —
-        // the unresolved canned answer cannot establish cgroup 42,
-        // so the record degrades to unavailable with the serve
-        // intact. (Pre-fix the launcher accepted the name.)
+        // P2E finding 1 (launcher half): a name without a usable association in
+        // the served response is ineligible — the unresolved canned answer
+        // cannot establish cgroup 42, so the record degrades to unavailable
+        // with the serve intact. (Pre-fix the launcher accepted the name.)
         let scratch =
             kryprobe_testkit::TempDir::named("launch-serve-nameunbound").expect("scratch");
         let request = test_request();
@@ -4002,10 +3991,10 @@ mod tests {
 
     #[test]
     fn serve_names_with_error_key_serves_with_absent_names() {
-        // Tier-2 P2E finding 3 (isolation): a names envelope carrying
-        // a top-level typed `error` is malformed OPTIONAL data — with
-        // valid stdout and exit 0 the serve stands and names go
-        // absent. (Pre-fix the error scan refused the whole serve.)
+        // P2E finding 3 (isolation): a names envelope carrying a top-level
+        // typed `error` is malformed OPTIONAL data — with valid stdout and exit
+        // 0 the serve stands and names go absent. (Pre-fix the error scan
+        // refused the whole serve.)
         let scratch = kryprobe_testkit::TempDir::named("launch-serve-nameerr").expect("scratch");
         let request = test_request();
         let canned = canned_response_bytes(&request);
@@ -4033,11 +4022,10 @@ mod tests {
 
     #[test]
     fn serve_names_envelope_attestation_member_does_not_attest() {
-        // Tier-2 P2E fix2 finding 1' (serve half): with NO dedicated
-        // attestation record, a names envelope carrying a VALID
-        // `attestation` member must not substitute for it — the
-        // serve refuses. (Pre-fix the serve was accepted with names
-        // dropped.)
+        // P2E fix2 finding 1' (serve half): with NO dedicated attestation
+        // record, a names envelope carrying a VALID `attestation` member must
+        // not substitute for it — the serve refuses. (Pre-fix the serve was
+        // accepted with names dropped.)
         let scratch = kryprobe_testkit::TempDir::named("launch-serve-nameattest").expect("scratch");
         let request = test_request();
         let canned = canned_response_bytes(&request);
@@ -4103,12 +4091,11 @@ mod tests {
 
     #[test]
     fn serve_names_over_cap_serves_with_absent_names() {
-        // Tier-2 P2E finding 3 (receipt cap): an over-32 KiB names
-        // line within the aggregate drain drops to absent names with
-        // the serve intact. (Pre-fix the receiver accepted it.) The
-        // canned answer asserts cgroup 42 — which the over-cap line
-        // names — so ONLY the receipt cap produces the asserted
-        // `None`: with the cap removed the record binds and the test
+        // P2E finding 3 (receipt cap): an over-32 KiB names line within the
+        // aggregate drain drops to absent names with the serve intact. (Pre-fix
+        // the receiver accepted it.) The canned answer asserts cgroup 42 —
+        // which the over-cap line names — so ONLY the receipt cap produces the
+        // asserted `None`: with the cap removed the record binds and the test
         // fails (tier-2 P2E fix2 finding 4').
         let scratch = kryprobe_testkit::TempDir::named("launch-serve-namecap").expect("scratch");
         let request = usable_request();

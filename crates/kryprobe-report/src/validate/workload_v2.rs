@@ -1909,9 +1909,8 @@ mod tests {
 
     #[test]
     fn unscoped_split_partition_refuses() {
-        // ADR-0012: an unscoped report matches its WHOLE observed
-        // population — matched = observed, other buckets zero.
-        // (Round-2 G05.3 oracle.)
+        // ADR-0012: an unscoped report matches its WHOLE observed population —
+        // matched = observed, other buckets zero.
         let mut v = minimal_valid();
         v["partition"]["matched"] = json!("50");
         v["partition"]["nonmatched"] = json!("50");
@@ -1937,7 +1936,7 @@ mod tests {
     #[test]
     fn absent_driver_validates_as_unavailable() {
         // Allocation captures carry zero driver bytes: an absent driver is
-        // explicitly unavailable, never a defect. (Round-2 G05.4 oracle.)
+        // explicitly unavailable, never a defect.
         let mut v = minimal_valid();
         v["dictionary"][0]
             .as_object_mut()
@@ -1977,9 +1976,8 @@ mod tests {
 
     #[test]
     fn distinct_natives_sharing_kh_are_representable() {
-        // kh is an index, not proof: two distinct native tuples sharing one
-        // kh stay disambiguated by their dict_id refs. (Round-2 G05.4
-        // kh-collision oracle.)
+        // kh is an index, not proof: two distinct native tuples sharing one kh
+        // stay disambiguated by their dict_id refs.
         let mut v = minimal_valid();
         v["dictionary"].as_array_mut().expect("array").push(json!(
             {"dict_id": "n1", "kh": "7", "family": 1, "op": 3, "result": 0, "context": 0, "algorithm": "cbc(aes)", "driver": "cbc-aes-aesni"}
@@ -1999,8 +1997,7 @@ mod tests {
     #[test]
     fn unrepresentable_digit_strings_refuse() {
         // Every digit string must parse as u64 — including lifetime,
-        // unreferenced dictionary keys, and selector ids. (Round-2 D03
-        // oracle.)
+        // unreferenced dictionary keys, and selector ids.
         let overflow = json!("18446744073709551616");
         let mut v = minimal_valid();
         v["contexts"][0]["start_ns"] = overflow.clone();
@@ -2035,7 +2032,6 @@ mod tests {
     fn conflicting_workload_cluster_refuses() {
         // Report-level D02: workload.cluster must agree with
         // workload.pod.cluster, mirroring core check_consistency.
-        // (Round-2 D02 oracle.)
         let mut v = minimal_valid();
         v["contexts"][0]["workload"]["cluster"] = json!("cluster-a");
         v["contexts"][0]["workload"]["pod"] = json!(
@@ -2061,11 +2057,10 @@ mod tests {
 
     #[test]
     fn expired_binding_asserted_refuses() {
-        // Receiving-boundary temporal validation: an Asserted binding
-        // whose validity expired before the counted interval cannot
-        // support asserted/matched claims — the same conservative
-        // coverage rule as D01, applied where the evidence meets the
-        // report interval. (Round-3 oracle.)
+        // Receiving-boundary temporal validation: an Asserted binding whose
+        // validity expired before the counted interval cannot support
+        // asserted/matched claims — the same conservative coverage rule as D01,
+        // applied where the evidence meets the report interval.
         let mut v = minimal_valid();
         v["interval"]["end_ns"] = json!("1000");
         assert!(
@@ -2097,7 +2092,7 @@ mod tests {
 
     #[test]
     fn defective_interval_refuses_without_cascading_coverage() {
-        // Round-4: a defective report interval refuses on its own finding;
+        // A defective report interval refuses on its own finding;
         // attribution-coverage findings must not cascade from asserting rows
         // (ADR-0012 "without cascading").
         let mut v = minimal_valid();
@@ -2255,9 +2250,8 @@ mod tests {
 
     #[test]
     fn selector_container_lifetime_refuses() {
-        // The frozen schema permits only runtime/id under
-        // selectors.container: a lifetime there refuses. (Round-2 D10
-        // oracle.)
+        // The frozen schema permits only runtime/id under selectors.container:
+        // a lifetime there refuses.
         let mut v = minimal_valid();
         v["selectors"] = json!(
             {"kind": "container-id", "container": {"runtime": "docker://host-a", "id": CONTAINER_ID, "lifetime": "lifetime-a"}}

@@ -52,8 +52,8 @@ pub const KCTLCOUNT_SLOTS: u32 = super::kcrypto_agg::N_KPROGS;
 /// padding).
 ///
 /// `kh` is [`crate::kcrypto_agg::kh_of`] over the full `KAgg` row;
-/// `cgroup`/`start_ns` zero means unreadable (own bucket, never merged).
-/// Twin (Task 02): `KCtxKey` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+/// `cgroup`/`start_ns` zero means unreadable (own bucket, never merged). Twin:
+/// `KCtxKey` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(C)]
 pub struct KCtxKey {
@@ -94,19 +94,17 @@ impl KCtxKey {
 
 /// Context counters (112B): `KCTX` value.
 ///
-/// Same fold semantics as [`crate::kcrypto_agg::VAgg`] minus the
-/// always-zero `lat` histogram (C4: no durations from a single edge).
-/// Counters saturate (never wrap); `first_ns` stamps the first SEEN
-/// exit edge per CPU lane and `last_ns` the last seen one. The v0.5.0
-/// P3 AEAD tail folds alongside: byte sums and unknown-tallies sum
-/// saturating, the tag width rides the unique agreed value while
-/// every contributing lane agrees and none is mixed (any disagreement
-/// folds to mixed with a zeroed value — consumers check `mixed`
-/// before `value`, and `known` before trusting a zero (an unobserved
-/// width folds to 0, while a chased zero is verbatim data)).
-/// Non-AEAD rows hold a zero tail (the AEAD legs are the only
-/// writers).
-/// Twin (Task 02): `VCtx` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+/// Same fold semantics as [`crate::kcrypto_agg::VAgg`] minus the always-zero
+/// `lat` histogram (C4: no durations from a single edge). Counters saturate
+/// (never wrap); `first_ns` stamps the first SEEN exit edge per CPU lane and
+/// `last_ns` the last seen one. The v0.5.0 P3 AEAD tail folds alongside: byte
+/// sums and unknown-tallies sum saturating, the tag width rides the unique
+/// agreed value while every contributing lane agrees and none is mixed (any
+/// disagreement folds to mixed with a zeroed value — consumers check `mixed`
+/// before `value`, and `known` before trusting a zero (an unobserved width
+/// folds to 0, while a chased zero is verbatim data)). Non-AEAD rows hold a
+/// zero tail (the AEAD legs are the only writers). Twin: `VCtx` in
+/// `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(C)]
 pub struct VCtx {

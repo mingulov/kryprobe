@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! M1 Task 01: frozen ctx-v1 layout pins (ADR-0008 §§(a)–(c),(f)).
+//! Frozen ctx-v1 layout pins (ADR-0008 §§(a)–(c),(f)).
 //!
 //! Every number below is computed BY HAND from ADR-0008, not copied
 //! from compiler output: a mismatch means the mirror drifted from the

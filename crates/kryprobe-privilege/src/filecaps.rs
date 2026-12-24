@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! File-capability xattr I/O behind the privilege seam (K5 Task 5).
+//! File-capability xattr I/O behind the privilege seam.
 //!
 //! The CLI's `caps` commands need `security.capability`
 //! reads/writes, but ADR-0002 Rule B forbids `libc::setxattr`/

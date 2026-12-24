@@ -799,18 +799,16 @@ fn render_workload(row: &super::model::ReportRow, names: &DisplayNames) -> Strin
     if let Some(node) = &workload.node {
         cells.push(format!("node:{}", crate::sanitize_cell(node)));
     }
-    // Display names (v0.5.0 P2E) name only usable bindings, and
-    // only beside rows of the establishing association (tier-2 P2E
-    // finding 1): a stale, ambiguous, or unresolved row keeps
-    // numeric identity even when the map carries its cgroup (a
-    // BudgetDropped key shares the cgroup of a named sibling — the
-    // status gate, not map membership, decides), as does a usable
-    // same-cgroup row another chunk resolved without the name (the
-    // binding gate, not the bare cgroup, decides). Cgroup 0 is
-    // unreadable and never named. The name sanitizes like every
-    // other human cell (controls render `?`) and debug-quotes
-    // (embedded quotes, commas, and colons stay inside the quotes,
-    // never forging a second cell).
+    // Display names (v0.5.0 P2E) name only usable bindings, and only beside
+    // rows of the establishing association: a stale, ambiguous, or unresolved
+    // row keeps numeric identity even when the map carries its cgroup (a
+    // BudgetDropped key shares the cgroup of a named sibling — the status gate,
+    // not map membership, decides), as does a usable same-cgroup row another
+    // chunk resolved without the name (the binding gate, not the bare cgroup,
+    // decides). Cgroup 0 is unreadable and never named. The name sanitizes like
+    // every other human cell (controls render `?`) and debug-quotes (embedded
+    // quotes, commas, and colons stay inside the quotes, never forging a second
+    // cell).
     if let Some(name) = row_name(row, names) {
         cells.push(format!("name:{:?}", crate::sanitize_cell(name)));
     }
@@ -1054,10 +1052,10 @@ mod tests {
 
     #[test]
     fn bound_name_ignores_other_triple_same_cgroup() {
-        // Tier-2 P2E finding 1: two usable rows share cgroup 42 but
-        // only the first triple established the name — the second
-        // row (another chunk's resolution) stays numeric. (Pre-fix
-        // the cgroup-wide lookup named both rows.)
+        // P2E finding 1: two usable rows share cgroup 42 but only the first
+        // triple established the name — the second row (another chunk's
+        // resolution) stays numeric. (Pre-fix the cgroup-wide lookup named both
+        // rows.)
         let mut sibling = named_row(42, Some(asserted_evidence()));
         sibling.context.tgid = 2000;
         sibling.context.start_ns = 250;
@@ -1183,10 +1181,10 @@ mod tests {
 
     #[test]
     fn shown_names_count_respects_row_cap() {
-        // Tier-2 P2E finding 4: 65 retained names over 65 usable
-        // rows — the table prints 64, so the shown count is 64
-        // (the 65th is covered by the rows trailer, never counted
-        // here). Reports that fit count every shown name.
+        // P2E finding 4: 65 retained names over 65 usable rows — the table
+        // prints 64, so the shown count is 64 (the 65th is covered by the rows
+        // trailer, never counted here). Reports that fit count every shown
+        // name.
         let rows: Vec<ReportRow> = (0..65u64)
             .map(|i| named_row(1000 + i, Some(asserted_evidence())))
             .collect();

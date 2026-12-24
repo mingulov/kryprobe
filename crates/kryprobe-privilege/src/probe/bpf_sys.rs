@@ -29,7 +29,7 @@ pub const BPF_MAP_TYPE_RINGBUF: u32 = 27;
 /// `BPF_PROG_TYPE_TRACING` program type id (fexit, K1 Task 2; the
 /// Task-1 fentry shape migrated to exit-edge tracing per ruling C1).
 pub const BPF_PROG_TYPE_TRACING: u32 = 26;
-/// `BPF_TRACE_FEXIT` expected attach type id (K1 Task 2, C1).
+/// `BPF_TRACE_FEXIT` expected attach type id (C1).
 pub const BPF_TRACE_FEXIT: u32 = 25;
 /// `BPF_TRACE_FENTRY` expected attach type id (T06 lifecycle entry edge,
 /// pre-W8; retained as a UAPI constant).

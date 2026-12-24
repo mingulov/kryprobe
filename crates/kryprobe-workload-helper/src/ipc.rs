@@ -334,12 +334,11 @@ pub const fn default_request_budget() -> usize {
 /// serve over the drain cap into a refusal.
 pub const MAX_DISPLAY_NAMES_LINE_BYTES: usize = 32768;
 
-// Tier-1 P2E finding 3 (helper half): the emission cap is a change
-// detector — bumping it requires updating the launcher-side bound
-// (`STDERR_DRAIN_CAP` in kryprobe-privilege `workload_launch.rs`,
-// build-time-checked there to at least twice this value), since
-// the two crates share no dependency edge to name each other's
-// constants.
+// P2E finding 3 (helper half): the emission cap is a change detector — bumping
+// it requires updating the launcher-side bound (`STDERR_DRAIN_CAP` in
+// kryprobe-privilege `workload_launch.rs`, build-time-checked there to at least
+// twice this value), since the two crates share no dependency edge to name each
+// other's constants.
 const _: () = assert!(
     MAX_DISPLAY_NAMES_LINE_BYTES == 32768,
     "bumping the names line cap requires a launcher-drain audit"

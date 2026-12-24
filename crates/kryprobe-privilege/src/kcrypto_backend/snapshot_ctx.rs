@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! ctx-v1 context snapshot (M1 Task 02): `KCTX` walk + `KCTX_DROPS` fold.
+//! ctx-v1 context snapshot: `KCTX` walk + `KCTX_DROPS` fold.
 //!
 //! Mirrors the [`snapshot_who`](super::snapshot_who) discipline: full
 //! map walk, per-CPU lane decode + fold, structural failures loud via

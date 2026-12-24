@@ -216,9 +216,9 @@ pub(crate) fn verify_runtime_object(name: &str, bytes: &[u8]) -> Result<(), Stri
 }
 
 /// D2 consolidated locator, single-read form (replaces the probe/use
-/// double-read, L-SEC-06): first readable AND pin-trusted candidate
-/// wins; bytes return with the path so callers never re-open.
-/// Untrusted (pin mismatch) candidates are misses, not errors.
+/// double-read): first readable AND pin-trusted candidate wins; bytes return
+/// with the path so callers never re-open. Untrusted (pin mismatch) candidates
+/// are misses, not errors.
 ///
 /// Generalized over the object file name (T06): both sensors share
 /// this walk and differ only in which object they name.

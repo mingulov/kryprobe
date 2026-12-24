@@ -81,14 +81,13 @@ pub struct SubmitterContext {
     pub stack: StackMarker,
 }
 
-/// A decoded api-returns who row for filter-time identity rebuild:
-/// every scalar [`SubmitterContext::from_who`] maps, with `comm`
-/// carried as the FULL decoded display string. The capture path
-/// keeps decoding frozen `[u8; 16]` kernel bytes through `from_who`;
-/// this sibling exists because a decoded row's comm is already a
-/// string — routing it back through a byte array would re-truncate
-/// multi-byte content and change exact-filter identity (P6r2-N2).
-/// `pcomm` is display-only and never enters filter identity.
+/// A decoded api-returns who row for filter-time identity rebuild: every scalar
+/// [`SubmitterContext::from_who`] maps, with `comm` carried as the FULL decoded
+/// display string. The capture path keeps decoding frozen `[u8; 16]` kernel
+/// bytes through `from_who`; this sibling exists because a decoded row's comm
+/// is already a string — routing it back through a byte array would re-truncate
+/// multi-byte content and change exact-filter identity. `pcomm` is display-only
+/// and never enters filter identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedWhoRow<'a> {
     /// Calling thread id (lifetime pid).
@@ -108,16 +107,15 @@ pub struct DecodedWhoRow<'a> {
 }
 
 impl SubmitterContext {
-    /// Builds a submitter from a DECODED who row (filter-time sibling
-    /// of [`from_who`](Self::from_who)): the identical scalar mapping
-    /// (ppid 0 unqualifies, negative stack is missing, non-negative
-    /// sampled), except `comm` is the row's FULL decoded display
-    /// string — never re-encoded through a byte array (P6r2-N2:
-    /// re-truncating decoded text to 16 bytes changes exact-filter
-    /// identity). Byte-distinct kernel names that decode identically
-    /// match identically — defined behavior (the filter compares
-    /// rendered identity; the lossy decode already happened at
-    /// capture), never a silent mismatch.
+    /// Builds a submitter from a DECODED who row (filter-time sibling of
+    /// [`from_who`](Self::from_who)): the identical scalar mapping (ppid 0
+    /// unqualifies, negative stack is missing, non-negative sampled), except
+    /// `comm` is the row's FULL decoded display string — never re-encoded
+    /// through a byte array (re-truncating decoded text to 16 bytes changes
+    /// exact-filter identity). Byte-distinct kernel names that decode
+    /// identically match identically — defined behavior (the filter compares
+    /// rendered identity; the lossy decode already happened at capture), never
+    /// a silent mismatch.
     #[must_use]
     pub fn from_decoded_who(row: &DecodedWhoRow, start_marker: Option<u64>) -> Self {
         Self {
@@ -375,9 +373,9 @@ mod tests {
 
     #[test]
     fn from_decoded_who_preserves_full_decoded_comm() {
-        // P6r2-N2: fifteen U+FFFD (45 bytes — the 15x0xff decode)
-        // ride whole, far past the old 16-byte re-truncation; ppid
-        // and stack map exactly like `from_who`.
+        // Fifteen U+FFFD (45 bytes — the 15x0xff decode) ride whole, far past
+        // the old 16-byte re-truncation; ppid and stack map exactly like
+        // `from_who`.
         let visible = "\u{fffd}".repeat(15);
         let row = DecodedWhoRow {
             tid: 101,

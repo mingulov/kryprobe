@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! M1 Task 01 (+ Stage 2A tightening): old frozen formats stay
-//! byte-identical while the new workload-report schemas dispatch
-//! alongside.
+//! Old frozen formats stay byte-identical while the new workload-report schemas
+//! dispatch alongside.
 
 use kryprobe_report::validate::{validate_str, workload_v2, workload_v3};
 

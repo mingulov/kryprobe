@@ -226,8 +226,8 @@ fn unreadable_chases_degrade_to_partial_then_unknown() {
 
 #[test]
 fn queued_observations_carry_no_lengths() {
-    // Queued-only row: the twin folds nothing on the queued path
-    // (tier-2 C5), so the tail zeros are NOT genuine zeros.
+    // Queued-only row: the twin folds nothing on the queued path, so the tail
+    // zeros are NOT genuine zeros.
     let ev = derive(0, 0, 0, 0, 0, 0, 0, 0, 3, 3);
     assert_eq!(
         ev.assoclen,

@@ -32,10 +32,10 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-/// The canary algorithm key (spike §5: counted-set spelling, exact).
+/// The canary algorithm key (counted-set spelling, exact).
 pub const CANARY_ALG: &str = "sha256";
 
-/// The canary operation count (spike §5: LIVE iff own-tgid Σwho.calls == 32).
+/// The canary operation count (LIVE iff own-tgid Σwho.calls == 32).
 pub const CANARY_OPS: u64 = 32;
 
 /// Single-shot input: 64 bytes of `0xaa` (testkit `hash_digest` parity).

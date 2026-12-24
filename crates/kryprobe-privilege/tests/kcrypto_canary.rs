@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K1 Task 3: configured-entry proof + secret-canary tripwire.
+//! Configured-entry proof + secret-canary tripwire.
 //!
 //! `kconfig_bytes_match_live_resolver` is the unprivileged half of
 //! brief Step 1 (resolve + KCFG bytes equal the 9 resolved offsets +
@@ -78,12 +78,11 @@ fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
 }
 
-/// Canary akcipher-link word (tier-2 C2): mirrors production's
-/// optional resolution (staged bring-up writes zero when the proof
-/// fails — the suite must not fail on the layout absence/drift
-/// production handles). On proof failure additionally pins the
-/// pairing: the route gate darkened both akcipher hooks, so no
-/// akcipher program attaches and the zero word stays unread.
+/// Canary akcipher-link word: mirrors production's optional resolution (staged
+/// bring-up writes zero when the proof fails — the suite must not fail on the
+/// layout absence/drift production handles). On proof failure additionally pins
+/// the pairing: the route gate darkened both akcipher hooks, so no akcipher
+/// program attaches and the zero word stays unread.
 fn akcipher_base_for_canary(route: &RouteResolution) -> u32 {
     let link = resolve_akcipher_base();
     if link.is_err() {
@@ -100,12 +99,11 @@ fn akcipher_base_for_canary(route: &RouteResolution) -> u32 {
     link.unwrap_or(0)
 }
 
-/// Validated-hook count (core + route) behind the zero-validated
-/// skip in [`lane_ready`] (tier-1 round-10 MINOR, same shape as the
-/// `live_session`/`live_k5` gate): bring-up refuses with
-/// `NoPointAttached` where the product has nothing to attach, so
-/// the lane skips instead of failing. Any-kind (not core-only):
-/// bring-up succeeds at ≥1 validated hook of either kind.
+/// Validated-hook count (core + route) behind the zero-validated skip in
+/// [`lane_ready`] (same shape as the `live_session`/`live_k5` gate): bring-up
+/// refuses with `NoPointAttached` where the product has nothing to attach, so
+/// the lane skips instead of failing. Any-kind (not core-only): bring-up
+/// succeeds at ≥1 validated hook of either kind.
 fn validated_hook_count() -> usize {
     resolve_hook_coverage()
         .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
@@ -131,16 +129,14 @@ fn lane_ready(name: &str) -> bool {
     true
 }
 
-/// Validated-hook outcome contract (tier-1 round-13 S-MAJOR-2):
-/// validation proves the hook exists with a compatible shape — it
-/// does NOT prove the verifier accepted the program or the link
-/// attached. So a validated hook either loads + attaches, or
-/// refuses loudly at exactly one staged point: `Unsupported` at
-/// load (with detail, never attached) or `Failed` at attach (with
-/// detail). `Missing` is never valid here (a validated hook's id
-/// was supplied — a skip would be a loader bug), and `attach` is
-/// `None` unless loaded. Refusals print (`LOAD-SKIP`) so a
-/// degraded run audits its survivors instead of passing silently.
+/// Validated-hook outcome contract: validation proves the hook exists with a
+/// compatible shape — it does NOT prove the verifier accepted the program or
+/// the link attached. So a validated hook either loads + attaches, or refuses
+/// loudly at exactly one staged point: `Unsupported` at load (with detail,
+/// never attached) or `Failed` at attach (with detail). `Missing` is never
+/// valid here (a validated hook's id was supplied — a skip would be a loader
+/// bug), and `attach` is `None` unless loaded. Refusals print (`LOAD-SKIP`) so
+/// a degraded run audits its survivors instead of passing silently.
 fn assert_validated_point_shape(point: &ConfiguredPoint, symbol: &str) {
     match &point.load {
         PointStatus::Loaded { .. } => match &point.attach {
@@ -184,15 +180,13 @@ fn assert_validated_point_shape(point: &ConfiguredPoint, symbol: &str) {
     }
 }
 
-/// Total-refusal bring-up (tier-1 round-13 S-MAJOR-2, widened
-/// round-14 U-MAJOR-2): production refuses the session on
-/// `NoPointAttached`, on total per-point load refusal (wrapped as
-/// `Load(LoadFailed)`, never `NoPointAttached`), on map-creation
-/// denial (`Load(MapFailed)`), and on bringup failure (`Resolve`
-/// — `Load->Denied`, `Resolve->Unsupported`, exit 4) — so the
-/// test skips, never fails. `Configure` (production `Internal`),
-/// `SessionBusy`, and structural `Load` variants (a corrupt repo
-/// object is our defect) still panic.
+/// Total-refusal bring-up: production refuses the session on `NoPointAttached`,
+/// on total per-point load refusal (wrapped as `Load(LoadFailed)`, never
+/// `NoPointAttached`), on map-creation denial (`Load(MapFailed)`), and on
+/// bringup failure (`Resolve` — `Load->Denied`, `Resolve->Unsupported`, exit 4)
+/// — so the test skips, never fails. `Configure` (production `Internal`),
+/// `SessionBusy`, and structural `Load` variants (a corrupt repo object is our
+/// defect) still panic.
 fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
     match load_kcrypto_configured(bytes) {
         Ok(sensor) => Some(sensor),
@@ -521,13 +515,11 @@ fn kconfig_bytes_match_live_resolver() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
     }
-    // Tier-1 MAJOR: oracle against the family-scoped bringup (the
-    // same computation production loads), not the legacy full-need
-    // resolver — layout-darkened kernels the product supports
-    // resolve here instead of panicking. A refused bringup
-    // (shared-layout refusal) is correct product behavior —
-    // production refuses the session — so the check skips, never
-    // fails (tier-1 round-14 U-MINOR-2).
+    // Oracle against the family-scoped bringup (the same computation production
+    // loads), not the legacy full-need resolver — layout-darkened kernels the
+    // product supports resolve here instead of panicking. A refused bringup
+    // (shared-layout refusal) is correct product behavior — production refuses
+    // the session — so the check skips, never fails.
     let bringup = match resolve_kcrypto_bringup() {
         Ok(bringup) => bringup,
         Err(err) => {
@@ -576,7 +568,7 @@ fn kconfig_bytes_match_live_resolver() {
     assert_eq!(word(32), off.ahash_nbytes_off, "word 8: ahash_nbytes_off");
     assert_eq!(word(36), off.shash_base, "word 9: shash_base");
     assert_eq!(word(40), akcipher_base, "word 10: akcipher_base");
-    // K5 tail (K5 Task 3): offsets verbatim + flags as 0/1 + zero pad.
+    // K5 tail: offsets verbatim + flags as 0/1 + zero pad.
     assert_eq!(word(44), k5.task_real_parent, "task_real_parent");
     assert_eq!(word(48), k5.task_tgid, "task_tgid");
     assert_eq!(word(52), k5.task_comm, "task_comm");
@@ -590,8 +582,8 @@ fn kconfig_bytes_match_live_resolver() {
     assert_eq!(word(68), k5.task_group_leader_off, "task_group_leader_off");
     assert_eq!(bytes[72], u8::from(k5.gl_ok), "gl_ok flag");
     assert_eq!(&bytes[73..76], &[0, 0, 0], "F5 tail zero pad");
-    // R4-M1 tail: name-scan bounds verbatim (loader-clamped to the
-    // frozen 128B `KAGG` lanes).
+    // Tail: name-scan bounds verbatim (loader-clamped to the frozen 128B `KAGG`
+    // lanes).
     assert_eq!(word(76), off.alg_name_len.min(128), "alg_name_len");
     assert_eq!(word(80), off.alg_drv_len.min(128), "alg_drv_len");
 }
@@ -975,21 +967,18 @@ fn configured_entry_writes_kcfg_from_resolver() {
     // Core side = 9 mains + the 2 AEAD lengths twins (twins
     // classify core: no route symbol; see the 22 pin above).
     assert_eq!(core_names.len(), 11, "9 core mains + 2 AEAD lengths twins");
-    // Tier-1 MAJOR: post-darken coverage drives BOTH arms — core
-    // hooks validate per-hook and darken per-family (D4.1), so a
-    // drifted/darkened kernel the product supports must pass here,
-    // with unvalidated hooks skipping as `Missing` (never attached)
-    // and validated ones loading + attaching.
+    // Post-darken coverage drives BOTH arms — core hooks validate per-hook and
+    // darken per-family (D4.1), so a drifted/darkened kernel the product
+    // supports must pass here, with unvalidated hooks skipping as `Missing`
+    // (never attached) and validated ones loading + attaching.
     let coverage = resolve_hook_coverage().expect("coverage reads BTF");
-    // Tier-1 round-9 MINOR: the loop's bucket expectations come
-    // from the production resolver, so the missing/present
-    // partition is anchored against RAW BTF FUNC presence
-    // (independent of the resolver's validator — a resolver
-    // that mis-files a hook across that line fails here). The
-    // validated-vs-drifted split of present FUNCs stays
-    // resolver-derived in this lane; its independent carriers
-    // are the `btf_resolve` drift fixtures, the unprivileged
-    // partition tests, and the pinned-build pins above.
+    // The loop's bucket expectations come from the production resolver, so the
+    // missing/present partition is anchored against RAW BTF FUNC presence
+    // (independent of the resolver's validator — a resolver that mis-files a
+    // hook across that line fails here). The validated-vs-drifted split of
+    // present FUNCs stays resolver-derived in this lane; its independent
+    // carriers are the `btf_resolve` drift fixtures, the unprivileged partition
+    // tests, and the pinned-build pins above.
     let raw_route = resolve_route_func_presence().expect("raw route FUNC presence reads BTF");
     let raw_core = resolve_core_func_presence().expect("raw core FUNC presence reads BTF");
     let mut core = 0;
@@ -1073,11 +1062,10 @@ fn configured_entry_writes_kcfg_from_resolver() {
     // Same core-side decomposition as `core_names` above:
     // 9 mains + 2 AEAD lengths twins = 11 non-route points.
     assert_eq!(core, 11, "9 core mains + 2 AEAD lengths twins");
-    // Survivor-derived counts (tier-1 round-13 S-MAJOR-2): on a
-    // refusing kernel fewer than the validated hooks attach — the
-    // links pin the `Attached` points and the progs pin the
-    // `Loaded` points (both audited per-point above), never the
-    // validation count.
+    // Survivor-derived counts: on a refusing kernel fewer than the validated
+    // hooks attach — the links pin the `Attached` points and the progs pin the
+    // `Loaded` points (both audited per-point above), never the validation
+    // count.
     let want_links = points
         .iter()
         .filter(|point| point.attach == Some(AttachOutcome::Attached))
@@ -1092,24 +1080,21 @@ fn configured_entry_writes_kcfg_from_resolver() {
         want_progs,
         "one prog per loaded hook"
     );
-    // The KCFG row reads back byte-identical to the bringup's bytes.
-    // (Tier-1 MAJOR: oracle against the family-scoped bringup —
-    // `coverage` above came from `resolve_hook_coverage`, which
-    // drops offsets, so re-resolve the full bringup here rather
-    // than the legacy full-need resolver that Errs on any darken.
-    // The link word mirrors production's optional resolution —
-    // tier-2 C2 helper — so the suite survives the layout
-    // absence/drift the configured entry handles; the per-point
-    // loop above already pins no-attach for unvalidated hooks.
-    // Tier-1 round-9 MINOR: this byte oracle derives from the
-    // production resolver, so it pins wiring and format (the
-    // configured entry wrote exactly the resolver's bytes), not
-    // resolution correctness — offset correctness is carried by
-    // the `btf_resolve`/`btf` layout fixtures and the traffic
-    // lanes' decoded rows, not by this comparison.)
+    // The KCFG row reads back byte-identical to the bringup's bytes. (oracle
+    // against the family-scoped bringup — `coverage` above came from
+    // `resolve_hook_coverage`, which drops offsets, so re-resolve the full
+    // bringup here rather than the legacy full-need resolver that Errs on any
+    // darken. The link word mirrors production's optional resolution — tier-2
+    // C2 helper — so the suite survives the layout absence/drift the configured
+    // entry handles; the per-point loop above already pins no-attach for
+    // unvalidated hooks. This byte oracle derives from the production resolver,
+    // so it pins wiring and format (the configured entry wrote exactly the
+    // resolver's bytes), not resolution correctness — offset correctness is
+    // carried by the `btf_resolve`/`btf` layout fixtures and the traffic lanes'
+    // decoded rows, not by this comparison.)
     let oracle = resolve_kcrypto_bringup().expect("bringup must resolve");
-    // Family identity, not just the count (tier-1 MINOR): two
-    // different darkened families must not compare equal.
+    // Family identity, not just the count: two different darkened families must
+    // not compare equal.
     let oracle_families: std::collections::HashSet<CoreFamily> =
         oracle.darkened.iter().map(|d| d.family).collect();
     let coverage_families: std::collections::HashSet<CoreFamily> =
@@ -1164,14 +1149,12 @@ fn canary_kcrypto() {
         return;
     };
     let points = &sensor.points;
-    // Coverage-aware point contract (same as the configured-entry
-    // test above, tier-1 MAJOR): a validated hook loads + attaches
-    // or refuses loudly at exactly one staged point
-    // ([`assert_validated_point_shape`]); only a hook the
-    // post-darken coverage marked absent or incompatible may skip
-    // as Missing (R5-m3: a blanket Missing allowance would let a
-    // validated program vanish while the skcipher positive control
-    // below still passes).
+    // Coverage-aware point contract (same as the configured-entry test above):
+    // a validated hook loads + attaches or refuses loudly at exactly one staged
+    // point ([`assert_validated_point_shape`]); only a hook the post-darken
+    // coverage marked absent or incompatible may skip as Missing (R5-m3: a
+    // blanket Missing allowance would let a validated program vanish while the
+    // skcipher positive control below still passes).
     let coverage = resolve_hook_coverage().expect("coverage reads BTF");
     for point in points {
         match route_symbol_for_program(&point.name) {
@@ -1230,17 +1213,14 @@ fn canary_kcrypto() {
             }
         }
     }
-    // Tier-1 MAJOR: the positive control needs validated skcipher
-    // hooks — on kernels where sk is unvalidated or darkened (which
-    // the product supports), sk traffic runs unobserved, so the
-    // bounded-calls control is inapplicable and skips with reason.
-    // Validation alone doesn't prove observation (tier-1 round-13
-    // S-MAJOR-2): a validated-but-refused hook sees nothing, so
-    // usability additionally requires a live link. The ring +
-    // absence checks below need planted traffic (tier-1
-    // MJ-3/MN-6): they run when the alloc hook observes it, and
-    // skip otherwise — a no-traffic absence scan would pass
-    // vacuously.
+    // The positive control needs validated skcipher hooks — on kernels where sk
+    // is unvalidated or darkened (which the product supports), sk traffic runs
+    // unobserved, so the bounded-calls control is inapplicable and skips with
+    // reason. Validation alone doesn't prove observation: a
+    // validated-but-refused hook sees nothing, so usability additionally
+    // requires a live link. The ring + absence checks below need planted
+    // traffic: they run when the alloc hook observes it, and skip otherwise — a
+    // no-traffic absence scan would pass vacuously.
     let attached = |symbol: &str| {
         sensor.links.iter().any(|(name, _)| {
             core_symbol_for_program(name)
@@ -1523,16 +1503,14 @@ fn h2_keymat(test: &str, prereq: &str) -> Option<H2Keymat> {
     Some(km)
 }
 
-/// Recognized prerequisite-absence exit codes for H2 keyctl
-/// session scripts (tier-2 R4 I-2, malfunction-as-skip class).
-/// Every H2 session script types its keyctl stages with sentinels
-/// (`|| exit 14..18`, mirroring the `kcrypto_agg` oracle's 14/15),
-/// and docs/development.md (`keyutils-working-pkey`) env-skips
-/// exactly these host shapes: a missing parser/keyring (padd), FIPS
-/// pkcs1pad refusal (encrypt/sign), kernels without decrypt/verify
-/// wiring. Returns the lane log reason for a recognized code,
-/// `None` for anything else (sh errors, keyctl usage failures —
-/// all breakage, never a skip).
+/// Recognized prerequisite-absence exit codes for H2 keyctl session scripts
+/// (malfunction-as-skip class). Every H2 session script types its keyctl stages
+/// with sentinels (`|| exit 14..18`, mirroring the `kcrypto_agg` oracle's
+/// 14/15), and docs/development.md (`keyutils-working-pkey`) env-skips exactly
+/// these host shapes: a missing parser/keyring (padd), FIPS pkcs1pad refusal
+/// (encrypt/sign), kernels without decrypt/verify wiring. Returns the lane log
+/// reason for a recognized code, `None` for anything else (sh errors, keyctl
+/// usage failures — all breakage, never a skip).
 fn h2_keyctl_prereq_reason(code: i32) -> Option<&'static str> {
     match code {
         14 => Some("padd failed (needs pkcs8_key_parser / session keyring)"),
@@ -1643,10 +1621,9 @@ fn h2_keyctl_outcome_recognized_absent_is_skip_shaped() {
 
 #[test]
 fn h2_keyctl_outcome_crash_and_stray_nonzero_stay_loud() {
-    // Tier-2 R4 I-2 replay: a crashing oracle child (SIGSEGV, the
-    // simulated crash) and a nonzero outside the recognized set must
-    // NEVER classify prereq-absent — both stay loud (lane FAIL,
-    // never skip).
+    // Replay: a crashing oracle child (SIGSEGV, the simulated crash) and a
+    // nonzero outside the recognized set must NEVER classify prereq-absent —
+    // both stay loud (lane FAIL, never skip).
     let segv = std::process::Command::new("sh")
         .args(["-c", "kill -11 $$"])
         .output()
@@ -2475,12 +2452,11 @@ fn issue5_rng_reset_live() {
 /// never contain it).
 const H2_CANARY_AAD: &[u8; 32] = b"KPROBE-CANARY-AD-BUFFER-01234567";
 
-/// Canary gap 4b (aggregate side): live-traversal legs for AAD,
-/// digest, signature, and RNG-output markers. The base
-/// `canary_kcrypto` pins key/IV/plaintext/tag; these four
-/// never-list classes (kp2 §9) get their own plant+capture+scan
-/// legs here with per-marker positive controls (each marker provably
-/// traversed the kernel path under observation) and per-marker
+/// Canary gap 4b (aggregate side): live-traversal legs for AAD, digest,
+/// signature, and RNG-output markers. The base `canary_kcrypto` pins
+/// key/IV/plaintext/tag; these four never-list classes get their own
+/// plant+capture+scan legs here with per-marker positive controls (each marker
+/// provably traversed the kernel path under observation) and per-marker
 /// zero-occurrence scans of every dump.
 #[test]
 #[ignore = "needs root: scripts/root-tests.py"]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! M1 Task 06: per-program lane pins (ADR-0013).
+//! Per-program lane pins (ADR-0013).
 //!
 //! The 25 fexit programs own disjoint lanes in the formerly shared
 //! per-CPU slots (`KTOT`, `KCTLCOUNT`, `KDROPS`, `KCTX_DROPS`,

@@ -1073,17 +1073,15 @@ pub fn finish_workload_report(
     let Some(capture) = outcome.workload_capture.as_ref() else {
         return Err(WorkloadError::Scope("workload capture missing".to_string()));
     };
-    // P2B measured split: on gated captures the terminal capture
-    // still folds pre-live calls — split at `live_since` BEFORE the
-    // helper requests, so every downstream population (helper keys,
-    // resolutions, rows, partition, ledger) is measured-only.
-    // Ungated captures pass through untouched (frozen behavior).
-    // Tier-2 P2W finding 1: a GATED finish with no live boundary
-    // (R4 — the gate was cut before declaring live) yields NO
-    // measured rows or totals — the measurement window never
-    // opened, so the measured set is EMPTY (no rows, zeroed
-    // ledger), never the terminal population. The retained v1,
-    // the readiness carry-over, and exit 3 ride below unchanged.
+    // P2B measured split: on gated captures the terminal capture still folds
+    // pre-live calls — split at `live_since` BEFORE the helper requests, so
+    // every downstream population (helper keys, resolutions, rows, partition,
+    // ledger) is measured-only. Ungated captures pass through untouched (frozen
+    // behavior). P2W finding 1: a GATED finish with no live boundary (R4 — the
+    // gate was cut before declaring live) yields NO measured rows or totals —
+    // the measurement window never opened, so the measured set is EMPTY (no
+    // rows, zeroed ledger), never the terminal population. The retained v1, the
+    // readiness carry-over, and exit 3 ride below unchanged.
     let owned;
     let capture = match (
         outcome.canary_receipt.is_some(),
@@ -2825,15 +2823,13 @@ mod tests {
         );
     }
 
-    /// R4→v4 mapping (tier-1 finding 4; tier-2 P2W finding 1):
-    /// an interrupted gated outcome carries
-    /// `window.state=Interrupted` with the R4 reason as
-    /// `stop_reason` — distinguishable from Complete and from
-    /// post-live `sigint` cuts in v4 bytes. The measured set is
-    /// EMPTY (the gate never declared live): NONZERO pre-live
-    /// input rows yield zero measured rows and zeroed totals —
-    /// never the terminal population — while the retained v1,
-    /// the bound session id, and exit 3 survive.
+    /// R4→v4 mapping: an interrupted gated outcome carries
+    /// `window.state=Interrupted` with the R4 reason as `stop_reason` —
+    /// distinguishable from Complete and from post-live `sigint` cuts in v4
+    /// bytes. The measured set is EMPTY (the gate never declared live): NONZERO
+    /// pre-live input rows yield zero measured rows and zeroed totals — never
+    /// the terminal population — while the retained v1, the bound session id,
+    /// and exit 3 survive.
     #[test]
     fn interrupted_gated_finish_maps_r4_stop_reason_to_v4() {
         use crate::fixtures::workload_outcome;
@@ -2919,8 +2915,8 @@ mod tests {
         let finished = finish_workload_report(&outcome, &opts).expect("finishes");
         let report = &finished.report;
         assert_eq!(report.version, ReportVersion::V4);
-        // Tier-2 P2W finding 1: the 30 pre-live input calls yield
-        // NO measured rows or totals (empty measured set).
+        // P2W finding 1: the 30 pre-live input calls yield NO measured rows or
+        // totals (empty measured set).
         assert!(
             finished.rows.is_empty(),
             "no measured assembly rows: {:?}",
@@ -3128,12 +3124,11 @@ mod tests {
 
     #[test]
     fn same_cgroup_cross_chunk_name_stays_with_establishing_association() {
-        // Tier-2 P2E finding 1: the 4 KiB split serves chunks with
-        // independent snapshots — chunk 1 resolves container A
-        // (`web-0`) for cgroup C, chunk 2 resolves container B (no
-        // name) for the same cgroup C. The name renders ONLY beside
-        // A's row; B's usable row stays numeric. (Pre-fix the
-        // cgroup-wide lookup printed `web-0` beside both rows, and
+        // P2E finding 1: the 4 KiB split serves chunks with independent
+        // snapshots — chunk 1 resolves container A (`web-0`) for cgroup C,
+        // chunk 2 resolves container B (no name) for the same cgroup C. The
+        // name renders ONLY beside A's row; B's usable row stays numeric.
+        // (Pre-fix the cgroup-wide lookup printed `web-0` beside both rows, and
         // the sticky check missed it — no second name was offered.)
         use kryprobe_core::workload::{display_names_for, resolve};
         use kryprobe_privilege::workload_launch::{
@@ -3261,9 +3256,8 @@ mod tests {
 
     #[test]
     fn exit_with_names_present_follows_report_only() {
-        // Tier-1 P2E finding 4: names ride on the finish, never in
-        // the report — the exit follows the report alone whether or
-        // not names are present.
+        // P2E finding 4: names ride on the finish, never in the report — the
+        // exit follows the report alone whether or not names are present.
         let (capture, rows) = resolved_two_rows();
         let report = assemble_two_rows(&capture, rows.clone());
         let named = WorkloadFinish {
@@ -3323,12 +3317,11 @@ mod tests {
 
     #[test]
     fn names_trailer_silent_when_binding_establishes_nothing() {
-        // Tier-2 P2E fix2 finding 3' (trailer half): a record
-        // offering names with a positive omitted count, bound to a
-        // response with zero usable associations, reads unavailable
-        // — the trailer stays silent instead of claiming `0 shown, 1
-        // omitted (truncated)` for names never established.
-        // (Pre-fix the trailer claimed truncation.)
+        // P2E fix2 finding 3' (trailer half): a record offering names with a
+        // positive omitted count, bound to a response with zero usable
+        // associations, reads unavailable — the trailer stays silent instead of
+        // claiming `0 shown, 1 omitted (truncated)` for names never
+        // established. (Pre-fix the trailer claimed truncation.)
         use kryprobe_core::workload::resolve;
         let (capture, rows) = resolved_two_rows();
         let report = assemble_two_rows(&capture, rows);
@@ -3368,9 +3361,9 @@ mod tests {
 
     #[test]
     fn names_trailer_counts_shown_rows_not_retained() {
-        // Tier-2 P2E finding 4: 65 named cgroups over 65 usable rows —
-        // the table prints 64, so the trailer reads 64 shown.
-        // (Pre-fix it counted retained names: 65 shown.)
+        // P2E finding 4: 65 named cgroups over 65 usable rows — the table
+        // prints 64, so the trailer reads 64 shown. (Pre-fix it counted
+        // retained names: 65 shown.)
         let mut resolutions: HashMap<KeyTriple, (WorkloadIdentity, AttributionEvidence)> =
             HashMap::new();
         let mut entries = std::collections::BTreeMap::new();
@@ -3554,11 +3547,10 @@ mod tests {
 
     #[test]
     fn launched_helper_refusal_renders_numeric_with_evidence_exit() {
-        // Tier-2 P2E finding 5 (refusal half): a REAL launched-helper
-        // refusal — a scripted fixture through real confinement —
-        // degrades to numeric rows with the evidence-driven exit:
-        // names absent, never guessed. The serve count proves a
-        // helper actually launched (a seeded preflight serves
+        // P2E finding 5 (refusal half): a REAL launched-helper refusal — a
+        // scripted fixture through real confinement — degrades to numeric rows
+        // with the evidence-driven exit: names absent, never guessed. The serve
+        // count proves a helper actually launched (a seeded preflight serves
         // nothing — the negative control for "observed").
         let scratch = kryprobe_testkit::TempDir::named("cli-launch-refuse").expect("scratch");
         let helper = stage_fixture(
@@ -3684,11 +3676,10 @@ mod tests {
 
     #[test]
     fn later_chunk_refusal_discards_earlier_names() {
-        // Tier-2 P2E finding 5 (refusal half): chunk 1 answers with
-        // names, chunk 2 refuses — the whole finish degrades
-        // (names discarded, rows numeric, evidence exit). The canned
-        // answer binds only to chunk 1's keys; later chunks refuse
-        // on bind. (Negative control: a finish that kept merged
+        // P2E finding 5 (refusal half): chunk 1 answers with names, chunk 2
+        // refuses — the whole finish degrades (names discarded, rows numeric,
+        // evidence exit). The canned answer binds only to chunk 1's keys; later
+        // chunks refuse on bind. (Negative control: a finish that kept merged
         // names across the failure would surface Some here.)
         let scratch = kryprobe_testkit::TempDir::named("cli-launch-discard").expect("scratch");
         let mut rows = Vec::new();

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! M1 Task 01 contract tests (ADR-0008): scope partition, pod identity,
-//! kernel-metadata validation. RED first: `kryprobe_core::workload` does
-//! not exist yet, so this file must fail to compile before the contract
-//! lands and pass after.
+//! Contract tests (ADR-0008): scope partition, pod identity, kernel-metadata
+//! validation. RED first: `kryprobe_core::workload` does not exist yet, so this
+//! file must fail to compile before the contract lands and pass after.
 
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, BindingProvenance, ContextIdentity, ExecutionKind,

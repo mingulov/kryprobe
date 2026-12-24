@@ -674,10 +674,10 @@ pub fn render_timing(timing: &BootTiming) -> String {
     text
 }
 
-/// Measures the execution-to-live total in ms: `Some` only when BOTH
-/// a genuine t0 and live exist AND the clock is not inverted
-/// (t0 ≤ live). An inverted clock proves nothing, so the total is
-/// unknown — never a saturating-subtraction `0` (fix 4'').
+/// Measures the execution-to-live total in ms: `Some` only when BOTH a genuine
+/// t0 and live exist AND the clock is not inverted (t0 ≤ live). An inverted
+/// clock proves nothing, so the total is unknown — never a
+/// saturating-subtraction `0`.
 fn exec_total_ms(started_ns: Option<u64>, live_since_ns: Option<u64>) -> Option<u64> {
     match (started_ns, live_since_ns) {
         (Some(t0), Some(live)) if t0 <= live => Some((live - t0) / 1_000_000),
@@ -1429,18 +1429,17 @@ pub fn run_boot_finalize(
         return 0;
     }
     let session_path = rundir.join(BOOT_FILE_SESSION);
-    // Killed-retry preservation (fix 2''): a same-boot retry SIGKILLed
-    // before the exit-5 return (realistic under a tight drop-in bound
-    // + slow start) runs finalize with a NON-5 result — while the
-    // rundir still belongs to the earlier invocation (the retry writes
-    // nothing before refusing). Distinguish via the pre-existing
-    // `service-result.txt`: PRESENT + non-5 ⇒ a prior finalize already
-    // recorded this session's verdict, so this verdict belongs to a
-    // killed retry ⇒ preserve byte-identically, exit 0 (the same
-    // preserve branch as exit 5). ABSENT + session present ⇒ the
-    // original run ⇒ the current path below (write the result, no
-    // synthesis). A manual double-finalize then preserves idempotently
-    // (harmless: re-recording a second verdict would only rebind it).
+    // Killed-retry preservation: a same-boot retry SIGKILLed before the exit-5
+    // return (realistic under a tight drop-in bound + slow start) runs finalize
+    // with a NON-5 result — while the rundir still belongs to the earlier
+    // invocation (the retry writes nothing before refusing). Distinguish via
+    // the pre-existing `service-result.txt`: PRESENT + non-5 ⇒ a prior finalize
+    // already recorded this session's verdict, so this verdict belongs to a
+    // killed retry ⇒ preserve byte-identically, exit 0 (the same preserve
+    // branch as exit 5). ABSENT + session present ⇒ the original run ⇒ the
+    // current path below (write the result, no synthesis). A manual
+    // double-finalize then preserves idempotently (harmless: re-recording a
+    // second verdict would only rebind it).
     //
     // Residual: when the FIRST finalize never completed (no marker)
     // AND the retry died before exit 5, the rundir is indistinguishable
@@ -1473,12 +1472,11 @@ pub fn run_boot_finalize(
             );
         }
         let failure_path = rundir.join(BOOT_FILE_FAILURE);
-        // Fix 6'': classify via `symlink_metadata`, never `is_file`
-        // (which follows links — a dangling or dir-pointing link read
-        // as ABSENT and synthesized R3). ABSENT keeps absent handling;
-        // present-but-unopenable (symlink incl. dangling, dir, other
-        // non-file, unstatable) takes the loud-refusal path (R7 +
-        // journal note, like ELOOP); only a regular file reads as a
+        // Classify via `symlink_metadata`, never `is_file` (which follows links
+        // — a dangling or dir-pointing link read as ABSENT and synthesized R3).
+        // ABSENT keeps absent handling; present-but-unopenable (symlink incl.
+        // dangling, dir, other non-file, unstatable) takes the loud-refusal
+        // path (R7 + journal note, like ELOOP); only a regular file reads as a
         // typed handoff.
         enum FailureShape {
             Absent,
@@ -1826,13 +1824,12 @@ struct HeldInput {
     bytes: Vec<u8>,
 }
 
-/// Collects every present [`BOOT_PERSISTED_FILES`] entry into held
-/// inputs: one symlink-refusing open per name, regular-file check on
-/// the handle, single read. Absent (`NotFound`) entries stay absent;
-/// every other failure on a PRESENT entry refuses loudly — a dangling
-/// link, a dir, an alias, an unreadable file: present-but-unopenable
-/// is never silently skipped, not even for the optional
-/// `failure.txt` (fix 6'').
+/// Collects every present [`BOOT_PERSISTED_FILES`] entry into held inputs: one
+/// symlink-refusing open per name, regular-file check on the handle, single
+/// read. Absent (`NotFound`) entries stay absent; every other failure on a
+/// PRESENT entry refuses loudly — a dangling link, a dir, an alias, an
+/// unreadable file: present-but-unopenable is never silently skipped, not even
+/// for the optional `failure.txt`.
 fn collect_bundle_inputs(rundir: &Path) -> Result<Vec<HeldInput>, String> {
     let mut held = Vec::new();
     for name in BOOT_PERSISTED_FILES {
@@ -1919,22 +1916,20 @@ fn parse_ns_value(value: &serde_json::Value) -> Option<Option<u64>> {
     }
 }
 
-/// Binds `timing.json` to the session: the record must parse with its
-/// three keys honestly shaped, and its `live_since` must equal the
-/// session's declaration (both absent, or the same instant — a live
-/// session beside refusal timing refuses). The start binds to nothing
-/// (no session counterpart carries the capture t0), but its shape is
-/// still validated: digits or the honest `"unknown"`. Fix 3: the
-/// parsed total must EQUAL `exec_total_ms(start, live)` — exact
-/// equality, no tolerance (both producers — capture's finish leg and
-/// finalize's backstop — compute through that same helper, so two
-/// honest producers cannot differ; a planted total beside honest
-/// stamps refuses). The equality subsumes every fix-4'' row:
-/// unknown-start+total, total-without-live, and inverted+total refuse
-/// (`None` expected, `Some` claimed), measurable-but-missing refuses
-/// (`Some` expected, `None` claimed), and the honest inverted record
-/// (start > live, total null — the inversion voids the measurement,
-/// not the bundle) passes (`None` equals `None`).
+/// Binds `timing.json` to the session: the record must parse with its three
+/// keys honestly shaped, and its `live_since` must equal the session's
+/// declaration (both absent, or the same instant — a live session beside
+/// refusal timing refuses). The start binds to nothing (no session counterpart
+/// carries the capture t0), but its shape is still validated: digits or the
+/// honest `"unknown"`. The parsed total must EQUAL `exec_total_ms(start, live)`
+/// — exact equality, no tolerance (both producers — capture's finish leg and
+/// finalize's backstop — compute through that same helper, so two honest
+/// producers cannot differ; a planted total beside honest stamps refuses). The
+/// equality subsumes every fix-4'' row: unknown-start+total,
+/// total-without-live, and inverted+total refuse (`None` expected, `Some`
+/// claimed), measurable-but-missing refuses (`Some` expected, `None` claimed),
+/// and the honest inverted record (start > live, total null — the inversion
+/// voids the measurement, not the bundle) passes (`None` equals `None`).
 fn check_timing_binding(
     timing_bytes: &[u8],
     session_live_since_ns: Option<u64>,
@@ -1993,9 +1988,9 @@ fn check_timing_binding(
     Ok(())
 }
 
-/// One parsed `service-result.txt`: the result the consistency
-/// table binds, the exit code + status that disambiguate the honest
-/// `success` stop (RR4 F2), plus the synthesis flag.
+/// One parsed `service-result.txt`: the result the consistency table binds, the
+/// exit code + status that disambiguate the honest `success` stop, plus the
+/// synthesis flag.
 struct ServiceResultText {
     /// `$SERVICE_RESULT` value (non-empty).
     result: String,
@@ -2128,10 +2123,9 @@ fn check_service_result_binding(
              (synthesis never declares live; refusing to persist a mixed bundle)"
         ));
     }
-    // Fix 2: gate-decided bytes never pair with the synthesis flag —
-    // finalize writes `SYNTHESIZED=0` beside every emitted session, so
-    // a nonzero `capture_tgid` beside the flag proves mixing on every
-    // reason class.
+    // Gate-decided bytes never pair with the synthesis flag — finalize writes
+    // `SYNTHESIZED=0` beside every emitted session, so a nonzero `capture_tgid`
+    // beside the flag proves mixing on every reason class.
     if verdict.synthesized && capture_tgid != 0 {
         return Err(format!(
             "{BOOT_FILE_SERVICE_RESULT} claims SYNTHESIZED=1 beside a gate-decided session \
@@ -2139,8 +2133,8 @@ fn check_service_result_binding(
              refusing to persist a mixed bundle)"
         ));
     }
-    // Fix 2(a): a synthesized R3 requires the `timeout` verdict —
-    // `synthesize_reason` emits the R3 shape only for it.
+    // A synthesized R3 requires the `timeout` verdict — `synthesize_reason`
+    // emits the R3 shape only for it.
     if verdict.synthesized && class == SessionReasonClass::TimeoutR3 && verdict.result != "timeout"
     {
         return Err(format!(
@@ -2150,19 +2144,17 @@ fn check_service_result_binding(
             verdict.result,
         ));
     }
-    // Fix 2(b) + RR4 F2 + RR5 F2: a synthesized session beside
-    // `success` + synth — capture never exits 0 sessionless in
-    // production boot (only the Stopped outcome leaves no session, and
-    // the stop source exists solely for unbounded runs while boot
-    // capture is always bounded), so finalize never synthesizes under
-    // a `success` verdict — EXCEPT an honest requested stop: a clean
-    // kill after READY but before the session exists runs finalize
-    // with `success`/`killed`/`HUP|INT|TERM|PIPE` (systemd.exec Table 7
-    // — and signals may come from outside systemd, so the `KillSignal=`
-    // SIGTERM default does not narrow the set) beside an exact-R7
-    // synthesis. Those exact tuples pass; every other success+synth
-    // shape refuses. (Gate provenance beside success+synth refused
-    // above.)
+    // A synthesized session beside `success` + synth — capture never exits 0
+    // sessionless in production boot (only the Stopped outcome leaves no
+    // session, and the stop source exists solely for unbounded runs while boot
+    // capture is always bounded), so finalize never synthesizes under a
+    // `success` verdict — EXCEPT an honest requested stop: a clean kill after
+    // READY but before the session exists runs finalize with
+    // `success`/`killed`/`HUP|INT|TERM|PIPE` (systemd.exec Table 7 — and
+    // signals may come from outside systemd, so the `KillSignal=` SIGTERM
+    // default does not narrow the set) beside an exact-R7 synthesis. Those
+    // exact tuples pass; every other success+synth shape refuses. (Gate
+    // provenance beside success+synth refused above.)
     let honest_stop = class == SessionReasonClass::StoppedR7
         && capture_tgid == 0
         && verdict.result == "success"
@@ -2245,12 +2237,11 @@ fn check_bundle_held(inputs: &[HeldInput]) -> Result<bool, String> {
     Ok(live)
 }
 
-/// One mount-table row: where something is mounted, what it is,
-/// which device it is, and where it sits in the mount tree (RR4 F3:
-/// the landing note binds by device identity; RR5 F1: `major:minor`
-/// is `st_dev`, not a mount identity — same-device overmounts need
-/// ancestry to name the visible mount; RR10 F1: the held root is the
-/// row named by the process's own root `mnt_id`).
+/// One mount-table row: where something is mounted, what it is, which device it
+/// is, and where it sits in the mount tree (the landing note binds by device
+/// identity; RR5 F1: `major:minor` is `st_dev`, not a mount identity —
+/// same-device overmounts need ancestry to name the visible mount; RR10 F1: the
+/// held root is the row named by the process's own root `mnt_id`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MountEntry {
     /// The mount ID (mountinfo field 1 — documented unique).
@@ -2420,22 +2411,19 @@ fn target_chain_acyclic(mounts: &[MountEntry], target: u32) -> bool {
     }
 }
 
-/// The stall verdict (RR7 F1 transitive arm): the upward walk from
-/// `from` stalled at a row whose parent record is missing (the
-/// documented chroot shape, where `/` carries an out-of-view
-/// parent), with `seen` holding exactly the visited row IDs. Walks
-/// the TARGET's own ancestors: reaching any VISITED row proves the
-/// target off-chain ⇒ `Absent` — tree argument (extended from the
-/// RR6 immediate-parent arm): suppose the target sat above the stall
-/// point on `from`'s chain; the chain would then run from → … →
-/// stall → … → target → … → visited row — revisiting a row it
-/// passed: a cycle — and the kernel never emits mount cycles. (The
-/// target cannot sit at-or-below the stall point either: the walk
-/// would have returned `Found` passing through.) Stalling at a row
-/// whose parent is missing and unvisited proves nothing
-/// (`Unproven`), as does a chain completing to the root disjoint
-/// from the walk (a target above the stall point stays consistent
-/// there) or any cycle in the target's own chain.
+/// The stall verdict: the upward walk from `from` stalled at a row whose parent
+/// record is missing (the documented chroot shape, where `/` carries an
+/// out-of-view parent), with `seen` holding exactly the visited row IDs. Walks
+/// the TARGET's own ancestors: reaching any VISITED row proves the target
+/// off-chain ⇒ `Absent` — tree argument (extended from the RR6 immediate-parent
+/// arm): suppose the target sat above the stall point on `from`'s chain; the
+/// chain would then run from → … → stall → … → target → … → visited row —
+/// revisiting a row it passed: a cycle — and the kernel never emits mount
+/// cycles. (The target cannot sit at-or-below the stall point either: the walk
+/// would have returned `Found` passing through.) Stalling at a row whose parent
+/// is missing and unvisited proves nothing (`Unproven`), as does a chain
+/// completing to the root disjoint from the walk (a target above the stall
+/// point stays consistent there) or any cycle in the target's own chain.
 fn stall_verdict(mounts: &[MountEntry], target: u32, seen: &[u32]) -> AncestorVerdict {
     let mut current = match mounts.iter().find(|mount| mount.id == target) {
         Some(row) => row,
@@ -2480,16 +2468,15 @@ fn has_duplicate_ids(mounts: &[MountEntry]) -> bool {
     false
 }
 
-/// Whether row `id`'s parent chain reaches row `root` (RR8 F1 —
-/// first-match over the table, like every other chain walk here).
-/// Reflexive (`id == root` counts — callers exclude the root itself
-/// separately). Missing records, cycles, and self-parented non-`root`
-/// rows end the walk WITHOUT descent: nothing is proven invisible
-/// over a broken link. RR9 minor: reachability also requires the
-/// TARGET's own chain acyclic (mirroring the `Found` fix — the walk
-/// used to return TRUE the moment it reached the target, letting a
-/// cyclic `//`-pair exclude the lone autofs from every candidate's
-/// run); from-path cycles already fail via the seen-set below.
+/// Whether row `id`'s parent chain reaches row `root` (first-match over the
+/// table, like every other chain walk here). Reflexive (`id == root` counts —
+/// callers exclude the root itself separately). Missing records, cycles, and
+/// self-parented non-`root` rows end the walk WITHOUT descent: nothing is
+/// proven invisible over a broken link. RR9 minor: reachability also requires
+/// the TARGET's own chain acyclic (mirroring the `Found` fix — the walk used to
+/// return TRUE the moment it reached the target, letting a cyclic `//`-pair
+/// exclude the lone autofs from every candidate's run); from-path cycles
+/// already fail via the seen-set below.
 fn mount_descends_from(mounts: &[MountEntry], id: u32, root: u32) -> bool {
     if !target_chain_acyclic(mounts, root) {
         return false;
@@ -2519,17 +2506,15 @@ fn mount_descends_from(mounts: &[MountEntry], id: u32, root: u32) -> bool {
     }
 }
 
-/// The process's held root (RR10 F1): the table row whose mount ID
-/// equals the `mnt_id` of an `O_PATH` open of `/` (read from
-/// `/proc/thread-self/fdinfo` — the same /proc dependency as mountinfo,
-/// no new trust; `thread-self` names the calling thread's own table so
-/// a `CLONE_FILES` split cannot misresolve the fd — RR11 F1). A match
-/// names R EXACTLY — mount IDs are documented
-/// unique, so there are no candidates and no unanimity vote (the RR8
-/// per-candidate machinery is gone: nothing here may contradict the
-/// named row). `None` (or an ID no row carries — the held mount is
-/// omitted from the view, the documented chroot shape) leaves the
-/// root unidentified and both consumers fail closed on it.
+/// The process's held root: the table row whose mount ID equals the `mnt_id` of
+/// an `O_PATH` open of `/` (read from `/proc/thread-self/fdinfo` — the same
+/// /proc dependency as mountinfo, no new trust; `thread-self` names the calling
+/// thread's own table so a `CLONE_FILES` split cannot misresolve the fd). A
+/// match names R EXACTLY — mount IDs are documented unique, so there are no
+/// candidates and no unanimity vote (the RR8 per-candidate machinery is gone:
+/// nothing here may contradict the named row). `None` (or an ID no row carries
+/// — the held mount is omitted from the view, the documented chroot shape)
+/// leaves the root unidentified and both consumers fail closed on it.
 ///
 /// Why the predecessors died. Field 4 is wrong BOTH directions: a
 /// whole-filesystem bind over the held subdir renders `3→1 / /`
@@ -2562,30 +2547,26 @@ fn held_root(mounts: &[MountEntry], root_mnt_id: Option<u32>) -> Option<&MountEn
     mounts.iter().find(|mount| mount.id == want)
 }
 
-/// Whether the table's root identification is UNCONFIRMED (RR10 F1):
-/// the `mnt_id` names no table row (the held mount is omitted, or the
-/// ID itself was unreadable). Both consumers fail closed on it:
-/// landing refuses attribution and the autofs gate counts every
-/// covering autofs with NO suppression (neither exclusion nor
-/// shadowing may hide a row the invisible set cannot be proven
-/// against).
+/// Whether the table's root identification is UNCONFIRMED: the `mnt_id` names
+/// no table row (the held mount is omitted, or the ID itself was unreadable).
+/// Both consumers fail closed on it: landing refuses attribution and the autofs
+/// gate counts every covering autofs with NO suppression (neither exclusion nor
+/// shadowing may hide a row the invisible set cannot be proven against).
 fn roots_unconfirmed(mounts: &[MountEntry], root_mnt_id: Option<u32>) -> bool {
     held_root(mounts, root_mnt_id).is_none()
 }
 
-/// Rows invisible to a process holding `root` as its root (RR8 F1):
-/// every `/-row` stacked over `root` (`/-rows` descending from `root`
-/// except `root` itself — overmounts above the held root never
-/// intercept its resolution) plus every row descending from an
-/// excluded row (out-of-view propagates down — resolution never
-/// enters invisible subtrees). Callers drop these from the covering
-/// set BEFORE the shadow fixpoint, so no excluded row may shadow, be
-/// attributed, or (as autofs) count. Rows BELOW `root` need no
-/// exclusion: the existing same-location shadowing already hides
-/// them behind it. Ancestry walks need no filtering either: a
-/// non-excluded row's chain stays non-excluded (a step into the
-/// invisible set would make the row itself excluded), so the walks
-/// never cross it.
+/// Rows invisible to a process holding `root` as its root: every `/-row`
+/// stacked over `root` (`/-rows` descending from `root` except `root` itself —
+/// overmounts above the held root never intercept its resolution) plus every
+/// row descending from an excluded row (out-of-view propagates down —
+/// resolution never enters invisible subtrees). Callers drop these from the
+/// covering set BEFORE the shadow fixpoint, so no excluded row may shadow, be
+/// attributed, or (as autofs) count. Rows BELOW `root` need no exclusion: the
+/// existing same-location shadowing already hides them behind it. Ancestry
+/// walks need no filtering either: a non-excluded row's chain stays
+/// non-excluded (a step into the invisible set would make the row itself
+/// excluded), so the walks never cross it.
 fn invisible_for_root(mounts: &[MountEntry], root: u32) -> Vec<u32> {
     let above: Vec<u32> = mounts
         .iter()
@@ -2658,11 +2639,10 @@ fn ancestor_verdict(mounts: &[MountEntry], from: &MountEntry, target: u32) -> An
                 seen.push(parent);
                 current = next;
             }
-            // Transitive arm (RR7 F1 — extends the RR6 immediate-parent
-            // arm): the walk stalled at a missing parent record, so the
-            // TARGET's own ancestors decide (any visited row ⇒ `Absent`;
-            // missing/unvisited, disjoint, or cyclic ⇒ `Unproven` —
-            // see [`stall_verdict`]).
+            // Transitive arm (extends the RR6 immediate-parent arm): the walk
+            // stalled at a missing parent record, so the TARGET's own ancestors
+            // decide (any visited row ⇒ `Absent`; missing/unvisited, disjoint,
+            // or cyclic ⇒ `Unproven` — see [`stall_verdict`]).
             None => return stall_verdict(mounts, target, &seen),
         }
     }
@@ -2706,14 +2686,13 @@ fn mount_shadows(mounts: &[MountEntry], shadow: &MountEntry, mount: &MountEntry)
     false
 }
 
-/// The covering mounts that survive shadowing, iterated to fixpoint:
-/// a mount counts as shadowing only while it is itself unshadowed
-/// (RR6 F1 — a hidden prefix must not suppress a reachable mount:
-/// dropping a shadow can un-shadow, so a single pass over-removes).
-/// Each round drops exactly the mounts a CURRENTLY-unshadowed mount
-/// shadows; the loop stops when a round drops nothing. Order-free
-/// (every round is a set computation — row order never decides) and
-/// shared by the landing note and the autofs gate, so both see the
+/// The covering mounts that survive shadowing, iterated to fixpoint: a mount
+/// counts as shadowing only while it is itself unshadowed (a hidden prefix must
+/// not suppress a reachable mount: dropping a shadow can un-shadow, so a single
+/// pass over-removes). Each round drops exactly the mounts a
+/// CURRENTLY-unshadowed mount shadows; the loop stops when a round drops
+/// nothing. Order-free (every round is a set computation — row order never
+/// decides) and shared by the landing note and the autofs gate, so both see the
 /// same visible set.
 fn visible_covering_mounts<'a>(
     mounts: &[MountEntry],
@@ -2784,18 +2763,18 @@ fn attribute_landing_mount<'a>(
     if has_duplicate_ids(mounts) {
         return LandingAttribution::CorruptTable;
     }
-    // RR10 F1: an unconfirmed root identification (the `mnt_id` names no
-    // table row) refuses attribution outright — the held root may be a
-    // subdir whose omitted mount the table cannot describe, so any
-    // attributed row could be invisible. Its own variant: the note must
-    // not claim "several mounts" for what may be a single row.
+    // An unconfirmed root identification (the `mnt_id` names no table row)
+    // refuses attribution outright — the held root may be a subdir whose
+    // omitted mount the table cannot describe, so any attributed row could be
+    // invisible. Its own variant: the note must not claim "several mounts" for
+    // what may be a single row.
     if roots_unconfirmed(mounts, root_mnt_id) {
         return LandingAttribution::UnconfirmedRoot;
     }
-    // A matched `mnt_id` names R EXACTLY (RR10 F1) — one visibility run
-    // over the table minus the rows invisible from R. The RR8
-    // per-candidate enumeration and the RR9 unanimity vote are gone
-    // with the candidates: nothing here may contradict the named row.
+    // A matched `mnt_id` names R EXACTLY — one visibility run over the table
+    // minus the rows invisible from R. The RR8 per-candidate enumeration and
+    // the RR9 unanimity vote are gone with the candidates: nothing here may
+    // contradict the named row.
     let Some(held) = held_root(mounts, root_mnt_id) else {
         // Unreachable (the unconfirmed arm above returns) — classified
         // with the unidentified root, never as a multi-match.
@@ -2805,9 +2784,9 @@ fn attribute_landing_mount<'a>(
     attribute_visible_landing_mount(mounts, path, want_device, &invisible)
 }
 
-/// One landing run over the table minus `invisible` (RR8 F1): the
-/// [`visible_covering_mounts`] fixpoint over the non-excluded
-/// covering mounts, then the device cross-check, deepest first.
+/// One landing run over the table minus `invisible`: the
+/// [`visible_covering_mounts`] fixpoint over the non-excluded covering mounts,
+/// then the device cross-check, deepest first.
 fn attribute_visible_landing_mount<'a>(
     mounts: &'a [MountEntry],
     path: &Path,
@@ -2880,21 +2859,18 @@ fn autofs_prefix_violation(
     storedir: &Path,
     root_mnt_id: Option<u32>,
 ) -> Option<(PathBuf, PathBuf)> {
-    // RR7 minor: the gate has no CorruptTable arm, so any duplicate ID
-    // anywhere disables shadow-suppression for the run — every
-    // covering autofs row counts unconditionally (fail closed: a
-    // corrupt table must not suppress an automount that could
-    // trigger; with no covering autofs the gate still stays silent).
-    // RR10 F1: an unconfirmed root identification disables suppression
-    // the same way (NO exclusion, NO shadowing — the invisible set
-    // cannot be proven against a held subdir, so every covering
-    // autofs counts).
+    // RR7 minor: the gate has no CorruptTable arm, so any duplicate ID anywhere
+    // disables shadow-suppression for the run — every covering autofs row
+    // counts unconditionally (fail closed: a corrupt table must not suppress an
+    // automount that could trigger; with no covering autofs the gate still
+    // stays silent). An unconfirmed root identification disables suppression
+    // the same way (NO exclusion, NO shadowing — the invisible set cannot be
+    // proven against a held subdir, so every covering autofs counts).
     let dup_poisoned = has_duplicate_ids(mounts);
     let unconfirmed = roots_unconfirmed(mounts, root_mnt_id);
-    // A matched `mnt_id` names R EXACTLY (RR10 F1) — one visibility run
-    // per prefix over the table minus the rows invisible from R. The
-    // RR8 per-candidate union is gone with the candidates: nothing here
-    // may contradict the named row.
+    // A matched `mnt_id` names R EXACTLY — one visibility run per prefix over
+    // the table minus the rows invisible from R. The RR8 per-candidate union is
+    // gone with the candidates: nothing here may contradict the named row.
     let invisible = if dup_poisoned || unconfirmed {
         Vec::new()
     } else {
@@ -2944,12 +2920,11 @@ fn autofs_prefix_violation(
     None
 }
 
-/// One purely lexical traversal of an absolute store path: the
-/// collapsed spelling plus the exact prefix sequence a component walk
-/// stats. PURE — zero filesystem access — so the leg runs every autofs
-/// check over the traversal BEFORE the walk's first stat (RR4 F1: the
-/// walk used to stat through an automount before the normalized check
-/// ran).
+/// One purely lexical traversal of an absolute store path: the collapsed
+/// spelling plus the exact prefix sequence a component walk stats. PURE — zero
+/// filesystem access — so the leg runs every autofs check over the traversal
+/// BEFORE the walk's first stat (the walk used to stat through an automount
+/// before the normalized check ran).
 struct LexicalWalk {
     /// The collapsed absolute spelling (`.` dropped, `..` popped
     /// textually; `..` at the root stays, like the kernel).
@@ -3004,9 +2979,9 @@ fn lexical_walk_store_path(absolute: &Path) -> LexicalWalk {
 /// other than absence refuses fail-closed (an unverifiable prefix
 /// proves nothing).
 ///
-/// Contract change (fix 1): store paths must be symlink-free — the
-/// old "a symlinked root is the operator's own spelling" rule now
-/// covers run roots only (see `ensure_owned_private_dir`).
+/// Contract change: store paths must be symlink-free — the old "a symlinked
+/// root is the operator's own spelling" rule now covers run roots only (see
+/// `ensure_owned_private_dir`).
 fn normalize_store_path(storedir: &Path, cwd: &Path) -> Result<PathBuf, String> {
     let absolute = if storedir.is_absolute() {
         storedir.to_path_buf()
@@ -3121,12 +3096,11 @@ pub fn run_boot_persist_with_mountinfo_and_cwd(
     root_mnt_id: Option<u32>,
 ) -> i32 {
     let rundir = &layout.rundir;
-    // Fix 1''(a): refuse automount traversal BEFORE resolving or
-    // creating anything — even the alias checks below resolve paths,
-    // which would activate a configured automount. When any autofs
-    // mount covers any store-path prefix, resolving the store path
-    // would pull the mount: refuse loudly instead (never activate
-    // mounts). Fail-closed without the table.
+    // Refuse automount traversal BEFORE resolving or creating anything — even
+    // the alias checks below resolve paths, which would activate a configured
+    // automount. When any autofs mount covers any store-path prefix, resolving
+    // the store path would pull the mount: refuse loudly instead (never
+    // activate mounts). Fail-closed without the table.
     let mounts = match read_mount_table(mountinfo_path) {
         Ok(mounts) => mounts,
         Err(detail) => {
@@ -3177,15 +3151,14 @@ pub fn run_boot_persist_with_mountinfo_and_cwd(
         );
         return 1;
     }
-    // RR4 F1: the traversal normalizes PURELY lexically first (zero
-    // filesystem access), and the NORMALIZED spelling checks for
-    // automounts BEFORE the component walk's first stat — the walk
-    // used to stat through an automount (`/srv/hop/../auto/<id>`
-    // lstats `/srv/auto/<id>`) before the normalized check ran. A `..`
-    // spelling may have collapsed onto a mountpoint no raw ancestor
-    // named. Every walk prefix checks against the mount table here
-    // too: transient post-`..`-pop intermediates are neither raw
-    // ancestors nor normalized prefixes, yet the walk stats them.
+    // The traversal normalizes PURELY lexically first (zero filesystem access),
+    // and the NORMALIZED spelling checks for automounts BEFORE the component
+    // walk's first stat — the walk used to stat through an automount
+    // (`/srv/hop/../auto/<id>` lstats `/srv/auto/<id>`) before the normalized
+    // check ran. A `..` spelling may have collapsed onto a mountpoint no raw
+    // ancestor named. Every walk prefix checks against the mount table here
+    // too: transient post-`..`-pop intermediates are neither raw ancestors nor
+    // normalized prefixes, yet the walk stats them.
     let walk = lexical_walk_store_path(&absolute);
     if let Some((mountpoint, prefix)) =
         autofs_prefix_violation(&mounts, &walk.normalized, root_mnt_id)
@@ -3222,10 +3195,10 @@ pub fn run_boot_persist_with_mountinfo_and_cwd(
         );
         return 1;
     }
-    // Fix 1(a): the symlink walk — lexical ancestors miss symlinked
-    // roots and `..` spellings, so refuse symlink components (lstat
-    // only — and now provably off-autofs: every prefix it stats passed
-    // the checks above) and collapse onto the normalized path.
+    // The symlink walk — lexical ancestors miss symlinked roots and `..`
+    // spellings, so refuse symlink components (lstat only — and now provably
+    // off-autofs: every prefix it stats passed the checks above) and collapse
+    // onto the normalized path.
     let store = match normalize_store_path(&absolute, cwd) {
         Ok(store) => store,
         Err(detail) => {
@@ -3316,17 +3289,15 @@ pub fn run_boot_persist_with_mountinfo_and_cwd(
         );
         return 1;
     }
-    // Fix 1''(b) + RR4 F3 + RR5 F1: record the landing filesystem
-    // — the store dir's device identity (st_dev + the covering
-    // mountpoint whose device EQUALS it) rides the journal/output on
-    // every run, so an absent separate mount (bytes landing on the
-    // underlying dir's filesystem instead) is always visible evidence,
-    // never a silent wrong-filesystem success. The mount binds by
-    // device identity over the VISIBLE covering mounts (mount
-    // ancestry — an overmount hides the longest-prefix child while
-    // `st_dev` comes from the upper fs, and same-device rows share
-    // `major:minor`); on no match — or on ambiguous ancestry — the
-    // note says so loudly and prints no mount pair.
+    // Record the landing filesystem — the store dir's device identity (st_dev +
+    // the covering mountpoint whose device EQUALS it) rides the journal/output
+    // on every run, so an absent separate mount (bytes landing on the
+    // underlying dir's filesystem instead) is always visible evidence, never a
+    // silent wrong-filesystem success. The mount binds by device identity over
+    // the VISIBLE covering mounts (mount ancestry — an overmount hides the
+    // longest-prefix child while `st_dev` comes from the upper fs, and
+    // same-device rows share `major:minor`); on no match — or on ambiguous
+    // ancestry — the note says so loudly and prints no mount pair.
     match std::fs::metadata(&canonical) {
         Ok(meta) => {
             let (major, minor) = kryprobe_privilege::host::device_major_minor(meta.dev());
@@ -3416,11 +3387,11 @@ pub fn run_boot_persist_with_mountinfo_and_cwd(
     for (name, hex) in &verified {
         sums.push_str(&format!("{hex}  {name}\n"));
     }
-    // A storedir file this invocation did not verify is uncertified
-    // leftovers — visible, never silent (the sums do not cover it).
-    // RR4 F1: presence reads via `symlink_metadata` (never follows —
-    // `is_file` would traverse a planted symlink into an automount),
-    // so a symlink-shaped leftover flags without traversal.
+    // A storedir file this invocation did not verify is uncertified leftovers —
+    // visible, never silent (the sums do not cover it). Presence reads via
+    // `symlink_metadata` (never follows — `is_file` would traverse a planted
+    // symlink into an automount), so a symlink-shaped leftover flags without
+    // traversal.
     for name in BOOT_PERSISTED_FILES {
         if !verified.iter().any(|(seen, _)| seen == name)
             && std::fs::symlink_metadata(storedir.join(name)).is_ok()
@@ -5697,8 +5668,8 @@ mod tests {
         // byte-identically, and the store keeps the first bundle.
         let scratch = kryprobe_testkit::TempDir::named("boot-retry-chain").expect("temp dir");
         let mut cfg = capture_cfg(scratch.path(), TEST_BOOT_ID);
-        // Coherent clocks: the scripted declaration (5000) must come
-        // AFTER the leg-entry t0 (fix 4'' voids inverted totals).
+        // Coherent clocks: the scripted declaration (5000) must come AFTER the
+        // leg-entry t0.
         cfg.started_ns = 1_000;
         let mut stderr = Vec::new();
         let code = run_boot_capture_with(
@@ -6170,9 +6141,9 @@ mod tests {
 
     #[test]
     fn boot_renders_are_deterministic() {
-        // Fix 3''(c) gate: one outcome renders twice, byte-identically,
-        // in all three formats (the boot path is aggregate-profile, so
-        // the lifecycle-JSONL random mint never fires here).
+        // Gate: one outcome renders twice, byte-identically, in all three
+        // formats (the boot path is aggregate-profile, so the lifecycle-JSONL
+        // random mint never fires here).
         use crate::args::ReportFormat;
         let outcome = live_outcome();
         for format in [ReportFormat::Human, ReportFormat::Json, ReportFormat::Jsonl] {
@@ -6188,13 +6159,12 @@ mod tests {
 
     #[test]
     fn boot_renders_are_not_session_determined() {
-        // Fix 3''(c) STOP condition, pinned: determinism holds (above),
-        // but renders are a function of the LiveOutcome, NOT of the
-        // session bytes — two outcomes with byte-identical sessions
-        // render different humans (fence, observations, coverage, and
-        // window lines have no session counterpart; file replay is
-        // byte-replay, not a render). Re-render-compare from session
-        // bytes therefore cannot ship; renders stay presence-checked.
+        // STOP condition, pinned: determinism holds (above), but renders are a
+        // function of the LiveOutcome, NOT of the session bytes — two outcomes
+        // with byte-identical sessions render different humans (fence,
+        // observations, coverage, and window lines have no session counterpart;
+        // file replay is byte-replay, not a render). Re-render-compare from
+        // session bytes therefore cannot ship; renders stay presence-checked.
         // If this pin ever FAILS (renders equal), revisit (c).
         use crate::args::ReportFormat;
         let plain = live_outcome();
@@ -6251,10 +6221,10 @@ mod tests {
 
     #[test]
     fn finalize_dangling_failure_note_is_unopenable_not_absent() {
-        // Fix 6'': a DANGLING `failure.txt` link fails `is_file`, so
-        // finalize mistook it for ABSENT and synthesized R3 under a
-        // timeout. Post-fix the symlink_metadata classification takes
-        // the loud-refusal path (R7 + journal note, like ELOOP).
+        // A DANGLING `failure.txt` link fails `is_file`, so finalize mistook it
+        // for ABSENT and synthesized R3 under a timeout. Post-fix the
+        // symlink_metadata classification takes the loud-refusal path (R7 +
+        // journal note, like ELOOP).
         let scratch = kryprobe_testkit::TempDir::named("boot-fdangle").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         std::fs::create_dir_all(&layout.rundir).expect("mkdir");
@@ -6289,9 +6259,9 @@ mod tests {
 
     #[test]
     fn finalize_dir_shaped_failure_note_is_unopenable_not_absent() {
-        // Fix 6'': same classification, dir shapes — a link to a
-        // directory and a REAL directory at `failure.txt` both refuse
-        // loudly (R7) instead of synthesizing R3 as "absent".
+        // Same classification, dir shapes — a link to a directory and a REAL
+        // directory at `failure.txt` both refuse loudly (R7) instead of
+        // synthesizing R3 as "absent".
         let scratch = kryprobe_testkit::TempDir::named("boot-fdir").expect("temp dir");
         for (tag, plant) in [("link", true), ("dir", false)] {
             let dir = scratch.path().join(tag);
@@ -6336,9 +6306,9 @@ mod tests {
 
     #[test]
     fn persist_unopenable_failure_note_refuses() {
-        // Fix 6'': persist skipped a dangling `failure.txt` as optional
-        // ("left absent") and exited 0. Post-fix present-but-unopenable
-        // takes the loud-refusal path here too — no optional-skip.
+        // Persist skipped a dangling `failure.txt` as optional ("left absent")
+        // and exited 0. Post-fix present-but-unopenable takes the loud-refusal
+        // path here too — no optional-skip.
         let scratch = kryprobe_testkit::TempDir::named("boot-pfdangle").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_refusal_bundle(&layout.rundir);
@@ -6357,8 +6327,8 @@ mod tests {
 
     #[test]
     fn persist_empty_service_result_values_refuse() {
-        // Fix 3''(a): the parser accepted EMPTY result/code/status
-        // values. Post-fix every value must be non-empty.
+        // The parser accepted EMPTY result/code/status values. Post-fix every
+        // value must be non-empty.
         let scratch = kryprobe_testkit::TempDir::named("boot-emptyverdict").expect("temp dir");
         for (tag, text) in [
             (
@@ -6393,9 +6363,9 @@ mod tests {
 
     #[test]
     fn persist_success_synth_beside_r3_refuses() {
-        // Fix 3''(a): a valid `success` result with `SYNTHESIZED=1`
-        // passed beside a synthesized R3 timeout session. Post-fix an
-        // R3/timeout synthesis requires a non-success result.
+        // A valid `success` result with `SYNTHESIZED=1` passed beside a
+        // synthesized R3 timeout session. Post-fix an R3/timeout synthesis
+        // requires a non-success result.
         let scratch = kryprobe_testkit::TempDir::named("boot-r3success").expect("temp dir");
         let layout = seed_synthesized_bundle(scratch.path(), "r3", &timeout_service());
         std::fs::write(
@@ -6420,9 +6390,8 @@ mod tests {
 
     #[test]
     fn persist_success_synth_beside_gate_refusal_refuses() {
-        // Fix 3''(a): success+synth is legitimate ONLY with an
-        // R7/stopped-shape session — a gate-decided refusal (R1 here)
-        // beside it proves mixing.
+        // Success+synth is legitimate ONLY with an R7/stopped-shape session — a
+        // gate-decided refusal (R1 here) beside it proves mixing.
         let scratch = kryprobe_testkit::TempDir::named("boot-r1success").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_refusal_bundle(&layout.rundir);
@@ -6446,9 +6415,9 @@ mod tests {
 
     #[test]
     fn persist_synth_beside_gate_refusal_with_timeout_refuses() {
-        // Fix 3''(a): finalize only synthesizes R3/R7 shapes, so a
-        // gate-shaped (R1) session beside `SYNTHESIZED=1` proves mixing
-        // under ANY result — including a non-success one.
+        // Finalize only synthesizes R3/R7 shapes, so a gate-shaped (R1) session
+        // beside `SYNTHESIZED=1` proves mixing under ANY result — including a
+        // non-success one.
         let scratch = kryprobe_testkit::TempDir::named("boot-r1timeout").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_refusal_bundle(&layout.rundir);
@@ -6465,9 +6434,9 @@ mod tests {
 
     #[test]
     fn persist_r3_timeout_synth_passes() {
-        // Fix 3''(a) preservation: the legitimate R3 row — timeout
-        // verdict + `SYNTHESIZED=1` beside the R3 session (real
-        // producer: finalize with the systemd-kill verdict).
+        // Preservation: the legitimate R3 row — timeout verdict +
+        // `SYNTHESIZED=1` beside the R3 session (real producer: finalize with
+        // the systemd-kill verdict).
         let scratch = kryprobe_testkit::TempDir::named("boot-r3ok").expect("temp dir");
         let layout = seed_synthesized_bundle(scratch.path(), "r3", &timeout_service());
         let mut stderr = Vec::new();
@@ -6477,9 +6446,9 @@ mod tests {
 
     #[test]
     fn persist_gate_r3_without_synth_passes() {
-        // Fix 3''(a) preservation: the R3 reason alone never refuses —
-        // the gate itself decides R3 (silence, post-deadline 32) with
-        // `SYNTHESIZED=0`. Only R3+synth+success is contradictory.
+        // Preservation: the R3 reason alone never refuses — the gate itself
+        // decides R3 (silence, post-deadline 32) with `SYNTHESIZED=0`. Only
+        // R3+synth+success is contradictory.
         let scratch = kryprobe_testkit::TempDir::named("boot-gater3ok").expect("temp dir");
         let layout = seed_synthesized_bundle(scratch.path(), "r3", &timeout_service());
         // Rewrite the verdict to the gate-decided shape (exit 4, no
@@ -6496,8 +6465,8 @@ mod tests {
 
     #[test]
     fn persist_synth_beside_live_with_success_refuses() {
-        // Fix 3''(a): the live+synth row is result-independent —
-        // synthesis never declares live, under `success` too.
+        // The live+synth row is result-independent — synthesis never declares
+        // live, under `success` too.
         let scratch = kryprobe_testkit::TempDir::named("boot-livesuccess").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_live_bundle(&layout.rundir);
@@ -6521,11 +6490,10 @@ mod tests {
 
     #[test]
     fn persist_swap_after_gate_fails_loudly() {
-        // Fix 3''(b): the copy re-opened inputs by pathname after
-        // validation, so a regular file overwritten between the gate
-        // and the copy was hashed as-copied. Post-fix validation and
-        // copy share held handles: an in-place rewrite fails loudly
-        // instead of certifying swapped bytes.
+        // The copy re-opened inputs by pathname after validation, so a regular
+        // file overwritten between the gate and the copy was hashed as-copied.
+        // Post-fix validation and copy share held handles: an in-place rewrite
+        // fails loudly instead of certifying swapped bytes.
         let scratch = kryprobe_testkit::TempDir::named("boot-swap").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_live_bundle(&layout.rundir);
@@ -6592,10 +6560,10 @@ mod tests {
 
     #[test]
     fn finalize_inverted_clock_backstops_unknown_total() {
-        // Fix 4'': a numeric t0 LATER than `live_since` (inverted clock)
-        // saturated to a fabricated `0`. Post-fix the total is unknown
-        // (null) — the inversion stays visible in the record (numeric
-        // start, live, null total), never papered with a measured 0.
+        // A numeric t0 LATER than `live_since` (inverted clock) saturated to a
+        // fabricated `0`. Post-fix the total is unknown (null) — the inversion
+        // stays visible in the record (numeric start, live, null total), never
+        // papered with a measured 0.
         let scratch = kryprobe_testkit::TempDir::named("boot-tinvert").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         std::fs::create_dir_all(&layout.rundir).expect("mkdir");
@@ -6628,10 +6596,10 @@ mod tests {
 
     #[test]
     fn persist_contradictory_timing_refuses() {
-        // Fix 4'': the gate accepted unknown-start + numeric total (and
-        // every other total/start/live contradiction). Post-fix a
-        // present total requires numeric start AND live with
-        // start ≤ live — and a measurable-but-missing total refuses.
+        // The gate accepted unknown-start + numeric total (and every other
+        // total/start/live contradiction). Post-fix a present total requires
+        // numeric start AND live with start ≤ live — and a
+        // measurable-but-missing total refuses.
         let scratch = kryprobe_testkit::TempDir::named("boot-badtime2").expect("temp dir");
         let cases: Vec<(&str, BootTiming)> = vec![
             // Unknown start + numeric total: nothing genuine to
@@ -6703,9 +6671,9 @@ mod tests {
 
     #[test]
     fn persist_honest_inverted_timing_passes() {
-        // Fix 4'' preservation: the backstop's honest inverted record
-        // (numeric start, live, NULL total) persists — the inversion
-        // voids the measurement, not the bundle.
+        // Preservation: the backstop's honest inverted record (numeric start,
+        // live, NULL total) persists — the inversion voids the measurement, not
+        // the bundle.
         let scratch = kryprobe_testkit::TempDir::named("boot-tinvert-ok").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_live_bundle(&layout.rundir);
@@ -6725,12 +6693,11 @@ mod tests {
 
     #[test]
     fn killed_retry_before_exit_5_preserves_prior_bundle() {
-        // Fix 2'': a same-boot retry SIGKILLed before the exit-5 return
-        // (tight drop-in bound + slow start) ran finalize with a non-5
-        // result: the old session was kept and its result overwritten —
-        // a mix. Post-fix finalize distinguishes via the pre-existing
-        // `service-result.txt` (present + non-5 ⇒ killed retry ⇒
-        // preserve byte-identically, exit 0).
+        // A same-boot retry SIGKILLed before the exit-5 return (tight drop-in
+        // bound + slow start) ran finalize with a non-5 result: the old session
+        // was kept and its result overwritten — a mix. Post-fix finalize
+        // distinguishes via the pre-existing `service-result.txt` (present +
+        // non-5 ⇒ killed retry ⇒ preserve byte-identically, exit 0).
         let scratch = kryprobe_testkit::TempDir::named("boot-killed-retry").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         // The seeded prior bundle: live capture evidence + a completed
@@ -6806,13 +6773,12 @@ mod tests {
 
     #[test]
     fn persist_refuses_a_store_path_under_autofs() {
-        // Fix 1''(a): resolving/creating the store path can trigger a
-        // configured automount (= mount activation). Post-fix persist
-        // refuses loudly BEFORE resolving/creating anything when any
-        // autofs mount covers any store-path prefix — the storedir is
-        // never even created. (New-seam pin: pre-fix behavior is the
-        // mutant — without the check this exits 0 over a created
-        // storedir.)
+        // Resolving/creating the store path can trigger a configured automount
+        // (= mount activation). Post-fix persist refuses loudly BEFORE
+        // resolving/creating anything when any autofs mount covers any
+        // store-path prefix — the storedir is never even created. (New-seam
+        // pin: pre-fix behavior is the mutant — without the check this exits 0
+        // over a created storedir.)
         let scratch = kryprobe_testkit::TempDir::named("boot-autofs").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_refusal_bundle(&layout.rundir);
@@ -6901,13 +6867,12 @@ mod tests {
 
     #[test]
     fn autofs_check_sees_stacked_automount_in_both_row_orders() {
-        // Tier-1 fix7 finding 2: a visible autofs stacked over a hidden
-        // row at the same mountpoint must refuse in BOTH row orders
-        // (pre-fix longest-prefix ties picked the last row, so
-        // hidden-sorts-last missed a live automount). The stack proves
-        // itself: the upper row's parent is the row it hides. And a
-        // PROVABLY hidden autofs (an upper stacked over it) stays
-        // silent — it cannot trigger on lookup.
+        // A visible autofs stacked over a hidden row at the same mountpoint
+        // must refuse in BOTH row orders (pre-fix longest-prefix ties picked
+        // the last row, so hidden-sorts-last missed a live automount). The
+        // stack proves itself: the upper row's parent is the row it hides. And
+        // a PROVABLY hidden autofs (an upper stacked over it) stays silent — it
+        // cannot trigger on lookup.
         let autofs_last = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              2 1 8:2 / /srv rw - ext4 /dev/sda2 rw\n\
@@ -6997,13 +6962,12 @@ mod tests {
 
     #[test]
     fn persist_records_the_landing_device() {
-        // Fix 1''(b): the store dir's device identity (st_dev +
-        // covering mountpoint) rides the persist journal/output, so the
-        // landing filesystem is always visible evidence. RR4 F3: the
-        // mount binds by device identity, so the fixture stamps the
-        // scratch device onto the store row (the live table is
-        // host-dependent — on an overmounted host no row matches —
-        // while the stamped row deterministically matches).
+        // The store dir's device identity (st_dev + covering mountpoint) rides
+        // the persist journal/output, so the landing filesystem is always
+        // visible evidence. The mount binds by device identity, so the fixture
+        // stamps the scratch device onto the store row (the live table is
+        // host-dependent — on an overmounted host no row matches — while the
+        // stamped row deterministically matches).
         let scratch = kryprobe_testkit::TempDir::named("boot-device").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_refusal_bundle(&layout.rundir);
@@ -7177,12 +7141,12 @@ mod tests {
 
     #[test]
     fn persist_refuses_symlinked_store_root_before_resolution() {
-        // Fix 1(a): the autofs preflight is lexical-only, while the
-        // trust boundary supports symlinked roots — a symlinked store
-        // root under autofs bypasses the prefix check, then the alias
-        // check's `canonicalize` triggers the mount. Post-fix persist
-        // refuses symlink components in the store path BEFORE any
-        // resolution (lstat-only walk — triggers nothing).
+        // The autofs preflight is lexical-only, while the trust boundary
+        // supports symlinked roots — a symlinked store root under autofs
+        // bypasses the prefix check, then the alias check's `canonicalize`
+        // triggers the mount. Post-fix persist refuses symlink components in
+        // the store path BEFORE any resolution (lstat-only walk — triggers
+        // nothing).
         let scratch = kryprobe_testkit::TempDir::named("boot-autolink").expect("temp dir");
         let real = scratch.path().join("real");
         std::fs::create_dir(&real).expect("mkdir");
@@ -7224,10 +7188,9 @@ mod tests {
 
     #[test]
     fn persist_dotdot_store_path_under_autofs_refuses() {
-        // Fix 1(a): a `..` spelling resolves under an automount while
-        // no lexical ancestor names the mountpoint. Post-fix the
-        // preflight walks the path (collapsing `..` against
-        // verified-real components) and refuses.
+        // A `..` spelling resolves under an automount while no lexical ancestor
+        // names the mountpoint. Post-fix the preflight walks the path
+        // (collapsing `..` against verified-real components) and refuses.
         let scratch = kryprobe_testkit::TempDir::named("boot-autodot").expect("temp dir");
         std::fs::create_dir_all(scratch.path().join("sub")).expect("mkdir");
         let layout = BootLayout {
@@ -7261,10 +7224,9 @@ mod tests {
 
     #[test]
     fn persist_landing_note_reports_resolved_mount() {
-        // Fix 1(b): the landing note attributed the SPELLED path, so a
-        // `..` spelling reported the wrong mount (here `/`) beside the
-        // real device. Post-fix the note reports the mount containing
-        // the RESOLVED destination.
+        // The landing note attributed the SPELLED path, so a `..` spelling
+        // reported the wrong mount (here `/`) beside the real device. Post-fix
+        // the note reports the mount containing the RESOLVED destination.
         let scratch = kryprobe_testkit::TempDir::named("boot-landres").expect("temp dir");
         std::fs::create_dir_all(scratch.path().join("sub")).expect("mkdir");
         let layout = BootLayout {
@@ -7276,8 +7238,8 @@ mod tests {
         };
         seed_refusal_bundle(&layout.rundir);
         let store_mnt = scratch.path().join("store");
-        // RR4 F3: the note binds by device identity — the store row
-        // carries the scratch device.
+        // The note binds by device identity — the store row carries the scratch
+        // device.
         let real = scratch_device(scratch.path());
         let root_dev = if real == "8:1" { "8:7" } else { "8:1" };
         let fixture = scratch.path().join("mountinfo");
@@ -7302,10 +7264,9 @@ mod tests {
 
     #[test]
     fn persist_synth_r3_with_non_timeout_result_refuses() {
-        // Fix 2(a): a synthesized R3 receipt paired with
-        // `SERVICE_RESULT=exit-code` and `SYNTHESIZED=1` passed,
-        // though finalize emits synthesized R3 only for `timeout`
-        // (`synthesize_reason` gates on it). Post-fix synth=1 + R3 +
+        // A synthesized R3 receipt paired with `SERVICE_RESULT=exit-code` and
+        // `SYNTHESIZED=1` passed, though finalize emits synthesized R3 only for
+        // `timeout` (`synthesize_reason` gates on it). Post-fix synth=1 + R3 +
         // non-`timeout` refuses.
         let scratch = kryprobe_testkit::TempDir::named("boot-r3exit").expect("temp dir");
         let layout = seed_synthesized_bundle(scratch.path(), "r3", &timeout_service());
@@ -7324,17 +7285,16 @@ mod tests {
 
     #[test]
     fn persist_synth_r7_success_shape_refuses() {
-        // Fix 2(b): the fix-4 "stopped" row (success + `SYNTHESIZED=1`
-        // beside a synthesized exact-R7) was seeded finalize-only —
-        // but capture can never exit 0 sessionless in production boot
-        // (the stop source exists only for unbounded runs, and boot
-        // capture is always bounded), so finalize never synthesizes
-        // under a `success` verdict. Post-fix synth=1 + success
-        // refuses on every row, including synthesized exact-R7 —
-        // EXCEPT an honest requested stop (`success`/`killed`/
-        // `HUP|INT|TERM|PIPE` + exact-R7 + tgid 0, pinned separately —
-        // RR4 F2, widened to the Table 7 set by RR5 F2). The upheld
-        // `success`/`exited`/`0` flip refuses here.
+        // The fix-4 "stopped" row (success + `SYNTHESIZED=1` beside a
+        // synthesized exact-R7) was seeded finalize-only — but capture can
+        // never exit 0 sessionless in production boot (the stop source exists
+        // only for unbounded runs, and boot capture is always bounded), so
+        // finalize never synthesizes under a `success` verdict. Post-fix
+        // synth=1 + success refuses on every row, including synthesized
+        // exact-R7 — EXCEPT an honest requested stop (`success`/`killed`/
+        // `HUP|INT|TERM|PIPE` + exact-R7 + tgid 0, pinned separately, widened
+        // to the Table 7 set by RR5 F2). The upheld `success`/`exited`/`0` flip
+        // refuses here.
         let scratch = kryprobe_testkit::TempDir::named("boot-r7success2").expect("temp dir");
         let layout = seed_synthesized_bundle(
             scratch.path(),
@@ -7358,10 +7318,10 @@ mod tests {
 
     #[test]
     fn persist_gate_r7_success_synth_refuses() {
-        // Fix 2(b): a GATE-decided exact-R7 (real capture TGID in the
-        // session bytes) passed beside `success` + `SYNTHESIZED=1`,
-        // though finalize writes `SYNTHESIZED=0` beside every emitted
-        // session. Post-fix gate provenance + synth=1 refuses.
+        // A GATE-decided exact-R7 (real capture TGID in the session bytes)
+        // passed beside `success` + `SYNTHESIZED=1`, though finalize writes
+        // `SYNTHESIZED=0` beside every emitted session. Post-fix gate
+        // provenance + synth=1 refuses.
         let scratch = kryprobe_testkit::TempDir::named("boot-gater7").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_bundle_with_session(
@@ -7385,9 +7345,9 @@ mod tests {
 
     #[test]
     fn persist_gate_r7_timeout_synth_refuses() {
-        // Fix 2(b) tightening: gate provenance + `SYNTHESIZED=1`
-        // refuses under EVERY result (an emitted session always pairs
-        // with `SYNTHESIZED=0`) — including `timeout`.
+        // Tightening: gate provenance + `SYNTHESIZED=1` refuses under EVERY
+        // result (an emitted session always pairs with `SYNTHESIZED=0`) —
+        // including `timeout`.
         let scratch = kryprobe_testkit::TempDir::named("boot-gater7t").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_bundle_with_session(
@@ -7404,9 +7364,9 @@ mod tests {
 
     #[test]
     fn persist_genuine_gate_r3_without_synth_passes() {
-        // Fix 2(c) preservation: a genuine gate-decided R3 (real
-        // capture TGID) with `SYNTHESIZED=0` persists — the gate
-        // itself decides R3 (silence, post-deadline 32).
+        // Preservation: a genuine gate-decided R3 (real capture TGID) with
+        // `SYNTHESIZED=0` persists — the gate itself decides R3 (silence,
+        // post-deadline 32).
         let scratch = kryprobe_testkit::TempDir::named("boot-gater3ok").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_bundle_with_session(
@@ -7422,9 +7382,8 @@ mod tests {
 
     #[test]
     fn persist_genuine_gate_r7_without_synth_passes() {
-        // Fix 2(c) preservation: a genuine gate-decided exact-R7
-        // (incoherent coverage, real capture TGID) with
-        // `SYNTHESIZED=0` persists.
+        // Preservation: a genuine gate-decided exact-R7 (incoherent coverage,
+        // real capture TGID) with `SYNTHESIZED=0` persists.
         let scratch = kryprobe_testkit::TempDir::named("boot-gater7ok").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_bundle_with_session(
@@ -7440,11 +7399,10 @@ mod tests {
 
     #[test]
     fn persist_synth_r7_typed_shape_passes() {
-        // Fix 2 preservation: the legitimate synthesized-R7 row — a
-        // typed pre-gate error (real producer: finalize with an
-        // `exit-code` verdict over a sessionless rundir) pairs
-        // synthesis provenance with `SYNTHESIZED=1` under a
-        // non-`success` result.
+        // Preservation: the legitimate synthesized-R7 row — a typed pre-gate
+        // error (real producer: finalize with an `exit-code` verdict over a
+        // sessionless rundir) pairs synthesis provenance with `SYNTHESIZED=1`
+        // under a non-`success` result.
         let scratch = kryprobe_testkit::TempDir::named("boot-r7typed").expect("temp dir");
         let layout = seed_synthesized_bundle(scratch.path(), "typed", &exit_service("4"));
         let service =
@@ -7466,11 +7424,10 @@ mod tests {
 
     #[test]
     fn persist_mismatched_total_refuses() {
-        // Fix 3: the gate checked measurability, not value — a
-        // `1_000`/`5_000` stamp pair (implying `0` ms) beside a
-        // claimed `30001` ms passed and got hashed. Post-fix the
-        // parsed total must EQUAL `exec_total_ms(start, live)` —
-        // exact equality (both producers share the helper, so honest
+        // The gate checked measurability, not value — a `1_000`/`5_000` stamp
+        // pair (implying `0` ms) beside a claimed `30001` ms passed and got
+        // hashed. Post-fix the parsed total must EQUAL `exec_total_ms(start,
+        // live)` — exact equality (both producers share the helper, so honest
         // records agree by construction).
         let scratch = kryprobe_testkit::TempDir::named("boot-badtotal").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
@@ -7494,11 +7451,10 @@ mod tests {
 
     #[test]
     fn persist_relative_store_root_under_autofs_refuses() {
-        // Fix 1(a): a RELATIVE store root never meets the absolute
-        // mountpoints, so an automount at the resolved location is
-        // missed. Post-fix the preflight absolutizes against the
-        // working directory first (the injected-CWD seam keeps the
-        // test parallel-safe — no process-CWD games).
+        // A RELATIVE store root never meets the absolute mountpoints, so an
+        // automount at the resolved location is missed. Post-fix the preflight
+        // absolutizes against the working directory first (the injected-CWD
+        // seam keeps the test parallel-safe — no process-CWD games).
         let scratch = kryprobe_testkit::TempDir::named("boot-autorel").expect("temp dir");
         let layout = BootLayout {
             rundir: scratch.path().join("run").join(TEST_BOOT_ID),
@@ -7537,9 +7493,9 @@ mod tests {
 
     #[test]
     fn persist_relative_landing_note_reports_resolved_mount() {
-        // Fix 1(b): the relative-spelling half — a relative store
-        // resolves under a staged mount, and the note must name that
-        // mount (pre-fix the spelled-relative path matched nothing).
+        // The relative-spelling half — a relative store resolves under a staged
+        // mount, and the note must name that mount (pre-fix the
+        // spelled-relative path matched nothing).
         let scratch = kryprobe_testkit::TempDir::named("boot-landrel").expect("temp dir");
         let layout = BootLayout {
             rundir: scratch.path().join("run").join(TEST_BOOT_ID),
@@ -7550,8 +7506,8 @@ mod tests {
         };
         seed_refusal_bundle(&layout.rundir);
         let store_mnt = scratch.path().join("rel-store");
-        // RR4 F3: the note binds by device identity — the store row
-        // carries the scratch device.
+        // The note binds by device identity — the store row carries the scratch
+        // device.
         let real = scratch_device(scratch.path());
         let root_dev = if real == "8:1" { "8:7" } else { "8:1" };
         let fixture = scratch.path().join("mountinfo");
@@ -7582,11 +7538,11 @@ mod tests {
 
     #[test]
     fn normalize_store_path_walks_without_resolving() {
-        // Fix 1(a) units: relative absolutizes against the CWD, `.`
-        // drops, `..` collapses against verified-real components, a
-        // missing tail stays literal, and any symlink — root, middle,
-        // or leaf — refuses. (Arrives with the implementation — the
-        // seam is new — and is mutant-demonstrated, fix-4 precedent.)
+        // Units: relative absolutizes against the CWD, `.` drops, `..`
+        // collapses against verified-real components, a missing tail stays
+        // literal, and any symlink — root, middle, or leaf — refuses. (Arrives
+        // with the implementation — the seam is new — and is
+        // mutant-demonstrated, fix-4 precedent.)
         let scratch = kryprobe_testkit::TempDir::named("boot-norm").expect("temp dir");
         let base = scratch.path();
         std::fs::create_dir_all(base.join("sub")).expect("mkdir");
@@ -7623,12 +7579,11 @@ mod tests {
 
     #[test]
     fn canonical_store_path_under_autofs_is_a_violation() {
-        // Fix 1(c) structural pin: the post-create re-check is
-        // `autofs_prefix_violation` over the CANONICAL path — a
-        // mid-leg redirect landing under an automount refuses. (A
-        // mid-leg swap is unstageable deterministically end-to-end, so
-        // the pin holds the helper's verdict fixed; the leg calls it
-        // over the canonicalized storedir after every create.)
+        // Structural pin: the post-create re-check is `autofs_prefix_violation`
+        // over the CANONICAL path — a mid-leg redirect landing under an
+        // automount refuses. (A mid-leg swap is unstageable deterministically
+        // end-to-end, so the pin holds the helper's verdict fixed; the leg
+        // calls it over the canonicalized storedir after every create.)
         let mounts = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              2 1 0:44 / /mnt/auto rw - autofs systemd-1 rw\n",
@@ -7656,12 +7611,12 @@ mod tests {
 
     #[test]
     fn persist_dotdot_over_automount_checks_normalized_before_first_stat() {
-        // RR4 F1 (order): `/srv/hop/../auto/<boot-id>` — the raw check
-        // misses the spelling, then the component walk stats THROUGH
-        // the automount before the normalized check runs. Order pin:
-        // `hop` is a SYMLINK here — if the walk ran first, its symlink
-        // error would win; post-fix the NORMALIZED autofs check fires
-        // before any stat, so the refusal names the automount.
+        // `/srv/hop/../auto/<boot-id>` — the raw check misses the spelling,
+        // then the component walk stats THROUGH the automount before the
+        // normalized check runs. Order pin: `hop` is a SYMLINK here — if the
+        // walk ran first, its symlink error would win; post-fix the NORMALIZED
+        // autofs check fires before any stat, so the refusal names the
+        // automount.
         let scratch = kryprobe_testkit::TempDir::named("boot-autoord").expect("temp dir");
         let real = scratch.path().join("real");
         std::fs::create_dir(&real).expect("mkdir");
@@ -7704,13 +7659,12 @@ mod tests {
 
     #[test]
     fn persist_transient_walk_prefix_under_autofs_refuses() {
-        // RR4 F1 (transient): a mid-walk-only prefix under a DIFFERENT
-        // autofs (`<s>/x/../c/../store/<id>` normalizes to
-        // `<s>/store/<id>` — neither the raw ancestors nor the
-        // normalized spelling name `<s>/c`, but the walk stats it).
-        // Post-fix every lexical walk prefix checks before the first
-        // stat, so this refuses; pre-fix the walk stats through the
-        // mount and persist succeeds.
+        // A mid-walk-only prefix under a DIFFERENT autofs
+        // (`<s>/x/../c/../store/<id>` normalizes to `<s>/store/<id>` — neither
+        // the raw ancestors nor the normalized spelling name `<s>/c`, but the
+        // walk stats it). Post-fix every lexical walk prefix checks before the
+        // first stat, so this refuses; pre-fix the walk stats through the mount
+        // and persist succeeds.
         let scratch = kryprobe_testkit::TempDir::named("boot-autotrans").expect("temp dir");
         std::fs::create_dir_all(scratch.path().join("x")).expect("mkdir");
         let layout = BootLayout {
@@ -7744,11 +7698,10 @@ mod tests {
 
     #[test]
     fn persist_symlink_leftover_is_flagged_without_traversal() {
-        // RR4 F1 (leftovers): the leftovers check's `is_file()` FOLLOWS
-        // a planted symlink into an automount. Post-fix the check uses
-        // `symlink_metadata` (never follows): a DANGLING symlink
-        // leftover is still flagged (following it would read absent),
-        // without touching its target.
+        // The leftovers check's `is_file()` FOLLOWS a planted symlink into an
+        // automount. Post-fix the check uses `symlink_metadata` (never
+        // follows): a DANGLING symlink leftover is still flagged (following it
+        // would read absent), without touching its target.
         let scratch = kryprobe_testkit::TempDir::named("boot-leftlink").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_refusal_bundle(&layout.rundir);
@@ -7779,13 +7732,12 @@ mod tests {
 
     #[test]
     fn persist_honest_killed_term_synth_r7_passes() {
-        // RR4 F2: a clean requested stop (SIGTERM — the `KillSignal=`
-        // default) after READY but before `session.json` exists runs
-        // finalize with `success/killed/TERM` (systemd.exec Table 7)
-        // beside an exact-R7 synthesis (tgid 0, `SYNTHESIZED=1`) — the
-        // bundle is seeded through the real finalize leg, end to end.
-        // Post-fix that honest receipt persists; the blanket success
-        // arm refused it.
+        // A clean requested stop (SIGTERM — the `KillSignal=` default) after
+        // READY but before `session.json` exists runs finalize with
+        // `success/killed/TERM` (systemd.exec Table 7) beside an exact-R7
+        // synthesis (tgid 0, `SYNTHESIZED=1`) — the bundle is seeded through
+        // the real finalize leg, end to end. Post-fix that honest receipt
+        // persists; the blanket success arm refused it.
         let scratch = kryprobe_testkit::TempDir::named("boot-r7kill").expect("temp dir");
         let layout = seed_synthesized_bundle(
             scratch.path(),
@@ -7813,12 +7765,11 @@ mod tests {
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
     }
 
-    /// Seeds an honest requested-stop bundle through the real finalize
-    /// leg with `success`/`killed`/`status` and asserts it persists
-    /// (RR5 F2: systemd.exec Table 7 admits HUP/INT/TERM/PIPE as clean
-    /// `success`+`killed` statuses, and signals may come from outside
-    /// systemd — an external SIGHUP bypasses the `KillSignal=` SIGTERM
-    /// default yet still rides an honest `success`).
+    /// Seeds an honest requested-stop bundle through the real finalize leg with
+    /// `success`/`killed`/`status` and asserts it persists (systemd.exec Table
+    /// 7 admits HUP/INT/TERM/PIPE as clean `success`+`killed` statuses, and
+    /// signals may come from outside systemd — an external SIGHUP bypasses the
+    /// `KillSignal=` SIGTERM default yet still rides an honest `success`).
     fn persist_honest_killed_signal(tag: &str, dir: &str, status: &str) {
         let scratch = kryprobe_testkit::TempDir::named(tag).expect("temp dir");
         let layout = seed_synthesized_bundle(
@@ -7854,34 +7805,33 @@ mod tests {
 
     #[test]
     fn persist_honest_killed_hup_synth_r7_passes() {
-        // RR5 F2 row: an honest `success`/`killed`/`HUP` receipt (e.g.
-        // an external SIGHUP after READY, before the session exists)
-        // persists; the TERM-only admission refused it.
+        // Row: an honest `success`/`killed`/`HUP` receipt (e.g. an external
+        // SIGHUP after READY, before the session exists) persists; the
+        // TERM-only admission refused it.
         persist_honest_killed_signal("boot-r7hup", "stopped", "HUP");
     }
 
     #[test]
     fn persist_honest_killed_int_synth_r7_passes() {
-        // RR5 F2 row: `success`/`killed`/`INT` persists.
+        // Row: `success`/`killed`/`INT` persists.
         persist_honest_killed_signal("boot-r7int", "stopped", "INT");
     }
 
     #[test]
     fn persist_honest_killed_pipe_synth_r7_passes() {
-        // RR5 F2 row: `success`/`killed`/`PIPE` persists.
+        // Row: `success`/`killed`/`PIPE` persists.
         persist_honest_killed_signal("boot-r7pipe", "stopped", "PIPE");
     }
 
     #[test]
     fn persist_success_synth_neighbor_tuples_refuse() {
-        // RR4 F2 + RR5 F2 tightening: the honest-stop admission is
-        // EXACTLY the Table 7 tuples `success/killed/HUP|INT|TERM|PIPE`
-        // beside exact-R7 + tgid 0 — every neighbor (each tuple field
-        // varied, each session class varied) still refuses. HUP/INT/
-        // PIPE moved to the pass pins (they are honest rows now); KILL
-        // + SEGV refuse here (Table 7 never pairs them with `success`).
-        // (All refuse pre-fix too via the blanket arm — the M2 mutant
-        // demonstrates these pins.)
+        // Tightening: the honest-stop admission is EXACTLY the Table 7 tuples
+        // `success/killed/HUP|INT|TERM|PIPE` beside exact-R7 + tgid 0 — every
+        // neighbor (each tuple field varied, each session class varied) still
+        // refuses. HUP/INT/ PIPE moved to the pass pins (they are honest rows
+        // now); KILL + SEGV refuse here (Table 7 never pairs them with
+        // `success`). (All refuse pre-fix too via the blanket arm — the M2
+        // mutant demonstrates these pins.)
         let scratch = kryprobe_testkit::TempDir::named("boot-r7neigh").expect("temp dir");
         // Tuple neighbors over the honest synth-R7 session.
         for (index, (code, status)) in [
@@ -7966,11 +7916,11 @@ mod tests {
 
     #[test]
     fn persist_landing_note_selects_device_matching_mount() {
-        // RR4 F3: with the lower filesystem's child mount HIDDEN by an
-        // upper overmount, longest-prefix picks the hidden child while
-        // `st_dev` comes from the upper fs. Post-fix the note binds by
-        // DEVICE IDENTITY: the upper row carries the scratch device, so
-        // the note names the upper — never the hidden child.
+        // With the lower filesystem's child mount HIDDEN by an upper overmount,
+        // longest-prefix picks the hidden child while `st_dev` comes from the
+        // upper fs. Post-fix the note binds by DEVICE IDENTITY: the upper row
+        // carries the scratch device, so the note names the upper — never the
+        // hidden child.
         let scratch = kryprobe_testkit::TempDir::named("boot-devbind").expect("temp dir");
         let store = scratch.path().join("store");
         let layout = BootLayout {
@@ -8012,10 +7962,9 @@ mod tests {
 
     #[test]
     fn persist_landing_note_degrades_loudly_without_device_match() {
-        // RR4 F3 (nomatch): when NO table mount's device equals the
-        // storedir's `st_dev`, post-fix the note says so loudly and
-        // prints no mount pair (longest-prefix would certify a mount
-        // the bytes never touched).
+        // When NO table mount's device equals the storedir's `st_dev`, post-fix
+        // the note says so loudly and prints no mount pair (longest-prefix
+        // would certify a mount the bytes never touched).
         let scratch = kryprobe_testkit::TempDir::named("boot-devnone").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_refusal_bundle(&layout.rundir);
@@ -8048,10 +7997,9 @@ mod tests {
 
     #[test]
     fn persist_landing_note_names_corrupt_table_on_duplicate_ids() {
-        // Tier-1 fix7 finding 3 (coverage), RR10 minor message: the
-        // corruption stderr note executes at persist level — a
-        // duplicate-ID table degrades loudly with an honest
-        // duplicate-IDs message (never "several mounts") and no mount
+        // Finding 3 (coverage), RR10 minor message: the corruption stderr note
+        // executes at persist level — a duplicate-ID table degrades loudly with
+        // an honest duplicate-IDs message (never "several mounts") and no mount
         // pair, mirroring the nomatch pin above.
         let scratch = kryprobe_testkit::TempDir::named("boot-devamb").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
@@ -8087,14 +8035,14 @@ mod tests {
 
     #[test]
     fn persist_landing_note_selects_visible_mount_under_same_device_overmount() {
-        // RR5 F1: a child mount at `<store>/boot` plus a SAME-filesystem
-        // bind over `<store>` — both rows share the scratch device, and
-        // the storedir's `st_dev` matches both, so device identity
-        // alone cannot tell them apart. Post-fix the note resolves by
-        // mount ancestry and names the VISIBLE upper; device-only
-        // longest-prefix names the hidden child. Both rows are children
-        // of `/` (id 1): the child was attached while `<store>` was a
-        // plain dir on `/`, and the overmount attached beside it.
+        // A child mount at `<store>/boot` plus a SAME-filesystem bind over
+        // `<store>` — both rows share the scratch device, and the storedir's
+        // `st_dev` matches both, so device identity alone cannot tell them
+        // apart. Post-fix the note resolves by mount ancestry and names the
+        // VISIBLE upper; device-only longest-prefix names the hidden child.
+        // Both rows are children of `/` (id 1): the child was attached while
+        // `<store>` was a plain dir on `/`, and the overmount attached beside
+        // it.
         let scratch = kryprobe_testkit::TempDir::named("boot-samedev").expect("temp dir");
         let store = scratch.path().join("store");
         let layout = BootLayout {
@@ -8135,10 +8083,10 @@ mod tests {
 
     #[test]
     fn mount_ancestry_resolves_same_device_overmount() {
-        // RR5 F1 unit: both covering rows share the device, so the
-        // longest covering mountpoint is the HIDDEN child — ancestry
-        // (the upper is no ancestor of the child, so the child belongs
-        // to the hidden tree) names the upper.
+        // Unit: both covering rows share the device, so the longest covering
+        // mountpoint is the HIDDEN child — ancestry (the upper is no ancestor
+        // of the child, so the child belongs to the hidden tree) names the
+        // upper.
         let mounts = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              2 1 8:2 / /srv/store/boot rw - ext4 /dev/sda2 rw\n\
@@ -8155,11 +8103,10 @@ mod tests {
 
     #[test]
     fn stacked_mount_names_topmost_regardless_of_table_order() {
-        // RR5 F1 unit: same-location stacking resolves by ancestry (the
-        // new mount's parent is the previous mount at that location —
-        // mountinfo(5)), never by table order: the top-most row sorts
-        // FIRST here, so longest-prefix-plus-order would name the
-        // hidden lower row.
+        // Unit: same-location stacking resolves by ancestry (the new mount's
+        // parent is the previous mount at that location — mountinfo(5)), never
+        // by table order: the top-most row sorts FIRST here, so
+        // longest-prefix-plus-order would name the hidden lower row.
         let mounts = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              4 2 8:2 / /srv/store rw - xfs /dev/sda2 rw\n\
@@ -8176,11 +8123,11 @@ mod tests {
 
     #[test]
     fn visible_child_is_not_shadowed_by_its_parent() {
-        // RR5 F1 guard: a child mounted AFTER (hence INTO) the upper —
-        // the upper IS the child's parent — stays visible, so the note
-        // keeps naming the deeper child. Green before and after (a
-        // longest-prefix accident pre-fix); it pins rule (b) against a
-        // naive always-prefer-the-ancestor implementation.
+        // Guard: a child mounted AFTER (hence INTO) the upper — the upper IS
+        // the child's parent — stays visible, so the note keeps naming the
+        // deeper child. Green before and after (a longest-prefix accident
+        // pre-fix); it pins rule (b) against a naive always-prefer-the-ancestor
+        // implementation.
         let mounts = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              3 1 8:2 / /srv/store rw - ext4 /dev/sda2 rw\n\
@@ -8197,12 +8144,11 @@ mod tests {
 
     #[test]
     fn mountinfo_parser_carries_mount_and_parent_ids() {
-        // RR5 F1 seam: the parser carries mount ID + parent ID per row
-        // (fields 1–2), and drops rows with malformed IDs — ancestry
-        // over a half-parsed row could misattribute. Arrives with the
-        // seam (the fields do not exist pre-fix, so the test cannot
-        // compile there); the M1 mutant keeps the parser and is caught
-        // by the ancestry pins instead.
+        // Seam: the parser carries mount ID + parent ID per row (fields 1–2),
+        // and drops rows with malformed IDs — ancestry over a half-parsed row
+        // could misattribute. Arrives with the seam (the fields do not exist
+        // pre-fix, so the test cannot compile there); the M1 mutant keeps the
+        // parser and is caught by the ancestry pins instead.
         let mounts = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              xx 1 8:2 / /bad-id rw - ext4 /dev/sda2 rw\n\
@@ -8215,13 +8161,12 @@ mod tests {
 
     #[test]
     fn landing_attribution_refuses_ambiguous_tables() {
-        // RR5 F1 fail-safe: duplicate mount IDs (documented unique —
-        // duplicates prove a corrupt table — RR10 minor: its own
-        // `CorruptTable` variant, never "several mounts") and stacking
-        // the table cannot order (a row whose parent record is missing,
-        // so neither same-location row provably descends from the
-        // other — still `Ambiguous`) both refuse attribution instead of
-        // guessing a mount.
+        // Fail-safe: duplicate mount IDs (documented unique — duplicates prove
+        // a corrupt table — RR10 minor: its own `CorruptTable` variant, never
+        // "several mounts") and stacking the table cannot order (a row whose
+        // parent record is missing, so neither same-location row provably
+        // descends from the other — still `Ambiguous`) both refuse attribution
+        // instead of guessing a mount.
         let dup = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              2 1 8:2 / /srv/store rw - ext4 /dev/sda2 rw\n\
@@ -8249,14 +8194,12 @@ mod tests {
 
     #[test]
     fn landing_attribution_tie_degrades_regardless_of_row_order() {
-        // Tier-1 fix7 finding 1: a deeper visible child plus an
-        // unresolvable same-path pair must degrade in BOTH row orders
-        // (pre-fix the child-first order attributed the child — a
-        // child of a possibly-hidden mount — while pair-first
-        // degraded). The child's parent record is missing
-        // (chroot-truncated table), so no upper provably shadows it
-        // and it stays visible; the pair shares a mountpoint with
-        // mutually unprovable ancestry.
+        // A deeper visible child plus an unresolvable same-path pair must
+        // degrade in BOTH row orders (pre-fix the child-first order attributed
+        // the child — a child of a possibly-hidden mount — while pair-first
+        // degraded). The child's parent record is missing (chroot-truncated
+        // table), so no upper provably shadows it and it stays visible; the
+        // pair shares a mountpoint with mutually unprovable ancestry.
         let child_first = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              6 97 8:2 / /srv/store/boot rw - ext4 /dev/sda2 rw\n\
@@ -8280,14 +8223,13 @@ mod tests {
 
     #[test]
     fn reachable_mount_survives_hidden_prefix_shadow() {
-        // RR6 F1: only VISIBLE mounts shadow. Mount 4 (upper, at /srv)
-        // ancestor-hides mount 3 (at /srv/store), but 3's path still
-        // prefixes mount 5's and 5's chain omits 3 — so a single-pass
-        // filter lets the HIDDEN 3 shadow the reachable 5 and the
-        // same-device note attributes `/srv` instead of mount 5. The
-        // visibility fixpoint drops 3 (shadowed by the unshadowed 4)
-        // while 5 — shadowed only by hidden 3 — survives. Both row
-        // orders (the fixpoint is a set computation).
+        // Only VISIBLE mounts shadow. Mount 4 (upper, at /srv) ancestor-hides
+        // mount 3 (at /srv/store), but 3's path still prefixes mount 5's and
+        // 5's chain omits 3 — so a single-pass filter lets the HIDDEN 3 shadow
+        // the reachable 5 and the same-device note attributes `/srv` instead of
+        // mount 5. The visibility fixpoint drops 3 (shadowed by the unshadowed
+        // 4) while 5 — shadowed only by hidden 3 — survives. Both row orders
+        // (the fixpoint is a set computation).
         let listed = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              2 1 8:1 / /srv rw - ext4 /dev/sda1 rw\n\
@@ -8345,12 +8287,11 @@ mod tests {
 
     #[test]
     fn out_of_view_root_parent_keeps_visible_attribution() {
-        // RR6 F2: the same-device overmount with `/` carrying an
-        // out-of-view parent (mountinfo(5) documents the shape for the
-        // process root). The hidden child's chain stalls at the missing
-        // record — but the target upper's parent (row 1) is VISITED, so
-        // the upper provably lies off-chain and shadows the child. Both
-        // row orders.
+        // The same-device overmount with `/` carrying an out-of-view parent
+        // (mountinfo(5) documents the shape for the process root). The hidden
+        // child's chain stalls at the missing record — but the target upper's
+        // parent (row 1) is VISITED, so the upper provably lies off-chain and
+        // shadows the child. Both row orders.
         let listed = parse_mountinfo(
             "1 97 8:1 / / rw - ext4 /dev/sda1 rw\n\
              2 1 8:2 / /srv/store/boot rw - ext4 /dev/sda2 rw\n\
@@ -8376,9 +8317,9 @@ mod tests {
 
     #[test]
     fn persist_landing_note_selects_visible_mount_with_out_of_view_root_parent() {
-        // RR6 F2 e2e: the Finding-2 shape through the production note —
-        // same-device overmount, `/` with an out-of-view parent. The
-        // note names the visible upper, never the hidden child.
+        // E2e: the Finding-2 shape through the production note — same-device
+        // overmount, `/` with an out-of-view parent. The note names the visible
+        // upper, never the hidden child.
         let scratch = kryprobe_testkit::TempDir::named("boot-chrootdev").expect("temp dir");
         let store = scratch.path().join("store");
         let layout = BootLayout {
@@ -8419,10 +8360,10 @@ mod tests {
 
     #[test]
     fn doubly_missing_ancestry_stays_ambiguous() {
-        // RR6 F2 guard (green pre/post): when the TARGET's parent is
-        // ALSO missing, the bidirectional arm cannot fire and the
-        // unresolvable same-location tie keeps the loud-degrade path —
-        // the arm must not turn genuine ambiguity into attribution.
+        // Guard (green pre/post): when the TARGET's parent is ALSO missing, the
+        // bidirectional arm cannot fire and the unresolvable same-location tie
+        // keeps the loud-degrade path — the arm must not turn genuine ambiguity
+        // into attribution.
         let mounts = parse_mountinfo(
             "1 97 8:1 / / rw - ext4 /dev/sda1 rw\n\
              4 98 8:2 / /srv/store rw - xfs /dev/sda2 rw\n\
@@ -8484,13 +8425,12 @@ mod tests {
 
     #[test]
     fn transitive_ancestry_at_missing_parent_attributes_reachable_mount() {
-        // RR7 F1: the immediate-parent arm stalls one hop short — the
-        // walk from 2 visits 2→1 and stops (97 missing), and 4's parent
-        // (3, unvisited) answers `Unproven`, so 2 survives round 1 and
-        // then wrongly removes the reachable 5 (attributing hidden 2).
-        // The transitive arm walks the TARGET's own ancestors (4→3→1
-        // reaches visited 1), proves 4 off-chain, and 4 removes hidden
-        // 2 instead. Both row orders.
+        // The immediate-parent arm stalls one hop short — the walk from 2
+        // visits 2→1 and stops (97 missing), and 4's parent (3, unvisited)
+        // answers `Unproven`, so 2 survives round 1 and then wrongly removes
+        // the reachable 5 (attributing hidden 2). The transitive arm walks the
+        // TARGET's own ancestors (4→3→1 reaches visited 1), proves 4 off-chain,
+        // and 4 removes hidden 2 instead. Both row orders.
         let listed = parse_mountinfo(
             "1 97 8:1 / / rw - ext4 /dev/sda1 rw\n\
              2 1 8:2 / /srv/store rw - ext4 /dev/sda2 rw\n\
@@ -8520,10 +8460,9 @@ mod tests {
 
     #[test]
     fn transitive_ancestry_keeps_stacked_automount_refusing() {
-        // RR7 F1 autofs half: the same tree with the automount AT mount
-        // 5 — the hidden prefix 2 must not suppress it at any prefix
-        // (pre-fix the gate missed it in both row orders). Both row
-        // orders.
+        // Autofs half: the same tree with the automount AT mount 5 — the hidden
+        // prefix 2 must not suppress it at any prefix (pre-fix the gate missed
+        // it in both row orders). Both row orders.
         let listed = parse_mountinfo(
             "1 97 8:1 / / rw - ext4 /dev/sda1 rw\n\
              2 1 8:2 / /srv/store rw - ext4 /dev/sda2 rw\n\
@@ -8659,16 +8598,14 @@ mod tests {
 
     #[test]
     fn overmounted_process_root_keeps_reachable_automount_refusing() {
-        // RR8 F1: the process holds its root on mount 1 (absolute
-        // lookup starts there — the held (vfsmount,dentry) is never
-        // re-resolved), so rows 3/4 stacked over / AFTER the pin are
-        // INVISIBLE to it while 5 stays reachable — but the
-        // global-tree analysis lets 4 shadow 5 (the walk from 5
-        // stalls after 5→1; the target chain 4→3→1 reaches visited 1
-        // ⇒ `Absent`) and the gate misses the automount in BOTH row
-        // orders. Post-fix the covering set drops every row stacked
-        // over the effective root plus their descendants, and 5
-        // counts. Both row orders.
+        // The process holds its root on mount 1 (absolute lookup starts there —
+        // the held (vfsmount,dentry) is never re-resolved), so rows 3/4 stacked
+        // over / AFTER the pin are INVISIBLE to it while 5 stays reachable —
+        // but the global-tree analysis lets 4 shadow 5 (the walk from 5 stalls
+        // after 5→1; the target chain 4→3→1 reaches visited 1 ⇒ `Absent`) and
+        // the gate misses the automount in BOTH row orders. Post-fix the
+        // covering set drops every row stacked over the effective root plus
+        // their descendants, and 5 counts. Both row orders.
         let listed = parse_mountinfo(
             "1 97 8:1 / / rw - ext4 /dev/sda1 rw\n\
              3 1 8:3 / / rw - ext4 /dev/sda3 rw\n\
@@ -8691,12 +8628,10 @@ mod tests {
 
     #[test]
     fn overmounted_process_root_attributes_reachable_mount() {
-        // RR8 F1 landing half: the same topology with an ORDINARY
-        // mount at 5 sharing mount 4's device — pre-fix the
-        // global-tree analysis names invisible 4 (it shadows 5 and
-        // carries the wanted device); post-fix the invisible rows
-        // cannot be attributed and the reachable 5 wins. Both row
-        // orders.
+        // Landing half: the same topology with an ORDINARY mount at 5 sharing
+        // mount 4's device — pre-fix the global-tree analysis names invisible 4
+        // (it shadows 5 and carries the wanted device); post-fix the invisible
+        // rows cannot be attributed and the reachable 5 wins. Both row orders.
         let listed = parse_mountinfo(
             "1 97 8:1 / / rw - ext4 /dev/sda1 rw\n\
              3 1 8:3 / / rw - ext4 /dev/sda3 rw\n\
@@ -8758,13 +8693,11 @@ mod tests {
 
     #[test]
     fn held_layer_decides_autofs_exactly() {
-        // RR10 F1 (autofs half; replaces the RR8 per-candidate union):
-        // the same stacked table with the automount at 5 — the R=1 run
-        // keeps it visible (row 3 is invisible from 1) and refuses,
-        // while the R=3 run provably shadows it (row 3 covers / above
-        // 5's mountpoint and lies off 5's chain) and stays silent. No
-        // union: each held layer gets its own correct answer. Both row
-        // orders × both held layers.
+        // The same stacked table with the automount at 5 — the R=1 run keeps it
+        // visible (row 3 is invisible from 1) and refuses, while the R=3 run
+        // provably shadows it (row 3 covers / above 5's mountpoint and lies off
+        // 5's chain) and stays silent. No union: each held layer gets its own
+        // correct answer. Both row orders × both held layers.
         let listed = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              3 1 8:3 / / rw - ext4 /dev/sda3 rw\n\
@@ -8988,13 +8921,12 @@ mod tests {
 
     #[test]
     fn lexical_walk_stages_are_pure_and_feed_pre_stat_checks() {
-        // RR4 F1 structural: the traversal is purely lexical (it
-        // collapses nonexistent paths — zero filesystem access), the
-        // normalized spelling feeds the pre-stat autofs check, and the
-        // walk stats exactly the pinned prefix sequence (the transient
-        // `<s>/c` included — it is neither a raw ancestor nor a
-        // normalized prefix). Arrives with the seam (fix-4 precedent);
-        // the M1 mutant demonstrates it.
+        // Structural: the traversal is purely lexical (it collapses nonexistent
+        // paths — zero filesystem access), the normalized spelling feeds the
+        // pre-stat autofs check, and the walk stats exactly the pinned prefix
+        // sequence (the transient `<s>/c` included — it is neither a raw
+        // ancestor nor a normalized prefix). Arrives with the seam (fix-4
+        // precedent); the M1 mutant demonstrates it.
         let absolute = Path::new("/srv/hop/../auto/boot-id");
         let walk = lexical_walk_store_path(absolute);
         assert_eq!(walk.normalized, PathBuf::from("/srv/auto/boot-id"));
@@ -9029,11 +8961,10 @@ mod tests {
 
     #[test]
     fn mountinfo_parser_carries_device_identity() {
-        // RR4 F3 units: the parser carries `major:minor` per row, and
-        // the landing-note matcher binds by it — the hidden child
-        // loses to the device-matching upper, and a table without the
-        // device yields no attribution. Arrives with the seam; the M3
-        // mutant demonstrates it.
+        // Units: the parser carries `major:minor` per row, and the landing-note
+        // matcher binds by it — the hidden child loses to the device-matching
+        // upper, and a table without the device yields no attribution. Arrives
+        // with the seam; the M3 mutant demonstrates it.
         let mounts = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              2 1 8:99 / /srv/store/boot rw - ext4 /dev/sda9 rw\n\
@@ -9058,14 +8989,13 @@ mod tests {
 
     #[test]
     fn mountinfo_parser_carries_root_field() {
-        // RR9 F1 seam, RR10 F1 retention: the parser carries mountinfo
-        // field 4 (root) per row for mountinfo fidelity — but RR10
-        // proved field 4 DEAD as an R discriminator (a whole-filesystem
-        // bind renders `/` for an unheld row; a healthy btrfs root
-        // renders a subvolume path), so no verdict reads it anymore
-        // and the old confirmation assertions are deleted with the
-        // discriminator. The M1 mutant (field-4 rule restored) is
-        // caught by the `mnt_id` pins instead.
+        // Seam, RR10 F1 retention: the parser carries mountinfo field 4 (root)
+        // per row for mountinfo fidelity — but RR10 proved field 4 DEAD as an R
+        // discriminator (a whole-filesystem bind renders `/` for an unheld row;
+        // a healthy btrfs root renders a subvolume path), so no verdict reads
+        // it anymore and the old confirmation assertions are deleted with the
+        // discriminator. The M1 mutant (field-4 rule restored) is caught by the
+        // `mnt_id` pins instead.
         let mounts = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              3 1 8:1 /jail / rw - ext4 /dev/sda1 rw\n",
@@ -9077,10 +9007,10 @@ mod tests {
 
     #[test]
     fn service_result_text_carries_code_and_status() {
-        // RR4 F2 units: the verdict parser carries `EXIT_CODE` +
-        // `EXIT_STATUS` (still strict — duplicates and empties refuse),
-        // so the table can admit the honest-stop tuple narrowly.
-        // Arrives with the seam; the M2 mutant demonstrates it.
+        // Units: the verdict parser carries `EXIT_CODE` + `EXIT_STATUS` (still
+        // strict — duplicates and empties refuse), so the table can admit the
+        // honest-stop tuple narrowly. Arrives with the seam; the M2 mutant
+        // demonstrates it.
         let verdict = parse_service_result_text(
             "SERVICE_RESULT=success\nEXIT_CODE=killed\nEXIT_STATUS=TERM\nSYNTHESIZED=1\n",
         )
@@ -9104,13 +9034,12 @@ mod tests {
 
     #[test]
     fn held_subdir_omitted_mount_refuses_landing_attribution() {
-        // RR9 F1 shape, RR10 F1 rule: the process holds the `/jail`
-        // subdir inside the omitted mount 1 while same-device binds 3/5
-        // sit on `8:1` — the `mnt_id` (1) names no table row, so the
-        // root is unidentified and landing must refuse
-        // (`UnconfirmedRoot`), never attribute invisible row 5.
-        // Live-proven (`unshare -Urm` + chroot + binds): held `mnt_id`
-        // 1 is omitted from the child view while lookup stays on mount
+        // Shape, RR10 F1 rule: the process holds the `/jail` subdir inside the
+        // omitted mount 1 while same-device binds 3/5 sit on `8:1` — the
+        // `mnt_id` (1) names no table row, so the root is unidentified and
+        // landing must refuse (`UnconfirmedRoot`), never attribute invisible
+        // row 5. Live-proven (`unshare -Urm` + chroot + binds): held `mnt_id` 1
+        // is omitted from the child view while lookup stays on mount
         // 1. Both row orders.
         let listed = parse_mountinfo(
             "3 1 8:1 /jail / rw - ext4 /dev/sda1 rw\n\
@@ -9135,10 +9064,10 @@ mod tests {
 
     #[test]
     fn held_subdir_omitted_mount_keeps_autofs_refusing() {
-        // RR9 F1 shape, RR10 F1 rule (autofs half): the same held-subdir
-        // topology with the automount at 5 — the `mnt_id` (1) is omitted
-        // so the gate refuses fail-closed (every covering autofs counts
-        // under an unconfirmed R, with NO suppression). Both row orders.
+        // Shape, RR10 F1 rule (autofs half): the same held-subdir topology with
+        // the automount at 5 — the `mnt_id` (1) is omitted so the gate refuses
+        // fail-closed (every covering autofs counts under an unconfirmed R,
+        // with NO suppression). Both row orders.
         let listed = parse_mountinfo(
             "3 1 8:1 /jail / rw - ext4 /dev/sda1 rw\n\
              4 3 8:4 /u4 / rw - ext4 /dev/sda4 rw\n\
@@ -9161,11 +9090,11 @@ mod tests {
 
     #[test]
     fn zero_slash_table_exits_honestly_unidentifiable() {
-        // RR9 F1 shape, RR10 F1 rule: a valid truncated table with zero
-        // `/-rows` (live-proven: a held subdir with no overmount renders
-        // one `/sub` row, zero `/`) keeps exit 1 (fail-closed) — the
-        // held `mnt_id` (1) is omitted — with an honest "root
-        // unidentifiable" diagnosis, never "corrupt".
+        // Shape, RR10 F1 rule: a valid truncated table with zero `/-rows`
+        // (live-proven: a held subdir with no overmount renders one `/sub` row,
+        // zero `/`) keeps exit 1 (fail-closed) — the held `mnt_id` (1) is
+        // omitted — with an honest "root unidentifiable" diagnosis, never
+        // "corrupt".
         let scratch = kryprobe_testkit::TempDir::named("boot-noroot").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_refusal_bundle(&layout.rundir);
@@ -9225,11 +9154,11 @@ mod tests {
 
     #[test]
     fn held_layer_decides_landing_note_exactly() {
-        // RR10 F1 e2e (replaces the RR9 disagreement e2e — candidates and
-        // their vote are gone): the same stacked table resolves per held
-        // layer — layer 1 attributes the store mount with a pair, layer 3
-        // (whose row shadows the store row away) degrades loudly with no
-        // pair. Both persist exit 0.
+        // E2e (replaces the RR9 disagreement e2e — candidates and their vote
+        // are gone): the same stacked table resolves per held layer — layer 1
+        // attributes the store mount with a pair, layer 3 (whose row shadows
+        // the store row away) degrades loudly with no pair. Both persist exit
+        // 0.
         let scratch = kryprobe_testkit::TempDir::named("boot-layer").expect("temp dir");
         seed_refusal_bundle(&test_layout(scratch.path(), TEST_BOOT_ID).rundir);
         let real = scratch_device(scratch.path());
@@ -9313,14 +9242,14 @@ mod tests {
 
     #[test]
     fn unconfirmed_root_note_names_no_mount_honestly() {
-        // Tier-1 fix11 finding (minor, same class as RR9 F3), RR10 F1 +
-        // confirm-before-corrupt rule: with a single on-device row but
-        // the held `mnt_id` (856) naming no table row, the leg refuses
-        // at the root-determination precheck — exit 1 with the honest
+        // Finding (minor, same class as RR9 F3), RR10 F1 +
+        // confirm-before-corrupt rule: with a single on-device row but the held
+        // `mnt_id` (856) naming no table row, the leg refuses at the
+        // root-determination precheck — exit 1 with the honest
         // unidentifiable-root diagnosis, never "several mounts", never
-        // "corrupt", before anything is created. (The landing
-        // `UnconfirmedRoot` note survives for direct unit callers; the
-        // leg never reaches landing unconfirmed.)
+        // "corrupt", before anything is created. (The landing `UnconfirmedRoot`
+        // note survives for direct unit callers; the leg never reaches landing
+        // unconfirmed.)
         let scratch = kryprobe_testkit::TempDir::named("boot-unconf").expect("temp dir");
         let layout = test_layout(scratch.path(), TEST_BOOT_ID);
         seed_refusal_bundle(&layout.rundir);
@@ -9359,18 +9288,17 @@ mod tests {
 
     #[test]
     fn whole_filesystem_bind_over_held_subdir_refuses() {
-        // RR10 F1 (the load-bearing shape): the process holds the `/jail`
-        // subdir of tmpfs mount 1 while a WHOLE-FILESYSTEM bind of that
-        // tmpfs sits over `/jail — the visible table prints `3→1 / /`
-        // (field 4 is FS-relative: the bind's root IS tmpfs-/) with
-        // `4→3 /u4 /` and `5→3 /s5 /srv/store` stacked above, all on
-        // `0:87` — but lookup stays on omitted mount 1 and the held
-        // `mnt_id` (1) names no row, so landing must refuse
-        // (`UnconfirmedRoot`), never attribute invisible row 5 (the
-        // field-4 rule names 5 — false CONFIRM). The autofs twin (row 5
-        // an automount) refuses fail-closed. Live-proven (`unshare -Urm`
-        // + chroot + whole-fs bind): child `mnt_id` STAYS 1 across the
-        // bind-over while the table shows `3→1 / /`. Both row orders.
+        // The process holds the `/jail` subdir of tmpfs mount 1 while a
+        // WHOLE-FILESYSTEM bind of that tmpfs sits over `/jail — the visible
+        // table prints `3→1 / /` (field 4 is FS-relative: the bind's root IS
+        // tmpfs-/) with `4→3 /u4 /` and `5→3 /s5 /srv/store` stacked above, all
+        // on `0:87` — but lookup stays on omitted mount 1 and the held `mnt_id`
+        // (1) names no row, so landing must refuse (`UnconfirmedRoot`), never
+        // attribute invisible row 5 (the field-4 rule names 5 — false CONFIRM).
+        // The autofs twin (row 5 an automount) refuses fail-closed. Live-proven
+        // (`unshare -Urm` + chroot + whole-fs bind): child `mnt_id` STAYS 1
+        // across the bind-over while the table shows `3→1 / /`. Both row
+        // orders.
         let listed = parse_mountinfo(
             "3 1 0:87 / / rw - tmpfs tmpfs rw\n\
              4 3 0:87 /u4 / rw - tmpfs tmpfs rw\n\
@@ -9408,12 +9336,11 @@ mod tests {
 
     #[test]
     fn btrfs_subvolume_root_confirms_by_mount_id() {
-        // RR10 F1 (the converse): a healthy btrfs-subvolume root renders
-        // `45 1 0:37 /root /` — field 4 off `/`, and `fstat` even
-        // disagrees with the row device (`0:39` vs `0:37`) — yet the held
-        // `mnt_id` (45) names the row EXACTLY, so the root confirms and
-        // landing attributes the store row precisely (no degradation).
-        // Mirrors the live host rows. Both row orders.
+        // A healthy btrfs-subvolume root renders `45 1 0:37 /root /` — field 4
+        // off `/`, and `fstat` even disagrees with the row device (`0:39` vs
+        // `0:37`) — yet the held `mnt_id` (45) names the row EXACTLY, so the
+        // root confirms and landing attributes the store row precisely (no
+        // degradation). Mirrors the live host rows. Both row orders.
         let listed = parse_mountinfo(
             "45 1 0:37 /root / rw - btrfs /dev/sda3 rw\n\
              50 45 0:39 /sub /srv/store rw - btrfs /dev/sda3 rw\n",
@@ -9436,10 +9363,10 @@ mod tests {
 
     #[test]
     fn held_root_names_row_by_mount_id_exactly() {
-        // RR10 F1 seam unit: the held root is the row whose mount ID
-        // equals the `mnt_id` — exactly that row (here row 3, NOT the
-        // first `/-row`), and nothing when the ID is omitted or
-        // unreadable. No candidates, no vote, no field-4 read.
+        // Seam unit: the held root is the row whose mount ID equals the
+        // `mnt_id` — exactly that row (here row 3, NOT the first `/-row`), and
+        // nothing when the ID is omitted or unreadable. No candidates, no vote,
+        // no field-4 read.
         let mounts = parse_mountinfo(
             "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              3 1 8:3 / / rw - ext4 /dev/sda3 rw\n\

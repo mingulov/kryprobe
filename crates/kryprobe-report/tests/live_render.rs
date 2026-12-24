@@ -395,10 +395,9 @@ fn lifecycle_block_renders_rows_and_exact_totals() {
 
 #[test]
 fn lifecycle_block_renders_submit_pinned_tfm_evidence() {
-    // Tier-2 T2: the lifecycle human renderer carries the
-    // submit-pinned flags + setkey evidence with the workload v4
-    // spellings — measured zero known, successful successful,
-    // unknown reasons named, incoherent never fabricated.
+    // The lifecycle human renderer carries the submit-pinned flags + setkey
+    // evidence with the workload v4 spellings — measured zero known, successful
+    // successful, unknown reasons named, incoherent never fabricated.
     let with_evidence =
         |id: u64, flags: serde_json::Value, state: serde_json::Value, setkey: serde_json::Value| {
             let mut obs = lifecycle_obs(id, "sync", serde_json::json!(0), serde_json::json!("50"));
@@ -443,10 +442,10 @@ fn lifecycle_block_renders_submit_pinned_tfm_evidence() {
 
 #[test]
 fn lifecycle_projection_carries_tfm_evidence() {
-    // JSON/JSONL export (tier-2 U2): the submit-pinned evidence
-    // words ride the enriched payload-v2 artifact instead of
-    // being discarded; absent words stay absent (pre-P1 rows keep
-    // the six-key v1 contract — see lifecycle_projection_emits_valid_v1).
+    // JSON/JSONL export: the submit-pinned evidence words ride the enriched
+    // payload-v2 artifact instead of being discarded; absent words stay absent
+    // (pre-P1 rows keep the six-key v1 contract — see
+    // lifecycle_projection_emits_valid_v1).
     let mut obs = lifecycle_obs(1, "sync", serde_json::json!(0), serde_json::json!("50"));
     {
         let payload = obs.backend_payload.as_object_mut().expect("object");
@@ -488,9 +487,8 @@ fn lifecycle_projection_carries_tfm_evidence() {
 
 #[test]
 fn watch_tables_carry_lifecycle_sessions() {
-    // Tier-1 MAJOR: a lifecycle-only session skips the agg section
-    // entirely (no header, no TOTAL(api-returns)) — the LIFECYCLE
-    // block is the totals carrier there.
+    // A lifecycle-only session skips the agg section entirely (no header, no
+    // TOTAL(api-returns)) — the LIFECYCLE block is the totals carrier there.
     let obs = [lifecycle_obs(
         1,
         "sync",

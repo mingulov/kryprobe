@@ -129,13 +129,12 @@ pub fn token_delegated_outcome(caps: &[String]) -> ProbeOutcome {
     }
 }
 
-/// Core-hook coverage row (D4.2): how many of the
-/// [`KCRYPTO_SYMBOLS`] validate on this kernel, with the missing
-/// names, any drifted (incompatible) ones, and any layout-darkened
-/// families spelled out. Core hooks are attach-if-validated by
-/// design (D4.1): a capture runs without a missing one, but the row
-/// passes only with all of them, like the symbols row. A BTF I/O/parse/shared-layout failure skips (tier-1
-/// MINOR: one root cause carries one severity — the symbols row skips
+/// Core-hook coverage row (D4.2): how many of the [`KCRYPTO_SYMBOLS`] validate
+/// on this kernel, with the missing names, any drifted (incompatible) ones, and
+/// any layout-darkened families spelled out. Core hooks are attach-if-validated
+/// by design (D4.1): a capture runs without a missing one, but the row passes
+/// only with all of them, like the symbols row. A BTF I/O/parse/shared-layout
+/// failure skips (one root cause carries one severity — the symbols row skips
 /// it too).
 fn kcrypto_core_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
@@ -177,20 +176,17 @@ fn kcrypto_core_row() -> ProbeRow {
     }
 }
 
-/// Route-hook coverage row: how many of the [`KCRYPTO_ROUTE_SYMBOLS`]
-/// validated AND survived layout darken on this kernel, with the
-/// missing names and any drifted (incompatible) ones spelled out.
-/// Post-darken buckets (tier-1 MINOR — same [`resolve_hook_coverage`]
-/// as the symbols/core/attach rows, so denominators agree when a
-/// family darkens). Informational (`pass`) while ≥1 route hook
-/// validates; at 0/8 the row is `skipped`, mirroring the core row.
-/// Partial coverage says so in the detail (`partial coverage; …`,
-/// tier-1 MINOR). Route hooks are attach-if-present by design, a
-/// missing one is ordinary per-kernel variation, and an
-/// incompatible one is skipped loudly (named with its reason)
-/// rather than attached. A BTF I/O/parse or shared-layout failure
-/// skips (tier-1 MINOR: one root cause carries one severity — the
-/// symbols row skips it too).
+/// Route-hook coverage row: how many of the [`KCRYPTO_ROUTE_SYMBOLS`] validated
+/// AND survived layout darken on this kernel, with the missing names and any
+/// drifted (incompatible) ones spelled out. Post-darken buckets (same
+/// [`resolve_hook_coverage`] as the symbols/core/attach rows, so denominators
+/// agree when a family darkens). Informational (`pass`) while ≥1 route hook
+/// validates; at 0/8 the row is `skipped`, mirroring the core row. Partial
+/// coverage says so in the detail (`partial coverage; …`). Route hooks are
+/// attach-if-present by design, a missing one is ordinary per-kernel variation,
+/// and an incompatible one is skipped loudly (named with its reason) rather
+/// than attached. A BTF I/O/parse or shared-layout failure skips (one root
+/// cause carries one severity — the symbols row skips it too).
 fn kcrypto_route_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
         Ok(coverage) => {
@@ -340,13 +336,12 @@ pub(crate) fn point_word(point: &ConfiguredPoint) -> String {
     format!("{}={load}", point.name)
 }
 
-/// Per-point detail rides the denied stage (`Denied` carries no detail
-/// field); the stage always starts with `attach` per the brief.
-/// Words map drift through the coverage when provided (tier-1
-/// MINOR — same mapping as the live attach audit): a
-/// drifted/darkened hook reads `program=incompatible:reason`,
-/// never `missing`. `None` keeps the bare `point_word`
-/// vocabulary (symbol-named zero-validated points, tests).
+/// Per-point detail rides the denied stage (`Denied` carries no detail field);
+/// the stage always starts with `attach` per the brief. Words map drift through
+/// the coverage when provided (same mapping as the live attach audit): a
+/// drifted/darkened hook reads `program=incompatible:reason`, never `missing`.
+/// `None` keeps the bare `point_word` vocabulary (symbol-named zero-validated
+/// points, tests).
 fn attach_stage(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> String {
     let words = points
         .iter()
@@ -356,16 +351,14 @@ fn attach_stage(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> 
         })
         .collect::<Vec<_>>()
         .join(", ");
-    // Numerator counts core attach over the validated core hooks
-    // when coverage is present (tier-1 MINOR: same denominator as
-    // the pass path, so one drifted hook reads 8/8 on both), else
-    // points-counted over the core points parsed (never a hardcoded
-    // 9 — darkened families parse but never load); route points are
-    // listed by word. Tier-1 MINOR: the zero-validated refusal names
-    // SYMBOLS (no program loaded to name), so route membership
-    // excludes route symbols too — otherwise 0 attached reads 0/20,
-    // not 0/9; with coverage present it reads 0/0 (none validated,
-    // none attached).
+    // Numerator counts core attach over the validated core hooks when coverage
+    // is present (same denominator as the pass path, so one drifted hook reads
+    // 8/8 on both), else points-counted over the core points parsed (never a
+    // hardcoded 9 — darkened families parse but never load); route points are
+    // listed by word. The zero-validated refusal names SYMBOLS (no program
+    // loaded to name), so route membership excludes route symbols too —
+    // otherwise 0 attached reads 0/20, not 0/9; with coverage present it reads
+    // 0/0 (none validated, none attached).
     let is_core = |point: &&ConfiguredPoint| {
         !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str())
             && !KCRYPTO_ROUTE_SYMBOLS.contains(&point.name.as_str())
@@ -422,9 +415,9 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
                 .count(),
         ),
     };
-    // Tier-1 MINOR: each skipped point maps to its kernel symbol
-    // plus table membership — unknown programs render by program
-    // name, never vanish, and never mislabel as "validated".
+    // Each skipped point maps to its kernel symbol plus table membership —
+    // unknown programs render by program name, never vanish, and never mislabel
+    // as "validated".
     let skipped_core: Vec<(String, bool)> = points
         .iter()
         .filter(|point| !is_route(point) && missing_load(point))
@@ -539,15 +532,13 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
 
 fn attach_denied(err: &ConfiguredError) -> ProbeOutcome {
     match err {
-        // 1B-M7: zero attached points is counted, not a syscall
-        // failure — `Failed` carries counts, no invented errno.
-        // Tier-1 MAJOR: drift maps through fail-soft coverage here
-        // too — the all-links-failed refusal carries
-        // program-named points (the loader skips unattempted
-        // programs as `Missing`), and a drifted one must read
-        // `incompatible:reason`, not `missing`. Symbol-named
-        // zero-validated points fall back to `point_word`
-        // (their drift already reads `Unsupported{detail}`).
+        // 1B-M7: zero attached points is counted, not a syscall failure —
+        // `Failed` carries counts, no invented errno. Drift maps through
+        // fail-soft coverage here too — the all-links-failed refusal carries
+        // program-named points (the loader skips unattempted programs as
+        // `Missing`), and a drifted one must read `incompatible:reason`, not
+        // `missing`. Symbol-named zero-validated points fall back to
+        // `point_word` (their drift already reads `Unsupported{detail}`).
         ConfiguredError::NoPointAttached { points } => {
             let coverage = resolve_hook_coverage().ok();
             ProbeOutcome::failed(attach_stage(points, coverage.as_ref()))
@@ -633,8 +624,8 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
                 ProbeOutcome::pass(attach_pass_detail(&sensor.points, coverage.as_ref()))
             } else {
                 // 1B-M7: partial attach is counted — `Failed`, never a
-                // fabricated errno. Drift maps through the same
-                // coverage as the pass detail (tier-1 MINOR).
+                // fabricated errno. Drift maps through the same coverage as the
+                // pass detail.
                 ProbeOutcome::failed(attach_stage(&sensor.points, coverage.as_ref()))
             };
             drop(sensor);
@@ -1256,9 +1247,8 @@ mod tests {
 
     #[test]
     fn attach_pass_detail_names_unknown_skipped_programs() {
-        // Tier-1 MINOR: a `Missing` point outside the program tables
-        // renders by program name — never vanishes into "no hook
-        // missing".
+        // A `Missing` point outside the program tables renders by program name
+        // — never vanishes into "no hook missing".
         let points = vec![missing_point("kcrypto_mystery")];
         let detail = attach_pass_detail(&points, Some(&HookCoverage::default()));
         assert!(
@@ -1277,9 +1267,9 @@ mod tests {
 
     #[test]
     fn attach_stage_counts_symbols_in_zero_validated_space() {
-        // Tier-1 MINOR: the zero-validated refusal names SYMBOLS (no
-        // program loaded to name) — route symbols must not inflate
-        // the core denominator (0 attached reads 0/9, not 0/20).
+        // The zero-validated refusal names SYMBOLS (no program loaded to name)
+        // — route symbols must not inflate the core denominator (0 attached
+        // reads 0/9, not 0/20).
         let points: Vec<ConfiguredPoint> = KCRYPTO_SYMBOLS
             .iter()
             .chain(KCRYPTO_ROUTE_SYMBOLS.iter())
@@ -1294,9 +1284,9 @@ mod tests {
 
     #[test]
     fn attach_stage_maps_drift_through_coverage() {
-        // Tier-1 MINOR: with coverage, a skipped point whose symbol
-        // drifted reads `program=incompatible:reason` (same mapping
-        // as the live attach audit) — never `missing`.
+        // With coverage, a skipped point whose symbol drifted reads
+        // `program=incompatible:reason` (same mapping as the live attach audit)
+        // — never `missing`.
         use kryprobe_privilege::btf_resolve::{CoreDrift, CoreResolution, RouteResolution};
         use std::collections::HashMap;
         let points = vec![missing_point("kcrypto_aeaddec")];
@@ -1329,9 +1319,8 @@ mod tests {
 
     #[test]
     fn attach_stage_uses_validated_denominator_with_coverage() {
-        // Tier-1 MINOR: same denominator as the pass path — one
-        // drifted core hook reads 8/8 on a failed bring-up too (not
-        // 8/9 over parsed points).
+        // Same denominator as the pass path — one drifted core hook reads 8/8
+        // on a failed bring-up too (not 8/9 over parsed points).
         use kryprobe_privilege::btf_resolve::{CoreDrift, CoreResolution, RouteResolution};
         use std::collections::HashMap;
         let mut points = el9_points();

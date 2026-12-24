@@ -369,9 +369,9 @@ fn feed_bad_records_count_without_edges() {
 
 #[test]
 fn f9_raw_edge_and_decoder_debug_redact_kernel_keys() {
-    // Round-1 (sol-m9/astra-m9): pairing keys are kernel pointers and
-    // must never render in diagnostics. Both the edge and the decoder
-    // (whose table is keyed by raw addresses) redact them.
+    // Pairing keys are kernel pointers and must never render in diagnostics.
+    // Both the edge and the decoder (whose table is keyed by raw addresses)
+    // redact them.
     let key = 0xdead_beef_1234_5678u64;
     let raw = decode_record(&edge_bytes(1, 1, key, 100, 0, 0)).expect("valid submit");
     let shown = format!("{raw:?}");
@@ -386,10 +386,9 @@ fn f9_raw_edge_and_decoder_debug_redact_kernel_keys() {
 
 #[test]
 fn f4_ebusy_is_unresolved_einprogress_is_queued() {
-    // Round-1 (sol-M4/astra-M4) + design:71: -EBUSY means accepted
-    // backlog ONLY when the path/flags contract establishes it. Our
-    // edge carries no flags, so -EBUSY is Unresolved (never
-    // completes); only -EINPROGRESS claims Queued.
+    // Round-1 + design:71: -EBUSY means accepted backlog ONLY when the
+    // path/flags contract establishes it. Our edge carries no flags, so -EBUSY
+    // is Unresolved (never completes); only -EINPROGRESS claims Queued.
     for (status, want) in [
         (-115, ReturnDisposition::Queued),
         (-16, ReturnDisposition::Unresolved),
@@ -407,11 +406,10 @@ fn f4_ebusy_is_unresolved_einprogress_is_queued() {
 
 #[test]
 fn f3_late_pre_resubmit_return_is_stale_not_joined() {
-    // Round-1 (sol-M3/astra-M3), W8 resubmit shape: S1(t100),
-    // resubmit S2(t200, same invocation), then R(t150): R predates
-    // S2, so it cannot be op2's (a call's exit runs after its entry
-    // on a monotonic clock). The stale return is refused (counted,
-    // id2 stays outstanding); op2's own R(t250) then completes id2
+    // Round-1, W8 resubmit shape: S1(t100), resubmit S2(t200, same invocation),
+    // then R(t150): R predates S2, so it cannot be op2's (a call's exit runs
+    // after its entry on a monotonic clock). The stale return is refused
+    // (counted, id2 stays outstanding); op2's own R(t250) then completes id2
     // with ITS status.
     let mut dec = LifecycleDecoder::new(16);
     let s1 = dec.feed(&edge_bytes(1, 1, 0xabc, 100, 0, 0));
@@ -657,9 +655,8 @@ fn w8_tainted_stream_disturbs_nothing_clean_recovers() {
 
 #[test]
 fn w5_malformed_clean_invoc_refuses() {
-    // Round-5 minor: honest BPF never emits a clean edge with
-    // invoc 0 ("no invocation") or the reserved bit set — both
-    // refuse as twin drift, never join.
+    // Minor: honest BPF never emits a clean edge with invoc 0 ("no invocation")
+    // or the reserved bit set — both refuse as twin drift, never join.
     assert_eq!(
         decode_record(&edge_bytes_invoc(1, 1, 0xabc, 100, 0, 0, 0)),
         Err(DecodeDrop::BadInvoc)

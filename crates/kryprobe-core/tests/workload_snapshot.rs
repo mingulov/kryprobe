@@ -189,9 +189,9 @@ fn duplicate_cgroup_claims_yield_ambiguous() {
     assert!(!response.associations[0].identity.is_resolved());
 }
 
-/// Capture coverage gates assertion: a validity window covering the
-/// whole counted interval asserts; mere overlap, absent validity, or
-/// absent capture never assert. (Round-2 D01 oracles.)
+/// Capture coverage gates assertion: a validity window covering the whole
+/// counted interval asserts; mere overlap, absent validity, or absent capture
+/// never assert.
 #[test]
 fn covered_capture_asserts() {
     let req = request_with_capture(vec![key(KERNEL_A, 43812)], 1000, 2000);
@@ -263,7 +263,6 @@ fn absent_capture_never_asserts() {
 }
 
 /// Typed refusal details round-trip exactly, with static rendering.
-/// (Round-2 D09 oracle.)
 #[test]
 fn typed_error_details_round_trip() {
     use kryprobe_core::workload::SnapshotKeyDetail;
@@ -548,8 +547,8 @@ fn unwritable_response_refuses() {
     );
 }
 
-/// An explicitly Stale binding never resolves Asserted, even when its
-/// validity overlaps the snapshot window. (Round-2 D01 oracle.)
+/// An explicitly Stale binding never resolves Asserted, even when its validity
+/// overlaps the snapshot window.
 #[test]
 fn explicit_stale_status_is_honored() {
     let req = request(vec![key(KERNEL_A, 43812)]);
@@ -570,7 +569,7 @@ fn explicit_stale_status_is_honored() {
 }
 
 /// Matching metadata with NO established identity never asserts and never
-/// increments resolved counters (observation coherence). (Round-2 oracle.)
+/// increments resolved counters (observation coherence).
 #[test]
 fn identityless_match_stays_unresolved() {
     let req = request(vec![key(KERNEL_A, 43812)]);
@@ -602,8 +601,8 @@ fn identityless_match_stays_unresolved() {
     assert_eq!(response.counters.refused, 0);
 }
 
-/// cgroup 0 means unreadable: even an identity-carrying file entry for
-/// cgroup 0 never yields asserted identity. (Round-2 oracle.)
+/// cgroup 0 means unreadable: even an identity-carrying file entry for cgroup 0
+/// never yields asserted identity.
 #[test]
 fn cgroup_zero_with_identity_stays_unknown() {
     let req = request(vec![key(KERNEL_A, 0)]);
@@ -620,8 +619,8 @@ fn cgroup_zero_with_identity_stays_unknown() {
     assert_eq!(response.counters.unresolved, 1);
 }
 
-/// A response serves only keys inside its own kernel scope: retargeting a
-/// valid response at another kernel refuses binding. (Round-2 oracle.)
+/// A response serves only keys inside its own kernel scope: retargeting a valid
+/// response at another kernel refuses binding.
 #[test]
 fn bound_response_requires_matching_kernel_scope() {
     let req = request(vec![key(KERNEL_A, 43812)]);
@@ -637,8 +636,8 @@ fn bound_response_requires_matching_kernel_scope() {
     );
 }
 
-/// A kernel-mismatch refusal is legitimate cross-kernel evidence: it binds
-/// to the request it answers. (Round-2 oracle.)
+/// A kernel-mismatch refusal is legitimate cross-kernel evidence: it binds to
+/// the request it answers.
 #[test]
 fn foreign_kernel_typed_refusal_still_binds() {
     let req = request(vec![key(KERNEL_A, 43812)]);
@@ -652,8 +651,8 @@ fn foreign_kernel_typed_refusal_still_binds() {
     assert!(kryprobe_core::workload::bind_response_to_request(&req, &response).is_ok());
 }
 
-/// Response kernel bounds are enforced: empty or oversized kernel tags
-/// refuse validation. (Round-2 oracle.)
+/// Response kernel bounds are enforced: empty or oversized kernel tags refuse
+/// validation.
 #[test]
 fn response_kernel_bounds_are_checked() {
     let req = request(vec![key(KERNEL_A, 43812)]);
@@ -668,8 +667,8 @@ fn response_kernel_bounds_are_checked() {
     assert!(response.validate().is_err());
 }
 
-/// Per-key refusal details are a closed static vocabulary: arbitrary
-/// strings never decode. (Round-2 D09 oracle.)
+/// Per-key refusal details are a closed static vocabulary: arbitrary strings
+/// never decode.
 #[test]
 fn arbitrary_error_detail_refuses_decode() {
     let req = request(vec![key(KERNEL_A, 43812)]);
@@ -707,7 +706,6 @@ fn unknown_request_fields_refuse() {
 }
 
 /// Closed IPC schemas: unknown response fields refuse at every level.
-/// (Round-2 oracle.)
 #[test]
 fn unknown_response_fields_refuse() {
     let req = request(vec![key(KERNEL_A, 43812)]);
@@ -733,7 +731,6 @@ fn unknown_response_fields_refuse() {
 }
 
 /// Closed IPC schemas: unknown metadata fields refuse at every level.
-/// (Round-2 oracle.)
 #[test]
 fn unknown_metadata_fields_refuse() {
     let snap = snapshot(
@@ -804,8 +801,8 @@ fn escape_response(
     }
 }
 
-/// Ingress coherence, variant A: Asserted-with-empty-identity refuses at
-/// every receiving boundary — decode, validate, bind. (Round-3 oracle.)
+/// Ingress coherence, variant A: Asserted-with-empty-identity refuses at every
+/// receiving boundary — decode, validate, bind.
 #[test]
 fn ingress_asserted_without_identity_refuses() {
     let req = request_with_capture(vec![key(KERNEL_A, 43812)], 1000, 2000);
@@ -829,8 +826,8 @@ fn ingress_asserted_without_identity_refuses() {
     );
 }
 
-/// Ingress coherence, variant B: a cgroup-zero key carrying an identity
-/// refuses at every receiving boundary. (Round-3 oracle.)
+/// Ingress coherence, variant B: a cgroup-zero key carrying an identity refuses
+/// at every receiving boundary.
 #[test]
 fn ingress_cgroup_zero_with_identity_refuses() {
     let req = request_with_capture(vec![key(KERNEL_A, 0)], 1000, 2000);
@@ -915,8 +912,8 @@ fn snapshot_cgroup_zero_refuses_all_usable_statuses() {
 }
 
 /// Receiving-boundary temporal validation: a coherent Asserted reply whose
-/// validity does not cover the request capture interval validates as a
-/// value but refuses binding; a covering reply binds. (Round-3 oracle.)
+/// validity does not cover the request capture interval validates as a value
+/// but refuses binding; a covering reply binds.
 #[test]
 fn bind_refuses_asserted_when_validity_does_not_cover_capture() {
     let req = request_with_capture(vec![key(KERNEL_A, 43812)], 1000, 2000);
@@ -946,9 +943,9 @@ fn bind_refuses_asserted_when_validity_does_not_cover_capture() {
     );
 }
 
-/// Verified replies obey the same receiving-boundary coverage rule: the
-/// kernel corroboration proves the binding, not its applicability to the
-/// counted interval. (Round-3 oracle.)
+/// Verified replies obey the same receiving-boundary coverage rule: the kernel
+/// corroboration proves the binding, not its applicability to the counted
+/// interval.
 #[test]
 fn bind_refuses_verified_when_validity_does_not_cover_capture() {
     let req = request_with_capture(vec![key(KERNEL_A, 43812)], 1000, 2000);
@@ -975,9 +972,9 @@ fn bind_refuses_verified_when_validity_does_not_cover_capture() {
     );
 }
 
-/// Coverage needs both windows: an Asserted reply to a capture-less
-/// request, or an Asserted reply with no validity window, cannot
-/// establish applicability and refuses binding. (Round-3 oracle.)
+/// Coverage needs both windows: an Asserted reply to a capture-less request, or
+/// an Asserted reply with no validity window, cannot establish applicability
+/// and refuses binding.
 #[test]
 fn bind_refuses_asserted_without_coverable_window() {
     // No counted interval on the request: nothing to cover.
@@ -1000,9 +997,9 @@ fn bind_refuses_asserted_without_coverable_window() {
     );
 }
 
-/// The closed 6-method IPC vocabulary holds for EVERY status: a
-/// schema-invalid method refuses decode even on stale/unresolved/
-/// ambiguous/unsupported associations. (Round-3 oracle.)
+/// The closed 6-method IPC vocabulary holds for EVERY status: a schema-invalid
+/// method refuses decode even on stale/unresolved/ ambiguous/unsupported
+/// associations.
 #[test]
 fn schema_invalid_evidence_method_refuses_decode() {
     for status in [

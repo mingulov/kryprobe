@@ -20,9 +20,9 @@ pub struct AggregateTerminalSample {
     pub who: Vec<WhoSnapshot>,
     /// Measured attribution insertion-loss indicator.
     pub who_drops: u64,
-    /// Measured queued-omission count (tier-2 C5): exact, NOT a
-    /// flag — observations counted in `KTOT` but unattributed
-    /// because a gated leg skipped its reads on QUEUED.
+    /// Measured queued-omission count: exact, NOT a flag — observations counted
+    /// in `KTOT` but unattributed because a gated leg skipped its reads on
+    /// QUEUED.
     pub queued_omissions: u64,
     /// Measured pre-KTOT drop-site counters.
     pub drops: [u64; 8],

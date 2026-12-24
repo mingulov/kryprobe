@@ -290,9 +290,8 @@ fn command_reference_lists_every_option() {
     assert!(missing.is_empty(), "docs/commands.md omits {missing:?}");
 }
 
-// Tier-2 P2W finding 5: one destination inside/through the other
-// refuses at parse time (exit 2), before any capture — either
-// direction; independent pairs parse.
+// P2W finding 5: one destination inside/through the other refuses at parse time
+// (exit 2), before any capture — either direction; independent pairs parse.
 #[test]
 fn report_nested_destinations_refuse() {
     expect_usage(&[
@@ -327,11 +326,10 @@ fn report_nested_destinations_refuse() {
     );
 }
 
-// Tier-2 P2W finding 5': the aliased counterexample refuses at
-// parse time (exit 2, the independence diagnostic) in BOTH
-// directions — `alias`→`data` with `data/view` a symlink-to-dir —
-// while the `jump/../view` over-refusal pair parses (the `..`
-// ascends the physical dir, so it names `elsewhere/view`).
+// P2W finding 5': the aliased counterexample refuses at parse time (exit 2, the
+// independence diagnostic) in BOTH directions — `alias`→`data` with `data/view`
+// a symlink-to-dir — while the `jump/../view` over-refusal pair parses (the
+// `..` ascends the physical dir, so it names `elsewhere/view`).
 #[test]
 fn report_aliased_destinations_refuse_at_parse() {
     let scratch = kryprobe_testkit::TempDir::named("p2w-fix2-argv").expect("scratch dir");
@@ -401,12 +399,11 @@ fn report_aliased_destinations_refuse_at_parse() {
     );
 }
 
-// Tier-2 P2W finding 5'': the CHAINED counterexample refuses at
-// parse time (exit 2, the independence diagnostic) in BOTH
-// directions — `data/view → ../target` with `shortcut →
-// data/view` (the fix2 guard passed this pair: `canonicalize`
-// resolved `shortcut` straight to `target`, never recording the
-// `data/view` entry traversed inside).
+// P2W finding 5'': the CHAINED counterexample refuses at parse time (exit 2,
+// the independence diagnostic) in BOTH directions — `data/view → ../target`
+// with `shortcut → data/view` (the fix2 guard passed this pair: `canonicalize`
+// resolved `shortcut` straight to `target`, never recording the `data/view`
+// entry traversed inside).
 #[test]
 fn report_chained_destinations_refuse_at_parse() {
     let scratch = kryprobe_testkit::TempDir::named("p2w-fix3-argv").expect("scratch dir");

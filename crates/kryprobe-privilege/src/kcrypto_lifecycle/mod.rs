@@ -204,12 +204,11 @@ pub fn arm_lifecycle_config(
         "lifecycle_configured/lcfg",
     )
     .map_err(ConfiguredError::Configure)?;
-    // SAFETY: `LCFG_VALUE_LEN` equals the manifest `LCFG.value_size`
-    // (pinned by `f1_lcfg_value_len_matches_manifest`); the object
-    // parse refuses any other width and instantiate creates the map
-    // from the parsed dims, so the kernel writes exactly the
-    // allocated bytes — never the 8-byte `map_lookup` helper
-    // (round-1 sol-M1/astra-M1: that was a stack overwrite).
+    // SAFETY: `LCFG_VALUE_LEN` equals the manifest `LCFG.value_size` (pinned by
+    // `f1_lcfg_value_len_matches_manifest`); the object parse refuses any other
+    // width and instantiate creates the map from the parsed dims, so the kernel
+    // writes exactly the allocated bytes — never the 8-byte `map_lookup` helper
+    // (that was a stack overwrite).
     let got = unsafe {
         map_lookup_bytes(
             &loaded.maps.config,

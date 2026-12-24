@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! P2A lane legs: production canary gate end to end (two tests that need root).
 //!
-//! - `canary_gate_afalg`: ambient immunity (spike §5.4) — a foreign-tgid
-//!   AF_ALG noise child hammers hash+skcipher across attach + window; the
-//!   gate must still go 32/32 live with a clean terminal (F4).
+//! - `canary_gate_afalg`: ambient immunity — a foreign-tgid AF_ALG noise
+//!   child hammers hash+skcipher across attach + window; the gate must still go
+//!   32/32 live with a clean terminal (F4).
 //! - `canary_gate_overcount`: B7 negative control — a second IN-PROCESS
 //!   issuer thread (same tgid, foreign to the canary site) fires digests
 //!   across attach + window; the gate must refuse R2 overcount (exit 4).

@@ -33,8 +33,8 @@ pub enum LenUnknownReason {
     /// At least one chase failed and no valid read landed (the
     /// sum is absent, not zero).
     ChaseUnreadable,
-    /// The row holds only queued observations, whose lengths the
-    /// twin never reads (tier-2 C5) — tail zeros are not data.
+    /// The row holds only queued observations, whose lengths the twin never
+    /// reads — tail zeros are not data.
     QueuedUnobserved,
     /// The row holds no observations at all.
     NoObservations,

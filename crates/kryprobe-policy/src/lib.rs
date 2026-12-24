@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Explicit-rules policy engine over `NativeObservation` (K3 Task 3).
+//! Explicit-rules policy engine over `NativeObservation`.
 //!
 //! Policies are JSON (`version` 1 and `rules`) with unknown-key rejection;
 //! [`evaluate`] folds deny/report rules over one capture into a 3-state

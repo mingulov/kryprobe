@@ -11,8 +11,8 @@ use kryprobe_abi::kcrypto_ctx::{KCTX_KEY_SIZE, kctx_key_from_bytes};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-// ---------------------------------------------------------------------------
-// K5 attribution snapshot (Task 3; who-row DECODE is Task 4).
+// -
+// K5 attribution snapshot (who-row DECODE is Task 4).
 // ---------------------------------------------------------------------------
 
 /// One snapshotted caller-identity row: the folded `KWHO` value plus its
@@ -29,9 +29,9 @@ pub struct WhoSnapshot {
     /// Kernel stack IPs for `val.stack` (truncated at the first zero;
     /// empty when `stack` is negative or the `KSTACK` row is absent).
     pub stack_ips: Vec<u64>,
-    /// First nonzero return for `key.kh` (`None` when `KERR` has no row).
-    /// Keyed by crypto identity alone: the failure may originate from a
-    /// different TGID sharing this `kh` (audit X3, documented trade-off).
+    /// First nonzero return for `key.kh` (`None` when `KERR` has no row). Keyed
+    /// by crypto identity alone: the failure may originate from a different
+    /// TGID sharing this `kh` (documented trade-off).
     pub first_errno: Option<i32>,
 }
 
@@ -106,14 +106,12 @@ pub(crate) fn read_kwho_drops(maps: &ConfiguredKcrypto) -> Result<u64, SnapshotE
     Ok(kattrloss_fold(&values))
 }
 
-/// Read the `KQSKIP` queued-omission counter as part of the
-/// terminal sample (tier-2 C5): CPU lanes x per-program slots
-/// folded EXACTLY (plain saturating `u64` sum — saturates only
-/// at `u64::MAX`). Unlike `who_drops`, this is a count, not a
-/// flag: the conservation oracle reconciles
-/// `KTOT == ΣKAGG + KQSKIP` against it, and the integrity
-/// summary reports it separately from insert failures. Same
-/// fail-loud lookup discipline as [`read_kwho_drops`].
+/// Read the `KQSKIP` queued-omission counter as part of the terminal sample:
+/// CPU lanes x per-program slots folded EXACTLY (plain saturating `u64` sum —
+/// saturates only at `u64::MAX`). Unlike `who_drops`, this is a count, not a
+/// flag: the conservation oracle reconciles `KTOT == ΣKAGG + KQSKIP` against
+/// it, and the integrity summary reports it separately from insert failures.
+/// Same fail-loud lookup discipline as [`read_kwho_drops`].
 pub(crate) fn read_kqskip(maps: &ConfiguredKcrypto) -> Result<u64, SnapshotError> {
     let (ncpu, value_len) = percpu_buffer_len(8)?;
     let mut values = Vec::with_capacity(ncpu * KQSKIP_SLOTS as usize);
@@ -441,9 +439,8 @@ mod tests {
 
     #[test]
     fn kqskip_read_refuses_on_unreadable_map() {
-        // Tier-2 C5 mirror of the KATTRLOSS bad-fd pin: a
-        // missing/unreadable `KQSKIP` map refuses measurement
-        // (never healthy-zero).
+        // Mirror of the KATTRLOSS bad-fd pin: a missing/unreadable `KQSKIP` map
+        // refuses measurement (never healthy-zero).
         let sensor = crate::mapops::topology_tests::sensor();
         let err = read_kqskip(&sensor).expect_err("unreadable KQSKIP must refuse");
         match err {

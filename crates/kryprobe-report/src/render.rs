@@ -427,12 +427,11 @@ fn is_unprintable(c: char) -> bool {
             | '\u{e0000}'..='\u{e007f}')
 }
 
-/// Sanitizes one human-table cell (L-SEC-01): kernel-sourced strings
-/// (`comm`, algorithm/driver/family names) and stored files can carry
-/// bytes that inject terminal escapes, split table rows or reorder the
-/// line — every such character renders as `?`. Other Unicode passes
-/// through; JSON output is unaffected (`serde_json` escapes by
-/// construction).
+/// Sanitizes one human-table cell: kernel-sourced strings (`comm`,
+/// algorithm/driver/family names) and stored files can carry bytes that inject
+/// terminal escapes, split table rows or reorder the line — every such
+/// character renders as `?`. Other Unicode passes through; JSON output is
+/// unaffected (`serde_json` escapes by construction).
 #[must_use]
 pub fn sanitize_cell(cell: &str) -> String {
     cell.chars()

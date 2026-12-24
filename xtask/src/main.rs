@@ -111,12 +111,11 @@ fn check() -> i32 {
     check_shared()
 }
 
-/// fmt + clippy + tests for the workspace-excluded GPL-2.0-only
-/// shared crate (tier-2 C3 license MAJOR): the workspace steps
-/// above skip excluded crates (same reason the BPF crate is linted by
-/// `build --bpf`), so the shared verdict code gets its own explicit
-/// step on the host toolchain. Generous timeout: cold compile of a
-/// tiny crate is seconds; the bound is a hang verdict, not a budget.
+/// fmt + clippy + tests for the workspace-excluded GPL-2.0-only shared crate:
+/// the workspace steps above skip excluded crates (same reason the BPF crate is
+/// linted by `build --bpf`), so the shared verdict code gets its own explicit
+/// step on the host toolchain. Generous timeout: cold compile of a tiny crate
+/// is seconds; the bound is a hang verdict, not a budget.
 fn check_shared() -> i32 {
     let Some(root) = root::climb_to("crates/kryprobe-bpf-shared/Cargo.toml") else {
         eprintln!(
