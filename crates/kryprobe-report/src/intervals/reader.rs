@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reads captures back, checks them and adds them up.
 
+use super::keys::{keys_that_pass, render_keys};
 use super::table::{LIBRARY_HEADING, Totals, aligned};
 use super::{
-    Calls, Cost, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord,
-    KeysInUse, LossReason, Rotated, Start, View, loss_text,
+    Calls, Cost, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord, Keys,
+    LossReason, Rotated, Start, View, loss_text,
 };
 use crate::sanitize_cell;
 use crate::validate::MAX_VALIDATE_LINE_BYTES;
@@ -81,7 +82,7 @@ pub(super) struct Capture {
     /// `None` when no interval has it.
     cost: Option<Cost>,
     /// Those of the last interval.
-    keys: Option<KeysInUse>,
+    keys: Option<Vec<Keys>>,
     finish: Finish,
 }
 
@@ -125,7 +126,7 @@ impl IntervalSummary {
     pub fn for_each(
         reader: impl BufRead,
         filter: Filter,
-        mut each: impl FnMut(&Start, &Interval, &[Calls], &[Calls]),
+        mut each: impl FnMut(&Start, &Interval, &[Calls], &[Calls]) -> bool,
     ) -> Result<bool, InvalidStream> {
         let state = Reader {
             each: Some(&mut each),
@@ -173,6 +174,9 @@ impl IntervalSummary {
             }
             if !line.trim_ascii().is_empty() {
                 state.push(&line).map_err(invalid)?;
+                if state.stopped {
+                    break;
+                }
             }
         }
         if state.summary.captures.is_empty() {
@@ -237,9 +241,9 @@ impl IntervalSummary {
             .captures
             .last()
             .and_then(|capture| capture.keys.clone());
-        match keys.map(|keys| keys.filtered(&self.filter)) {
+        match keys.map(|keys| keys_that_pass(keys, &self.filter)) {
             Some(Some(keys)) => {
-                let _ = write!(out, "\n{}", keys.render());
+                let _ = write!(out, "\n{}", render_keys(&keys, self.view.all));
             }
             Some(None) => {
                 out.push_str("\nkeys are not shown: this filter cannot be used for them\n")
@@ -321,9 +325,7 @@ impl Capture {
 
     /// What the capture was limited to.
     pub(super) fn filters(&self) -> Option<String> {
-        let filters = self.start.filters.as_ref()?.iter();
-        let filters = filters.map(|(name, values)| format!("{name} {}", values.join(" or ")));
-        Some(sanitize_cell(&filters.collect::<Vec<_>>().join(", ")))
+        self.start.filters.as_ref().map(filter_text)
     }
 
     /// What the words "nothing is missing" are true for.
@@ -514,7 +516,15 @@ impl Capture {
 }
 
 /// What gets each finished interval: its capture, its API rows, its library rows.
-type Each<'a> = &'a mut dyn FnMut(&Start, &Interval, &[Calls], &[Calls]);
+/// Filters as words.
+pub(super) fn filter_text(filters: &BTreeMap<String, Vec<String>>) -> String {
+    let filters = filters.iter();
+    let filters = filters.map(|(name, values)| format!("{name} {}", values.join(" or ")));
+    sanitize_cell(&filters.collect::<Vec<_>>().join(", "))
+}
+
+/// `false` ends the reading.
+type Each<'a> = &'a mut dyn FnMut(&Start, &Interval, &[Calls], &[Calls]) -> bool;
 
 #[derive(Default)]
 struct Reader<'a> {
@@ -529,6 +539,8 @@ struct Reader<'a> {
     /// The last part of each capture.
     parts: HashMap<String, usize>,
     each: Option<Each<'a>>,
+    /// `each` needs no more.
+    stopped: bool,
 }
 
 impl Reader<'_> {
@@ -744,11 +756,8 @@ impl Reader<'_> {
                 .loss
                 .entry(loss.reason.clone())
                 .and_modify(|sum| {
-                    *sum = sum.zip(loss.count).map(|(sum, count)| match loss.reason {
-                        // The same hooks in each interval.
-                        LossReason::HooksNotAttached => sum.max(count),
-                        _ => sum.saturating_add(count),
-                    });
+                    let both = sum.zip(loss.count);
+                    *sum = both.map(|(sum, count)| loss.reason.together(sum, count));
                 })
                 .or_insert(loss.count);
         }
@@ -776,7 +785,7 @@ impl Reader<'_> {
             }
         }
         if let (Some(each), Some(capture)) = (&mut self.each, self.summary.captures.last()) {
-            each(&capture.start, interval, &rows, &library_rows);
+            self.stopped = !each(&capture.start, interval, &rows, &library_rows);
         }
         if self.summary.view.verbose {
             let drivers = rows.iter().filter_map(|row| row.driver.as_ref());

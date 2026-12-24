@@ -20,8 +20,9 @@ use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
 use kryprobe_privilege::places::{container_of, service_of};
 use kryprobe_privilege::probe_cost::ProbeCost;
 use kryprobe_report::intervals::{
-    Calls, Cost, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Keys, KeysInUse,
-    Library, LibraryTotals, Loss, LossReason, Missed, Rotated, Start, View, render_interval,
+    Calls, Cost, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Keys, Library,
+    LibraryTotals, Loss, LossReason, Missed, Rotated, Start, View, has_key, keys_that_pass,
+    render_interval,
 };
 use ledger::{Change, Ledger};
 use metrics_file::MetricsFile;
@@ -59,9 +60,9 @@ trait Counters {
     fn cost(&mut self) -> Result<Option<ProbeCost>, LiveError> {
         Ok(None)
     }
-    /// The keys in use now, when somebody asked for them, and whether some are
-    /// missing.
-    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, bool)>, LiveError> {
+    /// The keys in use now, when somebody asked for them, and how many new keys
+    /// and calls found no place for them.
+    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, u64)>, LiveError> {
         Ok(None)
     }
 }
@@ -551,8 +552,15 @@ fn capture(
             filtered_calls: filtered_library_calls,
             functions_unavailable: library_unavailable,
         });
-        let keys =
-            (counters.keys()?).map(|(keys, full)| keys_in_use(&keys, full, reading, setup.filter));
+        let keys = counters.keys()?.map(|(keys, without_place)| {
+            if without_place > 0 {
+                loss.push(Loss {
+                    reason: LossReason::KeyTableFull,
+                    count: Some(without_place),
+                });
+            }
+            keys_in_use(&keys, reading, setup.filter)
+        });
         let interval = Interval {
             schema: INTERVALS_V2.to_owned(),
             session: setup.session.clone(),
@@ -650,42 +658,37 @@ fn capture(
 }
 
 /// Keys with the same names and length share a row, the most used first.
-fn keys_in_use(
-    keys: &[KeyInUse],
-    full: bool,
-    reading: &CumulativeReading,
-    filter: &Filter,
-) -> KeysInUse {
+fn keys_in_use(keys: &[KeyInUse], reading: &CumulativeReading, filter: &Filter) -> Vec<Keys> {
     let mut rows: BTreeMap<_, Keys> = BTreeMap::new();
-    let mut complete = !full;
     for key in keys {
+        // Without names its first call came after this reading, or the table of
+        // names is full, which is a loss of its own.
         let Some(identity) = reading.identities.get(&key.kh) else {
-            // Its first call came after the names were read.
-            complete = false;
             continue;
         };
+        if key.key_bytes.is_none() && !has_key(identity.family, &identity.algorithm) {
+            continue;
+        }
+        let key_bytes = (key.key_bytes).and_then(|given| key_size(&identity.algorithm, given));
         let names = (identity.family, &identity.algorithm, &identity.driver);
-        let row = rows.entry((names, key.key_bytes)).or_insert_with(|| Keys {
+        let row = rows.entry((names, key_bytes)).or_insert_with(|| Keys {
             family: identity.family.to_owned(),
             algorithm: identity.algorithm.clone(),
             driver: identity.driver.clone(),
-            key_bytes: key.key_bytes,
+            key_bytes,
             ..Keys::default()
         });
         row.keys += 1;
-        row.older_keys += u64::from(key.set_ns.is_none());
-        let age = key
-            .set_ns
-            .map(|set_ns| reading.read_end_ns.saturating_sub(set_ns));
+        row.keys_of_unknown_age += u64::from(key.set_ns.is_none());
+        let age = (key.set_ns).map(|set_ns| reading.read_end_ns.saturating_sub(set_ns));
         row.oldest_ns = row.oldest_ns.max(age);
         row.calls_max = row.calls_max.max(key.calls);
         row.bytes_max = row.bytes_max.max(key.bytes);
     }
     let mut rows: Vec<_> = rows.into_values().collect();
     rows.sort_by_key(|row| std::cmp::Reverse(row.calls_max));
-    let keys = KeysInUse { complete, rows };
     // The options allow no other filters.
-    keys.filtered(filter).unwrap_or_default()
+    keys_that_pass(rows, filter).unwrap_or_default()
 }
 
 /// Makes room in the kernel's table. Only after the last calls of these rows

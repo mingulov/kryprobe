@@ -485,7 +485,7 @@ impl Counters for LiveCounters<'_, '_> {
             .map_err(|err| live::backend_err("own cost", err))
     }
 
-    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, bool)>, LiveError> {
+    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, u64)>, LiveError> {
         self.keys_max
             .map(|max| self.backend.session_keys(self.generation, max))
             .transpose()

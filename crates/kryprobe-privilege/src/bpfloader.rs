@@ -363,11 +363,14 @@ impl ContextCapacity {
         Self { library, ..self }
     }
 
-    /// The same with room for the use of as many keys as the sensor remembers,
-    /// or of fewer on a host with many CPUs.
+    /// The same with room for the use of many keys. One key of a user can be
+    /// three of the kernel: a driver has drivers inside.
     #[must_use]
     pub fn with_keys(self, cpus: u32) -> Self {
-        let keys = if cpus <= 128 { 16_384 } else { 4096 };
+        const BYTES: u64 = 32 * 1024 * 1024;
+        let fits = |keys: &u32| u64::from(*keys) * 24 * u64::from(cpus) <= BYTES;
+        let sizes = [65_536, 32_768, 16_384, 8192];
+        let keys = sizes.into_iter().find(fits).unwrap_or(4096);
         Self { keys, ..self }
     }
 
@@ -392,6 +395,7 @@ impl ContextCapacity {
             "KWHO" => self.who,
             "KLIB" | "KLIBWHO" => self.library,
             "KKEYUSE" => self.keys,
+            "KTFMKEY" => dims.max_entries.max(self.keys),
             // The library has other call stacks than the API.
             "KSTACK" if self.library > 1 => 4 * dims.max_entries,
             _ => dims.max_entries,
@@ -741,6 +745,16 @@ mod capacity_tests {
             let size = ContextCapacity::for_cpus(cpus).with_library(cpus);
             assert_eq!(size.library, rows, "{cpus} CPUs");
         }
+        for (cpus, keys) in [
+            (1, 65_536),
+            (21, 65_536),
+            (22, 32_768),
+            (128, 8192),
+            (4096, 4096),
+        ] {
+            let size = ContextCapacity::for_cpus(cpus).with_keys(cpus);
+            assert_eq!(size.keys, keys, "{cpus} CPUs");
+        }
         for cpus in 1..=4096 {
             let size = ContextCapacity::for_cpus(cpus);
             assert!(size.ctx >= ContextCapacity::OBJECT.ctx);
@@ -759,14 +773,15 @@ mod capacity_tests {
             ctx: 8192,
             who: 16_384,
             library: 2048,
-            keys: 4096,
+            keys: 32_768,
         };
         for (name, d) in KCRYPTO_MAPS {
             let want = match *name {
                 "KCTX" => 8192,
                 "KWHO" => 16_384,
                 "KLIB" | "KLIBWHO" => 2048,
-                "KKEYUSE" => 4096,
+                "KKEYUSE" => 32_768,
+                "KTFMKEY" => 32_768,
                 "KSTACK" => 4 * d.max_entries,
                 _ => d.max_entries,
             };

@@ -60,7 +60,7 @@ The program adds calls up. No single call is stored.
 |---|---|
 | `KKEYLEN` | per algorithm and driver: `success_obs` and `failed_obs` (calls that set a key), `first_len`, `last_len`, `mixed` (there were different lengths), `last_status` (error code of a failure) |
 | `KTFMKEY` | address of a transform → length of its key (`key_bytes`), its algorithm (`alg`), and when it was set (`set_ns`). Entries go away with the transform |
-| `KKEYUSE` | only with `--keys`: address of a transform → `calls` and `bytes` with its key, and the row of the last call (`kh`). Entries go away with the key |
+| `KKEYUSE` | only with `--keys`: address of a transform → its `calls` and `bytes` since its key was set, and the row of the last call (`kh`). Entries go away with the key |
 | `KKEYAT` | per algorithm: at which distance its driver keeps the length of a key. KryProbe fills it from type data of the kernel. For a key set before the start, the program reads this one number and drops it unless it is 16, 24 or 32 |
 
 ## Crypto library

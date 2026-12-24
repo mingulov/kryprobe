@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The one table for rows of a capture.
 
+use super::keys::render_keys;
 use super::{Calls, Interval, loss_text};
 use crate::live_render::SOFTIRQ_CALLER;
 use crate::sanitize_cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
+/// In place of values that would make too many rows.
+const OTHER: &str = "(other)";
 /// Rows of a table that is not asked for in full.
 const ROWS_MAX: usize = 30;
 /// So many processes of one row are told apart.
@@ -36,6 +39,8 @@ pub(super) enum Column {
     Thread,
     Uid,
     Place,
+    /// With one name for all sessions.
+    KindOfPlace,
     Family,
     Algorithm,
     Driver,
@@ -62,7 +67,7 @@ impl Column {
         match self {
             Self::Command | Self::Thread => "COMMAND",
             Self::Uid => "UID",
-            Self::Place => "SERVICE",
+            Self::Place | Self::KindOfPlace => "SERVICE",
             Self::Family => "FAMILY",
             Self::Algorithm => "ALGORITHM",
             Self::Driver => "DRIVER",
@@ -145,6 +150,8 @@ struct Sum {
     calls: u64,
     /// Rows without a number of bytes.
     unknown_bytes: bool,
+    /// Rows with one.
+    known_bytes: bool,
     bytes: u64,
     processes: HashSet<(u32, Option<u64>)>,
 }
@@ -206,7 +213,7 @@ impl Totals {
     /// Cells, calls and bytes of each row. No bytes: they are not known.
     pub(super) fn numbers(&self) -> impl Iterator<Item = (&[String], u64, Option<u64>)> {
         self.rows.iter().map(|(key, sum)| {
-            let bytes = (!sum.unknown_bytes).then_some(sum.bytes);
+            let bytes = sum.known_bytes.then_some(sum.bytes);
             (&key.cells[..], sum.calls, bytes)
         })
     }
@@ -229,13 +236,25 @@ impl Totals {
                 cells: cells(row, self.columns, self.view),
                 process: self.view.all.then_some(process),
             };
-            let full = self.rows_max.is_some_and(|max| self.rows.len() >= max);
-            if full && !self.rows.contains_key(&key) {
-                key.cells.fill("(other)".to_owned());
+            let full = |times: usize, key: &Key| {
+                self.rows_max
+                    .is_some_and(|max| self.rows.len() >= times * max)
+                    && !self.rows.contains_key(key)
+            };
+            // The last column can have the most values, and says the least about
+            // the crypto.
+            if full(1, &key)
+                && let Some(last) = key.cells.last_mut()
+            {
+                OTHER.clone_into(last);
+            }
+            if full(2, &key) {
+                key.cells.fill(OTHER.to_owned());
             }
             let sum = self.rows.entry(key).or_default();
             sum.calls = sum.calls.saturating_add(row.calls);
             sum.unknown_bytes |= row.bytes.is_none();
+            sum.known_bytes |= row.bytes.is_some();
             sum.bytes = sum.bytes.saturating_add(row.bytes.unwrap_or(0));
             if !row.is_of_nobody() && sum.processes.len() < PROCESSES_MAX {
                 sum.processes.insert(process);
@@ -322,6 +341,7 @@ fn cells(row: &Calls, columns: &[Column], view: View) -> Vec<String> {
         Column::Uid if of_nobody => "-".to_owned(),
         Column::Uid => row.uid.to_string(),
         Column::Place => place(row),
+        Column::KindOfPlace => kind_of_place(row),
         Column::Family => row.family.clone(),
         Column::Algorithm => row.algorithm.clone(),
         Column::Driver => row.driver.clone().unwrap_or_else(|| "-".to_owned()),
@@ -401,8 +421,20 @@ fn place(row: &Calls) -> String {
     }
 }
 
-/// Size of the key in bits, `?` when it is unknown, `-` without a key.
-fn key_bits(row: &Calls) -> String {
+/// Like `place`, but the same for all sessions of users and for all commands of
+/// `systemd-run`: each of them has a new name.
+fn kind_of_place(row: &Calls) -> String {
+    let place = place(row);
+    match place.split_once('-') {
+        Some((kind, name)) if name.ends_with(".scope") => format!("{kind}-*.scope"),
+        Some(("run", name)) if name.ends_with(".service") => "run-*.service".to_owned(),
+        _ => place,
+    }
+}
+
+/// Whether an algorithm with this name works with a key.
+#[must_use]
+pub fn has_key(family: &str, algorithm: &str) -> bool {
     const KEYED_HASHES: [&str; 9] = [
         "hmac(",
         "cmac(",
@@ -414,15 +446,25 @@ fn key_bits(row: &Calls) -> String {
         "polyval",
         "michael_mic",
     ];
-    if let Some(bytes) = row.key_bytes {
-        return (u64::from(bytes) * 8).to_string();
-    }
-    let keyed = match row.family.as_str() {
-        "skcipher" | "aead" | "akcipher" => !row.algorithm.contains("null"),
-        "ahash" | "shash" => (KEYED_HASHES.iter()).any(|name| row.algorithm.starts_with(name)),
+    match family {
+        "skcipher" | "aead" | "akcipher" => !algorithm.contains("null"),
+        "ahash" | "shash" => (KEYED_HASHES.iter()).any(|name| algorithm.starts_with(name)),
         _ => false,
-    };
-    if keyed { "?" } else { "-" }.to_owned()
+    }
+}
+
+/// Size of a key in bits.
+pub(super) fn bits(bytes: u32) -> String {
+    (u64::from(bytes) * 8).to_string()
+}
+
+/// Size of the key in bits, `?` when it is unknown, `-` without a key.
+fn key_bits(row: &Calls) -> String {
+    match row.key_bytes {
+        Some(bytes) => bits(bytes),
+        None if has_key(&row.family, &row.algorithm) => "?".to_owned(),
+        None => "-".to_owned(),
+    }
 }
 
 /// Lines with columns; the last `numbers` are numbers, whose ends line up.
@@ -502,7 +544,7 @@ pub fn render_interval(
             text.push_str(&of_library.render());
         }
         if let Some(keys) = &interval.keys {
-            text.push_str(&keys.render());
+            text.push_str(&render_keys(keys, view.all));
         }
         text
     };

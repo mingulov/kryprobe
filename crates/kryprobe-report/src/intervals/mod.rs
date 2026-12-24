@@ -21,10 +21,11 @@ mod table;
 pub use cbom::cyclonedx;
 pub use diff::{Comparison, Side};
 pub use filter::{Filter, InvalidPattern, Verdict};
+pub use keys::keys_that_pass;
 pub use metrics::{Metrics, otlp_line};
 pub use reader::{IntervalSummary, InvalidStream};
 pub(crate) use table::aligned;
-pub use table::{View, render_interval};
+pub use table::{View, has_key, render_interval};
 
 use crate::sanitize_cell;
 use serde::{Deserialize, Serialize};
@@ -323,19 +324,10 @@ pub struct Interval {
     /// What observing cost in this interval, with `--cost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
-    /// The keys in use at the end of this interval, with `--keys`.
+    /// The keys in use at the end of this interval, with `--keys`. Keys of the
+    /// crypto library cannot be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keys: Option<KeysInUse>,
-}
-
-/// Keys that transforms of the crypto API had at one moment. Those of ended
-/// connections are not in it, and those of the crypto library cannot be told.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeysInUse {
-    /// `false`: there were more keys than KryProbe has room for.
-    pub complete: bool,
-    /// Keys with the same names and length share a row.
-    pub rows: Vec<Keys>,
+    pub keys: Option<Vec<Keys>>,
 }
 
 /// Keys of one algorithm and length. Never the keys themselves.
@@ -347,13 +339,13 @@ pub struct Keys {
     pub algorithm: String,
     /// Driver name.
     pub driver: Option<String>,
-    /// Length of each key.
-    pub key_bytes: u32,
+    /// Length of each key, as in the rows of calls; `null` when it is unknown.
+    pub key_bytes: Option<u32>,
     /// How many keys.
     pub keys: u64,
-    /// How many of them are older than the capture. Nobody knows their age, and
-    /// their earlier calls are not counted.
-    pub older_keys: u64,
+    /// How many of them have an unknown age: set before the capture, or copied
+    /// from another one. Their earlier calls are not counted.
+    pub keys_of_unknown_age: u64,
     /// Age of the oldest of the others; `null` when there is none.
     pub oldest_ns: Option<u64>,
     /// Calls with the key that has the most.
@@ -456,6 +448,9 @@ pub enum LossReason {
     /// Calls that are left out although nobody knows whether a filter matches:
     /// what it looks at is not known about them.
     NotKnownToFilter,
+    /// New keys, and calls with a key, that found no place in the table for
+    /// `--keys`: so many since the begin of the capture. All calls are counted.
+    KeyTableFull,
     /// A word of a newer KryProbe.
     Other(String),
 }
@@ -475,7 +470,20 @@ impl LossReason {
             Self::HooksNotAttached => "hooks_not_attached",
             Self::ProbesStillRunning => "probes_still_running",
             Self::NotKnownToFilter => "not_known_to_filter",
+            Self::KeyTableFull => "key_table_full",
             Self::Other(word) => word,
+        }
+    }
+}
+
+impl LossReason {
+    /// The number of a capture, from those of its intervals.
+    #[must_use]
+    pub(crate) fn together(&self, one: u64, other: u64) -> u64 {
+        match self {
+            // Each interval has the same ones again.
+            Self::HooksNotAttached | Self::KeyTableFull => one.max(other),
+            _ => one.saturating_add(other),
         }
     }
 }
@@ -493,6 +501,7 @@ impl From<String> for LossReason {
             Self::HooksNotAttached,
             Self::ProbesStillRunning,
             Self::NotKnownToFilter,
+            Self::KeyTableFull,
         ]
         .into_iter()
         .find(|reason| reason.as_str() == word)

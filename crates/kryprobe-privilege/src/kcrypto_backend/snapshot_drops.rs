@@ -36,7 +36,8 @@ impl From<MapOpsError> for SnapshotError {
 /// `KDROPS` site names by index: the BPF/userspace order contract — index order
 /// pins exactly (see `kdrop_site_names_pin_eight`). Sites 0–4 are unexpected
 /// loss; `destroy_skip` is C7-expected (always skips, separately keyed); spares
-/// are reserved (BPF never writes them).
+/// are reserved. The sensor writes site 6 only when it follows keys, which no
+/// report with these names does.
 pub const KDROP_SITES: [&str; 8] = [
     "cfg_fail",
     "fret_fail",
@@ -52,6 +53,9 @@ pub const KDROP_SITES: [&str; 8] = [
 /// excluded from loss verdicts — sites below this index are the
 /// unexpected-loss set).
 pub const KDROP_DESTROY: usize = 5;
+
+/// `KDROPS` index of new keys and of calls with a key that found no free place.
+pub(super) const KDROP_KEY: usize = 6;
 
 /// Fold one `KDROPS` percpu read (`ncpu` LE `u64` lanes) into a site
 /// total. `None` on a truncated input slice. This decoder check cannot

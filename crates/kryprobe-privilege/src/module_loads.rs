@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Which kernel modules were loaded, also those that are gone again.
 //!
-//! The kernel tells it before the first function of a module runs: with the
-//! message `add@/module/NAME`, which any user may read.
+//! The kernel tells it with the message `add@/module/NAME`, which any user may
+//! read: when the first function of the module has run, or before that.
 
 use crate::fd::OwnedFd;
 use crate::probe::bpf_sys::{fd_or_errno, last_errno};

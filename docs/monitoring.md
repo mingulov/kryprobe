@@ -61,30 +61,40 @@ each interval, so that the textfile collector of `node_exporter` can read it at 
 kryprobe service --metrics-file /var/lib/prometheus/node-exporter/kryprobe.prom
 ```
 
-The folder must exist, and the name must end with `.prom`. It is the folder that `node_exporter` got with
+The folder must exist and be only for such files, and the name must end with `.prom`. It is the folder that `node_exporter` got with
 `--collector.textfile.directory`; the one here is that of Debian and Ubuntu.
 
 | Metric | Meaning |
 |---|---|
 | `kryprobe_calls_total`, `kryprobe_bytes_total` | calls and their bytes, by `api` (`crypto-api` or `library`), `algorithm`, `key_bits`, `operation`, `result`, `origin` and `service` |
 | `kryprobe_intervals_total`, `kryprobe_incomplete_intervals_total` | finished intervals, and those where something is missing |
-| `kryprobe_missing_total` | how much is missing, by `reason`. The words are those of [`loss`](interval-capture.md#what-the-numbers-mean) |
-| `kryprobe_last_interval_timestamp_seconds` | when the last interval ended |
+| `kryprobe_missing_total` | how much is missing at least, by `reason`. The words are those of [`loss`](interval-capture.md#what-the-numbers-mean) |
+| `kryprobe_unobservable_functions` | functions whose calls KryProbe cannot see on this kernel. `kryprobe report -v FILE` names them |
+| `kryprobe_last_interval_timestamp_seconds` | when the last interval ended, or the capture began |
 | `kryprobe_info` | version of KryProbe, the kernel, and its FIPS mode |
 
-All totals begin with 0 at the start of a capture. Calls inside other calls are not in them. Never add
-the two values of `api`: the crypto API uses the library too. There are no labels with names of
-processes, because each new name would be a series for ever. After 5000 series, further calls have
-`(other)` in all labels. Every user of the computer can read the file.
+- All totals begin with 0 at the start of a capture. Calls inside other calls are not in them.
+- Never add the two values of `api`: the crypto API uses the library too.
+- No label names a process, because each new name would be a series for ever. All sessions of users share the
+  service `session-*.scope`, and all commands of `systemd-run` share `run-*.service`.
+- After 5000 series, new ones have the service `(other)`. After 10,000 they have `(other)` in all labels.
+- Every user of the computer can read the file.
 
-Two rules that are worth an alert:
+Two rules that are worth an alert. The first one says that KryProbe does not run any more; its number must be larger than
+the interval. The second one says that something uses an old algorithm, also when it does so for the first time:
 
-```text
-time() - kryprobe_last_interval_timestamp_seconds > 300
-increase(kryprobe_calls_total{api="crypto-api", algorithm=~".*(des|md5|arc4).*", origin!="self-test"}[1h]) > 0
+```yaml
+groups:
+  - name: kryprobe
+    rules:
+      - alert: KryProbeIsSilent
+        expr: time() - kryprobe_last_interval_timestamp_seconds > 300
+      - alert: OldCryptoInUse
+        expr: |
+          increase(kryprobe_calls_total{algorithm=~".*(des|md5|arc4|other).*", origin!="self-test"}[1h]) > 0
+          or (kryprobe_calls_total{algorithm=~".*(des|md5|arc4|other).*", origin!="self-test"}
+              unless kryprobe_calls_total offset 1h)
 ```
-
-The first one says that KryProbe does not run any more.
 
 ## OpenTelemetry
 
@@ -104,5 +114,11 @@ kryprobe export --format cyclonedx crypto.jsonl > cbom.json
 
 The file lists the algorithms that were in use, with key sizes, and the programs that used them, in the format
 CycloneDX 1.6. It says only what KryProbe saw: a program that did not run is not in it, and neither is crypto
-in user space. When something is missing in the capture, the exit code is 3 and the property
-`kryprobe:complete` is `false`.
+in user space. `metadata.properties` has the limits:
+
+- `kryprobe:complete` is `false` when something is missing in the capture. The exit code is then 3.
+- `kryprobe:not-observed` names each function whose calls this kernel does not show to KryProbe.
+- `kryprobe:captured-only` and `kryprobe:exported-only` are the filters of the capture and of the export.
+
+Read the file before you give it away: it has the name of the computer and the full paths of programs. Self-tests of the
+kernel are in it with the origin `self-test`.

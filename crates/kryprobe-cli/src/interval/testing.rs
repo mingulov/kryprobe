@@ -121,6 +121,7 @@ pub(super) struct Script<'a> {
     pub(super) measured: bool,
     /// The keys in use, when somebody asked for them.
     pub(super) keys: Option<Vec<KeyInUse>>,
+    pub(super) keys_without_place: u64,
 }
 
 impl<'a> Script<'a> {
@@ -138,6 +139,7 @@ impl<'a> Script<'a> {
             switched_off_ns: 0..0,
             measured: false,
             keys: None,
+            keys_without_place: 0,
         }
     }
 
@@ -208,8 +210,11 @@ impl Counters for Script<'_> {
         }))
     }
 
-    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, bool)>, LiveError> {
-        Ok(self.keys.clone().map(|keys| (keys, false)))
+    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, u64)>, LiveError> {
+        Ok(self
+            .keys
+            .clone()
+            .map(|keys| (keys, self.keys_without_place)))
     }
 
     fn switched_off(&mut self) -> bool {

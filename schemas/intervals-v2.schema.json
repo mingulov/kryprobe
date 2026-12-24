@@ -382,28 +382,21 @@
           }
         },
         "keys": {
-          "description": "The keys that transforms of the crypto API had at the end of the interval, only with `--keys`. Never the keys themselves. Since 0.13",
-          "type": "object",
-          "required": ["complete", "rows"],
-          "properties": {
-            "complete": {"description": "`false`: there were more keys than KryProbe has room for", "type": "boolean"},
-            "rows": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "required": ["family", "algorithm", "driver", "key_bytes", "keys", "older_keys", "oldest_ns", "calls_max", "bytes_max"],
-                "properties": {
-                  "family": {"type": "string"},
-                  "algorithm": {"type": "string"},
-                  "driver": {"type": ["string", "null"]},
-                  "key_bytes": {"description": "Length of each key", "$ref": "#/$defs/count"},
-                  "keys": {"description": "How many keys", "$ref": "#/$defs/number"},
-                  "older_keys": {"description": "Those of them that are older than the capture: nobody knows their age or their earlier calls", "$ref": "#/$defs/count"},
-                  "oldest_ns": {"description": "Age of the oldest of the others; `null` when there is none", "oneOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]},
-                  "calls_max": {"description": "Calls with the key that has the most", "$ref": "#/$defs/count"},
-                  "bytes_max": {"description": "Bytes of the key that has the most", "$ref": "#/$defs/count"}
-                }
-              }
+          "description": "The keys that were in use at the end of the interval, only with `--keys`: those of transforms of the crypto API with a call. Never the keys themselves. Since 0.13",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["family", "algorithm", "driver", "key_bytes", "keys", "keys_of_unknown_age", "oldest_ns", "calls_max", "bytes_max"],
+            "properties": {
+              "family": {"type": "string"},
+              "algorithm": {"type": "string"},
+              "driver": {"type": ["string", "null"]},
+              "key_bytes": {"description": "Length of each key, as in `calls`; `null` when it is unknown", "$ref": "#/$defs/count"},
+              "keys": {"description": "How many keys", "$ref": "#/$defs/number"},
+              "keys_of_unknown_age": {"description": "Those of them that were set before the capture, or copied from another one. Their earlier calls are not counted", "$ref": "#/$defs/number"},
+              "oldest_ns": {"description": "Age of the oldest of the others; `null` when there is none", "$ref": "#/$defs/count"},
+              "calls_max": {"description": "Calls with the key that has the most", "$ref": "#/$defs/number"},
+              "bytes_max": {"description": "Bytes of the key that has the most", "$ref": "#/$defs/number"}
             }
           }
         }
@@ -428,7 +421,8 @@
             "skipped_library_probes",
             "hooks_not_attached",
             "probes_still_running",
-            "not_known_to_filter"
+            "not_known_to_filter",
+            "key_table_full"
           ]
         },
         "count": {"oneOf": [{"$ref": "#/$defs/number"}, {"type": "null"}]}

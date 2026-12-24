@@ -34,17 +34,26 @@ pub(crate) fn run(
     }
     let mut written = Ok(());
     let complete = match format {
-        ExportFormat::CycloneDx => cyclonedx(lines, filter.clone()).map(|(text, complete)| {
-            written = stdout.write_all(text.as_bytes());
-            complete
-        }),
+        ExportFormat::CycloneDx => {
+            let serial = match std::fs::read_to_string("/proc/sys/kernel/random/uuid") {
+                Ok(serial) => serial,
+                Err(err) => {
+                    let _ = writeln!(stderr, "export: no number for the document: {err}");
+                    return 1;
+                }
+            };
+            cyclonedx(lines, filter.clone(), &serial).map(|(text, complete)| {
+                written = stdout.write_all(text.as_bytes());
+                complete
+            })
+        }
         // Each interval at once: the file can be the output of a running capture.
         ExportFormat::Otlp => {
             IntervalSummary::for_each(lines, filter.clone(), |start, interval, rows, library| {
-                if written.is_ok() {
-                    let line = otlp_line(start, interval, rows, library);
-                    written = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
-                }
+                let line = otlp_line(start, interval, rows, library);
+                written = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+                // The input can be a capture without an end.
+                written.is_ok()
             })
         }
     };

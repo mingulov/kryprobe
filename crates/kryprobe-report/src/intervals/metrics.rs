@@ -4,7 +4,7 @@
 use super::table::{Column, Totals};
 use super::{Calls, Interval, LossReason, Start};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// What makes a series. No process IDs and no names of commands: each new value
@@ -15,7 +15,7 @@ const LABELS: [(&str, Column); 6] = [
     ("operation", Column::Operation),
     ("result", Column::Result),
     ("origin", Column::OriginKind),
-    ("service", Column::Place),
+    ("service", Column::KindOfPlace),
 ];
 const COLUMNS: &[Column] = &[
     LABELS[0].1,
@@ -26,7 +26,8 @@ const COLUMNS: &[Column] = &[
     LABELS[5].1,
 ];
 /// Every user can invent algorithm names and start services, so there is a limit.
-/// Calls of more series have `(other)` in all labels.
+/// Then calls of more series have `(other)` as service, and after as many again in
+/// all labels.
 const SERIES_MAX: usize = 5000;
 
 /// Names of the two tables in the label `api`.
@@ -41,6 +42,9 @@ pub struct Metrics {
     incomplete: u64,
     /// Known numbers of what is missing, by reason.
     loss: BTreeMap<LossReason, u64>,
+    /// Functions that this kernel does not let KryProbe observe.
+    unobservable: BTreeSet<String>,
+    /// End of the last interval, or begin of the capture.
     end_unix_ns: u64,
 }
 
@@ -49,13 +53,17 @@ impl Metrics {
     #[must_use]
     pub fn new(start: Start) -> Self {
         let table = || Totals::of_series(COLUMNS, SERIES_MAX);
+        let unobservable = (start.library.iter())
+            .flat_map(|library| &library.functions_unavailable)
+            .chain(&start.hooks_unavailable);
         Self {
+            unobservable: unobservable.cloned().collect(),
+            end_unix_ns: unix_ns(&start.time).unwrap_or(0),
             start,
             tables: [table(), table()],
             intervals: 0,
             incomplete: 0,
             loss: BTreeMap::new(),
-            end_unix_ns: 0,
         }
     }
 
@@ -67,8 +75,12 @@ impl Metrics {
         self.incomplete += u64::from(!interval.complete);
         for loss in &interval.loss {
             let sum = self.loss.entry(loss.reason.clone()).or_default();
-            *sum = sum.saturating_add(loss.count.unwrap_or(0));
+            // Without a number it is at least one, and never nothing.
+            *sum = loss.reason.together(*sum, loss.count.unwrap_or(1));
         }
+        let library = interval.library.iter();
+        (self.unobservable)
+            .extend(library.flat_map(|library| library.functions_unavailable.iter().cloned()));
         self.end_unix_ns = unix_ns(&interval.end_time).unwrap_or(self.end_unix_ns);
     }
 
@@ -121,7 +133,7 @@ impl Metrics {
         metric(
             "kryprobe_bytes_total",
             "counter",
-            "Bytes of these calls. Without a line, the kernel does not tell them.",
+            "Bytes of these calls, as far as the kernel tells them.",
             &series(true),
         );
         metric(
@@ -146,9 +158,15 @@ impl Metrics {
             &missing,
         );
         metric(
+            "kryprobe_unobservable_functions",
+            "gauge",
+            "Functions of the kernel's crypto whose calls KryProbe cannot see on this kernel.",
+            &one(self.unobservable.len() as u64),
+        );
+        metric(
             "kryprobe_last_interval_timestamp_seconds",
             "gauge",
-            "End of the last finished interval.",
+            "End of the last finished interval, or begin of the capture.",
             &one(self.end_unix_ns / 1_000_000_000),
         );
         out
@@ -278,6 +296,7 @@ fn unix_ns(utc: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::super::reader::tests::row;
+    use super::super::{IntervalRecord, Loss};
     use super::*;
 
     #[test]
@@ -318,9 +337,65 @@ mod tests {
         table.add(&many);
         table.add(&many[..1]);
         let series: Vec<_> = table.numbers().collect();
-        assert_eq!(series.len(), 4);
+        assert_eq!(series.len(), 7);
         assert_eq!(series.iter().map(|(_, calls, _)| calls).sum::<u64>(), 22);
+        // First only the service is given up: a new algorithm is seen.
+        let known = series.iter().find(|(cells, ..)| cells[0] == "invented-5");
+        assert_eq!(known.expect("its name").0.last().expect("cells"), "(other)");
         let other = series.iter().find(|(cells, ..)| cells[0] == "(other)");
-        assert_eq!(other.expect("one row for the rest").1, 14);
+        assert_eq!(other.expect("one row for the rest").1, 8);
+    }
+
+    #[test]
+    fn a_session_has_no_series_of_its_own() {
+        let mut table = Totals::of_series(COLUMNS, 100);
+        let in_service = |service: &str| {
+            let mut row = row("curl", 2);
+            row.service = Some(service.to_owned());
+            row
+        };
+        table.add(&[
+            in_service("session-5.scope"),
+            in_service("session-61.scope"),
+            in_service("run-r0f3a.service"),
+            in_service("run-u12.service"),
+            in_service("nginx-main.service"),
+        ]);
+        let services: Vec<_> = (table.numbers())
+            .map(|(cells, ..)| cells.last().expect("a service").clone())
+            .collect();
+        assert_eq!(
+            services,
+            ["nginx-main.service", "run-*.service", "session-*.scope"]
+        );
+    }
+
+    #[test]
+    fn a_loss_is_never_nothing_and_the_same_hooks_count_once() {
+        let mut interval = crate::intervals::reader::tests::interval_with_library();
+        let loss = |reason, count| Loss { reason, count };
+        interval.loss = vec![
+            loss(LossReason::HooksNotAttached, Some(2)),
+            loss(LossReason::ProbesStillRunning, None),
+            loss(LossReason::SkippedProbes, Some(3)),
+        ];
+        let IntervalRecord::Start(start) = crate::intervals::reader::tests::start(1, 1) else {
+            panic!("a start record");
+        };
+        let mut metrics = Metrics::new(start);
+        // Before the first interval: a rule for old numbers is quiet.
+        let begin = "\nkryprobe_last_interval_timestamp_seconds 0\n";
+        assert!(!metrics.prometheus().contains(begin));
+        metrics.add(&interval, &[], &[]);
+        metrics.add(&interval, &[], &[]);
+        let text = metrics.prometheus();
+        for (reason, count) in [
+            ("hooks_not_attached", 2),
+            ("probes_still_running", 2),
+            ("skipped_probes", 6),
+        ] {
+            let line = format!("\nkryprobe_missing_total{{reason=\"{reason}\"}} {count}\n");
+            assert!(text.contains(&line), "{line} {text}");
+        }
     }
 }

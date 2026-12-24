@@ -11,7 +11,7 @@ use crate::args_sub::{
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_report::intervals::{Filter, InvalidPattern, View};
 use kryprobe_report::workload::GroupBy;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Capture time of a report when nobody asked for one.
 const REPORT_SECONDS: u64 = 60;
@@ -253,6 +253,12 @@ impl Options {
             "--metrics-file" if value.starts_with('-') => {
                 return Err(usage(format!(
                     "{command}: {name} needs the name of a file, got '{value}'"
+                )));
+            }
+            "--metrics-file" if !value.ends_with(".prom") => {
+                return Err(usage(format!(
+                    "{command}: the name for {name} must end with .prom: node_exporter reads no \
+                     other files"
                 )));
             }
             "--metrics-file" => self.metrics_file = Some(PathBuf::from(value)),
@@ -612,6 +618,11 @@ pub(crate) fn parse_service(args: &[String]) -> Result<Args, ArgsError> {
     if (options.metrics_file.as_ref()).is_some_and(|file| !file.is_absolute()) {
         return Err(usage("service: --metrics-file needs a path from / on"));
     }
+    if options.metrics_file.as_deref().and_then(Path::parent) == Some(Path::new("/")) {
+        return Err(usage(
+            "service: --metrics-file needs a folder: it is the only one that the service may change",
+        ));
+    }
     let mut arguments = vec!["report".to_owned()];
     if options.interval.is_none() {
         arguments.extend(["--interval".to_owned(), "60s".to_owned()]);
@@ -809,6 +820,15 @@ mod tests {
             cost: false,
             keys: false,
         }
+    }
+
+    #[test]
+    fn the_metrics_file_has_a_name_that_somebody_reads() {
+        let in_service = |file| refused(&["service", "--metrics-file", file]);
+        assert!(in_service("/var/lib/m/kryprobe.txt").contains("must end with .prom"));
+        // The unit makes the folder writable: not all of the computer.
+        assert!(in_service("/kryprobe.prom").contains("needs a folder"));
+        assert!(command(&["service", "--metrics-file", "/var/lib/m/k.prom"]).is_ok());
     }
 
     #[test]
@@ -1039,6 +1059,7 @@ mod tests {
                         "--source" => "kernel-crypto",
                         "--kcrypto-profile" => "api-returns",
                         "--group-by" => "none",
+                        "--metrics-file" => "k.prom",
                         _ => "5",
                     },
                 ],

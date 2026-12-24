@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A list of the crypto that was in use (CBOM), in the format CycloneDX 1.6.
 
-use super::reader::IntervalSummary;
+use super::reader::{IntervalSummary, filter_text};
 use super::table::{Column, Totals};
 use super::{Filter, InvalidStream, View, loss_text};
 use serde_json::{Value, json};
@@ -32,20 +32,28 @@ struct Asset {
     by_the_kernel: bool,
     calls: u64,
     failed: u64,
+    /// Calls with a key whose size nobody knows.
+    unknown_key: bool,
 }
 
 /// Reads a saved capture and lists what it used, with the calls that pass
-/// `filter`. `true` when nothing was missing in it.
+/// `filter`. `true` when nothing was missing in it. `serial` is a new UUID: each
+/// document needs its own.
 ///
 /// # Errors
 ///
 /// The file is not a valid capture.
-pub fn cyclonedx(reader: impl BufRead, filter: Filter) -> Result<(String, bool), InvalidStream> {
+pub fn cyclonedx(
+    reader: impl BufRead,
+    filter: Filter,
+    serial: &str,
+) -> Result<(String, bool), InvalidStream> {
     let view = View {
         wide: true,
         ..View::default()
     };
     let tables = (Totals::outer(COLUMNS, view), Totals::outer(COLUMNS, view));
+    let filters = filter.describe();
     let summary = IntervalSummary::read_into(tables, reader, view, filter)?;
     let mut assets: BTreeMap<(String, String), Asset> = BTreeMap::new();
     for table in [&summary.totals, &summary.library] {
@@ -86,6 +94,7 @@ pub fn cyclonedx(reader: impl BufRead, filter: Filter) -> Result<(String, bool),
             } else {
                 asset.programs.insert(command.clone());
             }
+            asset.unknown_key |= key == "?";
             asset.calls = asset.calls.saturating_add(calls);
             if outcome == "error" {
                 asset.failed = asset.failed.saturating_add(calls);
@@ -94,18 +103,24 @@ pub fn cyclonedx(reader: impl BufRead, filter: Filter) -> Result<(String, bool),
     }
     fold_allocations(&mut assets);
     let complete = summary.is_complete();
-    Ok((document(&summary, &assets, complete), complete))
+    let mut document = document(&summary, &assets, complete, &filters);
+    document["serialNumber"] = json!(format!("urn:uuid:{}", serial.trim()));
+    let mut text = serde_json::to_string_pretty(&document).unwrap_or_default();
+    text.push('\n');
+    Ok((text, complete))
 }
 
 /// To allocate an algorithm is not to use it: when the same algorithm also has
-/// other calls, with the size of their keys, those say more.
+/// other calls, with the size of their keys, those say more. And the kernel has no
+/// algorithm that could never be allocated: anybody can ask for any name.
 fn fold_allocations(assets: &mut BTreeMap<(String, String), Asset>) {
     let used: BTreeSet<String> = (assets.iter())
         .filter(|(_, asset)| asset.operations.iter().any(|one| one != "alloc"))
         .map(|((algorithm, _), _)| algorithm.clone())
         .collect();
     assets.retain(|(algorithm, _), asset| {
-        !used.contains(algorithm) || asset.operations.iter().any(|one| one != "alloc")
+        let only_allocated = asset.operations.iter().all(|one| one == "alloc");
+        !only_allocated || (asset.failed < asset.calls && !used.contains(algorithm))
     });
 }
 
@@ -117,11 +132,12 @@ fn document(
     summary: &IntervalSummary,
     assets: &BTreeMap<(String, String), Asset>,
     complete: bool,
-) -> String {
+    filters: &BTreeMap<String, Vec<String>>,
+) -> Value {
     let mut about = Vec::new();
     let mut kernels = BTreeSet::new();
     let mut hosts = BTreeSet::new();
-    let (mut version, mut session, mut end) = ("", "", "");
+    let (mut version, mut end) = ("", "");
     for capture in &summary.captures {
         let start = &capture.start;
         about.push(property("begin", &start.time));
@@ -139,9 +155,14 @@ fn document(
         if start.library.is_none() {
             about.push(property("not-observed", "crypto library"));
         }
+        let hidden = (start.hooks_unavailable.iter()).chain(&capture.library_unavailable);
+        about.extend(hidden.map(|function| property("not-observed", function)));
         kernels.insert(&start.kernel);
         hosts.extend(&start.host);
-        (version, session, end) = (&start.version, &start.session, &capture.last_time);
+        (version, end) = (&start.version, &capture.last_time);
+    }
+    if !filters.is_empty() {
+        about.push(property("exported-only", filter_text(filters)));
     }
     about.push(property("complete", complete));
     let kernels: Vec<_> = kernels.into_iter().map(String::as_str).collect();
@@ -177,11 +198,10 @@ fn document(
         }));
         dependencies.push(json!({"ref": reference, "dependsOn": algorithms}));
     }
-    let document = json!({
+    json!({
         "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
-        "serialNumber": format!("urn:uuid:{session}"),
         "version": 1,
         "metadata": {
             "timestamp": end,
@@ -196,10 +216,7 @@ fn document(
         },
         "components": components,
         "dependencies": dependencies,
-    });
-    let mut text = serde_json::to_string_pretty(&document).unwrap_or_default();
-    text.push('\n');
-    text
+    })
 }
 
 fn component(algorithm: &str, bits: &str, asset: &Asset, reference: &str) -> Value {
@@ -226,6 +243,8 @@ fn component(algorithm: &str, bits: &str, asset: &Asset, reference: &str) -> Val
     }
     if !bits.is_empty() {
         properties.push(property("key-bits", bits));
+    } else if asset.unknown_key {
+        properties.push(property("key-bits", "unknown"));
     }
     properties.extend(asset.origins.iter().map(|one| property("origin", one)));
     properties.extend(asset.drivers.iter().map(|one| property("driver", one)));
@@ -347,6 +366,9 @@ fn parameter(algorithm: &str, bits: &str) -> Option<String> {
         let bits: u64 = bits.parse().ok()?;
         let bits = if algorithm.contains("xts(") {
             bits / 2
+        } else if algorithm.contains("lrw(") {
+            // Behind it is a block for the tweak.
+            bits.saturating_sub(128)
         } else {
             bits
         };
@@ -368,7 +390,7 @@ mod tests {
             chosen.add(name, value).expect("a filter");
         }
         let lines = include_str!("../../../../docs/example.jsonl");
-        let (text, complete) = cyclonedx(lines.as_bytes(), chosen).expect("a capture");
+        let (text, complete) = cyclonedx(lines.as_bytes(), chosen, "a\n").expect("a capture");
         assert!(complete);
         serde_json::from_str(&text).expect("JSON")
     }
@@ -422,6 +444,47 @@ mod tests {
             text.contains("rfc4106(gcm(aes))") && !text.contains("xts(aes)"),
             "{text}"
         );
+        // Who gets only this file must know it.
+        let about = document["metadata"]["properties"].to_string();
+        assert!(about.contains("kryprobe:exported-only"), "{about}");
+        assert!(about.contains("origin ipsec"), "{about}");
+        let all = example(&[]);
+        assert!(!all.to_string().contains("exported-only"));
+        assert_eq!(all["serialNumber"], "urn:uuid:a");
+    }
+
+    #[test]
+    fn what_the_capture_could_not_see_is_said() {
+        let lines = include_str!("../../../../docs/example.jsonl");
+        let hidden = "\"functions_unavailable\":[\"aes_encrypt\"]";
+        let lines = lines.replacen("\"functions_unavailable\":[]", hidden, 1);
+        assert!(lines.contains(hidden), "the example has another form");
+        let read = cyclonedx(lines.as_bytes(), Filter::default(), "a").expect("a capture");
+        assert!(read.0.contains("aes_encrypt"), "{}", read.0);
+    }
+
+    #[test]
+    fn a_name_that_somebody_tried_is_no_algorithm() {
+        let asset = |operation: &str, calls, failed| Asset {
+            operations: BTreeSet::from([operation.to_owned()]),
+            calls,
+            failed,
+            ..Asset::default()
+        };
+        let mut assets = BTreeMap::from([
+            (("invented".to_owned(), String::new()), asset("alloc", 2, 2)),
+            (
+                ("allocated".to_owned(), String::new()),
+                asset("alloc", 2, 1),
+            ),
+            (
+                ("failing".to_owned(), String::new()),
+                asset("encrypt", 2, 2),
+            ),
+        ]);
+        fold_allocations(&mut assets);
+        let left: Vec<_> = assets.keys().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(left, ["allocated", "failing"]);
     }
 
     #[test]
@@ -463,6 +526,7 @@ mod tests {
         assert_eq!(mode("xctr(aes)"), Some("other"));
         assert_eq!(mode("sha256"), None);
         assert_eq!(parameter("xts(aes)", "256").as_deref(), Some("128"));
+        assert_eq!(parameter("lrw(aes)", "256").as_deref(), Some("128"));
         assert_eq!(parameter("hmac(sha256)", "512"), None);
         assert_eq!(parameter("aes", ""), None);
     }
