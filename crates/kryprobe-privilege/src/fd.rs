@@ -32,7 +32,7 @@ impl OwnedFd {
     /// Duplicates the fd with `CLOEXEC` set atomically (`fcntl`
     /// `F_DUPFD_CLOEXEC`): the clone refers to the same file but never
     /// survives an `exec`. A plain `dup` would clear the flag (T16
-    /// B11); see the fd-hygiene discipline in `token::spawn`.
+    /// B11).
     pub fn try_clone_cloexec(&self) -> std::io::Result<Self> {
         // SAFETY: `F_DUPFD_CLOEXEC` from lowest-free 0 returns a fresh
         // owned fd or -1.

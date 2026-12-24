@@ -211,8 +211,8 @@ fn mutated(base: &ApiReturnSession, f: &dyn Fn(&mut serde_json::Value)) -> Vec<u
     serde_json::to_vec(&v).expect("serializes")
 }
 
-/// Validator and typed model must agree on every input: both accept
-/// or both refuse (tier-2 round-4 I-3 conformance pin).
+/// Validator and typed model must agree on every input: both accept or both
+/// refuse.
 fn assert_agreement(bytes: &[u8], expect_ok: bool, what: &str) {
     let validated = kryprobe_report::validate::api_return_session_v1::validate_bytes(bytes);
     let decoded = ApiReturnSession::from_bytes(bytes);
@@ -780,7 +780,7 @@ fn assembly_refuses_complete_contradictions() {
     }
 }
 
-/// F2/F10 decision evidence (P2B): `foreign_error_rows` is always
+/// F2/F10 decision evidence: `foreign_error_rows` is always
 /// present, the driven sums are well-shaped, `ktot_gap` admits
 /// null (skewed walks), and `capture_tgid` is a bounded uint.
 /// Validator and typed model agree on every mutation.

@@ -15,81 +15,18 @@
 //!   SIGINT-flag set before capture (as if during attach) — R4
 //!   with `terminal.state = interrupted` in v1.
 //!
-//! Lane discipline (same as P2A): run under sudo holding BOTH lane
-//! locks — one invocation per leg, locks held only around the
-//! invocation:
-//!
-//! ```sh
-//! WS=/home/user/src/m/kryprobe-ws/.worktrees/kcrypto-v050-p2bc
-//! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E <path of p2bc_session, printed by cargo test --no-run> p2bc_happy_v1_v4 --exact --nocapture --ignored'"
-//! ```
+//! `scripts/root-tests.py` runs these legs.
 //!
 //! Env: `P2BC_SECS` (happy-leg window, default 8), `P2BC_OUT`
 //! (report dir, default `evidence/kcrypto-v050-p2bc/runs` under the
 //! worktree — the happy leg also persists its v1+v4 bytes there).
 
+use kryprobe_testkit::lane::{KillOnDrop, fips_state, kernel_release, use_built_object};
 use std::path::PathBuf;
 
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-/// Print the exact lane env-gate marker (sudo_lane.py matches the
-/// complete line; any other skip text fails the body). Mirrors
-/// `canary_gate.rs` / `kcrypto_canary.rs` byte-for-byte.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
-}
-
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if std::fs::metadata("/sys/kernel/btf/vmlinux").is_err() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    true
-}
-
-fn digest_hook_present(test: &str) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs readable BTF: {err}");
-            return false;
-        }
-    };
-    if coverage.core.ids.contains_key("crypto_ahash_digest") {
-        return true;
-    }
-    print_env_gate_skip(test, "validated-digest-hook");
-    false
-}
-
-fn kernel_release() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "?".to_owned())
-}
-
-fn fips_state() -> String {
-    std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "unreadable".to_owned())
-}
-
-fn stage_object() {
-    let object_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o");
-    if object_path.is_file() {
-        // SAFETY: test process-global, set once before capture.
-        unsafe { std::env::set_var("KRYPROBE_BPF_DIR", object_path.as_os_str()) };
-    }
-}
+#[path = "../../kryprobe-privilege/tests/support/hooks.rs"]
+mod hooks;
+use hooks::{digest_hook_present, lane_ready};
 
 fn out_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("P2BC_OUT") {
@@ -129,7 +66,6 @@ fn window_secs() -> u64 {
 
 fn live_config(secs: u64) -> kryprobe_cli::live::LiveConfig {
     kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(secs),
         tick_ms: 500,
         json_audit: false,
@@ -141,8 +77,6 @@ fn live_config(secs: u64) -> kryprobe_cli::live::LiveConfig {
 fn lane_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: kernel_release(),
-        uprobe_multi: true,
-        cookies: true,
         ringbuf: true,
         btf_present: true,
         userns: true,
@@ -208,19 +142,6 @@ fn p2bc_oracle_child() {
     eprintln!("p2bc_oracle_child: emitted {digests} post-live digests");
 }
 
-/// Child handle that kills on drop (a panicking parent must never
-/// leave a CPU-burning noise child behind to wedge the lane).
-struct KillOnDrop(Option<std::process::Child>);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 fn spawn_child(test: &str, env: &[(&str, String)]) -> KillOnDrop {
     let exe = std::env::current_exe().expect("current exe");
     let mut cmd = std::process::Command::new(exe);
@@ -245,17 +166,17 @@ mod native_canary;
 /// canary's own 32 are the pre-live oracle: exactly 32 pre-live
 /// counted calls at our tgid, zero measured.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2bc_happy_v1_v4() {
     let name = "p2bc_happy_v1_v4";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = window_secs();
     let own = std::process::id();
     let t0 = std::time::Instant::now();
@@ -380,23 +301,21 @@ fn p2bc_happy_v1_v4() {
 /// exactly N counted digests (post-live oracle: its measured
 /// calls equal N exactly, with zero pre-live rows).
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2bc_oracle_and_flood() {
     let name = "p2bc_oracle_and_flood";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
-    // Oracle timing: attach takes 2 s on this lane; the oracle sleeps
-    // 20 s and the window runs 35 s, so live < emit < terminal with
-    // wide margins. The leg VERIFIES the ordering (live_since < emit
-    // floor) rather than assuming.
-    const SLEEP_SECS: u64 = 20;
-    const WINDOW_SECS: u64 = 35;
+    use_built_object();
+    // The oracle must begin after the start of the window and end before its
+    // end. Attaching takes about 2 s. The test checks the order below.
+    const SLEEP_SECS: u64 = 8;
+    const WINDOW_SECS: u64 = 16;
     const ORACLE_DIGESTS: u64 = 100;
     let until_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -488,17 +407,17 @@ fn p2bc_oracle_and_flood() {
 /// window — R5b refusal with the explicit reason in v1 (all rows
 /// pre_live, terminal failed).
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2bc_wrong_family_refuses_with_v1() {
     let name = "p2bc_wrong_family_refuses_with_v1";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker = {
         let done = std::sync::Arc::clone(&done);
@@ -576,7 +495,7 @@ fn p2bc_wrong_family_refuses_with_v1() {
 /// `terminal.state = interrupted` in v1. The flag resets at scope
 /// end (guard), so no later test in this process observes it.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2bc_interrupt_during_canary_writes_interrupted_v1() {
     struct FlagReset;
     impl Drop for FlagReset {
@@ -590,10 +509,10 @@ fn p2bc_interrupt_during_canary_writes_interrupted_v1() {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     // `install_sigint_flag` is pure setup (never clears), so one
     // pre-set survives the whole capture and the gate's first
     // loop-top check observes R4 deterministically (seen=0: the

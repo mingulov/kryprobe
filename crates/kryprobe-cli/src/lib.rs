@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! kryprobe CLI: the outermost ring (T10).
+//! kryprobe CLI: the outermost ring.
 //!
 //! Exit codes: see [`help::USAGE`].
 
@@ -10,7 +10,6 @@ pub mod args;
 mod args_report;
 mod args_sub;
 pub mod boot;
-pub mod cmd_backends;
 pub mod cmd_boot;
 pub mod cmd_caps;
 pub mod cmd_check;
@@ -19,7 +18,6 @@ pub mod cmd_doctor;
 pub mod cmd_inspect;
 pub mod cmd_report;
 mod cmd_run;
-pub mod cmd_selftest;
 #[cfg(test)]
 mod fixtures;
 pub mod help;
@@ -32,9 +30,7 @@ mod privacy;
 pub mod request_filter;
 mod rng_reference;
 pub mod runtime_facts;
-pub mod selftest_bpf;
 pub mod selftest_filter;
-pub mod selftest_synth;
 pub mod token;
 pub mod verdict;
 pub mod workload;
@@ -65,7 +61,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
                 return 0;
             }
             None => {
-                let _ = writeln!(stderr, "unknown command '{command}'\n{USAGE}");
+                let _ = writeln!(stderr, "{}\n{USAGE}", args::unknown_command(&command));
                 return 2;
             }
         },
@@ -92,12 +88,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             let text = text.unwrap_or_else(|| std::io::stdout().is_terminal());
             library_counts::run(set, duration, text, stdout, stderr)
         }
-        Command::Backends { json } => cmd_backends::run(json, stdout, stderr),
         Command::Inspect { pid, json } => cmd_inspect::run(pid, json, stdout, stderr),
-        Command::SelftestSynthetic { out } => selftest_synth::run(out.as_deref(), stdout, stderr),
-        Command::SelftestBpf { calls, out } => {
-            selftest_bpf::run(calls, out.as_deref(), stdout, stderr)
-        }
         Command::CapsGrant {
             bin,
             receipt,
@@ -105,7 +96,15 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         } => cmd_caps::run_grant(bin.as_deref(), receipt.as_deref(), force, stdout, stderr),
         Command::CapsStatus { bin } => cmd_caps::run_status(bin.as_deref(), stdout),
         Command::CapsRevoke { bin, force } => cmd_caps::run_revoke(bin.as_deref(), force, stderr),
-        Command::Capture(args) => interval::run(&args, stdout, stderr),
+        Command::Capture(mut args) => {
+            if let Some(view) = (args.tables.as_mut()).filter(|_| args.command == "watch")
+                && args.out.is_none()
+                && std::env::var_os("TERM").is_some_and(|term| term != "dumb")
+            {
+                view.screen = kryprobe_privilege::host::terminal_size();
+            }
+            interval::run(&args, stdout, stderr)
+        }
         Command::Run { capture, argv } => cmd_run::run(&capture, &argv, stderr),
         Command::Report { file, view, filter } => {
             cmd_report::run(&file, view, &filter, stdout, stderr)
@@ -118,7 +117,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         } => cmd_diff::run(&old, &new, view, &filter, stdout, stderr),
         Command::RngReference { file } => rng_reference::run(&file, stdout, stderr),
         Command::ReportLive {
-            source,
             duration,
             format,
             out,
@@ -132,7 +130,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             filter_cgroup_id,
             workload_metadata,
         } => cmd_report::run_report_live(
-            &source,
             duration,
             format,
             out.as_deref(),
@@ -149,14 +146,12 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             stderr,
         ),
         Command::Check {
-            source,
             duration,
             policy,
             profile,
             filter_cgroup_id,
             workload_metadata,
         } => cmd_check::run(
-            &source,
             duration,
             &policy,
             profile,

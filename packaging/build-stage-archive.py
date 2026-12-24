@@ -35,11 +35,9 @@ STAGE_PAYLOADS = (
     "bin/kryprobe-bpf/kcrypto.bpf.o",
     "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
     "bin/kryprobe-workload-helper",
-    "bin/spine_fixture",
-    "kryprobe-bpf/spine.bpf.o",
 )
 STAGE_FILES = frozenset(STAGE_PAYLOADS) | {"manifest.json", "sha256sums.txt"}
-# Packaging material outside the six runtime payloads.
+# Packaging material outside the runtime payloads.
 DRACUT_FILES = (
     "packaging/dracut/87kryprobe/kryprobe-boot.service",
     "packaging/dracut/87kryprobe/module-setup.sh",
@@ -54,15 +52,14 @@ EXECUTABLES = frozenset({
     "packaging/dracut/update-initramfs.sh",
     "stage/bin/kryprobe",
     "stage/bin/kryprobe-workload-helper",
-    "stage/bin/spine_fixture",
 })
-MANIFEST_V4_PREFIX = b'{"kryprobe_release_manifest":4,'
+MANIFEST_PREFIX = b'{"kryprobe_release_manifest":3,'
 SUM_LINE = re.compile(r"([0-9a-f]{64})  (.+)\Z")
 MAX_ARCHIVE_BYTES = 256 << 20
 
 
 class StageArchiveError(ValueError):
-    """The stage or archive does not match the six-payload contract."""
+    """The stage or archive does not match the contract."""
 
 
 def _sha(data):
@@ -72,19 +69,19 @@ def _sha(data):
 def _check_stage_blobs(blobs, prefix=""):
     """`blobs` maps stage-relative names (optionally `prefix`-keyed via
     full member names handled by the caller) to bytes. The manifest
-    must be v4 and the six checksum lines must cover exactly the
+    must be v3 and the checksum lines must cover exactly the
     payloads with matching digests. Byte-exact manifest validation
     itself stays with `install.sh --stage`, the qualified consumer."""
     manifest = blobs[prefix + "manifest.json"]
-    if not manifest.startswith(MANIFEST_V4_PREFIX):
-        raise StageArchiveError("stage manifest is not manifest v4")
+    if not manifest.startswith(MANIFEST_PREFIX):
+        raise StageArchiveError("stage manifest is not manifest v3")
     try:
         sums_text = blobs[prefix + "sha256sums.txt"].decode("ascii")
     except UnicodeDecodeError as exc:
         raise StageArchiveError("stage checksums are not ASCII") from exc
     lines = sums_text.split("\n")
     if lines[-1] != "" or len(lines) != len(STAGE_PAYLOADS) + 1:
-        raise StageArchiveError("stage checksums do not have exactly six lines")
+        raise StageArchiveError("stage checksums do not have one line per payload")
     seen = []
     for line in lines[:-1]:
         match = SUM_LINE.fullmatch(line)
@@ -95,7 +92,7 @@ def _check_stage_blobs(blobs, prefix=""):
         if rel not in STAGE_PAYLOADS or _sha(blobs[prefix + rel]) != digest:
             raise StageArchiveError("stage checksum does not match its payload")
     if tuple(seen) != STAGE_PAYLOADS:
-        raise StageArchiveError("stage checksums do not cover exactly the six payloads")
+        raise StageArchiveError("stage checksums do not cover exactly the payloads")
 
 
 def _read_stage(stage):
@@ -113,7 +110,7 @@ def _read_stage(stage):
             raise StageArchiveError(f"stage contains a non-regular entry: {rel}")
         blobs[rel] = path.read_bytes()
     if set(blobs) != STAGE_FILES:
-        raise StageArchiveError("stage file set is not exactly the six-payload stage")
+        raise StageArchiveError("stage file set is not exactly the payload set")
     _check_stage_blobs(blobs)
     return blobs
 
@@ -173,7 +170,7 @@ def verify_archive(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--stage", help="six-payload stage directory")
+    parser.add_argument("--stage", help="stage directory")
     parser.add_argument("--out", help="archive path to write")
     parser.add_argument(
         "--install-sh",

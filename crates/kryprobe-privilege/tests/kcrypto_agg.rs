@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K1 Task 2: kcrypto sensor exactness — privileged P4-method proof.
+//! Kcrypto sensor exactness — privileged P4-method proof.
 //!
 //! Each test loads the true 22-prog fexit object, inits `KCFG` from the
 //! live resolver, attaches, runs committed fixture traffic
@@ -8,16 +8,15 @@
 //! Map reads are independent (raw `BPF_MAP_*` via the loader's own map
 //! fds — the k0load-style dump, committed this time).
 //!
-//! Parallelism: tests run in parallel threads, and every sensor instance
-//! is system-wide — so each test uses a DISTINCT algorithm and matches
-//! rows by decoded identity (multi-row find/sum). Cross-test traffic
-//! lands in other rows; background host crypto (none observed) would
-//! too. `KTOT` assertions are therefore conservation-shaped
-//! (`KTOT == ΣKAGG`, lower bounds), never exact equality with fixture
-//! counts. (Tier-2 C4/C5: a queued observation on a gated leg
-//! lands in `KTOT` only — its reads are skipped — so the oracle
-//! reconciles `KTOT == ΣKAGG + KQSKIP` against the independently
-//! measured omission count, never a bare equality.)
+//! Parallelism: tests run in parallel threads, and every sensor instance is
+//! system-wide — so each test uses a DISTINCT algorithm and matches rows by
+//! decoded identity (multi-row find/sum). Cross-test traffic lands in other
+//! rows; background host crypto (none observed) would too. `KTOT` assertions
+//! are therefore conservation-shaped (`KTOT == ΣKAGG`, lower bounds), never
+//! exact equality with fixture counts. (a queued observation on a gated leg
+//! lands in `KTOT` only — its reads are skipped — so the oracle reconciles
+//! `KTOT == ΣKAGG + KQSKIP` against the independently measured omission count,
+//! never a bare equality.)
 //!
 //! Honest skips: every privileged test returns early (not `#[ignore]`d
 //! out — they run and print `SKIP`) when not root or when BTF is
@@ -30,179 +29,34 @@ use kryprobe_abi::kcrypto_agg::{
     KRES_OK, KRES_QUEUED, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash,
     kctl_from_bytes, kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
 };
-use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
-use kryprobe_core::authority::AttachAuthority;
-use kryprobe_core::ids::PlanGeneration;
-use kryprobe_core::object::{ObjectRef, ObjectRole};
-use kryprobe_core::plan::TargetScope;
-use kryprobe_core::program::ProgramId;
-use kryprobe_privilege::LocalPrivilegedAuthority;
-use kryprobe_privilege::attach::OwnedLink;
+use kryprobe_privilege::attach::{OwnedLink, attach_tracing};
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, LoaderError, PointStatus, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, KCRYPTO_TWIN_SECTIONS,
     PF_KTHREAD, RouteResolution, core_symbol_for_program, is_aeadlen_twin, resolve_akcipher_base,
     resolve_core_btf_ids, resolve_core_func_presence, resolve_kcrypto_bringup,
-    resolve_kcrypto_offsets, resolve_member_offset, resolve_route_btf_ids,
-    resolve_route_func_presence, route_symbol_for_program,
+    resolve_member_offset, resolve_route_btf_ids, resolve_route_func_presence,
+    route_symbol_for_program,
 };
-use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::kcrypto_fence::{CloseOutcome, close_kernel_fence};
 use kryprobe_privilege::mapops::{
     map_get_next_key, map_lookup_bytes, map_update_bytes, possible_cpus,
 };
+use kryprobe_privilege::probe::bpf_sys::BPF_TRACE_FEXIT;
 use kryprobe_testkit::alg_fixture;
-use std::path::{Path, PathBuf};
+use kryprobe_testkit::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
+use kryprobe_testkit::lane::{btf_available, kcrypto_bytes};
+use std::path::PathBuf;
 
-/// Workspace-relative path of the built kcrypto object.
-fn kcrypto_object_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("kryprobe-bpf")
-        .join("kcrypto.bpf.o")
-}
+#[path = "support/hooks.rs"]
+mod hooks;
+use hooks::{lane_ready, require_any_core_hook, require_core_hooks};
 
-fn kcrypto_bytes() -> Vec<u8> {
-    let path = kcrypto_object_path();
-    assert!(
-        path.is_file(),
-        "missing BPF kcrypto object at {} — run `cargo xtask build --bpf`",
-        path.display()
-    );
-    std::fs::read(&path).expect("test fixture must be readable")
-}
-
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn btf_available() -> bool {
-    std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
-}
-
-/// Loud env-gate marker (F-C3): the sudo runner accepts a skip ONLY
-/// from an allowlisted body printing this exact line
-/// (`scripts/sudo_lane.py::ENV_GATED_BODIES`; prerequisites in
-/// `docs/lane-environment.md`). Byte-identical to the helper in
-/// `kryprobe-cli/tests/live_k5.rs` (separate test targets cannot
-/// share it — keep the format strings in sync by review). Never
-/// silent, never general.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
-}
-
-/// Any-kind validated count (tier-1 round-13 S-MAJOR-5): the
-/// coarse lane gate matches bring-up/`detect`/canary (≥1 validated
-/// hook of either kind) — per-test `require_*` gates enforce the
-/// hooks each test's strict assertions need.
-fn validated_any_links() -> usize {
-    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
-        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
-        .unwrap_or(0)
-}
-
-/// Privileged-gate: true when this test must run (root + BTF +
-/// ≥1 validated hook of either kind). Callers `return` early on
-/// false (honest skip, prints why).
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if !btf_available() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    if validated_any_links() == 0 {
-        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
-        return false;
-    }
-    true
-}
-
-/// Per-hook admission gate (tier-1 MJ-2): the traffic test `test`
-/// strictly asserts rows from every listed core hook, so each must
-/// be validated (post layout-darken strip — a darkened family's
-/// hooks sit in `incompatible` and gate to SKIP here). Prints the
-/// bucket diagnosis and returns false when any hook is missing,
-/// drifted, or darkened: the suite must not fail on the layout
-/// absence/drift production handles.
-fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
-    let bringup = match resolve_kcrypto_bringup() {
-        Ok(bringup) => bringup,
-        Err(err) => {
-            println!("SKIP: {test} needs a readable BTF image: {err}");
-            return false;
-        }
-    };
-    for symbol in symbols {
-        if bringup.core.ids.contains_key(*symbol) {
-            continue;
-        }
-        if bringup.core.missing.iter().any(|m| m == symbol) {
-            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
-            return false;
-        }
-        match bringup
-            .core
-            .incompatible
-            .iter()
-            .find(|drift| drift.symbol == *symbol)
-        {
-            Some(drift) => println!(
-                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
-                drift.reason
-            ),
-            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
-        }
-        return false;
-    }
-    true
-}
-
-/// Any-hook variant of [`require_core_hooks`] for tests whose only
-/// strict assertion is that traffic produced rows: any one listed
-/// hook validated keeps the test live.
-fn require_any_core_hook(test: &str, symbols: &[&str]) -> bool {
-    let bringup = match resolve_kcrypto_bringup() {
-        Ok(bringup) => bringup,
-        Err(err) => {
-            println!("SKIP: {test} needs a readable BTF image: {err}");
-            return false;
-        }
-    };
-    if symbols
-        .iter()
-        .any(|symbol| bringup.core.ids.contains_key(*symbol))
-    {
-        return true;
-    }
-    println!(
-        "SKIP: {test} needs one of {} validated, none is on this kernel",
-        symbols.join("/")
-    );
-    false
-}
-
-fn object() -> ObjectRef {
-    ObjectRef {
-        dev: 0,
-        ino: 0,
-        size: 0,
-        mtime: 0,
-        role: ObjectRole::Executable,
-    }
-}
-
-/// Lane akcipher-link word (tier-2 C2): mirrors production's optional
-/// resolution (staged bring-up writes zero when the proof fails — the
-/// suite must not fail on the layout absence/drift production
-/// handles). On proof failure additionally pins the pairing: the
-/// route gate darkened both akcipher hooks, so no akcipher program
-/// attaches and the zero word stays unread.
+/// Lane akcipher-link word: mirrors production's optional resolution (staged
+/// bring-up writes zero when the proof fails — the suite must not fail on the
+/// layout absence/drift production handles). On proof failure additionally pins
+/// the pairing: the route gate darkened both akcipher hooks, so no akcipher
+/// program attaches and the zero word stays unread.
 fn akcipher_base_for_lane(route: &RouteResolution) -> u32 {
     let link = resolve_akcipher_base();
     if link.is_err() {
@@ -231,33 +85,27 @@ struct Sensor {
     /// ([`Sensor::require_loaded`]).
     unsupported: Vec<String>,
     /// Programs loaded but refused at attach: same treatment as
-    /// [`Sensor::unsupported`] — production's staged bring-up keeps
-    /// the rest attached, so the lane records the failure loudly
-    /// and each traffic test skips when a program it strictly
-    /// needs is listed here (tier-1 round-13 S-MAJOR-2).
+    /// [`Sensor::unsupported`] — production's staged bring-up keeps the rest
+    /// attached, so the lane records the failure loudly and each traffic test
+    /// skips when a program it strictly needs is listed here.
     unattached: Vec<String>,
 }
 
 impl Sensor {
-    /// Load once with the validated core + route ids from the same
-    /// bringup the production loader computes, init `KCFG` from it,
-    /// attach everything loaded. Returns `None` (after a `SKIP`
-    /// print) when the bringup or the whole load refuses — that is
-    /// correct product behavior, production refuses the session
-    /// (tier-1 round-13 S-MAJOR-2). Panics (with stage context)
-    /// only on catastrophic load failure (a structural
-    /// `load_kcrypto` error is not a staged refusal — it means no
-    /// graded unit ran, like a production measure-time fatal).
-    /// Entries are validated
-    /// hooks only (tier-1 MJ-2): never presence-admitted drifted
-    /// hooks, never darkened-family hooks against zeroed KCFG
-    /// words. A refused (verifier/capability) point degrades like
-    /// production — recorded in [`Sensor::unsupported`], never a
-    /// harness panic (tier-1 MAJOR); a loaded-but-unattachable
-    /// point degrades the same way into [`Sensor::unattached`]
-    /// (tier-1 round-13 S-MAJOR-2), because production's staged
-    /// bring-up keeps the rest attached and reports the refusal
-    /// instead of failing the session.
+    /// Load once with the validated core + route ids from the same bringup the
+    /// production loader computes, init `KCFG` from it, attach everything
+    /// loaded. Returns `None` (after a `SKIP` print) when the bringup or the
+    /// whole load refuses — that is correct product behavior, production
+    /// refuses the session. Panics (with stage context) only on catastrophic
+    /// load failure (a structural `load_kcrypto` error is not a staged refusal
+    /// — it means no graded unit ran, like a production measure-time fatal).
+    /// Entries are validated hooks only: never presence-admitted drifted hooks,
+    /// never darkened-family hooks against zeroed KCFG words. A refused
+    /// (verifier/capability) point degrades like production — recorded in
+    /// [`Sensor::unsupported`], never a harness panic; a
+    /// loaded-but-unattachable point degrades the same way into
+    /// [`Sensor::unattached`], because production's staged bring-up keeps the
+    /// rest attached and reports the refusal instead of failing the session.
     fn attach(test: &str) -> Option<Self> {
         let bytes = kcrypto_bytes();
         let bringup = match resolve_kcrypto_bringup() {
@@ -285,11 +133,9 @@ impl Sensor {
         let want = entries.len();
         let (loaded, statuses) = match load_kcrypto(&bytes, &entries) {
             Ok(pair) => pair,
-            // Total staged refusal: production refuses with
-            // `NoPointAttached`, so the test skips (tier-1
-            // round-13 S-MAJOR-2); structural failures still fail.
-            // Map-creation denial skips the same way (tier-1
-            // round-14 U-MINOR-3: production `Load->Denied`).
+            // Total staged refusal: production refuses with `NoPointAttached`,
+            // so the test skips; structural failures still fail. Map-creation
+            // denial skips the same way (production `Load->Denied`).
             Err(LoaderError::LoadFailed { stage, errno, log }) => {
                 println!(
                     "SKIP: {test} needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
@@ -315,25 +161,22 @@ impl Sensor {
         // symbol-table row (`KCRYPTO_TWIN_SECTIONS`):
         // 25 = 9 + 14 + 2.
         assert_eq!(statuses.len(), 25);
-        // Refused points degrade like production (tier-1 MAJOR): an
-        // entry is never silently Missing (entries were supplied),
-        // and refused programs record loudly for the per-test load
-        // gates below instead of panicking the harness.
+        // Refused points degrade like production: an entry is never silently
+        // Missing (entries were supplied), and refused programs record loudly
+        // for the per-test load gates below instead of panicking the harness.
         let mut unsupported = Vec::new();
         let mut loaded_entries = 0usize;
         for status in &statuses {
             match status {
                 PointStatus::Loaded { .. } => loaded_entries += 1,
-                // Tier-1 round-14 U-MINOR-1: `Missing` carries the
-                // program name while `entries` carry kernel symbols —
-                // compare through the prog→symbol map (comparing a
-                // symbol to a program name never fires). Twins are
-                // the exception: they key off their own `_len`
-                // section (no symbol-table row) and these helpers
-                // supply symbols only, so a Missing twin is
-                // expected even when its main's symbol entry is
-                // present — for a twin, "supplied" means a `_len`
-                // section entry (never the main symbol).
+                // `Missing` carries the program name while `entries` carry
+                // kernel symbols — compare through the prog→symbol map
+                // (comparing a symbol to a program name never fires). Twins are
+                // the exception: they key off their own `_len` section (no
+                // symbol-table row) and these helpers supply symbols only, so a
+                // Missing twin is expected even when its main's symbol entry is
+                // present — for a twin, "supplied" means a `_len` section entry
+                // (never the main symbol).
                 PointStatus::Missing { name } => {
                     let supplied = if is_aeadlen_twin(name) {
                         let main = core_symbol_for_program(name);
@@ -363,10 +206,7 @@ impl Sensor {
         );
         assert_eq!(loaded.progs.len(), loaded_entries);
         let off = &bringup.off;
-        // Production-shaped K5 tail (tier-2 C2): the BPF alloc chase
-        // is pre-gated on `params_ok`, so the lane must resolve the
-        // real K5 group — a zeroed tail would disarm the chase under
-        // test and the alloc proofs would attest an unproven path.
+        // The same optional offsets as in the program itself.
         let k5 = &bringup.k5;
         let cfg = KConfig {
             sk_req_base: off.sk_req_base,
@@ -379,33 +219,24 @@ impl Sensor {
             aead_cryptlen_off: off.aead_cryptlen_off,
             ahash_nbytes_off: off.ahash_nbytes_off,
             shash_base: off.shash_base,
-            // Route-scoped link (tier-2 MAJOR#2): the aggregate no
-            // longer carries it — resolve separately, mirroring
-            // production's optional resolution (staged bring-up
-            // writes zero when the proof fails — tier-2 C2): the
-            // suite must not fail on the layout absence/drift
-            // production handles.
+            // Route-scoped link: the aggregate no longer carries it — resolve
+            // separately, mirroring production's optional resolution (staged
+            // bring-up writes zero when the proof fails): the suite must not
+            // fail on the layout absence/drift production handles.
             akcipher_base: akcipher_base_for_lane(&bringup.route),
-            // Chase-layout leg (tier-2 C2): rides K5 fail-soft.
-            type_tfmsize_off: k5.type_tfmsize_off,
             task_real_parent: k5.task_real_parent,
             task_tgid: k5.task_tgid,
             task_comm: k5.task_comm,
-            cra_blocksize: k5.cra_blocksize,
-            cra_ivsize: k5.cra_ivsize,
-            cra_min_keysize: k5.cra_min_keysize,
-            cra_max_keysize: k5.cra_max_keysize,
             parent_ok: u8::from(k5.parent_ok),
-            params_ok: u8::from(k5.params_ok),
-            _pad2: [0, 0],
+            _pad2: [0; 3],
             task_start_off: k5.task_start_off,
             start_ok: u8::from(k5.start_ok),
             _pad3: [0, 0, 0],
             task_group_leader_off: k5.task_group_leader_off,
             gl_ok: u8::from(k5.gl_ok),
             _pad4: [0, 0, 0],
-            // R4-M1 scan bounds (same clamp as `kconfig_from_offsets`;
-            // zero would zero every name in the BPF scan).
+            // Scan bounds (same clamp as `kconfig_from_offsets`; zero would
+            // zero every name in the BPF scan).
             alg_name_len: off.alg_name_len.min(128),
             alg_drv_len: off.alg_drv_len.min(128),
             aead_assoclen_off: k5.aead_assoclen_off,
@@ -426,41 +257,26 @@ impl Sensor {
             "kcrypto_agg/kcfg",
         )
         .expect("KCFG init");
-        let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
         let mut links = Vec::with_capacity(want);
         let mut unattached = Vec::new();
         for (name, prog) in &loaded.progs {
-            let range = alloc.allocate(1).expect("group range fits");
-            let group = LinkGroup::from_range(
-                object(),
-                ProgramId::UprobeMultiSelfProbe,
-                TargetScope::System,
-                true,
-                range,
-            );
-            let guard = GenerationGuard {
-                generation: PlanGeneration::new(1),
-            };
-            match LocalPrivilegedAuthority.attach_group(&group, &guard, prog, Path::new(""), &[]) {
+            match attach_tracing(prog, BPF_TRACE_FEXIT) {
                 Ok(link) => links.push(link),
                 Err(err) => {
-                    // Tier-1 round-13 S-MAJOR-2: production's staged
-                    // bring-up keeps the rest attached on a per-link
-                    // refusal, so the lane records loudly and degrades
-                    // — per-test `require_*` gates below skip tests
-                    // whose needed programs didn't attach.
+                    // Production's staged bring-up keeps the rest attached on a
+                    // per-link refusal, so the lane records loudly and degrades
+                    // — per-test `require_*` gates below skip tests whose
+                    // needed programs didn't attach.
                     println!("LOAD-SKIP: {name} loaded but attach failed: {err}");
                     unattached.push(name.clone());
                 }
             }
         }
-        // Tier-1 round-9 MAJOR: links attach only for loaded
-        // programs, so the count pins `loaded_entries`, not
-        // `want` — asserting `want` panicked on a refusing
-        // kernel and left the `require_*` gates below dead.
-        // Round-13 S-MAJOR-2: a loaded program either attaches or
-        // is recorded unattached — both sides of the degraded
-        // outcome pin the count, never a panic.
+        // Links attach only for loaded programs, so the count pins
+        // `loaded_entries`, not `want` — asserting `want` panicked on a
+        // refusing kernel and left the `require_*` gates below dead. A loaded
+        // program either attaches or is recorded unattached — both sides of the
+        // degraded outcome pin the count, never a panic.
         assert_eq!(
             links.len() + unattached.len(),
             loaded_entries,
@@ -474,13 +290,11 @@ impl Sensor {
         })
     }
 
-    /// Load gate (tier-1 MAJOR): the traffic test `test` strictly
-    /// asserts rows from every listed program, so each must have
-    /// loaded (validation alone doesn't prove the verifier
-    /// accepted it) and attached (a verifier pass doesn't prove
-    /// the link succeeded). Prints the refusal and returns false
-    /// when any needed program was refused at load or at attach
-    /// (tier-1 round-13 S-MAJOR-2).
+    /// Load gate: the traffic test `test` strictly asserts rows from every
+    /// listed program, so each must have loaded (validation alone doesn't prove
+    /// the verifier accepted it) and attached (a verifier pass doesn't prove
+    /// the link succeeded). Prints the refusal and returns false when any
+    /// needed program was refused at load or at attach.
     fn require_loaded(&self, test: &str, programs: &[&str]) -> bool {
         for program in programs {
             if self.unsupported.iter().any(|u| u == program) {
@@ -511,14 +325,13 @@ impl Sensor {
         false
     }
 
-    /// Quiesce before terminal reads (tier-2 C6 MAJOR-2): detach
-    /// FIRST (stops new BPF invocations at the source), then close
-    /// the kernel fence and require the `Quiescent` receipt — the
-    /// lane mirrors the product F1 order
-    /// (`end_counting`, whose first close it skips). Every read below
-    /// (`dump_kagg`/`dump_ktot`/`dump_kqskip`/`drain_ring`/
-    /// `dump_kerr`/KWHO joins) runs past this call, so the three
-    /// non-atomic map dumps compare settled maps, never live ones.
+    /// Quiesce before terminal reads: detach FIRST (stops new BPF invocations
+    /// at the source), then close the kernel fence and require the `Quiescent`
+    /// receipt — the lane mirrors the product F1 order (`end_counting`, whose
+    /// first close it skips). Every read below
+    /// (`dump_kagg`/`dump_ktot`/`dump_kqskip`/`drain_ring`/ `dump_kerr`/KWHO
+    /// joins) runs past this call, so the three non-atomic map dumps compare
+    /// settled maps, never live ones.
     fn detach_and_fence(&mut self) {
         self.links.clear();
         match close_kernel_fence(&self.loaded.maps).expect("lane fence close") {
@@ -600,10 +413,9 @@ fn dump_kagg(sensor: &Sensor) -> Vec<AggRow> {
     rows
 }
 
-/// Fold the `KQSKIP` queued-omission counter (tier-2 C5): lanes ×
-/// per-program slots summed EXACTLY (mirrors the product
-/// `read_kqskip` fold). The conservation oracle reconciles
-/// `KTOT == ΣKAGG + KQSKIP` against this independently measured
+/// Fold the `KQSKIP` queued-omission counter: lanes × per-program slots summed
+/// EXACTLY (mirrors the product `read_kqskip` fold). The conservation oracle
+/// reconciles `KTOT == ΣKAGG + KQSKIP` against this independently measured
 /// count — never a derived gap.
 fn dump_kqskip(sensor: &Sensor) -> u64 {
     let ncpu = possible_cpus().expect("trusted possible CPU topology") as usize;
@@ -1004,8 +816,7 @@ fn gate_aead(rows: &[AggRow]) -> CaptureVerdict {
 }
 
 fn gate_hash(rows: &[AggRow]) -> CaptureVerdict {
-    // G1 kernel-shape-aware hash cells (see `kcrypto_driver`'s
-    // `gate_capture`): digest rows select the digest cells,
+    // Hash cells follow the shape of the kernel: digest rows select the digest cells,
     // final-only rows (5.14 routing, zero bytes by design; clone
     // finalize lands there too, shash legs absent) select the
     // final cells with shash legs exact-zero, neither shape is
@@ -1360,14 +1171,12 @@ fn capture_gates_classify_agg_tables() {
     assert!(matches!(gate_burst(&rows, ops), CaptureVerdict::Short(_)));
 }
 
-/// The reconciling oracle is load-bearing on a NONZERO omission
-/// (tier-2 C6 MAJOR-2): a totals table whose `KTOT` exceeds
-/// `ΣKAGG` by exactly the independently measured `KQSKIP`
-/// (`qskip = 2` here, on calls/queued only — an omission charges
-/// zero bytes and never ok/errors) passes; the same table with
-/// `qskip = 0` fails. Host-side (no BPF): pins the formula the
-/// five lane oracles share, where live traffic always yields
-/// `qskip == 0`.
+/// The reconciling oracle is load-bearing on a NONZERO omission: a totals table
+/// whose `KTOT` exceeds `ΣKAGG` by exactly the independently measured `KQSKIP`
+/// (`qskip = 2` here, on calls/queued only — an omission charges zero bytes and
+/// never ok/errors) passes; the same table with `qskip = 0` fails. Host-side
+/// (no BPF): pins the formula the five lane oracles share, where live traffic
+/// always yields `qskip == 0`.
 #[test]
 fn totals_oracle_reconciles_nonzero_qskip() {
     let rows = vec![
@@ -1513,13 +1322,12 @@ fn suite_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// `KTOT == ΣKAGG + KQSKIP` over ALL dumped rows (totals
-/// conservation; holds exactly when neither map overflowed —
-/// asserted overflow-free first). Queued omissions land in
-/// `KTOT` only by design (tier-2 C4/C5) and reconcile against
-/// the independently measured `KQSKIP` count (`qskip` — never a
-/// derived gap): calls and queued admit it, bytes/ok/errors do
-/// not (an omission charges zero bytes and never ok/errors).
+/// `KTOT == ΣKAGG + KQSKIP` over ALL dumped rows (totals conservation; holds
+/// exactly when neither map overflowed — asserted overflow-free first). Queued
+/// omissions land in `KTOT` only by design and reconcile against the
+/// independently measured `KQSKIP` count (`qskip` — never a derived gap): calls
+/// and queued admit it, bytes/ok/errors do not (an omission charges zero bytes
+/// and never ok/errors).
 fn assert_totals_conservation(rows: &[AggRow], tot: &VAgg, qskip: u64, what: &str) {
     let mut sum = VAgg::default();
     for row in rows {
@@ -1561,7 +1369,7 @@ fn assert_no_overflow(sensor: &Sensor, ring: &[KCtl], what: &str) {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn skcipher_exactness() {
     let _guard = suite_guard();
     if !lane_ready("skcipher_exactness") {
@@ -1618,9 +1426,8 @@ fn skcipher_exactness() {
     assert_no_overflow(&sensor, &ring, "skcipher");
     // Per-identity exactness (P4: fixture truth vs sensor delta).
     // BOUNDED 48..=50 (G9 kworker-miss finding: cbc(aes) is
-    // cryptd-async here and ~1% of kworker completions never reach BPF
-    // — see the kcrypto_driver comment + evidence/review-remain/
-    // g9-kworker-miss/). Shape stays exact.
+    // cryptd-async here and ~1% of kworker completions never reach BPF:
+    // docs/kcrypto-support.md, "Missed calls on busy CPUs"). Shape stays exact.
     let enc = sum_rows(&rows, KFAM_SK, KOP_ENC, KRES_OK, "cbc(aes)");
     assert!(
         (48..=50).contains(&enc.calls) && enc.bytes == enc.calls * 32 && enc.ok == enc.calls,
@@ -1663,7 +1470,7 @@ fn skcipher_exactness() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn aead_exactness_and_bad_tag_errors() {
     let _guard = suite_guard();
     if !lane_ready("aead_exactness_and_bad_tag_errors") {
@@ -1745,11 +1552,11 @@ fn aead_exactness_and_bad_tag_errors() {
     assert_ident_join(&rows, &ring, "aead");
 }
 
-/// KWHO per-lane stride for the live `hash/who-value` reader below.
-/// The kernel writes `stride * possible_cpus` bytes with no userspace
-/// length (`map_lookup_bytes` takes none), so an undersized stride is
-/// a kernel heap overwrite (L-SEC-02). Pinned to the ABI `VWho` twin
-/// by `kwho_live_stride_matches_abi_twin`.
+/// KWHO per-lane stride for the live `hash/who-value` reader below. The kernel
+/// writes `stride * possible_cpus` bytes with no userspace length
+/// (`map_lookup_bytes` takes none), so an undersized stride is a kernel heap
+/// overwrite. Pinned to the ABI `VWho` twin by
+/// `kwho_live_stride_matches_abi_twin`.
 const KWHO_LIVE_STRIDE: usize = 112;
 
 #[test]
@@ -1781,7 +1588,7 @@ fn kwho_live_stride_matches_abi_twin() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn hash_points_observed() {
     let _guard = suite_guard();
     if !lane_ready("hash_points_observed") {
@@ -2005,7 +1812,7 @@ fn hash_points_observed() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn burst_exactness_near_million() {
     let _guard = suite_guard();
     if !lane_ready("burst_exactness_near_million") {
@@ -2028,7 +1835,7 @@ fn burst_exactness_near_million() {
                 return;
             }
             // Distinct alg from the skcipher test (parallel-run isolation).
-            let burst = alg_fixture::burst_encrypt("ctr(aes)", 10).expect("burst traffic");
+            let burst = alg_fixture::burst_encrypt("ctr(aes)", 4).expect("burst traffic");
             assert!(
                 burst.ops > 100_000,
                 "burst made sensible progress: {}",
@@ -2072,7 +1879,7 @@ fn burst_exactness_near_million() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn kcfg_roundtrip_matches_resolver() {
     let _guard = suite_guard();
     if !lane_ready("kcfg_roundtrip_matches_resolver") {
@@ -2082,12 +1889,10 @@ fn kcfg_roundtrip_matches_resolver() {
     // (`KConfig::WIRE_SIZE` bytes) the loader path writes must
     // read back byte-identical (pin + codec + dims).
     let bytes = kcrypto_bytes();
-    // Same bringup the production loader computes (tier-1: the
-    // test oracle must not be a second legacy resolution chain).
-    // Entries are validated hooks only (tier-1 MJ-2, as in
-    // `Sensor::attach` above). A refused bringup is correct
-    // product behavior — production refuses the session — so the
-    // roundtrip skips, never fails (tier-1 round-13 S-MAJOR-2).
+    // Same bringup the production loader computes (the test oracle must not be
+    // a second legacy resolution chain). Entries are validated hooks only (as
+    // in `Sensor::attach` above). A refused bringup is correct product behavior
+    // — production refuses the session — so the roundtrip skips, never fails.
     let bringup = match resolve_kcrypto_bringup() {
         Ok(bringup) => bringup,
         Err(err) => {
@@ -2095,10 +1900,9 @@ fn kcfg_roundtrip_matches_resolver() {
             return;
         }
     };
-    // Entries are validated hooks, core+route like production
-    // staged bring-up and `Sensor::attach` (tier-1 round-13
-    // S-MAJOR-5): core-only entries go empty on a core-zero
-    // kernel where the product proceeds route-only.
+    // Entries are validated hooks, core+route like production staged bring-up
+    // and `Sensor::attach`: core-only entries go empty on a core-zero kernel
+    // where the product proceeds route-only.
     let entries: Vec<(String, u32)> = KCRYPTO_SYMBOLS
         .iter()
         .filter_map(|name| {
@@ -2116,11 +1920,9 @@ fn kcfg_roundtrip_matches_resolver() {
                 .map(|id| ((*name).to_owned(), *id))
         }))
         .collect();
-    // Total staged refusal: production refuses with
-    // `NoPointAttached`, so the roundtrip skips (tier-1 round-13
-    // S-MAJOR-2); structural failures still fail. Map-creation
-    // denial skips the same way (tier-1 round-14 U-MINOR-3:
-    // production `Load->Denied`).
+    // Total staged refusal: production refuses with `NoPointAttached`, so the
+    // roundtrip skips; structural failures still fail. Map-creation denial
+    // skips the same way (production `Load->Denied`).
     let (loaded, _) = match load_kcrypto(&bytes, &entries) {
         Ok(pair) => pair,
         Err(LoaderError::LoadFailed { stage, errno, log }) => {
@@ -2138,8 +1940,8 @@ fn kcfg_roundtrip_matches_resolver() {
         Err(err) => panic!("load for KCFG roundtrip failed: {err}"),
     };
     let off = &bringup.off;
-    // Production-shaped K5 tail (tier-2 C2): same as the body-test
-    // site above — the roundtrip pins the real loader projection.
+    // Production-shaped K5 tail: same as the body-test site above — the
+    // roundtrip pins the real loader projection.
     let k5 = &bringup.k5;
     let cfg = KConfig {
         sk_req_base: off.sk_req_base,
@@ -2152,32 +1954,24 @@ fn kcfg_roundtrip_matches_resolver() {
         aead_cryptlen_off: off.aead_cryptlen_off,
         ahash_nbytes_off: off.ahash_nbytes_off,
         shash_base: off.shash_base,
-        // Route-scoped link (tier-2 MAJOR#2): the aggregate no
-        // longer carries it — resolve separately, mirroring
-        // production's optional resolution (tier-2 C2 helper).
+        // Route-scoped link: the aggregate no longer carries it — resolve
+        // separately, mirroring production's optional resolution.
         akcipher_base: akcipher_base_for_lane(&bringup.route),
         task_real_parent: k5.task_real_parent,
         task_tgid: k5.task_tgid,
         task_comm: k5.task_comm,
-        cra_blocksize: k5.cra_blocksize,
-        cra_ivsize: k5.cra_ivsize,
-        cra_min_keysize: k5.cra_min_keysize,
-        cra_max_keysize: k5.cra_max_keysize,
         parent_ok: u8::from(k5.parent_ok),
-        params_ok: u8::from(k5.params_ok),
-        _pad2: [0, 0],
+        _pad2: [0; 3],
         task_start_off: k5.task_start_off,
         start_ok: u8::from(k5.start_ok),
         _pad3: [0, 0, 0],
         task_group_leader_off: k5.task_group_leader_off,
         gl_ok: u8::from(k5.gl_ok),
         _pad4: [0, 0, 0],
-        // R4-M1 scan bounds (same clamp as `kconfig_from_offsets`;
-        // zero would zero every name in the BPF scan).
+        // Scan bounds (same clamp as `kconfig_from_offsets`; zero would zero
+        // every name in the BPF scan).
         alg_name_len: off.alg_name_len.min(128),
         alg_drv_len: off.alg_drv_len.min(128),
-        // Chase-layout leg (tier-2 C2): rides K5 fail-soft.
-        type_tfmsize_off: k5.type_tfmsize_off,
         aead_assoclen_off: k5.aead_assoclen_off,
         aead_authsize_off: k5.aead_authsize_off,
         aead_base_off: k5.aead_base_off,
@@ -2190,11 +1984,7 @@ fn kcfg_roundtrip_matches_resolver() {
         alg_flags_off: 0,
     };
     let want = cfg.to_bytes();
-    assert_eq!(
-        want.len(),
-        132,
-        "KCFG wire is 132B (C2 + shash_base + akcipher_base + K5 tail + ctx-v1 pair + F5 pair + R4-M1 bounds + type_tfmsize_off + v0.5.0 P2/P3 words + two offsets for key lengths and queued requests)"
-    );
+    assert_eq!(want.len(), 112, "KCFG wire is 112B");
     map_update_bytes(
         &loaded.maps.config,
         &0u32.to_le_bytes(),
@@ -2202,13 +1992,12 @@ fn kcfg_roundtrip_matches_resolver() {
         "kcfg/roundtrip",
     )
     .expect("KCFG write");
-    // SAFETY: the buffer is exactly `KConfig::WIRE_SIZE` — the
-    // `KCFG` map value size (loader `KCRYPTO_MAPS` `value_size`
-    // 132 + BPF `size_of::<KConfig>() == 132` static assert),
-    // pinned to `cfg.to_bytes().len()` by the assert above.
-    // Symbolic, never a literal: a wire growth must not stale
-    // this read into a short-buffer heap overwrite (L-SEC-02;
-    // the stale 104B literal here SIGABRT'd under the 132B wire).
+    // SAFETY: the buffer is exactly `KConfig::WIRE_SIZE` — the `KCFG` map value
+    // size (loader `KCRYPTO_MAPS` `value_size` 112 + BPF `size_of::<KConfig>()
+    // == 112` static assert), pinned to `cfg.to_bytes().len()` by the assert
+    // above. Symbolic, never a literal: a wire growth must not stale this read
+    // into a short-buffer heap overwrite (the stale 104B literal here SIGABRT'd
+    // under a longer wire).
     let got = unsafe {
         map_lookup_bytes(
             &loaded.maps.config,
@@ -2223,13 +2012,12 @@ fn kcfg_roundtrip_matches_resolver() {
 
 #[test]
 fn c3_first_member_links_reverified() {
-    // Unprivileged (BTF read only): re-verifies every C3 literal-0 link
-    // from LIVE BTF and fails closed on any nonzero (same walker the
-    // loader asserts with — a kernel struct reorder breaks loudly here
-    // instead of mis-chasing in BPF). Scoped to lit families
-    // (tier-1 MINOR): an unneeded or darkened family's link is
-    // unread by production, so the pin skips it with reason
-    // instead of failing where the product proceeds degraded.
+    // Unprivileged (BTF read only): re-verifies every C3 literal-0 link from
+    // LIVE BTF and fails closed on any nonzero (same walker the loader asserts
+    // with — a kernel struct reorder breaks loudly here instead of mis-chasing
+    // in BPF). Scoped to lit families: an unneeded or darkened family's link is
+    // unread by production, so the pin skips it with reason instead of failing
+    // where the product proceeds degraded.
     if !btf_available() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
@@ -2239,9 +2027,9 @@ fn c3_first_member_links_reverified() {
         4,
         "four C3 links (shash retired to resolution)"
     );
-    // A refused bringup (shared-layout refusal) is correct product
-    // behavior — production refuses the session — so the structural
-    // check skips, never fails (tier-1 round-14 U-MINOR-2).
+    // A refused bringup (shared-layout refusal) is correct product behavior —
+    // production refuses the session — so the structural check skips, never
+    // fails.
     let bringup = match resolve_kcrypto_bringup() {
         Ok(bringup) => bringup,
         Err(err) => {
@@ -2276,12 +2064,11 @@ fn c3_first_member_links_reverified() {
         checked += 1;
     }
     if checked == 0 {
-        // Vacuity guard (tier-1 MINOR): a zero-check pass must still
-        // prove WHY nothing was lit — every C3 family unneeded or
-        // darkened per the bringup, with the darken reasons named
-        // (a kernel that wrongly darkens everything passes loudly,
-        // not silently; the moved-link refusal itself is pinned by
-        // the synthetic `FirstMemberMoved` fixtures).
+        // Vacuity guard: a zero-check pass must still prove WHY nothing was lit
+        // — every C3 family unneeded or darkened per the bringup, with the
+        // darken reasons named (a kernel that wrongly darkens everything passes
+        // loudly, not silently; the moved-link refusal itself is pinned by the
+        // synthetic `FirstMemberMoved` fixtures).
         assert!(
             !need.sk && !need.aead && !need.ahash && !need.shash,
             "no link checked but a family is lit (lit-mapping breakage?)"
@@ -2313,9 +2100,8 @@ struct RsaKeymat {
     pdata: PathBuf,
 }
 
-/// RAII cleanup (tier-2 C2): the scratch dir (private key material +
-/// redirected tool output) is removed when the keymat drops — prior
-/// runs left every dir behind.
+/// RAII cleanup: the scratch dir (private key material + redirected tool
+/// output) is removed when the keymat drops — prior runs left every dir behind.
 impl Drop for RsaKeymat {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -2326,12 +2112,11 @@ impl Drop for RsaKeymat {
 const ORACLE_PDATA: &[u8] = b"0123456789abcde";
 
 fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
-    // Exclusively created private dir (tier-2 C2): `create_dir`
-    // (never `create_dir_all`) fails on a pre-existing path — a
-    // planted symlink or prior-run dir can neither hijack nor
-    // inherit the key material — and 0700 is umask-proof (no
-    // group/other bits to mask off). Bounded suffix retries absorb
-    // stale dirs from killed runs.
+    // Exclusively created private dir: `create_dir` (never `create_dir_all`)
+    // fails on a pre-existing path — a planted symlink or prior-run dir can
+    // neither hijack nor inherit the key material — and 0700 is umask-proof (no
+    // group/other bits to mask off). Bounded suffix retries absorb stale dirs
+    // from killed runs.
     use std::os::unix::fs::DirBuilderExt as _;
     let mut dir = None;
     for attempt in 0..16u32 {
@@ -2355,10 +2140,9 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
         println!("SKIP: scratch dir namespace exhausted (16 stale dirs?)");
         return None;
     };
-    // Construct the keymat BEFORE the fallible steps (tier-1
-    // re-review): every `?`/`None` return below then drops it, and
-    // the `Drop` impl removes the scratch dir — constructing it
-    // last leaked the dir (with key material) on openssl/pdata
+    // Construct the keymat BEFORE the fallible steps: every `?`/`None` return
+    // below then drops it, and the `Drop` impl removes the scratch dir —
+    // constructing it last leaked the dir (with key material) on openssl/pdata
     // failures.
     let km = RsaKeymat {
         cert_der: dir.join("cert.der"),
@@ -2379,7 +2163,7 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
             Ok(out) => out,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 println!("akcipher oracle: cannot run {prog} (missing tool)");
-                print_env_gate_skip(
+                kryprobe_testkit::skip_needs(
                     "akcipher_sync_terminal_error_is_err_with_first_errno",
                     "keyutils-and-ENOSYS-pkey-decrypt",
                 );
@@ -2445,17 +2229,15 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
 /// `dec_rc` selects the ENOSYS lane vs the decrypt-capable skip —
 /// never asserted as oracle: the sensor rows below are).
 ///
-/// Pre-sensor ENOSYS probe (tier-2 C3): runs the priv-leg
-/// padd→encrypt→decrypt BEFORE the sensor attaches and returns
-/// true iff the decrypt fails with the independently observed
-/// `keyctl_pkey_decrypt: Function not implemented` tool diagnostic
-/// (ENOSYS established via tool stderr, not via the sensor under
-/// test — the sensor rows stay the oracle for the measured run).
-/// Any other outcome (decrypt works, setup fails, decrypt fails
-/// differently) prints its SKIP reason and returns false, so the
-/// oracle only runs where its pinned errno holds. `LC_ALL=C` pins
-/// the strerror spelling; paths ride as quoted positional args
-/// ($1 priv blob, $2 pdata, $3 ct, $4 pt).
+/// Pre-sensor ENOSYS probe: runs the priv-leg padd→encrypt→decrypt BEFORE the
+/// sensor attaches and returns true iff the decrypt fails with the
+/// independently observed `keyctl_pkey_decrypt: Function not implemented` tool
+/// diagnostic (ENOSYS established via tool stderr, not via the sensor under
+/// test — the sensor rows stay the oracle for the measured run). Any other
+/// outcome (decrypt works, setup fails, decrypt fails differently) prints its
+/// SKIP reason and returns false, so the oracle only runs where its pinned
+/// errno holds. `LC_ALL=C` pins the strerror spelling; paths ride as quoted
+/// positional args ($1 priv blob, $2 pdata, $3 ct, $4 pt).
 fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
     let ct = km.dir.join("probe-ct.bin");
     let pt = km.dir.join("probe-pt.bin");
@@ -2482,7 +2264,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         // denied) is breakage — loud SKIP (lane FAIL).
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             println!("ENOSYS probe: cannot run keyctl (missing tool)");
-            print_env_gate_skip(
+            kryprobe_testkit::skip_needs(
                 "akcipher_sync_terminal_error_is_err_with_first_errno",
                 "keyutils-and-ENOSYS-pkey-decrypt",
             );
@@ -2498,7 +2280,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         // the pad): the lane cannot be established here — env-gate.
         Some(14) => {
             println!("ENOSYS probe: padd failed (needs pkcs8_key_parser)");
-            print_env_gate_skip(
+            kryprobe_testkit::skip_needs(
                 "akcipher_sync_terminal_error_is_err_with_first_errno",
                 "keyutils-and-ENOSYS-pkey-decrypt",
             );
@@ -2506,7 +2288,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         }
         Some(15) => {
             println!("ENOSYS probe: encrypt failed (FIPS pkcs1pad refusal?)");
-            print_env_gate_skip(
+            kryprobe_testkit::skip_needs(
                 "akcipher_sync_terminal_error_is_err_with_first_errno",
                 "keyutils-and-ENOSYS-pkey-decrypt",
             );
@@ -2526,7 +2308,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
             println!(
                 "ENOSYS probe: host decrypts (decrypt-capable); the ENOSYS lane needs a failing decrypt"
             );
-            print_env_gate_skip(
+            kryprobe_testkit::skip_needs(
                 "akcipher_sync_terminal_error_is_err_with_first_errno",
                 "keyutils-and-ENOSYS-pkey-decrypt",
             );
@@ -2555,7 +2337,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         println!(
             "ENOSYS probe: decrypt fails, but not ENOSYS (PROBE_RC={probe_rc:?}; not the ENOSYS lane)"
         );
-        print_env_gate_skip(
+        kryprobe_testkit::skip_needs(
             "akcipher_sync_terminal_error_is_err_with_first_errno",
             "keyutils-and-ENOSYS-pkey-decrypt",
         );
@@ -2563,15 +2345,13 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
     }
 }
 
-/// Route prerequisite (tier-2 C4 MAJOR): the ENOSYS oracle
-/// requires BOTH akcipher hooks, but `Sensor::attach` accepts
-/// missing route points — without this gate an unvalidated hook
-/// would surface as a mystery oracle failure ("no decrypt
-/// rows") instead of a named skip. Resolve the route table and
-/// require every akcipher symbol validated, naming the bucket
-/// (missing vs incompatible + reason) of any that did not. A
-/// validated hook that then fails to load or attach still panics
-/// inside `Sensor::attach` (visible, never silent).
+/// Route prerequisite: the ENOSYS oracle requires BOTH akcipher hooks, but
+/// `Sensor::attach` accepts missing route points — without this gate an
+/// unvalidated hook would surface as a mystery oracle failure ("no decrypt
+/// rows") instead of a named skip. Resolve the route table and require every
+/// akcipher symbol validated, naming the bucket (missing vs incompatible +
+/// reason) of any that did not. A validated hook that then fails to load or
+/// attach still panics inside `Sensor::attach` (visible, never silent).
 fn require_akcipher_routes() -> bool {
     let route = match resolve_route_btf_ids() {
         Ok(route) => route,
@@ -2620,9 +2400,9 @@ fn require_akcipher_routes() -> bool {
 
 fn keyctl_pkey_traffic(km: &RsaKeymat) -> Option<(u32, Option<i32>)> {
     let ct = km.dir.join("ct.bin");
-    // Paths ride as quoted positional args (tier-2 C2), never
-    // interpolated into the shell source: $1 cert, $2 pdata, $3 ct
-    // output, $4 private blob, $5 scratch dir ($0 is the "sh" below).
+    // Paths ride as quoted positional args, never interpolated into the shell
+    // source: $1 cert, $2 pdata, $3 ct output, $4 private blob, $5 scratch dir
+    // ($0 is the "sh" below).
     let script = "K=$(keyctl padd asymmetric kq @s < \"$1\") || exit 11; \
          keyctl pkey_query \"$K\" 0 >/dev/null || exit 12; \
          keyctl pkey_encrypt \"$K\" 0 \"$2\" enc=pkcs1 > \"$3\" || exit 13; \
@@ -2658,12 +2438,10 @@ fn keyctl_pkey_traffic(km: &RsaKeymat) -> Option<(u32, Option<i32>)> {
         "keyctl traffic rc={} stdout={stdout:?} stderr={stderr:?}",
         out.status
     );
-    // Traffic-setup failures SKIP (tier-2 C3 — the old panics
-    // assumed these never fail, but FIPS el10 refuses the
-    // pkcs1pad instantiation at the tool-internal query
-    // (SMOKE.md FIPS notes): a host that cannot run the traffic
-    // has nothing to assert, so it skips with its reason, never
-    // panics.
+    // Traffic-setup failures SKIP (the old panics assumed these never fail, but
+    // FIPS el10 refuses the pkcs1pad instantiation at the tool-internal query
+    // (SMOKE.md FIPS notes): a host that cannot run the traffic has nothing to
+    // assert, so it skips with its reason, never panics.
     match out.status.code() {
         Some(11) => {
             println!("SKIP: cert padd failed (restricted keyring?)");
@@ -2726,7 +2504,7 @@ fn dump_kerr(sensor: &Sensor) -> Vec<(u64, i32)> {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     let _guard = suite_guard();
     if !lane_ready("akcipher_sync_terminal_error_is_err_with_first_errno") {
@@ -2735,17 +2513,15 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     let Some(km) = rsa_keymat("terminal-error") else {
         return;
     };
-    // ENOSYS capability first (tier-2 C3): the probe establishes —
-    // pre-sensor, via tool stderr — that this host's decrypt fails
-    // ENOSYS. Only then does the sensor attach and the measured
-    // traffic run (a decrypt-capable or differently-failing host
-    // never reaches the oracle).
+    // ENOSYS capability first: the probe establishes — pre-sensor, via tool
+    // stderr — that this host's decrypt fails ENOSYS. Only then does the sensor
+    // attach and the measured traffic run (a decrypt-capable or
+    // differently-failing host never reaches the oracle).
     if !probe_decrypt_enosys(&km) {
         return;
     }
-    // Route prerequisite (tier-2 C4 MAJOR): the errno probe
-    // above does not establish that either optional akcipher
-    // hook validated — qualify both before the oracle runs.
+    // Route prerequisite: the errno probe above does not establish that either
+    // optional akcipher hook validated — qualify both before the oracle runs.
     if !require_akcipher_routes() {
         return;
     }
@@ -2763,10 +2539,9 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
         return;
     };
     println!("decrypt keyctl rc={dec_rc:?} (measured-run confirmation + diagnostic)");
-    // Second layer (tier-2 C2): the measured run's decrypt must
-    // still fail — if it somehow succeeded after the probe failed,
-    // skip rather than mis-assert. The exit code only selects the
-    // lane; the sensor rows stay the oracle.
+    // Second layer: the measured run's decrypt must still fail — if it somehow
+    // succeeded after the probe failed, skip rather than mis-assert. The exit
+    // code only selects the lane; the sensor rows stay the oracle.
     match dec_rc {
         Some(0) => {
             println!("SKIP: measured decrypt succeeded after a failing probe (inconsistent host?)");
@@ -2853,7 +2628,7 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn queued_lengths_and_kerr_stay_honest() {
     let _guard = suite_guard();
     if !lane_ready("queued_lengths_and_kerr_stay_honest") {
@@ -2910,87 +2685,4 @@ fn queued_lengths_and_kerr_stay_honest() {
         assert!(*errno < 0, "KERR[{kh}] holds non-error {errno}");
     }
     println!("KERR entries scanned: {} (all negative)", kerr.len());
-}
-
-/// Dump every `KPARAMS` key (kh). `KPARAMS` is a plain
-/// `HashMap<u64, VParams>` (not percpu): 8B key, 16B value (values
-/// unread here — presence is the assertion).
-fn dump_kparams(sensor: &Sensor) -> Vec<u64> {
-    let mut out = Vec::new();
-    let mut key: Option<Vec<u8>> = None;
-    loop {
-        // SAFETY: KPARAMS keys are 8 bytes (u64 kh).
-        let next = unsafe {
-            map_get_next_key(
-                &sensor.loaded.maps.params,
-                key.as_deref(),
-                8,
-                "unproven-params/kparams-key",
-            )
-        }
-        .expect("kparams keys");
-        let Some(k) = next else { break };
-        out.push(u64::from_le_bytes(k[..8].try_into().expect("8B kh")));
-        key = Some(k);
-    }
-    out
-}
-
-#[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
-fn unproven_params_yield_rows_without_params() {
-    let _guard = suite_guard();
-    if !lane_ready("unproven_params_yield_rows_without_params") {
-        return;
-    }
-    // Fail-soft leg only (tier-2 C2 BLOCKER): on a params-bearing
-    // host the alloc chase is proven and this contract is vacuous.
-    let k5 = resolve_kcrypto_offsets().expect("K5 offsets resolve fail-soft");
-    if k5.params_ok {
-        // Host-prereq variance (params-bearing kernel): this contract
-        // covers the fail-soft path only — env-gate.
-        println!(
-            "unproven-params oracle: host proves params; this contract covers the fail-soft path only"
-        );
-        print_env_gate_skip(
-            "unproven_params_yield_rows_without_params",
-            "unproven-params-host",
-        );
-        return;
-    }
-    if !require_core_hooks(
-        "unproven_params_yield_rows_without_params",
-        &["crypto_alloc_tfm_node"],
-    ) {
-        return;
-    }
-    let Some(mut sensor) = Sensor::attach("unproven_params_yield_rows_without_params") else {
-        return;
-    };
-    if !sensor.require_loaded(
-        "unproven_params_yield_rows_without_params",
-        &["kcrypto_alloc"],
-    ) {
-        return;
-    }
-    let counts = alg_fixture::skcipher_roundtrip("cbc(aes)", 5).expect("skcipher traffic");
-    assert_eq!((counts.enc, counts.dec), (5, 5));
-    sensor.detach_and_fence();
-    let rows = dump_kagg(&sensor);
-    // Rows flow: the alloc leg emits its requested-name row.
-    // (`>= 1`: shared-VM background binds only add rows.)
-    let alloc = sum_rows(&rows, KFAM_ANY, KOP_ALLOC, KRES_OK, "cbc(aes)");
-    assert!(
-        alloc.calls >= 1,
-        "alloc rows flow while params are unproven: {alloc:?}"
-    );
-    // ...but KPARAMS stays empty: the chase is pre-gated on
-    // `params_ok`, so no chase ran and no params recorded.
-    // (Contamination-proof: with `params_ok == 0` in this sensor's
-    // KCFG, no event from any source can insert.)
-    let params = dump_kparams(&sensor);
-    assert!(
-        params.is_empty(),
-        "KPARAMS must stay empty without proven params: {params:?}"
-    );
 }

@@ -299,7 +299,7 @@ fn libc_calls(code: &str) -> Vec<&str> {
             }
             i = j;
         } else {
-            // T11: advance one CHAR, not one byte — a multibyte char
+            // Advance one CHAR, not one byte — a multibyte char
             // in scanned code (e.g. on a multi-line-string
             // continuation line, which the scrubber reads as code)
             // panicked the old byte-walking slice mid-char. `i` is
@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn scan_survives_multibyte_chars() {
-        // T11: the scrubber ends strings at raw newlines, so a
+        // The scrubber ends strings at raw newlines, so a
         // multi-line const's third+ lines read as code — a multibyte
         // char there reaches the call scan, and the old byte-walking
         // `libc_calls` sliced mid-char and panicked. The scan must

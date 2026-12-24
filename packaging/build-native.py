@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build glibc-independent amd64/x86_64 distribution artifacts from a trusted v4 stage.
+"""Build glibc-independent amd64/x86_64 distribution artifacts from a trusted stage.
 
 Run on the source checkout that produced the stage; do not execute unknown stages.
 No root, postinstall scripts, file capabilities, container engine or network needed.
@@ -19,10 +19,13 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "packaging"
-HOST = ("kryprobe", "kryprobe-workload-helper", "spine_fixture")
+sys.path.insert(0, str(PACK))
+import shell_help
+HOST = ("kryprobe", "kryprobe-workload-helper")
 MUSL_NOTICE = "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
 
 
@@ -35,44 +38,57 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-# Source-controlled, reviewable membership: never ship every file in a
-# checkout or a documentation directory (it may contain local drafts).
-# Keep relative targets valid under /usr/share/doc/kryprobe, including the
-# schema references and the ordinary text of the linked read-only workflow.
+# What users need offline: the pages about using KryProbe, and all schemas. A
+# list by hand, because a checkout can have drafts beside them.
 OPERATOR_DOCS = (
-    "README.md", "CHANGELOG.md", "ROADMAP.md", "SECURITY.md", "docs/commands.md",
-    "docs/decisions/ADR-0015.md", "docs/decisions/ADR-0016.md", "docs/decisions/ADR-0017.md",
-    "docs/decisions/ADR-0018.md", "docs/decisions/ADR-0019.md",
-    "docs/call-origin.md", "docs/dependencies/pins.md", "docs/deployment.md", "docs/interval-capture.md",
-    "docs/json.md", "docs/older-reports.md",
+    "README.md", "CHANGELOG.md", "docs/call-origin.md", "docs/commands.md",
+    "docs/deployment.md", "docs/example.jsonl", "docs/interval-capture.md", "docs/json.md",
     "docs/kcrypto-boot-capture.md", "docs/kcrypto-boot-recipes.md",
     "docs/kcrypto-dracut-module.md", "docs/kcrypto-drbg-field-guide.md",
     "docs/kcrypto-evidence.md", "docs/kcrypto-quickstart.md",
-    "docs/kcrypto-quickstart-v0.5.0.md",
-    "docs/kcrypto-support.md", "docs/policy.md", "docs/release-ledger.md", "docs/runbook.md",
-    "docs/releases/v0.1.0.md", "docs/releases/v0.2.0.md", "docs/releases/v0.3.0.md",
-    "docs/releases/v0.4.0.md", "docs/releases/v0.5.0.md", "docs/releases/v0.5.1.md",
-    "docs/releases/v0.6.0.md", "docs/releases/v0.7.0.md", "docs/releases/v0.8.0.md",
-    "docs/releases/v0.9.0.md", "docs/releases/v0.10.0.md",
-    "docs/releases/v0.11.0.md",
-    "packaging/release/README.md",
-    "schemas/event-v0.schema.json",
-    "schemas/intervals-v1.schema.json", "schemas/intervals-v2.schema.json",
+    "docs/kcrypto-support.md", "docs/older-reports.md", "docs/policy.md",
+    "docs/runbook.md", "docs/versioning.md",
+    "schemas/api-return-session-v1.schema.json", "schemas/api-return-session-v2.schema.json",
+    "schemas/event-v0.schema.json", "schemas/intervals-v1.schema.json",
+    "schemas/intervals-v2.schema.json", "schemas/kcrypto-lifecycle-session-v1.schema.json",
+    "schemas/kcrypto-lifecycle-session-v2.schema.json",
+    "schemas/kcrypto-lifecycle-v1.schema.json", "schemas/kcrypto-lifecycle-v2.schema.json",
     "schemas/library-entry-counts-v1.schema.json",
     "schemas/library-entry-counts-v2.schema.json", "schemas/rng-reference-v1.schema.json",
-    "schemas/workload-metadata-v1.md",
-    "schemas/workload-metadata-v1.schema.json", ".github/workflows/portable.yml",
+    "schemas/workload-metadata-v1.md", "schemas/workload-metadata-v1.schema.json",
+    "schemas/workload-report-v2.schema.json", "schemas/workload-report-v3.schema.json",
+    "schemas/workload-report-v4.schema.json", "schemas/workload-report-v5.schema.json",
+    "schemas/workload-snapshot-v1.schema.json",
 )
+MARKDOWN_LINK = re.compile(r"(?<=\]\()[^)\s]+(?=\))")
 
 
-def copy_operator_docs(dest):
+def with_web_links(text, page, version):
+    """Links to files that are not in the package lead to the web page of this
+    version."""
+    def link(match):
+        target = urlsplit(match[0])
+        if target.scheme or target.netloc or not target.path:
+            return match[0]
+        path = os.path.normpath((Path(page).parent / target.path).as_posix())
+        if not (ROOT / path).exists():
+            raise ValueError(f"{page}: no such file: {match[0]}")
+        if path in OPERATOR_DOCS or path == "schemas":
+            return match[0]
+        return target._replace(scheme="https", netloc="github.com",
+                               path=f"/mingulov/kryprobe/blob/v{version}/{path}").geturl()
+    return MARKDOWN_LINK.sub(link, text)
+
+
+def copy_operator_docs(dest, version):
     for rel in OPERATOR_DOCS:
         src = ROOT / rel
         if not src.is_file() or src.resolve(strict=True) != src:
             raise ValueError(f"missing or non-regular operator document: {rel}")
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, target)
+        text = src.read_text()
+        target.write_text(with_web_links(text, rel, version) if rel.endswith(".md") else text)
 
 
 def populate(stage, vendor, root, version):
@@ -101,7 +117,11 @@ def populate(stage, vendor, root, version):
         f"KryProbe {version}\nSource: https://github.com/mingulov/kryprobe\n"
         "Host code: GPL-3.0-or-later; BPF objects: GPL-2.0-only.\n"
         "Full licenses and bundled dependency notices: /usr/share/licenses/kryprobe/\n")
-    copy_operator_docs(doc)
+    copy_operator_docs(doc, version)
+    for name, text in shell_help.files(stage / "bin/kryprobe", version).items():
+        path = root / "usr/share" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
 
 
 def normalize_notices(licenses, epoch):
@@ -143,8 +163,8 @@ def build(stage, vendor, out):
     # before creating outputs or calling the stage installer.
     run("sh", PACK / "check-static-host.sh", *(stage / "bin" / n for n in HOST))
     manifest = json.loads((stage / "manifest.json").read_text())
-    if manifest.get("kryprobe_release_manifest") != 4:
-        raise ValueError("six-payload stage (manifest v4) required")
+    if manifest.get("kryprobe_release_manifest") != 3:
+        raise ValueError("a stage with manifest v3 is required")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("unsupported package version")
@@ -169,7 +189,7 @@ def build(stage, vendor, out):
         licenses = root / "usr/share/licenses/kryprobe"
         normalize_notices(licenses, epoch)
         # Exact byte payload audit: the existing stage installer checks the
-        # six digests before and after the copy; recheck all three host ELFs.
+        # digests before and after the copy; recheck the host ELFs.
         run("sh", PACK / "check-static-host.sh", *(root / "usr/lib/kryprobe/bin" / n for n in HOST))
         top = tmp / "rpmbuild"
         top.mkdir()
@@ -202,7 +222,7 @@ def build(stage, vendor, out):
         single.chmod(0o755)
         notice = dist / f"kryprobe-{version}-licenses.tar.xz"
         archive_notices(licenses, notice, epoch)
-        # Installable tar keeps the existing name and six-payload layout, but
+        # Installable tar keeps the existing name and layout, but
         # now contains the same checked, glibc-independent hosts as RPM/DEB.
         archive = dist / f"kryprobe-v{version}-linux-x86_64.tar.gz"
         run(sys.executable, "-B", PACK / "build-stage-archive.py",

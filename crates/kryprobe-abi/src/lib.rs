@@ -13,7 +13,7 @@ pub mod kcrypto_ctx;
 pub mod kcrypto_library;
 pub mod kcrypto_lifecycle;
 
-pub use header::{AbiError, RawEventHeader, SpineEvent, split_header};
+pub use header::{AbiError, RawEventHeader, split_header};
 pub use ids::{
     ABI_VERSION, BACKEND_KCRYPTO, BACKEND_OPENSSL, BACKEND_P11, BACKEND_SYNTHETIC, EVENT_BARRIER,
     EVENT_LOSS, EVENT_OBSERVATION, EventKind, SessionCookie,

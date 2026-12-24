@@ -190,12 +190,6 @@ impl Sizes {
     }
 }
 
-/// Length of the keys of a map.
-pub(crate) fn map_key_len(map: &OwnedFd, stage: &str) -> Result<usize, MapOpsError> {
-    let sizes = Sizes::of(map).map_err(|errno| lookup_failed(stage, errno))?;
-    Ok(sizes.key)
-}
-
 fn lookup_failed(stage: &str, errno: i32) -> MapOpsError {
     MapOpsError::LookupFailed {
         stage: stage.to_owned(),
@@ -442,17 +436,17 @@ pub(crate) fn map_delete(map: &OwnedFd, key: &[u8], stage: &str) -> Result<bool,
     }
 }
 
-/// Look up one element with raw key bytes into exactly `value_len`
-/// bytes (K1 Task 2: kcrypto map dumps).
+/// Look up one element with raw key bytes into exactly `value_len` bytes
+/// (kcrypto map dumps).
 ///
 /// # Safety
 ///
 /// The size is checked against that of the map: a wrong one is refused with
 /// `EMSGSIZE`. The caller must pass the map's exact value size (percpu maps:
 /// `round_up(value_size, 8) * possible_cpus()?` — the kernel writes all
-/// possible lanes, including offline CPUs). A topology refusal must
-/// propagate before lookup. An undersized buffer is a kernel heap overwrite (L-SEC-02);
-/// every call site documents its size provenance. Same trust model as
+/// possible lanes, including offline CPUs). A topology refusal must propagate
+/// before lookup. An undersized buffer is a kernel heap overwrite; every call
+/// site documents its size provenance. Same trust model as
 /// [`map_lookup_percpu_sum`].
 pub unsafe fn map_lookup_bytes(
     map: &OwnedFd,

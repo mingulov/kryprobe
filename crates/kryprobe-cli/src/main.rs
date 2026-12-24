@@ -78,11 +78,10 @@ fn stdout_exit(base: i32, failed: Option<&str>, stderr: &mut dyn Write) -> i32 {
     }
 }
 
-/// Main tail (P2r2/R2 seam): the final flush (its failure records
-/// like any write) plus the stdout exit mapping, factored verbatim
-/// from `main` so unit tests can drive it with an injected writer.
-/// `main` calls exactly this — no behavior change (same calls, same
-/// order, generic over the same [`Write`] impl).
+/// Main tail: the final flush (its failure records like any write) plus the
+/// stdout exit mapping, factored verbatim from `main` so unit tests can drive
+/// it with an injected writer. `main` calls exactly this — no behavior change
+/// (same calls, same order, generic over the same [`Write`] impl).
 fn finish<W: Write>(code: i32, stdout: &mut StdoutGuard<W>, stderr: &mut dyn Write) -> i32 {
     // Final flush (its failure records like any write):
     // `process::exit` below skips destructors, so buffered bytes go now.
@@ -199,12 +198,11 @@ mod tests {
         assert!(stderr.is_empty());
     }
 
-    /// P2r2/R2(b): a flush-ONLY failure (writes succeed, the final
-    /// flush fails) exits not-clean with the stdout note. The
-    /// `/dev/full` integration test fails at write time, so it stays
-    /// green when the final flush is removed (Astra's mutation) — this
-    /// injected writer is the only seam that sees the flush. Control:
-    /// a clean writer stays exit 0 with silent stderr.
+    /// A flush-ONLY failure (writes succeed, the final flush fails) exits
+    /// not-clean with the stdout note. The `/dev/full` integration test fails
+    /// at write time, so it stays green when the final flush is removed
+    /// (Astra's mutation) — this injected writer is the only seam that sees the
+    /// flush. Control: a clean writer stays exit 0 with silent stderr.
     #[test]
     fn flush_only_failure_is_not_clean() {
         struct FlushFailing;

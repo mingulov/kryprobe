@@ -31,7 +31,6 @@ use kryprobe_core::workload::{
     ValidityInterval, WorkloadIdentity, WorkloadObservation, WorkloadOrigin, decide_workload_scope,
 };
 use serde_json::{Map, Value};
-use std::io::{Read, Write};
 
 /// Typed decode/replay refusal. Diagnostics are static: counts and rule
 /// names only, never input bytes.
@@ -86,29 +85,6 @@ impl std::fmt::Display for WorkloadDecodeError {
 }
 
 impl std::error::Error for WorkloadDecodeError {}
-
-/// Typed streaming-output failure: encode refusals plus raw I/O errors
-/// with their original [`std::io::ErrorKind`] preserved (callers match
-/// on [`std::io::ErrorKind::BrokenPipe`], `StorageFull`, `WriteZero`,
-/// and flush failures distinctly).
-#[derive(Debug)]
-pub enum WorkloadWriteError {
-    /// The report refused to encode (budget or shape).
-    Encode(WorkloadBuildError),
-    /// The underlying writer failed (kind preserved).
-    Io(std::io::Error),
-}
-
-impl std::fmt::Display for WorkloadWriteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Encode(err) => write!(f, "report encode failed: {err}"),
-            Self::Io(err) => write!(f, "report output failed: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for WorkloadWriteError {}
 
 // ---------------------------------------------------------------------------
 // Wire literals (one direction each; the frozen validator is the checker
@@ -552,7 +528,7 @@ impl WorkloadReport {
                 "correlation": coverage_wire(self.coverage.correlation),
             },
         });
-        // P2C: v3 windows encode state-only (frozen bytes); v4
+        // V3 windows encode state-only (frozen bytes); v4
         // windows encode the full measured window plus the paired
         // readiness carry-over (both present or both absent).
         if let Some(window) = &self.window {
@@ -613,17 +589,6 @@ impl WorkloadReport {
         }
         Ok(bytes)
     }
-
-    /// Write the v2 bytes to `writer` (`write_all` + `flush`): every I/O
-    /// failure — short writes, EPIPE, flush failure, disk full —
-    /// surfaces as [`WorkloadWriteError::Io`] with its kind intact. A
-    /// returned `Err` means the output is NOT a clean terminal result.
-    pub fn write_json_to(&self, mut writer: impl Write) -> Result<(), WorkloadWriteError> {
-        let bytes = self.to_json_bytes().map_err(WorkloadWriteError::Encode)?;
-        writer.write_all(&bytes).map_err(WorkloadWriteError::Io)?;
-        writer.flush().map_err(WorkloadWriteError::Io)?;
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -660,24 +625,6 @@ pub fn report_from_bytes(bytes: &[u8]) -> Result<WorkloadReport, WorkloadDecodeE
         });
     }
     convert_validated(&value)
-}
-
-/// Decode one report from a reader (replay over a stream): at most
-/// `MAX_REPORT_V2_BYTES + 1` bytes are ever buffered, so an unbounded or
-/// hostile stream refuses with [`WorkloadDecodeError::TooLarge`] instead
-/// of exhausting memory. Truncated streams refuse as [`Malformed`](WorkloadDecodeError::Malformed)
-/// (broken syntax) or [`SchemaDefects`](WorkloadDecodeError::SchemaDefects)
-/// (valid JSON missing required keys) — never a partial report.
-pub fn report_from_reader(reader: impl Read) -> Result<WorkloadReport, WorkloadDecodeError> {
-    let mut bounded = reader.take(MAX_REPORT_V2_BYTES as u64 + 1);
-    let mut bytes = Vec::new();
-    bounded
-        .read_to_end(&mut bytes)
-        .map_err(|_| WorkloadDecodeError::Unreadable)?;
-    if bytes.len() > MAX_REPORT_V2_BYTES {
-        return Err(WorkloadDecodeError::TooLarge);
-    }
-    report_from_bytes(&bytes)
 }
 
 /// Parse a digit-string magnitude.

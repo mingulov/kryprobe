@@ -173,14 +173,13 @@ pub fn assemble_api_session(
             rows.push(base);
             continue;
         }
-        // Torn-boundary clamp: the mid-session boundary read may
-        // overcount an in-flight row (per-CPU fold race), but the
-        // quiescent terminal is truth — pre-live never exceeds it.
-        // Cross-surface note (tier-1 finding 2): under such a tear
-        // v1 clamps the whole (kh,tgid) group to pre-live while the
-        // workload split keeps fully-measured rows measured — the
-        // two surfaces can diverge by the torn delta. Bounded by the
-        // documented race; legs are idle-exact.
+        // Torn-boundary clamp: the mid-session boundary read may overcount an
+        // in-flight row (per-CPU fold race), but the quiescent terminal is
+        // truth — pre-live never exceeds it. Cross-surface note: under such a
+        // tear v1 clamps the whole (kh,tgid) group to pre-live while the
+        // workload split keeps fully-measured rows measured — the two surfaces
+        // can diverge by the torn delta. Bounded by the documented race; legs
+        // are idle-exact.
         let pre = boundary
             .get(&(terminal.kh, terminal.tgid))
             .copied()

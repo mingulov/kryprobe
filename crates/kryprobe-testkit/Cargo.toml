@@ -2,13 +2,13 @@
 [package]
 name = "kryprobe-testkit"
 version.workspace = true
+publish.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
 libc = "0.2"
-serde_json = "1"
 
 [dev-dependencies]
 kryprobe-abi.workspace = true

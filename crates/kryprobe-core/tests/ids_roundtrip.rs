@@ -4,7 +4,7 @@
 
 use kryprobe_core::ids::{
     CorrelationId, IdParseError, ImplementationId, ObjectId, ObservationId, PlanGeneration,
-    ProcessGeneration, SessionId, TargetId,
+    SessionId, TargetId,
 };
 use std::str::FromStr;
 
@@ -17,10 +17,6 @@ fn ids_display_and_parse_roundtrip() {
     assert_eq!(ObservationId::new(5).to_string(), "observation:5");
     assert_eq!(CorrelationId::new(6).to_string(), "correlation:6");
     assert_eq!(PlanGeneration::new(7).to_string(), "plan_generation:7");
-    assert_eq!(
-        ProcessGeneration::new(8).to_string(),
-        "process_generation:8"
-    );
 
     assert_eq!(SessionId::from_str("session:1"), Ok(SessionId::new(1)));
     assert_eq!(TargetId::from_str("target:2"), Ok(TargetId::new(2)));
@@ -40,10 +36,6 @@ fn ids_display_and_parse_roundtrip() {
     assert_eq!(
         PlanGeneration::from_str("plan_generation:7"),
         Ok(PlanGeneration::new(7))
-    );
-    assert_eq!(
-        ProcessGeneration::from_str("process_generation:8"),
-        Ok(ProcessGeneration::new(8))
     );
 }
 
@@ -80,7 +72,7 @@ fn ids_reject_bad_shapes() {
     assert!(PlanGeneration::from_str("plan_generation:01").is_err());
     assert_eq!(SessionId::from_str("session:0"), Ok(SessionId::new(0)));
     assert_eq!(TargetId::from_str("target:0"), Ok(TargetId::new(0)));
-    assert!(ProcessGeneration::from_str("process_generation:xyz").is_err());
+    assert!(PlanGeneration::from_str("plan_generation:xyz").is_err());
     assert!(serde_json::from_str::<ObjectId>("\"nope\"").is_err());
     assert!(serde_json::from_str::<ObservationId>("42").is_err());
 

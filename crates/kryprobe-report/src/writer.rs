@@ -10,22 +10,17 @@ use crate::{
     KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_SESSION_V2, KCRYPTO_LIFECYCLE_V1,
     KCRYPTO_LIFECYCLE_V2,
 };
-use kryprobe_core::synthetic::STEP_NS;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The clock step from one record to the next.
+const STEP_NS: u64 = 1_000;
+
 /// Writer defects: Rust-only values with no frozen wire spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportError {
-    /// `BackendId::Synthetic` never serializes (schema has no spelling).
-    SyntheticBackend,
-    /// `NativeResult::Synthetic` never serializes either: it is test-only
-    /// (the driver test double emits it), and stamping `synthetic` into a
-    /// real backend's `native_namespace` would launder harness output as
-    /// native evidence.
-    SyntheticResult,
     /// `EvidencePhase::Succeeded` is derived in Rust, never on the wire.
     SucceededPhase,
     /// `child_exit_code` must be 0–255 or null.
@@ -42,7 +37,7 @@ pub enum ReportError {
         detail: String,
     },
     /// Live export saw an observation without a supported capture
-    /// profile: no honest boundary mapping exists (F01).
+    /// profile: no honest boundary mapping exists.
     UnsupportedCaptureProfile {
         /// Profile value found, or `"<missing>"`.
         profile: String,
@@ -67,10 +62,6 @@ pub enum ReportError {
 impl std::fmt::Display for ReportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SyntheticBackend => write!(f, "synthetic backend has no wire spelling"),
-            Self::SyntheticResult => {
-                write!(f, "synthetic native result has no wire spelling")
-            }
             Self::SucceededPhase => write!(f, "succeeded phase never serializes"),
             Self::ExitCodeOutOfRange(code) => write!(f, "exit code {code} out of range 0-255"),
             Self::SignalOutOfRange(sig) => write!(f, "signal {sig} out of range 1-128"),
@@ -176,7 +167,7 @@ impl JsonlWriter {
         self.out
     }
 
-    /// Appends one record; stamp advances the clock by [`STEP_NS`].
+    /// Appends one record; stamp advances the clock by `STEP_NS`.
     /// Serialization failure is a typed [`ReportError`], never a panic:
     /// a failed emit appends nothing, so the stream stays well-formed.
     pub(crate) fn emit<P: Serialize>(
@@ -219,8 +210,8 @@ pub enum SessionWriteError {
     AlreadyStarted,
     /// A record was emitted after the receipt (the receipt is last).
     Finished,
-    /// `session_start` was offered a payload schema other than the
-    /// supported payload-v1/payload-v2 pins (tier-2 U2).
+    /// `session_start` was offered a payload schema other than the supported
+    /// payload-v1/payload-v2 pins.
     UnsupportedPayloadSchema,
     /// An observation's `record` fails payload validation or
     /// contradicts the stream's pinned payload schema (nested
@@ -429,10 +420,9 @@ impl SessionWriter {
         if self.started {
             return Err(SessionWriteError::AlreadyStarted);
         }
-        // Tier-2 U2: the payload pin versions the envelope —
-        // payload-v1 rides envelope v1 (the released pairing),
-        // payload-v2 rides envelope v2. Anything else refuses
-        // before the stream opens.
+        // The payload pin versions the envelope — payload-v1 rides envelope v1
+        // (the released pairing), payload-v2 rides envelope v2. Anything else
+        // refuses before the stream opens.
         let (envelope_schema, pin) = match payload_schema {
             KCRYPTO_LIFECYCLE_V1 => (KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1),
             KCRYPTO_LIFECYCLE_V2 => (KCRYPTO_LIFECYCLE_SESSION_V2, KCRYPTO_LIFECYCLE_V2),
@@ -793,7 +783,7 @@ mod tests {
 
     #[test]
     fn atomic_writer_skips_dest_equal_candidate() {
-        // A7: a candidate equal to the destination basename is
+        // A candidate equal to the destination basename is
         // skipped without an open attempt — otherwise an absent
         // destination would expose in-progress bytes AT the
         // destination. The skip consumes no retry budget: exactly a
@@ -827,7 +817,7 @@ mod tests {
 
     #[test]
     fn atomic_writer_failed_open_unlinks_nothing() {
-        // A7: cleanup arms only after `create_new` succeeds — a
+        // Cleanup arms only after `create_new` succeeds — a
         // colliding pre-existing entry survives (bounded retry moves
         // on) instead of being unlinked by the error path.
         let _guard = COUNTER_TEST_LOCK.lock().unwrap();

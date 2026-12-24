@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Facet inspect on own pid matches /proc/self/exe; dead pid is TargetGone.
+//! Inspecting the own pid matches /proc/self/exe; dead pid is TargetGone.
 
 use std::os::unix::fs::MetadataExt;
 
-use kryprobe_core::authority::TargetInspectionAuthority;
-use kryprobe_privilege::{InspectError, LocalPrivilegedAuthority};
+use kryprobe_privilege::inspect::{InspectError, inspect_pid};
 
 #[test]
 fn inspect_self_matches_proc_self_exe() {
     let pid = std::process::id();
-    let snap = match LocalPrivilegedAuthority.inspect(pid) {
+    let snap = match inspect_pid(pid) {
         Ok(snap) => snap,
-        Err(err) => panic!("facet inspect(self) must succeed: {err}"),
+        Err(err) => panic!("inspect(self) must succeed: {err}"),
     };
     assert_eq!(snap.pid, pid);
     assert!(snap.starttime > 0, "starttime must be nonzero");
@@ -34,10 +33,7 @@ fn inspect_dead_pid_is_target_gone() {
     let pid = child.id();
     child.wait().expect("wait for true helper");
     assert!(
-        matches!(
-            LocalPrivilegedAuthority.inspect(pid),
-            Err(InspectError::TargetGone)
-        ),
+        matches!(inspect_pid(pid), Err(InspectError::TargetGone)),
         "reaped pid {pid} must be TargetGone"
     );
 }

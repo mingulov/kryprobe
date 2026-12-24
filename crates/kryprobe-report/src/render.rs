@@ -94,7 +94,7 @@ pub(crate) struct Summary {
     min_clock: Option<u64>,
     max_clock: Option<u64>,
     phases: [u64; PHASES.len()],
-    /// Scripted `synthetic_observation` phase counts (B7): counted
+    /// Scripted `synthetic_observation` phase counts: counted
     /// alongside but never merged into the observed-operation counts.
     synthetic: [u64; PHASES.len()],
     gaps: [DimStat; table::SCHEMA_DIMS.len()],
@@ -328,7 +328,7 @@ impl Summary {
                     lines.push(format!("phase {phase}: {count} observations"));
                 }
             }
-            // B7: the scripted-phase block renders only when the stream
+            // The scripted-phase block renders only when the stream
             // carried synthetic observations, so zero-synthetic streams
             // stay byte-identical (goldens safe). Nonzero phases only:
             // a bare `0` here would violate the R-024 zero wording.
@@ -427,12 +427,11 @@ fn is_unprintable(c: char) -> bool {
             | '\u{e0000}'..='\u{e007f}')
 }
 
-/// Sanitizes one human-table cell (L-SEC-01): kernel-sourced strings
-/// (`comm`, algorithm/driver/family names) and stored files can carry
-/// bytes that inject terminal escapes, split table rows or reorder the
-/// line — every such character renders as `?`. Other Unicode passes
-/// through; JSON output is unaffected (`serde_json` escapes by
-/// construction).
+/// Sanitizes one human-table cell: kernel-sourced strings (`comm`,
+/// algorithm/driver/family names) and stored files can carry bytes that inject
+/// terminal escapes, split table rows or reorder the line — every such
+/// character renders as `?`. Other Unicode passes through; JSON output is
+/// unaffected (`serde_json` escapes by construction).
 #[must_use]
 pub fn sanitize_cell(cell: &str) -> String {
     cell.chars()

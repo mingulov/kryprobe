@@ -54,12 +54,11 @@ pub(crate) fn check_reachable(
             stack.push(i + 2);
             continue;
         }
-        // Conditional jumps share one edge shape (fallthrough +
-        // off-target), so the whole family rides one arm per class:
-        // JEQ/JGT/JGE/JSET/JNE/JSGT/JSGE (0x10–0x70) plus
-        // JLT/JLE/JSLT/JSLE (0xa0–0xd0 — R6-M1: aya's `_str`
-        // bounds check emits JSLT_X, which LLVM never emitted for
-        // this codebase before).
+        // Conditional jumps share one edge shape (fallthrough + off-target), so
+        // the whole family rides one arm per class:
+        // JEQ/JGT/JGE/JSET/JNE/JSGT/JSGE (0x10–0x70) plus JLT/JLE/JSLT/JSLE
+        // (0xa0–0xd0: aya's `_str` bounds check emits JSLT_X, which LLVM never
+        // emitted for this codebase before).
         match (insn.code & 0x07, insn.code & 0xf0) {
             (0x05, 0x00) => push_target(name, &mut stack, n, i, i64::from(insn.off))?,
             (0x05, 0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x60 | 0x70 | 0xa0 | 0xb0 | 0xc0 | 0xd0) => {
@@ -249,12 +248,10 @@ mod tests {
 
     #[test]
     fn full_conditional_family_is_reachable() {
-        // R6-M1: JLT/JLE/JSLT/JSLE (0xa0–0xd0) share the
-        // fallthrough + off-target edge shape (aya's `_str`
-        // bounds check emits JSLT_X: 0xcd). R7-m2: each path ends
-        // at its OWN exit — the taken target must not be
-        // fallthrough-reachable, or a missing taken edge would
-        // still pass.
+        // JLT/JLE/JSLT/JSLE (0xa0–0xd0) share the fallthrough + off-target edge
+        // shape (aya's `_str` bounds check emits JSLT_X: 0xcd). R7-m2: each
+        // path ends at its OWN exit — the taken target must not be
+        // fallthrough-reachable, or a missing taken edge would still pass.
         for code in [0xa5u8, 0xb5, 0xc5, 0xd5, 0xad, 0xbd, 0xcd, 0xdd] {
             let stream = vec![insn(code, 0, 1, 0), EXIT, EXIT];
             assert!(

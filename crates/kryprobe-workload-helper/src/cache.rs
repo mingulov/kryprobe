@@ -569,45 +569,27 @@ mod tests {
         assert_eq!(cache.oldest_outcome().expect("oldest").at_ns, 10);
     }
 
+    /// At the limit is still valid, one more is not, and a clock that goes
+    /// back counts as expired.
     #[test]
-    fn local_comparisons_agree_with_frozen_helpers() {
-        use kryprobe_core::workload::{
-            cache_entry_expired, check_cache_budget, check_tombstone_budget, deadline_exceeded,
-        };
-        // Boundary sweep: exact, over-by-one, backwards, and extremes.
-        for (start, now, span) in [
-            (100u64, 100u64, 50u64),
-            (100, 150, 50),
-            (100, 151, 50),
-            (200, 100, 50),
-            (0, u64::MAX, u64::MAX),
-            (u64::MAX, u64::MAX, 0),
-            (0, 0, 0),
-            (5, 5, 0),
+    fn times_expire_after_their_limit() {
+        for (start, now, limit, over) in [
+            (100u64, 100u64, 50u64, false),
+            (100, 150, 50, false),
+            (100, 151, 50, true),
+            (200, 100, 50, true),
+            (0, u64::MAX, u64::MAX, false),
+            (5, 5, 0, false),
         ] {
             assert_eq!(
-                entry_expired(start, now, span),
-                cache_entry_expired(start, now, span),
-                "ttl ({start},{now},{span})"
+                entry_expired(start, now, limit),
+                over,
+                "{start} {now} {limit}"
             );
             assert_eq!(
-                span_elapsed(start, now, span),
-                deadline_exceeded(start, now, span),
-                "deadline ({start},{now},{span})"
-            );
-        }
-        // Pre-insert fullness (`len >= MAX` refuses) agrees with the
-        // frozen post-count guard (`len + 1` over budget refuses).
-        for count in [0, 1, 255, 256, 257, 1024] {
-            assert_eq!(
-                count >= MAX_RESOLVER_CACHE_ENTRIES,
-                check_cache_budget(count + 1).is_err(),
-                "cache budget {count}"
-            );
-            assert_eq!(
-                count >= MAX_RESOLVER_TOMBSTONES,
-                check_tombstone_budget(count + 1).is_err(),
-                "tombstone budget {count}"
+                span_elapsed(start, now, limit),
+                over,
+                "{start} {now} {limit}"
             );
         }
     }

@@ -297,6 +297,22 @@ pub fn be_brief() {
     BRIEF.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Lines and columns of the terminal that standard output is, or `None` when it
+/// is none.
+#[must_use]
+pub fn terminal_size() -> Option<(usize, usize)> {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the kernel writes one `winsize` there.
+    let done = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) };
+    (done == 0 && size.ws_row > 0 && size.ws_col > 0)
+        .then(|| (size.ws_row.into(), size.ws_col.into()))
+}
+
 /// Whether [`be_brief`] was called.
 #[must_use]
 pub fn is_brief() -> bool {
@@ -385,15 +401,14 @@ pub fn parse_fdinfo_mnt_id(text: &str) -> Option<u32> {
 /// The CLI owns no `libc` (ADR-0002 Rule B), so the `O_PATH` open lives
 /// here behind this plain call.
 ///
-/// Why `thread-self`, not `self` (RR11 F1): `/proc/self` resolves via
-/// the thread-group leader's descriptor table, so after a worker
-/// `unshare(CLONE_FILES)` this helper's freshly opened fd number would
-/// resolve in the WRONG table (reproduced live: the leader's fd N named
-/// the `/proc` mount while the worker's fd N named `/` — both rows
-/// present, so the precheck would accept the wrong root). `thread-self`
-/// names the calling thread's own table — identical in single-threaded
-/// use, correct after a split (exists since Linux 3.17, below our
-/// floor, so no fallback).
+/// Why `thread-self`, not `self`: `/proc/self` resolves via the thread-group
+/// leader's descriptor table, so after a worker `unshare(CLONE_FILES)` this
+/// helper's freshly opened fd number would resolve in the WRONG table
+/// (reproduced live: the leader's fd N named the `/proc` mount while the
+/// worker's fd N named `/` — both rows present, so the precheck would accept
+/// the wrong root). `thread-self` names the calling thread's own table —
+/// identical in single-threaded use, correct after a split (exists since Linux
+/// 3.17, below our floor, so no fallback).
 ///
 /// Trigger-free within the proven topologies: automounts on `/`,
 /// standard proc layout. The `O_PATH` open of `/` names no child (the
@@ -615,9 +630,9 @@ mod tests {
 
     #[test]
     fn fdinfo_mnt_id_parses_known_bodies() {
-        // RR10 F1 seam: the parser takes the `mnt_id:` line's value and
-        // refuses everything else (missing line, garbage value, empty
-        // body — callers fail closed on `None`).
+        // Seam: the parser takes the `mnt_id:` line's value and refuses
+        // everything else (missing line, garbage value, empty body — callers
+        // fail closed on `None`).
         assert_eq!(
             parse_fdinfo_mnt_id("pos:\t0\nflags:\t012000000\nmnt_id:\t45\nino:\t256\n"),
             Some(45)
@@ -630,11 +645,10 @@ mod tests {
 
     #[test]
     fn process_root_mnt_id_names_a_live_mountinfo_row() {
-        // RR10 F1 live seam: the process's own root mount ID parses and
-        // names a row of its own `/proc/self/mountinfo` (the held root's
-        // mount is always a namespace member — a no-match would fail the
-        // boot leg closed, so this pins the seam against that fate on a
-        // healthy host).
+        // Live seam: the process's own root mount ID parses and names a row of
+        // its own `/proc/self/mountinfo` (the held root's mount is always a
+        // namespace member — a no-match would fail the boot leg closed, so this
+        // pins the seam against that fate on a healthy host).
         let mnt_id = process_root_mnt_id().expect("the root mnt_id reads");
         let table = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo reads");
         assert!(
@@ -662,16 +676,14 @@ mod tests {
 
     #[test]
     fn process_root_mnt_id_survives_split_fd_table() {
-        // RR11 F1 live proof: `/proc/self/fdinfo` resolves via the
-        // thread-group leader's descriptor table, so after a worker
-        // `unshare(CLONE_FILES)` the helper's freshly opened `/` fd
-        // number resolves in the WRONG table. This test arranges a
-        // live fd-number collision — the worker's fd Z names `/`
-        // while the shared table's fd Z names a `/proc` file (a
-        // different mount) — and pins that the helper returns the
-        // true root mount ID sampled before the split.
-        // `CLONE_FILES` unshare is unprivileged, so this passes live,
-        // not merely by construction.
+        // Live proof: `/proc/self/fdinfo` resolves via the thread-group
+        // leader's descriptor table, so after a worker `unshare(CLONE_FILES)`
+        // the helper's freshly opened `/` fd number resolves in the WRONG
+        // table. This test arranges a live fd-number collision — the worker's
+        // fd Z names `/` while the shared table's fd Z names a `/proc` file (a
+        // different mount) — and pins that the helper returns the true root
+        // mount ID sampled before the split. `CLONE_FILES` unshare is
+        // unprivileged, so this passes live, not merely by construction.
         let expected = process_root_mnt_id().expect("the root mnt_id reads");
 
         // The collision file must live on a mount OTHER than `/`,

@@ -3,22 +3,17 @@
 //! of the API-return sensor. No context reads, perf/ring events or stored pins.
 mod counter;
 mod targets;
-use crate::attach::{AttachError, OwnedLink, attach_group_tracing, attach_kprobe};
+use crate::attach::{AttachError, OwnedLink, attach_kprobe, attach_tracing};
 use crate::bpfloader::progload::{prog_load_fentry_raw, prog_load_kprobe_raw};
 use crate::bpfloader::{insns_to_bytes, mapcreate::map_create_raw};
 use crate::btf::{Btf, SplitBtf};
-use crate::btf_resolve::{BtfError, find_btf_where, system_object};
+use crate::btf_resolve::{BtfError, find_btf_where};
 use crate::fd::OwnedFd;
-use crate::local::LocalPrivilegedAuthority;
 use crate::mapops::{map_lookup_bytes, percpu_buffer_len};
 use crate::probe::bpf_sys::{
     BPF_TRACE_FENTRY, BPF_TRACE_KPROBE_MULTI, fd_or_errno, load_prog_fd, obj_get_info,
 };
 use crate::probe_kind::{self, ProbeKind};
-use kryprobe_core::ProgramId;
-use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
-use kryprobe_core::ids::PlanGeneration;
-use kryprobe_core::plan::TargetScope;
 use serde_json::{Value, json};
 use std::time::Instant;
 use targets::{SCATTERLIST, TARGETS, Target};
@@ -230,25 +225,9 @@ fn attach(mut loaded: Loaded, epoch: Instant) -> Result<Attached> {
     })
 }
 fn attach_one(loaded: Loaded, epoch: Instant) -> Result<Attached> {
-    let generation = PlanGeneration::new(1);
-    let range = CookieAllocator::new(generation)
-        .allocate(1)
-        .map_err(|_| Refusal::new("scope_refused"))?;
-    let group = LinkGroup::from_range(
-        system_object(),
-        ProgramId::KCryptoLibraryCount,
-        TargetScope::System,
-        true,
-        range,
-    );
     let attached_from = stamp(epoch);
     let link = match loaded.kind {
-        ProbeKind::Trampoline => attach_group_tracing(
-            &group,
-            &GenerationGuard { generation },
-            &loaded.prog,
-            BPF_TRACE_FENTRY,
-        ),
+        ProbeKind::Trampoline => attach_tracing(&loaded.prog, BPF_TRACE_FENTRY),
         ProbeKind::Session | ProbeKind::Entry => {
             attach_kprobe(&loaded.prog, BPF_TRACE_KPROBE_MULTI, loaded.symbol)
         }
@@ -356,26 +335,23 @@ fn resolve_and_attach(
         .map(|loaded| attach(loaded?, epoch))
         .collect())
 }
-impl LocalPrivilegedAuthority {
-    /// Start only compiled-in count witnesses. No path, target, token,
-    /// program bytes or attach address can be supplied by the caller.
-    pub fn start_library_counts(&self, set: LibrarySet, requested: CountSeconds) -> LibraryWindow {
-        let epoch = Instant::now();
-        let mut modules = Modules::new();
-        let rows = resolve_and_attach(set.targets(), epoch, &mut modules)
-            .unwrap_or_else(|e| set.targets().iter().map(|_| Err(e)).collect());
-        let unloaded = modules
-            .iter()
-            .filter(|(_, module)| matches!(module, Ok(None)))
-            .map(|(name, _)| *name)
-            .collect();
-        LibraryWindow {
-            set,
-            requested,
-            epoch,
-            rows,
-            unloaded,
-        }
+/// Starts counting a set of functions.
+pub fn start_library_counts(set: LibrarySet, requested: CountSeconds) -> LibraryWindow {
+    let epoch = Instant::now();
+    let mut modules = Modules::new();
+    let rows = resolve_and_attach(set.targets(), epoch, &mut modules)
+        .unwrap_or_else(|e| set.targets().iter().map(|_| Err(e)).collect());
+    let unloaded = modules
+        .iter()
+        .filter(|(_, module)| matches!(module, Ok(None)))
+        .map(|(name, _)| *name)
+        .collect();
+    LibraryWindow {
+        set,
+        requested,
+        epoch,
+        rows,
+        unloaded,
     }
 }
 impl std::fmt::Debug for LibraryWindow {
@@ -522,7 +498,7 @@ mod tests {
             let (rl, link) = pipe_fd();
             let a = Attached {
                 map,
-                _link: OwnedLink::from_fd(link),
+                _link: OwnedLink(link),
                 origin: "vmlinux",
                 attached_from: 0,
                 attached_by: 0,
@@ -573,7 +549,7 @@ mod tests {
         let rows = set.targets().iter().map(|target| {
             outcome(target).map(|()| Attached {
                 map: pipe_fd().1,
-                _link: OwnedLink::from_fd(pipe_fd().1),
+                _link: OwnedLink(pipe_fd().1),
                 origin: "vmlinux",
                 attached_from: 0,
                 attached_by: 0,

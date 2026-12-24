@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 [package]
 name = "bpf-kcrypto"
-# Own `[workspace]` below: cannot inherit from the parent workspace
-# (BP-L4). `version` must equal `[workspace.package]` version
-# (enforced by `xtask check`'s manifest gate). No `rust-version`:
+# Own `[workspace]` below: cannot inherit from the parent workspace.
+# No `rust-version`:
 # this crate builds only under the pinned nightly (rust-toolchain.toml).
 # NOTE: `kryprobe-bpf-shared` below is used by kcrypto.rs for the
 # shared verdict decisions (`classify_sync_ret`, `nbytes_for_res`,
@@ -11,7 +10,8 @@ name = "bpf-kcrypto"
 # GPL-2.0-only like this crate (tier-2 C3 license MAJOR —
 # owner-approved option A): depending on GPL-3.0 `kryprobe-abi`
 # here would inline GPL-3 code into a GPL-2.0-only object.
-version = "0.11.0"
+version = "0.0.0"
+publish = false
 edition = "2024"
 # Intentional GPL-2.0-only (not the host GPL-3.0-or-later):
 # kernel-loadable objects need GPL-2.0 license compatibility.

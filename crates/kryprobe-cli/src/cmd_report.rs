@@ -12,8 +12,8 @@
 use crate::args::{FilterArgs, ReportFormat};
 use crate::args_sub::{output_paths_dependent, same_output_file};
 use crate::live::{
-    DEFAULT_TICK_MS, LIVE_SOURCE, LiveConfig, LiveError, LiveOutcome, emit_stdout_text,
-    run_live_capture, run_live_capture_with_canary,
+    DEFAULT_TICK_MS, LiveConfig, LiveError, LiveOutcome, emit_stdout_text, run_live_capture,
+    run_live_capture_with_canary,
 };
 use crate::request_filter::{
     EVIDENCE_VERSION, apply_request_filter, context_filter, push_filter_counters,
@@ -542,13 +542,12 @@ pub(crate) fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
     }
 }
 
-/// Renders the `--exclude-selftest` totals line: excluded rows/calls
-/// plus the `raw = visible + excluded` identity over the keyed who
-/// population. The totals are pre-submitter-selection (a later PID,
-/// UID, or comm selector can hide more rows — P2D fix1, tier-2
-/// finding 4). P2W: the flag requires the gate, so an ungated
-/// render never reaches this line (the finish refuses first —
-/// nothing proven means nothing hid, loudly).
+/// Renders the `--exclude-selftest` totals line: excluded rows/calls plus the
+/// `raw = visible + excluded` identity over the keyed who population. The
+/// totals are pre-submitter-selection (a later PID, UID, or comm selector can
+/// hide more rows). P2W: the flag requires the gate, so an ungated render never
+/// reaches this line (the finish refuses first — nothing proven means nothing
+/// hid, loudly).
 fn render_excluded_line(totals: &SelftestExclusion) -> String {
     format!(
         "excluded selftest: rows={} calls={} (raw {} = visible {} + excluded {}; pre-submitter-selection)\n",
@@ -896,11 +895,10 @@ fn render_report_json_with_privacy(
     } else {
         "partial"
     };
-    // Lifecycle rows project to the standalone payload object
-    // (validated, fail-closed): the report carries exactly the
-    // schema keys (the six required under payload-v1, plus
-    // submit-pinned evidence words under payload-v2 when
-    // projected — tier-2 U2), never the live dispatch envelope.
+    // Lifecycle rows project to the standalone payload object (validated,
+    // fail-closed): the report carries exactly the schema keys (the six
+    // required under payload-v1, plus submit-pinned evidence words under
+    // payload-v2 when projected), never the live dispatch envelope.
     let mut observations = outcome.observations.clone();
     if !expose_stack_ips {
         crate::privacy::redact_stack_ips(&mut observations);
@@ -948,7 +946,7 @@ fn render_report_json_with_privacy(
             buf.extend_from_slice(b"\"");
         }
     }
-    // T07-R2-09: the ledger's enrichment verdict rides the JSON
+    // The ledger's enrichment verdict rides the JSON
     // report — available/unavailable/not-attempted, never dropped.
     buf.extend_from_slice(b",\"enrichment\":");
     match &outcome.enrichment {
@@ -972,7 +970,7 @@ fn render_report_json_with_privacy(
     buf.extend_from_slice(b"\",\"missing\":");
     serde_json::to_writer(&mut buf, &missing)
         .map_err(|err| format!("defect: verdict dims do not serialize: {err}"))?;
-    // P2D: SIGINT is a verdict word (a clean partial and an
+    // SIGINT is a verdict word (a clean partial and an
     // interrupted window both read `partial` + exit 3 — the
     // `interrupted` word plus `capture_window.stop_reason` tell
     // them apart).
@@ -1014,11 +1012,11 @@ fn render_report_json_with_privacy(
             buf.extend_from_slice(b"}");
         }
     }
-    // P2D: `--exclude-selftest` totals ride the doc they filter
+    // `--exclude-selftest` totals ride the doc they filter
     // (absent without the flag): excluded rows/calls plus the
     // `raw = visible + excluded` identity over the keyed who
     // population, so a filtered render stays auditable.
-    // P2W: gated renders bind the doc to its raw session/v1 (the
+    // Gated renders bind the doc to its raw session/v1 (the
     // `--session-out` bytes share the session id) and label the
     // observations all-session (terminal cumulatives — pre-live
     // included; measured claims live in the v1 measured rows, never
@@ -1131,11 +1129,10 @@ pub fn render_lifecycle_session_with_id(
             detail: other.to_string(),
         },
     };
-    // Project first (tier-2 U2): the stream pin versions the
-    // envelope, so the payload version must be chosen before
-    // session_start. Any enriched record pins the stream to
-    // payload-v2 (envelope v2); bare six-key records upgrade by
-    // const alone (still valid v2 — evidence words stay absent).
+    // Project first: the stream pin versions the envelope, so the payload
+    // version must be chosen before session_start. Any enriched record pins the
+    // stream to payload-v2 (envelope v2); bare six-key records upgrade by const
+    // alone (still valid v2 — evidence words stay absent).
     let mut projected_records = Vec::new();
     for obs in &outcome.observations {
         let projected = match lifecycle_payload(obs) {
@@ -1231,23 +1228,20 @@ fn finish_report_workload(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    // Tier-2 P2W finding 2 (narrowed by M10): attribution
-    // unavailable on a decided gated session (the post-finish
-    // `KCTX` walk refused behind a pending/unproven fence — the
-    // join only records fence-shaped refusals here). The failed v1
-    // already persisted (the gated finish persists before
-    // rendering), so this is an exit-3 diagnostic naming the
-    // retained session and its historical `live_since` — never a
-    // fabricated report, never the generic exit-4 path. The arm
-    // additionally requires a NON-Complete retained terminal: a
-    // Complete v1 beside a walk error never renders the
+    // P2W finding 2 (narrowed by M10): attribution unavailable on a decided
+    // gated session (the post-finish `KCTX` walk refused behind a
+    // pending/unproven fence — the join only records fence-shaped refusals
+    // here). The failed v1 already persisted (the gated finish persists before
+    // rendering), so this is an exit-3 diagnostic naming the retained session
+    // and its historical `live_since` — never a fabricated report, never the
+    // generic exit-4 path. The arm additionally requires a NON-Complete
+    // retained terminal: a Complete v1 beside a walk error never renders the
     // partial-with-complete shape — it falls through to the loud
-    // missing-capture error below (exit 1), like a capture missing
-    // with no attribution recorded at all. (Unreachable in
-    // production — a pending fence fails the reconcile, so a
-    // Complete terminal never pairs with a fence-shaped refusal —
-    // but the gate holds regardless.) Without a retained session
-    // the missing capture still errors below (exit 1).
+    // missing-capture error below (exit 1), like a capture missing with no
+    // attribution recorded at all. (Unreachable in production — a pending fence
+    // fails the reconcile, so a Complete terminal never pairs with a
+    // fence-shaped refusal — but the gate holds regardless.) Without a retained
+    // session the missing capture still errors below (exit 1).
     if outcome.workload_capture.is_none()
         && let (Some(session), Some(detail)) = (
             outcome.api_session.as_ref(),
@@ -1266,7 +1260,6 @@ fn finish_report_workload(
         );
         return 3;
     }
-    let t_render = std::time::Instant::now();
     let finished = match finish_workload_report(outcome, opts) {
         Ok(finished) => finished,
         Err(err) => {
@@ -1293,11 +1286,10 @@ fn finish_report_workload(
         // reaches here).
         _ => {
             let mut text = render_workload_text(outcome, &finished);
-            // v0.4.0 B3: a saved workload-human report marks an
-            // interrupted window — a cmd_report-owned suffix, never in
-            // the shared renderer (`watch` stays byte-identical).
-            // The suffix stays v3-only (tier-1 finding 5): v4 reports
-            // already carry the renderer's WINDOW line.
+            // v0.4.0 B3: a saved workload-human report marks an interrupted
+            // window — a cmd_report-owned suffix, never in the shared renderer
+            // (`watch` stays byte-identical). The suffix stays v3-only: v4
+            // reports already carry the renderer's WINDOW line.
             if outcome.interrupted && out.is_some() && !finished.report.version.carries_evidence() {
                 text.push_str(INTERRUPTED_WINDOW_LINE);
             }
@@ -1305,23 +1297,10 @@ fn finish_report_workload(
         }
     };
     let code = workload_exit_code(&finished.report, outcome.interrupted);
-    let code = emit_captured_text(out, &text, code, stdout, stderr);
-    crate::live::emit_stop_line(outcome, t_render, stderr);
-    code
+    emit_captured_text(out, &text, code, stdout, stderr)
 }
 
-/// Finishes a live capture: human tables, the JSON doc, or the
-/// validated JSONL stream to `--out` (atomic) or stdout — the frozen
-/// event-v0 envelope for aggregate outcomes, the versioned
-/// lifecycle session envelope for lifecycle outcomes (the outcome
-/// selects the envelope, never the caller); 0 when the coverage
-/// contract held, 3 on gaps, 4/1 on [`LiveError`] via
-/// [`LiveError::exit_code`], 1 when a JSONL export refuses a
-/// non-wire-spellable row. An active CLI filter applies
-/// post-ingestion first (P6-N3): filtered-out rows hide from every
-/// format, tallies ride coverage + the FILTER line + the envelope.
-/// `workload` carries the M1 view when workload mode is on (typed
-/// report instead of the historical formats).
+#[cfg(test)]
 fn finish_report_live(
     result: Result<LiveOutcome, LiveError>,
     format: ReportFormat,
@@ -1336,9 +1315,18 @@ fn finish_report_live(
     )
 }
 
-/// Crate-shared live finish (v0.5.0 boot capture renders the same
-/// human/JSON/JSONL bytes to its boot directory — one renderer, not a
-/// forked copy).
+/// Finishes a live capture: human tables, the JSON doc, or the
+/// validated JSONL stream to `--out` (atomic) or stdout — the frozen
+/// event-v0 envelope for aggregate outcomes, the versioned
+/// lifecycle session envelope for lifecycle outcomes (the outcome
+/// selects the envelope, never the caller); 0 when the coverage
+/// contract held, 3 on gaps, 4/1 on [`LiveError`] via
+/// [`LiveError::exit_code`], 1 when a JSONL export refuses a
+/// non-wire-spellable row. An active CLI filter applies
+/// post-ingestion first (P6-N3): filtered-out rows hide from every
+/// format, tallies ride coverage + the FILTER line + the envelope.
+/// `workload` carries the M1 view when workload mode is on (typed
+/// report instead of the historical formats).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_report_live_with_privacy(
     result: Result<LiveOutcome, LiveError>,
@@ -1351,11 +1339,10 @@ pub(crate) fn finish_report_live_with_privacy(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    // Defensive (tier-1 finding 2): the args layer refuses
-    // `--exclude-selftest` with workload mode and jsonl, but an
-    // in-process caller bypassing it must not silently ignore the
-    // flag (workload dispatch precedes the cut) or filter a raw
-    // jsonl export. Mirrors the workload-json defensive arm below.
+    // Defensive: the args layer refuses `--exclude-selftest` with workload mode
+    // and jsonl, but an in-process caller bypassing it must not silently ignore
+    // the flag (workload dispatch precedes the cut) or filter a raw jsonl
+    // export. Mirrors the workload-json defensive arm below.
     if exclude_selftest && (workload.is_some() || format == ReportFormat::Jsonl) {
         let _ = writeln!(
             stderr,
@@ -1370,10 +1357,9 @@ pub(crate) fn finish_report_live_with_privacy(
             return err.exit_code();
         }
     };
-    // P2W (tier-1 finding 2, continued): the cut needs a gated
-    // session — provenance truth comes from the v1 join, so an
-    // in-process caller handing an ungated outcome with the flag
-    // refuses loudly instead of filtering zero rows in silence.
+    // P2W (continued): the cut needs a gated session — provenance truth comes
+    // from the v1 join, so an in-process caller handing an ungated outcome with
+    // the flag refuses loudly instead of filtering zero rows in silence.
     if exclude_selftest && outcome.api_session.is_none() {
         let _ = writeln!(
             stderr,
@@ -1388,7 +1374,7 @@ pub(crate) fn finish_report_live_with_privacy(
     if let Some(opts) = workload {
         return finish_report_workload(&outcome, opts, format, out, stdout, stderr);
     }
-    // P2D: `--exclude-selftest` cuts first (provenance is
+    // `--exclude-selftest` cuts first (provenance is
     // capture truth; the submitter view below filters the visible
     // remainder, so its tallies stay coherent with the render).
     // Without the flag the totals stay `None` and every surface
@@ -1497,16 +1483,13 @@ fn write_live_report(
     // terminal too (finding-1 — a failed session exits 3 even with
     // otherwise-clean coverage).
     let code = if live_validated(outcome) { 0 } else { 3 };
-    // R1 stop wall: render + write join the session spans below.
-    let t_render = std::time::Instant::now();
     let text = match format {
         ReportFormat::Human => {
             let fence = outcome.fence.map(crate::live::fence_line);
-            // P2D fix1 (tier-2 finding 2): the human trailer joins
-            // the v1 terminal (and interruption) — the same
-            // `live_validated` verdict the JSON status and exit code
-            // share — so a failed session never prints COMPLETE
-            // above a WINDOW carrying the reconcile failure.
+            // The human trailer joins the v1 terminal (and interruption) — the
+            // same `live_validated` verdict the JSON status and exit code share
+            // — so a failed session never prints COMPLETE above a WINDOW
+            // carrying the reconcile failure.
             let mut extra_trailer = Vec::new();
             if outcome.interrupted {
                 extra_trailer.push("interrupted");
@@ -1524,10 +1507,10 @@ fn write_live_report(
                 outcome.lifecycle_totals.is_some(),
                 &extra_trailer,
             );
-            // T07-R2-09: the enrichment verdict trailers the human
+            // The enrichment verdict trailers the human
             // report (same line as `watch` — one shared renderer).
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
-            // P2D: every live human render carries the full WINDOW
+            // Every live human render carries the full WINDOW
             // line (stdout and saved bytes alike — the v0.4.0 B3
             // saved-only suffix is gone from this path, which
             // resolves the tier-1 finding-5 P2D obligation: the
@@ -1535,7 +1518,7 @@ fn write_live_report(
             // v3 live-workload save — so a gated live save can never
             // carry both lines).
             text.push_str(&render_window_line(&live_window_of(outcome)));
-            // P2W: gated renders name their scope and session (the
+            // Gated renders name their scope and session (the
             // verdict/exit join above already drove validation): the
             // aggregates are all-session terminal cumulatives —
             // pre-live canary traffic included, measured claims
@@ -1577,7 +1560,7 @@ fn write_live_report(
             return 1;
         }
         ReportFormat::Jsonl => {
-            // T11/P6: lifecycle outcomes export the versioned
+            // Lifecycle outcomes export the versioned
             // session envelope (validated observations + coverage
             // + receipt); aggregate outcomes keep the frozen
             // event-v0 stream, byte-untouched.
@@ -1606,9 +1589,7 @@ fn write_live_report(
             }
         }
     };
-    let code = emit_captured_text(out, &text, code, stdout, stderr);
-    crate::live::emit_stop_line(outcome, t_render, stderr);
-    code
+    emit_captured_text(out, &text, code, stdout, stderr)
 }
 
 /// Writes a report to a file, which belongs to the user who called `sudo`.
@@ -1900,7 +1881,6 @@ fn finish_gated_capture(
 /// persists to `session_out` before rendering.
 #[allow(clippy::too_many_arguments)]
 pub fn run_report_live(
-    source: &str,
     duration: Option<u64>,
     format: ReportFormat,
     out: Option<&Path>,
@@ -1916,23 +1896,6 @@ pub fn run_report_live(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    // P6-N8: the source spelling refuses FIRST (hoisted ahead of the
-    // --out precheck and the capture — a live failure precedes any
-    // write attempt, and direct-handler probes keep their exact
-    // typed verdict).
-    if source != LIVE_SOURCE {
-        return finish_report_live(
-            Err(LiveError::Unusable(format!(
-                "unsupported live source '{source}': only '{LIVE_SOURCE}' is captured live"
-            ))),
-            format,
-            out,
-            filter,
-            None,
-            stdout,
-            stderr,
-        );
-    }
     // P2W defensive: the args layer guarantees the gate contract
     // for CLI callers (exit 2 there); an in-process caller
     // bypassing it refuses here instead (exit 1, the defect
@@ -1963,9 +1926,9 @@ pub fn run_report_live(
         let _ = writeln!(stderr, "report: --session-out and --out must differ");
         return 1;
     }
-    // Tier-2 P2W finding 5 (defensive arm of the argv refusal
-    // above it): an in-process caller bypassing the args layer
-    // refuses nested destinations here instead (exit 1).
+    // P2W finding 5 (defensive arm of the argv refusal above it): an in-process
+    // caller bypassing the args layer refuses nested destinations here instead
+    // (exit 1).
     if require_ready
         && let (Some(o), Some(s)) = (out, session_out)
         && output_paths_dependent(o, s)
@@ -1991,7 +1954,7 @@ pub fn run_report_live(
         let _ = writeln!(stderr, "report: {detail}");
         return 1;
     }
-    // P2W: the session destination preflights exactly like --out
+    // The session destination preflights exactly like --out
     // (exit 1, before any capture — a write that is certain to
     // fail refuses before burning a capture).
     if let Some(path) = session_out
@@ -2000,7 +1963,7 @@ pub fn run_report_live(
         let _ = writeln!(stderr, "report: {detail}");
         return 1;
     }
-    // T11/P6: the versioned-envelope ADR decided — lifecycle
+    // The versioned-envelope ADR decided — lifecycle
     // outcomes export the session envelope (validated observations
     // + coverage + receipt), so jsonl + request-lifecycle runs the
     // capture instead of refusing. The frozen event-v0 envelope
@@ -2017,7 +1980,6 @@ pub fn run_report_live(
     // 4B-M5: SIGINT finalizes and renders the partial window (exit 3),
     // with a per-tick stderr progress line while the capture runs.
     let cfg = LiveConfig {
-        source: source.to_owned(),
         duration_secs: Some(report_window_secs(duration)),
         tick_ms: DEFAULT_TICK_MS,
         // 4B-M4: machine formats get the structured stderr audit
@@ -2033,7 +1995,7 @@ pub fn run_report_live(
         profile: profile.as_str().to_owned(),
         requested_duration_secs: Some(report_window_secs(duration)),
     };
-    // P2W: the gated entry point runs the counted canary before
+    // The gated entry point runs the counted canary before
     // measuring (no ungated fallback — a requested gate that
     // cannot run refuses typed); ordinary capture keeps the
     // ungated entry point byte-identically.
@@ -2436,7 +2398,7 @@ mod tests {
             ]
         );
         assert!(text.starts_with("{\"observations\":"), "brief key order");
-        // P2D: the capture window closes the doc (mirrors the v4
+        // The capture window closes the doc (mirrors the v4
         // window fields; the hand-fed fixture renders null, and no
         // `excluded_selftest` rides without the flag).
         assert!(
@@ -2452,7 +2414,7 @@ mod tests {
             text.contains(",\"fence\":null,\"fips\":null,\"enrichment\":"),
             "fence key placement: {text}"
         );
-        // T07-R2-09: enrichment rides between integrity and
+        // Enrichment rides between integrity and
         // verdict; the aggregate fixture never snapshots (null).
         assert!(
             text.contains(",\"enrichment\":null,\"verdict\":"),
@@ -2473,7 +2435,7 @@ mod tests {
 
     #[test]
     fn json_and_human_carry_enrichment_verdict() {
-        // T07-R2-09: every enrichment arm reaches BOTH user
+        // Every enrichment arm reaches BOTH user
         // surfaces — the JSON key and the human trailer line — so
         // an unreadable `/proc/crypto` never looks like available
         // enrichment.
@@ -2520,9 +2482,8 @@ mod tests {
 
     #[test]
     fn json_fence_and_fips_shapes_render() {
-        // Tier-1 MINOR: every fence/fips arm reaches the saved JSON
-        // with its documented shape (null placement alone pins
-        // nothing about the Some arms).
+        // Every fence/fips arm reaches the saved JSON with its documented shape
+        // (null placement alone pins nothing about the Some arms).
         let mut outcome = json_fixture();
         outcome.fence = Some(crate::live::FenceState::Quiescent { fence_ns: 7 });
         outcome.fips = Some(crate::runtime_facts::FipsState::Enabled);
@@ -2687,39 +2648,6 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_lifecycle_runs_capture_and_exports_session() {
-        // T11/P6 contract flip (approved): jsonl + request-lifecycle
-        // runs the capture (no pre-capture refusal) and exports the
-        // versioned session envelope. The bogus source proves the
-        // capture runs (exit 4 naming the source, like human).
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = run_report_live(
-            "bogus-source",
-            Some(0),
-            ReportFormat::Jsonl,
-            None,
-            LifecycleProfile::RequestLifecycle,
-            false,
-            false,
-            false,
-            None,
-            &FilterArgs::default(),
-            kryprobe_report::workload::GroupBy::None,
-            None,
-            None,
-            &mut stdout,
-            &mut stderr,
-        );
-        assert_eq!(code, 4);
-        let detail = String::from_utf8(stderr).expect("stderr is UTF-8");
-        assert!(
-            detail.contains("bogus-source"),
-            "capture names the source: {detail}"
-        );
-    }
-
-    #[test]
     fn jsonl_lifecycle_session_validates_clean() {
         // The exported session stream validates clean under the
         // session validator: start, both observations, coverage,
@@ -2768,6 +2696,7 @@ mod tests {
                 None,
             )
             .expect("fixture exports")
+            .replace(crate::request_filter::EVIDENCE_VERSION, "kryprobe/0.0.0")
             .as_bytes(),
         );
     }
@@ -2883,13 +2812,13 @@ mod tests {
         assert_eq!(code, 0);
         let human = String::from_utf8(stdout).expect("utf-8");
         assert!(human.contains("COMPLETE\n"), "human trailer kept");
-        // T07-R2-09: the enrichment verdict trailers the tables
+        // The enrichment verdict trailers the tables
         // (aggregate fixture: honestly not attempted).
         assert!(
             human.contains("enrichment: not attempted (profile snapshots no registry)\n"),
             "enrichment trailer: {human}"
         );
-        // P2D: the WINDOW line closes the live human render (the
+        // The WINDOW line closes the live human render (the
         // hand-fed fixture carries no capture facts — unknown, never
         // zeros).
         assert!(
@@ -2981,11 +2910,6 @@ mod tests {
         assert!(stdout.is_empty(), "file mode prints no stdout");
         let err_text = String::from_utf8(stderr).expect("utf-8");
         assert!(err_text.contains("wrote "), "write receipt");
-        // R1 stop telemetry rides stderr beside the receipt.
-        assert!(
-            err_text.contains("kryprobe: telemetry {\"v\":1,\"stop\":{"),
-            "stop line present: {err_text}"
-        );
         assert_eq!(
             std::fs::read(&file).expect("read out file"),
             render_report_json(&json_fixture())
@@ -3016,7 +2940,7 @@ mod tests {
         human_text.push_str(&crate::live::render_enrichment_line(
             &json_fixture().enrichment,
         ));
-        // P2D: the live human render closes with the WINDOW line.
+        // The live human render closes with the WINDOW line.
         human_text.push_str(&render_window_line(&live_window_of(&json_fixture())));
         assert_eq!(
             std::fs::read(&human).expect("read human out file"),
@@ -3351,7 +3275,6 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "kernel-crypto",
             Some(60),
             ReportFormat::Jsonl,
             Some(&missing),
@@ -3407,42 +3330,25 @@ mod tests {
         assert!(before.is_some(), "empty path has no file name");
     }
 
-    fn assert_synthetic_replaces_existing_file(len: usize) {
+    fn assert_replaces_existing_file(len: usize) {
         let tmp = kryprobe_testkit::TempDir::named("output-name").unwrap();
-        let name = "a".repeat(len - 6) + ".jsonl";
-        let file = tmp.path().join(name);
+        let file = tmp.path().join("a".repeat(len - 6) + ".jsonl");
         // Verify the exact target is a legal, writable name on this filesystem.
         std::fs::write(&file, b"old").expect("test requires legal target basename");
         assert!(preflight_out_writable(&file).is_none());
-        let mut reference = Vec::new();
-        assert_eq!(
-            crate::selftest_synth::run(None, &mut reference, &mut Vec::new()),
-            0
-        );
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = crate::selftest_synth::run(Some(&file), &mut stdout, &mut stderr);
-        let after = std::fs::read(&file).unwrap();
-        if code != 0 {
-            assert_eq!(
-                after, b"old",
-                "old artifact must survive a failed replacement"
-            );
-        }
+        write_str_atomic(&file, "new").expect("a legal name");
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
-        assert!(stdout.is_empty());
-        assert_eq!(code, 0, "valid {len}-byte filename should work for --out");
-        assert_eq!(after, reference);
     }
 
     #[test]
     fn review_output_ordinary_file_control() {
-        assert_synthetic_replaces_existing_file(64);
+        assert_replaces_existing_file(64);
     }
 
     #[test]
     fn review_output_long_legal_basename() {
-        assert_synthetic_replaces_existing_file(250);
+        assert_replaces_existing_file(250);
     }
 
     #[test]
@@ -3479,7 +3385,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn special_file_destinations_refuse_and_stay_in_place() {
-        use std::os::unix::fs::{FileTypeExt, symlink};
+        use std::os::unix::fs::symlink;
         let tmp = kryprobe_testkit::TempDir::named("output-special").unwrap();
         let socket = tmp.path().join("socket");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -3499,16 +3405,6 @@ mod tests {
                 out.display()
             );
         }
-        let mut stderr = Vec::new();
-        let code = crate::selftest_synth::run(Some(&socket), &mut Vec::new(), &mut stderr);
-        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&stderr));
-        assert!(
-            std::fs::symlink_metadata(&socket)
-                .unwrap()
-                .file_type()
-                .is_socket(),
-            "the node survives"
-        );
     }
 
     #[test]
@@ -3578,16 +3474,13 @@ mod tests {
     }
 
     #[test]
-    fn hoisted_source_check_keeps_typed_verdict() {
-        // P6-N8: the hoisted source check keeps the exact typed
-        // verdict (good --out + bogus source -> exit 4, no write
-        // seam, no file) — failure precedes the write attempt.
-        let scratch = kryprobe_testkit::TempDir::named("k3-2-source").expect("scratch dir");
+    fn a_capture_that_fails_writes_no_file() {
+        // A window of no time is refused before anything is opened.
+        let scratch = kryprobe_testkit::TempDir::named("no-window").expect("scratch dir");
         let good = scratch.path().join("should-not-exist.jsonl");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "bogus-source",
             Some(0),
             ReportFormat::Jsonl,
             Some(&good),
@@ -3603,13 +3496,9 @@ mod tests {
             &mut stdout,
             &mut stderr,
         );
-        assert_eq!(code, 4);
-        assert!(stdout.is_empty());
         let detail = String::from_utf8(stderr).expect("utf-8");
-        assert_eq!(
-            detail,
-            "report: cannot capture: unsupported live source 'bogus-source': only 'kernel-crypto' is captured live\n"
-        );
+        assert_eq!((code, stdout.len()), (1, 0), "{detail}");
+        assert!(detail.contains("at least one second"), "{detail}");
         assert!(!good.exists());
     }
 
@@ -3731,8 +3620,8 @@ mod tests {
             mentions_stop(&saved) || saved.contains("PARTIAL"),
             "synthetic fully measured cut window has no partial marker: {saved}"
         );
-        // P2D fix1 (tier-2 finding 2): the joined human trailer
-        // names the cut even with clean coverage dimensions.
+        // The joined human trailer names the cut even with clean coverage
+        // dimensions.
         assert!(
             saved.contains("PARTIAL: interrupted\n"),
             "trailer joins the interruption: {saved}"
@@ -3851,7 +3740,7 @@ mod tests {
             text.contains("window: interrupted (partial window)"),
             "replay marks the stored cut window:\n{text}"
         );
-        // P2D: the v3 line stays byte-identical and state-only — no
+        // The v3 line stays byte-identical and state-only — no
         // full WINDOW line, no durations, no stop reason ever.
         assert!(
             text.ends_with("window: interrupted (partial window)\n"),
@@ -4258,7 +4147,7 @@ mod tests {
         assert!(stdout.is_empty());
     }
 
-    /// P2C: a stored v4 replay carries the renderer's WINDOW line —
+    /// A stored v4 replay carries the renderer's WINDOW line —
     /// and never the v3 state-only suffix alongside it.
     #[test]
     fn report_file_v4_replay_carries_window_line_only() {
@@ -4430,7 +4319,7 @@ mod tests {
         outcome
     }
 
-    /// P2D: clean partial completion and SIGINT both exit 3 but stay
+    /// Clean partial completion and SIGINT both exit 3 but stay
     /// distinguishable in live JSON (`interrupted` + `stop_reason`).
     #[test]
     fn live_json_distinguishes_clean_partial_vs_sigint() {
@@ -4486,7 +4375,7 @@ mod tests {
         assert_eq!(code, 3);
     }
 
-    /// P2D: the live `capture_window` mirrors the v4 window fields —
+    /// The live `capture_window` mirrors the v4 window fields —
     /// u64-as-string durations like the v4 codec, nullable stop.
     #[test]
     fn live_json_capture_window_values() {
@@ -4502,12 +4391,11 @@ mod tests {
         );
     }
 
-    /// P2D finding-1 honor: a terminally-failed v1 never validates
-    /// the live surfaces — JSON status reads partial and the exit is
-    /// 3 even with otherwise-clean coverage, and the stop reason
-    /// names the v1 failure on both JSON and human. P2D fix1
-    /// (tier-2 finding 2): the human coverage trailer joins the v1
-    /// terminal too — PARTIAL above the WINDOW, never COMPLETE.
+    /// P2D finding-1 honor: a terminally-failed v1 never validates the live
+    /// surfaces — JSON status reads partial and the exit is 3 even with
+    /// otherwise-clean coverage, and the stop reason names the v1 failure on
+    /// both JSON and human. The human coverage trailer joins the v1 terminal
+    /// too — PARTIAL above the WINDOW, never COMPLETE.
     #[test]
     fn failed_v1_session_never_validates_live() {
         let mut outcome = gated_outcome();
@@ -4650,7 +4538,7 @@ mod tests {
         }
     }
 
-    /// P2D: `--exclude-selftest` end to end through the live finish —
+    /// `--exclude-selftest` end to end through the live finish —
     /// the canary key hides on both surfaces, the same-algorithm user
     /// workload stays visible, and the rendered totals satisfy
     /// `raw = visible + excluded`.
@@ -4721,9 +4609,9 @@ mod tests {
         );
     }
 
-    /// Tier-1 finding 2 pin: an in-process caller bypassing the
-    /// args layer must not silently ignore the flag in workload
-    /// mode or filter a raw jsonl export — both refuse loudly.
+    /// Pin: an in-process caller bypassing the args layer must not silently
+    /// ignore the flag in workload mode or filter a raw jsonl export — both
+    /// refuse loudly.
     #[test]
     fn exclude_selftest_in_process_misuse_refuses() {
         for (format, workload) in [
@@ -4754,7 +4642,7 @@ mod tests {
         }
     }
 
-    /// P2W: without a gated session the flag refuses loudly (no
+    /// Without a gated session the flag refuses loudly (no
     /// silent zero-row filtering) — an in-process caller handing an
     /// ungated outcome exits 1 with the gate named and renders
     /// nothing, on both surfaces.
@@ -4799,7 +4687,7 @@ mod tests {
         assert_eq!(workload_exit_code(&finished.report, false), 3);
     }
 
-    /// P2W: a refused session/v1 from the real producer — every row
+    /// A refused session/v1 from the real producer — every row
     /// retained `pre_live`, readiness carrying the R-vocabulary
     /// reason with no `live_since`, terminal failed. The refusal
     /// finish persists exactly these bytes.
@@ -4854,7 +4742,7 @@ mod tests {
         .expect("refused v1 assembles")
     }
 
-    /// P2W: a decided-refusal gate receipt (R-vocabulary reason, no
+    /// A decided-refusal gate receipt (R-vocabulary reason, no
     /// `live_since`) — the error-side input to the refusal finish.
     fn refused_receipt(reason: &str) -> crate::live::canary::CanaryReceipt {
         crate::live::canary::CanaryReceipt {
@@ -4909,7 +4797,7 @@ mod tests {
         assert!(errors.contains("as root"), "{errors}");
     }
 
-    /// P2W: a decided refusal through the gated finish — typed
+    /// A decided refusal through the gated finish — typed
     /// reason to stderr, exit 4, empty stdout (no normal report, no
     /// `live_since` on either stream), and the retained refusal
     /// evidence persisted to `--session-out` (all rows pre_live,
@@ -4966,7 +4854,7 @@ mod tests {
         assert_eq!(replay.terminal.state, ApiTerminalState::Failed);
     }
 
-    /// P2W: retention or cleanup failure on the refusal path
+    /// Retention or cleanup failure on the refusal path
     /// surfaces on stderr while exit 4 is preserved — a missing
     /// retention sample, a secondary cleanup error, and an
     /// unwritable session destination all keep the decided exit.
@@ -5066,7 +4954,7 @@ mod tests {
         );
     }
 
-    /// P2W: the raw session persists BEFORE filtering — with
+    /// The raw session persists BEFORE filtering — with
     /// `--exclude-selftest` the `--session-out` bytes still carry
     /// every raw row (the canary's pre-live key included) while the
     /// rendered JSON hides the proven rows and reports the totals.
@@ -5120,7 +5008,7 @@ mod tests {
         assert_eq!(doc["excluded_selftest"]["excluded_calls"], 32);
     }
 
-    /// P2W: gated renders name their scope and session — human
+    /// Gated renders name their scope and session — human
     /// carries the all-session scope line plus the readiness line
     /// (live_since + session id), JSON carries the readiness
     /// object; ungated renders carry none of these (frozen bytes).
@@ -5190,7 +5078,7 @@ mod tests {
         );
     }
 
-    /// P2W: a successful gated capture that cannot land its session
+    /// A successful gated capture that cannot land its session
     /// evidence exits 1 (the `--out` precedent) and renders
     /// nothing; a gate stopped before any decision persists
     /// nothing, says so, and renders the outcome as-is.
@@ -5249,7 +5137,7 @@ mod tests {
         );
     }
 
-    /// P2W: terminal failure AFTER readiness through the gated
+    /// Terminal failure AFTER readiness through the gated
     /// finish — a failed v1 with the live declaration intact
     /// (readiness passed, teardown failed): exit 3 with window
     /// evidence on both renders, `live_since` present (a failure
@@ -5331,14 +5219,12 @@ mod tests {
         assert_eq!(raw.readiness.live_since_ns, Some(2000));
     }
 
-    /// Tier-2 P2W finding 2: attribution unavailable on a
-    /// decided gated workload session (the `KCTX` walk refused
-    /// behind a pending fence) — the failed v1 persists with its
-    /// historical `live_since`, the render is an exit-3
-    /// diagnostic naming the retained session (never a
-    /// fabricated report, never exit 4). Without the
-    /// attribution failure recorded, a missing capture still
-    /// errors (exit 1, control).
+    /// P2W finding 2: attribution unavailable on a decided gated workload
+    /// session (the `KCTX` walk refused behind a pending fence) — the failed v1
+    /// persists with its historical `live_since`, the render is an exit-3
+    /// diagnostic naming the retained session (never a fabricated report, never
+    /// exit 4). Without the attribution failure recorded, a missing capture
+    /// still errors (exit 1, control).
     #[test]
     fn gated_workload_attribution_failure_stays_exit_3_with_v1() {
         let stop = "terminal_fence_pending";
@@ -5411,11 +5297,10 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W M10 (scripted — no lane needed): a NON-fence
-    /// `KCTX` walk error (a structural map-read failure) on a
-    /// decided gated session keeps the pre-fix1 finish — the
-    /// orchestrator's `Unusable` renders `report: …` at exit 4
-    /// with NO attribution diagnostic (the join never takes the
+    /// P2W M10 (scripted — no lane needed): a NON-fence `KCTX` walk error (a
+    /// structural map-read failure) on a decided gated session keeps the
+    /// pre-fix1 finish — the orchestrator's `Unusable` renders `report: …` at
+    /// exit 4 with NO attribution diagnostic (the join never takes the
     /// attribution arm for it, so nothing downstream can).
     #[test]
     fn gated_workload_structural_walk_error_stays_exit_4_without_attribution() {
@@ -5451,12 +5336,11 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W M10 (scripted — no lane needed): a
-    /// terminal-Complete retained v1 beside a recorded walk error
-    /// NEVER renders the partial-with-complete shape — the
-    /// exit-3 attribution arm requires a non-Complete terminal, so
-    /// this shape falls through to the loud missing-capture error
-    /// (exit 1, like a capture missing with nothing recorded).
+    /// P2W M10 (scripted — no lane needed): a terminal-Complete retained v1
+    /// beside a recorded walk error NEVER renders the partial-with-complete
+    /// shape — the exit-3 attribution arm requires a non-Complete terminal, so
+    /// this shape falls through to the loud missing-capture error (exit 1, like
+    /// a capture missing with nothing recorded).
     #[test]
     fn gated_workload_complete_terminal_with_walk_error_never_partial() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-m10-complete").expect("scratch dir");
@@ -5502,13 +5386,11 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W Q3 (strengthened terminal-failure
-    /// substitution): a scripted POST-READINESS terminal sample
-    /// with a POSITIVE ktot gap driven through PRODUCTION
-    /// reconciliation, stash, v1 assembly, and capture-window
-    /// join — never a pre-selected terminal state. Requires the
-    /// failed v1, the preserved `live_since`, the named stop,
-    /// and exit 3.
+    /// P2W Q3 (strengthened terminal-failure substitution): a scripted
+    /// POST-READINESS terminal sample with a POSITIVE ktot gap driven through
+    /// PRODUCTION reconciliation, stash, v1 assembly, and capture-window join —
+    /// never a pre-selected terminal state. Requires the failed v1, the
+    /// preserved `live_since`, the named stop, and exit 3.
     #[test]
     fn gated_terminal_gap_through_production_reconcile_stays_partial() {
         let scripted = q3_terminal_sample(52, 55, false);
@@ -5765,15 +5647,13 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W Q3 (strengthened terminal-failure
-    /// substitution): a scripted POST-READINESS terminal sample
-    /// with a PENDING fence through GATED WORKLOAD mode —
-    /// production reconcile fails it closed
-    /// (`terminal_fence_pending`), production v1 assembly keeps
-    /// the failed session with its historical `live_since`, and
-    /// the refused `KCTX` walk shape (finding 2: capture `None`
-    /// plus the recorded attribution failure, exactly what the
-    /// fixed orchestrator produces) finishes as an exit-3
+    /// P2W Q3 (strengthened terminal-failure substitution): a scripted
+    /// POST-READINESS terminal sample with a PENDING fence through GATED
+    /// WORKLOAD mode — production reconcile fails it closed
+    /// (`terminal_fence_pending`), production v1 assembly keeps the failed
+    /// session with its historical `live_since`, and the refused `KCTX` walk
+    /// shape (finding 2: capture `None` plus the recorded attribution failure,
+    /// exactly what the fixed orchestrator produces) finishes as an exit-3
     /// diagnostic with the failed v1 persisted.
     #[test]
     fn gated_workload_pending_fence_through_production_reconcile_stays_exit_3() {
@@ -5995,7 +5875,6 @@ mod tests {
             },
             stack_ips: Vec::new(),
             first_errno: None,
-            params: None,
         };
         let snapshot = kryprobe_privilege::kcrypto_snapshot::SnapshotRows {
             rows: vec![
@@ -6091,7 +5970,7 @@ mod tests {
         }
     }
 
-    /// P2W: R4 (gate-time SIGINT) through the gated finish — an
+    /// R4 (gate-time SIGINT) through the gated finish — an
     /// interrupted v1 with NO live declaration: exit 3 with the
     /// R4 stop on both renders and `live_since` null (never
     /// declared). The lane leg pins the stimulus; this pins the
@@ -6199,7 +6078,6 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = run_report_live(
-                "kernel-crypto",
                 Some(1),
                 format,
                 out,
@@ -6227,7 +6105,6 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "kernel-crypto",
             Some(1),
             ReportFormat::Human,
             None,
@@ -6253,9 +6130,9 @@ mod tests {
         assert!(stdout.is_empty());
     }
 
-    /// Tier-1 P2W finding 1: no-gate-with-session refuses in-process
-    /// too (a preflighted-but-ignored session path would silently
-    /// degrade the caller's evidence request).
+    /// P2W finding 1: no-gate-with-session refuses in-process too (a
+    /// preflighted-but-ignored session path would silently degrade the caller's
+    /// evidence request).
     #[test]
     fn report_live_session_without_gate_refuses_before_capture() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-misuse").expect("scratch dir");
@@ -6263,7 +6140,6 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "kernel-crypto",
             Some(1),
             ReportFormat::Human,
             None,
@@ -6289,9 +6165,9 @@ mod tests {
         assert!(stdout.is_empty());
     }
 
-    /// Tier-1 P2W finding 2: aliased spellings of one destination
-    /// compare equal — existing files via canonicalization,
-    /// not-yet-existing files via the canonicalized parent.
+    /// P2W finding 2: aliased spellings of one destination compare equal —
+    /// existing files via canonicalization, not-yet-existing files via the
+    /// canonicalized parent.
     #[test]
     fn same_output_file_resolves_aliases() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-samefile").expect("scratch dir");
@@ -6318,14 +6194,13 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W finding 5: one destination inside/through the
-    /// other is a dependency (either direction refuses, before
-    /// capture — the finding's symlink-to-dir shape passes both
-    /// stat preflights, then the atomic rename orphans the nested
-    /// destination). The control — two distinct files inside a
-    /// shared symlinked parent — stays independent, as do plain
-    /// siblings, equal paths (the equality predicate's job), and
-    /// same-inode-different-entry pairs (no traversal involved).
+    /// P2W finding 5: one destination inside/through the other is a dependency
+    /// (either direction refuses, before capture — the finding's symlink-to-dir
+    /// shape passes both stat preflights, then the atomic rename orphans the
+    /// nested destination). The control — two distinct files inside a shared
+    /// symlinked parent — stays independent, as do plain siblings, equal paths
+    /// (the equality predicate's job), and same-inode-different-entry pairs (no
+    /// traversal involved).
     #[test]
     fn output_paths_dependent_pins_nesting_and_control() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-nesting").expect("scratch dir");
@@ -6381,17 +6256,16 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W finding 5' (scripted — no lane needed): the
-    /// re-review's aliased counterexample refuses in BOTH
-    /// directions — `alias`→`data` with `data/view` a
-    /// symlink-to-dir makes `--out data/view --session-out
-    /// alias/view/raw.json` traverse the replaced `view` entry
-    /// through a different spelling (the old lexical guard passed
-    /// this pair: `data/…` vs `alias/…` share no prefix). And the
-    /// re-review's over-refusal case passes: `jump`→`elsewhere/sub`
-    /// makes `jump/../view` name `elsewhere/view` (the `..`
-    /// ascends the PHYSICAL dir), independent of `view/raw.json`
-    /// (the old lexical collapse read it as `view`, an ancestor).
+    /// P2W finding 5' (scripted — no lane needed): the re-review's aliased
+    /// counterexample refuses in BOTH directions — `alias`→`data` with
+    /// `data/view` a symlink-to-dir makes `--out data/view --session-out
+    /// alias/view/raw.json` traverse the replaced `view` entry through a
+    /// different spelling (the old lexical guard passed this pair: `data/…` vs
+    /// `alias/…` share no prefix). And the re-review's over-refusal case
+    /// passes: `jump`→`elsewhere/sub` makes `jump/../view` name
+    /// `elsewhere/view` (the `..` ascends the PHYSICAL dir), independent of
+    /// `view/raw.json` (the old lexical collapse read it as `view`, an
+    /// ancestor).
     #[test]
     fn output_paths_dependent_fix2_alias_refuses_dotdot_passes() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-fix2-nesting").expect("scratch dir");
@@ -6433,17 +6307,15 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W finding 5' mechanism (scripted — no lane
-    /// needed): WITHOUT the guard, the production write order
-    /// (session persist first, report second — both atomic
-    /// renames) on the aliased shape acks BOTH writes yet leaves
-    /// the advertised raw path unusable: the session lands through
-    /// `alias/view`, then the report rename replaces the `view`
-    /// entry itself. Swapped destinations break the report path
-    /// instead (the session rename lands first, the report write
-    /// then fails through the replaced entry). This is the
-    /// pre-fix shape the guard must refuse — both arms assert the
-    /// breakage, never a usable pair.
+    /// P2W finding 5' mechanism (scripted — no lane needed): WITHOUT the guard,
+    /// the production write order (session persist first, report second — both
+    /// atomic renames) on the aliased shape acks BOTH writes yet leaves the
+    /// advertised raw path unusable: the session lands through `alias/view`,
+    /// then the report rename replaces the `view` entry itself. Swapped
+    /// destinations break the report path instead (the session rename lands
+    /// first, the report write then fails through the replaced entry). This is
+    /// the pre-fix shape the guard must refuse — both arms assert the breakage,
+    /// never a usable pair.
     #[test]
     fn aliased_nesting_mechanism_breaks_the_traversed_path() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-fix2-mechanism").expect("scratch dir");
@@ -6498,20 +6370,18 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W finding 5'' (scripted — no lane needed): the
-    /// re-review-2 chained counterexample refuses in BOTH
-    /// directions — `data/view → ../target` with `shortcut →
-    /// data/view` makes `--out data/view --session-out
-    /// shortcut/raw.json` traverse the replaced `data/view` entry
-    /// INSIDE the `shortcut` target (the fix2 per-component
-    /// `canonicalize` resolved `shortcut` straight to `target`,
-    /// never recording `data/view` — the hole). A symlink-loop
-    /// pair refuses too (defined behavior: loops fail closed,
-    /// never hang the guard).
+    /// P2W finding 5'' (scripted — no lane needed): the re-review-2 chained
+    /// counterexample refuses in BOTH directions — `data/view → ../target` with
+    /// `shortcut → data/view` makes `--out data/view --session-out
+    /// shortcut/raw.json` traverse the replaced `data/view` entry INSIDE the
+    /// `shortcut` target (the fix2 per-component `canonicalize` resolved
+    /// `shortcut` straight to `target`, never recording `data/view` — the
+    /// hole). A symlink-loop pair refuses too (defined behavior: loops fail
+    /// closed, never hang the guard).
     #[test]
     fn output_paths_dependent_fix3_chained_refuses_loop_refuses() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-fix3-chained").expect("scratch dir");
-        // The chained counterexample (tier-2 relative spellings).
+        // The chained counterexample.
         let data = scratch.path().join("data");
         std::fs::create_dir(&data).expect("data dir");
         let target = scratch.path().join("target");
@@ -6544,17 +6414,15 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W finding 5'' mechanism (scripted — no lane
-    /// needed): WITHOUT the guard, the production write order
-    /// (session persist first, report second — both atomic
-    /// renames) on the CHAINED shape acks BOTH writes yet leaves
-    /// the advertised raw path unusable: the session lands through
-    /// `shortcut` (inside it, `data/view`), then the report rename
-    /// replaces the `data/view` entry itself. Swapped destinations
-    /// break the report path instead (the session rename lands
-    /// first, the report write then fails through the replaced
-    /// entry). This is the pre-fix shape the guard must refuse —
-    /// both arms assert the breakage, never a usable pair.
+    /// P2W finding 5'' mechanism (scripted — no lane needed): WITHOUT the
+    /// guard, the production write order (session persist first, report second
+    /// — both atomic renames) on the CHAINED shape acks BOTH writes yet leaves
+    /// the advertised raw path unusable: the session lands through `shortcut`
+    /// (inside it, `data/view`), then the report rename replaces the
+    /// `data/view` entry itself. Swapped destinations break the report path
+    /// instead (the session rename lands first, the report write then fails
+    /// through the replaced entry). This is the pre-fix shape the guard must
+    /// refuse — both arms assert the breakage, never a usable pair.
     #[test]
     fn chained_nesting_mechanism_breaks_the_traversed_path() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-fix3-mechanism").expect("scratch dir");
@@ -6611,10 +6479,9 @@ mod tests {
         );
     }
 
-    /// Tier-2 P2W finding 5 (defensive): `run_report_live` refuses
-    /// nested destinations before any capture (exit 1 — an
-    /// in-process caller bypassed the args layer, which refuses
-    /// the same shape at exit 2).
+    /// P2W finding 5 (defensive): `run_report_live` refuses nested destinations
+    /// before any capture (exit 1 — an in-process caller bypassed the args
+    /// layer, which refuses the same shape at exit 2).
     #[test]
     fn report_live_nested_destinations_refuse_before_capture() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-nested-live").expect("scratch dir");
@@ -6623,7 +6490,6 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_report_live(
-            "kernel-crypto",
             Some(1),
             ReportFormat::Human,
             Some(view.as_path()),
@@ -6649,10 +6515,10 @@ mod tests {
         assert!(stdout.is_empty());
     }
 
-    /// Tier-2 P2W finding 5' (defensive): `run_report_live` refuses
-    /// the ALIASED counterexample before any capture in BOTH
-    /// directions (exit 1 with the independence diagnostic — the
-    /// args layer refuses the same shapes at exit 2).
+    /// P2W finding 5' (defensive): `run_report_live` refuses the ALIASED
+    /// counterexample before any capture in BOTH directions (exit 1 with the
+    /// independence diagnostic — the args layer refuses the same shapes at exit
+    /// 2).
     #[test]
     fn report_live_aliased_destinations_refuse_before_capture() {
         let scratch = kryprobe_testkit::TempDir::named("p2w-fix2-aliased").expect("scratch dir");
@@ -6668,7 +6534,6 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = run_report_live(
-                "kernel-crypto",
                 Some(1),
                 ReportFormat::Human,
                 Some(out.as_path()),
@@ -6695,10 +6560,10 @@ mod tests {
         }
     }
 
-    /// Tier-2 P2W finding 5'' (defensive): `run_report_live`
-    /// refuses the CHAINED counterexample before any capture in
-    /// BOTH directions (exit 1 with the independence diagnostic —
-    /// the args layer refuses the same shapes at exit 2).
+    /// P2W finding 5'' (defensive): `run_report_live` refuses the CHAINED
+    /// counterexample before any capture in BOTH directions (exit 1 with the
+    /// independence diagnostic — the args layer refuses the same shapes at exit
+    /// 2).
     #[test]
     fn report_live_chained_destinations_refuse_before_capture() {
         let scratch =
@@ -6716,7 +6581,6 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = run_report_live(
-                "kernel-crypto",
                 Some(1),
                 ReportFormat::Human,
                 Some(out.as_path()),

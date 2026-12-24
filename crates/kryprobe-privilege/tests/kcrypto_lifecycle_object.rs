@@ -49,7 +49,7 @@ use kryprobe_privilege::kcrypto_lifecycle::profile::{
     ConfigVerifyError, LCFG_VALUE_LEN, LIFECYCLE_MAPS, LifecycleProfile, SessionBusy,
     acquire_kcrypto_session, disarm_config_bytes, expected_points, lifecycle_config_bytes,
     manifest, max_programs, missing_required_points, parse_lifecycle_object, required_gate_error,
-    section_allowed, validate_lifecycle_config, validate_member, verify_lifecycle_config_bytes,
+    section_allowed, validate_lifecycle_config, verify_lifecycle_config_bytes,
 };
 
 #[test]
@@ -255,13 +255,12 @@ fn h01_zeroed_config_fails_closed() {
 
 #[test]
 fn f1_lcfg_readback_validates_full_112_bytes() {
-    // Round-1 finding (sol-M1/astra-M1): the verify path read the
-    // LCFG value into an 8-byte u64 (72-byte stack overwrite at the
-    // v6 80-byte width). The read-back verifier takes the full 80
-    // bytes: short reads fail closed, and every word
-    // (magic/version/flags/tail) must match. T07: the tail verifies
-    // against the WRITTEN bytes (offset words ride there now —
-    // shape-only would certify a mis-chaser).
+    // Finding: the verify path read the LCFG value into an 8-byte u64 (72-byte
+    // stack overwrite at the v6 80-byte width). The read-back verifier takes
+    // the full 80 bytes: short reads fail closed, and every word
+    // (magic/version/flags/tail) must match. T07: the tail verifies against the
+    // WRITTEN bytes (offset words ride there now — shape-only would certify a
+    // mis-chaser).
     use kryprobe_privilege::btf_resolve::LifecycleOffsets;
     let off = LifecycleOffsets {
         tfm_alg: 32,
@@ -454,7 +453,7 @@ fn t07_lcfg_v3_carries_chase_offsets() {
 
 #[test]
 fn t07_lcfg_verify_checks_tail_against_written() {
-    // T07: the read-back must equal the written bytes in full — a
+    // The read-back must equal the written bytes in full — a
     // corrupted offset word would mis-chase in BPF, so shape-only
     // verification no longer suffices.
     use kryprobe_privilege::btf_resolve::LifecycleOffsets;
@@ -500,9 +499,9 @@ fn t07_lcfg_verify_checks_tail_against_written() {
 
 #[test]
 fn f10_required_gate_preserves_load_error_type() {
-    // Round-1 (sol-m10/astra-m10): a required point's load refusal
-    // must surface typed (errno + verifier tail), not as a
-    // shape-flavored BadObject. Shape-only misses stay BadObject.
+    // A required point's load refusal must surface typed (errno + verifier
+    // tail), not as a shape-flavored BadObject. Shape-only misses stay
+    // BadObject.
     let missing = vec!["fsession/crypto_skcipher_encrypt".to_owned()];
     let load_errors = vec![(
         "fsession/crypto_skcipher_encrypt".to_owned(),
@@ -548,24 +547,6 @@ fn f1_lcfg_value_len_matches_manifest() {
         lifecycle_config_bytes(&test_offsets(), 16, true).len(),
         LCFG_VALUE_LEN
     );
-}
-
-#[test]
-fn h01_member_validator_bounds_widths_and_overflow() {
-    // (struct_size, offset, width): in-bounds scalars pass; zero width,
-    // non-power widths, overruns and offset+width overflow refuse.
-    assert!(validate_member(64, 0, 8).is_ok());
-    assert!(validate_member(64, 56, 8).is_ok());
-    assert!(validate_member(64, 0, 1).is_ok());
-    assert!(validate_member(64, 0, 2).is_ok());
-    assert!(validate_member(64, 0, 4).is_ok());
-    assert!(validate_member(64, 0, 0).is_err());
-    assert!(validate_member(64, 0, 3).is_err());
-    assert!(validate_member(64, 0, 16).is_err());
-    assert!(validate_member(64, 57, 8).is_err());
-    assert!(validate_member(64, 64, 1).is_err());
-    assert!(validate_member(64, u32::MAX, 8).is_err());
-    assert!(validate_member(u32::MAX, u32::MAX - 3, 8).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -862,11 +843,10 @@ fn h02_extra_map_refused() {
 
 #[test]
 fn h02_duplicate_map_refused_typed() {
-    // Round-6 minor: a map symbol defined twice refuses typed
-    // (`DuplicateMap`) — even when both defs carry identical dims
-    // (taking the first would bless whichever the symbol order
-    // happened to surface). The gate lives in the shared collector,
-    // so spine + kcrypto paths inherit it.
+    // Minor: a map symbol defined twice refuses typed (`DuplicateMap`) — even
+    // when both defs carry identical dims (taking the first would bless
+    // whichever the symbol order happened to surface). The gate lives in the
+    // shared collector, so all paths inherit it.
     let mut maps: Vec<(&str, MapDims)> = LIFECYCLE_MAPS.to_vec();
     maps.push(maps[0]);
     let bytes = build_lifecycle_fixture(
@@ -1274,24 +1254,21 @@ fn btf_image(types: &[u8], strtab: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Append the well-formed T07.4 configuration sides (hermetic:
-/// every type the three FUNC_PROTOs name is defined inside this
-/// block, so op/alloc-side mutations in the host builder never
-/// disturb config validation — and config validation never depends
-/// on host-builder type ids). `next` is the incoming next type id.
-/// Layout (offsets from `next`): +0 STRUCT crypto_skcipher, +1
-/// STRUCT crypto_aead, +2 PTR→+0, +3 PTR→+1, +4 INT char (1 byte),
-/// +5 PTR→+4, +6 INT u32 (4 bytes, unsigned), +7 INT int (4 bytes,
-/// SIGNED — the errno return), +8 setkey-sk FUNC_PROTO, +9
-/// setkey-sk FUNC, +10 setauthsize FUNC_PROTO, +11 setauthsize
-/// FUNC, +12 setkey-aead FUNC_PROTO, +13 setkey-aead FUNC.
-/// Returns the outgoing next id.
-/// Well-formed T07.4 configuration sides (14 ids at `next`):
-/// setkey-sk, setauthsize, and setkey-aead FUNCs plus their local
-/// types. T07-R4-N2: the block aliases the caller's FIRST
-/// `crypto_skcipher` STRUCT (`sk_target`) via TYPEDEF instead of
-/// emitting a rival STRUCT — every prototype root chases to the
-/// same bound entry id (a rival same-named STRUCT would refuse).
+/// Append the well-formed T07.4 configuration sides (hermetic: every type the
+/// three FUNC_PROTOs name is defined inside this block, so op/alloc-side
+/// mutations in the host builder never disturb config validation — and config
+/// validation never depends on host-builder type ids). `next` is the incoming
+/// next type id. Layout (offsets from `next`): +0 STRUCT crypto_skcipher, +1
+/// STRUCT crypto_aead, +2 PTR→+0, +3 PTR→+1, +4 INT char (1 byte), +5 PTR→+4,
+/// +6 INT u32 (4 bytes, unsigned), +7 INT int (4 bytes, SIGNED — the errno
+/// return), +8 setkey-sk FUNC_PROTO, +9 setkey-sk FUNC, +10 setauthsize
+/// FUNC_PROTO, +11 setauthsize FUNC, +12 setkey-aead FUNC_PROTO, +13
+/// setkey-aead FUNC. Returns the outgoing next id. Well-formed T07.4
+/// configuration sides (14 ids at `next`): setkey-sk, setauthsize, and
+/// setkey-aead FUNCs plus their local types. The block aliases the caller's
+/// FIRST `crypto_skcipher` STRUCT (`sk_target`) via TYPEDEF instead of emitting
+/// a rival STRUCT — every prototype root chases to the same bound entry id (a
+/// rival same-named STRUCT would refuse).
 fn append_config_sides(
     types: &mut Vec<u8>,
     strtab: &mut Vec<u8>,
@@ -1338,18 +1315,16 @@ fn append_config_sides(
     next + 14
 }
 
-/// Append the well-formed P5 AEAD sides (hermetic: every type the
-/// three FUNC_PROTOs name is defined inside this block, so
-/// op/alloc/config-side mutations in the host builder never disturb
-/// AEAD validation — and AEAD validation never depends on
-/// host-builder type ids). `next` is the incoming next type id.
-/// Layout (offsets from `next`): +0 TYPEDEF crypto_aead →
-/// `aead_target` (T07-R4-N2: alias the caller's FIRST `crypto_aead`
-/// STRUCT, never a rival def), +1 STRUCT aead_request (prototype
-/// root only), +2 PTR→+1, +3 PTR→+0, +4 INT int (4 bytes, SIGNED —
-/// the errno return), +5 INT char (1 byte), +6 PTR→+5, +7 INT u32
-/// (4 bytes, unsigned), +8 op-aead FUNC_PROTO, +9 aead-encrypt
-/// FUNC, +10 aead-decrypt FUNC, +11 alloc-aead FUNC_PROTO, +12
+/// Append the well-formed P5 AEAD sides (hermetic: every type the three
+/// FUNC_PROTOs name is defined inside this block, so op/alloc/config-side
+/// mutations in the host builder never disturb AEAD validation — and AEAD
+/// validation never depends on host-builder type ids). `next` is the incoming
+/// next type id. Layout (offsets from `next`): +0 TYPEDEF crypto_aead →
+/// `aead_target` (alias the caller's FIRST `crypto_aead` STRUCT, never a rival
+/// def), +1 STRUCT aead_request (prototype root only), +2 PTR→+1, +3 PTR→+0, +4
+/// INT int (4 bytes, SIGNED — the errno return), +5 INT char (1 byte), +6
+/// PTR→+5, +7 INT u32 (4 bytes, unsigned), +8 op-aead FUNC_PROTO, +9
+/// aead-encrypt FUNC, +10 aead-decrypt FUNC, +11 alloc-aead FUNC_PROTO, +12
 /// alloc-aead FUNC. Returns the outgoing next id.
 fn append_aead_sides(
     types: &mut Vec<u8>,
@@ -1585,20 +1560,18 @@ fn lifecycle_btf_alloc_good() -> Vec<u8> {
     lifecycle_btf_alloc(14, 11, 3, 15, 10, 12, 12)
 }
 
-/// Minimal vmlinux-shaped BTF with well-formed op/alloc/destroy
-/// FUNCs (ids 1-21, the `lifecycle_btf` numbering) and a mutated
-/// T07.4 configuration block (ids 22-39): the setkey-sk proto
-/// takes (nargs, arg0, arg1, arg2, ret), the setauthsize proto
-/// takes (nargs, arg0, arg1, ret), and the setkey-aead proto takes
-/// arg0 with every other word well-formed. Config-block layout
-/// (base 22): +0 TYPEDEF crypto_skcipher → 13 (T07-R4-N2: alias the
-/// first STRUCT, never a rival def), +1 STRUCT crypto_aead, +2
-/// STRUCT other_struct (wrong-struct control), +3 PTR→+0, +4
-/// PTR→+1, +5 PTR→+2, +6 INT char, +7 PTR→+6, +8 INT u32, +9 INT
-/// int (SIGNED errno), +10 INT u16 (narrow control), +11 INT uint
-/// (unsigned control), +12 setkey-sk FUNC_PROTO, +13 setkey-sk
-/// FUNC, +14 setauthsize FUNC_PROTO, +15 setauthsize FUNC, +16
-/// setkey-aead FUNC_PROTO, +17 setkey-aead FUNC.
+/// Minimal vmlinux-shaped BTF with well-formed op/alloc/destroy FUNCs (ids
+/// 1-21, the `lifecycle_btf` numbering) and a mutated T07.4 configuration block
+/// (ids 22-39): the setkey-sk proto takes (nargs, arg0, arg1, arg2, ret), the
+/// setauthsize proto takes (nargs, arg0, arg1, ret), and the setkey-aead proto
+/// takes arg0 with every other word well-formed. Config-block layout (base 22):
+/// +0 TYPEDEF crypto_skcipher → 13 (alias the first STRUCT, never a rival def),
+/// +1 STRUCT crypto_aead, +2 STRUCT other_struct (wrong-struct control), +3
+/// PTR→+0, +4 PTR→+1, +5 PTR→+2, +6 INT char, +7 PTR→+6, +8 INT u32, +9 INT int
+/// (SIGNED errno), +10 INT u16 (narrow control), +11 INT uint (unsigned
+/// control), +12 setkey-sk FUNC_PROTO, +13 setkey-sk FUNC, +14 setauthsize
+/// FUNC_PROTO, +15 setauthsize FUNC, +16 setkey-aead FUNC_PROTO, +17
+/// setkey-aead FUNC.
 #[allow(clippy::too_many_arguments)]
 fn lifecycle_btf_config(
     sk_nargs: u32,
@@ -1876,8 +1849,8 @@ fn f2_wellformed_protos_resolve_all_ids() {
 
 #[test]
 fn f2_non_pointer_arg0_refused() {
-    // Round-1 (sol-M2/astra-M2): the BPF reads arg(0) as the request
-    // key — an INT arg0 must refuse startup, not mis-key the join.
+    // The BPF reads arg(0) as the request key — an INT arg0 must refuse
+    // startup, not mis-key the join.
     match resolve_lifecycle_ids_from(&lifecycle_btf(1, 1, 1, 4, 2, 0x0100_0020, 4)) {
         Err(BtfError::BadPrototype { name, .. }) => {
             assert_eq!(name, "crypto_skcipher_encrypt");
@@ -2014,9 +1987,8 @@ fn assert_encrypt_bad_proto(image: &[u8], why: &str) {
 
 #[test]
 fn w2_extra_arg_proto_refused() {
-    // Round-2 (sol-M4/astra-M7): the qualified prototype takes
-    // EXACTLY one argument — a two-arg variant refuses startup
-    // rather than attaching to a changed signature.
+    // The qualified prototype takes EXACTLY one argument — a two-arg variant
+    // refuses startup rather than attaching to a changed signature.
     assert_encrypt_bad_proto(&lifecycle_btf(1, 3, 2, 4, 2, 0x0100_0020, 4), "extra arg");
 }
 
@@ -2061,9 +2033,9 @@ fn w2_narrow_return_refused() {
 
 #[test]
 fn w3_combined_encoding_return_refused() {
-    // Round-3 minor: the gate tests the encoding EXACTLY, not the
-    // SIGNED bit — SIGNED combined with CHAR (0x03) or BOOL (0x05)
-    // is a different type, not a status word.
+    // Minor: the gate tests the encoding EXACTLY, not the SIGNED bit — SIGNED
+    // combined with CHAR (0x03) or BOOL (0x05) is a different type, not a
+    // status word.
     assert_encrypt_bad_proto(
         &lifecycle_btf(1, 3, 1, 4, 2, 0x0300_0020, 4),
         "SIGNED|CHAR INT",
@@ -2161,7 +2133,7 @@ fn t74_setkey_narrow_len_refused() {
 
 #[test]
 fn t74_setkey_shifted_len_refused() {
-    // T07-R2-01: 4-byte storage with a shifted 16-bit value is
+    // 4-byte storage with a shifted 16-bit value is
     // not a length word — the unshifted u32 copy would misread
     // it exactly like a narrowed counter.
     assert_config_bad_proto(
@@ -2245,8 +2217,8 @@ fn t74_setkey_aead_sk_struct_arg0_refused() {
 
 #[test]
 fn f8a_profile_parse_round_trips_both_names() {
-    // Round-1 (sol-M5/astra-M8): registry/live entry points select
-    // the profile by NAME; the spelling is exact, garbage refuses.
+    // Registry/live entry points select the profile by NAME; the spelling is
+    // exact, garbage refuses.
     assert_eq!(
         LifecycleProfile::parse("api-returns"),
         Some(LifecycleProfile::ApiReturns)
@@ -2267,13 +2239,12 @@ fn f8a_profile_parse_round_trips_both_names() {
 
 #[test]
 fn f8b_cross_profile_sessions_exclude_same_process() {
-    // Round-1 (sol-M5/astra-M8): no cross-profile capture — a live
-    // api-returns session refuses a request-lifecycle bring-up in the
-    // same process and vice versa. ApiReturns holders share (today's
-    // aggregate concurrency is unchanged), but RequestLifecycle is
-    // single-owner (H5: a second lifecycle sensor would double-capture
-    // through retired trampolines); dropping every holder releases the
-    // process for the other profile. Single test: the guard is
+    // No cross-profile capture — a live api-returns session refuses a
+    // request-lifecycle bring-up in the same process and vice versa. ApiReturns
+    // holders share (today's aggregate concurrency is unchanged), but
+    // RequestLifecycle is single-owner (H5: a second lifecycle sensor would
+    // double-capture through retired trampolines); dropping every holder
+    // releases the process for the other profile. Single test: the guard is
     // process-global, so the sequence must not interleave.
     let agg = acquire_kcrypto_session(LifecycleProfile::ApiReturns).expect("first holder");
     assert!(matches!(

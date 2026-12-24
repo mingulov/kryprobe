@@ -208,10 +208,10 @@ mod tests {
 
     #[test]
     fn read_refuses_a_hardlink_alias() {
-        // Fix 6'': the read side accepted hard-link aliases (a planted
-        // alias read foreign bytes into a gate decision). Post-fix the
-        // read open enforces `nlink == 1` like the write side, so all
-        // read callers inherit the refusal. Pre-fix this open succeeds.
+        // The read side accepted hard-link aliases (a planted alias read
+        // foreign bytes into a gate decision). Post-fix the read open enforces
+        // `nlink == 1` like the write side, so all read callers inherit the
+        // refusal. Pre-fix this open succeeds.
         let dir =
             std::env::temp_dir().join(format!("kryprobe-nofollow-hl-r-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");

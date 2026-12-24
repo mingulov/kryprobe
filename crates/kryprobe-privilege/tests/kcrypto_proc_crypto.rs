@@ -203,7 +203,7 @@ fn overlong_value_truncates_and_flags_entry() {
 
 #[test]
 fn overlong_name_truncates_and_flags_entry() {
-    // T07-08/R9: a 2000-char block key caps at the same 1024-char
+    // A 2000-char block key caps at the same 1024-char
     // field bound — the block stays (inventory, not proof) with
     // `truncated` set, never silently complete.
     let long = "n".repeat(2000);
@@ -264,84 +264,6 @@ fn missing_file_errors_loudly() {
     ));
     let _ = std::fs::remove_file(&missing);
     assert!(snapshot_proc_crypto(&missing).is_err());
-}
-
-#[test]
-fn winning_driver_selects_highest_priority() {
-    // The kernel selects the highest-priority same-named entry —
-    // the join mirrors it (current context only).
-    let path = registry_file(
-        "winner",
-        "name : pick\ndriver : low\npriority : 100\n\nname : pick\ndriver : high\npriority : 400\n\nname : pick\ndriver : mid\npriority : 200\n\n",
-    );
-    let snap = snapshot_proc_crypto(&path).expect("winner fixture must parse");
-    let _ = std::fs::remove_file(&path);
-    let win = snap.winning_driver("pick").expect("a winner exists");
-    assert_eq!(win.driver.as_deref(), Some("high"));
-    assert!(snap.winning_driver("absent").is_none());
-}
-
-#[test]
-fn winning_driver_excludes_clipped_name_keys() {
-    // T07-R2-07: a high-priority 2,000-char name clips to the same
-    // 1,024-char prefix as a genuine 1,024-char name — the clipped
-    // key must NOT win the exact lookup (partial identity never
-    // matches as a full key); the genuine entry wins instead, and
-    // a name matching ONLY a clipped key resolves to nothing.
-    let genuine = "n".repeat(1024);
-    let long = "n".repeat(2000);
-    let text = format!(
-        "name : {long}\ndriver : clipped-high\npriority : 400\n\nname : {genuine}\ndriver : exact-low\npriority : 100\n\n"
-    );
-    let path = registry_file("clipkey", &text);
-    let snap = snapshot_proc_crypto(&path).expect("clipkey must parse");
-    let _ = std::fs::remove_file(&path);
-    assert_eq!(snap.entries.len(), 2);
-    assert!(snap.entries[0].name_truncated, "long key flags clipped");
-    assert!(!snap.entries[1].name_truncated, "genuine key exact");
-    let win = snap
-        .winning_driver(&genuine)
-        .expect("exact key still resolves");
-    assert_eq!(
-        win.driver.as_deref(),
-        Some("exact-low"),
-        "clipped high-priority key must not win"
-    );
-    // A lookup matching only a clipped key proves no winner.
-    let solo = registry_file(
-        "clipkey-solo",
-        &format!("name : {long}\ndriver : x\npriority : 400\n\n"),
-    );
-    let solo_snap = snapshot_proc_crypto(&solo).expect("solo must parse");
-    let _ = std::fs::remove_file(&solo);
-    assert!(
-        solo_snap.winning_driver(&genuine).is_none(),
-        "partial key resolves to nothing"
-    );
-}
-
-#[test]
-fn winning_driver_ties_keep_file_order_unranked_loses() {
-    // Priority ties keep the first; any rank beats no rank; an
-    // unranked-only name still resolves (first wins).
-    let path = registry_file(
-        "ties",
-        "name : tie\ndriver : a\npriority : 50\n\nname : tie\ndriver : b\npriority : 50\n\nname : mixed\ndriver : u1\n\nname : mixed\ndriver : r\npriority : 1\n\nname : mixed\ndriver : u2\n\nname : bare\ndriver : only\n\n",
-    );
-    let snap = snapshot_proc_crypto(&path).expect("tie fixture must parse");
-    let _ = std::fs::remove_file(&path);
-    assert_eq!(
-        snap.winning_driver("tie").unwrap().driver.as_deref(),
-        Some("a")
-    );
-    assert_eq!(
-        snap.winning_driver("mixed").unwrap().driver.as_deref(),
-        Some("r")
-    );
-    assert_eq!(
-        snap.winning_driver("bare").unwrap().driver.as_deref(),
-        Some("only")
-    );
 }
 
 #[test]

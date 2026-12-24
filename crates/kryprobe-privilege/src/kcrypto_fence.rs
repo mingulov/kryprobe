@@ -1,39 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! M1 writer admission/close fence, userspace side (ADR-0009).
+//! Closes the sensor for the last read (ADR-0009).
 //!
-//! A `CLOSED` flag word plus a per-CPU active-writer count. BPF
-//! admits at hook entry with increment-then-check (plain per-CPU
-//! ops — no BPF atomic RMW exists on this target): increment this
-//! CPU's lane, then read `CLOSED`; a closed entrant decrements and
-//! refuses without touching data. Userspace closes by setting
-//! `CLOSED`, then waits for every lane to drain with a fixed poll
-//! bound. See ADR-0009 for the airtightness argument.
-//!
-//! [`bpf_admit_twins`] are faithful userspace twins of the BPF admit /
-//! release pair (same op sequence on the same word shapes):
-//! interleaving tests run deterministically here, while the
-//! privileged lane proves live drain behavior separately. (No BPF
-//! codegen proof is needed for the fence itself: it uses only map
-//! lookup/update and plain arithmetic, like every existing counter.)
+//! Each probe adds one to its CPU's counter when it begins, then reads the
+//! `CLOSED` flag; if that is set, it takes the one back and does nothing.
+//! This side sets the flag and waits until all counters are zero. After that
+//! no probe writes, so the totals that are read are final.
 
 use crate::bpfloader::KcryptoMaps;
 use crate::mapops::{MapOpsError, map_lookup_bytes, map_update_bytes, percpu_buffer_len};
 use kryprobe_abi::kcrypto_ctx::{KCTLCLOSED_CLOSED, KCTLCLOSED_OPEN, KCTLCOUNT_SLOTS};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-/// Userspace fence controller: close + drain-wait over the shared
-/// control words.
-///
-/// Test instances own heap words; production instances (Task 02
-/// loader) drive the `KCTLCLOSED`/`KCTLCOUNT` map fds — same
-/// protocol, same word shapes.
-#[derive(Debug)]
-pub struct FenceController {
-    closed: Arc<AtomicU8>,
-    lanes: Vec<Arc<AtomicU64>>,
-}
 
 /// Outcome of one close attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,89 +69,6 @@ impl QuiescentReceipt {
     }
 }
 
-impl FenceController {
-    /// Test controller over fresh zero words (open, no writers) with
-    /// `lanes` per-CPU lanes.
-    #[must_use]
-    pub fn new_for_test(lanes: usize) -> Self {
-        Self {
-            closed: Arc::new(AtomicU8::new(KCTLCLOSED_OPEN)),
-            lanes: (0..lanes).map(|_| Arc::new(AtomicU64::new(0))).collect(),
-        }
-    }
-
-    /// Attempt close: set `CLOSED` once, then spin up to `polls` times
-    /// for every lane to reach zero. At all-zero, record the
-    /// completion bound and return the receipt. On exhaustion return
-    /// `Pending`: timeout never yields `Quiescent`. `polls == 0`
-    /// still sets `CLOSED` (refusing later entrants) but checks once.
-    pub fn try_close(&self, polls: u32) -> CloseOutcome {
-        self.closed.store(KCTLCLOSED_CLOSED, Ordering::SeqCst);
-        for _ in 0..polls {
-            if self.all_zero() {
-                return CloseOutcome::Quiescent(QuiescentReceipt { fence_ns: now_ns() });
-            }
-            std::hint::spin_loop();
-        }
-        if self.all_zero() {
-            CloseOutcome::Quiescent(QuiescentReceipt { fence_ns: now_ns() })
-        } else {
-            CloseOutcome::Pending
-        }
-    }
-
-    /// True when every lane reads zero.
-    fn all_zero(&self) -> bool {
-        self.lanes
-            .iter()
-            .all(|lane| lane.load(Ordering::Acquire) == 0)
-    }
-
-    /// Current total active-writer count (saturating sum over lanes).
-    #[must_use]
-    pub fn active_count(&self) -> u64 {
-        self.lanes.iter().fold(0u64, |acc, lane| {
-            acc.saturating_add(lane.load(Ordering::Acquire))
-        })
-    }
-
-    /// Whether `CLOSED` is set.
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) != KCTLCLOSED_OPEN
-    }
-}
-
-/// Faithful userspace twins of the BPF admit/release pair on one
-/// lane, for deterministic interleaving tests. `admit` performs the
-/// BPF entry sequence (increment the lane, then read `CLOSED`;
-/// decrement-and-refuse when closed) and reports admission without
-/// touching any data map; `release` performs the single epilogue
-/// decrement. The closures borrow the controller's shared words.
-///
-/// Panics when `lane` is out of range (test-only wiring error).
-pub fn bpf_admit_twins(
-    fence: &FenceController,
-    lane: usize,
-) -> (impl Fn() -> bool + '_, impl Fn() + '_) {
-    let slot = fence.lanes[lane].clone();
-    let closed = fence.closed.clone();
-    let admit = move || {
-        slot.fetch_add(1, Ordering::AcqRel);
-        if closed.load(Ordering::Acquire) != KCTLCLOSED_OPEN {
-            slot.fetch_sub(1, Ordering::Release);
-            false
-        } else {
-            true
-        }
-    };
-    let slot = fence.lanes[lane].clone();
-    let release = move || {
-        slot.fetch_sub(1, Ordering::Release);
-    };
-    (admit, release)
-}
-
 /// Hold the kernel fence before the first attach: hooks attach one after
 /// another, and none may count before the last one does.
 pub fn hold_kernel_fence(maps: &KcryptoMaps) -> Result<(), MapOpsError> {
@@ -206,7 +99,7 @@ pub fn open_kernel_fence(maps: &KcryptoMaps) -> Result<(), MapOpsError> {
 /// `Quiescent`). Map faults fail loud ([`MapOpsError`]) — a broken
 /// control read is structural, never a silent zero.
 ///
-/// Why the grace + rescan (F1): a first all-zero read can race a
+/// Why the grace + rescan: a first all-zero read can race a
 /// still-invisible admitted increment (BPF store → other-CPU map-read
 /// visibility latency). After the grace any such store is visible,
 /// and no NEW admission can start past `CLOSED` (refused entrants
@@ -224,7 +117,7 @@ pub fn close_kernel_fence(maps: &KcryptoMaps) -> Result<CloseOutcome, MapOpsErro
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if kernel_lanes_drained(maps)? {
-            // Visibility grace (F1): >100x any store-visibility or
+            // Visibility grace: >100x any store-visibility or
             // detach latency; burns deadline like any other wait.
             std::thread::sleep(Duration::from_millis(5));
             if kernel_lanes_drained(maps)? {
@@ -301,15 +194,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_close_is_immediately_quiescent() {
-        let fence = FenceController::new_for_test(4);
-        let outcome = fence.try_close(0);
-        assert!(outcome.is_quiescent_receipt());
-        assert!(fence.is_closed());
-        assert_eq!(fence.active_count(), 0);
-    }
-
-    #[test]
     fn receipt_stamp_is_monotonic_not_wall() {
         // M1: `fence_ns` promises monotonic ns. Bracket the receipt
         // with the real monotonic clock: a wall stamp (unix-epoch ns,
@@ -336,140 +220,6 @@ mod tests {
             panic!("expected a receipt, got {outcome2:?}");
         };
         assert!(receipt2.fence_ns >= receipt.fence_ns, "receipts ordered");
-    }
-
-    #[test]
-    fn twin_admit_release_round_trips() {
-        let fence = FenceController::new_for_test(4);
-        let (admit, release) = bpf_admit_twins(&fence, 2);
-        assert!(admit());
-        assert_eq!(fence.active_count(), 1);
-        release();
-        assert_eq!(fence.active_count(), 0);
-    }
-
-    #[test]
-    fn refused_entrant_leaves_no_count() {
-        let fence = FenceController::new_for_test(4);
-        let _ = fence.try_close(0);
-        let (admit, _) = bpf_admit_twins(&fence, 1);
-        assert!(!admit());
-        assert_eq!(fence.active_count(), 0);
-    }
-
-    /// Split-access twins of the BPF admit/release pair (F2): the
-    /// actual BPF sequence is a plain load/add/store per update
-    /// (`r1 = *lane; r1 += 1; *lane = r1`) — NOT an atomic RMW — so
-    /// two same-CPU executions interleaving their steps lose an
-    /// update. These twins model the steps exactly (split
-    /// load/add/store on the shared lane word; defined Rust, same
-    /// interleaving hazard, no UB). The atomic twins above stay as
-    /// the protocol tests (admit/release/CLOSED discipline); these
-    /// are the hazard model.
-    fn bpf_admit_twins_split(
-        fence: &FenceController,
-        lane: usize,
-    ) -> (impl Fn() -> bool + '_, impl Fn() + '_) {
-        use std::sync::atomic::Ordering;
-        let slot = fence.lanes[lane].clone();
-        let closed = fence.closed.clone();
-        let admit = move || {
-            let seen = slot.load(Ordering::Relaxed);
-            slot.store(seen.wrapping_add(1), Ordering::Relaxed);
-            if closed.load(Ordering::Acquire) != KCTLCLOSED_OPEN {
-                let seen = slot.load(Ordering::Relaxed);
-                slot.store(seen.wrapping_sub(1), Ordering::Relaxed);
-                false
-            } else {
-                true
-            }
-        };
-        let slot = fence.lanes[lane].clone();
-        let release = move || {
-            let seen = slot.load(Ordering::Relaxed);
-            slot.store(seen.wrapping_sub(1), Ordering::Relaxed);
-        };
-        (admit, release)
-    }
-
-    #[test]
-    fn split_twins_keep_admit_release_discipline() {
-        // The split twins obey the same protocol as the atomic ones
-        // (single-threaded: admit/release round-trips, refused
-        // entrants leave no count) — the ONLY difference is the
-        // split load/add/store steps (whose interleave hazard the
-        // next tests pin down).
-        let fence = FenceController::new_for_test(2);
-        let (admit, release) = bpf_admit_twins_split(&fence, 0);
-        assert!(admit());
-        assert_eq!(fence.active_count(), 1);
-        release();
-        assert_eq!(fence.active_count(), 0);
-        let _ = fence.try_close(0);
-        let (admit1, _) = bpf_admit_twins_split(&fence, 1);
-        assert!(!admit1());
-        assert_eq!(fence.active_count(), 0);
-    }
-
-    #[test]
-    fn split_access_scripted_interleaving_loses_update() {
-        // F2 (deterministic): two programs' admit steps interleaved
-        // load/load/store/store on one lane lose exactly one update
-        // (1 instead of 2) — the hazard the guard-serialization
-        // argument must exclude in production (see the Stage-1 fence
-        // analysis: PREEMPT_LAZY + guard proven active by I-NC64).
-        use std::sync::atomic::Ordering;
-        let fence = FenceController::new_for_test(1);
-        let lane = fence.lanes[0].clone();
-        // Program A admits: load.
-        let a_seen = lane.load(Ordering::Relaxed);
-        // Program B admits before A stores: load (same stale value).
-        let b_seen = lane.load(Ordering::Relaxed);
-        // Both store: B's store lands, A's is lost.
-        lane.store(a_seen.wrapping_add(1), Ordering::Relaxed);
-        lane.store(b_seen.wrapping_add(1), Ordering::Relaxed);
-        assert_eq!(a_seen, 0);
-        assert_eq!(b_seen, 0);
-        assert_eq!(lane.load(Ordering::Relaxed), 1, "one update lost");
-        assert_eq!(fence.active_count(), 1);
-    }
-
-    #[test]
-    fn split_access_two_programs_one_lane_hammer_loses() {
-        // F2 (deterministic via barriers): two programs (threads) on
-        // ONE lane, every admit/release pair rigged to interleave —
-        // each round loses exactly one admit and one release. N
-        // rounds admit 2N writers but count N (then release 2N from
-        // N — saturating at 0 would hide it, so assert the admit
-        // count first, then the release underflow arithmetic).
-        use std::sync::atomic::Ordering;
-        use std::sync::{Arc, Barrier};
-        let fence = FenceController::new_for_test(1);
-        let lane = fence.lanes[0].clone();
-        let rounds = 500u64;
-        let barrier = Arc::new(Barrier::new(2));
-        let worker = |barrier: Arc<Barrier>, lane: Arc<AtomicU64>| {
-            move || {
-                for _ in 0..rounds {
-                    // Admit steps, interleaved across the barrier:
-                    // both load the same value, both store +1 — one
-                    // lost per round.
-                    let seen = lane.load(Ordering::Relaxed);
-                    barrier.wait();
-                    lane.store(seen.wrapping_add(1), Ordering::Relaxed);
-                    barrier.wait();
-                }
-            }
-        };
-        let b1 = barrier.clone();
-        let l1 = lane.clone();
-        let t = std::thread::spawn(worker(b1, l1));
-        (worker(barrier, lane.clone()))();
-        t.join().expect("worker joins");
-        // 2*rounds admits counted exactly rounds (one lost per round,
-        // deterministically — no flake possible).
-        assert_eq!(lane.load(Ordering::Relaxed), rounds);
-        assert_eq!(fence.active_count(), rounds);
     }
 
     /// Deterministic writer/publication/scan model (T1): a scripted
@@ -512,7 +262,7 @@ mod tests {
                     .expect("script covers the close")
             };
             if scan(round) == 0 {
-                // Visibility grace, then rescan (F1).
+                // Visibility grace, then rescan.
                 round += 1;
                 if scan(round) == 0 {
                     // Deadline honored (N1): a receipt landing on the
@@ -587,33 +337,6 @@ mod tests {
     }
 
     #[test]
-    fn atomic_twins_stay_loss_free_under_hammer() {
-        // The atomic twins remain the protocol reference: the same
-        // two-threads-one-lane hammer with atomic RMWs loses nothing
-        // (contrast with the split-access hammer above — the
-        // difference between the twins IS the F2 hazard).
-        let fence = FenceController::new_for_test(1);
-        let rounds = 2000u64;
-        let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let worker = |fence: &FenceController, done: Arc<std::sync::atomic::AtomicU64>| {
-            let (admit, release) = bpf_admit_twins(fence, 0);
-            for _ in 0..rounds {
-                assert!(admit());
-                release();
-                done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        };
-        std::thread::scope(|s| {
-            let d1 = done.clone();
-            let d2 = done.clone();
-            s.spawn(|| worker(&fence, d1));
-            s.spawn(|| worker(&fence, d2));
-        });
-        assert_eq!(done.load(std::sync::atomic::Ordering::Relaxed), 2 * rounds);
-        assert_eq!(fence.active_count(), 0);
-    }
-
-    #[test]
     fn boundary_drain_is_pending_not_quiescent() {
         // N1: the receipt path honors the deadline — a drain
         // observed at/past it is Pending, even double-drained.
@@ -630,19 +353,5 @@ mod tests {
             close_receipt_decision(deadline, deadline + Duration::from_secs(1)),
             CloseOutcome::Quiescent(_)
         ));
-    }
-
-    #[test]
-    fn drain_waits_for_every_lane() {
-        let fence = FenceController::new_for_test(2);
-        let (admit0, release0) = bpf_admit_twins(&fence, 0);
-        let (admit1, release1) = bpf_admit_twins(&fence, 1);
-        assert!(admit0());
-        assert!(admit1());
-        assert!(fence.try_close(10).is_pending());
-        release0();
-        assert!(fence.try_close(10).is_pending(), "lane 1 still busy");
-        release1();
-        assert!(fence.try_close(10).is_quiescent_receipt());
     }
 }

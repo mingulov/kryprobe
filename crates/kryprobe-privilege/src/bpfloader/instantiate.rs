@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Syscall half of the raw loader: maps, fixups, program loads (T7c1).
-//!
-//! K1 adds [`load_kcrypto`] (fexit objects: [`ParsedKcrypto`](super::parse::ParsedKcrypto),
-//! per-prog `attach_btf_id`, per-point outcomes) plus the dot-free pin
-//! gate ([`check_pin_name`]) and [`pin_fd`] (R2/R3).
+//! Creates the maps and loads the programs of a parsed object.
 
 use super::kfunc::{rewrite_kfunc_stubs, rewrite_library_function, rewrite_preempt_count};
 use super::mapcreate::map_create_raw;
@@ -13,121 +9,25 @@ use super::parse::{
 };
 use super::progload::{
     attach_type_for_section, prog_load_fentry_raw, prog_load_fexit_raw, prog_load_fsession_raw,
-    prog_load_kprobe_raw, prog_load_raw,
+    prog_load_kprobe_raw,
 };
 use crate::bpfloader::{
     ContextCapacity, KcryptoMaps, LibraryCode, LifecycleMaps, LoadedKcrypto, LoadedLifecycle,
-    LoadedSpine, LoaderError, ParsedProg, ParsedSpine, PointStatus, SpineMaps, SpineProgs,
+    LoaderError, ParsedProg, PointStatus,
 };
 use crate::btf_resolve::{resolve_kfunc_ids, resolve_preempt_count};
 use crate::fd::OwnedFd;
 use crate::kcrypto_lifecycle::profile::{missing_required_points, required_gate_error};
-use crate::probe::bpf_sys::{
-    BPF_OBJ_PIN, BPF_TRACE_KPROBE_SESSION, bpf, fd_or_errno, last_errno, load_prog_fd,
-};
+use crate::probe::bpf_sys::{BPF_TRACE_KPROBE_SESSION, fd_or_errno, load_prog_fd};
 use crate::probe_kind::ProbeKind;
-use core::ffi::{c_long, c_void};
-use std::ffi::CString;
+use core::ffi::c_long;
 use std::os::fd::RawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 1 MiB verifier-log capture buffer.
 const LOG_CAP: usize = 1 << 20;
 /// Bytes of verifier-log tail kept on load failure.
 const LOG_TAIL: usize = 2048;
-
-/// Create maps, apply map-fd fixups, load both programs. No BTF fd.
-///
-/// Crate-private: the only external entries are the load facet
-/// (`BpfLoadAuthority::load_program*` on `LocalPrivilegedAuthority`).
-pub(crate) fn instantiate(parsed: &ParsedSpine) -> Result<LoadedSpine, LoaderError> {
-    let mut fds: Vec<(String, OwnedFd)> = Vec::with_capacity(parsed.maps.len());
-    for map in &parsed.maps {
-        let ret = map_create_raw(
-            map.dims.map_type,
-            map.dims.key_size,
-            map.dims.value_size,
-            map.dims.max_entries,
-        );
-        let fd = fd_or_errno(ret).map_err(|errno| LoaderError::MapFailed {
-            stage: map.name.clone(),
-            errno,
-        })?;
-        fds.push((map.name.clone(), fd));
-    }
-    let fd_of = |name: &str| -> Result<i32, LoaderError> {
-        fds.iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, fd)| fd.as_raw_fd())
-            .ok_or_else(|| LoaderError::BadObject {
-                reason: format!("reloc names unknown map '{name}'"),
-            })
-    };
-    let mut streams: Vec<Vec<BpfInsn>> = parsed.programs.iter().map(|p| p.insns.clone()).collect();
-    for reloc in &parsed.map_relocs {
-        let fd = fd_of(&reloc.map)?;
-        let insns = streams
-            .get_mut(reloc.prog)
-            .ok_or_else(|| LoaderError::BadObject {
-                reason: format!("reloc names unknown program {}", reloc.prog),
-            })?;
-        let first = insns
-            .get_mut(reloc.insn_idx)
-            .ok_or_else(|| LoaderError::BadObject {
-                reason: "map reloc index out of range".to_owned(),
-            })?;
-        if first.code != 0x18 {
-            return Err(LoaderError::BadObject {
-                reason: "map reloc is not an ld_imm64 pair".to_owned(),
-            });
-        }
-        first.dst_src |= pseudo_map_fd() << 4;
-        first.imm = fd;
-        let second = insns
-            .get_mut(reloc.insn_idx + 1)
-            .ok_or_else(|| LoaderError::BadObject {
-                reason: "map reloc pair truncated".to_owned(),
-            })?;
-        second.imm = 0;
-    }
-    if streams.len() != 2 {
-        return Err(LoaderError::BadObject {
-            reason: format!("want 2 programs, parsed {}", streams.len()),
-        });
-    }
-    let mut progs = Vec::with_capacity(2);
-    for (prog, insns) in parsed.programs.iter().zip(streams.iter()) {
-        progs.push(load_program(&prog.name, insns)?);
-    }
-    let mut take = |name: &str| -> Result<OwnedFd, LoaderError> {
-        let pos =
-            fds.iter()
-                .position(|(n, _)| n == name)
-                .ok_or_else(|| LoaderError::BadObject {
-                    reason: format!("missing map '{name}'"),
-                })?;
-        Ok(fds.remove(pos).1)
-    };
-    let mut progs = progs.into_iter();
-    let entry = progs.next().ok_or_else(|| LoaderError::BadObject {
-        reason: "missing entry program".to_owned(),
-    })?;
-    let ret = progs.next().ok_or_else(|| LoaderError::BadObject {
-        reason: "missing return program".to_owned(),
-    })?;
-    Ok(LoadedSpine {
-        maps: SpineMaps {
-            config: take("CONFIG")?,
-            start: take("START")?,
-            count: take("COUNT")?,
-            events: take("EVENTS")?,
-            loss: take("LOSS")?,
-        },
-        progs: SpineProgs { entry, ret },
-    })
-}
 
 /// Load a kcrypto object through the real loader: parse, create the
 /// five frozen maps, apply map-fd fixups, load each `fexit/` program
@@ -352,7 +252,6 @@ pub fn load_kcrypto_as(
         who: take("KWHO")?,
         stack: take("KSTACK")?,
         err: take("KERR")?,
-        params: take("KPARAMS")?,
         keylen: take("KKEYLEN")?,
         key_at: take("KKEYAT")?,
         drops: take("KDROPS")?,
@@ -893,19 +792,6 @@ fn load_start_program(
     })
 }
 
-/// Pin-name gate (R3 — `evidence/k0/P1-attach-matrix.txt`): bpffs
-/// refuses dotted names, so the loader rejects them typed, before any
-/// syscall. Empty names, `/`, and NUL fail here too (fail-closed path
-/// hygiene, same [`LoaderError::BadPinName`] variant).
-pub fn check_pin_name(name: &str) -> Result<(), LoaderError> {
-    if name.is_empty() || name.contains('.') || name.contains('/') || name.contains('\0') {
-        return Err(LoaderError::BadPinName {
-            name: name.to_owned(),
-        });
-    }
-    Ok(())
-}
-
 /// `BPF_OBJ_PIN` attr (20 bytes of UAPI payload, R2): `repr(C)` pads to
 /// 24, so the kernel length is explicit ([`PIN_ATTR_LEN`]).
 #[repr(C)]
@@ -916,65 +802,7 @@ struct PinAttr {
     path_fd: i32,
 }
 
-/// Bytes handed to the kernel for pin: exactly 20 (R2 — 16 → EPERM,
-/// 24 → EINVAL on the K0 host).
-const PIN_ATTR_LEN: u32 = 20;
-
 const _: () = assert!(size_of::<PinAttr>() == 24);
-
-/// Raw `BPF_OBJ_PIN`; returns 0 or -1 (see `last_errno`).
-///
-/// Crate-private: reached only via [`pin_fd`].
-pub(crate) fn obj_pin_raw(fd: RawFd, path: &CString) -> c_long {
-    // SAFETY: `attr` is a live stack struct; `path` outlives the syscall.
-    unsafe {
-        let mut attr = PinAttr {
-            pathname: path.as_ptr() as u64,
-            bpf_fd: fd as u32,
-            file_flags: 0,
-            path_fd: 0,
-        };
-        bpf(BPF_OBJ_PIN, (&raw mut attr).cast::<c_void>(), PIN_ATTR_LEN)
-    }
-}
-
-/// Pin `fd` at `dir/name` after the [`check_pin_name`] gate (R2/R3).
-/// The caller owns cleanup (unlink); pins are outside RAII by design.
-pub fn pin_fd(fd: &OwnedFd, dir: &Path, name: &str) -> Result<(), LoaderError> {
-    check_pin_name(name)?;
-    let full = dir.join(name);
-    let path = CString::new(full.as_os_str().as_bytes()).map_err(|_| LoaderError::Io {
-        stage: "obj_pin",
-        detail: "pin path is not NUL-safe".to_owned(),
-    })?;
-    let ret = obj_pin_raw(fd.as_raw_fd(), &path);
-    if ret < 0 {
-        return Err(LoaderError::Io {
-            stage: "obj_pin",
-            detail: format!("{}: errno {}", full.display(), last_errno()),
-        });
-    }
-    Ok(())
-}
-
-fn load_program(name: &str, insns: &[BpfInsn]) -> Result<OwnedFd, LoaderError> {
-    if insns.is_empty() {
-        return Err(LoaderError::BadObject {
-            reason: format!("program '{name}' has no insns"),
-        });
-    }
-    let bytes = insns_to_bytes(insns);
-    let mut log = vec![0u8; LOG_CAP];
-    let loaded = load_prog_fd(|| prog_load_raw(name, &bytes, insns.len() as u32, &mut log));
-    match loaded {
-        Ok(fd) => Ok(fd),
-        Err(errno) => Err(LoaderError::LoadFailed {
-            stage: name.to_owned(),
-            errno,
-            log: log_tail(&log),
-        }),
-    }
-}
 
 /// Verifier-log tail: bytes first (never panics on char boundaries).
 fn log_tail(log: &[u8]) -> String {
@@ -986,7 +814,7 @@ fn log_tail(log: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_CAP, check_pin_name, fsession_einval_hint, in_parallel, load_or_explain};
+    use super::{LOG_CAP, fsession_einval_hint, in_parallel, load_or_explain};
     use crate::bpfloader::LoaderError;
 
     #[test]
@@ -1043,35 +871,6 @@ mod tests {
         assert!(hinted.starts_with("processed 0 insns"), "{hinted}");
         let plain = fsession_einval_hint(libc::EPERM, "log".to_owned());
         assert_eq!(plain, "log");
-    }
-
-    #[test]
-    fn pin_gate_rejects_dotted_names_typed() {
-        // R3: bpffs refuses dotted names (EPERM); the loader rejects
-        // them typed before any syscall (unprivileged).
-        for name in ["kcrypto.prog", "a.b.c", ".", "KCFG.0"] {
-            assert!(
-                matches!(check_pin_name(name), Err(LoaderError::BadPinName { .. })),
-                "{name} must be BadPinName"
-            );
-        }
-    }
-
-    #[test]
-    fn pin_gate_rejects_empty_slash_nul() {
-        for name in ["", "a/b", "a\0b", "/abs"] {
-            assert!(
-                matches!(check_pin_name(name), Err(LoaderError::BadPinName { .. })),
-                "{name:?} must be BadPinName"
-            );
-        }
-    }
-
-    #[test]
-    fn pin_gate_accepts_kcrypto_names() {
-        for name in ["KCFG", "KAGG", "KTOT", "KIDN", "KRING", "kcrypto-link-0"] {
-            assert!(check_pin_name(name).is_ok(), "{name} must pass");
-        }
     }
 }
 

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `doctor`: a short answer, or with `--verbose` and `--json` the 23-row probe
-//! matrix plus backend rows plus the kcrypto coverage profile +
+//! `doctor`: a short answer, or with `--verbose` and `--json` the probe
+//! matrix plus the state of the sensor plus the kcrypto coverage profile +
 //! ready/degraded verdict.
 //!
-//! The 8 K2.3/K5/review/D4 rows extend [`run_probe_matrix`]'s 15 in fixed
+//! The 8 K2.3/K5/review/D4 rows extend those of [`run_probe_matrix`] in fixed
 //! order (appended after, never reordered) as a library consumer:
 //! symbols via [`resolve_hook_coverage`], core via the same coverage,
 //! route via the same coverage (post-darken buckets), object via
@@ -14,13 +14,15 @@
 //! fips, and `token_delegated` are informational and never block the
 //! verdict.
 
-use crate::cmd_backends::{backend_rows, human_row};
+use kryprobe_core::backend::{Backend, DetectContext};
+use kryprobe_core::ids::SessionId;
 use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredPoint, HookCoverage, KCRYPTO_ROUTE_PROGRAMS,
     KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, core_symbol_for_program, is_aeadlen_twin,
     load_kcrypto_configured, resolve_hook_coverage, route_symbol_for_program,
 };
+use kryprobe_privilege::kcrypto_backend::KCryptoBackend;
 use kryprobe_privilege::probe::{ProbeOutcome, ProbeRow};
 use kryprobe_privilege::probe_kind::{ProbeKind, choose, pausing_is_optional, read_facts};
 use kryprobe_privilege::run_probe_matrix;
@@ -127,13 +129,12 @@ pub fn token_delegated_outcome(caps: &[String]) -> ProbeOutcome {
     }
 }
 
-/// Core-hook coverage row (D4.2): how many of the
-/// [`KCRYPTO_SYMBOLS`] validate on this kernel, with the missing
-/// names, any drifted (incompatible) ones, and any layout-darkened
-/// families spelled out. Core hooks are attach-if-validated by
-/// design (D4.1): a capture runs without a missing one, but the row
-/// passes only with all of them, like the symbols row. A BTF I/O/parse/shared-layout failure skips (tier-1
-/// MINOR: one root cause carries one severity — the symbols row skips
+/// Core-hook coverage row (D4.2): how many of the [`KCRYPTO_SYMBOLS`] validate
+/// on this kernel, with the missing names, any drifted (incompatible) ones, and
+/// any layout-darkened families spelled out. Core hooks are attach-if-validated
+/// by design (D4.1): a capture runs without a missing one, but the row passes
+/// only with all of them, like the symbols row. A BTF I/O/parse/shared-layout
+/// failure skips (one root cause carries one severity — the symbols row skips
 /// it too).
 fn kcrypto_core_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
@@ -175,20 +176,17 @@ fn kcrypto_core_row() -> ProbeRow {
     }
 }
 
-/// Route-hook coverage row: how many of the [`KCRYPTO_ROUTE_SYMBOLS`]
-/// validated AND survived layout darken on this kernel, with the
-/// missing names and any drifted (incompatible) ones spelled out.
-/// Post-darken buckets (tier-1 MINOR — same [`resolve_hook_coverage`]
-/// as the symbols/core/attach rows, so denominators agree when a
-/// family darkens). Informational (`pass`) while ≥1 route hook
-/// validates; at 0/8 the row is `skipped`, mirroring the core row.
-/// Partial coverage says so in the detail (`partial coverage; …`,
-/// tier-1 MINOR). Route hooks are attach-if-present by design, a
-/// missing one is ordinary per-kernel variation, and an
-/// incompatible one is skipped loudly (named with its reason)
-/// rather than attached. A BTF I/O/parse or shared-layout failure
-/// skips (tier-1 MINOR: one root cause carries one severity — the
-/// symbols row skips it too).
+/// Route-hook coverage row: how many of the [`KCRYPTO_ROUTE_SYMBOLS`] validated
+/// AND survived layout darken on this kernel, with the missing names and any
+/// drifted (incompatible) ones spelled out. Post-darken buckets (same
+/// [`resolve_hook_coverage`] as the symbols/core/attach rows, so denominators
+/// agree when a family darkens). Informational (`pass`) while ≥1 route hook
+/// validates; at 0/8 the row is `skipped`, mirroring the core row. Partial
+/// coverage says so in the detail (`partial coverage; …`). Route hooks are
+/// attach-if-present by design, a missing one is ordinary per-kernel variation,
+/// and an incompatible one is skipped loudly (named with its reason) rather
+/// than attached. A BTF I/O/parse or shared-layout failure skips (one root
+/// cause carries one severity — the symbols row skips it too).
 fn kcrypto_route_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
         Ok(coverage) => {
@@ -231,6 +229,20 @@ fn kcrypto_route_row() -> ProbeRow {
     }
 }
 
+/// Whether this kernel has functions that the sensor can observe, and if not,
+/// why. Nothing is attached.
+fn sensor_state() -> (&'static str, Option<String>) {
+    let runtime = crate::runtime_facts::live_runtime();
+    let found = KCryptoBackend::new().detect(&DetectContext {
+        session: SessionId::new(1),
+        runtime: &runtime,
+    });
+    match found {
+        Ok(_) => ("available", None),
+        Err(err) => ("unavailable", Some(err.to_string())),
+    }
+}
+
 /// Resolved kcrypto object row (4B-H6.3): the effective artifact
 /// path is inspectable, so a poisoned env/CWD shows up in `doctor`
 /// output. Informational, never blocks the verdict.
@@ -254,39 +266,12 @@ fn kcrypto_object_bytes() -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Spine object candidates (G6 M1): the exe-bundled deploy tier,
-/// then the dev-layout sibling (`target/kryprobe-bpf/` next to
-/// `target/debug/`). Pure over the exe dir for tests.
-fn spine_object_candidates(exe_dir: &std::path::Path) -> [std::path::PathBuf; 2] {
-    [
-        exe_dir.join("kryprobe-bpf/spine.bpf.o"),
-        exe_dir.join("../kryprobe-bpf/spine.bpf.o"),
-    ]
-}
-
-/// Best-effort spine object identity (G6 M1): first readable
-/// candidate plus its sha256. `None` is environmental (thin spine
-/// loads no spine object; dev shells may not have built one).
-fn spine_object_identity() -> Option<(kryprobe_privilege::ObjectOrigin, String)> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))?;
-    for candidate in spine_object_candidates(&exe_dir) {
-        if let Ok(bytes) = std::fs::read(&candidate) {
-            let digest = kryprobe_privilege::sha256_hex(&bytes);
-            return Some((kryprobe_privilege::ObjectOrigin::File(candidate), digest));
-        }
-    }
-    None
-}
-
-/// Artifact versions: binary, both kcrypto profiles, optional spine,
+/// Artifact versions: binary, both kcrypto profiles,
 /// and pin enforcement. Pure over inputs for tests.
 fn versions_value(
     binary: &str,
     kcrypto: Option<(kryprobe_privilege::ObjectOrigin, String)>,
     lifecycle: Option<(kryprobe_privilege::ObjectOrigin, String)>,
-    spine: Option<(kryprobe_privilege::ObjectOrigin, String)>,
     pins_enforced: bool,
     profile_pins_enforced: bool,
 ) -> serde_json::Value {
@@ -298,7 +283,6 @@ fn versions_value(
         "binary": binary,
         "kcrypto": object(kcrypto),
         "kcrypto_lifecycle": object(lifecycle),
-        "spine": object(spine),
         "pins_enforced": pins_enforced,
         "profile_pins_enforced": profile_pins_enforced,
     })
@@ -315,14 +299,13 @@ fn run_versions(json: bool, stdout: &mut dyn Write) -> i32 {
     let lifecycle = kryprobe_privilege::resolve_lifecycle_object()
         .ok()
         .map(identity);
-    let spine = spine_object_identity();
     let pins = kryprobe_privilege::pins_enforced();
     let profile_pins = kryprobe_privilege::profile_pins_enforced();
     if json {
         let _ = writeln!(
             stdout,
             "{}",
-            versions_value(binary, kcrypto, lifecycle, spine, pins, profile_pins)
+            versions_value(binary, kcrypto, lifecycle, pins, profile_pins)
         );
         return 0;
     }
@@ -333,7 +316,6 @@ fn run_versions(json: bool, stdout: &mut dyn Write) -> i32 {
     let _ = writeln!(stdout, "binary: {binary}");
     let _ = writeln!(stdout, "kcrypto: {}", word(&kcrypto));
     let _ = writeln!(stdout, "kcrypto_lifecycle: {}", word(&lifecycle));
-    let _ = writeln!(stdout, "spine: {}", word(&spine));
     let _ = writeln!(stdout, "pins_enforced: {pins}");
     let _ = writeln!(stdout, "profile_pins_enforced: {profile_pins}");
     0
@@ -354,13 +336,12 @@ pub(crate) fn point_word(point: &ConfiguredPoint) -> String {
     format!("{}={load}", point.name)
 }
 
-/// Per-point detail rides the denied stage (`Denied` carries no detail
-/// field); the stage always starts with `attach` per the brief.
-/// Words map drift through the coverage when provided (tier-1
-/// MINOR — same mapping as the live attach audit): a
-/// drifted/darkened hook reads `program=incompatible:reason`,
-/// never `missing`. `None` keeps the bare `point_word`
-/// vocabulary (symbol-named zero-validated points, tests).
+/// Per-point detail rides the denied stage (`Denied` carries no detail field);
+/// the stage always starts with `attach` per the brief. Words map drift through
+/// the coverage when provided (same mapping as the live attach audit): a
+/// drifted/darkened hook reads `program=incompatible:reason`, never `missing`.
+/// `None` keeps the bare `point_word` vocabulary (symbol-named zero-validated
+/// points, tests).
 fn attach_stage(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> String {
     let words = points
         .iter()
@@ -370,16 +351,14 @@ fn attach_stage(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -> 
         })
         .collect::<Vec<_>>()
         .join(", ");
-    // Numerator counts core attach over the validated core hooks
-    // when coverage is present (tier-1 MINOR: same denominator as
-    // the pass path, so one drifted hook reads 8/8 on both), else
-    // points-counted over the core points parsed (never a hardcoded
-    // 9 — darkened families parse but never load); route points are
-    // listed by word. Tier-1 MINOR: the zero-validated refusal names
-    // SYMBOLS (no program loaded to name), so route membership
-    // excludes route symbols too — otherwise 0 attached reads 0/20,
-    // not 0/9; with coverage present it reads 0/0 (none validated,
-    // none attached).
+    // Numerator counts core attach over the validated core hooks when coverage
+    // is present (same denominator as the pass path, so one drifted hook reads
+    // 8/8 on both), else points-counted over the core points parsed (never a
+    // hardcoded 9 — darkened families parse but never load); route points are
+    // listed by word. The zero-validated refusal names SYMBOLS (no program
+    // loaded to name), so route membership excludes route symbols too —
+    // otherwise 0 attached reads 0/20, not 0/9; with coverage present it reads
+    // 0/0 (none validated, none attached).
     let is_core = |point: &&ConfiguredPoint| {
         !KCRYPTO_ROUTE_PROGRAMS.contains(&point.name.as_str())
             && !KCRYPTO_ROUTE_SYMBOLS.contains(&point.name.as_str())
@@ -436,9 +415,9 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
                 .count(),
         ),
     };
-    // Tier-1 MINOR: each skipped point maps to its kernel symbol
-    // plus table membership — unknown programs render by program
-    // name, never vanish, and never mislabel as "validated".
+    // Each skipped point maps to its kernel symbol plus table membership —
+    // unknown programs render by program name, never vanish, and never mislabel
+    // as "validated".
     let skipped_core: Vec<(String, bool)> = points
         .iter()
         .filter(|point| !is_route(point) && missing_load(point))
@@ -553,15 +532,13 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
 
 fn attach_denied(err: &ConfiguredError) -> ProbeOutcome {
     match err {
-        // 1B-M7: zero attached points is counted, not a syscall
-        // failure — `Failed` carries counts, no invented errno.
-        // Tier-1 MAJOR: drift maps through fail-soft coverage here
-        // too — the all-links-failed refusal carries
-        // program-named points (the loader skips unattempted
-        // programs as `Missing`), and a drifted one must read
-        // `incompatible:reason`, not `missing`. Symbol-named
-        // zero-validated points fall back to `point_word`
-        // (their drift already reads `Unsupported{detail}`).
+        // 1B-M7: zero attached points is counted, not a syscall failure —
+        // `Failed` carries counts, no invented errno. Drift maps through
+        // fail-soft coverage here too — the all-links-failed refusal carries
+        // program-named points (the loader skips unattempted programs as
+        // `Missing`), and a drifted one must read `incompatible:reason`, not
+        // `missing`. Symbol-named zero-validated points fall back to
+        // `point_word` (their drift already reads `Unsupported{detail}`).
         ConfiguredError::NoPointAttached { points } => {
             let coverage = resolve_hook_coverage().ok();
             ProbeOutcome::failed(attach_stage(points, coverage.as_ref()))
@@ -647,8 +624,8 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
                 ProbeOutcome::pass(attach_pass_detail(&sensor.points, coverage.as_ref()))
             } else {
                 // 1B-M7: partial attach is counted — `Failed`, never a
-                // fabricated errno. Drift maps through the same
-                // coverage as the pass detail (tier-1 MINOR).
+                // fabricated errno. Drift maps through the same coverage as the
+                // pass detail.
                 ProbeOutcome::failed(attach_stage(&sensor.points, coverage.as_ref()))
             };
             drop(sensor);
@@ -919,16 +896,13 @@ pub fn run(json: bool, versions: bool, verbose: bool, stdout: &mut dyn Write) ->
                 value
             })
             .collect();
-        let backends: Vec<serde_json::Value> = backend_rows()
-            .iter()
-            .map(|row| serde_json::json!({"id": row.id, "state": row.state, "note": row.note}))
-            .collect();
+        let (state, note) = sensor_state();
         let _ = writeln!(
             stdout,
             "{}",
             serde_json::json!({
                 "probes": probes,
-                "backends": backends,
+                "backends": [{"id": "kcrypto", "state": state, "note": note}],
                 "coverage_profile": COVERAGE_PROFILE,
                 "verdict": {"status": status, "missing": missing},
             })
@@ -943,9 +917,10 @@ pub fn run(json: bool, versions: bool, verbose: bool, stdout: &mut dyn Write) ->
             human_outcome(&row.outcome)
         );
     }
-    for row in &backend_rows() {
-        let _ = writeln!(stdout, "backend {}", human_row(row));
-    }
+    let _ = match sensor_state() {
+        (state, None) => writeln!(stdout, "backend kcrypto: {state}"),
+        (state, Some(note)) => writeln!(stdout, "backend kcrypto: {state} ({note})"),
+    };
     let _ = writeln!(stdout, "coverage-profile: {COVERAGE_PROFILE}");
     if status == "ready" {
         let _ = writeln!(stdout, "verdict: ready");
@@ -1272,9 +1247,8 @@ mod tests {
 
     #[test]
     fn attach_pass_detail_names_unknown_skipped_programs() {
-        // Tier-1 MINOR: a `Missing` point outside the program tables
-        // renders by program name — never vanishes into "no hook
-        // missing".
+        // A `Missing` point outside the program tables renders by program name
+        // — never vanishes into "no hook missing".
         let points = vec![missing_point("kcrypto_mystery")];
         let detail = attach_pass_detail(&points, Some(&HookCoverage::default()));
         assert!(
@@ -1293,9 +1267,9 @@ mod tests {
 
     #[test]
     fn attach_stage_counts_symbols_in_zero_validated_space() {
-        // Tier-1 MINOR: the zero-validated refusal names SYMBOLS (no
-        // program loaded to name) — route symbols must not inflate
-        // the core denominator (0 attached reads 0/9, not 0/20).
+        // The zero-validated refusal names SYMBOLS (no program loaded to name)
+        // — route symbols must not inflate the core denominator (0 attached
+        // reads 0/9, not 0/20).
         let points: Vec<ConfiguredPoint> = KCRYPTO_SYMBOLS
             .iter()
             .chain(KCRYPTO_ROUTE_SYMBOLS.iter())
@@ -1310,9 +1284,9 @@ mod tests {
 
     #[test]
     fn attach_stage_maps_drift_through_coverage() {
-        // Tier-1 MINOR: with coverage, a skipped point whose symbol
-        // drifted reads `program=incompatible:reason` (same mapping
-        // as the live attach audit) — never `missing`.
+        // With coverage, a skipped point whose symbol drifted reads
+        // `program=incompatible:reason` (same mapping as the live attach audit)
+        // — never `missing`.
         use kryprobe_privilege::btf_resolve::{CoreDrift, CoreResolution, RouteResolution};
         use std::collections::HashMap;
         let points = vec![missing_point("kcrypto_aeaddec")];
@@ -1345,9 +1319,8 @@ mod tests {
 
     #[test]
     fn attach_stage_uses_validated_denominator_with_coverage() {
-        // Tier-1 MINOR: same denominator as the pass path — one
-        // drifted core hook reads 8/8 on a failed bring-up too (not
-        // 8/9 over parsed points).
+        // Same denominator as the pass path — one drifted core hook reads 8/8
+        // on a failed bring-up too (not 8/9 over parsed points).
         use kryprobe_privilege::btf_resolve::{CoreDrift, CoreResolution, RouteResolution};
         use std::collections::HashMap;
         let mut points = el9_points();
@@ -1390,18 +1363,6 @@ mod tests {
     }
 
     #[test]
-    fn spine_candidates_prefer_bundled_then_dev_layout() {
-        let exe = PathBuf::from("/prefix/bin");
-        assert_eq!(
-            spine_object_candidates(&exe),
-            [
-                PathBuf::from("/prefix/bin/kryprobe-bpf/spine.bpf.o"),
-                PathBuf::from("/prefix/bin/../kryprobe-bpf/spine.bpf.o"),
-            ]
-        );
-    }
-
-    #[test]
     fn versions_value_pins_shape() {
         let value = versions_value(
             "0.1.0",
@@ -1413,7 +1374,6 @@ mod tests {
                 kryprobe_privilege::ObjectOrigin::File("kcrypto-lifecycle.bpf.o".into()),
                 "bb".to_owned(),
             )),
-            None,
             true,
             true,
         );
@@ -1423,7 +1383,6 @@ mod tests {
                 "binary": "0.1.0",
                 "kcrypto": {"path": "kcrypto.bpf.o", "sha256": "aa"},
                 "kcrypto_lifecycle": {"path": "kcrypto-lifecycle.bpf.o", "sha256": "bb"},
-                "spine": null,
                 "pins_enforced": true,
                 "profile_pins_enforced": true,
             })
@@ -1435,7 +1394,6 @@ mod tests {
                 "aa".into(),
             )),
             None,
-            None,
             true,
             true,
         );
@@ -1443,7 +1401,7 @@ mod tests {
             embedded["kcrypto"],
             serde_json::json!({"path": null, "source": "embedded", "object": "kcrypto.bpf.o", "sha256": "aa"})
         );
-        let absent = versions_value("0.1.0", None, None, None, false, false);
+        let absent = versions_value("0.1.0", None, None, false, false);
         assert_eq!(absent["kcrypto"], serde_json::Value::Null);
         assert_eq!(absent["kcrypto_lifecycle"], serde_json::Value::Null);
         assert_eq!(absent["pins_enforced"], serde_json::json!(false));

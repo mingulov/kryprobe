@@ -1,62 +1,25 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Install kryprobe: binary + both BPF profiles + spine selftest
-# pair (six-payload stages) + file-cap grant + verify.
+# Install, replace or remove KryProbe.
 #
-# Usage: packaging/install.sh [--prefix PREFIX] [--destdir DIR] [--no-mint] [--stage DIR] [--uninstall]
-#   --prefix PREFIX  install root (default: /usr/local)
-#   --destdir DIR    staging root prepended to all paths (packaging)
-#   --no-mint        skip the root `caps grant` (verify skipped too)
-#   --stage DIR      install from a `build-release.sh` stage, verified
-#                    first and refused before copying when inconsistent:
-#                    byte-exact manifest v3 (historical four payloads)
-#                    or manifest v4 (six payloads) for the measured
-#                    file digests, checksum list covering exactly the
-#                    payload (four or six lines), exact stage file
-#                    set with no non-regular entry, staged binary
-#                    enforcing the staged objects' named pins,
-#                    installed files re-hashed after copy. Default
-#                    sources are the worktree target dirs (dev flow,
-#                    explicitly unverified — never a release). The
-#                    dev flow installs one complete profile pair
-#                    (release preferred, else debug) and refuses mixed
-#                    or partial pairs before touching the destination.
-#                    The matching workload helper is included in the
-#                    manifest, checksums, and installation. A
-#                    manifest v4 stage also installs `spine_fixture`
-#                    beside the binary and `spine.bpf.o` at the
-#                    prefix-root `kryprobe-bpf/` directory (the
-#                    elevated selftest lookup); the spine pair is
-#                    checksum-verified but never hash-pinned.
-#                    Installing over the other receipt version
-#                    refuses: uninstall first (no implicit migration).
-#   --uninstall      remove only the receipt-verified payload files
-#                    (four via install-receipt.v1, six via
-#                    install-receipt.v2; both receipts present is
-#                    ambiguous and refuses); no source stage or
-#                    build tree is needed.
+# --stage installs an archive of a release (a stage of build-release.sh). All its
+# files are checked before the first one is copied, and again afterwards:
+# the exact list of files, the manifest and its hashes, and that the program
+# accepts only these BPF files. Without --stage the files come from the target
+# folders of this checkout, unchecked, for development: both programs of one
+# profile, release or else debug, and the BPF files (`cargo xtask build` and
+# `cargo xtask build --bpf` make them).
 #
-# Tools: POSIX sh, coreutils (sha256sum, cmp, find, sort, head,
-# sed), grep — no jq/python. The manifest templates are owned by
-# build-release.sh; format drift fails closed.
+# With privileges, kryprobe loads BPF files only from the folder beside itself:
+#   PREFIX/bin/kryprobe
+#   PREFIX/bin/kryprobe-workload-helper      (never gets capabilities)
+#   PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o
+#   PREFIX/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
 #
-# Layout (the H-SEC-01 trusted path — the ONLY tier an elevated
-# kryprobe loads from):
-#   $PREFIX/bin/kryprobe
-#   $PREFIX/bin/kryprobe-workload-helper   (metadata reader, shipped
-#     without file caps: the launcher confines
-#     it itself, so caps would only add ambient authority)
-#   $PREFIX/bin/spine_fixture              (six-payload installs;
-#     selftest fixture, shipped without file caps)
-#   $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o
-#   $PREFIX/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
-#   $PREFIX/kryprobe-bpf/spine.bpf.o       (six-payload installs;
-#     elevated lookup resolves `exe_dir/../kryprobe-bpf/spine.bpf.o`,
-#     never the production-object directory)
+# A receipt names what was installed, and --uninstall removes only that. Versions
+# before 0.12.0 installed two more files; an update removes them.
 #
-# Requires a prior `cargo xtask build` + `cargo xtask build --bpf`,
-# or a `packaging/build-release.sh --dest DIR` stage for --stage.
-# Re-run after every binary swap: any replacement strips the xattr.
+# Needs a POSIX shell, coreutils, cmp and grep.
 set -eu
 
 PREFIX=/usr/local
@@ -80,7 +43,18 @@ while [ $# -gt 0 ]; do
         --no-mint) MINT=0; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         -h|--help)
-            sed -n '2,59p' "$0"
+            cat <<'END'
+Usage: packaging/install.sh [options]
+
+Installs KryProbe, or replaces an older version. As root it also gives the
+program the capabilities for a capture without root, and tests them.
+
+  --stage DIR      take the files from the folder "stage" of a release archive
+  --prefix PREFIX  where to install (default: /usr/local)
+  --no-mint        do not give the program capabilities
+  --destdir DIR    put DIR before all paths, to make a package
+  --uninstall      remove what was installed (with the same --prefix)
+END
             exit 0
             ;;
         *) echo "install.sh: unknown argument '$1'" >&2; exit 2 ;;
@@ -197,10 +171,10 @@ check_receipt_file() {
     receipt_links=$(stat -c %h "$1") || fail "cannot stat receipt"
     [ "$receipt_links" -eq 1 ] || fail "multiply linked install receipt"
     if [ -z "$DESTDIR" ]; then
-        [ "$(id -u)" -eq 0 ] || fail "live uninstall requires root"
+        [ "$(id -u)" -eq 0 ] || fail "--uninstall needs root"
         [ "$(stat -c %u "$1")" -eq 0 ] || fail "live receipt is not root-owned"
-        command -v getcap >/dev/null 2>&1 || fail "live uninstall requires getcap"
-        command -v setcap >/dev/null 2>&1 || fail "live uninstall requires setcap"
+        command -v getcap >/dev/null 2>&1 || fail "getcap is missing: install libcap2-bin (Debian, Ubuntu) or libcap (Fedora, RHEL)"
+        command -v setcap >/dev/null 2>&1 || fail "setcap is missing: install libcap2-bin (Debian, Ubuntu) or libcap (Fedora, RHEL)"
     fi
 }
 
@@ -224,6 +198,33 @@ remove_receipt_payloads() {
     done
 }
 
+# Reads the receipt of versions before 0.12.0, which also names two files of a
+# self-test.
+read_receipt_v2() {
+    check_receipt_file "$RECEIPT_V2"
+    exec 3< "$RECEIPT_V2"
+    IFS= read -r receipt_version <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_prefix <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_bin <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_obj <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_lifecycle <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_helper <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_fixture <&3 || fail "truncated install receipt"
+    IFS= read -r receipt_spine <&3 || fail "truncated install receipt"
+    exec 3<&-
+    [ "$receipt_version" = kryprobe-install-receipt-v2 ] \
+        && [ "$receipt_prefix" = "prefix=$PREFIX" ] || fail "install receipt prefix/version mismatch"
+    expected_bin=$(receipt_digest "$receipt_bin" bin/kryprobe)
+    expected_obj=$(receipt_digest "$receipt_obj" bin/kryprobe-bpf/kcrypto.bpf.o)
+    expected_lifecycle=$(receipt_digest "$receipt_lifecycle" bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o)
+    expected_helper=$(receipt_digest "$receipt_helper" bin/kryprobe-workload-helper)
+    expected_fixture=$(receipt_digest "$receipt_fixture" bin/spine_fixture)
+    expected_spine=$(receipt_digest "$receipt_spine" kryprobe-bpf/spine.bpf.o)
+    printf 'kryprobe-install-receipt-v2\nprefix=%s\n%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n%s  bin/spine_fixture\n%s  kryprobe-bpf/spine.bpf.o\n' \
+        "$PREFIX" "$expected_bin" "$expected_obj" "$expected_lifecycle" "$expected_helper" "$expected_fixture" "$expected_spine" \
+        | cmp -s - "$RECEIPT_V2" || fail "install receipt has extra or malformed bytes"
+}
+
 stage_require_files() {
     for srf_file in "$@"; do
         if [ ! -f "$srf_file" ]; then
@@ -241,10 +242,9 @@ if [ "$UNINSTALL" -eq 1 ]; then
     HAVE_V2=0
     if [ -e "$RECEIPT" ] || [ -L "$RECEIPT" ]; then HAVE_V1=1; fi
     if [ -e "$RECEIPT_V2" ] || [ -L "$RECEIPT_V2" ]; then HAVE_V2=1; fi
-    # Both receipts present is ambiguous ownership: no migration
-    # retires v1 implicitly, so cleanup refuses and removes nothing.
+    # An upgrade that was interrupted leaves both.
     if [ "$HAVE_V1" -eq 1 ] && [ "$HAVE_V2" -eq 1 ]; then
-        fail "both install-receipt.v1 and install-receipt.v2 are present; ambiguous cleanup refused"
+        fail "both install-receipt.v1 and install-receipt.v2 are present; install this version again, then uninstall"
     fi
     for path in "$BIN_DIR" "$OBJ_DIR"; do check_directory_chain "$path"; done
     if [ "$HAVE_V2" -eq 1 ]; then check_directory_chain "$SPINE_OBJ_DIR"; fi
@@ -256,28 +256,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
         exit 0
     fi
     if [ "$HAVE_V2" -eq 1 ]; then
-        check_receipt_file "$RECEIPT_V2"
-        exec 3< "$RECEIPT_V2"
-        IFS= read -r receipt_version <&3 || fail "truncated install receipt"
-        IFS= read -r receipt_prefix <&3 || fail "truncated install receipt"
-        IFS= read -r receipt_bin <&3 || fail "truncated install receipt"
-        IFS= read -r receipt_obj <&3 || fail "truncated install receipt"
-        IFS= read -r receipt_lifecycle <&3 || fail "truncated install receipt"
-        IFS= read -r receipt_helper <&3 || fail "truncated install receipt"
-        IFS= read -r receipt_fixture <&3 || fail "truncated install receipt"
-        IFS= read -r receipt_spine <&3 || fail "truncated install receipt"
-        exec 3<&-
-        [ "$receipt_version" = kryprobe-install-receipt-v2 ] \
-            && [ "$receipt_prefix" = "prefix=$PREFIX" ] || fail "install receipt prefix/version mismatch"
-        expected_bin=$(receipt_digest "$receipt_bin" bin/kryprobe)
-        expected_obj=$(receipt_digest "$receipt_obj" bin/kryprobe-bpf/kcrypto.bpf.o)
-        expected_lifecycle=$(receipt_digest "$receipt_lifecycle" bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o)
-        expected_helper=$(receipt_digest "$receipt_helper" bin/kryprobe-workload-helper)
-        expected_fixture=$(receipt_digest "$receipt_fixture" bin/spine_fixture)
-        expected_spine=$(receipt_digest "$receipt_spine" kryprobe-bpf/spine.bpf.o)
-        printf 'kryprobe-install-receipt-v2\nprefix=%s\n%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n%s  bin/spine_fixture\n%s  kryprobe-bpf/spine.bpf.o\n' \
-            "$PREFIX" "$expected_bin" "$expected_obj" "$expected_lifecycle" "$expected_helper" "$expected_fixture" "$expected_spine" \
-            | cmp -s - "$RECEIPT_V2" || fail "install receipt has extra or malformed bytes"
+        read_receipt_v2
         # Preflight all survivors before removing any: mismatched or
         # linked files make removal ambiguous. Missing files allow
         # retry after a prior interrupted uninstall.
@@ -325,11 +304,6 @@ if [ "$UNINSTALL" -eq 1 ]; then
     exit 0
 fi
 
-STAGE_KIND=
-FIXTURE_SRC=
-SPINE_SRC=
-FIXTURE_DIGEST=
-SPINE_DIGEST=
 if [ -n "$STAGE" ]; then
     # Physical path: the staged binary reports its own location that way.
     STAGE_ABS=$(CDPATH='' cd "$STAGE" && pwd -P) || {
@@ -352,31 +326,20 @@ if [ -n "$STAGE" ]; then
         echo "install.sh: stage contains a non-regular entry: $STAGE_SPECIAL" >&2
         exit 1
     fi
-    # Dispatch on the manifest version tag: v3 is the historical
-    # four-payload stage, v4 the six-payload stage. Anything else
-    # fails closed — there is no fallback from one kind to the other.
     case "$(head -c 31 "$MANIFEST")" in
-        '{"kryprobe_release_manifest":3,') STAGE_KIND=v3 ;;
-        '{"kryprobe_release_manifest":4,') STAGE_KIND=v4 ;;
+        '{"kryprobe_release_manifest":3,') ;;
         *)
-            echo "install.sh: stage manifest is not a known manifest version" >&2
+            echo "install.sh: stage manifest is not manifest v3; use the install.sh of that version" >&2
             exit 1
             ;;
     esac
-    if [ "$STAGE_KIND" = v4 ]; then
-        FIXTURE_SRC="$STAGE/bin/spine_fixture"
-        SPINE_SRC="$STAGE/kryprobe-bpf/spine.bpf.o"
-        stage_require_files "$BIN_SRC" "$OBJ_SRC" "$LIFECYCLE_SRC" "$HELPER_SRC" "$FIXTURE_SRC" "$SPINE_SRC"
-        STAGE_EXPECTED=$(printf '%s\n' bin/kryprobe bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o bin/kryprobe-bpf/kcrypto.bpf.o bin/kryprobe-workload-helper bin/spine_fixture kryprobe-bpf/spine.bpf.o manifest.json sha256sums.txt | LC_ALL=C sort)
-    else
-        stage_require_files "$BIN_SRC" "$OBJ_SRC" "$LIFECYCLE_SRC" "$HELPER_SRC"
-        STAGE_EXPECTED=$(printf '%s\n' bin/kryprobe bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o bin/kryprobe-bpf/kcrypto.bpf.o bin/kryprobe-workload-helper manifest.json sha256sums.txt | LC_ALL=C sort)
-    fi
-    # The stage file set is exact: a seventh payload (or any other
-    # unlisted file) refuses, so nothing rides along unmeasured.
+    stage_require_files "$BIN_SRC" "$OBJ_SRC" "$LIFECYCLE_SRC" "$HELPER_SRC"
+    STAGE_EXPECTED=$(printf '%s\n' bin/kryprobe bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o bin/kryprobe-bpf/kcrypto.bpf.o bin/kryprobe-workload-helper manifest.json sha256sums.txt | LC_ALL=C sort)
+    # The stage file set is exact: any unlisted file refuses, so
+    # nothing rides along unmeasured.
     STAGE_FOUND=$(CDPATH='' cd "$STAGE" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort)
     if [ "$STAGE_FOUND" != "$STAGE_EXPECTED" ]; then
-        echo "install.sh: stage file set is not exactly the manifest $STAGE_KIND payload set" >&2
+        echo "install.sh: stage file set is not exactly the payload set of the manifest" >&2
         exit 1
     fi
     # Hash the actual files being copied — the checksum list and the
@@ -391,49 +354,26 @@ if [ -n "$STAGE" ]; then
     OBJ_DIGEST=${OBJ_DIGEST%% *}
     LIFECYCLE_DIGEST=$(sha256sum "$LIFECYCLE_SRC")
     LIFECYCLE_DIGEST=${LIFECYCLE_DIGEST%% *}
-    if [ "$STAGE_KIND" = v4 ]; then
-        FIXTURE_DIGEST=$(sha256sum "$FIXTURE_SRC")
-        FIXTURE_DIGEST=${FIXTURE_DIGEST%% *}
-        SPINE_DIGEST=$(sha256sum "$SPINE_SRC")
-        SPINE_DIGEST=${SPINE_DIGEST%% *}
-    fi
-    # The versioned manifest must be byte-exact (v3 or v4, per the
-    # dispatched kind) for these measured digests: no JSON parser,
-    # no fragment grep — any format drift fails closed. Templates
-    # owned by build-release.sh; keep the two in lockstep. Compared
-    # with cmp (byte-exact, NUL-safe): shell string comparison would
-    # normalize trailing newlines and strip NULs. The v4 template
-    # records the spine pair's digests for stage integrity but keeps
-    # `pin_digests` at the two production objects: the spine pair is
-    # never hash-pinned, and the pin checks below are unchanged.
-    if [ "$STAGE_KIND" = v4 ]; then
-        MANIFEST_EXPECTED=$(printf '{"kryprobe_release_manifest":4,"binary":{"path":"bin/kryprobe","sha256":"%s"},"helper":{"path":"bin/kryprobe-workload-helper","sha256":"%s"},"fixture":{"path":"bin/spine_fixture","sha256":"%s"},"objects":[{"name":"kcrypto.bpf.o","path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"%s"},{"name":"kcrypto-lifecycle.bpf.o","path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o","sha256":"%s"}],"spine_object":{"name":"spine.bpf.o","path":"kryprobe-bpf/spine.bpf.o","sha256":"%s"},"pins_enforced":true,"profile_pins_enforced":true,"pin_digests":["%s","%s"]}' "$BIN_DIGEST" "$HELPER_DIGEST" "$FIXTURE_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$SPINE_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST")
-        printf '%s\n' "$MANIFEST_EXPECTED" | cmp -s - "$MANIFEST" || {
-            echo "install.sh: stage manifest is not manifest v4 for these files" >&2
-            exit 1
-        }
-        # The checksum list must cover exactly the six payloads.
-        printf '%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n%s  bin/spine_fixture\n%s  kryprobe-bpf/spine.bpf.o\n' \
-            "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$HELPER_DIGEST" "$FIXTURE_DIGEST" "$SPINE_DIGEST" | cmp -s - "$SUMS" || {
-            echo "install.sh: stage checksums do not match the payload files" >&2
-            exit 1
-        }
-    else
-        MANIFEST_EXPECTED=$(printf '{"kryprobe_release_manifest":3,"binary":{"path":"bin/kryprobe","sha256":"%s"},"helper":{"path":"bin/kryprobe-workload-helper","sha256":"%s"},"objects":[{"name":"kcrypto.bpf.o","path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"%s"},{"name":"kcrypto-lifecycle.bpf.o","path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o","sha256":"%s"}],"pins_enforced":true,"profile_pins_enforced":true,"pin_digests":["%s","%s"]}' "$BIN_DIGEST" "$HELPER_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST")
-        printf '%s\n' "$MANIFEST_EXPECTED" | cmp -s - "$MANIFEST" || {
-            echo "install.sh: stage manifest is not manifest v3 for these files" >&2
-            exit 1
-        }
-        # The checksum list must cover exactly the shipped payload.
-        printf '%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n' \
-            "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$HELPER_DIGEST" | cmp -s - "$SUMS" || {
-            echo "install.sh: stage checksums do not match the payload files" >&2
-            exit 1
-        }
-    fi
+    # The versioned manifest must be byte-exact for these measured
+    # digests: no JSON parser, no fragment grep — any format drift
+    # fails closed. The template is owned by build-release.sh; keep
+    # the two in lockstep. Compared with cmp (byte-exact, NUL-safe):
+    # shell string comparison would normalize trailing newlines and
+    # strip NULs.
+    MANIFEST_EXPECTED=$(printf '{"kryprobe_release_manifest":3,"binary":{"path":"bin/kryprobe","sha256":"%s"},"helper":{"path":"bin/kryprobe-workload-helper","sha256":"%s"},"objects":[{"name":"kcrypto.bpf.o","path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"%s"},{"name":"kcrypto-lifecycle.bpf.o","path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o","sha256":"%s"}],"pins_enforced":true,"profile_pins_enforced":true,"pin_digests":["%s","%s"]}' "$BIN_DIGEST" "$HELPER_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST")
+    printf '%s\n' "$MANIFEST_EXPECTED" | cmp -s - "$MANIFEST" || {
+        echo "install.sh: stage manifest is not manifest v3 for these files" >&2
+        exit 1
+    }
+    # The checksum list must cover exactly the shipped payload.
+    printf '%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n' \
+        "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$HELPER_DIGEST" | cmp -s - "$SUMS" || {
+        echo "install.sh: stage checksums do not match the payload files" >&2
+        exit 1
+    }
     # The staged binary itself must enforce the staged object's pin:
     # same predicate build-release.sh verifies after staging.
-    STAGE_VERSIONS=$(cd / && env -u KRYPROBE_BPF_DIR -u KRYPROBE_BPF_OBJ \
+    STAGE_VERSIONS=$(cd / && env -u KRYPROBE_BPF_DIR \
         "$BIN_SRC" doctor --versions --json) || {
         echo "install.sh: staged binary doctor failed" >&2
         exit 1
@@ -522,19 +462,19 @@ if [ -z "$STAGE" ]; then
 fi
 
 for path in "$BIN_DIR" "$OBJ_DIR" "$RECEIPT_DIR"; do check_directory_chain "$path"; done
-if [ "$STAGE_KIND" = v4 ]; then check_directory_chain "$SPINE_OBJ_DIR"; fi
-# Installing over the other receipt version would leave two
-# receipts claiming overlapping payloads; there is no implicit
-# migration, so refuse before copying and require an uninstall.
-if [ "$STAGE_KIND" = v4 ]; then OTHER_RECEIPT="$RECEIPT"; else OTHER_RECEIPT="$RECEIPT_V2"; fi
-if [ -e "$OTHER_RECEIPT" ] || [ -L "$OTHER_RECEIPT" ]; then
-    fail "another receipt version is installed ($OTHER_RECEIPT); uninstall it before installing"
+# The self-test of an older version goes away, but only when its files are the
+# ones that the receipt names.
+UPGRADE_V2=0
+if [ -e "$RECEIPT_V2" ] || [ -L "$RECEIPT_V2" ]; then
+    UPGRADE_V2=1
+    check_directory_chain "$SPINE_OBJ_DIR"
+    read_receipt_v2
+    preflight_payload "$FIXTURE_DST" "$expected_fixture"
+    preflight_payload "$SPINE_DST" "$expected_spine"
 fi
 umask 022
 mkdir -p "$BIN_DIR" "$OBJ_DIR" "$RECEIPT_DIR"
-if [ "$STAGE_KIND" = v4 ]; then mkdir -p "$SPINE_OBJ_DIR"; fi
 for path in "$BIN_DIR" "$OBJ_DIR" "$RECEIPT_DIR"; do check_directory_chain "$path"; done
-if [ "$STAGE_KIND" = v4 ]; then check_directory_chain "$SPINE_OBJ_DIR"; fi
 # Copy every payload beside its destination and verify it there before
 # the first installed file changes: a failed copy (disk full) must not
 # leave a mix of versions where a working installation was. Siblings,
@@ -543,7 +483,7 @@ if [ "$STAGE_KIND" = v4 ]; then check_directory_chain "$SPINE_OBJ_DIR"; fi
 # hardlink or file capability is not carried over.
 NEW=".new.$$"
 discard_copies() {
-    rm -f -- "$BIN_DST$NEW" "$OBJ_DST$NEW" "$LIFECYCLE_DST$NEW" "$HELPER_DST$NEW" "$FIXTURE_DST$NEW" "$SPINE_DST$NEW"
+    rm -f -- "$BIN_DST$NEW" "$OBJ_DST$NEW" "$LIFECYCLE_DST$NEW" "$HELPER_DST$NEW"
 }
 # copy_payload SOURCE DESTINATION MODE DIGEST
 copy_payload() {
@@ -562,13 +502,6 @@ copy_payload "$LIFECYCLE_SRC" "$LIFECYCLE_DST" 0644 "$LIFECYCLE_DIGEST"
 # the launcher drops every capability in the child itself, so caps
 # here would only add ambient authority the helper must not have.
 copy_payload "$HELPER_SRC" "$HELPER_DST" 0755 "$HELPER_DIGEST"
-if [ "$STAGE_KIND" = v4 ]; then
-    # The spine pair also ships without file caps: the fixture is a
-    # plain selftest workload, and the object is loaded by the
-    # (minted) kryprobe binary, never executed directly.
-    copy_payload "$FIXTURE_SRC" "$FIXTURE_DST" 0755 "$FIXTURE_DIGEST"
-    copy_payload "$SPINE_SRC" "$SPINE_DST" 0644 "$SPINE_DIGEST"
-fi
 install_copy() {
     mv -fT -- "$1$NEW" "$1"
     echo "+ installed $1${2:-}"
@@ -577,35 +510,23 @@ install_copy "$BIN_DST"
 install_copy "$OBJ_DST"
 install_copy "$LIFECYCLE_DST"
 install_copy "$HELPER_DST" " (no caps)"
-if [ "$STAGE_KIND" = v4 ]; then
-    install_copy "$FIXTURE_DST" " (no caps)"
-    install_copy "$SPINE_DST"
-fi
 trap - 0 1 2 15
 
 # A fixed-path, versioned receipt makes a later uninstall independent
 # of the source stage. Rename a private temporary file in the same
-# directory only after every verified payload is in place. Six-payload
-# installations record all six destinations in receipt v2; every
-# other flow keeps the frozen v1 format.
-if [ "$STAGE_KIND" = v4 ]; then
-    RECEIPT_TMP=$(mktemp "$RECEIPT_DIR/.install-receipt.v2.XXXXXXXXXX")
-    trap 'rm -f -- "$RECEIPT_TMP"' 0
-    printf 'kryprobe-install-receipt-v2\nprefix=%s\n%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n%s  bin/spine_fixture\n%s  kryprobe-bpf/spine.bpf.o\n' \
-        "$PREFIX" "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$HELPER_DIGEST" "$FIXTURE_DIGEST" "$SPINE_DIGEST" > "$RECEIPT_TMP"
-    chmod 0644 "$RECEIPT_TMP"
-    mv -T -- "$RECEIPT_TMP" "$RECEIPT_V2"
-    trap - 0
-    echo "+ recorded $RECEIPT_V2"
-else
-    RECEIPT_TMP=$(mktemp "$RECEIPT_DIR/.install-receipt.v1.XXXXXXXXXX")
-    trap 'rm -f -- "$RECEIPT_TMP"' 0
-    printf 'kryprobe-install-receipt-v1\nprefix=%s\n%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n' \
-        "$PREFIX" "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$HELPER_DIGEST" > "$RECEIPT_TMP"
-    chmod 0644 "$RECEIPT_TMP"
-    mv -T -- "$RECEIPT_TMP" "$RECEIPT"
-    trap - 0
-    echo "+ recorded $RECEIPT"
+# directory only after every verified payload is in place.
+RECEIPT_TMP=$(mktemp "$RECEIPT_DIR/.install-receipt.v1.XXXXXXXXXX")
+trap 'rm -f -- "$RECEIPT_TMP"' 0
+printf 'kryprobe-install-receipt-v1\nprefix=%s\n%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n' \
+    "$PREFIX" "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$HELPER_DIGEST" > "$RECEIPT_TMP"
+chmod 0644 "$RECEIPT_TMP"
+mv -T -- "$RECEIPT_TMP" "$RECEIPT"
+trap - 0
+echo "+ recorded $RECEIPT"
+if [ "$UPGRADE_V2" -eq 1 ]; then
+    remove_receipt_payloads "$FIXTURE_DST" "$SPINE_DST"
+    rm -- "$RECEIPT_V2" || fail "could not remove $RECEIPT_V2"
+    rmdir "$SPINE_OBJ_DIR" 2>/dev/null || :
 fi
 
 if [ -n "$DESTDIR" ]; then
@@ -613,12 +534,13 @@ if [ -n "$DESTDIR" ]; then
     exit 0
 fi
 if [ "$MINT" -eq 0 ]; then
-    echo "install.sh: INCOMPLETE: BPF load unavailable (--no-mint; cap grant + verify skipped)" >&2
-    exit 3
+    echo "install.sh: installed without capabilities (--no-mint); only root can record:" >&2
+    echo "  sudo $BIN_DST report" >&2
+    exit 0
 fi
 if [ "$(id -u)" -ne 0 ]; then
-    echo "install.sh: INCOMPLETE: BPF load unavailable (not root)" >&2
-    echo "  Run the live install as root, or use --destdir to build a package." >&2
+    echo "install.sh: files copied, but the installation is not complete: not root" >&2
+    echo "  Run it as root, or with --no-mint to leave out the capabilities." >&2
     exit 3
 fi
 
@@ -662,3 +584,5 @@ for PROBE in kcrypto_object kcrypto_attach cap_state; do
     fi
 done
 echo "+ install verified"
+# The search path of sudo has no /usr/local/bin on RHEL and similar systems.
+echo "Start it with: sudo $BIN_DST report"

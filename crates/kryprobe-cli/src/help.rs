@@ -26,7 +26,6 @@ more:
   check --policy FILE      compare the whole system with a policy
   boot                     record a system start
   inspect --pid N          facts about one process
-  backends, selftest       for work on KryProbe itself
 
 options:
   -h, --help      this text; `kryprobe <command> --help` for a command
@@ -54,8 +53,6 @@ pub fn of_command(command: &str) -> Option<&'static str> {
         "check" => CHECK,
         "boot" => BOOT,
         "inspect" => INSPECT,
-        "backends" => BACKENDS,
-        "selftest" => SELFTEST,
         _ => return None,
     })
 }
@@ -129,9 +126,10 @@ exit codes: 0 complete; 3 something is missing, and the report says what;
 const WATCH: &str = "\
 usage: kryprobe watch [--interval T] [--duration T] [filters]
 
-Shows a table of the kernel's crypto calls every 5 seconds until Ctrl-C. It is
-`kryprobe report --interval 5s`, and takes the same options: see
-`kryprobe report --help`.
+Shows a table of the kernel's crypto calls every 5 seconds until Ctrl-C. In a
+terminal each table takes the place of the last one, with as many rows as fit.
+It takes the options of `kryprobe report --interval 5s`, which shows one table
+below the other: see `kryprobe report --help`.
 
 With --group-by, --workload-metadata or --kcrypto-profile request-lifecycle it
 shows one older report at the end, after at most one day.
@@ -245,7 +243,7 @@ exit codes: 0 done; 3 the capabilities cannot be read; 4 not possible for this
 const CHECK: &str = "\
 usage: kryprobe check --policy FILE [--duration T] [--filter-cgroup-id N]
 
-Records the whole system (default: 60s) and compares it with a policy: a YAML
+Records the whole system (default: 60s) and compares it with a policy: a JSON
 file that names forbidden algorithms, drivers or callers. The policy is read
 before the capture starts. See docs/policy.md.
 
@@ -260,12 +258,10 @@ before the capture starts. See docs/policy.md.
 The verdict goes to standard output, its details to standard error.
 
 example policy:
-  version: 1
-  rules:
-    - id: no-md5
-      source: kernel-crypto
-      match: {stage: returned, algorithm: md5}
-      decision: deny
+  {\"version\": 1, \"rules\": [
+    {\"id\": \"no-md5\", \"source\": \"kernel-crypto\",
+     \"match\": {\"stage\": \"returned\", \"algorithm\": \"md5\"}, \"decision\": \"deny\"}
+  ]}
 
 exit codes: 10 violation; 3 none seen, which does not prove that there was none,
   so it is never 0; 4 this computer or user cannot record; 2 wrong usage;
@@ -314,25 +310,6 @@ exit codes: 0 done; 1 no such process, or an internal error; 4 not allowed: a
   process of another user needs root; 2 wrong usage.
 ";
 
-const BACKENDS: &str = "\
-usage: kryprobe backends [--json]
-
-Lists the parts of KryProbe that can record, and their state.
-
-exit codes: 0 done; 2 wrong usage; 1 internal error.
-";
-
-const SELFTEST: &str = "\
-usage: kryprobe selftest synthetic [--out FILE]
-       kryprobe selftest bpf [--calls N] [--out FILE]
-
-synthetic writes a fixed session. bpf records a test program (default: 200
-calls). For work on KryProbe itself.
-
-exit codes: 0 done; 3 incomplete (bpf); 4 not possible here (bpf); 2 wrong
-  usage; 1 internal error.
-";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,8 +328,6 @@ mod tests {
             "check",
             "boot",
             "inspect",
-            "backends",
-            "selftest",
         ] {
             assert!(USAGE.contains(command), "{command}");
             let help = of_command(command).expect(command);
@@ -364,7 +339,7 @@ mod tests {
         }
         assert_eq!(of_command("token"), of_command("caps"), "the old name");
         let texts = [USAGE, REPORT, WATCH, RUN, DIFF, LIBRARY_COUNTS, DOCTOR];
-        let more = [CAPS, CHECK, BOOT, INSPECT, BACKENDS, SELFTEST];
+        let more = [CAPS, CHECK, BOOT, INSPECT];
         for line in texts.iter().chain(&more).flat_map(|text| text.lines()) {
             assert!(
                 line.len() <= 80 || line.contains("kryprobe boot capture"),

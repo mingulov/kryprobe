@@ -40,7 +40,7 @@ pub struct SessionStart {
     pub target_selector: TargetSelector,
     /// Capture depth requested.
     pub capture_mode: CaptureMode,
-    /// Backends requested (never `Synthetic`: no wire spelling).
+    /// Backends requested.
     pub requested_backends: Vec<BackendId>,
     /// Qualification identity for this run.
     pub qualification_id: String,
@@ -80,15 +80,8 @@ struct EndPayload<'a> {
 }
 
 impl JsonlWriter {
-    /// Appends `session_start`; rejects `Synthetic` backends (no spelling).
+    /// Appends `session_start`.
     pub fn session_start(&mut self, start: &SessionStart) -> Result<(), ReportError> {
-        if start
-            .requested_backends
-            .iter()
-            .any(|b| b.as_wire_str().is_none())
-        {
-            return Err(ReportError::SyntheticBackend);
-        }
         self.emit(
             "session_start",
             StartPayload {

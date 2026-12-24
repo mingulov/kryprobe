@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K1 Task 2: frozen kcrypto aggregate-layout pins (userspace side).
+//! Frozen kcrypto aggregate-layout pins (userspace side).
 //!
 //! Every number below is computed BY HAND from the Task-2 brief (struct
 //! field lists), not copied from compiler output: a mismatch means the
@@ -12,23 +12,12 @@ use kryprobe_abi::kcrypto_agg::{
     KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
     KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_RESET, KOP_SETKEY,
     KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, KWHO_IDENTITY_PRESENT, N_KPROGS,
-    VAgg, VKeyLen, VParams, VWho, fold_vkeylen, kattrloss_fold,
+    VAgg, VKeyLen, VWho, fold_vkeylen, kattrloss_fold,
 };
 
 #[test]
 fn kconfig_size_align_and_offsets_pinned() {
-    // 11 x u32 (44B K1 head: the 6 P2/task offsets + pf_kthread + the
-    // AEAD/ahash length offsets + shash_base + akcipher_base as 11th
-    // word (D3 M4 claims the former zero pad — wire bytes unchanged);
-    // brief C2 + the K4-fix3 shash resolution) + 7 x u32 K5 offsets + 2 flag
-    // bytes + 2 pad bytes (76B) + ctx-v1 u32 start offset + flag byte +
-    // 3 pad bytes (84B) + ctx-v1 u32 group-leader offset + flag byte +
-    // 3 pad bytes = 92B + 2 x u32 R4-M1 scan bounds + the D3
-    // `type_tfmsize_off` word (alloc-chase fix) = 104B + the v0.5.0
-    // P2/P3 tail (4 AEAD/frontend words + 3 gate bytes + 1 pad) = 124B
-    // + the words for key lengths and queued requests = 132B.
-    // Append-only: every K1/K5/ctx-v1 offset below is unchanged.
-    assert_eq!(std::mem::size_of::<KConfig>(), 132);
+    assert_eq!(std::mem::size_of::<KConfig>(), 112);
     assert_eq!(std::mem::align_of::<KConfig>(), 4);
     assert_eq!(std::mem::offset_of!(KConfig, sk_req_base), 0);
     assert_eq!(std::mem::offset_of!(KConfig, async_tfm), 4);
@@ -44,32 +33,26 @@ fn kconfig_size_align_and_offsets_pinned() {
     assert_eq!(std::mem::offset_of!(KConfig, task_real_parent), 44);
     assert_eq!(std::mem::offset_of!(KConfig, task_tgid), 48);
     assert_eq!(std::mem::offset_of!(KConfig, task_comm), 52);
-    assert_eq!(std::mem::offset_of!(KConfig, cra_blocksize), 56);
-    assert_eq!(std::mem::offset_of!(KConfig, cra_ivsize), 60);
-    assert_eq!(std::mem::offset_of!(KConfig, cra_min_keysize), 64);
-    assert_eq!(std::mem::offset_of!(KConfig, cra_max_keysize), 68);
-    assert_eq!(std::mem::offset_of!(KConfig, parent_ok), 72);
-    assert_eq!(std::mem::offset_of!(KConfig, params_ok), 73);
-    assert_eq!(std::mem::offset_of!(KConfig, _pad2), 74);
-    assert_eq!(std::mem::offset_of!(KConfig, task_start_off), 76);
-    assert_eq!(std::mem::offset_of!(KConfig, start_ok), 80);
-    assert_eq!(std::mem::offset_of!(KConfig, _pad3), 81);
-    assert_eq!(std::mem::offset_of!(KConfig, task_group_leader_off), 84);
-    assert_eq!(std::mem::offset_of!(KConfig, gl_ok), 88);
-    assert_eq!(std::mem::offset_of!(KConfig, _pad4), 89);
-    assert_eq!(std::mem::offset_of!(KConfig, alg_name_len), 92);
-    assert_eq!(std::mem::offset_of!(KConfig, alg_drv_len), 96);
-    assert_eq!(std::mem::offset_of!(KConfig, type_tfmsize_off), 100);
-    assert_eq!(std::mem::offset_of!(KConfig, aead_assoclen_off), 104);
-    assert_eq!(std::mem::offset_of!(KConfig, aead_authsize_off), 108);
-    assert_eq!(std::mem::offset_of!(KConfig, aead_base_off), 112);
-    assert_eq!(std::mem::offset_of!(KConfig, sk_base_off), 116);
-    assert_eq!(std::mem::offset_of!(KConfig, aead_len_ok), 120);
-    assert_eq!(std::mem::offset_of!(KConfig, setkey_ok), 121);
-    assert_eq!(std::mem::offset_of!(KConfig, ahash_base_ok), 122);
-    assert_eq!(std::mem::offset_of!(KConfig, _pad5), 123);
-    assert_eq!(std::mem::offset_of!(KConfig, ahash_base_off), 124);
-    assert_eq!(std::mem::offset_of!(KConfig, alg_flags_off), 128);
+    assert_eq!(std::mem::offset_of!(KConfig, parent_ok), 56);
+    assert_eq!(std::mem::offset_of!(KConfig, _pad2), 57);
+    assert_eq!(std::mem::offset_of!(KConfig, task_start_off), 60);
+    assert_eq!(std::mem::offset_of!(KConfig, start_ok), 64);
+    assert_eq!(std::mem::offset_of!(KConfig, _pad3), 65);
+    assert_eq!(std::mem::offset_of!(KConfig, task_group_leader_off), 68);
+    assert_eq!(std::mem::offset_of!(KConfig, gl_ok), 72);
+    assert_eq!(std::mem::offset_of!(KConfig, _pad4), 73);
+    assert_eq!(std::mem::offset_of!(KConfig, alg_name_len), 76);
+    assert_eq!(std::mem::offset_of!(KConfig, alg_drv_len), 80);
+    assert_eq!(std::mem::offset_of!(KConfig, aead_assoclen_off), 84);
+    assert_eq!(std::mem::offset_of!(KConfig, aead_authsize_off), 88);
+    assert_eq!(std::mem::offset_of!(KConfig, aead_base_off), 92);
+    assert_eq!(std::mem::offset_of!(KConfig, sk_base_off), 96);
+    assert_eq!(std::mem::offset_of!(KConfig, aead_len_ok), 100);
+    assert_eq!(std::mem::offset_of!(KConfig, setkey_ok), 101);
+    assert_eq!(std::mem::offset_of!(KConfig, ahash_base_ok), 102);
+    assert_eq!(std::mem::offset_of!(KConfig, _pad5), 103);
+    assert_eq!(std::mem::offset_of!(KConfig, ahash_base_off), 104);
+    assert_eq!(std::mem::offset_of!(KConfig, alg_flags_off), 108);
 }
 
 #[test]
@@ -157,17 +140,6 @@ fn p2_keylen_mirror_sizes() {
 }
 
 #[test]
-fn k5_params_mirror_sizes() {
-    // 4 x u32, no padding (16B per-kh crypto params).
-    assert_eq!(std::mem::size_of::<VParams>(), 16);
-    assert_eq!(std::mem::align_of::<VParams>(), 4);
-    assert_eq!(std::mem::offset_of!(VParams, blocksize), 0);
-    assert_eq!(std::mem::offset_of!(VParams, ivsize), 4);
-    assert_eq!(std::mem::offset_of!(VParams, min_keysize), 8);
-    assert_eq!(std::mem::offset_of!(VParams, max_keysize), 12);
-}
-
-#[test]
 fn kattrloss_flag_pins() {
     // F02/BPF2: attribution loss rides its own per-program
     // `PerCpuArray<u64>` (one slot per program ordinal), folded with
@@ -176,8 +148,8 @@ fn kattrloss_flag_pins() {
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
     assert_eq!(KATTRLOSS_SLOTS, 26);
-    // Tier-2 C5 twin: the separate omission counter sizes
-    // identically (one slot per program ordinal).
+    // Twin: the separate omission counter sizes identically (one slot per
+    // program ordinal).
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
     assert_eq!(KQSKIP_SLOTS, 26);
     assert_eq!(KATTRLOSS_CAP, 255);

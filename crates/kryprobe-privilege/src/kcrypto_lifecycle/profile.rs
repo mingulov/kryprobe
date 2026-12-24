@@ -81,14 +81,13 @@ impl std::fmt::Display for SessionBusy {
 
 impl std::error::Error for SessionBusy {}
 
-/// Process-wide live profile + holder count (round-1 sol-M5/astra-M8:
-/// no CROSS-PROFILE capture — the two profiles never capture together
-/// in one process). `ApiReturns` holders share (aggregate concurrency
-/// is unchanged by design — each session brings up its own sensor and
-/// observes the same machine-wide calls through its own ledger), but
-/// `RequestLifecycle` is single-owner (H5: a second lifecycle sensor
-/// would double-capture through retired trampolines). The count
-/// releases the process when the last holder of a profile drops.
+/// Process-wide live profile + holder count (no CROSS-PROFILE capture — the two
+/// profiles never capture together in one process). `ApiReturns` holders share
+/// (aggregate concurrency is unchanged by design — each session brings up its
+/// own sensor and observes the same machine-wide calls through its own ledger),
+/// but `RequestLifecycle` is single-owner (H5: a second lifecycle sensor would
+/// double-capture through retired trampolines). The count releases the process
+/// when the last holder of a profile drops.
 static LIVE_PROFILE: std::sync::Mutex<(Option<LifecycleProfile>, usize)> =
     std::sync::Mutex::new((None, 0));
 
@@ -493,10 +492,9 @@ pub fn missing_required_points(statuses: &[(&str, &PointStatus)]) -> Vec<String>
     out
 }
 
-/// Build the required-edge gate refusal: when a missing section failed
-/// to LOAD, its typed error (errno + verifier tail) surfaces with the
-/// section bound into the stage — never flattened into a shape
-/// refusal (round-1 sol-m10/astra-m10). Shape-only misses (no load
+/// Build the required-edge gate refusal: when a missing section failed to LOAD,
+/// its typed error (errno + verifier tail) surfaces with the section bound into
+/// the stage — never flattened into a shape refusal. Shape-only misses (no load
 /// attempted) stay [`LoaderError::BadObject`].
 #[must_use]
 pub fn required_gate_error(
@@ -628,9 +626,9 @@ pub fn validate_lifecycle_config(magic: u32, version: u32, flags: u32) -> Result
     Ok(())
 }
 
-/// LCFG value width: the read-back buffer must hold exactly this many
-/// bytes (the manifest `LCFG.value_size`; a short buffer is a kernel
-/// overwrite of the stack tail — round-1 sol-M1/astra-M1).
+/// LCFG value width: the read-back buffer must hold exactly this many bytes
+/// (the manifest `LCFG.value_size`; a short buffer is a kernel overwrite of the
+/// stack tail).
 pub const LCFG_VALUE_LEN: usize = 112;
 
 /// Full read-back refusal: length plus every config word.
@@ -682,36 +680,6 @@ pub fn verify_lifecycle_config_bytes(
         .find(|(i, b)| **b != expected[*i])
     {
         return Err(ConfigVerifyError::BadReserved { offset });
-    }
-    Ok(())
-}
-
-/// Member-offset validation refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FieldError {
-    /// Zero or non-scalar width (only 1/2/4/8 read).
-    BadWidth,
-    /// `offset + width` overflows u32.
-    Overflow,
-    /// Member runs past the struct size.
-    OutOfBounds,
-}
-
-/// Validate one BTF-resolved member read: scalar widths only (1/2/4/8;
-/// width 8 is the pointer-slot convention), checked `offset + width`
-/// against the base struct size. Pure over resolved values for tests.
-///
-/// H01 pins this before its users (task req 1/3): T06 reads no struct
-/// members (arg0 travels as an opaque key), so the first production
-/// caller arrives with the T07 identity-member reads — not dead code,
-/// a held gate.
-pub fn validate_member(struct_size: u32, offset: u32, width: u32) -> Result<(), FieldError> {
-    if !matches!(width, 1 | 2 | 4 | 8) {
-        return Err(FieldError::BadWidth);
-    }
-    let end = offset.checked_add(width).ok_or(FieldError::Overflow)?;
-    if end > struct_size {
-        return Err(FieldError::OutOfBounds);
     }
     Ok(())
 }

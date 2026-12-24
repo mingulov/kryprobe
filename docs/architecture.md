@@ -1,136 +1,63 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# Architecture (3B-M5)
+# Architecture
 
-System overview: crates, the two session paths, and the BPF
-map/data-flow. Details live in rustdoc; this file is the map.
+## Parts
 
-## Crate map
+| Crate | Contents |
+|---|---|
+| `bpf-kcrypto` | the programs that run in the kernel: `kcrypto` for all captures, `kcrypto_lifecycle` for the profile `request-lifecycle` |
+| `kryprobe-abi`, `kryprobe-bpf-shared` | the data that the kernel side and the program exchange |
+| `kryprobe-privilege` | everything that talks to the kernel: types, loading, attaching, reading, capabilities |
+| `kryprobe-core` | sessions, evidence and coverage of the older reports, workloads |
+| `kryprobe-report` | records, files and tables |
+| `kryprobe-policy` | rules of `check` |
+| `kryprobe-cli` | the commands |
+| `kryprobe-workload-helper` | a program without privileges that reads the metadata file for `--workload-metadata` ([ADR-0008](decisions/ADR-0008.md)) |
+| `kryprobe-testkit` | only for tests |
 
-```text
- CLI (kryprobe-cli: args, watch/report/check, selftests)
-  │   uses all of: core, policy, privilege, report, abi
-  ▼
- report (JSONL writer/validator/renderer, live tables, policy ←┐)
- policy (YAML rules, glob match, VIOLATION/CLEAN/INCONCLUSIVE)  │ dev-only
- privilege (BPF load/attach/drain, kcrypto decode, token lane)  │ testkit
- core (Backend trait, driver, session, evidence, coverage) ─────┘ (fixtures,
- abi (wire enums, event headers, kcrypto map structs — shared     goldens)
-      with BPF: both BPF crates depend only on abi + aya-ebpf)
-```
+- `core` does not use `report`, and only tests use `testkit`; `cargo xtask check` tests that.
+- Only `kryprobe-privilege` makes system calls ([ADR-0002](decisions/ADR-0002.md)).
 
-Dependency rules: `core` never depends on `report` (the live JSONL
-export reads core types; the reverse edge would invert the layering
-— see 1B-M1); production code never depends on `testkit`
-(enforced by the `depguard` xtask test); privilege is the only
-crate that touches the kernel directly (ADR-0002).
-
-Workload enrichment is a standalone binary outside the layering
-above:
+## A capture: `report`, `watch`, `run`
 
 ```text
- workload-helper (stdio metadata snapshot responder, core-only;
-   launched by privilege under a non-root principal)
+ kernel functions ──► probes ──► tables in the kernel (KCTX, KLIB, ...)
+                                     │ read every 5 seconds and at the end of an interval
+                                     ▼
+          Ledger: what changed since the last reading (ADR-0017)
+                                     │ rows with process, algorithm, origin (ADR-0018)
+                                     ▼
+              table on the screen, or JSON lines in a file
 ```
 
-It reads one snapshot request on stdin, writes one response on
-stdout, and never parses metadata as root nor guesses from
-environment variables (ADR-0008 §(h)). Its associations feed the
-workload-report views rendered from `core::workload`'s pure
-model (ADR-0008 §§(g),(i)).
+1. `btf_resolve.rs` and `library_calls.rs` find the functions of the running kernel and compare their
+   types. A function that does not fit is left out and named.
+2. `probe_kind.rs` chooses between `fexit` and `kprobe.session` from what the kernel can do.
+3. All probes are attached first. Then the sensor starts to count, and the capture says so.
+4. The probes only add to counters. No event is sent for a call, so nothing is lost when
+   there are many. A full table is counted as a loss.
+5. `interval/` in `kryprobe-cli` reads the counters. A row is the difference between two readings.
+6. At the end the sensor is closed, and KryProbe waits until no probe runs any more
+   ([ADR-0009](decisions/ADR-0009.md), [0010](decisions/ADR-0010.md), [0011](decisions/ADR-0011.md)).
+   Then it reads the counters one last time.
+7. The sum of all rows must be the number of all calls that the sensor counted. Every difference and
+   every probe run that the kernel skipped is shown as `missing`.
 
-## The two session paths (split blessed: ADR-0007)
+## Older captures
 
-Two drivers run the `Backend` lifecycle, and they are not the same
-code — the split is deliberate and will not converge:
+The [older reports](older-reports.md) and `check` run through `drive_session` and
+`drive_lifecycle_session` in `live.rs`. They use the same sensor, but read it only at the end, and
+write the formats of 0.8 and before, which do not change any more. The profile `request-lifecycle` has a
+sensor of its own, which sends an event for the begin and the end of each request.
 
-- `BackendDriver` (`core/src/backend/driver.rs`): the registry
-  driver — detect → plan → configure → decode → finalize over
-  owned backends, with skip receipts and exactly-once shared-loss
-  feeds. Used by `backends` liveness, the driver lane test, and
-  unit/integration tests.
-- `drive_session` / `drive_lifecycle_session` (`cli/src/live.rs`):
-  the live drivers — sensor reads (tick loop for aggregates,
-  sustained drain for lifecycle) → decode → finalize once,
-  coverage from session measurements. Used by
-  `watch`/`report`/`check`.
+## Trust
 
-The live path bypasses `BackendDriver`: session lifecycle there is
-governed by `SessionController` hops plus the sensor seam, not by
-the registry driver. ADR-0007 blesses this shape: batch owns
-routing (registration-order sequence, skip receipts) while live
-owns sensors, tick cadence, drains, stop handling, and
-measurement-assembled coverage. Both sides share vocabulary and
-per-event decode — the frozen `Backend::decode`/`finalize`
-through `BackendRegistry` + `register_kcrypto_profile`, and
-`DriverReport` checked transitions — and the conformance suite
-gates drift between them (invariants I1–I5: observations,
-coverage, integrity, per-backend facts, decoder identity).
-Convergence is closed as "blessed, will not converge": cite
-ADR-0007 instead of re-raising the split.
+- As root, or with capabilities, the program loads only BPF files from the directory beside it, and
+  only those it was built with: see [deployment](deployment.md).
+- A process is its number and its start time together ([ADR-0003](decisions/ADR-0003.md)).
+- Keys, passwords, data and random numbers are never read. [What is read](kcrypto-capture-allowlist.md)
+  is a list, and a test compares it with the code.
 
-## Live data flow (kcrypto)
-
-```text
- 9 fexit progs, ordinals 0–8 (KPROG_ALLOC … KPROG_FINUP, ADR-0013)
-   │  KAGG percpu aggregates   KRING ident records   KCTX ctx rows (ctx-v1)
-   ▼                           ▼                     ▼
- KAGG ──fold──▶ agg rows ──┐
- KTOT ──fold──▶ totals row ─┤── snapshot_rows ──▶ decode ──▶ NativeObservation
- KRING ─drain─▶ ident rows ─┘      (KCFG-resolved)   (op/algorithm/driver/…)
- KCTX ──fold──▶ ctx rows ──▶ unknown = KTOT − ΣKCTX (Quiescent-gated)
-   │                                     │
-   └─ KIDN drops ──▶ SharedLosses ───────┴──▶ coverage + integrity + render
-
- stop: CLOSED → detach → poll KCTLCOUNT slots×lanes to zero →
-   5 ms grace → rescan → Quiescent / Pending (ADR-0009/0010/0011)
- miss terminal → kernel_misses: exact claims need a clean 0 read (ADR-0013)
-```
-
-Maps (`KcryptoMaps`: `config`, `agg`, `total`, `ident`, `ring`,
-`who`, `stack`, `err`, `params`, `drops`, `ctx`, `ctx_drops`,
-`ctl_closed`, `ctx_ovf`, `ctl_count`) are owned by the loaded
-sensor; the session drain is one `DrainThread` for all ticks
-(2B-C1). `KTOT`, `KCTLCOUNT`, `KCTX_DROPS` carry one slot per
-program ordinal (9) and `KDROPS` one per ordinal × site (72 =
-9 × 8); userspace folds all slots × lanes, so no two writers
-share a (slot, lane) pair and plain load/store is exact without
-atomics (ADR-0013). Ordinals live in `kryprobe-abi` with a
-GPL-2.0-safe twin in `kcrypto.rs`, pinned by `kprog_lanes.rs`.
-Running caller-map walks retain their validation and ID accounting. Only the
-terminal sample renders caller rows, reading and parsing one fresh kernel
-symbol table if at least one caller has captured stack frames.
-Render reads typed payload keys (`payload_keys`); policy
-evaluates the same observations against YAML rules.
-
-## Vocabulary split: `session` / `snapshot` (1B-L5)
-
-The same words name unrelated concepts per crate — deliberate, but
-documented here so edits land in the right crate:
-
-- `core::session`: the capture state machine (`SessionController`,
-  open/run/close transitions). A *session* here is a lifecycle.
-- `report::session`: the JSONL envelope records (`session_start` /
-  `session_end`). A *session* here is a pair of wire records.
-- `report::snapshot`: the wire `aggregate_snapshot` record (rendered
-  aggregates qualified by integrity receipts).
-- `privilege::kcrypto_snapshot`: BPF map reads (`SnapshotRows` —
-  the raw per-tick rows decoded from the kcrypto maps).
-
-Rule of thumb: *lifecycle* → core, *wire records* → report, *map
-reads* → privilege. Renaming was considered and rejected: each name
-is correct inside its crate, and the split above is the map.
-
-## Trust boundaries
-
-- Kernel entries: privilege only (ADR-0002, seam-gated).
-- Process identity: (pid, start-time) (ADR-0003).
-- BPF object loaded: the trusted path only when elevated
-  (`docs/deployment.md`); dev tiers exist for unprivileged runs.
-- Evidence never retains keys, PINs, passwords, payload bytes, or
-  arbitrary target memory (allowlist-pinned: `kcrypto_allowlist`
-  test against `docs/kcrypto-capture-allowlist.md`).
-- Terminal exactness needs a `Quiescent` fence receipt
-  (ADR-0008 §(e), ADR-0009/0010/0011): `Pending` keeps the sample
-  a non-atomic sample, never exact. The fence proof holds on
-  Linux x86-64 (TSO) only; other architectures are unproven
-  (ADR-0011).
+`session` and `snapshot` mean different things in different crates. In `core`, a session is the course of
+a capture; in `report`, it is a pair of records. `report::snapshot` is a record, and
+`privilege::kcrypto_snapshot` reads tables of the kernel.

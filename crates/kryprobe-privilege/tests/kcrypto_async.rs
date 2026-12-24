@@ -1340,13 +1340,12 @@ fn adapter_debug_redacts_pairing_keys() {
 
 #[test]
 fn sensor_decoder_refusal_cannot_complete_old_token() {
-    // P4R2-N1 (sensor level): capacity 1; A submits/returns, its
-    // terminal unobserved; an unrelated D occupies the decoder;
-    // the caller legally reuses A's completed storage for B and the
-    // DECODER refuses B (full table — before adapter cover is even
-    // attempted). The refused submit keeps contention, so B's
-    // callback gaps A loud (Unknown, no span) instead of joining
-    // the old covered token; D still completes exactly.
+    // Capacity 1; A submits/returns, its terminal unobserved; an unrelated D
+    // occupies the decoder; the caller legally reuses A's completed storage for
+    // B and the DECODER refuses B (full table — before adapter cover is even
+    // attempted). The refused submit keeps contention, so B's callback gaps A
+    // loud (Unknown, no span) instead of joining the old covered token; D still
+    // completes exactly.
     let frontend = 0xFFFF_8880_0000_9000_u64;
     let mut core = SensorCore::new(1, 8, 8, 8, 8, true);
     core.ingest_records(&[
@@ -1379,10 +1378,10 @@ fn sensor_decoder_refusal_cannot_complete_old_token() {
 
 #[test]
 fn sensor_full_table_production_bounds_cannot_complete_old_token() {
-    // P4R2-N1 at the production 4096/4096/4096 bounds (sensor
-    // arm scale): A's storage is reused for B while the table is
-    // full. The reuse makes room by ending the oldest requests, A
-    // among them, so B's callback completes B and never A.
+    // At the production 4096/4096/4096 bounds (sensor arm scale): A's storage
+    // is reused for B while the table is full. The reuse makes room by ending
+    // the oldest requests, A among them, so B's callback completes B and never
+    // A.
     let frontend = 0xFFFF_8880_0000_9100_u64;
     let mut core = SensorCore::new(4096, 4096, 4096, 8, 8, true);
     core.ingest_records(&[

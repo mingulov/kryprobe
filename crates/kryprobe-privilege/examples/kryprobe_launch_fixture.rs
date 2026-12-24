@@ -3,7 +3,7 @@
 //! helper driven by a JSON sidecar, speaking the real `--attest` and
 //! serve protocols through real confinement.
 //!
-//! Why a binary: fd-exec with `CLOEXEC` (C1 A1) cannot run scripts —
+//! Why a binary: fd-exec with `CLOEXEC` cannot run scripts —
 //! the interpreter re-opens `/proc/self/fd/N` after `exec`, when the
 //! fd is already gone — while any surviving fd breaks the frozen
 //! stdio-only attestation the real helper enforces on itself. Scripts

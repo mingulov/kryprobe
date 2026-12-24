@@ -589,7 +589,6 @@ fn older_report(
         }
     }
     Ok(Command::ReportLive {
-        source: KERNEL_CRYPTO_SOURCE.to_owned(),
         duration: options.duration,
         format,
         out: options.out.clone(),

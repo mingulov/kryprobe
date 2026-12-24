@@ -331,7 +331,7 @@ impl CallOrigin {
 /// Whether a call inside of this function says nothing about a counted call
 /// around it: the function belongs to the crypto API, but no hook counts it.
 ///
-/// These are all exported functions of Linux 5.10 to 7.4 that call a hooked one
+/// These are all exported functions of Linux 5.15 to 7.4 that call a hooked one
 /// and are not a part of an algorithm. A function that is only known to be in the
 /// module of a driver can be called by anybody: `crypto_sig_verify()` calls
 /// `ecdsa_x962_verify()`.

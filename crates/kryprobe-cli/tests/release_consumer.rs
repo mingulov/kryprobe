@@ -10,15 +10,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The six manifest-v4 payloads in checksum order (stage paths
-/// equal installed paths for all six).
-const PAYLOAD: [&str; 6] = [
+/// The files of a stage in checksum order. They are installed at the same
+/// paths.
+const PAYLOAD: [&str; 4] = [
     "bin/kryprobe",
     "bin/kryprobe-bpf/kcrypto.bpf.o",
     "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
     "bin/kryprobe-workload-helper",
-    "bin/spine_fixture",
-    "kryprobe-bpf/spine.bpf.o",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -54,8 +52,7 @@ fn installed_versions(binary: &Path, cwd: &Path) -> serde_json::Value {
     let out = run(Command::new(binary)
         .args(["doctor", "--versions", "--json"])
         .current_dir(cwd)
-        .env_remove("KRYPROBE_BPF_DIR")
-        .env_remove("KRYPROBE_BPF_OBJ"));
+        .env_remove("KRYPROBE_BPF_DIR"));
     assert!(
         out.status.success(),
         "doctor --versions exits 0: {}",
@@ -100,25 +97,13 @@ fn build_pinned_stage(scratch: &Path, name: &str) -> (PathBuf, String) {
     .expect("manifest json");
     assert_eq!(manifest["pins_enforced"], true);
     assert_eq!(manifest["profile_pins_enforced"], true);
-    assert_eq!(manifest["kryprobe_release_manifest"], 4);
+    assert_eq!(manifest["kryprobe_release_manifest"], 3);
     assert_eq!(
         manifest["helper"]["sha256"],
         sha256_file(&stage.join(PAYLOAD[3]))
     );
-    assert_eq!(
-        manifest["fixture"]["sha256"],
-        sha256_file(&stage.join(PAYLOAD[4]))
-    );
-    assert_eq!(
-        manifest["spine_object"]["sha256"],
-        sha256_file(&stage.join(PAYLOAD[5]))
-    );
     assert_eq!(manifest["objects"].as_array().expect("objects").len(), 2);
-    assert_eq!(
-        manifest["pin_digests"].as_array().expect("pins").len(),
-        2,
-        "spine pair stays unpinned"
-    );
+    assert_eq!(manifest["pin_digests"].as_array().expect("pins").len(), 2);
     let pin = manifest["pin_digests"][0]
         .as_str()
         .expect("one pin")
@@ -156,10 +141,8 @@ fn rewrite_manifest(stage: &Path) {
     let obj = sha256_file(&stage.join("bin/kryprobe-bpf/kcrypto.bpf.o"));
     let lifecycle = sha256_file(&stage.join("bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"));
     let helper = sha256_file(&stage.join("bin/kryprobe-workload-helper"));
-    let fixture = sha256_file(&stage.join("bin/spine_fixture"));
-    let spine = sha256_file(&stage.join("kryprobe-bpf/spine.bpf.o"));
     let manifest = format!(
-        "{{\"kryprobe_release_manifest\":4,\"binary\":{{\"path\":\"bin/kryprobe\",\"sha256\":\"{bin}\"}},\"helper\":{{\"path\":\"bin/kryprobe-workload-helper\",\"sha256\":\"{helper}\"}},\"fixture\":{{\"path\":\"bin/spine_fixture\",\"sha256\":\"{fixture}\"}},\"objects\":[{{\"name\":\"kcrypto.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto.bpf.o\",\"sha256\":\"{obj}\"}},{{\"name\":\"kcrypto-lifecycle.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\",\"sha256\":\"{lifecycle}\"}}],\"spine_object\":{{\"name\":\"spine.bpf.o\",\"path\":\"kryprobe-bpf/spine.bpf.o\",\"sha256\":\"{spine}\"}},\"pins_enforced\":true,\"profile_pins_enforced\":true,\"pin_digests\":[\"{obj}\",\"{lifecycle}\"]}}\n"
+        "{{\"kryprobe_release_manifest\":3,\"binary\":{{\"path\":\"bin/kryprobe\",\"sha256\":\"{bin}\"}},\"helper\":{{\"path\":\"bin/kryprobe-workload-helper\",\"sha256\":\"{helper}\"}},\"objects\":[{{\"name\":\"kcrypto.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto.bpf.o\",\"sha256\":\"{obj}\"}},{{\"name\":\"kcrypto-lifecycle.bpf.o\",\"path\":\"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\",\"sha256\":\"{lifecycle}\"}}],\"pins_enforced\":true,\"profile_pins_enforced\":true,\"pin_digests\":[\"{obj}\",\"{lifecycle}\"]}}\n"
     );
     std::fs::write(stage.join("manifest.json"), manifest).expect("manifest");
 }
@@ -178,8 +161,6 @@ fn install_doctor_fixture(doctor: &[u8], status: u8, skip: Option<&str>) -> std:
     copy_file_assert_bytes(&stage.join(PAYLOAD[1]), b"aggregate protocol fixture\n");
     copy_file_assert_bytes(&stage.join(PAYLOAD[2]), b"lifecycle protocol fixture\n");
     copy_file_assert_bytes(&stage.join(PAYLOAD[3]), b"helper protocol fixture\n");
-    copy_file_assert_bytes(&stage.join(PAYLOAD[4]), b"spine fixture protocol fixture\n");
-    copy_file_assert_bytes(&stage.join(PAYLOAD[5]), b"spine object protocol fixture\n");
     let binary = stage.join(PAYLOAD[0]);
     std::fs::write(
         &binary,
@@ -391,28 +372,43 @@ fn installer_names_a_failed_token_status() {
 
 #[test]
 fn installer_skipped_verification_never_claims_capture_verified() {
-    for skip in ["no-mint", "non-root", "destdir"] {
+    // `--no-mint` was asked for, so it is a success. An ordinary user did not
+    // get what they asked for.
+    for (skip, code, says) in [
+        ("no-mint", 0, "installed without capabilities"),
+        ("non-root", 3, "not root"),
+        ("destdir", 0, "DESTDIR staging"),
+    ] {
         let out = install_doctor_fixture(b"doctor must not run\n", 7, Some(skip));
-        let want = if skip == "destdir" { 0 } else { 3 };
-        assert_eq!(
-            out.status.code(),
-            Some(want),
-            "{skip}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if skip != "destdir" {
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("INCOMPLETE: BPF load unavailable")
-            );
-        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{skip}: {stderr}");
+        assert!(stderr.contains(says), "{skip}: {stderr}");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("+ install verified"));
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("doctor diagnostic on stderr"));
+        assert!(!stderr.contains("doctor diagnostic on stderr"));
+    }
+}
+
+#[test]
+fn installer_help_is_short_and_names_each_option() {
+    let script = workspace_root().join("packaging/install.sh");
+    let out = run(Command::new("sh").arg(&script).arg("--help"));
+    let help = String::from_utf8(out.stdout).expect("utf-8");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(help.lines().count() <= 15, "{help}");
+    for option in [
+        "--prefix",
+        "--destdir",
+        "--no-mint",
+        "--stage",
+        "--uninstall",
+    ] {
+        assert!(help.contains(&format!("\n  {option}")), "{option}: {help}");
     }
 }
 
 /// Seed every destination file with sentinel bytes so
 /// the test can prove a refused install changed nothing.
-fn seed_destination(destdir: &Path) -> [Vec<u8>; 6] {
+fn seed_destination(destdir: &Path) -> [Vec<u8>; PAYLOAD.len()] {
     PAYLOAD.map(|path| {
         let marker = format!("sentinel-{path}-not-overwritten").into_bytes();
         copy_file_assert_bytes(&destdir.join("usr/local").join(path), &marker);
@@ -427,7 +423,7 @@ fn copy_file_assert_bytes(dst: &Path, bytes: &[u8]) {
     std::fs::write(dst, bytes).expect("write");
 }
 
-fn assert_destination_unchanged(destdir: &Path, markers: &[Vec<u8>; 6]) {
+fn assert_destination_unchanged(destdir: &Path, markers: &[Vec<u8>; PAYLOAD.len()]) {
     for (path, marker) in PAYLOAD.iter().zip(markers) {
         let bytes = std::fs::read(destdir.join("usr/local").join(path)).expect("seeded file");
         assert_eq!(&bytes, marker, "refused install leaves {path} alone");
@@ -475,37 +471,11 @@ fn installer_accepts_valid_pinned_stage() {
         sha256_file(&stage.join(PAYLOAD[3])),
         "installed helper is the staged helper"
     );
-    // Six-payload layout: fixture beside the executable, spine
-    // object at the prefix-root elevated lookup, receipt v2.
-    let fixture = destdir.join("usr/local/bin/spine_fixture");
-    let spine_obj = destdir.join("usr/local/kryprobe-bpf/spine.bpf.o");
-    assert_eq!(
-        sha256_file(&fixture),
-        sha256_file(&stage.join(PAYLOAD[4])),
-        "installed fixture is the staged fixture"
-    );
-    assert_eq!(
-        sha256_file(&spine_obj),
-        sha256_file(&stage.join(PAYLOAD[5])),
-        "installed spine object is the staged object"
-    );
     assert!(
         destdir
-            .join("usr/local/bin/../kryprobe-bpf/spine.bpf.o")
+            .join("usr/local/share/kryprobe/install-receipt.v1")
             .is_file(),
-        "elevated lookup resolves the installed spine object"
-    );
-    assert!(
-        !destdir
-            .join("usr/local/bin/kryprobe-bpf/spine.bpf.o")
-            .exists(),
-        "no spine object under the production-object directory"
-    );
-    assert!(
-        destdir
-            .join("usr/local/share/kryprobe/install-receipt.v2")
-            .is_file(),
-        "six-payload install records receipt v2"
+        "the receipt for a later uninstall"
     );
     let neutral = scratch.path().join("neutral");
     std::fs::create_dir_all(&neutral).expect("neutral cwd");
@@ -527,20 +497,16 @@ fn installer_accepts_valid_pinned_stage() {
     );
 }
 
-/// Wrong-family object bytes under the kcrypto name in a fully
-/// self-consistent stage (checksums and manifest regenerated): only
-/// the staged binary's pin check can refuse — the pinned binary
-/// trusts its baked digest, not these bytes. Dest unchanged.
+/// Other bytes under the name of the object, in a stage whose checksums and
+/// manifest fit them: only the pin inside the staged program can refuse.
 #[test]
 fn installer_refuses_rehashed_wrong_object() {
     let scratch = kryprobe_testkit::TempDir::named("installer-object").expect("scratch");
-    let root = workspace_root();
     let (stage, _pin) = build_pinned_stage(scratch.path(), "pkg");
-    std::fs::copy(
-        root.join("target/kryprobe-bpf/spine.bpf.o"),
-        stage.join("bin/kryprobe-bpf/kcrypto.bpf.o"),
-    )
-    .expect("wrong-family object");
+    let object = stage.join(PAYLOAD[1]);
+    let mut bytes = std::fs::read(&object).expect("object");
+    bytes[100] ^= 1;
+    std::fs::write(&object, bytes).expect("change object");
     rewrite_checksums(&stage, &PAYLOAD);
     rewrite_manifest(&stage);
     let destdir = scratch.path().join("installed");
@@ -551,16 +517,8 @@ fn installer_refuses_rehashed_wrong_object() {
         !out.status.success(),
         "wrong object must be refused, stderr: {stderr}"
     );
-    // The wrong-family bytes ARE the spine bytes, and the same bytes
-    // sit at the staged spine location, so the binary legitimately
-    // reports the tampered digest under its spine identity — the
-    // digest fragment check is satisfied by that row and the
-    // refusal comes from the identity-path leg instead: no
-    // `kcrypto` identity exists at the staged path. Still pure pin
-    // enforcement (the path leg binds the binary's trust verdict to
-    // the exact staged location), just a different message.
     assert!(
-        stderr.contains("staged identity path mismatch"),
+        stderr.contains("does not trust the staged object"),
         "refusal comes from pin enforcement: {stderr}"
     );
     assert_destination_unchanged(&destdir, &markers);
@@ -578,11 +536,10 @@ fn installer_refuses_lifecycle_damage_and_profile_swaps() {
         ("modified", "does not trust the staged lifecycle object"),
         ("swapped", "does not trust the staged object"),
         ("omitted-checksum", "do not match the payload files"),
-        ("manifest-nul", "is not manifest v4"),
+        ("manifest-nul", "is not manifest v3"),
     ] {
         let stage = scratch.path().join(variant);
         std::fs::create_dir_all(stage.join("bin/kryprobe-bpf")).expect("mkdir");
-        std::fs::create_dir_all(stage.join("kryprobe-bpf")).expect("mkdir");
         for path in PAYLOAD
             .into_iter()
             .chain(["manifest.json", "sha256sums.txt"])
@@ -635,7 +592,6 @@ fn installer_refuses_unpinned_binary() {
     let out = run(Command::new(env!("CARGO"))
         .args(["build", "--locked", "-p", "kryprobe-cli"])
         .current_dir(&root)
-        .env_remove("KRYPROBE_PIN_DIGESTS")
         .env_remove("KRYPROBE_PIN_OBJECTS")
         .env_remove("KRYPROBE_REQUIRE_PINS"));
     assert!(
@@ -715,7 +671,7 @@ fn installer_refuses_invalid_manifest() {
         "invalid manifest must be refused, stderr: {stderr}"
     );
     assert!(
-        stderr.contains("is not a known manifest version"),
+        stderr.contains("is not manifest v3"),
         "refusal comes from manifest validation: {stderr}"
     );
     assert_destination_unchanged(&destdir, &markers);
@@ -745,122 +701,10 @@ fn installer_refuses_manifest_digest_mismatch() {
         "manifest digest mismatch must be refused, stderr: {stderr}"
     );
     assert!(
-        stderr.contains("is not manifest v4"),
+        stderr.contains("is not manifest v3"),
         "refusal comes from manifest validation: {stderr}"
     );
     assert_destination_unchanged(&destdir, &markers);
-}
-
-/// A `--cargo` wrapper applying a host-only strip setting to real
-/// `build` invocations (differentiates same-source builds without
-/// touching source); `xtask` invocations pass through untouched.
-fn write_strip_wrapper(path: &Path) {
-    std::fs::write(
-        path,
-        format!(
-            "#!/bin/sh\nset -eu\nif [ \"$1\" = build ]; then\n    export CARGO_PROFILE_RELEASE_STRIP=symbols\nfi\nexec {} \"$@\"\n",
-            env!("CARGO")
-        ),
-    )
-    .expect("wrapper");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-}
-
-/// A custom `CARGO_TARGET_DIR` build stages the executable from that
-/// build — not a distinguishable prior binary sitting in the default
-/// target. The strip setting differentiates the two real builds
-/// without touching source; the default target is left alone. The
-/// directory is new, so this is also the build from scratch.
-#[test]
-fn build_release_stages_actual_target_dir_build() {
-    let scratch = kryprobe_testkit::TempDir::named("target-dir-stage").expect("scratch");
-    let root = workspace_root();
-    let script = root.join("packaging/build-release.sh");
-    let default_bin = ambient_target_dir(&root).join("release/kryprobe");
-
-    // Prior distinguishable binary in the default target.
-    let (_prior_stage, _prior_pin) = build_pinned_stage(scratch.path(), "prior-pkg");
-    let prior_hash = sha256_file(&default_bin);
-
-    // Same source, isolated target dir, host-only strip setting.
-    let wrapper = scratch.path().join("cargo-stripped.sh");
-    write_strip_wrapper(&wrapper);
-    let isolated = scratch.path().join("isolated-target");
-    assert!(!isolated.exists(), "target dir starts cold");
-    let stage = scratch.path().join("pkg");
-    let out = run(Command::new("sh")
-        .arg(&script)
-        .args(["--dest"])
-        .arg(&stage)
-        .args(["--cargo"])
-        .arg(&wrapper)
-        .env("CARGO_TARGET_DIR", &isolated));
-    assert!(
-        out.status.success(),
-        "isolated-target build stages: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let new_hash = sha256_file(&isolated.join("release/kryprobe"));
-    let staged_hash = sha256_file(&stage.join("bin/kryprobe"));
-    assert_ne!(
-        new_hash, prior_hash,
-        "strip setting distinguishes the new build"
-    );
-    assert_eq!(
-        staged_hash, new_hash,
-        "stage contains the actual new build, not the prior binary"
-    );
-    assert_eq!(
-        sha256_file(&default_bin),
-        prior_hash,
-        "default target left alone"
-    );
-}
-
-/// A relative `CARGO_TARGET_DIR` resolves against the workspace root
-/// (Cargo's own rule at its invocation directory): the stage carries
-/// that build's executable, not the default-target binary.
-#[test]
-fn build_release_stages_relative_target_dir_build() {
-    let scratch = kryprobe_testkit::TempDir::named("target-dir-relative").expect("scratch");
-    let root = workspace_root();
-    let script = root.join("packaging/build-release.sh");
-    let default_bin = ambient_target_dir(&root).join("release/kryprobe");
-
-    // Prior distinguishable binary in the default target.
-    let (_prior_stage, _prior_pin) = build_pinned_stage(scratch.path(), "prior-pkg");
-    let prior_hash = sha256_file(&default_bin);
-
-    // Same source, process-unique relative target dir, strip setting.
-    let rel = format!("target-isolated-rel-{}", std::process::id());
-    assert!(!Path::new(&rel).is_absolute(), "test premise: relative dir");
-    let _ = std::fs::remove_dir_all(root.join(&rel));
-    let wrapper = scratch.path().join("cargo-stripped.sh");
-    write_strip_wrapper(&wrapper);
-    let stage = scratch.path().join("pkg");
-    let out = run(Command::new("sh")
-        .arg(&script)
-        .args(["--dest"])
-        .arg(&stage)
-        .args(["--cargo"])
-        .arg(&wrapper)
-        .env("CARGO_TARGET_DIR", &rel));
-    assert!(
-        out.status.success(),
-        "relative-target build stages: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let new_hash = sha256_file(&root.join(&rel).join("release/kryprobe"));
-    let staged_hash = sha256_file(&stage.join("bin/kryprobe"));
-    assert_ne!(
-        new_hash, prior_hash,
-        "strip setting distinguishes the new build"
-    );
-    assert_eq!(
-        staged_hash, new_hash,
-        "stage contains the relative-target build"
-    );
-    std::fs::remove_dir_all(root.join(&rel)).expect("cleanup");
 }
 
 /// `--dest` accepts relative and absolute directories: both stage a

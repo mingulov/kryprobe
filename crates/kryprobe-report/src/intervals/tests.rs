@@ -171,6 +171,17 @@ fn library_row(comm: &str, calls: u64) -> Calls {
     }
 }
 
+/// The `interval` record of [`whole_with_library`].
+pub(in crate::intervals) fn interval_with_library() -> Interval {
+    whole_with_library(&[row("curl", 1)])
+        .into_iter()
+        .find_map(|record| match record {
+            IntervalRecord::Interval(interval) => Some(interval),
+            _ => None,
+        })
+        .expect("an interval")
+}
+
 /// A finished capture that also observed the crypto library.
 pub(in crate::intervals) fn whole_with_library(rows: &[Calls]) -> Vec<IntervalRecord> {
     let calls = rows.iter().map(|row| row.calls).sum();

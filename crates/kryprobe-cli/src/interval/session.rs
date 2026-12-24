@@ -5,15 +5,13 @@ use super::sink::{AppendFile, Sink, write_patiently};
 use super::{Clock, Counters, Failure, INTERVAL_ROWS_MAX, Outcome, READ_EVERY_NS, Setup, drive};
 use crate::args::CaptureArgs;
 use crate::cmd_report::{preflight_out_writable, write_report};
-use crate::live::{self, LIVE_SOURCE, LiveConfig, LiveError, RealSensor, SessionSensor};
+use crate::live::{self, LiveConfig, LiveError, RealSensor, SessionSensor};
 use crate::obstacles;
 use crate::runtime_facts::{FipsState, kernel_fips_state};
 use kryprobe_abi::kcrypto_ctx::KCtxKey;
 use kryprobe_core::backend::{BackendRegistry, ConfigureContext};
-use kryprobe_core::budget::BudgetManager;
 use kryprobe_core::enums::BackendId;
 use kryprobe_core::ids::{PlanGeneration, SessionId};
-use kryprobe_core::plan::PlanBudget;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_privilege::host::{self, STALL_LIMIT};
@@ -257,7 +255,6 @@ fn configure(
     generation: PlanGeneration,
 ) -> Result<ContextCapacity, LiveError> {
     let cfg = LiveConfig {
-        source: LIVE_SOURCE.to_owned(),
         duration_secs: request.duration,
         tick_ms: live::DEFAULT_TICK_MS,
         json_audit: !kryprobe_privilege::host::is_brief(),
@@ -279,14 +276,12 @@ fn configure(
     }
     concrete.stage_session_inputs(object);
     concrete.stage_context_capacity(capacity);
-    let mut budget = BudgetManager::new(PlanBudget::open());
     live::note_attaching();
     backend
         .configure(
-            &mut ConfigureContext {
+            &ConfigureContext {
                 session,
                 generation,
-                budget: &mut budget,
             },
             &plan,
         )

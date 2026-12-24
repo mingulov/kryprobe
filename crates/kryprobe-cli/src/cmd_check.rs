@@ -57,17 +57,15 @@ fn read_policy_capped(policy: &Path) -> Result<String, String> {
         .map_err(|err| format!("check: cannot read policy {}: {err}", policy.display()))
 }
 
-/// Live-policy preflight (D4.5, MUST 5): reject kernel-crypto deny
-/// rules the live capture can never evaluate, BEFORE attachment.
-/// `executed` needs proved completion and no live row can satisfy
-/// it (the api-returns profile observes returns, never completion)
-/// — on the scoped lane (no coverage dimensions) permitting it
-/// would certify unprovable absence as `Clean`; on the system-wide
-/// lane the same rule would read exit-3 `Inconclusive`, and the
-/// refusal keeps the sharper exit-2 usage error. `report` rules
-/// skip the gate (tier-1 MN-3): they never affect a verdict.
-/// Runs after parse, before any capture — bad policy stays a usage
-/// error (exit 2) on every lane.
+/// Live-policy preflight (D4.5, MUST 5): reject kernel-crypto deny rules the
+/// live capture can never evaluate, BEFORE attachment. `executed` needs proved
+/// completion and no live row can satisfy it (the api-returns profile observes
+/// returns, never completion) — on the scoped lane (no coverage dimensions)
+/// permitting it would certify unprovable absence as `Clean`; on the
+/// system-wide lane the same rule would read exit-3 `Inconclusive`, and the
+/// refusal keeps the sharper exit-2 usage error. `report` rules skip the gate:
+/// they never affect a verdict. Runs after parse, before any capture — bad
+/// policy stays a usage error (exit 2) on every lane.
 fn preflight_live_policy(policy: &Policy) -> Result<(), String> {
     for rule in &policy.rules {
         if rule.source == "kernel-crypto"
@@ -129,7 +127,6 @@ fn finish_check(
 /// `--filter-cgroup-id` selects a scope.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    source: &str,
     duration: Option<u64>,
     policy: &Path,
     profile: LifecycleProfile,
@@ -175,7 +172,6 @@ pub fn run(
         return code;
     }
     let cfg = LiveConfig {
-        source: source.to_owned(),
         duration_secs: Some(check_window_secs(duration)),
         tick_ms: DEFAULT_TICK_MS,
         json_audit: false,
@@ -363,33 +359,32 @@ mod tests {
     use super::*;
     use crate::fixtures::*;
 
-    // Preflight-only fixture (tier-1 MINOR): `stage: executed` is
-    // refused by `run()` before capture — finish_check tests must
-    // never exercise the evaluator on it.
+    // Preflight-only fixture: `stage: executed` is refused by `run()` before
+    // capture — finish_check tests must never exercise the evaluator on it.
     fn deny_md5_executed() -> Policy {
         parse_policy(
-            "version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: md5\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "no-kernel-md5", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "md5"}, "decision": "deny"}]}"#,
         )
         .expect("deny-md5 parses")
     }
 
     fn deny_md5_returned() -> Policy {
         parse_policy(
-            "version: 1\nrules:\n  - id: no-kernel-md5\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "no-kernel-md5", "source": "kernel-crypto", "match": {"stage": "returned", "algorithm": "md5"}, "decision": "deny"}]}"#,
         )
         .expect("deny-md5 parses")
     }
 
     fn clean_policy() -> Policy {
         parse_policy(
-            "version: 1\nrules:\n  - id: no-such-alg\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: no-such-alg-zzz\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "no-such-alg", "source": "kernel-crypto", "match": {"stage": "returned", "algorithm": "no-such-alg-zzz"}, "decision": "deny"}]}"#,
         )
         .expect("clean policy parses")
     }
 
-    // Returned-phase scoped fixture (tier-1 MINOR): the shared
-    // `workload_outcome` rows are Completed-phase; the evaluator
-    // fixtures below agree with the supported `returned` stage.
+    // Returned-phase scoped fixture: the shared `workload_outcome` rows are
+    // Completed-phase; the evaluator fixtures below agree with the supported
+    // `returned` stage.
     fn workload_outcome_returned() -> LiveOutcome {
         let mut outcome = workload_outcome();
         for obs in &mut outcome.observations {
@@ -399,8 +394,8 @@ mod tests {
     }
 
     fn md5_outcome() -> LiveOutcome {
-        // Returned-phase rows (tier-1 MINOR): the evaluator fixtures
-        // agree with the supported `returned` stage above.
+        // Returned-phase rows: the evaluator fixtures agree with the supported
+        // `returned` stage above.
         let mut sk = agg_obs(
             1, "skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process", 3, 300, 3, 0, 0,
         );
@@ -432,7 +427,7 @@ mod tests {
         // memory-exhaustion vector — over 64 KiB refuses with a size
         // error, never parses.
         let scratch = kryprobe_testkit::TempDir::named("k4-oversize").expect("scratch dir");
-        let file = scratch.path().join("huge.yaml");
+        let file = scratch.path().join("huge.json");
         std::fs::write(&file, "x".repeat(64 * 1024 + 1)).expect("write input");
         let err = read_policy_capped(&file).expect_err("oversize refused");
         assert!(err.contains("too large"), "size error, got: {err}");
@@ -446,16 +441,15 @@ mod tests {
 
     #[test]
     fn live_preflight_rejects_executed_before_attachment() {
-        // D4.5 (MUST 5): kernel-crypto `executed` refuses (names the
-        // rule); other stages and foreign sources pass preflight
-        // (foreign sources stay post-capture inconclusive, D4).
-        // `report` rules skip the gate (tier-1 MN-3): dropping the
-        // `Decision::Deny` conjunct must fail this test.
+        // D4.5 (MUST 5): kernel-crypto `executed` refuses (names the rule);
+        // other stages and foreign sources pass preflight (foreign sources stay
+        // post-capture inconclusive, D4). `report` rules skip the gate:
+        // dropping the `Decision::Deny` conjunct must fail this test.
         let err = preflight_live_policy(&deny_md5_executed()).expect_err("executed refuses");
         assert!(err.contains("no-kernel-md5"), "rule named: {err}");
         assert!(err.contains("executed"), "stage named: {err}");
         let ok = parse_policy(
-            "version: 1\nrules:\n  - id: r\n    source: kernel-crypto\n    match:\n      stage: returned\n      algorithm: md5\n    decision: deny\n  - id: f\n    source: openssl\n    match:\n      stage: executed\n    decision: deny\n  - id: rep\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: md5\n    decision: report\n",
+            r#"{"version": 1, "rules": [{"id": "r", "source": "kernel-crypto", "match": {"stage": "returned", "algorithm": "md5"}, "decision": "deny"}, {"id": "f", "source": "openssl", "match": {"stage": "executed"}, "decision": "deny"}, {"id": "rep", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "md5"}, "decision": "report"}]}"#,
         )
         .expect("supported policy parses");
         assert!(preflight_live_policy(&ok).is_ok());
@@ -509,7 +503,7 @@ mod tests {
         let stdout = String::from_utf8(stdout).expect("utf-8");
         assert_eq!(stdout, "VIOLATION rule=no-kernel-md5 observations=1\n");
         let stderr = String::from_utf8(stderr).expect("utf-8");
-        // kp2 §13 row 12: the detail names algorithm/driver/context/evidence.
+        // Row 12: the detail names algorithm/driver/context/evidence.
         for marker in [
             "algorithm='md5'",
             "driver='md5-generic'",
@@ -575,11 +569,11 @@ mod tests {
         let mut failures = Vec::new();
         for (policy_text, missing) in [
             (
-                "version: 1\nrules:\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+                r#"{"version": 1, "rules": [{"id": "typo", "source": "kernl-crypto", "match": {"algorithm": "md5"}, "decision": "deny"}]}"#,
                 "policy-scope",
             ),
             (
-                "version: 1\nrules:\n  - id: uid\n    source: kernel-crypto\n    match: {uid: 1000}\n    decision: deny\n",
+                r#"{"version": 1, "rules": [{"id": "uid", "source": "kernel-crypto", "match": {"uid": 1000}, "decision": "deny"}]}"#,
                 "evidence-shape",
             ),
         ] {
@@ -605,7 +599,7 @@ mod tests {
     #[test]
     fn check_finish_preserves_coverage_and_policy_reasons_together() {
         let policy = parse_policy(
-            "version: 1\nrules:\n  - id: typo\n    source: kernl-crypto\n    match: {algorithm: md5}\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "typo", "source": "kernl-crypto", "match": {"algorithm": "md5"}, "decision": "deny"}]}"#,
         )
         .unwrap();
         let mut outcome = md5_outcome();
@@ -790,7 +784,7 @@ mod tests {
             MetadataUnavailable::NoPrincipal,
         ));
         let policy = parse_policy(
-            "version: 1\nrules:\n  - id: no-uid-cbc\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: cbc(aes)\n      uid: 1234\n    decision: deny\n",
+            r#"{"version": 1, "rules": [{"id": "no-uid-cbc", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "cbc(aes)", "uid": 1234}, "decision": "deny"}]}"#,
         )
         .expect("deny parses");
         let mut stdout = Vec::new();
@@ -1028,14 +1022,13 @@ mod tests {
         assert_eq!(code, 1);
 
         let scratch = kryprobe_testkit::TempDir::named("check-meta-scope").expect("scratch");
-        let policy_path = scratch.path().join("p.yaml");
-        std::fs::write(&policy_path, "version: 1\nrules: []\n").expect("policy");
+        let policy_path = scratch.path().join("p.json");
+        std::fs::write(&policy_path, r#"{"version": 1, "rules": []}"#).expect("policy");
         let meta_path = scratch.path().join("m.json");
         std::fs::write(&meta_path, "{}").expect("metadata");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run(
-            "kernel-crypto",
             Some(60),
             &policy_path,
             kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,

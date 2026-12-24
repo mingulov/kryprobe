@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! ctx-v1 context snapshot (M1 Task 02): `KCTX` walk + `KCTX_DROPS` fold.
+//! ctx-v1 context snapshot: `KCTX` walk + `KCTX_DROPS` fold.
 //!
 //! Mirrors the [`snapshot_who`](super::snapshot_who) discipline: full
 //! map walk, per-CPU lane decode + fold, structural failures loud via
@@ -200,71 +200,9 @@ fn sum_u64_lanes(raw: &[u8], ncpu: usize) -> Result<u64, SnapshotError> {
     Ok(total)
 }
 
-/// Terminal ctx-v1 attribution account from one post-fence read (M1
-/// early gate): rows + present sum + exact drops from the `KCTX` walk,
-/// the `KTOT` system ledger, and the checked unknown difference. Every
-/// field is fail-soft (`None` = unreadable, never a silent zero); the
-/// judge recomputes the identity (see [`CtxTerminal`]).
-pub fn snapshot_ctx_terminal(maps: &ConfiguredKcrypto) -> crate::kcrypto_snapshot::CtxTerminal {
-    use crate::kcrypto_snapshot::{CtxTerminal, ParsedRow, parse_snapshot_row, read_ktot_checked};
-    let (rows, present_calls, drops) = match snapshot_ctx(maps) {
-        Ok((rows, drops)) => {
-            // F8a: checked present sum — saturation refuses the
-            // present operand (=> unknown None => the judge INVALIDs
-            // the leg), same fail-soft shape as the checked_sub below.
-            let present = sum_present_calls(&rows);
-            (Some(rows.len() as u64), present, Some(drops))
-        }
-        Err(_) => (None, None, None),
-    };
-    // N5: checked KTOT fold — a saturated system ledger refuses the
-    // system operand (EOVERFLOW → None, same fail-soft shape).
-    let system_calls = read_ktot_checked(maps).ok().flatten().and_then(|totals| {
-        match parse_snapshot_row(totals.as_bytes()) {
-            Ok(ParsedRow::Totals { vagg }) => Some(vagg.calls),
-            _ => None,
-        }
-    });
-    let unknown_calls = match (system_calls, present_calls) {
-        (Some(system), Some(present)) => system.checked_sub(present),
-        _ => None,
-    };
-    CtxTerminal {
-        rows,
-        present_calls,
-        system_calls,
-        unknown_calls,
-        drops,
-    }
-}
-
-/// Checked sum of folded per-key `calls` (F8a + N5): `None` on
-/// overflow or on an already-saturated input row (ADR-0008 §(e):
-/// saturation refuses the receipt operand — never a silent wrap).
-fn sum_present_calls(rows: &[CtxSnapshot]) -> Option<u64> {
-    rows.iter().try_fold(0u64, |acc, row| {
-        // N5: a MAX row is saturated in-BPF (or a saturated fold) —
-        // refuse even when the running sum would not overflow.
-        if row.val.calls == u64::MAX {
-            return None;
-        }
-        acc.checked_add(row.val.calls)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn snapshot_with_calls(calls: u64) -> CtxSnapshot {
-        CtxSnapshot {
-            key: KCtxKey::default(),
-            val: VCtx {
-                calls,
-                ..VCtx::default()
-            },
-        }
-    }
 
     /// Every per-CPU array slot exists while the map does, so a missing
     /// one means the wrong map: none of the loss counters may read it
@@ -295,29 +233,6 @@ mod tests {
                 "{name}: {result:?}"
             );
         }
-    }
-
-    #[test]
-    fn present_sum_clean() {
-        let rows = vec![snapshot_with_calls(100), snapshot_with_calls(23)];
-        assert_eq!(sum_present_calls(&rows), Some(123));
-        assert_eq!(sum_present_calls(&[]), Some(0));
-    }
-
-    #[test]
-    fn present_sum_overflow_refuses() {
-        // F8a (M1 review): ADR-0008 §(e) — saturation refuses the
-        // receipt operand.
-        let rows = vec![snapshot_with_calls(u64::MAX), snapshot_with_calls(1)];
-        assert_eq!(sum_present_calls(&rows), None);
-    }
-
-    #[test]
-    fn present_sum_refuses_already_saturated_row() {
-        // N5 (A3 review): a lone MAX row is already saturated —
-        // 0+MAX overflowing nothing must still refuse.
-        let rows = vec![snapshot_with_calls(u64::MAX)];
-        assert_eq!(sum_present_calls(&rows), None);
     }
 
     #[test]

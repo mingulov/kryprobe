@@ -21,7 +21,7 @@ use kryprobe_core::workload::{
     AttributionEvidence, ContextIdentity, ScopeDecision, ScopePartition, WorkloadIdentity,
     WorkloadObservation, decide_workload_scope,
 };
-// Selectors are the shared core contract (F04): the pure
+// Selectors are the shared core contract: the pure
 // constructors, refusal, and classifier live in
 // `kryprobe_core::workload::scope` so scoped policy evaluation,
 // report assembly, and replay decode recompute partitions from one
@@ -275,16 +275,15 @@ pub fn scope_rows(
 /// are never evaluated for violations: an algorithm seen only in
 /// unknown scope cannot convict the selected workload.
 ///
-/// Fail-closed (H-SEC-02, scoped): matches count only on
-/// fully-specified rows, and a deny rule with in-scope in-source rows
-/// but no fully-specified one makes the check `Inconclusive`
-/// (`evidence-shape`) instead of `Clean`. An unsatisfiable-by-construction
-/// deny ([`crate::eval::rule_unsatisfiable`]) is `evidence-shape` even over
-/// an empty selection (tier-1 round-10). A deny rule outside the
-/// captured sources or using an unsupported field contributes
-/// `policy-scope`. Source is inferred from all supplied rows, including
-/// rows outside the selection; empty input needs
-/// [`evaluate_scoped_for_source`] to declare the captured backend.
+/// Fail-closed (H-SEC-02, scoped): matches count only on fully-specified rows,
+/// and a deny rule with in-scope in-source rows but no fully-specified one
+/// makes the check `Inconclusive` (`evidence-shape`) instead of `Clean`. An
+/// unsatisfiable-by-construction deny ([`crate::eval::rule_unsatisfiable`]) is
+/// `evidence-shape` even over an empty selection. A deny rule outside the
+/// captured sources or using an unsupported field contributes `policy-scope`.
+/// Source is inferred from all supplied rows, including rows outside the
+/// selection; empty input needs [`evaluate_scoped_for_source`] to declare the
+/// captured backend.
 ///
 /// Order mirrors `check`: invalid input refuses (2) before capture
 /// state is consulted; unusable capture refuses (4) before any
@@ -360,13 +359,11 @@ fn evaluate_scoped_inner<'a>(
         if rule.decision != Decision::Deny {
             return false;
         }
-        // Pattern-level unsatisfiability (tier-1 round-10 MAJOR):
-        // an unsatisfiable `Selected` deny can never fire on any
-        // row, so it is unevaluable even over an empty selection
-        // where the per-row gate below has nothing to bite on.
-        // Scoped to in-scope rules (mirroring
-        // `policy_scope_uncheckable` over the captured rows):
-        // out-of-scope rules already fail closed via
+        // Pattern-level unsatisfiability: an unsatisfiable `Selected` deny can
+        // never fire on any row, so it is unevaluable even over an empty
+        // selection where the per-row gate below has nothing to bite on. Scoped
+        // to in-scope rules (mirroring `policy_scope_uncheckable` over the
+        // captured rows): out-of-scope rules already fail closed via
         // `policy-scope`.
         let in_scope = source
             .is_some_and(|backend| rule.source == crate::eval::source_name(backend))
@@ -442,7 +439,6 @@ mod tests {
         for lifetime in [Some("lifetime-a"), Some(""), Some(big.as_str())] {
             let err = WorkloadSelector::container("docker://host-a", id, lifetime)
                 .expect_err("present lifetime refuses");
-            assert_eq!(err.exit_intent(), 2);
             assert!(
                 !err.to_string().contains("lifetime-a"),
                 "refusal withholds input bytes: {err}"
@@ -455,7 +451,6 @@ mod tests {
         let id = "70f16eb35cd4";
         let err = WorkloadSelector::container("docker://host-a", id, None)
             .expect_err("abbreviation refuses");
-        assert_eq!(err.exit_intent(), 2);
         assert!(
             !err.to_string().contains(id),
             "refusal withholds input bytes: {err}"

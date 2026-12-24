@@ -309,21 +309,19 @@ pub struct DisplayNames {
     /// the honest truncation marker — rows for withheld names render
     /// numeric, never a guess.
     omitted: u64,
-    /// Cgroups whose name conflicted mid-merge (tier-1 P2E finding 2):
-    /// sticky — a later chunk can never re-insert a name for a
-    /// withheld cgroup, so conflicting evidence stays a refusal even
-    /// when metadata mutates between chunk serves. Never serialized
-    /// (the transport line carries names + omitted only).
+    /// Cgroups whose name conflicted mid-merge: sticky — a later chunk can
+    /// never re-insert a name for a withheld cgroup, so conflicting evidence
+    /// stays a refusal even when metadata mutates between chunk serves. Never
+    /// serialized (the transport line carries names + omitted only).
     withheld: BTreeSet<u64>,
-    /// Establishing triples per cgroup (tier-2 P2E finding 1): the
-    /// (cgroup, tgid, start_ns) associations whose response
-    /// established this cgroup's name. Resolutions are triple-keyed
-    /// while names arrive cgroup-keyed, and chunks serve independent
-    /// snapshots — a name renders ONLY beside rows of its
-    /// establishing triples, never beside a same-cgroup row another
-    /// chunk resolved differently. Never serialized (the transport
-    /// line carries names + omitted only; the launcher re-binds each
-    /// record to its own response on receipt).
+    /// Establishing triples per cgroup: the (cgroup, tgid, start_ns)
+    /// associations whose response established this cgroup's name. Resolutions
+    /// are triple-keyed while names arrive cgroup-keyed, and chunks serve
+    /// independent snapshots — a name renders ONLY beside rows of its
+    /// establishing triples, never beside a same-cgroup row another chunk
+    /// resolved differently. Never serialized (the transport line carries only
+    /// names and omitted; the launcher re-binds each record to its own response on
+    /// receipt).
     established: BTreeMap<u64, BTreeSet<(u64, u32, u64)>>,
 }
 
@@ -719,18 +717,6 @@ fn check_key_membership<'k>(
     Ok(())
 }
 
-/// Whether chunk `indices` form exactly one complete sequence for
-/// `total` chunks: every index in `0..total` present exactly once.
-#[must_use]
-pub fn chunk_sequence_complete(total: u32, indices: &[u32]) -> bool {
-    if total == 0 || indices.len() != total as usize {
-        return false;
-    }
-    let mut sorted = indices.to_vec();
-    sorted.sort_unstable();
-    sorted.iter().enumerate().all(|(i, v)| *v == i as u32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{MetadataEntry, SnapshotInterval};
@@ -795,16 +781,6 @@ mod tests {
     fn names_for(request: &SnapshotRequest, snapshot: &MetadataSnapshot) -> DisplayNames {
         let response = resolve(request, snapshot).expect("resolves");
         display_names_for(request, snapshot, &response).expect("derives")
-    }
-
-    #[test]
-    fn chunk_completeness_is_exact() {
-        assert!(chunk_sequence_complete(1, &[0]));
-        assert!(chunk_sequence_complete(2, &[1, 0]));
-        assert!(!chunk_sequence_complete(0, &[]));
-        assert!(!chunk_sequence_complete(2, &[0]));
-        assert!(!chunk_sequence_complete(2, &[0, 0, 1]));
-        assert!(!chunk_sequence_complete(2, &[0, 2]));
     }
 
     #[test]
@@ -1081,10 +1057,9 @@ mod tests {
 
     #[test]
     fn merge_conflict_drop_is_sticky() {
-        // Tier-1 P2E finding 2: once conflicting evidence drops a
-        // cgroup's name, later chunks can never re-insert one —
-        // even when metadata mutates back — and the re-offer is
-        // not double-counted.
+        // P2E finding 2: once conflicting evidence drops a cgroup's name, later
+        // chunks can never re-insert one — even when metadata mutates back —
+        // and the re-offer is not double-counted.
         let mut first = std::collections::BTreeMap::new();
         first.insert(42u64, "web-0".to_string());
         let mut merged = DisplayNames::from_entries(first, 0).expect("valid");
@@ -1102,10 +1077,9 @@ mod tests {
 
     #[test]
     fn bind_to_response_drops_entries_without_usable_association() {
-        // Tier-2 P2E finding 1 (launcher half): a name renders only
-        // for triples with a usable association in the response that
-        // carried the record — stale, unresolved, and absent keys
-        // lose their entries, never rendered.
+        // P2E finding 1 (launcher half): a name renders only for triples with a
+        // usable association in the response that carried the record — stale,
+        // unresolved, and absent keys lose their entries, never rendered.
         let request = covered_request(&[42, 43, 44]);
         let mut snap = snapshot();
         snap.entries.push(named_entry(42, Some("web-0")));
@@ -1127,11 +1101,11 @@ mod tests {
 
     #[test]
     fn bind_to_response_zeroes_omitted_when_nothing_binds() {
-        // Tier-2 P2E fix2 finding 3': with zero usable associations
-        // the record established no eligible names, so a positive
-        // withheld count is impossible — binding empties every entry
-        // AND the omitted count. (Pre-fix `omitted` survived,
-        // yielding `names: 0 shown, 1 omitted (truncated)`.)
+        // P2E fix2 finding 3': with zero usable associations the record
+        // established no eligible names, so a positive withheld count is
+        // impossible — binding empties every entry AND the omitted count.
+        // (Pre-fix `omitted` survived, yielding `names: 0 shown, 1 omitted
+        // (truncated)`.)
         let request = covered_request(&[42]);
         let snap = snapshot();
         let response = resolve(&request, &snap).expect("resolves");
@@ -1156,9 +1130,9 @@ mod tests {
 
     #[test]
     fn bind_to_response_records_establishing_triples() {
-        // Tier-2 P2E finding 1: binding records the usable triples —
-        // the entry names exactly those, never a same-cgroup sibling
-        // triple another chunk resolved.
+        // P2E finding 1: binding records the usable triples — the entry names
+        // exactly those, never a same-cgroup sibling triple another chunk
+        // resolved.
         let request = covered_request(&[42]);
         let mut snap = snapshot();
         snap.entries.push(named_entry(42, Some("web-0")));
@@ -1181,8 +1155,8 @@ mod tests {
 
     #[test]
     fn merge_unions_established_triples_on_agreement() {
-        // Tier-2 P2E finding 1: agreeing chunks union their triples —
-        // each chunk's rows keep their own name, no cross-chunk leak.
+        // P2E finding 1: agreeing chunks union their triples — each chunk's
+        // rows keep their own name, no cross-chunk leak.
         let mut entries = std::collections::BTreeMap::new();
         entries.insert(42u64, "web-0".to_string());
         let mut merged = DisplayNames::from_entries(entries, 0).expect("valid");
@@ -1201,8 +1175,8 @@ mod tests {
 
     #[test]
     fn merge_conflict_clears_established_triples() {
-        // Tier-2 P2E finding 1: a conflict drops the name AND its
-        // triples — the cgroup stays withheld and numeric.
+        // P2E finding 1: a conflict drops the name AND its triples — the cgroup
+        // stays withheld and numeric.
         let mut entries = std::collections::BTreeMap::new();
         entries.insert(42u64, "web-0".to_string());
         let mut merged = DisplayNames::from_entries(entries, 0).expect("valid");
@@ -1220,14 +1194,13 @@ mod tests {
 
     #[test]
     fn budget_dropped_key_derives_no_name() {
-        // Tier-1 P2E finding 4: names derive ONLY from usable
-        // associations, never from the error list — a key the
-        // finalizer dropped (association popped, BudgetDropped
-        // error pushed — the exact `truncate_to_budget` shape,
-        // whose pop→error behavior is frozen core) derives no
-        // name and still derives Ok (an answered-but-unnamed key
-        // is data, not a refusal). The render-level analog is an
-        // Unresolved row, which stays numeric by the status gate.
+        // P2E finding 4: names derive ONLY from usable associations, never from
+        // the error list — a key the finalizer dropped (association popped,
+        // BudgetDropped error pushed — the exact `truncate_to_budget` shape,
+        // whose pop→error behavior is frozen core) derives no name and still
+        // derives Ok (an answered-but-unnamed key is data, not a refusal). The
+        // render-level analog is an Unresolved row, which stays numeric by the
+        // status gate.
         let request = covered_request(&[42]);
         let mut snap = snapshot();
         snap.entries.push(named_entry(42, Some("web-0")));

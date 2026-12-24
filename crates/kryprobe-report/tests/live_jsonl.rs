@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! M1: live JSONL export renders validated event-v0 streams, and the
-//! scripted + live emitters share one clock cadence (`STEP_NS`).
+//! M1: live JSONL export renders validated event-v0 streams.
 
 use kryprobe_core::enums::{BackendId, CallKind, CoverageStatus, EvidencePhase, OperationClass};
 use kryprobe_core::evidence::{
     CoverageSummary, DimensionCoverage, IntegrityRef, NativeObservation, NativeResult,
     ValidityInterval,
 };
-use kryprobe_core::ids::{IdIssuer, ImplementationId, ObservationId, SessionId, TargetId};
-use kryprobe_core::synthetic::{STEP_NS, SyntheticBackend, canonical_script};
+use kryprobe_core::ids::{ImplementationId, ObservationId, TargetId};
+use kryprobe_report::check_stream;
 use kryprobe_report::live_render::{LIVE_QUALIFICATION_ID, LIVE_SESSION_ID, render_live_jsonl};
-use kryprobe_report::{ReportError, check_stream};
 
 const LIVE_KINDS: &[(&str, &[&str])] = &[
     (
@@ -51,7 +49,7 @@ fn kcrypto_obs(
             serde_json::Value::String(algorithm.to_owned()),
         );
     }
-    // Live export requires a supported capture profile (F01).
+    // Live export requires a supported capture profile.
     payload.insert(
         "capture_profile".to_owned(),
         serde_json::Value::String("api-returns".to_owned()),
@@ -139,7 +137,7 @@ fn live_jsonl_renders_validated_stream() {
 }
 
 #[test]
-fn live_jsonl_stamps_advance_by_shared_step() {
+fn live_jsonl_stamps_advance_by_one_step() {
     let observations = vec![kcrypto_obs(
         1,
         Some("encrypt"),
@@ -150,36 +148,8 @@ fn live_jsonl_stamps_advance_by_shared_step() {
     let stamps = stamps(&text);
     assert_eq!(stamps.len(), 3);
     for pair in stamps.windows(2) {
-        assert_eq!(pair[1] - pair[0], STEP_NS);
+        assert_eq!(pair[1] - pair[0], 1_000);
     }
-}
-
-#[test]
-fn canonical_script_stamps_advance_by_shared_step() {
-    let backend = SyntheticBackend::new(canonical_script());
-    let issuer = IdIssuer::default();
-    let run = backend
-        .run_script(SessionId::new(1), &issuer)
-        .expect("script runs");
-    let stamps = stamps(&run.to_jsonl());
-    assert!(stamps.len() > 2, "script emits several records");
-    for pair in stamps.windows(2) {
-        assert_eq!(pair[1] - pair[0], STEP_NS);
-    }
-}
-
-#[test]
-fn live_jsonl_rejects_synthetic_result() {
-    let observations = vec![kcrypto_obs(
-        1,
-        Some("encrypt"),
-        None,
-        NativeResult::Synthetic { code: 0 },
-    )];
-    assert_eq!(
-        render_live_jsonl(&observations, &healthy_coverage(), false),
-        Err(ReportError::SyntheticResult)
-    );
 }
 
 #[test]

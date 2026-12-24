@@ -9,9 +9,8 @@
 
 use kryprobe_cli::args::{ArgsError, parse};
 use kryprobe_privilege::kcrypto_context::{
-    CompletionContext, ExecutionContext, ExecutionKind, FilterVerdict, Histogram, LifetimeVerdict,
-    OriginClaim, RequestContext, StackMarker, SubmitterContext, TaskLifetime, UnknownPolicy,
-    apply_filter, read_start_marker,
+    CompletionContext, ExecutionContext, ExecutionKind, FilterVerdict, RequestContext, StackMarker,
+    SubmitterContext, TaskLifetime, UnknownPolicy, apply_filter, read_start_marker,
 };
 use kryprobe_report::{SessionWriter, validate_lifecycle_session};
 
@@ -69,28 +68,8 @@ fn admitted_request() -> RequestContext {
 }
 
 // ---------------------------------------------------------------------------
-// C01: PID reuse is a new task lifetime.
+// PID reuse is a new task lifetime.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn pid_reuse_is_a_new_task_lifetime() {
-    // Same pid + same start marker: the same lifetime.
-    let a = lifetime(100, Some(50_000));
-    let b = lifetime(100, Some(50_000));
-    assert_eq!(a.verdict_against(&b), LifetimeVerdict::Same);
-    // Same pid + different start marker: reuse — a NEW lifetime, never
-    // joined with the old one.
-    let c = lifetime(100, Some(77_000));
-    assert_eq!(a.verdict_against(&c), LifetimeVerdict::Reused);
-    // Either marker missing: unqualified — never Same, never Reused,
-    // always explicit Unknown.
-    let d = lifetime(100, None);
-    assert_eq!(a.verdict_against(&d), LifetimeVerdict::Unknown);
-    assert_eq!(d.verdict_against(&d), LifetimeVerdict::Unknown);
-    // Different pids never join, even with equal markers.
-    let e = lifetime(101, Some(50_000));
-    assert_eq!(a.verdict_against(&e), LifetimeVerdict::Unknown);
-}
 
 #[test]
 fn proc_start_marker_reads_own_lifetime() {
@@ -103,113 +82,6 @@ fn proc_start_marker_reads_own_lifetime() {
         "own pid must have a nonzero start marker"
     );
     assert_eq!(read_start_marker(u32::MAX), None, "dead pid stays None");
-}
-
-// ---------------------------------------------------------------------------
-// C02: rename/uid/cgroup change marks drift; the lifetime still keys on
-// pid + start marker, never on the mutable fields.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn rename_uid_cgroup_change_marks_lifetime_drift() {
-    let before = submitter(100, Some(50_000));
-    let mut after = before.clone();
-    after.comm = Some("renamed".to_owned());
-    after.uid = Some(0);
-    after.cgroup = Some(9);
-    // Mutable fields moved but the lifetime key is unchanged: Same
-    // lifetime WITH drift flags — the join holds, the change is loud.
-    let drift = before.drift_against(&after);
-    assert!(drift.same_lifetime, "pid+marker still join");
-    assert!(drift.comm_changed, "rename is visible");
-    assert!(drift.uid_changed, "uid change is visible");
-    assert!(drift.cgroup_changed, "cgroup change is visible");
-    // And the reverse: identical snapshots show no drift.
-    let calm = before.drift_against(&before);
-    assert!(calm.same_lifetime);
-    assert!(!calm.comm_changed && !calm.uid_changed && !calm.cgroup_changed);
-}
-
-// ---------------------------------------------------------------------------
-// C03: softirq on the interrupted task never names a user origin.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn softirq_is_not_interrupted_user_origin() {
-    let interrupted = lifetime(100, Some(50_000));
-    let exec = ExecutionContext {
-        kind: ExecutionKind::SoftIrq {
-            interrupted: Some(interrupted),
-        },
-    };
-    // The interrupted task is recorded as context, but the origin claim
-    // stays unavailable: softirq is not user origin.
-    assert_eq!(exec.origin(), OriginClaim::Unavailable);
-    assert!(
-        exec.interrupted_task().is_some(),
-        "interrupted task stays visible as context, not as origin"
-    );
-    // A plain process execution names its own lifetime as origin.
-    let proc = ExecutionContext {
-        kind: ExecutionKind::Process(lifetime(100, Some(50_000))),
-    };
-    assert_eq!(
-        proc.origin(),
-        OriginClaim::Proved(lifetime(100, Some(50_000)))
-    );
-}
-
-// ---------------------------------------------------------------------------
-// C04: worker submitter — worker PID/stack alone cannot establish the
-// original user causality.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn worker_execution_needs_proved_handoff_for_origin() {
-    // A worker execution with no handoff edge: origin unavailable.
-    let lone = ExecutionContext {
-        kind: ExecutionKind::Worker {
-            worker: lifetime(7, Some(11)),
-            handoff: None,
-        },
-    };
-    assert_eq!(lone.origin(), OriginClaim::Unavailable);
-    // The same worker WITH a proved handoff edge names the origin.
-    let handed = ExecutionContext {
-        kind: ExecutionKind::Worker {
-            worker: lifetime(7, Some(11)),
-            handoff: Some(lifetime(100, Some(50_000))),
-        },
-    };
-    assert_eq!(
-        handed.origin(),
-        OriginClaim::Proved(lifetime(100, Some(50_000)))
-    );
-}
-
-// ---------------------------------------------------------------------------
-// O01: missing vs sampled stacks stay explicit.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn missing_and_sampled_stacks_stay_explicit() {
-    let mut missing = submitter(100, Some(50_000));
-    missing.stack = StackMarker::Missing;
-    assert!(!missing.stack.has_frames(), "missing stack has no frames");
-    assert_eq!(missing.stack.label(), "missing");
-
-    let mut sampled = submitter(100, Some(50_000));
-    sampled.stack = StackMarker::Sampled;
-    assert!(sampled.stack.has_frames(), "sampled stack may carry frames");
-    assert_eq!(sampled.stack.label(), "sampled");
-    assert_ne!(
-        missing.stack.label(),
-        sampled.stack.label(),
-        "missing and sampled never collapse"
-    );
-
-    let full = submitter(100, Some(50_000));
-    assert_eq!(full.stack.label(), "full");
 }
 
 // ---------------------------------------------------------------------------
@@ -287,46 +159,6 @@ fn unknown_consumer_is_not_dropped_silently() {
         (tally.admitted, tally.filtered_out, tally.unknown),
         (1, 1, 1)
     );
-    assert_eq!(tally.total(), 3, "every verdict is accounted");
-}
-
-// ---------------------------------------------------------------------------
-// Aggregates are independent of sampled details.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn sampled_detail_keeps_exact_aggregate_population() {
-    // 10 observations enter the aggregate; only 3 detail rows render.
-    let mut hist = Histogram::new("submit_bytes", "bytes", vec![64, 4096, 65536]);
-    for _ in 0..10 {
-        hist.observe(16);
-    }
-    assert_eq!(hist.samples(), 10, "aggregate sees the full population");
-    let rendered = hist.render_with_cap(3);
-    assert!(
-        rendered.contains("samples=10"),
-        "render names the exact population: {rendered}"
-    );
-    assert!(
-        rendered.contains("details=3"),
-        "render names the sampled detail count: {rendered}"
-    );
-    assert!(
-        rendered.contains("mode=sampled"),
-        "auto-aggregation announces its mode change: {rendered}"
-    );
-    // Uncapped render carries no mode-change announcement.
-    let full = hist.render_with_cap(10);
-    assert!(
-        !full.contains("mode=sampled"),
-        "no announcement without sampling: {full}"
-    );
-    // Named population, units, bounds, and counts all render.
-    assert!(
-        rendered.contains("submit_bytes"),
-        "population name: {rendered}"
-    );
-    assert!(rendered.contains("bytes"), "units: {rendered}");
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +241,7 @@ fn missing_terminal_trailer_cannot_be_clean() {
         "receiptless stream must carry findings"
     );
     assert!(
-        findings.iter().any(|f| f.is_missing_receipt()),
+        findings.contains(&kryprobe_report::SessionFinding::MissingReceipt),
         "one finding names the missing terminal trailer: {findings:?}"
     );
 }
@@ -474,33 +306,36 @@ fn report_help_states_its_exits() {
 fn policy_surface_rejects_loudly() {
     // Unknown policy versions refuse (exit 2 at the CLI), never parse.
     assert!(
-        kryprobe_policy::parse_policy("version: 2\nrules: []").is_err(),
+        kryprobe_policy::parse_policy(r#"{"version": 2, "rules": []}"#).is_err(),
         "version 2 must refuse"
     );
     // Unknown match keys refuse — a typo never becomes a wildcard.
     assert!(
         kryprobe_policy::parse_rule(
-            "id: x\nsource: kernel-crypto\nmatch: {bogus_key: 1}\ndecision: deny"
+            r#"{"id": "x", "source": "kernel-crypto", "match": {"bogus_key": 1}, "decision": "deny"}"#
         )
         .is_err(),
         "unknown match key must refuse"
     );
     // Unknown decisions refuse.
     assert!(
-        kryprobe_policy::parse_rule("id: x\nsource: kernel-crypto\nmatch: {}\ndecision: maybe")
-            .is_err(),
+        kryprobe_policy::parse_rule(
+            r#"{"id": "x", "source": "kernel-crypto", "match": {}, "decision": "maybe"}"#
+        )
+        .is_err(),
         "unknown decision must refuse"
     );
     // Control: the documented keys parse, including an empty match
     // (vacuous AND over the rule's source).
     let rule = kryprobe_policy::parse_rule(
-        "id: x\nsource: kernel-crypto\nmatch: {context: softirq, uid: 0}\ndecision: report",
+        r#"{"id": "x", "source": "kernel-crypto", "match": {"context": "softirq", "uid": 0}, "decision": "report"}"#,
     )
     .expect("documented keys parse");
     assert!(!rule.match_spec.is_empty());
-    let rule =
-        kryprobe_policy::parse_rule("id: y\nsource: kernel-crypto\nmatch: {}\ndecision: deny")
-            .expect("empty match parses");
+    let rule = kryprobe_policy::parse_rule(
+        r#"{"id": "y", "source": "kernel-crypto", "match": {}, "decision": "deny"}"#,
+    )
+    .expect("empty match parses");
     assert!(rule.match_spec.is_empty());
 }
 

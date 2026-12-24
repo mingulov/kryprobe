@@ -134,13 +134,12 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
             {
                 return Err(WorkloadBuildError::BadVersion);
             }
-            // Tier-2 U1 coherence: the profile pairs with the
-            // boundary exactly (`api-returns`↔`api_return`,
-            // `request-lifecycle`↔`lifecycle`), and lifecycle rows
-            // carry only lifecycle-capable operations (the
-            // request-lifecycle sensor produces skcipher/AEAD
-            // request records only — API-return-only operations
-            // such as RNG reset refuse here, never relabeled).
+            // Coherence: the profile pairs with the boundary exactly
+            // (`api-returns`↔`api_return`, `request-lifecycle`↔`lifecycle`),
+            // and lifecycle rows carry only lifecycle-capable operations (the
+            // request-lifecycle sensor produces skcipher/AEAD request records
+            // only — API-return-only operations such as RNG reset refuse here,
+            // never relabeled).
             let coherent = match boundary {
                 ObservationBoundary::ApiReturn => profile == "api-returns",
                 ObservationBoundary::Lifecycle => {
@@ -150,7 +149,7 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
                             .all(|row| lifecycle_capable(row.native.family, row.native.op))
                 }
             };
-            // P2C: v4 requires the full window (state + measured
+            // V4 requires the full window (state + measured
             // actual; requested is config and may be absent on
             // unbounded captures) with stop⟺state coherence, plus
             // the readiness/pre-live pairing. The actual duration
@@ -480,10 +479,9 @@ const KFAM_AEAD: u8 = 2;
 const KOP_ENC: u8 = 3;
 const KOP_DEC: u8 = 4;
 
-/// Whether one native `(family, op)` can appear in a
-/// lifecycle-boundary row: skcipher/AEAD encrypt/decrypt requests
-/// only (tier-2 U1). API-return-only operations (alloc/destroy,
-/// the hash digest chain, akcipher, RNG reset) refuse under the
+/// Whether one native `(family, op)` can appear in a lifecycle-boundary row:
+/// skcipher/AEAD encrypt/decrypt requests only. API-return-only operations
+/// (alloc/destroy, the hash digest chain, akcipher, RNG reset) refuse under the
 /// lifecycle boundary; they still assemble under `api_return`.
 fn lifecycle_capable(family: u8, op: u8) -> bool {
     matches!(family, KFAM_SK | KFAM_AEAD) && matches!(op, KOP_ENC | KOP_DEC)

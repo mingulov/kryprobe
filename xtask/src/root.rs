@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Workspace-root climbing (BP-L6): one anchored walk-up shared by
-//! the seam gate, the manifest gate, the BPF lanes, and the
+//! the seam gate, the BPF lanes, and the
 //! toolchain-pin reader (previously four copies with three anchors).
 
 use std::path::PathBuf;

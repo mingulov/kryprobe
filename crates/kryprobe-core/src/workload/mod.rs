@@ -15,23 +15,19 @@ mod resolve;
 mod scope;
 mod snapshot;
 
-pub use context::{ContextIdentity, ContextQualification, ExecutionKind, ObservationBoundary};
+pub use context::{ContextIdentity, ExecutionKind, ObservationBoundary};
 pub use evidence::{
     AttributionEvidence, AttributionStatus, ClockDomain, METHOD_CAPTURED_CGROUP,
     METHOD_CGROUP_INODE_BIND, METHOD_METADATA_FILE, METHOD_METADATA_LABEL, METHOD_RUNTIME_ADAPTER,
     METHOD_UNRESOLVED, Relationship, ValidityInterval, WorkloadOrigin,
 };
-pub use identity::{
-    ContainerRef, IdentityKey, JoinQualification, PodRef, WorkloadIdentity, qualify_join,
-};
+pub use identity::{ContainerRef, IdentityKey, PodRef, WorkloadIdentity};
 pub use metadata::{
     BindingProvenance, KernelIdentity, MetadataEntry, MetadataSnapshot, SnapshotInterval,
-    WORKLOAD_METADATA_SCHEMA_FNV1A, metadata_schema_drifted, metadata_schema_fnv1a_hex,
 };
 pub use observation::WorkloadObservation;
 pub use resolve::{
-    DisplayNames, bind_response_to_request, chunk_sequence_complete, display_names_for, resolve,
-    truncate_to_budget,
+    DisplayNames, bind_response_to_request, display_names_for, resolve, truncate_to_budget,
 };
 pub use scope::{
     ScopeDecision, ScopePartition, SelectorError, WorkloadSelector, decide_workload_scope,
@@ -40,11 +36,9 @@ pub use snapshot::{
     ChunkInfo, CountOperand, DifferenceError, MetadataUnavailable, QualifiedDifference,
     ResolvedAssociation, ResponseStatus, SnapshotConsistency, SnapshotCounters, SnapshotErrorCode,
     SnapshotKey, SnapshotKeyDetail, SnapshotKeyError, SnapshotRequest, SnapshotResponse,
-    UnknownByDifference, WORKLOAD_SNAPSHOT_SCHEMA_FNV1A, attempt_allowed, cache_entry_expired,
-    check_cache_budget, check_json_nesting_depth, check_request_budget, check_response_budget,
-    check_tombstone_budget, compute_qualified, deadline_exceeded, decode_metadata,
-    decode_metadata_with_policy, decode_request, decode_response, encode_request, encode_response,
-    snapshot_schema_drifted, snapshot_schema_fnv1a_hex, validate_session_id,
+    UnknownByDifference, check_json_nesting_depth, check_request_budget, compute_qualified,
+    decode_metadata, decode_metadata_with_policy, decode_request, decode_response, encode_request,
+    encode_response, validate_session_id,
 };
 
 /// Maximum metadata-file bytes accepted (ADR-0008 §(h)).

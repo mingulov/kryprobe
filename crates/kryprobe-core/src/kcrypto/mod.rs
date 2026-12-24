@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! kcrypto lifecycle reducer: pure bounded edge semantics (TDD skeleton).
 
-pub mod aead;
 pub mod len_meta;
 mod reducer;
 pub mod tfm_meta;

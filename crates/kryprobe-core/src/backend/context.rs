@@ -4,12 +4,11 @@
 //! These are the parameter and result types of the ARCH §4.6 `Backend`
 //! trait. Contexts borrow; backends never own session state.
 
-use crate::budget::BudgetManager;
 use crate::capability::RuntimeCapabilities;
 use crate::enums::BackendId;
 use crate::evidence::{CoverageSummary, IntegritySummary};
 use crate::ids::{IdIssuer, ObjectId, PlanGeneration, SessionId};
-use crate::plan::{CapabilityRequirements, OffsetProbe};
+use crate::plan::CapabilityRequirements;
 use kryprobe_abi::RawEventHeader;
 use serde::{Deserialize, Serialize};
 
@@ -47,21 +46,17 @@ pub struct PlanContext<'a> {
 pub struct BackendPlan {
     /// Backend requesting these hooks.
     pub backend: BackendId,
-    /// Probe points, in attachment order.
-    pub probes: Vec<OffsetProbe>,
     /// Capabilities that must hold before attachment.
     pub required: CapabilityRequirements,
 }
 
 /// Borrowed state for [`Backend::configure`](crate::backend::Backend::configure).
-#[derive(Debug)]
-pub struct ConfigureContext<'a> {
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigureContext {
     /// Session being configured.
     pub session: SessionId,
     /// Plan generation the backend must honor.
     pub generation: PlanGeneration,
-    /// Session budgets; configuration charges links and state entries.
-    pub budget: &'a mut BudgetManager,
 }
 
 /// Borrowed state for [`Backend::decode`](crate::backend::Backend::decode).

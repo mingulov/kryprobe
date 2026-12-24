@@ -3,22 +3,16 @@
 //! time. Each cell injects at exactly one stage and names its
 //! stage-specific partial/unknown verdict plus its bounded-resource
 //! proof. All cells run unprivileged (pure ingest core + reducer +
-//! decoder + allocator); the guest lane (E04–E07, sol04) proves the
+//! decoder); the guest lane (E04–E07, sol04) proves the
 //! same stages against real kernel mechanisms.
 
 use kryprobe_abi::kcrypto_lifecycle::{LEDGE_RETURN, LEDGE_SUBMIT};
-use kryprobe_core::LossLedger;
-use kryprobe_core::ReconcileVerdict;
-use kryprobe_core::attach::{COUNT_SLOTS, CookieAllocator};
 use kryprobe_core::evidence::SharedLosses;
-use kryprobe_core::ids::PlanGeneration;
 use kryprobe_core::kcrypto::{
     CallbackDisposition, Edge, LifecycleFamily, LifecycleReducer, OpDirection, RequestMeta,
     ReturnDisposition, Terminal,
 };
-use kryprobe_privilege::bpfloader::{LoaderError, check_record_align};
 use kryprobe_privilege::drain::DrainStats;
-use kryprobe_privilege::kcrypto_context::Histogram;
 use kryprobe_privilege::kcrypto_lifecycle::decode::{DecodeDrop, decode_record};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{EnrichmentStatus, SensorCore, SessionContext};
 
@@ -362,40 +356,10 @@ fn p01_expiry_clock_backwards_and_zero_bound() {
     assert_eq!(r.stats().unfinished, 1);
 }
 
-/// P02 — generation exhaustion: the cookie allocator issues all 64
-/// slots, then refuses with a typed error naming the request and
-/// the zero remainder (no wraparound, no reuse, consumed count
-/// holds). Empty requests refuse without consuming.
-#[test]
-fn p02_cookie_allocator_exhaustion_refuses_typed() {
-    let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
-    let first = alloc.allocate(63).expect("63 slots free");
-    assert_eq!(first.base(), 0, "first range starts at zero");
-    assert_eq!(alloc.used(), 63);
-    assert_eq!(alloc.remaining(), 1);
-    let last = alloc.allocate(1).expect("one slot free");
-    assert_eq!(last.base(), 63, "ranges disjoint by construction");
-    assert_ne!(first.base(), last.base());
-    assert_eq!(alloc.used(), COUNT_SLOTS);
-    assert_eq!(alloc.remaining(), 0);
-    let err = alloc.allocate(1).expect_err("exhausted refuses");
-    assert_eq!(err.requested, 1, "refusal names the request");
-    assert_eq!(err.remaining, 0, "refusal names the remainder");
-    assert_eq!(alloc.used(), COUNT_SLOTS, "refusal consumes nothing");
-    assert!(
-        alloc.allocate(0).is_err(),
-        "empty requests refuse without consuming"
-    );
-    assert_eq!(alloc.used(), COUNT_SLOTS);
-}
-
 /// Q09 — user-queue pressure: drain queue drops ride the shared
-/// feed exactly (ring + queue counts, never folded), and a
-/// queue-drop-shaped shortfall reconciles `Partial` (missing
-/// counts the shortfall) — user-queue loss never reads clean and
-/// never vanishes into a balanced ledger.
+/// feed exactly (ring + queue counts, never folded).
 #[test]
-fn q09_user_queue_drops_feed_shared_losses_and_partial() {
+fn q09_user_queue_drops_feed_shared_losses() {
     let stats = DrainStats {
         records: 100,
         queue_drops: 7,
@@ -409,53 +373,6 @@ fn q09_user_queue_drops_feed_shared_losses_and_partial() {
     );
     assert_eq!(shared.ring_reservation_failures, 3);
     assert_eq!(shared.user_queue_drops, 7);
-    // The 7 queue drops never reach the ring/guard/truncation
-    // counters, so the ledger shortfall stays partial (missing 7).
-    let ledger = LossLedger {
-        exact: 200,
-        received: 190,
-        drops: 3,
-    };
-    assert_eq!(
-        ledger.reconcile(),
-        ReconcileVerdict::Partial { missing: 7 },
-        "queue-shaped shortfall is partial, never clean"
-    );
-}
-
-/// E07 (host seam) — intentional sampling stays distinguishable
-/// from accidental loss: a sampled render announces its mode AND
-/// the exact aggregate population, while a loss ledger over the
-/// same population reconciles its own partial — neither the
-/// sampling announcement nor the loss verdict absorbs the other.
-/// (The guest E07 cell proves the same distinction under real
-/// ring/map/user-queue overload.)
-#[test]
-fn e07_sampling_announcement_survives_loss() {
-    let mut hist = Histogram::new("submit_bytes", "bytes", vec![64, 4096, 65536]);
-    for _ in 0..10 {
-        hist.observe(16);
-    }
-    let rendered = hist.render_with_cap(3);
-    assert!(
-        rendered.contains("mode=sampled"),
-        "sampling announces itself: {rendered}"
-    );
-    assert!(
-        rendered.contains("samples=10"),
-        "exact population kept under sampling: {rendered}"
-    );
-    // Accidental loss over the same population is its own verdict.
-    let ledger = LossLedger {
-        exact: 10,
-        received: 9,
-        drops: 0,
-    };
-    assert_eq!(
-        ledger.reconcile(),
-        ReconcileVerdict::Partial { missing: 1 },
-        "loss verdict independent of the sampling announcement"
-    );
 }
 
 /// sol04 needle (the `KPROBE-CANARY` tripwire prefix every marked
@@ -523,43 +440,6 @@ fn sol04_rejected_record_markers_found_by_scan() {
         .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.decode.bad_records, 1, "refused, counted");
-}
-
-/// sol04 — no pointers through errors: a misaligned record buffer
-/// refuses with the misalignment RESIDUE (`addr % 8`, nonzero by
-/// construction — the same diagnostic value), never the buffer
-/// address. Both `Display` and `Debug` render address-free (no
-/// `0x` hex anywhere).
-#[test]
-fn sol04_misaligned_record_error_carries_no_address() {
-    // Guaranteed-aligned control (a plain `[u8; 64]` is only
-    // 1-aligned — stack luck, not a control).
-    #[repr(align(8))]
-    struct Aligned([u8; 64]);
-    let aligned = Aligned([0u8; 64]);
-    assert_eq!(aligned.0.as_ptr() as usize % 8, 0, "control aligned");
-    assert!(check_record_align(&aligned.0).is_ok(), "aligned passes");
-    // A misaligned offset always exists among 8 consecutive
-    // addresses (exactly one is 8-aligned) — no ASLR luck.
-    let base = aligned.0.as_ptr() as usize;
-    let off = (1..=8)
-        .find(|o| !(base + o).is_multiple_of(8))
-        .expect("a misaligned offset exists");
-    let bytes = &aligned.0[off..];
-    let residue = bytes.as_ptr() as usize % 8;
-    assert_ne!(residue, 0, "residue nonzero by construction");
-    let err = check_record_align(bytes).expect_err("misaligned refuses");
-    assert_eq!(
-        err,
-        LoaderError::MisalignedRecord { misalign: residue },
-        "residue-only refusal"
-    );
-    for rendered in [format!("{err}"), format!("{err:?}")] {
-        assert!(
-            !rendered.contains("0x"),
-            "no address renders through errors: {rendered}"
-        );
-    }
 }
 
 /// P7-N5 — fence-window semantics on the real ingest core: two

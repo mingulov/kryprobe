@@ -32,10 +32,10 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-/// The canary algorithm key (spike §5: counted-set spelling, exact).
+/// The canary algorithm key (counted-set spelling, exact).
 pub const CANARY_ALG: &str = "sha256";
 
-/// The canary operation count (spike §5: LIVE iff own-tgid Σwho.calls == 32).
+/// The canary operation count (LIVE iff own-tgid Σwho.calls == 32).
 pub const CANARY_OPS: u64 = 32;
 
 /// Single-shot input: 64 bytes of `0xaa` (testkit `hash_digest` parity).
@@ -209,7 +209,7 @@ fn bound_expired(stage: &'static str) -> CanaryError {
 
 /// `ops` single-shot `hash`/`alg` digests of 64 bytes (spike `hash_digest`
 /// choreography, byte-identical inputs). General engine behind
-/// [`issue_canary_digests`]; legs also use it for concurrent-issuer (B7) and
+/// [`issue_canary_digests`]; legs also use it for concurrent-issuer and
 /// foreign-tgid ambient drivers.
 ///
 /// B7 WARNING: production readiness traffic MUST go through
@@ -319,7 +319,7 @@ pub fn issue_hash_digests_with_budget(
     })
 }
 
-/// THE canary issuance site (B7): exactly [`CANARY_OPS`] local
+/// THE canary issuance site: exactly [`CANARY_OPS`] local
 /// [`CANARY_ALG`] single-shot digests. The readiness gate calls this once per
 /// session; no other production path issues in-process AF_ALG hash traffic.
 pub fn issue_canary_digests() -> Result<CanaryTruth, CanaryError> {

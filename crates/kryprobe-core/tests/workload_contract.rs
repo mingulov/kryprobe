@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! M1 Task 01 contract tests (ADR-0008): scope partition, pod identity,
-//! kernel-metadata validation. RED first: `kryprobe_core::workload` does
-//! not exist yet, so this file must fail to compile before the contract
-//! lands and pass after.
+//! Contract tests (ADR-0008): scope partition, pod identity, kernel-metadata
+//! validation. RED first: `kryprobe_core::workload` does not exist yet, so this
+//! file must fail to compile before the contract lands and pass after.
 
 use kryprobe_core::workload::{
     AttributionEvidence, AttributionStatus, BindingProvenance, ContextIdentity, ExecutionKind,
     KernelIdentity, METHOD_METADATA_FILE, MetadataEntry, MetadataSnapshot, Relationship,
-    ScopeDecision, ScopePartition, SnapshotErrorCode, SnapshotInterval, SnapshotKey,
-    SnapshotRequest, ValidityInterval, WorkloadIdentity, WorkloadObservation, WorkloadOrigin,
+    ScopePartition, SnapshotErrorCode, SnapshotInterval, SnapshotKey, SnapshotRequest,
+    ValidityInterval, WorkloadIdentity, WorkloadObservation, WorkloadOrigin,
 };
 
 /// An unknown selector match is its own population: it never counts as a
@@ -20,15 +19,6 @@ fn unknown_match_is_not_match() {
     assert_eq!(partition.nonmatched(), 20);
     assert_eq!(partition.unknown_match(), 10);
     assert_eq!(partition.observed(), 100);
-    // Unknowns stay visible and separate under decision mapping.
-    assert_eq!(partition.decision_for_known(true), ScopeDecision::Match);
-    assert_eq!(partition.decision_for_known(false), ScopeDecision::NonMatch);
-    assert_eq!(partition.decision_for_unknown(), ScopeDecision::Unknown);
-    assert_ne!(
-        partition.decision_for_unknown(),
-        ScopeDecision::Match,
-        "unknown must not collapse into match"
-    );
     // The partition invariant holds with checked arithmetic, and overflow
     // refuses instead of wrapping.
     assert!(ScopePartition::from_counts(u64::MAX, 1, 0).is_err());
@@ -54,7 +44,6 @@ fn pod_name_reuse_requires_new_uid() {
         same_uid.identity_keys(),
         "same UID keeps the identity"
     );
-    assert!(old.same_selection_name(&same_name_new_uid));
 }
 
 /// Kernel-side metadata that contradicts its own validity rules is
@@ -123,22 +112,6 @@ fn wrong_kernel_metadata_is_rejected() {
     assert!(response.associations.is_empty());
     assert_eq!(response.errors.len(), 1);
     assert_eq!(response.errors[0].code, SnapshotErrorCode::KernelMismatch);
-
-    // A container-ID-looking cgroup name is a candidate until checked:
-    // promoting it to verified without a check refuses. Full IDs only:
-    // an abbreviated prefix is not even a candidate.
-    let candidate = ContextIdentity::new(7, 43812, 1000, 1000, 555, ExecutionKind::Proc);
-    let full_id = "70f16eb35cd4991d07a1545beb8522e7f3f59b6642aa2f2afecff68f2be2eb57";
-    assert_eq!(
-        candidate.qualified_container_candidate(full_id),
-        Some(full_id)
-    );
-    assert!(
-        candidate
-            .qualified_container_candidate("70f16eb35cd4")
-            .is_none()
-    );
-    assert!(candidate.promote_candidate_unchecked().is_err());
 }
 
 /// SEM02 at the shared observation contract: cgroup 0 (the unreadable

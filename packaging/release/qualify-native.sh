@@ -37,15 +37,13 @@ test "${standalone%% *}" = "${installed%% *}"
 # Check the real installed manual when package policy includes documentation.
 # Do not silently skip a missing page: print its name before failing.
 qualify_manual() {
-    for page in README.md SECURITY.md docs/commands.md docs/kcrypto-support.md \
-        docs/kcrypto-quickstart.md docs/interval-capture.md docs/releases/v0.11.0.md \
-        docs/decisions/ADR-0016.md schemas/intervals-v1.schema.json \
-        schemas/library-entry-counts-v1.schema.json \
-        schemas/library-entry-counts-v2.schema.json; do
+    for page in README.md CHANGELOG.md docs/commands.md docs/json.md \
+        docs/kcrypto-quickstart.md docs/kcrypto-support.md schemas/intervals-v2.schema.json; do
         test -s "/usr/share/doc/kryprobe/$page" || {
             echo "missing installed operator asset: $page" >&2; return 1;
         }
     done
+    grep -Fq '.TH KRYPROBE 1' /usr/share/man/man1/kryprobe.1
 }
 case "$1" in
     rpm) qualify_manual ;;
@@ -60,13 +58,14 @@ case "$1" in
         ;;
 esac
 kryprobe --version
+# Completions know the commands of this program.
+grep -Fq 'library-counts' /usr/share/bash-completion/completions/kryprobe
 # Offline command contract only, not a live-kernel qualification.
 kryprobe library-counts --help | grep -Fq -- '--duration T'
 kryprobe doctor --versions --json >/tmp/kryprobe-doctor.json
 grep -Fq '"profile_pins_enforced":true' /tmp/kryprobe-doctor.json
-kryprobe selftest synthetic --out /tmp/kryprobe-test.json >/tmp/kryprobe-synthetic.log
-kryprobe report /tmp/kryprobe-test.json >/tmp/kryprobe-replay.log
-grep -Fq '18 records' /tmp/kryprobe-replay.log
+kryprobe report /saved-report.jsonl >/tmp/kryprobe-replay.log
+grep -Fq '53 calls, nothing is missing' /tmp/kryprobe-replay.log
 # Preview only. The invoked package must not accidentally wire boot to an
 # older /usr/local install. All three KryProbe commands must agree.
 check_units() {
@@ -95,7 +94,8 @@ case "$1" in
     test ! -e /usr/bin/kryprobe
     # One package only. No change to the image's persistent dpkg policy.
     dpkg --path-include='/usr/share/doc/kryprobe' \
-         --path-include='/usr/share/doc/kryprobe/*' -i /artifacts/*.deb
+         --path-include='/usr/share/doc/kryprobe/*' \
+         --path-include='/usr/share/man/man1/kryprobe.1' -i /artifacts/*.deb
     test "$(dpkg-query -W -f='${Status}' kryprobe)" = "install ok installed"
     qualify_manual
     # Compare the entire installed manual, including all nested schemas, to

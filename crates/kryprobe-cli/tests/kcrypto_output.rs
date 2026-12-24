@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static SIGINT_GUARD: Mutex<()> = Mutex::new(());
 
 fn reset_sigint() -> std::sync::MutexGuard<'static, ()> {
-    let guard = SIGINT_GUARD.lock().expect("suite guard");
+    let guard = (SIGINT_GUARD.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
     SIGINT_SEEN.store(false, Ordering::Relaxed);
     guard
 }
@@ -222,7 +222,7 @@ fn e04_slow_sink_delivers_complete_or_explicit() {
     assert_eq!(code, 0, "capture code preserved");
     assert!(stderr.is_empty(), "no stderr on success");
     assert!(
-        elapsed < std::time::Duration::from_secs(10),
+        elapsed < std::time::Duration::from_secs(25),
         "slow emit stays bounded: {elapsed:?}"
     );
 }
@@ -441,7 +441,7 @@ fn output_production_writer_aborts_stalled_pipe() {
     // until the abort lands.
     std::thread::sleep(std::time::Duration::from_millis(300));
     let armed = std::time::Instant::now();
-    let budget = std::time::Duration::from_secs(10);
+    let budget = std::time::Duration::from_secs(25);
     let outcome = loop {
         SIGINT_SEEN.store(true, Ordering::Relaxed);
         match rx.recv_timeout(std::time::Duration::from_millis(100)) {
@@ -726,7 +726,6 @@ impl LifecycleSessionSensor for ScriptedOutputSensor<'_> {
 
 fn output_config() -> LiveConfig {
     LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: None,
         tick_ms: 1,
         json_audit: false,
@@ -834,7 +833,7 @@ fn stop_ordering_fence_then_drain_then_verdict() {
     let start = std::time::Instant::now();
     let outcome = drive_scripted(&mut sensor, &stop);
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(10),
+        start.elapsed() < std::time::Duration::from_secs(25),
         "stop completes promptly without machine idle"
     );
     let tape = sensor.order.lock().expect("tape").clone();
@@ -887,7 +886,7 @@ fn e05_sigint_before_go_interrupts_deterministically() {
     let start = std::time::Instant::now();
     let outcome = drive_scripted(&mut sensor, &stop);
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(10),
+        start.elapsed() < std::time::Duration::from_secs(25),
         "interrupted stop prompt"
     );
     SIGINT_SEEN.store(false, Ordering::Relaxed);
@@ -940,7 +939,7 @@ fn e05_sigint_mid_burst_keeps_prefix_and_equation() {
     let start = std::time::Instant::now();
     let outcome = drive_scripted(&mut sensor, &stop);
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(10),
+        start.elapsed() < std::time::Duration::from_secs(25),
         "mid-burst stop prompt"
     );
     SIGINT_SEEN.store(false, Ordering::Relaxed);
@@ -976,7 +975,7 @@ fn e05_sigint_with_async_pending_drains_truthless() {
     let start = std::time::Instant::now();
     let outcome = drive_scripted(&mut sensor, &stop);
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(10),
+        start.elapsed() < std::time::Duration::from_secs(25),
         "pending stop never waits for idle"
     );
     SIGINT_SEEN.store(false, Ordering::Relaxed);

@@ -130,6 +130,14 @@ class PortableNativeArtifacts(unittest.TestCase):
                     node = control.getmember(path)
                     self.assertEqual((node.mode, node.uid, node.gid), (expected, 0, 0), path)
 
+    def test_the_musl_notice_is_of_the_version_in_the_toolchain(self):
+        """An update of Rust can bring a newer musl; then the notice must follow."""
+        rust = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True, cwd=SOURCE).strip())
+        library = rust / "lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained/libc.a"
+        versions = set(re.findall(rb"\0(1\.\d+\.\d+)\0", library.read_bytes()))
+        notice, = (SOURCE / "packaging/release/license-texts").glob("musl-*.txt")
+        self.assertEqual(versions, {notice.stem.removeprefix("musl-").encode()})
+
     def test_notice_normalization_refuses_link_without_changing_its_target(self):
         spec = importlib.util.spec_from_file_location("native", SOURCE / "packaging/build-native.py")
         native = importlib.util.module_from_spec(spec)
@@ -149,36 +157,43 @@ class PortableNativeArtifacts(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o600)
             self.assertEqual(outside.stat().st_mtime, timestamp)
 
-    def test_installed_readme_and_operator_notes_have_local_link_targets(self):
+    def test_links_in_the_packaged_pages_lead_somewhere(self):
         # Exercise the shipping installer layout. Stub only unrelated child
         # processes: native package and pinned sensor qualification run in CI.
         spec = importlib.util.spec_from_file_location("native", SOURCE / "packaging/build-native.py")
         native = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(native)
+        self.assertEqual({f"schemas/{p.name}" for p in (SOURCE / "schemas").iterdir()},
+                         {rel for rel in native.OPERATOR_DOCS if rel.startswith("schemas/")})
         with tempfile.TemporaryDirectory() as work:
             root = Path(work) / "root"
             sysroot = Path(work) / "rust"
             rust_docs = sysroot / "share/doc/rust"
             (rust_docs / "licenses").mkdir(parents=True)
             (rust_docs / "COPYRIGHT-library.html").write_text("fixture")
-            with patch.object(native, "run", return_value=SimpleNamespace(stdout=str(sysroot))):
-                native.populate(Path(work), Path(work), root, "test")
+            with patch.object(native, "run", return_value=SimpleNamespace(stdout=str(sysroot))), \
+                    patch.object(native.shell_help, "files", return_value={"man/man1/x.1": "x"}):
+                native.populate(Path(work), Path(work), root, "1.2.3")
+            self.assertEqual((root / "usr/share/man/man1/x.1").read_text(), "x")
             doc = root / "usr/share/doc/kryprobe"
-            seeds = [doc / p for p in ("README.md", "SECURITY.md", "docs/commands.md", "docs/kcrypto-support.md",
-                "docs/kcrypto-quickstart.md", "docs/interval-capture.md", "docs/json.md",
-                "docs/older-reports.md", "schemas/intervals-v2.schema.json",
-                "docs/decisions/ADR-0016.md", "schemas/intervals-v1.schema.json",
-                "schemas/library-entry-counts-v1.schema.json",
-                "schemas/library-entry-counts-v2.schema.json")]
-            for f in seeds:
-                self.assertTrue(f.is_file(), f"operator guide not installed: {f.relative_to(doc)}")
-            # Resolve ordinary inline Markdown links, including wrapped labels
-            # and fragments, throughout the delivered operator documentation.
+            here, web = 0, 0
+            tag = "https://github.com/mingulov/kryprobe/blob/v1.2.3/"
             for page in doc.rglob("*.md"):
                 for target in re.findall(r"\[[^\]]+\]\(([^)\s]+)\)", page.read_text()):
                     parsed = urlsplit(target)
-                    if parsed.scheme or parsed.netloc or not parsed.path:
-                        continue
-                    asset = (page.parent / parsed.path).resolve()
-                    self.assertTrue(asset.is_relative_to(doc) and asset.exists(),
-                                    f"{page.relative_to(doc)}: missing {target}")
+                    if target.startswith(tag):
+                        web += 1
+                        path = parsed.path.split("/v1.2.3/", 1)[1]
+                        self.assertTrue((SOURCE / path).exists(), target)
+                        self.assertFalse((doc / path).exists(), f"{target} is packaged")
+                    elif not parsed.scheme and parsed.path:
+                        here += 1
+                        self.assertTrue((page.parent / parsed.path).exists(),
+                                        f"{page.relative_to(doc)}: missing {target}")
+            self.assertGreater(min(here, web), 5)
+        page = "docs/json.md"
+        self.assertEqual(native.with_web_links("[a](../ROADMAP.md#b) [c](policy.md) [d](#e)", page, "1.2.3"),
+                         f"[a]({tag}ROADMAP.md#b) [c](policy.md) [d](#e)")
+        with self.assertRaisesRegex(ValueError, "no such file: gone.md"):
+            native.with_web_links("[a](gone.md)", page, "1.2.3")
+

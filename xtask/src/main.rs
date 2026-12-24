@@ -4,10 +4,8 @@
 //! Every child invocation is printed (`+ argv...`) before it runs, and the
 //! child exit code is propagated to the caller.
 
-mod bench;
 mod bpf;
 mod child;
-mod manifest;
 mod root;
 mod seam;
 
@@ -25,15 +23,12 @@ usage: cargo xtask <command> [<lane>]
 commands:
   check        verify pinned toolchain, then fmt, clippy, doc, host tests
   build        cargo build --locked --workspace
-  build --bpf  build the BPF spine + kcrypto objects into target/kryprobe-bpf/
+  build --bpf  build the BPF objects into target/kryprobe-bpf/
   test host    cargo test --locked --workspace
-  test bpf     build BPF object + fixture, run the BPF pipeline lane
   verify generated
                schema-freeze + fixture-validation report tests
   verify supply
-               cargo-deny + audit all three locks (exit 4 when scanners absent)
-  bench [--json]
-               receipt suites: attach/drain/elf/e2e (exit 4 when denied)
+               cargo-deny for the programs and the BPF code (exit 4 without it)
 ";
 
 fn main() {
@@ -64,24 +59,30 @@ fn run(argv: &[String]) -> i32 {
     if argv[1] == "test" && argv.len() == 3 && argv[2] == "host" {
         return run_child("cargo", &["test", "--locked", "--workspace"]);
     }
-    if argv[1] == "test" && argv.len() == 3 && argv[2] == "bpf" {
-        return bpf::test_bpf();
-    }
     if argv[1] == "verify" && argv.len() == 3 && argv[2] == "generated" {
         return run_child("cargo", &["test", "--locked", "-p", "kryprobe-report"]);
     }
     if argv[1] == "verify" && argv.len() == 3 && argv[2] == "supply" {
         return verify_supply();
     }
-    if argv[1] == "bench" && argv.len() == 2 {
-        return bench::bench(false);
-    }
-    if argv[1] == "bench" && argv.len() == 3 && argv[2] == "--json" {
-        return bench::bench(true);
-    }
     eprint!("{USAGE}");
     2
 }
+
+/// What clippy may refuse: compiler warnings, and its groups for mistakes. A new
+/// Rust version brings new rules of style and marks functions as old; an update
+/// must not fail for them.
+pub(crate) const LINTS: [&str; 9] = [
+    "--",
+    "-D",
+    "warnings",
+    "-A",
+    "deprecated",
+    "-A",
+    "clippy::style",
+    "-A",
+    "clippy::complexity",
+];
 
 fn check() -> i32 {
     if let Some(code) = toolchain_failure() {
@@ -90,20 +91,14 @@ fn check() -> i32 {
     if seam::check_seam() != 0 {
         return 1;
     }
-    if manifest::check_manifests() != 0 {
-        return 1;
-    }
+    let clippy = [
+        &["clippy", "--locked", "--workspace", "--all-targets"][..],
+        &LINTS,
+    ]
+    .concat();
     let steps: &[&[&str]] = &[
         &["fmt", "--check"],
-        &[
-            "clippy",
-            "--locked",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
+        &clippy,
         &["doc", "--locked", "--workspace", "--no-deps"],
         &["test", "--locked", "--workspace"],
     ];
@@ -116,12 +111,11 @@ fn check() -> i32 {
     check_shared()
 }
 
-/// fmt + clippy + tests for the workspace-excluded GPL-2.0-only
-/// shared crate (tier-2 C3 license MAJOR): the workspace steps
-/// above skip excluded crates (same reason the BPF crates lint in
-/// the BPF lane), so the shared verdict code gets its own explicit
-/// step on the host toolchain. Generous timeout: cold compile of a
-/// tiny crate is seconds; the bound is a hang verdict, not a budget.
+/// fmt + clippy + tests for the workspace-excluded GPL-2.0-only shared crate:
+/// the workspace steps above skip excluded crates (same reason the BPF crate is
+/// linted by `build --bpf`), so the shared verdict code gets its own explicit
+/// step on the host toolchain. Generous timeout: cold compile of a tiny crate
+/// is seconds; the bound is a hang verdict, not a budget.
 fn check_shared() -> i32 {
     let Some(root) = root::climb_to("crates/kryprobe-bpf-shared/Cargo.toml") else {
         eprintln!(
@@ -130,18 +124,8 @@ fn check_shared() -> i32 {
         return 1;
     };
     let dir = root.join("crates/kryprobe-bpf-shared");
-    for argv in [
-        &["fmt", "--check"][..],
-        &[
-            "clippy",
-            "--locked",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ][..],
-        &["test", "--locked"][..],
-    ] {
+    let clippy = [&["clippy", "--locked", "--all-targets"][..], &LINTS].concat();
+    for argv in [&["fmt", "--check"][..], &clippy, &["test", "--locked"][..]] {
         match run_child_in_timeout(&dir, "cargo", argv, 600) {
             Some(0) => {}
             Some(code) => return code,
@@ -154,48 +138,32 @@ fn check_shared() -> i32 {
     0
 }
 
-/// Supply-chain lane (4B-H3): `cargo deny` (licenses + bans +
-/// advisories per `deny.toml`) then `cargo audit` for the host and
-/// both excluded BPF lockfiles (RUSTSEC per `audit.toml`). Both need
-/// their scanners installed and (for fresh advisories) network —
-/// absent scanners exit 4 with the install line, never a silent pass.
-/// CI runs this on every push/PR plus a nightly schedule.
+/// `cargo deny` for the programs and for the BPF code, which has a lock file
+/// of its own. Needs the network for the list of known weaknesses.
 fn verify_supply() -> i32 {
-    for tool in ["cargo-deny", "cargo-audit"] {
-        let probe = Command::new(tool).arg("--version").output();
-        if probe.is_err() {
-            eprintln!("xtask verify supply: `{tool}` not installed (supply scan unavailable)");
-            eprintln!("install it with: cargo install {tool} --locked");
-            return 4;
-        }
+    if Command::new("cargo-deny")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("xtask verify supply: `cargo-deny` not installed (supply scan unavailable)");
+        eprintln!("install it with: cargo install cargo-deny --locked");
+        return 4;
     }
-    // A13: deny reads its config from the cwd and the audit lock paths
-    // are root-relative, so every child runs from the workspace root
-    // (`deny.toml` is root-unique) no matter where xtask starts.
+    // The paths are those of the workspace, wherever xtask starts.
     let Some(root) = root::climb_to("deny.toml") else {
         eprintln!("xtask verify supply: cannot find workspace root (no deny.toml above here)");
         return 1;
     };
-    let deny = run_child_in(&root, "cargo", &["deny", "--locked", "check"]);
-    if deny != 0 {
-        return deny;
-    }
-    for (lock, offline) in [
-        ("Cargo.lock", false),
-        ("crates/bpf-kcrypto/Cargo.lock", true),
-        ("crates/bpf-spine/Cargo.lock", true),
-    ] {
-        let mut args = vec!["audit", "--deny", "warnings"];
-        if offline {
-            args.push("--no-fetch");
-        }
-        args.extend(["--file", lock]);
-        let code = run_child_in(&root, "cargo", &args);
-        if code != 0 {
-            return code;
-        }
-    }
-    0
+    ["Cargo.toml", "crates/bpf-kcrypto/Cargo.toml"]
+        .iter()
+        .map(|manifest| {
+            let mut args = vec!["deny", "--locked", "--manifest-path", manifest];
+            args.extend(["--config", "deny.toml", "check"]);
+            run_child_in(&root, "cargo", &args)
+        })
+        .find(|code| *code != 0)
+        .unwrap_or(0)
 }
 
 /// Fail fast when the active `rustc` is not the pinned toolchain.

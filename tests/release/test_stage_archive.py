@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Six-payload local stage archive: deterministic builder, guard-
+"""Local stage archive: deterministic builder, guard-
 verified members, and the qualified `install.sh --stage` path."""
 
 import gzip
@@ -32,8 +32,6 @@ SUMS_ORDER = (
     "bin/kryprobe-bpf/kcrypto.bpf.o",
     "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
     "bin/kryprobe-workload-helper",
-    "bin/spine_fixture",
-    "kryprobe-bpf/spine.bpf.o",
 )
 
 
@@ -47,14 +45,13 @@ def write_file(path, data, mode=0o644):
     path.chmod(mode)
 
 
-def make_stage6(root):
-    """Stub six-payload stage mirroring the Rust installer fixture."""
+def make_stage(root):
+    """Stub stage mirroring the Rust installer fixture."""
     stage = root / "stage"
     obj = stage / "bin/kryprobe-bpf/kcrypto.bpf.o"
     lifecycle = stage / "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
     write_file(obj, b"fake-kcrypto-object\n")
     write_file(lifecycle, b"fake-lifecycle-object\n")
-    write_file(stage / "kryprobe-bpf/spine.bpf.o", b"fake-spine-object\n")
     # Stub binary computes its doctor paths from $0 at run time, so
     # the staged-identity checks still pass after the archive is
     # extracted somewhere else (the real binary is exe-relative too).
@@ -69,29 +66,23 @@ def make_stage6(root):
         "\"${aggregate%% *}\" \"$objects\" \"${lifecycle%% *}\" \"$objects\"\n")
     write_file(stage / "bin/kryprobe", stub.encode(), 0o755)
     write_file(stage / "bin/kryprobe-workload-helper", b"helper\n", 0o755)
-    write_file(stage / "bin/spine_fixture", b"fixture\n", 0o755)
     digest = {rel: sha((stage / rel).read_bytes()) for rel in SUMS_ORDER}
     manifest = (
-        '{"kryprobe_release_manifest":4,'
+        '{"kryprobe_release_manifest":3,'
         '"binary":{"path":"bin/kryprobe","sha256":"%(bin)s"},'
         '"helper":{"path":"bin/kryprobe-workload-helper","sha256":"%(helper)s"},'
-        '"fixture":{"path":"bin/spine_fixture","sha256":"%(fixture)s"},'
         '"objects":[{"name":"kcrypto.bpf.o",'
         '"path":"bin/kryprobe-bpf/kcrypto.bpf.o","sha256":"%(obj)s"},'
         '{"name":"kcrypto-lifecycle.bpf.o",'
         '"path":"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",'
         '"sha256":"%(lifecycle)s"}],'
-        '"spine_object":{"name":"spine.bpf.o",'
-        '"path":"kryprobe-bpf/spine.bpf.o","sha256":"%(spine)s"},'
         '"pins_enforced":true,"profile_pins_enforced":true,'
         '"pin_digests":["%(obj)s","%(lifecycle)s"]}\n'
         % {
             "bin": digest["bin/kryprobe"],
             "helper": digest["bin/kryprobe-workload-helper"],
-            "fixture": digest["bin/spine_fixture"],
             "obj": digest["bin/kryprobe-bpf/kcrypto.bpf.o"],
             "lifecycle": digest["bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"],
-            "spine": digest["kryprobe-bpf/spine.bpf.o"],
         })
     write_file(stage / "manifest.json", manifest.encode())
     sums = "".join("%s  %s\n" % (digest[rel], rel) for rel in SUMS_ORDER)
@@ -104,7 +95,7 @@ class StageArchive(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory(prefix="stage-archive-")
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name)
-        self.stage = make_stage6(self.root)
+        self.stage = make_stage(self.root)
 
     def build(self, out_name="out.tar.gz"):
         out = self.root / out_name
@@ -149,7 +140,7 @@ class StageArchive(unittest.TestCase):
         for name in SUMS_ORDER:
             self.assertTrue((destdir / "t" / name).is_file(), name)
         self.assertTrue(
-            (destdir / "t/share/kryprobe/install-receipt.v2").is_file())
+            (destdir / "t/share/kryprobe/install-receipt.v1").is_file())
         uninstall = subprocess.run(
             ["sh", str(top / "packaging/install.sh"), "--uninstall",
              "--destdir", str(destdir), "--prefix", "/t"],
@@ -158,28 +149,28 @@ class StageArchive(unittest.TestCase):
         for name in SUMS_ORDER:
             self.assertFalse((destdir / "t" / name).exists(), name)
 
-    def test_builder_refuses_missing_seventh_symlink_and_bad_sums(self):
+    def test_builder_refuses_missing_extra_symlink_and_bad_sums(self):
         cases = {}
-        stage = make_stage6(self.root / "missing")
-        (stage / "bin/spine_fixture").unlink()
+        stage = make_stage(self.root / "missing")
+        (stage / "bin/kryprobe-workload-helper").unlink()
         cases["missing"] = stage
-        stage = make_stage6(self.root / "seventh")
-        write_file(stage / "bin/extra", b"seventh\n")
-        cases["seventh"] = stage
-        stage = make_stage6(self.root / "link")
-        spine = stage / "kryprobe-bpf/spine.bpf.o"
-        target = self.root / "outside-spine"
-        target.write_bytes(spine.read_bytes())
-        spine.unlink()
-        spine.symlink_to(target)
+        stage = make_stage(self.root / "extra")
+        write_file(stage / "bin/extra", b"extra\n")
+        cases["extra"] = stage
+        stage = make_stage(self.root / "link")
+        lifecycle = stage / "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o"
+        target = self.root / "outside-object"
+        target.write_bytes(lifecycle.read_bytes())
+        lifecycle.unlink()
+        lifecycle.symlink_to(target)
         cases["symlink"] = stage
-        stage = make_stage6(self.root / "badsum")
-        write_file(stage / "bin/spine_fixture", b"tampered\n", 0o755)
+        stage = make_stage(self.root / "badsum")
+        write_file(stage / "bin/kryprobe-workload-helper", b"tampered\n", 0o755)
         cases["badsum"] = stage
-        stage = make_stage6(self.root / "v3man")
-        manifest = (stage / "manifest.json").read_bytes().replace(b":4,", b":3,")
+        stage = make_stage(self.root / "v4man")
+        manifest = (stage / "manifest.json").read_bytes().replace(b":3,", b":4,", 1)
         (stage / "manifest.json").write_bytes(manifest)
-        cases["v3man"] = stage
+        cases["v4man"] = stage
         for name, stage in cases.items():
             with self.subTest(case=name):
                 with self.assertRaises(ARCH.StageArchiveError):
@@ -213,12 +204,11 @@ class StageArchive(unittest.TestCase):
         out = self.build()
         with tarfile.open(out, "r:gz") as tar:
             modes = {m.name: stat.S_IMODE(m.mode) for m in tar.getmembers()}
-        for name in ("bin/kryprobe", "bin/kryprobe-workload-helper",
-                     "bin/spine_fixture"):
+        for name in ("bin/kryprobe", "bin/kryprobe-workload-helper"):
             self.assertEqual(modes[f"{ARCH.TOP}/stage/{name}"], 0o755, name)
         self.assertEqual(modes[f"{ARCH.TOP}/packaging/install.sh"], 0o755)
         self.assertEqual(
-            modes[f"{ARCH.TOP}/stage/kryprobe-bpf/spine.bpf.o"], 0o644)
+            modes[f"{ARCH.TOP}/stage/bin/kryprobe-bpf/kcrypto.bpf.o"], 0o644)
 
 
 if __name__ == "__main__":

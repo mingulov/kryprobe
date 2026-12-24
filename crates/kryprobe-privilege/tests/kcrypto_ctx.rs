@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! M1 Task 02 ctx-v1 accounting tests (ADR-0008): migration oracle,
-//! per-CPU fold separation, unknown-vs-host, map-full totals, and the
-//! writer-fence admission interleavings.
-//!
-//! RED first: `kcrypto_snapshot::fold_ctx_dump`,
-//! `kcrypto_ctx_obs::{ctx_observation, CtxBucket}`,
-//! `kcrypto_fence::{FenceController, bpf_admit_twins}`, and the loader's
-//! ctx maps do not exist yet, so this file must fail to compile before
-//! the Task 02 implementation lands. (The fence follows ADR-0009:
-//! `CLOSED` flag + per-CPU lanes, increment-then-check.)
+//! Calls by process and cgroup (ADR-0008) against the running kernel: two
+//! cgroups, a full table, a closed sensor, two observers at once.
 
-use kryprobe_abi::kcrypto_agg::{KFAM_SK, KOP_ENC, KRES_OK, kh_of};
-use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_privilege::bpfloader::{LoaderError, PointStatus};
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredKcrypto, core_symbol_for_program,
     load_kcrypto_configured, route_symbol_for_program,
 };
-use kryprobe_privilege::kcrypto_ctx_obs::{CtxBucket, ctx_observation};
-use kryprobe_privilege::kcrypto_fence::{FenceController, bpf_admit_twins};
-use kryprobe_privilege::kcrypto_snapshot::fold_ctx_dump;
 
 /// F01 release gate (Y2 kernel-independent shape): one process
 /// issuing AF_ALG phases in owned cgroup A then B. The expected
@@ -61,7 +48,7 @@ fn migration_phase_maps_at_ids(
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn same_process_cgroup_migration_splits_counts() {
     if !is_root_with_btf() {
         println!("SKIP: needs root + BTF (privileged exactness lane)");
@@ -215,342 +202,37 @@ fn migration_swapped_id_control_fails() {
     );
 }
 
-/// Per-CPU fold preserves context: folding two keys' lanes never merges
-/// counts across keys, and idle lanes never poison `first_ns`.
-#[test]
-fn percpu_fold_preserves_context() {
-    let kh = kh_of(KFAM_SK, KOP_ENC, KRES_OK, 0, &[7; 16], &[0; 16]);
-    let key_a = KCtxKey {
-        kh,
-        cgroup: 100,
-        tgid: 1000,
-        uid: 1000,
-        start_ns: 555,
-        key_bytes: 0,
-        errno: 0,
-        caller: 0,
-    };
-    let key_b = KCtxKey {
-        kh,
-        cgroup: 200,
-        tgid: 1000,
-        uid: 1000,
-        start_ns: 555,
-        key_bytes: 0,
-        errno: 0,
-        caller: 0,
-    };
-    let lane = |calls: u64, first: u64, last: u64| VCtx {
-        calls,
-        bytes: calls * 512,
-        ok: calls,
-        errors: 0,
-        queued: 0,
-        first_ns: first,
-        last_ns: last,
-        ..VCtx::default()
-    };
-    let dump = vec![
-        (key_a, vec![lane(20, 100, 200), VCtx::default()]),
-        (key_b, vec![VCtx::default(), lane(30, 150, 250)]),
-    ];
-    let folded = fold_ctx_dump(&dump);
-    assert_eq!(folded.len(), 2, "one row per context key");
-    let row_a = folded
-        .iter()
-        .find(|(k, _)| k.cgroup == 100)
-        .expect("row A")
-        .1;
-    let row_b = folded
-        .iter()
-        .find(|(k, _)| k.cgroup == 200)
-        .expect("row B")
-        .1;
-    assert_eq!((row_a.calls, row_a.first_ns, row_a.last_ns), (20, 100, 200));
-    assert_eq!((row_b.calls, row_b.first_ns, row_b.last_ns), (30, 150, 250));
-    assert_eq!(row_a.bytes + row_b.bytes, 50 * 512);
-}
-
-/// An unknown-context row (unreadable cgroup/lifetime) lands in the
-/// Unknown bucket — it never becomes a host workload row.
-#[test]
-fn context_unknown_does_not_become_host() {
-    let kh = kh_of(KFAM_SK, KOP_ENC, KRES_OK, 0, &[7; 16], &[0; 16]);
-    let unknown_cgroup = KCtxKey {
-        kh,
-        cgroup: 0,
-        tgid: 1000,
-        uid: 1000,
-        start_ns: 555,
-        key_bytes: 0,
-        errno: 0,
-        caller: 0,
-    };
-    let unknown_lifetime = KCtxKey {
-        kh,
-        cgroup: 100,
-        tgid: 1000,
-        uid: 1000,
-        start_ns: 0,
-        key_bytes: 0,
-        errno: 0,
-        caller: 0,
-    };
-    let known = KCtxKey {
-        kh,
-        cgroup: 100,
-        tgid: 1000,
-        uid: 1000,
-        start_ns: 555,
-        key_bytes: 0,
-        errno: 0,
-        caller: 0,
-    };
-    let folded = VCtx {
-        calls: 5,
-        first_ns: 1,
-        last_ns: 2,
-        ..VCtx::default()
-    };
-    assert_eq!(
-        ctx_observation(&unknown_cgroup, &folded).bucket,
-        CtxBucket::Unknown
-    );
-    assert_eq!(
-        ctx_observation(&unknown_lifetime, &folded).bucket,
-        CtxBucket::Unknown
-    );
-    assert_ne!(
-        ctx_observation(&unknown_cgroup, &folded).bucket,
-        CtxBucket::Host,
-        "unknown context must not render as host"
-    );
-    assert_eq!(ctx_observation(&known, &folded).bucket, CtxBucket::Context);
-}
-
-/// A full KCTX retains system totals and exposes the attribution gap:
-/// refused calls stay in KTOT, increment the exact drops counter, and
-/// surface as unknown-by-difference — never silent, never zeroed.
-#[test]
-fn ctx_map_full_retains_system_totals() {
-    // 1024 resident rows + 40 refused: totals 1064, unknown 40, drops 40.
-    let outcome = kryprobe_privilege::kcrypto_snapshot::ctx_unknown_from_totals(1064, 1024, 40)
-        .expect("consistent totals resolve");
-    assert_eq!(outcome.system_total, 1064);
-    assert_eq!(outcome.per_context_sum, 1024);
-    assert_eq!(outcome.unknown, 40);
-    assert_eq!(outcome.refused, 40);
-    // Contradiction surfaces instead of saturating.
-    assert!(kryprobe_privilege::kcrypto_snapshot::ctx_unknown_from_totals(50, 60, 0).is_err());
-}
-
-/// Fence admission interleavings (faithful BPF-side twins + the real
-/// userspace controller over a `CLOSED` flag + per-CPU lanes): writers
-/// paused before/after admission and around the count updates, across
-/// two lanes; close refuses later entrants, waits for every earlier
-/// admitted writer on every lane, and a timeout can never yield
-/// `Quiescent`.
-#[test]
-fn fence_admission_interleavings() {
-    let fence = FenceController::new_for_test(4);
-    // Writers admitted before close on two lanes, paused mid-update.
-    let (admit0, release0) = bpf_admit_twins(&fence, 0);
-    let (admit1, release1) = bpf_admit_twins(&fence, 3);
-    assert!(admit0(), "pre-close entrant admitted (lane 0)");
-    assert!(admit1(), "pre-close entrant admitted (lane 3)");
-    assert_eq!(fence.active_count(), 2);
-    assert!(
-        fence.try_close(1).is_pending(),
-        "admitted writers inside: close pends"
-    );
-    release0();
-    assert!(
-        fence.try_close(100).is_pending(),
-        "lane 3 still busy: close pends"
-    );
-    release1();
-    let receipt = fence.try_close(10_000).expect("drains after release");
-    assert!(receipt.quiescent(), "clean drain yields Quiescent");
-    // Entrants after close refuse on every lane without data writes.
-    for lane in 0..4 {
-        let (admit_after, _) = bpf_admit_twins(&fence, lane);
-        assert!(!admit_after(), "post-close entrant refused (lane {lane})");
-    }
-    assert_eq!(fence.active_count(), 0, "refusals leave no count");
-    // Timeout with a stuck writer never yields Quiescent.
-    let fence2 = FenceController::new_for_test(2);
-    let (admit_stuck, _never_released) = bpf_admit_twins(&fence2, 1);
-    assert!(admit_stuck());
-    assert!(
-        fence2.try_close(0).is_pending(),
-        "zero-deadline close pends"
-    );
-    assert!(
-        !fence2.try_close(0).is_quiescent_receipt(),
-        "no receipt without drain"
-    );
-}
-
-/// Ambiguous-hash fixture (§11.4): one `kh` shared by several full
-/// keys never merges — the fold splits by the whole context key, so a
-/// hash shared across cgroups, tgids, uids, or lifetimes keeps every
-/// population's counts exact.
-#[test]
-fn ambiguous_kh_splits_by_full_context() {
-    let kh = kh_of(KFAM_SK, KOP_ENC, KRES_OK, 0, &[9; 16], &[0; 16]);
-    let keys = [
-        KCtxKey {
-            kh,
-            cgroup: 100,
-            tgid: 1000,
-            uid: 1000,
-            start_ns: 555,
-            key_bytes: 0,
-            errno: 0,
-            caller: 0,
-        },
-        KCtxKey {
-            kh,
-            cgroup: 100,
-            tgid: 2000,
-            uid: 1000,
-            start_ns: 777,
-            key_bytes: 0,
-            errno: 0,
-            caller: 0,
-        },
-        KCtxKey {
-            kh,
-            cgroup: 100,
-            tgid: 1000,
-            uid: 2000,
-            start_ns: 555,
-            key_bytes: 0,
-            errno: 0,
-            caller: 0,
-        },
-    ];
-    let lane = |calls: u64| VCtx {
-        calls,
-        bytes: calls,
-        ok: calls,
-        errors: 0,
-        queued: 0,
-        first_ns: 1,
-        last_ns: 2,
-        ..VCtx::default()
-    };
-    let dump = vec![
-        (keys[0], vec![lane(11)]),
-        (keys[1], vec![lane(22)]),
-        (keys[2], vec![lane(33)]),
-    ];
-    let folded = fold_ctx_dump(&dump);
-    assert_eq!(folded.len(), 3, "one row per full key, never merged");
-    let mut calls: Vec<u64> = folded.iter().map(|(_, v)| v.calls).collect();
-    calls.sort_unstable();
-    assert_eq!(calls, vec![11, 22, 33], "each population keeps its count");
-}
-
-/// Lifetime-reuse fixture (§11.4): the same tgid after pid reuse (new
-/// `start_ns`) is a NEW row — the historical row keeps its exact old
-/// counts, never rewritten by the successor lifetime.
-#[test]
-fn lifetime_reuse_splits_rows_without_rewrite() {
-    let kh = kh_of(KFAM_SK, KOP_ENC, KRES_OK, 0, &[9; 16], &[0; 16]);
-    let old = KCtxKey {
-        kh,
-        cgroup: 100,
-        tgid: 1000,
-        uid: 1000,
-        start_ns: 555,
-        key_bytes: 0,
-        errno: 0,
-        caller: 0,
-    };
-    let new = KCtxKey {
-        kh,
-        cgroup: 100,
-        tgid: 1000,
-        uid: 1000,
-        start_ns: 999,
-        key_bytes: 0,
-        errno: 0,
-        caller: 0,
-    };
-    let lane = |calls: u64, first: u64, last: u64| VCtx {
-        calls,
-        bytes: 0,
-        ok: calls,
-        errors: 0,
-        queued: 0,
-        first_ns: first,
-        last_ns: last,
-        ..VCtx::default()
-    };
-    let dump = vec![(old, vec![lane(40, 10, 20)]), (new, vec![lane(7, 30, 40)])];
-    let folded = fold_ctx_dump(&dump);
-    assert_eq!(folded.len(), 2, "pid reuse splits old and new lifetimes");
-    let old_row = folded
-        .iter()
-        .find(|(k, _)| k.start_ns == 555)
-        .expect("historical row")
-        .1;
-    let new_row = folded
-        .iter()
-        .find(|(k, _)| k.start_ns == 999)
-        .expect("successor row")
-        .1;
-    assert_eq!(
-        (old_row.calls, old_row.first_ns, old_row.last_ns),
-        (40, 10, 20),
-        "history keeps exact old counts"
-    );
-    assert_eq!(
-        (new_row.calls, new_row.first_ns, new_row.last_ns),
-        (7, 30, 40),
-        "successor lifetime counted separately"
-    );
-}
-
 // --- Privileged oracle harness (implemented with the Task 02 loader) ---
 
 fn is_root_with_btf() -> bool {
     (unsafe { libc::geteuid() == 0 }) && std::path::Path::new("/sys/kernel/btf/vmlinux").exists()
 }
 
-/// Zero-validated skip + per-hook require gate (tier-1 round-12
-/// U-MAJOR-2, mirrors the `kcrypto_agg`/canary shape): every ctx
-/// exactness test drives skcipher traffic and asserts enc/dec (+
-/// alloc) rows, so all three legs must be validated (post
-/// layout-darken strip). The any-kind ≥1 check rides along so a
-/// zero-validated kernel — where bring-up refusal is correct
-/// product behavior — skips instead of going red in
-/// [`bringup_or_skip`].
-/// Hooks every ctx exactness test strictly needs: skcipher
-/// enc/dec rows + alloc rows. Shared by the validation gate
-/// ([`require_ctx_hooks`]) and the staged-refusal bring-up
-/// ([`bringup_or_skip`]) so the two can never pin different lists
-/// (tier-1 round-13 S-MAJOR-2).
+/// Zero-validated skip + per-hook require gate (mirrors the
+/// `kcrypto_agg`/canary shape): every ctx exactness test drives skcipher
+/// traffic and asserts enc/dec (+ alloc) rows, so all three legs must be
+/// validated (post layout-darken strip). The any-kind ≥1 check rides along so a
+/// zero-validated kernel — where bring-up refusal is correct product behavior —
+/// skips instead of going red in [`bringup_or_skip`]. Hooks every ctx exactness
+/// test strictly needs: skcipher enc/dec rows + alloc rows. Shared by the
+/// validation gate ([`require_ctx_hooks`]) and the staged-refusal bring-up
+/// ([`bringup_or_skip`]) so the two can never pin different lists.
 const CTX_NEEDED: [&str; 3] = [
     "crypto_skcipher_encrypt",
     "crypto_skcipher_decrypt",
     "crypto_alloc_tfm_node",
 ];
 
-/// Staged-refusal bring-up (tier-1 round-13 S-MAJOR-2):
-/// [`require_ctx_hooks`] proves validation, not observation — a
-/// validated hook may still refuse at load (verifier/capability)
-/// or at attach. A total staged refusal skips (production refuses
-/// the session): `NoPointAttached`, total per-point load refusal
-/// (wrapped as `Load(LoadFailed)`, never `NoPointAttached`),
-/// map-creation denial (`Load(MapFailed)`), and bringup failure
-/// (`Resolve`) — tier-1 round-14 U-MAJOR-2. A partial refusal
-/// skips when any [`CTX_NEEDED`] hook didn't attach. Every
-/// refusal prints (`LOAD-SKIP`/`SKIP`) so a degraded run audits
-/// instead of passing silently. `Configure` (production
-/// `Internal`), `SessionBusy`, and structural `Load` variants (a
-/// corrupt repo object is our defect) still panic.
+/// Staged-refusal bring-up: [`require_ctx_hooks`] proves validation, not
+/// observation — a validated hook may still refuse at load
+/// (verifier/capability) or at attach. A total staged refusal skips (production
+/// refuses the session): `NoPointAttached`, total per-point load refusal
+/// (wrapped as `Load(LoadFailed)`, never `NoPointAttached`), map-creation
+/// denial (`Load(MapFailed)`), and bringup failure (`Resolve`). A partial
+/// refusal skips when any [`CTX_NEEDED`] hook didn't attach. Every refusal
+/// prints (`LOAD-SKIP`/`SKIP`) so a degraded run audits instead of passing
+/// silently. `Configure` (production `Internal`), `SessionBusy`, and structural
+/// `Load` variants (a corrupt repo object is our defect) still panic.
 fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
     let sensor = match load_kcrypto_configured(bytes) {
         Ok(sensor) => sensor,
@@ -730,8 +412,8 @@ fn run_migration_oracle(ops_a: u64, ops_b: u64) -> Result<Option<MigrationOutcom
             )
         })?
     };
-    // Staged refusal skips (tier-1 round-13 S-MAJOR-2): the
-    // helper prints the reason; `None` propagates the skip.
+    // Staged refusal skips: the helper prints the reason; `None` propagates the
+    // skip.
     let Some(sensor) = bringup_or_skip("same_process_cgroup_migration_splits_counts", &object)
     else {
         return Ok(None);
@@ -895,7 +577,7 @@ fn our_ctx_rows(
 /// our rows byte-identical (refused entrants touch nothing — not even
 /// `KTOT`). Privileged: needs the true object; SKIPs otherwise.
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn fence_close_freezes_our_ctx_rows() {
     use kryprobe_privilege::kcrypto_fence::close_kernel_fence;
 
@@ -1288,7 +970,7 @@ fn capacity_control_keys_per_child(test: &str) -> Option<u64> {
 /// (fewer attempts than asserted), never silently. Privileged: needs
 /// the true object; SKIPs otherwise.
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn ctx_map_full_refuse_new_is_exact() {
     use kryprobe_privilege::kcrypto_backend::{
         join_agg_miss_deltas, miss_sections_for_object, snapshot_agg_misses, snapshot_ctx,
@@ -1415,9 +1097,9 @@ fn ctx_map_full_refuse_new_is_exact() {
 /// Fenced (`Quiescent` receipt) and terminal-read. Privileged:
 /// needs root + BTF + the true object; lane-ignored.
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn ctx_first_over_capacity_is_exact() {
-    use kryprobe_privilege::kcrypto_backend::{snapshot_ctx, snapshot_ctx_terminal};
+    use kryprobe_privilege::kcrypto_backend::snapshot_ctx;
     use kryprobe_privilege::kcrypto_fence::close_kernel_fence;
 
     if !is_root_with_btf() {
@@ -1492,12 +1174,11 @@ fn ctx_first_over_capacity_is_exact() {
         close.is_quiescent_receipt(),
         "fence drains to Quiescent, got {close:?}"
     );
-    let terminal = snapshot_ctx_terminal(&sensor);
-    let rows = terminal.rows.expect("rows Some");
-    let present = terminal.present_calls.expect("present Some");
-    let system = terminal.system_calls.expect("system Some");
-    let unknown = terminal.unknown_calls.expect("unknown Some");
-    let drops = terminal.drops.expect("drops Some");
+    let (live_rows, drops) = snapshot_ctx(&sensor).expect("contexts after the fence");
+    let rows = live_rows.len();
+    let present: u64 = live_rows.iter().map(|row| row.val.calls).sum();
+    let snap = kryprobe_privilege::kcrypto_snapshot::snapshot_rows(&sensor).expect("totals");
+    let system = decode_ktot(&snap).expect("total of the system");
     // Ambient gate FIRST: system counts every observation on the
     // machine — exactly our attempts, or the equality is unevaluable
     // (fail loud, re-run quiet).
@@ -1511,9 +1192,7 @@ fn ctx_first_over_capacity_is_exact() {
         drops, OVER,
         "first refusal at context 1025: drops == {OVER}"
     );
-    assert_eq!(unknown, OVER, "unknown == drops == {OVER}");
     // Every admitted kid context attempted exactly once.
-    let (live_rows, _) = snapshot_ctx(&sensor).expect("post-fence snapshot");
     let mut admitted = 0u64;
     for row in &live_rows {
         if kid_tgids.contains(&row.key.tgid) {
@@ -1533,7 +1212,7 @@ fn ctx_first_over_capacity_is_exact() {
 /// ledgers. Both fences close `Quiescent` and both terminal snapshots
 /// agree on our rows exactly. Privileged; SKIPs otherwise.
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn second_observer_sees_same_ctx_rows() {
     use kryprobe_privilege::kcrypto_fence::close_kernel_fence;
 

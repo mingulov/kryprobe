@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K1 Task 2: kcrypto sensor proof — parse shape, BTF resolution
-//! (unprivileged), and the privileged 9-point attach matrix.
+//! Kcrypto sensor proof — parse shape, BTF resolution (unprivileged), and the
+//! privileged 9-point attach matrix.
 //!
 //! Pure tests (parse, pin gate, resolver) run everywhere, including
 //! `cargo xtask check`. The two `#[ignore]`d lane tests need root +
@@ -10,16 +10,9 @@
 //! asserts a live link for every loaded point through the loader's
 //! own handles plus procfs fd kinds (no bpftool oracle).
 
-use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
-use kryprobe_core::authority::AttachAuthority;
-use kryprobe_core::ids::PlanGeneration;
-use kryprobe_core::object::{ObjectRef, ObjectRole};
-use kryprobe_core::plan::TargetScope;
-use kryprobe_core::program::ProgramId;
-use kryprobe_privilege::LocalPrivilegedAuthority;
+use kryprobe_privilege::attach::attach_tracing;
 use kryprobe_privilege::bpfloader::{
-    KCRYPTO_MAPS, LoaderError, ParsedProg, PointStatus, check_pin_name, load_kcrypto,
-    parse_kcrypto_object, parse_spine_object, pin_fd,
+    KCRYPTO_MAPS, LoaderError, ParsedProg, PointStatus, load_kcrypto, parse_kcrypto_object,
 };
 use kryprobe_privilege::btf_resolve::{
     KCRYPTO_CORE_PROGRAMS, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
@@ -27,47 +20,19 @@ use kryprobe_privilege::btf_resolve::{
     resolve_core_func_presence, resolve_kcrypto_bringup, resolve_lifecycle_offsets,
     route_symbol_for_program,
 };
+use kryprobe_privilege::probe::bpf_sys::BPF_TRACE_FEXIT;
+use kryprobe_testkit::lane::{btf_available, is_root, kcrypto_bytes, kcrypto_object_path};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Workspace-relative path of the built kcrypto object.
-fn kcrypto_object_path() -> PathBuf {
+/// Workspace-relative path of the other BPF object.
+fn lifecycle_object_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("target")
         .join("kryprobe-bpf")
-        .join("kcrypto.bpf.o")
-}
-
-/// Workspace-relative path of the built spine object.
-fn spine_object_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("kryprobe-bpf")
-        .join("spine.bpf.o")
-}
-
-fn kcrypto_bytes() -> Vec<u8> {
-    let path = kcrypto_object_path();
-    assert!(
-        path.is_file(),
-        "missing BPF kcrypto object at {} — run `cargo xtask build --bpf`",
-        path.display()
-    );
-    std::fs::read(&path).expect("test fixture must be readable")
-}
-
-fn spine_bytes() -> Vec<u8> {
-    let path = spine_object_path();
-    assert!(
-        path.is_file(),
-        "missing BPF spine object at {} — run `cargo xtask build --bpf`",
-        path.display()
-    );
-    std::fs::read(&path).expect("test fixture must be readable")
+        .join("kcrypto-lifecycle.bpf.o")
 }
 
 #[test]
@@ -314,51 +279,38 @@ fn rejects_garbage_as_kcrypto() {
     ));
 }
 
+/// A damaged or foreign file is refused. It never ends in a panic.
 #[test]
-fn rejects_spine_object_as_kcrypto() {
-    // Shape mismatch, spine direction: no `fexit/` sections, so the
-    // error names the section allowlist.
-    let err = parse_kcrypto_object(&spine_bytes()).unwrap_err();
-    assert!(
-        matches!(err, LoaderError::BadObject { ref reason } if reason.contains("fexit/")),
-        "spine-as-kcrypto must name the allowlist, got {err}"
-    );
-}
-
-#[test]
-fn rejects_kcrypto_object_as_spine() {
-    // Shape mismatch, kcrypto direction: the spine dims assert fires.
-    let err = parse_spine_object(&kcrypto_bytes()).unwrap_err();
-    assert!(
-        matches!(err, LoaderError::BadObject { .. }),
-        "kcrypto-as-spine must be BadObject, got {err}"
-    );
-}
-
-#[test]
-fn rejects_dotted_pin_name() {
-    // R3, before any syscall (runs unprivileged).
-    for name in ["kcrypto.prog", "KCFG.0"] {
+fn refuses_damaged_objects() {
+    let refused = |bytes: &[u8], what: &str| {
+        let result = parse_kcrypto_object(bytes);
         assert!(
-            matches!(check_pin_name(name), Err(LoaderError::BadPinName { .. })),
-            "{name} must be BadPinName"
+            matches!(result, Err(LoaderError::BadObject { .. })),
+            "{what}: {:?}",
+            result.map(|object| object.programs.len())
         );
+    };
+    let good = kcrypto_bytes();
+    refused(b"not an object", "text");
+    refused(&good[..64], "only the ELF header");
+    for part in [2, 3, 10] {
+        refused(&good[..good.len() / part], "cut off");
     }
-    assert!(check_pin_name("KCFG").is_ok());
-}
-
-/// Live BTF available (unprivileged read)? Honest-skip gate for the
-/// resolver tests on BTF-less hosts.
-fn btf_available() -> bool {
-    std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
+    let other = std::fs::read(lifecycle_object_path()).expect("the other object");
+    refused(&other, "the object of another sensor");
+    // Damage of single bytes must not end in a panic, whatever comes out.
+    for at in (0..good.len()).step_by(good.len() / 500) {
+        let mut damaged = good.clone();
+        damaged[at] ^= 0xff;
+        let _ = parse_kcrypto_object(&damaged);
+    }
 }
 
 #[test]
 fn core_symbols_partition_live_btf() {
-    // Tier-1 MJ-2: per-hook admission — core absence is ordinary
-    // per-kernel variation, so this pins the partition (every
-    // symbol in exactly one bucket, cross-checked against raw
-    // FUNC presence), never a 9/9 presence count.
+    // Per-hook admission — core absence is ordinary per-kernel variation, so
+    // this pins the partition (every symbol in exactly one bucket,
+    // cross-checked against raw FUNC presence), never a 9/9 presence count.
     if !btf_available() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
@@ -409,11 +361,10 @@ fn resolve_offsets_are_structural() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
     }
-    // Same bringup the production loader computes (tier-1: the
-    // test oracle must not be a second legacy resolution chain).
-    // A refused bringup (shared-layout refusal) is correct product
-    // behavior — production refuses the session — so the structural
-    // check skips, never fails (tier-1 round-14 U-MINOR-2).
+    // Same bringup the production loader computes (the test oracle must not be
+    // a second legacy resolution chain). A refused bringup (shared-layout
+    // refusal) is correct product behavior — production refuses the session —
+    // so the structural check skips, never fails.
     let bringup = match resolve_kcrypto_bringup() {
         Ok(bringup) => bringup,
         Err(err) => {
@@ -477,8 +428,8 @@ fn resolve_lifecycle_offsets_are_structural() {
         println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
         return;
     }
-    // SKIP on unproven layout (tier-1 MJ-2): the production
-    // lifecycle load refuses here too (`ConfiguredError::Resolve`).
+    // SKIP on unproven layout: the production lifecycle load refuses here too
+    // (`ConfiguredError::Resolve`).
     let off = match resolve_lifecycle_offsets() {
         Ok(off) => off,
         Err(err) => {
@@ -500,15 +451,13 @@ fn resolve_lifecycle_offsets_are_structural() {
     ] {
         assert!(value < 4096, "{name}={value} out of range");
     }
-    // Cross-consumer agreement: the lifecycle request link resolves
-    // the same members the aggregate identity chain uses. The
-    // aggregate side reads the production bringup (tier-1 MJ-2),
-    // and the check needs a non-darkened kernel — a darkened
-    // family's bringup words are zeroed by design, so agreement
-    // with the fully-resolved lifecycle set cannot hold there.
-    // A refused bringup is correct product behavior — production
-    // refuses the session — so the cross-check skips, never fails
-    // (tier-1 round-14 U-MINOR-2, mirrors the offsets skip above).
+    // Cross-consumer agreement: the lifecycle request link resolves the same
+    // members the aggregate identity chain uses. The aggregate side reads the
+    // production bringup, and the check needs a non-darkened kernel — a
+    // darkened family's bringup words are zeroed by design, so agreement with
+    // the fully-resolved lifecycle set cannot hold there. A refused bringup is
+    // correct product behavior — production refuses the session — so the
+    // cross-check skips, never fails (mirrors the offsets skip above).
     let bringup = match resolve_kcrypto_bringup() {
         Ok(bringup) => bringup,
         Err(err) => {
@@ -536,47 +485,10 @@ fn resolve_lifecycle_offsets_are_structural() {
     assert_eq!(off.alg_drv, agg.alg_drv, "same cra_driver_name");
 }
 
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn object() -> ObjectRef {
-    ObjectRef {
-        dev: 0,
-        ino: 0,
-        size: 0,
-        mtime: 0,
-        role: ObjectRole::Executable,
-    }
-}
-
-fn group(scope: TargetScope) -> LinkGroup {
-    let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
-    let range = alloc.allocate(1).expect("group range fits");
-    // The program label rides the group unchecked on the attach path;
-    // kcrypto carries the self-probe label until a dedicated
-    // `ProgramId` lands (K2).
-    LinkGroup::from_range(
-        object(),
-        ProgramId::UprobeMultiSelfProbe,
-        scope,
-        true,
-        range,
-    )
-}
-
-fn guard(generation: u32) -> GenerationGuard {
-    GenerationGuard {
-        generation: PlanGeneration::new(generation),
-    }
-}
-
-/// All 9 attach ids, keyed by section suffix (the honest `load_kcrypto`
-/// shape: every program binds its own symbol's BTF id).
-/// Validated-hook entries for the attach/pin lanes (tier-1 MJ-2):
-/// unvalidated core symbols skip like unvalidated route symbols —
-/// production attaches validated hooks only, never the full nine.
+/// All 9 attach ids, keyed by section suffix (the honest `load_kcrypto` shape:
+/// every program binds its own symbol's BTF id). Validated-hook entries for the
+/// attach/pin lanes: unvalidated core symbols skip like unvalidated route
+/// symbols — production attaches validated hooks only, never the full nine.
 fn all_attach_ids(
     ids: &std::collections::HashMap<String, u32>,
     route_ids: &std::collections::HashMap<String, u32>,
@@ -615,7 +527,7 @@ fn assert_procfs_kind(fd: i32, kind: &str, what: &str) {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn attach_all_points() {
     // SAFETY: idempotent getter.
     if !is_root() {
@@ -627,11 +539,9 @@ fn attach_all_points() {
         return;
     }
     let bytes = kcrypto_bytes();
-    // Same bringup the production loader computes (tier-1 MJ-2).
-    // A refused bringup (BTF I/O/parse or shared-layout failure)
-    // is correct product behavior — production refuses the
-    // session — so the matrix skips, never fails (tier-1
-    // round-13 S-MAJOR-2).
+    // Same bringup the production loader computes. A refused bringup (BTF
+    // I/O/parse or shared-layout failure) is correct product behavior —
+    // production refuses the session — so the matrix skips, never fails.
     let bringup = match resolve_kcrypto_bringup() {
         Ok(bringup) => bringup,
         Err(err) => {
@@ -650,13 +560,11 @@ fn attach_all_points() {
     }
     let (loaded, statuses) = match load_kcrypto(&bytes, &entries) {
         Ok(pair) => pair,
-        // Tier-1 round-13 S-MAJOR-2: a total staged refusal (the
-        // loader preserves the first per-point `LoadFailed` when
-        // nothing loads) is correct product behavior — production
-        // refuses with `NoPointAttached` — so the matrix skips,
-        // never fails. Structural failures (bad object, fixups)
-        // still fail loudly below. Map-creation denial skips the
-        // same way (tier-1 round-14 U-MINOR-3: production
+        // A total staged refusal (the loader preserves the first per-point
+        // `LoadFailed` when nothing loads) is correct product behavior —
+        // production refuses with `NoPointAttached` — so the matrix skips,
+        // never fails. Structural failures (bad object, fixups) still fail
+        // loudly below. Map-creation denial skips the same way (production
         // `Load->Denied`).
         Err(LoaderError::LoadFailed { stage, errno, log }) => {
             println!(
@@ -682,25 +590,21 @@ fn attach_all_points() {
     // twins share their mains' BTF ids and have no
     // symbol-table row (`KCRYPTO_TWIN_SECTIONS`): 25 = 9+14+2.
     assert_eq!(statuses.len(), 25);
-    // Refused points degrade like production (tier-1 round-13
-    // S-MAJOR-2): `Unsupported` records loudly for the survivor
-    // audit below instead of failing the matrix; a supplied entry
+    // Refused points degrade like production: `Unsupported` records loudly for
+    // the survivor audit below instead of failing the matrix; a supplied entry
     // skipped `Missing` is still a loader bug.
     let mut unsupported = Vec::new();
     let mut loaded_entries = 0usize;
     for status in &statuses {
         match status {
             PointStatus::Loaded { .. } => loaded_entries += 1,
-            // Tier-1 round-14 U-MINOR-1: `Missing` carries the
-            // program name while `entries` carry kernel symbols —
-            // compare through the prog→symbol map (comparing a
-            // symbol to a program name never fires). Twins are
-            // the exception: they key off their own `_len`
-            // section (no symbol-table row) and these helpers
-            // supply symbols only, so a Missing twin is expected
-            // even when its main's symbol entry is present — for
-            // a twin, "supplied" means a `_len` section entry
-            // (never the main symbol).
+            // `Missing` carries the program name while `entries` carry kernel
+            // symbols — compare through the prog→symbol map (comparing a symbol
+            // to a program name never fires). Twins are the exception: they key
+            // off their own `_len` section (no symbol-table row) and these
+            // helpers supply symbols only, so a Missing twin is expected even
+            // when its main's symbol entry is present — for a twin, "supplied"
+            // means a `_len` section entry (never the main symbol).
             PointStatus::Missing { name } => {
                 let supplied = if is_aeadlen_twin(name) {
                     let main = core_symbol_for_program(name);
@@ -729,21 +633,14 @@ fn attach_all_points() {
         "every entry loaded or refused, none silently missing"
     );
     assert_eq!(loaded.progs.len(), loaded_entries);
-    // Attach everything loaded, in load order (deterministic, not HashMap order).
-    // Per-link tolerance (tier-1 round-13 S-MAJOR-2, mirrors
-    // `Sensor::attach`): production's staged bring-up keeps the
-    // rest attached on a per-link refusal, so the matrix records
-    // loudly and audits the survivors below.
+    // Attach everything loaded, in load order (deterministic, not HashMap
+    // order). Per-link tolerance (mirrors `Sensor::attach`): production's
+    // staged bring-up keeps the rest attached on a per-link refusal, so the
+    // matrix records loudly and audits the survivors below.
     let mut links = Vec::new();
     let mut unattached = Vec::new();
     for (name, prog) in &loaded.progs {
-        match LocalPrivilegedAuthority.attach_group(
-            &group(TargetScope::System),
-            &guard(1),
-            prog,
-            Path::new(""),
-            &[],
-        ) {
+        match attach_tracing(prog, BPF_TRACE_FEXIT) {
             Ok(link) => links.push((name.clone(), link)),
             Err(err) => {
                 println!("LOAD-SKIP: {name} loaded but attach failed: {err}");
@@ -787,114 +684,4 @@ fn attach_all_points() {
     // Detach: RAII drop (links first, then progs/maps); assert clean.
     drop(links);
     drop(loaded);
-}
-
-/// Our bpffs pin dir (pid-suffixed: never collides, never shared).
-fn pin_dir() -> PathBuf {
-    PathBuf::from("/sys/fs/bpf").join(format!("k1t1probe-{}", std::process::id()))
-}
-
-/// Unlink guard: the pin file + dir vanish on all paths (RAII cleanup
-/// for the bpffs side, which pins escape by design).
-struct UnpinGuard {
-    file: PathBuf,
-    dir: PathBuf,
-}
-
-impl Drop for UnpinGuard {
-    fn drop(&mut self) {
-        std::fs::remove_file(&self.file).ok();
-        std::fs::remove_dir(&self.dir).ok();
-    }
-}
-
-#[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
-fn pin_roundtrip_proves_r2_and_cleanup() {
-    if !is_root() {
-        println!("SKIP: kcrypto pin roundtrip requires root (euid != 0)");
-        return;
-    }
-    if !btf_available() {
-        println!("SKIP: no /sys/kernel/btf/vmlinux on this host");
-        return;
-    }
-    let bytes = kcrypto_bytes();
-    // Same bringup the production loader computes (tier-1 MJ-2).
-    // A refused bringup is correct product behavior — production
-    // refuses the session — so the roundtrip skips, never fails
-    // (tier-1 round-13 S-MAJOR-2, mirrors `attach_all_points`).
-    let bringup = match resolve_kcrypto_bringup() {
-        Ok(bringup) => bringup,
-        Err(err) => {
-            println!("SKIP: pin roundtrip needs a usable bringup, refused on this kernel: {err}");
-            return;
-        }
-    };
-    let entries = all_attach_ids(&bringup.core.ids, &bringup.route.ids);
-    // Zero-validated skip (tier-1 round-13 S-MAJOR-4, mirrors
-    // `attach_all_points` above): an empty entry list refuses in
-    // `load_kcrypto`, where production correctly refuses earlier
-    // with `NoPointAttached`.
-    if entries.is_empty() {
-        println!("SKIP: pin roundtrip needs ≥1 validated hook (none on this kernel)");
-        return;
-    }
-    let (loaded, _) = match load_kcrypto(&bytes, &entries) {
-        Ok(pair) => pair,
-        // Total staged refusal: production refuses with
-        // `NoPointAttached`, so the roundtrip skips (tier-1
-        // round-13 S-MAJOR-2); structural failures still fail.
-        // Map-creation denial skips the same way (tier-1
-        // round-14 U-MINOR-3: production `Load->Denied`).
-        Err(LoaderError::LoadFailed { stage, errno, log }) => {
-            println!(
-                "SKIP: pin roundtrip needs ≥1 loadable point (all refused: {stage} errno {errno} {log})"
-            );
-            return;
-        }
-        Err(LoaderError::MapFailed { stage, errno }) => {
-            println!(
-                "SKIP: pin roundtrip needs creatable maps (map creation denied: {stage} errno {errno})"
-            );
-            return;
-        }
-        Err(err) => panic!("load for pin roundtrip failed: {err}"),
-    };
-    // Dotted names reject typed even as root (no syscall attempted).
-    assert!(
-        matches!(
-            pin_fd(
-                &loaded.maps.config,
-                Path::new("/sys/fs/bpf"),
-                "kcrypto.prog"
-            ),
-            Err(LoaderError::BadPinName { .. })
-        ),
-        "dotted pin must be BadPinName"
-    );
-    let dir = pin_dir();
-    if let Err(err) = std::fs::create_dir(&dir) {
-        let errno = err.raw_os_error().unwrap_or(0);
-        if [libc::EPERM, libc::EACCES, libc::EROFS].contains(&errno) {
-            println!("SKIP: bpffs not writable (errno {errno})");
-            return;
-        }
-        panic!("cannot create pin dir {}: {err}", dir.display());
-    }
-    {
-        let _guard = UnpinGuard {
-            file: dir.join("KCFG"),
-            dir: dir.clone(),
-        };
-        // R2: the 20-byte pin attr lands the map; R3: the dot-free name.
-        pin_fd(&loaded.maps.config, &dir, "KCFG")
-            .unwrap_or_else(|err| panic!("pin KCFG failed: {err}"));
-        assert!(dir.join("KCFG").exists(), "pin file must exist after pin");
-    } // Guard drops: pin file + dir unlinked on all paths.
-    assert!(
-        !dir.exists(),
-        "pin dir must be gone after cleanup: {}",
-        dir.display()
-    );
 }

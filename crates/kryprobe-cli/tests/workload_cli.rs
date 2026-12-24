@@ -65,7 +65,7 @@ fn workload_usage_refusals_exit_before_capture() {
                 "check",
                 "--system",
                 "--policy",
-                "p.yaml",
+                "p.json",
                 "--group-by",
                 "cgroup",
             ],
@@ -85,7 +85,7 @@ fn workload_usage_refusals_exit_before_capture() {
                 "check",
                 "--system",
                 "--policy",
-                "p.yaml",
+                "p.json",
                 "--cgroup-id",
                 "5",
             ],
@@ -228,7 +228,6 @@ fn finish_outcome(
         lifecycle_totals: None,
         fence: None,
         fips: None,
-        stop: None,
         workload_preflight: Some(preflight),
         workload_terminal: None,
         workload_capture: Some(WorkloadCapture {
@@ -882,7 +881,7 @@ fn report_pins_launch_budget_with_typed_diagnostics() {
         launches <= MAX_REPORT_CHUNKS,
         "launches within report budget: {launches} <= {MAX_REPORT_CHUNKS}"
     );
-    // Typed per-chunk diagnostics (F07) fold exactly: every chunk
+    // Typed per-chunk diagnostics fold exactly: every chunk
     // measured the canned counters, so the aggregate is the
     // three-fold checked sum.
     let chunk = HelperDiagnostics {
@@ -1275,7 +1274,7 @@ fn scoped_violation_evidence_uses_row_population() {
         kryprobe_cli::workload::observations_for_rows(&rows, &[template]).expect("projects");
     assert_eq!(projected.len(), 2);
     let policy = kryprobe_policy::parse_policy(
-        "version: 1\nrules:\n  - id: no-uid-cbc\n    source: kernel-crypto\n    match:\n      stage: executed\n      algorithm: cbc(aes)\n      uid: 1234\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-uid-cbc", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "cbc(aes)", "uid": 1234}, "decision": "deny"}]}"#,
     )
     .expect("deny parses");
     let selector = kryprobe_policy::workload::WorkloadSelector::cgroup(42).expect("selector");

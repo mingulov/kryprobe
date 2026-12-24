@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Transform-lifetime tracker: v1 `LTfm` bytes → opaque generations (T07).
+//! Transform-lifetime tracker: v1 `LTfm` bytes → opaque generations.
 //!
 //! The join is keyed by the BPF attempt token alone (T07.2: the
 //! alloc-entry run mints one id per call and stores it in the
@@ -366,7 +366,7 @@ pub fn decode_tfm_record(bytes: &[u8]) -> Result<RawTfm, TfmDrop> {
     let status = i32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
     let aux = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
     let aux2 = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
-    // T07-10: bytes 36–39 are the zeroed alignment pad — a changed
+    // Bytes 36–39 are the zeroed alignment pad — a changed
     // reserved word refuses (twin drift, never joined).
     if bytes[36] != 0 || bytes[37] != 0 || bytes[38] != 0 || bytes[39] != 0 {
         return Err(TfmDrop::BadReserved);
@@ -995,7 +995,7 @@ impl TransformTracker {
         self.stats.bad_records += 1;
     }
 
-    /// Finalize pending attempts at close (T07-06): entries
+    /// Finalize pending attempts at close: entries
     /// without returns finalize as UNKNOWN, never joined. Alloc
     /// and config attempts count `unfinished` (no generation
     /// exists to taint / the epoch simply excludes the unknown
@@ -1435,7 +1435,7 @@ impl TransformTracker {
                 }
             },
         };
-        // T07-02/R2-01: a config attributed to a first-seen
+        // A config attributed to a first-seen
         // lifetime lands on an uncertain identity (creation
         // boundary never observed — a missed free could have
         // swapped the lifetime under the address). Attributed

@@ -87,15 +87,14 @@ fn u64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
 }
 
 /// Rebuilds the submitter from a decoded who payload through
-/// [`SubmitterContext::from_decoded_who`] (the JSON carries every
-/// scalar the ABI row had, so the rebuilt context equals the
-/// decode-time one for the same marker — and the comm is the row's
-/// FULL decoded display string, never re-encoded through a byte
-/// array: filter identity IS rendered identity, P6r2-N2). Returns
-/// `None` when a required scalar is missing or misshaped: the
-/// submitter is unavailable then, never guessed. Display-only words
-/// (`pcomm`, `calls`, `first_ns`, `last_ns`, unparseable `stack.id`)
-/// degrade without voiding the row — they never gate a filter.
+/// [`SubmitterContext::from_decoded_who`] (the JSON carries every scalar the
+/// ABI row had, so the rebuilt context equals the decode-time one for the same
+/// marker — and the comm is the row's FULL decoded display string, never
+/// re-encoded through a byte array: filter identity IS rendered identity).
+/// Returns `None` when a required scalar is missing or misshaped: the submitter
+/// is unavailable then, never guessed. Display-only words (`pcomm`, `calls`,
+/// `first_ns`, `last_ns`, unparseable `stack.id`) degrade without voiding the
+/// row — they never gate a filter.
 fn submitter_from_who_payload(
     payload: &serde_json::Value,
     marker: Option<u64>,
@@ -253,7 +252,6 @@ pub fn push_filter_counters(coverage: &mut CoverageSummary, tally: &FilterTally)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kryprobe_abi::kcrypto_agg::{KWhoKey, VWho};
     use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
     use kryprobe_core::evidence::{IntegrityRef, NativeResult};
     use kryprobe_core::ids::ObservationId;
@@ -448,7 +446,7 @@ mod tests {
             .insert("row".to_owned(), serde_json::json!("agg"));
         let view = apply_request_filter(&[obs], &pid_filter(999), "evidence:v1", "rule:v1");
         assert_eq!(view.observations.len(), 1);
-        assert_eq!(view.tally.total(), 0, "snapshots never tally");
+        assert_eq!(view.tally, FilterTally::default(), "snapshots never tally");
     }
 
     #[test]
@@ -469,39 +467,9 @@ mod tests {
 
     #[test]
     fn comm_filter_matches_full_decoded_nonutf8_name() {
-        // P6r2-N2: fifteen legal non-UTF-8 comm bytes + NUL
-        // decode (through the production `from_who` boundary) to
-        // fifteen U+FFFD (45 UTF-8 bytes). The filter identity must
-        // BE the rendered comm: the visible name admits, and the
-        // 5-char re-truncation alias (a DIFFERENT name) hides.
-        let mut raw = [0xffu8; 16];
-        raw[15] = 0;
-        let key = KWhoKey {
-            kh: 71,
-            tgid: 100,
-            _pad: 0,
-        };
-        let val = VWho {
-            comm: raw,
-            tid: 101,
-            uid: 1000,
-            cgroup: 45,
-            ppid: 1,
-            pcomm: [0u8; 16],
-            leader_comm: [0u8; 16],
-            caller: 0,
-            stack: -1,
-            calls: 7,
-            first_ns: 1,
-            last_ns: 2,
-            identity_present: 0,
-            _rsv: 0,
-        };
-        let visible = SubmitterContext::from_who(&key, &val, Some(1))
-            .comm
-            .expect("decoded comm");
-        assert_eq!(visible.chars().count(), 15, "fifteen replacements");
-        assert_eq!(visible.len(), 45, "45 UTF-8 bytes");
+        // Fifteen bytes that are not UTF-8 are shown as fifteen replacement
+        // characters. The filter takes the name as it is shown.
+        let visible = "\u{fffd}".repeat(15);
         // Visible-name filter admits the row it names.
         let filter = ContextFilter {
             submitter_comm: Some(visible.clone()),
@@ -534,11 +502,10 @@ mod tests {
 
     #[test]
     fn pcomm_content_never_gates_admission() {
-        // P6r2-N2 same-class variant: `pcomm` shared the old byte
-        // re-truncation — with the roundtrip gone it is never even
-        // read (display-only, not filter identity). A 15x0xff-decoded
-        // pcomm changes nothing: the ASCII comm admits, and verdicts
-        // match the pcomm-less row exactly.
+        // Same-class variant: `pcomm` shared the old byte re-truncation — with
+        // the roundtrip gone it is never even read (display-only, not filter
+        // identity). A 15x0xff-decoded pcomm changes nothing: the ASCII comm
+        // admits, and verdicts match the pcomm-less row exactly.
         let weird_pcomm = "\u{fffd}".repeat(15);
         let mut obs = who_obs(101, 100, "bash", 1000);
         obs.backend_payload

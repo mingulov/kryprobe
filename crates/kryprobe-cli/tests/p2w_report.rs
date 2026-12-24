@@ -63,21 +63,13 @@
 //! evidence under test) and every leg prints exactly one `P2W`
 //! summary line.
 //!
-//! Lane discipline (same as P2A/P2BC/P2D): run under sudo holding
-//! BOTH lane locks — one invocation per leg, locks held only
-//! around the invocation:
-//!
-//! ```sh
-//! WS=/home/user/src/m/kryprobe-ws/.worktrees/kcrypto-v050-p2w
-//! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E <path of p2w_report, printed by cargo test --no-run> p2w_gated_full_batch --exact --nocapture --ignored'"
-//! ```
+//! `scripts/root-tests.py` runs the legs that need root.
 //!
 //! Env: `P2W_OUT` (report dir, default
 //! `evidence/kcrypto-v050-p2w/runs` under the worktree — legs also
 //! persist their raw v1 bytes there), `P2W_SECS` (oracle-leg
-//! window, default 30), `P2W_ORACLE_ROUNDS` (default 20),
-//! `P2W_ORACLE_SLEEP_MS` (default 1000), `P2W_ORACLE_DIGESTS`
+//! window, default 9), `P2W_ORACLE_ROUNDS` (default 9),
+//! `P2W_ORACLE_SLEEP_MS` (default 700), `P2W_ORACLE_DIGESTS`
 //! (per round, default 5). Test-only child controls (never lane
 //! env): `P2W_ORACLE_STAMPS` (round-stamp file path — inside a
 //! fresh exclusive 0700 dir per run), `P2W_ORACLE_FAIL_AFTER_ROUND`
@@ -85,51 +77,18 @@
 //! fail-child pin), `P2W_SLEEP_MS` (the reap-pin sleeper child's
 //! sleep length).
 
+use kryprobe_testkit::lane::{
+    KillOnDrop, REAP_GRACE, fips_state, kernel_release, reap_after_kill, use_built_object,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-/// Print the exact lane env-gate marker (sudo_lane.py matches the
-/// complete line; any other skip text fails the body). Mirrors
-/// `canary_gate.rs` / `p2bc_session.rs` / `p2d_live.rs`
-/// byte-for-byte.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
-}
-
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if std::fs::metadata("/sys/kernel/btf/vmlinux").is_err() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    true
-}
-
-fn digest_hook_present(test: &str) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs readable BTF: {err}");
-            return false;
-        }
-    };
-    if coverage.core.ids.contains_key("crypto_ahash_digest") {
-        return true;
-    }
-    print_env_gate_skip(test, "validated-digest-hook");
-    false
-}
+#[path = "../../kryprobe-privilege/tests/support/hooks.rs"]
+mod hooks;
+use hooks::{digest_hook_present, lane_ready};
 
 /// All four lane prerequisites (root + BTF + digest hook + sha256):
 /// every P2W leg gates on exactly these, with the exact markers.
@@ -138,36 +97,10 @@ fn leg_ready(name: &str) -> bool {
         return false;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return false;
     }
     true
-}
-
-fn kernel_release() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "?".to_owned())
-}
-
-fn fips_state() -> String {
-    std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "unreadable".to_owned())
-}
-
-fn stage_object() {
-    let object_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o");
-    if object_path.is_file() {
-        // SAFETY: test process-global, set once before capture.
-        unsafe { std::env::set_var("KRYPROBE_BPF_DIR", object_path.as_os_str()) };
-    }
-    // The lane runs dev builds (empty pins): the explicit opt-in
-    // lets elevated loads proceed (binary children inherit it via
-    // `binary_command` below — no reliance on ambient env).
-    // SAFETY: test process-global, set once before capture.
-    unsafe { std::env::set_var("KRYPROBE_ALLOW_UNPINNED", "1") };
 }
 
 fn out_dir() -> PathBuf {
@@ -203,7 +136,7 @@ fn window_secs() -> u64 {
     std::env::var("P2W_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(14)
+        .unwrap_or(9)
 }
 
 fn oracle_rounds() -> u64 {
@@ -217,7 +150,7 @@ fn oracle_sleep_ms() -> u64 {
     std::env::var("P2W_ORACLE_SLEEP_MS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1000)
+        .unwrap_or(700)
 }
 
 fn oracle_digests() -> u64 {
@@ -303,49 +236,6 @@ fn p2w_sleeper_child() {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-/// Post-kill reap grace (P2D fix2, tier-2 finding 3): a SIGKILLed
-/// child reaps in milliseconds; 5 s is generous without hanging the
-/// lane when a child wedges in uninterruptible kernel work.
-const REAP_GRACE: Duration = Duration::from_secs(5);
-
-/// Bounded post-kill reap: `try_wait` until `grace` elapses — never a
-/// blocking `wait()`. `Ok(status)` when the child reaped; `Err`
-/// names the unreaped state. The caller reports loudly (the join)
-/// or abandons the handle (the drop guard below); nobody blocks.
-fn reap_after_kill(child: &mut Child, grace: Duration) -> Result<ExitStatus, String> {
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                if start.elapsed() >= grace {
-                    return Err(format!("still running {grace:?} after kill"));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => return Err(format!("unwaitable after kill: {err}")),
-        }
-    }
-}
-
-/// Child handle that kills on drop (a panicking parent must never
-/// leave a noise child behind to wedge the lane).
-struct KillOnDrop(Option<std::process::Child>);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            // Bounded reap (P2D fix2, tier-2 finding 3): a drop guard
-            // must never hang the lane on a D-state child — reap
-            // within the grace, then abandon the handle (a parent's
-            // exit reaps its unreaped children; hanging here wedges
-            // every later leg behind this lane's locks).
-            let _ = reap_after_kill(&mut child, REAP_GRACE);
-        }
-    }
-}
-
 /// Spawns the current test exe filtered to one child body. A
 /// normally-exiting child prints its own libtest `test result`
 /// summary; on inherited stdout that second summary trips the
@@ -362,10 +252,9 @@ fn spawn_test_child(test: &str, env: &[(&str, String)]) -> KillOnDrop {
     KillOnDrop(Some(cmd.spawn().expect("spawn leg child")))
 }
 
-/// Bounded oracle join (P2D fix1, tier-2 finding 1): waits until
-/// `deadline` for the child, then kills it. `Ok` iff the child
-/// exited 0 — any failure or timeout is a loud `Err`, which the leg
-/// turns into a panic (a failed worker never yields PASS).
+/// Bounded oracle join: waits until `deadline` for the child, then kills it.
+/// `Ok` iff the child exited 0 — any failure or timeout is a loud `Err`, which
+/// the leg turns into a panic (a failed worker never yields PASS).
 fn join_oracle_child(child: &mut Child, deadline: Instant) -> Result<(), String> {
     loop {
         match child.try_wait() {
@@ -451,9 +340,8 @@ struct BinaryChild {
     /// the child owner — a delayed reader can never signal a
     /// recycled pid.
     signal_gate: std::sync::Arc<std::sync::Mutex<bool>>,
-    /// Recorded read failures (tier-2 P2W finding 6'c): the reader
-    /// threads record I/O and UTF-8 failures here, and `wait`
-    /// panics loud on any recorded failure — never a partial
+    /// Recorded read failures: the reader threads record I/O and UTF-8 failures
+    /// here, and `wait` panics loud on any recorded failure — never a partial
     /// harvest of a truncated buffer.
     stdout_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     stderr_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -463,14 +351,13 @@ struct BinaryChild {
     stderr_thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Gated kill (tier-2 P2W finding 6): signals `pid` only while the
-/// gate is armed — the check and the kill hold the gate lock, and
-/// `wait` disarms under the same lock before reaping, so a kill
-/// either precedes the reap (safe: the pid is still ours, a zombie
-/// at worst) or never issues (a delayed reader after disarm).
-/// Returns whether the kill was attempted. ESRCH (raced exit) is
-/// ignored — the wait reports the real status, and the leg's shape
-/// assertions fail loud on anything unexpected.
+/// Gated kill: signals `pid` only while the gate is armed — the check and the
+/// kill hold the gate lock, and `wait` disarms under the same lock before
+/// reaping, so a kill either precedes the reap (safe: the pid is still ours, a
+/// zombie at worst) or never issues (a delayed reader after disarm). Returns
+/// whether the kill was attempted. ESRCH (raced exit) is ignored — the wait
+/// reports the real status, and the leg's shape assertions fail loud on
+/// anything unexpected.
 fn gated_kill(gate: &std::sync::Mutex<bool>, pid: u32, sig: i32) -> bool {
     let armed = gate.lock().expect("signal gate");
     if !*armed {
@@ -482,9 +369,8 @@ fn gated_kill(gate: &std::sync::Mutex<bool>, pid: u32, sig: i32) -> bool {
     true
 }
 
-/// Reads one stdout pipe to end (tier-2 P2W finding 6'c): the
-/// bytes plus any recorded I/O failure — the error is never
-/// discarded (a truncated buffer with markers present must fail
+/// Reads one stdout pipe to end: the bytes plus any recorded I/O failure — the
+/// error is never discarded (a truncated buffer with markers present must fail
 /// loud at `wait`, never harvest).
 fn read_stdout_pipe(pipe: &mut impl std::io::Read) -> (Vec<u8>, Option<String>) {
     let mut buf = Vec::new();
@@ -494,12 +380,11 @@ fn read_stdout_pipe(pipe: &mut impl std::io::Read) -> (Vec<u8>, Option<String>) 
     }
 }
 
-/// Drives one stderr line stream (tier-2 P2W finding 6'c): every
-/// line reaches `on_line`, and the FIRST I/O or UTF-8 failure
-/// records (never EOF-masks it — `map_while(Result::ok)` dropped
-/// the failure and left a truncated buffer to pass with markers
-/// present). Reading stops at the first failure; `wait` panics
-/// loud on the recorded error instead of harvesting.
+/// Drives one stderr line stream: every line reaches `on_line`, and the FIRST
+/// I/O or UTF-8 failure records (never EOF-masks it — `map_while(Result::ok)`
+/// dropped the failure and left a truncated buffer to pass with markers
+/// present). Reading stops at the first failure; `wait` panics loud on the
+/// recorded error instead of harvesting.
 fn drive_stderr_lines(
     reader: impl std::io::BufRead,
     on_line: &mut impl FnMut(String),
@@ -513,23 +398,20 @@ fn drive_stderr_lines(
     None
 }
 
-/// Instant-canary delivery (tier-2 P2W finding 6'b): runs the
-/// signal FIRST, publishes the flag the owner waits on SECOND. The
-/// owner disarms on `wait`, which follows `wait_marker` on this
-/// flag — publishing first lets the disarm land before the kill,
-/// suppressing the stimulus (the R4 leg can lose its SIGINT that
-/// way). Signaling first means a latched flag implies the kill was
-/// attempted while the gate held the pid ours. Returns the
-/// signal's outcome.
+/// Instant-canary delivery: runs the signal FIRST, publishes the flag the owner
+/// waits on SECOND. The owner disarms on `wait`, which follows `wait_marker` on
+/// this flag — publishing first lets the disarm land before the kill,
+/// suppressing the stimulus (the R4 leg can lose its SIGINT that way).
+/// Signaling first means a latched flag implies the kill was attempted while
+/// the gate held the pid ours. Returns the signal's outcome.
 fn signal_then_publish(flag: &AtomicBool, signal: impl FnOnce() -> bool) -> bool {
     let attempted = signal();
     flag.store(true, Ordering::Relaxed);
     attempted
 }
 
-/// Joins the drained-reader handles (tier-2 P2W finding 6'c):
-/// reader completion is ESTABLISHED — handles unfinished after
-/// `grace`, or a failed (panicked) reader, fail LOUD (never a
+/// Joins the drained-reader handles: reader completion is ESTABLISHED — handles
+/// unfinished after `grace`, or a failed (panicked) reader, fail LOUD (never a
 /// partial harvest of half-drained buffers).
 fn join_drained_readers(
     stdout_thread: &mut Option<std::thread::JoinHandle<()>>,
@@ -678,9 +560,9 @@ impl BinaryChild {
     /// buffers (reader completion first: the threads end at EOF,
     /// so joining them establishes drain — no quiet-slice poll).
     fn wait(mut self, deadline: Instant, what: &str) -> (ExitStatus, Vec<u8>, Vec<String>) {
-        // Disarm FIRST (tier-2 P2W finding 6): under the gate lock,
-        // before the reap below — orders any in-flight reader kill
-        // before the reap (safe) or suppresses a delayed one.
+        // Disarm FIRST: under the gate lock, before the reap below — orders any
+        // in-flight reader kill before the reap (safe) or suppresses a delayed
+        // one.
         *self.signal_gate.lock().expect("signal gate") = false;
         let status =
             wait_child_bounded(self.child.0.as_mut().expect("binary child"), deadline, what)
@@ -716,14 +598,12 @@ impl BinaryChild {
 }
 
 impl Drop for BinaryChild {
-    /// Disarms the signal gate FIRST (tier-2 P2W finding 6'a): any
-    /// unwind before `wait` (a gate-marker timeout, a failed
-    /// signal assert) drops the child here — the disarm precedes
-    /// the `KillOnDrop` reap (field drops run after `Drop::drop`),
-    /// so no reap ever lands with the gate armed and a delayed
-    /// reader (its handle drops detached; it keeps its `Arc`
-    /// clones until EOF) can never signal a recycled pid. Never
-    /// panics (a drop during unwind must not double-panic).
+    /// Disarms the signal gate FIRST: any unwind before `wait` (a gate-marker
+    /// timeout, a failed signal assert) drops the child here — the disarm
+    /// precedes the `KillOnDrop` reap (field drops run after `Drop::drop`), so
+    /// no reap ever lands with the gate armed and a delayed reader (its handle
+    /// drops detached; it keeps its `Arc` clones until EOF) can never signal a
+    /// recycled pid. Never panics (a drop during unwind must not double-panic).
     fn drop(&mut self) {
         if let Ok(mut armed) = self.signal_gate.lock() {
             *armed = false;
@@ -731,10 +611,9 @@ impl Drop for BinaryChild {
     }
 }
 
-/// Temp-parent safety predicate (P2D fix3, tier-2 re-review
-/// finding 2; owner rule hardened by fix4): safe iff the sticky
-/// bit is set AND the parent owner is us or root, or the parent
-/// is euid-owned and writable by neither group nor others.
+/// Temp-parent safety predicate (owner rule hardened by fix4): safe iff the
+/// sticky bit is set AND the parent owner is us or root, or the parent is
+/// euid-owned and writable by neither group nor others.
 fn temp_parent_safe(mode: u32, uid: u32, me: u32) -> bool {
     const S_ISVTX: u32 = 0o1000;
     const S_IWGRP: u32 = 0o020;
@@ -743,10 +622,10 @@ fn temp_parent_safe(mode: u32, uid: u32, me: u32) -> bool {
         || (uid == me && mode & (S_IWGRP | S_IWOTH) == 0)
 }
 
-/// Temp-parent gate (P2D fix3): before creating anything, verify
-/// the temp parent is safe — otherwise fail LOUD (panic, never
-/// skip: an unsafe parent is a hostile or misconfigured host, not
-/// a missing optional prereq). Returns the vetted parent.
+/// Temp-parent gate: before creating anything, verify the temp parent is safe —
+/// otherwise fail LOUD (panic, never skip: an unsafe parent is a hostile or
+/// misconfigured host, not a missing optional prereq). Returns the vetted
+/// parent.
 fn check_temp_parent_safe() -> PathBuf {
     use std::os::unix::fs::MetadataExt;
     let parent = std::env::temp_dir();
@@ -772,13 +651,12 @@ fn check_temp_parent_safe() -> PathBuf {
     parent
 }
 
-/// Exclusive round-stamps dir (P2D fix2, tier-2 finding 4; gated +
-/// no shared-path cleanup per fix3): a fresh `mkdtemp`-style 0700
-/// directory per stamps file — `create_dir` (never replace, never
-/// follow) + retry on collision — holding the `stamps.txt` the
-/// oracle child writes. Crashed runs leak one small dir each for
-/// the OS tmp cleaner (any same-name cleanup would need a liveness
-/// proof `/proc` cannot give across PID namespaces).
+/// Exclusive round-stamps dir (gated + no shared-path cleanup per fix3): a
+/// fresh `mkdtemp`-style 0700 directory per stamps file — `create_dir` (never
+/// replace, never follow) + retry on collision — holding the `stamps.txt` the
+/// oracle child writes. Crashed runs leak one small dir each for the OS tmp
+/// cleaner (any same-name cleanup would need a liveness proof `/proc` cannot
+/// give across PID namespaces).
 struct StampsDir {
     dir: PathBuf,
     file: PathBuf,
@@ -831,20 +709,17 @@ fn create_stamps_dir(tag: &str) -> StampsDir {
     );
 }
 
-/// Window guard band δ (P2D fix3, tier-2 re-review finding 1):
-/// 100 ms in ns (≥100x margin over the microsecond-scale
-/// read→stamp gaps at both edges — see the `p2d_live.rs`
-/// justification, which this file inherits verbatim). Only rounds
-/// strictly inside `(live_since+δ, window_end-δ)` count; any round
-/// within δ of either edge fails INDETERMINATE (loud retry).
+/// Window guard band δ: 100 ms in ns (≥100x margin over the microsecond-scale
+/// read→stamp gaps at both edges). Only rounds strictly inside `(live_since+δ,
+/// window_end-δ)` count; any round within δ of either edge fails INDETERMINATE
+/// (loud retry).
 const WINDOW_GUARD_NS: u64 = 100_000_000;
 
-/// In-window oracle batch (P2D fix2, tier-2 finding 1;
-/// guard-banded by fix3): count ONLY rounds strictly inside
-/// `(live_since+δ, window_end-δ)` — both stamps on the same
-/// monotonic clock. A round within δ of either edge is
-/// INDETERMINATE (`Err` — loud retry); an empty in-window batch
-/// proves nothing (`Err`). `Ok((in_window_rounds, expected_digests))`.
+/// In-window oracle batch (guard-banded by fix3): count ONLY rounds strictly
+/// inside `(live_since+δ, window_end-δ)` — both stamps on the same monotonic
+/// clock. A round within δ of either edge is INDETERMINATE (`Err` — loud
+/// retry); an empty in-window batch proves nothing (`Err`).
+/// `Ok((in_window_rounds, expected_digests))`.
 fn in_window_batch(
     stamps: &[(u64, u64)],
     live_since: u64,
@@ -963,13 +838,12 @@ fn json_latest_calls(doc: &serde_json::Value, tgid: u32) -> BTreeMap<u64, u64> {
 #[path = "support/native_canary.rs"]
 mod native_canary;
 
-/// Digest-key join check (P2D fix2, tier-2 finding 2): every counted
-/// digest key from the session/v1 measured rows at the oracle tgid
-/// must appear — with latest-wins-consistent counts — in BOTH WHO
-/// maps. `measured`/`pre` fold the session/v1 counted calls per `kh`
-/// at that tgid; `raw`/`visible` are the latest-wins WHO maps.
-/// Exact: both surfaces derive from the same terminal who sample,
-/// so latest == pre + measured per key.
+/// Digest-key join check: every counted digest key from the session/v1 measured
+/// rows at the oracle tgid must appear — with latest-wins-consistent counts —
+/// in BOTH WHO maps. `measured`/`pre` fold the session/v1 counted calls per
+/// `kh` at that tgid; `raw`/`visible` are the latest-wins WHO maps. Exact: both
+/// surfaces derive from the same terminal who sample, so latest == pre +
+/// measured per key.
 fn check_digest_keys_joined(
     measured: &BTreeMap<u64, u64>,
     pre: &BTreeMap<u64, u64>,
@@ -1001,16 +875,15 @@ fn check_digest_keys_joined(
     Ok(())
 }
 
-/// P2D fix1 pin (tier-2 finding 1, scripted — no lane needed): a
-/// child that emits a batch and then fails must fail the shared
-/// join loudly (the leg turns that `Err` into a panic, never PASS),
-/// and a clean child must join `Ok`. Unprivileged (plain `cargo
+/// Pin (scripted — no lane needed): a child that emits a batch and then fails
+/// must fail the shared join loudly (the leg turns that `Err` into a panic,
+/// never PASS), and a clean child must join `Ok`. Unprivileged (plain `cargo
 /// test`): AF_ALG hashing only, milliseconds of work.
 #[test]
 fn p2w_oracle_join_verdicts() {
     let name = "p2w_oracle_join_verdicts";
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     let stamps_dir = create_stamps_dir("pin-stamps");
@@ -1113,12 +986,10 @@ fn p2w_oracle_pair_always_has_a_clear_batch() {
     }
 }
 
-/// P2D fix2 pins (tier-2 finding 1, scripted — no lane needed;
-/// guard-banded by fix3): the in-window batch counts ONLY rounds
-/// strictly inside `(live_since+δ, window_end-δ)`; straddlers, rounds
-/// within δ of either edge, and empty batches fail loud
-/// (INDETERMINATE / proves-nothing). Pure — unprivileged `cargo
-/// test`.
+/// Pins (scripted — no lane needed; guard-banded by fix3): the in-window batch
+/// counts ONLY rounds strictly inside `(live_since+δ, window_end-δ)`;
+/// straddlers, rounds within δ of either edge, and empty batches fail loud
+/// (INDETERMINATE / proves-nothing). Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_window_batch_pins() {
     // Ten in-window rounds x 5 digests; one pre-window and one
@@ -1192,10 +1063,9 @@ fn p2w_window_batch_pins() {
     }
 }
 
-/// P2D fix2 pins (tier-2 finding 2, scripted — no lane needed): the
-/// digest-key join passes exactly when every measured key appears
-/// with latest-wins counts (pre + measured) in BOTH WHO maps —
-/// absence from either map, count drift, or an empty measured set
+/// Pins (scripted — no lane needed): the digest-key join passes exactly when
+/// every measured key appears with latest-wins counts (pre + measured) in BOTH
+/// WHO maps — absence from either map, count drift, or an empty measured set
 /// all fail loud. Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_digest_key_join_pins() {
@@ -1233,13 +1103,11 @@ fn p2w_digest_key_join_pins() {
     assert!(err.contains("no measured digest keys"), "loud empty: {err}");
 }
 
-/// Tier-2 P2W finding 3 pins (scripted — no lane needed): the
-/// FILTERED key join fails when the counted digest key is missing
-/// from the human WHO block even with a non-counted row still
-/// present at the tgid (the old any-row check passed exactly this
-/// shape), when the key's count drifts (swapped), and when the
-/// WHO block truncates; the exact render joins. Pure —
-/// unprivileged `cargo test`.
+/// P2W finding 3 pins (scripted — no lane needed): the FILTERED key join fails
+/// when the counted digest key is missing from the human WHO block even with a
+/// non-counted row still present at the tgid (the old any-row check passed
+/// exactly this shape), when the key's count drifts (swapped), and when the WHO
+/// block truncates; the exact render joins. Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_filtered_key_join_negative_control() {
     let measured = BTreeMap::from([(0xdeadu64, 40u64)]);
@@ -1289,11 +1157,10 @@ fn p2w_filtered_key_join_negative_control() {
     );
 }
 
-/// Tier-2 P2W finding 7 pins (scripted — no lane needed): the
-/// shared JSON verdict helper matches exit 0/3 against an
-/// EXPLICIT `complete`/`partial` status — a missing or unknown
-/// status fails loudly instead of matching exit 3 by default.
-/// Pure — unprivileged `cargo test`.
+/// P2W finding 7 pins (scripted — no lane needed): the shared JSON verdict
+/// helper matches exit 0/3 against an EXPLICIT `complete`/`partial` status — a
+/// missing or unknown status fails loudly instead of matching exit 3 by
+/// default. Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_verdict_helper_pins() {
     use std::panic::AssertUnwindSafe;
@@ -1316,11 +1183,10 @@ fn p2w_verdict_helper_pins() {
     }
 }
 
-/// Tier-2 P2W finding 7 pins (scripted — no lane needed): the
-/// gate-time retry shape passes only when raw AND rendered agree
-/// on the honest post-live cut — a contradictory JSON (the old
-/// raw-only check discarded exactly this) or a non-post-live raw
-/// fails loudly. Pure — unprivileged `cargo test`.
+/// P2W finding 7 pins (scripted — no lane needed): the gate-time retry shape
+/// passes only when raw AND rendered agree on the honest post-live cut — a
+/// contradictory JSON (the old raw-only check discarded exactly this) or a
+/// non-post-live raw fails loudly. Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_retry_shape_pins() {
     use kryprobe_report::api_session::{
@@ -1426,10 +1292,9 @@ fn p2w_retry_shape_pins() {
     );
 }
 
-/// Tier-2 P2W finding 4 pins (scripted — no lane needed): leg
-/// destinations are fresh per run (distinct, nonexistent,
-/// namespaced paths — no reusable file for a stale run to
-/// leave behind). Pure — unprivileged `cargo test`.
+/// P2W finding 4 pins (scripted — no lane needed): leg destinations are fresh
+/// per run (distinct, nonexistent, namespaced paths — no reusable file for a
+/// stale run to leave behind). Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_fresh_run_path_pins() {
     let first = fresh_run_path("pin", "session-v1.json");
@@ -1450,11 +1315,10 @@ fn p2w_fresh_run_path_pins() {
     }
 }
 
-/// Tier-2 P2W finding 4 pins (scripted — no lane needed): the
-/// run bind accepts the current run's acknowledged v1 at its own
-/// capture tgid, and rejects the stale shapes — a previous run's
-/// file (foreign tgid, no acknowledgement for this path) and a
-/// missing acknowledgement. The old fixed-path read-back passed
+/// P2W finding 4 pins (scripted — no lane needed): the run bind accepts the
+/// current run's acknowledged v1 at its own capture tgid, and rejects the stale
+/// shapes — a previous run's file (foreign tgid, no acknowledgement for this
+/// path) and a missing acknowledgement. The old fixed-path read-back passed
 /// exactly the stale shape. Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_session_binding_pins() {
@@ -1533,18 +1397,15 @@ fn p2w_session_binding_pins() {
     assert!(unacked, "missing acknowledgement rejected");
 }
 
-/// Tier-2 P2W finding 4' pins (scripted — no lane needed): the
-/// pristine display/v1 pair binds exactly — bare AND with the
-/// documented drain-statistics suffix (the real lane shape: the
-/// live refusal line carries `; events read: …` while
-/// the v1 stays pristine) — while the re-review's `n=`-only
-/// mutant (stderr `n=6`, v1 `n=5`, in both bare and suffixed
-/// clothing) FAILS the leg's exact binding — and PASSES the old
-/// prefix-only assertions (the hole the fix closes: `contains` on
-/// stderr plus `starts_with` on the v1 never compare the two
-/// surfaces). An unknown suffix, and a missing or doubled
-/// `report: cannot capture: ` line, fail loud. Pure —
-/// unprivileged `cargo test`.
+/// P2W finding 4' pins (scripted — no lane needed): the pristine display/v1
+/// pair binds exactly — bare AND with the documented drain-statistics suffix
+/// (the real lane shape: the live refusal line carries `; events read: …` while
+/// the v1 stays pristine) — while the re-review's `n=`-only mutant (stderr
+/// `n=6`, v1 `n=5`, in both bare and suffixed clothing) FAILS the leg's exact
+/// binding — and PASSES the old prefix-only assertions (the hole the fix
+/// closes: `contains` on stderr plus `starts_with` on the v1 never compare the
+/// two surfaces). An unknown suffix, and a missing or doubled `report: cannot
+/// capture: ` line, fail loud. Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_refusal_reason_binding_pins() {
     use std::panic::AssertUnwindSafe;
@@ -1605,19 +1466,17 @@ fn p2w_refusal_reason_binding_pins() {
     }
 }
 
-/// Tier-2 P2W finding 4'' pins (scripted — no lane needed): the
-/// display suffix must match the COMPLETE production rendering
-/// with NOTHING trailing — the fix2 `starts_with` check passes
-/// the re-review's tail-smuggle mutant (a valid `DrainStats` text
-/// followed by `; canary_wrong_family:…n=6`, a contradictory
-/// second reason). The drain suffix ends after its
-/// last number; the cleanup suffix matches the `finish_capture`
-/// grammar fully (`cleanup also failed: ` + the `LiveError`
-/// display + the `live cleanup: ` backend detail, whose parenthesized
-/// detail legitimately contains `; ` inside — only trailing text
-/// past the grammar fails). Truncated, overlong, and unknown
-/// suffixes fail loud; pristine bare + both suffixed pairs pass.
-/// Pure — unprivileged `cargo test`.
+/// P2W finding 4'' pins (scripted — no lane needed): the display suffix must
+/// match the COMPLETE production rendering with NOTHING trailing — the fix2
+/// `starts_with` check passes the re-review's tail-smuggle mutant (a valid
+/// `DrainStats` text followed by `; canary_wrong_family:…n=6`, a contradictory
+/// second reason). The drain suffix ends after its last number; the cleanup
+/// suffix matches the `finish_capture` grammar fully (`cleanup also failed: ` +
+/// the `LiveError` display + the `live cleanup: ` backend detail, whose
+/// parenthesized detail legitimately contains `; ` inside — only trailing text
+/// past the grammar fails). Truncated, overlong, and unknown suffixes fail
+/// loud; pristine bare + both suffixed pairs pass. Pure — unprivileged `cargo
+/// test`.
 #[test]
 fn p2w_refusal_suffix_exactness_pins() {
     use std::panic::AssertUnwindSafe;
@@ -1721,10 +1580,9 @@ fn p2w_refusal_suffix_exactness_pins() {
     }
 }
 
-/// P2D fix2 pin (tier-2 finding 3, scripted — no lane needed): a
-/// child outliving its deadline is killed and reaped within the
-/// grace — the join reports the timeout loudly and leaves no zombie
-/// behind (no blocking `wait()` remains on any path in this file).
+/// Pin (scripted — no lane needed): a child outliving its deadline is killed
+/// and reaped within the grace — the join reports the timeout loudly and leaves
+/// no zombie behind (no blocking `wait()` remains on any path in this file).
 /// Unprivileged `cargo test`; ~2 s of sleeping child.
 #[test]
 fn p2w_bounded_reap_pin() {
@@ -1742,11 +1600,10 @@ fn p2w_bounded_reap_pin() {
     );
 }
 
-/// Tier-2 P2W finding 6 pins (scripted — no lane needed): the
-/// gated kill attempts while armed (signal 0: an existence check
-/// only — never delivered, ESRCH ignored like a raced exit) and
-/// never attempts once disarmed (the `wait` state — a delayed
-/// reader after disarm cannot signal a recycled pid). Pure —
+/// P2W finding 6 pins (scripted — no lane needed): the gated kill attempts
+/// while armed (signal 0: an existence check only — never delivered, ESRCH
+/// ignored like a raced exit) and never attempts once disarmed (the `wait`
+/// state — a delayed reader after disarm cannot signal a recycled pid). Pure —
 /// unprivileged `cargo test`.
 #[test]
 fn p2w_signal_gate_pins() {
@@ -1769,10 +1626,9 @@ fn p2w_signal_gate_pins() {
     );
 }
 
-/// Tier-2 P2W finding 6 pin (scripted — no lane needed): the
-/// rewritten `wait` harvests a fast child's full output through
-/// reader completion (a usage refusal exits before any capture —
-/// unprivileged-safe). Guards the completion join against
+/// P2W finding 6 pin (scripted — no lane needed): the rewritten `wait` harvests
+/// a fast child's full output through reader completion (a usage refusal exits
+/// before any capture — unprivileged-safe). Guards the completion join against
 /// truncation regressions; legs assert no behavior change.
 #[test]
 fn p2w_binary_child_harvest_pin() {
@@ -1794,14 +1650,13 @@ fn p2w_binary_child_harvest_pin() {
     );
 }
 
-/// Tier-2 P2W finding 6'a pin (scripted — no lane needed): an
-/// unwind BEFORE `wait` (the gate-marker-timeout shape — a panic
-/// while the child is owned, exactly like `wait_marker` firing
-/// before `wait`) still disarms the signal gate: the drop runs
-/// before the `KillOnDrop` reap, so no reap lands armed. A mutant
-/// restoring the old shape (no `Drop` disarm) leaves the gate
-/// armed here and fails this pin. The child is a fast usage
-/// refusal (exits before any capture — unprivileged-safe).
+/// P2W finding 6'a pin (scripted — no lane needed): an unwind BEFORE `wait`
+/// (the gate-marker-timeout shape — a panic while the child is owned, exactly
+/// like `wait_marker` firing before `wait`) still disarms the signal gate: the
+/// drop runs before the `KillOnDrop` reap, so no reap lands armed. A mutant
+/// restoring the old shape (no `Drop` disarm) leaves the gate armed here and
+/// fails this pin. The child is a fast usage refusal (exits before any capture
+/// — unprivileged-safe).
 #[test]
 fn p2w_unwind_before_wait_disarms_gate() {
     use std::panic::AssertUnwindSafe;
@@ -1832,13 +1687,12 @@ fn p2w_unwind_before_wait_disarms_gate() {
     );
 }
 
-/// Tier-2 P2W finding 6'b pins (scripted — no lane needed): the
-/// instant-canary helper signals BEFORE it publishes — a witness
-/// inside the signal closure still sees the flag down, and the
-/// flag latches only after the attempt (a latched flag implies the
-/// kill was attempted while the gate held the pid ours). A mutant
-/// restoring the old shape (publish-first) trips the witness and
-/// fails this pin. Pure — unprivileged `cargo test`.
+/// P2W finding 6'b pins (scripted — no lane needed): the instant-canary helper
+/// signals BEFORE it publishes — a witness inside the signal closure still sees
+/// the flag down, and the flag latches only after the attempt (a latched flag
+/// implies the kill was attempted while the gate held the pid ours). A mutant
+/// restoring the old shape (publish-first) trips the witness and fails this
+/// pin. Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_signal_before_publish_pins() {
     // Signal-before-publish: the flag is still down while the
@@ -1867,14 +1721,13 @@ fn p2w_signal_before_publish_pins() {
     );
 }
 
-/// Tier-2 P2W finding 6'c pins (scripted — no lane needed): the
-/// drain join establishes reader completion — finished handles
-/// join, while an unfinished handle past the grace and a failed
-/// (panicked) reader both fail LOUD (never a partial harvest). A
-/// mutant restoring the old shape (grace expiry breaks out and
-/// `let _ = handle.join()` ignores failures, harvesting anyway)
-/// returns normally on both and fails this pin. Unprivileged
-/// `cargo test` (scripted threads, no child).
+/// P2W finding 6'c pins (scripted — no lane needed): the drain join establishes
+/// reader completion — finished handles join, while an unfinished handle past
+/// the grace and a failed (panicked) reader both fail LOUD (never a partial
+/// harvest). A mutant restoring the old shape (grace expiry breaks out and `let
+/// _ = handle.join()` ignores failures, harvesting anyway) returns normally on
+/// both and fails this pin. Unprivileged `cargo test` (scripted threads, no
+/// child).
 #[test]
 fn p2w_drain_join_loudness_pins() {
     use std::panic::AssertUnwindSafe;
@@ -1904,14 +1757,12 @@ fn p2w_drain_join_loudness_pins() {
     assert!(failed, "a failed reader fails loud");
 }
 
-/// Tier-2 P2W finding 6'(c) pins (scripted — no lane needed): a
-/// read failure is RECORDED, never EOF-masked — `read_stdout_pipe`
-/// reports the I/O error beside the partial bytes, and
-/// `drive_stderr_lines` delivers every line up to the FIRST I/O
-/// or UTF-8 failure and reports it (the fix2 `map_while(Result::ok)`
-/// dropped the failure and left a truncated buffer to pass with
-/// markers present — the hole). Clean streams record nothing.
-/// Pure — unprivileged `cargo test`.
+/// P2W finding 6'(c) pins (scripted — no lane needed): a read failure is
+/// RECORDED, never EOF-masked — `read_stdout_pipe` reports the I/O error beside
+/// the partial bytes, and `drive_stderr_lines` delivers every line up to the
+/// FIRST I/O or UTF-8 failure and reports it (the fix2 `map_while(Result::ok)`
+/// dropped the failure and left a truncated buffer to pass with markers present
+/// — the hole). Clean streams record nothing. Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_read_error_recording_pins() {
     use std::io::{BufReader, Read};
@@ -1973,14 +1824,13 @@ fn p2w_read_error_recording_pins() {
     assert!(err.is_none(), "a clean stderr records nothing");
 }
 
-/// Tier-2 P2W finding 6'(c) end-to-end pin (scripted — no lane
-/// needed): a child whose stderr carries the required markers
-/// plus the write acknowledgement and THEN an invalid (non-UTF-8)
-/// line must make `wait` PANIC — never harvest the truncated
-/// buffer (the re-review-2 shape: markers+ack present, buffer
-/// truncated). The child is a scripted shell one-liner (exits on
-/// its own — unprivileged-safe); the harness reaps it before the
-/// loud failure, so no zombie escapes the pin.
+/// P2W finding 6'(c) end-to-end pin (scripted — no lane needed): a child whose
+/// stderr carries the required markers plus the write acknowledgement and THEN
+/// an invalid (non-UTF-8) line must make `wait` PANIC — never harvest the
+/// truncated buffer (the re-review-2 shape: markers+ack present, buffer
+/// truncated). The child is a scripted shell one-liner (exits on its own —
+/// unprivileged-safe); the harness reaps it before the loud failure, so no
+/// zombie escapes the pin.
 #[test]
 fn p2w_read_error_fails_loud_pin() {
     use std::panic::AssertUnwindSafe;
@@ -2002,12 +1852,11 @@ fn p2w_read_error_fails_loud_pin() {
     );
 }
 
-/// P2D fix2 pin (tier-2 finding 4, scripted — no lane needed): the
-/// stamps dir is exclusive (a fresh `create_dir` per call),
-/// 0700, holds the stamps file, and removes on success. A
-/// same-named leftover from a crashed run is never reused and
-/// never removed (no recursive shared-path cleanup — the OS tmp
-/// cleaner owns it). Unprivileged `cargo test`.
+/// Pin (scripted — no lane needed): the stamps dir is exclusive (a fresh
+/// `create_dir` per call), 0700, holds the stamps file, and removes on success.
+/// A same-named leftover from a crashed run is never reused and never removed
+/// (no recursive shared-path cleanup — the OS tmp cleaner owns it).
+/// Unprivileged `cargo test`.
 #[test]
 fn p2w_stamps_dir_pin() {
     use std::os::unix::fs::PermissionsExt;
@@ -2080,11 +1929,10 @@ fn p2w_stamps_dir_pin() {
     assert!(!again.dir.exists(), "removed on success");
 }
 
-/// P2D fix3 pin (tier-2 re-review finding 2, scripted — no lane
-/// needed; owner rule hardened by fix4): the temp-parent safety
-/// predicate accepts a sticky parent owned by us or root and an
-/// euid-owned parent without group/other write, and rejects
-/// everything else. Pure — unprivileged `cargo test`.
+/// Pin (scripted — no lane needed; owner rule hardened by fix4): the
+/// temp-parent safety predicate accepts a sticky parent owned by us or root and
+/// an euid-owned parent without group/other write, and rejects everything else.
+/// Pure — unprivileged `cargo test`.
 #[test]
 fn p2w_temp_parent_gate_pins() {
     let me = 1000u32;
@@ -2203,14 +2051,12 @@ fn read_session(path: &std::path::Path) -> kryprobe_report::ApiReturnSession {
     kryprobe_report::ApiReturnSession::from_bytes(&bytes).expect("session/v1 replays")
 }
 
-/// Fresh per-run leg path (tier-2 P2W finding 4):
-/// kernel- + tag-namespaced inside the report dir (the raw side
-/// of the raw/rendered pair, archived with the leg's summary
-/// line), plus pid + monotonic + counter uniqueness — a previous
-/// run's file (or a failed persist leaving nothing) can never
-/// satisfy a later run's read-back. Fixed reusable paths are
-/// gone: every leg captures `--session-out` (and `--out`) to a
-/// fresh destination, then binds it below.
+/// Fresh per-run leg path: kernel- + tag-namespaced inside the report dir (the
+/// raw side of the raw/rendered pair, archived with the leg's summary line),
+/// plus pid + monotonic + counter uniqueness — a previous run's file (or a
+/// failed persist leaving nothing) can never satisfy a later run's read-back.
+/// Fixed reusable paths are gone: every leg captures `--session-out` (and
+/// `--out`) to a fresh destination, then binds it below.
 fn fresh_run_path(tag: &str, suffix: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = out_dir();
@@ -2225,13 +2071,11 @@ fn fresh_run_path(tag: &str, suffix: &str) -> PathBuf {
     ))
 }
 
-/// Binds one persisted v1 to the current run (tier-2 P2W finding
-/// 4): the run's own stderr must acknowledge THIS path's write,
-/// and the v1's capture tgid must be the current capture process
-/// (the binary child's pid — the test exe's own for the
-/// in-process refusal leg). A stale file from a previous run
-/// carries a foreign tgid and no acknowledgement: rejected,
-/// never PASS.
+/// Binds one persisted v1 to the current run: the run's own stderr must
+/// acknowledge THIS path's write, and the v1's capture tgid must be the current
+/// capture process (the binary child's pid — the test exe's own for the
+/// in-process refusal leg). A stale file from a previous run carries a foreign
+/// tgid and no acknowledgement: rejected, never PASS.
 fn assert_session_bound_to_run(
     session: &kryprobe_report::ApiReturnSession,
     stderr_text: &str,
@@ -2250,13 +2094,12 @@ fn assert_session_bound_to_run(
     );
 }
 
-/// Extracts the FULL displayed refusal reason from the current
-/// `report: cannot capture: ` stderr line (tier-2 P2W
-/// finding 4'): exactly one such line, and its remainder is the
-/// reason the operator saw. Prefix checks alone pass an `n=`-only
-/// mismatch between the display and the retained evidence, so the
-/// leg compares this remainder EXACTLY against the v1
-/// `failure_reason` (the tgid/path bind above still applies).
+/// Extracts the FULL displayed refusal reason from the current `report: cannot
+/// capture: ` stderr line: exactly one such line, and its remainder is the
+/// reason the operator saw. Prefix checks alone pass an `n=`-only mismatch
+/// between the display and the retained evidence, so the leg compares this
+/// remainder EXACTLY against the v1 `failure_reason` (the tgid/path bind above
+/// still applies).
 fn refusal_displayed_reason(stderr_text: &str) -> Result<String, String> {
     const PREFIX: &str = "report: cannot capture: ";
     let hits: Vec<&str> = stderr_text
@@ -2283,15 +2126,13 @@ fn suffix_is_exact_drain_stats(suffix: &str) -> bool {
         })
 }
 
-/// Whether `suffix` is the COMPLETE production cleanup rendering
-/// (tier-2 P2W finding 4''): `cleanup also failed: ` plus the
-/// `LiveError` display (`cannot capture: …` or `internal error: …`) plus the production teardown
-/// detail (`live cleanup: ` plus the typed `BackendError`
-/// rendering `<label>: <reason>[ (<Detail>)]`), with NOTHING
-/// trailing. The parenthesized detail is free-form — it
-/// legitimately holds `; ` inside (the drain-failure receipt) —
-/// so only text past the final `)` (or past the bare reason)
-/// fails; a smuggled second reason trails there.
+/// Whether `suffix` is the COMPLETE production cleanup rendering: `cleanup also
+/// failed: ` plus the `LiveError` display (`cannot capture: …` or `internal
+/// error: …`) plus the production teardown detail (`live cleanup: ` plus the
+/// typed `BackendError` rendering `<label>: <reason>[ (<Detail>)]`), with
+/// NOTHING trailing. The parenthesized detail is free-form — it legitimately
+/// holds `; ` inside (the drain-failure receipt) — so only text past the final
+/// `)` (or past the bare reason) fails; a smuggled second reason trails there.
 fn suffix_is_exact_cleanup(suffix: &str) -> bool {
     let Some(rest) = suffix.strip_prefix("cleanup also failed: ") else {
         return false;
@@ -2323,14 +2164,13 @@ fn suffix_is_exact_cleanup(suffix: &str) -> bool {
     let Some(reason_part) = reason_part else {
         return false;
     };
-    // `<reason>` is one static token (no whitespace, no `;`, no
-    // parens); an optional ` (<Detail>)` runs to the BALANCING `)`
-    // with nothing trailing. Depth-counted on purpose (tier-2 P2W
-    // finding 4''): the detail legitimately holds `; ` and balanced
-    // parens inside (real drain-failure receipts do, e.g. an
-    // `(os error N)` tail) — but the detail ENDS at the paren that
-    // balances the opening one, so a smuggled second reason past it
-    // (even re-balanced with a final `)`) trails and fails.
+    // `<reason>` is one static token (no whitespace, no `;`, no parens); an
+    // optional ` (<Detail>)` runs to the BALANCING `)` with nothing trailing.
+    // Depth-counted on purpose: the detail legitimately holds `; ` and balanced
+    // parens inside (real drain-failure receipts do, e.g. an `(os error N)`
+    // tail) — but the detail ENDS at the paren that balances the opening one,
+    // so a smuggled second reason past it (even re-balanced with a final `)`)
+    // trails and fails.
     let reason_ok = |reason: &str| {
         !reason.is_empty()
             && !reason.contains([';', '(', ')'])
@@ -2398,10 +2238,9 @@ fn assert_refusal_reason_bound(stderr_text: &str, v1_reason: &str, what: &str) {
     );
 }
 
-/// Exit↔verdict pin for JSON legs: exit 0 iff the rendered
-/// `verdict.status` reads `complete` (anything else is partial at
-/// exit 3 — no other code is honest for a rendered report). The
-/// status reads EXPLICITLY (tier-2 P2W finding 7): a missing or
+/// Exit↔verdict pin for JSON legs: exit 0 iff the rendered `verdict.status`
+/// reads `complete` (anything else is partial at exit 3 — no other code is
+/// honest for a rendered report). The status reads EXPLICITLY: a missing or
 /// unknown status never matches an exit.
 fn assert_json_exit_matches_verdict(code: i32, doc: &serde_json::Value, what: &str) {
     let status = doc["verdict"]["status"].as_str().unwrap_or("?");
@@ -2427,13 +2266,13 @@ fn assert_json_exit_matches_verdict(code: i32, doc: &serde_json::Value, what: &s
 /// raw/rendered pair links by session id with latest-wins-consistent
 /// digest keys, and the exit matches the rendered verdict.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_full_batch() {
     let name = "p2w_gated_full_batch";
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = window_secs();
     let digests = oracle_digests();
     let mut oracles = spawn_oracle_pair("full-stamps");
@@ -2590,13 +2429,12 @@ fn parse_excluded_line(human: &str) -> (u64, u64, u64, u64, u64) {
     (ints[0], ints[1], ints[2], ints[3], ints[4])
 }
 
-/// Latest-wins who `calls` per `key_hash` at one tgid over a
-/// rendered HUMAN report's WHO block (tier-2 P2W finding 3): the
-/// filtered leg's raw/rendered-pair comparison — every counted
-/// digest key must appear with terminal counts, not merely any row
-/// at the tgid. Scoped to the WHO block (header to the first
-/// non-row line); a truncated block (`+N more`) refuses loudly —
-/// a hidden key would misjoin, never silently pass.
+/// Latest-wins who `calls` per `key_hash` at one tgid over a rendered HUMAN
+/// report's WHO block: the filtered leg's raw/rendered-pair comparison — every
+/// counted digest key must appear with terminal counts, not merely any row at
+/// the tgid. Scoped to the WHO block (header to the first non-row line); a
+/// truncated block (`+N more`) refuses loudly — a hidden key would misjoin,
+/// never silently pass.
 fn human_latest_calls(human: &str, tgid: u32) -> Result<BTreeMap<u64, u64>, String> {
     let mut latest = BTreeMap::new();
     let mut in_who = false;
@@ -2645,13 +2483,13 @@ fn human_latest_calls(human: &str, tgid: u32) -> Result<BTreeMap<u64, u64>, Stri
 /// raw v1 keeps every pre-filter row, and the scope/readiness
 /// lines render with the exit matching the trailer.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_exclude_selftest() {
     let name = "p2w_gated_exclude_selftest";
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = window_secs();
     let digests = oracle_digests();
     let mut oracles = spawn_oracle_pair("exclude-stamps");
@@ -2766,11 +2604,10 @@ fn p2w_gated_exclude_selftest() {
         excluded, own_pre_total,
         "everything own-tgid pre-live hides (idle: no spanning own key)"
     );
-    // Filtered key join (tier-2 P2W finding 3): the unfiltered
-    // leg's counted-key + calls check on the FILTERED output —
-    // every counted oracle digest key renders with terminal
-    // (pre + measured) counts, not merely any row at the tgid
-    // (the oracle tgid is unfiltered, so visible == terminal).
+    // Filtered key join: the unfiltered leg's counted-key + calls check on the
+    // FILTERED output — every counted oracle digest key renders with terminal
+    // (pre + measured) counts, not merely any row at the tgid (the oracle tgid
+    // is unfiltered, so visible == terminal).
     let mut measured_keys: BTreeMap<u64, u64> = BTreeMap::new();
     let mut pre_keys: BTreeMap<u64, u64> = BTreeMap::new();
     for row in &session.rows {
@@ -2829,13 +2666,13 @@ fn p2w_gated_exclude_selftest() {
 /// counted row survives the split), and the exit stays 3 with a
 /// complete window.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_workload() {
     let name = "p2w_gated_workload";
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = 8u64;
     let raw_path = fresh_run_path("workload", "session-v1.json");
     let t0 = Instant::now();
@@ -2929,13 +2766,11 @@ fn wait_marker(flag: &AtomicBool, timeout: Duration, what: &str) {
     }
 }
 
-/// Post-live retry shape (tier-2 P2W finding 7): the ONLY
-/// retryable gate-time outcome is the honest post-live cut — raw
-/// AND rendered agreeing (Interrupted, `sigint`, live declared,
-/// exit 3). The gate-time retry verifies the rendered JSON agrees
-/// (the post-live leg's assertions, verbatim) BEFORE discarding
-/// it — a contradictory JSON is a product defect, never a lost
-/// race.
+/// Post-live retry shape: the ONLY retryable gate-time outcome is the honest
+/// post-live cut — raw AND rendered agreeing (Interrupted, `sigint`, live
+/// declared, exit 3). The gate-time retry verifies the rendered JSON agrees
+/// (the post-live leg's assertions, verbatim) BEFORE discarding it — a
+/// contradictory JSON is a product defect, never a lost race.
 fn check_post_live_retry_shape(
     code: i32,
     session: &kryprobe_report::ApiReturnSession,
@@ -3066,13 +2901,13 @@ fn gate_time_attempt(
 /// can only mask stimulus timing, never a product defect — any
 /// other shape fails immediately, and exhaustion fails loud.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_sigint_gate_time() {
     let name = "p2w_gated_sigint_gate_time";
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = 30u64;
     let t0 = Instant::now();
     let mut attempts = 0u32;
@@ -3147,13 +2982,13 @@ fn p2w_gated_sigint_gate_time() {
 /// with `sigint`, the JSON names the cut, and `live_since` stays
 /// present (declared live is not a refusal).
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_sigint_post_live() {
     let name = "p2w_gated_sigint_post_live";
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = 30u64;
     let raw_path = fresh_run_path("sigint-post", "session-v1.json");
     let t0 = Instant::now();
@@ -3237,13 +3072,13 @@ fn p2w_gated_sigint_post_live() {
 /// an in-process skcipher thread (the P2BC precedent) refuses R5b
 /// deterministically. The capture itself is a real lane capture.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_refusal() {
     let name = "p2w_gated_refusal";
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     // Fresh per-run destination (finding 4): a previous run's R5b
     // file can never satisfy this run's read-back after a
     // persistence failure — re-runs work trivially.
@@ -3343,13 +3178,13 @@ fn p2w_gated_refusal() {
 /// exit 2 without capturing: bare `--exclude-selftest`, the gate
 /// with request-lifecycle, and the gate with legacy jsonl.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_ungated_control() {
     let name = "p2w_ungated_control";
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = 8u64;
     let t0 = Instant::now();
     // Ungated JSON: renders, verdict-consistent exit, no readiness

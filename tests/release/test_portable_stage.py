@@ -83,7 +83,10 @@ class DraftStage(unittest.TestCase):
         build, stage = WORKFLOW.split("\n  stage:\n", 1)
         self.assertNotIn(": write", build)
         self.assertNotIn("actions/checkout@", stage)
-        self.assertIn("needs: [build, verify]", stage)
+        # `build` is all of portable.yml, with the check of the set of files.
+        self.assertIn("    needs: build\n", stage)
+        portable = (ROOT / ".github/workflows/portable.yml").read_text()
+        self.assertIn("check-portable-bundle.py", portable.split("\n  download:\n", 1)[1])
         self.assertIn("uses: ./.github/workflows/portable.yml", build)
         self.assertNotIn("gh release edit", stage)
         self.assertNotIn("--clobber", stage)

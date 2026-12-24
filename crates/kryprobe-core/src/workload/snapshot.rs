@@ -14,42 +14,11 @@ use super::{
     AttributionEvidence, KernelIdentity, MetadataSnapshot, SnapshotInterval, WorkloadIdentity,
 };
 use super::{
-    AttributionStatus, MAX_HELPER_RETRIES, MAX_KERNEL_IDENTITY_BYTES, MAX_METADATA_BYTES,
-    MAX_METADATA_NESTING_DEPTH, MAX_RESOLVER_CACHE_ENTRIES, MAX_RESOLVER_TOMBSTONES,
+    AttributionStatus, MAX_KERNEL_IDENTITY_BYTES, MAX_METADATA_BYTES, MAX_METADATA_NESTING_DEPTH,
     MAX_SNAPSHOT_ASSOCIATIONS, MAX_SNAPSHOT_REQUEST_BYTES, MAX_SNAPSHOT_RESPONSE_BYTES,
     MAX_STRING_FIELD_BYTES, SESSION_ID_HEX_CHARS,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-
-/// The frozen snapshot-IPC schema bytes compiled into this crate.
-const EMBEDDED_SNAPSHOT_SCHEMA: &str =
-    include_str!("../../../../schemas/workload-snapshot-v1.schema.json");
-
-/// Fixed freeze pin (FNV-1a 64 hex) over the snapshot schema bytes: any
-/// schema edit must update this pin deliberately.
-pub const WORKLOAD_SNAPSHOT_SCHEMA_FNV1A: &str = "717b522c7e2d7907";
-
-/// FNV-1a 64 over bytes (drift detection, not security).
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-/// Hex hash of the compiled-in frozen snapshot schema.
-#[must_use]
-pub fn snapshot_schema_fnv1a_hex() -> String {
-    format!("{:016x}", fnv1a64(EMBEDDED_SNAPSHOT_SCHEMA.as_bytes()))
-}
-
-/// Whether on-disk snapshot-schema bytes drifted from the freeze pin.
-#[must_use]
-pub fn snapshot_schema_drifted(schema_disk_bytes: &[u8]) -> bool {
-    format!("{:016x}", fnv1a64(schema_disk_bytes)) != WORKLOAD_SNAPSHOT_SCHEMA_FNV1A
-}
 
 /// Snapshot consistency: only a proved writer fence yields `Quiescent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -502,34 +471,6 @@ impl<'de> Deserialize<'de> for UnknownByDifference {
     }
 }
 
-impl UnknownByDifference {
-    /// Compute the unknown magnitude. Requires a `Quiescent` snapshot;
-    /// an `Unproven` snapshot or a negative difference refuses typed —
-    /// impossible values surface, never saturate to zero.
-    ///
-    /// Precondition: both operands were established unsaturated by the
-    /// caller (Stage 1 checked folding refuses saturated lanes before
-    /// this point). Callers whose saturation state travels with the
-    /// data must use [`compute_qualified`] instead (D06).
-    pub fn compute(
-        consistency: SnapshotConsistency,
-        system_total: u64,
-        per_context_sum: u64,
-    ) -> Result<Self, String> {
-        if consistency != SnapshotConsistency::Quiescent {
-            return Err("unknown-by-difference requires a quiescent snapshot".to_string());
-        }
-        let unknown = system_total.checked_sub(per_context_sum).ok_or_else(|| {
-            "contradictory snapshot: per-context sum exceeds system total".to_string()
-        })?;
-        Ok(Self {
-            system_total,
-            per_context_sum,
-            unknown,
-        })
-    }
-}
-
 /// One difference operand with its saturation qualification and the
 /// counted population it covers: a saturated counter no longer measures
 /// its population, so exactness refuses, and operands covering different
@@ -688,33 +629,6 @@ pub fn check_request_budget(json_bytes: usize, keys: usize) -> Result<(), Metada
     Ok(())
 }
 
-/// Response budget guard (same refusal discipline as requests).
-pub fn check_response_budget(
-    json_bytes: usize,
-    associations: usize,
-) -> Result<(), MetadataUnavailable> {
-    if json_bytes > MAX_SNAPSHOT_RESPONSE_BYTES || associations > MAX_SNAPSHOT_ASSOCIATIONS {
-        return Err(MetadataUnavailable::BudgetExceeded);
-    }
-    Ok(())
-}
-
-/// Resolver cache-entry budget guard.
-pub fn check_cache_budget(entries: usize) -> Result<(), MetadataUnavailable> {
-    if entries > MAX_RESOLVER_CACHE_ENTRIES {
-        return Err(MetadataUnavailable::BudgetExceeded);
-    }
-    Ok(())
-}
-
-/// Ended-workload tombstone budget guard.
-pub fn check_tombstone_budget(tombstones: usize) -> Result<(), MetadataUnavailable> {
-    if tombstones > MAX_RESOLVER_TOMBSTONES {
-        return Err(MetadataUnavailable::BudgetExceeded);
-    }
-    Ok(())
-}
-
 /// JSON nesting depth of a parsed value: scalars are depth 0, each
 /// array/object level adds one.
 fn json_depth(value: &serde_json::Value) -> usize {
@@ -735,35 +649,6 @@ pub fn check_json_nesting_depth(
         return Err(MetadataUnavailable::BudgetExceeded);
     }
     Ok(())
-}
-
-/// Whether retry attempt `index` (0-based: 0 is the initial attempt) is
-/// allowed: at most [`MAX_HELPER_RETRIES`] retries follow the initial
-/// attempt, so indexes `0..=MAX_HELPER_RETRIES` are allowed.
-#[must_use]
-pub fn attempt_allowed(index: u32) -> bool {
-    index <= MAX_HELPER_RETRIES
-}
-
-/// Whether a monotonic-nanosecond deadline has passed: `now - start >
-/// timeout`. A backwards clock (`now < start`) fails closed as expired.
-#[must_use]
-pub fn deadline_exceeded(start_ns: u64, now_ns: u64, timeout_ns: u64) -> bool {
-    if now_ns < start_ns {
-        return true;
-    }
-    now_ns - start_ns > timeout_ns
-}
-
-/// Whether a cache entry observed at `observed_ns` is expired at `now_ns`
-/// under `ttl_ns`: expired iff age exceeds the TTL. A backwards clock
-/// fails closed as expired.
-#[must_use]
-pub fn cache_entry_expired(observed_ns: u64, now_ns: u64, ttl_ns: u64) -> bool {
-    if now_ns < observed_ns {
-        return true;
-    }
-    now_ns - observed_ns > ttl_ns
 }
 
 /// Encode a request: validate first, then serialize, then enforce the
@@ -839,25 +724,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unproven_snapshot_cannot_yield_exact_unknown() {
-        assert!(UnknownByDifference::compute(SnapshotConsistency::Unproven, 100, 60).is_err());
-    }
-
-    #[test]
-    fn negative_difference_surfaces_instead_of_saturating() {
-        let err = UnknownByDifference::compute(SnapshotConsistency::Quiescent, 50, 60)
-            .expect_err("ΣKCTX > KTOT must surface");
-        assert!(err.contains("contradictory snapshot"), "got: {err}");
-    }
-
-    #[test]
-    fn exact_unknown_computes() {
-        let u = UnknownByDifference::compute(SnapshotConsistency::Quiescent, 100, 60)
-            .expect("valid difference");
-        assert_eq!(u.unknown, 40);
-    }
-
-    #[test]
     fn stored_difference_is_recomputed_on_decode() {
         let ok: UnknownByDifference =
             serde_json::from_str(r#"{"system_total":100,"per_context_sum":60,"unknown":40}"#)
@@ -927,7 +793,6 @@ mod tests {
     fn population_mismatch_refuses() {
         // Operands tag their own populations: differing coverage never
         // differences, and no silent caller assertion substitutes.
-        // (Round-2 D06 oracle.)
         assert_eq!(
             compute_qualified(
                 SnapshotConsistency::Quiescent,
@@ -951,10 +816,9 @@ mod tests {
 
     #[test]
     fn unproven_qualified_difference_refuses_decode() {
-        // A stored "qualification" without a fence receipt never decodes,
-        // and a stored magnitude that contradicts its operands refuses —
-        // the same recomputation discipline as UnknownByDifference.
-        // (Round-2 D06 oracle.)
+        // A stored "qualification" without a fence receipt never decodes, and a
+        // stored magnitude that contradicts its operands refuses — the same
+        // recomputation discipline as UnknownByDifference.
         let unproven = r#"{"difference":{"system_total":100,"per_context_sum":60,"unknown":40},"population":"global","consistency":"unproven"}"#;
         assert!(
             serde_json::from_str::<QualifiedDifference>(unproven).is_err(),
@@ -978,14 +842,6 @@ mod tests {
         assert_eq!(ok, ChunkInfo::single());
         assert!(serde_json::from_str::<ChunkInfo>(r#"{"index":1,"total":1}"#).is_err());
         assert!(serde_json::from_str::<ChunkInfo>(r#"{"index":0,"total":0}"#).is_err());
-    }
-
-    #[test]
-    fn budgets_refuse_overlarge_dtos() {
-        assert!(check_request_budget(MAX_SNAPSHOT_REQUEST_BYTES + 1, 1).is_err());
-        assert!(check_request_budget(100, MAX_SNAPSHOT_ASSOCIATIONS + 1).is_err());
-        assert!(check_response_budget(MAX_SNAPSHOT_RESPONSE_BYTES + 1, 1).is_err());
-        assert!(check_request_budget(100, 10).is_ok());
     }
 
     #[test]
@@ -1048,39 +904,5 @@ mod tests {
         assert!(check_json_nesting_depth(&deep, MAX_METADATA_NESTING_DEPTH).is_ok());
         let deeper = serde_json::json!({"nest": deep});
         assert!(check_json_nesting_depth(&deeper, MAX_METADATA_NESTING_DEPTH).is_err());
-    }
-
-    #[test]
-    fn cache_and_tombstone_budgets_are_exact() {
-        assert!(check_cache_budget(MAX_RESOLVER_CACHE_ENTRIES).is_ok());
-        assert!(check_cache_budget(MAX_RESOLVER_CACHE_ENTRIES + 1).is_err());
-        assert!(check_tombstone_budget(MAX_RESOLVER_TOMBSTONES).is_ok());
-        assert!(check_tombstone_budget(MAX_RESOLVER_TOMBSTONES + 1).is_err());
-    }
-
-    #[test]
-    fn retry_attempts_allow_initial_plus_max_retries() {
-        assert!(attempt_allowed(0));
-        assert!(attempt_allowed(MAX_HELPER_RETRIES));
-        assert!(!attempt_allowed(MAX_HELPER_RETRIES + 1));
-    }
-
-    #[test]
-    fn snapshot_schema_freeze_pin_is_fixed() {
-        assert_eq!(snapshot_schema_fnv1a_hex(), WORKLOAD_SNAPSHOT_SCHEMA_FNV1A);
-        assert!(!snapshot_schema_drifted(
-            EMBEDDED_SNAPSHOT_SCHEMA.as_bytes()
-        ));
-        assert!(snapshot_schema_drifted(b"{tampered}"));
-    }
-
-    #[test]
-    fn deadlines_and_ttls_fail_closed_on_backwards_clocks() {
-        assert!(!deadline_exceeded(100, 100 + 50, 50));
-        assert!(deadline_exceeded(100, 100 + 51, 50));
-        assert!(deadline_exceeded(200, 100, 50));
-        assert!(!cache_entry_expired(100, 100 + 50, 50));
-        assert!(cache_entry_expired(100, 100 + 51, 50));
-        assert!(cache_entry_expired(200, 100, 50));
     }
 }

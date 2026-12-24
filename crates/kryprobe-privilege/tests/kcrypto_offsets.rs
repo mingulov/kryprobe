@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K5 Task 3: kcrypto attribution offset resolution (live BTF, unprivileged).
+//! Kcrypto attribution offset resolution (live BTF, unprivileged).
 //!
 //! `resolve_kcrypto_offsets` reads `/sys/kernel/btf/vmlinux` (world-readable;
 //! no caps) and resolves the 7 K5 attribution offsets the BPF parent/params
@@ -9,11 +9,7 @@
 //! Skips honestly when BTF is absent (the `kcrypto_agg` idiom).
 
 use kryprobe_privilege::btf_resolve::resolve_kcrypto_offsets;
-
-/// Live vmlinux BTF must be present for the resolver to run.
-fn btf_available() -> bool {
-    std::path::Path::new("/sys/kernel/btf/vmlinux").exists()
-}
+use kryprobe_testkit::lane::btf_available;
 
 #[test]
 fn k5_offsets_live_btf() {
@@ -42,11 +38,5 @@ fn k5_offsets_fail_soft_invariant() {
         assert_eq!(off.task_real_parent, 0, "parent off => zero real_parent");
         assert_eq!(off.task_tgid, 0, "parent off => zero tgid");
         assert_eq!(off.task_comm, 0, "parent off => zero comm");
-    }
-    if !off.params_ok {
-        assert_eq!(off.cra_blocksize, 0, "params off => zero blocksize");
-        assert_eq!(off.cra_ivsize, 0, "params off => zero ivsize");
-        assert_eq!(off.cra_min_keysize, 0, "params off => zero min_keysize");
-        assert_eq!(off.cra_max_keysize, 0, "params off => zero max_keysize");
     }
 }

@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Options of `inspect`, `selftest`, `check`, `caps` and `boot`.
+//! Options of `inspect`, `check`, `caps` and `boot`.
 
 use crate::args::{ArgsError, BootAction, Command, FilterArgs, usage};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use std::path::{Path, PathBuf};
 
-/// Best-effort same-file test for `--out` vs `--session-out`
-/// (tier-1 P2W finding 2): spelling equality catches the direct
-/// case; canonicalization additionally resolves symlinks and
-/// `.`/`..`, falling back to the canonicalized parent plus file
-/// name when the file does not exist yet (the usual case — both
-/// destinations are created by the run). A pair that resolves on
-/// neither side falls back to spelling only.
+/// Best-effort same-file test for `--out` vs `--session-out`: spelling equality
+/// catches the direct case; canonicalization additionally resolves symlinks and
+/// `.`/`..`, falling back to the canonicalized parent plus file name when the
+/// file does not exist yet (the usual case — both destinations are created by
+/// the run). A pair that resolves on neither side falls back to spelling only.
 pub(crate) fn same_output_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -35,18 +33,16 @@ pub(crate) fn same_output_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Resolves one path component-wise for dependency comparison
-/// (tier-2 P2W finding 5'): relative paths absolutize against the
-/// working directory (so a relative spelling and an absolute
-/// spelling of one destination compare equal), `.` segments drop,
-/// every EXISTING prefix resolves through symlinks immediately,
-/// and `..` collapses ONLY against a physically-resolved
-/// directory tail — never lexically across an unresolved symlink
-/// (so `jump/../view` with `jump` a symlink to `elsewhere/sub`
-/// resolves to `elsewhere/view`, not `view` — the old lexical
-/// collapse over-refused exactly that independent pair). Missing
-/// entries, files, and the root stay literal — the traversal test
-/// below still compares them spelling-wise, like the old guard.
+/// Resolves one path component-wise for dependency comparison: relative paths
+/// absolutize against the working directory (so a relative spelling and an
+/// absolute spelling of one destination compare equal), `.` segments drop,
+/// every EXISTING prefix resolves through symlinks immediately, and `..`
+/// collapses ONLY against a physically-resolved directory tail — never
+/// lexically across an unresolved symlink (so `jump/../view` with `jump` a
+/// symlink to `elsewhere/sub` resolves to `elsewhere/view`, not `view` — the
+/// old lexical collapse over-refused exactly that independent pair). Missing
+/// entries, files, and the root stay literal — the traversal test below still
+/// compares them spelling-wise, like the old guard.
 fn resolved_parent_chain(p: &Path) -> PathBuf {
     use std::path::Component;
     let absolute = if p.is_absolute() {
@@ -108,26 +104,21 @@ fn normalized_entry(p: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     Some((resolved_parent_chain(parent), name))
 }
 
-/// Maximum symlink hops expanded while recording traversal
-/// (tier-2 P2W finding 5''): Linux resolves at most 40
-/// (`MAXSYMLINKS`) — exceeding it means a loop or a hostile
-/// chain, and the guard refuses (fail closed), never hangs and
-/// never silently passes.
+/// Maximum symlink hops expanded while recording traversal: Linux resolves at
+/// most 40 (`MAXSYMLINKS`) — exceeding it means a loop or a hostile chain, and
+/// the guard refuses (fail closed), never hangs and never silently passes.
 const MAX_TRAVERSAL_HOPS: u32 = 40;
 
-/// Every directory entry traversed while resolving `parent`
-/// (tier-2 P2W finding 5''): symlinks expand ONE at a time with
-/// each hop recorded — INCLUDING entries inside symlink targets.
-/// The fix2 per-component `canonicalize` resolved a chained
-/// `shortcut → data/view → ../target` straight to `target`,
-/// never recording the `data/view` entry the report rename then
-/// replaced. Every component records (symlink, dir, file, or
-/// missing — replacing any parent entry breaks a nested
-/// destination), `..` collapses only against a
-/// physically-resolved directory tail (the fix2 `jump/../view`
-/// control stays green), and absolute symlink targets restart
-/// from the root. Returns `None` on symlink loops, hop overflow,
-/// or an unreadable link (the caller refuses — fail closed).
+/// Every directory entry traversed while resolving `parent`: symlinks expand
+/// ONE at a time with each hop recorded — INCLUDING entries inside symlink
+/// targets. The fix2 per-component `canonicalize` resolved a chained `shortcut
+/// → data/view → ../target` straight to `target`, never recording the
+/// `data/view` entry the report rename then replaced. Every component records
+/// (symlink, dir, file, or missing — replacing any parent entry breaks a nested
+/// destination), `..` collapses only against a physically-resolved directory
+/// tail (the fix2 `jump/../view` control stays green), and absolute symlink
+/// targets restart from the root. Returns `None` on symlink loops, hop
+/// overflow, or an unreadable link (the caller refuses — fail closed).
 fn traversed_entries(
     parent: &Path,
 ) -> Option<std::collections::HashSet<(PathBuf, std::ffi::OsString)>> {
@@ -268,12 +259,9 @@ pub(crate) fn output_paths_dependent(a: &Path, b: &Path) -> bool {
     traverses_entry(a, b) || traverses_entry(b, a)
 }
 
-/// Default fixture calls for `selftest bpf` (matches the T7 lane).
-const DEFAULT_CALLS: u64 = 200;
-
-/// Only `--source` spelling accepted in v0.1 (kp2 §2: the CLI carries a
-/// source concept from the start; kernel-only scope per ADR-0004, so no
-/// other source is accepted).
+/// Only `--source` spelling accepted in v0.1 (the CLI carries a source concept
+/// from the start; kernel-only scope per ADR-0004, so no other source is
+/// accepted).
 pub(crate) const KERNEL_CRYPTO_SOURCE: &str = "kernel-crypto";
 
 /// The maximum user-requested capture window is 24 hours.
@@ -304,61 +292,6 @@ pub(crate) fn parse_inspect(args: &[String], json: bool) -> Result<Command, Args
     Ok(Command::Inspect { pid, json })
 }
 
-/// Parses `selftest synthetic|bpf` plus each lane's flags.
-pub(crate) fn parse_selftest(args: &[String]) -> Result<Command, ArgsError> {
-    let Some((target, rest)) = args.split_first() else {
-        return Err(usage("selftest: missing target"));
-    };
-    match target.as_str() {
-        "synthetic" => {
-            let out = parse_out_only(rest, "selftest synthetic")?;
-            Ok(Command::SelftestSynthetic { out })
-        }
-        "bpf" => {
-            let mut calls = DEFAULT_CALLS;
-            let mut out = None;
-            let mut rest = rest;
-            while let Some((arg, tail)) = rest.split_first() {
-                match arg.as_str() {
-                    "--calls" => {
-                        let (value, next) = take_value(tail, "--calls", "selftest bpf")?;
-                        calls = value
-                            .parse()
-                            .map_err(|_| usage("selftest bpf: invalid --calls"))?;
-                        if calls == 0 {
-                            return Err(usage("selftest bpf: --calls must be >= 1"));
-                        }
-                        rest = next;
-                    }
-                    "--out" => {
-                        let (value, next) = take_value(tail, "--out", "selftest bpf")?;
-                        out = Some(PathBuf::from(value));
-                        rest = next;
-                    }
-                    other => return Err(usage(format!("selftest bpf: unexpected '{other}'"))),
-                }
-            }
-            Ok(Command::SelftestBpf { calls, out })
-        }
-        other => Err(usage(format!("selftest: unknown target '{other}'"))),
-    }
-}
-
-/// Only `--out FILE` is accepted after the target.
-fn parse_out_only(args: &[String], what: &str) -> Result<Option<PathBuf>, ArgsError> {
-    let mut out = None;
-    let mut rest = args;
-    while let Some((arg, tail)) = rest.split_first() {
-        if arg != "--out" {
-            return Err(usage(format!("{what}: unexpected '{arg}'")));
-        }
-        let (value, next) = take_value(tail, "--out", what)?;
-        out = Some(PathBuf::from(value));
-        rest = next;
-    }
-    Ok(out)
-}
-
 /// Takes the value after a single-value `--flag`. Refused as usage
 /// errors, for every such flag of every command:
 /// - no value, or another option where the value belongs: taking it
@@ -386,11 +319,10 @@ fn take_value<'a>(
     Ok((value, rest))
 }
 
-/// Only `kernel-crypto` exists in v0.1; anything else is invalid input
-/// (exit 2), never a silent default.
-fn parse_source(value: &str, what: &str) -> Result<String, ArgsError> {
+/// There is only one source. The option stays for scripts that name it.
+fn check_source(value: &str, what: &str) -> Result<(), ArgsError> {
     if value == KERNEL_CRYPTO_SOURCE {
-        Ok(value.to_owned())
+        Ok(())
     } else {
         Err(usage(format!(
             "{what}: unsupported --source '{value}' (only '{KERNEL_CRYPTO_SOURCE}')"
@@ -489,7 +421,6 @@ pub(crate) fn check_workload_filters(
 /// default policy). `--filter-cgroup-id` scopes the check to one
 /// exact cgroup view over the typed workload report.
 pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
-    let mut source = KERNEL_CRYPTO_SOURCE.to_owned();
     let mut duration = None;
     let mut policy = None;
     let mut profile = LifecycleProfile::default();
@@ -502,7 +433,7 @@ pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
             "--system" => rest = tail,
             "--source" => {
                 let (value, next) = take_value(tail, "--source", "check")?;
-                source = parse_source(value, "check")?;
+                check_source(value, "check")?;
                 rest = next;
             }
             "--duration" => {
@@ -549,7 +480,6 @@ pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
     }
     check_workload_profile("check", filter_cgroup_id.is_some(), profile)?;
     Ok(Command::Check {
-        source,
         duration,
         policy,
         profile,

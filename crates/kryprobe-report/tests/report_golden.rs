@@ -4,15 +4,13 @@
 use kryprobe_core::enums::{BackendId, CallKind, CaptureMode, EvidencePhase, OperationClass};
 use kryprobe_core::enums::{CoverageStatus, TargetSelector};
 use kryprobe_core::evidence::{
-    CoverageSummary, DimensionCoverage, IntegrityRef, IntegritySummary, NativeObservation,
-    NativeResult, OmissionId, RelationshipConfidence, RelationshipEvidence, RelationshipKind,
-    RelationshipRecord, ValidityInterval,
+    DimensionCoverage, IntegrityRef, NativeObservation, NativeResult, ValidityInterval,
 };
-use kryprobe_core::ids::{CorrelationId, ImplementationId, ObservationId, SessionId, TargetId};
+use kryprobe_core::ids::{ImplementationId, ObservationId, TargetId};
 use kryprobe_report::{
     CoverageGap, FinalBarrier, JsonlWriter, ObservationExtra, ReportError, SessionEnd,
-    SessionStart, SessionVerdict, SnapshotBarrier, SnapshotParams, SnapshotUnit, ValidationFinding,
-    render_summary, validate_file, validate_str, write_str_atomic,
+    SessionStart, SessionVerdict, ValidationFinding, render_summary, validate_file, validate_str,
+    write_str_atomic,
 };
 use kryprobe_testkit::assert_golden;
 use std::path::PathBuf;
@@ -118,44 +116,6 @@ fn scripted_stream() -> String {
         })
         .expect("gap");
     writer
-        .integrity(
-            &SnapshotParams {
-                target: Some("target:7".to_owned()),
-                backend: BackendId::P11,
-                implementation: Some("implementation:3".to_owned()),
-                unit: SnapshotUnit::SuccessfulOperations,
-                count: 1,
-                begin_ns: 50,
-                end_ns: 1500,
-                final_snapshot: true,
-                barrier: SnapshotBarrier::Validated,
-            },
-            &IntegritySummary::default(),
-        )
-        .expect("snapshot");
-    writer
-        .relationship(
-            &RelationshipRecord {
-                id: CorrelationId::new(9),
-                kind: RelationshipKind::SynchronousNestedExecution,
-                parent: ObservationId::new(12),
-                child: ObservationId::new(11),
-                confidence: RelationshipConfidence::Qualified,
-                evidence: vec![
-                    RelationshipEvidence::SameProcessGeneration,
-                    RelationshipEvidence::SameExecutionContext,
-                    RelationshipEvidence::SharedCorrelationFrame,
-                    RelationshipEvidence::ValidNestingState,
-                    RelationshipEvidence::ValidPlanGenerations,
-                    RelationshipEvidence::NoNonlocalExitBreak,
-                    RelationshipEvidence::IndependentlyValidObservations,
-                ],
-                limitations: vec![],
-            },
-            "rule:synthetic-sync-sign",
-        )
-        .expect("relationship");
-    writer
         .session_end(&SessionEnd {
             verdict: SessionVerdict::Partial,
             final_barrier: FinalBarrier::Validated,
@@ -178,8 +138,16 @@ fn writer_golden_case() {
 
 #[test]
 fn render_golden_case() {
-    let stream = scripted_stream();
-    let summary = render_summary(&stream);
+    // A file of an old version, with all kinds of records.
+    let stream = include_str!("fixtures/event-v0.jsonl");
+    assert!(
+        validate_str(
+            stream,
+            include_bytes!("../../../schemas/event-v0.schema.json")
+        )
+        .is_empty()
+    );
+    let summary = render_summary(stream);
     assert_golden(&golden_path("summary_v0.txt"), summary.as_bytes());
     assert_no_bare_zero(&summary);
 }
@@ -349,98 +317,14 @@ fn zero_wording_scan_case() {
     let summary = render_summary(writer.finish());
     assert_no_bare_zero(&summary);
     assert!(summary.contains("no entered-phase operations observed during"));
-    // Lossy snapshot: nonzero counters still qualify.
-    let lossy = IntegritySummary {
-        ring_reservation_failures: 3,
-        ..IntegritySummary::default()
-    };
-    let mut writer = JsonlWriter::new("session:lossy");
-    writer
-        .session_start(&SessionStart {
-            target_selector: TargetSelector::OwnedRun,
-            capture_mode: CaptureMode::Profile,
-            requested_backends: vec![BackendId::P11],
-            qualification_id: "qualification:lossy".to_owned(),
-        })
-        .expect("start");
-    writer
-        .integrity(
-            &SnapshotParams {
-                target: None,
-                backend: BackendId::P11,
-                implementation: None,
-                unit: SnapshotUnit::ApiCalls,
-                count: 10,
-                begin_ns: 0,
-                end_ns: 900,
-                final_snapshot: false,
-                barrier: SnapshotBarrier::NotFinal,
-            },
-            &lossy,
-        )
-        .expect("snapshot");
-    assert_no_bare_zero(&render_summary(writer.finish()));
-}
-
-#[test]
-fn writer_rejects_synthetic_case() {
-    let mut writer = JsonlWriter::new("session:rej");
-    let err = writer
-        .session_start(&SessionStart {
-            target_selector: TargetSelector::OwnedRun,
-            capture_mode: CaptureMode::Trace,
-            requested_backends: vec![BackendId::Synthetic],
-            qualification_id: "q".to_owned(),
-        })
-        .unwrap_err();
-    assert!(matches!(err, ReportError::SyntheticBackend));
-    let err = writer
-        .observation(
-            &observation(
-                1,
-                BackendId::Synthetic,
-                EvidencePhase::Returned,
-                NativeResult::Synthetic { code: 0 },
-                Some(0),
-                Some(1),
-            ),
-            &ObservationExtra {
-                boundary: "api".to_owned(),
-                native_operation: "op".to_owned(),
-                algorithm_native: None,
-                algorithm_canonical: None,
-                algorithm_resolution: "unknown".to_owned(),
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(err, ReportError::SyntheticBackend));
-    // The driver test double's exact shape (P11 backend, Synthetic
-    // result) refuses too: test-only `synthetic` must never reach
-    // `native_namespace`.
-    let err = writer
-        .observation(
-            &observation(
-                2,
-                BackendId::P11,
-                EvidencePhase::Returned,
-                NativeResult::Synthetic { code: 0 },
-                Some(0),
-                Some(1),
-            ),
-            &ObservationExtra {
-                boundary: "api".to_owned(),
-                native_operation: "op".to_owned(),
-                algorithm_native: None,
-                algorithm_canonical: None,
-                algorithm_resolution: "unknown".to_owned(),
-            },
-        )
-        .unwrap_err();
-    assert_eq!(err, ReportError::SyntheticResult);
-    assert_eq!(
-        err.to_string(),
-        "synthetic native result has no wire spelling"
+    // A snapshot with losses in an old file.
+    let old = include_str!("fixtures/event-v0.jsonl");
+    let lossy = old.replace(
+        "\"count_integrity\":\"qualified\"",
+        "\"count_integrity\":\"incomplete\"",
     );
+    assert_ne!(lossy, old);
+    assert_no_bare_zero(&render_summary(&lossy));
 }
 
 #[test]
@@ -603,70 +487,4 @@ fn failed_atomic_commit_leaves_no_tmp_litter() {
         .collect();
     assert!(litter.is_empty(), "tmp litter: {litter:?}");
     assert!(target.is_dir(), "target dir must survive");
-}
-
-#[test]
-fn core_gap_types_referenced() {
-    // Compile-pin the core evidence types the writer consumes.
-    let summary = CoverageSummary {
-        target_population: DimensionCoverage::new(
-            CoverageStatus::CompleteForDeclaredBoundary,
-            ValidityInterval {
-                start_ns: 0,
-                end_ns: None,
-            },
-        ),
-        object_discovery: DimensionCoverage::new(
-            CoverageStatus::CompleteForDeclaredBoundary,
-            ValidityInterval {
-                start_ns: 0,
-                end_ns: None,
-            },
-        ),
-        attachment: DimensionCoverage::new(
-            CoverageStatus::CompleteForDeclaredBoundary,
-            ValidityInterval {
-                start_ns: 0,
-                end_ns: None,
-            },
-        ),
-        aggregate_counts: DimensionCoverage::new(
-            CoverageStatus::CompleteForDeclaredBoundary,
-            ValidityInterval {
-                start_ns: 0,
-                end_ns: None,
-            },
-        ),
-        detailed_events: DimensionCoverage::new(
-            CoverageStatus::CompleteForDeclaredBoundary,
-            ValidityInterval {
-                start_ns: 0,
-                end_ns: None,
-            },
-        ),
-        attribution: DimensionCoverage::new(
-            CoverageStatus::CompleteForDeclaredBoundary,
-            ValidityInterval {
-                start_ns: 0,
-                end_ns: None,
-            },
-        ),
-        correlation: DimensionCoverage::new(
-            CoverageStatus::CompleteForDeclaredBoundary,
-            ValidityInterval {
-                start_ns: 0,
-                end_ns: None,
-            },
-        ),
-        completion: DimensionCoverage::new(
-            CoverageStatus::CompleteForDeclaredBoundary,
-            ValidityInterval {
-                start_ns: 0,
-                end_ns: None,
-            },
-        ),
-    };
-    assert!(summary.weaker_dimensions().is_empty());
-    assert_eq!(OmissionId::new(1).to_string(), "omission:1");
-    assert_eq!(SessionId::new(1).to_string(), "session:1");
 }

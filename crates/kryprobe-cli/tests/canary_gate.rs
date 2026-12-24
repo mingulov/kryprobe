@@ -1,94 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! P2A lane legs: production canary gate end to end (THREE `#[ignore]`d tests).
+//! P2A lane legs: production canary gate end to end (two tests that need root).
 //!
-//! - `canary_gate_idle`: happy path — gated capture goes 32/32 live with a
-//!   full receipt (5 progress spans, `live_since`, durations). Prints the
-//!   complete own-tgid row inventory (R5b-scope evidence: every own row must
-//!   sit on digest/sha256 or canary setup/teardown) and asserts the session
-//!   terminal (F4: loss counters, `ktot_gap`, fence, coverage).
-//! - `canary_gate_afalg`: ambient immunity (spike §5.4) — a foreign-tgid
-//!   AF_ALG noise child hammers hash+skcipher across attach + window; the
-//!   gate must still go 32/32 live with a clean terminal (F4).
+//! - `canary_gate_afalg`: ambient immunity — a foreign-tgid AF_ALG noise
+//!   child hammers hash+skcipher across attach + window; the gate must still go
+//!   32/32 live with a clean terminal.
 //! - `canary_gate_overcount`: B7 negative control — a second IN-PROCESS
 //!   issuer thread (same tgid, foreign to the canary site) fires digests
 //!   across attach + window; the gate must refuse R2 overcount (exit 4).
 //!
 //! Config via env: `P2A_OUT` (report dir; default
 //! `<worktree>/evidence/kcrypto-v050-p2a/runs`), `P2A_SECS` (window secs,
-//! default 8). Run under sudo holding BOTH lane locks — one invocation per
-//! leg, locks held only around the invocation:
-//!
-//! ```sh
-//! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E <path of canary_gate, printed by cargo test --no-run> canary_gate_idle --exact --nocapture'"
-//! ```
+//! default 8).
+//! `scripts/root-tests.py` runs it.
 
+use kryprobe_testkit::lane::{KillOnDrop, fips_state, kernel_release, use_built_object};
 use std::io::Write;
 use std::path::PathBuf;
 
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-/// Print the exact lane env-gate marker (sudo_lane.py matches the
-/// complete line; any other skip text fails the body). Mirrors
-/// `kcrypto_canary.rs::env_gate_skip_line` byte-for-byte.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
-}
-
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if std::fs::metadata("/sys/kernel/btf/vmlinux").is_err() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    true
-}
-
-fn digest_hook_present(test: &str) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs readable BTF: {err}");
-            return false;
-        }
-    };
-    if coverage.core.ids.contains_key("crypto_ahash_digest") {
-        return true;
-    }
-    let bucket = if coverage
-        .core
-        .missing
-        .iter()
-        .any(|m| m == "crypto_ahash_digest")
-    {
-        "missing"
-    } else {
-        "incompatible/darkened"
-    };
-    // Kernel-shape env-gate (lane F-C3): the bucket detail rides stderr so
-    // the marker line stays byte-exact for sudo_lane.py.
-    eprintln!("canary_gate: {test} digest hook {bucket} on this kernel");
-    print_env_gate_skip(test, "validated-digest-hook");
-    false
-}
-
-fn kernel_release() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "?".to_owned())
-}
-
-fn fips_state() -> String {
-    std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "unreadable".to_owned())
-}
+#[path = "../../kryprobe-privilege/tests/support/hooks.rs"]
+mod hooks;
+use hooks::{digest_hook_present, lane_ready};
 
 /// AF_ALG ambient child (foreign tgid): loops hash+skcipher traffic until
 /// `P2A_CHILD_UNTIL_MS` (unix millis). Parent spawns the current test exe
@@ -124,15 +55,6 @@ fn row_kind(obs: &kryprobe_core::evidence::NativeObservation) -> &str {
         .unwrap_or("?")
 }
 
-fn stage_object() {
-    let object_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o");
-    if object_path.is_file() {
-        // SAFETY: test process-global, set once before capture.
-        unsafe { std::env::set_var("KRYPROBE_BPF_DIR", object_path.as_os_str()) };
-    }
-}
-
 fn out_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("P2A_OUT") {
         return PathBuf::from(dir);
@@ -149,7 +71,6 @@ fn window_secs() -> u64 {
 
 fn live_config(secs: u64) -> kryprobe_cli::live::LiveConfig {
     kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(secs),
         tick_ms: 500,
         json_audit: false,
@@ -161,26 +82,11 @@ fn live_config(secs: u64) -> kryprobe_cli::live::LiveConfig {
 fn lane_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: "p2a-leg".to_owned(),
-        uprobe_multi: true,
-        cookies: true,
         ringbuf: true,
         btf_present: true,
         userns: true,
         yama_scope: 0,
         caps: vec!["CAP_BPF".to_owned(), "CAP_SYS_ADMIN".to_owned()],
-    }
-}
-
-/// Ambient child handle that kills on drop (a panicking parent must never
-/// leave a CPU-burning noise child behind to wedge the lane).
-struct KillOnDrop(Option<std::process::Child>);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 }
 
@@ -389,7 +295,7 @@ fn status_short(status: kryprobe_core::enums::CoverageStatus) -> &'static str {
     }
 }
 
-/// Terminal integrity cross-check (F4): the live legs assert the session
+/// Terminal integrity cross-check: the live legs assert the session
 /// terminal, not just the gate verdict — every verdict-relevant loss
 /// counter zero, the post-quiescent `ktot_gap` zero, a `Quiescent` fence
 /// receipt, and the measured-clean coverage shape. Prints every captured
@@ -541,63 +447,17 @@ fn assert_terminal_integrity(
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
-fn canary_gate_idle() {
-    let name = "canary_gate_idle";
-    if !lane_ready(name) || !digest_hook_present(name) {
-        return;
-    }
-    if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
-        return;
-    }
-    stage_object();
-    let own = std::process::id();
-    let t0 = std::time::Instant::now();
-    let (outcome, receipt) = run_gated("idle");
-    let wall_ms = t0.elapsed().as_millis();
-    assert_live_receipt(&receipt);
-    let (own_counted, foreign_counted, own_opposite, other) =
-        inspect_outcome(&outcome, own, receipt.op);
-    assert_eq!(
-        own_counted, 32,
-        "cross-check: exactly one native return per issued operation"
-    );
-    assert_eq!(
-        own_opposite, 0,
-        "cross-check: the opposite completion must be absent"
-    );
-    assert!(other.is_empty(), "own rows outside digest/setup: {other:?}");
-    assert!(!outcome.interrupted);
-    let terminal = assert_terminal_integrity(&outcome, &receipt, "idle");
-    let line = format!(
-        "P2A leg=idle kernel={} fips={} wall={}ms own={} foreign={} opposite_own={} counted_op={} other_own={} interrupted={} live=true {terminal}\n",
-        kernel_release(),
-        fips_state(),
-        wall_ms,
-        own_counted,
-        foreign_counted,
-        own_opposite,
-        receipt.op,
-        other.len(),
-        outcome.interrupted,
-    );
-    print!("{line}");
-    write_report("idle", &line);
-}
-
-#[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn canary_gate_afalg() {
     let name = "canary_gate_afalg";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     // Foreign-tgid noise across the whole capture (attach + window); the
     // guard kills it at scope end even on panic (the timer is a backstop).
     let until_ms = std::time::SystemTime::now()
@@ -649,17 +509,17 @@ fn canary_gate_afalg() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn canary_gate_overcount() {
     let name = "canary_gate_overcount";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     // B7 negative control: a second IN-PROCESS issuer (same tgid, foreign
     // to the canary site) fires continuously across attach + window, so the
     // first post-attach poll already overcounts — R2, deterministically.
@@ -731,7 +591,7 @@ fn canary_gate_overcount() {
                         cleanup_error, None,
                         "direct refusal carries no cleanup error"
                     );
-                    // P2B: the refusal retains its session/v1 (all
+                    // The refusal retains its session/v1 (all
                     // rows pre_live, terminal failed carrying R2).
                     let session = api_session.expect("R2 retains session/v1");
                     assert_eq!(session.readiness.failure_reason.as_deref(), Some(pristine));

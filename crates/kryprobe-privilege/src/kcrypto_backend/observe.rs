@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! D8 decode tables (1A-M10): snapshot rows to observations.
 
-use super::{CtxSnapshot, WhoSnapshot};
+use super::WhoSnapshot;
 
 /// Payload note on `UNOBSERVED` rows (unreachable-by-construction: only the
 /// void destroy path carries this class, and it emits no rows).
@@ -329,14 +329,13 @@ fn comm_str(raw: &[u8; 16]) -> String {
     String::from_utf8_lossy(&raw[..end]).into_owned()
 }
 
-/// `first_errno` render rule (tier-2 MAJOR#4, retiring the Task 2
-/// review M-1 queued-code exclusions): the BPF gates `KERR` on ERR
-/// verdicts (`observe` passes 0 unless `res == KRES_ERR`), so every
-/// negative `KERR` value is a terminal error BY CONSTRUCTION —
-/// including a terminal `-EBUSY` from the sync akcipher legs (whose
-/// by-sign classifier counts it errors, never queued). Render every
-/// negative; omit zero/positive (unreachable post-gate — the filter
-/// backstops them) and absent.
+/// `first_errno` render rule (retiring the Task 2 review M-1 queued-code
+/// exclusions): the BPF gates `KERR` on ERR verdicts (`observe` passes 0 unless
+/// `res == KRES_ERR`), so every negative `KERR` value is a terminal error BY
+/// CONSTRUCTION — including a terminal `-EBUSY` from the sync akcipher legs
+/// (whose by-sign classifier counts it errors, never queued). Render every
+/// negative; omit zero/positive (unreachable post-gate — the filter backstops
+/// them) and absent.
 fn render_first_errno(first_errno: Option<i32>) -> Option<i32> {
     first_errno.filter(|e| *e < 0)
 }
@@ -351,14 +350,11 @@ fn render_first_errno(first_errno: Option<i32>) -> Option<i32> {
 /// (`ppid`/`pcomm`), `stack` (`{id, frames: [{ip, sym|null}]}`,
 /// symbolized through a shared [`SymTable`](crate::kallsyms::SymTable)),
 /// `origin` (what made the first call, `null` without a stack), tallies
-/// (`calls`/`first_ns`/`last_ns`), crypto params
-/// (`blocksize`/`ivsize`/`min_keysize`/`max_keysize`), `first_errno`.
+/// (`calls`/`first_ns`/`last_ns`), `first_errno`.
 ///
 /// Omit-when-unresolved (never zero-filled in output): parent keys drop
 /// when `ppid` is 0 with an all-zero `pcomm` (the BPF writes
-/// both-or-neither, gated on `parent_ok`); params keys drop when `params`
-/// is `None` (the BPF inserts `KPARAMS` iff `params_ok`, so an absent row
-/// is unresolved); `first_errno` follows [`render_first_errno`]. A call in a
+/// both-or-neither, gated on `parent_ok`); `first_errno` follows [`render_first_errno`]. A call in a
 /// softirq has no caller: `uid` is `null`, `tgid` and `cgroup` are 0 and
 /// `comm` is empty. The
 /// `stack` block is never gated (a negative `id` is the raw helper errno
@@ -395,12 +391,6 @@ pub fn observation_for_who(
         payload["ppid"] = json!(who.val.ppid);
         payload["pcomm"] = json!(comm_str(&who.val.pcomm));
     }
-    if let Some(params) = &who.params {
-        payload["blocksize"] = json!(params.blocksize);
-        payload["ivsize"] = json!(params.ivsize);
-        payload["min_keysize"] = json!(params.min_keysize);
-        payload["max_keysize"] = json!(params.max_keysize);
-    }
     if let Some(errno) = render_first_errno(who.first_errno) {
         payload["first_errno"] = json!(errno);
     }
@@ -424,110 +414,10 @@ pub fn observation_for_who(
     }
 }
 
-/// Build the context-qualified observation for one folded `KCTX` row
-/// (ctx-v1, M1 Task 02): `row = "ctx"` with the full accounting key
-/// (`kh`, `cgroup`, `tgid`, `uid`, `start_ns`) plus folded counters.
-/// Zero `cgroup`/`start_ns` stay explicit (`context_unknown: true`) —
-/// unknown context never renders as a host workload row.
-pub fn observation_for_ctx(ctx: &CtxSnapshot, id: ObservationId) -> NativeObservation {
-    let unknown = ctx.key.cgroup == 0 || ctx.key.start_ns == 0;
-    let payload = json!({
-        "row": "ctx",
-        "key_hash": ctx.key.kh,
-        "cgroup": ctx.key.cgroup,
-        "tgid": ctx.key.tgid,
-        "uid": ctx.key.uid,
-        "start_ns": ctx.key.start_ns,
-        "context_unknown": unknown,
-        "calls": ctx.val.calls,
-        "bytes": ctx.val.bytes,
-        "ok": ctx.val.ok,
-        "errors": ctx.val.errors,
-        "queued": ctx.val.queued,
-        "first_ns": ctx.val.first_ns,
-        "last_ns": ctx.val.last_ns,
-        "capture_profile": CAPTURE_API_RETURNS,
-    });
-    NativeObservation {
-        id,
-        backend: BackendId::KCrypto,
-        target: None,
-        object: None,
-        implementation: None,
-        phase: EvidencePhase::Discovered,
-        call_kind: CallKind::Unknown,
-        operation_class: OperationClass::Unknown,
-        native_name: None,
-        native_code: None,
-        native_result: NativeResult::KCrypto { status: 0 },
-        started_ns: Some(ctx.val.first_ns),
-        ended_ns: Some(ctx.val.last_ns),
-        correlation: None,
-        integrity: IntegrityRef::new(0),
-        backend_payload: payload,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use kryprobe_abi::kcrypto_agg::{KWhoKey, VWho};
-    use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
-
-    fn snapshot(cgroup: u64, start_ns: u64) -> CtxSnapshot {
-        CtxSnapshot {
-            key: KCtxKey {
-                kh: 7,
-                cgroup,
-                tgid: 1000,
-                uid: 1000,
-                start_ns,
-                key_bytes: 0,
-                errno: 0,
-                caller: 0,
-            },
-            val: VCtx {
-                calls: 5,
-                bytes: 2560,
-                ok: 5,
-                errors: 0,
-                queued: 0,
-                first_ns: 11,
-                last_ns: 22,
-                assoclen_bytes: 0,
-                assoclen_unknown: 0,
-                cryptlen_bytes: 0,
-                cryptlen_unknown: 0,
-                authsize_value: 0,
-                authsize_mixed: 0,
-                authsize_known: 0,
-                authsize_unknown: 0,
-            },
-        }
-    }
-
-    #[test]
-    fn ctx_row_renders_key_and_counters() {
-        let obs = observation_for_ctx(&snapshot(43812, 555), ObservationId::new(3));
-        assert_eq!(obs.backend_payload["row"], "ctx");
-        assert_eq!(obs.backend_payload["context_unknown"], false);
-        assert_eq!(obs.backend_payload["cgroup"], 43812u64);
-        assert_eq!(obs.backend_payload["calls"], 5u64);
-        assert_eq!(obs.started_ns, Some(11));
-        assert_eq!(obs.ended_ns, Some(22));
-    }
-
-    #[test]
-    fn unreadable_context_stays_explicit_never_host() {
-        for (cgroup, start_ns) in [(0, 555), (43812, 0), (0, 0)] {
-            let obs = observation_for_ctx(&snapshot(cgroup, start_ns), ObservationId::new(4));
-            assert_eq!(
-                obs.backend_payload["context_unknown"], true,
-                "cgroup={cgroup} start_ns={start_ns}"
-            );
-            assert_eq!(obs.backend_payload["row"], "ctx");
-        }
-    }
 
     /// Received packets are nobody's work: the row must not show the "no user"
     /// number as a user.
@@ -557,7 +447,6 @@ mod tests {
             },
             stack_ips: Vec::new(),
             first_errno: None,
-            params: None,
         };
         let table = SymTable::default();
         let obs = observation_for_who(&who, ObservationId::new(5), &table);

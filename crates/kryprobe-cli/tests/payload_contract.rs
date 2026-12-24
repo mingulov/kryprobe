@@ -135,7 +135,6 @@ fn payload_contract_producer_emits_pinned_shapes() {
         val: Default::default(),
         stack_ips: Vec::new(),
         first_errno: None,
-        params: None,
     };
     let bare_obs = kryprobe_privilege::kcrypto_backend::observation_for_who(
         &bare,
@@ -156,7 +155,6 @@ fn payload_contract_producer_emits_pinned_shapes() {
         val: full_val,
         stack_ips: vec![0xffffffff81001500],
         first_errno: Some(-5),
-        params: Some(kryprobe_abi::kcrypto_agg::VParams::default()),
     };
     let full_obs = kryprobe_privilege::kcrypto_backend::observation_for_who(
         &full,
@@ -183,7 +181,7 @@ fn payload_contract_producer_emits_pinned_shapes() {
         sorted(K::WINDOW_KEYS),
         "window block pins first/last"
     );
-    // Lifecycle rows (T06): grounded + unknown envelopes through the
+    // Lifecycle rows: grounded + unknown envelopes through the
     // production lifecycle `decode` seam emit exactly the pinned set.
     let lifecycle = kryprobe_privilege::kcrypto_lifecycle::backend::LifecycleBackend::new();
     for (terminal, status, duration) in [
@@ -230,7 +228,7 @@ fn payload_contract_producer_emits_pinned_shapes() {
         );
         assert_eq!(obs.backend_payload[K::STATUS], status);
     }
-    // Lifecycle AEAD rows (T10): an AEAD-meta record emits EXACTLY
+    // Lifecycle AEAD rows: an AEAD-meta record emits EXACTLY
     // the same pinned set — the v2 scalars ride the reducer as
     // opaque facts, and the report boundary (P6) versions any
     // public emission. No unpinned keys surface early.
@@ -292,13 +290,6 @@ fn payload_contract_consumers_read_only_emitted_keys() {
         assert!(
             emitted.contains(key),
             "policy reads `{key}`, producer never emits it"
-        );
-    }
-    // Every key watch reads (top-level and nested) is emitted.
-    for key in kryprobe_report::live_render::WATCH_READ_KEYS {
-        assert!(
-            emitted.contains(key) || K::COUNT_KEYS.contains(key),
-            "watch reads `{key}`, producer never emits it"
         );
     }
     // No emitted key falls outside the vocabulary (a producer literal

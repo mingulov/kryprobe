@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K5 Task 6: privileged live tests — setcap roundtrip + attribution goldens.
+//! Privileged live tests — setcap roundtrip + attribution goldens.
 //!
-//! Lane tests 1–3 are `#[ignore]` (run under sudo with the k5-bpf-lane
-//! lock); they skip with a printed reason when not root or when BTF is
+//! Tests 1–3 need root (`scripts/root-tests.py`); they skip with a printed reason when not root or when BTF is
 //! absent (the `live_session.rs` harness convention — `lane_ready`).
 //! Test 4 refuses pre-load, never attaches, and runs everywhere: as root
 //! it drops to `nobody` via `setpriv`, unprivileged it runs directly.
 //!
 //! Environment prerequisites (F-C3): the attribution oracle needs
 //! `bpftrace`, the setcap nobody leg needs the `nogroup` group (see
-//! `docs/lane-environment.md`). Missing prerequisites skip LOUDLY via
-//! the env-gate marker — the only skips the sudo runner accepts
-//! (`scripts/sudo_lane.py::ENV_GATED_BODIES`).
+//! `docs/development.md`). Missing prerequisites skip LOUDLY through
+//! `kryprobe_testkit::skip_needs`, the only skip that
+//! `scripts/root-tests.py` accepts.
 
+use kryprobe_testkit::lane::{is_root, kcrypto_object_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -20,88 +20,38 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "../../kryprobe-privilege/tests/support/hooks.rs"]
+mod hooks;
+use hooks::{lane_ready, require_core_hooks};
+
 #[path = "support/api_return.rs"]
 mod api_return;
 
-/// Traffic generator (hash-only mode default; proven lane fixture).
+/// Traffic generator (hash-only mode default).
 fn generator_path() -> PathBuf {
-    std::env::var_os("KRYPROBE_TEST_TRAFFIC_GENERATOR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/kcrypto_gen.py"))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/kcrypto_gen.py")
 }
 
 /// Decoded agg identity: family/op/result/algorithm/driver/context.
 type DecodedIdentity = (String, String, String, String, String, String);
 
-/// Test-2 golden maps: latest calls per (identity, `key_hash`) +
-/// distinct hashes per alloc identity (split-key robustness, G-I1).
+/// Test-2 golden maps: latest calls per (identity, `key_hash`) + distinct
+/// hashes per alloc identity (split-key robustness).
 type DigestAgg = BTreeMap<(DecodedIdentity, u64), u64>;
 type AllocKh = BTreeMap<DecodedIdentity, BTreeSet<u64>>;
 
-/// Any-kind validated count (tier-1 round-11 U2): the coarse lane
-/// gate matches bring-up/`detect`/canary (≥1 validated hook of
-/// either kind) — per-test `require_*` gates enforce the hooks
-/// each test's strict assertions actually need.
-fn validated_any_links() -> usize {
-    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
-        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
-        .unwrap_or(0)
-}
-
-/// Per-hook require gate (tier-1 round-11 U2, mirrors the
-/// `kcrypto_agg` helper): the caller strictly asserts rows from
-/// every listed core hook, so each must be validated (post
-/// layout-darken strip). Prints the bucket diagnosis and returns
-/// false when any hook is missing, drifted, or darkened.
-fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs a readable BTF image: {err}");
-            return false;
-        }
-    };
-    for symbol in symbols {
-        if coverage.core.ids.contains_key(*symbol) {
-            continue;
-        }
-        if coverage.core.missing.iter().any(|m| m == symbol) {
-            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
-            return false;
-        }
-        match coverage
-            .core
-            .incompatible
-            .iter()
-            .find(|drift| drift.symbol == *symbol)
-        {
-            Some(drift) => println!(
-                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
-                drift.reason
-            ),
-            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
-        }
-        return false;
-    }
-    true
-}
-
-/// Traffic-leg gate for the `hash_traffic`-driven tests (tier-1
-/// round-11 U2, corrected round-12, re-measured round-14,
-/// routing caveat round-23 U1): `hash_traffic` invokes
-/// `kcrypto_gen.py 1` with no `--skcipher`, so only `hash_burst`
-/// runs — it fires one alloc + 50 ahash digests per round on
-/// digest-routing kernels, plus a kernel- and size-dependent
-/// shash tail by driver fallback (round-14 bpftrace: 896B
-/// messages on native-ahash kernels bypass shash entirely —
-/// 1/50/0 here — while small messages and fallback-only kernels
-/// wrap through shash 1:1; finup/update/final fire 0×,
-/// skcipher never runs). Update→final-routing kernels (el9
-/// routes single-shot via final per docs/kcrypto-support.md)
-/// keep this coarse any-of-validated pre-filter satisfied while
-/// leaving digest legs dry — attach ≠ fire, so the trip/settle
-/// machinery and premise checks downstream (not this
-/// pre-filter) handle routing.
+/// Traffic-leg gate for the `hash_traffic`-driven tests: `hash_traffic` invokes
+/// `kcrypto_gen.py 1` with no `--skcipher`, so only `hash_burst` runs — it
+/// fires one alloc + 50 ahash digests per round on digest-routing kernels, plus
+/// a kernel- and size-dependent shash tail by driver fallback (round-14
+/// bpftrace: 896B messages on native-ahash kernels bypass shash entirely —
+/// 1/50/0 here — while small messages and fallback-only kernels wrap through
+/// shash 1:1; finup/update/final fire 0×, skcipher never runs).
+/// Update→final-routing kernels (el9 routes single-shot via final per
+/// docs/kcrypto-support.md) keep this coarse any-of-validated pre-filter
+/// satisfied while leaving digest legs dry — attach ≠ fire, so the trip/settle
+/// machinery and premise checks downstream (not this pre-filter) handle
+/// routing.
 fn require_hash_traffic_hooks(test: &str) -> bool {
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
@@ -129,41 +79,6 @@ fn kryprobe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_kryprobe"))
 }
 
-/// Workspace-relative path of the built kcrypto object.
-fn kcrypto_object_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o")
-}
-
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn btf_available() -> bool {
-    std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
-}
-
-/// Privileged-gate: true when this test must run (root + BTF +
-/// ≥1 validated hook of either kind — the coarse gate matches
-/// bring-up/`detect`/canary; per-test `require_*` gates enforce
-/// the hooks each test's strict assertions need).
-/// Callers `return` early on false (honest skip, prints why).
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if !btf_available() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    if validated_any_links() == 0 {
-        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
-        return false;
-    }
-    true
-}
-
 /// Suite serialization lock: live sensors are system-wide. Tests 1–3
 /// hold this across their whole body (attach→detach). Poison-tolerant.
 static SUITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -180,17 +95,15 @@ fn scratch(name: &str) -> kryprobe_testkit::TempDir {
     kryprobe_testkit::TempDir::named(&format!("k5-t6-{name}")).expect("scratch dir")
 }
 
-/// The privileged lane supplies a root-owned, non-writable directory
-/// outside the shared TMPDIR for its one cap-granting copy.
+/// A directory that only root can write to, for the one copy of the program
+/// that gets capabilities. `/tmp` is refused for that.
 struct MintScratch(PathBuf);
 
 impl MintScratch {
     fn new() -> Self {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let root = PathBuf::from(
-            std::env::var_os("KRYPROBE_TEST_MINT_ROOT")
-                .expect("the owned privileged lane must supply KRYPROBE_TEST_MINT_ROOT"),
-        );
+        let root = std::env::var_os("KRYPROBE_TEST_MINT_ROOT");
+        let root = root.map_or_else(|| PathBuf::from("/var/lib"), PathBuf::from);
         let metadata = std::fs::metadata(&root).expect("mint test root");
         assert!(metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0);
         let path = root.join(format!("setcap-roundtrip-{}", std::process::id()));
@@ -279,13 +192,12 @@ fn count_ids(ids: &[u32]) -> HashMap<u32, usize> {
     counts
 }
 
-/// Snapshot the pre-held per-id link counts (tier-1 round-14
-/// U-MAJOR-1): the oracle test calls this after the oracle's
-/// attach is confirmed but BEFORE spawning kryprobe, so the gate
-/// trips on fresh session links above the snapshot (an oracle
-/// link must never satisfy the trip). Retries bpftool briefly
-/// (attach-storm transients), then fails loudly — a blind
-/// snapshot would trip instantly with zero session links.
+/// Snapshot the pre-held per-id link counts: the oracle test calls this after
+/// the oracle's attach is confirmed but BEFORE spawning kryprobe, so the gate
+/// trips on fresh session links above the snapshot (an oracle link must never
+/// satisfy the trip). Retries bpftool briefly (attach-storm transients), then
+/// fails loudly — a blind snapshot would trip instantly with zero session
+/// links.
 fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
     let start = Instant::now();
     loop {
@@ -300,53 +212,44 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
     }
 }
 
-/// Block until the test's needed hooks are OBSERVED (deterministic
-/// gate — no sleep-guessing against BPF load times), then settle.
-/// `needs` names the kernel symbols the test's strict asserts
-/// require rows from; `any` trips on ANY VALIDATED needed id
-/// (tests whose asserts hold on one firing leg — unvalidated
-/// symbols are excluded up front, and the gate skips only when
-/// NONE validate) while `any = false` trips when EVERY needed id
-/// holds a fresh link (any unvalidated symbol skips). `base`
-/// carries the pre-held per-id counts (a pre-verified empty base,
-/// or the oracle test's snapshot) — trips on fresh links above
-/// it. Empty-base callers assert start-clean BEFORE spawning
-/// (tier-1 round-21 U-MINOR-4; the oracle test asserts clean
-/// before spawning the oracle and passes a snapshot base to the
-/// guarded spawn — tier-1 round-24 U-M8); the gate takes the
-/// base by value (tier-1 round-22 U4). The child must write
-/// JSON: it proves a refusal with the attach audit on stderr. Returns the guard on success (still owning the
-/// child), `None` on an honest skip (child dropped with it).
+/// Block until the test's needed hooks are OBSERVED (deterministic gate — no
+/// sleep-guessing against BPF load times), then settle. `needs` names the
+/// kernel symbols the test's strict asserts require rows from; `any` trips on
+/// ANY VALIDATED needed id (tests whose asserts hold on one firing leg —
+/// unvalidated symbols are excluded up front, and the gate skips only when NONE
+/// validate) while `any = false` trips when EVERY needed id holds a fresh link
+/// (any unvalidated symbol skips). `base` carries the pre-held per-id counts (a
+/// pre-verified empty base, or the oracle test's snapshot) — trips on fresh
+/// links above it. Empty-base callers assert start-clean BEFORE spawning (the
+/// oracle test asserts clean before spawning the oracle and passes a snapshot
+/// base to the guarded spawn); the gate takes the base by value. The child must
+/// write JSON: it proves a refusal with the attach audit on stderr. Returns the
+/// guard on success (still owning the child), `None` on an honest skip (child
+/// dropped with it).
 ///
-/// Why observed ids, not validation counts (tier-1 round-14
-/// U-MAJOR-1): validation proves the hook exists, never that the
-/// verifier accepted the program or the link attached — on a
-/// partial refusal the old count gate either spun past the
-/// child's degraded completion (then panicked on its exit 3) or
-/// tripped on unrelated links and failed row asserts. A fresh
-/// `target_btf_id` link is the session's own observation proof
-/// (same id space the bringup validated; the lane lock + clean
-/// lane / snapshot exclude foreign links).
+/// Why observed ids, not validation counts: validation proves the hook exists,
+/// never that the verifier accepted the program or the link attached — on a
+/// partial refusal the old count gate either spun past the child's degraded
+/// completion (then panicked on its exit 3) or tripped on unrelated links and
+/// failed row asserts. A fresh `target_btf_id` link is the session's own
+/// observation proof (same id space the bringup validated; the snapshot
+/// excludes foreign links).
 ///
-/// Exit discipline inside the gate: exit 4 (`Unusable`, total
-/// refusal) skips; exit 3 (completed-partial) skips too — attach
-/// is synchronous at session startup, so a completed child whose
-/// needed ids never appeared refused them (the traffic phase
-/// never ran, so no assert can meaningfully run either). Any
-/// other early exit (0/1/signal) fails loudly. The exit-3 skip is
-/// authorized by the session's own retained outcomes (codex
-/// tier-2 T2b finding 2): JSON children carry the D4.2 attach
-/// audit (`{"audit":"attach","hooks":[...]}`) on stderr, and the
-/// skip requires every needed symbol to read refused-or-unconfigured
-/// there — or attached-and-seen with the trip predicate over
-/// audited outcomes unsatisfied (tier-1 round-36: an attached leg
-/// whose siblings keep the gate untripped). A needed
-/// `loaded+attached` the gate never saw is a harness miss and
-/// panics, as does a seen-but-refused contradiction, a satisfied
-/// trip predicate over audited outcomes (T3 finding 2), or a
-/// missing/malformed audit. The JSON path is purely
-/// outcome-authorized: the audit is per-hook ground truth, so a
-/// blind gate over a genuinely-refused session skips honestly.
+/// Exit discipline inside the gate: exit 4 (`Unusable`, total refusal) skips;
+/// exit 3 (completed-partial) skips too — attach is synchronous at session
+/// startup, so a completed child whose needed ids never appeared refused them
+/// (the traffic phase never ran, so no assert can meaningfully run either). Any
+/// other early exit (0/1/signal) fails loudly. The exit-3 skip is authorized by
+/// the session's own retained outcomes: JSON children carry the D4.2 attach
+/// audit (`{"audit":"attach","hooks":[...]}`) on stderr, and the skip requires
+/// every needed symbol to read refused-or-unconfigured there — or
+/// attached-and-seen with the trip predicate over audited outcomes unsatisfied
+/// (an attached leg whose siblings keep the gate untripped). A needed
+/// `loaded+attached` the gate never saw is a harness miss and panics, as does a
+/// seen-but-refused contradiction, a satisfied trip predicate over audited
+/// outcomes (T3 finding 2), or a missing/malformed audit. The JSON path is
+/// purely outcome-authorized: the audit is per-hook ground truth, so a blind
+/// gate over a genuinely-refused session skips honestly.
 fn gate_needed_links(
     test: &'static str,
     mut guard: ChildGuard,
@@ -373,11 +276,9 @@ fn gate_needed_links(
     for symbol in needs {
         match coverage.core.ids.get(*symbol) {
             Some(id) => need_ids.push((*symbol, *id)),
-            // All-mode needs every symbol (tier-1 round-21
-            // U-MINOR-5): any-mode proceeds with the validated
-            // subset and skips only when none validate — an
-            // unvalidated symbol can never observe, but must not
-            // veto a provable sibling leg.
+            // All-mode needs every symbol: any-mode proceeds with the validated
+            // subset and skips only when none validate — an unvalidated symbol
+            // can never observe, but must not veto a provable sibling leg.
             None if !any => {
                 println!("SKIP: {test} needs {symbol} observed, unvalidated on this kernel");
                 return None;
@@ -397,11 +298,10 @@ fn gate_needed_links(
         return None;
     }
     let start = Instant::now();
-    // Needed ids ever observed above base (codex tier-2 T2b
-    // finding 2): the exit-3 JSON authorizer joins these
-    // sightings against the session's retained per-hook outcomes —
-    // attached-but-unseen is a harness miss, seen-but-refused a
-    // contradiction (foreign link or a lying session record).
+    // Needed ids ever observed above base: the exit-3 JSON authorizer joins
+    // these sightings against the session's retained per-hook outcomes —
+    // attached-but-unseen is a harness miss, seen-but-refused a contradiction
+    // (foreign link or a lying session record).
     let mut seen: HashSet<u32> = HashSet::new();
     // Log the first poll immediately (evidence progress trail).
     let mut last_log = Instant::now() - Duration::from_secs(10);
@@ -417,12 +317,11 @@ fn gate_needed_links(
                 return None;
             }
             if output.status.code() == Some(3) {
-                // Completed-partial without a trip: attach is
-                // synchronous at startup, so the session refused
-                // the untripped legs — the traffic phase never ran,
-                // so the test skips (tier-1 round-14 U-MAJOR-1).
-                // The session's own audit must say so: it panics when a
-                // leg was attached that the gate never saw.
+                // Completed-partial without a trip: attach is synchronous at
+                // startup, so the session refused the untripped legs — the
+                // traffic phase never ran, so the test skips. The session's own
+                // audit must say so: it panics when a leg was attached that the
+                // gate never saw.
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 authorize_gate_skip_json(test, &need_ids, &seen, &stderr, any);
@@ -480,8 +379,7 @@ fn gate_needed_links(
     Some(guard)
 }
 
-/// One needed symbol's fate in the D4.2 attach-audit `hooks` word
-/// list (codex tier-2 T2b finding 2).
+/// One needed symbol's fate in the D4.2 attach-audit `hooks` word list.
 #[derive(Debug, PartialEq, Eq)]
 enum GateAuditFate {
     /// A word claims the session attached it (`loaded+attached`).
@@ -512,10 +410,9 @@ fn gate_audit_fate(hooks: &[String], symbol: &str) -> GateAuditFate {
     for word in hooks {
         let (name, fate) = match word.split_once('=') {
             Some(pair) => pair,
-            // A bare word naming our symbol OR its program carries
-            // no fate (malformed audit shape, loud — tier-1
-            // round-33: a bare `kcrypto_ahash` must not skip as
-            // Unconfigured); anything else is not ours.
+            // A bare word naming our symbol OR its program carries no fate
+            // (malformed audit shape, loud — tier-1 A bare `kcrypto_ahash` must
+            // not skip as Unconfigured); anything else is not ours.
             None if word == symbol
                 || core_symbol_for_program(word) == Some(symbol)
                 || route_symbol_for_program(word) == Some(symbol) =>
@@ -597,18 +494,15 @@ fn gate_attach_hooks(test: &'static str, stderr: &str) -> Vec<String> {
     words
 }
 
-/// JSON exit-3 authorizer (codex tier-2 T2b finding 2): the stderr
-/// attach audit must carry exactly one `{"audit":"attach"}`
-/// line with the D4.2 `hooks` words; every needed symbol must read
-/// refused-or-unconfigured there — or attached-and-seen with the
-/// trip predicate unsatisfied — joined against the gate's own
-/// sightings. Returns only on an honest skip — every other shape
-/// panics (fail loud, never assume refusal). `any` replays the
-/// gate's trip mode over the AUDITED outcomes (codex tier-2 T3
-/// finding 2): sticky `seen` unions sightings across polls, so
-/// split-sightings (subset A on one poll, subset B on another,
-/// never tripping the all-of gate) must not authorize a skip when
-/// the session demonstrably attached a tripping set.
+/// JSON exit-3 authorizer: the stderr attach audit must carry exactly one
+/// `{"audit":"attach"}` line with the D4.2 `hooks` words; every needed symbol
+/// must read refused-or-unconfigured there — or attached-and-seen with the trip
+/// predicate unsatisfied — joined against the gate's own sightings. Returns
+/// only on an honest skip — every other shape panics (fail loud, never assume
+/// refusal). `any` replays the gate's trip mode over the AUDITED outcomes:
+/// sticky `seen` unions sightings across polls, so split-sightings (subset A on
+/// one poll, subset B on another, never tripping the all-of gate) must not
+/// authorize a skip when the session demonstrably attached a tripping set.
 fn authorize_gate_skip_json(
     test: &'static str,
     need_ids: &[(&'static str, u32)],
@@ -788,8 +682,8 @@ mod gate_outcome_tests {
             gate_audit_fate(&words(&["crypto_ahash_digest"]), "crypto_ahash_digest"),
             GateAuditFate::Unknown("crypto_ahash_digest".to_owned())
         );
-        // A bare PROGRAM word for our symbol is Unknown too
-        // (tier-1 round-33: must not skip as Unconfigured).
+        // A bare PROGRAM word for our symbol is Unknown too (must not skip as
+        // Unconfigured).
         assert_eq!(
             gate_audit_fate(&words(&["kcrypto_ahash"]), "crypto_ahash_digest"),
             GateAuditFate::Unknown("kcrypto_ahash".to_owned())
@@ -799,10 +693,9 @@ mod gate_outcome_tests {
             gate_audit_fate(&words(&["kcrypto_alloc"]), "crypto_ahash_digest"),
             GateAuditFate::Unconfigured
         );
-        // A bare ROUTE-program word is Unknown too (tier-1
-        // round-34: pins the route_symbol_for_program guard arm —
-        // `kcrypto_ahashfinal` is the program for
-        // `crypto_ahash_final`).
+        // A bare ROUTE-program word is Unknown too (pins the
+        // route_symbol_for_program guard arm — `kcrypto_ahashfinal` is the
+        // program for `crypto_ahash_final`).
         assert_eq!(
             gate_audit_fate(&words(&["kcrypto_ahashfinal"]), "crypto_ahash_final"),
             GateAuditFate::Unknown("kcrypto_ahashfinal".to_owned())
@@ -919,10 +812,9 @@ mod gate_outcome_tests {
     #[test]
     #[should_panic(expected = "trip predicate satisfied")]
     fn json_authorizer_panics_on_all_attached_split_sightings() {
-        // Tier-2 T3 finding 2: both legs attached per the audit and
-        // both sighted (possibly on separate polls that never
-        // tripped the all-of gate) — the audited trip predicate
-        // holds, so the gate should have tripped. The old
+        // Both legs attached per the audit and both sighted (possibly on
+        // separate polls that never tripped the all-of gate) — the audited trip
+        // predicate holds, so the gate should have tripped. The old
         // per-leg-join skipped this shape.
         let seen: HashSet<u32> = HashSet::from([101, 102]);
         authorize_gate_skip_json(
@@ -986,9 +878,9 @@ mod gate_outcome_tests {
     #[test]
     #[should_panic(expected = "no @bytgid map printed")]
     fn bytgid_absent_map_with_hits_panics() {
-        // Tier-1 round-36: @c > 0 with a wholly absent map skips
-        // the cell-sum check unless the empty branch asserts it —
-        // a healthy oracle prints both non-empty maps.
+        // Round-36: @c > 0 with a wholly absent map skips the cell-sum check
+        // unless the empty branch asserts it — a healthy oracle prints both
+        // non-empty maps.
         let out = dump(&["Attaching 2 probes..."]);
         gate_bytgid_cell("t", &out, &[], 222, 50);
     }
@@ -1002,9 +894,8 @@ mod gate_outcome_tests {
     #[test]
     #[should_panic(expected = "unparseable")]
     fn bytgid_malformed_generator_beside_valid_panics() {
-        // Tier-2 T3 finding 4: a malformed generator cell beside a
-        // valid ambient one is drift, never zero (the old
-        // any-parses gate returned 0 here).
+        // A malformed generator cell beside a valid ambient one is drift, never
+        // zero (the old any-parses gate returned 0 here).
         let out = dump(&["@bytgid[111]: 7", "@bytgid[222]: xx"]);
         gate_bytgid_cell("t", &out, &[], 222, 57);
     }
@@ -1026,9 +917,9 @@ mod gate_outcome_tests {
     #[test]
     #[should_panic(expected = "overflows u64")]
     fn bytgid_saturating_sum_overflow_panics() {
-        // Tier-2 T4 finding 2 regression: cells u64::MAX + 1
-        // saturated to u64::MAX and passed against @c = u64::MAX
-        // — a wrapped sum is oracle fault, never agreement.
+        // Regression: cells u64::MAX + 1 saturated to u64::MAX and passed
+        // against @c = u64::MAX — a wrapped sum is oracle fault, never
+        // agreement.
         let out = dump(&["@bytgid[111]: 18446744073709551615", "@bytgid[222]: 1"]);
         gate_bytgid_cell("t", &out, &[], 222, u64::MAX);
     }
@@ -1053,8 +944,8 @@ mod gate_outcome_tests {
         // Agreeing observers above the floor proceed.
         assert_eq!(tgid_gate_decision(100, 100, 100, 100), Proceed);
         assert_eq!(tgid_gate_decision(50, 50, 50, 50), Proceed);
-        // Below-floor TGID mismatch REDS (tier-2 T3 finding 3
-        // control): the old premise-first order skipped (49, 48).
+        // Below-floor TGID mismatch REDS: the old premise-first order skipped
+        // (49, 48).
         assert_eq!(tgid_gate_decision(49, 48, 49, 48), PanicTgid);
         // Agreeing sub-floor observers still skip (routed-around,
         // ambient-only or (0, 0)).
@@ -1065,8 +956,8 @@ mod gate_outcome_tests {
         assert_eq!(tgid_gate_decision(50, 50, 50, 49), PanicTgid);
         // System divergence preserved when TGID agrees.
         assert_eq!(tgid_gate_decision(48, 49, 48, 48), PanicDivergence);
-        // TGID-over-divergence precedence (tier-1 round-36): both
-        // arms panic, but TGID-first must win the message.
+        // TGID-over-divergence precedence: both arms panic, but TGID-first must
+        // win the message.
         assert_eq!(tgid_gate_decision(48, 49, 0, 1), PanicTgid);
         // System mismatch with agreeing TGID proceeds here (the
         // system-wide exact below reds it — quiet-lane contract).
@@ -1080,8 +971,8 @@ mod gate_outcome_tests {
             "hash: 50 digests done\ngenerator finished\n"
         ));
         assert!(burst_proof_ok("hash: 50 digests done\n"));
-        // Tier-2 I3 control: a status line with no traffic proves
-        // nothing — exit 0 + nonempty used to pass this.
+        // Control: a status line with no traffic proves nothing — exit 0 +
+        // nonempty used to pass this.
         for unproven in [
             "",
             "generator ready\n",
@@ -1100,12 +991,11 @@ mod gate_outcome_tests {
     }
 }
 
-/// True when the generator log proves a COMPLETE 50-digest burst
-/// (tier-2 I3): the `hash: <n> digests done` ack line with `n == 50
-/// exactly. Exit 0 plus a status line is not proof — a misconfigured
-/// `--traffic-generator` printing chatter with no hash traffic would
-/// otherwise let both observers agree at zero on a digest-emitting
-/// kernel and take a kernel-shape skip for traffic that never
+/// True when the generator log proves a COMPLETE 50-digest burst: the `hash:
+/// <n> digests done` ack line with `n == 50 exactly. Exit 0 plus a status line
+/// is not proof — a misconfigured `--traffic-generator` printing chatter with
+/// no hash traffic would otherwise let both observers agree at zero on a
+/// digest-emitting kernel and take a kernel-shape skip for traffic that never
 /// fired. A generator that cannot prove its burst fails loud in
 /// [`hash_traffic`], never skips.
 fn burst_proof_ok(stdout: &str) -> bool {
@@ -1121,14 +1011,12 @@ fn burst_proof_ok(stdout: &str) -> bool {
 }
 
 /// One hash-traffic round through the proven generator (default mode is
-/// hash-only: 50 sha256 digests); returns the generator child PID, which is
-/// the burst TGID: the generator is single-threaded, so its PID is
-/// the TGID of every digest it fires, and the TGID-scoped oracle /
-/// who asserts match on it (codex tier-2 T2b finding 3). `spawn` +
-/// `wait_with_output` instead of `output` so the PID is captured
-/// before the wait — with BOTH streams piped (codex tier-2 T3
-/// finding 5: bare `spawn` inherits them, so `wait_with_output`
-/// would return empty buffers and the traffic log + failure
+/// hash-only: 50 sha256 digests); returns the generator child PID, which is the
+/// burst TGID: the generator is single-threaded, so its PID is the TGID of
+/// every digest it fires, and the TGID-scoped oracle / who asserts match on it.
+/// `spawn` + `wait_with_output` instead of `output` so the PID is captured
+/// before the wait — with BOTH streams piped (bare `spawn` inherits them, so
+/// `wait_with_output` would return empty buffers and the traffic log + failure
 /// message below would go silent).
 fn hash_traffic(test: &str) -> u32 {
     let child = Command::new("python3")
@@ -1154,10 +1042,9 @@ fn hash_traffic(test: &str) -> u32 {
         !stdout.is_empty(),
         "{test}: generator stdout must be non-empty (tgid={tgid}): empty capture means broken pipes"
     );
-    // Burst completion BEFORE any skip branch (tier-2 I3): both
-    // attribution skip branches below assume 50 completed digests,
-    // so the burst proof is asserted here — where every caller
-    // passes through — and an unproven burst reds instead of
+    // Burst completion BEFORE any skip branch: both attribution skip branches
+    // below assume 50 completed digests, so the burst proof is asserted here —
+    // where every caller passes through — and an unproven burst reds instead of
     // letting the observers agree at zero.
     assert!(
         burst_proof_ok(&stdout),
@@ -1235,14 +1122,6 @@ fn nogroup_ready() -> bool {
         .is_ok_and(|text| text.lines().any(|line| line.starts_with("nogroup:")))
 }
 
-/// Loud env-gate marker (F-C3): the sudo runner accepts a skip ONLY
-/// from an allowlisted body printing this exact line
-/// (`scripts/sudo_lane.py::ENV_GATED_BODIES`; prerequisites in
-/// `docs/lane-environment.md`). Never silent, never general.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
-}
-
 /// Spawn `args` on `binary` as `nobody` (root-only path): options
 /// first, then the program — `setpriv` passes our explicit env through
 /// (the dir-or-file `bpf_dir` tier, hermetic either way).
@@ -1272,7 +1151,7 @@ fn chmod_755(path: &std::path::Path) {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the k5-bpf-lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn setcap_roundtrip_unpriv() {
     const TEST: &str = "setcap_roundtrip_unpriv";
     let _suite = suite_guard();
@@ -1291,7 +1170,7 @@ fn setcap_roundtrip_unpriv() {
         return;
     }
     if !nogroup_ready() {
-        print_env_gate_skip(TEST, "nogroup");
+        kryprobe_testkit::skip_needs(TEST, "nogroup");
         return;
     }
     let object = kcrypto_object_path();
@@ -1300,9 +1179,8 @@ fn setcap_roundtrip_unpriv() {
         "BPF object must be prebuilt: {}",
         object.display()
     );
-    // Brief-exact: KRYPROBE_BPF_DIR points at the worktree's object DIR
-    // (tier-1 dir join); the dir must be world-readable (evidence
-    // records the `namei -l` proof).
+    // Brief-exact: KRYPROBE_BPF_DIR points at the worktree's object DIR; the
+    // dir must be world-readable (evidence records the `namei -l` proof).
     let object_dir = object.parent().expect("object parent").to_owned();
 
     // Hermetic mint target: a pid-scoped copy — never the worktree
@@ -1402,9 +1280,8 @@ fn setcap_roundtrip_unpriv() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Nobody attestation (fix wave, G-M1): prove the capture runs as
-    // nobody — `/proc/<child>/status` read pre-wait (the child must
-    // still be alive).
+    // Nobody attestation: prove the capture runs as nobody —
+    // `/proc/<child>/status` read pre-wait (the child must still be alive).
     attest_nobody(TEST, guard.child());
     let _ = hash_traffic(TEST);
     let output = guard.release().wait_with_output().expect("output");
@@ -1436,9 +1313,9 @@ fn setcap_roundtrip_unpriv() {
     remove_and_check(dir.path(), TEST);
 }
 
-/// Nobody attestation (fix wave, G-M1): `/proc/<child>/status` read
-/// pre-wait — prints + pins `Uid: 65534` (all four) and the effective
-/// set carrying the minted `cap_bpf`+`cap_perfmon` (bits 39+38).
+/// Nobody attestation: `/proc/<child>/status` read pre-wait — prints + pins
+/// `Uid: 65534` (all four) and the effective set carrying the minted
+/// `cap_bpf`+`cap_perfmon` (bits 39+38).
 fn attest_nobody(test: &str, child: &mut Child) {
     let pid = child.id();
     let status =
@@ -1477,28 +1354,22 @@ fn hex_bytes(bytes: &[u8]) -> String {
         .join(" ")
 }
 
-/// True when the decoded report proves degraded attach (tier-1
-/// round-19 R19-MAJOR-1, extraction fixed round-20 U-BLOCKER-1):
-/// `assert_report` pins a fully-attached session (Attachment
-/// `CompleteForDeclaredBoundary`, `probes_attached ==
-/// probes_expected`, `probes_expected >= 9`, no darkened-family
-/// counter), but the needed-leg gates admit correctly-degraded
-/// sessions — a non-gated validated leg refused at load/attach,
-/// or a family layout-darkened. Those shapes trip honestly and
-/// exit 3, then would red on the attachment pins instead of
-/// skipping. Waives the FULL shape half on exactly the
-/// supported-degradation shapes (refused legs, darkened
-/// families, below-floor expectation) — callers run the
-/// degraded-shape wrapper instead (same unconditional core:
-/// verdict, fence, row shapes — codex T1 finding 4);
-/// any other Attachment state — including a novel `Partial`
-/// cause, absent counters, or a present-but-unparsable relevant
-/// counter (tier-1 round-20 U-MINOR-3) — returns false and stays
-/// loud via `assert_report`. The degraded print carries NO skip
-/// token (tier-1 round-21 U-MINOR-1): callers fall through and
-/// run the remaining asserts, and the sudo-lane runner FAILs any
-/// libtest-ok body whose output matches `\bskip\b` — a degraded
-/// pass is a lane PASS.
+/// True when the decoded report proves degraded attach: `assert_report` pins a
+/// fully-attached session (Attachment `CompleteForDeclaredBoundary`,
+/// `probes_attached == probes_expected`, `probes_expected >= 9`, no
+/// darkened-family counter), but the needed-leg gates admit correctly-degraded
+/// sessions — a non-gated validated leg refused at load/attach, or a family
+/// layout-darkened. Those shapes trip honestly and exit 3, then would red on
+/// the attachment pins instead of skipping. Waives the FULL shape half on
+/// exactly the supported-degradation shapes (refused legs, darkened families,
+/// below-floor expectation) — callers run the degraded-shape wrapper instead
+/// (same unconditional core: verdict, fence, row shapes); any other Attachment
+/// state — including a novel `Partial` cause, absent counters, or a
+/// present-but-unparsable relevant counter — returns false and stays loud via
+/// `assert_report`. The degraded print carries NO skip token: callers fall
+/// through and run the remaining asserts, and `scripts/root-tests.py` FAILs any
+/// libtest-ok body whose output matches `\bskip\b` — a degraded pass is a lane
+/// PASS.
 fn report_proves_degraded_attach(test: &str, doc: &serde_json::Value) -> bool {
     let attachment = &doc["coverage"]["attachment"];
     let counters = attachment["counters"].as_array();
@@ -1527,9 +1398,8 @@ fn report_proves_degraded_attach(test: &str, doc: &serde_json::Value) -> bool {
     }
     let attached = lookup("probes_attached").and_then(extract);
     let expected = lookup("probes_expected").and_then(extract);
-    // All three disjuncts require both counters present (tier-1
-    // round-21 U-MINOR-2): `{expected: 8}`-alone or darkened-only
-    // shapes must stay loud, per the docstring promise.
+    // All three disjuncts require both counters present: `{expected: 8}`-alone
+    // or darkened-only shapes must stay loud, per the docstring promise.
     let (Some(attached), Some(expected)) = (attached, expected) else {
         return false;
     };
@@ -1538,18 +1408,15 @@ fn report_proves_degraded_attach(test: &str, doc: &serde_json::Value) -> bool {
     let darkened = lookup("uncovered:families_darkened")
         .and_then(extract)
         .unwrap_or(0);
-    // Global `attached <= expected` conjunction (tier-1 round-22
-    // U5, completed round-23 U4): over-attached is a counting bug
-    // that makes every counter suspect, so it stays loud even
-    // when another disjunct (darkened, below-floor) is genuinely
-    // true — e.g. `(attached=10, expected=8)` must not waive via
-    // the floor.
-    // The `expected >= 1` conjunct (tier-1 round-24 U-M5): a
-    // (0,0) report is a malformed counting-bug shape (same class
-    // as over-attached) and must stay loud — production cannot
-    // emit it (zero-validated hooks refuse at bring-up, exit 4),
-    // while the `attached>=1/expected==0` soft-fail shape stays
-    // loud via `attached <= expected`.
+    // Global `attached <= expected` conjunction: over-attached is a counting
+    // bug that makes every counter suspect, so it stays loud even when another
+    // disjunct (darkened, below-floor) is genuinely true — e.g. `(attached=10,
+    // expected=8)` must not waive via the floor. The `expected >= 1` conjunct:
+    // a (0,0) report is a malformed counting-bug shape (same class as
+    // over-attached) and must stay loud — production cannot emit it
+    // (zero-validated hooks refuse at bring-up, exit 4), while the
+    // `attached>=1/expected==0` soft-fail shape stays loud via `attached <=
+    // expected`.
     let degraded = attached <= expected
         && expected >= 1
         && (attached < expected || darkened > 0 || expected < 9);
@@ -1565,10 +1432,9 @@ fn report_proves_degraded_attach(test: &str, doc: &serde_json::Value) -> bool {
 fn degraded_attach_skip_pins_supported_shapes() {
     use kryprobe_core::evidence::DimensionCounter;
     use serde_json::{Value, json};
-    // Wire-shaped fixtures: serialize real `DimensionCounter`s —
-    // the frozen schema spells values as decimal JSON strings,
-    // and numeric binds would pin a shape the product never
-    // emits (tier-1 round-20 U-BLOCKER-1).
+    // Wire-shaped fixtures: serialize real `DimensionCounter`s — the frozen
+    // schema spells values as decimal JSON strings, and numeric binds would pin
+    // a shape the product never emits.
     let counter = |name: &str, value: u64| {
         serde_json::to_value(DimensionCounter {
             name: name.to_owned(),
@@ -1601,8 +1467,7 @@ fn degraded_attach_skip_pins_supported_shapes() {
     assert!(!report_proves_degraded_attach("t", &doc(pair(9, 9))));
     assert!(report_proves_degraded_attach("t", &doc(pair(8, 8))));
     assert!(report_proves_degraded_attach("t", &doc(pair(7, 7))));
-    // (0,0) is a malformed counting-bug shape, not a refusal:
-    // stays loud (tier-1 round-24 U-M5).
+    // (0,0) is a malformed counting-bug shape, not a refusal: stays loud.
     assert!(!report_proves_degraded_attach("t", &doc(pair(0, 0))));
     // Half-present malformed (expected present, attached
     // missing): stays loud.
@@ -1616,9 +1481,8 @@ fn degraded_attach_skip_pins_supported_shapes() {
         "t",
         &doc(vec![counter("probes_attached", 11)])
     ));
-    // Below-floor expected ALONE (attached missing): stays loud
-    // (tier-1 round-21 U-MINOR-2) — the floor disjunct requires
-    // both counters present.
+    // Below-floor expected ALONE (attached missing): stays loud — the floor
+    // disjunct requires both counters present.
     assert!(!report_proves_degraded_attach(
         "t",
         &doc(vec![counter("probes_expected", 8)])
@@ -1628,8 +1492,8 @@ fn degraded_attach_skip_pins_supported_shapes() {
         "t",
         &doc(vec![counter("uncovered:families_darkened", 1)])
     ));
-    // Present-but-unparsable relevant counter: stays loud even
-    // when another disjunct is genuinely true (U-MINOR-3).
+    // Present-but-unparsable relevant counter: stays loud even when another
+    // disjunct is genuinely true.
     assert!(!report_proves_degraded_attach(
         "t",
         &doc(vec![
@@ -1653,11 +1517,10 @@ fn degraded_attach_skip_pins_supported_shapes() {
             counter("probes_expected", 12),
         ])
     ));
-    // Over-attached (counting bug, not a refusal): stays loud
-    // (tier-1 round-22 U5).
+    // Over-attached (counting bug, not a refusal): stays loud.
     assert!(!report_proves_degraded_attach("t", &doc(pair(13, 12))));
-    // Over-attached AND below-floor: the conjunction keeps it
-    // loud (tier-1 round-23 U4) — no waive via the floor.
+    // Over-attached AND below-floor: the conjunction keeps it loud — no waive
+    // via the floor.
     assert!(!report_proves_degraded_attach("t", &doc(pair(10, 8))));
     // Over-attached WITH a darkened family: still loud — a
     // counting bug makes every counter suspect.
@@ -1691,27 +1554,25 @@ fn degraded_attach_skip_pins_supported_shapes() {
 // real bug, never weakened to approximate).
 // ---------------------------------------------------------------------------
 
-/// bpftrace oracle: count returns of the two digest entry points over
-/// the same window (read-only observer alongside kryprobe).
-/// `@bytgid` mirrors `@c` per thread-group (codex tier-2 T2b
-/// finding 3): bpftrace `pid` is the TGID, and the generator is
-/// single-threaded, so the burst TGID's cell isolates generator
-/// firings from ambient system-wide digest noise.
+/// bpftrace oracle: count returns of the two digest entry points over the same
+/// window (read-only observer alongside kryprobe). `@bytgid` mirrors `@c` per
+/// thread-group: bpftrace `pid` is the TGID, and the generator is
+/// single-threaded, so the burst TGID's cell isolates generator firings from
+/// ambient system-wide digest noise.
 const ORACLE_PROGRAM: &str = "fexit:crypto_ahash_digest { @c = count(); @bytgid[pid] = count(); }\nfexit:crypto_shash_digest { @c = count(); @bytgid[pid] = count(); }";
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the k5-bpf-lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn attribution_golden_python() {
     const TEST: &str = "attribution_golden_python";
     let _suite = suite_guard();
     if !lane_ready(TEST) {
         return;
     }
-    // Exact oracle equality counts both digest legs (tier-1
-    // round-11 U2): bpftrace counts ahash+shash digests while
-    // kryprobe would miss an unvalidated leg. alloc joins the
-    // require list (round-15 R15-M3): the G-I1 pin asserts on alloc
-    // rows, so alloc is a strictly-needed leg.
+    // Exact oracle equality counts both digest legs: bpftrace counts
+    // ahash+shash digests while kryprobe would miss an unvalidated leg. alloc
+    // joins the require list: the G-I1 pin asserts on alloc rows, so alloc is a
+    // strictly-needed leg.
     if !require_core_hooks(
         TEST,
         &[
@@ -1727,7 +1588,7 @@ fn attribution_golden_python() {
         return;
     }
     if Command::new("bpftrace").arg("--version").output().is_err() {
-        print_env_gate_skip(TEST, "bpftrace");
+        kryprobe_testkit::skip_needs(TEST, "bpftrace");
         return;
     }
     let object = kcrypto_object_path();
@@ -1796,18 +1657,15 @@ fn attribution_golden_python() {
     }
     println!("{TEST}: oracle attached after {:?}", start.elapsed());
 
-    // Oracle-link settle (tier-1 round-15 R15-MAJOR-1, hardened
-    // round-16 S16-MINOR-1): the break above matches bpftrace's
-    // PRE-attach `Attaching N probes...` print, so the oracle's
-    // links may not exist yet — snapshotting now would freeze a
-    // base missing them, and the all-of gate below would trip
-    // instantly on the oracle's own links (the S-MAJOR-3 shape the
-    // snapshot prevents). Poll until EACH oracle target id holds a
-    // link — a raw `>= 2` count is target-blind (a foreign fexit
-    // link could substitute for an oracle link), while per-id
-    // presence excludes extra non-oracle ids. Same-target-id
-    // foreign links remain excluded by the lane lock + start-clean
-    // assert, as for the gate — not by this check.
+    // Oracle-link settle: the break above matches bpftrace's PRE-attach
+    // `Attaching N probes...` print, so the oracle's links may not exist yet —
+    // snapshotting now would freeze a base missing them, and the all-of gate
+    // below would trip instantly on the oracle's own links (the S-MAJOR-3 shape
+    // the snapshot prevents). Poll until EACH oracle target id holds a link — a
+    // raw `>= 2` count is target-blind (a foreign fexit link could substitute
+    // for an oracle link), while per-id presence excludes extra non-oracle ids.
+    // Same-target-id foreign links remain excluded by the start-clean assert,
+    // as for the gate — not by this check.
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
         Err(err) => {
@@ -1853,19 +1711,18 @@ fn attribution_golden_python() {
     }
     println!("{TEST}: oracle links settled after {:?}", settle.elapsed());
 
-    // Oracle-link snapshot (tier-1 round-14 U-MAJOR-1, subsumes the
-    // round-13 count baseline): taken after the oracle's attach is
-    // confirmed but BEFORE spawning kryprobe, so the gate trips on
-    // fresh session links above the snapshot — an oracle link never
-    // satisfies the trip, and a refused digest leg skips instead of
-    // tripping instantly (S-MAJOR-3 shape) or failing equality.
+    // Oracle-link snapshot (subsumes the round-13 count baseline): taken after
+    // the oracle's attach is confirmed but BEFORE spawning kryprobe, so the
+    // gate trips on fresh session links above the snapshot — an oracle link
+    // never satisfies the trip, and a refused digest leg skips instead of
+    // tripping instantly or failing equality.
     let base = snapshot_link_ids(TEST);
 
     // Bounded capture (JSON carries the who rows via live decode).
     let guard = ChildGuard::new(
         TEST,
         Command::new(kryprobe())
-            .args(["report", "--system", "--duration", "20", "--format", "json"])
+            .args(["report", "--system", "--duration", "10", "--format", "json"])
             .env("KRYPROBE_BPF_DIR", &object)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1873,12 +1730,11 @@ fn attribution_golden_python() {
             .spawn()
             .expect("spawn report"),
     );
-    // Needed-leg trip: the exact equality filters digest rows of
-    // BOTH families against the oracle, and the G-I1 pin below
-    // needs alloc rows — so ALL THREE legs must observe (fresh
-    // links above the oracle snapshot). alloc joined the gate
-    // round-15 R15-M3: without it the pin loop asserts nothing when
-    // alloc refuses (silent coverage loss).
+    // Needed-leg trip: the exact equality filters digest rows of BOTH families
+    // against the oracle, and the G-I1 pin below needs alloc rows — so ALL
+    // THREE legs must observe (fresh links above the oracle snapshot). alloc
+    // joined the gate Without it the pin loop asserts nothing when alloc
+    // refuses (silent coverage loss).
     let Some(guard) = gate_needed_links(
         TEST,
         guard,
@@ -1890,16 +1746,13 @@ fn attribution_golden_python() {
         false,
         base,
     ) else {
-        // Oracle-alive check (tier-1 round-20 U-MINOR-5,
-        // mechanism corrected round-22 U6): a dead oracle leaves a
-        // phantom base (snapshot taken WITH its links, 1/id):
-        // death (−1) + kryprobe (+1) leaves fresh counts AT base
-        // forever, so the gate never trips and spins to exit 3 —
-        // without this the "legs refused" skip would mask an
-        // oracle death in the settle→trip window. (A base taken
-        // WITHOUT oracle links is honestly exceeded by kryprobe's
-        // +1 and trips fine. Pre-settle death is loud via the
-        // settle assert; post-trip death via the SIGINT/exit
+        // Oracle-alive check: a dead oracle leaves a phantom base (snapshot
+        // taken WITH its links, 1/id): death (−1) + kryprobe (+1) leaves fresh
+        // counts AT base forever, so the gate never trips and spins to exit 3 —
+        // without this the "legs refused" skip would mask an oracle death in
+        // the settle→trip window. (A base taken WITHOUT oracle links is
+        // honestly exceeded by kryprobe's +1 and trips fine. Pre-settle death
+        // is loud via the settle assert; post-trip death via the SIGINT/exit
         // asserts.)
         assert!(
             oracle
@@ -1941,29 +1794,25 @@ fn attribution_golden_python() {
     oracle_err_handle.join().expect("oracle stderr joins");
     let oracle_lines = oracle_out.lock().expect("oracle out lock").clone();
     println!("{TEST}: oracle output:\n{}", oracle_lines.join("\n"));
-    // Absent `@c` means zero hits, not a broken oracle (tier-1
-    // round-17 F1): bpftrace prints only non-empty maps at exit,
-    // while attach is proven (settle link visibility), SIGINT
-    // delivery asserted, clean exit asserted (`wait_timeout`),
-    // and both drains joined — so `.expect` here would red the
-    // exact-zero case the premise gate below must skip.
+    // Absent `@c` means zero hits, not a broken oracle: bpftrace prints only
+    // non-empty maps at exit, while attach is proven (settle link visibility),
+    // SIGINT delivery asserted, clean exit asserted (`wait_timeout`), and both
+    // drains joined — so `.expect` here would red the exact-zero case the
+    // premise gate below must skip.
     let oracle_count = match parse_oracle_count(&oracle_lines) {
         Some(count) => count,
         None => {
-            // Present-but-unparsable `@c` (bpftrace format drift)
-            // must not masquerade as zero (tier-1 round-19
-            // R19-MINOR-1): with kryprobe < 50 that would take the
-            // premise SKIP and mask a true-oracle->=50 undercount
-            // the divergence assert exists to catch. The detector
-            // is deliberately looser than the parser (tier-1
-            // round-23 U8): any `@c` mention on EITHER stream
-            // trips it, so prefix-shape drift (`@c : N`) or a
-            // stderr-emitted map cannot masquerade as zero — the
-            // parser stays strict (prefix-anchored `@c:`).
-            // Post-clean-exit this is drift by elimination
-            // (attach proven, SIGINT asserted, exit 0 asserted,
-            // drains joined; error paths echoing the script exit
-            // nonzero and already reddened).
+            // Present-but-unparsable `@c` (bpftrace format drift) must not
+            // masquerade as zero: with kryprobe < 50 that would take the
+            // premise SKIP and mask a true-oracle->=50 undercount the
+            // divergence assert exists to catch. The detector is deliberately
+            // looser than the parser: any `@c` mention on EITHER stream trips
+            // it, so prefix-shape drift (`@c : N`) or a stderr-emitted map
+            // cannot masquerade as zero — the parser stays strict
+            // (prefix-anchored `@c:`). Post-clean-exit this is drift by
+            // elimination (attach proven, SIGINT asserted, exit 0 asserted,
+            // drains joined; error paths echoing the script exit nonzero and
+            // already reddened).
             let drifted = oracle_lines
                 .iter()
                 .chain(oracle_err.lock().expect("oracle err lock").iter())
@@ -1978,10 +1827,9 @@ fn attribution_golden_python() {
             0
         }
     };
-    // TGID-scoped oracle cell (codex tier-2 T2b finding 3): the
-    // system-wide `@c` asserts below are pollution-tolerant by
-    // construction, so generator-scope agreement needs its own
-    // cell — read strictly whole-map (T3 finding 4).
+    // TGID-scoped oracle cell: the system-wide `@c` asserts below are
+    // pollution-tolerant by construction, so generator-scope agreement needs
+    // its own cell — read strictly whole-map (T3 finding 4).
     let oracle_tgid_count = gate_bytgid_cell(
         TEST,
         &oracle_lines,
@@ -1994,17 +1842,15 @@ fn attribution_golden_python() {
     // goldens take the latest value per row key (the WHO-block idiom).
     let doc: serde_json::Value =
         serde_json::from_str(stdout.trim_end()).expect("report json parses");
-    // NOTE: `assert_report` runs AFTER the premise gate below
-    // (tier-1 round-17 F1): it requires positive operation
-    // evidence, which the routed-around shape (alloc+totals only,
-    // zero digest ops) legitimately lacks — asserting here would
-    // red the skip the gate exists to take.
+    // NOTE: `assert_report` runs AFTER the premise gate below: it requires
+    // positive operation evidence, which the routed-around shape (alloc+totals
+    // only, zero digest ops) legitimately lacks — asserting here would red the
+    // skip the gate exists to take.
     let observations = doc["observations"].as_array().expect("observations array");
 
     let mut python_who: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-    // Split-key robustness (fix wave, G-I1): max per
-    // (decoded-identity, `key_hash`), then sum — the old
-    // max-per-decoded-identity idiom undercounts phantom splits.
+    // Split-key robustness: max per (decoded-identity, `key_hash`), then sum —
+    // the old max-per-decoded-identity idiom undercounts phantom splits.
     let mut digest_agg: DigestAgg = BTreeMap::new();
     let mut alloc_kh: AllocKh = BTreeMap::new();
     let mut totals_latest: u64 = 0;
@@ -2077,23 +1923,21 @@ fn attribution_golden_python() {
     }
     let python_calls: u64 = python_who.values().sum();
     let kryprobe_digest: u64 = digest_agg.values().sum();
-    // Digest-scoped attribution (codex T1 finding 6): `python_calls`
-    // sums every python3 who row including alloc — 49 attributed
-    // digests plus one alloc would meet a 50 threshold while a
-    // digest goes unattributed. Join who rows to digest agg rows on
-    // `key_hash` (same FNV bytes both sides) so only
-    // digest-attributed calls count toward the burst threshold.
+    // Digest-scoped attribution: `python_calls` sums every python3 who row
+    // including alloc — 49 attributed digests plus one alloc would meet a 50
+    // threshold while a digest goes unattributed. Join who rows to digest agg
+    // rows on `key_hash` (same FNV bytes both sides) so only digest-attributed
+    // calls count toward the burst threshold.
     let digest_hashes: BTreeSet<u64> = digest_agg.keys().map(|(_, key_hash)| *key_hash).collect();
     let python_digest_calls: u64 = python_who
         .iter()
         .filter(|((key_hash, _), _)| digest_hashes.contains(key_hash))
         .map(|(_, calls)| *calls)
         .sum();
-    // TGID-scoped attribution cell (codex tier-2 T2b finding 3):
-    // digest-attributed who calls on the burst TGID itself, matched
-    // exactly against the oracle's `@bytgid` cell. Ambient
-    // system-wide digests land in other TGIDs on both observers,
-    // so this equality is pollution-free without any tolerance.
+    // TGID-scoped attribution cell: digest-attributed who calls on the burst
+    // TGID itself, matched exactly against the oracle's `@bytgid` cell. Ambient
+    // system-wide digests land in other TGIDs on both observers, so this
+    // equality is pollution-free without any tolerance.
     let python_tgid_digest: u64 = python_who
         .iter()
         .filter(|((key_hash, tgid), _)| {
@@ -2105,38 +1949,31 @@ fn attribution_golden_python() {
         "{TEST}: python3 who rows={} calls={python_calls} digest_calls={python_digest_calls}; kryprobe digest agg={kryprobe_digest}; oracle={oracle_count}; totals_latest={totals_latest}; tgid[{generator_tgid}] oracle={oracle_tgid_count} python={python_tgid_digest}",
         python_who.len()
     );
-    // Measured loss is asserted BEFORE the premise gate (tier-1
-    // round-23 U1): the loss half is dry-safe (zero rows pass it —
-    // verified against a real dry report), so loss co-occurring
-    // with a routed-around window (predrops, skew, ring drops)
-    // stays loud instead of masking as a premise skip.
+    // Measured loss is asserted BEFORE the premise gate: the loss half is
+    // dry-safe (zero rows pass it — verified against a real dry report), so
+    // loss co-occurring with a routed-around window (predrops, skew, ring
+    // drops) stays loud instead of masking as a premise skip.
     api_return::assert_report_loss_free(&doc);
-    // Premise gate (tier-1 round-13 S-MINOR-4, corrected round-14,
-    // moved before the who asserts round-15 R15-M1 — as placed it
-    // could only fire after the python threshold already passed,
-    // so the skip was unreachable for its stated purpose;
-    // tightened round-23 U1). Without this the equality below passes
-    // vacuously at 0==0 when traffic never fired. The floor is
-    // 50, not 100: round-14 bpftrace re-measured the burst legs
-    // as 1× alloc + 50× ahash + 0–50× shash (shash fallback is
-    // kernel- and size-dependent — 896B messages on
-    // native-ahash kernels bypass it — so only the structural
-    // ahash layer pins the floor). Below 50 on BOTH observers
-    // with 50 completed digests, the kernel routed around the
-    // digest entry points for this traffic shape (plausible on
-    // update→final-routing kernels — el9 routes single-shot via
-    // final per docs/kcrypto-support.md — though unobserved on
-    // lanes to date, where the oracle always sees 50): the test's
-    // premise fails, so it skips instead of asserting (ambient
-    // hashing only adds hits both observers see). The gate is a
-    // tripwire, sound in all worlds — reached ⟹ skip. The skip
-    // additionally requires `oracle >= kryprobe`: the oracle
-    // window covers kryprobe's over the same layers at ANY
-    // magnitude, so `oracle < kryprobe` — even sub-floor — is
-    // observer divergence (a real observer bug), never premise
-    // failure, and fails loudly below. TGID exactness is decided
-    // FIRST inside the decider (codex tier-2 T3 finding 3):
-    // agreement is floor-independent, so a sub-floor TGID
+    // Premise gate (corrected round-14, moved before the who asserts round-15
+    // R15-M1 — as placed it could only fire after the python threshold already
+    // passed, so the skip was unreachable for its stated purpose; tightened
+    // round-23 U1). Without this the equality below passes vacuously at 0==0
+    // when traffic never fired. The floor is 50, not 100: round-14 bpftrace
+    // re-measured the burst legs as 1× alloc + 50× ahash + 0–50× shash (shash
+    // fallback is kernel- and size-dependent — 896B messages on native-ahash
+    // kernels bypass it — so only the structural ahash layer pins the floor).
+    // Below 50 on BOTH observers with 50 completed digests, the kernel routed
+    // around the digest entry points for this traffic shape (plausible on
+    // update→final-routing kernels — el9 routes single-shot via final per
+    // docs/kcrypto-support.md — though unobserved on lanes to date, where the
+    // oracle always sees 50): the test's premise fails, so it skips instead of
+    // asserting (ambient hashing only adds hits both observers see). The gate
+    // is a tripwire, sound in all worlds — reached ⟹ skip. The skip
+    // additionally requires `oracle >= kryprobe`: the oracle window covers
+    // kryprobe's over the same layers at ANY magnitude, so `oracle < kryprobe`
+    // — even sub-floor — is observer divergence (a real observer bug), never
+    // premise failure, and fails loudly below. TGID exactness is decided FIRST
+    // inside the decider: agreement is floor-independent, so a sub-floor TGID
     // mismatch reds instead of skipping here.
     match tgid_gate_decision(
         oracle_count,
@@ -2151,7 +1988,7 @@ fn attribution_golden_python() {
             println!(
                 "{TEST}: oracle saw {oracle_count} digest firings (< 50 for 50 completed digests); kernel routes around digest ops on this host"
             );
-            print_env_gate_skip(TEST, "digest-emitting-kernel-shape");
+            kryprobe_testkit::skip_needs(TEST, "digest-emitting-kernel-shape");
             return;
         }
         TgidGate::PanicDivergence => panic!(
@@ -2159,77 +1996,64 @@ fn attribution_golden_python() {
         ),
         TgidGate::Proceed => {}
     }
-    // Degraded attach waives ONLY the attachment-shape half
-    // (tier-1 round-19 R19-MAJOR-1, fall-through round-20
-    // U-MINOR-1, loss pins round-22 U3 — asserted pre-premise
-    // round-23 U1): the all-of gate admits sessions with
-    // non-gated legs refused or families darkened. The
-    // digest/who/pin asserts below hold on every degraded shape
-    // reachable here (gated legs observed; `who_record` runs on
-    // every attributed `observe()` return, and who-loss
-    // mechanisms are loss-pinned upstream — tier-1 round-23 U3),
-    // so they still run — an early return would silently skip a
-    // real failure on a degraded host. (Premise-skip shapes
-    // already returned above.)
+    // Degraded attach waives ONLY the attachment-shape half (tier-1 round-19
+    // R19-MAJOR-1, fall-through round-20 U-MINOR-1, loss pins round-22 U3 —
+    // asserted pre-premise round-23 U1): the all-of gate admits sessions with
+    // non-gated legs refused or families darkened. The digest/who/pin asserts
+    // below hold on every degraded shape reachable here (gated legs observed;
+    // `who_record` runs on every attributed `observe()` return, and who-loss
+    // mechanisms are loss-pinned upstream), so they still run — an early return
+    // would silently skip a real failure on a degraded host. (Premise-skip
+    // shapes already returned above.)
     let degraded_attach = report_proves_degraded_attach(TEST, &doc);
-    // Report-shape assert (moved post-gate, tier-1 round-17 F1):
-    // past the premise gate the window holds real digest traffic,
-    // so the positive-operation-evidence requirement applies —
-    // oracle >= 50 with zero kryprobe ops still fails loudly here.
-    // Degraded sessions run the degraded-shape wrapper (same core,
-    // relaxed attachment pins — codex T1 finding 4), still with
-    // traffic required (the premise proves it).
+    // Report-shape assert (moved post-gate): past the premise gate the window
+    // holds real digest traffic, so the positive-operation-evidence requirement
+    // applies — oracle >= 50 with zero kryprobe ops still fails loudly here.
+    // Degraded sessions run the degraded-shape wrapper (same core, relaxed
+    // attachment pins), still with traffic required (the premise proves it).
     if !degraded_attach {
         api_return::assert_report_shape(&doc);
     } else {
         api_return::assert_report_shape_degraded(&doc, true);
     }
-    // Exact equality runs BEFORE the python-specific asserts
-    // (tier-1 round-20 U-MINOR-6): the premise gate is global
-    // while the who asserts are python3-specific, so routed-around
-    // test traffic plus >= 50 ambient firings would proceed
-    // (O >= 50) and red below. Past this point K == O >= 50 (the
-    // premise gate and divergence assert disposed of every
-    // both-<50 shape — tier-1 round-24 U-M6), so exact
-    // agreement proves both observers saw the same digest set:
-    // python truly fired short, the test traffic never flowed
-    // through digest ops, and the premise — not the product —
-    // failed. (A margin-ambient K != O mismatch still reds here:
-    // the quiet-lane contract. TGID-mismatched shapes never reach
-    // this point — they red pre-premise in the gate decider.)
+    // Exact equality runs BEFORE the python-specific asserts: the premise gate
+    // is global while the who asserts are python3-specific, so routed-around
+    // test traffic plus >= 50 ambient firings would proceed (O >= 50) and red
+    // below. Past this point K == O >= 50 (the premise gate and divergence
+    // assert disposed of every both-<50 shape), so exact agreement proves both
+    // observers saw the same digest set: python truly fired short, the test
+    // traffic never flowed through digest ops, and the premise — not the
+    // product — failed. (A margin-ambient K != O mismatch still reds here: the
+    // quiet-lane contract. TGID-mismatched shapes never reach this point — they
+    // red pre-premise in the gate decider.)
     assert_eq!(
         kryprobe_digest, oracle_count,
         "{TEST}: EXACT oracle equality (kryprobe filtered agg == bpftrace @c); totals_latest={totals_latest}"
     );
-    // Burst-floor threshold (tier-1 round-23 U2, TGID-scoped
-    // T2b-3, exactness hoisted pre-premise T3-3): TGID exactness
-    // already holds here — the gate decider above reds any oracle
-    // vs who mismatch at any magnitude, with NO tolerance and no
-    // shortfalls absorbed (ambient system-wide digests land in
-    // other TGIDs on both observers, so any mismatch is true
-    // attribution loss or a true oracle bug, never noise) — so
-    // this branch only disposes the agreed sub-50 shape, (0, 0)
-    // routed-around included. Post-skip invariant: past this
-    // branch `python_tgid_digest >= 50` (the branch negation —
-    // which implies `python_who` is non-empty), so no separate who
-    // asserts remain. The round-21 `who_drops` guard lived here
-    // and was deleted: the loss half runs pre-premise on every
-    // path now and already requires `who_drops == 0`, making the
-    // guard unfireable.
+    // Burst-floor threshold (TGID-scoped T2b-3, exactness hoisted pre-premise
+    // T3-3): TGID exactness already holds here — the gate decider above reds
+    // any oracle vs who mismatch at any magnitude, with NO tolerance and no
+    // shortfalls absorbed (ambient system-wide digests land in other TGIDs on
+    // both observers, so any mismatch is true attribution loss or a true oracle
+    // bug, never noise) — so this branch only disposes the agreed sub-50 shape,
+    // (0, 0) routed-around included. Post-skip invariant: past this branch
+    // `python_tgid_digest >= 50` (the branch negation — which implies
+    // `python_who` is non-empty), so no separate who asserts remain. The
+    // round-21 `who_drops` guard lived here and was deleted: the loss half runs
+    // pre-premise on every path now and already requires `who_drops == 0`,
+    // making the guard unfireable.
     if python_tgid_digest < 50 {
         println!(
             "{TEST}: burst-TGID observers agree ({oracle_tgid_count} == {python_tgid_digest}) but below the burst floor (< 50 for 50 completed digests): test traffic routed around digest ops, ambient firings only"
         );
-        print_env_gate_skip(TEST, "digest-emitting-kernel-shape");
+        kryprobe_testkit::skip_needs(TEST, "digest-emitting-kernel-shape");
         return;
     }
-    // Single-kh-per-alloc-identity pin (fix wave, G-I1): post-NUL
-    // canonicalization makes this deterministic (pre-fix it was
-    // probabilistic — L4 alloc showed 8 key_hashes × 500). The
-    // non-emptiness anchor (tier-1 round-16 S16-MINOR-2): the burst
-    // fires exactly one alloc on an attached leg, so zero decoded
-    // alloc rows is row loss (BPF-side drop or decode-side loss),
-    // never an empty pin.
+    // Single-kh-per-alloc-identity pin: post-NUL canonicalization makes this
+    // deterministic (pre-fix it was probabilistic — L4 alloc showed 8
+    // key_hashes × 500). The non-emptiness anchor: the burst fires exactly one
+    // alloc on an attached leg, so zero decoded alloc rows is row loss
+    // (BPF-side drop or decode-side loss), never an empty pin.
     assert!(
         !alloc_kh.is_empty(),
         "{TEST}: alloc rows decode (all-of gate observed the alloc link)"
@@ -2252,14 +2076,12 @@ fn str_cell(payload: &serde_json::Value, key: &str) -> String {
         .to_owned()
 }
 
-/// Test-2 attribution gate decision (codex tier-2 T3 finding 3):
-/// pure over the four counters so the branch ORDER is unit-pinned.
-/// TGID exactness runs FIRST — observer agreement is
-/// floor-independent, so a sub-floor mismatch (49 oracle vs 48
-/// kryprobe, say) is divergence, never premise failure; the old
-/// premise-first order let the premise skip swallow it. (0, 0)
-/// TGID passes exact and falls through to the premise skip (the
-/// routed-around shape the skip exists for).
+/// Test-2 attribution gate decision: pure over the four counters so the branch
+/// ORDER is unit-pinned. TGID exactness runs FIRST — observer agreement is
+/// floor-independent, so a sub-floor mismatch (49 oracle vs 48 kryprobe, say)
+/// is divergence, never premise failure; the old premise-first order let the
+/// premise skip swallow it. (0, 0) TGID passes exact and falls through to the
+/// premise skip (the routed-around shape the skip exists for).
 #[derive(Debug, PartialEq, Eq)]
 enum TgidGate {
     /// TGID observers agree, no premise skip, no system
@@ -2288,9 +2110,8 @@ fn tgid_gate_decision(oracle: u64, kryprobe: u64, oracle_tgid: u64, python_tgid:
     TgidGate::Proceed
 }
 
-/// Final `@c: N` line of the oracle map dump (leading whitespace
-/// tolerated — tier-1 round-20 U-MINOR-2 — but prefix-anchored
-/// after the trim, so mid-line mentions cannot false-positive).
+/// Final `@c: N` line of the oracle map dump (leading whitespace tolerated but
+/// prefix-anchored after the trim, so mid-line mentions cannot false-positive).
 fn parse_oracle_count(lines: &[String]) -> Option<u64> {
     lines.iter().find_map(|line| {
         let rest = line.trim_start().strip_prefix("@c:")?;
@@ -2309,25 +2130,21 @@ fn parse_bytgid_line(line: &str) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, rest.trim().parse().ok()?))
 }
 
-/// Strict whole-map read of the oracle `@bytgid` dump: the burst
-/// TGID's cell, or 0 when the map is absent (zero hits) or carries
-/// other pids only. EVERY stdout line shaped like a map entry
-/// (leading whitespace + `@bytgid` prefix) must strictly parse — a
-/// malformed generator cell beside a valid ambient one is drift,
-/// never zero (codex tier-2 T3 finding 4: the old any-parses gate
-/// misread exactly that shape); pid cells must be unique (a map
-/// dump has unique keys); and the parsed cell SUM must equal the
-/// `@c` total (both maps increment per firing — disagreement is
-/// oracle fault; summed checked — a wrapped sum is fault, never
-/// agreement: codex tier-2 T4 finding 2). A `@bytgid` mention on
-/// stderr with no parsed
-/// stdout map is drift (same round-19 argument as `@c`); stderr
-/// noise beside a valid stdout map is ignored (a warning echoing
-/// the script must not red a good map). Mid-line stdout mentions
-/// are not entries (only prefix-shaped lines are) and are ignored
-/// once a map parses — but with NO parsed map they still trip the
-/// drift detector below (tier-1 round-36). Panics on any drift
-/// shape (fail loud); pure over inputs for tests.
+/// Strict whole-map read of the oracle `@bytgid` dump: the burst TGID's cell,
+/// or 0 when the map is absent (zero hits) or carries other pids only. EVERY
+/// stdout line shaped like a map entry (leading whitespace + `@bytgid` prefix)
+/// must strictly parse — a malformed generator cell beside a valid ambient one
+/// is drift, never zero (the old any-parses gate misread exactly that shape);
+/// pid cells must be unique (a map dump has unique keys); and the parsed cell
+/// SUM must equal the `@c` total (both maps increment per firing — disagreement
+/// is oracle fault; summed checked — a wrapped sum is fault, never agreement:
+/// codex tier-2 T4 finding 2). A `@bytgid` mention on stderr with no parsed
+/// stdout map is drift (same round-19 argument as `@c`); stderr noise beside a
+/// valid stdout map is ignored (a warning echoing the script must not red a
+/// good map). Mid-line stdout mentions are not entries (only prefix-shaped
+/// lines are) and are ignored once a map parses — but with NO parsed map they
+/// still trip the drift detector below. Panics on any drift shape (fail loud);
+/// pure over inputs for tests.
 fn gate_bytgid_cell(
     test: &'static str,
     stdout_lines: &[String],
@@ -2358,9 +2175,9 @@ fn gate_bytgid_cell(
             stdout_lines.join("\n"),
             stderr_lines.join("\n")
         );
-        // Empty-map sum check (tier-1 round-36): both maps increment
-        // per firing, so @c > 0 with a wholly absent map is oracle
-        // fault (a healthy oracle prints both non-empty maps).
+        // Empty-map sum check: both maps increment per firing, so @c > 0 with a
+        // wholly absent map is oracle fault (a healthy oracle prints both
+        // non-empty maps).
         assert_eq!(
             oracle_count, 0,
             "{test}: @c total {oracle_count} but no @bytgid map printed (oracle fault): {stdout_lines:?}"
@@ -2376,9 +2193,9 @@ fn gate_bytgid_cell(
             seen_pids.insert(*pid),
             "{test}: duplicate @bytgid[{pid}] cells (a map dump has unique keys): {stdout_lines:?}"
         );
-        // Summed checked (codex tier-2 T4 finding 2): a wrapped
-        // sum is oracle fault, never agreement — cells u64::MAX +
-        // 1 saturated to u64::MAX and passed against @c = u64::MAX.
+        // Summed checked: a wrapped sum is oracle fault, never agreement —
+        // cells u64::MAX + 1 saturated to u64::MAX and passed against @c =
+        // u64::MAX.
         sum = sum.checked_add(*count).unwrap_or_else(|| {
             panic!(
                 "{test}: @bytgid cell sum overflows u64 (both maps increment per firing — oracle fault): {stdout_lines:?}"
@@ -2421,15 +2238,14 @@ fn kallsyms_readable() -> bool {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the k5-bpf-lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn stack_symbol_smoke() {
     const TEST: &str = "stack_symbol_smoke";
     let _suite = suite_guard();
     if !lane_ready(TEST) {
         return;
     }
-    // Who rows need driven traffic through a firing leg (tier-1
-    // round-11 U2).
+    // Who rows need driven traffic through a firing leg.
     if !require_hash_traffic_hooks(TEST) {
         return;
     }
@@ -2446,11 +2262,9 @@ fn stack_symbol_smoke() {
     let readable = kallsyms_readable();
     println!("{TEST}: kallsyms readable = {readable}");
 
-    // Start-clean BEFORE spawn (tier-1 round-21 U-MINOR-4,
-    // citation corrected round-23 U6): the gate takes the
-    // pre-verified base by value and never re-asserts — a
-    // post-spawn assert would red on the child's own links (or a
-    // transient bpftool None).
+    // Start-clean BEFORE spawn: the gate takes the pre-verified base by value
+    // and never re-asserts — a post-spawn assert would red on the child's own
+    // links (or a transient bpftool None).
     assert_eq!(
         link_count_or_none(),
         Some(0),
@@ -2463,7 +2277,7 @@ fn stack_symbol_smoke() {
                 "report",
                 "--system",
                 "--duration",
-                "20",
+                "10",
                 "--format",
                 "json",
                 "--expose-stack-ips",
@@ -2475,42 +2289,32 @@ fn stack_symbol_smoke() {
             .spawn()
             .expect("spawn report"),
     );
-    // Needed-leg trip (tier-1 round-14 U-MAJOR-1, narrowed round-15
-    // R15-MAJOR-2, narrowed to ahash-alone round-18 R18-MAJOR-1):
-    // this test calls `assert_report` before the who asserts, and
-    // `assert_report` requires positive operation evidence — alloc
-    // rows decode as family-"any" inventory and never increment
-    // `operations`. An alloc-alone trip (ahash refused) red a
-    // correctly-degraded session at `operations > 0` before the
-    // degraded fall-through landed (pre-tier-1-round-20 history —
-    // tier-1 round-24 U-M4); post-fall-through such a session
-    // waives shape and reaches the who asserts, which alloc
-    // `observe()` rows satisfy — but the ahash-alone gate stays
-    // as the conservative trip (proven firing legs only). ahash
-    // alone satisfies every assert below (who rows via
-    // `who_record` on every attributed `observe()` return —
-    // tier-1 round-23 U3 — with who-loss mechanisms loss-pinned
-    // upstream; operations via completion-class rows — tier-1
-    // round-24 U-M10), so the gate trips on the observed ahash
-    // link and skips when ahash refuses. shash stays excluded
-    // (fires 0x for this burst on native-ahash kernels). Full-attach
-    // zero-ops needs no premise guard on measured hosts (tier-1
-    // round-20 U-MINOR-7, rebased round-21 U-MAJOR-1): completion
-    // requires a completion-class call, and the observable
-    // completion surface (digest/finup/final per `assert_report`'s
-    // supported-op match, plus shash-update) covers every
-    // measured routing — final on el9, digest (+shash nesting) on
-    // el10/7.x per docs/kcrypto-support.md — with `hash_traffic`
-    // asserting 50 completed AF_ALG sync digests. Zero
-    // completion-class rows there is row loss (a bug), correctly
-    // loud at `operations > 0`. KNOWN LOUD LIMITATION: an
-    // init-only-observable routing (no measured kernel) would red
-    // here instead of skipping — test-2's oracle-backed premise
-    // gate is the tripwire for that shape; async-queued-only
-    // traffic cannot pass silently either (`ktot_gap` trips
-    // first, and K<O trips test-2's equality). (The
-    // alloc-refused remainder is covered by the degraded-attach
-    // fall-through below.)
+    // Needed-leg trip: this test calls `assert_report` before the who asserts,
+    // and `assert_report` requires positive operation evidence — alloc rows
+    // decode as family-"any" inventory and never increment `operations`. An
+    // alloc-alone trip (ahash refused) red a correctly-degraded session at
+    // `operations > 0` before the degraded fall-through landed;
+    // post-fall-through such a session waives shape and reaches the who
+    // asserts, which alloc `observe()` rows satisfy — but the ahash-alone gate
+    // stays as the conservative trip (proven firing legs only). ahash alone
+    // satisfies every assert below (who rows via `who_record` on every
+    // attributed `observe()` return with who-loss mechanisms loss-pinned
+    // upstream; operations via completion-class rows), so the gate trips on the
+    // observed ahash link and skips when ahash refuses. shash stays excluded
+    // (fires 0x for this burst on native-ahash kernels). Full-attach zero-ops
+    // needs no premise guard on measured hosts: completion requires a
+    // completion-class call, and the observable completion surface
+    // (digest/finup/final per `assert_report`'s supported-op match, plus
+    // shash-update) covers every measured routing — final on el9, digest
+    // (+shash nesting) on el10/7.x per docs/kcrypto-support.md — with
+    // `hash_traffic` asserting 50 completed AF_ALG sync digests. Zero
+    // completion-class rows there is row loss (a bug), correctly loud at
+    // `operations > 0`. KNOWN LOUD LIMITATION: an init-only-observable routing
+    // (no measured kernel) would red here instead of skipping — test-2's
+    // oracle-backed premise gate is the tripwire for that shape;
+    // async-queued-only traffic cannot pass silently either (`ktot_gap` trips
+    // first, and K<O trips test-2's equality). (The alloc-refused remainder is
+    // covered by the degraded-attach fall-through below.)
     let Some(guard) =
         gate_needed_links(TEST, guard, &["crypto_ahash_digest"], false, HashMap::new())
     else {
@@ -2528,20 +2332,15 @@ fn stack_symbol_smoke() {
 
     let doc: serde_json::Value =
         serde_json::from_str(stdout.trim_end()).expect("report json parses");
-    // Degraded attach waives ONLY the attachment-shape half
-    // (tier-1 round-19 R19-MAJOR-1, fall-through round-20
-    // U-MINOR-1, loss pins round-22 U3): the ahash-alone gate
-    // admits sessions with other legs refused or families
-    // darkened; measured loss is still asserted, and the
-    // who/stack asserts below hold on every degraded shape with
-    // who rows (who rows observed ⟹ some leg fired — attach
-    // alone never satisfies them), so they still run.
-    // Fully-dry degraded (zero agg+totals calls — a dry
-    // ahash leg, e.g. el9 digest-dry with final refused, plus a
-    // dry remainder) passes with a note (U2): zero observed
-    // calls is the honest outcome there (the zero-call totals
-    // row still renders — KTOT always reads, tier-1 round-24
-    // U-M9). Nonzero calls with empty whos stays loud below
+    // Degraded attach waives ONLY the attachment-shape half: the ahash-alone
+    // gate admits sessions with other legs refused or families darkened;
+    // measured loss is still asserted, and the who/stack asserts below hold on
+    // every degraded shape with who rows (who rows observed ⟹ some leg fired —
+    // attach alone never satisfies them), so they still run. Fully-dry degraded
+    // (zero agg+totals calls — a dry ahash leg, e.g. el9 digest-dry with final
+    // refused, plus a dry remainder) passes with a note (U2): zero observed
+    // calls is the honest outcome there (the zero-call totals row still renders
+    // — KTOT always reads). Nonzero calls with empty whos stays loud below
     // (who-loss, not dryness).
     let degraded_attach = report_proves_degraded_attach(TEST, &doc);
     let observations = doc["observations"].as_array().expect("observations array");
@@ -2558,10 +2357,9 @@ fn stack_symbol_smoke() {
         api_return::assert_report(&doc);
     } else {
         api_return::assert_report_loss_free(&doc);
-        // Degraded shape (codex T1 finding 4): verdict, fence and
-        // row shapes hold on degraded sessions too — only
-        // attachment/traffic expectations relax (traffic optional:
-        // the dry leg below legitimately has none).
+        // Degraded shape: verdict, fence and row shapes hold on degraded
+        // sessions too — only attachment/traffic expectations relax (traffic
+        // optional: the dry leg below legitimately has none).
         api_return::assert_report_shape_degraded(&doc, false);
         if api_return::total_calls(observations) == 0 {
             // U-M9: who rows ⟹ KTOT>0 ⟹ total_calls>0, so a

@@ -14,8 +14,7 @@
 
 use crate::btf_resolve::resolve_lifecycle_ids;
 use crate::kcrypto_backend::object::lifecycle_object_bytes;
-use crate::kcrypto_backend::{btf_unsupported, charge, configured_error_to_backend};
-use crate::kcrypto_lifecycle::profile::{LIFECYCLE_MAPS, LifecycleProfile, manifest};
+use crate::kcrypto_backend::{btf_unsupported, configured_error_to_backend};
 use crate::kcrypto_lifecycle::sensor::{
     DrainOutcome, LifecycleLedger, LifecycleSensor, QuietOutcome,
 };
@@ -27,7 +26,6 @@ use kryprobe_core::backend::{
     DecodeContext, DetectContext, DetectedInstance, DuplicateBackend, FinalizeContext, PlanContext,
     RawEvent,
 };
-use kryprobe_core::budget::BudgetKind;
 use kryprobe_core::enums::{BackendId, CallKind, CaptureMode, EvidencePhase, OperationClass};
 use kryprobe_core::error::{
     BackendError, BudgetReason, InputReason, InternalError, UnsupportedReason,
@@ -38,7 +36,7 @@ use kryprobe_core::ids::{ObservationId, PlanGeneration};
 use kryprobe_core::kcrypto::{
     LifecycleFamily, OpDirection, RequestRecord, SetkeyPresence, Terminal, TfmFlagsState,
 };
-use kryprobe_core::plan::{CapabilityRequirements, OffsetProbe};
+use kryprobe_core::plan::CapabilityRequirements;
 use kryprobe_core::workload::ContextIdentity;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -50,8 +48,6 @@ pub static LIFECYCLE_CAPABILITIES: BackendCapabilities = BackendCapabilities {
     backend: BackendId::KCrypto,
     name: "kcrypto-lifecycle",
     required: CapabilityRequirements {
-        uprobe_multi: false,
-        cookies: false,
         ringbuf: true,
         btf: true,
     },
@@ -316,11 +312,7 @@ impl Backend for SharedLifecycleBackend {
         self.inner.plan(ctx, instance, mode)
     }
 
-    fn configure(
-        &self,
-        ctx: &mut ConfigureContext<'_>,
-        plan: &BackendPlan,
-    ) -> Result<(), BackendError> {
+    fn configure(&self, ctx: &ConfigureContext, plan: &BackendPlan) -> Result<(), BackendError> {
         self.inner.configure(ctx, plan)
     }
 
@@ -380,10 +372,9 @@ struct LifecycleEnvelope {
     tfm_flags: Option<u32>,
     tfm_flags_state: Option<String>,
     setkey_presence: Option<String>,
-    /// Capture-carried accounting tuple (round-3 I1 proven
-    /// pairing): `Some` exactly when all five `pair_*` words ride
-    /// the envelope as numbers; `None` when capture proved no
-    /// tuple (all absent/null — pre-pairing envelopes included).
+    /// Capture-carried accounting tuple: `Some` exactly when all five `pair_*`
+    /// words ride the envelope as numbers; `None` when capture proved no tuple
+    /// (all absent/null — pre-pairing envelopes included).
     pairing: Option<(u64, u64, u32, u32, u64)>,
 }
 
@@ -581,11 +572,10 @@ fn parse_lifecycle_envelope(payload: &[u8]) -> Result<LifecycleEnvelope, Backend
             "tfm_flags/tfm_flags_state/setkey_presence incoherent".to_owned(),
         ));
     }
-    // Pairing tuple (round-3 I1): optional like the tfm words
-    // (absent/null on pre-pairing envelopes), but all-or-nothing —
-    // a partial tuple is a half-proved association and refuses;
-    // the report layer never completes it by guessing. Zero
-    // components are data (unreadable-context populations).
+    // Pairing tuple: optional like the tfm words (absent/null on pre-pairing
+    // envelopes), but all-or-nothing — a partial tuple is a half-proved
+    // association and refuses; the report layer never completes it by guessing.
+    // Zero components are data (unreadable-context populations).
     let pair_word = |key: &str| -> Result<Option<u64>, BackendError> {
         match obj.get(key) {
             None | Some(serde_json::Value::Null) => Ok(None),
@@ -724,12 +714,11 @@ pub fn lifecycle_event(record: &RequestRecord) -> (RawEventHeader, Vec<u8>) {
     lifecycle_event_paired(record, None)
 }
 
-/// [`lifecycle_event`] with a capture-proved accounting tuple
-/// (round-3 I1): `Some` writes all five `pair_*` words (the
-/// observation's proven row association, exact accounting-key
-/// equality downstream); `None` writes the all-null unclaimed
-/// shape. Production capture fills this only when the submit edge
-/// carried the tuple — absent stays absent, never guessed.
+/// [`lifecycle_event`] with a capture-proved accounting tuple: `Some` writes
+/// all five `pair_*` words (the observation's proven row association, exact
+/// accounting-key equality downstream); `None` writes the all-null unclaimed
+/// shape. Production capture fills this only when the submit edge carried the
+/// tuple — absent stays absent, never guessed.
 #[must_use]
 pub fn lifecycle_event_paired(
     record: &RequestRecord,
@@ -915,7 +904,7 @@ pub fn pairing_context_for_record(record: &RequestRecord) -> Option<ContextIdent
 /// overflows. A void identity verdict (M2 — the sensor's kernel
 /// objects stopped matching the pre-arm baseline, so the session's
 /// evidence is unattributed) lands one count in state inserts.
-/// Transform-lifetime loss (T07-05/R3) joins the same buckets:
+/// Transform-lifetime loss joins the same buckets:
 /// refused/unadmitted/twisted transform evidence (resubmits,
 /// taint, D4 table/live refusals, twin drift, unreadable links)
 /// → state inserts; dangling-at-close attempts → unmatched
@@ -1052,28 +1041,11 @@ impl Backend for LifecycleBackend {
     ) -> Result<BackendPlan, BackendError> {
         Ok(BackendPlan {
             backend: BackendId::KCrypto,
-            // One probe per required HOOK (entry + return edge) in
-            // manifest order — 2 per required site, derived from
-            // the manifest so new sites cannot strand the plan
-            // (T07.4: 7 sites = 14 probes); offsets/cookies are
-            // advisory (the attach runtime owns them) exactly like
-            // the aggregate plan.
-            probes: (0..manifest(LifecycleProfile::RequestLifecycle).required.len() * 2)
-                .map(|ordinal| OffsetProbe {
-                    file_offset: 0,
-                    cookie: 0,
-                    descriptor_id: ordinal as u32,
-                })
-                .collect(),
             required: LIFECYCLE_CAPABILITIES.required,
         })
     }
 
-    fn configure(
-        &self,
-        ctx: &mut ConfigureContext<'_>,
-        _plan: &BackendPlan,
-    ) -> Result<(), BackendError> {
+    fn configure(&self, ctx: &ConfigureContext, _plan: &BackendPlan) -> Result<(), BackendError> {
         // Idempotent by generation (the aggregate idiom): same
         // generation re-calls are no-ops (no reload, no re-charge).
         {
@@ -1099,7 +1071,7 @@ impl Backend for LifecycleBackend {
         // process guard inside bring_up — mapped like every other
         // ConfiguredError; bring_up is all-or-nothing so a failure
         // stashes nothing).
-        let (sensor, points) =
+        let (sensor, _points) =
             LifecycleSensor::bring_up(&object_bytes).map_err(configured_error_to_backend)?;
         // L6 loser (the aggregate idiom): a racing configure for this
         // generation already stashed — drop ours (sensor + guard),
@@ -1114,8 +1086,6 @@ impl Backend for LifecycleBackend {
             {
                 return Ok(());
             }
-            charge(ctx, BudgetKind::Links, points.len() as u64)?;
-            charge(ctx, BudgetKind::StateEntries, LIFECYCLE_MAPS.len() as u64)?;
             *state = Some((ctx.generation, sensor));
         }
         Ok(())
@@ -1230,10 +1200,9 @@ mod tests {
 
     #[test]
     fn w2_every_kernel_loss_class_lands_somewhere() {
-        // Round-2 (sol-M5/astra-M6): each LLOSS class maps to exactly
-        // one integrity field — reserve→ring, disabled/badkey/noslot→
-        // state inserts (evidence that failed to enter backend
-        // state), fret→unmatched returns (return observed, value
+        // Each LLOSS class maps to exactly one integrity field — reserve→ring,
+        // disabled/badkey/noslot→ state inserts (evidence that failed to enter
+        // backend state), fret→unmatched returns (return observed, value
         // unreadable). Nothing silent, nothing double-counted.
         let integrity = integrity_for_lifecycle(&ledger_with([7, 1, 2, 3, 4], [0; 2]), 0);
         assert_eq!(integrity.ring_reservation_failures, 7);
@@ -1288,9 +1257,9 @@ mod tests {
 
     #[test]
     fn w9_prog_miss_deltas_land_in_state_inserts() {
-        // Round-9 (sol/astra-Major 1): per-program recursion-miss
-        // session deltas attest in state inserts (the kernel skipped
-        // whole runs — refused-to-record); zero deltas add nothing.
+        // Per-program recursion-miss session deltas attest in state inserts
+        // (the kernel skipped whole runs — refused-to-record); zero deltas add
+        // nothing.
         use crate::kcrypto_lifecycle::view::ProgMissDelta;
         let mut ledger = ledger_with([0; 5], [0; 2]);
         ledger.prog_misses = vec![
@@ -1312,7 +1281,7 @@ mod tests {
 
     #[test]
     fn t0705_transform_loss_lands_in_integrity_buckets() {
-        // T07-05/R3: transform-lifetime loss joins the integrity
+        // Transform-lifetime loss joins the integrity
         // summary — D4 refusals refuse silently no more, and every
         // uncertain-identity event lands in unknown generations.
         // Normal transform accounting (proved retires, joined
@@ -1379,8 +1348,8 @@ mod tests {
 
     #[test]
     fn w3_output_omissions_land_in_budget_omissions() {
-        // Round-3 (sol/astra-M3): driver-reported cap drops surface
-        // as `budget_omissions` — counted, never silently omitted.
+        // Driver-reported cap drops surface as `budget_omissions` — counted,
+        // never silently omitted.
         let integrity = integrity_for_lifecycle(&ledger_with([0; 5], [0; 2]), 41);
         assert_eq!(integrity.budget_omissions, 41);
         let backend = LifecycleBackend::new();

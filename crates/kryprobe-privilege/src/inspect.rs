@@ -153,7 +153,7 @@ fn cap_eff(status: &str) -> String {
 ///
 /// Crate-private: the only external entry is the inspection facet
 /// (`TargetInspectionAuthority::inspect` on `LocalPrivilegedAuthority`).
-pub(crate) fn inspect_pid(pid: u32) -> Result<TargetSnapshot, InspectError> {
+pub fn inspect_pid(pid: u32) -> Result<TargetSnapshot, InspectError> {
     // No live pid exceeds i32::MAX (Linux pid_max <= 2^22); anything above
     // is gone by construction. Reject before the narrowing cast so the
     // fail-closed verdict never depends on negative-pid errno mapping.

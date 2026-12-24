@@ -12,10 +12,6 @@ use kryprobe_abi::kcrypto_lifecycle::{
     LTFM_SITE_DESTROY, LTFM_SITE_SETAUTHSIZE, LTFM_SITE_SETKEY_SK, LTFM_VERSION,
 };
 use kryprobe_core::kcrypto::Terminal;
-use kryprobe_privilege::kcrypto_lifecycle::async_adapter::AdapterStats;
-use kryprobe_privilege::kcrypto_lifecycle::canary::{
-    SensorBaseline, SensorView, parse_transcript, verdict,
-};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
     EnrichmentStatus, LifecycleLedger, SensorCore, SessionContext, fold_loss_lanes,
 };
@@ -195,10 +191,9 @@ fn finish_drains_pending_truthless() {
 
 #[test]
 fn f7_completed_retention_is_bounded_and_counted() {
-    // Round-1 (astra-M7) + design C12: every output queue has a
-    // configured bound. Past the ledger cap, completions stop being
-    // retained and count retained_dropped (explicit loss, never
-    // silent growth).
+    // Round-1 + design C12: every output queue has a configured bound. Past the
+    // ledger cap, completions stop being retained and count retained_dropped
+    // (explicit loss, never silent growth).
     let mut core = SensorCore::new(16, 16, 2, 8, 8, true);
     for i in 0..3u64 {
         let key = 0x1000 + i;
@@ -287,9 +282,9 @@ fn w8_ledger_carries_session_context() {
 
 #[test]
 fn w9_ledger_joins_prog_miss_deltas_from_absolutes() {
-    // Round-9 H2: the terminal ledger joins pre-arm and current
-    // per-program miss absolutes by section (the one join site) and
-    // carries the final absolutes for the canary's GO-baselines.
+    // The terminal ledger joins pre-arm and current per-program miss absolutes
+    // by section (the one join site) and carries the final absolutes for the
+    // canary's GO-baselines.
     use kryprobe_privilege::kcrypto_lifecycle::view::ProgMisses;
     let core = SensorCore::new(16, 16, 16, 8, 8, true);
     let base = vec![
@@ -344,8 +339,8 @@ fn w9_ledger_joins_prog_miss_deltas_from_absolutes() {
 
 #[test]
 fn w10_ledger_refuses_untrustworthy_miss_join() {
-    // Round-10 astra-Major: a backwards miss join refuses the
-    // terminal ledger (no ledger, no clean verdict — never zero).
+    // Astra-Major: a backwards miss join refuses the terminal ledger (no
+    // ledger, no clean verdict — never zero).
     use kryprobe_privilege::kcrypto_lifecycle::view::ProgMisses;
     let core = SensorCore::new(16, 16, 16, 8, 8, true);
     let base = vec![ProgMisses {
@@ -412,22 +407,9 @@ fn ingest_op_edge_admits_first_seen_transform() {
 }
 
 #[test]
-fn mixed_inventory_destroys_green_through_production_ingest() {
-    // T07-R3-12 / astra R3-07: complete digest destroy pairs
-    // (never-live bases) ingested through the PRODUCTION path
-    // alongside one clean fixture lifetime — the reconciled
-    // verdict greens: the unknown counter, the destroy lanes, and
-    // the admitted/releases equations all agree on the inventory
-    // magnitude (a counter-only view is not real inventory).
-    let run = "run-mixed-inventory";
-    let text = [
-        format!(r#"{{"v":1,"run":"{run}","seq":1,"phase":"alloc","req":"kxcipher","drv":"drv","type":0,"mask":0}}"#),
-        format!(r#"{{"v":1,"run":"{run}","seq":1,"phase":"config","op":"setkey","errno":0,"len":16}}"#),
-        format!(r#"{{"v":1,"run":"{run}","seq":1,"phase":"free","final":true}}"#),
-        format!(r#"{{"v":1,"run":"{run}","phase":"done","fixture_result":0,"overflow":0}}"#),
-    ]
-    .join("\n");
-    let truth = parse_transcript(&text, run).expect("mixed transcript parses");
+fn unknown_releases_are_counted_beside_a_known_lifetime() {
+    // Two digests are released that were never seen before, beside one
+    // complete lifetime: the counts agree, and reuse stays exact.
     let f1 = 0xFFFF_8880_0000_1000u64;
     let b1 = f1 + 8;
     let stream = vec![
@@ -503,26 +485,6 @@ fn mixed_inventory_destroys_green_through_production_ingest() {
     assert_eq!(ledger.tfm_stats.releases, 3);
     assert_eq!(ledger.tfm_stats.admitted, 5);
     assert!(core.tfm().reuse_exact(), "inventory keeps exactness");
-    let view = SensorView {
-        completed: &ledger.completed,
-        edge_hits: ledger.edge_hits,
-        decode: ledger.decode,
-        reducer: ledger.reducer,
-        adapter: AdapterStats::default(),
-        kernel_loss: [0; 5],
-        agg_accepted: ledger.edge_hits,
-        retained_dropped: 0,
-        baseline: SensorBaseline::default(),
-        quiet_backlog_bytes: 0,
-        view_valid: true,
-        attached_links: 10,
-        foreign_links: 0,
-        prog_misses: Vec::new(),
-        tfm: ledger.tfm_stats,
-        generations: &ledger.generations,
-        reuse_exact: core.tfm().reuse_exact(),
-    };
-    verdict("reuse-burst", &truth, &view).expect("mixed inventory greens");
 }
 
 #[test]
@@ -542,11 +504,10 @@ fn ingest_zero_word_op_voids_exact_reuse() {
 
 #[test]
 fn w7_fold_loss_lanes_sums_per_class_saturating() {
-    // Round-7: one `LLOSS` lane per program per class (an interrupt
-    // can run a different program on the same CPU mid-bump, so
-    // per-CPU alone lost updates). The fold sums the twenty-two
-    // hook lanes class-major, saturating — a saturated lane must
-    // not wrap the ledger.
+    // One `LLOSS` lane per program per class (an interrupt can run a different
+    // program on the same CPU mid-bump, so per-CPU alone lost updates). The
+    // fold sums the twenty-two hook lanes class-major, saturating — a saturated
+    // lane must not wrap the ledger.
     let mut lanes = [0u64; 110];
     lanes[0] = 1;
     lanes[1] = 2;
@@ -560,7 +521,7 @@ fn w7_fold_loss_lanes_sums_per_class_saturating() {
 
 #[test]
 fn ledger_carries_enrichment_status_both_arms() {
-    // T07-09: the terminal ledger distinguishes an available
+    // The terminal ledger distinguishes an available
     // registry snapshot from a failed one WITH its reason —
     // capture never refuses on enrichment, but the report never
     // stays silent about its absence either.
@@ -866,13 +827,12 @@ fn shared_release_retained_then_final_at_ingest() {
 
 #[test]
 fn invalid_authsize_records_failure_without_epoch_at_ingest() {
-    // T07-R2-04 sensor-facing invalid-authsize case (the round-2
-    // coverage note): an oversize setauthsize (errno -EINVAL)
-    // through the PRODUCTION ingest path. The observer must join
-    // the config onto the live generation (scalars recorded,
-    // failure classified) WITHOUT bumping the epoch — a rejected
-    // length changes nothing — while exact reuse stands (a
-    // classified failure is truth, not boundary uncertainty).
+    // T07-R2-04 sensor-facing invalid-authsize case: an oversize setauthsize
+    // (errno -EINVAL) through the PRODUCTION ingest path. The observer must
+    // join the config onto the live generation (scalars recorded, failure
+    // classified) WITHOUT bumping the epoch — a rejected length changes nothing
+    // — while exact reuse stands (a classified failure is truth, not boundary
+    // uncertainty).
     let frontend = 0xFFFF_8880_0000_1000u64;
     let stream = vec![
         tfm_record(

@@ -45,7 +45,7 @@ follow the [quick start](docs/kcrypto-quickstart.md).
 | `kryprobe doctor` | tells whether KryProbe can work on this computer |
 | `kryprobe report` | records the whole system for a minute and shows a table |
 | `kryprobe report --interval 60s --json -o crypto.jsonl` | records [for hours or days](docs/interval-capture.md) |
-| `kryprobe watch` | shows a new table every 5 seconds |
+| `kryprobe watch` | shows what goes on now, with a new table every 5 seconds |
 | `kryprobe run -- COMMAND` | shows what one command does |
 | `kryprobe report FILE`, `kryprobe diff OLD NEW` | show and compare saved files |
 
@@ -58,6 +58,7 @@ Recording needs root, or `sudo kryprobe caps grant` once.
 - [Kernel support, limits and cost](docs/kcrypto-support.md)
 - [Record a system start](docs/kcrypto-boot-capture.md), before disks are unlocked
 - [Check a policy](docs/policy.md)
+- [What stays stable](docs/versioning.md)
 - [Changes](CHANGELOG.md), [open work](ROADMAP.md) and [security reports](SECURITY.md)
 - [Work on KryProbe itself](https://github.com/mingulov/kryprobe/blob/main/docs/development.md)
 

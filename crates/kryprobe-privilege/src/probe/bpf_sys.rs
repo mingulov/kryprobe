@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Raw `bpf()` syscall plumbing + UAPI attr layouts (T6c1 split).
 //!
-//! Micro-borrow: the `BPF_LINK_CREATE uprobe_multi` attr layout and the
-//! `expected_attach_type = BPF_TRACE_UPROBE_MULTI` requirement follow the
-//! osslscope `bpf-sys` pattern (reimplemented against UAPI `linux/bpf.h`).
-//!
 //! Errno discipline: `libc::syscall` returns -1 with the code in
 //! thread-local errno (NOT `-errno` as the return value), so every error
 //! path must call [`last_errno`] immediately after the syscall.
@@ -30,14 +26,10 @@ pub const BPF_PROG_TYPE_KPROBE: u32 = 2;
 pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
 /// `BPF_MAP_TYPE_RINGBUF` map type id.
 pub const BPF_MAP_TYPE_RINGBUF: u32 = 27;
-/// `BPF_TRACE_UPROBE_MULTI` expected attach type id.
-pub const BPF_TRACE_UPROBE_MULTI: u32 = 48;
-/// `BPF_OBJ_PIN` command id (R2: the attr must be exactly 20 bytes).
-pub const BPF_OBJ_PIN: u32 = 6;
 /// `BPF_PROG_TYPE_TRACING` program type id (fexit, K1 Task 2; the
 /// Task-1 fentry shape migrated to exit-edge tracing per ruling C1).
 pub const BPF_PROG_TYPE_TRACING: u32 = 26;
-/// `BPF_TRACE_FEXIT` expected attach type id (K1 Task 2, C1).
+/// `BPF_TRACE_FEXIT` expected attach type id.
 pub const BPF_TRACE_FEXIT: u32 = 25;
 /// `BPF_TRACE_FENTRY` expected attach type id (T06 lifecycle entry edge,
 /// pre-W8; retained as a UAPI constant).
@@ -52,10 +44,6 @@ pub const BPF_TRACE_KPROBE_MULTI: u32 = 42;
 pub const BPF_TRACE_KPROBE_SESSION: u32 = 56;
 /// `BPF_OBJ_GET_INFO_BY_FD` command id (M2 sensor identity).
 pub const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
-/// `BPF_LINK_GET_NEXT_ID` command id (H4 foreign-link enumeration).
-pub const BPF_LINK_GET_NEXT_ID: u32 = 31;
-/// `BPF_LINK_GET_FD_BY_ID` command id (H4 foreign-link enumeration).
-pub const BPF_LINK_GET_FD_BY_ID: u32 = 30;
 /// `BPF_LINK_TYPE_TRACING` link type id (fentry/fexit/fsession links).
 pub const BPF_LINK_TYPE_TRACING: u32 = 2;
 /// `BPF_BTF_GET_FD_BY_ID` command id (P4 module-BTF object fd for
@@ -167,36 +155,6 @@ pub struct TokenAttr {
     pub flags: u32,
     /// Bpffs mount fd the token delegates.
     pub bpffs_fd: u32,
-}
-
-/// `BPF_LINK_CREATE uprobe_multi` attr, UAPI field order.
-#[repr(C)]
-#[derive(Debug)]
-pub struct LinkUprobeMulti {
-    /// Program fd to link.
-    pub prog_fd: u32,
-    /// Target fd (unused for uprobe_multi, zero).
-    pub target: u32,
-    /// Expected attach type (`BPF_TRACE_UPROBE_MULTI`).
-    pub attach_type: u32,
-    /// Link creation flags.
-    pub link_flags: u32,
-    /// Userspace pointer to the target path string.
-    pub path: u64,
-    /// Userspace pointer to the offsets array.
-    pub offsets: u64,
-    /// Userspace pointer to the ref-counter offsets array.
-    pub ref_ctr_offsets: u64,
-    /// Userspace pointer to the cookies array.
-    pub cookies: u64,
-    /// Offset/cookie array length.
-    pub cnt: u32,
-    /// Uprobe-multi flags.
-    pub um_flags: u32,
-    /// Target pid filter (0 for all).
-    pub pid: u32,
-    /// Padding, must be zero.
-    pub pad: u32,
 }
 
 /// `BPF_LINK_CREATE` attr for `kprobe.multi` and `kprobe.session` links.
@@ -322,56 +280,6 @@ pub struct LinkNextIdAttr {
 }
 
 const _: () = assert!(size_of::<LinkNextIdAttr>() == 16);
-
-/// Next link id past `start_id`; `Ok(None)` at iteration end
-/// (`ENOENT` is the documented terminator, not an error). Privileged
-/// (root enumeration for the H4 foreign-link exclusion).
-pub fn link_get_next_id(start_id: u32) -> Result<Option<u32>, i32> {
-    let mut attr = LinkNextIdAttr {
-        start_id,
-        next_id: 0,
-        open_flags: 0,
-        token_fd: 0,
-    };
-    // SAFETY: attr outlives the syscall.
-    let ret = unsafe {
-        bpf(
-            BPF_LINK_GET_NEXT_ID,
-            (&raw mut attr).cast::<c_void>(),
-            size_of::<LinkNextIdAttr>() as u32,
-        )
-    };
-    if ret < 0 {
-        let errno = last_errno();
-        if errno == libc::ENOENT {
-            Ok(None)
-        } else {
-            Err(errno)
-        }
-    } else {
-        Ok(Some(attr.next_id))
-    }
-}
-
-/// Open a link fd by id (H4 enumeration; privileged). Returns the
-/// owned fd or the kernel errno (`ENOENT` = raced with detach).
-pub fn link_get_fd_by_id(link_id: u32) -> Result<OwnedFd, i32> {
-    let mut attr = LinkNextIdAttr {
-        start_id: link_id,
-        next_id: 0,
-        open_flags: 0,
-        token_fd: 0,
-    };
-    // SAFETY: attr outlives the syscall.
-    let ret = unsafe {
-        bpf(
-            BPF_LINK_GET_FD_BY_ID,
-            (&raw mut attr).cast::<c_void>(),
-            size_of::<LinkNextIdAttr>() as u32,
-        )
-    };
-    fd_or_errno(ret)
-}
 
 /// Next BTF object id past `start_id`; `Ok(None)` at iteration end
 /// (`ENOENT` is the documented terminator, not an error).

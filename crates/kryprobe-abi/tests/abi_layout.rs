@@ -3,7 +3,6 @@
 
 use kryprobe_abi::{
     ABI_VERSION, AbiError, BACKEND_OPENSSL, BACKEND_P11, BACKEND_SYNTHETIC, RawEventHeader,
-    SpineEvent,
 };
 use kryprobe_abi::{BACKEND_KCRYPTO, EVENT_BARRIER, EVENT_LOSS, EVENT_OBSERVATION};
 
@@ -11,23 +10,6 @@ use kryprobe_abi::{BACKEND_KCRYPTO, EVENT_BARRIER, EVENT_LOSS, EVENT_OBSERVATION
 fn header_size_and_align_are_frozen() {
     assert_eq!(std::mem::size_of::<RawEventHeader>(), 56);
     assert_eq!(std::mem::align_of::<RawEventHeader>(), 8);
-}
-
-#[test]
-fn spine_event_size_and_align_are_frozen() {
-    assert_eq!(std::mem::size_of::<SpineEvent>(), 64);
-    assert_eq!(std::mem::align_of::<SpineEvent>(), 8);
-}
-
-#[test]
-fn spine_event_field_offsets_pinned() {
-    assert_eq!(std::mem::offset_of!(SpineEvent, cookie), 0);
-    assert_eq!(std::mem::offset_of!(SpineEvent, tgid), 8);
-    assert_eq!(std::mem::offset_of!(SpineEvent, tid), 12);
-    assert_eq!(std::mem::offset_of!(SpineEvent, monotonic_ns), 16);
-    assert_eq!(std::mem::offset_of!(SpineEvent, seq), 24);
-    assert_eq!(std::mem::offset_of!(SpineEvent, flags), 32);
-    assert_eq!(std::mem::offset_of!(SpineEvent, reserved), 36);
 }
 
 #[test]

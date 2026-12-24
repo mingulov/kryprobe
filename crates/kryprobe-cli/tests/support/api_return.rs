@@ -7,11 +7,10 @@ use kryprobe_core::evidence::{CoverageDimension, CoverageSummary, IntegritySumma
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Full strict acceptance: attachment-shape pins plus measured-loss
-/// pins. Degraded-attach sessions run `assert_report_shape_degraded`
-/// instead of the full shape half (same unconditional core, relaxed
-/// attachment/traffic pins — codex T1 finding 4) — measured loss is
-/// never waived (tier-1 round-22 U3).
+/// Full strict acceptance: attachment-shape pins plus measured-loss pins.
+/// Degraded-attach sessions run `assert_report_shape_degraded` instead of the
+/// full shape half (same unconditional core, relaxed attachment/traffic pins) —
+/// measured loss is never waived.
 pub(super) fn assert_report(doc: &Value) {
     assert_report_shape(doc);
     assert_report_loss_free(doc);
@@ -33,9 +32,8 @@ fn row_calls(observations: &[Value], row: &str) -> u64 {
         .expect("fixture call sum does not overflow")
 }
 
-/// Summed `calls` over agg+totals rows — test-3's degraded-dry
-/// check uses the exact counting `assert_report` uses (tier-1
-/// round-22 U2; no divergent reimplementation).
+/// Summed `calls` over agg+totals rows — test-3's degraded-dry check uses the
+/// exact counting `assert_report` uses (no divergent reimplementation).
 // Shared support module: only some including test targets use
 // every helper (cli_e2e uses just `assert_report`).
 #[allow(dead_code)]
@@ -45,8 +43,8 @@ pub(super) fn total_calls(observations: &[Value]) -> u64 {
         .expect("fixture call sum does not overflow")
 }
 
-/// Attachment + traffic values the shape wrappers pin (codex T1
-/// finding 4): everything else in the shape core is unconditional.
+/// Attachment + traffic values the shape wrappers pin: everything else in the
+/// shape core is unconditional.
 struct ShapeCore {
     attached: Option<u64>,
     expected: Option<u64>,
@@ -55,20 +53,17 @@ struct ShapeCore {
     operations: u64,
 }
 
-/// Unconditional shape core (codex T1 finding 4): verdict, fence +
-/// quiescence markers, per-row shape, coverage mechanics — every pin
-/// that must hold on degraded sessions too. Attachment expectations
-/// and traffic presence are pinned by the full/degraded wrappers
-/// (attachment status/counts and `operations > 0` vary by attach
-/// state). Loss counters are SKIPPED here (asserted in the loss
-/// half) so a loss defect fires there (tier-1 round-23 U9:
-/// via its `_` arm for arm-less counters, required-list
-/// otherwise), never here as an "unexpected counter".
-/// The quiescence marker tracks the report's own fence state
-/// (tier-1 round-24 U-B1): production emits
-/// `uncovered:aggregate_snapshot_not_quiescent` ONLY on Pending
-/// close and removes it on Quiescent — an unconditional ==1 pin
-/// reds healthy quiescent sessions.
+/// Unconditional shape core: verdict, fence + quiescence markers, per-row
+/// shape, coverage mechanics — every pin that must hold on degraded sessions
+/// too. Attachment expectations and traffic presence are pinned by the
+/// full/degraded wrappers (attachment status/counts and `operations > 0` vary
+/// by attach state). Loss counters are SKIPPED here (asserted in the loss half)
+/// so a loss defect fires there (via its `_` arm for arm-less counters,
+/// required-list otherwise), never here as an "unexpected counter". The
+/// quiescence marker tracks the report's own fence state: production emits
+/// `uncovered:aggregate_snapshot_not_quiescent` ONLY on Pending close and
+/// removes it on Quiescent — an unconditional ==1 pin reds healthy quiescent
+/// sessions.
 fn assert_report_shape_core(doc: &Value) -> ShapeCore {
     let observations = doc["observations"].as_array().expect("observations");
     assert_eq!(
@@ -82,13 +77,11 @@ fn assert_report_shape_core(doc: &Value) -> ShapeCore {
     let coverage: CoverageSummary =
         serde_json::from_value(doc["coverage"].clone()).expect("typed coverage");
     assert_eq!(doc["verdict"]["status"], "partial", "{doc}");
-    // The verdict's missing list tracks attachment (codex T2b
-    // finding 1): production renders it via `trailer_dims` —
-    // Attachment first in KP2 order — so a degraded session
-    // carries "attach" ahead of the always-weak
-    // capture/completion tokens. The status value itself is pinned
-    // by the wrappers; every fabrication fails somewhere (wrong
-    // list here, wrong status there).
+    // The verdict's missing list tracks attachment: production renders it via
+    // `trailer_dims` — Attachment first in KP2 order — so a degraded session
+    // carries "attach" ahead of the always-weak capture/completion tokens. The
+    // status value itself is pinned by the wrappers; every fabrication fails
+    // somewhere (wrong list here, wrong status there).
     let expected_missing =
         if coverage.attachment.status == CoverageStatus::CompleteForDeclaredBoundary {
             json!(["capture-integrity", "completion"])
@@ -99,15 +92,12 @@ fn assert_report_shape_core(doc: &Value) -> ShapeCore {
         doc["verdict"]["missing"], expected_missing,
         "missing tracks attachment: {doc}"
     );
-    // Fence outcome drives the quiescence-marker expectation
-    // (tier-1 round-24 U-B1). `null`/other is malformed here:
-    // api-returns sessions always close a real fence (the
-    // `fence: null` shape belongs to lifecycle-profile
-    // aggregates, never asserted by this function).
-    // The stamp is rendered evidence too (tier-1 round-25 U-B2):
-    // quiescent always carries canonical-decimal `fence_ns`
-    // (`u64::to_string`, never leading zeros — tier-1 round-26
-    // U-B2), pending never does (`cmd_report.rs` render).
+    // Fence outcome drives the quiescence-marker expectation. `null`/other is
+    // malformed here: api-returns sessions always close a real fence (the
+    // `fence: null` shape belongs to lifecycle-profile aggregates, never
+    // asserted by this function). The stamp is rendered evidence too: quiescent
+    // always carries canonical-decimal `fence_ns` (`u64::to_string`, never
+    // leading zeros), pending never does (`cmd_report.rs` render).
     let fence_pending = match doc["fence"]["state"].as_str() {
         Some("pending") => {
             assert!(
@@ -168,11 +158,10 @@ fn assert_report_shape_core(doc: &Value) -> ShapeCore {
             match name {
                 "probes_attached" => attached = Some(value),
                 "probes_expected" => expected = Some(value),
-                // Collected, not skipped (codex T1 finding 4): the
-                // wrappers pin darkened-vs-status consistency — but
-                // only the Attachment dim emits it (tier-1 round-30
-                // U-M1, mirroring the quiescence guard below):
-                // presence anywhere else is a defect.
+                // Collected, not skipped: the wrappers pin darkened-vs-status
+                // consistency — but only the Attachment dim emits it (mirroring
+                // the quiescence guard below): presence anywhere else is a
+                // defect.
                 "uncovered:families_darkened" => {
                     assert!(
                         kind == CoverageDimension::Attachment,
@@ -183,9 +172,8 @@ fn assert_report_shape_core(doc: &Value) -> ShapeCore {
                 "uncovered:kernel_delivery_unmeasured" | "uncovered:completion_unobserved" => {
                     assert_eq!(value, 1);
                 }
-                // Fence-checked below (U-B1) — but only the two
-                // dims production emits it in (tier-1 round-25
-                // U-B1): presence anywhere else is a defect.
+                // Fence-checked below (U-B1) — but only the two dims production
+                // emits it in: presence anywhere else is a defect.
                 "uncovered:aggregate_snapshot_not_quiescent" => assert!(
                     matches!(
                         kind,
@@ -214,8 +202,7 @@ fn assert_report_shape_core(doc: &Value) -> ShapeCore {
                 | "predrop_name_fail"
                 | "predrop_spare_6"
                 | "predrop_spare_7"
-                // Always-emitted loss signals (tier-1 round-24 U-M1):
-                // either >0 forces Partial.
+                // Always-emitted loss signals: either >0 forces Partial.
                 | "ctx_overflow_identities"
                 | "queued_omissions"
                 // Conditional absent-measurement markers (present on
@@ -246,9 +233,8 @@ fn assert_report_shape_core(doc: &Value) -> ShapeCore {
         for (name, value) in required {
             assert_eq!(counters.get(name), Some(value), "required {kind:?}/{name}");
         }
-        // Quiescence marker tracks the fence (tier-1 round-24
-        // U-B1): pending ⇒ present-and-1 in both dims; quiescent
-        // ⇒ absent in both (production removes it on Quiescent
+        // Quiescence marker tracks the fence: pending ⇒ present-and-1 in both
+        // dims; quiescent ⇒ absent in both (production removes it on Quiescent
         // close — an unconditional pin reds healthy sessions).
         if matches!(
             kind,
@@ -354,23 +340,21 @@ pub(super) fn assert_report_shape(doc: &Value) {
     assert!(core.operations > 0, "positive API-return evidence");
 }
 
-/// Degraded-attach shape pins (codex T1 finding 4): the
-/// unconditional core (verdict, fence, row shapes — a degraded
-/// report with `fence: null`, a contradictory status, or a
-/// fabricated `complete` verdict stays loud) plus
-/// attachment-vs-status consistency and separately parameterized
-/// traffic presence (`ops_required`: test-2's premise proves
-/// traffic; test-3's dry leg legitimately has none). Admission
-/// (the waiver disjunction) is the caller's job — this wrapper
-/// only guards malformed counter shapes, so weakening stays sound.
+/// Degraded-attach shape pins: the unconditional core (verdict, fence, row
+/// shapes — a degraded report with `fence: null`, a contradictory status, or a
+/// fabricated `complete` verdict stays loud) plus attachment-vs-status
+/// consistency and separately parameterized traffic presence (`ops_required`:
+/// test-2's premise proves traffic; test-3's dry leg legitimately has none).
+/// Admission (the waiver disjunction) is the caller's job — this wrapper only
+/// guards malformed counter shapes, so weakening stays sound.
 #[allow(dead_code)]
 pub(super) fn assert_report_shape_degraded(doc: &Value, ops_required: bool) {
     let core = assert_report_shape_core(doc);
     let (Some(attached), Some(expected)) = (core.attached, core.expected) else {
         panic!("degraded attach needs present counters: {doc}");
     };
-    // Malformed counter shapes stay loud even here (same class as
-    // the waiver's conjunction — tier-1 round-24 U-M5).
+    // Malformed counter shapes stay loud even here (same class as the waiver's
+    // conjunction).
     assert!(
         expected >= 1 && attached <= expected,
         "degraded counters sane: attached={attached} expected={expected}"
@@ -397,17 +381,14 @@ pub(super) fn assert_report_shape_degraded(doc: &Value, ops_required: bool) {
     }
 }
 
-/// Measured-loss pins (run on EVERY path, degraded or not —
-/// tier-1 round-22 U3): integrity, skew gaps, miss/drop/overflow
-/// counters, predrop failures, operand agreement. Ownership rule:
-/// a pin lives here iff it must hold on a healthy-but-degraded
-/// session, including fully-dry (zero rows). Shape-owned
-/// counters are skipped (asserted in the shape half);
-/// `uncovered:families_darkened` is the one waived marker (the
-/// degradation being skipped around, not a loss — in Attachment
-/// only, tier-1 round-30 U-M1) — every other
-/// unexpected counter (including present `queued_omissions`)
-/// must be zero.
+/// Measured-loss pins (run on EVERY path, degraded or not): integrity, skew
+/// gaps, miss/drop/overflow counters, predrop failures, operand agreement.
+/// Ownership rule: a pin lives here iff it must hold on a healthy-but-degraded
+/// session, including fully-dry (zero rows). Shape-owned counters are skipped
+/// (asserted in the shape half); `uncovered:families_darkened` is the one
+/// waived marker (the degradation being skipped around, not a loss — in
+/// Attachment only) — every other unexpected counter (including present
+/// `queued_omissions`) must be zero.
 #[allow(dead_code)]
 pub(super) fn assert_report_loss_free(doc: &Value) {
     let observations = doc["observations"].as_array().expect("observations");
@@ -444,9 +425,8 @@ pub(super) fn assert_report_loss_free(doc: &Value) {
                 | "uncovered:kernel_delivery_unmeasured"
                 | "uncovered:completion_unobserved"
                 | "observations_decoded" => {}
-                // Shape-owned in the two emitting dims only
-                // (tier-1 round-25 U-B1); presence elsewhere is a
-                // defect, not shape.
+                // Shape-owned in the two emitting dims only; presence elsewhere
+                // is a defect, not shape.
                 "uncovered:aggregate_snapshot_not_quiescent" => assert!(
                     matches!(
                         kind,
@@ -454,10 +434,9 @@ pub(super) fn assert_report_loss_free(doc: &Value) {
                     ),
                     "quiescence marker outside aggregate/detailed: {kind:?}"
                 ),
-                // The waived degradation marker (not a loss) — but
-                // only Attachment emits it (tier-1 round-30 U-M1,
-                // mirroring the shape guard): presence elsewhere
-                // is a defect, not a waived degradation.
+                // The waived degradation marker (not a loss) — but only
+                // Attachment emits it (mirroring the shape guard): presence
+                // elsewhere is a defect, not a waived degradation.
                 "uncovered:families_darkened" => assert!(
                     kind == CoverageDimension::Attachment,
                     "darkened marker outside attachment: {kind:?}"
@@ -486,7 +465,7 @@ pub(super) fn assert_report_loss_free(doc: &Value) {
             CoverageDimension::DetailedEvents => &[
                 ("ring_drops", 0),
                 ("overflow_identities", 0),
-                // Always emitted (tier-1 round-24 U-M7).
+                // Always emitted.
                 ("ctx_overflow_identities", 0),
                 ("user_queue_drops", 0),
                 ("terminal_backlog_bytes", 0),
@@ -583,8 +562,8 @@ fn loss_free_half_pins_loss_not_shape() {
         ("/coverage/detailed_events/counters/0/value", json!("1")),
         ("/coverage/aggregate_counts/counters/4/value", json!("1")),
         ("/integrity/user_queue_drops", json!("1")),
-        // Representative pins for the remaining required names
-        // (tier-1 round-24 U-M7): predrop, skew, terminal, ctx.
+        // Representative pins for the remaining required names: predrop, skew,
+        // terminal, ctx.
         ("/coverage/aggregate_counts/counters/5/value", json!("1")),
         ("/coverage/aggregate_counts/counters/3/value", json!("1")),
         ("/coverage/detailed_events/counters/5/value", json!("1")),
@@ -607,9 +586,9 @@ fn loss_free_half_pins_loss_not_shape() {
     );
 }
 
-/// Healthy Pending-close fixture shared by the acceptance tests
-/// (tier-1 round-24 U-B1): realistic Pending shape (quiescence
-/// markers present-and-1, fence pending) with rows (ops>0).
+/// Healthy Pending-close fixture shared by the acceptance tests: realistic
+/// Pending shape (quiescence markers present-and-1, fence pending) with rows
+/// (ops>0).
 fn pending_base_doc() -> Value {
     use kryprobe_core::evidence::{DimensionCounter, DimensionCoverage, ValidityInterval};
     let dim = DimensionCoverage::new(
@@ -659,8 +638,8 @@ fn pending_base_doc() -> Value {
                 ("terminal_busy", 0),
                 ("uncovered:aggregate_snapshot_not_quiescent", 1),
                 ("uncovered:kernel_delivery_unmeasured", 1),
-                // Always emitted (tier-1 round-24 U-M7); appended
-                // last so the partial test's index pins keep meaning.
+                // Always emitted; appended last so the partial test's index
+                // pins keep meaning.
                 ("ctx_overflow_identities", 0),
             ],
         ),
@@ -777,9 +756,8 @@ fn partial_acceptance_rejects_loss_and_fabricated_completeness() {
 
 #[test]
 fn quiescent_fence_drops_not_quiescent_pins() {
-    // Healthy quiescent close: markers absent in both dims, fence
-    // quiescent with its decimal stamp → full acceptance passes
-    // (tier-1 round-24 U-B1, stamp tier-1 round-25 U-B2).
+    // Healthy quiescent close: markers absent in both dims, fence quiescent
+    // with its decimal stamp → full acceptance passes.
     let mut doc = pending_base_doc();
     doc["fence"]["state"] = json!("quiescent");
     doc["fence"]["fence_ns"] = json!("123456789");
@@ -817,7 +795,7 @@ fn quiescent_fence_drops_not_quiescent_pins() {
         std::panic::catch_unwind(|| assert_report(&malformed)).is_err(),
         "null fence accepted"
     );
-    // Quiescent without the stamp → fails (tier-1 round-25 U-B2).
+    // Quiescent without the stamp → fails.
     let mut unstamped = pending_base_doc();
     unstamped["fence"]["state"] = json!("quiescent");
     for dim in ["aggregate_counts", "detailed_events"] {
@@ -837,14 +815,11 @@ fn quiescent_fence_drops_not_quiescent_pins() {
         std::panic::catch_unwind(|| assert_report(&stamped_pending)).is_err(),
         "stamped pending accepted"
     );
-    // Marker injected into a non-emitting dim → fails in BOTH
-    // halves (tier-1 round-25 U-B1), each pinned standalone
-    // (tier-1 round-26 U-B1: the full report proves only the
-    // disjunction). Value 0 (tier-1 round-27 U-M1): value-neutral
-    // injection — the dedicated arms intercept by name before
-    // the defaults (tier-1 round-28 U-M1), so the injected value
-    // never reaches a default arm here; 0 records that the
-    // rejection is placement-driven, not value-driven.
+    // Marker injected into a non-emitting dim → fails in BOTH halves, each
+    // pinned standalone (the full report proves only the disjunction). Value 0:
+    // value-neutral injection — the dedicated arms intercept by name before the
+    // defaults, so the injected value never reaches a default arm here; 0
+    // records that the rejection is placement-driven, not value-driven.
     let mut wrong_dim = pending_base_doc();
     wrong_dim["coverage"]["completion"]["counters"]
         .as_array_mut()
@@ -862,8 +837,8 @@ fn quiescent_fence_drops_not_quiescent_pins() {
         std::panic::catch_unwind(|| assert_report_shape(&wrong_dim)).is_err(),
         "wrong-dim marker accepted by shape half"
     );
-    // Non-canonical stamp → fails (tier-1 round-26 U-B2): the
-    // render emits `u64::to_string`, never leading zeros.
+    // Non-canonical stamp → fails: the render emits `u64::to_string`, never
+    // leading zeros.
     let mut padded = pending_base_doc();
     padded["fence"]["state"] = json!("quiescent");
     padded["fence"]["fence_ns"] = json!("007");
@@ -911,11 +886,10 @@ fn supported_op_match_admits_d3_hook_rows() {
     assert_report(&doc);
 }
 
-/// Degraded-shape fixtures share the healthy pending base with a
-/// rewritten attachment section (codex T1 finding 4). A weak
-/// attachment status carries "attach" in the verdict's missing
-/// list (codex T2b finding 1: `trailer_dims` order); exact-full
-/// counts keep the base list.
+/// Degraded-shape fixtures share the healthy pending base with a rewritten
+/// attachment section. A weak attachment status carries "attach" in the
+/// verdict's missing list (`trailer_dims` order); exact-full counts keep the
+/// base list.
 fn degraded_base_doc(attached: u64, expected: u64, darkened: u64, status: &str) -> Value {
     let mut doc = pending_base_doc();
     let mut counters = vec![
@@ -976,17 +950,14 @@ fn degraded_shape_pins_core_and_consistency() {
         std::panic::catch_unwind(|| assert_report_shape_degraded(&complete, true)).is_err(),
         "fabricated verdict accepted"
     );
-    // Wrong-dim darkened marker (tier-1 round-30 U-M1): only
-    // Attachment emits it — injected into aggregate_counts of an
-    // otherwise healthy full base it must panic in the full
-    // report, the degraded wrapper, and the loss half alike.
-    // Value 0 (tier-1 round-31 U-M1, mirroring the quiescence
-    // trigger): value-neutral injection — the dedicated arms
-    // intercept by name first, so the value never reaches a
-    // default in unmutated code; 0 additionally discriminates
-    // arm-deletion (with the dedicated arms removed, 0 would
-    // pass via the catch-alls while a nonzero value would still
-    // panic), proving the guards do the rejecting.
+    // Wrong-dim darkened marker: only Attachment emits it — injected into
+    // aggregate_counts of an otherwise healthy full base it must panic in the
+    // full report, the degraded wrapper, and the loss half alike. Value 0
+    // (mirroring the quiescence trigger): value-neutral injection — the
+    // dedicated arms intercept by name first, so the value never reaches a
+    // default in unmutated code; 0 additionally discriminates arm-deletion
+    // (with the dedicated arms removed, 0 would pass via the catch-alls while a
+    // nonzero value would still panic), proving the guards do the rejecting.
     let mut wrong_dim = pending_base_doc();
     wrong_dim["coverage"]["aggregate_counts"]["counters"]
         .as_array_mut()

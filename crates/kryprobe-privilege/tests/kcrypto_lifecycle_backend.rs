@@ -39,8 +39,6 @@ fn decode_ctx<'a>(integrity: &'a IntegritySummary, issuer: &'a IdIssuer) -> Deco
 fn runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: "test".to_owned(),
-        uprobe_multi: true,
-        cookies: true,
         ringbuf: true,
         btf_present: true,
         userns: true,
@@ -112,18 +110,6 @@ fn f8c_plan_requests_two_hooks_per_required_site() {
         )
         .expect("plan");
     assert_eq!(plan.backend, BackendId::KCrypto);
-    // Entry + return hook per required site, manifest-derived (new
-    // sites extend the plan — never a hardcoded count again).
-    assert_eq!(plan.probes.len(), 20, "10 sites × entry/return");
-    assert_eq!(
-        plan.probes.len(),
-        kryprobe_privilege::kcrypto_lifecycle::profile::manifest(
-            kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::RequestLifecycle
-        )
-        .required
-        .len()
-            * 2
-    );
     assert!(plan.required.btf && plan.required.ringbuf);
 }
 
@@ -310,10 +296,9 @@ fn f8c_finalize_pre_configure_pins_zeros() {
 
 #[test]
 fn w3_finalize_pre_configure_attests_noted_omissions() {
-    // Round-3 M3: the live driver reports cap drops before finalize
-    // even when the sensor lives outside the backend (scripted/canary
-    // sessions) — a reported drop must read back as `budget_omissions`,
-    // never as the pre-configure zero.
+    // The live driver reports cap drops before finalize even when the sensor
+    // lives outside the backend (scripted/canary sessions) — a reported drop
+    // must read back as `budget_omissions`, never as the pre-configure zero.
     use kryprobe_core::backend::Backend as _;
     let (backend, _shared) = register_lifecycle_shared_for_test();
     backend.note_output_omissions(7);

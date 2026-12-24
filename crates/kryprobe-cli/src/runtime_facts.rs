@@ -7,10 +7,7 @@
 //! std-only; the probes themselves live behind the privilege boundary.
 
 use kryprobe_core::capability::RuntimeCapabilities;
-use kryprobe_privilege::probe::{
-    ProbeOutcome, attach_cookies, btf_present, ringbuf_create, uprobe_multi_link_self,
-    userns_create,
-};
+use kryprobe_privilege::probe::{ProbeOutcome, btf_present, ringbuf_create, userns_create};
 
 /// Capability names by number, 0–40, VERIFIED against
 /// `/usr/include/linux/capability.h` + `capsh --decode` on this host
@@ -193,14 +190,6 @@ pub fn effective_cap_names() -> Vec<String> {
     Vec::new()
 }
 
-/// Ruling-literal delegation predicate: effective `CAP_BPF` (the
-/// doctor `token_delegated` pass condition — file caps granted by
-/// `caps grant` always include it).
-#[must_use]
-pub fn caps_have_bpf(caps: &[String]) -> bool {
-    caps.iter().any(|cap| cap == "CAP_BPF")
-}
-
 /// Bring-up predicate: `CAP_BPF` or `CAP_SYS_ADMIN` (either loads BPF;
 /// the live pre-flight must not refuse a process that can load).
 #[must_use]
@@ -223,8 +212,6 @@ pub fn live_runtime() -> RuntimeCapabilities {
     let pass = |outcome: ProbeOutcome| matches!(outcome, ProbeOutcome::Pass { .. });
     RuntimeCapabilities {
         kernel_release: os_release(),
-        uprobe_multi: pass(uprobe_multi_link_self()),
-        cookies: pass(attach_cookies()),
         ringbuf: pass(ringbuf_create()),
         btf_present: pass(btf_present()),
         userns: pass(userns_create()),
@@ -251,8 +238,6 @@ mod tests {
         let bpf = vec!["CAP_BPF".to_owned()];
         let admin = vec!["CAP_SYS_ADMIN".to_owned()];
         let none: Vec<String> = vec!["CAP_NET_RAW".to_owned()];
-        assert!(caps_have_bpf(&bpf));
-        assert!(!caps_have_bpf(&admin));
         assert!(caps_allow_bpf_bringup(&bpf));
         assert!(caps_allow_bpf_bringup(&admin));
         assert!(!caps_allow_bpf_bringup(&none));
@@ -293,9 +278,9 @@ mod tests {
 
     #[test]
     fn fips_read_matches_proc_contents() {
-        // Live read against independently read file contents (tier-1:
-        // the old matches-all-three-variants assert could not fail).
-        // `fips_enabled` is a boot-time constant, so no TOCTOU.
+        // Live read against independently read file contents (the old
+        // matches-all-three-variants assert could not fail). `fips_enabled` is
+        // a boot-time constant, so no TOCTOU.
         let expected = match std::fs::read_to_string("/proc/sys/crypto/fips_enabled") {
             Ok(text) => match text.trim() {
                 "1" => FipsState::Enabled,

@@ -33,11 +33,10 @@ impl From<MapOpsError> for SnapshotError {
     }
 }
 
-/// `KDROPS` site names by index (fix wave, G-C1): the BPF/userspace
-/// order contract — index order pins exactly (see
-/// `kdrop_site_names_pin_eight`). Sites 0–4 are unexpected loss;
-/// `destroy_skip` is C7-expected (always skips, separately keyed);
-/// spares are reserved (BPF never writes them).
+/// `KDROPS` site names by index: the BPF/userspace order contract — index order
+/// pins exactly (see `kdrop_site_names_pin_eight`). Sites 0–4 are unexpected
+/// loss; `destroy_skip` is C7-expected (always skips, separately keyed); spares
+/// are reserved (BPF never writes them).
 pub const KDROP_SITES: [&str; 8] = [
     "cfg_fail",
     "fret_fail",

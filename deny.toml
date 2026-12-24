@@ -1,47 +1,41 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# cargo-deny policy (4B-H3): licenses + bans + advisories. Runs in CI
-# (`supply` job) and nightly; local runs need network for the advisory
-# DB, so `xtask check` stays offline and `xtask verify supply` is the
-# local entry point (exit 4 when the scanners are absent).
+# What packages of others this project may use: licenses, known weaknesses,
+# sources. CI checks it for the programs and for the BPF code (`supply chain`
+# job); `cargo xtask verify supply` does the same here. It needs the network
+# for the list of weaknesses, so `xtask check` leaves it out.
 [graph]
-targets = ["x86_64-unknown-linux-gnu"]
+targets = ["x86_64-unknown-linux-gnu", "bpfel-unknown-none"]
 
 [licenses]
-# Permissive-only closure (audited 2026-09-20 from the registry cache)
-# plus the workspace's own GPL-3.0-or-later.
+# Permissive ones, and that of KryProbe itself. All others are refused.
 allow = [
   "Apache-2.0",
-  "BSD-3-Clause",
-  "BSL-1.0",
   "GPL-3.0-or-later",
-  "ISC",
   "MIT",
   "Unlicense",
   "Unicode-3.0",
-  "Zlib",
-  "0BSD",
 ]
 exceptions = [
-  { name = "linux-raw-sys", allow = ["Apache-2.0 WITH LLVM-exception"] },
-  { name = "rustix", allow = ["Apache-2.0 WITH LLVM-exception"] },
+  # Our own code that is loaded into the kernel.
+  { name = "bpf-kcrypto", allow = ["GPL-2.0-only"] },
+  { name = "kryprobe-bpf-shared", allow = ["GPL-2.0-only"] },
 ]
-# cargo-deny 0.20 schema: `unlicensed`/`copyleft` levels were removed —
-# licenses not in `allow` are denied by default (same enforcement).
 
 [bans]
-# M-SEC-01 lock-in: the tree migrated off serde_yaml 0.9
-# (unmaintained, memory-unsafe C) to serde_saphyr — never regress.
+# Abandoned, with C code that is not memory-safe. There is no YAML here since
+# version 0.12.
 deny = [
   { name = "serde_yaml" },
   { name = "unsafe-libyaml" },
 ]
 wildcards = "deny"
+# Our own packages name each other by path, without a version.
+allow-wildcard-paths = true
 
 [advisories]
-# cargo-deny 0.20 schema: `vulnerability`/`notice` levels were removed
-# (both always emit errors now — strictly stronger than the old
-# deny/warn). An abandoned package fails only when the project uses it itself:
-# nobody here can replace the packages of other packages.
+# An abandoned package fails only when the project uses it itself: nobody here
+# can replace the packages of other packages.
 unmaintained = "workspace"
 yanked = "deny"
+unsound = "all"
 ignore = []

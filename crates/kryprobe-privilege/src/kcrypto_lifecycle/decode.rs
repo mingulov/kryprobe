@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Raw-edge decode: v7 `LEdge` bytes → T05 `Edge` events (P3: the v5
-//! submit-side driver word (F05) + return-side no-chase twin (R2) +
+//! submit-side driver word + return-side no-chase twin (R2) +
 //! entry-side scalar request metadata with submit-lifetime binding;
 //! P4: callback halves — `edge = LEDGE_CALLBACK` with a qualified
 //! site — validated by the twin and joined through the decoder-owned
@@ -69,21 +69,20 @@ const DRV_LEN: usize = 48;
 /// Algorithm-name field length (v8 `LEdge::alg`: 63 bytes max + NUL).
 const ALG_LEN: usize = 64;
 
-/// Token-space partition floor (contract §8, P4r4): issued ids live
-/// BELOW this line (`1..REFUSED_FLOOR`); decoder-refusal contention
-/// tokens live AT OR ABOVE it (`REFUSED_FLOOR..=u64::MAX`, top bit
-/// set). The two ranges can never meet however the allocators are
-/// driven — issuing stops at the floor (loud refusal) and refusal
-/// minting stops at the floor (loud slot recycle) — so
-/// `clear_uncovered` on an issued id can never erase another
-/// refusal's contention.
+/// Token-space partition floor (contract §8): issued ids live BELOW this line
+/// (`1..REFUSED_FLOOR`); decoder-refusal contention tokens live AT OR ABOVE it
+/// (`REFUSED_FLOOR..=u64::MAX`, top bit set). The two ranges can never meet
+/// however the allocators are driven — issuing stops at the floor (loud
+/// refusal) and refusal minting stops at the floor (loud slot recycle) — so
+/// `clear_uncovered` on an issued id can never erase another refusal's
+/// contention.
 const REFUSED_FLOOR: u64 = 1 << 63;
 
 /// One validated raw edge (post-twin-checks, pre-join).
 ///
-/// `Debug` is manual: [`RawEdge::key`] and [`RawEdge::tfm`] are raw
-/// kernel pointers and render as `<redacted>` (round-1
-/// sol-m9/astra-m9); [`RawEdge::drv`] renders (public inventory).
+/// `Debug` is manual: [`RawEdge::key`] and [`RawEdge::tfm`] are raw kernel
+/// pointers and render as `<redacted>`; [`RawEdge::drv`] renders (public
+/// inventory).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RawEdge {
     /// [`LEDGE_SUBMIT`], [`LEDGE_RETURN`], or [`LEDGE_CALLBACK`]
@@ -580,8 +579,8 @@ fn pairing_facts_for(raw: &RawEdge) -> PairingFacts {
 /// the joining return needs (its site for the staleness check, its
 /// key for adapter retirement, its flags for backlog consent).
 ///
-/// `Debug` is manual: [`Outstanding::key`] is a raw kernel pointer
-/// and renders as `<redacted>` (round-1 sol-m9/astra-m9).
+/// `Debug` is manual: [`Outstanding::key`] is a raw kernel pointer and renders
+/// as `<redacted>`.
 #[derive(Clone, Copy)]
 struct Outstanding {
     /// Opaque id issued at submit.
@@ -615,7 +614,7 @@ impl std::fmt::Debug for Outstanding {
 /// halves join by key through the adapter relation.
 ///
 /// `Debug` is manual: the outstanding table holds kernel-issued call
-/// identities, so only its length renders (round-1 sol-m9/astra-m9).
+/// identities, so only its length renders.
 pub struct LifecycleDecoder {
     /// Maximum outstanding invocations (admission refuses past this).
     capacity: usize,
@@ -623,21 +622,17 @@ pub struct LifecycleDecoder {
     /// [`REFUSED_FLOOR`] — the top-bit refusal range is never
     /// issued, so issuing can never meet refusal tokens).
     next_id: u64,
-    /// Next refusal-contention token (counts DOWN from `u64::MAX`,
-    /// stops at [`REFUSED_FLOOR`]).
-    /// Decoder-admission refusals (full table, exhausted id space)
-    /// never enter `outstanding`, so they mint no issued id — yet
-    /// they keep contention (contract §8: a refused submit keeps
-    /// its key contended) under one of these tokens, which live
-    /// ONLY in the `uncovered` map. Top-down within the
-    /// at-or-above-floor range so they can NEVER collide with
-    /// issued ids (which count UP from 1 below the floor): the
-    /// partition holds unconditionally, not after 2^64 admissions.
-    /// Parks below the floor rather than wrapping into the issued
-    /// range or silently reissuing (P4r4/P4r5: parked refusals
-    /// recycle the oldest refusal-range slot loud — never a
-    /// still-issued slot — or gap the refused key now when none
-    /// is recyclable).
+    /// Next refusal-contention token (counts DOWN from `u64::MAX`, stops at
+    /// [`REFUSED_FLOOR`]). Decoder-admission refusals (full table, exhausted id
+    /// space) never enter `outstanding`, so they mint no issued id — yet they
+    /// keep contention (contract §8: a refused submit keeps its key contended)
+    /// under one of these tokens, which live ONLY in the `uncovered` map.
+    /// Top-down within the at-or-above-floor range so they can NEVER collide
+    /// with issued ids (which count UP from 1 below the floor): the partition
+    /// holds unconditionally, not after 2^64 admissions. Parks below the floor
+    /// rather than wrapping into the issued range or silently reissuing (parked
+    /// refusals recycle the oldest refusal-range slot loud — never a
+    /// still-issued slot — or gap the refused key now when none is recyclable).
     next_refused: u64,
     /// Outstanding BPF invocation → submit facts. The invocation is
     /// the op-join identity: a return joins ONLY the id outstanding
@@ -649,16 +644,14 @@ pub struct LifecycleDecoder {
     /// same capacity scale as the outstanding table — one
     /// decode-bound scale for all decode tables).
     adapter: AsyncAdapter,
-    /// Refusal contention (P4r2, contract §8; P4r3: decoder
-    /// refusals included): refused token → key for submits the
-    /// adapter could not cover AND submits the decoder could not
-    /// admit (P4R2-N1: an admitted-but-uncovered token and a
-    /// never-admitted submit are equally unattributable). A callback
-    /// naming a contended key gaps instead of joining — the
-    /// evidence is unattributable. Cleared when the refused token
-    /// completes by an adapter-visible path (sync-terminal return
-    /// or decoder gap); entries for queued-forever tokens linger
-    /// until the sensor drains (bounded below, never silent).
+    /// Refusal contention (contract §8; P4r3: decoder refusals included):
+    /// refused token → key for submits the adapter could not cover AND submits
+    /// the decoder could not admit (an admitted-but-uncovered token and a
+    /// never-admitted submit are equally unattributable). A callback naming a
+    /// contended key gaps instead of joining — the evidence is unattributable.
+    /// Cleared when the refused token completes by an adapter-visible path
+    /// (sync-terminal return or decoder gap); entries for queued-forever tokens
+    /// linger until the sensor drains (bounded below, never silent).
     uncovered: HashMap<u64, u64>,
     /// Contended key → outstanding refused count (drives the
     /// callback branch; kept in sync with `uncovered`).
@@ -837,15 +830,13 @@ impl LifecycleDecoder {
         self.stats.bad_records += 1;
     }
 
-    /// Retain refusal contention for a DECODER-refused submit
-    /// (contract §8, P4r3): admission refusals never reach
-    /// `note_submit`, so without this the refused key keeps no
-    /// contention and a later callback joins the wrong live token
-    /// (P4R2-N1). Mints a contention-only token (never an issued
-    /// id — nothing is emitted for the refused submit) while the
-    /// refusal range lasts; past the floor the allocator parks and
-    /// the refusal recycles loud instead (P4r4/P4r5 — never below
-    /// the floor, never silent reuse, never a still-issued slot).
+    /// Retain refusal contention for a DECODER-refused submit (contract §8):
+    /// admission refusals never reach `note_submit`, so without this the
+    /// refused key keeps no contention and a later callback joins the wrong
+    /// live token. Mints a contention-only token (never an issued id — nothing
+    /// is emitted for the refused submit) while the refusal range lasts; past
+    /// the floor the allocator parks and the refusal recycles loud instead
+    /// (never below the floor, never silent reuse, never a still-issued slot).
     fn retain_refused(&mut self, req_key: u64, out: &mut Vec<Edge>) {
         if self.next_refused >= REFUSED_FLOOR {
             let token = self.next_refused;
@@ -857,35 +848,31 @@ impl LifecycleDecoder {
         }
     }
 
-    /// Retain refusal contention after the refusal-token range is
-    /// exhausted (contract §8, P4r4/P4r5): NEVER mint below the
-    /// floor (issued-id range) and NEVER silently reissue a
-    /// resident token. The contention table is SHARED — adapter
-    /// cover-refusals retain under the submit's issued id (below
-    /// the floor, possibly still outstanding) while decoder
-    /// refusals retain under refusal-range tokens — so recycle
-    /// the oldest REFUSAL-RANGE slot only, LOUD: evict it with a
-    /// key gap exactly like capacity overflow, then reuse its
-    /// (now unresident, still refusal-range) token for the new
-    /// entry. Still-issued slots are skipped, never recycled:
-    /// reusing one would alias the new refusal to another
-    /// request's id, whose later retirement (`clear_uncovered`
-    /// on sync-terminal return or same-invocation replacement)
-    /// would silently erase this refusal's contention and misjoin
-    /// a callback (P4R4-N1). Net table size unchanged, so the
-    /// map, the key counts, and the FIFO all stay bounded. With
-    /// no refusal-range slot to recycle (empty table, or only
-    /// still-issued slots, at exhaustion), gap the refused key
-    /// now (loud) and retain nothing — the refusal itself stays
-    /// counted by the caller.
+    /// Retain refusal contention after the refusal-token range is exhausted
+    /// (contract §8): NEVER mint below the floor (issued-id range) and NEVER
+    /// silently reissue a resident token. The contention table is SHARED —
+    /// adapter cover-refusals retain under the submit's issued id (below the
+    /// floor, possibly still outstanding) while decoder refusals retain under
+    /// refusal-range tokens — so recycle the oldest REFUSAL-RANGE slot only,
+    /// LOUD: evict it with a key gap exactly like capacity overflow, then reuse
+    /// its (now unresident, still refusal-range) token for the new entry.
+    /// Still-issued slots are skipped, never recycled: reusing one would alias
+    /// the new refusal to another request's id, whose later retirement
+    /// (`clear_uncovered` on sync-terminal return or same-invocation
+    /// replacement) would silently erase this refusal's contention and misjoin
+    /// a callback. Net table size unchanged, so the map, the key counts, and
+    /// the FIFO all stay bounded. With no refusal-range slot to recycle (empty
+    /// table, or only still-issued slots, at exhaustion), gap the refused key
+    /// now (loud) and retain nothing — the refusal itself stays counted by the
+    /// caller.
     fn retain_refused_exhausted(&mut self, req_key: u64, out: &mut Vec<Edge>) {
         let mut skipped: Vec<u64> = Vec::new();
         let mut slot: Option<(u64, u64)> = None;
         while let Some(old) = self.uncovered_order.pop_front() {
             if old < REFUSED_FLOOR {
-                // Still-issued slot — an adapter-refused submit's
-                // own id, possibly still outstanding: never
-                // recycle (P4R4-N1). Hold it aside and scan on.
+                // Still-issued slot — an adapter-refused submit's own id,
+                // possibly still outstanding: never recycle. Hold it aside and
+                // scan on.
                 skipped.push(old);
             } else if let Some(old_key) = self.uncovered.remove(&old) {
                 slot = Some((old, old_key));
@@ -959,27 +946,23 @@ impl LifecycleDecoder {
         }
     }
 
-    /// Admit a submit under a fresh opaque id, keyed by its BPF
-    /// invocation. A same-invocation resubmit (BPF ids are unique —
-    /// this is twin drift or a replay) gaps the old id
-    /// (`IdentityAmbiguous` — its return never arrived) first, and
-    /// the old token retires in the adapter relation (its callbacks,
-    /// if any, diagnose against the gap instead of misjoining; any
-    /// contention it held clears — a gapped token needs no
-    /// attribution). A full table or an exhausted id space refuses
-    /// (counted, no phantom) — and retains refusal contention under
-    /// a contention-only token (P4r3: a refused submit keeps its
-    /// key contended on EVERY refusal path, so a later callback
-    /// naming that key gaps instead of joining the wrong token).
-    /// Same-key submits with FRESH
-    /// invocations admit alongside (nested calls pair exactly —
-    /// never gapped). The submit-lifetime binding (`tfm_id` +
-    /// submit-pinned `epoch`) and the entry-side wire metadata ride
-    /// the emitted edge; the submit's key + timestamp cover it in
-    /// the adapter relation from admission (early callbacks must
-    /// join) — or, past live capacity, retain refusal contention
-    /// (a later callback naming that key gaps instead of joining
-    /// the wrong token).
+    /// Admit a submit under a fresh opaque id, keyed by its BPF invocation. A
+    /// same-invocation resubmit (BPF ids are unique — this is twin drift or a
+    /// replay) gaps the old id (`IdentityAmbiguous` — its return never arrived)
+    /// first, and the old token retires in the adapter relation (its callbacks,
+    /// if any, diagnose against the gap instead of misjoining; any contention
+    /// it held clears — a gapped token needs no attribution). A full table or
+    /// an exhausted id space refuses (counted, no phantom) — and retains
+    /// refusal contention under a contention-only token (a refused submit keeps
+    /// its key contended on EVERY refusal path, so a later callback naming that
+    /// key gaps instead of joining the wrong token). Same-key submits with
+    /// FRESH invocations admit alongside (nested calls pair exactly — never
+    /// gapped). The submit-lifetime binding (`tfm_id` + submit-pinned `epoch`)
+    /// and the entry-side wire metadata ride the emitted edge; the submit's key
+    /// and timestamp cover it in the adapter relation from admission (early
+    /// callbacks must join) — or, past live capacity, retain refusal contention
+    /// (a later callback naming that key gaps instead of joining the wrong
+    /// token).
     fn submit(
         &mut self,
         raw: RawEdge,
@@ -1015,10 +998,10 @@ impl LifecycleDecoder {
             self.retain_refused(raw.key, &mut out);
             return out;
         }
-        // The floor is never issued (partition headroom, P4r4):
-        // exhaustion refuses admission instead of minting into the
-        // refusal-token range (lifetime-unique ids are a T08
-        // prerequisite; disjoint ranges are a §8 prerequisite).
+        // The floor is never issued (partition headroom): exhaustion refuses
+        // admission instead of minting into the refusal-token range
+        // (lifetime-unique ids are a T08 prerequisite; disjoint ranges are a §8
+        // prerequisite).
         if self.next_id >= REFUSED_FLOOR {
             self.stats.submit_refused += 1;
             self.retain_refused(raw.key, &mut out);
@@ -1131,13 +1114,12 @@ mod tests {
     use super::*;
     use kryprobe_core::kcrypto::{LifecycleReducer, Terminal};
 
-    /// Token-space partition pinned by these tests (P4r4): issued
-    /// ids below, refusal-contention tokens at/above. The boundary
-    /// value is asserted behaviorally on both sides (every issued
-    /// id `< PARTITION`, every refusal token `>= PARTITION`), so
-    /// the source constant cannot drift from this pin. Seeds skip
-    /// astronomically large valid prefixes; only boundary suffixes
-    /// run live.
+    /// Token-space partition pinned by these tests: issued ids below,
+    /// refusal-contention tokens at/above. The boundary value is asserted
+    /// behaviorally on both sides (every issued id `< PARTITION`, every refusal
+    /// token `>= PARTITION`), so the source constant cannot drift from this
+    /// pin. Seeds skip astronomically large valid prefixes; only boundary
+    /// suffixes run live.
     const PARTITION: u64 = 1 << 63;
 
     fn raw(edge: u8, key: u64, invoc: u64, ts_ns: u64, status: i32) -> RawEdge {
@@ -1170,9 +1152,9 @@ mod tests {
 
     #[test]
     fn decoder_boundary_issued_refusal_ranges_never_meet() {
-        // P4R3-N1: forcing the issued allocator against the refusal
-        // range must refuse LOUD (never mint an issued id a refusal
-        // token could meet) and must never misjoin.
+        // Forcing the issued allocator against the refusal range must refuse
+        // LOUD (never mint an issued id a refusal token could meet) and must
+        // never misjoin.
         let mut d = LifecycleDecoder::new(4);
         d.next_id = PARTITION - 2;
         let mut reducer = LifecycleReducer::new(4);
@@ -1249,11 +1231,10 @@ mod tests {
 
     #[test]
     fn decoder_boundary_saturated_refusals_keep_every_table_bounded() {
-        // P4R3-N2: a parked (saturated) refusal allocator must keep
-        // EVERY contention table bounded — map, key counts, and FIFO
-        // alike — with loud per-refusal accounting and no silent
-        // token reuse. Seeded after prior refusals minted MAX-1 then
-        // MAX-2.
+        // A parked (saturated) refusal allocator must keep EVERY contention
+        // table bounded — map, key counts, and FIFO alike — with loud
+        // per-refusal accounting and no silent token reuse. Seeded after prior
+        // refusals minted MAX-1 then MAX-2.
         let mut d = LifecycleDecoder::new(2);
         d.next_id = u64::MAX; // Issued allocator exhausted: every submit refuses.
         d.next_refused = 1; // Refusal range fully spent: every refusal recycles.
@@ -1298,13 +1279,12 @@ mod tests {
         assert_eq!(tokens, d.uncovered.keys().copied().collect());
     }
 
-    /// Mixed-table exhaustion setup (P4R4-N1): capacity two; two
-    /// covered queued submits fill adapter cover; two further
-    /// admitted submits lose cover and retain contention under
-    /// their still-issued ids; then two decoder refusals (X, then
-    /// B reusing A's key) join with the refusal allocator seeded
-    /// at `refused_seed`. Returns the decoder, a reducer, and the
-    /// records emitted so far.
+    /// Mixed-table exhaustion setup: capacity two; two covered queued submits
+    /// fill adapter cover; two further admitted submits lose cover and retain
+    /// contention under their still-issued ids; then two decoder refusals (X,
+    /// then B reusing A's key) join with the refusal allocator seeded at
+    /// `refused_seed`. Returns the decoder, a reducer, and the records emitted
+    /// so far.
     fn mixed_issued_refusal_table(
         refused_seed: u64,
     ) -> (
@@ -1352,10 +1332,9 @@ mod tests {
 
     #[test]
     fn decoder_boundary_exhausted_recycle_skips_issued_sync_return() {
-        // P4R4-N1 (sync-return retirement): the exhausted recycle
-        // must reuse a refusal-range slot ONLY — never E's
-        // still-issued id — so E's sync return retires E alone
-        // and B's contention survives to gap A (never misjoin).
+        // The exhausted recycle must reuse a refusal-range slot ONLY — never
+        // E's still-issued id — so E's sync return retires E alone and B's
+        // contention survives to gap A (never misjoin).
         let (mut d, mut reducer, mut records) = mixed_issued_refusal_table(PARTITION);
         // B recycled X's refusal-range token; E's issued slot is untouched.
         assert_eq!(d.uncovered.get(&PARTITION), Some(&0x71));
@@ -1395,9 +1374,8 @@ mod tests {
 
     #[test]
     fn decoder_boundary_exhausted_recycle_skips_issued_duplicate_invoc() {
-        // P4R4-N1 (same-invocation retirement): the duplicate-submit
-        // path retires through the same `clear_uncovered` — it must
-        // likewise clear E alone and leave B's contention intact.
+        // The duplicate-submit path retires through the same `clear_uncovered`
+        // — it must likewise clear E alone and leave B's contention intact.
         let (mut d, mut reducer, mut records) = mixed_issued_refusal_table(PARTITION);
         assert_eq!(d.uncovered.get(&PARTITION), Some(&0x71));
         assert_eq!(d.uncovered.get(&4), Some(&0x74));
@@ -1433,13 +1411,11 @@ mod tests {
 
     #[test]
     fn decoder_boundary_post_exhaustion_admits_gap_now_loud() {
-        // P4R4-N1 (post-exhaustion admission): adapter-refused D/E
-        // admitted AFTER refusal exhaustion leave a table with NO
-        // refusal-range slot — the next decoder refusal must gap
-        // the refused key NOW (loud) and retain nothing, never
-        // borrow a still-issued id. Every earlier eviction is a
-        // counted orphan (no live cover under those keys); the
-        // gap-now hits live cover (ambiguous).
+        // Adapter-refused D/E admitted AFTER refusal exhaustion leave a table
+        // with NO refusal-range slot — the next decoder refusal must gap the
+        // refused key NOW (loud) and retain nothing, never borrow a
+        // still-issued id. Every earlier eviction is a counted orphan (no live
+        // cover under those keys); the gap-now hits live cover (ambiguous).
         let mut d = LifecycleDecoder::new(2);
         d.next_refused = PARTITION + 2; // skip the astronomical prefix only
         let mut reducer = LifecycleReducer::new(8);

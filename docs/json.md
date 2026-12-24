@@ -5,7 +5,7 @@
 |---|---|---|
 | `report`, `watch` and `run` with `--json` | [`kryprobe.intervals/v2`](#report---json), one record in each line | yes |
 | `library-counts --json` | `kryprobe/library-entry-counts/v1`, with `--all` `/v2` ([its rules](decisions/ADR-0016.md)) | yes |
-| `doctor`, `backends`, `inspect`, `caps grant` | [below](#diagnosis) | fields can be added |
+| `doctor`, `inspect`, `caps grant` | [below](#diagnosis) | fields can be added |
 | `report --format json` and `--format workload-json` | [older reports](older-reports.md#json-of-older-reports) | yes, and they do not grow |
 
 The [schemas](../schemas/) of the stable formats are part of the packages. Text on standard
@@ -109,32 +109,18 @@ Outcome payloads: `pass` carries `detail`; `denied` carries
 ```text
 {"binary": str, "kcrypto": {"path": str, "sha256": str}|null,
  "kcrypto_lifecycle": {"path": str, "sha256": str}|null,
- "spine": {"path": str, "sha256": str}|null, "pins_enforced": bool,
- "profile_pins_enforced": bool}
+ "pins_enforced": bool, "profile_pins_enforced": bool}
 ```
 
 `binary` is the crate version; `kcrypto` is the pin-trusted
 api-returns object the locator resolved (null when none is
 present); `kcrypto_lifecycle` is the same for the lifecycle
-profile object; `spine` is the best-effort exe-bundled/dev-layout
-object (null when not built — thin spine loads no spine object);
+profile object;
 `pins_enforced` is false exactly when the build baked an empty pin
 set (dev build: the pin check is skipped with a stderr warning);
 `profile_pins_enforced` is true exactly when both shipped profiles
-carry a name-bound digest (a flat allowlist alone cannot stop two
-trusted profiles being swapped). Best-effort diagnostic stability:
+carry a name-bound digest. Best-effort diagnostic stability:
 readers must tolerate new keys.
-
-### `backends --json`
-
-```text
-{"backends": [{"id": str, "state": str, "note": str|null,
-               "capabilities": {"uprobe_multi": bool, "cookies": bool,
-                                "ringbuf": bool, "btf": bool}|null}]}
-```
-
-`capabilities` is present for `synthetic` (static gates) and
-`kcrypto` (live gates), null for uninstalled backends.
 
 ### `inspect --pid N --json`
 

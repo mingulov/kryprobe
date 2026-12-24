@@ -37,11 +37,10 @@ pub enum TargetSelector {
     /// A cgroup subtree.
     #[serde(rename = "cgroup")]
     Cgroup,
-    /// The whole machine: system-wide kernel probes with no per-process
-    /// filter (kp2 §3). Select-all: fork/exec, new containers, and module
-    /// loads need no new probes. Report-time context (pid, comm, cgroup
-    /// id) still attributes each observation; the selector itself carries
-    /// no filter.
+    /// The whole machine: system-wide kernel probes with no per-process filter.
+    /// Select-all: fork/exec, new containers, and module loads need no new
+    /// probes. Report-time context (pid, comm, cgroup id) still attributes each
+    /// observation; the selector itself carries no filter.
     #[serde(rename = "system")]
     System,
 }

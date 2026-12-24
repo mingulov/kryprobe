@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Best-effort kernel-stack symbolizer over `/proc/kallsyms` text (K5 Task 4).
+//! Best-effort kernel-stack symbolizer over `/proc/kallsyms` text.
 //!
 //! [`symbolize`] is pure over its inputs (fixture-tested, no filesystem
 //! touch); [`read_kallsyms`] is the only reader, and it degrades to an

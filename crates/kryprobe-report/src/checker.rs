@@ -12,8 +12,8 @@ use std::fmt;
 
 use serde_json::Value;
 
-/// Default retained-findings cap: first-N plus one marker (audit X2).
-/// Well-formed-heavy streams never approach it; floods stay bounded.
+/// Default retained-findings cap: first-N plus one marker. Well-formed-heavy
+/// streams never approach it; floods stay bounded.
 pub const DEFAULT_MAX_FINDINGS: usize = 10_000;
 
 /// One structural defect found by [`check_stream`]; `line` is 1-based.
@@ -131,12 +131,11 @@ pub fn check_stream_with_max_findings(
 /// [`finish`](Self::finish). Holds only the previous clock, the first
 /// session id, plus findings.
 ///
-/// Retention contract (audit X2-A): at most `max_findings` findings are
-/// kept, in line order, plus exactly one [`StreamFinding::Truncated`]
-/// marker iff anything was dropped (max N+1 entries; `len()` counts the
-/// marker too). Dropped findings are still *counted*, and validation
-/// (clock state) continues past the cap — only retention stops. Each
-/// kept finding is size-capped ([`shorten`]).
+/// Retention contract: at most `max_findings` findings are kept, in line order,
+/// plus exactly one [`StreamFinding::Truncated`] marker iff anything was
+/// dropped (max N+1 entries; `len()` counts the marker too). Dropped findings
+/// are still *counted*, and validation (clock state) continues past the cap —
+/// only retention stops. Each kept finding is size-capped ([`shorten`]).
 #[derive(Debug)]
 pub struct StreamChecker<'a> {
     kinds: &'a [(&'a str, &'a [&'a str])],

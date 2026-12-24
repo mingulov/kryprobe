@@ -154,80 +154,21 @@ impl FakeTree {
         stage
     }
 
-    /// Build a fake six-payload stage under `root/name`: manifest
-    /// v4 (byte-exact template mirrored from `build-release.sh`),
-    /// exactly six checksum lines, the stub `kryprobe` of `stage()`,
-    /// plus `bin/spine_fixture` and root-level
-    /// `kryprobe-bpf/spine.bpf.o`. The spine pair is recorded in the
-    /// manifest and checksums but never in `pin_digests`.
-    fn stage6(&self, name: &str) -> PathBuf {
-        let stage = self.root.join(name);
-        let obj_dir = stage.join("bin/kryprobe-bpf");
-        std::fs::create_dir_all(&obj_dir).expect("stage dirs");
-        let spine_dir = stage.join("kryprobe-bpf");
-        std::fs::create_dir_all(&spine_dir).expect("stage spine dir");
-        let obj = obj_dir.join("kcrypto.bpf.o");
-        let lifecycle = obj_dir.join("kcrypto-lifecycle.bpf.o");
-        std::fs::write(&obj, b"fake-stage-kcrypto-object\n").expect("stage o");
-        std::fs::write(&lifecycle, b"fake-stage-lifecycle-object\n").expect("stage lo");
-        let spine = spine_dir.join("spine.bpf.o");
-        std::fs::write(&spine, b"fake-stage-spine-object\n").expect("stage spine");
-        let obj_digest = sha256_of(&obj);
-        let lifecycle_digest = sha256_of(&lifecycle);
-        let spine_digest = sha256_of(&spine);
-        let doctor = format!(
-            "{{\"pins_enforced\":true,\"profile_pins_enforced\":true,\
-             \"objects\":[{{\"sha256\":\"{obj_digest}\",\"path\":\"{obj}\"}},\
-             {{\"sha256\":\"{lifecycle_digest}\",\"path\":\"{lifecycle}\"}}]}}",
-            obj = obj.display(),
-            lifecycle = lifecycle.display(),
-        );
-        let bin = stage.join("bin/kryprobe");
-        std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' '{doctor}'\n")).expect("stage bin");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let bin_digest = sha256_of(&bin);
-        let helper = stage.join("bin/kryprobe-workload-helper");
-        std::fs::write(&helper, b"staged-helper-revision-2\n").expect("stage helper");
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let helper_digest = sha256_of(&helper);
-        let fixture = stage.join("bin/spine_fixture");
-        std::fs::write(&fixture, b"staged-spine-fixture-revision-1\n").expect("stage fixture");
-        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let fixture_digest = sha256_of(&fixture);
-        std::fs::write(
-            stage.join("manifest.json"),
-            format!(
-                "{{\"kryprobe_release_manifest\":4,\
-                 \"binary\":{{\"path\":\"bin/kryprobe\",\"sha256\":\"{bin_digest}\"}},\
-                 \"helper\":{{\"path\":\"bin/kryprobe-workload-helper\",\"sha256\":\"{helper_digest}\"}},\
-                 \"fixture\":{{\"path\":\"bin/spine_fixture\",\"sha256\":\"{fixture_digest}\"}},\
-                 \"objects\":[{{\"name\":\"kcrypto.bpf.o\",\
-                 \"path\":\"bin/kryprobe-bpf/kcrypto.bpf.o\",\
-                 \"sha256\":\"{obj_digest}\"}},\
-                 {{\"name\":\"kcrypto-lifecycle.bpf.o\",\
-                 \"path\":\"bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\",\
-                 \"sha256\":\"{lifecycle_digest}\"}}],\
-                 \"spine_object\":{{\"name\":\"spine.bpf.o\",\
-                 \"path\":\"kryprobe-bpf/spine.bpf.o\",\
-                 \"sha256\":\"{spine_digest}\"}},\
-                 \"pins_enforced\":true,\"profile_pins_enforced\":true,\
-                 \"pin_digests\":[\"{obj_digest}\",\"{lifecycle_digest}\"]}}\n"
-            ),
-        )
-        .expect("stage manifest");
-        std::fs::write(
-            stage.join("sha256sums.txt"),
-            format!(
-                "{bin_digest}  bin/kryprobe\n\
-                 {obj_digest}  bin/kryprobe-bpf/kcrypto.bpf.o\n\
-                 {lifecycle_digest}  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n\
-                 {helper_digest}  bin/kryprobe-workload-helper\n\
-                 {fixture_digest}  bin/spine_fixture\n\
-                 {spine_digest}  kryprobe-bpf/spine.bpf.o\n"
-            ),
-        )
-        .expect("stage sums");
-        stage
+    /// What versions before 0.12.0 left here: also the two files of their
+    /// self-test, and another receipt.
+    fn install_old(&self) {
+        let installed = self.install_stage(&self.stage("old-stage"));
+        assert!(installed.status.success(), "{}", stderr_of(&installed));
+        let dest = self.dest();
+        std::fs::create_dir_all(dest.join("kryprobe-bpf")).unwrap();
+        std::fs::write(dest.join("bin/spine_fixture"), b"old test program\n").unwrap();
+        std::fs::write(dest.join("kryprobe-bpf/spine.bpf.o"), b"old test object\n").unwrap();
+        let mut receipt = String::from("kryprobe-install-receipt-v2\nprefix=/t\n");
+        for rel in OLD_PAYLOADS {
+            receipt.push_str(&format!("{}  {rel}\n", sha256_of(&dest.join(rel))));
+        }
+        std::fs::write(dest.join(OLD_RECEIPT), receipt).unwrap();
+        std::fs::remove_file(dest.join(RECEIPT)).unwrap();
     }
 
     /// DESTDIR staging install from a release stage (verified first,
@@ -258,6 +199,10 @@ impl FakeTree {
             .output()
             .expect("uninstall runs")
     }
+}
+
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 fn sha256_of(path: &Path) -> String {
@@ -608,24 +553,6 @@ fn failed_upgrade_leaves_the_installed_version_untouched() {
 
 /// The installer explains that the helper is part of the stage.
 #[test]
-fn stage_help_names_the_helper() {
-    let out = Command::new("sh")
-        .arg(script_source())
-        .arg("--help")
-        .output()
-        .expect("help runs");
-    assert!(out.status.success(), "help exits 0");
-    let help = String::from_utf8(out.stdout).expect("utf-8 help");
-    assert!(
-        help.contains("helper")
-            && help.contains("manifest v3")
-            && help.contains("manifest v4")
-            && help.contains("spine_fixture"),
-        "stage helper and manifest wording:\n{help}"
-    );
-}
-
-#[test]
 fn stage_with_missing_or_tampered_helper_refuses_before_copy() {
     for missing in [true, false] {
         let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
@@ -811,9 +738,12 @@ fn uninstall_leaves_shared_bin_directory_even_when_empty() {
     );
 }
 
-/// The six relative payload paths of a manifest-v4 installation, in
-/// checksum/receipt order (stage paths equal installed paths).
-const SIX_PAYLOADS: [&str; 6] = [
+const RECEIPT: &str = "share/kryprobe/install-receipt.v1";
+const OLD_RECEIPT: &str = "share/kryprobe/install-receipt.v2";
+
+/// What versions before 0.12.0 installed, in the order of their receipt. The
+/// first four are the files of today.
+const OLD_PAYLOADS: [&str; 6] = [
     "bin/kryprobe",
     "bin/kryprobe-bpf/kcrypto.bpf.o",
     "bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o",
@@ -822,557 +752,265 @@ const SIX_PAYLOADS: [&str; 6] = [
     "kryprobe-bpf/spine.bpf.o",
 ];
 
-/// Six-payload install: the spine pair lands where the elevated
-/// selftest looks — fixture beside the executable, object at
-/// `exe_dir/../kryprobe-bpf/spine.bpf.o` — receipt v2 records all
-/// six destinations, and no spine object exists under the
-/// production-object directory.
-#[test]
-fn six_payload_stage_installs_spine_pair_at_elevated_layout() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    let out = tree.install_stage(&stage);
-    assert!(
-        out.status.success(),
-        "exit 0: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let dest = tree.dest();
-    for rel in SIX_PAYLOADS {
-        assert_eq!(
-            std::fs::read(dest.join(rel)).expect("installed payload"),
-            std::fs::read(stage.join(rel)).expect("staged payload"),
-            "installed {rel} is the staged file"
-        );
-    }
-    assert_eq!(mode_of(&dest.join("bin/spine_fixture")), 0o755);
-    assert_eq!(mode_of(&dest.join("kryprobe-bpf/spine.bpf.o")), 0o644);
-    // Elevated lookup is `exe_dir/../kryprobe-bpf/spine.bpf.o` with
-    // the executable at `<prefix>/bin/kryprobe`.
-    let elevated = dest.join("bin/../kryprobe-bpf/spine.bpf.o");
-    assert!(
-        elevated.is_file(),
-        "elevated spine path resolves: {}",
-        elevated.display()
-    );
-    assert!(
-        !dest.join("bin/kryprobe-bpf/spine.bpf.o").exists(),
-        "no spine object under the production-object directory"
-    );
-    let receipt = dest.join("share/kryprobe/install-receipt.v2");
-    assert!(receipt.is_file(), "six-payload install writes receipt v2");
-    assert!(
-        !dest.join("share/kryprobe/install-receipt.v1").exists(),
-        "no v1 receipt for a six-payload install"
-    );
-    let mut expected = String::from("kryprobe-install-receipt-v2\nprefix=/t\n");
-    for rel in SIX_PAYLOADS {
-        expected.push_str(&format!("{}  {rel}\n", sha256_of(&dest.join(rel))));
-    }
-    assert_eq!(
-        std::fs::read_to_string(&receipt).unwrap(),
-        expected,
-        "receipt v2 records all six destinations byte-exactly"
-    );
+fn new_tree() -> FakeTree {
+    FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n")
 }
 
-/// Receipt-v2 uninstall removes all six payloads and only those.
 #[test]
-fn six_payload_uninstall_removes_all_six_and_preserves_unrelated_files() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    assert!(
-        tree.install_stage(&stage).status.success(),
-        "six-payload install"
-    );
+fn an_old_installation_is_removed_completely() {
+    let tree = new_tree();
+    tree.install_old();
     let dest = tree.dest();
-    for rel in ["bin/keep-me", "kryprobe-bpf/keep.o", "share/kryprobe/keep"] {
+    let others = ["bin/keep-me", "kryprobe-bpf/keep.o", "share/kryprobe/keep"];
+    for rel in others {
         std::fs::write(dest.join(rel), b"unrelated\n").expect("sentinel");
     }
-    std::fs::remove_dir_all(stage).expect("discard source stage");
     let out = tree.uninstall();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    for rel in SIX_PAYLOADS
-        .into_iter()
-        .chain(["share/kryprobe/install-receipt.v2"])
-    {
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    for rel in OLD_PAYLOADS.into_iter().chain([OLD_RECEIPT]) {
         assert!(!dest.join(rel).exists(), "removed {rel}");
     }
-    for rel in ["bin/keep-me", "kryprobe-bpf/keep.o", "share/kryprobe/keep"] {
+    for rel in others {
         assert_eq!(std::fs::read(dest.join(rel)).unwrap(), b"unrelated\n");
     }
-    assert!(dest.join("bin").is_dir(), "shared bin directory remains");
 }
 
-/// No-over-fix control: the dev flow still installs exactly the
-/// historical four payloads with a v1 receipt and no spine pair.
 #[test]
-fn dev_install_still_writes_v1_receipt_without_spine_pair() {
-    let tree = FakeTree::new("target/debug", b"fake-kryprobe-dev\n", b"fake-helper-dev\n");
-    let out = tree.install(None, None);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn an_upgrade_removes_the_old_self_test() {
+    let tree = new_tree();
+    tree.install_old();
     let dest = tree.dest();
-    assert!(dest.join("share/kryprobe/install-receipt.v1").is_file());
-    assert!(!dest.join("share/kryprobe/install-receipt.v2").exists());
-    assert!(!dest.join("bin/spine_fixture").exists());
-    assert!(!dest.join("kryprobe-bpf/spine.bpf.o").exists());
-}
-
-/// Spine bytes under `bin/kryprobe-bpf/` (the placement doctor also
-/// probes) must not satisfy a six-payload install: with the object
-/// missing from the elevated location the stage refuses.
-#[test]
-fn six_stage_with_spine_under_bin_kryprobe_bpf_refuses_before_copy() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    std::fs::rename(
-        stage.join("kryprobe-bpf/spine.bpf.o"),
-        stage.join("bin/kryprobe-bpf/spine.bpf.o"),
-    )
-    .unwrap();
-    let out = tree.install_stage(&stage);
-    assert!(!out.status.success(), "misplaced spine must refuse");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("spine.bpf.o"),
-        "refusal names the spine object: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !tree.dest().join("bin/kryprobe").exists(),
-        "no partial copy"
-    );
-    assert!(!tree.dest().join("kryprobe-bpf/spine.bpf.o").exists());
-}
-
-/// Stronger wrong-path case: a fully self-consistent six-payload
-/// stage whose manifest and checksums both claim
-/// `bin/kryprobe-bpf/spine.bpf.o` (with the file there and digests
-/// correct) still refuses — the v4 template pins the elevated
-/// location, so doctor's second candidate can never mask it.
-#[test]
-fn six_stage_claiming_wrong_spine_path_refuses_even_when_self_consistent() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    std::fs::rename(
-        stage.join("kryprobe-bpf/spine.bpf.o"),
-        stage.join("bin/kryprobe-bpf/spine.bpf.o"),
-    )
-    .unwrap();
-    for name in ["manifest.json", "sha256sums.txt"] {
-        let path = stage.join(name);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("kryprobe-bpf/spine.bpf.o"));
-        std::fs::write(
-            &path,
-            text.replace(
-                "\"path\":\"kryprobe-bpf/spine.bpf.o\"",
-                "\"path\":\"bin/kryprobe-bpf/spine.bpf.o\"",
-            )
-            .replace(
-                "  kryprobe-bpf/spine.bpf.o",
-                "  bin/kryprobe-bpf/spine.bpf.o",
-            ),
-        )
-        .unwrap();
-    }
-    let out = tree.install_stage(&stage);
-    assert!(
-        !out.status.success(),
-        "self-consistent wrong spine path must refuse: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !tree.dest().join("bin/kryprobe").exists(),
-        "no partial copy"
-    );
-}
-
-#[test]
-fn six_stage_missing_fixture_refuses_before_copy() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    std::fs::remove_file(stage.join("bin/spine_fixture")).unwrap();
-    let out = tree.install_stage(&stage);
-    assert!(!out.status.success(), "missing fixture must refuse");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("spine_fixture"),
-        "refusal names the fixture: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !tree.dest().join("bin/kryprobe").exists(),
-        "no partial copy"
-    );
-}
-
-/// Exactly six checksum lines: five, seven, or a duplicated line
-/// standing in for another payload all refuse.
-#[test]
-fn six_stage_wrong_sums_count_or_duplicate_refuses() {
-    for variant in ["five-lines", "seven-lines", "duplicated-line"] {
-        let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-        let stage = tree.stage6("stage6");
-        let sums_path = stage.join("sha256sums.txt");
-        let sums = std::fs::read_to_string(&sums_path).unwrap();
-        let lines: Vec<&str> = sums.lines().collect();
-        assert_eq!(lines.len(), 6, "fixture premise");
-        let mutated = match variant {
-            "five-lines" => lines[..5].join("\n") + "\n",
-            "seven-lines" => format!("{sums}{}\n", lines[0]),
-            _ => {
-                let mut dup = lines.clone();
-                dup[4] = dup[0];
-                dup.join("\n") + "\n"
-            }
-        };
-        std::fs::write(&sums_path, mutated).unwrap();
-        let out = tree.install_stage(&stage);
-        assert!(!out.status.success(), "{variant} must refuse");
-        assert!(
-            !tree.dest().join("bin/kryprobe").exists(),
-            "{variant}: no partial copy"
-        );
-    }
-}
-
-/// A seventh payload file anywhere in the stage refuses, even with
-/// the six payloads, manifest, and checksums otherwise exact.
-#[test]
-fn six_stage_seventh_payload_refuses_before_copy() {
-    for extra in ["bin/extra-tool", "kryprobe-bpf/extra.bpf.o", "notes.txt"] {
-        let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-        let stage = tree.stage6("stage6");
-        std::fs::write(stage.join(extra), b"seventh payload\n").unwrap();
-        let out = tree.install_stage(&stage);
-        assert!(!out.status.success(), "extra {extra} must refuse");
-        assert!(
-            !tree.dest().join("bin/kryprobe").exists(),
-            "no partial copy for {extra}"
-        );
-    }
-}
-
-/// Historical mirror of the seventh-payload rule: a v3 stage with an
-/// extra file refuses too (valid historical stages have the exact
-/// file set, so this costs no legitimate case).
-#[test]
-fn v3_stage_extra_file_refuses_but_exact_v3_still_installs() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
     let stage = tree.stage("stage");
-    std::fs::write(stage.join("bin/spine_fixture"), b"unlisted fixture\n").unwrap();
     let out = tree.install_stage(&stage);
-    assert!(
-        !out.status.success(),
-        "v3 stage with extra file must refuse"
-    );
-    std::fs::remove_file(stage.join("bin/spine_fixture")).unwrap();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    for rel in &OLD_PAYLOADS[..4] {
+        let new = std::fs::read(stage.join(rel)).unwrap();
+        assert_eq!(std::fs::read(dest.join(rel)).unwrap(), new, "{rel}");
+    }
+    for rel in OLD_PAYLOADS[4..].iter().chain([&OLD_RECEIPT]) {
+        assert!(!dest.join(rel).exists(), "removed {rel}");
+    }
+    assert!(!dest.join("kryprobe-bpf").exists(), "its folder too");
+    assert!(dest.join(RECEIPT).is_file());
+    // Again, now without anything old, and then away with it.
     let out = tree.install_stage(&stage);
-    assert!(
-        out.status.success(),
-        "exact v3 stage still installs: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        tree.dest()
-            .join("share/kryprobe/install-receipt.v1")
-            .is_file(),
-        "historical install still writes receipt v1"
-    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let out = tree.uninstall();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(!dest.join("bin/kryprobe").exists());
 }
 
-/// A spine object reached through a symlink is non-regular even
-/// when the bytes behind the link match every digest.
+/// A file that is not the installed one belongs to somebody else.
 #[test]
-fn six_stage_nonregular_spine_refuses_before_copy() {
+fn an_upgrade_does_not_remove_a_changed_file() {
+    let tree = new_tree();
+    tree.install_old();
+    let dest = tree.dest();
+    std::fs::write(dest.join("bin/kryprobe"), b"old program\n").unwrap();
+    std::fs::write(dest.join("bin/spine_fixture"), b"changed\n").unwrap();
+    let out = tree.install_stage(&tree.stage("stage"));
+    assert!(!out.status.success());
+    assert!(stderr_of(&out).contains("differs from receipt"));
+    assert_eq!(
+        std::fs::read(dest.join("bin/kryprobe")).unwrap(),
+        b"old program\n"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("bin/spine_fixture")).unwrap(),
+        b"changed\n"
+    );
+    assert!(dest.join(OLD_RECEIPT).is_file());
+}
+
+/// Both receipts are there when an upgrade was interrupted at its end.
+#[test]
+fn an_interrupted_upgrade_is_completed_by_the_next_one() {
+    let tree = new_tree();
+    tree.install_old();
+    let dest = tree.dest();
+    let mut receipt = String::from("kryprobe-install-receipt-v1\nprefix=/t\n");
+    for rel in &OLD_PAYLOADS[..4] {
+        receipt.push_str(&format!("{}  {rel}\n", sha256_of(&dest.join(rel))));
+    }
+    std::fs::write(dest.join(RECEIPT), receipt).unwrap();
+    std::fs::remove_file(dest.join("bin/spine_fixture")).unwrap();
+    let out = tree.uninstall();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_of(&out).contains("install this version again"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(dest.join("bin/kryprobe").is_file(), "nothing removed");
+    let out = tree.install_stage(&tree.stage("stage"));
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(!dest.join("kryprobe-bpf/spine.bpf.o").exists());
+    let out = tree.uninstall();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+}
+
+/// The stage of an older version needs the `install.sh` of that version.
+#[test]
+fn another_manifest_version_refuses_before_copy() {
+    for version in ["2", "4"] {
+        let tree = new_tree();
+        let stage = tree.stage("stage");
+        let manifest = stage.join("manifest.json");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let changed = text.replace("manifest\":3,", &format!("manifest\":{version},"));
+        assert_ne!(changed, text);
+        std::fs::write(&manifest, changed).unwrap();
+        let out = tree.install_stage(&stage);
+        assert!(!out.status.success(), "version {version}");
+        assert!(
+            stderr_of(&out).contains("is not manifest v3"),
+            "{}",
+            stderr_of(&out)
+        );
+        assert!(!tree.dest().join("bin/kryprobe").exists());
+    }
+}
+
+#[test]
+fn wrong_checksum_lines_refuse_before_copy() {
+    for variant in ["one less", "one more", "one twice"] {
+        let tree = new_tree();
+        let stage = tree.stage("stage");
+        let path = stage.join("sha256sums.txt");
+        let sums = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = sums.lines().collect();
+        assert_eq!(lines.len(), 4);
+        match variant {
+            "one less" => lines.truncate(3),
+            "one more" => lines.push(lines[0]),
+            _ => lines[3] = lines[0],
+        }
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let out = tree.install_stage(&stage);
+        assert!(!out.status.success(), "{variant}");
+        assert!(!tree.dest().join("bin/kryprobe").exists(), "{variant}");
+    }
+}
+
+#[test]
+fn a_stage_with_another_file_refuses_before_copy() {
     use std::os::unix::fs::symlink;
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    let spine = stage.join("kryprobe-bpf/spine.bpf.o");
-    let outside = tree.root.join("outside-spine");
-    std::fs::rename(&spine, &outside).unwrap();
-    symlink(&outside, &spine).unwrap();
+    for extra in ["bin/extra-tool", "bin/kryprobe-bpf/more.o", "notes.txt"] {
+        let tree = new_tree();
+        let stage = tree.stage("stage");
+        std::fs::write(stage.join(extra), b"unlisted\n").unwrap();
+        let out = tree.install_stage(&stage);
+        assert!(!out.status.success(), "{extra}");
+        assert!(!tree.dest().join("bin/kryprobe").exists(), "{extra}");
+        std::fs::remove_file(stage.join(extra)).unwrap();
+        let out = tree.install_stage(&stage);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        assert!(tree.dest().join(RECEIPT).is_file());
+    }
+    // A link is refused even when the file behind it is the right one.
+    let tree = new_tree();
+    let stage = tree.stage("stage");
+    let object = stage.join("bin/kryprobe-bpf/kcrypto.bpf.o");
+    let outside = tree.root.join("outside.o");
+    std::fs::rename(&object, &outside).unwrap();
+    symlink(&outside, &object).unwrap();
     let out = tree.install_stage(&stage);
-    assert!(!out.status.success(), "symlinked spine must refuse");
-    assert!(
-        !tree.dest().join("bin/kryprobe").exists(),
-        "no partial copy"
-    );
+    assert!(!out.status.success(), "link");
+    assert!(!tree.dest().join("bin/kryprobe").exists());
 }
 
 #[test]
-fn six_stage_mismatched_spine_digest_refuses_before_copy() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    std::fs::write(
-        stage.join("kryprobe-bpf/spine.bpf.o"),
-        b"tampered spine object\n",
-    )
-    .unwrap();
-    let out = tree.install_stage(&stage);
-    assert!(!out.status.success(), "tampered spine must refuse");
-    assert!(
-        !tree.dest().join("bin/kryprobe").exists(),
-        "no partial copy"
-    );
-}
-
-/// Receipt at a wrong filename: payloads without a recognized
-/// receipt refuse uninstall instead of reporting "already absent".
-#[test]
-fn uninstall_refuses_when_receipt_is_at_wrong_path() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    assert!(tree.install_stage(&stage).status.success());
+fn uninstall_refuses_files_without_a_receipt() {
+    let tree = new_tree();
+    tree.install_old();
     let share = tree.dest().join("share/kryprobe");
     std::fs::rename(
-        share.join("install-receipt.v2"),
+        tree.dest().join(OLD_RECEIPT),
         share.join("install-receipt.v9"),
     )
     .unwrap();
     let out = tree.uninstall();
     assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("without install receipt"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        tree.dest().join("kryprobe-bpf/spine.bpf.o").is_file(),
-        "payload untouched"
-    );
-}
+    assert!(stderr_of(&out).contains("without install receipt"));
+    assert!(tree.dest().join("bin/kryprobe").is_file());
 
-/// A v2 receipt naming the wrong spine path refuses before any
-/// removal (mirror of the frozen v1 foreign-path case).
-#[test]
-fn six_uninstall_refuses_wrong_spine_path_in_receipt() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    assert!(tree.install_stage(&stage).status.success());
-    let receipt = tree.dest().join("share/kryprobe/install-receipt.v2");
-    let text = std::fs::read_to_string(&receipt).unwrap();
-    assert!(text.contains("kryprobe-bpf/spine.bpf.o"));
-    std::fs::write(
-        &receipt,
-        text.replace("kryprobe-bpf/spine.bpf.o", "bin/kryprobe-bpf/spine.bpf.o"),
-    )
-    .unwrap();
+    // Only a file of the old self-test.
+    let tree = new_tree();
+    let object = tree.dest().join("kryprobe-bpf/spine.bpf.o");
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    std::fs::write(&object, b"orphan\n").unwrap();
     let out = tree.uninstall();
     assert_eq!(out.status.code(), Some(1));
-    for rel in SIX_PAYLOADS {
-        assert!(tree.dest().join(rel).is_file(), "no partial removal: {rel}");
+    assert!(stderr_of(&out).contains("without install receipt"));
+    assert_eq!(std::fs::read(object).unwrap(), b"orphan\n");
+}
+
+/// A damaged receipt stops an uninstall and an upgrade.
+#[test]
+fn damaged_receipts_refuse() {
+    type Change = fn(&str) -> String;
+    let changes: [(&str, Change); 3] = [
+        ("one more line", |text| format!("{text}extra\n")),
+        ("cut off", |text| {
+            text.lines().take(5).collect::<Vec<_>>().join("\n") + "\n"
+        }),
+        ("a foreign path", |text| {
+            text.replace("  bin/kryprobe\n", "  bin/other\n")
+        }),
+    ];
+    for old in [true, false] {
+        for (what, change) in changes {
+            let tree = new_tree();
+            if old {
+                tree.install_old();
+            } else {
+                assert!(tree.install_stage(&tree.stage("s")).status.success());
+            }
+            let receipt = tree.dest().join(if old { OLD_RECEIPT } else { RECEIPT });
+            let text = std::fs::read_to_string(&receipt).unwrap();
+            std::fs::write(&receipt, change(&text)).unwrap();
+            let out = tree.uninstall();
+            assert_eq!(out.status.code(), Some(1), "{what}, old: {old}");
+            assert!(tree.dest().join("bin/kryprobe").is_file(), "{what}");
+            if old {
+                let out = tree.install_stage(&tree.stage("stage"));
+                assert!(!out.status.success(), "{what}: upgrade");
+                assert!(tree.dest().join("bin/spine_fixture").is_file());
+            }
+        }
     }
 }
 
-/// Malformed v2 receipts (extra bytes, truncation) refuse; the
-/// frozen v1 parser keeps refusing extra bytes the same way.
 #[test]
-fn malformed_receipts_refuse_uninstall() {
-    // v2 with an extra line.
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    assert!(tree.install_stage(&stage).status.success());
-    let receipt = tree.dest().join("share/kryprobe/install-receipt.v2");
-    let mut bytes = std::fs::read(&receipt).unwrap();
-    bytes.extend_from_slice(b"extra\n");
-    std::fs::write(&receipt, &bytes).unwrap();
-    let out = tree.uninstall();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        tree.dest().join("bin/kryprobe").is_file(),
-        "no partial removal"
-    );
-
-    // v2 truncated to the v1 length.
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    assert!(tree.install_stage(&stage).status.success());
-    let receipt = tree.dest().join("share/kryprobe/install-receipt.v2");
-    let text = std::fs::read_to_string(&receipt).unwrap();
-    let truncated: String = text.lines().take(6).collect::<Vec<_>>().join("\n") + "\n";
-    std::fs::write(&receipt, truncated).unwrap();
-    let out = tree.uninstall();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        tree.dest().join("bin/kryprobe").is_file(),
-        "no partial removal"
-    );
-
-    // v1 with extra bytes (frozen parser).
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage("stage");
-    assert!(tree.install_stage(&stage).status.success());
-    let receipt = tree.dest().join("share/kryprobe/install-receipt.v1");
-    let mut bytes = std::fs::read(&receipt).unwrap();
-    bytes.extend_from_slice(b"extra\n");
-    std::fs::write(&receipt, &bytes).unwrap();
-    let out = tree.uninstall();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("extra or malformed"),
-        "frozen v1 wording: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        tree.dest().join("bin/kryprobe").is_file(),
-        "no partial removal"
-    );
-}
-
-/// Both receipts present: uninstall refuses the ambiguity and
-/// removes nothing (no migration retires v1 implicitly).
-#[test]
-fn dual_receipts_refuse_uninstall_and_remove_nothing() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    assert!(tree.install_stage(&stage).status.success());
-    let dest = tree.dest();
-    // Plant a well-formed v1 receipt beside the v2 receipt.
-    let mut v1 = String::from("kryprobe-install-receipt-v1\nprefix=/t\n");
-    for rel in SIX_PAYLOADS[..4].iter() {
-        v1.push_str(&format!("{}  {rel}\n", sha256_of(&dest.join(rel))));
-    }
-    std::fs::write(dest.join("share/kryprobe/install-receipt.v1"), v1).unwrap();
-    let out = tree.uninstall();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("both"),
-        "ambiguity named: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    for rel in SIX_PAYLOADS {
-        assert!(dest.join(rel).is_file(), "nothing removed: {rel}");
-    }
-    assert!(dest.join("share/kryprobe/install-receipt.v2").is_file());
-    assert!(dest.join("share/kryprobe/install-receipt.v1").is_file());
-}
-
-/// Installing over the opposite receipt version refuses before
-/// copying (explicit no-migration decision): uninstall first.
-/// Same-version reinstall keeps working (no-over-fix control).
-#[test]
-fn install_over_opposite_receipt_refuses_but_same_version_reinstall_works() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage3 = tree.stage("stage3");
-    let stage6 = tree.stage6("stage6");
-    assert!(tree.install_stage(&stage3).status.success(), "v3 installs");
-    let before = sha256_of(&tree.dest().join("bin/kryprobe"));
-    let out = tree.install_stage(&stage6);
-    assert!(!out.status.success(), "v4 over v1 receipt must refuse");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("install-receipt.v1"),
-        "refusal names the installed receipt: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        sha256_of(&tree.dest().join("bin/kryprobe")),
-        before,
-        "installed binary unchanged"
-    );
-    assert!(
-        !tree.dest().join("bin/spine_fixture").exists(),
-        "no spine payload copied"
-    );
-    let out = tree.install_stage(&stage3);
-    assert!(
-        out.status.success(),
-        "same-version reinstall still works: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(tree.uninstall().status.success(), "v1 uninstall");
-    let out = tree.install_stage(&stage6);
-    assert!(
-        out.status.success(),
-        "v4 installs after uninstall: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let out = tree.install_stage(&stage3);
-    assert!(!out.status.success(), "v3 over v2 receipt must refuse");
-}
-
-/// Changed or non-regular survivors make a v2 uninstall incomplete
-/// by construction: refuse before removing anything.
-#[test]
-fn six_uninstall_refuses_changed_or_nonregular_payload_before_removing() {
+fn uninstall_of_an_old_version_refuses_changed_files_and_can_be_repeated() {
     use std::os::unix::fs::symlink;
-    // Changed spine bytes.
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    assert!(tree.install_stage(&stage).status.success());
-    std::fs::write(
-        tree.dest().join("kryprobe-bpf/spine.bpf.o"),
-        b"changed after installation\n",
-    )
-    .unwrap();
+    let tree = new_tree();
+    tree.install_old();
+    let object = tree.dest().join("kryprobe-bpf/spine.bpf.o");
+    std::fs::write(&object, b"changed after installation\n").unwrap();
     let out = tree.uninstall();
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("differs from receipt"));
-    for rel in SIX_PAYLOADS {
+    assert!(stderr_of(&out).contains("differs from receipt"));
+    for rel in OLD_PAYLOADS {
         assert!(tree.dest().join(rel).exists(), "nothing removed: {rel}");
     }
 
-    // Fixture replaced by a symlink to identical bytes.
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    assert!(tree.install_stage(&stage).status.success());
+    // A link to the same bytes.
+    let tree = new_tree();
+    tree.install_old();
     let fixture = tree.dest().join("bin/spine_fixture");
     let outside = tree.root.join("outside-fixture");
     std::fs::rename(&fixture, &outside).unwrap();
     symlink(&outside, &fixture).unwrap();
-    let out = tree.uninstall();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        tree.dest().join("bin/kryprobe").is_file(),
-        "no partial removal"
-    );
-    assert_eq!(
-        std::fs::read(outside).unwrap(),
-        b"staged-spine-fixture-revision-1\n"
-    );
-}
+    assert_eq!(tree.uninstall().status.code(), Some(1));
+    assert!(tree.dest().join("bin/kryprobe").is_file());
+    assert!(outside.is_file());
 
-/// Mirror of the v1 interrupted-uninstall retry: already-removed
-/// spine payloads do not block a v2 retry (no-over-fix control).
-#[test]
-fn six_uninstall_retries_after_spine_payloads_already_removed() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let stage = tree.stage6("stage6");
-    assert!(tree.install_stage(&stage).status.success());
+    // Files that an interrupted uninstall removed do not stop the next one.
+    std::fs::remove_file(&fixture).unwrap();
     std::fs::remove_file(tree.dest().join("kryprobe-bpf/spine.bpf.o")).unwrap();
-    std::fs::remove_file(tree.dest().join("bin/spine_fixture")).unwrap();
     let out = tree.uninstall();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
     assert!(!tree.dest().join("bin/kryprobe").exists());
-    assert!(
-        !tree
-            .dest()
-            .join("share/kryprobe/install-receipt.v2")
-            .exists()
-    );
-}
-
-/// A lone spine payload with no receipt at all refuses uninstall
-/// instead of the silent "already absent" success.
-#[test]
-fn uninstall_refuses_spine_payload_without_any_receipt() {
-    let tree = FakeTree::new("cargo-target/debug", b"unused\n", b"unused\n");
-    let spine = tree.dest().join("kryprobe-bpf/spine.bpf.o");
-    std::fs::create_dir_all(spine.parent().unwrap()).unwrap();
-    std::fs::write(&spine, b"orphaned spine\n").unwrap();
-    let out = tree.uninstall();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("without install receipt"));
-    assert_eq!(std::fs::read(spine).unwrap(), b"orphaned spine\n");
+    assert!(!tree.dest().join(OLD_RECEIPT).exists());
 }

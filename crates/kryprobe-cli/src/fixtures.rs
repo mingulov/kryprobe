@@ -177,10 +177,6 @@ pub(crate) fn who_obs(
             "calls": calls,
             "first_ns": 100,
             "last_ns": 200,
-            "blocksize": 16,
-            "ivsize": 16,
-            "min_keysize": 16,
-            "max_keysize": 32,
             "first_errno": -5,
             "capture_profile": "api-returns",
         }),
@@ -277,7 +273,6 @@ pub(crate) fn outcome_with(
         lifecycle_totals: None,
         fence: None,
         fips: None,
-        stop: None,
         // Non-workload fixture: no helper, no terminal, no capture.
         workload_preflight: None,
         workload_terminal: None,
@@ -601,7 +596,7 @@ mod tests {
 
     #[test]
     fn blank_cells_render_unknown() {
-        // Missing/empty names render `unknown` (C10), never blank, never
+        // Missing/empty names render `unknown`, never blank, never
         // fabricated.
         let mut obs = agg_obs(
             1, "skcipher", "encrypt", "ok", "", "aesni", "process", 3, 30, 3, 0, 0,

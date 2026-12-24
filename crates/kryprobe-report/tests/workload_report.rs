@@ -16,10 +16,8 @@ use kryprobe_report::validate::{workload_v2, workload_v3};
 use kryprobe_report::workload::{
     AssemblyInput, CoverageLevel, GroupBy, GroupKey, MetadataAvailability, NativeIdentity,
     ReportCoverage, ReportRowInput, ReportVersion, WindowState, WorkloadBuildError,
-    WorkloadDecodeError, WorkloadSelector, WorkloadWindow, WorkloadWriteError, assemble,
-    report_from_bytes, report_from_reader,
+    WorkloadDecodeError, WorkloadSelector, WorkloadWindow, assemble, report_from_bytes,
 };
-use std::io::{Read, Write};
 use std::path::PathBuf;
 
 const SESSION: &str = "0123456789abcdef0123456789abcdef";
@@ -446,7 +444,7 @@ fn replay_rejects_malformed_input() {
     assert!(!format!("{err:?}").contains("workload-report.v1"));
 }
 
-/// Truncated bytes refuse — via both the bytes and the reader entry points.
+/// Truncated bytes refuse.
 #[test]
 fn replay_rejects_truncated_input() {
     let bytes = fixture_bytes("asserted-metadata.json");
@@ -456,17 +454,13 @@ fn replay_rejects_truncated_input() {
         report_from_bytes(truncated),
         Err(WorkloadDecodeError::Malformed)
     ));
-    assert!(matches!(
-        report_from_reader(truncated),
-        Err(WorkloadDecodeError::Malformed)
-    ));
     // A truncation that stays valid JSON but drops required keys is a
     // schema defect, never a partial report.
     let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("parses");
     value.as_object_mut().expect("object").remove("ledger");
     let bytes = serde_json::to_vec(&value).expect("serializes");
     assert!(matches!(
-        report_from_reader(bytes.as_slice()),
+        report_from_bytes(&bytes),
         Err(WorkloadDecodeError::SchemaDefects { .. })
     ));
 }
@@ -477,10 +471,6 @@ fn replay_rejects_oversized_input() {
     let big = vec![b'x'; MAX_REPORT_V2_BYTES + 1];
     assert!(matches!(
         report_from_bytes(&big),
-        Err(WorkloadDecodeError::TooLarge)
-    ));
-    assert!(matches!(
-        report_from_reader(big.as_slice()),
         Err(WorkloadDecodeError::TooLarge)
     ));
     // Exactly at the budget, the byte gate passes (JSON shape still
@@ -667,162 +657,6 @@ fn assembly_enforces_conservation() {
     assert!(report.ledger.gap_unreconciled);
 }
 
-/// A writer that always fails short: `write` returns `Ok(0)`.
-struct ShortWriter;
-
-impl Write for ShortWriter {
-    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-        Ok(0)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// A writer that fails flush after accepting bytes.
-struct FlushFailWriter {
-    accepted: Vec<u8>,
-}
-
-impl Write for FlushFailWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.accepted.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other("flush failed"))
-    }
-}
-
-/// A writer that fails with a fixed error kind (EPIPE / disk full).
-struct KindWriter {
-    kind: std::io::ErrorKind,
-}
-
-impl Write for KindWriter {
-    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::new(self.kind, "injected"))
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn small_report() -> kryprobe_report::workload::WorkloadReport {
-    let (u1, e1) = unresolved();
-    assemble(base_input(
-        vec![row(7, 43812, 1000, 150, 50, native(), u1, e1)],
-        50,
-    ))
-    .expect("assembles")
-}
-
-fn assert_io_kind(err: WorkloadWriteError, kind: std::io::ErrorKind) {
-    match err {
-        WorkloadWriteError::Io(io) => assert_eq!(io.kind(), kind, "io kind preserved"),
-        other => panic!("expected Io error, got {other:?}"),
-    }
-}
-
-/// Short writes surface as errors on both output paths — never a clean
-/// terminal result after failed output.
-#[test]
-fn output_short_writes_propagate() {
-    let report = small_report();
-    let err = report
-        .write_json_to(ShortWriter)
-        .expect_err("short write fails");
-    assert_io_kind(err, std::io::ErrorKind::WriteZero);
-    let err = report
-        .render_text_to(ShortWriter)
-        .expect_err("short render fails");
-    assert_io_kind(err, std::io::ErrorKind::WriteZero);
-}
-
-/// EPIPE surfaces with its kind intact on both output paths.
-#[test]
-fn output_epipe_propagates() {
-    let report = small_report();
-    let err = report
-        .write_json_to(KindWriter {
-            kind: std::io::ErrorKind::BrokenPipe,
-        })
-        .expect_err("EPIPE fails");
-    assert_io_kind(err, std::io::ErrorKind::BrokenPipe);
-    let err = report
-        .render_text_to(KindWriter {
-            kind: std::io::ErrorKind::BrokenPipe,
-        })
-        .expect_err("EPIPE render fails");
-    assert_io_kind(err, std::io::ErrorKind::BrokenPipe);
-}
-
-/// Flush failures surface even after all bytes were accepted.
-#[test]
-fn output_flush_failure_propagates() {
-    let report = small_report();
-    let err = report
-        .write_json_to(FlushFailWriter {
-            accepted: Vec::new(),
-        })
-        .expect_err("flush failure fails");
-    assert_io_kind(err, std::io::ErrorKind::Other);
-    let err = report
-        .render_text_to(FlushFailWriter {
-            accepted: Vec::new(),
-        })
-        .expect_err("flush failure render fails");
-    assert_io_kind(err, std::io::ErrorKind::Other);
-}
-
-/// Disk-full surfaces with its kind intact on both output paths.
-#[test]
-fn output_disk_full_propagates() {
-    let report = small_report();
-    let err = report
-        .write_json_to(KindWriter {
-            kind: std::io::ErrorKind::StorageFull,
-        })
-        .expect_err("disk full fails");
-    assert_io_kind(err, std::io::ErrorKind::StorageFull);
-    let err = report
-        .render_text_to(KindWriter {
-            kind: std::io::ErrorKind::StorageFull,
-        })
-        .expect_err("disk full render fails");
-    assert_io_kind(err, std::io::ErrorKind::StorageFull);
-}
-
-/// Partial-then-failing output still fails: no clean result after bytes
-/// were lost mid-stream.
-#[test]
-fn output_partial_then_failing_propagates() {
-    struct PartialThenFail {
-        remaining: usize,
-    }
-    impl Write for PartialThenFail {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if self.remaining == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "mid-stream",
-                ));
-            }
-            let take = self.remaining.min(buf.len());
-            self.remaining -= take;
-            Ok(take)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let report = small_report();
-    let err = report
-        .write_json_to(PartialThenFail { remaining: 10 })
-        .expect_err("mid-stream failure fails");
-    assert_io_kind(err, std::io::ErrorKind::BrokenPipe);
-}
-
 /// An empty observation assembles, encodes valid v2, replays, and
 /// renders an honest zero — with no fabricated unknown group.
 #[test]
@@ -881,27 +715,6 @@ fn pendant_cluster_association_is_preserved() {
     input.group_by = GroupBy::Container;
     let grouped = assemble(input).expect("assembles");
     assert_eq!(grouped.grouped_totals(), vec![(GroupKey::Unknown, 50)]);
-}
-
-/// Reader replay is bounded: a reader that never ends cannot OOM the
-/// decoder, and an empty reader is malformed, not an empty report.
-#[test]
-fn replay_reader_is_bounded_and_empty_refuses() {
-    struct Endless;
-    impl Read for Endless {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            buf.fill(b'x');
-            Ok(buf.len())
-        }
-    }
-    assert!(matches!(
-        report_from_reader(Endless),
-        Err(WorkloadDecodeError::TooLarge)
-    ));
-    assert!(matches!(
-        report_from_reader(b"".as_slice()),
-        Err(WorkloadDecodeError::Malformed)
-    ));
 }
 
 /// Driverless allocation records round-trip: the model marks the driver
@@ -1491,6 +1304,15 @@ fn v2_validator_refuses_v3_value() {
             .any(|f| matches!(f, workload_v2::V2Finding::UnknownKey)),
         "v2 names the unknown v3 key: {findings:?}"
     );
+}
+
+fn small_report() -> kryprobe_report::workload::WorkloadReport {
+    let (u1, e1) = unresolved();
+    assemble(base_input(
+        vec![row(7, 43812, 1000, 150, 50, native(), u1, e1)],
+        50,
+    ))
+    .expect("assembles")
 }
 
 /// The v3 wrapper checks the window shape itself and runs every other

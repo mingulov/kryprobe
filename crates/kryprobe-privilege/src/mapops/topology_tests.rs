@@ -83,7 +83,6 @@ pub(crate) fn sensor() -> crate::btf_resolve::ConfiguredKcrypto {
                 who: bad_fd(),
                 stack: bad_fd(),
                 err: bad_fd(),
-                params: bad_fd(),
                 keylen: bad_fd(),
                 key_at: bad_fd(),
                 drops: bad_fd(),
@@ -110,23 +109,6 @@ pub(crate) fn sensor() -> crate::btf_resolve::ConfiguredKcrypto {
         points: Vec::new(),
         library: None,
         counting_since_ns: 0,
-    }
-}
-
-pub(crate) fn spine() -> crate::bpfloader::LoadedSpine {
-    use crate::bpfloader::{LoadedSpine, SpineMaps, SpineProgs};
-    LoadedSpine {
-        maps: SpineMaps {
-            config: bad_fd(),
-            start: bad_fd(),
-            count: bad_fd(),
-            events: bad_fd(),
-            loss: bad_fd(),
-        },
-        progs: SpineProgs {
-            entry: bad_fd(),
-            ret: bad_fd(),
-        },
     }
 }
 
@@ -174,7 +156,6 @@ fn a_buffer_of_another_size_is_refused_before_the_kernel_uses_it() {
     let (reaches, refused) = (libc::EBADF, libc::EMSGSIZE);
     let ((), _) = with_topology(Some("0-3"), || {
         MAP_INFO.set(Some([PERCPU_HASH, 7, 48, 12]));
-        assert_eq!(map_key_len(&bad_fd(), "t"), Ok(48));
         assert_eq!(
             (next(None, 48), next(Some(&[0; 48]), 48)),
             (reaches, reaches)

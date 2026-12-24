@@ -2,14 +2,13 @@
 //! Verdict decisions shared between the BPF programs and host tests
 //! (SINGLE SOURCE, not twinned).
 //!
-//! These four functions are the exact decision code the `kcrypto`
-//! object calls; host truth-table tests below execute the same
-//! source. They live in this GPL-2.0-only crate — NOT in
-//! `kryprobe-abi` (GPL-3.0-or-later) — because the BPF objects are
-//! GPL-2.0-only works and v2-only/v3 are incompatible (tier-2 C3
-//! license MAJOR; owner-approved relocation home). The `KRES_*`
-//! verdict constants are twinned from `kryprobe-abi` (canonical
-//! host defs) and their values pinned literally below.
+//! These four functions are the exact decision code the `kcrypto` object calls;
+//! host truth-table tests below execute the same source. They live in this
+//! GPL-2.0-only crate — NOT in `kryprobe-abi` (GPL-3.0-or-later) — because the
+//! BPF objects are GPL-2.0-only works and v2-only/v3 are incompatible
+//! (owner-approved relocation home). The `KRES_*` verdict constants are twinned
+//! from `kryprobe-abi` (canonical host defs) and their values pinned literally
+//! below.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -41,13 +40,11 @@ pub const KRES_UNOBSERVED: u8 = 3;
 /// completion (`include/crypto/rng.h`: 0 ok, negative error),
 /// so negatives are terminal errors and zero is ok.
 ///
-/// SINGLE SOURCE (tier-2 C2, relocated tier-2 C3): the BPF sync
-/// legs call this function — it is NOT twinned like the identity
-/// hash, because twinning is only verifiable when live traffic
-/// exercises both sides identically, and the sync/terminal paths
-/// lack live triggers (decrypt fails below the wrapper on
-/// available hosts). Host truth-table tests below pin these
-/// decisions deterministically.
+/// SINGLE SOURCE: the BPF sync legs call this function — it is NOT twinned like
+/// the identity hash, because twinning is only verifiable when live traffic
+/// exercises both sides identically, and the sync/terminal paths lack live
+/// triggers (decrypt fails below the wrapper on available hosts). Host
+/// truth-table tests below pin these decisions deterministically.
 #[inline(always)]
 #[must_use]
 pub fn classify_sync_ret(ret: i32) -> u8 {
@@ -65,16 +62,14 @@ pub fn classify_sync_ret(ret: i32) -> u8 {
 /// charges no bytes, never a lie. All other verdicts charge the
 /// observed length verbatim.
 ///
-/// SINGLE SOURCE (tier-2 C2, relocated tier-2 C3, extended tier-2
-/// C5): the BPF gated legs (ahash five + skcipher/AEAD four)
-/// call this function (same non-twinning rationale as
-/// [`classify_sync_ret`]: no live queued trigger exists).
+/// SINGLE SOURCE: the BPF gated legs (ahash five + skcipher/AEAD four) call
+/// this function (same non-twinning rationale as [`classify_sync_ret`]: no live
+/// queued trigger exists).
 ///
-/// LAZY READER (tier-2 C3): the length arrives as a closure, not a
-/// value — a by-value argument would evaluate the `req->nbytes`
-/// probe read on the queued path too, where the request lifetime
-/// at fexit is unproven. The reader runs only for non-queued
-/// verdicts (the host test pins never-called on QUEUED).
+/// LAZY READER: the length arrives as a closure, not a value — a by-value
+/// argument would evaluate the `req->nbytes` probe read on the queued path too,
+/// where the request lifetime at fexit is unproven. The reader runs only for
+/// non-queued verdicts (the host test pins never-called on QUEUED).
 #[inline(always)]
 #[must_use]
 pub fn nbytes_for_res(res: u8, read_observed: impl FnOnce() -> u64) -> u64 {
@@ -85,17 +80,14 @@ pub fn nbytes_for_res(res: u8, read_observed: impl FnOnce() -> u64) -> u64 {
     }
 }
 
-/// Identity chase for a classified verdict (tier-2 C4 MAJOR,
-/// extended tier-2 C5): a QUEUED verdict on a gated raw leg
-/// (ahash five + skcipher/AEAD four) must not run the
-/// `req -> base -> tfm -> __crt_alg` chase — on the queued path
-/// the crypto engine can run completion independently of the
-/// submitter reaching fexit (`crypto/crypto_engine.c`), so the
-/// request lifetime at fexit is unproven and the chased
-/// identity could come from a freed or reprogrammed request.
-/// QUEUED yields 0 WITHOUT running the chase (the caller counts
-/// the observation unattributed); every other verdict runs it
-/// verbatim.
+/// Identity chase for a classified verdict: a QUEUED verdict on a gated raw leg
+/// (ahash five + skcipher/AEAD four) must not run the `req -> base -> tfm ->
+/// __crt_alg` chase — on the queued path the crypto engine can run completion
+/// independently of the submitter reaching fexit (`crypto/crypto_engine.c`), so
+/// the request lifetime at fexit is unproven and the chased identity could come
+/// from a freed or reprogrammed request. QUEUED yields 0 WITHOUT running the
+/// chase (the caller counts the observation unattributed); every other verdict
+/// runs it verbatim.
 ///
 /// SINGLE SOURCE (same non-twinning rationale as
 /// [`nbytes_for_res`]: no live queued trigger exists).
@@ -115,9 +107,8 @@ pub fn chase_for_res(res: u8, chase: impl FnOnce() -> u64) -> u64 {
 /// would both waste the insert-if-absent slot and disagree with
 /// the verdict (which counts it ok or queued, never errors).
 ///
-/// SINGLE SOURCE (tier-2 C2, relocated tier-2 C3): `observe()`
-/// calls this function (same non-twinning rationale as
-/// [`classify_sync_ret`]).
+/// SINGLE SOURCE: `observe()` calls this function (same non-twinning rationale
+/// as [`classify_sync_ret`]).
 #[inline(always)]
 #[must_use]
 pub fn kerr_for_res(res: u8, ret: i32) -> i32 {
@@ -213,15 +204,13 @@ mod tests {
 
     #[test]
     fn sync_classifier_is_by_sign() {
-        // Tier-2 C2 deterministic pin of the BPF sync-akcipher
-        // decision (same source the object calls): no return is
-        // queued — negatives are terminal errors (-16/-115
-        // included: the sync wrappers wait those away, so any
-        // negative here is terminal), zero and positive
-        // (decrypt's output length) are ok. Pre-fix this logic
-        // lived only in BPF (a behaviorally-correct but
-        // host-untestable twin); the pin locks the shipped code
-        // itself against future drift.
+        // Deterministic pin of the BPF sync-akcipher decision (same source the
+        // object calls): no return is queued — negatives are terminal errors
+        // (-16/-115 included: the sync wrappers wait those away, so any
+        // negative here is terminal), zero and positive (decrypt's output
+        // length) are ok. Pre-fix this logic lived only in BPF (a
+        // behaviorally-correct but host-untestable twin); the pin locks the
+        // shipped code itself against future drift.
         for ret in [0, 1, 250, i32::MAX] {
             assert_eq!(classify_sync_ret(ret), KRES_OK, "ret {ret}");
         }
@@ -232,17 +221,15 @@ mod tests {
 
     #[test]
     fn queued_verdict_charges_no_bytes() {
-        // Tier-2 C2 deterministic pin of the BPF update/finup rule
-        // (same source the object calls): QUEUED charges 0 for any
-        // observed length (the field holds the buffered-adjusted
-        // value then, never the caller's input length); every
-        // other verdict charges it verbatim, including a 0
-        // observation. Pre-fix this rule lived only in BPF inline
-        // legs; the pin locks the shipped code itself. Tier-2 C3:
-        // the reader is LAZY — QUEUED never calls it (the queued
-        // request lifetime at fexit is unproven, so the probe
-        // read must not run there); every other verdict calls it
-        // exactly once.
+        // Deterministic pin of the BPF update/finup rule (same source the
+        // object calls): QUEUED charges 0 for any observed length (the field
+        // holds the buffered-adjusted value then, never the caller's input
+        // length); every other verdict charges it verbatim, including a 0
+        // observation. Pre-fix this rule lived only in BPF inline legs; the pin
+        // locks the shipped code itself. The reader is LAZY — QUEUED never
+        // calls it (the queued request lifetime at fexit is unproven, so the
+        // probe read must not run there); every other verdict calls it exactly
+        // once.
         for observed in [0, 1, 300, u64::from(u32::MAX)] {
             let calls = Cell::new(0u32);
             // (Factory: `FnOnce` takes the reader by value, and
@@ -266,12 +253,11 @@ mod tests {
 
     #[test]
     fn queued_verdict_skips_identity_chase() {
-        // Tier-2 C4 deterministic pin of the BPF ahash rule
-        // (same source the object calls): QUEUED yields 0
-        // without running the chase (unproven request
-        // lifetime — the engine may complete before the
-        // submitter reaches fexit); every other verdict runs
-        // it exactly once and yields its value.
+        // Deterministic pin of the BPF ahash rule (same source the object
+        // calls): QUEUED yields 0 without running the chase (unproven request
+        // lifetime — the engine may complete before the submitter reaches
+        // fexit); every other verdict runs it exactly once and yields its
+        // value.
         for chased in [0, 1, 0xffff_ffff_ffff_0000] {
             let calls = Cell::new(0u32);
             let mk_chase = || {
@@ -293,13 +279,11 @@ mod tests {
 
     #[test]
     fn kerr_records_errors_only() {
-        // Tier-2 C2 deterministic pin of the BPF KERR gate (same
-        // source the object calls): only ERR verdicts record the
-        // raw return; ok/queued verdicts record 0 even for nonzero
-        // returns (a positive decrypt length must never consume
-        // the insert-if-absent slot). Pre-fix this gate lived only
-        // in BPF (`observe`); the pin locks the shipped code
-        // itself.
+        // Deterministic pin of the BPF KERR gate (same source the object
+        // calls): only ERR verdicts record the raw return; ok/queued verdicts
+        // record 0 even for nonzero returns (a positive decrypt length must
+        // never consume the insert-if-absent slot). Pre-fix this gate lived
+        // only in BPF (`observe`); the pin locks the shipped code itself.
         for ret in [0, 1, 250, -5, -16, -115] {
             assert_eq!(kerr_for_res(KRES_ERR, ret), ret, "ret {ret}");
             assert_eq!(kerr_for_res(KRES_OK, ret), 0, "ret {ret}");

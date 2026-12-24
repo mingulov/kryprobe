@@ -3,8 +3,7 @@
 
 KryProbe shows which programs use the crypto API of the Linux kernel, with
 which algorithms and how often. This page goes from a download to a first
-result. `VERSION` stands for the release that you downloaded, for example
-`0.11.0`.
+result. `VERSION` stands for the number of the release that you downloaded.
 
 Reading saved files needs no privileges and no special kernel. A live
 capture needs privileges and Linux 5.10 or newer (not 6.0) with BTF, for
@@ -16,7 +15,7 @@ example Debian 11, Ubuntu 22.04 or RHEL 9.
 | Download | Contents |
 |---|---|
 | `kryprobe-VERSION-1.x86_64.rpm`, `kryprobe_VERSION-1_amd64.deb` | Everything, and this manual. The best choice for most hosts. |
-| `kryprobe-VERSION-linux-x86_64` | One static program file for a quick look. It cannot use `--workload-metadata` or `selftest bpf`. |
+| `kryprobe-VERSION-linux-x86_64` | One static program file for a quick look. It cannot use `--workload-metadata`. |
 | `kryprobe-vVERSION-linux-x86_64.tar.gz` | Everything, with an installer for `/usr/local` and the dracut module for [boot capture](kcrypto-dracut-module.md) |
 
 Check the download, then install it:
@@ -41,25 +40,37 @@ cd kryprobe-stage
 sudo sh packaging/install.sh --stage "$PWD/stage"      # --uninstall removes it
 ```
 
-The installer needs `cmp`, `getcap` and `setcap`, which only very small systems
-and container images lack.
+The installer needs `cmp`, and `--uninstall` needs `getcap` and `setcap`: package `libcap2-bin`
+on Debian and Ubuntu, `libcap` on Fedora and RHEL. On RHEL and similar systems `sudo` does not
+look into `/usr/local/bin`, so call `sudo /usr/local/bin/kryprobe` there, or take the RPM.
 
 If you change from the tarball to a package, remove the old installation
-first. Otherwise `/usr/local/bin/kryprobe` stays first in the search path; see
-[the packaging guide](../packaging/release/README.md#migrating-a-default-tar-installation-to-a-native-package).
+first, with `sudo sh packaging/install.sh --uninstall`. Otherwise the shell still finds
+the old program in `/usr/local/bin`. More: [installation and rights](deployment.md).
 
-## 2. Look whether it can work
+## 2. Look at an example
+
+This needs no root and records nothing. The packages have a saved report of a computer with an
+encrypted disk, IPsec and WireGuard ([the file](example.jsonl)):
+
+```sh
+kryprobe report /usr/share/doc/kryprobe/docs/example.jsonl
+```
+
+Add `--filter-origin ipsec`, `--all` or `--wide` to see what they change.
+
+## 3. Look whether it can work
 
 ```sh
 sudo kryprobe doctor
 ```
 
-The last line must say `ready`. If not, it says what to do; see also the
-[runbook](runbook.md). A computer that starts with Secure Boot can have a locked-down
+The last line must say `ready`. If not, it says what to do; see also
+[this page](runbook.md). A computer that starts with Secure Boot can have a locked-down
 kernel. KryProbe works in the lockdown mode `integrity`, which most distributions use, but
 not in `confidentiality`.
 
-## 3. See who uses what
+## 4. See who uses what
 
 ```sh
 sudo kryprobe report
@@ -105,7 +116,7 @@ s = socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET); s.bind(("hash", "sha256
 c, _ = s.accept(); c.send(b"test"); print(c.recv(32).hex())'
 ```
 
-## 4. Ask more exactly
+## 5. Ask more exactly
 
 ```sh
 sudo kryprobe run -- cryptsetup benchmark          # only this command and its children
@@ -116,7 +127,7 @@ sudo kryprobe report --cgroup /system.slice/sshd.service
 
 [All filters](commands.md#filters) also work for saved files.
 
-## 5. Save and compare
+## 6. Save and compare
 
 ```sh
 sudo kryprobe report --json -o before.jsonl
@@ -130,7 +141,7 @@ Reading files needs no privileges, and works on another computer. The format is
 [made for programs](json.md). With `--interval 60s` a capture goes on
 [for hours or days](interval-capture.md).
 
-## 6. Without root
+## 7. Without root
 
 ```sh
 sudo kryprobe caps grant
@@ -147,19 +158,17 @@ them the column `ORIGIN` is `unknown` for all calls, and inner calls such as `ct
 `gcm(aes)` cannot be told from others, so one operation can count several times. The table
 says so.
 
-## 7. Check a policy
+## 8. Check a policy
 
-```yaml
-version: 1
-rules:
-  - id: no-md5
-    source: kernel-crypto
-    match: {stage: returned, algorithm: md5}
-    decision: deny
+```json
+{"version": 1, "rules": [
+  {"id": "no-md5", "source": "kernel-crypto",
+   "match": {"stage": "returned", "algorithm": "md5"}, "decision": "deny"}
+]}
 ```
 
 ```sh
-sudo kryprobe check --policy policy.yaml --duration 30s
+sudo kryprobe check --policy policy.json --duration 30s
 ```
 
 Exit 10 means that a forbidden call was seen. Exit 3 means that none was seen; KryProbe
@@ -180,9 +189,10 @@ cannot prove that there was none, so this command never exits 0. See the
   algorithms that ordinary users can have through `AF_ALG` (`/proc/sys/crypto/af_alg_restrict`).
 
 Observation costs time, because the kernel does extra work for each call: see
-[the measurements](kcrypto-support.md#p9-measured-performance-and-first-release-limits-t14).
+[the measurements](kcrypto-support.md#missed-calls-on-busy-cpus).
 
 Next: [all commands](commands.md), [kernel support](kcrypto-support.md),
-[what the numbers prove](kcrypto-evidence.md), [deployment](deployment.md),
+[what the numbers mean](kcrypto-evidence.md), [installation and rights](deployment.md),
+[when something does not work](runbook.md),
 [boot capture](kcrypto-boot-capture.md), [random-number bursts](kcrypto-drbg-field-guide.md),
-[older reports](older-reports.md).
+[older reports](older-reports.md), [what stays stable](versioning.md).

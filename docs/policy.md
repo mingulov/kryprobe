@@ -2,26 +2,26 @@
 # Policy guide
 
 `kryprobe check --policy FILE` evaluates one capture
-against an explicit-rules YAML policy (`version: 1` + `rules`;
+against a policy with explicit rules, a JSON file (`version` 1 and `rules`;
 unknown keys rejected — exit 2 at the CLI, never silently
 ignored). There is no default policy: `check` requires `--policy`.
 
 ## Example
 
-```yaml
-version: 1
-rules:
-  - id: no-kernel-md5
-    source: kernel-crypto
-    match:
-      stage: returned
-      algorithm: md5
-    decision: deny
-  - id: watch-external-drivers
-    source: kernel-crypto
-    match:
-      driver_not: "*-generic"
-    decision: deny
+```json
+{"version": 1, "rules": [
+  {"id": "no-kernel-md5", "source": "kernel-crypto",
+   "match": {"stage": "returned", "algorithm": "md5"}, "decision": "deny"},
+  {"id": "watch-external-drivers", "source": "kernel-crypto",
+   "match": {"driver_not": "*-generic"}, "decision": "deny"}
+]}
+```
+
+Until 0.11 policies were YAML. KryProbe 0.12 and newer read only JSON, and older versions
+read this JSON too, because it is also YAML. To convert a file:
+
+```sh
+python3 -c 'import json, sys, yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout, indent=2)' < policy.yaml > policy.json
 ```
 
 Rules evaluate in order; the first matching `deny` wins and the
@@ -54,7 +54,7 @@ positive totals still match.
 | `result` | Immediate result class (`ok`, `error`, `queued`, …) |
 | `context` | Context kind (`process`, `kthread`, `softirq`, …) |
 | `comm` | Process comm glob (matches who-row `comm`) |
-| `uid` | Exact uid (a YAML u32 — anything else is a policy parse error, exit 2) |
+| `uid` | Exact uid (a number — anything else is a policy parse error, exit 2) |
 
 ## Glob dialect
 

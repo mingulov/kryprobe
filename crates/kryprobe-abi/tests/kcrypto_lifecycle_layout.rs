@@ -224,9 +224,9 @@ fn lagg_hook_indices_are_frozen() {
 
 #[test]
 fn f9_ledge_debug_redacts_kernel_key() {
-    // Round-1 (sol-m9/astra-m9): the module promises no report, log,
-    // or error string renders the raw kernel pointer. Debug is a log
-    // surface: it must redact the key, not derive-print it.
+    // The module promises no report, log, or error string renders the raw
+    // kernel pointer. Debug is a log surface: it must redact the key, not
+    // derive-print it.
     let mut edge = LEdge {
         magic: LEDGE_MAGIC,
         version: LEDGE_VERSION,

@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! kryprobe-testkit: dev-only fixtures and golden helpers.
-//!
-//! 1B-M4: production code must never depend on this crate — the manual
-//! clock lives in core (`kryprobe_core::synthetic::ManualClock`) and the
-//! stream checker in report (`kryprobe_report::checker`); what remains here
-//! is fixtures
-//! ([`alg_fixture`]: committed AF_ALG traffic for the privileged
-//! exactness suite) and [`assert_golden`] for byte-exact golden files.
-//! All dependents wire this crate through `[dev-dependencies]`.
+//! Only for tests: traffic for the kernel's crypto API, expected outputs and
+//! temporary folders. All crates name it in `[dev-dependencies]`.
 
 pub mod alg_fixture;
+pub mod capture_gate;
 pub mod golden;
 pub mod kcrypto_rows;
-pub mod kernel_crypto_ledger;
+pub mod lane;
 pub mod links;
 pub mod tempdir;
 
@@ -22,6 +16,13 @@ pub use alg_fixture::{
 };
 pub use golden::{UPDATE_ENV_VAR, assert_golden};
 pub use tempdir::TempDir;
+
+/// A test that needs root says so when the computer lacks something else.
+/// `scripts/root-tests.py` accepts only this text, and `docs/development.md`
+/// lists the names of the things.
+pub fn skip_needs(test: &str, thing: &str) {
+    println!("SKIP (env-gated): {test} requires {thing}; see docs/development.md");
+}
 
 /// The program `name` from the `examples` folder of a crate. Every `cargo test`
 /// of the whole workspace builds it; with one test only, build it first with

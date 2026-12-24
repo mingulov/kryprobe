@@ -19,8 +19,8 @@ use kryprobe_core::ids::ObservationId;
 /// 3-state policy verdict (kp2 §8/`check`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyVerdict<'a> {
-    /// A `deny` rule matched: the finding stands even when other
-    /// coverage is partial (kp2 §8 — a real observation is evidence).
+    /// A `deny` rule matched: the finding stands even when other coverage is
+    /// partial (a real observation is evidence).
     Violation {
         /// Id of the first matching deny rule (policy order).
         rule: String,
@@ -39,12 +39,11 @@ pub enum PolicyVerdict<'a> {
     },
     /// No deny matched and rule-dimension coverage is COMPLETE.
     Clean,
-    /// No deny matched but the capture cannot prove absence:
-    /// coverage has gaps on rule dimensions, a deny rule's constrained
-    /// keys are absent from every in-source observation (`evidence-shape`
-    /// — including an unsatisfiable-by-construction deny over an empty
-    /// capture, tier-1 round-10), or a deny cannot be checked for the
-    /// captured sources (`policy-scope`).
+    /// No deny matched but the capture cannot prove absence: coverage has gaps
+    /// on rule dimensions, a deny rule's constrained keys are absent from every
+    /// in-source observation (`evidence-shape` — including an
+    /// unsatisfiable-by-construction deny over an empty capture), or a deny
+    /// cannot be checked for the captured sources (`policy-scope`).
     Inconclusive {
         /// Weaker coverage dimensions in core order.
         missing_dims: Vec<String>,
@@ -63,7 +62,6 @@ pub(crate) fn source_name(backend: BackendId) -> &'static str {
         BackendId::KCrypto => "kernel-crypto",
         BackendId::P11 => "p11",
         BackendId::OpenSsl => "openssl",
-        BackendId::Synthetic => "synthetic",
     }
 }
 
@@ -122,7 +120,7 @@ fn payload_str<'a>(payload: &'a serde_json::Value, key: &str) -> &'a str {
 
 /// Stage match (D3): only agg rows carry a stage — totals/ident rows
 /// are carriers/markers and never match. `Executed` requires proved
-/// completion (F03): a bare API return, however selected, is
+/// completion: a bare API return, however selected, is
 /// `Returned`, never execution. `Selected` additionally requires a
 /// successful result (D4.5): failed allocations present as
 /// `Selected` phase but selected nothing, so they must never fire
@@ -206,23 +204,19 @@ pub(crate) fn rule_matches(rule: &Rule, obs: &NativeObservation) -> bool {
     true
 }
 
-/// Pattern-level unsatisfiability (tier-1 round-10 MAJOR,
-/// extended round-11): a deny that can never fire on any
-/// fully-specified row. Unevaluable by construction, even over an
-/// empty capture/selection where the per-observation
-/// `rule_specified` gate has nothing to bite on. Shared by
-/// `rule_specified` and both evaluators' unevaluable arms so the
-/// definition cannot drift between them. Three decidable classes:
-/// (1) `Selected` with a `result` pattern that cannot match
-/// `"ok"`; (2) an empty pattern on a specifiedness-gated positive
-/// string key; (3) a universal `driver_not`. General
-/// glob-inclusion contradictions (e.g. `driver: abc` plus
-/// `driver_not: a*`) stay out of scope.
+/// Pattern-level unsatisfiability: a deny that can never fire on any
+/// fully-specified row. Unevaluable by construction, even over an empty
+/// capture/selection where the per-observation `rule_specified` gate has
+/// nothing to bite on. Shared by `rule_specified` and both evaluators'
+/// unevaluable arms so the definition cannot drift between them. Three
+/// decidable classes: (1) `Selected` with a `result` pattern that cannot match
+/// `"ok"`; (2) an empty pattern on a specifiedness-gated positive string key;
+/// (3) a universal `driver_not`. General glob-inclusion contradictions (e.g.
+/// `driver: abc` plus `driver_not: a*`) stay out of scope.
 pub(crate) fn rule_unsatisfiable(rule: &Rule) -> bool {
     let spec = &rule.match_spec;
-    // Class 1 (round-10): `stage_matches` requires `result ==
-    // "ok"` while `rule_matches` additionally requires the glob
-    // to hit the row's result.
+    // Class 1: `stage_matches` requires `result == "ok"` while `rule_matches`
+    // additionally requires the glob to hit the row's result.
     if spec.stage == Some(Stage::Selected)
         && spec
             .result
@@ -231,11 +225,11 @@ pub(crate) fn rule_unsatisfiable(rule: &Rule) -> bool {
     {
         return true;
     }
-    // Class 2 (round-11): specifiedness requires a non-empty value
-    // for every constrained string key while glob `""` matches only
-    // `""` — an empty positive pattern never fires on a specified
-    // row. `driver_not` is excluded: its negated semantics make an
-    // empty pattern vacuous (always passes), not unsatisfiable.
+    // Class 2: specifiedness requires a non-empty value for every constrained
+    // string key while glob `""` matches only `""` — an empty positive pattern
+    // never fires on a specified row. `driver_not` is excluded: its negated
+    // semantics make an empty pattern vacuous (always passes), not
+    // unsatisfiable.
     if [
         &spec.algorithm,
         &spec.driver,
@@ -251,10 +245,9 @@ pub(crate) fn rule_unsatisfiable(rule: &Rule) -> bool {
     {
         return true;
     }
-    // Class 3 (round-11): the exclusion fires only on glob
-    // non-match while specifiedness requires a non-empty driver,
-    // so a `driver_not` matching every non-empty string never
-    // fires on a specified row.
+    // Class 3: the exclusion fires only on glob non-match while specifiedness
+    // requires a non-empty driver, so a `driver_not` matching every non-empty
+    // string never fires on a specified row.
     if spec
         .driver_not
         .as_deref()
@@ -286,32 +279,29 @@ pub(crate) fn rule_unsatisfiable(rule: &Rule) -> bool {
 /// gate that never matches v0.1 data, D4 — other backends must carry
 /// the key).
 ///
-/// Row-kind gate (tier-1 MAJOR): operation-dimension keys (`stage`,
-/// `family`, `operation`, `algorithm`, `driver`, `driver_not`,
-/// `result`, `context`) are specified only against `agg` rows.
-/// Ident markers carry those spellings but are first-seen markers,
-/// not operation evidence — an operation denial evaluated against
-/// a marker alone is unevaluable (never a violation on marker-only
-/// evidence, never a clean miss). `lifecycle` rows are gated too
-/// (tier-1 MN-10): they carry `family`, but lifecycle rows were
-/// never D3 policy evidence, so an unstaged op rule over a
-/// lifecycle-only capture reads `Inconclusive`, not `Violation`.
-/// Vacuous rules (no constrained keys) match any activity evidence
-/// but never a zero-call totals carrier (below); `comm`/`uid`
-/// attribution rules are unaffected.
+/// Row-kind gate: operation-dimension keys (`stage`, `family`, `operation`,
+/// `algorithm`, `driver`, `driver_not`, `result`, `context`) are specified only
+/// against `agg` rows. Ident markers carry those spellings but are first-seen
+/// markers, not operation evidence — an operation denial evaluated against a
+/// marker alone is unevaluable (never a violation on marker-only evidence,
+/// never a clean miss). `lifecycle` rows are gated too: they carry `family`,
+/// but lifecycle rows were never D3 policy evidence, so an unstaged op rule
+/// over a lifecycle-only capture reads `Inconclusive`, not `Violation`. Vacuous
+/// rules (no constrained keys) match any activity evidence but never a
+/// zero-call totals carrier (below); `comm`/`uid` attribution rules are
+/// unaffected.
 pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
     if rule.source != source_name(obs.backend) {
         return false;
     }
     let spec = &rule.match_spec;
     let payload = &obs.backend_payload;
-    // Zero-call totals carriers are not activity evidence (codex T1
-    // BLOCKER): a dry capture still emits its totals carrier (KTOT
-    // reads, zero calls), and a vacuous deny matches any observation
-    // — without this gate a dry capture violates "deny any activity".
-    // Positive totals still match (activity happened); non-vacuous
-    // rules already fail specifiedness on totals rows (missing keys),
-    // so this gate bites only where the hole is. A totals row with a
+    // Zero-call totals carriers are not activity evidence: a dry capture still
+    // emits its totals carrier (KTOT reads, zero calls), and a vacuous deny
+    // matches any observation — without this gate a dry capture violates "deny
+    // any activity". Positive totals still match (activity happened);
+    // non-vacuous rules already fail specifiedness on totals rows (missing
+    // keys), so this gate bites only where the hole is. A totals row with a
     // missing/non-numeric call count fails closed (producer skew).
     if payload_str(payload, K::ROW) == "totals"
         && !payload
@@ -372,19 +362,16 @@ pub(crate) fn rule_specified(rule: &Rule, obs: &NativeObservation) -> bool {
     {
         return false;
     }
-    // `Selected` matching reads `result` (tier-1 MINOR): a
-    // selection rule over a row without the key is unevaluable,
-    // never Clean. Producer rows always carry it (pinned
-    // `AGG_KEYS`), so this bites only on producer skew.
+    // `Selected` matching reads `result`: a selection rule over a row without
+    // the key is unevaluable, never Clean. Producer rows always carry it
+    // (pinned `AGG_KEYS`), so this bites only on producer skew.
     if spec.stage == Some(Stage::Selected) && !specified_str(K::RESULT) {
         return false;
     }
-    // `Selected` matching additionally requires `result == "ok"`
-    // (tier-1 round-9 MINOR, shared predicate since round-10): a
-    // selection rule whose `result` pattern cannot match `"ok"`
-    // is unsatisfiable by construction — no row can both pass
-    // the stage gate and the result glob — so it is unevaluable,
-    // never Clean.
+    // `Selected` matching additionally requires `result == "ok"`: a selection
+    // rule whose `result` pattern cannot match `"ok"` is unsatisfiable by
+    // construction — no row can both pass the stage gate and the result glob —
+    // so it is unevaluable, never Clean.
     if rule_unsatisfiable(rule) {
         return false;
     }
@@ -476,13 +463,11 @@ fn evaluate_inner<'a>(
         if rule.decision != Decision::Deny {
             return false;
         }
-        // Pattern-level unsatisfiability (tier-1 round-10 MAJOR):
-        // an unsatisfiable `Selected` deny can never fire on any
-        // row, so it is unevaluable even over an empty capture
-        // where the per-observation gate below has nothing to bite
-        // on. Scoped to in-scope rules (mirroring
-        // `policy_scope_uncheckable`): out-of-scope rules already
-        // fail closed via `policy-scope`.
+        // Pattern-level unsatisfiability: an unsatisfiable `Selected` deny can
+        // never fire on any row, so it is unevaluable even over an empty
+        // capture where the per-observation gate below has nothing to bite on.
+        // Scoped to in-scope rules (mirroring `policy_scope_uncheckable`):
+        // out-of-scope rules already fail closed via `policy-scope`.
         let in_scope = source.is_some_and(|backend| rule.source == source_name(backend))
             || by_source.contains_key(rule.source.as_str());
         if in_scope && rule_unsatisfiable(rule) {

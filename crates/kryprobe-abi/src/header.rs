@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Wire event envelope: `RawEventHeader`, `SpineEvent`, `split_header`.
+//! Wire event envelope: `RawEventHeader`, `split_header`.
 //!
 //! Layout follows CONTRACTS §3. All structs are `#[repr(C)]` with frozen
 //! size/alignment asserts in `tests/abi_layout.rs`.
@@ -42,29 +42,6 @@ pub struct RawEventHeader {
     pub plan_generation: u32,
     /// Reserved, must be zero.
     pub reserved: u32,
-}
-
-/// Fixed 64-byte BPF→userspace spine record (T7 `bpf-spine` shares this).
-///
-/// 64 bytes, alignment 8. `reserved` pads the record to its frozen size
-/// and must be zeroed by producers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(C)]
-pub struct SpineEvent {
-    /// Attach cookie identifying the probe point.
-    pub cookie: u64,
-    /// Thread-group id of the observed thread.
-    pub tgid: u32,
-    /// Thread id of the observed thread.
-    pub tid: u32,
-    /// Emission time, monotonic nanoseconds.
-    pub monotonic_ns: u64,
-    /// Per-CPU sequence number.
-    pub seq: u64,
-    /// Record flags.
-    pub flags: u32,
-    /// Zero padding to the frozen 64 bytes.
-    pub reserved: [u8; 28],
 }
 
 /// Decode failure for [`split_header`]; every variant carries the offending values.

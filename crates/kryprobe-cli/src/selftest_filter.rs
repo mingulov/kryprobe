@@ -47,10 +47,9 @@ pub enum SelftestProvenance {
 }
 
 impl SelftestProvenance {
-    /// Whether `--exclude-selftest` hides this row. Exhaustive by
-    /// construction (tier-1 finding 1): a future proven variant
-    /// added here fails to compile until it is classified, instead
-    /// of silently staying visible.
+    /// Whether `--exclude-selftest` hides this row. Exhaustive by construction:
+    /// a future proven variant added here fails to compile until it is
+    /// classified, instead of silently staying visible.
     #[must_use]
     pub const fn should_exclude(self) -> bool {
         match self {
@@ -466,10 +465,9 @@ mod tests {
         );
     }
 
-    /// Tier-1 finding 1 pin: every non-`Uncertain` variant excludes
-    /// (a future proven variant is forced through the exhaustive
-    /// `should_exclude` match at compile time; extend this list
-    /// with it).
+    /// Pin: every non-`Uncertain` variant excludes (a future proven variant is
+    /// forced through the exhaustive `should_exclude` match at compile time;
+    /// extend this list with it).
     #[test]
     fn every_proven_variant_excludes() {
         for provenance in [

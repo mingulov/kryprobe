@@ -21,11 +21,73 @@ pub mod frame;
 mod worker;
 
 use crate::fd::OwnedFd;
-use kryprobe_core::DrainConfig;
 use kryprobe_core::evidence::SharedLosses;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+
+/// Userspace drain-thread budgets; all three must be nonzero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainConfig {
+    /// Events drained per epoll iteration (bounds one wakeup's work).
+    pub max_events_per_iter: u64,
+    /// Bounded drain queue depth (backpressure, never unbounded).
+    pub queue_depth: u64,
+    /// Epoll wait timeout in milliseconds.
+    pub poll_timeout_ms: u64,
+}
+
+/// Drain configuration rejection: zero budgets or an unrepresentable poll timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainConfigError {
+    /// `max_events_per_iter` is zero.
+    ZeroMaxEventsPerIter,
+    /// `queue_depth` is zero.
+    ZeroQueueDepth,
+    /// `poll_timeout_ms` is zero.
+    ZeroPollTimeout,
+    /// `poll_timeout_ms` exceeds `i32::MAX` (the epoll wait takes an `i32`).
+    PollTimeoutTooLarge {
+        /// The rejected timeout value.
+        value: u64,
+    },
+}
+
+impl std::fmt::Display for DrainConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroMaxEventsPerIter => write!(f, "max_events_per_iter must be nonzero"),
+            Self::ZeroQueueDepth => write!(f, "queue_depth must be nonzero"),
+            Self::ZeroPollTimeout => write!(f, "poll_timeout_ms must be nonzero"),
+            Self::PollTimeoutTooLarge { value } => {
+                write!(f, "poll_timeout_ms {value} exceeds i32::MAX")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DrainConfigError {}
+
+impl DrainConfig {
+    /// Rejects zero budgets and unrepresentable poll timeouts.
+    pub fn validate(&self) -> Result<(), DrainConfigError> {
+        if self.max_events_per_iter == 0 {
+            return Err(DrainConfigError::ZeroMaxEventsPerIter);
+        }
+        if self.queue_depth == 0 {
+            return Err(DrainConfigError::ZeroQueueDepth);
+        }
+        if self.poll_timeout_ms == 0 {
+            return Err(DrainConfigError::ZeroPollTimeout);
+        }
+        if self.poll_timeout_ms > i32::MAX as u64 {
+            return Err(DrainConfigError::PollTimeoutTooLarge {
+                value: self.poll_timeout_ms,
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Drained stream item: record bytes or an injected barrier.
 #[derive(Debug, PartialEq, Eq)]
@@ -91,7 +153,7 @@ impl DrainStats {
     /// BPF-side ringbuf reservation count (`LOSS[0]`, read by the caller
     /// from the `LOSS` map and passed in). Records delivered are not a
     /// loss and stay out. The caller feeds the result once via
-    /// `DriverReport::feed_shared_losses`, after the drain stops.
+    /// the totals of the session, after the drain stops.
     #[must_use]
     pub fn shared_losses(&self, ring_reservation_failures: u64) -> SharedLosses {
         SharedLosses::new(ring_reservation_failures, self.queue_drops)
@@ -198,9 +260,9 @@ impl DrainThread {
                 reason: format!("max_entries {max_entries} is not a power of two"),
             });
         }
-        // CLOEXEC clone (T16 B11): a plain `dup` would clear the flag
+        // CLOEXEC clone: a plain `dup` would clear the flag
         // and leak this fd through any later exec (cf. `EPOLL_CLOEXEC`
-        // below and the discipline in `token::spawn`).
+        // below).
         let owned = map_fd
             .try_clone_cloexec()
             .map_err(|err| DrainError::MmapFailed {
@@ -333,9 +395,11 @@ pub(crate) static EPOLL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 
 #[cfg(test)]
 mod tests {
-    use super::{DrainEvent, DrainStats, DrainThread, EPOLL_TEST_LOCK, drain_spawns};
+    use super::{
+        DrainConfig, DrainConfigError, DrainEvent, DrainStats, DrainThread, EPOLL_TEST_LOCK,
+        drain_spawns,
+    };
     use crate::fd::OwnedFd;
-    use kryprobe_core::DrainConfig;
     use kryprobe_core::evidence::SharedLosses;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -532,6 +596,85 @@ mod tests {
         assert!(
             append_drain_tail(&mut snap, vec![DrainEvent::Record(vec![0; 47])]).is_err(),
             "malformed forwarded tail fails closed"
+        );
+    }
+
+    #[test]
+    fn drain_config_validate() {
+        let ok = DrainConfig {
+            max_events_per_iter: 128,
+            queue_depth: 1024,
+            poll_timeout_ms: 50,
+        };
+        assert!(ok.validate().is_ok());
+        for (bad, want) in [
+            (
+                DrainConfig {
+                    max_events_per_iter: 0,
+                    ..ok
+                },
+                DrainConfigError::ZeroMaxEventsPerIter,
+            ),
+            (
+                DrainConfig {
+                    queue_depth: 0,
+                    ..ok
+                },
+                DrainConfigError::ZeroQueueDepth,
+            ),
+            (
+                DrainConfig {
+                    poll_timeout_ms: 0,
+                    ..ok
+                },
+                DrainConfigError::ZeroPollTimeout,
+            ),
+        ] {
+            assert_eq!(bad.validate(), Err(want));
+        }
+    }
+
+    #[test]
+    fn drain_config_messages_stay_stable() {
+        assert_eq!(
+            DrainConfigError::ZeroMaxEventsPerIter.to_string(),
+            "max_events_per_iter must be nonzero"
+        );
+        assert_eq!(
+            DrainConfigError::ZeroQueueDepth.to_string(),
+            "queue_depth must be nonzero"
+        );
+        assert_eq!(
+            DrainConfigError::ZeroPollTimeout.to_string(),
+            "poll_timeout_ms must be nonzero"
+        );
+    }
+
+    #[test]
+    fn drain_config_rejects_poll_timeout_above_i32_max() {
+        let ok = DrainConfig {
+            max_events_per_iter: 128,
+            queue_depth: 1024,
+            poll_timeout_ms: i32::MAX as u64,
+        };
+        assert!(ok.validate().is_ok());
+        let bad = DrainConfig {
+            poll_timeout_ms: i32::MAX as u64 + 1,
+            ..ok
+        };
+        assert_eq!(
+            bad.validate(),
+            Err(DrainConfigError::PollTimeoutTooLarge {
+                value: i32::MAX as u64 + 1,
+            })
+        );
+        let huge = DrainConfig {
+            poll_timeout_ms: u64::MAX,
+            ..ok
+        };
+        assert_eq!(
+            huge.validate(),
+            Err(DrainConfigError::PollTimeoutTooLarge { value: u64::MAX })
         );
     }
 }

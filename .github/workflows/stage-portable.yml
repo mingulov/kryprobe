@@ -42,14 +42,11 @@ jobs:
           [[ "$version" != 0.[0-5].* ]]
           # Draft releases are invisible to a read-only token, so a draft
           # check here always fails; the write-privileged stage job below
-          # still requires an existing draft. Resolve the tag itself
-          # read-only instead (exact match; ls-remote patterns also match
-          # suffixes such as refs/original/...).
-          actual=$(git ls-remote "https://github.com/$GH_REPO.git" "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}" |
-            awk -v want="refs/tags/$GITHUB_REF_NAME" '$2==want {raw=$1} $2==want"^{}" {peeled=$1} END {print (peeled ? peeled : raw)}')
-          test "$actual" = "$GITHUB_SHA"
-          ci=$(gh run list --workflow ci.yml --event push --commit "$GITHUB_SHA" --limit 100 \
-            --json databaseId,status,conclusion --jq '[.[]|select(.status=="completed" and .conclusion=="success")][0].databaseId // empty')
+          # still requires an existing draft. The tag itself can be read.
+          test "$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          # GitHub deletes old runs. Then start ci by hand for the commit.
+          ci=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --limit 100 --json databaseId,event \
+            --jq '[.[]|select(.event=="push" or .event=="workflow_dispatch")][0].databaseId // empty')
           [[ "$ci" =~ ^[1-9][0-9]+$ ]]
           gh run view "$ci" --json headSha,status,conclusion,jobs > "$RUNNER_TEMP/ci.json"
           python3 -B packaging/release/verify-release-ci.py --expected-sha "$GITHUB_SHA" \
@@ -61,29 +58,8 @@ jobs:
     # A local reusable workflow is loaded from the same immutable commit.
     uses: ./.github/workflows/portable.yml
 
-  verify:
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
-          merge-multiple: true
-          path: dist
-      - name: Match independent checksum and closed artifact set
-        env:
-          PIN: ${{ inputs.expect_sha256sums }}
-        run: python3 -B packaging/release/check-portable-bundle.py "$GITHUB_REF_NAME" dist "$PIN"
-
   stage:
-    needs: [build, verify]
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -105,9 +81,7 @@ jobs:
         run: |
           set -eu
           test "$(gh release view "$GITHUB_REF_NAME" --json isDraft,tagName --jq '[.isDraft,.tagName] | @tsv')" = "$(printf 'true\t%s' "$GITHUB_REF_NAME")"
-          actual=$(git ls-remote "https://github.com/$GH_REPO.git" "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}" |
-            awk -v want="refs/tags/$GITHUB_REF_NAME" '$2==want {raw=$1} $2==want"^{}" {peeled=$1} END {print (peeled ? peeled : raw)}')
-          test "$actual" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
           cd dist
           printf '%s  SHA256SUMS\n' "$PIN" | sha256sum --strict -c -
           sha256sum --strict -c SHA256SUMS

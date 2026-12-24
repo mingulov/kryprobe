@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K5 Task 4: who-row decode + stack symbolizer + latency surfacing.
+//! Who-row decode + stack symbolizer + latency surfacing.
 //!
 //! Unprivileged: the symbolizer is pure over fixture text, who decode is
 //! pure over a hand-built [`WhoSnapshot`](kryprobe_privilege::kcrypto_backend::WhoSnapshot),
@@ -9,7 +9,7 @@
 use kryprobe_abi::kcrypto_agg::{
     KAGG_MAX_ENTRIES, KATTRLOSS_CAP, KATTRLOSS_SLOTS, KCTX_PROC, KFAM_SK, KIDN_DROPS, KOP_ENC,
     KPROG_AEADDEC, KPROG_SHASH, KPROG_SKENC, KRES_OK, KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS,
-    VParams, VWho, kattrloss_fold, kh_of, try_fold_vwho,
+    VWho, kattrloss_fold, kh_of, try_fold_vwho,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTX_MAX_ENTRIES, VCtx, try_fold_vctx};
 use kryprobe_core::backend::{Backend, DecodeContext};
@@ -139,7 +139,7 @@ fn sym_table_parse_once_shared_across_rows() {
     // singular at the call site (the tick used to re-parse + re-sort the
     // whole map for every who row).
     let table = SymTable::parse(TINY_MAP);
-    let snap = who_snapshot(true, true);
+    let snap = who_snapshot(true);
     let first = observation_for_who(&snap, ObservationId::new(7), &table);
     let second = observation_for_who(&snap, ObservationId::new(8), &table);
     assert_eq!(first.backend_payload, second.backend_payload);
@@ -168,10 +168,9 @@ fn symbolize_with_matches_symbolize() {
     }
 }
 
-/// Hand-built `WhoSnapshot` with comm `python3`; the ok-flags shape the
-/// DATA exactly as the BPF does when the chase is skipped: `parent_ok=false`
-/// leaves `ppid`/`pcomm` zero, `params_ok=false` leaves `params` absent.
-fn who_snapshot(parent_ok: bool, params_ok: bool) -> WhoSnapshot {
+/// Hand-built `WhoSnapshot` with comm `python3`; the flag shapes the
+/// DATA exactly as the BPF does: `parent_ok=false` leaves `ppid`/`pcomm` zero.
+fn who_snapshot(parent_ok: bool) -> WhoSnapshot {
     let mut comm = [0u8; 16];
     comm[..7].copy_from_slice(b"python3");
     let mut pcomm = [0u8; 16];
@@ -202,37 +201,26 @@ fn who_snapshot(parent_ok: bool, params_ok: bool) -> WhoSnapshot {
         },
         stack_ips: vec![0xffffffff81001500],
         first_errno: None,
-        params: params_ok.then_some(VParams {
-            blocksize: 16,
-            ivsize: 16,
-            min_keysize: 16,
-            max_keysize: 32,
-        }),
     }
 }
 
-/// Decode the hand-built fixture (both ok-flags false: parent zeroed,
-/// params absent).
-fn decode_who_fixture(parent_ok: bool, params_ok: bool) -> NativeObservation {
+/// Decode the hand-built fixture.
+fn decode_who_fixture(parent_ok: bool) -> NativeObservation {
     let table = SymTable::parse(TINY_MAP);
-    observation_for_who(
-        &who_snapshot(parent_ok, params_ok),
-        ObservationId::new(1),
-        &table,
-    )
+    observation_for_who(&who_snapshot(parent_ok), ObservationId::new(1), &table)
 }
 
 #[test]
 fn k5_who_row_omits_unresolved() {
-    let obs = decode_who_fixture(/* parent_ok=false, params_ok=false */ false, false);
+    let obs = decode_who_fixture(false);
     let p = &obs.backend_payload;
-    assert!(p.get("ppid").is_none() && p.get("blocksize").is_none());
+    assert!(p.get("ppid").is_none() && p.get("pcomm").is_none());
     assert_eq!(p.get("comm").and_then(Value::as_str), Some("python3"));
 }
 
 #[test]
 fn k5_who_row_exact_keys_when_resolved() {
-    let mut snap = who_snapshot(true, true);
+    let mut snap = who_snapshot(true);
     snap.first_errno = Some(-5);
     let table = SymTable::parse(TINY_MAP);
     let obs = observation_for_who(&snap, ObservationId::new(2), &table);
@@ -253,10 +241,6 @@ fn k5_who_row_exact_keys_when_resolved() {
     assert_eq!(p.get("calls").and_then(Value::as_u64), Some(7));
     assert_eq!(p.get("first_ns").and_then(Value::as_u64), Some(111));
     assert_eq!(p.get("last_ns").and_then(Value::as_u64), Some(222));
-    assert_eq!(p.get("blocksize").and_then(Value::as_u64), Some(16));
-    assert_eq!(p.get("ivsize").and_then(Value::as_u64), Some(16));
-    assert_eq!(p.get("min_keysize").and_then(Value::as_u64), Some(16));
-    assert_eq!(p.get("max_keysize").and_then(Value::as_u64), Some(32));
     assert_eq!(p.get("first_errno").and_then(Value::as_i64), Some(-5));
     // Stack: id echoes, frames symbolize through the map.
     assert_eq!(
@@ -301,10 +285,6 @@ fn k5_who_row_exact_keys_when_resolved() {
         "calls",
         "first_ns",
         "last_ns",
-        "blocksize",
-        "ivsize",
-        "min_keysize",
-        "max_keysize",
         "first_errno",
         "capture_profile",
     ]
@@ -315,7 +295,7 @@ fn k5_who_row_exact_keys_when_resolved() {
 
 #[test]
 fn k5_who_row_omit_key_set_when_unresolved() {
-    let obs = decode_who_fixture(false, false);
+    let obs = decode_who_fixture(false);
     let keys: BTreeSet<&str> = obs
         .backend_payload
         .as_object()
@@ -354,8 +334,7 @@ fn k5_who_row_omit_key_set_when_unresolved() {
 
 #[test]
 fn k5_who_row_first_errno_rule() {
-    // Tier-2 MAJOR#4 (retires Task 2 review M-1): the BPF gates KERR
-    // on ERR verdicts, so EVERY negative renders — including
+    // The BPF gates KERR on ERR verdicts, so EVERY negative renders — including
     // -EINPROGRESS (-115) and -EBUSY (-16), which now reach KERR
     // only as terminal sync-leg errors, never as queued returns.
     for (input, expected) in [
@@ -367,7 +346,7 @@ fn k5_who_row_first_errno_rule() {
         (Some(-5), Some(-5)),
         (Some(-22), Some(-22)),
     ] {
-        let mut snap = who_snapshot(false, false);
+        let mut snap = who_snapshot(false);
         snap.first_errno = input;
         let table = SymTable::parse(TINY_MAP);
         let obs = observation_for_who(&snap, ObservationId::new(3), &table);
@@ -385,7 +364,7 @@ fn k5_who_row_first_errno_rule() {
 fn k5_who_row_negative_stack_id_renders_empty_frames() {
     // Task 4 review M1: a negative `stack` (raw helper errno) has no
     // KSTACK row, so `frames` is empty and `id` echoes the errno.
-    let mut snap = who_snapshot(false, false);
+    let mut snap = who_snapshot(false);
     snap.val.stack = -14;
     snap.stack_ips = Vec::new();
     let table = SymTable::parse(TINY_MAP);
@@ -400,7 +379,7 @@ fn k5_who_row_negative_stack_id_renders_empty_frames() {
 
 #[test]
 fn k5_who_row_frames_null_when_unresolvable() {
-    let snap = who_snapshot(false, false);
+    let snap = who_snapshot(false);
     let table = SymTable::parse("garbage\n");
     let obs = observation_for_who(&snap, ObservationId::new(4), &table);
     let frames = obs
@@ -783,8 +762,6 @@ impl SimKwho {
 
 /// `KERR` capacity (BPF `KERR` + loader).
 const KERR_CAP: usize = KAGG_MAX_ENTRIES as usize;
-/// `KPARAMS` capacity (BPF `KPARAMS` + loader).
-const KPARAMS_CAP: usize = KAGG_MAX_ENTRIES as usize;
 
 /// `KATTRLOSS` producer/reader oracle: `ncpu` lanes x per-program
 /// slots (slot-major: `slots[prog * ncpu + cpu]`, the host lookup
@@ -824,11 +801,10 @@ impl SimAttrLoss {
 }
 
 /// Caller-attribution verdict mirror (`kryprobe-cli/src/live.rs`
-/// `session_coverage` in its `queued_omissions == 0` domain:
-/// `Partial` iff `who_drops > 0`, else
-/// `CompleteForDeclaredBoundary`. The product also goes
-/// `Partial` on nonzero queued omissions (tier-2 C6); every
-/// call site here folds who-only sims, so the mirror agrees.
+/// `session_coverage` in its `queued_omissions == 0` domain: `Partial` iff
+/// `who_drops > 0`, else `CompleteForDeclaredBoundary`. The product also goes
+/// `Partial` on nonzero queued omissions; every call site here folds who-only
+/// sims, so the mirror agrees.
 fn attribution_is_partial(who_drops: u64) -> bool {
     who_drops > 0
 }
@@ -1041,37 +1017,6 @@ fn who_loss_kerr_site_routes_to_flag() {
 }
 
 #[test]
-fn who_loss_kparams_site_routes_to_flag() {
-    // `KPARAMS` loss site (`record_params`): no `alg` means no row
-    // (never zero-filled, no loss), while a chased `alg` past the
-    // full table flags the loss channel.
-    let mut kparams: HashSet<u64> = HashSet::new();
-    let mut loss = SimAttrLoss::new(2);
-    // Failed alloc (`alg == 0`): no row, no loss.
-    let alg = 0u64;
-    if alg != 0 {
-        loss.inc(0, KPROG_SKENC);
-    }
-    assert_eq!(loss.read(), 0, "missing alg records nothing");
-    for kh in 0..KPARAMS_CAP as u64 {
-        kparams.insert(kh);
-    }
-    assert_eq!(kparams.len(), KPARAMS_CAP, "KPARAMS is exactly full");
-    let kh = KPARAMS_CAP as u64;
-    let inserted = if kparams.contains(&kh) {
-        true
-    } else if kparams.len() >= KPARAMS_CAP {
-        false
-    } else {
-        kparams.insert(kh)
-    };
-    assert!(!inserted, "overflow KPARAMS key refuses");
-    loss.inc(1, KPROG_AEADDEC);
-    assert_eq!(loss.read(), 1, "KPARAMS loss routes to the flag");
-    assert!(attribution_is_partial(loss.read()));
-}
-
-#[test]
 fn who_loss_kctx_refusal_stays_separate() {
     // KCTX refusal stays an independent channel: a full `KCTX`
     // (1024 rows) counts its own exact refused-insert tally while a
@@ -1122,7 +1067,7 @@ fn who_row_render_scales_to_2048_rows() {
     // scale. Generous wall bound (pure serde_json builds take ~ms) —
     // trips only on pathological blowup, never flakes.
     let table = SymTable::parse(TINY_MAP);
-    let snap = who_snapshot(true, true);
+    let snap = who_snapshot(true);
     let first = observation_for_who(&snap, ObservationId::new(0), &table);
     assert!(first.backend_payload.is_object());
     let start = std::time::Instant::now();

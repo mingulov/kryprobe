@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K2 Task 1: kcrypto snapshot rows + codec + ring drain.
+//! Kcrypto snapshot rows + codec + ring drain.
 //!
 //! Unprivileged codec tests (constructors, `parse_snapshot_row`,
 //! `raw_event_for_*` + `split_header` roundtrip, `shared_losses` ctor)
 //! run everywhere. The two privileged tests (`compat_*`, `snapshot_*`)
-//! are `#[ignore]`d lane-style tests that return early (honest skip)
+//! are `#[ignore]`d tests that return early (honest skip)
 //! when not root or when BTF is missing (`kcrypto_agg` idiom); they
 //! bring up the K1 configured sensor, drive `alg_fixture` traffic, and
 //! prove byte-exactness against fixture truth (P4) plus ring-drain
 //! compatibility against the K1 direct-mmap twin.
 //!
 //! Privileged tests hold the suite lock (sensors are system-wide; the
-//! lock makes sensor lifetimes disjoint) and run under the workspace
-//! BPF-lane lock. Alg choices vs the K1 suites (`cbc(aes)`, `gcm(aes)`,
+//! lock makes sensor lifetimes disjoint). Alg choices vs the K1 suites (`cbc(aes)`, `gcm(aes)`,
 //! `sha256`, `ctr(aes)`): compat uses `ecb(aes)` (distinct); the
 //! exactness test reuses `cbc(aes)`/`gcm(aes)` (the only sane AEAD on
 //! this host is `gcm(aes)`) with `sha512` for hash. Cross-binary alg
@@ -46,7 +45,11 @@ use kryprobe_privilege::kcrypto_snapshot::{
 };
 use kryprobe_privilege::mapops::{map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
-use std::path::PathBuf;
+use kryprobe_testkit::lane::kcrypto_bytes;
+
+#[path = "support/hooks.rs"]
+mod hooks;
+use hooks::{lane_ready, require_any_core_hook, require_core_hooks};
 
 // ---------------------------------------------------------------------------
 // Pinned D7 surface (literals pin the snapshot contract; the module consts
@@ -396,140 +399,17 @@ fn shared_losses_ctor_owns_queue_only() {
 // idiom; the ring twin below is a port of the K1 direct-mmap walk).
 // ---------------------------------------------------------------------------
 
-/// Workspace-relative path of the built kcrypto object.
-fn kcrypto_object_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("kryprobe-bpf")
-        .join("kcrypto.bpf.o")
-}
-
-fn kcrypto_bytes() -> Vec<u8> {
-    let path = kcrypto_object_path();
-    assert!(
-        path.is_file(),
-        "missing BPF kcrypto object at {} — run `cargo xtask build --bpf`",
-        path.display()
-    );
-    std::fs::read(&path).expect("test fixture must be readable")
-}
-
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn btf_available() -> bool {
-    std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
-}
-
-/// Any-kind validated count (tier-1 round-12 U-MAJOR-2): the
-/// coarse lane gate matches bring-up/`detect`/canary (≥1 validated
-/// hook of either kind) — per-test `require_*` gates enforce the
-/// hooks each test's strict assertions need.
-fn validated_any_links() -> usize {
-    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
-        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
-        .unwrap_or(0)
-}
-
-/// Per-hook require gate (tier-1 round-12 U-MAJOR-2, mirrors the
-/// `kcrypto_agg` helper): the caller strictly asserts rows from
-/// every listed core hook, so each must be validated (post
-/// layout-darken strip). Prints the bucket diagnosis and returns
-/// false when any hook is missing, drifted, or darkened.
-fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs a readable BTF image: {err}");
-            return false;
-        }
-    };
-    for symbol in symbols {
-        if coverage.core.ids.contains_key(*symbol) {
-            continue;
-        }
-        if coverage.core.missing.iter().any(|m| m == symbol) {
-            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
-            return false;
-        }
-        match coverage
-            .core
-            .incompatible
-            .iter()
-            .find(|drift| drift.symbol == *symbol)
-        {
-            Some(drift) => println!(
-                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
-                drift.reason
-            ),
-            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
-        }
-        return false;
-    }
-    true
-}
-
-/// Any-hook variant of [`require_core_hooks`] for tests whose only
-/// strict assertion is that traffic produced rows: any one listed
-/// hook validated keeps the test live.
-fn require_any_core_hook(test: &str, symbols: &[&str]) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs a readable BTF image: {err}");
-            return false;
-        }
-    };
-    if symbols
-        .iter()
-        .any(|symbol| coverage.core.ids.contains_key(*symbol))
-    {
-        return true;
-    }
-    println!(
-        "SKIP: {test} needs one of {} validated, none is on this kernel",
-        symbols.join("/")
-    );
-    false
-}
-
-/// Privileged-gate: true when this test must run (root + BTF + ≥1
-/// validated hook of either kind). Callers `return` early on false
-/// (honest skip, prints why).
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if !btf_available() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    if validated_any_links() == 0 {
-        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
-        return false;
-    }
-    true
-}
-
-/// Staged-refusal bring-up (tier-1 round-13 S-MAJOR-2): the
-/// `require_*` gates prove validation, not observation — a
-/// validated hook may still refuse at load (verifier/capability)
-/// or at attach. A total staged refusal skips (production refuses
-/// the session): `NoPointAttached`, total per-point load refusal
-/// (wrapped as `Load(LoadFailed)`, never `NoPointAttached`),
-/// map-creation denial (`Load(MapFailed)`), and bringup failure
-/// (`Resolve`) — tier-1 round-14 U-MAJOR-2. A partial refusal
-/// skips when the test's needed hooks didn't attach (`require_all`)
-/// or when none of the candidates attached. Every refusal prints
-/// (`LOAD-SKIP`/`SKIP`) so a degraded run audits instead of passing
-/// silently. `Configure` (production `Internal`), `SessionBusy`,
-/// and structural `Load` variants (a corrupt repo object is our
-/// defect) still panic.
+/// Staged-refusal bring-up: the `require_*` gates prove validation, not
+/// observation — a validated hook may still refuse at load
+/// (verifier/capability) or at attach. A total staged refusal skips (production
+/// refuses the session): `NoPointAttached`, total per-point load refusal
+/// (wrapped as `Load(LoadFailed)`, never `NoPointAttached`), map-creation
+/// denial (`Load(MapFailed)`), and bringup failure (`Resolve`). A partial
+/// refusal skips when the test's needed hooks didn't attach (`require_all`) or
+/// when none of the candidates attached. Every refusal prints
+/// (`LOAD-SKIP`/`SKIP`) so a degraded run audits instead of passing silently.
+/// `Configure` (production `Internal`), `SessionBusy`, and structural `Load`
+/// variants (a corrupt repo object is our defect) still panic.
 fn bringup_or_skip(
     test: &str,
     bytes: &[u8],
@@ -811,16 +691,15 @@ fn sum_rows(rows: &[SnapRow], fam: u8, op: u8, res: u8, alg: &str) -> VAgg {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn compat_ring_matches_canary_twin() {
     let _guard = suite_guard();
     if !lane_ready("compat_ring_matches_canary_twin") {
         return;
     }
-    // Ring IDENTs need a firing leg (tier-1 round-12 U-MAJOR-2,
-    // widened round-13 S-MINOR-5): any-of skcipher enc/dec keeps
-    // the R12 shape, and alloc joins so alloc-only kernels run
-    // instead of skipping (alloc IDENTs flow — canary proves it).
+    // Ring IDENTs need a firing leg: any-of skcipher enc/dec keeps the R12
+    // shape, and alloc joins so alloc-only kernels run instead of skipping
+    // (alloc IDENTs flow — canary proves it).
     if !require_any_core_hook(
         "compat_ring_matches_canary_twin",
         &[
@@ -895,7 +774,7 @@ fn compat_ring_matches_canary_twin() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn session_drain_serves_many_windows_with_one_spawn() {
     // 2B-C1: one session drain serves every tick window — no per-tick
     // spawn/stop (thread + ~2MB mmap + epoll + 10ms quantum per tick).
@@ -905,10 +784,9 @@ fn session_drain_serves_many_windows_with_one_spawn() {
     if !lane_ready("session_drain_serves_many_windows_with_one_spawn") {
         return;
     }
-    // Window idents need a firing leg (tier-1 round-12 U-MAJOR-2,
-    // widened round-13 S-MINOR-5): any-of skcipher enc/dec keeps
-    // the R12 shape, and alloc joins so alloc-only kernels run
-    // instead of skipping (alloc IDENTs flow — canary proves it).
+    // Window idents need a firing leg: any-of skcipher enc/dec keeps the R12
+    // shape, and alloc joins so alloc-only kernels run instead of skipping
+    // (alloc IDENTs flow — canary proves it).
     if !require_any_core_hook(
         "session_drain_serves_many_windows_with_one_spawn",
         &[
@@ -955,14 +833,13 @@ fn session_drain_serves_many_windows_with_one_spawn() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn snapshot_byte_exactness_against_fixture() {
     let _guard = suite_guard();
     if !lane_ready("snapshot_byte_exactness_against_fixture") {
         return;
     }
-    // Exactness cells need the alloc row and all four op families
-    // (tier-1 round-12 U-MAJOR-2).
+    // Exactness cells need the alloc row and all four op families.
     if !require_core_hooks(
         "snapshot_byte_exactness_against_fixture",
         &[
@@ -1078,9 +955,8 @@ fn snapshot_byte_exactness_against_fixture() {
     }
     // P4 skcipher exactness (fixture truth vs sensor delta). BOUNDED
     // 18..=20, not exact (G9 kworker-miss finding: cbc(aes) is
-    // cryptd-async here and ~1% of kworker completions never reach BPF
-    // — see the kcrypto_driver comment + evidence/review-remain/
-    // g9-kworker-miss/). Shape stays exact; sync families below stay
+    // cryptd-async here and ~1% of kworker completions never reach BPF:
+    // docs/kcrypto-support.md, "Missed calls on busy CPUs"). Shape stays exact; sync families below stay
     // fully exact.
     let enc = sum_rows(&rows, KFAM_SK, KOP_ENC, KRES_OK, "cbc(aes)");
     assert!(
@@ -1218,7 +1094,7 @@ fn snapshot_byte_exactness_against_fixture() {
     assert_eq!(tot.errors, sum.errors, "KTOT.errors == ΣKAGG");
     assert_eq!(tot.queued, sum.queued, "KTOT.queued == ΣKAGG");
     // Ring idents match first-seen identities: every IDENT joins a
-    // dumped row by hash with consistent head/lengths/window (C5).
+    // dumped row by hash with consistent head/lengths/window.
     let idents = decode_snapshot_idents(&snap);
     assert!(!idents.is_empty(), "snapshot must carry IDENTs");
     for ctl in idents.iter().filter(|c| c.kind == KCTL_IDENT) {
@@ -1405,7 +1281,7 @@ fn ktot_slot_count_pinned() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn captured_row_matches_canonical_layout() {
     // 3A-H-T4: the canonical hand-rolled vectors are validated
     // against live sensor bytes — length, version/kind, name
@@ -1415,8 +1291,7 @@ fn captured_row_matches_canonical_layout() {
     if !lane_ready("captured_row_matches_canonical_layout") {
         return;
     }
-    // The layout asserts key to the enc row (tier-1 round-12
-    // U-MAJOR-2).
+    // The layout asserts key to the enc row.
     if !require_core_hooks(
         "captured_row_matches_canonical_layout",
         &["crypto_skcipher_encrypt"],
@@ -1467,7 +1342,7 @@ fn captured_row_matches_canonical_layout() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn drain_start_stop_cycle_leaks_nothing() {
     // M-T4: a full spawn → barrier → snapshot → stop cycle joins its
     // worker (one spawn accounted) and leaves no epoll instance or fd
@@ -1476,10 +1351,9 @@ fn drain_start_stop_cycle_leaks_nothing() {
     if !lane_ready("drain_start_stop_cycle_leaks_nothing") {
         return;
     }
-    // Cycle idents need a firing leg (tier-1 round-12 U-MAJOR-2,
-    // widened round-13 S-MINOR-5): any-of skcipher enc/dec keeps
-    // the R12 shape, and alloc joins so alloc-only kernels run
-    // instead of skipping (alloc IDENTs flow — canary proves it).
+    // Cycle idents need a firing leg: any-of skcipher enc/dec keeps the R12
+    // shape, and alloc joins so alloc-only kernels run instead of skipping
+    // (alloc IDENTs flow — canary proves it).
     if !require_any_core_hook(
         "drain_start_stop_cycle_leaks_nothing",
         &[

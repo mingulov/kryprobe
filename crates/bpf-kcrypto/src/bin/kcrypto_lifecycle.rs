@@ -46,23 +46,21 @@
 //! and no arg re-read). Each half emits one 112-byte v1 [`LTfm`]
 //! record at the destroy site carrying the attempt token.
 //!
-//! Invocation identity (round-8 W8): the kernel owns pairing. The
-//! per-call session cookie (`bpf_session_cookie`, zeroed by the
-//! kernel before the entry run) carries the invocation id: the entry
-//! run issues one id from its CPU's `LCTR` lane FOR ITS OWN PROGRAM
-//! (`(seq << 18) | (lane << 14) | (cpu << 1)`, bit 0 reserved +
-//! always clear — distinct across CPUs AND site programs without
-//! atomics) and stores it into the cookie; the exit run of the SAME
-//! call reads the SAME cookie back. There are no slots, no
-//! quarantine, no thread checks: a skipped entry leaves the cookie
-//! zero, so the exit emits TAINTED with invocation 0 instead of
-//! joining another call; nested same-key calls pair exactly by
-//! distinct cookies. Userspace joins a return ONLY to the outstanding
-//! invocation with the SAME id, so transport loss can strand an id
-//! but never misjoin one. The alloc and destroy programs mint
-//! attempt tokens from their own `LCTR` lanes with the same layout
-//! (the 4-bit lane field keeps every program's ids disjoint — the
-//! token namespace can never alias an invocation id).
+//! Invocation identity: the kernel owns pairing. The per-call session cookie
+//! (`bpf_session_cookie`, zeroed by the kernel before the entry run) carries
+//! the invocation id: the entry run issues one id from its CPU's `LCTR` lane
+//! FOR ITS OWN PROGRAM (`(seq << 18) | (lane << 14) | (cpu << 1)`, bit 0
+//! reserved + always clear — distinct across CPUs AND site programs without
+//! atomics) and stores it into the cookie; the exit run of the SAME call reads
+//! the SAME cookie back. There are no slots, no quarantine, no thread checks: a
+//! skipped entry leaves the cookie zero, so the exit emits TAINTED with
+//! invocation 0 instead of joining another call; nested same-key calls pair
+//! exactly by distinct cookies. Userspace joins a return ONLY to the
+//! outstanding invocation with the SAME id, so transport loss can strand an id
+//! but never misjoin one. The alloc and destroy programs mint attempt tokens
+//! from their own `LCTR` lanes with the same layout (the 4-bit lane field keeps
+//! every program's ids disjoint — the token namespace can never alias an
+//! invocation id).
 //!
 //! Cookie discipline: the pointer is re-fetched in every run via the
 //! kfunc and never stored (the slot belongs to this call's kernel
@@ -125,7 +123,7 @@
 //!   an unrewritten sentinel is refused by the verifier as a helper
 //!   id out of range, never silently misbound);
 //! - zeroing uses `volatile` stores (LLVM fuses plain zero chains into
-//!   `memset` calls — spine precedent); varying-value stores are plain;
+//!   `memset` calls); varying-value stores are plain;
 //! - no indexing (raw pointers + bounded `while` loops), no div/mod, no
 //!   `panic!`/`unwrap!`/`expect`, no `static` data beyond the maps (the
 //!   raw loader supports no `.rodata` map), no string literals or const
@@ -280,7 +278,7 @@ const KFUNC_COOKIE_SENTINEL: usize = 0x5F4B_0002;
 /// scalars (validity-gated by `mflags`), `assoclen` / `authsize`
 /// the AEAD entry-side scalars (AEAD submits only),
 /// `fam`/`dir` the wire-pinned family/direction, and `drv`
-/// the runtime-selected driver behind the submit's transform (F05).
+/// the runtime-selected driver behind the submit's transform.
 /// Submit edges only: returns carry `tfm` 0 + zero metadata + empty
 /// `drv` (R2 extended: the exit run never chases — the request may be
 /// freed already).
@@ -503,7 +501,7 @@ struct NameSlot([u8; NAME_LEN]);
 /// Zero a stack name slot through volatile 8-byte stores (plain
 /// zero chains fuse into `memset` calls and break R4; volatile
 /// stores never fuse). Raw-slot writes only — sound on
-/// uninitialized slots (the spine `MaybeUninit` idiom: callers hold
+/// uninitialized slots (the `MaybeUninit` idiom: callers hold
 /// an uninit slot, zero it here, and borrow it only after). The
 /// `NameSlot` parameter (not a bare array) carries the 8-alignment
 /// the word stores need — callers cannot pass a byte-aligned buffer
@@ -1105,7 +1103,7 @@ fn emit_edge(
         loss_inc(LLOSS_RESERVE, hook);
         return;
     };
-    // Slot init through the entry deref (spine discipline): every field
+    // Slot init through the entry deref: every field
     // written before submit; zero fields via volatile stores (plain
     // zero chains fuse into `memset` calls and break R4).
     let slot: &mut MaybeUninit<LEdge> = &mut entry;
@@ -1748,7 +1746,7 @@ fn destroy_run(ctx: &FEntryContext) -> i32 {
     }
     let mem: u64 = ctx.arg(0);
     let tfm: u64 = ctx.arg(1);
-    // T07-03: the wire key is arg1 — the canonical `crypto_tfm` base
+    // The wire key is arg1 — the canonical `crypto_tfm` base
     // for EVERY family (destroy's contract, not the skcipher-only
     // frontend offset — a shash destroy can no longer misjoin
     // through a wrong word). A null/ERR `mem` kernel-returns-early,

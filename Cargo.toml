@@ -2,38 +2,31 @@
 [workspace]
 resolver = "2"
 members = ["xtask", "crates/kryprobe-abi", "crates/kryprobe-testkit", "crates/kryprobe-core", "crates/kryprobe-privilege", "crates/kryprobe-report", "crates/kryprobe-policy", "crates/kryprobe-cli", "crates/kryprobe-workload-helper"]
-# crates/bpf-spine and crates/bpf-kcrypto are excluded: the bpf-target
-# `no_std` bins never enter the host build (osslscope precedent: BPF
-# objects built separately with the pinned nightly + bpf-linker lane,
-# see docs/dependencies/pins.md in T7).
+# crates/bpf-kcrypto is excluded: `cargo xtask build --bpf` builds it with
+# another toolchain (docs/dependencies/pins.md).
 # crates/kryprobe-bpf-shared is excluded: GPL-2.0-only code shared
 # between the BPF objects and host tests (tier-2 C3 license MAJOR,
 # owner-approved option A) — a host-workspace member would inherit
 # GPL-3.0-or-later and reintroduce the incompatibility. Its
 # fmt/clippy/tests run as an explicit `xtask check` step.
-exclude = ["crates/bpf-spine", "crates/bpf-kcrypto", "crates/kryprobe-bpf-shared"]
+exclude = ["crates/bpf-kcrypto", "crates/kryprobe-bpf-shared"]
 
-# Shared package metadata (BP-L4): every member inherits via
-# `<key>.workspace = true` (enforced by `xtask check`'s manifest
-# gate). The BPF crates are workspace-excluded and keep explicit
-# fields instead (see their manifests).
+# This is the only place for the version of a release.
 [workspace.package]
-version = "0.11.0"
+# Not for crates.io. The dependencies on each other need no version for that.
+publish = false
+version = "0.12.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.100"
 
-# Shared intra-workspace deps: one version+path pin per crate (members
-# inherit via `kryprobe-*.workspace = true`). Explicit versions keep
-# `cargo deny check bans` (`wildcards = "deny"`) green — bare path deps
-# read as wildcards. Bump alongside `[workspace.package] version`.
 [workspace.dependencies]
-kryprobe-abi = { version = "0.11.0", path = "crates/kryprobe-abi" }
-kryprobe-testkit = { version = "0.11.0", path = "crates/kryprobe-testkit" }
-kryprobe-core = { version = "0.11.0", path = "crates/kryprobe-core" }
-kryprobe-privilege = { version = "0.11.0", path = "crates/kryprobe-privilege" }
-kryprobe-report = { version = "0.11.0", path = "crates/kryprobe-report" }
-kryprobe-policy = { version = "0.11.0", path = "crates/kryprobe-policy" }
+kryprobe-abi = { path = "crates/kryprobe-abi" }
+kryprobe-testkit = { path = "crates/kryprobe-testkit" }
+kryprobe-core = { path = "crates/kryprobe-core" }
+kryprobe-privilege = { path = "crates/kryprobe-privilege" }
+kryprobe-report = { path = "crates/kryprobe-report" }
+kryprobe-policy = { path = "crates/kryprobe-policy" }
 
 # Shared lint table (BP-M3): every member inherits via `[lints]
 # workspace = true`. The gate runs clippy with `-D warnings`, so

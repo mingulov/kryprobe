@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! M1 Stage 2A RED tests (gap G03): container/runtime/lifetime identities
-//! must not collapse, and unresolved identities must never promote.
-//!
-//! These tests fail against the Task01 contract (`identity_key()` returns
-//! `"unresolved"` for every container-only identity and `qualify_join()`
-//! promotes it to `Unique`) and pass after the Stage 2A identity-key fix.
+//! Different containers, runtimes and lifetimes keep different keys, and an
+//! identity without any of them is not resolved.
 
-use kryprobe_core::workload::{IdentityKey, JoinQualification, WorkloadIdentity};
+use kryprobe_core::workload::{IdentityKey, WorkloadIdentity};
 use std::collections::HashMap;
 
 const RUNTIME_A: &str = "docker://host-a/var/run/docker.sock";
@@ -26,10 +22,6 @@ fn two_full_container_ids_on_one_runtime_are_distinct() {
     assert!(a.is_resolved());
     assert!(b.is_resolved());
     assert_ne!(a.identity_keys(), b.identity_keys());
-    assert!(matches!(
-        kryprobe_core::workload::qualify_join(&[a, b]),
-        JoinQualification::Ambiguous(_)
-    ));
 }
 
 /// One container ID on two runtime instances is distinct: the ID alone is
@@ -39,31 +31,14 @@ fn one_container_id_on_two_runtimes_is_distinct() {
     let a = container(RUNTIME_A, ID_1, Some("lifetime-a"));
     let b = container(RUNTIME_B, ID_1, Some("lifetime-a"));
     assert_ne!(a.identity_keys(), b.identity_keys());
-    assert!(matches!(
-        kryprobe_core::workload::qualify_join(&[a, b]),
-        JoinQualification::Ambiguous(_)
-    ));
 }
 
-/// An unresolved identity (no established associations) can never promote
-/// to `Unique` — alone, or alongside other unresolved identities.
+/// An identity without any association is not resolved and has no key.
 #[test]
-fn unresolved_identity_cannot_promote_to_unique() {
+fn unresolved_identity_has_no_keys() {
     let none = WorkloadIdentity::none();
     assert!(!none.is_resolved());
     assert!(none.identity_keys().is_empty());
-    assert!(matches!(
-        kryprobe_core::workload::qualify_join(std::slice::from_ref(&none)),
-        JoinQualification::Unresolved
-    ));
-    assert!(matches!(
-        kryprobe_core::workload::qualify_join(&[none.clone(), none]),
-        JoinQualification::Unresolved
-    ));
-    assert!(matches!(
-        kryprobe_core::workload::qualify_join(&[]),
-        JoinQualification::None
-    ));
 }
 
 /// A container restart (same runtime + ID, new lifetime) does not inherit
@@ -86,38 +61,14 @@ fn delimiter_collision_does_not_merge() {
     let a = WorkloadIdentity::pod("cluster:a", "api", "production", "uid-c");
     let b = WorkloadIdentity::pod("cluster", "api", "production", "a:uid-c");
     assert_ne!(a.identity_keys(), b.identity_keys());
-    assert!(matches!(
-        kryprobe_core::workload::qualify_join(&[a, b]),
-        JoinQualification::Ambiguous(_)
-    ));
 }
 
-/// Compatible associations within ONE candidate stay unique: a workload
-/// known by container AND node is one identity with two facets, not a
-/// hash-bucket collision. (Round-2 G03.2 oracle.)
+/// A workload known by its container and its node has a key for each.
 #[test]
-fn compatible_associations_within_one_candidate_stay_unique() {
+fn container_and_node_are_two_keys() {
     let mut both = container(RUNTIME_A, ID_1, Some("lifetime-a"));
     both.node = Some("node-a".to_string());
     assert_eq!(both.identity_keys().len(), 2);
-    match kryprobe_core::workload::qualify_join(std::slice::from_ref(&both)) {
-        JoinQualification::Unique(identity) => {
-            assert_eq!(identity.identity_keys(), both.identity_keys());
-        }
-        other => panic!("one candidate with compatible facets must qualify unique, got {other:?}"),
-    }
-    // Two identical multi-facet candidates agree with each other.
-    match kryprobe_core::workload::qualify_join(&[both.clone(), both]) {
-        JoinQualification::Unique(_) => {}
-        other => panic!("identical candidates must qualify unique, got {other:?}"),
-    }
-    // Genuinely distinct candidates still collide.
-    let a = container(RUNTIME_A, ID_1, Some("lifetime-a"));
-    let b = container(RUNTIME_A, ID_2, Some("lifetime-b"));
-    assert!(matches!(
-        kryprobe_core::workload::qualify_join(&[a, b]),
-        JoinQualification::Ambiguous(_)
-    ));
 }
 
 /// A container-only identity (no pod) resolves on its own evidence: it is
@@ -126,10 +77,4 @@ fn compatible_associations_within_one_candidate_stay_unique() {
 fn container_only_identity_resolves_without_pod() {
     let a = container(RUNTIME_A, ID_1, Some("lifetime-a"));
     assert!(a.is_resolved());
-    match kryprobe_core::workload::qualify_join(std::slice::from_ref(&a)) {
-        JoinQualification::Unique(identity) => {
-            assert_eq!(identity.identity_keys(), a.identity_keys())
-        }
-        other => panic!("container-only identity must qualify unique, got {other:?}"),
-    }
 }

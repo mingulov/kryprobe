@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! AEAD lifecycle without ambiguous byte totals (P5/T10).
-//!
-//! Contract v2 derivation (A01–A03: direction-specific attempted vs
-//! terminal-success-qualified input/payload/AAD/tag-size metadata)
-//! plus the capture integration: failed-authsize epoch retention,
-//! unknown-authsize payload, sync/async schedule parity, and
-//! reconfiguration — all over v7 bytes through the production
-//! [`SensorCore`] ingest.
+//! AEAD requests through the production [`SensorCore`]: lengths, tag size
+//! before and after a failed or successful change, sync and async.
 
 use kryprobe_core::kcrypto::OpDirection;
 use kryprobe_core::kcrypto::Terminal;
-use kryprobe_core::kcrypto::aead::{AeadLen, derive_attempt, qualify_success};
 use kryprobe_core::kcrypto::{LifecycleFamily, RequestMeta};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::SensorCore;
 
@@ -144,86 +137,6 @@ fn configure_aead(core: &mut SensorCore, frontend: u64) {
     core.ingest_records(&records);
 }
 
-/// A01: decrypt cryptlen 1040, authsize 16, assoclen 32 → raw input
-/// 1040, payload candidate 1024, AAD 32. The tag rides inside the
-/// decrypt input, so the payload candidate subtracts it; AAD is the
-/// associated-data length, independent of the payload.
-#[test]
-fn decrypt_1040_tag16_aad32_payload1024() {
-    let attempt = derive_attempt(OpDirection::Decrypt, 1040, Some(32), Some(16));
-    assert_eq!(attempt.input, AeadLen::Known(1040));
-    assert_eq!(attempt.payload, AeadLen::Known(1024));
-    assert_eq!(attempt.aad, AeadLen::Known(32));
-    assert_eq!(attempt.tag, AeadLen::Known(16));
-    // Encrypt mirrors with the tag OUTSIDE the input: payload equals
-    // input, never input-minus-tag.
-    let enc = derive_attempt(OpDirection::Encrypt, 1024, Some(32), Some(16));
-    assert_eq!(enc.input, AeadLen::Known(1024));
-    assert_eq!(enc.payload, AeadLen::Known(1024));
-    assert_eq!(enc.aad, AeadLen::Known(32));
-    assert_eq!(enc.tag, AeadLen::Known(16));
-}
-
-/// A02: an invalid tag ends `EBADMSG` and contributes ZERO successful
-/// payload — while the ATTEMPTED payload stays 1024. Attempted bytes
-/// (submit-observed) and succeeded bytes (terminal-success-qualified)
-/// are separate populations, never one ambiguous total.
-#[test]
-fn bad_tag_does_not_add_success_bytes() {
-    let attempt = derive_attempt(OpDirection::Decrypt, 1040, Some(32), Some(16));
-    assert_eq!(attempt.payload, AeadLen::Known(1024));
-    let failed = qualify_success(&attempt, Terminal::Sync(-libc::EBADMSG));
-    assert_eq!(failed.payload, 0);
-    assert_eq!(failed.input, 0);
-    assert_eq!(failed.aad, 0);
-    // Same shape through the async schedule: a terminal callback
-    // with EBADMSG qualifies nothing either.
-    let failed_cb = qualify_success(&attempt, Terminal::Callback(-libc::EBADMSG));
-    assert_eq!(failed_cb.payload, 0);
-    // Positive control: terminal success qualifies the full attempt.
-    let ok = qualify_success(&attempt, Terminal::Sync(0));
-    assert_eq!(ok.payload, 1024);
-    assert_eq!(ok.input, 1040);
-    assert_eq!(ok.aad, 32);
-    let ok_cb = qualify_success(&attempt, Terminal::Callback(0));
-    assert_eq!(ok_cb.payload, 1024);
-    // Truthless terminals qualify nothing, never a guessed zero-as-data.
-    let unknown = qualify_success(&attempt, Terminal::Unknown);
-    assert_eq!(unknown.payload, 0);
-    assert_eq!(unknown.input, 0);
-    assert_eq!(unknown.aad, 0);
-}
-
-/// A03: short input and invalid authsize are explicit error/unknown —
-/// never a u32 underflow wrap, never a guessed zero payload. A
-/// decrypt input shorter than the tag cannot contain a payload; a
-/// missing authsize leaves the payload unknown (the tag width is
-/// unknowable, so no candidate is expressible).
-#[test]
-fn short_cryptlen_does_not_underflow() {
-    // Decrypt input shorter than the tag: input known, payload unknown.
-    let short = derive_attempt(OpDirection::Decrypt, 8, Some(32), Some(16));
-    assert_eq!(short.input, AeadLen::Known(8));
-    assert!(matches!(short.payload, AeadLen::Unknown(_)));
-    assert_eq!(short.aad, AeadLen::Known(32));
-    // Boundary: input exactly the tag length → empty payload, known zero.
-    let edge = derive_attempt(OpDirection::Decrypt, 16, Some(0), Some(16));
-    assert_eq!(edge.payload, AeadLen::Known(0));
-    // Missing authsize: payload unknown, never guessed.
-    let no_auth = derive_attempt(OpDirection::Decrypt, 1040, Some(32), None);
-    assert_eq!(no_auth.input, AeadLen::Known(1040));
-    assert!(matches!(no_auth.payload, AeadLen::Unknown(_)));
-    assert!(matches!(no_auth.tag, AeadLen::Unknown(_)));
-    // Invalid (zero) authsize: explicit unknown, never 1040-minus-0
-    // masquerading as a real payload split.
-    let zero_auth = derive_attempt(OpDirection::Decrypt, 1040, Some(32), Some(0));
-    assert!(matches!(zero_auth.payload, AeadLen::Unknown(_)));
-    // Unknown derivations qualify zero success bytes without panic.
-    let q = qualify_success(&short, Terminal::Sync(0));
-    assert_eq!(q.payload, 0);
-    assert_eq!(q.input, 8);
-}
-
 /// Contract v2 shape: the AEAD family exists, and skcipher submits
 /// carry NO AEAD extension (the extension rides AEAD submits only —
 /// a skcipher record with AEAD lengths would be a mislabeled
@@ -337,12 +250,10 @@ fn failed_authsize_retains_prior_epoch() {
     assert_eq!((aead.assoclen, aead.authsize), (Some(32), Some(16)));
 }
 
-/// Missing authsize makes the derived payload unknown: the submit
-/// chased cryptlen + assoclen but the tag-width chase was
-/// unreadable, so the record carries `authsize: None` and the
-/// derivation yields an explicit unknown — never a guessed split.
+/// A tag size that could not be read stays unknown (`None`), it is never
+/// guessed; the other lengths are kept.
 #[test]
-fn unknown_authsize_has_unknown_payload() {
+fn unreadable_authsize_stays_unknown() {
     let mut core = SensorCore::new(16, 16, 16, 8, 8, true);
     let frontend = 0xFFFF_8880_0000_1000_u64;
     configure_aead(&mut core, frontend);
@@ -375,24 +286,13 @@ fn unknown_authsize_has_unknown_payload() {
         .expect("AEAD submit carries the extension");
     assert_eq!(aead.assoclen, Some(32));
     assert_eq!(aead.authsize, None);
-    let attempt = derive_attempt(
-        done[0].meta.direction,
-        done[0].meta.cryptlen.expect("cryptlen pinned"),
-        aead.assoclen,
-        aead.authsize,
-    );
-    assert!(matches!(attempt.payload, AeadLen::Unknown(_)));
-    // Even terminal success qualifies zero payload (the split was
-    // never expressible) while the known input still qualifies.
-    let ok = qualify_success(&attempt, done[0].terminal);
-    assert_eq!((ok.input, ok.payload, ok.aad), (1040, 0, 32));
+    assert_eq!(done[0].meta.cryptlen, Some(1040));
 }
 
-/// The A01 shape end to end over sync bytes: decrypt 1040/32/16 →
-/// attempted payload 1024 qualified in full on terminal success;
-/// the EBADMSG leg qualifies zero with the attempt untouched.
+/// A decryption that succeeds and one with a bad tag: both keep their
+/// lengths, each has its own result.
 #[test]
-fn aead_decrypt_1040_flow_qualifies_success_bytes() {
+fn aead_decrypt_keeps_lengths_and_result() {
     let mut core = SensorCore::new(16, 16, 16, 8, 8, true);
     let frontend = 0xFFFF_8880_0000_1000_u64;
     configure_aead(&mut core, frontend);
@@ -440,24 +340,14 @@ fn aead_decrypt_1040_flow_qualifies_success_bytes() {
         assert_eq!(rec.meta.family, LifecycleFamily::Aead);
         assert_eq!(rec.meta.epoch, Some(1));
     }
-    let attempt_of = |rec: &kryprobe_core::kcrypto::RequestRecord| {
+    for rec in &done {
         let aead = rec.meta.aead.expect("AEAD extension");
-        derive_attempt(
-            rec.meta.direction,
-            rec.meta.cryptlen.expect("cryptlen"),
-            aead.assoclen,
-            aead.authsize,
-        )
-    };
-    // Success leg: full qualification.
+        assert_eq!(rec.meta.cryptlen, Some(1040));
+        assert_eq!((aead.assoclen, aead.authsize), (Some(32), Some(16)));
+    }
     assert_eq!(done[0].terminal, Terminal::Sync(0));
-    let ok = qualify_success(&attempt_of(&done[0]), done[0].terminal);
-    assert_eq!((ok.input, ok.payload, ok.aad), (1040, 1024, 32));
-    // Bad-tag leg: zero success, attempt intact.
+    // The bad tag keeps its lengths and its error.
     assert_eq!(done[1].terminal, Terminal::Sync(-libc::EBADMSG));
-    let failed = qualify_success(&attempt_of(&done[1]), done[1].terminal);
-    assert_eq!((failed.input, failed.payload, failed.aad), (0, 0, 0));
-    assert_eq!(attempt_of(&done[1]).payload, AeadLen::Known(1024));
 }
 
 /// Accepted async schedule parity: the same AEAD decrypt through
@@ -500,14 +390,6 @@ fn aead_async_schedule_matches_sync() {
     assert_eq!(done[0].meta.cryptlen, Some(1040));
     let aead = done[0].meta.aead.expect("AEAD extension");
     assert_eq!((aead.assoclen, aead.authsize), (Some(32), Some(16)));
-    let attempt = derive_attempt(
-        done[0].meta.direction,
-        done[0].meta.cryptlen.expect("cryptlen"),
-        aead.assoclen,
-        aead.authsize,
-    );
-    let ok = qualify_success(&attempt, done[0].terminal);
-    assert_eq!((ok.input, ok.payload, ok.aad), (1040, 1024, 32));
 }
 
 /// Reconfiguration pins the new epoch on later ops only: ops under

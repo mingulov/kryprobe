@@ -1,22 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Raw BPF spine loader: pure parse + syscall instantiate (T7c1).
+//! Loads the sensors: parses an object, creates its maps and loads its
+//! programs, each with the BTF id of the function that it observes.
 //!
-//! The load facet (`BpfLoadAuthority::load_program*` on
-//! `LocalPrivilegedAuthority`) is the only entry: it asserts the frozen
-//! [`SPINE_MAPS`] dims via [`parse_spine_object`], creates the maps,
-//! applies relocations, and loads both programs with
-//! `expected_attach_type = UPROBE_MULTI` and no BTF. Every fallible BPF
-//! step reports stage + errno. The syscall half (`instantiate`,
-//! `mapcreate`, `progload`) is crate-private.
-//!
-//! Micro-borrow: fail-closed raw loader incl. frozen dims + symbolic
-//! map-fd fixups (osslscope loader-prepare pattern, reimplemented).
-//!
-//! K1 adds a second, independent load path for fexit/kcrypto objects
-//! ([`parse_kcrypto_object`], [`load_kcrypto`]): `fexit/*` sections,
-//! at most 64 programs, optional `.text`, the frozen [`KCRYPTO_MAPS`] dims,
-//! `TRACING`/`FEXIT` loads with per-prog `attach_btf_id` (R1), and a
-//! dot-free pin gate (R3). The spine path above is byte-identical.
+//! Sections and map sizes must be the expected ones ([`KCRYPTO_MAPS`]). A
+//! program without its function in this kernel is left out; every failure
+//! names its stage and the errno.
 
 pub(crate) mod instantiate;
 pub(crate) mod kfunc;
@@ -24,12 +12,9 @@ pub(crate) mod mapcreate;
 pub mod parse;
 pub(crate) mod progload;
 
-pub use instantiate::{
-    CallbackLoad, check_pin_name, load_kcrypto, load_kcrypto_as, load_lifecycle, pin_fd,
-};
+pub use instantiate::{CallbackLoad, load_kcrypto, load_kcrypto_as, load_lifecycle};
 pub use parse::{
-    BpfInsn, MapReloc, ParsedKcrypto, ParsedSpine, insns_to_bytes, parse_kcrypto_object,
-    parse_spine_object, valid_kcrypto_dims, valid_kcrypto_section,
+    BpfInsn, MapReloc, ParsedKcrypto, insns_to_bytes, parse_kcrypto_object, valid_kcrypto_section,
 };
 
 use crate::fd::OwnedFd;
@@ -39,9 +24,8 @@ use kryprobe_abi::kcrypto_agg::{
 };
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS, KCTX_MAX_ENTRIES};
 use kryprobe_abi::kcrypto_library::{KLIBFN_MAX, LibraryFunction};
-use kryprobe_core::ProgramId;
 
-/// Frozen dims of one spine map (ground truth: the built object).
+/// Type and sizes of one map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapDims {
     /// BPF map type id.
@@ -54,80 +38,14 @@ pub struct MapDims {
     pub max_entries: u32,
 }
 
-/// Frozen spine maps, in creation order. Asserted against the object.
-pub const SPINE_MAPS: &[(&str, MapDims)] = &[
-    (
-        "CONFIG",
-        MapDims {
-            map_type: 2,
-            key_size: 4,
-            value_size: 8,
-            max_entries: 2,
-        },
-    ),
-    (
-        "START",
-        MapDims {
-            map_type: 2,
-            key_size: 4,
-            value_size: 8,
-            max_entries: 1,
-        },
-    ),
-    (
-        "COUNT",
-        MapDims {
-            map_type: 6,
-            key_size: 4,
-            value_size: 8,
-            max_entries: 64,
-        },
-    ),
-    (
-        "EVENTS",
-        MapDims {
-            map_type: 27,
-            key_size: 0,
-            value_size: 0,
-            max_entries: 262_144,
-        },
-    ),
-    (
-        "LOSS",
-        MapDims {
-            map_type: 6,
-            key_size: 4,
-            value_size: 8,
-            max_entries: 3,
-        },
-    ),
-];
-
 /// Frozen kcrypto maps, in creation order. Asserted against the object.
-///
-/// The exact Task-2 contract (`KConfig` 124B per C2 + the K4-fix3
-/// `shash_base` word + the D3 `akcipher_base` word + the
-/// `type_tfmsize_off` word + the K5 attribution tail + the ctx-v1
-/// lifetime pair + the R4-M1 scan-bounds pair + the v0.5.0 P2/P3
-/// AEAD-length/frontend-base tail, `KAgg` 260B, `VAgg` 120B —
-/// `planning/kryprobe-phaseK1-sensor-plan.md` Task 2) plus the four K5
-/// attribution maps (`KWHO`/`KSTACK`/`KERR`/`KPARAMS` —
-/// `planning/kryprobe-phaseK5-attribution-token-design.md` §2.1) plus
-/// the v0.5.0 P2 `KKEYLEN` setkey-length map plus
-/// the fix-wave `KDROPS` pre-`KTOT` site counters (G-C1) plus the five
-/// ctx-v1 maps (`KCTX`/`KCTX_DROPS`/`KCTLCLOSED`/`KCTXOVF`/`KCTLCOUNT`
-/// — ADR-0008/ADR-0009, `VCtx` 112B with the v0.5.0 P3 AEAD tail)
-/// plus the F02 `KATTRLOSS` WHO-loss flag
-/// (BPF2: loss indication independent of `KIDN` capacity) plus the
-/// tier-2 C5 `KQSKIP` queued-omission counter;
-/// names dot-free per R3 (`evidence/k0/P1-attach-matrix.txt`).
 pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
     (
         "KCFG",
         MapDims {
             map_type: 2,
             key_size: 4,
-            value_size: 132,
+            value_size: 112,
             max_entries: 1,
         },
     ),
@@ -191,15 +109,6 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             map_type: 1,
             key_size: 8,
             value_size: 4,
-            max_entries: KAGG_MAX_ENTRIES,
-        },
-    ),
-    (
-        "KPARAMS",
-        MapDims {
-            map_type: 1,
-            key_size: 8,
-            value_size: 16,
             max_entries: KAGG_MAX_ENTRIES,
         },
     ),
@@ -496,13 +405,6 @@ pub enum LoaderError {
         /// Rejection reason.
         reason: String,
     },
-    /// Program id refused by the load-facet allowlist: a forbidden
-    /// program, NOT a corrupt object (X16). Callers map this to exit 4
-    /// / `Denied`, never to a corruption bucket.
-    NotAllowed {
-        /// Refused program id.
-        id: ProgramId,
-    },
     /// Map dims disagree with the frozen ground truth.
     DimMismatch {
         /// Offending map name.
@@ -558,11 +460,10 @@ impl std::fmt::Display for LoaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io { stage, detail } => write!(f, "loader I/O at {stage}: {detail}"),
-            Self::BadObject { reason } => write!(f, "bad spine object: {reason}"),
-            Self::NotAllowed { id } => {
-                write!(f, "program {id:?} not in approved allowlist")
+            Self::BadObject { reason } => write!(f, "bad sensor object: {reason}"),
+            Self::DimMismatch { name } => {
+                write!(f, "map '{name}' has another type or size than expected")
             }
-            Self::DimMismatch { name } => write!(f, "map '{name}' dims mismatch frozen SPINE_MAPS"),
             Self::UnsupportedMap { name } => write!(f, "object has unknown map '{name}'"),
             Self::DuplicateMap { name } => write!(f, "object defines map '{name}' twice"),
             Self::MapFailed { stage, errno } => {
@@ -589,39 +490,6 @@ impl std::fmt::Display for LoaderError {
 
 impl std::error::Error for LoaderError {}
 
-/// Loaded spine maps, one RAII fd per map.
-#[derive(Debug)]
-pub struct SpineMaps {
-    /// CONFIG map handle.
-    pub config: OwnedFd,
-    /// START map handle.
-    pub start: OwnedFd,
-    /// COUNT map handle.
-    pub count: OwnedFd,
-    /// EVENTS map handle.
-    pub events: OwnedFd,
-    /// LOSS map handle.
-    pub loss: OwnedFd,
-}
-
-/// Loaded spine programs: entry + return.
-#[derive(Debug)]
-pub struct SpineProgs {
-    /// Entry probe program handle.
-    pub entry: OwnedFd,
-    /// Return probe program handle.
-    pub ret: OwnedFd,
-}
-
-/// Fully loaded spine: maps + programs, all RAII-owned.
-#[derive(Debug)]
-pub struct LoadedSpine {
-    /// Loaded spine maps.
-    pub maps: SpineMaps,
-    /// Loaded spine programs.
-    pub progs: SpineProgs,
-}
-
 /// Loaded kcrypto maps, one RAII fd per map (K1 Task 1 five + K5
 /// Task 3 attribution four — [`snapshot_who`](crate::kcrypto_backend::snapshot_who)
 /// reads the tail; dropping them here would close userspace's only
@@ -644,8 +512,6 @@ pub struct KcryptoMaps {
     pub stack: OwnedFd,
     /// `KERR` (first errno per row hash).
     pub err: OwnedFd,
-    /// `KPARAMS` (crypto params per row hash).
-    pub params: OwnedFd,
     /// `KKEYLEN` (v0.5.0 P2 setkey-length state per identity hash).
     pub keylen: OwnedFd,
     /// `KKEYAT` (where a driver keeps the length of a key, per row hash).
@@ -747,7 +613,7 @@ pub struct LifecycleMaps {
 /// pairs (sections, not bare names: the attach dispatch routes on
 /// the `fentry/`/`fexit/` prefix each program was parsed from).
 ///
-/// No `try_clone` by design (T06): the sensor has exactly one owner.
+/// No `try_clone` by design: the sensor has exactly one owner.
 /// The live-tick duplication (H1(b) pattern) arrives with the T08
 /// backend wiring, alongside its first user.
 #[derive(Debug)]
@@ -758,12 +624,12 @@ pub struct LoadedLifecycle {
     pub progs: Vec<(String, OwnedFd)>,
 }
 
-/// Per-point load outcome (K1 Task 1; the plan's Self-Review pre-authorizes
-/// this return extension: `load_kcrypto` takes attach ids and returns
-/// per-point outcomes). A missing point degrades its op, never fails the
-/// load: the load succeeds iff at least one program loads. Attach-level
-/// attached/unsupported/missing arrives with the attach wiring (Task 3/K2),
-/// which maps `Loaded` forward; `Missing`/`Unsupported` already degrade.
+/// Per-point load outcome (the plan's Self-Review pre-authorizes this return
+/// extension: `load_kcrypto` takes attach ids and returns per-point outcomes).
+/// A missing point degrades its op, never fails the load: the load succeeds iff
+/// at least one program loads. Attach-level attached/unsupported/missing
+/// arrives with the attach wiring (Task 3/K2), which maps `Loaded` forward;
+/// `Missing`/`Unsupported` already degrade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointStatus {
     /// Program loaded with its `attach_btf_id`, ready to attach.
@@ -792,16 +658,6 @@ impl PointStatus {
         match self {
             Self::Loaded { name } | Self::Missing { name } | Self::Unsupported { name, .. } => name,
         }
-    }
-}
-
-/// 8-alignment precondition for record buffers (abi `split_header` rule).
-pub fn check_record_align(bytes: &[u8]) -> Result<(), LoaderError> {
-    let addr = bytes.as_ptr() as usize;
-    if addr.is_multiple_of(8) {
-        Ok(())
-    } else {
-        Err(LoaderError::MisalignedRecord { misalign: addr % 8 })
     }
 }
 

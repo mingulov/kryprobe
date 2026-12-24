@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Lifecycle sensor: one owner, one drain, one terminal ledger (T06).
+//! Lifecycle sensor: one owner, one drain, one terminal ledger.
 //!
 //! [`SensorCore`] is the pure ingest path (ring records → decode →
 //! reducer → completed records), unit-tested without privilege.
@@ -246,10 +246,10 @@ fn ring_max() -> usize {
         .expect("manifest carries LRING")
 }
 
-/// Fold the 80 per-(class, hook) `LLOSS` lanes into 5 per-class
-/// totals (round-7 W7: one lane per hook per class, since an
-/// interrupt can run a different program on the same CPU mid-bump).
-/// Saturating — a saturated lane must not wrap the ledger.
+/// Fold the 80 per-(class, hook) `LLOSS` lanes into 5 per-class totals (one
+/// lane per hook per class, since an interrupt can run a different program on
+/// the same CPU mid-bump). Saturating — a saturated lane must not wrap the
+/// ledger.
 #[must_use]
 pub fn fold_loss_lanes(lanes: [u64; LLOSS_ENTRIES as usize]) -> [u64; 5] {
     let mut out = [0u64; 5];
@@ -716,13 +716,12 @@ impl SensorCore {
         self.retain(done);
     }
 
-    /// Drain pending truthless into retention (stop-the-world; see
-    /// reducer `finish`). Returns nothing by design: the take below is
-    /// the ONE read path — a finish that both returned and retained
-    /// double-surfaced every reconciled record (round-3 async canary).
-    /// Transform attempts finalize alongside (T07-06: dangling
-    /// destroys mark their still-live bound generation ambiguous —
-    /// the ledger's `tfm_stats` carries the whole close account).
+    /// Drain pending truthless into retention (stop-the-world; see reducer
+    /// `finish`). Returns nothing by design: the take below is the ONE read
+    /// path — a finish that both returned and retained double-surfaced every
+    /// reconciled record. Transform attempts finalize alongside (T07-06:
+    /// dangling destroys mark their still-live bound generation ambiguous — the
+    /// ledger's `tfm_stats` carries the whole close account).
     pub fn finish(&mut self, stop_ns: u64) {
         let done = self.reducer.finish(stop_ns);
         self.retain(done);
@@ -964,19 +963,6 @@ impl LifecycleSensor {
         ))
     }
 
-    /// Current lifecycle state (M1 protocol position).
-    #[must_use]
-    pub fn sensor_state(&self) -> SensorState {
-        self.state
-    }
-
-    /// Pre-arm identity baseline (M2 receipts: kernel prog/map/link
-    /// ids; the H4 exclusion matches foreign links against these).
-    #[must_use]
-    pub fn baseline_identity(&self) -> &SensorIdentity {
-        &self.baseline
-    }
-
     /// Drain once: walk newly produced records (at most `budget`
     /// visits), ingest them, advance the consumer. Live walk (H1: no
     /// snapshot, no per-drain alloc) + [`SensorCore::ingest_records`];
@@ -1069,7 +1055,7 @@ impl LifecycleSensor {
         }
         let miss_current =
             snapshot_prog_misses(&self.configured.loaded).map_err(LedgerError::Misses)?;
-        // T07-09: the bring-up snapshot outcome reaches the
+        // The bring-up snapshot outcome reaches the
         // terminal ledger via the shared projection (same arms the
         // sensor test pins — available inventory vs an explicit
         // unavailable reason).
@@ -1089,13 +1075,6 @@ impl LifecycleSensor {
                 },
             )
             .map_err(LedgerError::Misses)
-    }
-
-    /// Ring positions `(consumer, producer)` for stage receipts (M2:
-    /// arm/drains/disarm ring-position snapshots).
-    #[must_use]
-    pub fn ring_positions(&self) -> (u64, u64) {
-        (self.consumer, self.area.producer())
     }
 
     /// Wait for new ring activity while retaining the sensor's sole
@@ -1228,7 +1207,7 @@ impl LifecycleSensor {
         Ok(self.drain_quiet_impl(false)?.0)
     }
 
-    /// Close drain with the raw transport tapped (T07-R3-04): the
+    /// Close drain with the raw transport tapped: the
     /// same quieting walk as [`Self::drain_quiet`], PLUS the walked
     /// record bytes (pre-decode — including decoder-refused
     /// records). The privacy lane test scans these WITH the

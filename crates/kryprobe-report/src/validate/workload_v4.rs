@@ -102,9 +102,8 @@ pub fn validate_bytes(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Whether one wire `(family, op)` can appear in a
-/// lifecycle-boundary row: skcipher (1) / AEAD (2)
-/// encrypt (3) / decrypt (4) requests only (tier-2 U1; twinned
+/// Whether one wire `(family, op)` can appear in a lifecycle-boundary row:
+/// skcipher (1) / AEAD (2) encrypt (3) / decrypt (4) requests only (twinned
 /// with the assembly check and the `kryprobe-abi` KAGG words).
 fn lifecycle_capable(family: u64, op: u64) -> bool {
     matches!(family, 1 | 2) && matches!(op, 3 | 4)
@@ -339,12 +338,11 @@ fn validate_workload_shape(payload: &Value, final_route: bool) -> Vec<V2Finding>
     {
         findings.push(bad_shape("boundary", "\"api_return\"|\"lifecycle\""));
     }
-    // Tier-2 U1 coherence: profile pairs with boundary exactly
-    // (`api-returns`↔`api_return`, `request-lifecycle`↔
-    // `lifecycle`) — API-return counts must never replay as
-    // lifecycle evidence under a relabeled boundary. Only a
-    // declared boundary word and a string profile participate;
-    // missing/mistyped fields stay the v3 subset's finding below.
+    // Coherence: profile pairs with boundary exactly
+    // (`api-returns`↔`api_return`, `request-lifecycle`↔ `lifecycle`) —
+    // API-return counts must never replay as lifecycle evidence under a
+    // relabeled boundary. Only a declared boundary word and a string profile
+    // participate; missing/mistyped fields stay the v3 subset's finding below.
     let boundary_word = obj.get("boundary").and_then(Value::as_str);
     match (boundary_word, obj.get("profile").and_then(Value::as_str)) {
         (Some("lifecycle"), Some(profile)) if profile != "request-lifecycle" => {
@@ -355,12 +353,11 @@ fn validate_workload_shape(payload: &Value, final_route: bool) -> Vec<V2Finding>
         }
         _ => {}
     }
-    // Tier-2 U1 operation restriction: under the lifecycle
-    // boundary every row's resolved native identity must be a
-    // skcipher/AEAD request (the only records that sensor
-    // produces). API-return-only operations (RNG reset, alloc,
-    // hash chain, akcipher) refuse — inline or via dictionary
-    // reference alike. Unresolvable rows stay the v3 finding.
+    // Operation restriction: under the lifecycle boundary every row's resolved
+    // native identity must be a skcipher/AEAD request (the only records that
+    // sensor produces). API-return-only operations (RNG reset, alloc, hash
+    // chain, akcipher) refuse — inline or via dictionary reference alike.
+    // Unresolvable rows stay the v3 finding.
     let mut dictionary: HashMap<&str, (u64, u64)> = HashMap::new();
     if let Some(entries) = obj.get("dictionary").and_then(Value::as_array) {
         for entry in entries {

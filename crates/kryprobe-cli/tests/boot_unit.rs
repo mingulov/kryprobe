@@ -217,8 +217,8 @@ fn boot_arg_validation() {
         // An apostrophe quotes correctly but PID 1 rejects the unit
         // at load — usage, not an unloadable file.
         vec!["boot", "units", "--prefix", "/opt/o'brien"],
-        // Fix 7'': `"` (proven bad-setting live) and `\`
-        // (verify-fatal) share the apostrophe fate — usage too.
+        // `"` (proven bad-setting live) and `\` (verify-fatal) share the
+        // apostrophe fate — usage too.
         vec!["boot", "units", "--prefix", "/opt/a\"b"],
         vec!["boot", "units", "--prefix", "/opt/a\\b"],
         vec!["boot", "units", "--prefix", "/a", "--prefix", "/b"],
@@ -287,121 +287,6 @@ fn capture_without_capabilities_refuses_closed_with_handoff() {
     assert!(
         stderr.contains("systemd is not informed") || stderr.contains("systemd is informed"),
         "ordering released exactly once: {stderr}"
-    );
-}
-
-#[test]
-fn capture_induction_stall_flows_from_env() {
-    // Fix 4(a) plumbing: the induction-only stall var flows through
-    // `boot capture` into the leg (the missing-token shape keeps its
-    // exit 4 — the stall precedes the typed refusal and notes loudly).
-    let dir = scratch("capture-stall");
-    let run = dir.path().join("run");
-    let store = dir.path().join("store");
-    let out = kryprobe()
-        .args([
-            "boot",
-            "capture",
-            "--run-root",
-            &run.to_string_lossy(),
-            "--store-root",
-            &store.to_string_lossy(),
-            "--boot-id",
-            BOOT_ID,
-            "--duration",
-            "2",
-        ])
-        .env("KRYPROBE_BOOT_INDUCTION_STALL_MS", "50")
-        .output()
-        .expect("spawn");
-    assert_eq!(
-        out.status.code(),
-        Some(4),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("induction stall"), "{stderr}");
-    assert!(run.join(BOOT_ID).join("started_ns").is_file());
-}
-
-#[test]
-fn capture_malformed_induction_stall_is_usage() {
-    // Fix 4(a): a malformed stall value is operator input error (exit
-    // 2, like a malformed boot id) — never a silent no-stall leg.
-    let dir = scratch("capture-stall-bad");
-    // (Empty follows the `BOOT_ENV_*` convention — empty means unset,
-    // not malformed — so it is not in this list.)
-    for bad in [
-        "abc",
-        "0",
-        "-5",
-        "50 ",
-        "3600001",
-        "99999999999999999999999",
-    ] {
-        let out = kryprobe()
-            .args([
-                "boot",
-                "capture",
-                "--run-root",
-                &dir.path().join("run").to_string_lossy(),
-                "--store-root",
-                &dir.path().join("store").to_string_lossy(),
-                "--boot-id",
-                BOOT_ID,
-                "--duration",
-                "2",
-            ])
-            .env("KRYPROBE_BOOT_INDUCTION_STALL_MS", bad)
-            .output()
-            .expect("spawn");
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "{bad:?} is usage: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-}
-
-#[test]
-fn capture_non_utf8_induction_stall_is_usage() {
-    // RR4 minor 4: a non-UTF-8 stall value mapped to absence (a silent
-    // no-stall leg). Post-fix it is operator input error (exit 2)
-    // before anything is written.
-    use std::os::unix::ffi::OsStrExt;
-    let dir = scratch("capture-stall-nonutf8");
-    let run = dir.path().join("run");
-    let store = dir.path().join("store");
-    let out = kryprobe()
-        .args([
-            "boot",
-            "capture",
-            "--run-root",
-            &run.to_string_lossy(),
-            "--store-root",
-            &store.to_string_lossy(),
-            "--boot-id",
-            BOOT_ID,
-            "--duration",
-            "2",
-        ])
-        .env(
-            "KRYPROBE_BOOT_INDUCTION_STALL_MS",
-            std::ffi::OsStr::from_bytes(b"\xff\xfe"),
-        )
-        .output()
-        .expect("spawn");
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "non-UTF-8 stall is usage: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !run.join(BOOT_ID).exists(),
-        "nothing is written before the usage refusal"
     );
 }
 

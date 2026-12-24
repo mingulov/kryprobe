@@ -224,18 +224,15 @@ impl<'a> Btf<'a> {
         Err(bad("wrapper chase exceeds the descent cap".to_owned()))
     }
 
-    /// Validate that `name`'s prototype is EXACTLY the qualified
-    /// sensor read — `int (struct <expected> *)` — and return its
-    /// `FUNC` id plus the chased STRUCT pointee id (round-1
-    /// sol-M2/astra-M2, hardened round-2 sol-M4/astra-M7, T07-R4-N2
-    /// root binding): exactly one argument, arg0 a pointer (after
-    /// qualifier chase) to STRUCT `expected` (`skcipher_request` on
-    /// the skcipher op sites, `aead_request` on the P5 AEAD op
-    /// sites), return a signed 32-bit INT at offset 0. Any signature
-    /// drift refuses startup rather than mis-keying the join or
-    /// misreading the status. Corrupt images stay
-    /// [`BtfError::BadBtf`]; well-formed but incompatible prototypes
-    /// are [`BtfError::BadPrototype`].
+    /// Validate that `name`'s prototype is EXACTLY the qualified sensor read —
+    /// `int (struct <expected> *)` — and return its `FUNC` id plus the chased
+    /// STRUCT pointee id: exactly one argument, arg0 a pointer (after qualifier
+    /// chase) to STRUCT `expected` (`skcipher_request` on the skcipher op
+    /// sites, `aead_request` on the P5 AEAD op sites), return a signed 32-bit
+    /// INT at offset 0. Any signature drift refuses startup rather than
+    /// mis-keying the join or misreading the status. Corrupt images stay
+    /// [`BtfError::BadBtf`]; well-formed but incompatible prototypes are
+    /// [`BtfError::BadPrototype`].
     pub(crate) fn lifecycle_proto_id(
         &self,
         name: &str,
@@ -320,23 +317,18 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
-    /// Prove the arg0 name leaf both alloc validators read
-    /// (tier-2 C4 BLOCKER, name leg tier-2 C5 BLOCKER): the BPF
-    /// copies a NUL-terminated name through this pointer, so the
-    /// leaf must be a plain `char` — KIND_INT, 1 byte, a full
-    /// eight-bit value at bit offset zero, encoding
-    /// signed-or-unsigned (the observed set: host BTF emits
-    /// encoding none, el9 emits SIGNED), NAMED `char` (all four
-    /// BTF images name it so — a same-shape `unsigned char`
-    /// leaf is a different declared type and refuses). A
-    /// same-width non-string leaf (`_Bool`, bitfield) refuses:
-    /// such an object holds no NUL-terminated string, so the
-    /// copy would over-read past it. `pointee_id` is the
-    /// already-chased arg0 pointee (qualifiers and typedefs
-    /// resolved — the name pins the resolved leaf);
-    /// `proto_name` names the refused prototype. Corrupt images
-    /// stay [`BtfError::BadBtf`]; well-formed but incompatible
-    /// leaves are [`BtfError::BadPrototype`].
+    /// Prove the arg0 name leaf both alloc validators read: the BPF copies a
+    /// NUL-terminated name through this pointer, so the leaf must be a plain
+    /// `char` — KIND_INT, 1 byte, a full eight-bit value at bit offset zero,
+    /// encoding signed-or-unsigned (the observed set: host BTF emits encoding
+    /// none, el9 emits SIGNED), NAMED `char` (all four BTF images name it so —
+    /// a same-shape `unsigned char` leaf is a different declared type and
+    /// refuses). A same-width non-string leaf (`_Bool`, bitfield) refuses: such
+    /// an object holds no NUL-terminated string, so the copy would over-read
+    /// past it. `pointee_id` is the already-chased arg0 pointee (qualifiers and
+    /// typedefs resolved — the name pins the resolved leaf); `proto_name` names
+    /// the refused prototype. Corrupt images stay [`BtfError::BadBtf`];
+    /// well-formed but incompatible leaves are [`BtfError::BadPrototype`].
     fn prove_char_leaf(&self, pointee_id: u32, proto_name: &str) -> Result<(), BtfError> {
         let bad_proto = |reason: String| BtfError::BadPrototype {
             name: proto_name.to_owned(),
@@ -367,9 +359,8 @@ impl<'a> Btf<'a> {
                 "arg0 pointee INT encoding is {encoding:#x}, not plain char (signed/unsigned only)"
             )));
         }
-        // Name leg (tier-2 C5 BLOCKER): the resolved leaf must
-        // be NAMED `char` — shape alone admits `unsigned char`,
-        // a different declared type. Runs last so the
+        // Name leg: the resolved leaf must be NAMED `char` — shape alone admits
+        // `unsigned char`, a different declared type. Runs last so the
         // value-shape pins keep their reasons.
         if !self.name_is(pointee, "char")? {
             let actual = String::from_utf8_lossy(self.str_at(pointee.name_off)?);
@@ -537,19 +528,15 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
-    /// FUNC id of `crypto_alloc_tfm_node` proven to carry the
-    /// ROW reads the aggregate fexit performs (tier-2 C3
-    /// BLOCKER): exactly 5 arguments, arg0 a pointer (after
-    /// qualifier chase) at a plain-`char` leaf
-    /// ([`Btf::prove_char_leaf`] — the requested-name copy reads
-    /// a NUL-terminated string, tier-2 C4 BLOCKER), and a pointer
-    /// return of ANY
-    /// pointee (the `ERR_PTR` classification is an address-range
-    /// check — the pointee only matters to the chase). FUNC-name
-    /// presence alone must not admit the point: a drifted arg0
-    /// or return would mislabel or misclassify every alloc row.
-    /// Fail-closed at bring-up (the caller refuses the session);
-    /// the enrichment shape (arg1, `void *` return) stays
+    /// FUNC id of `crypto_alloc_tfm_node` proven to carry the ROW reads the
+    /// aggregate fexit performs: exactly 5 arguments, arg0 a pointer (after
+    /// qualifier chase) at a plain-`char` leaf ([`Btf::prove_char_leaf`] — the
+    /// requested-name copy reads a NUL-terminated string), and a pointer return
+    /// of ANY pointee (the `ERR_PTR` classification is an address-range check —
+    /// the pointee only matters to the chase). FUNC-name presence alone must
+    /// not admit the point: a drifted arg0 or return would mislabel or
+    /// misclassify every alloc row. Fail-closed at bring-up (the caller refuses
+    /// the session); the enrichment shape (arg1, `void *` return) stays
     /// fail-soft in [`Btf::alloc_tfm_node_proto_id`].
     pub(crate) fn alloc_row_proto_id(&self) -> Result<u32, BtfError> {
         let name = "crypto_alloc_tfm_node";
@@ -574,8 +561,8 @@ impl<'a> Btf<'a> {
                 proto.vlen
             )));
         }
-        // arg0: requested-name pointer (NUL-terminated string
-        // copy — plain-`char` leaf, tier-2 C4 BLOCKER).
+        // arg0: requested-name pointer (NUL-terminated string copy —
+        // plain-`char` leaf).
         let arg0 = read_u32(self.bytes, proto.aux_at + 4, "proto arg0 type")?;
         let ptr = self.rec(self.chase_wrappers(arg0)?)?;
         if ptr.kind != KIND_PTR {
@@ -583,8 +570,7 @@ impl<'a> Btf<'a> {
         }
         self.prove_char_leaf(self.chase_wrappers(ptr.size_or_type)?, name)?;
         // Return: any pointer (the row classifies `ERR_PTR` by
-        // address range — a `struct crypto_tfm *` return rows
-        // fine; only the `+tfmsize` chase needs `void *`).
+        // address range).
         let ret = proto.size_or_type;
         if ret == 0 {
             return Err(bad_proto("return is VOID, not a pointer".to_owned()));
@@ -592,60 +578,6 @@ impl<'a> Btf<'a> {
         let rec = self.rec(self.chase_wrappers(ret)?)?;
         if rec.kind != KIND_PTR {
             return Err(bad_proto("return is not a pointer".to_owned()));
-        }
-        Ok(id)
-    }
-
-    /// FUNC id of `crypto_alloc_tfm_node` proven to be the exact
-    /// allocation shape `void *(const char *, const struct
-    /// crypto_type *, u32, u32, int)` (params provenance for the
-    /// D3 `frontend->tfmsize` chase): the row shape above, PLUS
-    /// arg1 a pointer at STRUCT `crypto_type` bound to the SAME
-    /// first definition the `tfmsize` offset resolves from
-    /// (R2-M1: a rival same-named STRUCT refuses), and a `void *`
-    /// return (BTF void is id 0 — a `struct crypto_tfm *` return
-    /// would hand the chase an already-adjusted address). Args
-    /// 2-4 (`type`, `mask`, `node`) are unread by the BPF and
-    /// unpinned beyond the arity gate. A drifted shape fails the
-    /// params group (fail-soft: rows flow, params omitted), never
-    /// the bring-up.
-    pub(crate) fn alloc_tfm_node_proto_id(&self) -> Result<u32, BtfError> {
-        let name = "crypto_alloc_tfm_node";
-        let bad_proto = |reason: String| BtfError::BadPrototype {
-            name: name.to_owned(),
-            reason,
-        };
-        // Row shape first (identical reasons — the enrichment
-        // proof implies the row proof).
-        let id = self.alloc_row_proto_id()?;
-        let target = self.rec(id)?.size_or_type;
-        let proto = self.rec(target)?;
-        // arg1: frontend pointer at THE `crypto_type` (the same
-        // first definition `member_u32_in` binds `tfmsize`
-        // from — id equality is the R2-M1 rival check).
-        let ctype_entry = self.find_struct("crypto_type")?;
-        let arg1 = read_u32(self.bytes, proto.aux_at + 12, "proto arg1 type")?;
-        let frontend = self.rec(self.chase_wrappers(arg1)?)?;
-        if frontend.kind != KIND_PTR {
-            return Err(bad_proto("arg1 is not a pointer".to_owned()));
-        }
-        let frontend_id = self.chase_wrappers(frontend.size_or_type)?;
-        if frontend_id != ctype_entry {
-            return Err(bad_proto(
-                "arg1 does not point at STRUCT crypto_type".to_owned(),
-            ));
-        }
-        // Return: the `void *` mem base (tier-2 C2: a bare
-        // pointer check would accept a `struct crypto_tfm *`
-        // return — an already-adjusted address the `+tfmsize`
-        // chase would corrupt. BTF void is always id 0, so the
-        // kernel-exact shape is one comparison). The row proof
-        // above already established POINTER; only the pointee is
-        // new here.
-        let ret = proto.size_or_type;
-        let rec = self.rec(self.chase_wrappers(ret)?)?;
-        if rec.size_or_type != 0 {
-            return Err(bad_proto("return is not a void pointer".to_owned()));
         }
         Ok(id)
     }
@@ -751,10 +683,9 @@ impl<'a> Btf<'a> {
                     "arg2 length INT has bit offset {offset}, not 0"
                 )));
             }
-            // Twin of the akcipher `slen` rule (tier-2 MINOR): the
-            // kernel word is `unsigned int` and the BPF adds the low
-            // word as an unsigned byte count — a SIGNED word would
-            // charge a negative length as ~4G bytes.
+            // Twin of the akcipher `slen` rule: the kernel word is `unsigned
+            // int` and the BPF adds the low word as an unsigned byte count — a
+            // SIGNED word would charge a negative length as ~4G bytes.
             let encoding = (data >> 24) & 0x0f;
             if encoding != 0 {
                 return Err(bad_proto(format!(
@@ -766,22 +697,20 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
-    /// FUNC id of an akcipher sync route hook proven against the
-    /// shape its fexit program reads: exactly 5 arguments —
-    /// `(tfm, src, slen, dst, dlen)` — with `arg0` a pointer at
-    /// STRUCT `crypto_akcipher` (the chase root; the R2-M1 bound
-    /// check in [`Btf::route_proto_id`] compares this pointee
-    /// against the entry def), `arg1`/`arg3` pointers (the BPF
-    /// never dereferences the buffers, so their targets stay
-    /// unpinned), `arg2`/`arg4` exact 32-bit UNSIGNED length words
-    /// at bit offset 0 (the BPF adds the low word as an unsigned
-    /// byte count — R2-M2 — so a signed word is drift), and a
-    /// signed 32-bit int return ([`Btf::int_return_exact`]).
-    /// The `crypto_akcipher.base` link offset is NOT proven here:
-    /// the route resolver gates these hooks on the link proof
-    /// (`akcipher_base_from_btf` in btf_resolve.rs — tier-2 MAJOR#2
-    /// moved it out of the fail-closed aggregate into route scope),
-    /// so this validator proves the prototype only.
+    /// FUNC id of an akcipher sync route hook proven against the shape its
+    /// fexit program reads: exactly 5 arguments — `(tfm, src, slen, dst, dlen)`
+    /// — with `arg0` a pointer at STRUCT `crypto_akcipher` (the chase root; the
+    /// R2-M1 bound check in [`Btf::route_proto_id`] compares this pointee
+    /// against the entry def), `arg1`/`arg3` pointers (the BPF never
+    /// dereferences the buffers, so their targets stay unpinned), `arg2`/`arg4`
+    /// exact 32-bit UNSIGNED length words at bit offset 0 (the BPF adds the low
+    /// word as an unsigned byte count so a signed word is drift), and a signed
+    /// 32-bit int return ([`Btf::int_return_exact`]). The
+    /// `crypto_akcipher.base` link offset is NOT proven here: the route
+    /// resolver gates these hooks on the link proof (`akcipher_base_from_btf`
+    /// in btf_resolve.rs — tier-2 MAJOR#2 moved it out of the fail-closed
+    /// aggregate into route scope), so this validator proves the prototype
+    /// only.
     pub(crate) fn akcipher_sync_proto_id(&self, name: &str) -> Result<(u32, u32), BtfError> {
         let bad_proto = |reason: String| BtfError::BadPrototype {
             name: name.to_owned(),
@@ -859,10 +788,9 @@ impl<'a> Btf<'a> {
                     "{what} INT has bit offset {offset}, not 0"
                 )));
             }
-            // Tier-2 MINOR: the kernel words are `unsigned int`
-            // (encoding 0) and the BPF adds the low word as an
-            // unsigned byte count — a SIGNED word would charge a
-            // negative length as ~4G bytes.
+            // The kernel words are `unsigned int` (encoding 0) and the BPF adds
+            // the low word as an unsigned byte count — a SIGNED word would
+            // charge a negative length as ~4G bytes.
             let encoding = (data >> 24) & 0x0f;
             if encoding != 0 {
                 return Err(bad_proto(format!(
@@ -874,23 +802,19 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
-    /// FUNC id of `crypto_rng_reset` proven against the shape its
-    /// fexit program reads (v0.5.0 Issue 5): exactly 3 arguments —
-    /// `(tfm, seed, slen)` — with `arg0` a pointer at STRUCT
-    /// `crypto_rng` (the chase root; the R2-M1 bound check in
-    /// [`Btf::route_proto_id`] compares this pointee against the
-    /// entry def), `arg1` a pointer (the seed buffer ADDRESS pins
-    /// the register shape; its pointee is NEVER READ — the
-    /// validator deliberately blesses no pointee, so no future
-    /// reader can mistake validation for a dereference license),
-    /// `arg2` an exact 32-bit UNSIGNED word at bit offset 0 (the
-    /// BPF adds the low word as an unsigned byte count — R2-M2 —
-    /// so a signed word is drift), and a signed 32-bit int
-    /// return ([`Btf::int_return_exact`]).
-    /// The `crypto_rng.base` link offset is NOT proven here:
-    /// the route resolver gates this hook on the link proof
-    /// (`rng_base_from_btf` in btf_resolve.rs — the akcipher
-    /// tier-2 MAJOR#2 discipline at route scope), so this
+    /// FUNC id of `crypto_rng_reset` proven against the shape its fexit program
+    /// reads (v0.5.0 Issue 5): exactly 3 arguments — `(tfm, seed, slen)` — with
+    /// `arg0` a pointer at STRUCT `crypto_rng` (the chase root; the R2-M1 bound
+    /// check in [`Btf::route_proto_id`] compares this pointee against the entry
+    /// def), `arg1` a pointer (the seed buffer ADDRESS pins the register shape;
+    /// its pointee is NEVER READ — the validator deliberately blesses no
+    /// pointee, so no future reader can mistake validation for a dereference
+    /// license), `arg2` an exact 32-bit UNSIGNED word at bit offset 0 (the BPF
+    /// adds the low word as an unsigned byte count so a signed word is drift),
+    /// and a signed 32-bit int return ([`Btf::int_return_exact`]). The
+    /// `crypto_rng.base` link offset is NOT proven here: the route resolver
+    /// gates this hook on the link proof (`rng_base_from_btf` in btf_resolve.rs
+    /// — the akcipher tier-2 MAJOR#2 discipline at route scope), so this
     /// validator proves the prototype only.
     pub(crate) fn rng_reset_proto_id(&self, name: &str) -> Result<(u32, u32), BtfError> {
         let bad_proto = |reason: String| BtfError::BadPrototype {
@@ -961,9 +885,8 @@ impl<'a> Btf<'a> {
                 "arg2 slen INT has bit offset {offset}, not 0"
             )));
         }
-        // Akcipher twin (tier-2 MINOR): the kernel word is
-        // `unsigned int` (encoding 0) and the BPF adds the low
-        // word as an unsigned byte count — a SIGNED word would
+        // Akcipher twin: the kernel word is `unsigned int` (encoding 0) and the
+        // BPF adds the low word as an unsigned byte count — a SIGNED word would
         // charge a negative length as ~4G bytes.
         let encoding = (data >> 24) & 0x0f;
         if encoding != 0 {
@@ -975,26 +898,22 @@ impl<'a> Btf<'a> {
         Ok((id, pointee_id))
     }
 
-    /// FUNC id of the route hook `name` proven against the shape its
-    /// fexit program reads (M6): each of the eleven route symbols
-    /// dispatches to the validator matching its TRUE kernel
-    /// prototype — all four ahash hooks are 1-argument (`int (struct
-    /// ahash_request *)`, via [`Btf::lifecycle_proto_id`]: `finup`
-    /// finalizes from the request's own scatterlist, it never took
-    /// `(data, len)` — the host-BTF partition test pins this;
-    /// `update` likewise takes only the request),
-    /// `shash_update` is 3-argument (`(desc, data, len)`) and
-    /// `shash_final` 2-argument (`(desc, out)`) via
-    /// [`Btf::shash_proto_id`], the two akcipher sync
-    /// hooks are 5-argument (`(tfm, src, slen, dst, dlen)`) via
-    /// [`Btf::akcipher_sync_proto_id`], and `crypto_rng_reset`
-    /// is 3-argument (`(tfm, seed, slen)`) via
-    /// [`Btf::rng_reset_proto_id`]. A name outside the route table
-    /// is a programming error ([`BtfError::BadBtf`]); a
-    /// present-but-drifted prototype is [`BtfError::BadPrototype`],
-    /// which the route resolver surfaces distinctly from missing
-    /// (never silently skipped, never attached). The validated
-    /// pointee must also be the bound entry def (R2-M1):
+    /// FUNC id of the route hook `name` proven against the shape its fexit
+    /// program reads (M6): each of the eleven route symbols dispatches to the
+    /// validator matching its TRUE kernel prototype — all four ahash hooks are
+    /// 1-argument (`int (struct ahash_request *)`, via
+    /// [`Btf::lifecycle_proto_id`]: `finup` finalizes from the request's own
+    /// scatterlist, it never took `(data, len)` — the host-BTF partition test
+    /// pins this; `update` likewise takes only the request), `shash_update` is
+    /// 3-argument (`(desc, data, len)`) and `shash_final` 2-argument (`(desc,
+    /// out)`) via [`Btf::shash_proto_id`], the two akcipher sync hooks are
+    /// 5-argument (`(tfm, src, slen, dst, dlen)`) via
+    /// [`Btf::akcipher_sync_proto_id`], and `crypto_rng_reset` is 3-argument
+    /// (`(tfm, seed, slen)`) via [`Btf::rng_reset_proto_id`]. A name outside
+    /// the route table is a programming error ([`BtfError::BadBtf`]); a
+    /// present-but-drifted prototype is [`BtfError::BadPrototype`], which the
+    /// route resolver surfaces distinctly from missing (never silently skipped,
+    /// never attached). The validated pointee must also be the bound entry def:
     /// [`BtfError::IncompatibleDefinitions`] on a rival root.
     pub(crate) fn route_proto_id(&self, name: &str) -> Result<u32, BtfError> {
         let (id, pointee, request) = match name {
@@ -1062,12 +981,10 @@ impl<'a> Btf<'a> {
                 )));
             }
         };
-        // R2-M1 (T07-R4-N2 for routes): the pointee id is NOT
-        // discarded — the prototype's STRUCT root must be the SAME
-        // bound entry id the KCFG offsets resolver binds (a
-        // same-named rival def with another layout refuses as
-        // `IncompatibleDefinitions`, which the route resolver lands
-        // in `incompatible`, never `missing`).
+        // The pointee id is NOT discarded — the prototype's STRUCT root must be
+        // the SAME bound entry id the KCFG offsets resolver binds (a same-named
+        // rival def with another layout refuses as `IncompatibleDefinitions`,
+        // which the route resolver lands in `incompatible`, never `missing`).
         let entry = self.find_struct(request)?;
         if pointee != entry {
             return Err(BtfError::IncompatibleDefinitions {
@@ -1103,12 +1020,10 @@ impl<'a> Btf<'a> {
             name: name.to_owned(),
             reason,
         };
-        // (prover pointee, request STRUCT bound by the offsets
-        // resolver, proven arg index for the `via` reason);
-        // `None` for alloc (no pointee to bind). Every prover
-        // reads its pointee from arg0 except destroy, whose tfm
-        // is arg1 (tier-1 round-13 S-MINOR-2: the old reason
-        // misnamed destroy's arg).
+        // (prover pointee, request STRUCT bound by the offsets resolver, proven
+        // arg index for the `via` reason); `None` for alloc (no pointee to
+        // bind). Every prover reads its pointee from arg0 except destroy, whose
+        // tfm is arg1 (the old reason misnamed destroy's arg).
         let (id, bound): (u32, Option<(u32, &str, u32)>) = match name {
             "crypto_alloc_tfm_node" => (self.alloc_row_proto_id()?, None),
             "crypto_destroy_tfm" => {
@@ -1245,7 +1160,7 @@ impl<'a> Btf<'a> {
         if rec.kind != KIND_INT {
             return Err(bad(format!("{what} is kind {}, not INT", rec.kind)));
         }
-        // T07-R4-02: exact byte-size comparison — the old
+        // Exact byte-size comparison — the old
         // `size * 8` multiplication wrapped on malformed sizes
         // (fail-open pass in release, panic in debug/test).
         if rec.size_or_type != want / 8 {
@@ -1510,7 +1425,7 @@ impl<'a> Btf<'a> {
         self.member_typed_in(root, type_name, member)
     }
 
-    /// Id-rooted member lookup core (T07-R3-09): `root` is an
+    /// Id-rooted member lookup core: `root` is an
     /// already-bound STRUCT/UNION id (from [`Btf::find_struct`] or a
     /// verified chase), so repeated consultations of one name cannot
     /// drift across duplicate BTF definitions. `type_name` is the
@@ -1615,13 +1530,12 @@ impl<'a> Btf<'a> {
         Ok((off, inner_id))
     }
 
-    /// Offset AND element count of `member` of the already-bound
-    /// STRUCT/UNION `root`, proven to be an ARRAY of 8-bit
-    /// zero-offset chars (R3-M1: the aggregate name-window proofs
-    /// need the exact array extents — a min-bytes bound alone
-    /// cannot prove adjacency or window coverage (measured 128/128
-    /// on 5.14/6.12/7.3/7.4; the floor still accepts a 64/64
-    /// layout, which covers the window exactly)).
+    /// Offset AND element count of `member` of the already-bound STRUCT/UNION
+    /// `root`, proven to be an ARRAY of 8-bit zero-offset chars (the aggregate
+    /// name-window proofs need the exact array extents — a min-bytes bound
+    /// alone cannot prove adjacency or window coverage (measured 128/128 on
+    /// 5.14/6.12/7.3/7.4; the floor still accepts a 64/64 layout, which covers
+    /// the window exactly)).
     pub(crate) fn member_array_len_in(
         &self,
         root: u32,
@@ -1666,7 +1580,7 @@ impl<'a> Btf<'a> {
             )));
         }
         let (elem, nelems) = self.array_shape(arr)?;
-        // T07-R3-06: the element must prove an 8-bit zero-offset
+        // The element must prove an 8-bit zero-offset
         // VALUE, not just 1-byte storage — a 4-bit value in a
         // 1-byte container would copy a lying char.
         self.int_value_bits(elem, 8, &format!("{type_name}.{member} array element"))?;
@@ -1726,16 +1640,14 @@ impl<'a> Btf<'a> {
         Ok(off)
     }
 
-    /// Byte offset of an EXACT unsigned 32-bit scalar member
-    /// (tier-2 C3): the leaf (after qualifier chase — `typedef` /
-    /// `const` stay transparent, like every other validator) must
-    /// be KIND_INT, 4 bytes, 32 value bits at bit offset 0, and
-    /// encoding exactly UNSIGNED (the shash/akcipher length-word
-    /// rule — a SIGNED `-1` would read as a ~4G displacement).
-    /// Unlike [`Btf::member_counter_in`], 4-byte STRUCT/UNION
-    /// wrappers do NOT qualify: the consumer adds this VALUE, so
-    /// only a scalar leaf proves. Contained in the parent, like
-    /// the counter.
+    /// Byte offset of an EXACT unsigned 32-bit scalar member: the leaf (after
+    /// qualifier chase — `typedef` / `const` stay transparent, like every other
+    /// validator) must be KIND_INT, 4 bytes, 32 value bits at bit offset 0, and
+    /// encoding exactly UNSIGNED (the shash/akcipher length-word rule — a
+    /// SIGNED `-1` would read as a ~4G displacement). Unlike
+    /// [`Btf::member_counter_in`], 4-byte STRUCT/UNION wrappers do NOT qualify:
+    /// the consumer adds this VALUE, so only a scalar leaf proves. Contained in
+    /// the parent, like the counter.
     pub(crate) fn member_u32_in(
         &self,
         root: u32,
@@ -1763,25 +1675,22 @@ impl<'a> Btf<'a> {
         Ok(off)
     }
 
-    /// True when struct/union `id` carries a 4-byte INT word at byte
-    /// 0 (R4 counter-leaf proof: some member sits at byte offset 0
-    /// with a proven 4-byte INT leaf — a leading marker or a wider
-    /// counter leaves no such word; T07-R2-01: the leaf INT must
-    /// prove VALUE width too — a shifted/narrow encoding in
-    /// 4-byte storage refuses, never qualifies by size alone).
-    /// One nesting level descends (the real `refcount_t {
-    /// atomic_t refs; }` → `atomic_t { int counter; }` chain —
-    /// each wrapper must itself be exactly 4 bytes, so a marker
-    /// beside the nested counter still refuses). T07-R4-N1:
-    /// EVERY view overlapping word 0 must prove — a bitfield /
-    /// misaligned / shifted view starting inside [0,32) fails the
-    /// word (union alias or crowded struct: the word is
-    /// ambiguous), so a full-width alias can never launder an
-    /// unproven overlapping sibling and member order never
-    /// decides. T07-R3-08: EVERY byte-aligned word-0 view must
-    /// prove — overlapping union views are unanimous.
-    /// T07-R5-01: a zero-type (VOID) view overlapping word 0
-    /// proves nothing and fails the word (no silent skip).
+    /// True when struct/union `id` carries a 4-byte INT word at byte 0 (R4
+    /// counter-leaf proof: some member sits at byte offset 0 with a proven
+    /// 4-byte INT leaf — a leading marker or a wider counter leaves no such
+    /// word; T07-R2-01: the leaf INT must prove VALUE width too — a
+    /// shifted/narrow encoding in 4-byte storage refuses, never qualifies by
+    /// size alone). One nesting level descends (the real `refcount_t { atomic_t
+    /// refs; }` → `atomic_t { int counter; }` chain — each wrapper must itself
+    /// be exactly 4 bytes, so a marker beside the nested counter still
+    /// refuses). EVERY view overlapping word 0 must prove — a bitfield /
+    /// misaligned / shifted view starting inside [0,32) fails the word (union
+    /// alias or crowded struct: the word is ambiguous), so a full-width alias
+    /// can never launder an unproven overlapping sibling and member order never
+    /// decides. T07-R3-08: EVERY byte-aligned word-0 view must prove —
+    /// overlapping union views are unanimous. T07-R5-01: a zero-type (VOID)
+    /// view overlapping word 0 proves nothing and fails the word (no silent
+    /// skip).
     fn counter_word_at_zero(&self, id: u32, depth: usize) -> Result<bool, BtfError> {
         if depth > 2 {
             return Ok(false);
@@ -1801,7 +1710,7 @@ impl<'a> Btf<'a> {
                 raw
             };
             if mtype == 0 {
-                // T07-R5-01: a zero-type (VOID) member overlapping
+                // A zero-type (VOID) member overlapping
                 // word 0 fails the word — the id carries no proof,
                 // so an overlapping VOID view is an unproven
                 // overlapping sibling exactly like N1 (skipping it
@@ -1816,12 +1725,12 @@ impl<'a> Btf<'a> {
             }
             let bitfield = rec.kind_flag && raw >> 24 != 0;
             if bitfield || !bits.is_multiple_of(8) || bits / 8 != 0 {
-                // T07-R4-N1: a view starting inside word 0 overlaps
-                // it — an overlapping view that cannot prove the word
-                // (bitfield, sub-byte, or shifted member offset) makes
-                // word 0 ambiguous (union alias or crowded struct), so
-                // the word does NOT qualify. Only views fully past
-                // [0,32) are genuinely different words and stay skipped.
+                // A view starting inside word 0 overlaps it — an overlapping
+                // view that cannot prove the word (bitfield, sub-byte, or
+                // shifted member offset) makes word 0 ambiguous (union alias or
+                // crowded struct), so the word does NOT qualify. Only views
+                // fully past [0,32) are genuinely different words and stay
+                // skipped.
                 if bits < 32 {
                     return Ok(false);
                 }
@@ -1894,7 +1803,7 @@ impl<'a> Btf<'a> {
     /// `off` must sit inside the parent struct/union (a member
     /// offset past the parent's size — corrupt or drifted BTF —
     /// refuses instead of reading the next object as the member).
-    /// The parent extent comes from the bound `root` id (T07-R3-09),
+    /// The parent extent comes from the bound `root` id,
     /// never a re-looked-up name.
     /// Prove the `[off, off + width)` read window sits inside the
     /// already-bound STRUCT/UNION `root` (R6-m1: the aggregate
@@ -1953,7 +1862,7 @@ impl<'a> Btf<'a> {
                 break;
             }
         }
-        // T07-R3-10: a cycle or an over-long chain is INCOMPLETE
+        // A cycle or an over-long chain is INCOMPLETE
         // (`TraversalIncomplete`), never `MissingType` — the name may
         // well denote a struct past the break. Only a genuinely absent
         // name, a VOID end, or a non-aggregate end (the name denotes
@@ -2119,7 +2028,7 @@ impl<'a> Btf<'a> {
             }
             let base = bits / 8;
             if wanted {
-                // T07-R2-02: the sought member's TYPE extent must
+                // The sought member's TYPE extent must
                 // sit inside its immediate carrier (a nested member
                 // that fits the root but escapes its carrier is
                 // corrupt/drifted BTF — the read would chase an
@@ -2481,15 +2390,14 @@ impl SplitBtf<'_, '_, '_, '_> {
         }
     }
 
-    /// Global FUNC id of `name` proven to be the cryptd shape `void
-    /// (struct skcipher_request *, int, crypto_completion_t)`: exactly
-    /// three arguments, arg0 a pointer at STRUCT `skcipher_request`
-    /// whose pointee IS the caller-bound base entry id (T07-R4-N2 —
-    /// the join keys on the same def the offsets resolver binds),
-    /// arg1 a 32-bit INT (the native status), arg2 a pointer (the
-    /// re-arm completion: pointer-ness pins the register shape, the
-    /// pointee is NEVER validated — opaque to the adapter, mirroring
-    /// setkey's key-buffer discipline), and a VOID return.
+    /// Global FUNC id of `name` proven to be the cryptd shape `void (struct
+    /// skcipher_request *, int, crypto_completion_t)`: exactly three arguments,
+    /// arg0 a pointer at STRUCT `skcipher_request` whose pointee IS the
+    /// caller-bound base entry id (the join keys on the same def the offsets
+    /// resolver binds), arg1 a 32-bit INT (the native status), arg2 a pointer
+    /// (the re-arm completion: pointer-ness pins the register shape, the
+    /// pointee is NEVER validated — opaque to the adapter, mirroring setkey's
+    /// key-buffer discipline), and a VOID return.
     pub(crate) fn cryptd_proto_id(&self, name: &str, sreq_entry: u32) -> Result<u32, BtfError> {
         let id = self
             .module_func_id(name)?
@@ -2634,12 +2542,11 @@ impl SplitBtf<'_, '_, '_, '_> {
         Ok(id)
     }
 
-    /// Byte offset of the module STRUCT `kxc_op`'s DIRECT member `req`
-    /// (no anonymous descent — the fixture owns this struct, so any
-    /// nesting drift refuses): the member must prove a pointer at
-    /// STRUCT `skcipher_request` whose pointee IS the caller-bound
-    /// base entry id (T07-R4-N2), and the 8-byte pointer read must
-    /// sit inside the struct (R4 containment — the BPF target is
+    /// Byte offset of the module STRUCT `kxc_op`'s DIRECT member `req` (no
+    /// anonymous descent — the fixture owns this struct, so any nesting drift
+    /// refuses): the member must prove a pointer at STRUCT `skcipher_request`
+    /// whose pointee IS the caller-bound base entry id, and the 8-byte pointer
+    /// read must sit inside the struct (R4 containment — the BPF target is
     /// 64-bit, pointers read u64).
     pub(crate) fn kxc_op_req(&self, sk_entry: u32) -> Result<u32, BtfError> {
         let root = self.module_struct("kxc_op")?;
@@ -2827,9 +2734,8 @@ mod tests {
             self.int_enc(name, size, size * 8, 0, encoding)
         }
 
-        /// INT aux data word: bits[0..8) + offset[16..24) +
-        /// encoding[24..28). Shared by the named and anonymous
-        /// leaf builders (tier-1 MINOR: one packing site).
+        /// INT aux data word: bits[0..8) + offset[16..24) + encoding[24..28).
+        /// Shared by the named and anonymous leaf builders (one packing site).
         fn int_data_word(bits: u32, offset: u32, encoding: u32) -> u32 {
             (bits & 0xff) | ((offset & 0xff) << 16) | ((encoding & 0x0f) << 24)
         }
@@ -2843,9 +2749,8 @@ mod tests {
             self.rec(name_off, KIND_INT, 0, size, &data.to_le_bytes())
         }
 
-        /// Anonymous INT leaf (name_off 0, empty string): the
-        /// name-leg refusal pin (tier-1 MINOR — anonymous is
-        /// not `char`).
+        /// Anonymous INT leaf (name_off 0, empty string): the name-leg refusal
+        /// pin (anonymous is not `char`).
         fn int_enc_anon(&mut self, size: u32, bits: u32, offset: u32, encoding: u32) -> u32 {
             let data = Self::int_data_word(bits, offset, encoding);
             self.rec(0, KIND_INT, 0, size, &data.to_le_bytes())
@@ -3028,10 +2933,9 @@ mod tests {
 
     #[test]
     fn route_update_refuses_signed_len() {
-        // Twin of the akcipher `slen` rule (tier-2 MINOR): the
-        // length word must be UNSIGNED — the BPF adds the low word
-        // as an unsigned byte count, so a signed `int` word is
-        // drift even at the right width.
+        // Twin of the akcipher `slen` rule: the length word must be UNSIGNED —
+        // the BPF adds the low word as an unsigned byte count, so a signed
+        // `int` word is drift even at the right width.
         let bytes = shash_route_image("crypto_shash_update", 3, "shash_desc", "int", ("int", 4));
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
@@ -3126,10 +3030,9 @@ mod tests {
 
     #[test]
     fn route_dispatch_setkey_accepts_exact_shape() {
-        // v0.5.0 P2: the 3-param fixture IS the setkey shape
-        // `(frontend *, key *, len)` — both setkey symbols dispatch
-        // to the T07.4 setkey proof and bind their frontend root
-        // (R2-M1: the pointee must be THE bound entry).
+        // v0.5.0 P2: the 3-param fixture IS the setkey shape `(frontend *, key
+        // *, len)` — both setkey symbols dispatch to the T07.4 setkey proof and
+        // bind their frontend root (the pointee must be THE bound entry).
         for (symbol, frontend) in [
             ("crypto_skcipher_setkey", "crypto_skcipher"),
             ("crypto_aead_setkey", "crypto_aead"),
@@ -3478,10 +3381,9 @@ mod tests {
 
     #[test]
     fn route_dispatch_akcipher_refuses_signed_len() {
-        // Tier-2 MINOR: the length words must be UNSIGNED — the
-        // BPF adds the low word as an unsigned byte count, so a
-        // signed `int` word (encoding 1) is drift even at the
-        // right width (a `-1` would charge ~4G bytes).
+        // The length words must be UNSIGNED — the BPF adds the low word as an
+        // unsigned byte count, so a signed `int` word (encoding 1) is drift
+        // even at the right width (a `-1` would charge ~4G bytes).
         let bytes = akcipher_sync_image_shaped("crypto_akcipher_sync_decrypt", ("int", 4), true);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
@@ -3574,9 +3476,9 @@ mod tests {
 
     #[test]
     fn route_dispatch_rival_akcipher_def_refuses() {
-        // R2-M1 mirror of the ahash/shash rival tests: the
-        // prototype's `crypto_akcipher` root is the SECOND
-        // same-named STRUCT, so the bound first entry refuses.
+        // Mirror of the ahash/shash rival tests: the prototype's
+        // `crypto_akcipher` root is the SECOND same-named STRUCT, so the bound
+        // first entry refuses.
         let mut img = Img::new();
         let anon = img.anon();
         let entry_name = img.str("crypto_akcipher");
@@ -3732,10 +3634,9 @@ mod tests {
 
     #[test]
     fn route_dispatch_rng_reset_refuses_signed_len() {
-        // Akcipher twin (tier-2 MINOR): the length word must be
-        // UNSIGNED — the BPF adds the low word as an unsigned
-        // byte count, so a signed `int` word is drift even at
-        // the right width (a `-1` would charge ~4G bytes).
+        // Akcipher twin: the length word must be UNSIGNED — the BPF adds the
+        // low word as an unsigned byte count, so a signed `int` word is drift
+        // even at the right width (a `-1` would charge ~4G bytes).
         let bytes = rng_reset_image_shaped(("int", 4), true, 3, "crypto_rng", true);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
@@ -3762,9 +3663,8 @@ mod tests {
 
     #[test]
     fn route_dispatch_rival_rng_def_refuses() {
-        // R2-M1 mirror of the akcipher rival test: the
-        // prototype's `crypto_rng` root is the SECOND
-        // same-named STRUCT, so the bound first entry refuses.
+        // Mirror of the akcipher rival test: the prototype's `crypto_rng` root
+        // is the SECOND same-named STRUCT, so the bound first entry refuses.
         let mut img = Img::new();
         let anon = img.anon();
         let entry_name = img.str("crypto_rng");
@@ -3798,26 +3698,23 @@ mod tests {
         );
     }
 
-    /// `crypto_alloc_tfm_node` fixture with shape knobs for the
-    /// params-provenance validator
-    /// ([`Btf::alloc_tfm_node_proto_id`]): `arg0_ptr` false makes
-    /// arg0 a bare INT (non-pointer); `arg1` selects the
-    /// frontend shape (0 = PTR at the bound `crypto_type`
-    /// entry, 1 = bare INT, 2 = PTR at STRUCT `crypto_tfm`,
-    /// 3 = PTR at a rival second `crypto_type` STRUCT);
-    /// `ret` selects the return (0 = `void *`, 1 = VOID,
-    /// 2 = INT, 3 = PTR at STRUCT `crypto_type` — the
-    /// already-adjusted drift twin);
-    /// `nargs` is the prototype arity (5 accepts; anything
-    /// else refuses at the arity gate).
-    fn alloc_tfm_node_image_shaped(arg0_ptr: bool, arg1: u32, ret: u32, nargs: u32) -> Vec<u8> {
+    /// `crypto_alloc_tfm_node` with other shapes for
+    /// [`Btf::alloc_row_proto_id`]: `arg0_ptr` false makes arg0 a bare INT;
+    /// `arg1_ptr` false the same for the frontend; `ret` selects the return
+    /// (0 = `void *`, 1 = VOID, 2 = INT, 3 = PTR at STRUCT `crypto_type`);
+    /// `nargs` is the number of arguments (only 5 is right).
+    fn alloc_tfm_node_image_shaped(
+        arg0_ptr: bool,
+        arg1_ptr: bool,
+        ret: u32,
+        nargs: u32,
+    ) -> Vec<u8> {
         let mut img = Img::new();
         let anon = img.anon();
         let ctype_name = img.str("crypto_type");
         let ctype_entry = img.rec(ctype_name, KIND_STRUCT, 0, 64, &[]);
-        // Tier-2 C5 BLOCKER: the positive shape names the leaf
-        // `char` (all four BTF images do — `unsigned char`
-        // refuses, pinned by its own tests).
+        // The positive shape names the leaf `char` (all four BTF images do —
+        // `unsigned char` refuses, pinned by its own tests).
         let u8_id = img.int("char", 1);
         let u32_id = img.int("unsigned int", 4);
         let int_id = img.int("int", 4);
@@ -3826,19 +3723,10 @@ mod tests {
         } else {
             u8_id
         };
-        let frontend = match arg1 {
-            1 => u8_id,
-            2 => {
-                let tfm_name = img.str("crypto_tfm");
-                let tfm_entry = img.rec(tfm_name, KIND_STRUCT, 0, 64, &[]);
-                img.rec(anon, KIND_PTR, 0, tfm_entry, &[])
-            }
-            3 => {
-                let rival_name = img.str("crypto_type");
-                let rival_entry = img.rec(rival_name, KIND_STRUCT, 0, 64, &[]);
-                img.rec(anon, KIND_PTR, 0, rival_entry, &[])
-            }
-            _ => img.rec(anon, KIND_PTR, 0, ctype_entry, &[]),
+        let frontend = if arg1_ptr {
+            img.rec(anon, KIND_PTR, 0, ctype_entry, &[])
+        } else {
+            u8_id
         };
         let mut args = vec![
             (0, name),
@@ -3867,145 +3755,31 @@ mod tests {
     }
 
     #[test]
-    fn alloc_tfm_node_exact_shape_accepts() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        btf.alloc_tfm_node_proto_id()
-            .expect("exact alloc shape validates");
-    }
-
-    #[test]
-    fn alloc_tfm_node_wrong_arity_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 4);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        let err = btf
-            .alloc_tfm_node_proto_id()
-            .expect_err("4-arg alloc prototype must refuse");
-        assert!(
-            matches!(err, BtfError::BadPrototype { ref reason, .. }
-                if reason.contains("want exactly 5")),
-            "arity-specific refusal: {err:?}"
-        );
-    }
-
-    #[test]
-    fn alloc_tfm_node_nonpointer_name_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(false, 0, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_nonpointer_frontend_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 1, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_wrong_frontend_struct_refuses() {
-        // arg1 at STRUCT `crypto_tfm` (not `crypto_type`): the
-        // `tfmsize` read would land in the wrong object.
-        let bytes = alloc_tfm_node_image_shaped(true, 2, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_rival_frontend_refuses() {
-        // R2-M1: arg1 at the SECOND same-named STRUCT while the
-        // bound entry is the first — refuses by id inequality.
-        let bytes = alloc_tfm_node_image_shaped(true, 3, 0, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_void_return_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 1, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_nonpointer_return_refuses() {
-        // The mem base must arrive as a pointer: an INT return
-        // would add `tfmsize` to a scalar.
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 2, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        assert!(matches!(
-            btf.alloc_tfm_node_proto_id(),
-            Err(BtfError::BadPrototype { .. })
-        ));
-    }
-
-    #[test]
-    fn alloc_tfm_node_struct_return_refuses() {
-        // Tier-2 C2: the return must be `void *` — a STRUCT
-        // pointee (e.g. an already-adjusted `crypto_tfm *`) would
-        // hand the `+tfmsize` chase a wrong base.
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 3, 5);
-        let btf = Btf::parse(&bytes).expect("fixture parses");
-        let err = btf
-            .alloc_tfm_node_proto_id()
-            .expect_err("struct return must refuse");
-        assert!(
-            matches!(err, BtfError::BadPrototype { ref reason, .. }
-                if reason.contains("not a void pointer")),
-            "pointee-specific refusal: {err:?}"
-        );
-    }
-
-    #[test]
     fn alloc_row_exact_shape_accepts() {
-        // Tier-2 C3 BLOCKER: the row proof accepts the exact
-        // shape (it implies nothing about arg1/`void *` — those
-        // stay in the enrichment proof).
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 5);
+        let bytes = alloc_tfm_node_image_shaped(true, true, 0, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         btf.alloc_row_proto_id().expect("exact row shape validates");
     }
 
     #[test]
     fn alloc_row_struct_return_accepts() {
-        // Row/enrichment separation: a STRUCT-pointee return
-        // rows fine (`ERR_PTR` is an address-range check) — the
-        // row proof accepts what the enrichment proof refuses
-        // (see `alloc_tfm_node_struct_return_refuses`).
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 3, 5);
+        // `ERR_PTR` is an address-range check: any pointer will do.
+        let bytes = alloc_tfm_node_image_shaped(true, true, 3, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         btf.alloc_row_proto_id().expect("any pointer return rows");
     }
 
     #[test]
     fn alloc_row_ignores_frontend() {
-        // arg1 is unread by the row (name copy + return
-        // classification only): a non-pointer arg1 still rows —
-        // the enrichment proof refuses it (see
-        // `alloc_tfm_node_nonpointer_frontend_refuses`).
-        let bytes = alloc_tfm_node_image_shaped(true, 1, 0, 5);
+        // The sensor does not read arg1, so its type does not matter.
+        let bytes = alloc_tfm_node_image_shaped(true, false, 0, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         btf.alloc_row_proto_id().expect("arg1 unpinned for the row");
     }
 
     #[test]
     fn alloc_row_void_return_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 1, 5);
+        let bytes = alloc_tfm_node_image_shaped(true, true, 1, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
             .alloc_row_proto_id()
@@ -4019,7 +3793,7 @@ mod tests {
 
     #[test]
     fn alloc_row_nonpointer_return_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 2, 5);
+        let bytes = alloc_tfm_node_image_shaped(true, true, 2, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
             .alloc_row_proto_id()
@@ -4033,7 +3807,7 @@ mod tests {
 
     #[test]
     fn alloc_row_nonpointer_name_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(false, 0, 0, 5);
+        let bytes = alloc_tfm_node_image_shaped(false, true, 0, 5);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         assert!(matches!(
             btf.alloc_row_proto_id(),
@@ -4043,7 +3817,7 @@ mod tests {
 
     #[test]
     fn alloc_row_wrong_arity_refuses() {
-        let bytes = alloc_tfm_node_image_shaped(true, 0, 0, 4);
+        let bytes = alloc_tfm_node_image_shaped(true, true, 0, 4);
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let err = btf
             .alloc_row_proto_id()
@@ -4055,11 +3829,10 @@ mod tests {
         );
     }
 
-    /// Row-proof image with a custom arg0 name leaf (tier-2 C4
-    /// BLOCKER): FUNC `crypto_alloc_tfm_node` → exact 5-arg
-    /// PROTO (arg0 PTR→leaf, the rest 4-byte INTs, `void *`
-    /// return) so each leg of [`Btf::prove_char_leaf`] gets its
-    /// own fixture.
+    /// Row-proof image with a custom arg0 name leaf: FUNC
+    /// `crypto_alloc_tfm_node` → exact 5-arg PROTO (arg0 PTR→leaf, the rest
+    /// 4-byte INTs, `void *` return) so each leg of [`Btf::prove_char_leaf`]
+    /// gets its own fixture.
     fn row_image_with_name_leaf(
         leaf_name: Option<&str>,
         size: u32,
@@ -4092,10 +3865,9 @@ mod tests {
 
     #[test]
     fn alloc_row_bool_name_refuses() {
-        // Tier-2 C4 BLOCKER: same storage width (1 byte) and
-        // full 8 bits as plain-`char`, but BOOL-encoded — not
-        // a string. The reason names the encoding, proving the
-        // encoding leg fired (not the width leg).
+        // Same storage width (1 byte) and full 8 bits as plain-`char`, but
+        // BOOL-encoded — not a string. The reason names the encoding, proving
+        // the encoding leg fired (not the width leg).
         let bytes = row_image_with_name_leaf(Some("_Bool"), 1, 8, 0, 4);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
@@ -4110,8 +3882,8 @@ mod tests {
 
     #[test]
     fn alloc_row_char_encoding_name_refuses() {
-        // Tier-1 MINOR: CHAR-encoded (0x2) full-width leaf —
-        // the remaining non-plain encoding bit refuses too.
+        // CHAR-encoded (0x2) full-width leaf — the remaining non-plain encoding
+        // bit refuses too.
         let bytes = row_image_with_name_leaf(Some("c"), 1, 8, 0, 2);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
@@ -4126,8 +3898,7 @@ mod tests {
 
     #[test]
     fn alloc_row_unsigned_char_name_refuses() {
-        // Tier-2 C5 BLOCKER: same shape as plain-`char`
-        // (1 byte, full 8 bits, encoding none) but a
+        // Same shape as plain-`char` (1 byte, full 8 bits, encoding none) but a
         // different declared type — the name leg refuses.
         let bytes = row_image_with_name_leaf(Some("unsigned char"), 1, 8, 0, 0);
         let b = Btf::parse(&bytes).expect("fixture parses");
@@ -4143,9 +3914,8 @@ mod tests {
 
     #[test]
     fn alloc_row_anonymous_name_refuses() {
-        // Tier-1 MINOR: same shape as plain-`char` but
-        // anonymous (name_off 0) — anonymous is not `char`,
-        // so the name leg refuses.
+        // Same shape as plain-`char` but anonymous (name_off 0) — anonymous is
+        // not `char`, so the name leg refuses.
         let bytes = row_image_with_name_leaf(None, 1, 8, 0, 0);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
@@ -4160,8 +3930,8 @@ mod tests {
 
     #[test]
     fn alloc_row_bitfield_name_refuses() {
-        // Tier-2 C4 BLOCKER: 1-bit value in 1-byte storage —
-        // the full-value leg fires before encoding matters.
+        // 1-bit value in 1-byte storage — the full-value leg fires before
+        // encoding matters.
         let bytes = row_image_with_name_leaf(Some("x"), 1, 1, 0, 1);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
@@ -4176,8 +3946,8 @@ mod tests {
 
     #[test]
     fn alloc_row_bits_before_encoding_order_pins() {
-        // Tier-1 MINOR: 1-bit value AND BOOL encoding — the
-        // full-value leg fires first, pinning leg order.
+        // 1-bit value AND BOOL encoding — the full-value leg fires first,
+        // pinning leg order.
         let bytes = row_image_with_name_leaf(Some("x"), 1, 1, 0, 4);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
@@ -4192,10 +3962,9 @@ mod tests {
 
     #[test]
     fn alloc_row_signed_char_accepts() {
-        // Tier-2 C4 BLOCKER: SIGNED plain-`char` (the el9
-        // shape) proves, like the UNSIGNED shape (host shape,
-        // pinned by the exact-shape accept test). The byte read
-        // is bit-identical either way.
+        // SIGNED plain-`char` (the el9 shape) proves, like the UNSIGNED shape
+        // (host shape, pinned by the exact-shape accept test). The byte read is
+        // bit-identical either way.
         let bytes = row_image_with_name_leaf(Some("char"), 1, 8, 0, 1);
         let b = Btf::parse(&bytes).expect("fixture parses");
         b.alloc_row_proto_id()
@@ -4233,9 +4002,8 @@ mod tests {
 
     #[test]
     fn lifecycle_alloc_bool_name_refuses() {
-        // Tier-2 C4 BLOCKER twin: the lifecycle validator
-        // refuses the same BOOL-encoded name leaf the
-        // aggregate row validator refuses.
+        // Twin: the lifecycle validator refuses the same BOOL-encoded name leaf
+        // the aggregate row validator refuses.
         let bytes = lifecycle_alloc_image_with_name_leaf("_Bool", 1, 8, 0, 4);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
@@ -4251,9 +4019,8 @@ mod tests {
 
     #[test]
     fn lifecycle_alloc_unsigned_char_name_refuses() {
-        // Tier-2 C5 BLOCKER twin: the lifecycle validator
-        // refuses the same `unsigned char` leaf the aggregate
-        // row validator refuses.
+        // Twin: the lifecycle validator refuses the same `unsigned char` leaf
+        // the aggregate row validator refuses.
         let bytes = lifecycle_alloc_image_with_name_leaf("unsigned char", 1, 8, 0, 0);
         let b = Btf::parse(&bytes).expect("fixture parses");
         let err = b
@@ -4268,9 +4035,8 @@ mod tests {
 
     #[test]
     fn lifecycle_alloc_signed_char_accepts() {
-        // Tier-1 MINOR: the SIGNED-accept twin the row side
-        // has — same helper, but the twin call site proves
-        // end to end.
+        // The SIGNED-accept twin the row side has — same helper, but the twin
+        // call site proves end to end.
         let bytes = lifecycle_alloc_image_with_name_leaf("char", 1, 8, 0, 1);
         let b = Btf::parse(&bytes).expect("fixture parses");
         b.alloc_proto_id("crypto_alloc_skcipher", "crypto_skcipher")
@@ -4279,10 +4045,9 @@ mod tests {
 
     #[test]
     fn route_dispatch_rival_request_def_refuses() {
-        // R2-M1: the prototype's `ahash_request` root is the SECOND
-        // same-named STRUCT (rival layout) — the bound entry is the
-        // first, so the hook refuses instead of joining on one def
-        // while KCFG reads at another's offsets.
+        // The prototype's `ahash_request` root is the SECOND same-named STRUCT
+        // (rival layout) — the bound entry is the first, so the hook refuses
+        // instead of joining on one def while KCFG reads at another's offsets.
         let mut img = Img::new();
         let anon = img.anon();
         let entry_name = img.str("ahash_request");
@@ -4406,7 +4171,7 @@ mod tests {
 
     #[test]
     fn u32_member_unsigned_accepts() {
-        // Tier-2 C3: exact unsigned u32 leaf proves.
+        // Exact unsigned u32 leaf proves.
         let bytes = ctype_with_tfmsize("unsigned int");
         let btf = Btf::parse(&bytes).expect("fixture parses");
         assert_eq!(
@@ -4418,10 +4183,9 @@ mod tests {
 
     #[test]
     fn u32_member_signed_refuses() {
-        // Tier-2 C3: same width/offset, SIGNED encoding — a `-1`
-        // would read as a ~4G displacement, so the leaf refuses
-        // (and the counter still accepts it: signedness is the
-        // only delta this proof adds).
+        // Same width/offset, SIGNED encoding — a `-1` would read as a ~4G
+        // displacement, so the leaf refuses (and the counter still accepts it:
+        // signedness is the only delta this proof adds).
         let bytes = ctype_with_tfmsize("int");
         let btf = Btf::parse(&bytes).expect("fixture parses");
         let root = bind(&btf, "crypto_type");
@@ -4442,9 +4206,8 @@ mod tests {
 
     #[test]
     fn u32_member_struct_wrapper_refuses() {
-        // Tier-2 C3: a 4-byte STRUCT member is not a scalar leaf
-        // (the counter's wrapper branch would qualify it — the
-        // value-add consumer must not).
+        // A 4-byte STRUCT member is not a scalar leaf (the counter's wrapper
+        // branch would qualify it — the value-add consumer must not).
         let mut img = Img::new();
         let u32_id = img.int("unsigned int", 4);
         let wrap_name = img.str("wrap");
@@ -4562,7 +4325,7 @@ mod tests {
 
     #[test]
     fn r4_shifted_or_narrow_int_counter_refuses() {
-        // T07-R2-01: 4-byte storage proves nothing alone — a
+        // 4-byte storage proves nothing alone — a
         // shifted 16-bit value (offset 16) or a narrow 16-bit
         // value (offset 0) in a 4-byte container must refuse:
         // the BPF reads the full u32, not the value.
@@ -4611,7 +4374,7 @@ mod tests {
 
     #[test]
     fn r4_nested_carrier_escape_refuses() {
-        // T07-R2-02: a purported 8-byte pointer at carrier offset
+        // A purported 8-byte pointer at carrier offset
         // 8 inside a 4-byte anonymous carrier, inside a 64-byte
         // root — fits the root, escapes the carrier: the read
         // would chase an adjacent word as the member.
@@ -4663,7 +4426,7 @@ mod tests {
 
     #[test]
     fn r4_empty_embedded_refuses() {
-        // T07-R2-02: a zero-size embedded struct proves no extent
+        // A zero-size embedded struct proves no extent
         // — further offsets would add past it.
         let mut img = Img::new();
         let base_name = img.str("crypto_tfm");
@@ -4688,7 +4451,7 @@ mod tests {
 
     #[test]
     fn r3_narrow_byte_element_name_refuses() {
-        // T07-R3-06: a 1-byte container with a 4-bit value is not a
+        // A 1-byte container with a 4-bit value is not a
         // byte the BPF can copy as a driver-name char — the
         // element encoding must prove 8-bit zero-offset, like
         // every other lifecycle read.
@@ -4721,7 +4484,7 @@ mod tests {
 
     #[test]
     fn r3_union_counter_views_must_agree() {
-        // T07-R3-08: overlapping counter views must ALL prove,
+        // Overlapping counter views must ALL prove,
         // regardless of member order — a full-width alias must not
         // launder a shifted sibling (and order must not decide).
         for raw_first in [true, false] {

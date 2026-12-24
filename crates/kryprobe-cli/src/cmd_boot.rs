@@ -51,22 +51,11 @@ pub fn run_capture(
             };
         }
     };
-    // The induction-only stall parses at the input layer (like the
-    // boot id): malformed is operator usage (exit 2), never a silent
-    // no-stall leg.
-    let induction_stall_ms = match crate::boot::induction_stall_from_env() {
-        Ok(stall) => stall,
-        Err(detail) => {
-            let _ = writeln!(stderr, "boot capture: {detail}");
-            return 2;
-        }
-    };
     let cfg = BootCaptureConfig {
         layout,
         duration_secs: duration.unwrap_or(BOOT_DEFAULT_DURATION_SECS),
         started_ns,
         notify_socket: crate::boot::BootNotify::socket_from_env(),
-        induction_stall_ms,
     };
     run_boot_capture_with(
         &cfg,

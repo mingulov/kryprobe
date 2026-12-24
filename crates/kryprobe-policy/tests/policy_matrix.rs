@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Policy engine contract: YAML shape, match dimensions, 3-state verdicts.
+//! Policy engine contract: Shape of the file, match dimensions, 3-state verdicts.
 
 use kryprobe_core::enums::{BackendId, CallKind, CoverageStatus, EvidencePhase, OperationClass};
 use kryprobe_core::evidence::{
@@ -181,12 +181,14 @@ fn gapped_coverage() -> CoverageSummary {
     coverage
 }
 
-fn policy_yaml(rules: &str) -> String {
-    format!("version: 1\nrules:\n{rules}")
+fn policy_text(rules: &str) -> String {
+    format!(r#"{{"version": 1, "rules": [{rules}]}}"#)
 }
 
 fn deny_rule(id: &str, source: &str, matches: &str, decision: &str) -> String {
-    format!("  - id: {id}\n    source: {source}\n    match:\n{matches}    decision: {decision}\n")
+    format!(
+        r#"{{"id": "{id}", "source": "{source}", "match": {{{matches}}}, "decision": "{decision}"}}"#
+    )
 }
 
 #[test]
@@ -204,42 +206,37 @@ fn policy_with_uncheckable_deny_rules_never_reports_clean() {
     let applicable = deny_rule(
         "supported",
         "kernel-crypto",
-        "      algorithm: md5\n",
+        r#""algorithm": "md5""#,
         "deny",
     );
-    let foreign = deny_rule("foreign", "kernl-crypto", "      algorithm: md5\n", "deny");
+    let foreign = deny_rule("foreign", "kernl-crypto", r#""algorithm": "md5""#, "deny");
     let module = deny_rule(
         "module",
         "kernel-crypto",
-        "      module: aesni_intel\n",
+        r#""module": "aesni_intel""#,
         "deny",
     );
     let combined = deny_rule(
         "combined",
         "kernel-crypto",
-        "      module: aesni_intel\n      algorithm: md5\n",
+        r#""module": "aesni_intel", "algorithm": "md5""#,
         "deny",
     );
-    let report = deny_rule(
-        "report",
-        "kernel-crypto",
-        "      algorithm: md5\n",
-        "report",
-    );
+    let report = deny_rule("report", "kernel-crypto", r#""algorithm": "md5""#, "report");
     let mut failures = Vec::new();
     for (name, text) in [
-        ("empty", "version: 1\nrules: []\n".to_owned()),
-        ("foreign", policy_yaml(&foreign)),
-        ("module", policy_yaml(&module)),
-        ("combined module", policy_yaml(&combined)),
-        ("report only", policy_yaml(&report)),
+        ("empty", r#"{"version": 1, "rules": []}"#.to_owned()),
+        ("foreign", policy_text(&foreign)),
+        ("module", policy_text(&module)),
+        ("combined module", policy_text(&combined)),
+        ("report only", policy_text(&report)),
         (
             "mixed supported and foreign",
-            policy_yaml(&format!("{applicable}{foreign}")),
+            policy_text(&format!("{applicable}, {foreign}")),
         ),
         (
             "mixed supported and module",
-            policy_yaml(&format!("{applicable}{module}")),
+            policy_text(&format!("{applicable}, {module}")),
         ),
     ] {
         let policy = parse_policy(&text).expect("policy parses");
@@ -258,27 +255,27 @@ fn policy_with_uncheckable_deny_rules_never_reports_clean() {
 #[test]
 fn policy_rejects_empty_whitespace_and_duplicate_rule_ids() {
     let mut accepted = Vec::new();
-    for id in ["''", "'   '"] {
-        let text = policy_yaml(&deny_rule(
+    for id in ["", "   "] {
+        let text = policy_text(&deny_rule(
             id,
             "kernel-crypto",
-            "      algorithm: md5\n",
+            r#""algorithm": "md5""#,
             "deny",
         ));
         if parse_policy(&text).is_ok() {
             accepted.push(id);
         }
     }
-    let repeated = deny_rule("same", "kernel-crypto", "      algorithm: md5\n", "deny");
-    if parse_policy(&policy_yaml(&format!("{repeated}{repeated}"))).is_ok() {
+    let repeated = deny_rule("same", "kernel-crypto", r#""algorithm": "md5""#, "deny");
+    if parse_policy(&policy_text(&format!("{repeated}, {repeated}"))).is_ok() {
         accepted.push("duplicate");
     }
     assert!(
         accepted.is_empty(),
         "invalid rule IDs must be rejected: {accepted:?}"
     );
-    for id in ["''", "'   '"] {
-        let single = format!("id: {id}\nsource: kernel-crypto\nmatch: {{}}\ndecision: deny\n");
+    for id in ["", "   "] {
+        let single = deny_rule(id, "kernel-crypto", "", "deny");
         assert!(kryprobe_policy::parse_rule(&single).is_err());
     }
 }
@@ -298,11 +295,12 @@ fn confirmed_violation_wins_over_another_uncheckable_rule() {
     let matched = deny_rule(
         "matched",
         "kernel-crypto",
-        "      algorithm: cbc(aes)\n",
+        r#""algorithm": "cbc(aes)""#,
         "deny",
     );
-    let foreign = deny_rule("typo", "kernl-crypto", "      algorithm: md5\n", "deny");
-    let policy = parse_policy(&policy_yaml(&format!("{foreign}{matched}"))).expect("policy parses");
+    let foreign = deny_rule("typo", "kernl-crypto", r#""algorithm": "md5""#, "deny");
+    let policy =
+        parse_policy(&policy_text(&format!("{foreign}, {matched}"))).expect("policy parses");
     assert!(matches!(
         evaluate(&policy, &observed, &complete_coverage()),
         PolicyVerdict::Violation { rule, .. } if rule == "matched"
@@ -311,10 +309,10 @@ fn confirmed_violation_wins_over_another_uncheckable_rule() {
 
 #[test]
 fn empty_capture_without_a_declared_source_is_inconclusive() {
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "no-md5",
         "kernel-crypto",
-        "      algorithm: md5\n",
+        r#""algorithm": "md5""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("policy parses");
@@ -327,10 +325,10 @@ fn empty_capture_without_a_declared_source_is_inconclusive() {
 
 #[test]
 fn declared_source_allows_a_complete_empty_capture_to_be_clean() {
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "no-md5",
         "kernel-crypto",
-        "      algorithm: md5\n",
+        r#""algorithm": "md5""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("policy parses");
@@ -348,7 +346,7 @@ fn declared_source_allows_a_complete_empty_capture_to_be_clean() {
             &policy,
             &[],
             &complete_coverage(),
-            BackendId::Synthetic
+            BackendId::OpenSsl
         ),
         PolicyVerdict::Inconclusive { .. }
     ));
@@ -358,17 +356,17 @@ fn declared_source_allows_a_complete_empty_capture_to_be_clean() {
 fn declared_source_refuses_contradictory_observation_backends() {
     let mut observed = [obs(
         1,
-        BackendId::Synthetic,
+        BackendId::OpenSsl,
         EvidencePhase::Returned,
         agg_payload("skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process"),
     )];
-    observed[0].native_result = NativeResult::Synthetic { code: 0 };
+    observed[0].native_result = NativeResult::OpenSsl { code: 0 };
     let mut failures = Vec::new();
-    for (source, algorithm) in [("kernel-crypto", "md5"), ("synthetic", "cbc(aes)")] {
-        let text = policy_yaml(&deny_rule(
+    for (source, algorithm) in [("kernel-crypto", "md5"), ("openssl", "cbc(aes)")] {
+        let text = policy_text(&deny_rule(
             "r",
             source,
-            &format!("      algorithm: {algorithm}\n"),
+            &format!(r#""algorithm": "{algorithm}""#),
             "deny",
         ));
         let policy = parse_policy(&text).expect("policy parses");
@@ -403,15 +401,15 @@ fn declared_source_violation_survives_foreign_observations() {
     );
     let mut foreign = obs(
         2,
-        BackendId::Synthetic,
+        BackendId::OpenSsl,
         EvidencePhase::Returned,
         agg_payload("shash", "digest", "ok", "md5", "other", "process"),
     );
-    foreign.native_result = NativeResult::Synthetic { code: 0 };
-    let policy = parse_policy(&policy_yaml(&deny_rule(
+    foreign.native_result = NativeResult::OpenSsl { code: 0 };
+    let policy = parse_policy(&policy_text(&deny_rule(
         "no-md5",
         "kernel-crypto",
-        "      algorithm: md5\n",
+        r#""algorithm": "md5""#,
         "deny",
     )))
     .expect("policy parses");
@@ -438,34 +436,12 @@ fn declared_source_violation_survives_foreign_observations() {
 }
 
 // ---------------------------------------------------------------------------
-// YAML shape
+// Shape of the file
 // ---------------------------------------------------------------------------
 
 #[test]
-fn yaml_kp2_example_parses_exact() {
-    let text = "version: 1\n\
-                \n\
-                rules:\n\
-                \x20 - id: no-kernel-md5\n\
-                \x20   source: kernel-crypto\n\
-                \x20   match:\n\
-                \x20     stage: executed\n\
-                \x20     algorithm: md5\n\
-                \x20   decision: deny\n\
-                \n\
-                \x20 - id: only-aesni-for-xts\n\
-                \x20   source: kernel-crypto\n\
-                \x20   match:\n\
-                \x20     family: skcipher\n\
-                \x20     algorithm: \"xts(aes)\"\n\
-                \x20     driver_not: \"xts-aes-aesni\"\n\
-                \x20   decision: deny\n\
-                \n\
-                \x20 - id: no-generic-aes-in-this-baseline\n\
-                \x20   source: kernel-crypto\n\
-                \x20   match:\n\
-                \x20     driver: \"aes-generic\"\n\
-                \x20   decision: report\n";
+fn kp2_example_parses_exact() {
+    let text = r#"{"version": 1, "rules": [{"id": "no-kernel-md5", "source": "kernel-crypto", "match": {"stage": "executed", "algorithm": "md5"}, "decision": "deny"}, {"id": "only-aesni-for-xts", "source": "kernel-crypto", "match": {"family": "skcipher", "algorithm": "xts(aes)", "driver_not": "xts-aes-aesni"}, "decision": "deny"}, {"id": "no-generic-aes-in-this-baseline", "source": "kernel-crypto", "match": {"driver": "aes-generic"}, "decision": "report"}]}"#;
     let policy = parse_policy(text).expect("kp2 example parses");
     assert_eq!(policy.version, 1);
     assert_eq!(policy.rules.len(), 3);
@@ -480,76 +456,79 @@ fn yaml_kp2_example_parses_exact() {
 }
 
 #[test]
-fn yaml_unknown_keys_and_versions_rejected_never_ignored() {
-    let rule = deny_rule("r", "kernel-crypto", "      algorithm: md5\n", "deny");
+fn unknown_keys_and_versions_rejected_never_ignored() {
+    let rule = deny_rule("r", "kernel-crypto", r#""algorithm": "md5""#, "deny");
     let cases = [
         // Unknown keys at every level.
         (
-            format!("version: 1\nrules:\n{rule}extra: 1\n"),
+            format!(r#"{{"version": 1, "rules": [{rule}], "extra": 1}}"#),
             "top-level unknown key",
         ),
         (
-            policy_yaml(
-                "  - id: r\n    source: kernel-crypto\n    match:\n      algorithm: md5\n    decision: deny\n    extra: 1\n",
+            policy_text(
+                r#"{"id": "r", "source": "kernel-crypto", "match": {"algorithm": "md5"}, "decision": "deny", "extra": 1}"#,
             ),
             "rule unknown key",
         ),
         (
-            policy_yaml(&deny_rule(
+            policy_text(&deny_rule(
                 "r",
                 "kernel-crypto",
-                "      algorithm: md5\n      bogus: x\n",
+                r#""algorithm": "md5", "bogus": "x""#,
                 "deny",
             )),
             "match unknown key",
         ),
         // Wrong versions.
-        ("version: 2\nrules: []\n".to_owned(), "version 2"),
-        ("version: 0\nrules: []\n".to_owned(), "version 0"),
-        ("rules: []\n".to_owned(), "missing version"),
-        ("version: one\nrules: []\n".to_owned(), "string version"),
+        (r#"{"version": 2, "rules": []}"#.to_owned(), "version 2"),
+        (r#"{"version": 0, "rules": []}"#.to_owned(), "version 0"),
+        (r#"{"rules": []}"#.to_owned(), "missing version"),
+        (
+            r#"{"version": "one", "rules": []}"#.to_owned(),
+            "string version",
+        ),
         // Missing required rule keys.
         (
-            policy_yaml(
-                "  - source: kernel-crypto\n    match:\n      algorithm: md5\n    decision: deny\n",
+            policy_text(
+                r#"{"source": "kernel-crypto", "match": {"algorithm": "md5"}, "decision": "deny"}"#,
             ),
             "missing id",
         ),
         (
-            policy_yaml("  - id: r\n    match:\n      algorithm: md5\n    decision: deny\n"),
+            policy_text(r#"{"id": "r", "match": {"algorithm": "md5"}, "decision": "deny"}"#),
             "missing source",
         ),
         (
-            policy_yaml("  - id: r\n    source: kernel-crypto\n    decision: deny\n"),
+            policy_text(r#"{"id": "r", "source": "kernel-crypto", "decision": "deny"}"#),
             "missing match",
         ),
         (
-            policy_yaml("  - id: r\n    source: kernel-crypto\n    match:\n      algorithm: md5\n"),
+            policy_text(r#"{"id": "r", "source": "kernel-crypto", "match": {"algorithm": "md5"}}"#),
             "missing decision",
         ),
-        ("version: 1\n".to_owned(), "missing rules"),
+        (r#"{"version": 1}"#.to_owned(), "missing rules"),
         // Unknown enum values fail closed (a silently-never-matching
         // rule would be silent non-enforcement).
         (
-            policy_yaml(&deny_rule(
+            policy_text(&deny_rule(
                 "r",
                 "kernel-crypto",
-                "      algorithm: md5\n",
+                r#""algorithm": "md5""#,
                 "block",
             )),
             "bad decision",
         ),
         (
-            policy_yaml(&deny_rule(
+            policy_text(&deny_rule(
                 "r",
                 "kernel-crypto",
-                "      stage: running\n",
+                r#""stage": "running""#,
                 "deny",
             )),
             "bad stage",
         ),
-        // Malformed YAML.
-        ("version: [1\n".to_owned(), "malformed yaml"),
+        // Malformed JSON.
+        (r#"{"version": [1"#.to_owned(), "malformed JSON"),
         ("".to_owned(), "empty doc"),
     ];
     for (text, what) in cases {
@@ -561,11 +540,11 @@ fn yaml_unknown_keys_and_versions_rejected_never_ignored() {
 }
 
 #[test]
-fn yaml_empty_rules_and_empty_match_accepted() {
-    let policy = parse_policy("version: 1\nrules: []\n").expect("empty rules parse");
+fn empty_rules_and_empty_match_accepted() {
+    let policy = parse_policy(r#"{"version": 1, "rules": []}"#).expect("empty rules parse");
     assert!(policy.rules.is_empty());
-    let text = policy_yaml(
-        "  - id: deny-all\n    source: kernel-crypto\n    match: {}\n    decision: deny\n",
+    let text = policy_text(
+        r#"{"id": "deny-all", "source": "kernel-crypto", "match": {}, "decision": "deny"}"#,
     );
     let policy = parse_policy(&text).expect("empty match parses");
     assert!(policy.rules[0].match_spec.is_empty());
@@ -576,7 +555,7 @@ fn yaml_empty_rules_and_empty_match_accepted() {
 // ---------------------------------------------------------------------------
 
 fn eval_deny<'a>(matches: &str, observations: &'a [NativeObservation]) -> PolicyVerdict<'a> {
-    let text = policy_yaml(&deny_rule("r", "kernel-crypto", matches, "deny"));
+    let text = policy_text(&deny_rule("r", "kernel-crypto", matches, "deny"));
     let policy = parse_policy(&text).expect("rule parses");
     evaluate(&policy, observations, &complete_coverage())
 }
@@ -600,15 +579,15 @@ fn algorithm_exact_and_glob() {
         )
     };
     let cases = [
-        ("      algorithm: md5\n", true, "exact hit"),
-        ("      algorithm: sha512\n", false, "exact miss"),
-        ("      algorithm: \"*md5*\"\n", true, "star hit"),
-        ("      algorithm: \"m?5\"\n", true, "question hit"),
-        ("      algorithm: \"m?4\"\n", false, "question miss"),
-        ("      algorithm: \"md*\"\n", true, "prefix star"),
-        ("      algorithm: \"*sha*\"\n", false, "star miss"),
+        (r#""algorithm": "md5""#, true, "exact hit"),
+        (r#""algorithm": "sha512""#, false, "exact miss"),
+        (r#""algorithm": "*md5*""#, true, "star hit"),
+        (r#""algorithm": "m?5""#, true, "question hit"),
+        (r#""algorithm": "m?4""#, false, "question miss"),
+        (r#""algorithm": "md*""#, true, "prefix star"),
+        (r#""algorithm": "*sha*""#, false, "star miss"),
         // No character classes: brackets are literal.
-        ("      algorithm: \"[m]d5\"\n", false, "class is literal"),
+        (r#""algorithm": "[m]d5""#, false, "class is literal"),
     ];
     for (matches, hit, what) in cases {
         assert_eq!(
@@ -635,28 +614,25 @@ fn driver_and_driver_not() {
     };
     // `driver`: glob match.
     assert!(is_violation(&eval_deny(
-        "      driver: \"xts-aes-aesni\"\n",
+        r#""driver": "xts-aes-aesni""#,
         &[ob()]
     )));
-    assert!(is_violation(&eval_deny(
-        "      driver: \"*-aesni\"\n",
-        &[ob()]
-    )));
+    assert!(is_violation(&eval_deny(r#""driver": "*-aesni""#, &[ob()])));
     assert!(!is_violation(&eval_deny(
-        "      driver: \"aes-generic\"\n",
+        r#""driver": "aes-generic""#,
         &[ob()]
     )));
     // `driver_not`: matches when the glob does NOT match.
     assert!(!is_violation(&eval_deny(
-        "      driver_not: \"xts-aes-aesni\"\n",
+        r#""driver_not": "xts-aes-aesni""#,
         &[ob()]
     )));
     assert!(!is_violation(&eval_deny(
-        "      driver_not: \"*-aesni\"\n",
+        r#""driver_not": "*-aesni""#,
         &[ob()]
     )));
     assert!(is_violation(&eval_deny(
-        "      driver_not: \"aes-generic\"\n",
+        r#""driver_not": "aes-generic""#,
         &[ob()]
     )));
 }
@@ -676,23 +652,23 @@ fn family_operation_result_context_match_payload_names() {
         )
     };
     for (matches, what) in [
-        ("      family: aead\n", "family"),
-        ("      operation: decrypt\n", "operation reads payload op"),
+        (r#""family": "aead""#, "family"),
+        (r#""operation": "decrypt""#, "operation reads payload op"),
         (
-            "      result: error\n",
+            r#""result": "error""#,
             "result ok/error/queued/unobserved/unknown",
         ),
-        ("      context: softirq\n", "context"),
-        ("      family: \"ae*\"\n", "family glob"),
-        ("      operation: \"decryp?\"\n", "operation glob"),
+        (r#""context": "softirq""#, "context"),
+        (r#""family": "ae*""#, "family glob"),
+        (r#""operation": "decryp?""#, "operation glob"),
     ] {
         assert!(is_violation(&eval_deny(matches, &[ob()])), "{what}");
     }
     for (matches, what) in [
-        ("      family: skcipher\n", "family miss"),
-        ("      operation: encrypt\n", "operation miss"),
-        ("      result: ok\n", "result miss"),
-        ("      context: process\n", "context miss"),
+        (r#""family": "skcipher""#, "family miss"),
+        (r#""operation": "encrypt""#, "operation miss"),
+        (r#""result": "ok""#, "result miss"),
+        (r#""context": "process""#, "context miss"),
     ] {
         assert!(!is_violation(&eval_deny(matches, &[ob()])), "{what}");
     }
@@ -713,7 +689,7 @@ fn result_names_grounded_from_result_name() {
             "process",
         );
         assert!(
-            is_violation(&eval_deny(&format!("      result: {result}\n"), &[ob])),
+            is_violation(&eval_deny(&format!(r#""result": "{result}""#), &[ob])),
             "result {result}"
         );
     }
@@ -728,7 +704,7 @@ fn result_names_grounded_from_result_name() {
         "aesni",
         "process",
     );
-    assert!(!is_violation(&eval_deny("      result: failed\n", &[ob])));
+    assert!(!is_violation(&eval_deny(r#""result": "failed""#, &[ob])));
 }
 
 #[test]
@@ -740,7 +716,7 @@ fn stage_selected_returned_executed_per_d3() {
     };
     // selected ⟺ phase == Selected (on agg rows).
     assert!(is_violation(&eval_deny(
-        "      stage: selected\n",
+        r#""stage": "selected""#,
         &[agg(EvidencePhase::Selected)]
     )));
     for phase in [
@@ -749,13 +725,13 @@ fn stage_selected_returned_executed_per_d3() {
         EvidencePhase::Completed,
     ] {
         assert!(
-            !is_violation(&eval_deny("      stage: selected\n", &[agg(phase)])),
+            !is_violation(&eval_deny(r#""stage": "selected""#, &[agg(phase)])),
             "selected rejects {phase:?}"
         );
     }
     // returned ⟺ row=agg ∧ phase == Returned.
     assert!(is_violation(&eval_deny(
-        "      stage: returned\n",
+        r#""stage": "returned""#,
         &[agg(EvidencePhase::Returned)]
     )));
     for phase in [
@@ -764,14 +740,14 @@ fn stage_selected_returned_executed_per_d3() {
         EvidencePhase::Completed,
     ] {
         assert!(
-            !is_violation(&eval_deny("      stage: returned\n", &[agg(phase)])),
+            !is_violation(&eval_deny(r#""stage": "returned""#, &[agg(phase)])),
             "returned rejects {phase:?}"
         );
     }
     // executed ⟺ row=agg ∧ phase == Completed: a bare API return
     // never proves execution.
     assert!(is_violation(&eval_deny(
-        "      stage: executed\n",
+        r#""stage": "executed""#,
         &[agg(EvidencePhase::Completed)]
     )));
     for phase in [
@@ -780,7 +756,7 @@ fn stage_selected_returned_executed_per_d3() {
         EvidencePhase::Returned,
     ] {
         assert!(
-            !is_violation(&eval_deny("      stage: executed\n", &[agg(phase)])),
+            !is_violation(&eval_deny(r#""stage": "executed""#, &[agg(phase)])),
             "executed rejects {phase:?}"
         );
     }
@@ -791,9 +767,9 @@ fn totals_and_ident_rows_never_match_any_stage() {
     // Totals carry Returned: without the explicit row exclusion they
     // would match `returned` — carriers/markers must not.
     for matches in [
-        "      stage: selected\n",
-        "      stage: returned\n",
-        "      stage: executed\n",
+        r#""stage": "selected""#,
+        r#""stage": "returned""#,
+        r#""stage": "executed""#,
     ] {
         assert!(
             !is_violation(&eval_deny(matches, &[totals_obs(1)])),
@@ -819,11 +795,11 @@ fn module_never_matches_kcrypto() {
         payload.clone(),
     );
     assert!(!is_violation(&eval_deny(
-        "      module: aesni_intel\n",
+        r#""module": "aesni_intel""#,
         &[kcrypto]
     )));
     assert!(!is_violation(&eval_deny(
-        "      module: \"*\"\n",
+        r#""module": "*""#,
         &[obs(
             2,
             BackendId::KCrypto,
@@ -835,7 +811,7 @@ fn module_never_matches_kcrypto() {
     // source) match by glob.
     let import = obs(
         3,
-        BackendId::Synthetic,
+        BackendId::OpenSsl,
         EvidencePhase::Completed,
         serde_json::json!({
             "row": "agg",
@@ -843,10 +819,10 @@ fn module_never_matches_kcrypto() {
         }),
     );
     for (matches, what) in [
-        ("      module: aesni_intel\n", "exact"),
-        ("      module: \"aesni_*\"\n", "glob"),
+        (r#""module": "aesni_intel""#, "exact"),
+        (r#""module": "aesni_*""#, "glob"),
     ] {
-        let text = policy_yaml(&deny_rule("r", "synthetic", matches, "deny"));
+        let text = policy_text(&deny_rule("r", "openssl", matches, "deny"));
         let policy = parse_policy(&text).expect("parses");
         assert!(
             is_violation(&evaluate(
@@ -872,20 +848,20 @@ fn rule_matches_only_if_all_present_keys_match() {
         "process",
     );
     assert!(is_violation(&eval_deny(
-        "      stage: executed\n      family: skcipher\n      operation: encrypt\n      algorithm: \"cbc(aes)\"\n      driver: aesni\n      result: ok\n      context: process\n",
+        r#""stage": "executed", "family": "skcipher", "operation": "encrypt", "algorithm": "cbc(aes)", "driver": "aesni", "result": "ok", "context": "process""#,
         std::slice::from_ref(&ob),
     )));
     // One miss anywhere vetoes.
     assert!(!is_violation(&eval_deny(
-        "      family: skcipher\n      driver: aes-generic\n",
+        r#""family": "skcipher", "driver": "aes-generic""#,
         std::slice::from_ref(&ob),
     )));
     assert!(!is_violation(&eval_deny(
-        "      stage: executed\n      algorithm: sha512\n",
+        r#""stage": "executed", "algorithm": "sha512""#,
         std::slice::from_ref(&ob),
     )));
     assert!(!is_violation(&eval_deny(
-        "      stage: selected\n      family: skcipher\n      operation: encrypt\n",
+        r#""stage": "selected", "family": "skcipher", "operation": "encrypt""#,
         &[ob],
     )));
 }
@@ -902,7 +878,7 @@ fn rule_source_must_match_observation_source() {
         "md5-generic",
         "process",
     );
-    let text = policy_yaml(&deny_rule("r", "openssl", "      algorithm: md5\n", "deny"));
+    let text = policy_text(&deny_rule("r", "openssl", r#""algorithm": "md5""#, "deny"));
     let policy = parse_policy(&text).expect("parses");
     assert!(
         matches!(
@@ -922,10 +898,7 @@ fn dry_capture_zero_call_totals_is_not_deny_evidence() {
     let mut dry = totals_obs(1);
     dry.backend_payload["counts"]["calls"] = serde_json::json!(0);
     dry.backend_payload["counts"]["ok"] = serde_json::json!(0);
-    let text = policy_yaml(
-        &deny_rule("deny-all", "kernel-crypto", "", "deny")
-            .replace("    match:\n", "    match: {}\n"),
-    );
+    let text = policy_text(&deny_rule("deny-all", "kernel-crypto", "", "deny"));
     let policy = parse_policy(&text).expect("parses");
     match evaluate(&policy, &[dry], &complete_coverage()) {
         PolicyVerdict::Violation { .. } => {
@@ -946,10 +919,7 @@ fn nonzero_totals_carrier_still_counts_as_activity() {
     // Positive-traffic control for the dry BLOCKER pin: a totals
     // carrier WITH calls is activity evidence — the vacuous deny
     // still fires on it.
-    let text = policy_yaml(
-        &deny_rule("deny-all", "kernel-crypto", "", "deny")
-            .replace("    match:\n", "    match: {}\n"),
-    );
+    let text = policy_text(&deny_rule("deny-all", "kernel-crypto", "", "deny"));
     let policy = parse_policy(&text).expect("parses");
     match evaluate(
         &policy,
@@ -982,10 +952,7 @@ fn empty_match_matches_every_activity_observation_of_source() {
         ),
         totals_obs(2),
     ];
-    let text = policy_yaml(
-        &deny_rule("deny-all", "kernel-crypto", "", "deny")
-            .replace("    match:\n", "    match: {}\n"),
-    );
+    let text = policy_text(&deny_rule("deny-all", "kernel-crypto", "", "deny"));
     let policy = parse_policy(&text).expect("parses");
     match evaluate(&policy, &observations, &complete_coverage()) {
         PolicyVerdict::Violation { rule, obs_ids, .. } => {
@@ -1034,10 +1001,10 @@ fn violation_carries_rule_ids_names_and_evidence() {
             "process",
         ),
     ];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "no-kernel-md5",
         "kernel-crypto",
-        "      stage: executed\n      algorithm: md5\n",
+        r#""stage": "executed", "algorithm": "md5""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1075,10 +1042,10 @@ fn first_matching_deny_wins_in_policy_order() {
         "md5-generic",
         "process",
     )];
-    let text = policy_yaml(&format!(
-        "{}{}",
-        deny_rule("first", "kernel-crypto", "      algorithm: md5\n", "deny"),
-        deny_rule("second", "kernel-crypto", "      family: shash\n", "deny"),
+    let text = policy_text(&format!(
+        "{}, {}",
+        deny_rule("first", "kernel-crypto", r#""algorithm": "md5""#, "deny"),
+        deny_rule("second", "kernel-crypto", r#""family": "shash""#, "deny"),
     ));
     let policy = parse_policy(&text).expect("parses");
     match evaluate(&policy, &observations, &complete_coverage()) {
@@ -1099,10 +1066,10 @@ fn report_match_never_violates() {
         "aes-generic",
         "process",
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "watch-generic",
         "kernel-crypto",
-        "      driver: \"aes-generic\"\n",
+        r#""driver": "aes-generic""#,
         "report",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1127,10 +1094,10 @@ fn no_match_with_complete_coverage_is_clean() {
         "aesni",
         "process",
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      algorithm: md5\n",
+        r#""algorithm": "md5""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1139,7 +1106,7 @@ fn no_match_with_complete_coverage_is_clean() {
         PolicyVerdict::Clean
     ));
     // F-02: an empty policy checks no deny, even over a healthy capture.
-    let empty = parse_policy("version: 1\nrules: []\n").expect("parses");
+    let empty = parse_policy(r#"{"version": 1, "rules": []}"#).expect("parses");
     assert!(matches!(
         evaluate(&empty, &observations, &complete_coverage()),
         PolicyVerdict::Inconclusive { .. }
@@ -1158,10 +1125,10 @@ fn no_match_with_gaps_is_inconclusive_naming_dims() {
         "aesni",
         "process",
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      algorithm: md5\n",
+        r#""algorithm": "md5""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1189,10 +1156,10 @@ fn returned_row_does_not_prove_execution() {
         "aesni-intel",
         "process",
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      stage: executed\n      driver: aesni-intel\n",
+        r#""stage": "executed", "driver": "aesni-intel""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1216,10 +1183,10 @@ fn returned_stage_matches_api_return_positive() {
         "aesni-intel",
         "process",
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      stage: returned\n      driver: aesni-intel\n",
+        r#""stage": "returned", "driver": "aesni-intel""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1246,10 +1213,10 @@ fn completed_row_proves_execution_positive() {
         "aesni-intel",
         "process",
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      stage: executed\n      driver: aesni-intel\n",
+        r#""stage": "executed", "driver": "aesni-intel""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1264,7 +1231,7 @@ fn completed_row_proves_execution_positive() {
 
 #[test]
 fn unobserved_delivery_and_completion_are_inconclusive_never_clean() {
-    // T02: a deny no observation matches, over a reconciled
+    // A deny no observation matches, over a reconciled
     // api-returns session (counts internally clean, delivery and
     // completion unmeasured) — absence cannot be proven, so the
     // verdict is inconclusive naming those dims, never clean. (The
@@ -1279,10 +1246,10 @@ fn unobserved_delivery_and_completion_are_inconclusive_never_clean() {
         "aesni",
         "process",
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      algorithm: md5\n",
+        r#""algorithm": "md5""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1303,8 +1270,8 @@ fn unobserved_delivery_and_completion_are_inconclusive_never_clean() {
 
 #[test]
 fn violation_stands_when_other_dims_partial() {
-    // kp2 §8: a real observation is a finding even when other
-    // coverage is partial — findings stand.
+    // A real observation is a finding even when other coverage is partial —
+    // findings stand.
     let observations = vec![agg_obs(
         1,
         EvidencePhase::Completed,
@@ -1315,10 +1282,10 @@ fn violation_stands_when_other_dims_partial() {
         "md5-generic",
         "process",
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      algorithm: md5\n",
+        r#""algorithm": "md5""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1343,10 +1310,10 @@ fn missing_keys_never_yield_clean() {
         EvidencePhase::Completed,
         serde_json::json!({"row": "agg"}), // no algorithm/driver keys
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      algorithm: md5\n",
+        r#""algorithm": "md5""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1370,10 +1337,10 @@ fn driver_not_only_rule_vs_keyless_obs_is_inconclusive() {
         EvidencePhase::Completed,
         serde_json::json!({"row": "agg"}),
     )];
-    let text = policy_yaml(&deny_rule(
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      driver_not: \"*-aesni\"\n",
+        r#""driver_not": "*-aesni""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("parses");
@@ -1405,9 +1372,9 @@ fn empty_driver_rows_are_unevaluable_never_violations() {
         )
     };
     for matches in [
-        "      driver: aesni\n",
-        "      driver_not: aesni\n",
-        "      driver: \"*\"\n",
+        r#""driver": "aesni""#,
+        r#""driver_not": "aesni""#,
+        r#""driver": "*""#,
     ] {
         match eval_deny(matches, &[alloc()]) {
             PolicyVerdict::Inconclusive { missing_dims } => {
@@ -1437,7 +1404,7 @@ fn failed_alloc_does_not_satisfy_selected() {
         "process",
     );
     assert_eq!(
-        eval_deny("      stage: selected\n", &[failed]),
+        eval_deny(r#""stage": "selected""#, &[failed]),
         PolicyVerdict::Clean,
         "failed alloc is no selection"
     );
@@ -1453,18 +1420,17 @@ fn failed_alloc_does_not_satisfy_selected() {
         "process",
     );
     assert!(
-        is_violation(&eval_deny("      stage: selected\n", &[ok])),
+        is_violation(&eval_deny(r#""stage": "selected""#, &[ok])),
         "successful alloc satisfies selected"
     );
 }
 
 #[test]
 fn selected_rule_with_unmatchable_result_is_inconclusive() {
-    // Tier-1 round-9 MINOR: `Selected` matching requires
-    // `result == "ok"`, so a selection rule whose `result`
-    // pattern cannot match `"ok"` is unsatisfiable by
-    // construction — a failed-alloc-only capture reads
-    // `Inconclusive` (unevaluable), never `Clean`.
+    // `Selected` matching requires `result == "ok"`, so a selection rule whose
+    // `result` pattern cannot match `"ok"` is unsatisfiable by construction — a
+    // failed-alloc-only capture reads `Inconclusive` (unevaluable), never
+    // `Clean`.
     let failed = agg_obs(
         1,
         EvidencePhase::Selected,
@@ -1476,7 +1442,7 @@ fn selected_rule_with_unmatchable_result_is_inconclusive() {
         "process",
     );
     match eval_deny(
-        "      stage: selected\n      result: error\n",
+        r#""stage": "selected", "result": "error""#,
         std::slice::from_ref(&failed),
     ) {
         PolicyVerdict::Inconclusive { missing_dims } => {
@@ -1491,21 +1457,20 @@ fn selected_rule_with_unmatchable_result_is_inconclusive() {
     // evaluable — failed allocs honestly miss it (Clean).
     assert_eq!(
         eval_deny(
-            "      stage: selected\n      result: \"*\"\n",
+            r#""stage": "selected", "result": "*""#,
             std::slice::from_ref(&failed),
         ),
         PolicyVerdict::Clean,
         "spanning result pattern stays evaluable"
     );
-    // Empty-capture twin (tier-1 round-10 MAJOR): unsatisfiability
-    // is pattern-level, so an empty capture with a declared source
-    // and complete coverage still reads `Inconclusive` — the
-    // per-observation gate has nothing to bite on, but the deny
-    // could never fire on any row.
-    let text = policy_yaml(&deny_rule(
+    // Empty-capture twin: unsatisfiability is pattern-level, so an empty
+    // capture with a declared source and complete coverage still reads
+    // `Inconclusive` — the per-observation gate has nothing to bite on, but the
+    // deny could never fire on any row.
+    let text = policy_text(&deny_rule(
         "r",
         "kernel-crypto",
-        "      stage: selected\n      result: error\n",
+        r#""stage": "selected", "result": "error""#,
         "deny",
     ));
     let policy = parse_policy(&text).expect("rule parses");
@@ -1527,10 +1492,9 @@ fn selected_rule_with_unmatchable_result_is_inconclusive() {
 
 #[test]
 fn degenerate_patterns_are_unevaluable_never_clean() {
-    // Tier-1 round-11 MAJOR (U1): two more never-fire classes join
-    // the shared unsatisfiable predicate — an empty pattern on a
-    // specifiedness-gated key (specifiedness needs non-empty, glob
-    // `""` matches only `""`) and a universal `driver_not`
+    // Two more never-fire classes join the shared unsatisfiable predicate — an
+    // empty pattern on a specifiedness-gated key (specifiedness needs
+    // non-empty, glob `""` matches only `""`) and a universal `driver_not`
     // (negated match over a required non-empty driver). Both read
     // `Inconclusive` over non-empty and empty captures alike.
     let row = agg_obs(
@@ -1544,10 +1508,10 @@ fn degenerate_patterns_are_unevaluable_never_clean() {
         "process",
     );
     for matches in [
-        "      driver: \"\"\n",
-        "      algorithm: \"\"\n",
-        "      driver_not: \"*\"\n",
-        "      driver_not: \"*?*\"\n",
+        r#""driver": """#,
+        r#""algorithm": """#,
+        r#""driver_not": "*""#,
+        r#""driver_not": "*?*""#,
     ] {
         match eval_deny(matches, std::slice::from_ref(&row)) {
             PolicyVerdict::Inconclusive { missing_dims } => {
@@ -1558,7 +1522,7 @@ fn degenerate_patterns_are_unevaluable_never_clean() {
             }
             other => panic!("degenerate pattern must not decide ({matches:?}): {other:?}"),
         }
-        let text = policy_yaml(&deny_rule("r", "kernel-crypto", matches, "deny"));
+        let text = policy_text(&deny_rule("r", "kernel-crypto", matches, "deny"));
         let policy = parse_policy(&text).expect("rule parses");
         match kryprobe_policy::evaluate_for_source(
             &policy,
@@ -1581,8 +1545,8 @@ fn degenerate_patterns_are_unevaluable_never_clean() {
     // empty glob passes on every specified row) and `?` is not
     // universal (it misses multi-byte drivers) — both stay
     // evaluable, honestly Clean over an empty capture.
-    for matches in ["      driver_not: \"\"\n", "      driver_not: \"?\"\n"] {
-        let text = policy_yaml(&deny_rule("r", "kernel-crypto", matches, "deny"));
+    for matches in [r#""driver_not": """#, r#""driver_not": "?""#] {
+        let text = policy_text(&deny_rule("r", "kernel-crypto", matches, "deny"));
         let policy = parse_policy(&text).expect("rule parses");
         assert_eq!(
             kryprobe_policy::evaluate_for_source(
@@ -1603,7 +1567,7 @@ fn operation_deny_vs_totals_carrier_is_inconclusive() {
     // so an operation-constrained deny is unevaluable against them —
     // never a violation, never clean.
     match eval_deny(
-        "      operation: encrypt\n",
+        r#""operation": "encrypt""#,
         std::slice::from_ref(&totals_obs(1)),
     ) {
         PolicyVerdict::Inconclusive { missing_dims } => {
@@ -1618,13 +1582,12 @@ fn operation_deny_vs_totals_carrier_is_inconclusive() {
 
 #[test]
 fn operation_deny_vs_ident_marker_is_inconclusive() {
-    // Tier-1 MAJOR (MUST 5): ident markers CARRY operation spellings
-    // (family/op/result/context) but are first-seen markers, not
-    // operation evidence — an unstaged operation denial over a
-    // marker-only capture is unevaluable (never a violation on
+    // Ident markers CARRY operation spellings (family/op/result/context) but
+    // are first-seen markers, not operation evidence — an unstaged operation
+    // denial over a marker-only capture is unevaluable (never a violation on
     // marker-only evidence, never a clean miss).
     match eval_deny(
-        "      operation: encrypt\n",
+        r#""operation": "encrypt""#,
         std::slice::from_ref(&ident_obs(1)),
     ) {
         PolicyVerdict::Inconclusive { missing_dims } => {
@@ -1639,10 +1602,9 @@ fn operation_deny_vs_ident_marker_is_inconclusive() {
 
 #[test]
 fn selection_deny_over_row_without_result_is_inconclusive() {
-    // Tier-1 MINOR: `Selected` matching reads `result`, so a stage-only
-    // selection rule over an agg row without the key is unevaluable
-    // (never Clean). Producer rows always carry it (pinned `AGG_KEYS`);
-    // only producer skew reaches this arm.
+    // `Selected` matching reads `result`, so a stage-only selection rule over
+    // an agg row without the key is unevaluable (never Clean). Producer rows
+    // always carry it (pinned `AGG_KEYS`); only producer skew reaches this arm.
     let mut row = agg_obs(
         1,
         EvidencePhase::Selected,
@@ -1657,7 +1619,7 @@ fn selection_deny_over_row_without_result_is_inconclusive() {
         .as_object_mut()
         .expect("payload object")
         .remove("result");
-    match eval_deny("      stage: selected\n", std::slice::from_ref(&row)) {
+    match eval_deny(r#""stage": "selected""#, std::slice::from_ref(&row)) {
         PolicyVerdict::Inconclusive { missing_dims } => {
             assert!(
                 missing_dims.iter().any(|dim| dim == "evidence-shape"),
@@ -1670,11 +1632,11 @@ fn selection_deny_over_row_without_result_is_inconclusive() {
 
 #[test]
 fn operation_deny_vs_lifecycle_row_is_inconclusive() {
-    // Tier-1 MN-10: lifecycle rows CARRY `family` but were never D3
-    // policy evidence — an unstaged op rule over a lifecycle-only
-    // capture is unevaluable (Inconclusive, never Violation).
+    // Lifecycle rows CARRY `family` but were never D3 policy evidence — an
+    // unstaged op rule over a lifecycle-only capture is unevaluable
+    // (Inconclusive, never Violation).
     match eval_deny(
-        "      family: skcipher\n",
+        r#""family": "skcipher""#,
         std::slice::from_ref(&lifecycle_obs(1)),
     ) {
         PolicyVerdict::Inconclusive { missing_dims } => {
@@ -1689,12 +1651,12 @@ fn operation_deny_vs_lifecycle_row_is_inconclusive() {
 
 #[test]
 fn doc_example_parses_exact() {
-    // 3B-M2: the `docs/policy.md` worked example parses — the guide
+    // The `docs/policy.md` worked example parses — the guide
     // cannot drift from the engine.
     let doc = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/policy.md");
     let text = std::fs::read_to_string(&doc).expect("policy guide reads");
-    let start = text.find("```yaml").expect("yaml block opens") + "```yaml".len();
-    let end = text[start..].find("```").expect("yaml block closes") + start;
+    let start = text.find("```json").expect("JSON block opens") + "```json".len();
+    let end = text[start..].find("```").expect("JSON block closes") + start;
     let policy = parse_policy(text[start..end].trim()).expect("doc example parses");
     assert_eq!(policy.version, 1);
     let ids: Vec<&str> = policy.rules.iter().map(|rule| rule.id.as_str()).collect();

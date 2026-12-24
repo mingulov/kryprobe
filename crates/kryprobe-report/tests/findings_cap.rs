@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Findings-cap contract tests (audit X2-A): first-N + exactly one
-//! truncation marker iff anything dropped; validation continues past
-//! cap; batch/stream equivalence; mismatch buffer capped too.
+//! Findings-cap contract tests: first-N + exactly one truncation marker iff
+//! anything dropped; validation continues past cap; batch/stream equivalence;
+//! mismatch buffer capped too.
 
 use kryprobe_report::{
     EVENT_SCHEMA_V0, StreamChecker, StreamFinding, ValidationFinding,

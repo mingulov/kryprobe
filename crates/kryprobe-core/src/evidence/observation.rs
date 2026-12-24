@@ -107,11 +107,6 @@ pub enum NativeResult {
     /// exists (the backend must never zero-fill one — an unknown
     /// terminal beside `status: 0` fabricates success).
     KCryptoUnknown,
-    /// Synthetic scripted result (test-only backends).
-    Synthetic {
-        /// Scripted return code.
-        code: i32,
-    },
 }
 
 /// One backend's native facts about one observed call (CONTRACTS §5).

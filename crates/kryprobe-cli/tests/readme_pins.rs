@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! README pins (3B-H2): the exit-code table is the `USAGE` family
+//! README pins: the exit-code table is the `USAGE` family
 //! verbatim — README edits and CLI edits cannot drift apart.
 
 /// The exit codes, mirrored from `args::USAGE`.
@@ -53,5 +53,20 @@ fn readme_pins_usage_exits() {
             }),
             "README must table exit {code} ({meaning})"
         );
+    }
+}
+
+/// The quick start and the packages have it as the first thing to look at.
+#[test]
+fn the_example_report_shows_what_the_quick_start_says() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/example.jsonl");
+    let report = std::process::Command::new(env!("CARGO_BIN_EXE_kryprobe"))
+        .args(["report", example])
+        .output()
+        .expect("runs");
+    assert_eq!(report.status.code(), Some(0));
+    let text = String::from_utf8(report.stdout).expect("text");
+    for shown in ["nothing is missing", " dm-crypt ", " ipsec ", " wireguard "] {
+        assert!(text.contains(shown), "{shown}: {text}");
     }
 }

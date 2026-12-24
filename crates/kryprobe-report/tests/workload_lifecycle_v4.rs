@@ -1,80 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Lifecycle-backed workload-report-v4 suite (v0.5.0 Phase 1 round 2,
-//! tier-2 finding T2): the submit-pinned `TfmMeta` carried by a decoded
-//! lifecycle observation reaches versioned v4 output — stored bytes,
-//! replay, and human render — with the lifecycle boundary declared in
-//! the v4 schema/validator/codec. Measured zero stays known, a
-//! successful setkey stays successful, and an unbound row renders
-//! unknown with a named reason (never fabricated). Aggregate rows
+//! Lifecycle-backed workload-report-v4 suite (v0.5.0 Phase 1 round 2): the
+//! submit-pinned `TfmMeta` carried by a decoded lifecycle observation reaches
+//! versioned v4 output — stored bytes, replay, and human render — with the
+//! lifecycle boundary declared in the v4 schema/validator/codec. Measured zero
+//! stays known, a successful setkey stays successful, and an unbound row
+//! renders unknown with a named reason (never fabricated). Aggregate rows
 //! without a proven transform association stay explicitly unknown.
 
-use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
-use kryprobe_core::evidence::{IntegrityRef, NativeObservation, NativeResult};
-use kryprobe_core::ids::ObservationId;
-use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason};
+use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState};
 use kryprobe_core::workload::{
     AttributionEvidence, ContextIdentity, CountOperand, ExecutionKind, ObservationBoundary,
     Relationship, ScopePartition, SnapshotConsistency, WorkloadIdentity,
 };
 use kryprobe_report::validate::workload_v4;
 use kryprobe_report::workload::{
-    AssemblyInput, CoverageLevel, GroupBy, LifecycleEvidenceError, MetadataAvailability,
-    NativeIdentity, ReportCoverage, ReportRowInput, ReportVersion, WindowState, WorkloadBuildError,
-    WorkloadWindow, assemble, attach_lifecycle_evidence, lifecycle_evidence_by_key,
-    lifecycle_tfm_meta, report_from_bytes,
+    AssemblyInput, CoverageLevel, GroupBy, MetadataAvailability, NativeIdentity, ReportCoverage,
+    ReportRowInput, ReportVersion, WindowState, WorkloadBuildError, WorkloadWindow, assemble,
+    report_from_bytes,
 };
 
 const SESSION: &str = "0123456789abcdef0123456789abcdef";
-const SECRET: &str = "sekrit-lifecycle-canary-7f3a";
-
-/// One decoded lifecycle observation with the backend payload shape
-/// (`observation_for_lifecycle`): tfm evidence rides submit-pinned.
-fn lifecycle_obs(
-    id: u64,
-    flags: serde_json::Value,
-    state: serde_json::Value,
-    setkey: serde_json::Value,
-) -> NativeObservation {
-    NativeObservation {
-        id: ObservationId::new(id),
-        backend: BackendId::KCrypto,
-        target: None,
-        object: None,
-        implementation: None,
-        phase: EvidencePhase::Completed,
-        call_kind: CallKind::Operation,
-        operation_class: OperationClass::Unknown,
-        native_name: None,
-        native_code: None,
-        native_result: NativeResult::KCrypto { status: 0 },
-        started_ns: None,
-        ended_ns: None,
-        correlation: None,
-        integrity: IntegrityRef::new(0),
-        backend_payload: serde_json::json!({
-            "row": "lifecycle",
-            "capture_profile": "request-lifecycle",
-            "id": format!("lc:{id}"),
-            "tfm_id": 7,
-            "terminal": "sync",
-            "status": 0,
-            "duration_ns": "50",
-            "evidence": true,
-            "count_unit": "request_lifecycle",
-            "completion_coverage": "observed",
-            "family": null,
-            "cryptlen": null,
-            "assoclen": null,
-            "authsize": null,
-            "tfm_flags": flags,
-            "tfm_flags_state": state,
-            "setkey_presence": setkey,
-            // Canary smuggled beside the evidence: the v4 path must
-            // never carry it into stored bytes or renders.
-            "note": SECRET,
-        }),
-    }
-}
 
 fn scaffold_row(kh: u64, cgroup: u64, tgid: u32) -> ReportRowInput {
     ReportRowInput {
@@ -139,183 +84,6 @@ fn input(
 }
 
 #[test]
-fn capture_to_replay_lifecycle_evidence_round_trips() {
-    // Bound generation: measured-zero flags word (known, FIPS bit
-    // validated false) + successful setkey, submit-pinned.
-    let bound = lifecycle_obs(
-        1,
-        serde_json::json!(0),
-        serde_json::json!("known_fips_false"),
-        serde_json::json!("successful"),
-    );
-    // Unbound control: no generation bound the submit (all null) —
-    // unknown with a named reason, never a fabricated word.
-    let unbound = lifecycle_obs(
-        2,
-        serde_json::json!(null),
-        serde_json::json!(null),
-        serde_json::json!(null),
-    );
-    let mut rows = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
-    // Tier-2 V1: one observation proves exactly one call, so the
-    // known-attach positive path needs single-call rows — the only
-    // fully-covered shape. Multi-call rows stay unknown (the
-    // pairing suite pins the negative control).
-    for row in &mut rows {
-        row.calls = 1;
-    }
-    let evidence = lifecycle_evidence_by_key(&[
-        (&bound, rows[0].context.accounting_key()),
-        (&unbound, rows[1].context.accounting_key()),
-    ])
-    .expect("lifecycle evidence extracts");
-    assert_eq!(attach_lifecycle_evidence(&mut rows, &evidence), 2);
-
-    let report = assemble(input(
-        rows,
-        ReportVersion::V4,
-        ObservationBoundary::Lifecycle,
-    ))
-    .expect("lifecycle-backed v4 assembles");
-    let bytes = report.to_json_bytes().expect("encodes");
-    let text = String::from_utf8(bytes.clone()).expect("utf8");
-    assert!(!text.contains(SECRET), "canary never stored: {text}");
-    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-    assert_eq!(value["schema"], workload_v4::SCHEMA_ID);
-    assert_eq!(value["boundary"], "lifecycle", "boundary declared");
-    assert_eq!(value["contexts"][0]["tfm_flags"]["state"], "known");
-    assert_eq!(
-        value["contexts"][0]["tfm_flags"]["flags"], 0,
-        "measured zero stored as data"
-    );
-    assert_eq!(
-        value["contexts"][0]["setkey_presence"]["state"],
-        "successful"
-    );
-    assert_eq!(value["contexts"][1]["tfm_flags"]["state"], "unknown");
-    assert_eq!(
-        value["contexts"][1]["tfm_flags"]["reason"], "unproven_association",
-        "unbound rows name their reason"
-    );
-    assert!(
-        workload_v4::validate_workload_v4(&value).is_empty(),
-        "v4 wrapper accepts lifecycle-sourced bytes"
-    );
-
-    let replay = report_from_bytes(&bytes).expect("replays");
-    assert_eq!(replay, report, "typed report survives the round trip");
-    assert_eq!(replay.boundary, ObservationBoundary::Lifecycle);
-    assert_eq!(
-        replay.rows[0].tfm_flags,
-        TfmFlagsState::Known {
-            flags: 0,
-            fips_compliance: Some(false),
-        }
-    );
-    assert_eq!(replay.rows[0].setkey_presence, SetkeyPresence::Successful);
-    assert_eq!(
-        replay.rows[1].tfm_flags,
-        TfmFlagsState::Unknown(TfmUnknownReason::UnprovenAssociation)
-    );
-    assert_eq!(
-        replay.to_json_bytes().expect("re-encodes"),
-        bytes,
-        "v4 re-encode is byte-identical"
-    );
-
-    let rendered = replay.render_text();
-    assert!(
-        !rendered.contains(SECRET),
-        "canary never rendered: {rendered}"
-    );
-    assert!(
-        rendered.contains("0/fips=false"),
-        "measured zero renders known: {rendered}"
-    );
-    assert!(
-        rendered.contains("successful"),
-        "successful setkey renders: {rendered}"
-    );
-    assert!(
-        rendered.contains("unknown(unproven_association)"),
-        "unbound renders named unknown: {rendered}"
-    );
-    assert!(
-        rendered.contains("boundary=lifecycle"),
-        "render declares the boundary: {rendered}"
-    );
-}
-
-#[test]
-fn extraction_refusals_are_fail_closed_and_input_free() {
-    // Incoherent payloads refuse typed; diagnostics name the rule,
-    // never the offered bytes (SECRET rides the refused words).
-    let cases: Vec<serde_json::Value> = vec![
-        // Known state without its measured word.
-        serde_json::json!({"tfm_flags": null, "tfm_flags_state": "known", "setkey_presence": "successful"}),
-        // Unknown reason carrying a guessed word.
-        serde_json::json!({"tfm_flags": 0, "tfm_flags_state": "stale_association", "setkey_presence": null}),
-        // Setkey word with no flags state at all.
-        serde_json::json!({"tfm_flags": null, "tfm_flags_state": null, "setkey_presence": "successful"}),
-        // Bad words / types (canary smuggled as the offered value).
-        serde_json::json!({"tfm_flags": 0, "tfm_flags_state": SECRET, "setkey_presence": null}),
-        serde_json::json!({"tfm_flags": SECRET, "tfm_flags_state": "known", "setkey_presence": null}),
-        serde_json::json!({"tfm_flags": 0, "tfm_flags_state": "known", "setkey_presence": SECRET}),
-        // Word beyond u32.
-        serde_json::json!({"tfm_flags": 4294967296u64, "tfm_flags_state": "known", "setkey_presence": null}),
-    ];
-    for payload in &cases {
-        let err = lifecycle_tfm_meta(payload).expect_err("incoherent payload refuses");
-        let rendered = format!("{err} {err:?}");
-        assert!(
-            !rendered.contains(SECRET),
-            "refusal leaks no input bytes: {payload} -> {rendered}"
-        );
-        assert!(
-            matches!(
-                err,
-                LifecycleEvidenceError::Incoherent
-                    | LifecycleEvidenceError::BadFlagsWord
-                    | LifecycleEvidenceError::BadStateWord
-                    | LifecycleEvidenceError::BadSetkeyWord
-            ),
-            "typed refusal: {err:?}"
-        );
-    }
-    // The honest shapes extract exactly.
-    let bound = lifecycle_tfm_meta(&serde_json::json!({
-        "tfm_flags": 0, "tfm_flags_state": "known_fips_false", "setkey_presence": "successful",
-    }))
-    .expect("bound extracts");
-    assert_eq!(
-        bound,
-        TfmMeta {
-            flags: TfmFlagsState::Known {
-                flags: 0,
-                fips_compliance: Some(false),
-            },
-            setkey: SetkeyPresence::Successful,
-        }
-    );
-    let unknown = lifecycle_tfm_meta(&serde_json::json!({
-        "tfm_flags": null, "tfm_flags_state": "pre_attach_allocation", "setkey_presence": "pre_attach",
-    }))
-    .expect("explicit unknown extracts");
-    assert_eq!(
-        unknown.flags,
-        TfmFlagsState::Unknown(TfmUnknownReason::PreAttachAllocation)
-    );
-    assert_eq!(unknown.setkey, SetkeyPresence::PreAttach);
-    // Absent keys read as the unbound (null) shape.
-    let unbound = lifecycle_tfm_meta(&serde_json::json!({})).expect("absent reads unbound");
-    assert_eq!(
-        unbound.flags,
-        TfmFlagsState::Unknown(TfmUnknownReason::UnprovenAssociation)
-    );
-    assert_eq!(unbound.setkey, SetkeyPresence::UnknownLifetime);
-}
-
-#[test]
 fn lifecycle_boundary_refuses_under_frozen_versions() {
     for version in [ReportVersion::V2, ReportVersion::V3] {
         let err = assemble(input(
@@ -335,8 +103,8 @@ fn lifecycle_boundary_refuses_under_frozen_versions() {
     .expect("v4 lifecycle assembles");
     let mut value = report.to_json_value();
     value["boundary"] = serde_json::json!("banana");
-    // M1 (round-3): exactly one finding — the string-only check must
-    // not fall through to the v3 subset and double-report.
+    // M1: exactly one finding — the string-only check must not fall through to
+    // the v3 subset and double-report.
     assert_eq!(
         workload_v4::validate_workload_v4(&value).len(),
         1,
@@ -377,12 +145,11 @@ fn v3_bytes_with_lifecycle_boundary_refuse_on_replay() {
 
 #[test]
 fn aggregate_rows_without_lifecycle_evidence_stay_explicitly_unknown() {
-    // No attach: the aggregate row keeps its absent-default unknown
-    // (named missing-lifetime reason) — distinguishable from the
-    // lifecycle unbound reason and from measured zero.
-    // Tier-2 U1: the api-return boundary pairs with the
-    // api-returns profile (the helper's request-lifecycle default
-    // would now refuse as incoherent).
+    // No attach: the aggregate row keeps its absent-default unknown (named
+    // missing-lifetime reason) — distinguishable from the lifecycle unbound
+    // reason and from measured zero. The api-return boundary pairs with the
+    // api-returns profile (the helper's request-lifecycle default would now
+    // refuse as incoherent).
     let mut aggregate_input = input(
         vec![scaffold_row(7, 43812, 1000)],
         ReportVersion::V4,
@@ -412,8 +179,8 @@ fn rng_reset_row() -> ReportRowInput {
 
 #[test]
 fn rng_reset_replays_under_api_return() {
-    // Tier-2 U1 named coverage: RNG reset is honest api-return
-    // evidence and replays clean under its own boundary/profile.
+    // Named coverage: RNG reset is honest api-return evidence and replays clean
+    // under its own boundary/profile.
     let mut api_input = input(
         vec![rng_reset_row()],
         ReportVersion::V4,
@@ -508,8 +275,8 @@ fn rng_reset_relabeled_as_lifecycle_refuses_everywhere() {
 
 #[test]
 fn profile_boundary_coherence_refuses_at_assembly() {
-    // Tier-2 U1: mismatched pairs and lifecycle rows carrying
-    // API-return-only operations refuse typed at assembly.
+    // Mismatched pairs and lifecycle rows carrying API-return-only operations
+    // refuse typed at assembly.
     let cases: Vec<(String, ObservationBoundary, Vec<ReportRowInput>)> = vec![
         // api-returns profile under the lifecycle boundary.
         (
@@ -551,47 +318,4 @@ fn profile_boundary_coherence_refuses_at_assembly() {
             "profile/boundary coherence refuses as BadVersion"
         );
     }
-}
-
-#[test]
-fn producer_skip_duplicate_and_partial_attach_branches() {
-    // M2 (round-3): the three fail-closed producer branches —
-    // non-lifecycle skip, duplicate whole-collection refusal, and
-    // partial-map attach leaving unmapped rows untouched.
-    let mut aggregate = lifecycle_obs(
-        1,
-        serde_json::json!(0),
-        serde_json::json!("known_fips_false"),
-        serde_json::json!("successful"),
-    );
-    aggregate.backend_payload["row"] = serde_json::json!("aggregate");
-    let lifecycle = lifecycle_obs(
-        2,
-        serde_json::json!(0),
-        serde_json::json!("known_fips_false"),
-        serde_json::json!("successful"),
-    );
-    let mut rows = vec![scaffold_row(7, 43812, 1000), scaffold_row(9, 43813, 1001)];
-    // Tier-2 V1: the attached row is single-call (fully covered);
-    // the unmapped row stays ten-call, proving unmapped multi-call
-    // rows are untouched too.
-    rows[0].calls = 1;
-    let key0 = rows[0].context.accounting_key();
-    let evidence = lifecycle_evidence_by_key(&[(&aggregate, key0), (&lifecycle, key0)])
-        .expect("non-lifecycle observation skips");
-    assert_eq!(evidence.len(), 1, "only the lifecycle observation pairs");
-    let err = lifecycle_evidence_by_key(&[(&lifecycle, key0), (&lifecycle, key0)])
-        .expect_err("duplicate key refuses the whole collection");
-    assert_eq!(err, LifecycleEvidenceError::DuplicateKey);
-    assert_eq!(attach_lifecycle_evidence(&mut rows, &evidence), 1);
-    assert_eq!(
-        rows[0].tfm_flags,
-        TfmFlagsState::Known {
-            flags: 0,
-            fips_compliance: Some(false),
-        }
-    );
-    assert_eq!(rows[0].setkey_presence, SetkeyPresence::Successful);
-    assert_eq!(rows[1].tfm_flags, TfmFlagsState::unknown_default());
-    assert_eq!(rows[1].setkey_presence, SetkeyPresence::UnknownLifetime);
 }

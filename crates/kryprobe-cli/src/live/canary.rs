@@ -15,7 +15,7 @@
 //! `resolving → loading → attaching → canary → live`, each with a duration;
 //! the total execution-to-live interval is recorded on the receipt.
 //!
-//! Layering (spike B2): the ARCH [`SessionState`](kryprobe_core::session::SessionState)
+//! Layering: the ARCH [`SessionState`](kryprobe_core::session::SessionState)
 //! machine is untouched — readiness is a layered [`ReadinessProgress`], never
 //! a rename. The gate reuses the live attach sequence plus the
 //! [`SessionSensor`] tick/who reads and the checked
@@ -55,21 +55,21 @@
 //! ```
 //!
 //! `live_since` semantics: `monotonic_ns()` read at the poll that first
-//! observes the 32nd own-tgid successful native completion with the full §5 judge passing
-//! (tick-batched evaluation, spike §5.5). A first-seen 32 never declares
-//! alone: one immediate confirming re-read must pass too (torn-join guard),
-//! and `live_since` stays the first-seen stamp. Both the first-seen stamp
-//! and the confirming read must precede the 30 s deadline (P2A-fix2 C1):
-//! a confirm landing at/after it refuses R3, and the terminal sample
-//! never declares live (a post-deadline 32 is R3, never live). Canary
-//! rows precede it (`pre_live`: retained in session/v1, excluded from
-//! measured totals — P2B). Refusals carry `live_since_ns=None` and exit 4
-//! via [`LiveError::CanaryRefused`](super::LiveError) (which threads the
-//! receipt to P2B/P2C); interruption (R4) keeps exit 3 through the
-//! existing interrupted outcome.
+//! observes the 32nd own-tgid successful native completion with the full §5
+//! judge passing (tick-batched evaluation). A first-seen 32 never declares
+//! alone: one immediate confirming re-read must pass too (torn-join guard), and
+//! `live_since` stays the first-seen stamp. Both the first-seen stamp and the
+//! confirming read must precede the 30 s deadline: a confirm
+//! landing at/after it refuses R3, and the terminal sample never declares live
+//! (a post-deadline 32 is R3, never live). Canary rows precede it (`pre_live`:
+//! retained in session/v1, excluded from measured totals — P2B). Refusals carry
+//! `live_since_ns=None` and exit 4 via
+//! [`LiveError::CanaryRefused`](super::LiveError) (which threads the receipt to
+//! P2B/P2C); interruption (R4) keeps exit 3 through the existing interrupted
+//! outcome.
 //!
 //! Counted-set loss-freedom without the gap (P2A-fix2 C2 — the silent
-//! `KAGG`-full + `KIDN`-full (C9) spill is observable mid-session ONLY
+//! `KAGG`-full + `KIDN`-full spill is observable mid-session ONLY
 //! via the `KTOT`-vs-sum gap, and every mid-session gap read tears
 //! under concurrent writers, so NO sound mid-session gap rule exists
 //! that also decides live under ambient traffic — quiescence-gating
@@ -101,7 +101,7 @@
 //!
 //! P2B-NOTES (xreview round 1 — F2/F10 resolved in P2B, F1/F3 in the
 //! terminal reconcile):
-//! - F1: `ktot_gap` + the §5(e) reconcile have no verdict/status consumer in
+//! - `ktot_gap` + the §5(e) reconcile have no verdict/status consumer in
 //!   P2A (terminal coverage reports the gap as counters only) — P2B
 //!   reconcile must consume the gap. P2A-fix2 C2 extends this split:
 //!   the gate proves COUNTED-set loss-freedom mid-session (warm-up
@@ -113,7 +113,7 @@
 //!   foreign-only bad rows are evidence-only (`foreign_error_rows`,
 //!   always on the receipt) and leave `failure_reason` null. P2A's
 //!   foreign veto is SUPERSEDED (see `judge_full` + `tally_canary`).
-//! - F3: `drain.rs:279` reads user/queue DrainStats (queue_drops,
+//! - `drain.rs:279` reads user/queue DrainStats (queue_drops,
 //!   backlog, busy) only at drain stop, so a pressured deciding window
 //!   could theoretically declare live over userspace-dropped OVERFLOW
 //!   records (terminal-visible as transport Partial; legs measured
@@ -140,14 +140,14 @@ use kryprobe_privilege::kcrypto_snapshot::{ParsedRow, parse_snapshot_row};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Post-issuance canary completion budget (spike §3: separate from attach).
+/// Post-issuance canary completion budget (separate from attach).
 pub const CANARY_WAIT_SECS: u64 = 30;
 
-/// Attach-wait budget (spike §3: 3x max observed 35 s). Recorded, not
-/// tripped: production attach is synchronous `configure` + `open` (no poll
-/// point — a watchdog thread could not cancel it and would leak links), so
-/// an excess lands as a stderr note, never a refusal. Phase 3's
-/// `TimeoutStartSec` bounds the whole unit.
+/// Attach-wait budget (3x max observed 35 s). Recorded, not tripped: production
+/// attach is synchronous `configure` + `open` (no poll point — a watchdog
+/// thread could not cancel it and would leak links), so an excess lands as a
+/// stderr note, never a refusal. Phase 3's `TimeoutStartSec` bounds the whole
+/// unit.
 pub const ATTACH_WAIT_SECS: u64 = 120;
 
 /// Canary poll cadence (the session stop-poll slice — prompt R4/stop exit).
@@ -316,7 +316,7 @@ pub struct CanaryReceipt {
     pub exec_to_live_ms: Option<u64>,
 }
 
-/// Decision-tally evidence carried by every receipt (F2 + F10).
+/// Decision-tally evidence carried by every receipt.
 /// Pre-issuance refusals (R7/R9/R8) and R4 interruption carry the
 /// zero evidence (no traffic was ever observed / interruption
 /// decides nothing); every other outcome carries its deciding
@@ -745,7 +745,7 @@ pub struct CanaryTally {
     pub driven_errors: u64,
     /// Σ driven queued (evidence-only, same foreign span).
     pub driven_queued: u64,
-    /// R10 N (F2): DISTINCT counted-set row hashes that are bad
+    /// R10 N: DISTINCT counted-set row hashes that are bad
     /// (res≠ok or errors/queued nonzero) AND join a `KWHO` entry
     /// with tgid == capture tgid and calls > 0. Each aggregate row
     /// is one map key, so bad rows already are distinct hashes.
@@ -779,15 +779,15 @@ pub struct CanaryTally {
     pub ktot_gap: Option<u64>,
     /// Totals row present (`false` ⟺ structural breakage — loud).
     pub totals_present: bool,
-    /// Loss counters (§5(d)).
+    /// Loss counters.
     pub ring_drops: u64,
-    /// Loss counters (§5(d)).
+    /// Loss counters.
     pub who_drops: u64,
-    /// Loss counters (§5(d)).
+    /// Loss counters.
     pub qskip: u64,
-    /// Loss counters (§5(d)).
+    /// Loss counters.
     pub overflow_identities: u64,
-    /// Loss counters (§5(d)).
+    /// Loss counters.
     pub ctx_overflow_identities: u64,
 }
 
@@ -881,14 +881,6 @@ fn observed_route(sample: &CanarySample, tgid: u32, final_link: bool) -> Complet
     } else {
         CompletionRoute::Digest
     }
-}
-
-/// Pure §5 tally (spike contract, verbatim): counted set family=ahash,
-/// op=digest, alg exactly `sha256`; who scopes ingestion-side (own-tgid);
-/// ambient rows attribute foreign and cannot move the verdict count.
-#[must_use]
-pub fn tally_canary(sample: &CanarySample, own_tgid: u32) -> CanaryTally {
-    tally_for_route(sample, own_tgid, CompletionRoute::Digest)
 }
 
 fn tally_for_route(sample: &CanarySample, own_tgid: u32, route: CompletionRoute) -> CanaryTally {
@@ -997,75 +989,16 @@ fn tally_for_route(sample: &CanarySample, own_tgid: u32, route: CompletionRoute)
 /// - `Pass`: every condition holds — declare live.
 /// - `Sticky`: cumulative evidence fails (never heals) — refuse now.
 ///
-/// Deliberately NOT consulted mid-session: `ktot_gap` and the §5(e)
-/// who/agg reconcile. Both derive from NON-ATOMIC map walks (KTOT vs KAGG,
-/// KWHO vs KAGG read by separate syscalls), so under ANY concurrent writer
-/// they can tear on any poll under load — the round-1 strict-judge
-/// experiment showed torn reads at `seen=32` under AF_ALG noise
-/// (uncommitted artifact; the committed afalg leg instead tallies the
-/// gap as evidence-only and passes 32/32). Exactness needs quiescence
-/// (no writers), which exists only post-detach — the spike's own read
-/// point. Requiring them mid-session would make the brief's own ambient
-/// acceptance (`AF_ALG-noise leg stays 32/32`) impassable, contradicting
-/// §5.4 (ambient rows verdict-immune). They stay evidence-only instead:
-/// terminal coverage reports `ktot_gap` as counters only — no verdict/status
-/// consumer reads them in P2A (see P2B-NOTES) — and P2B's session/v1 (full
-/// agg + who rows) must carry the terminal reconcile check.
+/// It does not look at `ktot_gap` or at the sums of the caller table, because
+/// they say nothing while the capture runs. The tables are read one after the
+/// other, so any call in between makes a difference that looks like a loss. Both
+/// are compared after the hooks are gone, and a loss makes the session fail
+/// there.
 ///
-/// Why no mid-session gap rule can close tier-2 C2, and why none is
-/// needed for counted data (P2A-fix2 — proof, premises cited, all
-/// verified at base `816d1a6` + this diff):
-///
-/// 1. The silent `KAGG`-full + `KIDN`-full (C9) spill is observable
-///    mid-session ONLY via the `KTOT`-vs-sum gap, and a mid-session gap
-///    observation is tear-or-loss indistinguishable under concurrent
-///    writers (any op landing between the KAGG walk and the KTOT fold
-///    inflates it — the userspace order is walk-then-fold in
-///    `kcrypto_snapshot.rs: snapshot_rows_with_drain`, so tear only
-///    ever inflates, never hides: a zero gap proves clean, but a
-///    nonzero gap proves nothing). Hence every candidate gap rule
-///    breaks under ambient: refuse-on-nonzero false-refuses on tear
-///    (the afalg leg dies R6); live-only-on-zero starves for a clean
-///    poll under heavy ambient (the leg dies R3); quiescence-gating
-///    (`KTOT` stable across reads) never observes quiescence under
-///    continuous writers (same R3 death — and the afalg leg hammers
-///    foreign traffic across the whole capture by design). No sound
-///    mid-session gap rule exists that also decides live under ambient
-///    traffic (spike §5.4); the fix2 report proposes the exact spike
-///    §5(d) amendment text instead (gap + reconcile evaluated at
-///    terminal quiescence, P2B failing the session closed).
-/// 2. Counted data needs no gap. Spills happen ONLY on absent-key
-///    insert (`crates/bpf-kcrypto/src/bin/kcrypto.rs: observe` —
-///    totals first, then update-or-insert, `overflow_path` only when
-///    the re-lookup finds no row), while `KAGG` occupancy is monotonic
-///    within a session: the map is a plain `PerCpuHashMap` (no LRU —
-///    `kcrypto.rs:449`), BPF never deletes or evicts (zero
-///    delete/evict matches in the BPF crate), userspace snapshot reads
-///    are lookup-only (`kcrypto_snapshot.rs` exposes no map delete),
-///    and maps are created fresh per load (`bpfloader/instantiate.rs:
-///    load_kcrypto` via `map_create_raw`; pinning is test-only).
-///    Therefore a spilled first canary op means the map was full means
-///    it stays full means every op spilled means no counted row exists
-///    means every own who row dangles unjoinable means the tally
-///    counts `own == 0` (this file: unjoinable who rows are skipped,
-///    never counted — pinned by `confirming_reread_catches_a_torn_…`
-///    and `persistent_unjoinable_who_never_counts`) means a safe
-///    R3/R1 refusal — never live. Contrapositively, a joined 32 with
-///    clean direct counters means every op's update landed: silent
-///    loss of COUNTED data cannot coexist with a live declaration.
-///    (`KWHO` insert loss is flagged directly — `who_drops` → R6 —
-///    never silent; pre-`KTOT` skips remove the row from who as well,
-///    so they surface as undercount, never false live.)
-/// 3. The residual is FOREIGN silent spills (more distinct identities
-///    than rows, filling both maps while ours stays intact): live is then emitted
-///    over a nonzero true gap, violating §5(d)-as-written. That is the
-///    amended evaluation point, not a shipped hole: the loss is
-///    terminally visible (sticky counters + gap) and fails the session
-///    closed in P2B — a failed session validates nothing no matter
-///    what `live_since` was emitted. No false-valid session, ever;
-///    and the afalg leg passes because tear only ever delays polls
-///    that were going to refuse-or-wait anyway — the live path takes
-///    no gap input at all.
+/// The canary cannot be declared live by mistake because of that. A call is lost
+/// without a counter only when the table is full. The sensor never removes a row,
+/// so the table then stays full and has no row for any call of the canary: the
+/// count is 0, not 32. Lost callers have a counter of their own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JudgeDecision {
     Pass,
@@ -1112,7 +1045,7 @@ fn reason_loss(tally: &CanaryTally) -> String {
 /// Canary issuance seam: production serves [`ProductionIssuer`] (the single
 /// B7 site); tests serve scripted truths/failures.
 pub trait CanaryIssuer {
-    /// Issues the canary traffic; reports issuer-side truth (§5(f)).
+    /// Issues the canary traffic; reports issuer-side truth.
     fn issue(&self) -> Result<CanaryTruth, CanaryError>;
 }
 
@@ -1371,15 +1304,15 @@ enum TallyVerdict {
     /// Decided refusal with the spike R-vocabulary reason.
     Refuse(String),
     /// No decision on this tally — the loop keeps polling; the timeout end
-    /// maps it through the sticky counters first (F6), then R1/R3.
+    /// maps it through the sticky counters first, then R1/R3.
     Incomplete,
     /// KTOT slot 0 missing post-attach — structural, loud.
     TotalsMissing,
 }
 
-/// Pure verdict over one tally (spike §4: R2/R5a/R5b are cumulative — never
-/// heal — so they fire the poll they appear; at own==32 the full judge is
-/// total — pass or sticky-refuse, never retry).
+/// Pure verdict over one tally (R2/R5a/R5b are cumulative — never heal — so
+/// they fire the poll they appear; at own==32 the full judge is total — pass or
+/// sticky-refuse, never retry).
 fn verdict_on_tally(tally: &CanaryTally) -> TallyVerdict {
     if tally.counted() > CANARY_OPS {
         return TallyVerdict::Refuse(format!(
@@ -1432,10 +1365,10 @@ fn totals_missing() -> LiveError {
 /// - Immediate mid-poll refusals (cumulative — never heal): R2 overcount,
 ///   R5a unqualified final-shape short-circuit (no full wait), R5b wrong-family.
 /// - At own==32 the full judge runs: sticky failure → R6/R10 now; a first
-///   pass needs one immediate confirming re-read (F5) that must pass too —
+///   pass needs one immediate confirming re-read that must pass too —
 ///   live keeps the first-seen stamp, a refusing confirm decides, an
 ///   undecided one keeps polling. Both the first-seen stamp and the
-///   confirming read must precede the deadline (C1): a confirm landing
+///   confirming read must precede the deadline: a confirm landing
 ///   at/after it refuses R3 — the decision completes only when the
 ///   confirm passes, so a post-deadline completion is a timeout even
 ///   when the first-seen stamp is old.
@@ -1518,7 +1451,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
             );
         }
     };
-    // §5(f): the issuer loop yields 32 or errors — anything else is our
+    // The issuer loop yields 32 or errors — anything else is our
     // defect (loud), never a canary verdict.
     if truth.digests != CANARY_OPS {
         return Err(LiveError::Internal(format!(
@@ -1583,7 +1516,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
             }
             TallyVerdict::TotalsMissing => return Err(totals_missing()),
             TallyVerdict::Live => {
-                // F5: a torn first poll can skip an unjoinable who row (the
+                // A torn first poll can skip an unjoinable who row (the
                 // tally tolerates it — re-read next poll), so a first-seen
                 // 32 never declares alone: one immediate confirming re-read
                 // must pass too. `live_since` stays the FIRST-seen stamp
@@ -1604,7 +1537,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
                         );
                     }
                     TallyVerdict::Live => {
-                        // C1: the decision completes HERE, not at
+                        // The decision completes HERE, not at
                         // first-seen — a confirm landing at/after the
                         // deadline refuses R3 (post-deadline completion
                         // is a timeout even with an older stamp).
@@ -1652,7 +1585,7 @@ pub fn run_canary_phase(inputs: &mut CanaryInputs<'_>) -> Result<CanaryOutcome, 
             TallyVerdict::Incomplete => {}
         }
         if Instant::now() >= deadline {
-            // Timeout end: a fresh terminal sample only ever refuses (C1).
+            // Timeout end: a fresh terminal sample only ever refuses.
             let elapsed_ms = wait_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             let (_, terminal) = polls.next(inputs.sensor, inputs.stop, inputs.own_tgid)?;
             return timeout_end_verdict(inputs, &terminal, elapsed_ms);
@@ -1694,7 +1627,7 @@ fn boundary_from_sample(
     })
 }
 
-/// Timeout-end verdict on the window's terminal tally (C1): the terminal
+/// Timeout-end verdict on the window's terminal tally: the terminal
 /// sample may refuse outright (the immediate verdicts rechecked —
 /// unreachable in practice, since they fire mid-loop, but the function
 /// stays total) or map counts, but it NEVER declares live — its stamp
@@ -1702,7 +1635,7 @@ fn boundary_from_sample(
 /// (`canary_timeout:seen=32,…` — R3/R12, exit 4), and no confirming
 /// re-read runs here at all (a confirm is itself a declaration input,
 /// and the terminal path takes none). Otherwise: sticky loss/error
-/// evidence first (F6), then the count map.
+/// evidence first, then the count map.
 fn timeout_end_verdict(
     inputs: &mut CanaryInputs<'_>,
     tally: &CanaryTally,
@@ -1726,7 +1659,7 @@ fn timeout_end_verdict(
     }
 }
 
-/// Terminal count mapping (F6): the loss/error counters are
+/// Terminal count mapping: the loss/error counters are
 /// cumulative/sticky — they never heal — so sticky evidence at timeout
 /// decides R6/R10, never R1/R3. Only a clean short count maps to undercount
 /// (1..31 → R1) or silence (0 → R3).
@@ -1873,7 +1806,6 @@ mod tests {
             },
             stack_ips: Vec::new(),
             first_errno: None,
-            params: None,
         }
     }
 
@@ -1898,7 +1830,7 @@ mod tests {
         let row = digest_view(own + foreign);
         let who = vec![who_row(row.kh, OWN, own), who_row(row.kh, FOREIGN, foreign)];
         let sample = sample_of(vec![row.clone()], Some(own + foreign), who.clone());
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         (vec![row], who, tally)
     }
 
@@ -2314,7 +2246,7 @@ mod tests {
             .map(|row| who_row(row.kh, OWN, row.calls))
             .collect();
         let sample = sample_of(rows.clone(), Some(total), who);
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.driven_rows, 1);
         assert_eq!(tally.own_digest, 32);
         assert_eq!(tally.driven_agg_calls, 32);
@@ -2349,7 +2281,7 @@ mod tests {
         // Reverse skew (totals < sum — torn non-atomic walks): no gap value
         // (tallied as evidence; terminal-confirmed, not verdict input).
         let sample = sample_of(rows.clone(), Some(31), who.clone());
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.ktot_gap, None);
         assert!(tally.totals_present);
     }
@@ -2386,7 +2318,7 @@ mod tests {
             who_row(destroy.kh, OWN, 2),
         ];
         let sample = sample_of(rows, Some(total), who);
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.own_digest, 32);
         assert!(tally.wrong_family.is_empty());
     }
@@ -2427,7 +2359,7 @@ mod tests {
             who_row(alloc.kh, OWN, 1),
         ];
         let sample = sample_of(rows, Some(total), who);
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.own_digest, 32);
         assert!(tally.wrong_family.is_empty());
     }
@@ -2440,7 +2372,7 @@ mod tests {
         let total: u64 = rows.iter().map(|row| row.calls).sum();
         let who = vec![who_row(digest.kh, OWN, 32), who_row(sk.kh, OWN, 4)];
         let sample = sample_of(rows, Some(total), who);
-        let tally = tally_canary(&sample, OWN);
+        let tally = tally_for_route(&sample, OWN, CompletionRoute::Digest);
         assert_eq!(tally.wrong_family, vec![(KFAM_SK, KOP_ENC, 4)]);
     }
 
@@ -2637,7 +2569,7 @@ mod tests {
         // strict-judge experiment, uncommitted artifact): a skewed gap
         // AND a who/agg mismatch with own==32 and clean direct counters
         // still declares live — gap + reconcile stay evidence-only
-        // (P2B-NOTES), never verdict inputs.
+        //, never verdict inputs.
         let snap = script_snap(
             vec![script_row(
                 KFAM_AHASH, KOP_DIGEST, KRES_OK, b"sha256", 40, 0, 0,
@@ -2671,7 +2603,7 @@ mod tests {
 
     #[test]
     fn confirming_reread_catches_a_torn_first_poll() {
-        // F5: poll 1 shows a clean 32 while its who walk tore past a
+        // Poll 1 shows a clean 32 while its who walk tore past a
         // brand-new row (the unjoinable who row is skipped, not
         // verdict-visible); the confirming re-read joins it and refuses R5b
         // instead of declaring live.
@@ -2928,7 +2860,7 @@ mod tests {
 
     #[test]
     fn r6_loss_at_timeout_beats_undercount_and_silence() {
-        // F6: sticky loss with a short (or zero) count refuses R6 at
+        // Sticky loss with a short (or zero) count refuses R6 at
         // timeout — never R1/R3 over loss evidence.
         for own in [31u64, 0] {
             let (mut snap, who) = live_script(own, 0);
@@ -2946,7 +2878,7 @@ mod tests {
 
     #[test]
     fn r10_own_error_rows_at_timeout_beat_undercount() {
-        // F6: an OWN-joined driven err row with a short count (30 ok
+        // An OWN-joined driven err row with a short count (30 ok
         // + 1 err = 31 own calls) refuses R10 at timeout — sticky
         // own-error evidence, not R1.
         let total = 31u64;
@@ -2980,7 +2912,7 @@ mod tests {
 
     #[test]
     fn r10_foreign_error_rows_at_timeout_yield_r1_with_evidence() {
-        // F2: a FOREIGN-attributed driven err row (the count stays
+        // A FOREIGN-attributed driven err row (the count stays
         // short) refuses R1 undercount at timeout — foreign errors
         // are evidence-only, never R10. The refusal receipt keeps
         // the foreign evidence count.
@@ -3843,7 +3775,7 @@ mod tests {
 
     #[test]
     fn r10_mixed_errors_count_own_hashes_only() {
-        // F2: one own-joined err row plus one foreign-only err row —
+        // One own-joined err row plus one foreign-only err row —
         // R10 fires with N = 1 (own distinct hashes only) while the
         // receipt keeps the foreign evidence count.
         let total = 43u64;
@@ -3896,7 +3828,7 @@ mod tests {
 
     #[test]
     fn r10_unjoinable_bad_rows_are_neither_veto_nor_evidence() {
-        // F2: a bad counted row joining NO who row (torn sample) is
+        // A bad counted row joining NO who row (torn sample) is
         // neither R10 nor foreign evidence — own==32 ok still
         // declares live (the C2 phantom tolerance, extended to the
         // error split).

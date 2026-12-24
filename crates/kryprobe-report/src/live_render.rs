@@ -18,41 +18,6 @@ use kryprobe_core::evidence::{
 };
 use std::collections::BTreeMap;
 
-/// Every payload key watch reads, top-level and nested under `counts`
-/// (1B-H3: keep in sync with the readers below — the
-/// `payload_contract` test proves the producer emits all of these).
-pub const WATCH_READ_KEYS: &[&str] = &[
-    K::ROW,
-    K::FAMILY,
-    K::OP,
-    K::RESULT,
-    K::ALGORITHM,
-    K::DRIVER,
-    K::CONTEXT,
-    K::COUNTS,
-    K::CALLS,
-    K::OK,
-    K::QUEUED,
-    K::ERRORS,
-    K::BYTES,
-    K::KEY_HASH,
-    K::TGID,
-    K::COMM,
-    K::UID,
-    K::ORIGIN,
-    K::ID,
-    K::TERMINAL,
-    K::STATUS,
-    K::DURATION_NS,
-    K::FAMILY,
-    K::CRYPTLEN,
-    K::ASSOCLEN,
-    K::AUTHSIZE,
-    K::TFM_FLAGS,
-    K::TFM_FLAGS_STATE,
-    K::SETKEY_PRESENCE,
-];
-
 /// Exact table header (brief-exact column set).
 const HEADER: &str = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS";
 
@@ -200,8 +165,8 @@ fn row_key(obs: &NativeObservation) -> RowKey<'_> {
     }
 }
 
-/// kp2 §8 trailer order over the canonical dimensions (1B-M3):
-/// merged pairs stay adjacent so the shared token emits once.
+/// Trailer order over the canonical dimensions (1B-M3): merged pairs stay
+/// adjacent so the shared token emits once.
 const KP2_ORDER: [kryprobe_core::evidence::CoverageDimension; 8] = {
     use kryprobe_core::evidence::CoverageDimension as D;
     [
@@ -216,14 +181,13 @@ const KP2_ORDER: [kryprobe_core::evidence::CoverageDimension; 8] = {
     ]
 };
 
-/// kp2 §8 trailer dimensions in kp2 order: `attach` (attachment,
-/// object_discovery), `operation` (target_population — the observed op
-/// surface), `capture-integrity` (aggregate_counts, detailed_events),
-/// `completion` (completion — the closed window attests temporal
-/// coverage, so `temporal` is never emitted alone), `attribution`
-/// (attribution), `correlation` (passthrough — no kp2 §8 counterpart).
-/// Empty ⟺ every dimension complete (interval end with the contract held
-/// is COMPLETE, never PARTIAL).
+/// Trailer dimensions in kp2 order: `attach` (attachment, object_discovery),
+/// `operation` (target_population — the observed op surface),
+/// `capture-integrity` (aggregate_counts, detailed_events), `completion`
+/// (completion — the closed window attests temporal coverage, so `temporal` is
+/// never emitted alone), `attribution` (attribution), `correlation`
+/// (passthrough — no kp2 §8 counterpart). Empty ⟺ every dimension complete
+/// (interval end with the contract held is COMPLETE, never PARTIAL).
 #[must_use]
 pub fn trailer_dims(coverage: &CoverageSummary) -> Vec<&'static str> {
     let weak = |status: CoverageStatus| status != CoverageStatus::CompleteForDeclaredBoundary;
@@ -721,24 +685,22 @@ pub fn render_lifecycle_histograms(obs: &[NativeObservation]) -> String {
     text
 }
 
-/// Renders observations + coverage: header + one row per
-/// (family, op, algorithm, driver) + `TOTAL(api-returns)` + the WHO
-/// attribution block + the lifecycle block (request-lifecycle rows
-/// only; empty when the session captured none) + the lifecycle
-/// histogram block (latency + size distributions over every row;
-/// empty when the session captured none) + the `COMPLETE` /
-/// `PARTIAL: <dims>` trailer. Latest wins per full row key
-/// (cumulative snapshots), then classes/contexts sum; idents never
-/// render as rows; `TOTAL(api-returns)` comes from the latest totals
-/// carrier (column sums when totals are absent — the coverage
-/// trailer separately attests the gap). A lifecycle render skips
-/// the agg section entirely (no header, no `TOTAL(api-returns)` —
-/// the LIFECYCLE block is the totals carrier there); idle
-/// api-returns keeps its zero table. The caller passes the session
-/// profile (`is_lifecycle`) — row presence cannot identify it (a
-/// zero-row lifecycle session has no rows to infer from — codex T1
-/// MAJOR). No filter line (unfiltered sessions keep their exact
-/// bytes — use [`render_watch_tables_filtered`] for filtered views).
+/// Renders observations + coverage: header + one row per (family, op,
+/// algorithm, driver) + `TOTAL(api-returns)` + the WHO attribution block + the
+/// lifecycle block (request-lifecycle rows only; empty when the session
+/// captured none) + the lifecycle histogram block (latency + size distributions
+/// over every row; empty when the session captured none) + the `COMPLETE` /
+/// `PARTIAL: <dims>` trailer. Latest wins per full row key (cumulative
+/// snapshots), then classes/contexts sum; idents never render as rows;
+/// `TOTAL(api-returns)` comes from the latest totals carrier (column sums when
+/// totals are absent — the coverage trailer separately attests the gap). A
+/// lifecycle render skips the agg section entirely (no header, no
+/// `TOTAL(api-returns)` — the LIFECYCLE block is the totals carrier there);
+/// idle api-returns keeps its zero table. The caller passes the session profile
+/// (`is_lifecycle`) — row presence cannot identify it (a zero-row lifecycle
+/// session has no rows to infer from). No filter line (unfiltered sessions keep
+/// their exact bytes — use [`render_watch_tables_filtered`] for filtered
+/// views).
 #[must_use]
 pub fn render_watch_tables(
     observations: &[NativeObservation],
@@ -779,14 +741,12 @@ pub fn render_watch_tables_filtered(
     )
 }
 
-/// Filtered watch tables with caller-supplied extra trailer tokens
-/// (P2D fix1, tier-2 finding 2): `extra_trailer` joins
-/// non-coverage verdict inputs into the human trailer — the live
-/// report passes `interrupted` and/or `session` so a SIGINT-cut
-/// window or a failed session/v1 terminal never prints COMPLETE.
-/// [`trailer_dims`] stays the kp2-coverage-only vocabulary the JSON
-/// `missing` array shares; these tokens ride the human trailer
-/// only. Empty renders byte-identically to
+/// Filtered watch tables with caller-supplied extra trailer tokens:
+/// `extra_trailer` joins non-coverage verdict inputs into the human trailer —
+/// the live report passes `interrupted` and/or `session` so a SIGINT-cut window
+/// or a failed session/v1 terminal never prints COMPLETE. [`trailer_dims`]
+/// stays the kp2-coverage-only vocabulary the JSON `missing` array shares;
+/// these tokens ride the human trailer only. Empty renders byte-identically to
 /// [`render_watch_tables_filtered`].
 #[must_use]
 pub fn render_watch_tables_filtered_trailer_extra(
@@ -824,13 +784,12 @@ pub fn render_watch_tables_filtered_trailer_extra(
         .or_default()
         .add(acc);
     }
-    // The session profile (codex T1 MAJOR, replacing the Tier-1
-    // MAJOR row inference): a lifecycle render carries no agg
-    // evidence, so the agg section (header + TOTAL(api-returns))
-    // is skipped — the LIFECYCLE block below is the totals carrier
-    // there. Row presence cannot drive this: a zero-row lifecycle
-    // session would otherwise print an api-returns total. Idle
-    // api-returns (no observations at all) keeps its zero table.
+    // The session profile (replacing the Tier-1 MAJOR row inference): a
+    // lifecycle render carries no agg evidence, so the agg section (header +
+    // TOTAL(api-returns)) is skipped — the LIFECYCLE block below is the totals
+    // carrier there. Row presence cannot drive this: a zero-row lifecycle
+    // session would otherwise print an api-returns total. Idle api-returns (no
+    // observations at all) keeps its zero table.
     let mut text = String::new();
     if !is_lifecycle {
         text.push_str(HEADER);
@@ -963,7 +922,7 @@ fn boundary_for(obs: &NativeObservation) -> Result<&'static str, ReportError> {
     }
 }
 
-/// Gap context for one weaker session dimension (F02): explicit
+/// Gap context for one weaker session dimension: explicit
 /// fixed-vocabulary mapping, documented here because the frozen gap
 /// vocabulary has no direct completion dimension and no
 /// counter-reconciliation reason:
@@ -1073,7 +1032,7 @@ pub fn render_live_jsonl(
             },
         )?;
     }
-    // F02: every weaker dimension becomes a gap record so replay can
+    // Every weaker dimension becomes a gap record so replay can
     // only weaken coverage, never strengthen it. Record ids are
     // deterministic (`record:1` start, then observations, then gaps),
     // so the end record references exactly the emitted gaps.

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! K5 Task 5: CLI surface integration tests (WHO block, policy keys,
-//! token verb, doctor probe). Hermetic and unprivileged unless noted;
-//! the root-only mint check refuses an unsafe temporary target. The
-//! positive capability roundtrip is in the privileged live lane.
+//! CLI surface integration tests (WHO block, policy keys, token verb, doctor
+//! probe). Hermetic and unprivileged unless noted; the root-only mint check
+//! refuses an unsafe temporary target. The positive capability roundtrip is in
+//! the privileged live lane.
 
 use kryprobe_core::enums::{BackendId, CallKind, CoverageStatus, EvidencePhase, OperationClass};
 use kryprobe_core::evidence::{
@@ -10,6 +10,7 @@ use kryprobe_core::evidence::{
     ValidityInterval,
 };
 use kryprobe_core::ids::ObservationId;
+use kryprobe_testkit::lane::is_root;
 
 // ---------------------------------------------------------------------------
 // Policy keys (K5: `comm` glob + `uid` u32).
@@ -19,13 +20,13 @@ use kryprobe_core::ids::ObservationId;
 fn k5_policy_uid_key() {
     assert!(
         kryprobe_policy::parse_rule(
-            "id: x\nsource: kernel-crypto\nmatch: {uid: 1000}\ndecision: deny"
+            r#"{"id": "x", "source": "kernel-crypto", "match": {"uid": 1000}, "decision": "deny"}"#
         )
         .is_ok()
     );
     assert!(
         kryprobe_policy::parse_rule(
-            "id: x\nsource: kernel-crypto\nmatch: {uid: root}\ndecision: deny"
+            r#"{"id": "x", "source": "kernel-crypto", "match": {"uid": "root"}, "decision": "deny"}"#
         )
         .is_err()
     );
@@ -91,7 +92,7 @@ fn complete_coverage() -> CoverageSummary {
 #[test]
 fn k5_policy_comm_glob_matches_who_rows() {
     let policy = kryprobe_policy::parse_policy(
-        "version: 1\nrules:\n  - id: no-python\n    source: kernel-crypto\n    match: {comm: 'py*'}\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-python", "source": "kernel-crypto", "match": {"comm": "py*"}, "decision": "deny"}]}"#,
     )
     .expect("comm glob parses");
     let obs = vec![
@@ -110,7 +111,7 @@ fn k5_policy_comm_glob_matches_who_rows() {
 #[test]
 fn k5_policy_uid_exact_matches_who_rows() {
     let policy = kryprobe_policy::parse_policy(
-        "version: 1\nrules:\n  - id: no-root\n    source: kernel-crypto\n    match: {uid: 0}\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-root", "source": "kernel-crypto", "match": {"uid": 0}, "decision": "deny"}]}"#,
     )
     .expect("uid rule parses");
     let obs = vec![
@@ -127,7 +128,7 @@ fn k5_policy_uid_exact_matches_who_rows() {
     // A uid that matches nothing on complete coverage is CLEAN (the key
     // constrains; it does not poison).
     let policy = kryprobe_policy::parse_policy(
-        "version: 1\nrules:\n  - id: no-nobody\n    source: kernel-crypto\n    match: {uid: 65534}\n    decision: deny\n",
+        r#"{"version": 1, "rules": [{"id": "no-nobody", "source": "kernel-crypto", "match": {"uid": 65534}, "decision": "deny"}]}"#,
     )
     .expect("uid rule parses");
     assert_eq!(
@@ -303,11 +304,6 @@ fn run_cli(argv: &[&str]) -> (i32, String, String) {
     )
 }
 
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
 /// Serializes the tests that change the environment of the process.
 static K5_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -343,8 +339,6 @@ static K5_FAKE_CAPS: kryprobe_core::backend::BackendCapabilities =
         backend: kryprobe_core::enums::BackendId::KCrypto,
         name: "k5-fake-kcrypto",
         required: kryprobe_core::plan::CapabilityRequirements {
-            uprobe_multi: false,
-            cookies: false,
             ringbuf: false,
             btf: false,
         },
@@ -384,14 +378,13 @@ impl kryprobe_core::backend::Backend for K5Fake {
     ) -> Result<kryprobe_core::backend::BackendPlan, kryprobe_core::error::BackendError> {
         Ok(kryprobe_core::backend::BackendPlan {
             backend: kryprobe_core::enums::BackendId::KCrypto,
-            probes: Vec::new(),
             required: K5_FAKE_CAPS.required,
         })
     }
 
     fn configure(
         &self,
-        _ctx: &mut kryprobe_core::backend::ConfigureContext<'_>,
+        _ctx: &kryprobe_core::backend::ConfigureContext,
         _plan: &kryprobe_core::backend::BackendPlan,
     ) -> Result<(), kryprobe_core::error::BackendError> {
         Ok(())
@@ -423,8 +416,6 @@ fn k5_registry() -> kryprobe_core::backend::BackendRegistry {
 fn k5_open_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: "test".to_owned(),
-        uprobe_multi: true,
-        cookies: true,
         ringbuf: true,
         btf_present: true,
         userns: true,
@@ -442,7 +433,6 @@ fn k5_live_no_mechanism_names_mint() {
     let _guard = k5_env_guard();
     let (prior, _scratch) = k5_preflight_env();
     let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
         duration_secs: Some(1),
         tick_ms: 1000,
         json_audit: false,

@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Backend contract: host-side trait plus owned registry and driver.
+//! Backend contract: host-side trait plus owned registry.
 //!
 //! The [`Backend`] trait is exactly ARCH §4.6. ARCH writes `Result` bare;
 //! the error type is [`BackendError`] per CONTRACTS §14 ("Backends return
 //! typed errors").
 
 pub mod context;
-pub mod driver;
 pub mod registry;
 
 pub use context::{
     BackendPlan, BackendSummary, ConfigureContext, DecodeContext, DetectContext, DetectedInstance,
     FinalizeContext, PlanContext, RawEvent,
 };
-pub use driver::{BackendDriver, DriverError, DriverReport, SharedFeedError, SkippedBackend};
 pub use registry::{BackendRegistry, DuplicateBackend};
 
 use crate::enums::{BackendId, CaptureMode};
@@ -58,11 +56,9 @@ pub struct BackendCapabilities {
 /// struct NullBackend;
 ///
 /// static CAPS: BackendCapabilities = BackendCapabilities {
-///     backend: BackendId::Synthetic,
+///     backend: BackendId::KCrypto,
 ///     name: "null",
 ///     required: CapabilityRequirements {
-///         uprobe_multi: false,
-///         cookies: false,
 ///         ringbuf: false,
 ///         btf: false,
 ///     },
@@ -70,7 +66,7 @@ pub struct BackendCapabilities {
 ///
 /// impl Backend for NullBackend {
 ///     fn id(&self) -> BackendId {
-///         BackendId::Synthetic
+///         BackendId::KCrypto
 ///     }
 ///     fn capabilities(&self) -> &'static BackendCapabilities {
 ///         &CAPS
@@ -89,13 +85,12 @@ pub struct BackendCapabilities {
 ///     ) -> Result<BackendPlan, BackendError> {
 ///         Ok(BackendPlan {
 ///             backend: instance.backend,
-///             probes: Vec::new(),
 ///             required: CapabilityRequirements::default(),
 ///         })
 ///     }
 ///     fn configure(
 ///         &self,
-///         _ctx: &mut ConfigureContext<'_>,
+///         _ctx: &ConfigureContext,
 ///         _plan: &BackendPlan,
 ///     ) -> Result<(), BackendError> {
 ///         Ok(())
@@ -112,14 +107,14 @@ pub struct BackendCapabilities {
 ///         _ctx: &FinalizeContext<'_>,
 ///     ) -> Result<BackendSummary, BackendError> {
 ///         Ok(BackendSummary {
-///             backend: BackendId::Synthetic,
+///             backend: BackendId::KCrypto,
 ///             observations: 0,
 ///             integrity: IntegritySummary::default(),
 ///         })
 ///     }
 /// }
 ///
-/// assert_eq!(NullBackend.id(), BackendId::Synthetic);
+/// assert_eq!(NullBackend.id(), BackendId::KCrypto);
 /// ```
 pub trait Backend: Send + Sync {
     /// Backend identity; the registry key.
@@ -135,12 +130,8 @@ pub trait Backend: Send + Sync {
         instance: &DetectedInstance,
         mode: CaptureMode,
     ) -> Result<BackendPlan, BackendError>;
-    /// Apply a plan: charge budgets and prepare backend state.
-    fn configure(
-        &self,
-        ctx: &mut ConfigureContext<'_>,
-        plan: &BackendPlan,
-    ) -> Result<(), BackendError>;
+    /// Apply a plan: load and attach the sensor.
+    fn configure(&self, ctx: &ConfigureContext, plan: &BackendPlan) -> Result<(), BackendError>;
     /// Decode one raw event into a native observation.
     ///
     /// The observation ID comes from `ctx.id_issuer`: backends must

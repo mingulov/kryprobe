@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Raw capability probe matrix: 15 rows consumed by `doctor`.
+//! Raw capability probe matrix, consumed by `doctor`.
 //!
 //! Every row degrades honestly: `Pass`, `Denied{stage, errno}`, or
-//! `Skipped{reason}` — never a panic, never a faked Pass. Row order is the
-//! thin-spine plan Step 4 order.
+//! `Skipped{reason}` — never a panic, never a faked Pass.
 
 pub mod bpf_prog;
 pub mod bpf_rows;
@@ -11,9 +10,7 @@ pub mod bpf_sys;
 pub mod decoders;
 pub mod host_rows;
 
-pub use bpf_prog::{
-    attach_cookies, prog_load_minimal, token_create_exists, uprobe_multi_link_self,
-};
+pub use bpf_prog::token_create_exists;
 pub use bpf_rows::{bpf_syscall, kernel_release, map_create, ringbuf_create};
 pub use decoders::{cap_names, parse_kernel_release, yama_verdict};
 pub use host_rows::{
@@ -88,22 +85,19 @@ pub struct ProbeRow {
     pub outcome: ProbeOutcome,
 }
 
-/// The 15-row matrix, in canonical `doctor` order.
+/// The matrix, in canonical `doctor` order.
 #[derive(Debug)]
 pub struct ProbeMatrix {
-    /// The 14 probe rows in canonical order.
+    /// The probe rows in canonical order.
     pub rows: Vec<ProbeRow>,
 }
 
-/// Runs all 15 probes in order; safe with and without privilege.
+/// Runs all probes in order; safe with and without privilege.
 pub fn run_probe_matrix() -> ProbeMatrix {
     let rows = [
         ("kernel_release", kernel_release()),
         ("bpf_syscall", bpf_syscall()),
         ("map_create", map_create()),
-        ("prog_load_minimal", prog_load_minimal()),
-        ("uprobe_multi_link_self", uprobe_multi_link_self()),
-        ("attach_cookies", attach_cookies()),
         ("ringbuf_create", ringbuf_create()),
         ("btf_present", btf_present()),
         ("fsession_capable", fsession_capable()),
